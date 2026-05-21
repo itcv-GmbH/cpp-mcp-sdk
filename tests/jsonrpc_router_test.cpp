@@ -771,4 +771,33 @@ TEST_CASE("Router scopes inbound cancellation by sender and direction", "[jsonrp
   REQUIRE(inboundFuture.wait_for(std::chrono::milliseconds(kResponseWaitMillis)) == std::future_status::ready);
   static_cast<void>(inboundFuture.get());
 }
+
+TEST_CASE("Router propagates transport exception to error.data on send failure", "[jsonrpc][router]")
+{
+  mcp::jsonrpc::Router router;
+  std::atomic_bool senderCalled {false};
+  router.setOutboundMessageSender([](const mcp::jsonrpc::RequestContext &, mcp::jsonrpc::Message) -> void { throw std::runtime_error("connection refused"); });
+
+  const mcp::jsonrpc::RequestContext context;
+
+  mcp::jsonrpc::Request request;
+  request.id = kOutboundRequestIdA;
+  request.method = "tools/call";
+  request.params = mcp::jsonrpc::JsonValue::object();
+
+  mcp::jsonrpc::OutboundRequestOptions options;
+  options.timeout = std::chrono::milliseconds(kRequestTimeoutMillis);
+
+  std::future<mcp::jsonrpc::Response> responseFuture = router.sendRequest(context, request, options);
+  REQUIRE(responseFuture.wait_for(std::chrono::milliseconds(kResponseWaitMillis)) == std::future_status::ready);
+
+  const mcp::jsonrpc::Response response = responseFuture.get();
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::ErrorResponse>(response));
+
+  const auto &errorResponse = std::get<mcp::jsonrpc::ErrorResponse>(response);
+  REQUIRE(errorResponse.error.code == static_cast<std::int32_t>(mcp::JsonRpcErrorCode::kInternalError));
+  REQUIRE(errorResponse.error.data.has_value());
+  REQUIRE(errorResponse.error.data->is_string());
+  REQUIRE(errorResponse.error.data->as_string() == "connection refused");
+}
 // NOLINTEND(readability-function-cognitive-complexity)

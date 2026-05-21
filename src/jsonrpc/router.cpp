@@ -772,7 +772,11 @@ auto Router::dispatchResponse(const RequestContext &context, const Response &res
       if (taskId.has_value())
       {
         Request cancelRequest = util::cancellation::makeTasksCancelRequest(RequestId {std::string("cancel:") + detail::requestIdToString(*responseId)}, *taskId);
-        static_cast<void>(dispatchOutboundMessage(*pendingTaskCancellationContext, Message {std::move(cancelRequest)}));
+        auto cancelError = dispatchOutboundMessage(*pendingTaskCancellationContext, Message {std::move(cancelRequest)});
+        if (cancelError.has_value())
+        {
+          options_.errorReporter(mcp::sdk::ErrorEvent {"Router::dispatchResponse", "Failed to send late task cancellation: " + *cancelError});
+        }
       }
     }
 
