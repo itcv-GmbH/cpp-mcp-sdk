@@ -12,7 +12,7 @@ namespace mcp
 namespace sdk
 {
 
-inline constexpr std::string_view kSdkVersion = "0.1.0";
+inline constexpr std::string_view kSdkVersion = "0.1.3";
 inline constexpr std::string_view kJsonRpcVersion = "2.0";
 inline constexpr std::string_view kLatestProtocolVersion = "2025-11-25";
 inline constexpr std::string_view kStableProtocolVersion = "2025-06-18";

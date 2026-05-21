@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.16)
 
 project(mcp_cpp_sdk
-    VERSION 0.1.0
+    VERSION 0.1.3
     DESCRIPTION "Model Context Protocol SDK for C++"
     LANGUAGES CXX
 )
