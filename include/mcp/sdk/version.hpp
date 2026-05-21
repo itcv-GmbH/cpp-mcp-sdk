@@ -64,8 +64,8 @@ using sdk::kFallbackProtocolVersion;
 using sdk::kJsonRpcVersion;
 using sdk::kLatestProtocolVersion;
 using sdk::kLegacyProtocolVersion;
-using sdk::kStableProtocolVersion;
 using sdk::kSdkVersion;
+using sdk::kStableProtocolVersion;
 using sdk::NegotiatedProtocolVersion;
 
 }  // namespace mcp

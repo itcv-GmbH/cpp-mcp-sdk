@@ -1,7 +1,8 @@
 #pragma once
 
-#include <mcp/export.hpp>
 #include <stdexcept>
+
+#include <mcp/export.hpp>
 
 namespace mcp::lifecycle::session
 {

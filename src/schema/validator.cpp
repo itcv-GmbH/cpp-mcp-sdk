@@ -5,7 +5,6 @@
 #include <string_view>
 #include <utility>
 
-#include "mcp/schema/format_diagnostics.hpp"
 #include "mcp/schema/validator.hpp"
 
 #include <jsoncons_ext/jsonschema/common/validator.hpp>
@@ -15,6 +14,7 @@
 #include <jsoncons_ext/jsonschema/validation_message.hpp>
 
 #include "mcp/schema/detail/pinned_schema.hpp"
+#include "mcp/schema/format_diagnostics.hpp"
 #include "mcp/schema/tool_schema_kind.hpp"
 #include "mcp/schema/validation_diagnostic.hpp"
 #include "mcp/schema/validation_result.hpp"

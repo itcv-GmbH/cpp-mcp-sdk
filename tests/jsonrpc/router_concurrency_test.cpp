@@ -269,11 +269,12 @@ TEST_CASE("Router shutdown with in-flight requests completes without throwing", 
     {
       std::promise<void> destroyPromise;
       std::future<void> destroyFuture = destroyPromise.get_future();
-      std::thread destroyThread([&]() -> void
-                                {
-                                  router.reset();
-                                  destroyPromise.set_value();
-                                });
+      std::thread destroyThread(
+        [&]() -> void
+        {
+          router.reset();
+          destroyPromise.set_value();
+        });
 
       REQUIRE(destroyFuture.wait_for(std::chrono::milliseconds(kResponseWaitMillis)) == std::future_status::ready);
 
@@ -365,11 +366,12 @@ TEST_CASE("Router shutdown during concurrent dispatchRequest completes all promi
     {
       std::promise<void> destroyPromise;
       std::future<void> destroyFuture = destroyPromise.get_future();
-      std::thread destroyThread([&]() -> void
-                                {
-                                  router.reset();
-                                  destroyPromise.set_value();
-                                });
+      std::thread destroyThread(
+        [&]() -> void
+        {
+          router.reset();
+          destroyPromise.set_value();
+        });
 
       REQUIRE(destroyFuture.wait_for(std::chrono::milliseconds(kResponseWaitMillis)) == std::future_status::ready);
 

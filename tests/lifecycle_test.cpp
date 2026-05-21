@@ -624,7 +624,6 @@ TEST_CASE("ClientCapabilities construction and access", "[lifecycle][capabilitie
   elicitation.form = true;
   elicitation.url = true;
 
-
   ClientCapabilities caps;
   caps = ClientCapabilities(roots, sampling, elicitation, std::nullopt, std::nullopt);
 
@@ -649,7 +648,6 @@ TEST_CASE("ServerCapabilities construction and access", "[lifecycle][capabilitie
 
   ToolsCapability tools;
   tools.listChanged = true;
-
 
   ServerCapabilities caps;
   caps = ServerCapabilities(std::nullopt, std::nullopt, prompts, resources, tools, std::nullopt, std::nullopt);

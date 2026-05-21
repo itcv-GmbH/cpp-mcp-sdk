@@ -15,7 +15,6 @@
 #include <vector>
 
 #include <boost/asio/thread_pool.hpp>
-#include <mcp/export.hpp>
 #include <mcp/client/client_initialize_configuration.hpp>
 #include <mcp/client/elicitation_action.hpp>
 #include <mcp/client/elicitation_context.hpp>
@@ -39,6 +38,7 @@
 #include <mcp/client/url_elicitation_required_error_data.hpp>
 #include <mcp/client/url_elicitation_result.hpp>
 #include <mcp/client/url_elicitation_utils.hpp>
+#include <mcp/export.hpp>
 #include <mcp/jsonrpc/router.hpp>
 #include <mcp/lifecycle/session.hpp>
 #include <mcp/sdk/error_reporter.hpp>

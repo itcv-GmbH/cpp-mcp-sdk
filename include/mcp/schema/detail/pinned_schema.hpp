@@ -1,7 +1,8 @@
 #pragma once
 
-#include <mcp/export.hpp>
 #include <string_view>
+
+#include <mcp/export.hpp>
 
 namespace mcp::schema::detail
 {
