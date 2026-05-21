@@ -209,7 +209,7 @@ private:
     -> InboundRequestActivationResult;
   auto completeInboundRequest(const RequestContext &context, const RequestId &requestId) -> void;
 
-  auto dispatchOutboundMessage(const RequestContext &context, Message message) const -> bool;
+  auto dispatchOutboundMessage(const RequestContext &context, Message message) const -> std::optional<std::string>;
 
   mutable std::mutex mutex_;
   std::unordered_map<std::string, RequestHandler> requestHandlers_;

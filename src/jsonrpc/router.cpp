@@ -149,9 +149,14 @@ static auto responseId(const Response &response) -> std::optional<RequestId>
     response);
 }
 
-static auto makeInternalErrorResponse(const RequestId &requestId, std::string message) -> Response
+static auto makeInternalErrorResponse(const RequestId &requestId, std::string message, std::optional<std::string> data) -> Response
 {
-  return Response {makeErrorResponse(makeInternalError(std::nullopt, std::move(message)), requestId)};
+  std::optional<JsonValue> jsonData = std::nullopt;
+  if (data.has_value())
+  {
+    jsonData = jsoncons::json(data->c_str());
+  }
+  return Response {makeErrorResponse(makeInternalError(jsonData, std::move(message)), requestId)};
 }
 
 static auto setPromiseValueNoThrow(std::promise<Response> &promise, Response response) noexcept -> void
@@ -284,7 +289,8 @@ Router::~Router() noexcept
         requestState->timeoutTimer.reset();
       }
 
-      detail::setPromiseValueNoThrow(requestState->promise, detail::makeInternalErrorResponse(requestState->request.id, "Router shutdown before response was received."));
+      detail::setPromiseValueNoThrow(requestState->promise,
+                                     detail::makeInternalErrorResponse(requestState->request.id, "Router shutdown before response was received.", std::nullopt));
     }
 
     inFlightRequests.clear();
@@ -296,7 +302,8 @@ Router::~Router() noexcept
         continue;
       }
 
-      detail::setPromiseValueNoThrow(*promiseEntry.second, detail::makeInternalErrorResponse(promiseEntry.first, "Router shutdown before request handler completed."));
+      detail::setPromiseValueNoThrow(*promiseEntry.second,
+                                     detail::makeInternalErrorResponse(promiseEntry.first, "Router shutdown before request handler completed.", std::nullopt));
     }
 
     // Clear completion pool from inboundState to allow handler lambdas to finish
@@ -427,12 +434,9 @@ auto Router::dispatchRequest(const RequestContext &context, const Request &reque
       const std::shared_ptr<RequestContext> contextPtr = std::make_shared<RequestContext>(context);
       // Construct lambda separately to ensure exception is caught by outer try/catch
       // NOLINTNEXTLINE(cppcoreguidelines-avoid-capturing-lambda-coroutines) - Intentional capture of error reporter
-      auto completionHandler = [inboundState,
-                                contextPtr,
-                                requestId = localRequestId,
-                                responsePromise,
-                                handlerFuture = std::move(handlerFuture),
-                                errorReporter = options_.errorReporter]() mutable noexcept -> void
+      auto completionHandler =
+        [inboundState, contextPtr, requestId = localRequestId, responsePromise, handlerFuture = std::move(handlerFuture), errorReporter = options_.errorReporter]() mutable noexcept
+        -> void
       {
         // Wrap entire handler in try/catch to prevent any exceptions from escaping.
         // The noexcept specifier ensures no exceptions escape to the caller.
@@ -653,7 +657,7 @@ auto Router::handleRequestTimeout(const RequestId &requestId) -> void
 
   timedOutRequest->timeoutTimer.reset();
 
-  detail::setPromiseValueNoThrow(timedOutRequest->promise, detail::makeInternalErrorResponse(requestId, "Request timed out."));
+  detail::setPromiseValueNoThrow(timedOutRequest->promise, detail::makeInternalErrorResponse(requestId, "Request timed out.", std::nullopt));
 
   if (!timedOutRequest->cancelOnTimeout || timedOutRequest->request.method == "initialize")
   {
@@ -665,7 +669,11 @@ auto Router::handleRequestTimeout(const RequestId &requestId) -> void
     if (timedOutRequest->taskId.has_value())
     {
       Request cancelRequest = util::cancellation::makeTasksCancelRequest(RequestId {std::string("cancel:") + detail::requestIdToString(requestId)}, *timedOutRequest->taskId);
-      static_cast<void>(dispatchOutboundMessage(timedOutRequest->context, Message {std::move(cancelRequest)}));
+      auto cancelError = dispatchOutboundMessage(timedOutRequest->context, Message {std::move(cancelRequest)});
+      if (cancelError.has_value())
+      {
+        options_.errorReporter(mcp::sdk::ErrorEvent {"Router::handleRequestTimeout", "Failed to send task cancellation: " + *cancelError});
+      }
     }
     else
     {
@@ -677,7 +685,11 @@ auto Router::handleRequestTimeout(const RequestId &requestId) -> void
   }
 
   Notification cancelNotification = util::cancellation::makeCancelledNotification(requestId, std::string("Request timed out."));
-  static_cast<void>(dispatchOutboundMessage(timedOutRequest->context, Message {std::move(cancelNotification)}));
+  auto cancelError = dispatchOutboundMessage(timedOutRequest->context, Message {std::move(cancelNotification)});
+  if (cancelError.has_value())
+  {
+    options_.errorReporter(mcp::sdk::ErrorEvent {"Router::handleRequestTimeout", "Failed to send cancellation notification: " + *cancelError});
+  }
 }
 
 auto Router::sendRequest(const RequestContext &context, Request request, OutboundRequestOptions options) -> std::future<Response>
@@ -701,7 +713,8 @@ auto Router::sendRequest(const RequestContext &context, Request request, Outboun
 
   armRequestTimeout(inFlightRequest, options.timeout);
 
-  if (dispatchOutboundMessage(context, Message {inFlightRequest->request}))
+  auto sendError = dispatchOutboundMessage(context, Message {inFlightRequest->request});
+  if (!sendError.has_value())
   {
     return responseFuture;
   }
@@ -715,7 +728,7 @@ auto Router::sendRequest(const RequestContext &context, Request request, Outboun
       failedRequest->timeoutTimer.reset();
     }
 
-    detail::setPromiseValueNoThrow(failedRequest->promise, detail::makeInternalErrorResponse(failedRequest->request.id, "Failed to send outbound request."));
+    detail::setPromiseValueNoThrow(failedRequest->promise, detail::makeInternalErrorResponse(failedRequest->request.id, "Failed to send outbound request.", sendError));
   }
 
   return responseFuture;
@@ -723,7 +736,7 @@ auto Router::sendRequest(const RequestContext &context, Request request, Outboun
 
 auto Router::sendNotification(const RequestContext &context, Notification notification) const -> void
 {
-  dispatchOutboundMessage(context, Message {std::move(notification)});
+  static_cast<void>(dispatchOutboundMessage(context, Message {std::move(notification)}));
 }
 
 auto Router::dispatchResponse(const RequestContext &context, const Response &response) -> bool
@@ -830,7 +843,8 @@ auto Router::emitProgress(const RequestContext &context, const RequestId &progre
   }
 
   Notification progressNotification = util::progress::makeProgressNotification(progressToken, progress, total, std::move(message));
-  return dispatchOutboundMessage(context, Message {std::move(progressNotification)});
+  auto progressError = dispatchOutboundMessage(context, Message {std::move(progressNotification)});
+  return !progressError.has_value();
 }
 
 auto Router::markInboundRequestActive(const RequestContext &context, const Request &request, const std::shared_ptr<std::promise<Response>> &responsePromise)
@@ -932,7 +946,7 @@ auto Router::completeInboundRequest(const std::shared_ptr<InboundState> &inbound
   }
 }
 
-auto Router::dispatchOutboundMessage(const RequestContext &context, Message message) const -> bool
+auto Router::dispatchOutboundMessage(const RequestContext &context, Message message) const -> std::optional<std::string>
 {
   OutboundMessageSender sender;
   {
@@ -942,17 +956,21 @@ auto Router::dispatchOutboundMessage(const RequestContext &context, Message mess
 
   if (!sender)
   {
-    return false;
+    return "no outbound message sender configured";
   }
 
   try
   {
     sender(context, std::move(message));
-    return true;
+    return std::nullopt;
+  }
+  catch (const std::exception &ex)
+  {
+    return ex.what();
   }
   catch (...)
   {
-    return false;
+    return "unknown exception";
   }
 }
 
