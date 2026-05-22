@@ -1,5 +1,7 @@
 #pragma once
 
+#include <chrono>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <vector>
@@ -14,6 +16,8 @@
 
 namespace mcp::transport::http
 {
+
+inline constexpr std::int64_t kDefaultHttpServerConnectionIoTimeoutMilliseconds = 30LL * 1000LL;
 
 struct HttpServerOptions
 {
@@ -32,6 +36,9 @@ struct HttpServerOptions
   /// Error reporter callback for background execution context failures.
   /// If not set, errors are silently suppressed.
   ErrorReporter errorReporter;
+  /// Timeout applied independently to accepted-connection handshake, read, write, and shutdown operations.
+  /// Set to a non-positive duration to disable stream deadlines.
+  std::chrono::milliseconds connectionIoTimeout {kDefaultHttpServerConnectionIoTimeoutMilliseconds};
 };
 
 }  // namespace mcp::transport::http

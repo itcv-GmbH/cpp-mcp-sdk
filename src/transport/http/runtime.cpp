@@ -1,6 +1,9 @@
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <exception>
+#include <functional>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -10,6 +13,7 @@
 #include <string_view>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #include <boost/asio/connect.hpp>  // NOLINT(misc-include-cleaner)
 #include <boost/asio/io_context.hpp>
@@ -307,6 +311,43 @@ auto shouldIgnoreTlsShutdownError(const beast::error_code &error) -> bool
 }
 #endif
 
+auto applyConnectionTimeout(beast::tcp_stream &stream, std::chrono::milliseconds timeout) -> void
+{
+  if (timeout.count() > 0)
+  {
+    stream.expires_after(timeout);
+  }
+}
+
+auto closeConnectionStream(beast::tcp_stream &stream) noexcept -> void
+{
+  beast::error_code error;
+  stream.socket().cancel(error);
+  stream.socket().shutdown(tcp::socket::shutdown_both, error);
+  stream.socket().close(error);
+}
+
+#if MCP_SDK_ENABLE_TLS
+using TlsServerStream = ssl::stream<beast::tcp_stream>;
+
+auto applyConnectionTimeout(TlsServerStream &stream, std::chrono::milliseconds timeout) -> void
+{
+  if (timeout.count() > 0)
+  {
+    beast::get_lowest_layer(stream).expires_after(timeout);
+  }
+}
+
+auto closeConnectionStream(TlsServerStream &stream) noexcept -> void
+{
+  beast::error_code error;
+  auto &tcpStream = beast::get_lowest_layer(stream);
+  tcpStream.socket().cancel(error);
+  tcpStream.socket().shutdown(tcp::socket::shutdown_both, error);
+  tcpStream.socket().close(error);
+}
+#endif
+
 }  // namespace
 
 struct HttpServerRuntime::Impl
@@ -316,6 +357,58 @@ struct HttpServerRuntime::Impl
   {
   }
 
+  class ActiveConnection
+  {
+  public:
+    auto setCloseHandler(std::function<void()> closeHandler) -> void
+    {
+      const std::scoped_lock lock(mutex_);
+      closeHandler_ = std::move(closeHandler);
+    }
+
+    auto clearCloseHandler() noexcept -> void
+    {
+      const std::scoped_lock lock(mutex_);
+      closeHandler_ = nullptr;
+    }
+
+    auto closeNow() noexcept -> void
+    {
+      const std::scoped_lock lock(mutex_);
+      if (closeHandler_)
+      {
+        closeHandler_();
+      }
+    }
+
+  private:
+    std::mutex mutex_;
+    std::function<void()> closeHandler_;
+  };
+
+  class ActiveConnectionCloseGuard
+  {
+  public:
+    explicit ActiveConnectionCloseGuard(ActiveConnection &connection) noexcept
+      : connection_(connection)
+    {
+    }
+
+    ~ActiveConnectionCloseGuard() noexcept { connection_.clearCloseHandler(); }
+
+    ActiveConnectionCloseGuard(const ActiveConnectionCloseGuard &) = delete;
+    auto operator=(const ActiveConnectionCloseGuard &) -> ActiveConnectionCloseGuard & = delete;
+
+  private:
+    ActiveConnection &connection_;
+  };
+
+  struct ConnectionWorker
+  {
+    std::thread thread;
+    std::shared_ptr<std::atomic<bool>> completed;
+  };
+
   auto setRequestHandler(HttpRequestHandler handler) -> void
   {
     const std::scoped_lock lock(mutex_);
@@ -324,11 +417,18 @@ struct HttpServerRuntime::Impl
 
   auto start() -> void
   {
-    if (running_.exchange(true))
+    const std::scoped_lock lifecycleLock(lifecycleMutex_);
+    if (running_.load())
     {
       return;
     }
 
+    if (serverThread_.joinable())
+    {
+      serverThread_.join();
+    }
+
+    running_.store(true);
     stopRequested_.store(false);
 
     std::promise<std::uint16_t> startupPromise;
@@ -349,12 +449,13 @@ struct HttpServerRuntime::Impl
 
     try
     {
-      localPort_ = startupFuture.get();
+      localPort_.store(startupFuture.get());
     }
     catch (...)
     {
       running_.store(false);
       stopRequested_.store(true);
+      closeActiveConnections();
       if (serverThread_.joinable())
       {
         serverThread_.join();
@@ -366,23 +467,27 @@ struct HttpServerRuntime::Impl
 
   auto stop() noexcept -> void
   {
-    const bool wasRunning = running_.exchange(false);
+    const std::scoped_lock lifecycleLock(lifecycleMutex_);
     stopRequested_.store(true);
 
-    if (wasRunning)
+    if (running_.load() || serverThread_.joinable())
     {
       wakeAcceptLoop();
+      closeActiveConnections();
     }
 
     if (serverThread_.joinable())
     {
       serverThread_.join();
     }
+
+    joinConnectionThreads();
+    running_.store(false);
   }
 
   [[nodiscard]] auto isRunning() const noexcept -> bool { return running_.load(); }
 
-  [[nodiscard]] auto localPort() const noexcept -> std::uint16_t { return localPort_; }
+  [[nodiscard]] auto localPort() const noexcept -> std::uint16_t { return localPort_.load(); }
 
   auto run(std::promise<std::uint16_t> startupPromise) -> void
   {
@@ -422,27 +527,27 @@ struct HttpServerRuntime::Impl
         throw std::runtime_error("HTTP server failed to enter listen state.");
       }
 
-      localPort_ = acceptor.local_endpoint(error).port();
-      if (error || localPort_ == 0)
+      localPort_.store(acceptor.local_endpoint(error).port());
+      if (error || localPort_.load() == 0)
       {
         throw std::runtime_error("HTTP server failed to resolve bound local port.");
       }
 
 #if MCP_SDK_ENABLE_TLS
-      std::optional<ssl::context> tlsContext;
+      std::shared_ptr<ssl::context> tlsContext;
 #endif
 
       if (options_.tls.has_value())
       {
 #if MCP_SDK_ENABLE_TLS
-        tlsContext.emplace(ssl::context::tls_server);
+        tlsContext = std::make_shared<ssl::context>(ssl::context::tls_server);
         configureServerTlsContext(*tlsContext, *options_.tls);
 #else
         throw std::invalid_argument("Server TLS configuration requires MCP_SDK_ENABLE_TLS=ON.");
 #endif
       }
 
-      startupPromise.set_value(localPort_);
+      startupPromise.set_value(localPort_.load());
       startupSignaled = true;
 
       while (!stopRequested_.load())
@@ -459,26 +564,33 @@ struct HttpServerRuntime::Impl
           break;
         }
 
+        joinCompletedConnectionThreads();
+
         if (options_.tls.has_value())
         {
 #if MCP_SDK_ENABLE_TLS
-          if (!tlsContext.has_value())
+          if (!tlsContext)
           {
             throw std::runtime_error("Server TLS context was not initialized.");
           }
-          handleTlsConnection(std::move(socket), *tlsContext);
+          launchTlsConnection(std::move(socket), tlsContext);
 #else
           throw std::runtime_error("Server TLS requested but TLS support is disabled.");
 #endif
         }
         else
         {
-          handlePlainConnection(std::move(socket));
+          launchPlainConnection(std::move(socket));
         }
       }
+
+      closeActiveConnections();
+      joinConnectionThreads();
     }
     catch (...)
     {
+      closeActiveConnections();
+      joinConnectionThreads();
       if (!startupSignaled)
       {
         startupPromise.set_exception(std::current_exception());
@@ -489,6 +601,148 @@ struct HttpServerRuntime::Impl
 
     running_.store(false);
   }
+
+  [[nodiscard]] auto tryAddActiveConnection(const std::shared_ptr<ActiveConnection> &connection) -> bool
+  {
+    const std::scoped_lock lock(connectionMutex_);
+    if (activeConnections_.size() >= options_.limits.maxConcurrentInFlightRequests)
+    {
+      return false;
+    }
+
+    activeConnections_.push_back(connection);
+    return true;
+  }
+
+  auto removeActiveConnection(const std::shared_ptr<ActiveConnection> &connection) noexcept -> void
+  {
+    const std::scoped_lock lock(connectionMutex_);
+    activeConnections_.erase(std::remove(activeConnections_.begin(), activeConnections_.end(), connection), activeConnections_.end());
+  }
+
+  auto closeActiveConnections() noexcept -> void
+  {
+    const std::scoped_lock lock(connectionMutex_);
+    for (const std::shared_ptr<ActiveConnection> &connection : activeConnections_)
+    {
+      connection->closeNow();
+    }
+  }
+
+  auto joinCompletedConnectionThreads() noexcept -> void
+  {
+    const std::scoped_lock lock(connectionMutex_);
+    auto worker = connectionWorkers_.begin();
+    while (worker != connectionWorkers_.end())
+    {
+      if (!worker->completed->load())
+      {
+        ++worker;
+        continue;
+      }
+
+      if (worker->thread.joinable())
+      {
+        worker->thread.join();
+      }
+      worker = connectionWorkers_.erase(worker);
+    }
+  }
+
+  auto joinConnectionThreads() noexcept -> void
+  {
+    std::vector<ConnectionWorker> workers;
+    {
+      const std::scoped_lock lock(connectionMutex_);
+      workers.swap(connectionWorkers_);
+    }
+
+    for (ConnectionWorker &worker : workers)
+    {
+      if (worker.thread.joinable())
+      {
+        worker.thread.join();
+      }
+    }
+  }
+
+  static auto closeSocket(tcp::socket &socket) noexcept -> void
+  {
+    beast::error_code error;
+    socket.cancel(error);
+    socket.shutdown(tcp::socket::shutdown_both, error);
+    socket.close(error);
+  }
+
+  auto addConnectionWorker(std::thread worker, std::shared_ptr<std::atomic<bool>> completed) -> void
+  {
+    const std::scoped_lock lock(connectionMutex_);
+    connectionWorkers_.push_back(ConnectionWorker {std::move(worker), std::move(completed)});
+  }
+
+  auto launchPlainConnection(tcp::socket socket) -> void
+  {
+    auto connection = std::make_shared<ActiveConnection>();
+    if (!tryAddActiveConnection(connection))
+    {
+      closeSocket(socket);
+      return;
+    }
+
+    auto completed = std::make_shared<std::atomic<bool>>(false);
+    std::thread worker(
+      [this, socket = std::move(socket), connection, completed]() mutable noexcept -> void
+      {
+        try
+        {
+          handlePlainConnection(std::move(socket), *connection);
+        }
+        catch (...)
+        {
+          reportCurrentException(options_.errorReporter, "HttpServerRuntime");
+          stopRequested_.store(true);
+          wakeAcceptLoop();
+        }
+
+        removeActiveConnection(connection);
+        completed->store(true);
+      });
+
+    addConnectionWorker(std::move(worker), std::move(completed));
+  }
+
+#if MCP_SDK_ENABLE_TLS
+  auto launchTlsConnection(tcp::socket socket, std::shared_ptr<ssl::context> context) -> void
+  {
+    auto connection = std::make_shared<ActiveConnection>();
+    if (!tryAddActiveConnection(connection))
+    {
+      closeSocket(socket);
+      return;
+    }
+
+    auto completed = std::make_shared<std::atomic<bool>>(false);
+    std::thread worker(
+      [this, socket = std::move(socket), connection, context = std::move(context), completed]() mutable noexcept -> void
+      {
+        try
+        {
+          handleTlsConnection(std::move(socket), *context, *connection);
+        }
+        catch (...)
+        {
+          reportCurrentException(options_.errorReporter, "HttpServerRuntime");
+          stopRequested_.store(true);
+          wakeAcceptLoop();
+        }
+
+        removeActiveConnection(connection);
+        completed->store(true);
+      });
+
+    addConnectionWorker(std::move(worker), std::move(completed));
+  }
+#endif
 
   auto dispatch(const beast_http::request<beast_http::string_body> &request) -> http::ServerResponse
   {
@@ -524,30 +778,39 @@ struct HttpServerRuntime::Impl
     return handler(translated);
   }
 
-  auto handlePlainConnection(tcp::socket socket) -> void
+  auto handlePlainConnection(tcp::socket socket, ActiveConnection &connection) -> void
   {
+    beast::tcp_stream stream {std::move(socket)};
+    connection.setCloseHandler([&stream]() noexcept -> void { closeConnectionStream(stream); });
+    ActiveConnectionCloseGuard closeGuard(connection);
+
     beast::flat_buffer buffer;
     beast_http::request<beast_http::string_body> request;
 
     beast::error_code error;
-    beast_http::read(socket, buffer, request, error);
+    applyConnectionTimeout(stream, options_.connectionIoTimeout);
+    beast_http::read(stream, buffer, request, error);
     if (error)
     {
       return;
     }
 
     const beast_http::response<beast_http::string_body> response = toBeastResponse(request, dispatch(request));
-    beast_http::write(socket, response, error);
+    applyConnectionTimeout(stream, options_.connectionIoTimeout);
+    beast_http::write(stream, response, error);
 
-    socket.shutdown(tcp::socket::shutdown_both, error);
+    stream.socket().shutdown(tcp::socket::shutdown_both, error);
   }
 
 #if MCP_SDK_ENABLE_TLS
-  auto handleTlsConnection(tcp::socket socket, ssl::context &context) -> void
+  auto handleTlsConnection(tcp::socket socket, ssl::context &context, ActiveConnection &connection) -> void
   {
-    ssl::stream<tcp::socket> stream(std::move(socket), context);
+    TlsServerStream stream(std::move(socket), context);
+    connection.setCloseHandler([&stream]() noexcept -> void { closeConnectionStream(stream); });
+    ActiveConnectionCloseGuard closeGuard(connection);
 
     beast::error_code error;
+    applyConnectionTimeout(stream, options_.connectionIoTimeout);
     stream.handshake(ssl::stream_base::server, error);
     if (error)
     {
@@ -556,6 +819,7 @@ struct HttpServerRuntime::Impl
 
     beast::flat_buffer buffer;
     beast_http::request<beast_http::string_body> request;
+    applyConnectionTimeout(stream, options_.connectionIoTimeout);
     beast_http::read(stream, buffer, request, error);
     if (error)
     {
@@ -563,15 +827,18 @@ struct HttpServerRuntime::Impl
     }
 
     const beast_http::response<beast_http::string_body> response = toBeastResponse(request, dispatch(request));
+    applyConnectionTimeout(stream, options_.connectionIoTimeout);
     beast_http::write(stream, response, error);
 
+    applyConnectionTimeout(stream, options_.connectionIoTimeout);
     stream.shutdown(error);
   }
 #endif
 
   auto wakeAcceptLoop() const noexcept -> void
   {
-    if (localPort_ == 0)
+    const std::uint16_t localPort = localPort_.load();
+    if (localPort == 0)
     {
       return;
     }
@@ -581,7 +848,7 @@ struct HttpServerRuntime::Impl
       asio::io_context ioContext {1};
       tcp::socket socket {ioContext};
       beast::error_code error;
-      socket.connect({asio::ip::address_v4::loopback(), localPort_}, error);
+      socket.connect({asio::ip::address_v4::loopback(), localPort}, error);
     }
     catch (...)
     {
@@ -593,8 +860,12 @@ struct HttpServerRuntime::Impl
   std::thread serverThread_;
   std::atomic<bool> stopRequested_ {false};
   std::atomic<bool> running_ {false};
+  mutable std::mutex lifecycleMutex_;
   mutable std::mutex mutex_;
-  std::uint16_t localPort_ = 0;
+  mutable std::mutex connectionMutex_;
+  std::vector<ConnectionWorker> connectionWorkers_;
+  std::vector<std::shared_ptr<ActiveConnection>> activeConnections_;
+  std::atomic<std::uint16_t> localPort_ {0};
 };
 
 struct HttpClientRuntime::Impl
