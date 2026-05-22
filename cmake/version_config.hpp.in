@@ -1,0 +1,10 @@
+#pragma once
+
+#include <string_view>
+
+namespace mcp::sdk
+{
+
+inline constexpr std::string_view kSdkVersion = "@MCP_CPP_SDK_VERSION@";
+
+}  // namespace mcp::sdk

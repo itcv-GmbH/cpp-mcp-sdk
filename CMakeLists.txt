@@ -1,7 +1,13 @@
 cmake_minimum_required(VERSION 3.16)
 
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" MCP_CPP_SDK_VERSION)
+string(STRIP "${MCP_CPP_SDK_VERSION}" MCP_CPP_SDK_VERSION)
+if(NOT MCP_CPP_SDK_VERSION MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+$")
+    message(FATAL_ERROR "VERSION must contain a semantic version like 0.1.4")
+endif()
+
 project(mcp_cpp_sdk
-    VERSION 0.1.0
+    VERSION ${MCP_CPP_SDK_VERSION}
     DESCRIPTION "Model Context Protocol SDK for C++"
     LANGUAGES CXX
 )
@@ -117,6 +123,12 @@ configure_file(
     @ONLY
 )
 
+configure_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/version_config.hpp.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/generated/include/mcp/sdk/version_config.hpp"
+    @ONLY
+)
+
 target_sources(mcp_sdk
     PRIVATE
         "${CMAKE_CURRENT_BINARY_DIR}/generated/src/schema/pinned_schema_data.cpp"
@@ -167,6 +179,7 @@ endif()
 
 target_include_directories(mcp_sdk
     PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/generated/include>
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
         $<INSTALL_INTERFACE:include>
 )
@@ -237,6 +250,11 @@ install(TARGETS mcp_sdk
 # Install headers
 install(DIRECTORY include/
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+)
+
+install(FILES
+    "${CMAKE_CURRENT_BINARY_DIR}/generated/include/mcp/sdk/version_config.hpp"
+    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/mcp/sdk
 )
 
 # Install the export targets

@@ -17,6 +17,7 @@ CHECK_SCRIPTS = [
     "check_public_header_one_type.py",
     "check_public_header_namespace_layout.py",
     "check_include_policy.py",
+    "check_version_consistency.py",
     "check_git_index_hygiene.py",
 ]
 

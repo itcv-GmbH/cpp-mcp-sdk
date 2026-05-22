@@ -1,17 +1,17 @@
 {
   "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
   "name": "mcp-cpp-sdk",
-  "version-string": "0.1.0",
+  "version-string": "0.1.4",
   "description": "Model Context Protocol SDK for C++",
   "license": "MIT",
   "dependencies": [
-    "jsoncons",
     "boost-asio",
     "boost-beast",
     {
       "name": "boost-process",
       "platform": "!uwp"
     },
+    "jsoncons",
     "openssl",
     {
       "name": "vcpkg-cmake",
