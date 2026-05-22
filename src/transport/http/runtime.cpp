@@ -389,9 +389,10 @@ struct HttpServerRuntime::Impl
   class ActiveConnectionCloseGuard
   {
   public:
-    explicit ActiveConnectionCloseGuard(ActiveConnection &connection) noexcept
+    ActiveConnectionCloseGuard(ActiveConnection &connection, std::function<void()> closeHandler)
       : connection_(connection)
     {
+      connection_.setCloseHandler(std::move(closeHandler));
     }
 
     ~ActiveConnectionCloseGuard() noexcept { connection_.clearCloseHandler(); }
@@ -781,23 +782,28 @@ struct HttpServerRuntime::Impl
   auto handlePlainConnection(tcp::socket socket, ActiveConnection &connection) -> void
   {
     beast::tcp_stream stream {std::move(socket)};
-    connection.setCloseHandler([&stream]() noexcept -> void { closeConnectionStream(stream); });
-    ActiveConnectionCloseGuard closeGuard(connection);
 
     beast::flat_buffer buffer;
     beast_http::request<beast_http::string_body> request;
 
     beast::error_code error;
-    applyConnectionTimeout(stream, options_.connectionIoTimeout);
-    beast_http::read(stream, buffer, request, error);
+    {
+      ActiveConnectionCloseGuard closeGuard(connection, [&stream]() noexcept -> void { closeConnectionStream(stream); });
+      applyConnectionTimeout(stream, options_.connectionIoTimeout);
+      beast_http::read(stream, buffer, request, error);
+    }
     if (error)
     {
       return;
     }
 
     const beast_http::response<beast_http::string_body> response = toBeastResponse(request, dispatch(request));
-    applyConnectionTimeout(stream, options_.connectionIoTimeout);
-    beast_http::write(stream, response, error);
+
+    {
+      ActiveConnectionCloseGuard closeGuard(connection, [&stream]() noexcept -> void { closeConnectionStream(stream); });
+      applyConnectionTimeout(stream, options_.connectionIoTimeout);
+      beast_http::write(stream, response, error);
+    }
 
     stream.socket().shutdown(tcp::socket::shutdown_both, error);
   }
@@ -806,12 +812,13 @@ struct HttpServerRuntime::Impl
   auto handleTlsConnection(tcp::socket socket, ssl::context &context, ActiveConnection &connection) -> void
   {
     TlsServerStream stream(std::move(socket), context);
-    connection.setCloseHandler([&stream]() noexcept -> void { closeConnectionStream(stream); });
-    ActiveConnectionCloseGuard closeGuard(connection);
 
     beast::error_code error;
-    applyConnectionTimeout(stream, options_.connectionIoTimeout);
-    stream.handshake(ssl::stream_base::server, error);
+    {
+      ActiveConnectionCloseGuard closeGuard(connection, [&stream]() noexcept -> void { closeConnectionStream(stream); });
+      applyConnectionTimeout(stream, options_.connectionIoTimeout);
+      stream.handshake(ssl::stream_base::server, error);
+    }
     if (error)
     {
       return;
@@ -819,19 +826,29 @@ struct HttpServerRuntime::Impl
 
     beast::flat_buffer buffer;
     beast_http::request<beast_http::string_body> request;
-    applyConnectionTimeout(stream, options_.connectionIoTimeout);
-    beast_http::read(stream, buffer, request, error);
+    {
+      ActiveConnectionCloseGuard closeGuard(connection, [&stream]() noexcept -> void { closeConnectionStream(stream); });
+      applyConnectionTimeout(stream, options_.connectionIoTimeout);
+      beast_http::read(stream, buffer, request, error);
+    }
     if (error)
     {
       return;
     }
 
     const beast_http::response<beast_http::string_body> response = toBeastResponse(request, dispatch(request));
-    applyConnectionTimeout(stream, options_.connectionIoTimeout);
-    beast_http::write(stream, response, error);
 
-    applyConnectionTimeout(stream, options_.connectionIoTimeout);
-    stream.shutdown(error);
+    {
+      ActiveConnectionCloseGuard closeGuard(connection, [&stream]() noexcept -> void { closeConnectionStream(stream); });
+      applyConnectionTimeout(stream, options_.connectionIoTimeout);
+      beast_http::write(stream, response, error);
+    }
+
+    {
+      ActiveConnectionCloseGuard closeGuard(connection, [&stream]() noexcept -> void { closeConnectionStream(stream); });
+      applyConnectionTimeout(stream, options_.connectionIoTimeout);
+      stream.shutdown(error);
+    }
   }
 #endif
 
