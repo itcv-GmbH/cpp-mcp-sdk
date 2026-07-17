@@ -1,3 +1,5 @@
+#include <cstddef>
+#include <cstdint>
 #include <string>
 
 #include <catch2/catch_test_macros.hpp>
@@ -5,15 +7,15 @@
 
 TEST_CASE("Leaf factories produce typed schema objects", "[schema][builder]")
 {
-  REQUIRE(mcp::schema::string()["type"].as<std::string>() == "string");
-  REQUIRE(mcp::schema::integer()["type"].as<std::string>() == "integer");
-  REQUIRE(mcp::schema::number()["type"].as<std::string>() == "number");
-  REQUIRE(mcp::schema::boolean()["type"].as<std::string>() == "boolean");
+  REQUIRE(mcp::schema::string().build()["type"].as<std::string>() == "string");
+  REQUIRE(mcp::schema::integer().build()["type"].as<std::string>() == "integer");
+  REQUIRE(mcp::schema::number().build()["type"].as<std::string>() == "number");
+  REQUIRE(mcp::schema::boolean().build()["type"].as<std::string>() == "boolean");
 }
 
 TEST_CASE("Array factory embeds the item schema", "[schema][builder]")
 {
-  const mcp::jsonrpc::JsonValue schema = mcp::schema::array(mcp::schema::string());
+  const mcp::jsonrpc::JsonValue schema = mcp::schema::array(mcp::schema::string()).build();
 
   REQUIRE(schema["type"].as<std::string>() == "array");
   REQUIRE(schema["items"]["type"].as<std::string>() == "string");
@@ -105,4 +107,29 @@ TEST_CASE("Object builder omits the required key when nothing is required", "[sc
 
   REQUIRE(schema.contains("properties"));
   REQUIRE_FALSE(schema.contains("required"));
+}
+
+TEST_CASE("Leaf schema builder supports description format length enum and bounds", "[schema][builder]")
+{
+  const mcp::jsonrpc::JsonValue location = mcp::schema::string().description("City name or zip code").minLength(1).maxLength(64).format("postal-code").build();
+  REQUIRE(location["type"].as<std::string>() == "string");
+  REQUIRE(location["description"].as<std::string>() == "City name or zip code");
+  REQUIRE(location["minLength"].as<std::size_t>() == 1);
+  REQUIRE(location["maxLength"].as<std::size_t>() == 64);
+  REQUIRE(location["format"].as<std::string>() == "postal-code");
+
+  const mcp::jsonrpc::JsonValue mode = mcp::schema::string().enumValues({"read", "write"}).build();
+  REQUIRE(mode["enum"].size() == 2);
+  REQUIRE(mode["enum"][0].as<std::string>() == "read");
+  REQUIRE(mode["enum"][1].as<std::string>() == "write");
+
+  const mcp::jsonrpc::JsonValue count = mcp::schema::integer().minimum(1).maximum(10).enumValues({1, 2, 5}).build();
+  REQUIRE(count["minimum"].as<std::int64_t>() == 1);
+  REQUIRE(count["maximum"].as<std::int64_t>() == 10);
+  REQUIRE(count["enum"][2].as<std::int64_t>() == 5);
+
+  const mcp::jsonrpc::JsonValue schema = mcp::schema::object().requiredProperty("location", mcp::schema::string().description("Where").minLength(1)).property("mode", mode).build();
+  REQUIRE(schema["properties"]["location"]["description"].as<std::string>() == "Where");
+  REQUIRE(schema["properties"]["mode"]["enum"][0].as<std::string>() == "read");
+  REQUIRE(schema["required"][0].as<std::string>() == "location");
 }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <string>
+#include <string_view>
 
 #include <mcp/jsonrpc/all.hpp>
 #include <mcp/server/content_factories.hpp>
@@ -10,7 +11,7 @@ namespace mcp::server
 
 struct PromptMessage
 {
-  [[nodiscard]] static auto userText(std::string text) -> PromptMessage  // NOLINT(performance-unnecessary-value-param)
+  [[nodiscard]] static auto userText(std::string_view text) -> PromptMessage
   {
     PromptMessage promptMessage;
     promptMessage.role = "user";
@@ -18,7 +19,7 @@ struct PromptMessage
     return promptMessage;
   }
 
-  [[nodiscard]] static auto assistantText(std::string text) -> PromptMessage  // NOLINT(performance-unnecessary-value-param)
+  [[nodiscard]] static auto assistantText(std::string_view text) -> PromptMessage
   {
     PromptMessage promptMessage;
     promptMessage.role = "assistant";

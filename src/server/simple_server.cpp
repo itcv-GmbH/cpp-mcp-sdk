@@ -1,7 +1,9 @@
+#include <algorithm>
 #include <exception>
 #include <iostream>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -19,9 +21,36 @@
 #include "mcp/server/server_configuration.hpp"
 #include "mcp/server/stdio_runner.hpp"
 #include "mcp/server/tool_definition.hpp"
+#include "mcp/server/tool_task_support.hpp"
 
 namespace mcp::server
 {
+
+static auto taskSupportToString(ToolTaskSupport taskSupport) -> const char *
+{
+  switch (taskSupport)
+  {
+    case ToolTaskSupport::kOptional:
+      return "optional";
+    case ToolTaskSupport::kRequired:
+      return "required";
+    case ToolTaskSupport::kForbidden:
+      return "forbidden";
+  }
+
+  return "forbidden";
+}
+
+static auto applyTaskSupport(ToolDefinition &definition, ToolTaskSupport taskSupport) -> void
+{
+  if (taskSupport == ToolTaskSupport::kForbidden)
+  {
+    return;
+  }
+
+  definition.execution = jsonrpc::JsonValue::object();
+  (*definition.execution)["taskSupport"] = taskSupportToString(taskSupport);
+}
 
 struct SimpleServer::Impl
 {
@@ -48,11 +77,20 @@ struct SimpleServer::Impl
   {
   }
 
+  auto ensureMutable() const -> void
+  {
+    if (registrationsSealed)
+    {
+      throw std::logic_error("SimpleServer registrations cannot change after build()");
+    }
+  }
+
   ServerConfiguration configuration;
   std::vector<ToolRegistration> toolRegistrations;
   std::vector<ResourceRegistration> resourceRegistrations;
   std::vector<PromptRegistration> promptRegistrations;
-  bool tasksEnabled = false;
+  std::optional<lifecycle::session::TasksCapability> tasksCapability;
+  bool registrationsSealed = false;
 };
 
 SimpleServer::SimpleServer(std::unique_ptr<Impl> implementation)
@@ -76,10 +114,18 @@ auto SimpleServer::operator=(SimpleServer &&other) noexcept -> SimpleServer & = 
 
 auto SimpleServer::tool(std::string name, std::string description, jsonrpc::JsonValue inputSchema, ToolHandler handler) -> SimpleServer &
 {
+  return tool(std::move(name), std::move(description), std::move(inputSchema), ToolTaskSupport::kForbidden, std::move(handler));
+}
+
+auto SimpleServer::tool(std::string name, std::string description, jsonrpc::JsonValue inputSchema, ToolTaskSupport taskSupport, ToolHandler handler) -> SimpleServer &
+{
+  impl_->ensureMutable();
+
   ToolDefinition definition;
   definition.name = std::move(name);
   definition.description = std::move(description);
   definition.inputSchema = std::move(inputSchema);
+  applyTaskSupport(definition, taskSupport);
 
   impl_->toolRegistrations.push_back(Impl::ToolRegistration {std::move(definition), std::move(handler)});
   return *this;
@@ -87,6 +133,7 @@ auto SimpleServer::tool(std::string name, std::string description, jsonrpc::Json
 
 auto SimpleServer::resource(ResourceDefinition definition, ResourceReadHandler handler) -> SimpleServer &
 {
+  impl_->ensureMutable();
   impl_->resourceRegistrations.push_back(Impl::ResourceRegistration {std::move(definition), std::move(handler)});
   return *this;
 }
@@ -110,6 +157,8 @@ auto SimpleServer::staticResource(std::string uri, std::string name, std::string
 
 auto SimpleServer::prompt(std::string name, std::string description, std::vector<PromptArgumentDefinition> arguments, PromptHandler handler) -> SimpleServer &
 {
+  impl_->ensureMutable();
+
   PromptDefinition definition;
   definition.name = std::move(name);
   definition.description = std::move(description);
@@ -121,44 +170,66 @@ auto SimpleServer::prompt(std::string name, std::string description, std::vector
 
 auto SimpleServer::enableTasks() -> SimpleServer &
 {
-  impl_->tasksEnabled = true;
+  lifecycle::session::TasksCapability capability;
+  capability.toolsCall = true;
+  capability.list = true;
+  capability.cancel = true;
+  return enableTasks(capability);
+}
+
+auto SimpleServer::enableTasks(lifecycle::session::TasksCapability capability) -> SimpleServer &
+{
+  impl_->ensureMutable();
+  impl_->tasksCapability = capability;
   return *this;
 }
 
 auto SimpleServer::build() -> std::shared_ptr<Server>
 {
+  // Static registrations: do not advertise list-changed notifications.
   std::optional<lifecycle::session::PromptsCapability> promptsCapability;
   if (!impl_->promptRegistrations.empty())
   {
-    lifecycle::session::PromptsCapability registeredPromptsCapability;
-    registeredPromptsCapability.listChanged = true;
-    promptsCapability = registeredPromptsCapability;
+    promptsCapability = lifecycle::session::PromptsCapability {};
   }
 
   std::optional<lifecycle::session::ResourcesCapability> resourcesCapability;
   if (!impl_->resourceRegistrations.empty())
   {
-    lifecycle::session::ResourcesCapability registeredResourcesCapability;
-    registeredResourcesCapability.listChanged = true;
-    resourcesCapability = registeredResourcesCapability;
+    resourcesCapability = lifecycle::session::ResourcesCapability {};
   }
 
   std::optional<lifecycle::session::ToolsCapability> toolsCapability;
   if (!impl_->toolRegistrations.empty())
   {
-    lifecycle::session::ToolsCapability registeredToolsCapability;
-    registeredToolsCapability.listChanged = true;
-    toolsCapability = registeredToolsCapability;
+    toolsCapability = lifecycle::session::ToolsCapability {};
   }
 
-  std::optional<lifecycle::session::TasksCapability> tasksCapability;
-  if (impl_->tasksEnabled)
+  std::optional<lifecycle::session::TasksCapability> tasksCapability = impl_->tasksCapability;
+  if (!tasksCapability.has_value())
   {
-    lifecycle::session::TasksCapability enabledTasksCapability;
-    enabledTasksCapability.toolsCall = true;
-    enabledTasksCapability.list = true;
-    enabledTasksCapability.cancel = true;
-    tasksCapability = enabledTasksCapability;
+    const bool hasTaskSupportingTool =
+      std::any_of(impl_->toolRegistrations.begin(),
+                  impl_->toolRegistrations.end(),
+                  [](const Impl::ToolRegistration &registration) -> bool
+                  {
+                    if (!registration.definition.execution.has_value() || !registration.definition.execution->is_object()
+                        || !registration.definition.execution->contains("taskSupport") || !(*registration.definition.execution)["taskSupport"].is_string())
+                    {
+                      return false;
+                    }
+
+                    const std::string support = (*registration.definition.execution)["taskSupport"].as<std::string>();
+                    return support == "optional" || support == "required";
+                  });
+    if (hasTaskSupportingTool)
+    {
+      lifecycle::session::TasksCapability inferred;
+      inferred.toolsCall = true;
+      inferred.list = true;
+      inferred.cancel = true;
+      tasksCapability = inferred;
+    }
   }
 
   ServerConfiguration configuration = impl_->configuration;
@@ -181,6 +252,7 @@ auto SimpleServer::build() -> std::shared_ptr<Server>
     server->registerPrompt(promptRegistration.definition, promptRegistration.handler);
   }
 
+  impl_->registrationsSealed = true;
   return server;
 }
 

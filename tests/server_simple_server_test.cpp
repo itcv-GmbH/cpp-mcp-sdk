@@ -1,5 +1,6 @@
 #include <cstdint>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <variant>
@@ -57,7 +58,7 @@ auto requireSuccessResponse(const mcp::jsonrpc::Response &response) -> const mcp
 
 }  // namespace
 
-TEST_CASE("SimpleServer advertises only registered tool capabilities", "[server][simple]")
+TEST_CASE("SimpleServer advertises only registered tool capabilities without listChanged", "[server][simple]")
 {
   auto simpleServer = mcp::server::SimpleServer::create("tool-server", "1.0.0");
   simpleServer.tool("status",
@@ -70,7 +71,8 @@ TEST_CASE("SimpleServer advertises only registered tool capabilities", "[server]
   const mcp::jsonrpc::SuccessResponse &initializeResponse = requireSuccessResponse(initializeRpcResponse);
 
   REQUIRE(initializeResponse.result["capabilities"].contains("tools"));
-  REQUIRE(initializeResponse.result["capabilities"]["tools"]["listChanged"].as<bool>());
+  REQUIRE(initializeResponse.result["capabilities"]["tools"].is_object());
+  REQUIRE_FALSE(initializeResponse.result["capabilities"]["tools"].contains("listChanged"));
   REQUIRE_FALSE(initializeResponse.result["capabilities"].contains("resources"));
   REQUIRE_FALSE(initializeResponse.result["capabilities"].contains("prompts"));
 }
@@ -96,6 +98,52 @@ TEST_CASE("SimpleServer enableTasks advertises every supported task operation", 
   REQUIRE_FALSE(initializeResponse.result["capabilities"].contains("tools"));
   REQUIRE_FALSE(initializeResponse.result["capabilities"].contains("resources"));
   REQUIRE_FALSE(initializeResponse.result["capabilities"].contains("prompts"));
+}
+
+TEST_CASE("SimpleServer enableTasks accepts an explicit capability subset", "[server][simple]")
+{
+  mcp::lifecycle::session::TasksCapability capability;
+  capability.toolsCall = true;
+  capability.list = false;
+  capability.cancel = true;
+
+  auto simpleServer = mcp::server::SimpleServer::create("task-subset-server", "1.0.0");
+  simpleServer.enableTasks(capability);
+
+  const std::shared_ptr<mcp::server::Server> taskServer = simpleServer.build();
+  const auto &configuredCapabilities = taskServer->configuration().capabilities;
+  REQUIRE(configuredCapabilities.tasks().has_value());
+  REQUIRE(configuredCapabilities.tasks()->toolsCall);
+  REQUIRE_FALSE(configuredCapabilities.tasks()->list);
+  REQUIRE(configuredCapabilities.tasks()->cancel);
+}
+
+TEST_CASE("SimpleServer tool taskSupport sets execution and infers tasks capability", "[server][simple]")
+{
+  auto simpleServer = mcp::server::SimpleServer::create("task-tool-server", "1.0.0");
+  simpleServer.tool("slow",
+                    "Slow tool",
+                    mcp::schema::object().build(),
+                    mcp::server::ToolTaskSupport::kOptional,
+                    [](const mcp::server::ToolCallContext &) -> mcp::server::CallToolResult { return mcp::server::CallToolResult::text("done"); });
+
+  const std::shared_ptr<mcp::server::Server> taskToolServer = simpleServer.build();
+  const auto &configuredCapabilities = taskToolServer->configuration().capabilities;
+  REQUIRE(configuredCapabilities.tasks().has_value());
+  REQUIRE(configuredCapabilities.tasks()->toolsCall);
+  REQUIRE(configuredCapabilities.tasks()->list);
+  REQUIRE(configuredCapabilities.tasks()->cancel);
+
+  completeInitialization(*taskToolServer);
+
+  mcp::jsonrpc::Request toolsListRequest;
+  toolsListRequest.id = kToolsListRequestId;
+  toolsListRequest.method = "tools/list";
+  toolsListRequest.params = mcp::jsonrpc::JsonValue::object();
+  const mcp::jsonrpc::Response toolsListRpcResponse = dispatchRequest(*taskToolServer, toolsListRequest);
+  const mcp::jsonrpc::SuccessResponse &toolsListResponse = requireSuccessResponse(toolsListRpcResponse);
+  REQUIRE(toolsListResponse.result["tools"].size() == 1);
+  REQUIRE(toolsListResponse.result["tools"][0]["execution"]["taskSupport"].as<std::string>() == "optional");
 }
 
 TEST_CASE("SimpleServer drives tool requests through the server lifecycle", "[server][simple]")
@@ -134,7 +182,7 @@ TEST_CASE("SimpleServer drives tool requests through the server lifecycle", "[se
   REQUIRE(toolCallResponse.result["content"][0]["text"].as<std::string>() == "echo: hello");
 }
 
-TEST_CASE("SimpleServer staticResource registers readable text resources", "[server][simple]")
+TEST_CASE("SimpleServer staticResource registers readable text resources without listChanged", "[server][simple]")
 {
   auto simpleServer = mcp::server::SimpleServer::create("resource-server", "1.0.0");
   simpleServer.staticResource("resource://about", "about", "Server metadata", "Simple server metadata", "text/plain");
@@ -142,7 +190,7 @@ TEST_CASE("SimpleServer staticResource registers readable text resources", "[ser
   const std::shared_ptr<mcp::server::Server> resourceServer = simpleServer.build();
   const auto &configuredCapabilities = resourceServer->configuration().capabilities;
   REQUIRE(configuredCapabilities.resources().has_value());
-  REQUIRE(configuredCapabilities.resources()->listChanged);
+  REQUIRE_FALSE(configuredCapabilities.resources()->listChanged);
   REQUIRE_FALSE(configuredCapabilities.resources()->subscribe);
 
   completeInitialization(*resourceServer);
@@ -161,7 +209,7 @@ TEST_CASE("SimpleServer staticResource registers readable text resources", "[ser
   REQUIRE(resourceReadResponse.result["contents"][0]["mimeType"].as<std::string>() == "text/plain");
 }
 
-TEST_CASE("SimpleServer prompt registration advertises and serves prompts", "[server][simple]")
+TEST_CASE("SimpleServer prompt registration advertises and serves prompts without listChanged", "[server][simple]")
 {
   mcp::server::PromptArgumentDefinition topicArgument;
   topicArgument.name = "topic";
@@ -184,7 +232,7 @@ TEST_CASE("SimpleServer prompt registration advertises and serves prompts", "[se
   const std::shared_ptr<mcp::server::Server> promptServer = simpleServer.build();
   const auto &configuredCapabilities = promptServer->configuration().capabilities;
   REQUIRE(configuredCapabilities.prompts().has_value());
-  REQUIRE(configuredCapabilities.prompts()->listChanged);
+  REQUIRE_FALSE(configuredCapabilities.prompts()->listChanged);
 
   completeInitialization(*promptServer);
 
@@ -203,7 +251,7 @@ TEST_CASE("SimpleServer prompt registration advertises and serves prompts", "[se
   REQUIRE(promptGetResponse.result["messages"][0]["content"]["text"].as<std::string>() == "Explain: MCP");
 }
 
-TEST_CASE("SimpleServer build produces independent servers with reusable registrations", "[server][simple]")
+TEST_CASE("SimpleServer build produces independent servers and seals further registrations", "[server][simple]")
 {
   auto simpleServer = mcp::server::SimpleServer::create("independent-server", "1.0.0");
   simpleServer.tool("status",
@@ -215,6 +263,12 @@ TEST_CASE("SimpleServer build produces independent servers with reusable registr
   const std::shared_ptr<mcp::server::Server> secondServer = simpleServer.build();
   REQUIRE(firstServer != secondServer);
   REQUIRE(firstServer->session() != secondServer->session());
+
+  REQUIRE_THROWS_AS(simpleServer.tool("late",
+                                      "Too late",
+                                      mcp::schema::object().build(),
+                                      [](const mcp::server::ToolCallContext &) -> mcp::server::CallToolResult { return mcp::server::CallToolResult::text("nope"); }),
+                    std::logic_error);
 
   completeInitialization(*firstServer);
   completeInitialization(*secondServer);

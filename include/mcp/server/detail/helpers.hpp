@@ -17,6 +17,7 @@
 #include <mcp/server/log_level.hpp>
 #include <mcp/server/tool_definition.hpp>
 #include <mcp/server/tool_handler.hpp>
+#include <mcp/server/tool_task_support.hpp>
 
 namespace mcp::server::detail
 {
@@ -54,12 +55,7 @@ inline constexpr std::size_t kPromptsPageSize = 50;
 inline constexpr std::size_t kTasksPageSize = 50;
 inline constexpr std::size_t kCompletionMaxValues = 100;
 
-enum class ToolTaskSupport : std::uint8_t
-{
-  kForbidden,
-  kOptional,
-  kRequired,
-};
+using ToolTaskSupport = mcp::server::ToolTaskSupport;
 
 MCP_SDK_EXPORT auto makeReadyResponseFuture(jsonrpc::Response response) -> std::future<jsonrpc::Response>;
 MCP_SDK_EXPORT auto makePingResponse(const jsonrpc::RequestId &requestId) -> jsonrpc::Response;
