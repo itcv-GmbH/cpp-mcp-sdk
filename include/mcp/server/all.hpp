@@ -3,6 +3,7 @@
 #include <mcp/server/combined_server_runner_options.hpp>
 #include <mcp/server/completion_request.hpp>
 #include <mcp/server/completion_result.hpp>
+#include <mcp/server/content_factories.hpp>
 #include <mcp/server/list_endpoint.hpp>
 #include <mcp/server/log_level.hpp>
 #include <mcp/server/pagination_window.hpp>
