@@ -71,6 +71,7 @@ set(MCP_SDK_SOURCES
     src/server/detail/helpers.cpp
     src/server/detail/list_handler_helpers.cpp
     src/server/server.cpp
+    src/server/simple_server.cpp
     src/server/stdio_runner.cpp
     src/server/streamable_http_runner.cpp
     src/server/combined_runner.cpp

@@ -26,6 +26,7 @@
 #include <mcp/server/server.hpp>
 #include <mcp/server/server_configuration.hpp>
 #include <mcp/server/server_factory.hpp>
+#include <mcp/server/simple_server.hpp>
 #include <mcp/server/stdio_runner.hpp>
 #include <mcp/server/stdio_server_runner_options.hpp>
 #include <mcp/server/streamable_http_runner.hpp>
