@@ -1,10 +1,30 @@
 # Quickstart: MCP Server
 
-This quickstart covers runnable server paths in this repository using the runner-based API:
+This quickstart starts with a concise `SimpleServer` onboarding path, then covers the runner-based full API:
 
-- stdio server: `examples/stdio_server/` — uses `mcp::server::StdioServerRunner`
+- simplest stdio server: `examples/simple_stdio_server/` — uses `mcp::server::SimpleServer`
+- full-API stdio server: `examples/stdio_server/` — uses `mcp::server::StdioServerRunner`
 - Streamable HTTP + auth server: `examples/http_server_auth/` — uses `mcp::server::StreamableHttpServerRunner`
 - dual transport server: `examples/dual_transport_server/` — uses `mcp::server::CombinedServerRunner`
+
+## Simplest path
+
+Start with [`examples/simple_stdio_server/`](../examples/simple_stdio_server/) for a concise stdio server. `mcp::server::SimpleServer` infers MCP capabilities from the tools, resources, and prompts you register, and its `runStdio()` method owns the blocking stdio runner.
+
+Build the example:
+
+```bash
+cmake --preset vcpkg-unix-release -DMCP_SDK_BUILD_EXAMPLES=ON
+cmake --build build/vcpkg-unix-release --target mcp_sdk_example_simple_stdio_server
+```
+
+Run it:
+
+```bash
+./build/vcpkg-unix-release/examples/simple_stdio_server/mcp_sdk_example_simple_stdio_server
+```
+
+For an end-to-end protocol check, run the [example's smoke test](../examples/simple_stdio_server/README.md#smoke-test).
 
 ## Runner Overview
 

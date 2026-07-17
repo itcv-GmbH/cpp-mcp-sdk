@@ -71,57 +71,39 @@ ctest --test-dir build/vcpkg-unix-release -R mcp_sdk_smoke_test -V
 ### Basic Example - MCP Server
 
 ```cpp
-#include <mcp/server.hpp>
-#include <mcp/transport/stdio.hpp>
-#include <iostream>
+#include <string>
+
+#include <mcp/schema/schema_builder.hpp>
+#include <mcp/server/simple_server.hpp>
 
 auto main() -> int
 {
-  try
-  {
-    // Create server with stdio transport
-    auto server = mcp::Server::create();
-    
-    // Register a tool
-    server->registerTool(
-      mcp::server::ToolDefinition{
-        .name = "echo",
-        .description = "Echo back the input message",
-        .inputSchema = R"({
-          "type": "object",
-          "properties": {
-            "message": {"type": "string"}
-          },
-          "required": ["message"]
-        })"_json
-      },
-      [](const mcp::server::ToolCallContext& ctx) -> mcp::server::CallToolResult {
-        auto message = ctx.arguments["message"].asString();
-        return mcp::server::CallToolResult::success(
-          mcp::server::ResourceContent::text("echo://result", message)
-        );
-      }
-    );
-    
-    // Start server (blocks on stdio)
-    server->start();
-    
-    return 0;
-  }
-  catch (const std::exception& e)
-  {
-    std::cerr << "Server error: " << e.what() << '\n';
-    return 1;
-  }
+  auto server = mcp::server::SimpleServer::create("example", "1.0.0");
+
+  server
+    .tool("echo",
+          "Echo text",
+          mcp::schema::object().requiredString("text").build(),
+          [](const mcp::server::ToolCallContext &context) -> mcp::server::CallToolResult
+          {
+            return mcp::server::CallToolResult::text("echo: " + context.arguments["text"].as<std::string>());
+          })
+    .staticResource("resource://about", "about", "Server metadata", "Example simple server");
+
+  return server.runStdio();
 }
 ```
 
 ### Basic Example - MCP Client
 
 ```cpp
-#include <mcp/client.hpp>
-#include <mcp/transport/http.hpp>
+#include <exception>
 #include <iostream>
+#include <utility>
+
+#include <mcp/client.hpp>
+#include <mcp/jsonrpc/types.hpp>
+#include <mcp/transport/http/http_client_options.hpp>
 
 auto main() -> int
 {
@@ -130,21 +112,25 @@ auto main() -> int
     // Create client
     auto client = mcp::Client::create();
     
-    // Connect to MCP server via HTTP
-    client->connectHttp(mcp::transport::http::HttpClientOptions{
-      .serverUrl = "http://localhost:8080/mcp"
-    });
-    
+    // Connect to MCP server via HTTP and start its transport lifecycle.
+    mcp::transport::http::HttpClientOptions httpOptions;
+    httpOptions.endpointUrl = "http://localhost:8080/mcp";
+    client->connectHttp(httpOptions);
+    client->start();
+
     // Initialize session
-    auto initResponse = client->initialize().get();
-    
+    client->initialize().get();
+
     // List available tools
-    auto toolsResult = client->listTools();
+    const auto toolsResult = client->listTools();
     std::cout << "Available tools: " << toolsResult.tools.size() << '\n';
-    
+
     // Call a tool
-    auto callResult = client->callTool("echo", {{"message", "Hello, MCP!"}});
-    
+    mcp::jsonrpc::JsonValue arguments = mcp::jsonrpc::JsonValue::object();
+    arguments["message"] = "Hello, MCP!";
+    client->callTool("echo", std::move(arguments));
+
+    client->stop();
     return 0;
   }
   catch (const std::exception& e)
