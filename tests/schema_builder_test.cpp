@@ -53,6 +53,26 @@ TEST_CASE("Object builder marks only required* properties as required", "[schema
   REQUIRE(required[3].as<std::string>() == "enabled");
 }
 
+TEST_CASE("Object builder emits each required property name once", "[schema][builder]")
+{
+  const mcp::jsonrpc::JsonValue schema = mcp::schema::object()
+                                           .requiredProperty("id", mcp::schema::string())
+                                           .requiredProperty("id", mcp::schema::integer())
+                                           .requiredString("id")
+                                           .requiredBoolean("enabled")
+                                           .requiredBoolean("enabled")
+                                           .build();
+
+  const mcp::jsonrpc::JsonValue &required = schema["required"];
+  REQUIRE(required.is_array());
+  REQUIRE(required.size() == 2);
+  REQUIRE(required[0].is_string());
+  REQUIRE(required[0].as<std::string>() == "id");
+  REQUIRE(required[1].is_string());
+  REQUIRE(required[1].as<std::string>() == "enabled");
+  REQUIRE(schema["properties"]["id"]["type"].as<std::string>() == "string");
+}
+
 TEST_CASE("Object builder supports nested object properties", "[schema][builder]")
 {
   const mcp::jsonrpc::JsonValue nested = mcp::schema::object().requiredString("city").build();

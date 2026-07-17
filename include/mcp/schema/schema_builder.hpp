@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <string>
 #include <utility>
 
@@ -47,8 +48,8 @@ namespace mcp::schema
 /**
  * @brief Fluent builder for JSON Schemas of type "object".
  *
- * Properties are optional by default; the `required*` variants also append the
- * property name to the schema's "required" array. `build()` omits the
+ * Properties are optional by default; the `required*` variants add the
+ * property name once to the schema's "required" array. `build()` omits the
  * "required" key entirely when no required properties were declared.
  */
 class ObjectSchemaBuilder
@@ -71,7 +72,10 @@ public:
   auto requiredProperty(const std::string &name, jsonrpc::JsonValue schema) -> ObjectSchemaBuilder &
   {
     schema_["properties"][name] = std::move(schema);
-    required_.push_back(name);
+    if (!hasRequiredProperty(name))
+    {
+      required_.push_back(name);
+    }
     return *this;
   }
 
@@ -108,6 +112,13 @@ public:
   }
 
 private:
+  [[nodiscard]] auto hasRequiredProperty(const std::string &name) const -> bool
+  {
+    const auto requiredProperties = required_.array_range();
+    return std::any_of(
+      requiredProperties.begin(), requiredProperties.end(), [&name](const jsonrpc::JsonValue &requiredName) -> bool { return requiredName.as<std::string>() == name; });
+  }
+
   jsonrpc::JsonValue schema_ = jsonrpc::JsonValue::object();
   jsonrpc::JsonValue required_ = jsonrpc::JsonValue::array();
 };
