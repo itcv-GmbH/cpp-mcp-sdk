@@ -18,6 +18,7 @@ if(WIN32 AND BUILD_SHARED_LIBS)
 endif()
 
 add_subdirectory(stdio_server)
+add_subdirectory(simple_stdio_server)
 add_subdirectory(bidirectional_sampling_elicitation)
 add_subdirectory(dual_transport_server)
 add_subdirectory(http_listen_example)
