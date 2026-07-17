@@ -1,0 +1,79 @@
+# Build directories
+build/
+cmake-build-*/
+out/
+
+# CMake generated files
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+Makefile
+compile_commands.json
+CTestTestfile.cmake
+_deps/
+
+# vcpkg
+vcpkg_installed/
+
+# IDE files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Compiled files
+*.exe
+*.dll
+*.so
+*.a
+*.lib
+*.dylib
+
+# Test results
+Testing/
+
+.cache/
+build**/
+
+# Worktrees
+.worktrees/
+
+# Review report artifacts
+.docs/plans/reviews/report-task-*.md
+
+# Locally-generated TLS certs/keys (keep directory, ignore generated files)
+examples/http_server_auth/tls/*.pem
+examples/http_server_auth/tls/*.csr
+examples/http_server_auth/tls/*.srl
+tests/fixtures/*-key.pem
+tests/fixtures/*-cert.pem
+tests/fixtures/*.csr
+tests/fixtures/*.srl
+
+# Python
+__pycache__/
+**/__pycache__/
+**/*.pyc
+
+# Integration test virtual environment
+tests/integration/.venv/
+
+# BestFactory project files (tracked)
+!.bestfactory/
+!.bestfactory/config.jsonc
+!.bestfactory/workflows/
+!.bestfactory/workflows/**
+!.bestfactory/policies/
+!.bestfactory/policies/**
+!.bestfactory/sub-projects/
+!.bestfactory/sub-projects/**
+# BestFactory runtime files
+.bestfactory/state/
+.bestfactory/state/**
+# BestFactory generated files (plugin-owned)
+.bestfactory/**/*.generated.md

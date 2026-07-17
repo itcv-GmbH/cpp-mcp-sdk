@@ -1,0 +1,30 @@
+# CMake Options for MCP SDK
+
+# Build shared or static library
+# Shared libraries are supported on all platforms (Windows DLL, Linux .so, macOS .dylib)
+option(BUILD_SHARED_LIBS "Build shared libraries" OFF)
+
+# Feature options
+option(MCP_SDK_BUILD_TESTS "Build tests" ON)
+option(MCP_SDK_BUILD_EXAMPLES "Build examples" ON)
+option(MCP_SDK_INTEGRATION_TESTS "Build integration tests that use reference SDKs" OFF)
+option(MCP_SDK_ENABLE_TLS "Enable TLS support" ON)
+option(MCP_SDK_ENABLE_AUTH "Enable authorization features" ON)
+option(MCP_SDK_ENABLE_LEGACY_HTTP_SSE_FALLBACK "Enable legacy HTTP+SSE client fallback by default" OFF)
+option(MCP_SDK_ENABLE_LEGACY_HTTP_SSE_SERVER_COMPATIBILITY "Enable legacy HTTP+SSE server compatibility by default" OFF)
+
+if(NOT MCP_SDK_ENABLE_AUTH AND NOT MCP_SDK_ENABLE_TLS)
+    message(STATUS "Both MCP_SDK_ENABLE_AUTH and MCP_SDK_ENABLE_TLS are OFF")
+endif()
+
+# Export compile commands for IDE support
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+# Multi-config generator safety: ensure we handle configuration types correctly
+if(CMAKE_CONFIGURATION_TYPES)
+    # Multi-config generator (Visual Studio, Xcode, Ninja Multi-Config)
+    message(STATUS "Multi-config generator detected: ${CMAKE_CONFIGURATION_TYPES}")
+else()
+    # Single-config generator (Unix Makefiles, Ninja)
+    message(STATUS "Single-config generator detected, build type: ${CMAKE_BUILD_TYPE}")
+endif()

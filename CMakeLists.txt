@@ -1,0 +1,338 @@
+cmake_minimum_required(VERSION 3.16)
+
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" MCP_CPP_SDK_VERSION)
+string(STRIP "${MCP_CPP_SDK_VERSION}" MCP_CPP_SDK_VERSION)
+if(NOT MCP_CPP_SDK_VERSION MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+$")
+    message(FATAL_ERROR "VERSION must contain a semantic version like 0.1.5")
+endif()
+
+project(mcp_cpp_sdk
+    VERSION ${MCP_CPP_SDK_VERSION}
+    DESCRIPTION "Model Context Protocol SDK for C++"
+    LANGUAGES CXX
+)
+
+# Set C++17 standard
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+# MSVC-specific flags
+if(MSVC)
+    # Enable /bigobj to handle large object files
+    add_compile_options(/bigobj)
+    # Explicitly set C++17 standard flag (MSVC defaults to C++14 without this)
+    add_compile_options(/std:c++17)
+endif()
+
+# Include options before anything else
+include(cmake/Options.cmake)
+
+# Set default build type if not specified (single-config generators)
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE "Release" CACHE STRING "Build type" FORCE)
+    set_property(CACHE CMAKE_BUILD_TYPE PROPERTY STRINGS "Debug" "Release" "MinSizeRel" "RelWithDebInfo")
+endif()
+
+# Include dependencies configuration
+include(cmake/Dependencies.cmake)
+
+# Enable clang-tidy during build if available
+find_program(CLANG_TIDY_EXE NAMES clang-tidy)
+if(CLANG_TIDY_EXE)
+    message(STATUS "clang-tidy found: ${CLANG_TIDY_EXE}")
+    # Note: --exclude-header-filter requires clang-tidy 18+
+    # We use --header-filter to only analyze project headers
+    set(CMAKE_CXX_CLANG_TIDY
+        "${CLANG_TIDY_EXE}"
+        "--header-filter=^(.*/)?(src|include)/.*"
+        "--extra-arg-before=--driver-mode=g++"
+    )
+else()
+    message(WARNING "clang-tidy not found - static analysis disabled")
+endif()
+
+# Create the main SDK library
+add_library(mcp_sdk)
+add_library(mcp::sdk ALIAS mcp_sdk)
+
+set(MCP_SDK_SOURCES
+    src/jsonrpc/messages.cpp
+    src/jsonrpc/response_factories.cpp
+    src/jsonrpc/router.cpp
+    src/auth/client_registration.cpp
+    src/auth/loopback_receiver.cpp
+    src/auth/protected_resource_metadata.cpp
+    src/client/client.cpp
+    src/detail/inbound_loop.cpp
+    src/lifecycle/session.cpp
+    src/detail/initialize_codec.cpp
+    src/security/crypto_random.cpp
+    src/server/detail/helpers.cpp
+    src/server/detail/list_handler_helpers.cpp
+    src/server/server.cpp
+    src/server/simple_server.cpp
+    src/server/stdio_runner.cpp
+    src/server/streamable_http_runner.cpp
+    src/server/combined_runner.cpp
+    src/schema/validator.cpp
+    src/transport/http/client.cpp
+    src/transport/http/runtime.cpp
+    src/transport/http/server.cpp
+    src/transport/stdio.cpp
+    src/transport/streamable_http_client_transport.cpp
+    src/util/tasks.cpp
+    src/sdk/version.cpp
+)
+
+if(MCP_SDK_ENABLE_AUTH)
+    list(APPEND MCP_SDK_SOURCES src/auth/oauth_client.cpp)
+else()
+    list(APPEND MCP_SDK_SOURCES src/auth/oauth_client_disabled.cpp)
+endif()
+
+target_sources(mcp_sdk PRIVATE ${MCP_SDK_SOURCES})
+
+set(MCP_SDK_PINNED_MCP_SCHEMA_FILE "${CMAKE_CURRENT_SOURCE_DIR}/.docs/requirements/mcp-spec-2025-11-25/schema/schema.json")
+if(NOT EXISTS "${MCP_SDK_PINNED_MCP_SCHEMA_FILE}")
+    message(FATAL_ERROR "Pinned MCP schema file not found at: ${MCP_SDK_PINNED_MCP_SCHEMA_FILE}")
+endif()
+
+file(READ "${MCP_SDK_PINNED_MCP_SCHEMA_FILE}" MCP_SDK_PINNED_MCP_SCHEMA_JSON)
+
+string(LENGTH "${MCP_SDK_PINNED_MCP_SCHEMA_JSON}" MCP_SDK_PINNED_MCP_SCHEMA_JSON_LENGTH)
+set(MCP_SDK_PINNED_MCP_SCHEMA_JSON_CHUNKS "")
+
+set(MCP_SDK_PINNED_MCP_SCHEMA_CHUNK_SIZE 16384)
+set(MCP_SDK_PINNED_MCP_SCHEMA_POS 0)
+
+while(MCP_SDK_PINNED_MCP_SCHEMA_POS LESS "${MCP_SDK_PINNED_MCP_SCHEMA_JSON_LENGTH}")
+    math(EXPR MCP_SDK_PINNED_MCP_SCHEMA_CHUNK_LEN "${MCP_SDK_PINNED_MCP_SCHEMA_CHUNK_SIZE}")
+    math(EXPR MCP_SDK_PINNED_MCP_SCHEMA_END "${MCP_SDK_PINNED_MCP_SCHEMA_POS} + ${MCP_SDK_PINNED_MCP_SCHEMA_CHUNK_LEN}")
+    if(MCP_SDK_PINNED_MCP_SCHEMA_END GREATER "${MCP_SDK_PINNED_MCP_SCHEMA_JSON_LENGTH}")
+        math(EXPR MCP_SDK_PINNED_MCP_SCHEMA_CHUNK_LEN "${MCP_SDK_PINNED_MCP_SCHEMA_JSON_LENGTH} - ${MCP_SDK_PINNED_MCP_SCHEMA_POS}")
+        set(MCP_SDK_PINNED_MCP_SCHEMA_END "${MCP_SDK_PINNED_MCP_SCHEMA_JSON_LENGTH}")
+    endif()
+    string(SUBSTRING "${MCP_SDK_PINNED_MCP_SCHEMA_JSON}" "${MCP_SDK_PINNED_MCP_SCHEMA_POS}" "${MCP_SDK_PINNED_MCP_SCHEMA_CHUNK_LEN}" MCP_SDK_PINNED_MCP_SCHEMA_CHUNK)
+    set(MCP_SDK_PINNED_MCP_SCHEMA_JSON_CHUNKS "${MCP_SDK_PINNED_MCP_SCHEMA_JSON_CHUNKS}\n  R\"__chunk__(${MCP_SDK_PINNED_MCP_SCHEMA_CHUNK})__chunk__\"")
+    math(EXPR MCP_SDK_PINNED_MCP_SCHEMA_POS "${MCP_SDK_PINNED_MCP_SCHEMA_POS} + ${MCP_SDK_PINNED_MCP_SCHEMA_CHUNK_LEN}")
+endwhile()
+
+configure_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/schema/pinned_schema_data.cpp.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/generated/src/schema/pinned_schema_data.cpp"
+    @ONLY
+)
+
+configure_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/version_config.hpp.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/generated/include/mcp/sdk/version_config.hpp"
+    @ONLY
+)
+
+target_sources(mcp_sdk
+    PRIVATE
+        "${CMAKE_CURRENT_BINARY_DIR}/generated/src/schema/pinned_schema_data.cpp"
+)
+
+set(MCP_SDK_REQUIRES_OPENSSL OFF)
+
+# Boost.System is header-only since 1.69, but we link for compatibility with older versions
+# Boost.Filesystem requires linking unless using std::filesystem (C++17)
+# For Boost 1.71+, we check if filesystem target exists
+if(TARGET Boost::filesystem)
+    set(MCP_SDK_BOOST_FILESYSTEM_AVAILABLE ON)
+else()
+    set(MCP_SDK_BOOST_FILESYSTEM_AVAILABLE OFF)
+endif()
+
+target_link_libraries(mcp_sdk
+    PUBLIC
+        Boost::asio
+        jsoncons
+)
+
+# Boost.System and Boost.Filesystem are transitively provided by Boost::asio and Boost::beast.
+# Explicit linking causes duplicate library warnings with shared builds, so we rely on transitive deps.
+
+if(WIN32)
+    target_link_libraries(mcp_sdk PUBLIC bcrypt)
+endif()
+
+if(MCP_SDK_ENABLE_TLS OR MCP_SDK_ENABLE_AUTH)
+    target_link_libraries(mcp_sdk
+        PUBLIC
+            OpenSSL::Crypto
+            OpenSSL::SSL
+    )
+    set(MCP_SDK_REQUIRES_OPENSSL ON)
+endif()
+
+if(TARGET Boost::beast)
+    target_link_libraries(mcp_sdk PRIVATE Boost::beast)
+endif()
+
+set(MCP_SDK_USES_BOOST_PROCESS OFF)
+if(TARGET Boost::process)
+    target_link_libraries(mcp_sdk PUBLIC Boost::process)
+    set(MCP_SDK_USES_BOOST_PROCESS ON)
+endif()
+
+target_include_directories(mcp_sdk
+    PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/generated/include>
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:include>
+)
+
+target_compile_features(mcp_sdk PUBLIC cxx_std_17)
+
+target_compile_definitions(mcp_sdk
+    PUBLIC
+        MCP_SDK_ENABLE_TLS=$<BOOL:${MCP_SDK_ENABLE_TLS}>
+        MCP_SDK_ENABLE_AUTH=$<BOOL:${MCP_SDK_ENABLE_AUTH}>
+        MCP_SDK_ENABLE_LEGACY_HTTP_SSE_FALLBACK=$<BOOL:${MCP_SDK_ENABLE_LEGACY_HTTP_SSE_FALLBACK}>
+        MCP_SDK_ENABLE_LEGACY_HTTP_SSE_SERVER_COMPATIBILITY=$<BOOL:${MCP_SDK_ENABLE_LEGACY_HTTP_SSE_SERVER_COMPATIBILITY}>
+)
+
+if(WIN32)
+    target_compile_definitions(mcp_sdk
+        PUBLIC
+            _WIN32_WINNT=0x0A00
+    )
+endif()
+
+# Set library properties for shared/static
+set_target_properties(mcp_sdk PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+    OUTPUT_NAME mcp_sdk
+    EXPORT_NAME mcp_sdk
+)
+
+# Windows DLL-specific configuration
+if(BUILD_SHARED_LIBS AND WIN32)
+    set_target_properties(mcp_sdk PROPERTIES
+        DEFINE_SYMBOL MCP_SDK_BUILDING_LIBRARY
+    )
+    
+    target_compile_definitions(mcp_sdk
+        PUBLIC
+            MCP_SDK_SHARED_LIBRARY
+        PRIVATE
+            MCP_SDK_BUILDING_LIBRARY
+    )
+endif()
+
+# Build tests if enabled
+if(MCP_SDK_BUILD_TESTS)
+    enable_testing()
+    add_subdirectory(tests)
+endif()
+
+# Build examples if enabled
+if(MCP_SDK_BUILD_EXAMPLES)
+    add_subdirectory(examples)
+endif()
+
+# Install/export configuration
+include(GNUInstallDirs)
+include(CMakePackageConfigHelpers)
+
+# Install the library
+install(TARGETS mcp_sdk
+    EXPORT mcp_sdkTargets
+    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+    INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+    PUBLIC_HEADER DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+)
+
+# Install headers
+install(DIRECTORY include/
+    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+)
+
+install(FILES
+    "${CMAKE_CURRENT_BINARY_DIR}/generated/include/mcp/sdk/version_config.hpp"
+    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/mcp/sdk
+)
+
+# Install the export targets
+install(EXPORT mcp_sdkTargets
+    FILE mcp_sdkTargets.cmake
+    NAMESPACE mcp::
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/mcp_sdk
+)
+
+export(EXPORT mcp_sdkTargets
+    FILE ${CMAKE_CURRENT_BINARY_DIR}/mcp_sdkTargets.cmake
+    NAMESPACE mcp::
+)
+
+# Create package config file
+configure_package_config_file(
+    ${CMAKE_CURRENT_SOURCE_DIR}/cmake/mcp_sdk-config.cmake.in
+    ${CMAKE_CURRENT_BINARY_DIR}/mcp_sdkConfig.cmake
+    INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/mcp_sdk
+)
+
+# Create version file
+write_basic_package_version_file(
+    ${CMAKE_CURRENT_BINARY_DIR}/mcp_sdkConfigVersion.cmake
+    VERSION ${PROJECT_VERSION}
+    COMPATIBILITY SameMajorVersion
+)
+
+# Install the package configuration files
+install(FILES
+    ${CMAKE_CURRENT_BINARY_DIR}/mcp_sdkConfig.cmake
+    ${CMAKE_CURRENT_BINARY_DIR}/mcp_sdkConfigVersion.cmake
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/mcp_sdk
+)
+
+# Code quality targets
+find_program(CLANG_FORMAT_EXE NAMES clang-format)
+
+# Get all source files for formatting
+file(GLOB_RECURSE ALL_SOURCE_FILES 
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/*.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/*.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/*.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/*.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/examples/*.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/examples/*.hpp
+)
+
+# Filter out vcpkg_installed directory
+list(FILTER ALL_SOURCE_FILES EXCLUDE REGEX ".*/vcpkg_installed/.*")
+
+if(CLANG_FORMAT_EXE)
+    add_custom_target(clang-format
+        COMMAND ${CLANG_FORMAT_EXE} -i ${ALL_SOURCE_FILES}
+        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+        COMMENT "Running clang-format on source files"
+        VERBATIM
+    )
+
+    add_custom_target(clang-format-check
+        COMMAND ${CLANG_FORMAT_EXE} --dry-run --Werror ${ALL_SOURCE_FILES}
+        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+        COMMENT "Checking code formatting with clang-format"
+        VERBATIM
+    )
+endif()
+
+# Codebase enforcement checks
+find_program(PYTHON3_EXE NAMES python3 python)
+if(PYTHON3_EXE)
+    add_custom_target(codebase-check
+        COMMAND ${PYTHON3_EXE} tools/checks/run_checks.py
+        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+        COMMENT "Running codebase enforcement checks"
+        VERBATIM
+    )
+else()
+    message(WARNING "Python3 not found - codebase-check target disabled")
+endif()

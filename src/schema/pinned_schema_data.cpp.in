@@ -1,0 +1,18 @@
+#include <string_view>
+
+#include <mcp/schema/detail/pinned_schema.hpp>
+
+namespace mcp::schema::detail
+{
+
+auto pinnedSchemaJson() -> std::string_view
+{
+  return@MCP_SDK_PINNED_MCP_SCHEMA_JSON_CHUNKS@;
+}
+
+auto pinnedSchemaSourcePath() -> std::string_view
+{
+  return "@MCP_SDK_PINNED_MCP_SCHEMA_FILE@";
+}
+
+}  // namespace mcp::schema::detail

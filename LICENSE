@@ -1,0 +1,36 @@
+Copyright (c) 2026 itcv GmbH
+
+SPDX-License-Identifier: GPL-3.0-or-later OR LicenseRef-itcv-Commercial
+
+================================================================================
+Dual Licensing
+================================================================================
+
+This software is dual-licensed. You may use it under either of the following
+licenses, at your option:
+
+1) GNU General Public License v3.0 or later (GPL-3.0-or-later)
+   The complete terms are in LICENSE.GPL-3.0.
+
+2) Commercial license from itcv GmbH
+   A commercial license is available for proprietary, closed-source, or other
+   uses that do not require compliance with the GPL. Commercial terms are
+   provided by itcv GmbH under a separate written agreement.
+
+   Contact for commercial licensing:
+     Email: info@itcv-software.com
+     Web:   https://www.itcv-software.com/kontakt/
+
+   See COMMERCIAL_LICENSE.md for a short summary of the commercial option.
+
+Unless you have obtained a commercial license from itcv GmbH, your use of this
+software is governed by the GNU General Public License v3.0 or later.
+
+================================================================================
+No MIT License
+================================================================================
+
+This project is not licensed under the MIT License. Any earlier MIT notices that
+may appear in third-party copies, caches, or outdated mirrors are superseded by
+this dual-licensing model for the authoritative repository maintained by
+itcv GmbH.
