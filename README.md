@@ -291,9 +291,11 @@ This project is **dual-licensed**:
 | Option | Terms |
 |--------|--------|
 | **Open source** | [GNU GPL v3.0 or later](LICENSE.GPL-3.0) |
-| **Commercial** | Proprietary license from **itcv GmbH** — contact [info@itcv-software.com](mailto:info@itcv-software.com) or use the [contact form](https://www.itcv-software.com/kontakt/) |
+| **Commercial** | Separate commercial licence granted by **ORDIS Co., Ltd.** — enquiries administered by **itcv GmbH** under authority from ORDIS: [info@itcv-software.com](mailto:info@itcv-software.com) / [contact form](https://www.itcv-software.com/kontakt/) |
 
-See [LICENSE](LICENSE) and [COMMERCIAL_LICENSE.md](COMMERCIAL_LICENSE.md) for details.
+**ORDIS Co., Ltd.** is the principal licensor of the ORDIS-controlled portions of this software. The GitHub repository is hosted and administered by **itcv GmbH** under authority from ORDIS Co., Ltd.
+
+See [LICENSE](LICENSE), [COMMERCIAL_LICENSE.md](COMMERCIAL_LICENSE.md), and the licensing history note in [LICENSE_HISTORY.md](LICENSE_HISTORY.md).
 
 ## Acknowledgments
 

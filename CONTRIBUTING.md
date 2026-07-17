@@ -160,10 +160,12 @@ ctest --test-dir build/vcpkg-unix-release -R mcp_sdk_server_test -V
 This project is dual-licensed (GPL-3.0-or-later **or** commercial). By contributing, you agree that:
 
 1. You have the right to submit the contribution.
-2. Your contribution is licensed to itcv GmbH under the same dual-license terms as the project (GPL-3.0-or-later and commercial relicensing by itcv GmbH).
-3. You grant itcv GmbH a perpetual, worldwide, royalty-free right to use, modify, and relicense your contribution under those dual-license terms.
+2. Your contribution is licensed under the same dual-licence terms as the project (GPL-3.0-or-later and a commercial licence option).
+3. You grant **ORDIS Co., Ltd.** a perpetual, worldwide, royalty-free right to use, modify, and relicense your contribution under those dual-licence terms, including commercial licensing by ORDIS Co., Ltd. (or by itcv GmbH acting under documented authority from ORDIS Co., Ltd.).
 
-See [LICENSE](LICENSE) and [COMMERCIAL_LICENSE.md](COMMERCIAL_LICENSE.md).
+ORDIS Co., Ltd. is the principal licensor of ORDIS-controlled code. itcv GmbH hosts and administers this repository under authority from ORDIS.
+
+See [LICENSE](LICENSE), [COMMERCIAL_LICENSE.md](COMMERCIAL_LICENSE.md), and [LICENSE_HISTORY.md](LICENSE_HISTORY.md).
 
 ## Questions?
 
