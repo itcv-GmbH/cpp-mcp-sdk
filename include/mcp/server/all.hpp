@@ -3,6 +3,7 @@
 #include <mcp/server/combined_server_runner_options.hpp>
 #include <mcp/server/completion_request.hpp>
 #include <mcp/server/completion_result.hpp>
+#include <mcp/server/content_factories.hpp>
 #include <mcp/server/list_endpoint.hpp>
 #include <mcp/server/log_level.hpp>
 #include <mcp/server/pagination_window.hpp>
@@ -25,6 +26,7 @@
 #include <mcp/server/server.hpp>
 #include <mcp/server/server_configuration.hpp>
 #include <mcp/server/server_factory.hpp>
+#include <mcp/server/simple_server.hpp>
 #include <mcp/server/stdio_runner.hpp>
 #include <mcp/server/stdio_server_runner_options.hpp>
 #include <mcp/server/streamable_http_runner.hpp>
@@ -32,3 +34,4 @@
 #include <mcp/server/tool_call_context.hpp>
 #include <mcp/server/tool_definition.hpp>
 #include <mcp/server/tool_handler.hpp>
+#include <mcp/server/tool_task_support.hpp>

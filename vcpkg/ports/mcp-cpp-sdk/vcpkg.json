@@ -1,9 +1,9 @@
 {
   "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
   "name": "mcp-cpp-sdk",
-  "version-string": "0.1.4",
+  "version-string": "0.1.5",
   "description": "Model Context Protocol SDK for C++",
-  "license": "MIT",
+  "license": "GPL-3.0-or-later",
   "dependencies": [
     "boost-asio",
     "boost-beast",

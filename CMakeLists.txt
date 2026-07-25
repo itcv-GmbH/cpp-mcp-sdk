@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.16)
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" MCP_CPP_SDK_VERSION)
 string(STRIP "${MCP_CPP_SDK_VERSION}" MCP_CPP_SDK_VERSION)
 if(NOT MCP_CPP_SDK_VERSION MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+$")
-    message(FATAL_ERROR "VERSION must contain a semantic version like 0.1.4")
+    message(FATAL_ERROR "VERSION must contain a semantic version like 0.1.5")
 endif()
 
 project(mcp_cpp_sdk
@@ -71,6 +71,7 @@ set(MCP_SDK_SOURCES
     src/server/detail/helpers.cpp
     src/server/detail/list_handler_helpers.cpp
     src/server/server.cpp
+    src/server/simple_server.cpp
     src/server/stdio_runner.cpp
     src/server/streamable_http_runner.cpp
     src/server/combined_runner.cpp
