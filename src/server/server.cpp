@@ -151,10 +151,25 @@ Server::Server(std::shared_ptr<lifecycle::Session> session, ServerConfiguration 
   : session_(std::move(session))
   , configuration_(std::move(configuration))
   , router_(
-      [errorReporter = configuration_.sessionOptions.errorReporter]() -> jsonrpc::RouterOptions
+      [&]() -> jsonrpc::RouterOptions
       {
         jsonrpc::RouterOptions opts;
-        opts.errorReporter = errorReporter;
+        opts.errorReporter = configuration_.sessionOptions.errorReporter;
+
+        // Merge any routerOptionsOverride (e.g., shared thread pools from the runner)
+        if (configuration_.routerOptionsOverride.has_value())
+        {
+          const auto &override = *configuration_.routerOptionsOverride;
+          if (override.completionPool)
+          {
+            opts.completionPool = override.completionPool;
+          }
+          if (override.timeoutPool)
+          {
+            opts.timeoutPool = override.timeoutPool;
+          }
+        }
+
         return opts;
       }())
 {
@@ -285,6 +300,11 @@ auto Server::registerNotificationHandler(std::string method, jsonrpc::Notificati
   }
 
   router_.registerNotificationHandler(std::move(method), std::move(handler));
+}
+
+auto Server::applySharedThreadPools(std::shared_ptr<boost::asio::thread_pool> completionPool, std::shared_ptr<boost::asio::thread_pool> timeoutPool) -> void
+{
+  router_.applySharedPools(std::move(completionPool), std::move(timeoutPool));
 }
 
 auto Server::setOutboundMessageSender(jsonrpc::OutboundMessageSender sender) -> void

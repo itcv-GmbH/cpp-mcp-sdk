@@ -5,6 +5,7 @@
 #include <optional>
 #include <string>
 
+#include <mcp/jsonrpc/router_options.hpp>
 #include <mcp/lifecycle/session.hpp>
 #include <mcp/session.hpp>
 #include <mcp/util/all.hpp>
@@ -21,6 +22,10 @@ struct ServerConfiguration
   std::shared_ptr<util::TaskStore> taskStore;
   std::optional<std::int64_t> defaultTaskPollInterval = util::kDefaultTaskPollIntervalMs;
   bool emitTaskStatusNotifications = false;
+
+  /// Optional override for RouterOptions (e.g., shared thread pools).
+  /// When set, these options are merged into the Router constructed for this Server.
+  std::optional<jsonrpc::RouterOptions> routerOptionsOverride;
 };
 
 }  // namespace mcp::server

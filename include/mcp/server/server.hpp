@@ -10,6 +10,7 @@
 #include <string_view>
 #include <vector>
 
+#include <boost/asio/thread_pool.hpp>
 #include <mcp/export.hpp>
 #include <mcp/jsonrpc/router.hpp>
 #include <mcp/lifecycle/session.hpp>
@@ -59,6 +60,11 @@ public:
   auto registerNotificationHandler(std::string method, jsonrpc::NotificationHandler handler) -> void;
 
   auto setOutboundMessageSender(jsonrpc::OutboundMessageSender sender) -> void;
+
+  /// Apply shared thread pools to the embedded Router.
+  /// Used by StreamableHttpServerRunner to share a single pool across all
+  /// per-session Servers instead of creating one pool per Router.
+  auto applySharedThreadPools(std::shared_ptr<boost::asio::thread_pool> completionPool, std::shared_ptr<boost::asio::thread_pool> timeoutPool) -> void;
 
   auto handleRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> std::future<jsonrpc::Response>;
   auto handleNotification(const jsonrpc::RequestContext &context, const jsonrpc::Notification &notification) -> void;

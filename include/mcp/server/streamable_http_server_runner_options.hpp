@@ -2,8 +2,10 @@
 
 #include <chrono>
 #include <cstddef>
+#include <memory>
 #include <optional>
 
+#include <boost/asio/thread_pool.hpp>
 #include <mcp/transport/all.hpp>
 
 namespace mcp::server
@@ -21,6 +23,15 @@ struct StreamableHttpServerRunnerOptions
   /// If set, caps the concurrent per-session Server instance count.
   /// When exceeded, the least-recently-active session is evicted.
   std::optional<std::size_t> maxSessionCount;
+
+  /// Optional shared completion pool used by all per-session Routers.
+  /// When not set, the runner creates a default pool with
+  /// std::thread::hardware_concurrency() workers.
+  std::shared_ptr<boost::asio::thread_pool> sharedCompletionPool;
+
+  /// Optional shared timeout pool used by all per-session Routers.
+  /// When not set, the runner creates a default single-thread pool.
+  std::shared_ptr<boost::asio::thread_pool> sharedTimeoutPool;
 };
 
 }  // namespace mcp::server

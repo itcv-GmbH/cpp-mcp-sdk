@@ -124,6 +124,12 @@ public:
 
   auto setOutboundMessageSender(OutboundMessageSender sender) -> void;
 
+  /// Apply externally-owned shared thread pools after construction.
+  /// Allows a runner to share pools across multiple per-session Routers,
+  /// eliminating per-session thread multiplication.
+  /// Safe to call before any request dispatch begins.
+  auto applySharedPools(std::shared_ptr<boost::asio::thread_pool> completionPool, std::shared_ptr<boost::asio::thread_pool> timeoutPool) -> void;
+
   auto registerRequestHandler(std::string method, RequestHandler handler) -> void;
   auto registerNotificationHandler(std::string method, NotificationHandler handler) -> void;
   auto unregisterHandler(const std::string &method) -> bool;
@@ -226,7 +232,7 @@ private:
 
   RouterOptions options_;
 
-  std::unique_ptr<boost::asio::thread_pool> timeoutPool_;
+  std::shared_ptr<boost::asio::thread_pool> timeoutPool_;
 };
 
 }  // namespace mcp::jsonrpc

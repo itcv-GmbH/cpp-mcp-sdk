@@ -39,6 +39,8 @@ namespace
 
 constexpr std::string_view kName = "StreamableHttpServerRunner";  // NOLINT(llvm-prefer-static-over-anonymous-namespace)
 
+constexpr std::size_t kDefaultSharedCompletionWorkerCount = 4;
+
 namespace detail
 {
 
@@ -60,6 +62,27 @@ struct StreamableHttpServerRunner::Impl
     , streamableServer(options.transportOptions)
     , runtime(options.transportOptions.http)
   {
+    // Set up shared thread pools for all per-session Routers.
+    // When the user provides pools, use those; otherwise create defaults.
+    if (options.sharedCompletionPool)
+    {
+      completionPool_ = options.sharedCompletionPool;
+    }
+    else
+    {
+      // NOLINTNEXTLINE(cppcoreguidelines-owning-memory)
+      completionPool_ = std::make_shared<boost::asio::thread_pool>(kDefaultSharedCompletionWorkerCount);
+    }
+
+    if (options.sharedTimeoutPool)
+    {
+      timeoutPool_ = options.sharedTimeoutPool;
+    }
+    else
+    {
+      // NOLINTNEXTLINE(cppcoreguidelines-owning-memory)
+      timeoutPool_ = std::make_shared<boost::asio::thread_pool>(1);
+    }
   }
 
   struct SessionEntry
@@ -79,6 +102,10 @@ struct StreamableHttpServerRunner::Impl
 
   // Single server instance (used when requireSessionId == false)
   std::shared_ptr<Server> singleServer;
+
+  // Shared thread pools — O(1) thread count regardless of session count
+  std::shared_ptr<boost::asio::thread_pool> completionPool_;
+  std::shared_ptr<boost::asio::thread_pool> timeoutPool_;
 
   mutable std::mutex sessionMutex;
 
@@ -307,6 +334,11 @@ struct StreamableHttpServerRunner::Impl
           // Create new server for this session but do NOT insert into sessionServers yet
           // This ensures transactional creation - only commit to map after initialize succeeds
           server = serverFactory();
+
+          // Inject shared thread pools so this session's Router does not create
+          // its own dedicated 5-thread pool pair. All sessions share the same
+          // pools, keeping thread count bounded to O(1).
+          server->applySharedThreadPools(completionPool_, timeoutPool_);
 
           // Check max session count before proceeding
           if (options.maxSessionCount.has_value())

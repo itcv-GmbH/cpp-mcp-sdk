@@ -230,18 +230,39 @@ auto Router::RequestIdEqual::operator()(const RequestId &left, const RequestId &
 Router::Router(RouterOptions options)
   : inboundState_(std::make_shared<Router::InboundState>())
   , options_(std::move(options))
-  , timeoutPool_(std::make_unique<boost::asio::thread_pool>(1))
 {
-  // Create completion pool with custom deleter that ensures destruction
-  // runs on a non-pool thread (a detached thread) to avoid crashes when
-  // pool destructor runs on its own worker thread.
-  // The deleter uses threadBoundary for exception safety and error reporting.
-  // NOLINTNEXTLINE(cppcoreguidelines-owning-memory)
-  auto *rawPool = new boost::asio::thread_pool(detail::kInboundCompletionWorkerCount);
-  // Capture errorReporter by value for use in the deleter
-  const ErrorReporter errorReporter = options_.errorReporter;
-  inboundState_->completionPool = std::shared_ptr<boost::asio::thread_pool>(
-    rawPool, [errorReporter](boost::asio::thread_pool *pool) noexcept -> void { detail::deleteThreadPoolWithReporter(pool, errorReporter); });
+  // --- Timeout pool ---
+  if (options_.timeoutPool)
+  {
+    // Use externally-provided shared pool — no new threads created.
+    timeoutPool_ = options_.timeoutPool;
+  }
+  else
+  {
+    // Fall back to a dedicated 1-thread timeout pool (existing behaviour).
+    // NOLINTNEXTLINE(cppcoreguidelines-owning-memory)
+    timeoutPool_.reset(new boost::asio::thread_pool(1));
+  }
+
+  // --- Completion pool ---
+  if (options_.completionPool)
+  {
+    // Use externally-provided shared pool — no new threads created.
+    // The caller manages lifetime; use a no-op alias so the shared_ptr
+    // does not stop/delete the pool on Router destruction.
+    inboundState_->completionPool = options_.completionPool;
+  }
+  else
+  {
+    // Fall back to a dedicated 4-thread completion pool with custom deleter
+    // that ensures destruction runs on a non-pool thread (a detached thread)
+    // to avoid crashes when pool destructor runs on its own worker thread.
+    // NOLINTNEXTLINE(cppcoreguidelines-owning-memory)
+    auto *rawPool = new boost::asio::thread_pool(detail::kInboundCompletionWorkerCount);
+    const ErrorReporter errorReporter = options_.errorReporter;
+    inboundState_->completionPool = std::shared_ptr<boost::asio::thread_pool>(
+      rawPool, [errorReporter](boost::asio::thread_pool *pool) noexcept -> void { detail::deleteThreadPoolWithReporter(pool, errorReporter); });
+  }
 }
 
 Router::~Router() noexcept
@@ -314,8 +335,10 @@ Router::~Router() noexcept
       inboundState_->completionPool = nullptr;
     }
 
-    // Handle timeoutPool - stop it but don't wait/join (unsafe with references)
-    if (timeoutPool_)
+    // Handle timeoutPool - stop it but don't wait/join (unsafe with references).
+    // When using a shared pool (options_.timeoutPool was provided externally),
+    // the owner manages the pool lifetime — only stop when we own the pool.
+    if (timeoutPool_ && !options_.timeoutPool)
     {
       timeoutPool_->stop();
     }
@@ -337,6 +360,20 @@ auto Router::setOutboundMessageSender(OutboundMessageSender sender) -> void
 {
   const std::scoped_lock lock(mutex_);
   outboundMessageSender_ = std::move(sender);
+}
+
+auto Router::applySharedPools(std::shared_ptr<boost::asio::thread_pool> completionPool, std::shared_ptr<boost::asio::thread_pool> timeoutPool) -> void
+{
+  if (timeoutPool)
+  {
+    timeoutPool_ = std::move(timeoutPool);
+  }
+
+  if (completionPool)
+  {
+    const std::scoped_lock lock(inboundState_->mutex);
+    inboundState_->completionPool = std::move(completionPool);
+  }
 }
 
 auto Router::registerRequestHandler(std::string method, RequestHandler handler) -> void
