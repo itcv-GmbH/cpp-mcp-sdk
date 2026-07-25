@@ -366,6 +366,9 @@ auto Router::applySharedPools(std::shared_ptr<boost::asio::thread_pool> completi
 {
   if (timeoutPool)
   {
+    // Also set options_.timeoutPool so the destructor knows the pool is
+    // externally owned and must NOT call stop() on it.
+    options_.timeoutPool = timeoutPool;
     timeoutPool_ = std::move(timeoutPool);
   }
 
