@@ -371,10 +371,24 @@ struct StreamableHttpServerRunner::Impl
             return result;
           }
 
-          // SUCCESS: Now commit the server to sessionServers
+          // SUCCESS: Atomically commit only if no-one beat us
           {
             const std::scoped_lock lock(sessionMutex);
-            sessionServers[*routingSessionId] = SessionEntry {server, std::chrono::steady_clock::now()};
+            auto [it, inserted] = sessionServers.try_emplace(*routingSessionId, SessionEntry {server, std::chrono::steady_clock::now()});
+
+            if (!inserted)
+            {
+              // Another thread committed first for this session.
+              // Our candidate loses — stop it and discard.
+              try
+              {
+                server->stop();
+              }
+              catch (...)
+              {
+                ::detail::suppressException();
+              }
+            }
           }
           return result;
         }
@@ -404,7 +418,16 @@ struct StreamableHttpServerRunner::Impl
       else
       {
         // Single server mode - create/start ONLY on first initialize
-        if (!singleServer)
+        // Fast check under lock to avoid unnecessary work
+        {
+          const std::scoped_lock lock(sessionMutex);
+          if (singleServer)
+          {
+            server = singleServer;
+          }
+        }
+
+        if (!server)
         {
           // No server yet - only create for initialize request
           if (!isInitializeRequest)
@@ -414,10 +437,11 @@ struct StreamableHttpServerRunner::Impl
             return result;
           }
 
-          singleServer = serverFactory();
+          // Build candidate outside lock to minimize contention
+          auto candidate = serverFactory();
 
           // Set up outbound message sender
-          singleServer->setOutboundMessageSender(
+          candidate->setOutboundMessageSender(
             [this](const jsonrpc::RequestContext & /*msgContext*/, const jsonrpc::Message &message) -> void
             {
               // In single-server mode, session ID is always nullopt
@@ -427,10 +451,42 @@ struct StreamableHttpServerRunner::Impl
               }
             });
 
-          singleServer->start();
-        }
+          // Commit under lock with double-check
+          {
+            const std::scoped_lock lock(sessionMutex);
+            if (singleServer)
+            {
+              // Another thread beat us — use their server
+              server = singleServer;
+            }
+            else
+            {
+              singleServer = candidate;
+              server = candidate;
+            }
+          }
 
-        server = singleServer;
+          // Start only the winning server, outside lock
+          if (server == candidate)
+          {
+            try
+            {
+              server->start();
+            }
+            catch (...)
+            {
+              // Rollback: remove our candidate from singleServer
+              {
+                const std::scoped_lock lock(sessionMutex);
+                if (singleServer == candidate)
+                {
+                  singleServer.reset();
+                }
+              }
+              throw;
+            }
+          }
+        }
       }
 
       // Handle the request
