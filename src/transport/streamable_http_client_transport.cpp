@@ -116,11 +116,9 @@ public:
 
     try
     {
-      // Close any active listen stream (client-initiated closure per MCP spec section 6.3).
-      if (client_.hasActiveListenStream())
-      {
-        static_cast<void>(client_.terminateSession());
-      }
+      // Terminate the MCP session via HTTP DELETE if one was captured during initialize.
+      // This is unconditional: terminateSession() no-ops when no session is active.
+      static_cast<void>(client_.terminateSession());
     }
     catch (...)
     {
