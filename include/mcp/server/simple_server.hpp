@@ -12,6 +12,7 @@
 #include <mcp/server/prompt_handler.hpp>
 #include <mcp/server/resource_definition.hpp>
 #include <mcp/server/resource_read_handler.hpp>
+#include <mcp/server/resource_template_definition.hpp>
 #include <mcp/server/server.hpp>
 #include <mcp/server/stdio_server_runner_options.hpp>
 #include <mcp/server/tool_handler.hpp>
@@ -42,6 +43,7 @@ public:
   auto tool(std::string name, std::string description, jsonrpc::JsonValue inputSchema, ToolHandler handler) -> SimpleServer &;
   auto tool(std::string name, std::string description, jsonrpc::JsonValue inputSchema, ToolTaskSupport taskSupport, ToolHandler handler) -> SimpleServer &;
   auto resource(ResourceDefinition definition, ResourceReadHandler handler) -> SimpleServer &;
+  auto resourceTemplate(ResourceTemplateDefinition definition, ResourceReadHandler handler) -> SimpleServer &;
   auto staticResource(std::string uri, std::string name, std::string description, std::string text, std::string mimeType = "text/plain") -> SimpleServer &;
   auto prompt(std::string name, std::string description, std::vector<PromptArgumentDefinition> arguments, PromptHandler handler) -> SimpleServer &;
 

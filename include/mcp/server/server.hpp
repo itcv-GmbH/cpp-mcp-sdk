@@ -22,6 +22,7 @@
 #include <mcp/server/prompt_handler.hpp>
 #include <mcp/server/registered_prompt.hpp>
 #include <mcp/server/registered_resource.hpp>
+#include <mcp/server/registered_resource_template.hpp>
 #include <mcp/server/registered_tool.hpp>
 #include <mcp/server/resource_definition.hpp>
 #include <mcp/server/resource_read_handler.hpp>
@@ -72,7 +73,7 @@ public:
   auto notifyToolsListChanged(const jsonrpc::RequestContext &context = {}) -> bool;
   auto registerResource(ResourceDefinition definition, ResourceReadHandler handler) -> void;
   auto unregisterResource(std::string_view uri) -> bool;
-  auto registerResourceTemplate(ResourceTemplateDefinition definition) -> void;
+  auto registerResourceTemplate(ResourceTemplateDefinition definition, ResourceReadHandler handler) -> void;
   auto unregisterResourceTemplate(std::string_view uriTemplate) -> bool;
   auto registerPrompt(PromptDefinition definition, PromptHandler handler) -> void;
   auto unregisterPrompt(std::string_view name) -> bool;
@@ -118,7 +119,7 @@ private:
   CompletionHandler completionHandler_;
   std::vector<RegisteredTool> tools_;
   std::vector<RegisteredResource> resources_;
-  std::vector<ResourceTemplateDefinition> resourceTemplates_;
+  std::vector<RegisteredResourceTemplate> resourceTemplates_;
   std::vector<ResourceSubscription> resourceSubscriptions_;
   std::vector<RegisteredPrompt> prompts_;
   std::shared_ptr<TaskStatusObserverState> taskStatusObserverState_;

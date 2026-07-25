@@ -66,6 +66,12 @@ struct SimpleServer::Impl
     ResourceReadHandler handler;
   };
 
+  struct ResourceTemplateRegistration
+  {
+    ResourceTemplateDefinition definition;
+    ResourceReadHandler handler;
+  };
+
   struct PromptRegistration
   {
     PromptDefinition definition;
@@ -88,6 +94,7 @@ struct SimpleServer::Impl
   ServerConfiguration configuration;
   std::vector<ToolRegistration> toolRegistrations;
   std::vector<ResourceRegistration> resourceRegistrations;
+  std::vector<ResourceTemplateRegistration> resourceTemplateRegistrations;
   std::vector<PromptRegistration> promptRegistrations;
   std::optional<lifecycle::session::TasksCapability> tasksCapability;
   bool registrationsSealed = false;
@@ -135,6 +142,13 @@ auto SimpleServer::resource(ResourceDefinition definition, ResourceReadHandler h
 {
   impl_->ensureMutable();
   impl_->resourceRegistrations.push_back(Impl::ResourceRegistration {std::move(definition), std::move(handler)});
+  return *this;
+}
+
+auto SimpleServer::resourceTemplate(ResourceTemplateDefinition definition, ResourceReadHandler handler) -> SimpleServer &
+{
+  impl_->ensureMutable();
+  impl_->resourceTemplateRegistrations.push_back(Impl::ResourceTemplateRegistration {std::move(definition), std::move(handler)});
   return *this;
 }
 
@@ -194,7 +208,7 @@ auto SimpleServer::build() -> std::shared_ptr<Server>
   }
 
   std::optional<lifecycle::session::ResourcesCapability> resourcesCapability;
-  if (!impl_->resourceRegistrations.empty())
+  if (!impl_->resourceRegistrations.empty() || !impl_->resourceTemplateRegistrations.empty())
   {
     resourcesCapability = lifecycle::session::ResourcesCapability {};
   }
@@ -245,6 +259,11 @@ auto SimpleServer::build() -> std::shared_ptr<Server>
   for (const Impl::ResourceRegistration &resourceRegistration : impl_->resourceRegistrations)
   {
     server->registerResource(resourceRegistration.definition, resourceRegistration.handler);
+  }
+
+  for (const Impl::ResourceTemplateRegistration &resourceTemplateRegistration : impl_->resourceTemplateRegistrations)
+  {
+    server->registerResourceTemplate(resourceTemplateRegistration.definition, resourceTemplateRegistration.handler);
   }
 
   for (const Impl::PromptRegistration &promptRegistration : impl_->promptRegistrations)

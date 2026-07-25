@@ -271,7 +271,14 @@ auto main(int /*argc*/, char ** /*argv*/) -> int
       userProfileTemplate.description = "User profile resource with userId template parameter";
       userProfileTemplate.mimeType = "application/json";
 
-      server->registerResourceTemplate(std::move(userProfileTemplate));
+      server->registerResourceTemplate(
+        std::move(userProfileTemplate),
+        [](const mcp::server::ResourceReadContext &) -> std::vector<mcp::server::ResourceContent>
+        {
+          return {
+            mcp::server::ResourceContent::text("resource://cpp-stdio-server/user/default", R"({"userId": "default"})", std::string("application/json")),
+          };
+        });
 
       // Register resource template: system status
       mcp::server::ResourceTemplateDefinition systemStatusTemplate;
@@ -280,7 +287,14 @@ auto main(int /*argc*/, char ** /*argv*/) -> int
       systemStatusTemplate.description = "System status resource with systemId template parameter";
       systemStatusTemplate.mimeType = "application/json";
 
-      server->registerResourceTemplate(std::move(systemStatusTemplate));
+      server->registerResourceTemplate(
+        std::move(systemStatusTemplate),
+        [](const mcp::server::ResourceReadContext &) -> std::vector<mcp::server::ResourceContent>
+        {
+          return {
+            mcp::server::ResourceContent::text("resource://cpp-stdio-server/system/default", R"({"systemId": "default"})", std::string("application/json")),
+          };
+        });
 
       // Register tool to trigger resource updates (for testing notifications)
       mcp::server::ToolDefinition updateTool;

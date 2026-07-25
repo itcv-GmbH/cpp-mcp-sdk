@@ -43,6 +43,7 @@
 #include "mcp/server/completion_result.hpp"
 #include "mcp/server/detail/helpers.hpp"
 #include "mcp/server/detail/list_handler_helpers.hpp"
+#include "mcp/server/detail/uri_template_matcher.hpp"
 #include "mcp/server/list_endpoint.hpp"
 #include "mcp/server/log_level.hpp"
 #include "mcp/server/pagination_window.hpp"
@@ -481,8 +482,13 @@ auto Server::unregisterResource(std::string_view uri) -> bool
   return removed;
 }
 
-auto Server::registerResourceTemplate(ResourceTemplateDefinition definition) -> void
+auto Server::registerResourceTemplate(ResourceTemplateDefinition definition, ResourceReadHandler handler) -> void
 {
+  if (handler == nullptr)
+  {
+    throw std::invalid_argument("Resource template handler must not be null");
+  }
+
   if (definition.uriTemplate.empty())
   {
     throw std::invalid_argument("Resource template URI template must not be empty");
@@ -498,9 +504,9 @@ auto Server::registerResourceTemplate(ResourceTemplateDefinition definition) -> 
     detail::throwIfDuplicateExists(
       resourceTemplates_,
       definition.uriTemplate,
-      [](const ResourceTemplateDefinition &templateDefinition) -> std::string_view { return templateDefinition.uriTemplate; },
+      [](const RegisteredResourceTemplate &registeredTemplate) -> std::string_view { return registeredTemplate.definition.uriTemplate; },
       "Resource template");
-    resourceTemplates_.push_back(std::move(definition));
+    resourceTemplates_.push_back(RegisteredResourceTemplate {std::move(definition), std::move(handler)});
   }
 
   static_cast<void>(notifyResourcesListChanged());
@@ -512,9 +518,10 @@ auto Server::unregisterResourceTemplate(std::string_view uriTemplate) -> bool
 
   {
     const std::scoped_lock lock(resourcesMutex_);
-    const auto templateIter = std::find_if(resourceTemplates_.begin(),
-                                           resourceTemplates_.end(),
-                                           [uriTemplate](const ResourceTemplateDefinition &templateDefinition) -> bool { return templateDefinition.uriTemplate == uriTemplate; });
+    const auto templateIter =
+      std::find_if(resourceTemplates_.begin(),
+                   resourceTemplates_.end(),
+                   [uriTemplate](const RegisteredResourceTemplate &registeredTemplate) -> bool { return registeredTemplate.definition.uriTemplate == uriTemplate; });
     if (templateIter != resourceTemplates_.end())
     {
       resourceTemplates_.erase(templateIter);
@@ -1115,16 +1122,33 @@ auto Server::handleResourcesReadRequest(const jsonrpc::RequestContext &context, 
   const std::string uri = params["uri"].as<std::string>();
 
   ResourceReadHandler handler;
+  std::unordered_map<std::string, std::string> templateVariables;
   {
     const std::scoped_lock lock(resourcesMutex_);
     const auto resourceIter =
       std::find_if(resources_.begin(), resources_.end(), [&uri](const RegisteredResource &registeredResource) -> bool { return registeredResource.definition.uri == uri; });
-    if (resourceIter == resources_.end())
+    if (resourceIter != resources_.end())
     {
-      return detail::makeResourceNotFoundResponse(request.id, uri);
+      handler = resourceIter->handler;
     }
+    else
+    {
+      for (const auto &registeredTemplate : resourceTemplates_)
+      {
+        const auto match = detail::matchUriTemplate(registeredTemplate.definition.uriTemplate, uri);
+        if (match.matched)
+        {
+          handler = registeredTemplate.handler;
+          templateVariables = match.captures;
+          break;
+        }
+      }
 
-    handler = resourceIter->handler;
+      if (handler == nullptr)
+      {
+        return detail::makeResourceNotFoundResponse(request.id, uri);
+      }
+    }
   }
 
   if (handler == nullptr)
@@ -1138,6 +1162,7 @@ auto Server::handleResourcesReadRequest(const jsonrpc::RequestContext &context, 
     ResourceReadContext readContext;
     readContext.requestContext = context;
     readContext.uri = uri;
+    readContext.templateVariables = std::move(templateVariables);
     contents = handler(readContext);
   }
   catch (const std::exception &exception)
@@ -1199,7 +1224,11 @@ auto Server::handleResourceTemplatesListRequest(const jsonrpc::Request &request)
   std::vector<ResourceTemplateDefinition> templates;
   {
     const std::scoped_lock lock(resourcesMutex_);
-    templates = resourceTemplates_;
+    templates.reserve(resourceTemplates_.size());
+    for (const auto &registeredTemplate : resourceTemplates_)
+    {
+      templates.push_back(registeredTemplate.definition);
+    }
   }
 
   const auto window = detail::applyPagination(ListEndpoint::kResourceTemplates, cursor, templates.size(), detail::kResourceTemplatesPageSize, &errorResponse);
@@ -1266,7 +1295,22 @@ auto Server::handleResourcesSubscribeRequest(const jsonrpc::RequestContext &cont
     const std::scoped_lock lock(resourcesMutex_);
     const auto resourceIter =
       std::find_if(resources_.begin(), resources_.end(), [&uri](const RegisteredResource &registeredResource) -> bool { return registeredResource.definition.uri == uri; });
-    if (resourceIter == resources_.end())
+    bool uriFound = resourceIter != resources_.end();
+
+    if (!uriFound)
+    {
+      for (const auto &registeredTemplate : resourceTemplates_)
+      {
+        const auto match = detail::matchUriTemplate(registeredTemplate.definition.uriTemplate, uri);
+        if (match.matched)
+        {
+          uriFound = true;
+          break;
+        }
+      }
+    }
+
+    if (!uriFound)
     {
       return detail::makeResourceNotFoundResponse(request.id, uri);
     }

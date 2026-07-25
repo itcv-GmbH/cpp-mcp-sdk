@@ -246,7 +246,14 @@ auto main(int argc, char **argv) -> int
       templateDefinition.description = "Template for generating item resources";
       templateDefinition.mimeType = "application/json";
 
-      server->registerResourceTemplate(std::move(templateDefinition));
+      server->registerResourceTemplate(
+        std::move(templateDefinition),
+        [](const mcp::server::ResourceReadContext &) -> std::vector<mcp::server::ResourceContent>
+        {
+          return {
+            mcp::server::ResourceContent::text("resource://cpp-server-advanced/item/default", R"({"value": "template-item"})", std::string("application/json")),
+          };
+        });
 
       // Register custom subscribe handler to track subscriptions
       server->registerRequestHandler("resources/subscribe",

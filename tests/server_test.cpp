@@ -146,6 +146,10 @@ static auto makePromptDefinition(std::string name) -> mcp::server::PromptDefinit
   return definition;
 }
 
+static constexpr std::int64_t kResourceTemplateReadRequestId = 200;
+static constexpr std::int64_t kResourceTemplateSubscribeRequestId = 201;
+static constexpr std::int64_t kResourceTemplateSubscribeAfterUnregisterRequestId = 202;
+
 }  // namespace
 
 // NOLINTBEGIN(readability-function-cognitive-complexity)
@@ -1064,7 +1068,13 @@ TEST_CASE("Server resources list/read/templates support pagination and blob enco
 
   for (std::size_t index = 0; index < kResourceTemplatesListPageSize + 5; ++index)
   {
-    server->registerResourceTemplate(makeResourceTemplate("resource://template/{id-" + std::to_string(index) + "}", "template-" + std::to_string(index)));
+    server->registerResourceTemplate(makeResourceTemplate("resource://template/{id-" + std::to_string(index) + "}", "template-" + std::to_string(index)),
+                                     [](const mcp::server::ResourceReadContext &) -> std::vector<mcp::server::ResourceContent>
+                                     {
+                                       return {
+                                         mcp::server::ResourceContent::text("resource://template/default", "template-content", std::string("text/plain")),
+                                       };
+                                     });
   }
 
   completeInitialization(*server);
@@ -1692,6 +1702,233 @@ TEST_CASE("Server returns method not found for unregistered methods", "[server][
 
   const mcp::jsonrpc::Response response = dispatchRequest(*server, request);
   assertErrorCode(response, mcp::JsonRpcErrorCode::kMethodNotFound);
+}
+
+TEST_CASE("Server resources read matches template URI and returns handler content", "[server][resources][template]")
+{
+  mcp::server::ServerConfiguration configuration;
+  configuration.capabilities = mcp::lifecycle::session::ServerCapabilities(
+    std::nullopt, std::nullopt, std::nullopt, mcp::lifecycle::session::ResourcesCapability {}, std::nullopt, std::nullopt, std::nullopt);
+
+  auto server = mcp::server::Server::create(std::move(configuration));
+
+  server->registerResourceTemplate(makeResourceTemplate("resource://tpl/{tenantId}/{entityId}", "tpl-resource"),
+                                   [](const mcp::server::ResourceReadContext &context) -> std::vector<mcp::server::ResourceContent>
+                                   {
+                                     const std::string content = "tenant=" + context.templateVariables.at("tenantId") + ",entity=" + context.templateVariables.at("entityId");
+                                     return {
+                                       mcp::server::ResourceContent::text(context.uri, content, std::string("text/plain")),
+                                     };
+                                   });
+
+  completeInitialization(*server);
+
+  mcp::jsonrpc::Request readRequest;
+  readRequest.id = kResourceTemplateReadRequestId;
+  readRequest.method = "resources/read";
+  readRequest.params = mcp::jsonrpc::JsonValue::object();
+  (*readRequest.params)["uri"] = "resource://tpl/acme/42";
+
+  const mcp::jsonrpc::Response response = dispatchRequest(*server, readRequest);
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(response));
+  const auto &success = std::get<mcp::jsonrpc::SuccessResponse>(response);
+  REQUIRE(success.result["contents"][0]["text"].as<std::string>() == "tenant=acme,entity=42");
+}
+
+TEST_CASE("Server resources read matches second template when first does not match", "[server][resources][template]")
+{
+  mcp::server::ServerConfiguration configuration;
+  configuration.capabilities = mcp::lifecycle::session::ServerCapabilities(
+    std::nullopt, std::nullopt, std::nullopt, mcp::lifecycle::session::ResourcesCapability {}, std::nullopt, std::nullopt, std::nullopt);
+
+  auto server = mcp::server::Server::create(std::move(configuration));
+
+  server->registerResourceTemplate(makeResourceTemplate("resource://alpha/{x}", "alpha"),
+                                   [](const mcp::server::ResourceReadContext &) -> std::vector<mcp::server::ResourceContent>
+                                   {
+                                     return {
+                                       mcp::server::ResourceContent::text("resource://alpha/default", "from-alpha", std::string("text/plain")),
+                                     };
+                                   });
+
+  server->registerResourceTemplate(makeResourceTemplate("resource://beta/{y}", "beta"),
+                                   [](const mcp::server::ResourceReadContext &) -> std::vector<mcp::server::ResourceContent>
+                                   {
+                                     return {
+                                       mcp::server::ResourceContent::text("resource://beta/default", "from-beta", std::string("text/plain")),
+                                     };
+                                   });
+
+  completeInitialization(*server);
+
+  mcp::jsonrpc::Request readRequest;
+  readRequest.id = kResourceTemplateReadRequestId;
+  readRequest.method = "resources/read";
+  readRequest.params = mcp::jsonrpc::JsonValue::object();
+  (*readRequest.params)["uri"] = "resource://beta/99";
+
+  const mcp::jsonrpc::Response response = dispatchRequest(*server, readRequest);
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(response));
+  const auto &success = std::get<mcp::jsonrpc::SuccessResponse>(response);
+  REQUIRE(success.result["contents"][0]["text"].as<std::string>() == "from-beta");
+}
+
+TEST_CASE("Server resources read returns not found when URI matches no template", "[server][resources][template]")
+{
+  mcp::server::ServerConfiguration configuration;
+  configuration.capabilities = mcp::lifecycle::session::ServerCapabilities(
+    std::nullopt, std::nullopt, std::nullopt, mcp::lifecycle::session::ResourcesCapability {}, std::nullopt, std::nullopt, std::nullopt);
+
+  auto server = mcp::server::Server::create(std::move(configuration));
+
+  server->registerResourceTemplate(makeResourceTemplate("resource://tpl/{id}", "tpl"),
+                                   [](const mcp::server::ResourceReadContext &) -> std::vector<mcp::server::ResourceContent>
+                                   {
+                                     return {
+                                       mcp::server::ResourceContent::text("resource://tpl/default", "content", std::string("text/plain")),
+                                     };
+                                   });
+
+  completeInitialization(*server);
+
+  mcp::jsonrpc::Request readRequest;
+  readRequest.id = kResourcesMissingReadRequestId;
+  readRequest.method = "resources/read";
+  readRequest.params = mcp::jsonrpc::JsonValue::object();
+  (*readRequest.params)["uri"] = "resource://other/missing";
+
+  const mcp::jsonrpc::Response response = dispatchRequest(*server, readRequest);
+  assertErrorCode(response, mcp::JsonRpcErrorCode::kResourceNotFound);
+}
+
+TEST_CASE("Server resources read favours exact resource over matching template", "[server][resources][template]")
+{
+  mcp::server::ServerConfiguration configuration;
+  configuration.capabilities = mcp::lifecycle::session::ServerCapabilities(
+    std::nullopt, std::nullopt, std::nullopt, mcp::lifecycle::session::ResourcesCapability {}, std::nullopt, std::nullopt, std::nullopt);
+
+  auto server = mcp::server::Server::create(std::move(configuration));
+
+  server->registerResource(makeResourceDefinition("resource://items/42", "exact-item"),
+                           [](const mcp::server::ResourceReadContext &) -> std::vector<mcp::server::ResourceContent>
+                           {
+                             return {
+                               mcp::server::ResourceContent::text("resource://items/42", "exact-match", std::string("text/plain")),
+                             };
+                           });
+
+  server->registerResourceTemplate(makeResourceTemplate("resource://items/{id}", "tpl-items"),
+                                   [](const mcp::server::ResourceReadContext &) -> std::vector<mcp::server::ResourceContent>
+                                   {
+                                     return {
+                                       mcp::server::ResourceContent::text("resource://items/default", "template-match", std::string("text/plain")),
+                                     };
+                                   });
+
+  completeInitialization(*server);
+
+  mcp::jsonrpc::Request readRequest;
+  readRequest.id = kResourcesReadRequestId;
+  readRequest.method = "resources/read";
+  readRequest.params = mcp::jsonrpc::JsonValue::object();
+  (*readRequest.params)["uri"] = "resource://items/42";
+
+  const mcp::jsonrpc::Response response = dispatchRequest(*server, readRequest);
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(response));
+  const auto &success = std::get<mcp::jsonrpc::SuccessResponse>(response);
+  REQUIRE(success.result["contents"][0]["text"].as<std::string>() == "exact-match");
+}
+
+TEST_CASE("Server unregister resource template removes it from read routing", "[server][resources][template]")
+{
+  mcp::server::ServerConfiguration configuration;
+  configuration.capabilities = mcp::lifecycle::session::ServerCapabilities(
+    std::nullopt, std::nullopt, std::nullopt, mcp::lifecycle::session::ResourcesCapability {}, std::nullopt, std::nullopt, std::nullopt);
+
+  auto server = mcp::server::Server::create(std::move(configuration));
+
+  server->registerResourceTemplate(makeResourceTemplate("resource://tpl/{id}", "tpl"),
+                                   [](const mcp::server::ResourceReadContext &) -> std::vector<mcp::server::ResourceContent>
+                                   {
+                                     return {
+                                       mcp::server::ResourceContent::text("resource://tpl/default", "tpl-content", std::string("text/plain")),
+                                     };
+                                   });
+
+  completeInitialization(*server);
+
+  REQUIRE(server->unregisterResourceTemplate("resource://tpl/{id}"));
+
+  mcp::jsonrpc::Request readRequest;
+  readRequest.id = kResourcesMissingReadRequestId;
+  readRequest.method = "resources/read";
+  readRequest.params = mcp::jsonrpc::JsonValue::object();
+  (*readRequest.params)["uri"] = "resource://tpl/abc";
+
+  const mcp::jsonrpc::Response response = dispatchRequest(*server, readRequest);
+  assertErrorCode(response, mcp::JsonRpcErrorCode::kResourceNotFound);
+}
+
+TEST_CASE("Server subscribe succeeds for URI matching a resource template", "[server][resources][template]")
+{
+  mcp::lifecycle::session::ResourcesCapability resourcesCapability;
+  resourcesCapability.subscribe = true;
+
+  mcp::server::ServerConfiguration configuration;
+  configuration.capabilities = mcp::lifecycle::session::ServerCapabilities(std::nullopt, std::nullopt, std::nullopt, resourcesCapability, std::nullopt, std::nullopt, std::nullopt);
+
+  auto server = mcp::server::Server::create(std::move(configuration));
+
+  server->registerResourceTemplate(makeResourceTemplate("resource://tpl/{itemId}", "tpl"),
+                                   [](const mcp::server::ResourceReadContext &) -> std::vector<mcp::server::ResourceContent>
+                                   {
+                                     return {
+                                       mcp::server::ResourceContent::text("resource://tpl/default", "content", std::string("text/plain")),
+                                     };
+                                   });
+
+  completeInitialization(*server);
+
+  mcp::jsonrpc::Request subscribeRequest;
+  subscribeRequest.id = kResourceTemplateSubscribeRequestId;
+  subscribeRequest.method = "resources/subscribe";
+  subscribeRequest.params = mcp::jsonrpc::JsonValue::object();
+  (*subscribeRequest.params)["uri"] = "resource://tpl/myItem";
+
+  const mcp::jsonrpc::Response response = dispatchRequest(*server, subscribeRequest);
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(response));
+}
+
+TEST_CASE("Server subscribe fails for template URI after template is unregistered", "[server][resources][template]")
+{
+  mcp::lifecycle::session::ResourcesCapability resourcesCapability;
+  resourcesCapability.subscribe = true;
+
+  mcp::server::ServerConfiguration configuration;
+  configuration.capabilities = mcp::lifecycle::session::ServerCapabilities(std::nullopt, std::nullopt, std::nullopt, resourcesCapability, std::nullopt, std::nullopt, std::nullopt);
+
+  auto server = mcp::server::Server::create(std::move(configuration));
+
+  server->registerResourceTemplate(makeResourceTemplate("resource://tpl/{itemId}", "tpl"),
+                                   [](const mcp::server::ResourceReadContext &) -> std::vector<mcp::server::ResourceContent>
+                                   {
+                                     return {
+                                       mcp::server::ResourceContent::text("resource://tpl/default", "content", std::string("text/plain")),
+                                     };
+                                   });
+
+  completeInitialization(*server);
+
+  REQUIRE(server->unregisterResourceTemplate("resource://tpl/{itemId}"));
+
+  mcp::jsonrpc::Request subscribeRequest;
+  subscribeRequest.id = kResourceTemplateSubscribeAfterUnregisterRequestId;
+  subscribeRequest.method = "resources/subscribe";
+  subscribeRequest.params = mcp::jsonrpc::JsonValue::object();
+  (*subscribeRequest.params)["uri"] = "resource://tpl/myItem";
+
+  const mcp::jsonrpc::Response response = dispatchRequest(*server, subscribeRequest);
+  assertErrorCode(response, mcp::JsonRpcErrorCode::kResourceNotFound);
 }
 
 // NOLINTEND(readability-function-cognitive-complexity)

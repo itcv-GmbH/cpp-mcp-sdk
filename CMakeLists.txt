@@ -70,6 +70,7 @@ set(MCP_SDK_SOURCES
     src/security/crypto_random.cpp
     src/server/detail/helpers.cpp
     src/server/detail/list_handler_helpers.cpp
+    src/server/detail/uri_template_matcher.cpp
     src/server/server.cpp
     src/server/simple_server.cpp
     src/server/stdio_runner.cpp

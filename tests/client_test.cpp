@@ -2320,7 +2320,13 @@ TEST_CASE("Client pagination helpers pass and honor cursors for list endpoints",
     mcp::server::ResourceTemplateDefinition templateDefinition;
     templateDefinition.uriTemplate = "resource://cursor-template/{id-" + std::to_string(index) + "}";
     templateDefinition.name = "cursor-template-" + std::to_string(index);
-    server->registerResourceTemplate(std::move(templateDefinition));
+    server->registerResourceTemplate(std::move(templateDefinition),
+                                     [](const mcp::server::ResourceReadContext &) -> std::vector<mcp::server::ResourceContent>
+                                     {
+                                       return {
+                                         mcp::server::ResourceContent::text("resource://cursor-template/default", "cursor-template-content", std::string("text/plain")),
+                                       };
+                                     });
 
     server->registerPrompt(makePromptDefinition("cursor-prompt-" + std::to_string(index)),
                            [](const mcp::server::PromptGetContext &) -> mcp::server::PromptGetResult
@@ -2482,7 +2488,13 @@ TEST_CASE("Client convenience APIs support local in-memory round-trips and pagin
     mcp::server::ResourceTemplateDefinition templateDefinition;
     templateDefinition.uriTemplate = "resource://template/{id-" + std::to_string(index) + "}";
     templateDefinition.name = "template-" + std::to_string(index);
-    server->registerResourceTemplate(std::move(templateDefinition));
+    server->registerResourceTemplate(std::move(templateDefinition),
+                                     [](const mcp::server::ResourceReadContext &) -> std::vector<mcp::server::ResourceContent>
+                                     {
+                                       return {
+                                         mcp::server::ResourceContent::text("resource://template/default", "template-content", std::string("text/plain")),
+                                       };
+                                     });
 
     server->registerPrompt(makePromptDefinition("prompt-" + std::to_string(index)),
                            [](const mcp::server::PromptGetContext &context) -> mcp::server::PromptGetResult
