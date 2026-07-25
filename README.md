@@ -157,7 +157,7 @@ include(FetchContent)
 FetchContent_Declare(
   mcp_sdk
   GIT_REPOSITORY <repository-url>
-  GIT_TAG        v0.1.5  # or specific commit
+  GIT_TAG        v0.1.6  # or specific commit
 )
 
 FetchContent_MakeAvailable(mcp_sdk)
