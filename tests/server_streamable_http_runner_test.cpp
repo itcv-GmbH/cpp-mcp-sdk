@@ -1,9 +1,11 @@
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -596,6 +598,347 @@ TEST_CASE("StreamableHttpServer survives repeated create/terminate cycles withou
 
   mcp_http::ServerResponse freshSse = client.execute(makeRequest(mcp_http::ServerRequestMethod::kGet, "/mcp", std::nullopt, *freshSessionId, "text/event-stream"));
   REQUIRE(freshSse.statusCode == 200);
+
+  runner.stop();
+}
+
+TEST_CASE("StreamableHttpServerRunner evicts idle sessions after idleSessionTimeout", "[server][streamable_http_runner]")
+{
+  // Create runner with very short idle timeout
+  mcp::server::StreamableHttpServerRunnerOptions options;
+  options.transportOptions.http.endpoint.bindAddress = "127.0.0.1";
+  options.transportOptions.http.endpoint.path = "/mcp";
+  options.transportOptions.http.requireSessionId = true;
+  options.idleSessionTimeout = std::chrono::milliseconds(100);
+
+  mcp::server::StreamableHttpServerRunner runner(createMinimalServer, std::move(options));
+  runner.start();
+
+  const std::string baseUrl = "http://127.0.0.1:" + std::to_string(runner.localPort()) + "/mcp";
+
+  mcp_transport::http::HttpClientOptions clientOptions;
+  clientOptions.endpointUrl = baseUrl;
+  mcp_transport::http::HttpClientRuntime client(std::move(clientOptions));
+
+  // Initialize a session
+  mcp_http::ServerResponse initResponse = client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeInitializeRequestJson()));
+  REQUIRE(initResponse.statusCode == 200);
+  const std::optional<std::string> sessionId = mcp_http::getHeader(initResponse.headers, mcp_http::kHeaderMcpSessionId);
+  REQUIRE(sessionId.has_value());
+
+  // Send notifications/initialized
+  mcp_http::ServerResponse notificationResponse = client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeInitializedNotificationJson(), *sessionId));
+  REQUIRE(notificationResponse.statusCode == 202);
+
+  // Post immediately - should succeed
+  mcp_http::ServerResponse immediatePost = client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeServerNotificationJson(), *sessionId));
+  REQUIRE(immediatePost.statusCode == 202);
+
+  // Wait past idle timeout
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+
+  // Post again - this triggers eviction. The notification handler returns false
+  // because the session was removed, resulting in HTTP 400.
+  mcp_http::ServerResponse afterIdle = client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeServerNotificationJson(), *sessionId));
+  REQUIRE(afterIdle.statusCode == 400);
+
+  runner.stop();
+}
+
+TEST_CASE("StreamableHttpServerRunner activity refreshes idle timer", "[server][streamable_http_runner]")
+{
+  // Create runner with moderate idle timeout
+  mcp::server::StreamableHttpServerRunnerOptions options;
+  options.transportOptions.http.endpoint.bindAddress = "127.0.0.1";
+  options.transportOptions.http.endpoint.path = "/mcp";
+  options.transportOptions.http.requireSessionId = true;
+  options.idleSessionTimeout = std::chrono::milliseconds(300);
+
+  mcp::server::StreamableHttpServerRunner runner(createMinimalServer, std::move(options));
+  runner.start();
+
+  const std::string baseUrl = "http://127.0.0.1:" + std::to_string(runner.localPort()) + "/mcp";
+
+  mcp_transport::http::HttpClientOptions clientOptions;
+  clientOptions.endpointUrl = baseUrl;
+  mcp_transport::http::HttpClientRuntime client(std::move(clientOptions));
+
+  // Initialize a session
+  mcp_http::ServerResponse initResponse = client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeInitializeRequestJson()));
+  REQUIRE(initResponse.statusCode == 200);
+  const std::optional<std::string> sessionId = mcp_http::getHeader(initResponse.headers, mcp_http::kHeaderMcpSessionId);
+  REQUIRE(sessionId.has_value());
+
+  // Send notifications/initialized
+  mcp_http::ServerResponse notificationResponse = client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeInitializedNotificationJson(), *sessionId));
+  REQUIRE(notificationResponse.statusCode == 202);
+
+  // Wiggle activity below timeout threshold (every 150ms < 300ms TTL)
+  for (int i = 0; i < 3; ++i)
+  {
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    mcp_http::ServerResponse wiggle = client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeServerNotificationJson(), *sessionId));
+    REQUIRE(wiggle.statusCode == 202);
+  }
+
+  // Session should still be alive
+  mcp_http::ServerResponse finalPost = client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeServerNotificationJson(), *sessionId));
+  REQUIRE(finalPost.statusCode == 202);
+
+  runner.stop();
+}
+
+TEST_CASE("StreamableHttpServerRunner evicts oldest session when maxSessionCount exceeded", "[server][streamable_http_runner]")
+{
+  // Track which session IDs are alive
+  std::atomic<int> factoryCount {0};
+  std::vector<std::string> sessionIds;
+
+  auto countingFactory = [&factoryCount]() -> std::shared_ptr<mcp::server::Server>
+  {
+    factoryCount++;
+    return createMinimalServer();
+  };
+
+  // Create runner with max 2 sessions
+  mcp::server::StreamableHttpServerRunnerOptions options;
+  options.transportOptions.http.endpoint.bindAddress = "127.0.0.1";
+  options.transportOptions.http.endpoint.path = "/mcp";
+  options.transportOptions.http.requireSessionId = true;
+  options.maxSessionCount = 2;
+
+  mcp::server::StreamableHttpServerRunner runner(std::move(countingFactory), std::move(options));
+  runner.start();
+
+  const std::string baseUrl = "http://127.0.0.1:" + std::to_string(runner.localPort()) + "/mcp";
+
+  mcp_transport::http::HttpClientOptions clientOptions;
+  clientOptions.endpointUrl = baseUrl;
+  mcp_transport::http::HttpClientRuntime client(std::move(clientOptions));
+
+  // Create session A
+  {
+    mcp_http::ServerResponse init = client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeInitializeRequestJson()));
+    REQUIRE(init.statusCode == 200);
+    const auto sid = mcp_http::getHeader(init.headers, mcp_http::kHeaderMcpSessionId);
+    REQUIRE(sid.has_value());
+    sessionIds.push_back(*sid);
+    mcp_http::ServerResponse notif = client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeInitializedNotificationJson(), *sid));
+    REQUIRE(notif.statusCode == 202);
+  }
+
+  // Small delay so session A has older activity
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+  // Create session B
+  {
+    mcp_http::ServerResponse init = client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeInitializeRequestJson()));
+    REQUIRE(init.statusCode == 200);
+    const auto sid = mcp_http::getHeader(init.headers, mcp_http::kHeaderMcpSessionId);
+    REQUIRE(sid.has_value());
+    sessionIds.push_back(*sid);
+    mcp_http::ServerResponse notif = client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeInitializedNotificationJson(), *sid));
+    REQUIRE(notif.statusCode == 202);
+  }
+
+  // Small delay
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+  // Create session C - this should evict session A (oldest, LRU)
+  std::string sessionIdC;
+  {
+    mcp_http::ServerResponse init = client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeInitializeRequestJson()));
+    REQUIRE(init.statusCode == 200);
+    const auto sid = mcp_http::getHeader(init.headers, mcp_http::kHeaderMcpSessionId);
+    REQUIRE(sid.has_value());
+    sessionIdC = *sid;
+    mcp_http::ServerResponse notif = client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeInitializedNotificationJson(), *sid));
+    REQUIRE(notif.statusCode == 202);
+  }
+
+  // Factory should have been called 3 times (one per session)
+  REQUIRE(factoryCount == 3);
+
+  // Session A should now be evicted (oldest) - the transport already removed A's
+  // session state during the eviction, so posting yields 404.
+  mcp_http::ServerResponse postA = client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeServerNotificationJson(), sessionIds[0]));
+  REQUIRE(postA.statusCode == 404);
+
+  // Session B and C should still be alive
+  mcp_http::ServerResponse postB = client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeServerNotificationJson(), sessionIds[1]));
+  REQUIRE(postB.statusCode == 202);
+
+  mcp_http::ServerResponse postC = client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeServerNotificationJson(), sessionIdC));
+  REQUIRE(postC.statusCode == 202);
+
+  runner.stop();
+}
+
+TEST_CASE("StreamableHttpServerRunner LRU evicts oldest when at maxSessionCount", "[server][streamable_http_runner]")
+{
+  // Factory tracking
+  std::atomic<int> factoryCount {0};
+  std::vector<std::string> sessionIds;
+
+  auto countingFactory = [&factoryCount]() -> std::shared_ptr<mcp::server::Server>
+  {
+    factoryCount++;
+    return createMinimalServer();
+  };
+
+  // max=1 with no idle timeout - creating a second session evicts the first via LRU
+  mcp::server::StreamableHttpServerRunnerOptions options;
+  options.transportOptions.http.endpoint.bindAddress = "127.0.0.1";
+  options.transportOptions.http.endpoint.path = "/mcp";
+  options.transportOptions.http.requireSessionId = true;
+  options.maxSessionCount = 1;
+
+  mcp::server::StreamableHttpServerRunner runner(std::move(countingFactory), std::move(options));
+  runner.start();
+
+  const std::string baseUrl = "http://127.0.0.1:" + std::to_string(runner.localPort()) + "/mcp";
+
+  mcp_transport::http::HttpClientOptions clientOptions;
+  clientOptions.endpointUrl = baseUrl;
+  mcp_transport::http::HttpClientRuntime client(std::move(clientOptions));
+
+  // Create session A
+  {
+    mcp_http::ServerResponse init = client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeInitializeRequestJson()));
+    REQUIRE(init.statusCode == 200);
+    const auto sid = mcp_http::getHeader(init.headers, mcp_http::kHeaderMcpSessionId);
+    REQUIRE(sid.has_value());
+    sessionIds.push_back(*sid);
+    mcp_http::ServerResponse notif = client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeInitializedNotificationJson(), *sid));
+    REQUIRE(notif.statusCode == 202);
+  }
+
+  REQUIRE(factoryCount == 1);
+
+  // Create session B - this should evict session A via LRU
+  {
+    mcp_http::ServerResponse init = client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeInitializeRequestJson()));
+    REQUIRE(init.statusCode == 200);
+    const auto sid = mcp_http::getHeader(init.headers, mcp_http::kHeaderMcpSessionId);
+    REQUIRE(sid.has_value());
+    sessionIds.push_back(*sid);
+  }
+
+  // Two sessions were created (A and B)
+  REQUIRE(factoryCount == 2);
+
+  // Session A should be evicted (oldest) - the transport already removed A's
+  // session state during the eviction, so posting yields 404.
+  mcp_http::ServerResponse postA = client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeServerNotificationJson(), sessionIds[0]));
+  REQUIRE(postA.statusCode == 404);
+
+  // Session B should still be alive (no idle timeout set)
+  mcp_http::ServerResponse postB = client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeServerNotificationJson(), sessionIds[1]));
+  REQUIRE(postB.statusCode == 202);
+
+  runner.stop();
+}
+
+TEST_CASE("StreamableHttpServerRunner default options preserve existing behavior", "[server][streamable_http_runner]")
+{
+  // Track factory invocations
+  std::atomic<int> factoryCount {0};
+
+  auto countingFactory = [&factoryCount]() -> std::shared_ptr<mcp::server::Server>
+  {
+    factoryCount++;
+    return createMinimalServer();
+  };
+
+  // Create runner with requireSessionId=true but NO idle/max options (default)
+  mcp::server::StreamableHttpServerRunnerOptions options;
+  options.transportOptions.http.endpoint.bindAddress = "127.0.0.1";
+  options.transportOptions.http.endpoint.path = "/mcp";
+  options.transportOptions.http.requireSessionId = true;
+
+  mcp::server::StreamableHttpServerRunner runner(std::move(countingFactory), std::move(options));
+  runner.start();
+
+  const std::string baseUrl = "http://127.0.0.1:" + std::to_string(runner.localPort()) + "/mcp";
+
+  mcp_transport::http::HttpClientOptions clientOptions;
+  clientOptions.endpointUrl = baseUrl;
+  mcp_transport::http::HttpClientRuntime client(std::move(clientOptions));
+
+  // Initialize and use a session without DELETE - should survive indefinitely
+  mcp_http::ServerResponse init = client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeInitializeRequestJson()));
+  REQUIRE(init.statusCode == 200);
+  const auto sessionId = mcp_http::getHeader(init.headers, mcp_http::kHeaderMcpSessionId);
+  REQUIRE(sessionId.has_value());
+  mcp_http::ServerResponse notif = client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeInitializedNotificationJson(), *sessionId));
+  REQUIRE(notif.statusCode == 202);
+
+  // Session should survive without explicit DELETE
+  mcp_http::ServerResponse post1 = client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeServerNotificationJson(), *sessionId));
+  REQUIRE(post1.statusCode == 202);
+
+  mcp_http::ServerResponse post2 = client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeServerNotificationJson(), *sessionId));
+  REQUIRE(post2.statusCode == 202);
+
+  REQUIRE(factoryCount == 1);
+
+  runner.stop();
+}
+
+TEST_CASE("StreamableHttpServerRunner cleans transport state on idle eviction", "[server][streamable_http_runner]")
+{
+  mcp::server::StreamableHttpServerRunnerOptions options;
+  options.transportOptions.http.endpoint.bindAddress = "127.0.0.1";
+  options.transportOptions.http.endpoint.path = "/mcp";
+  options.transportOptions.http.requireSessionId = true;
+  options.idleSessionTimeout = std::chrono::milliseconds(100);
+
+  mcp::server::StreamableHttpServerRunner runner(createMinimalServer, std::move(options));
+  runner.start();
+
+  const std::string baseUrl = "http://127.0.0.1:" + std::to_string(runner.localPort()) + "/mcp";
+
+  mcp_transport::http::HttpClientOptions clientOptions;
+  clientOptions.endpointUrl = baseUrl;
+  mcp_transport::http::HttpClientRuntime client(std::move(clientOptions));
+
+  // Create session and open an SSE stream
+  mcp_http::ServerResponse init = client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeInitializeRequestJson()));
+  REQUIRE(init.statusCode == 200);
+  const auto sessionId = mcp_http::getHeader(init.headers, mcp_http::kHeaderMcpSessionId);
+  REQUIRE(sessionId.has_value());
+  mcp_http::ServerResponse notif = client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeInitializedNotificationJson(), *sessionId));
+  REQUIRE(notif.statusCode == 202);
+
+  // Open SSE stream
+  mcp_http::ServerResponse sseResponse = client.execute(makeRequest(mcp_http::ServerRequestMethod::kGet, "/mcp", std::nullopt, *sessionId, "text/event-stream"));
+  REQUIRE(sseResponse.statusCode == 200);
+
+  // Extract stream ID from first event
+  const auto events = mcp::http::sse::parseEvents(sseResponse.body);
+  REQUIRE_FALSE(events.empty());
+  std::optional<std::string> lastEventId;
+  for (const auto &event : events)
+  {
+    if (event.id.has_value() && !event.id->empty())
+    {
+      lastEventId = event.id;
+      break;
+    }
+  }
+  REQUIRE(lastEventId.has_value());
+
+  // Wait past idle timeout
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+
+  // Trigger eviction by making a POST - session should be gone.
+  // The notification handler returns false, resulting in HTTP 400.
+  mcp_http::ServerResponse postAfterIdle = client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeServerNotificationJson(), *sessionId));
+  REQUIRE(postAfterIdle.statusCode == 400);
+
+  // Verify transport state is also cleaned: GET with old sessionId should be 404
+  mcp_http::ServerResponse getAfterEviction = client.execute(makeRequest(mcp_http::ServerRequestMethod::kGet, "/mcp", std::nullopt, *sessionId, "text/event-stream", *lastEventId));
+  REQUIRE(getAfterEviction.statusCode == 404);
 
   runner.stop();
 }

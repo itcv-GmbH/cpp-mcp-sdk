@@ -1,15 +1,18 @@
 #include <algorithm>  // NOLINT(misc-include-cleaner)
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <exception>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <variant>
+#include <vector>
 
 #include "mcp/server/streamable_http_runner.hpp"
 
@@ -59,6 +62,12 @@ struct StreamableHttpServerRunner::Impl
   {
   }
 
+  struct SessionEntry
+  {
+    std::shared_ptr<Server> server;
+    std::chrono::steady_clock::time_point lastActivity;
+  };
+
   ServerFactory serverFactory;
   StreamableHttpServerRunnerOptions options;
   transport::http::StreamableHttpServer streamableServer;
@@ -66,63 +75,38 @@ struct StreamableHttpServerRunner::Impl
   std::atomic<bool> running {false};
 
   // Per-session server instances (used when requireSessionId == true)
-  std::map<std::string, std::shared_ptr<Server>> sessionServers;
+  std::map<std::string, SessionEntry> sessionServers;
 
   // Single server instance (used when requireSessionId == false)
   std::shared_ptr<Server> singleServer;
 
-  // Fixed key for single-server mode
-  static constexpr std::string_view kSingleServerKey = "_single_server_";
-
-  auto getOrCreateServer(const std::optional<std::string> &sessionId) -> std::shared_ptr<Server>
-  {
-    const bool requireSessionId = options.transportOptions.http.requireSessionId;
-
-    if (requireSessionId)
-    {
-      if (!sessionId.has_value())
-      {
-        throw std::runtime_error("Session ID is required but not provided");
-      }
-
-      // Look up existing server for this session
-      const auto it = sessionServers.find(*sessionId);
-      if (it != sessionServers.end())
-      {
-        return it->second;
-      }
-
-      // Create new server for this session
-      std::shared_ptr<Server> newServer = serverFactory();
-      sessionServers[*sessionId] = newServer;
-      return newServer;
-    }
-    // NOLINTNEXTLINE(llvm-else-after-return,readability-else-after-return)
-    else
-    {
-      // Use single server instance
-      if (!singleServer)
-      {
-        singleServer = serverFactory();
-      }
-      return singleServer;
-    }
-  }
+  mutable std::mutex sessionMutex;
 
   auto removeServer(const std::string &sessionId) -> void
   {
-    const auto it = sessionServers.find(sessionId);
-    if (it != sessionServers.end())
+    std::shared_ptr<Server> serverToStop;
+
+    {
+      const std::scoped_lock lock(sessionMutex);
+      const auto it = sessionServers.find(sessionId);
+      if (it != sessionServers.end())
+      {
+        serverToStop = it->second.server;
+        sessionServers.erase(it);
+      }
+    }
+
+    // Stop server outside the lock
+    if (serverToStop)
     {
       try
       {
-        it->second->stop();
+        serverToStop->stop();
       }
       catch (...)
       {
         ::detail::suppressException();
       }
-      sessionServers.erase(it);
     }
   }
 
@@ -136,38 +120,135 @@ struct StreamableHttpServerRunner::Impl
 
   auto stopAllServers() -> void
   {
-    // Stop all per-session servers
-    for (auto &pair : sessionServers)
+    std::vector<std::shared_ptr<Server>> serversToStop;
+    std::shared_ptr<Server> singleServerToStop;
+
+    {
+      const std::scoped_lock lock(sessionMutex);
+
+      // Collect all per-session servers
+      for (auto &pair : sessionServers)
+      {
+        serversToStop.push_back(pair.second.server);
+      }
+      sessionServers.clear();
+
+      // Collect single server
+      singleServerToStop = singleServer;
+      singleServer.reset();
+    }
+
+    // Stop all per-session servers outside lock
+    for (auto &server : serversToStop)
     {
       try
       {
-        pair.second->stop();
+        server->stop();
       }
       catch (...)
       {
         ::detail::suppressException();
       }
     }
-    sessionServers.clear();
 
-    // Stop single server if exists
-    if (singleServer)
+    // Stop single server outside lock
+    if (singleServerToStop)
     {
       try
       {
-        singleServer->stop();
+        singleServerToStop->stop();
       }
       catch (...)
       {
         ::detail::suppressException();
       }
-      singleServer.reset();
+    }
+  }
+
+  auto evictStaleSessions() -> void
+  {
+    const bool hasIdleTimeout = options.idleSessionTimeout.has_value();
+    const bool hasMaxCount = options.maxSessionCount.has_value();
+
+    if (!hasIdleTimeout && !hasMaxCount)
+    {
+      return;
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    std::vector<std::pair<std::string, std::shared_ptr<Server>>> evictedServers;
+
+    {
+      const std::scoped_lock lock(sessionMutex);
+
+      // Phase 1: Collect idle-expired sessions
+      if (hasIdleTimeout)
+      {
+        for (auto it = sessionServers.begin(); it != sessionServers.end();)
+        {
+          const auto idleDuration = now - it->second.lastActivity;
+          if (idleDuration >= *options.idleSessionTimeout)
+          {
+            evictedServers.emplace_back(it->first, it->second.server);
+            it = sessionServers.erase(it);
+          }
+          else
+          {
+            ++it;
+          }
+        }
+      }
+
+      // Phase 2: If still over maxSessionCount, evict LRU excess
+      if (hasMaxCount && sessionServers.size() > *options.maxSessionCount)
+      {
+        const std::size_t excess = sessionServers.size() - *options.maxSessionCount;
+
+        // Sort by lastActivity ascending (oldest first)
+        std::vector<std::pair<std::string, std::chrono::steady_clock::time_point>> sorted;
+        sorted.reserve(sessionServers.size());
+        for (const auto &[sessionId, entry] : sessionServers)
+        {
+          sorted.emplace_back(sessionId, entry.lastActivity);
+        }
+
+        std::sort(sorted.begin(), sorted.end(), [](const auto &a, const auto &b) -> bool { return a.second < b.second; });
+
+        for (std::size_t i = 0; i < excess && i < sorted.size(); ++i)
+        {
+          const auto mapIt = sessionServers.find(sorted[i].first);
+          if (mapIt != sessionServers.end())
+          {
+            evictedServers.emplace_back(mapIt->first, mapIt->second.server);
+            sessionServers.erase(mapIt);
+          }
+        }
+      }
+    }  // release sessionMutex
+
+    // Stop evicted servers and clean up transport state outside the lock
+    for (const auto &[sessionId, server] : evictedServers)
+    {
+      try
+      {
+        server->stop();
+      }
+      catch (...)
+      {
+        ::detail::suppressException();
+      }
+
+      streamableServer.removeSession(sessionId);
     }
   }
 
   // NOLINTNEXTLINE(readability-function-cognitive-complexity)
   auto handleRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> transport::http::StreamableRequestResult
   {
+    // Opportunistic eviction of stale sessions before processing
+    evictStaleSessions();
+
+    const auto now = std::chrono::steady_clock::now();
     transport::http::StreamableRequestResult result;
 
     const bool requireSessionId = options.transportOptions.http.requireSessionId;
@@ -195,6 +276,7 @@ struct StreamableHttpServerRunner::Impl
         {
           return false;
         }
+        const std::scoped_lock lock(sessionMutex);
         const auto it = sessionServers.find(*routingSessionId);
         return it == sessionServers.end();
       }();
@@ -225,6 +307,18 @@ struct StreamableHttpServerRunner::Impl
           // Create new server for this session but do NOT insert into sessionServers yet
           // This ensures transactional creation - only commit to map after initialize succeeds
           server = serverFactory();
+
+          // Check max session count before proceeding
+          if (options.maxSessionCount.has_value())
+          {
+            evictStaleSessions();
+            const std::scoped_lock lock(sessionMutex);
+            if (sessionServers.size() > *options.maxSessionCount)
+            {
+              result.response = jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "Maximum session count reached"), request.id);
+              return result;
+            }
+          }
 
           // Set up outbound message sender
           server->setOutboundMessageSender(
@@ -278,24 +372,32 @@ struct StreamableHttpServerRunner::Impl
           }
 
           // SUCCESS: Now commit the server to sessionServers
-          sessionServers[*routingSessionId] = server;
+          {
+            const std::scoped_lock lock(sessionMutex);
+            sessionServers[*routingSessionId] = SessionEntry {server, std::chrono::steady_clock::now()};
+          }
           return result;
         }
         // NOLINTNEXTLINE(llvm-else-after-return,readability-else-after-return)
         else
         {
           // Existing session - get the server
-          const auto it = sessionServers.find(*routingSessionId);
-          if (it == sessionServers.end())
+          std::shared_ptr<Server> existingServer;
           {
-            // Should not happen, but just in case
-            result.response = jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "Session not found"), request.id);
-            return result;
+            const std::scoped_lock lock(sessionMutex);
+            const auto it = sessionServers.find(*routingSessionId);
+            if (it == sessionServers.end())
+            {
+              // Should not happen, but just in case
+              result.response = jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "Session not found"), request.id);
+              return result;
+            }
+            it->second.lastActivity = now;
+            existingServer = it->second.server;
           }
-          server = it->second;
 
           // Handle the request for existing session
-          result.response = server->handleRequest(context, request).get();
+          result.response = existingServer->handleRequest(context, request).get();
           return result;
         }
       }
@@ -326,7 +428,6 @@ struct StreamableHttpServerRunner::Impl
             });
 
           singleServer->start();
-          singleServerStarted = true;
         }
 
         server = singleServer;
@@ -346,6 +447,8 @@ struct StreamableHttpServerRunner::Impl
 
   auto handleNotification(const jsonrpc::RequestContext &context, const jsonrpc::Notification &notification) -> bool
   {
+    evictStaleSessions();
+
     const bool requireSessionId = options.transportOptions.http.requireSessionId;
 
     std::optional<std::string> routingSessionId;
@@ -369,12 +472,16 @@ struct StreamableHttpServerRunner::Impl
         {
           return false;
         }
-        const auto it = sessionServers.find(*routingSessionId);
-        if (it == sessionServers.end())
         {
-          return false;
+          const std::scoped_lock lock(sessionMutex);
+          const auto it = sessionServers.find(*routingSessionId);
+          if (it == sessionServers.end())
+          {
+            return false;
+          }
+          it->second.lastActivity = std::chrono::steady_clock::now();
+          server = it->second.server;
         }
-        server = it->second;
       }
       else
       {
@@ -398,6 +505,8 @@ struct StreamableHttpServerRunner::Impl
 
   auto handleResponse(const jsonrpc::RequestContext &context, const jsonrpc::Response &response) -> bool
   {
+    evictStaleSessions();
+
     const bool requireSessionId = options.transportOptions.http.requireSessionId;
 
     std::optional<std::string> routingSessionId;
@@ -421,12 +530,16 @@ struct StreamableHttpServerRunner::Impl
         {
           return false;
         }
-        const auto it = sessionServers.find(*routingSessionId);
-        if (it == sessionServers.end())
         {
-          return false;
+          const std::scoped_lock lock(sessionMutex);
+          const auto it = sessionServers.find(*routingSessionId);
+          if (it == sessionServers.end())
+          {
+            return false;
+          }
+          it->second.lastActivity = std::chrono::steady_clock::now();
+          server = it->second.server;
         }
-        server = it->second;
       }
       else
       {
@@ -446,8 +559,6 @@ struct StreamableHttpServerRunner::Impl
       return false;
     }
   }
-
-  bool singleServerStarted = false;
 };
 
 StreamableHttpServerRunner::StreamableHttpServerRunner(ServerFactory serverFactory)
@@ -495,6 +606,9 @@ auto StreamableHttpServerRunner::start() -> void
     [this](const transport::http::ServerRequest &request) -> transport::http::ServerResponse
     {
       const auto response = impl_->streamableServer.handleRequest(request);
+
+      // Opportunistic eviction on each HTTP request
+      impl_->evictStaleSessions();
 
       // Handle session cleanup on HTTP DELETE
       if (request.method == transport::http::ServerRequestMethod::kDelete)

@@ -818,6 +818,14 @@ struct StreamableHttpServer::Impl
     streamOrder.erase(std::remove_if(streamOrder.begin(), streamOrder.end(), [&](const std::string &id) -> bool { return streamIdsToRemove.count(id) > 0; }), streamOrder.end());
   }
 
+  auto removeSession(const std::string &sessionId) -> void
+  {
+    pendingMessagesBySession.erase(sessionId);
+    legacyEventsBySession.erase(sessionId);
+    eraseStreamsForSession(sessionId);
+    sessions.erase(sessionId);
+  }
+
   [[nodiscard]] auto isStreamExpired(const StreamState &stream) const -> bool
   {
     if (options.http.limits.maxSseStreamDuration.count() <= 0)
@@ -1585,10 +1593,7 @@ struct StreamableHttpServer::Impl
       return statusResponse(kStatusNotFound);
     }
 
-    pendingMessagesBySession.erase(*validation.sessionId);
-    legacyEventsBySession.erase(*validation.sessionId);
-    eraseStreamsForSession(*validation.sessionId);
-    sessions.erase(session);
+    removeSession(*validation.sessionId);
     return statusResponse(kStatusNoContent);
   }
 
@@ -1738,6 +1743,16 @@ auto StreamableHttpServer::enqueueServerMessage(const jsonrpc::Message &message,
 {
   const std::scoped_lock lock(impl_->mutex);
   return impl_->enqueueServerMessage(message, sessionId);
+}
+
+auto StreamableHttpServer::removeSession(std::string_view sessionId) -> void
+{
+  const std::scoped_lock lock(impl_->mutex);
+  const std::string sessionIdStr(sessionId);
+  impl_->pendingMessagesBySession.erase(sessionIdStr);
+  impl_->legacyEventsBySession.erase(sessionIdStr);
+  impl_->eraseStreamsForSession(sessionIdStr);
+  impl_->sessions.erase(sessionIdStr);
 }
 
 }  // namespace mcp::transport::http

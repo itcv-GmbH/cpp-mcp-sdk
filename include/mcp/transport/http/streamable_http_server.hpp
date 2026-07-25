@@ -47,6 +47,10 @@ public:
   [[nodiscard]] auto handleRequest(const ServerRequest &request) -> ServerResponse;
   [[nodiscard]] auto enqueueServerMessage(const jsonrpc::Message &message, const std::optional<std::string> &sessionId = std::nullopt) -> bool;
 
+  /// Remove a session and all associated streams, pending messages,
+  /// and legacy event buffers from the transport layer.
+  auto removeSession(std::string_view sessionId) -> void;
+
 private:
   struct Impl;
   std::unique_ptr<Impl> impl_;
