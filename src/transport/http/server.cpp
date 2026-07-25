@@ -15,6 +15,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -798,6 +799,25 @@ struct StreamableHttpServer::Impl
     return session->second;
   }
 
+  auto eraseStreamsForSession(const std::string &sessionId) -> void
+  {
+    std::unordered_set<std::string> streamIdsToRemove;
+    for (auto it = streams.begin(); it != streams.end();)
+    {
+      if (it->second.sessionId == sessionId)
+      {
+        streamIdsToRemove.insert(it->first);
+        it = streams.erase(it);
+      }
+      else
+      {
+        ++it;
+      }
+    }
+
+    streamOrder.erase(std::remove_if(streamOrder.begin(), streamOrder.end(), [&](const std::string &id) -> bool { return streamIdsToRemove.count(id) > 0; }), streamOrder.end());
+  }
+
   [[nodiscard]] auto isStreamExpired(const StreamState &stream) const -> bool
   {
     if (options.http.limits.maxSseStreamDuration.count() <= 0)
@@ -994,6 +1014,8 @@ struct StreamableHttpServer::Impl
 
     // NOLINTNEXTLINE(misc-const-correctness)
     StreamState *postFallback = nullptr;
+    std::vector<std::string> terminatedStreams;
+    terminatedStreams.reserve(streamOrder.size());
     for (const std::string &streamId : streamOrder)
     {
       auto streamIt = streams.find(streamId);
@@ -1010,6 +1032,7 @@ struct StreamableHttpServer::Impl
 
       if (stream.terminated)
       {
+        terminatedStreams.push_back(streamId);
         continue;
       }
 
@@ -1038,6 +1061,17 @@ struct StreamableHttpServer::Impl
         postFallback = &stream;
       }
     }
+
+    // Opportunistic compaction: reclaim terminated stream records
+    for (const auto &id : terminatedStreams)
+    {
+      streams.erase(id);
+    }
+    streamOrder.erase(
+      std::remove_if(streamOrder.begin(),
+                     streamOrder.end(),
+                     [&terminatedStreams](const std::string &id) -> bool { return std::find(terminatedStreams.begin(), terminatedStreams.end(), id) != terminatedStreams.end(); }),
+      streamOrder.end());
 
     if (!routeToPostStream)
     {
@@ -1492,7 +1526,8 @@ struct StreamableHttpServer::Impl
     StreamState &stream = streamIt->second;
     if (isStreamExpired(stream))
     {
-      stream.terminated = true;
+      streams.erase(streamIt);
+      streamOrder.erase(std::remove(streamOrder.begin(), streamOrder.end(), eventCursor->streamId), streamOrder.end());
       return statusResponse(kStatusNotFound);
     }
 
@@ -1550,18 +1585,10 @@ struct StreamableHttpServer::Impl
       return statusResponse(kStatusNotFound);
     }
 
-    session->second.state = SessionLookupState::kTerminated;
-
-    for (auto &entry : streams)
-    {
-      if (entry.second.sessionId == validation.sessionId)
-      {
-        entry.second.terminated = true;
-      }
-    }
-
     pendingMessagesBySession.erase(*validation.sessionId);
     legacyEventsBySession.erase(*validation.sessionId);
+    eraseStreamsForSession(*validation.sessionId);
+    sessions.erase(session);
     return statusResponse(kStatusNoContent);
   }
 

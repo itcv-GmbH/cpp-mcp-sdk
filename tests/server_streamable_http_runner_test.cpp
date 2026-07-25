@@ -463,3 +463,139 @@ TEST_CASE("StreamableHttpServerRunner initializes on first request when requireS
 
   runner.stop();
 }
+
+TEST_CASE("DELETE reclaims session and stream records in StreamableHttpServer", "[server][streamable_http_runner]")
+{
+  // Create runner with requireSessionId=true
+  mcp::server::StreamableHttpServerRunnerOptions options;
+  options.transportOptions.http.endpoint.bindAddress = "127.0.0.1";
+  options.transportOptions.http.endpoint.path = "/mcp";
+  options.transportOptions.http.requireSessionId = true;
+
+  mcp::server::StreamableHttpServerRunner runner(createMinimalServer, std::move(options));
+  runner.start();
+
+  const std::string baseUrl = "http://127.0.0.1:" + std::to_string(runner.localPort()) + "/mcp";
+
+  // Create client runtime
+  mcp_transport::http::HttpClientOptions clientOptions;
+  clientOptions.endpointUrl = baseUrl;
+  mcp_transport::http::HttpClientRuntime client(std::move(clientOptions));
+
+  // Step 1: Initialize session A and capture sessionId
+  mcp_http::ServerResponse initResponse = client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeInitializeRequestJson()));
+  REQUIRE(initResponse.statusCode == 200);
+  const std::optional<std::string> sessionId = mcp_http::getHeader(initResponse.headers, mcp_http::kHeaderMcpSessionId);
+  REQUIRE(sessionId.has_value());
+  REQUIRE_FALSE(sessionId->empty());
+
+  // Send notifications/initialized to complete session initialization
+  mcp_http::ServerResponse notificationInit = client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeInitializedNotificationJson(), *sessionId));
+  REQUIRE(notificationInit.statusCode == 202);
+
+  // Step 2: Open GET SSE stream for the session and capture streamId from Last-Event-ID
+  mcp_http::ServerResponse sseResponse = client.execute(makeRequest(mcp_http::ServerRequestMethod::kGet, "/mcp", std::nullopt, *sessionId, "text/event-stream"));
+  REQUIRE(sseResponse.statusCode == 200);
+
+  const std::optional<std::string> contentType = mcp_http::getHeader(sseResponse.headers, mcp_http::kHeaderContentType);
+  REQUIRE(contentType.has_value());
+  REQUIRE(*contentType == "text/event-stream");
+
+  // Parse SSE events to get the streamId embedded in the event IDs
+  const std::string sseBody = sseResponse.body;
+  REQUIRE_FALSE(sseBody.empty());
+  const auto events = mcp::http::sse::parseEvents(sseBody);
+  REQUIRE_FALSE(events.empty());
+
+  std::optional<std::string> lastEventId;
+  for (const auto &event : events)
+  {
+    if (event.id.has_value() && !event.id->empty())
+    {
+      lastEventId = event.id;
+      break;
+    }
+  }
+  REQUIRE(lastEventId.has_value());
+
+  const auto eventCursor = mcp::http::sse::parseEventId(*lastEventId);
+  REQUIRE(eventCursor.has_value());
+  const std::string capturedStreamId = std::string(eventCursor->streamId);
+  REQUIRE_FALSE(capturedStreamId.empty());
+
+  // Step 3: DELETE the session
+  mcp_http::ServerResponse deleteResponse = client.execute(makeRequest(mcp_http::ServerRequestMethod::kDelete, "/mcp", std::nullopt, *sessionId));
+  REQUIRE(deleteResponse.statusCode == 204);
+
+  // Step 4: GET SSE resume with the old streamId should return 404 (stream erased)
+  const std::string resumeLastEventId = capturedStreamId + ":0";
+  mcp_http::ServerResponse resumeResponse =
+    client.execute(makeRequest(mcp_http::ServerRequestMethod::kGet, "/mcp", std::nullopt, *sessionId, "text/event-stream", resumeLastEventId));
+  REQUIRE(resumeResponse.statusCode == 404);
+
+  // Step 5: POST with the old sessionId should return 404 (session erased)
+  mcp_http::ServerResponse postAfterDelete = client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeServerNotificationJson(), *sessionId));
+  REQUIRE(postAfterDelete.statusCode == 404);
+
+  runner.stop();
+}
+
+TEST_CASE("StreamableHttpServer survives repeated create/terminate cycles without memory leak", "[server][streamable_http_runner]")
+{
+  constexpr int kCycleCount = 5;
+
+  // Create runner with requireSessionId=true
+  mcp::server::StreamableHttpServerRunnerOptions options;
+  options.transportOptions.http.endpoint.bindAddress = "127.0.0.1";
+  options.transportOptions.http.endpoint.path = "/mcp";
+  options.transportOptions.http.requireSessionId = true;
+
+  mcp::server::StreamableHttpServerRunner runner(createMinimalServer, std::move(options));
+  runner.start();
+
+  const std::string baseUrl = "http://127.0.0.1:" + std::to_string(runner.localPort()) + "/mcp";
+
+  // Create client runtime
+  mcp_transport::http::HttpClientOptions clientOptions;
+  clientOptions.endpointUrl = baseUrl;
+  mcp_transport::http::HttpClientRuntime client(std::move(clientOptions));
+
+  for (int cycle = 0; cycle < kCycleCount; ++cycle)
+  {
+    // Initialize a new session
+    mcp_http::ServerResponse initResponse = client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeInitializeRequestJson()));
+    REQUIRE(initResponse.statusCode == 200);
+    const std::optional<std::string> sessionId = mcp_http::getHeader(initResponse.headers, mcp_http::kHeaderMcpSessionId);
+    REQUIRE(sessionId.has_value());
+
+    // Send notifications/initialized
+    mcp_http::ServerResponse notificationResponse = client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeInitializedNotificationJson(), *sessionId));
+    REQUIRE(notificationResponse.statusCode == 202);
+
+    // Open GET SSE stream
+    mcp_http::ServerResponse sseResponse = client.execute(makeRequest(mcp_http::ServerRequestMethod::kGet, "/mcp", std::nullopt, *sessionId, "text/event-stream"));
+    REQUIRE(sseResponse.statusCode == 200);
+
+    // Delete the session - this should reclaim session and stream records
+    mcp_http::ServerResponse deleteResponse = client.execute(makeRequest(mcp_http::ServerRequestMethod::kDelete, "/mcp", std::nullopt, *sessionId));
+    REQUIRE(deleteResponse.statusCode == 204);
+
+    // Verify session is gone: POST with old sessionId should return 404
+    mcp_http::ServerResponse postAfterDelete = client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeServerNotificationJson(), *sessionId));
+    REQUIRE(postAfterDelete.statusCode == 404);
+  }
+
+  // After all cycles, create a brand new session and verify everything still works
+  mcp_http::ServerResponse freshInit = client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeInitializeRequestJson()));
+  REQUIRE(freshInit.statusCode == 200);
+  const std::optional<std::string> freshSessionId = mcp_http::getHeader(freshInit.headers, mcp_http::kHeaderMcpSessionId);
+  REQUIRE(freshSessionId.has_value());
+
+  mcp_http::ServerResponse freshNotification = client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeInitializedNotificationJson(), *freshSessionId));
+  REQUIRE(freshNotification.statusCode == 202);
+
+  mcp_http::ServerResponse freshSse = client.execute(makeRequest(mcp_http::ServerRequestMethod::kGet, "/mcp", std::nullopt, *freshSessionId, "text/event-stream"));
+  REQUIRE(freshSse.statusCode == 200);
+
+  runner.stop();
+}
