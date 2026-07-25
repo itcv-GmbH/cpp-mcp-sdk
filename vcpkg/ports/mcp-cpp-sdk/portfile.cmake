@@ -35,5 +35,4 @@ file(REMOVE_RECURSE "${CURRENT_PACKAGES_DIR}/debug/share")
 
 file(WRITE "${CURRENT_PACKAGES_DIR}/share/${PORT}/copyright"
 "mcp-cpp-sdk\n\n"
-"SPDX-License-Identifier: MIT\n\n"
 "Local overlay port for mcp-cpp-sdk development verification.\n")

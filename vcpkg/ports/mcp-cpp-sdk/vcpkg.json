@@ -3,7 +3,6 @@
   "name": "mcp-cpp-sdk",
   "version-string": "0.1.5",
   "description": "Model Context Protocol SDK for C++",
-  "license": "GPL-3.0-or-later",
   "dependencies": [
     "boost-asio",
     "boost-beast",

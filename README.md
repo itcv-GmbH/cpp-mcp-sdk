@@ -1,7 +1,5 @@
 # MCP C++ SDK
 
-[![Build Status](https://img.shields.io/github/actions/workflow/status/itcv-GmbH/cpp-mcp-sdk/ci.yml?branch=main&label=CI%20%7C%20Linux%20%E2%80%A2%20macOS%20%E2%80%A2%20Windows&logo=github)](https://github.com/itcv-GmbH/cpp-mcp-sdk/actions/workflows/ci.yml)
-[![License: Dual](https://img.shields.io/badge/License-GPL--3.0--or--later%20%7C%20Commercial-blue.svg)](LICENSE)
 [![C++17](https://img.shields.io/badge/C%2B%2B-17-blue.svg?logo=cplusplus)](https://isocpp.org/)
 [![MCP Spec](https://img.shields.io/badge/MCP-2025--11--25-green.svg)](https://modelcontextprotocol.io/)
 
@@ -44,7 +42,7 @@
 
 ```bash
 # Clone the repository
-git clone https://github.com/itcv-GmbH/cpp-mcp-sdk.git
+git clone <repository-url>
 cd cpp-mcp-sdk
 
 # Configure (macOS/Linux)
@@ -158,7 +156,7 @@ include(FetchContent)
 
 FetchContent_Declare(
   mcp_sdk
-  GIT_REPOSITORY https://github.com/itcv-GmbH/cpp-mcp-sdk.git
+  GIT_REPOSITORY <repository-url>
   GIT_TAG        v0.1.5  # or specific commit
 )
 
@@ -283,19 +281,6 @@ cmake --build build/vcpkg-unix-release --target clang-format-check
 # Run all codebase checks
 python3 tools/checks/run_checks.py
 ```
-
-## License
-
-This project is **dual-licensed**:
-
-| Option | Terms |
-|--------|--------|
-| **Open source** | [GNU GPL v3.0 or later](LICENSE.GPL-3.0) |
-| **Commercial** | Separate commercial licence granted by **ORDIS Co., Ltd.** — enquiries administered by **itcv GmbH** under authority from ORDIS: [info@itcv-software.com](mailto:info@itcv-software.com) / [contact form](https://www.itcv-software.com/kontakt/) |
-
-**ORDIS Co., Ltd.** is the principal licensor of the ORDIS-controlled portions of this software. The GitHub repository is hosted and administered by **itcv GmbH** under authority from ORDIS Co., Ltd.
-
-See [LICENSE](LICENSE), [COMMERCIAL_LICENSE.md](COMMERCIAL_LICENSE.md), and the licensing history note in [LICENSE_HISTORY.md](LICENSE_HISTORY.md).
 
 ## Acknowledgments
 
