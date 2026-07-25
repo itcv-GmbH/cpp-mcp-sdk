@@ -14,6 +14,20 @@
 namespace mcp::transport::http
 {
 
+/// @par Thread Safety
+///
+/// @par Thread-Safety Classification: Thread-safe
+///
+/// @par Concurrency Guarantees:
+/// - The send() method may be called concurrently from multiple threads.
+/// - With `serializeExecutorCalls = true` (default), all RequestExecutor
+///   invocations are serialized. Independent POST requests complete
+///   sequentially through the executor.
+/// - With `serializeExecutorCalls = false`, executor invocations may
+///   overlap. The executor **must** be reentrant when this mode is used.
+/// - The listen stream methods (openListenStream, pollListenStream) are
+///   thread-safe with respect to send() and each other.
+/// - Legacy HTTP+SSE fallback mode serializes all operations.
 class MCP_SDK_EXPORT StreamableHttpClient
 {
 public:

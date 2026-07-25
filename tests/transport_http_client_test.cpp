@@ -1,6 +1,10 @@
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <exception>
+#include <future>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -135,6 +139,28 @@ auto requireExceptionContains(const std::function<void()> &operation, const std:
     }
   }
 }
+
+/// Synchronization gate used to verify that two threads execute inside the
+/// same RequestExecutor call simultaneously. The first thread to enter signals
+/// its arrival and blocks until the second thread enters. The second thread
+/// sees the first's signal, signals its own arrival (unblocking the first),
+/// and both proceed. Used with serializeExecutorCalls = false.
+struct OverlapGate
+{
+  std::promise<void> threadAEntered;
+  std::promise<void> threadBEntered;
+  std::future<void> threadAReady;
+  std::future<void> threadBReady;
+  std::atomic<std::size_t> maxConcurrent {0};
+  std::atomic<std::size_t> currentConcurrent {0};
+  std::atomic<bool> firstThreadArrived {false};
+
+  OverlapGate()
+    : threadAReady(threadAEntered.get_future())
+    , threadBReady(threadBEntered.get_future())
+  {
+  }
+};
 
 }  // namespace
 
@@ -818,6 +844,206 @@ TEST_CASE("HTTP client supports concurrent send and pollListenStream", "[transpo
   REQUIRE(elapsed < kMaxWaitTime);
   REQUIRE(sendSuccessCount.load() > 0);
   REQUIRE(pollSuccessCount.load() > 0);
+}
+
+TEST_CASE("HTTP client concurrent JSON POST calls overlap with executor gates", "[transport][http][client][thread-safe]")
+{
+  auto gate = std::make_shared<OverlapGate>();
+
+  mcp_http::StreamableHttpClientOptions options = makeClientOptions();
+  options.serializeExecutorCalls = false;
+
+  mcp_http::StreamableHttpClient client(std::move(options),
+                                        [gate](const mcp_http::ServerRequest &) -> mcp_http::ServerResponse
+                                        {
+                                          // Track executor overlap
+                                          const std::size_t current = gate->currentConcurrent.fetch_add(1) + 1;
+                                          std::size_t expected = gate->maxConcurrent.load();
+                                          while (current > expected && !gate->maxConcurrent.compare_exchange_weak(expected, current))
+                                          {
+                                            expected = gate->maxConcurrent.load();
+                                          }
+
+                                          if (!gate->firstThreadArrived.exchange(true))
+                                          {
+                                            // First thread: signal and wait for the second thread to enter
+                                            gate->threadAEntered.set_value();
+                                            gate->threadBReady.wait();
+                                          }
+                                          else
+                                          {
+                                            // Second thread: first signal is already set, signal and proceed
+                                            gate->threadAReady.wait();
+                                            gate->threadBEntered.set_value();
+                                          }
+
+                                          gate->currentConcurrent.fetch_sub(1);
+
+                                          mcp_http::ServerResponse response;
+                                          response.statusCode = 200;
+                                          mcp_http::setHeader(response.headers, mcp_http::kHeaderContentType, "application/json");
+                                          response.body = mcp::jsonrpc::serializeMessage(makeSuccessResponse(101));
+                                          return response;
+                                        });
+
+  std::thread threadA(
+    [&client]()
+    {
+      const auto result = client.send(makeRequest(101, "tools/list"));
+      REQUIRE(result.statusCode == 200);
+      REQUIRE(result.response.has_value());
+    });
+
+  std::thread threadB(
+    [&client]()
+    {
+      const auto result = client.send(makeRequest(102, "tools/call"));
+      REQUIRE(result.statusCode == 200);
+      REQUIRE(result.response.has_value());
+    });
+
+  threadA.join();
+  threadB.join();
+
+  // Verify that both threads were in the executor simultaneously
+  REQUIRE(gate->maxConcurrent.load() >= 2);
+}
+
+TEST_CASE("HTTP client concurrent notification POST calls overlap with executor gates", "[transport][http][client][thread-safe]")
+{
+  auto gate = std::make_shared<OverlapGate>();
+
+  mcp_http::StreamableHttpClientOptions options = makeClientOptions();
+  options.serializeExecutorCalls = false;
+
+  mcp_http::StreamableHttpClient client(std::move(options),
+                                        [gate](const mcp_http::ServerRequest &) -> mcp_http::ServerResponse
+                                        {
+                                          const std::size_t current = gate->currentConcurrent.fetch_add(1) + 1;
+                                          std::size_t expected = gate->maxConcurrent.load();
+                                          while (current > expected && !gate->maxConcurrent.compare_exchange_weak(expected, current))
+                                          {
+                                            expected = gate->maxConcurrent.load();
+                                          }
+
+                                          if (!gate->firstThreadArrived.exchange(true))
+                                          {
+                                            gate->threadAEntered.set_value();
+                                            gate->threadBReady.wait();
+                                          }
+                                          else
+                                          {
+                                            gate->threadAReady.wait();
+                                            gate->threadBEntered.set_value();
+                                          }
+
+                                          gate->currentConcurrent.fetch_sub(1);
+
+                                          // Notification path: HTTP 202 Accepted
+                                          mcp_http::ServerResponse response;
+                                          response.statusCode = 202;
+                                          return response;
+                                        });
+
+  std::thread threadA(
+    [&client]()
+    {
+      const auto result = client.send(makeNotification("test/threadA"));
+      REQUIRE(result.statusCode == 202);
+    });
+
+  std::thread threadB(
+    [&client]()
+    {
+      const auto result = client.send(makeNotification("test/threadB"));
+      REQUIRE(result.statusCode == 202);
+    });
+
+  threadA.join();
+  threadB.join();
+
+  REQUIRE(gate->maxConcurrent.load() >= 2);
+}
+
+TEST_CASE("HTTP client concurrent POST reduces wall-clock latency vs sequential", "[transport][http][client][thread-safe]")
+{
+  constexpr std::chrono::milliseconds kExecutorDelay {500};
+  constexpr double kConcurrencyThreshold = 0.75;
+
+  auto makeDelayedExecutor = [](std::chrono::milliseconds delay) -> mcp_http::StreamableHttpClient::RequestExecutor
+  {
+    return [delay](const mcp_http::ServerRequest &) -> mcp_http::ServerResponse
+    {
+      std::this_thread::sleep_for(delay);
+      mcp_http::ServerResponse response;
+      response.statusCode = 202;
+      return response;
+    };
+  };
+
+  // Sequential baseline: serializeExecutorCalls = true (default)
+  mcp_http::StreamableHttpClientOptions sequentialOptions = makeClientOptions();
+  sequentialOptions.serializeExecutorCalls = true;
+  mcp_http::StreamableHttpClient sequentialClient(std::move(sequentialOptions), makeDelayedExecutor(kExecutorDelay));
+
+  const auto t0 = std::chrono::steady_clock::now();
+  static_cast<void>(sequentialClient.send(makeNotification("test/seqA")));
+  static_cast<void>(sequentialClient.send(makeNotification("test/seqB")));
+  const auto tSequential = std::chrono::steady_clock::now() - t0;
+
+  // Concurrent variant: serializeExecutorCalls = false
+  mcp_http::StreamableHttpClientOptions concurrentOptions = makeClientOptions();
+  concurrentOptions.serializeExecutorCalls = false;
+  mcp_http::StreamableHttpClient concurrentClient(std::move(concurrentOptions), makeDelayedExecutor(kExecutorDelay));
+
+  const auto t1 = std::chrono::steady_clock::now();
+  std::thread concA([&concurrentClient]() { static_cast<void>(concurrentClient.send(makeNotification("test/concA"))); });
+  std::thread concB([&concurrentClient]() { static_cast<void>(concurrentClient.send(makeNotification("test/concB"))); });
+  concA.join();
+  concB.join();
+  const auto tConcurrent = std::chrono::steady_clock::now() - t1;
+
+  // Concurrent should be at least 25% faster than sequential
+  REQUIRE(tConcurrent.count() < tSequential.count() * kConcurrencyThreshold);
+}
+
+TEST_CASE("HTTP client backward compatible with serializeExecutorCalls=true", "[transport][http][client]")
+{
+  std::atomic<std::size_t> executorCallCount {0};
+
+  mcp_http::StreamableHttpClientOptions options = makeClientOptions();
+
+  // serializeExecutorCalls defaults to true - verify default preserves backward compatibility
+  mcp_http::StreamableHttpClient client(std::move(options),
+                                        [&executorCallCount](const mcp_http::ServerRequest &) -> mcp_http::ServerResponse
+                                        {
+                                          executorCallCount.fetch_add(1);
+                                          // Small delay to expose serialization ordering
+                                          std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                                          mcp_http::ServerResponse response;
+                                          response.statusCode = 202;
+                                          return response;
+                                        });
+
+  std::thread threadA(
+    [&client]()
+    {
+      const auto result = client.send(makeNotification("test/threadA"));
+      REQUIRE(result.statusCode == 202);
+    });
+
+  std::thread threadB(
+    [&client]()
+    {
+      const auto result = client.send(makeNotification("test/threadB"));
+      REQUIRE(result.statusCode == 202);
+    });
+
+  threadA.join();
+  threadB.join();
+
+  // Both executor calls completed successfully
+  REQUIRE(executorCallCount.load() == 2);
 }
 
 // NOLINTEND(llvm-prefer-static-over-anonymous-namespace, readability-function-cognitive-complexity, cppcoreguidelines-avoid-magic-numbers,

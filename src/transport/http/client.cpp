@@ -547,7 +547,11 @@ struct StreamableHttpClient::Impl
 
   auto executeRequestSerialized(const ServerRequest &request) const -> ServerResponse
   {
-    const std::scoped_lock lock(requestExecutorMutex);
+    if (options.serializeExecutorCalls)
+    {
+      const std::scoped_lock lock(requestExecutorMutex);
+      return requestExecutor(request);
+    }
     return requestExecutor(request);
   }
 
@@ -893,7 +897,14 @@ struct StreamableHttpClient::Impl
       return sendLegacy(message);
     }
 
-    const ServerResponse response = executeRequestSerialized(makePostRequest(message));
+    // Build request under mutex, then release before executor call so other
+    // threads can enter send() concurrently. Re-acquire for response processing.
+    const ServerRequest request = makePostRequest(message);
+    lock.unlock();
+
+    const ServerResponse response = executeRequestSerialized(request);
+
+    lock.lock();
 
     if (shouldAttemptLegacyFallback(message, response))
     {

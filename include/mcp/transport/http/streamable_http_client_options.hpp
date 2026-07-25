@@ -36,6 +36,12 @@ struct StreamableHttpClientOptions
   // will fall back to POST-based message retrieval.
   bool enableGetListen = true;
 
+  /// When true (default), all RequestExecutor calls are serialized via an
+  /// internal mutex. When false, multiple send()/listen() calls may invoke
+  /// the executor concurrently. Disable only if the executor is reentrant
+  /// and does not share mutable state across invocations.
+  bool serializeExecutorCalls = true;
+
   /// Error reporter callback for background execution context failures.
   /// If not set, errors are silently suppressed.
   ErrorReporter errorReporter;
