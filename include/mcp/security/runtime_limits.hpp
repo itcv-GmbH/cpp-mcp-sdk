@@ -9,6 +9,7 @@ namespace mcp::security
 
 inline constexpr std::size_t kDefaultMaxMessageSizeBytes = static_cast<std::size_t>(1024U) * static_cast<std::size_t>(1024U);
 inline constexpr std::size_t kDefaultMaxConcurrentInFlightRequests = 1024U;
+inline constexpr std::size_t kDefaultMaxConnections = 512U;
 inline constexpr std::size_t kDefaultMaxSseBufferedMessages = 1024U;
 inline constexpr std::int64_t kDefaultMaxSseStreamDurationMilliseconds = 30LL * 60LL * 1000LL;
 inline constexpr std::uint32_t kDefaultMaxRetryAttempts = 64U;
@@ -20,6 +21,7 @@ struct RuntimeLimits
 {
   std::size_t maxMessageSizeBytes = kDefaultMaxMessageSizeBytes;
   std::size_t maxConcurrentInFlightRequests = kDefaultMaxConcurrentInFlightRequests;
+  std::size_t maxConnections = kDefaultMaxConnections;
   std::chrono::milliseconds maxSseStreamDuration {kDefaultMaxSseStreamDurationMilliseconds};
   std::size_t maxSseBufferedMessages = kDefaultMaxSseBufferedMessages;
   std::uint32_t maxRetryAttempts = kDefaultMaxRetryAttempts;

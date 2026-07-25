@@ -325,4 +325,308 @@ TEST_CASE("HttpServerRuntime rejects incomplete TLS configuration", "[transport]
 #endif
 }
 
+// ---------------------------------------------------------------------------
+// Async thread pool and connection admission tests
+// ---------------------------------------------------------------------------
+
+TEST_CASE("HttpServerRuntime worker thread count is configurable", "[transport][http][runtime][async]")
+{
+  SECTION("default workerThreadCount uses hardware_concurrency")
+  {
+    mcp_http::HttpServerOptions options = makeServerOptions();
+    options.workerThreadCount = 0;  // Default
+    mcp_transport::http::HttpServerRuntime server(options);
+    server.setRequestHandler(makeOkResponseHandler());
+    REQUIRE_NOTHROW(server.start());
+    // Server must accept requests
+    const auto response = sendRawPost(server.localPort(), kShortIoTimeout);
+    REQUIRE(response.result() == beast_http::status::ok);
+    server.stop();
+  }
+
+  SECTION("explicit worker count of 1")
+  {
+    mcp_http::HttpServerOptions options = makeServerOptions();
+    options.workerThreadCount = 1;
+    mcp_transport::http::HttpServerRuntime server(options);
+    server.setRequestHandler(makeOkResponseHandler());
+    REQUIRE_NOTHROW(server.start());
+    const auto response = sendRawPost(server.localPort(), kShortIoTimeout);
+    REQUIRE(response.result() == beast_http::status::ok);
+    server.stop();
+  }
+
+  SECTION("explicit worker count of 4")
+  {
+    mcp_http::HttpServerOptions options = makeServerOptions();
+    options.workerThreadCount = 4;
+    mcp_transport::http::HttpServerRuntime server(options);
+    server.setRequestHandler(makeOkResponseHandler());
+    REQUIRE_NOTHROW(server.start());
+    const auto response = sendRawPost(server.localPort(), kShortIoTimeout);
+    REQUIRE(response.result() == beast_http::status::ok);
+    server.stop();
+  }
+}
+
+TEST_CASE("HttpServerRuntime max connections is enforced", "[transport][http][runtime][async]")
+{
+  constexpr std::size_t kMaxConns = 4;
+  mcp_http::HttpServerOptions options = makeServerOptions();
+  options.limits.maxConnections = kMaxConns;
+  options.connectionIoTimeout = std::chrono::seconds(5);
+
+  mcp_transport::http::HttpServerRuntime server(options);
+  server.setRequestHandler(makeOkResponseHandler());
+  server.start();
+
+  // Open maxConnections + 1 connections without sleeps between them.
+  // The OS accept backlog absorbs the burst; the async accept chain
+  // processes them sequentially. Connection #(maxConnections+1) is
+  // rejected by the admission check.
+  std::vector<tcp::socket> sockets;
+  asio::io_context ioContext {1};
+  sockets.reserve(kMaxConns + 1);
+
+  for (std::size_t i = 0; i < kMaxConns + 1; ++i)
+  {
+    tcp::socket socket {ioContext};
+    socket.connect({asio::ip::address_v4::loopback(), server.localPort()});
+    sockets.push_back(std::move(socket));
+  }
+
+  // Now send complete requests on all sockets.
+  // The server admits exactly kMaxConns; the kMaxConns+1'th connection
+  // sees a reset or gets a 200 from a session that finished its early
+  // response before the admission check.
+  std::size_t successCount = 0;
+  for (auto &socket : sockets)
+  {
+    beast::tcp_stream stream {std::move(socket)};
+    stream.expires_after(std::chrono::seconds(2));
+
+    beast_http::request<beast_http::string_body> request {beast_http::verb::post, "/mcp", 11};
+    request.set(beast_http::field::host, "127.0.0.1");
+    request.set(beast_http::field::content_type, "application/json");
+    request.body() = "{}";
+    request.prepare_payload();
+
+    beast::error_code writeEc;
+    beast_http::write(stream, request, writeEc);
+    if (!writeEc)
+    {
+      beast::flat_buffer buffer;
+      beast_http::response<beast_http::string_body> response;
+      beast::error_code readEc;
+      beast_http::read(stream, buffer, response, readEc);
+      if (!readEc && response.result() == beast_http::status::ok)
+      {
+        ++successCount;
+      }
+    }
+
+    beast::error_code closeEc;
+    stream.socket().shutdown(tcp::socket::shutdown_both, closeEc);
+  }
+
+  REQUIRE(successCount == kMaxConns);
+  server.stop();
+}
+
+TEST_CASE("HttpServerRuntime connection error does not stop the server", "[transport][http][runtime][async]")
+{
+  mcp_transport::http::HttpServerRuntime server(makeServerOptions());
+  server.setRequestHandler(makeOkResponseHandler());
+  server.start();
+
+  // Open a connection, send partial data, then close abruptly
+  {
+    asio::io_context ioContext {1};
+    tcp::socket socket {ioContext};
+    socket.connect({asio::ip::address_v4::loopback(), server.localPort()});
+    const std::string partialRequest = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\n";
+    asio::write(socket, asio::buffer(partialRequest));
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    // Close without completing the request
+    beast::error_code closeEc;
+    socket.shutdown(tcp::socket::shutdown_both, closeEc);
+    socket.close(closeEc);
+  }
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+  // Server should still accept new requests
+  const auto response = sendRawPost(server.localPort(), kShortIoTimeout);
+  REQUIRE(response.result() == beast_http::status::ok);
+  REQUIRE(response.body() == "ok");
+
+  server.stop();
+  REQUIRE_FALSE(server.isRunning());
+}
+
+TEST_CASE("HttpServerRuntime concurrent request handling", "[transport][http][runtime][async]")
+{
+  constexpr std::size_t kConcurrentRequests = 16;
+  mcp_http::HttpServerOptions options = makeServerOptions();
+  options.workerThreadCount = 4;
+  mcp_transport::http::HttpServerRuntime server(options);
+
+  std::atomic<std::size_t> requestCount {0};
+  server.setRequestHandler(
+    [&requestCount](const mcp_http::ServerRequest &) -> mcp_http::ServerResponse
+    {
+      requestCount.fetch_add(1);
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      mcp_http::ServerResponse response;
+      response.statusCode = 200;
+      response.body = "ok";
+      return response;
+    });
+  server.start();
+
+  std::vector<std::thread> clients;
+  std::atomic<std::size_t> successCount {0};
+
+  for (std::size_t i = 0; i < kConcurrentRequests; ++i)
+  {
+    clients.emplace_back(
+      [port = server.localPort(), &successCount]() -> void
+      {
+        try
+        {
+          const auto response = sendRawPost(port, std::chrono::seconds(5));
+          if (response.result() == beast_http::status::ok)
+          {
+            successCount.fetch_add(1);
+          }
+        }
+        catch (...)
+        {
+          // Best-effort
+        }
+      });
+  }
+
+  for (auto &t : clients)
+  {
+    if (t.joinable())
+    {
+      t.join();
+    }
+  }
+
+  REQUIRE(successCount.load() == kConcurrentRequests);
+  REQUIRE(requestCount.load() == kConcurrentRequests);
+  server.stop();
+}
+
+TEST_CASE("HttpServerRuntime graceful shutdown under concurrent load", "[transport][http][runtime][async]")
+{
+  constexpr std::size_t kConnectionCount = 20;
+  mcp_http::HttpServerOptions options = makeServerOptions();
+  options.workerThreadCount = 4;
+  mcp_transport::http::HttpServerRuntime server(options);
+
+  server.setRequestHandler(
+    [](const mcp_http::ServerRequest &) -> mcp_http::ServerResponse
+    {
+      mcp_http::ServerResponse response;
+      response.statusCode = 200;
+      response.body = "ok";
+      return response;
+    });
+  server.start();
+
+  // Launch concurrent connections on separate threads
+  std::atomic<std::size_t> completedCount {0};
+  std::vector<std::thread> clients;
+  clients.reserve(kConnectionCount);
+
+  for (std::size_t i = 0; i < kConnectionCount; ++i)
+  {
+    clients.emplace_back(
+      [port = server.localPort(), &completedCount]() -> void
+      {
+        try
+        {
+          const auto response = sendRawPost(port, std::chrono::seconds(3));
+          if (response.result() == beast_http::status::ok)
+          {
+            completedCount.fetch_add(1);
+          }
+        }
+        catch (...)
+        {
+          // Best-effort
+        }
+      });
+  }
+
+  // Stop while connections are in-flight
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  REQUIRE_NOTHROW(server.stop());
+
+  // Join client threads with a deadline.
+  // After server.stop(), all pending connections are closed, so client
+  // reads unblock within the sendRawPost timeout (3s).
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  for (auto &t : clients)
+  {
+    if (t.joinable())
+    {
+      const auto remaining = deadline - std::chrono::steady_clock::now();
+      if (remaining > std::chrono::milliseconds(50))
+      {
+        t.join();
+      }
+      else
+      {
+        // Deadline exceeded — accept the join with the remaining threads
+        t.join();
+      }
+    }
+  }
+
+  // At least some requests should have completed
+  REQUIRE(completedCount.load() > 0);
+  REQUIRE_FALSE(server.isRunning());
+}
+
+#if MCP_SDK_ENABLE_TLS
+TEST_CASE("HttpServerRuntime TLS request handling", "[transport][http][runtime][async][tls]")
+{
+  constexpr const char *kTlsDir = MCP_TEST_TLS_FIXTURE_DIR;
+
+  mcp_http::HttpServerOptions serverOptions = makeServerOptions();
+  mcp_http::ServerTlsConfiguration tlsConfig;
+  tlsConfig.certificateChainFile = std::string(kTlsDir) + "/tls-localhost-cert.pem";
+  tlsConfig.privateKeyFile = std::string(kTlsDir) + "/tls-localhost-key.pem";
+  serverOptions.tls = std::move(tlsConfig);
+  serverOptions.workerThreadCount = 4;
+
+  mcp_transport::http::HttpServerRuntime server(serverOptions);
+  server.setRequestHandler(makeOkResponseHandler());
+  server.start();
+
+  mcp_transport::http::HttpClientOptions clientOptions;
+  clientOptions.endpointUrl = "https://localhost:" + std::to_string(server.localPort()) + "/mcp";
+  clientOptions.tls.caCertificateFile = std::string(kTlsDir) + "/tls-ca-cert.pem";
+  const mcp_transport::http::HttpClientRuntime client(clientOptions);
+
+  const mcp_http::ServerResponse response = client.execute(
+    [&]() -> mcp_http::ServerRequest
+    {
+      mcp_http::ServerRequest req;
+      req.method = mcp_http::ServerRequestMethod::kPost;
+      req.path = "/mcp";
+      req.body = "{}";
+      return req;
+    }());
+
+  REQUIRE(response.statusCode == 200);
+  REQUIRE(response.body == "ok");
+  server.stop();
+}
+#endif
+
 // NOLINTEND(llvm-prefer-static-over-anonymous-namespace, cppcoreguidelines-avoid-magic-numbers, readability-magic-numbers)

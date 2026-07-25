@@ -36,6 +36,10 @@ struct HttpServerOptions
   /// Error reporter callback for background execution context failures.
   /// If not set, errors are silently suppressed.
   ErrorReporter errorReporter;
+  /// Number of I/O worker threads in the async thread pool.
+  /// If 0 (default), uses `std::thread::hardware_concurrency()`.
+  /// Bounded to [1, 256] at startup.
+  std::size_t workerThreadCount = 0U;
   /// Timeout applied independently to accepted-connection handshake, read, write, and shutdown operations.
   /// Set to a non-positive duration to disable stream deadlines.
   std::chrono::milliseconds connectionIoTimeout {kDefaultHttpServerConnectionIoTimeoutMilliseconds};

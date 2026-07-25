@@ -160,15 +160,12 @@ TEST_CASE("HttpServerRuntime thread boundary reports failure and supports restar
   request.path = "/mcp";
   request.body = "{}";
 
-  REQUIRE_THROWS(failingClient.execute(request));
+  const mcp::transport::http::ServerResponse failingResponse = failingClient.execute(request);
+  REQUIRE(failingResponse.statusCode == 500);
   REQUIRE(errorReportedFuture.wait_for(kWaitTimeout) == std::future_status::ready);
 
-  const auto shutdownDeadline = std::chrono::steady_clock::now() + kWaitTimeout;
-  while (runtime.isRunning() && std::chrono::steady_clock::now() < shutdownDeadline)
-  {
-    std::this_thread::sleep_for(std::chrono::milliseconds {10});
-  }
-  REQUIRE_FALSE(runtime.isRunning());
+  // The server should still be running after a handler exception
+  REQUIRE(runtime.isRunning());
 
   REQUIRE_NOTHROW(runtime.stop());
   REQUIRE_NOTHROW(runtime.start());

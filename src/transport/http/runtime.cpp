@@ -16,10 +16,12 @@
 #include <vector>
 
 #include <boost/asio/connect.hpp>  // NOLINT(misc-include-cleaner)
+#include <boost/asio/error.hpp>
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/address.hpp>
 #include <boost/asio/ip/address_v4.hpp>
 #include <boost/asio/ip/tcp.hpp>
+#include <boost/asio/strand.hpp>
 #include <boost/beast/core.hpp>  // NOLINT(misc-include-cleaner)
 #include <boost/beast/http.hpp>  // NOLINT(misc-include-cleaner)
 
@@ -319,14 +321,6 @@ auto applyConnectionTimeout(beast::tcp_stream &stream, std::chrono::milliseconds
   }
 }
 
-auto closeConnectionStream(beast::tcp_stream &stream) noexcept -> void
-{
-  beast::error_code error;
-  stream.socket().cancel(error);
-  stream.socket().shutdown(tcp::socket::shutdown_both, error);
-  stream.socket().close(error);
-}
-
 #if MCP_SDK_ENABLE_TLS
 using TlsServerStream = ssl::stream<beast::tcp_stream>;
 
@@ -337,15 +331,265 @@ auto applyConnectionTimeout(TlsServerStream &stream, std::chrono::milliseconds t
     beast::get_lowest_layer(stream).expires_after(timeout);
   }
 }
+#endif
 
-auto closeConnectionStream(TlsServerStream &stream) noexcept -> void
+// ---------------------------------------------------------------------------
+// Async session classes
+// ---------------------------------------------------------------------------
+
+class PlainSession : public std::enable_shared_from_this<PlainSession>
 {
-  beast::error_code error;
-  auto &tcpStream = beast::get_lowest_layer(stream);
-  tcpStream.socket().cancel(error);
-  tcpStream.socket().shutdown(tcp::socket::shutdown_both, error);
-  tcpStream.socket().close(error);
-}
+public:
+  PlainSession(tcp::socket socket, HttpServerOptions options, std::function<void()> onDone, HttpRequestHandler requestHandler)
+    : stream_(std::move(socket))
+    , options_(std::move(options))
+    , onDone_(std::move(onDone))
+    , requestHandler_(std::move(requestHandler))
+  {
+  }
+
+  auto start() -> void { doRead(); }
+
+  auto doRead() -> void
+  {
+    applyConnectionTimeout(stream_, options_.connectionIoTimeout);
+    beast_http::async_read(stream_, buffer_, request_, beast::bind_front_handler(&PlainSession::onRead, shared_from_this()));
+  }
+
+  auto onRead(beast::error_code ec, std::size_t) -> void
+  {
+    if (ec)
+    {
+      finish();
+      return;
+    }
+
+    const http::ServerResponse serverResponse = dispatchRequest(request_);
+    response_ = toBeastResponse(request_, serverResponse);
+    doWrite();
+  }
+
+  auto doWrite() -> void
+  {
+    applyConnectionTimeout(stream_, options_.connectionIoTimeout);
+    beast_http::async_write(stream_, response_, beast::bind_front_handler(&PlainSession::onWrite, shared_from_this()));
+  }
+
+  auto onWrite(beast::error_code ec, std::size_t) -> void
+  {
+    if (ec)
+    {
+      reportError(options_.errorReporter, "HttpServerRuntime", std::string("PlainSession write error: ") + ec.message());
+    }
+    beast::error_code shutdownEc;
+    stream_.socket().shutdown(tcp::socket::shutdown_both, shutdownEc);
+    finish();
+  }
+
+  auto finish() noexcept -> void
+  {
+    if (onDone_)
+      onDone_();
+  }
+
+private:
+  auto dispatchRequest(const beast_http::request<beast_http::string_body> &request) -> http::ServerResponse
+  {
+    const std::optional<http::ServerRequestMethod> method = toServerRequestMethod(request.method());
+    if (!method.has_value())
+    {
+      http::ServerResponse methodNotAllowed;
+      methodNotAllowed.statusCode = static_cast<std::uint16_t>(beast_http::status::method_not_allowed);
+      return methodNotAllowed;
+    }
+
+    http::ServerRequest translated;
+    translated.method = *method;
+    translated.path = std::string(request.target());
+    translated.headers = toHeaderList(request.base());
+    translated.body = request.body();
+
+    if (!requestHandler_)
+    {
+      http::ServerResponse unavailable;
+      unavailable.statusCode = static_cast<std::uint16_t>(beast_http::status::service_unavailable);
+      unavailable.body = "No HTTP request handler configured.";
+      http::setHeader(unavailable.headers, http::kHeaderContentType, "text/plain");
+      return unavailable;
+    }
+
+    try
+    {
+      return requestHandler_(translated);
+    }
+    catch (const std::exception &error)
+    {
+      reportCurrentException(options_.errorReporter, "HttpServerRuntime");
+      http::ServerResponse errorResponse;
+      errorResponse.statusCode = static_cast<std::uint16_t>(beast_http::status::internal_server_error);
+      errorResponse.body = std::string("Internal server error: ") + error.what();
+      http::setHeader(errorResponse.headers, http::kHeaderContentType, "text/plain");
+      return errorResponse;
+    }
+    catch (...)
+    {
+      reportCurrentException(options_.errorReporter, "HttpServerRuntime");
+      http::ServerResponse errorResponse;
+      errorResponse.statusCode = static_cast<std::uint16_t>(beast_http::status::internal_server_error);
+      errorResponse.body = "Internal server error";
+      http::setHeader(errorResponse.headers, http::kHeaderContentType, "text/plain");
+      return errorResponse;
+    }
+  }
+
+  beast::tcp_stream stream_;
+  beast::flat_buffer buffer_;
+  beast_http::request<beast_http::string_body> request_;
+  beast_http::response<beast_http::string_body> response_;
+  HttpServerOptions options_;
+  std::function<void()> onDone_;
+  HttpRequestHandler requestHandler_;
+};
+
+#if MCP_SDK_ENABLE_TLS
+class TlsSession : public std::enable_shared_from_this<TlsSession>
+{
+public:
+  TlsSession(tcp::socket socket, std::shared_ptr<ssl::context> tlsContext, HttpServerOptions options, std::function<void()> onDone, HttpRequestHandler requestHandler)
+    : stream_(std::move(socket), *tlsContext)
+    , tlsContext_(std::move(tlsContext))
+    , options_(std::move(options))
+    , onDone_(std::move(onDone))
+    , requestHandler_(std::move(requestHandler))
+  {
+  }
+
+  auto start() -> void { doHandshake(); }
+
+  auto doHandshake() -> void
+  {
+    applyConnectionTimeout(stream_, options_.connectionIoTimeout);
+    stream_.async_handshake(ssl::stream_base::server, beast::bind_front_handler(&TlsSession::onHandshake, shared_from_this()));
+  }
+
+  auto onHandshake(beast::error_code ec) -> void
+  {
+    if (ec)
+    {
+      finish();
+      return;
+    }
+    doRead();
+  }
+
+  auto doRead() -> void
+  {
+    applyConnectionTimeout(stream_, options_.connectionIoTimeout);
+    beast_http::async_read(stream_, buffer_, request_, beast::bind_front_handler(&TlsSession::onRead, shared_from_this()));
+  }
+
+  auto onRead(beast::error_code ec, std::size_t) -> void
+  {
+    if (ec)
+    {
+      finish();
+      return;
+    }
+
+    const http::ServerResponse serverResponse = dispatchRequest(request_);
+    response_ = toBeastResponse(request_, serverResponse);
+    doWrite();
+  }
+
+  auto doWrite() -> void
+  {
+    applyConnectionTimeout(stream_, options_.connectionIoTimeout);
+    beast_http::async_write(stream_, response_, beast::bind_front_handler(&TlsSession::onWrite, shared_from_this()));
+  }
+
+  auto onWrite(beast::error_code ec, std::size_t) -> void
+  {
+    if (ec)
+    {
+      reportError(options_.errorReporter, "HttpServerRuntime", std::string("TlsSession write error: ") + ec.message());
+    }
+    {
+      beast::error_code shutdownEc;
+      stream_.shutdown(shutdownEc);
+      if (shutdownEc && shutdownEc != asio::error::eof && shutdownEc != asio::ssl::error::stream_truncated)
+      {
+        // Close-notify failed with an unexpected error — report it.
+        reportError(options_.errorReporter, "HttpServerRuntime", std::string("TlsSession shutdown error: ") + shutdownEc.message());
+      }
+    }
+    finish();
+  }
+
+  auto finish() noexcept -> void
+  {
+    if (onDone_)
+      onDone_();
+  }
+
+private:
+  auto dispatchRequest(const beast_http::request<beast_http::string_body> &request) -> http::ServerResponse
+  {
+    const std::optional<http::ServerRequestMethod> method = toServerRequestMethod(request.method());
+    if (!method.has_value())
+    {
+      http::ServerResponse methodNotAllowed;
+      methodNotAllowed.statusCode = static_cast<std::uint16_t>(beast_http::status::method_not_allowed);
+      return methodNotAllowed;
+    }
+
+    http::ServerRequest translated;
+    translated.method = *method;
+    translated.path = std::string(request.target());
+    translated.headers = toHeaderList(request.base());
+    translated.body = request.body();
+
+    if (!requestHandler_)
+    {
+      http::ServerResponse unavailable;
+      unavailable.statusCode = static_cast<std::uint16_t>(beast_http::status::service_unavailable);
+      unavailable.body = "No HTTP request handler configured.";
+      http::setHeader(unavailable.headers, http::kHeaderContentType, "text/plain");
+      return unavailable;
+    }
+
+    try
+    {
+      return requestHandler_(translated);
+    }
+    catch (const std::exception &error)
+    {
+      reportCurrentException(options_.errorReporter, "HttpServerRuntime");
+      http::ServerResponse errorResponse;
+      errorResponse.statusCode = static_cast<std::uint16_t>(beast_http::status::internal_server_error);
+      errorResponse.body = std::string("Internal server error: ") + error.what();
+      http::setHeader(errorResponse.headers, http::kHeaderContentType, "text/plain");
+      return errorResponse;
+    }
+    catch (...)
+    {
+      reportCurrentException(options_.errorReporter, "HttpServerRuntime");
+      http::ServerResponse errorResponse;
+      errorResponse.statusCode = static_cast<std::uint16_t>(beast_http::status::internal_server_error);
+      errorResponse.body = "Internal server error";
+      http::setHeader(errorResponse.headers, http::kHeaderContentType, "text/plain");
+      return errorResponse;
+    }
+  }
+
+  ssl::stream<beast::tcp_stream> stream_;
+  std::shared_ptr<ssl::context> tlsContext_;
+  beast::flat_buffer buffer_;
+  beast_http::request<beast_http::string_body> request_;
+  beast_http::response<beast_http::string_body> response_;
+  HttpServerOptions options_;
+  std::function<void()> onDone_;
+  HttpRequestHandler requestHandler_;
+};
 #endif
 
 }  // namespace
@@ -356,59 +600,6 @@ struct HttpServerRuntime::Impl
     : options_(std::move(options))
   {
   }
-
-  class ActiveConnection
-  {
-  public:
-    auto setCloseHandler(std::function<void()> closeHandler) -> void
-    {
-      const std::scoped_lock lock(mutex_);
-      closeHandler_ = std::move(closeHandler);
-    }
-
-    auto clearCloseHandler() noexcept -> void
-    {
-      const std::scoped_lock lock(mutex_);
-      closeHandler_ = nullptr;
-    }
-
-    auto closeNow() noexcept -> void
-    {
-      const std::scoped_lock lock(mutex_);
-      if (closeHandler_)
-      {
-        closeHandler_();
-      }
-    }
-
-  private:
-    std::mutex mutex_;
-    std::function<void()> closeHandler_;
-  };
-
-  class ActiveConnectionCloseGuard
-  {
-  public:
-    ActiveConnectionCloseGuard(ActiveConnection &connection, std::function<void()> closeHandler)
-      : connection_(connection)
-    {
-      connection_.setCloseHandler(std::move(closeHandler));
-    }
-
-    ~ActiveConnectionCloseGuard() noexcept { connection_.clearCloseHandler(); }
-
-    ActiveConnectionCloseGuard(const ActiveConnectionCloseGuard &) = delete;
-    auto operator=(const ActiveConnectionCloseGuard &) -> ActiveConnectionCloseGuard & = delete;
-
-  private:
-    ActiveConnection &connection_;
-  };
-
-  struct ConnectionWorker
-  {
-    std::thread thread;
-    std::shared_ptr<std::atomic<bool>> completed;
-  };
 
   auto setRequestHandler(HttpRequestHandler handler) -> void
   {
@@ -456,7 +647,6 @@ struct HttpServerRuntime::Impl
     {
       running_.store(false);
       stopRequested_.store(true);
-      closeActiveConnections();
       if (serverThread_.joinable())
       {
         serverThread_.join();
@@ -468,21 +658,42 @@ struct HttpServerRuntime::Impl
 
   auto stop() noexcept -> void
   {
-    const std::scoped_lock lifecycleLock(lifecycleMutex_);
-    stopRequested_.store(true);
-
-    if (running_.load() || serverThread_.joinable())
+    const std::scoped_lock lock(lifecycleMutex_);
+    if (!running_.load() && !serverThread_.joinable())
     {
-      wakeAcceptLoop();
-      closeActiveConnections();
+      return;
     }
 
+    stopRequested_.store(true);
+
+    // Step 1: Close acceptor — cancels pending async_accept
+    beast::error_code ec;
+    if (acceptor_)
+    {
+      acceptor_->close(ec);
+    }
+
+    // Step 2: Signal io_context to stop
+    if (ioContext_)
+    {
+      ioContext_->stop();
+    }
+
+    // Step 3: Join the server thread first (ensures workers_ is populated)
     if (serverThread_.joinable())
     {
       serverThread_.join();
     }
 
-    joinConnectionThreads();
+    // Step 4: Join worker threads
+    for (auto &w : workers_)
+    {
+      if (w.joinable())
+      {
+        w.join();
+      }
+    }
+
     running_.store(false);
   }
 
@@ -496,39 +707,53 @@ struct HttpServerRuntime::Impl
 
     try
     {
-      asio::io_context ioContext {1};
-      tcp::acceptor acceptor {ioContext};
+      // Determine concurrency: worker thread count
+      std::size_t concurrencyHint = options_.workerThreadCount;
+      if (concurrencyHint == 0U)
+      {
+        concurrencyHint = std::thread::hardware_concurrency();
+      }
+      if (concurrencyHint < 1U)
+      {
+        concurrencyHint = 1U;
+      }
+      if (concurrencyHint > 256U)
+      {
+        concurrencyHint = 256U;
+      }
+
+      ioContext_ = std::make_shared<asio::io_context>(static_cast<int>(concurrencyHint));
+      acceptor_.emplace(*ioContext_);
 
       beast::error_code error;
-      acceptor.open(tcp::v4(), error);
+      acceptor_->open(tcp::v4(), error);
       if (error)
       {
         throw std::runtime_error("HTTP server failed to open listen socket.");
       }
 
       // Enable SO_REUSEADDR to allow rebinding to the same port after server stops
-      // This is critical for tests that verify port release and rebind
-      acceptor.set_option(asio::socket_base::reuse_address(true), error);
+      acceptor_->set_option(asio::socket_base::reuse_address(true), error);
       if (error)
       {
-        // Proceed conservatively - some platforms may not support this option
-        // but the server should still function
+        // Proceed — some platforms (e.g. Windows with certain socket types)
+        // may not support this option, but the server still functions.
       }
 
       const auto bindAddress = options_.endpoint.bindLocalhostOnly ? asio::ip::address_v4::loopback() : asio::ip::make_address_v4(options_.endpoint.bindAddress);
-      acceptor.bind(tcp::endpoint {bindAddress, options_.endpoint.port}, error);
+      acceptor_->bind(tcp::endpoint {bindAddress, options_.endpoint.port}, error);
       if (error)
       {
         throw std::runtime_error("HTTP server failed to bind listen socket.");
       }
 
-      acceptor.listen(asio::socket_base::max_listen_connections, error);
+      acceptor_->listen(asio::socket_base::max_listen_connections, error);
       if (error)
       {
         throw std::runtime_error("HTTP server failed to enter listen state.");
       }
 
-      localPort_.store(acceptor.local_endpoint(error).port());
+      localPort_.store(acceptor_->local_endpoint(error).port());
       if (error || localPort_.load() == 0)
       {
         throw std::runtime_error("HTTP server failed to resolve bound local port.");
@@ -548,327 +773,117 @@ struct HttpServerRuntime::Impl
 #endif
       }
 
+      tlsContext_ = tlsContext;
+
       startupPromise.set_value(localPort_.load());
       startupSignaled = true;
 
-      while (!stopRequested_.load())
+      // Start the async accept chain
+      doAccept();
+
+      // Launch worker threads
+      std::vector<std::thread> workers;
+      workers.reserve(concurrencyHint);
+      for (std::size_t i = 0; i < concurrencyHint; ++i)
       {
-        tcp::socket socket {ioContext};
-        acceptor.accept(socket, error);
-        if (error)
-        {
-          continue;
-        }
-
-        if (stopRequested_.load())
-        {
-          break;
-        }
-
-        joinCompletedConnectionThreads();
-
-        if (options_.tls.has_value())
-        {
-#if MCP_SDK_ENABLE_TLS
-          if (!tlsContext)
+        workers.emplace_back(
+          [this]() noexcept -> void
           {
-            throw std::runtime_error("Server TLS context was not initialized.");
-          }
-          launchTlsConnection(std::move(socket), tlsContext);
-#else
-          throw std::runtime_error("Server TLS requested but TLS support is disabled.");
-#endif
-        }
-        else
-        {
-          launchPlainConnection(std::move(socket));
-        }
+            try
+            {
+              ioContext_->run();
+            }
+            catch (...)
+            {
+              reportCurrentException(options_.errorReporter, "HttpServerRuntime");
+            }
+          });
       }
+      workers_ = std::move(workers);
 
-      closeActiveConnections();
-      joinConnectionThreads();
+      // The server thread runs the io_context event loop as well
+      ioContext_->run();
     }
     catch (...)
     {
-      closeActiveConnections();
-      joinConnectionThreads();
       if (!startupSignaled)
       {
         startupPromise.set_exception(std::current_exception());
       }
-      // Report the exception through the error reporter
       reportCurrentException(options_.errorReporter, "HttpServerRuntime");
     }
 
     running_.store(false);
   }
 
-  [[nodiscard]] auto tryAddActiveConnection(const std::shared_ptr<ActiveConnection> &connection) -> bool
+  auto doAccept() -> void
   {
-    const std::scoped_lock lock(connectionMutex_);
-    if (activeConnections_.size() >= options_.limits.maxConcurrentInFlightRequests)
-    {
-      return false;
-    }
-
-    activeConnections_.push_back(connection);
-    return true;
-  }
-
-  auto removeActiveConnection(const std::shared_ptr<ActiveConnection> &connection) noexcept -> void
-  {
-    const std::scoped_lock lock(connectionMutex_);
-    activeConnections_.erase(std::remove(activeConnections_.begin(), activeConnections_.end(), connection), activeConnections_.end());
-  }
-
-  auto closeActiveConnections() noexcept -> void
-  {
-    const std::scoped_lock lock(connectionMutex_);
-    for (const std::shared_ptr<ActiveConnection> &connection : activeConnections_)
-    {
-      connection->closeNow();
-    }
-  }
-
-  auto joinCompletedConnectionThreads() noexcept -> void
-  {
-    const std::scoped_lock lock(connectionMutex_);
-    auto worker = connectionWorkers_.begin();
-    while (worker != connectionWorkers_.end())
-    {
-      if (!worker->completed->load())
+    acceptor_->async_accept(
+      asio::make_strand(*ioContext_),
+      [this](beast::error_code ec, tcp::socket socket)
       {
-        ++worker;
-        continue;
-      }
-
-      if (worker->thread.joinable())
-      {
-        worker->thread.join();
-      }
-      worker = connectionWorkers_.erase(worker);
-    }
-  }
-
-  auto joinConnectionThreads() noexcept -> void
-  {
-    std::vector<ConnectionWorker> workers;
-    {
-      const std::scoped_lock lock(connectionMutex_);
-      workers.swap(connectionWorkers_);
-    }
-
-    for (ConnectionWorker &worker : workers)
-    {
-      if (worker.thread.joinable())
-      {
-        worker.thread.join();
-      }
-    }
-  }
-
-  static auto closeSocket(tcp::socket &socket) noexcept -> void
-  {
-    beast::error_code error;
-    socket.cancel(error);
-    socket.shutdown(tcp::socket::shutdown_both, error);
-    socket.close(error);
-  }
-
-  auto addConnectionWorker(std::thread worker, std::shared_ptr<std::atomic<bool>> completed) -> void
-  {
-    const std::scoped_lock lock(connectionMutex_);
-    connectionWorkers_.push_back(ConnectionWorker {std::move(worker), std::move(completed)});
-  }
-
-  auto launchPlainConnection(tcp::socket socket) -> void
-  {
-    auto connection = std::make_shared<ActiveConnection>();
-    if (!tryAddActiveConnection(connection))
-    {
-      closeSocket(socket);
-      return;
-    }
-
-    auto completed = std::make_shared<std::atomic<bool>>(false);
-    std::thread worker(
-      [this, socket = std::move(socket), connection, completed]() mutable noexcept -> void
-      {
-        try
+        if (ec == asio::error::operation_aborted)
         {
-          handlePlainConnection(std::move(socket), *connection);
+          // acceptor.close() was called during stop — stop accepting
+          return;
         }
-        catch (...)
+        if (ec)
         {
-          reportCurrentException(options_.errorReporter, "HttpServerRuntime");
-          stopRequested_.store(true);
-          wakeAcceptLoop();
+          // Transient error — retry the accept chain
+          doAccept();
+          return;
         }
 
-        removeActiveConnection(connection);
-        completed->store(true);
-      });
+        // Connection admission check — use single atomic increment to avoid
+        // the load-then-add gap (counter decremented by session finish on
+        // arbitrary worker threads outside the accept strand).
+        const std::size_t currentCount = activeConnectionCount_.fetch_add(1);
+        if (currentCount >= options_.limits.maxConnections)
+        {
+          activeConnectionCount_.fetch_sub(1);
+          beast::error_code closeEc;
+          socket.cancel(closeEc);
+          socket.shutdown(tcp::socket::shutdown_both, closeEc);
+          socket.close(closeEc);
+          doAccept();
+          return;
+        }
 
-    addConnectionWorker(std::move(worker), std::move(completed));
-  }
+        // Snapshot the handler under mutex for thread safety
+        HttpRequestHandler handler;
+        {
+          const std::scoped_lock lock(mutex_);
+          handler = requestHandler_;
+        }
 
+        if (options_.tls.has_value())
+        {
 #if MCP_SDK_ENABLE_TLS
-  auto launchTlsConnection(tcp::socket socket, std::shared_ptr<ssl::context> context) -> void
-  {
-    auto connection = std::make_shared<ActiveConnection>();
-    if (!tryAddActiveConnection(connection))
-    {
-      closeSocket(socket);
-      return;
-    }
-
-    auto completed = std::make_shared<std::atomic<bool>>(false);
-    std::thread worker(
-      [this, socket = std::move(socket), connection, context = std::move(context), completed]() mutable noexcept -> void
-      {
-        try
-        {
-          handleTlsConnection(std::move(socket), *context, *connection);
+          auto session = std::make_shared<TlsSession>(std::move(socket), tlsContext_, options_, [this]() noexcept -> void { activeConnectionCount_.fetch_sub(1); }, handler);
+          session->start();
+#else
+          beast::error_code closeEc;
+          socket.cancel(closeEc);
+          socket.shutdown(tcp::socket::shutdown_both, closeEc);
+          socket.close(closeEc);
+#endif
         }
-        catch (...)
+        else
         {
-          reportCurrentException(options_.errorReporter, "HttpServerRuntime");
-          stopRequested_.store(true);
-          wakeAcceptLoop();
+          auto session = std::make_shared<PlainSession>(std::move(socket), options_, [this]() noexcept -> void { activeConnectionCount_.fetch_sub(1); }, handler);
+          session->start();
         }
 
-        removeActiveConnection(connection);
-        completed->store(true);
+        doAccept();  // Accept the next connection
       });
-
-    addConnectionWorker(std::move(worker), std::move(completed));
-  }
-#endif
-
-  auto dispatch(const beast_http::request<beast_http::string_body> &request) -> http::ServerResponse
-  {
-    const std::optional<http::ServerRequestMethod> method = toServerRequestMethod(request.method());
-    if (!method.has_value())
-    {
-      http::ServerResponse methodNotAllowed;
-      methodNotAllowed.statusCode = static_cast<std::uint16_t>(beast_http::status::method_not_allowed);
-      return methodNotAllowed;
-    }
-
-    http::ServerRequest translated;
-    translated.method = *method;
-    translated.path = std::string(request.target());
-    translated.headers = toHeaderList(request.base());
-    translated.body = request.body();
-
-    HttpRequestHandler handler;
-    {
-      const std::scoped_lock lock(mutex_);
-      handler = requestHandler_;
-    }
-
-    if (!handler)
-    {
-      http::ServerResponse unavailable;
-      unavailable.statusCode = static_cast<std::uint16_t>(beast_http::status::service_unavailable);
-      unavailable.body = "No HTTP request handler configured.";
-      http::setHeader(unavailable.headers, http::kHeaderContentType, "text/plain");
-      return unavailable;
-    }
-
-    return handler(translated);
   }
 
-  auto handlePlainConnection(tcp::socket socket, ActiveConnection &connection) -> void
+  auto wakeAcceptLoop() noexcept -> void
   {
-    beast::tcp_stream stream {std::move(socket)};
-
-    beast::flat_buffer buffer;
-    beast_http::request<beast_http::string_body> request;
-
-    beast::error_code error;
+    if (acceptor_)
     {
-      ActiveConnectionCloseGuard closeGuard(connection, [&stream]() noexcept -> void { closeConnectionStream(stream); });
-      applyConnectionTimeout(stream, options_.connectionIoTimeout);
-      beast_http::read(stream, buffer, request, error);
-    }
-    if (error)
-    {
-      return;
-    }
-
-    const beast_http::response<beast_http::string_body> response = toBeastResponse(request, dispatch(request));
-
-    {
-      ActiveConnectionCloseGuard closeGuard(connection, [&stream]() noexcept -> void { closeConnectionStream(stream); });
-      applyConnectionTimeout(stream, options_.connectionIoTimeout);
-      beast_http::write(stream, response, error);
-    }
-
-    stream.socket().shutdown(tcp::socket::shutdown_both, error);
-  }
-
-#if MCP_SDK_ENABLE_TLS
-  auto handleTlsConnection(tcp::socket socket, ssl::context &context, ActiveConnection &connection) -> void
-  {
-    TlsServerStream stream(std::move(socket), context);
-
-    beast::error_code error;
-    {
-      ActiveConnectionCloseGuard closeGuard(connection, [&stream]() noexcept -> void { closeConnectionStream(stream); });
-      applyConnectionTimeout(stream, options_.connectionIoTimeout);
-      stream.handshake(ssl::stream_base::server, error);
-    }
-    if (error)
-    {
-      return;
-    }
-
-    beast::flat_buffer buffer;
-    beast_http::request<beast_http::string_body> request;
-    {
-      ActiveConnectionCloseGuard closeGuard(connection, [&stream]() noexcept -> void { closeConnectionStream(stream); });
-      applyConnectionTimeout(stream, options_.connectionIoTimeout);
-      beast_http::read(stream, buffer, request, error);
-    }
-    if (error)
-    {
-      return;
-    }
-
-    const beast_http::response<beast_http::string_body> response = toBeastResponse(request, dispatch(request));
-
-    {
-      ActiveConnectionCloseGuard closeGuard(connection, [&stream]() noexcept -> void { closeConnectionStream(stream); });
-      applyConnectionTimeout(stream, options_.connectionIoTimeout);
-      beast_http::write(stream, response, error);
-    }
-
-    {
-      ActiveConnectionCloseGuard closeGuard(connection, [&stream]() noexcept -> void { closeConnectionStream(stream); });
-      applyConnectionTimeout(stream, options_.connectionIoTimeout);
-      stream.shutdown(error);
-    }
-  }
-#endif
-
-  auto wakeAcceptLoop() const noexcept -> void
-  {
-    const std::uint16_t localPort = localPort_.load();
-    if (localPort == 0)
-    {
-      return;
-    }
-
-    try
-    {
-      asio::io_context ioContext {1};
-      tcp::socket socket {ioContext};
-      beast::error_code error;
-      socket.connect({asio::ip::address_v4::loopback(), localPort}, error);
-    }
-    catch (...)
-    {
+      beast::error_code ec;
+      acceptor_->cancel(ec);
     }
   }
 
@@ -879,9 +894,13 @@ struct HttpServerRuntime::Impl
   std::atomic<bool> running_ {false};
   mutable std::mutex lifecycleMutex_;
   mutable std::mutex mutex_;
-  mutable std::mutex connectionMutex_;
-  std::vector<ConnectionWorker> connectionWorkers_;
-  std::vector<std::shared_ptr<ActiveConnection>> activeConnections_;
+  std::shared_ptr<asio::io_context> ioContext_;
+  std::vector<std::thread> workers_;
+  std::optional<tcp::acceptor> acceptor_;
+  std::atomic<std::size_t> activeConnectionCount_ {0};
+#if MCP_SDK_ENABLE_TLS
+  std::shared_ptr<ssl::context> tlsContext_;
+#endif
   std::atomic<std::uint16_t> localPort_ {0};
 };
 

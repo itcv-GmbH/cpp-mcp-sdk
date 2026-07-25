@@ -135,6 +135,10 @@ mcp_add_test(mcp_sdk_test_sdk_version sdk_version_test.cpp)
 mcp_add_test(mcp_sdk_test_security_crypto_random security_crypto_random_test.cpp)
 mcp_add_test(mcp_sdk_test_security_limits security_limits_test.cpp)
 mcp_add_test(mcp_sdk_test_transport_http_runtime transport_http_runtime_test.cpp)
+target_compile_definitions(mcp_sdk_test_transport_http_runtime
+    PRIVATE
+        MCP_TEST_TLS_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures"
+)
 mcp_add_test(mcp_sdk_test_auth_oauth_client_disabled auth_oauth_client_disabled_test.cpp)
 mcp_add_test(mcp_sdk_test_detail_ascii detail_ascii_test.cpp)
 mcp_add_test(mcp_sdk_test_detail_base64url detail_base64url_test.cpp)
