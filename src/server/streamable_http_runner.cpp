@@ -1,6 +1,7 @@
-#include <algorithm>  // NOLINT(misc-include-cleaner)
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <map>
@@ -135,6 +136,10 @@ struct StreamableHttpServerRunner::Impl
         ::detail::suppressException();
       }
     }
+
+    // Always clear transport-level session/stream state so runner and transport stay aligned
+    // even when removeServer is invoked outside the DELETE/404 cleanup paths.
+    streamableServer.removeSession(sessionId);
   }
 
   auto removeServer(const std::optional<std::string> &sessionId) -> void
@@ -192,10 +197,18 @@ struct StreamableHttpServerRunner::Impl
     }
   }
 
-  auto evictStaleSessions() -> void
+  /// Evict idle and/or over-capacity sessions.
+  /// @param excludeSessionId When set, that session is never idle-evicted or LRU-evicted
+  ///        (used for the session currently being served so a concurrent request cannot
+  ///        kill it between lookup and handler dispatch).
+  /// @param targetMax When set, LRU-evict down to this count instead of options.maxSessionCount.
+  ///        Used to free a slot before accepting a new session (targetMax = maxSessionCount - 1).
+  // NOLINTNEXTLINE(readability-function-cognitive-complexity)
+  auto evictStaleSessions(const std::optional<std::string> &excludeSessionId = std::nullopt, std::optional<std::size_t> targetMax = std::nullopt) -> void
   {
     const bool hasIdleTimeout = options.idleSessionTimeout.has_value();
-    const bool hasMaxCount = options.maxSessionCount.has_value();
+    const std::optional<std::size_t> effectiveMax = targetMax.has_value() ? targetMax : options.maxSessionCount;
+    const bool hasMaxCount = effectiveMax.has_value();
 
     if (!hasIdleTimeout && !hasMaxCount)
     {
@@ -208,11 +221,17 @@ struct StreamableHttpServerRunner::Impl
     {
       const std::scoped_lock lock(sessionMutex);
 
-      // Phase 1: Collect idle-expired sessions
+      // Phase 1: Collect idle-expired sessions (never the excluded active session)
       if (hasIdleTimeout)
       {
         for (auto it = sessionServers.begin(); it != sessionServers.end();)
         {
+          if (excludeSessionId.has_value() && it->first == *excludeSessionId)
+          {
+            ++it;
+            continue;
+          }
+
           const auto idleDuration = now - it->second.lastActivity;
           if (idleDuration >= *options.idleSessionTimeout)
           {
@@ -226,20 +245,34 @@ struct StreamableHttpServerRunner::Impl
         }
       }
 
-      // Phase 2: If still over maxSessionCount, evict LRU excess
-      if (hasMaxCount && sessionServers.size() > *options.maxSessionCount)
+      // Phase 2: If still over capacity, evict LRU excess (skip excluded session)
+      if (hasMaxCount && sessionServers.size() > *effectiveMax)
       {
-        const std::size_t excess = sessionServers.size() - *options.maxSessionCount;
+        const std::size_t excess = sessionServers.size() - *effectiveMax;
 
-        // Sort by lastActivity ascending (oldest first)
         std::vector<std::pair<std::string, std::chrono::steady_clock::time_point>> sorted;
         sorted.reserve(sessionServers.size());
         for (const auto &[sessionId, entry] : sessionServers)
         {
+          if (excludeSessionId.has_value() && sessionId == *excludeSessionId)
+          {
+            continue;
+          }
           sorted.emplace_back(sessionId, entry.lastActivity);
         }
 
-        std::sort(sorted.begin(), sorted.end(), [](const auto &a, const auto &b) -> bool { return a.second < b.second; });
+        // Only the oldest `excess` entries are needed
+        if (sorted.size() > excess)
+        {
+          std::partial_sort(sorted.begin(),
+                            sorted.begin() + static_cast<std::ptrdiff_t>(excess),
+                            sorted.end(),
+                            [](const auto &left, const auto &right) -> bool { return left.second < right.second; });
+        }
+        else
+        {
+          std::sort(sorted.begin(), sorted.end(), [](const auto &left, const auto &right) -> bool { return left.second < right.second; });
+        }
 
         for (std::size_t i = 0; i < excess && i < sorted.size(); ++i)
         {
@@ -269,264 +302,267 @@ struct StreamableHttpServerRunner::Impl
     }
   }
 
+  /// Resolve an existing per-session server under the session mutex.
+  /// Applies idle expiry for this session before refreshing lastActivity so an
+  /// already-expired session is not revived by the request that discovered it.
+  /// Returns nullptr when the session is missing or idle-expired (and removed).
+  auto resolveExistingSession(const std::string &sessionId) -> std::shared_ptr<Server>
+  {
+    std::shared_ptr<Server> expiredServer;
+
+    {
+      const std::scoped_lock lock(sessionMutex);
+      const auto it = sessionServers.find(sessionId);
+      if (it == sessionServers.end())
+      {
+        return nullptr;
+      }
+
+      if (options.idleSessionTimeout.has_value())
+      {
+        const auto idleDuration = std::chrono::steady_clock::now() - it->second.lastActivity;
+        if (idleDuration >= *options.idleSessionTimeout)
+        {
+          expiredServer = it->second.server;
+          sessionServers.erase(it);
+        }
+      }
+
+      if (!expiredServer)
+      {
+        it->second.lastActivity = std::chrono::steady_clock::now();
+        return it->second.server;
+      }
+    }
+
+    // Finish idle-expiry cleanup outside the lock
+    try
+    {
+      expiredServer->stop();
+    }
+    catch (...)
+    {
+      ::detail::suppressException();
+    }
+    streamableServer.removeSession(sessionId);
+    return nullptr;
+  }
+
+  auto loadSingleServer() -> std::shared_ptr<Server>
+  {
+    const std::scoped_lock lock(sessionMutex);
+    return singleServer;
+  }
+
+  auto createServerWithSharedPools() -> std::shared_ptr<Server>
+  {
+    auto server = serverFactory();
+    // Prefer construction-time injection via applySharedThreadPools before start().
+    // Router lazily allocates dedicated pools only on first use, so this swap does
+    // not create/destroy temporary worker threads when called before dispatch.
+    server->applySharedThreadPools(completionPool_, timeoutPool_);
+    return server;
+  }
+
   // NOLINTNEXTLINE(readability-function-cognitive-complexity)
   auto handleRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> transport::http::StreamableRequestResult
   {
-    // Opportunistic eviction of stale sessions before processing
-    evictStaleSessions();
-
-    const auto now = std::chrono::steady_clock::now();
     transport::http::StreamableRequestResult result;
 
     const bool requireSessionId = options.transportOptions.http.requireSessionId;
-
-    // Determine the session ID to use for routing
-    std::optional<std::string> routingSessionId;
-    if (requireSessionId)
-    {
-      routingSessionId = context.sessionId;
-    }
-    else
-    {
-      routingSessionId = std::nullopt;
-    }
+    const std::optional<std::string> routingSessionId = requireSessionId ? context.sessionId : std::nullopt;
 
     try
     {
-      // Determine if this is an initialize request
       const bool isInitializeRequest = (request.method == "initialize");
-
-      // Determine if this is a new session (only when requireSessionId=true and no server exists yet)
-      const bool isNewSession = [&]() -> bool
-      {
-        if (!requireSessionId || !routingSessionId.has_value())
-        {
-          return false;
-        }
-        const std::scoped_lock lock(sessionMutex);
-        const auto it = sessionServers.find(*routingSessionId);
-        return it == sessionServers.end();
-      }();
-
       std::shared_ptr<Server> server;
 
-      // For requireSessionId=true: create/start ONLY on first initialize for new session
-      // For requireSessionId=false: create/start ONLY on first initialize
       if (requireSessionId)
       {
-        // Explicit validation: sessionId must be present when requireSessionId=true
         if (!routingSessionId.has_value())
         {
           result.response = jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "Session ID is required"), request.id);
           return result;
         }
 
-        if (isNewSession)
+        // Prefer existing session: resolve under lock (idle-expiry + activity refresh)
+        // before opportunistic eviction of *other* sessions.
+        server = resolveExistingSession(*routingSessionId);
+        if (server)
         {
-          // New session - only create server for initialize request
-          if (!isInitializeRequest)
+          evictStaleSessions(routingSessionId);
+          result.response = server->handleRequest(context, request).get();
+          return result;
+        }
+
+        // New session path — only initialize may create
+        if (!isInitializeRequest)
+        {
+          // Evict other stale sessions, then report missing/expired session
+          evictStaleSessions();
+          result.response = jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "Session not initialized"), request.id);
+          return result;
+        }
+
+        // maxSessionCount == 0 means "deny all new sessions"
+        if (options.maxSessionCount.has_value() && *options.maxSessionCount == 0)
+        {
+          result.response = jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "Maximum session count reached"), request.id);
+          return result;
+        }
+
+        // Free a slot when already at capacity (LRU down to max-1), then create
+        if (options.maxSessionCount.has_value())
+        {
+          evictStaleSessions(std::nullopt, *options.maxSessionCount > 0 ? std::optional<std::size_t>(*options.maxSessionCount - 1) : std::optional<std::size_t>(0));
           {
-            // Non-initialize request for new session - return error
-            result.response = jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "Session not initialized"), request.id);
-            return result;
-          }
-
-          // Create new server for this session but do NOT insert into sessionServers yet
-          // This ensures transactional creation - only commit to map after initialize succeeds
-          server = serverFactory();
-
-          // Inject shared thread pools so this session's Router does not create
-          // its own dedicated 5-thread pool pair. All sessions share the same
-          // pools, keeping thread count bounded to O(1).
-          server->applySharedThreadPools(completionPool_, timeoutPool_);
-
-          // Check max session count before proceeding
-          if (options.maxSessionCount.has_value())
-          {
-            evictStaleSessions();
             const std::scoped_lock lock(sessionMutex);
-            if (sessionServers.size() > *options.maxSessionCount)
+            if (sessionServers.size() >= *options.maxSessionCount)
             {
               result.response = jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "Maximum session count reached"), request.id);
               return result;
             }
           }
+        }
+        else
+        {
+          evictStaleSessions();
+        }
 
-          // Set up outbound message sender
-          server->setOutboundMessageSender(
-            [this, sessionId = *routingSessionId](const jsonrpc::RequestContext &msgContext, const jsonrpc::Message &message) -> void
+        // Transactional create: build/start/initialize outside the map, commit on success
+        server = createServerWithSharedPools();
+
+        server->setOutboundMessageSender(
+          [this, sessionId = *routingSessionId](const jsonrpc::RequestContext &msgContext, const jsonrpc::Message &message) -> void
+          {
+            // NOLINTNEXTLINE(misc-const-correctness)
+            std::optional<std::string> targetSessionId = msgContext.sessionId.has_value() ? msgContext.sessionId : sessionId;
+            if (!streamableServer.enqueueServerMessage(message, targetSessionId))
             {
-              // Use the session ID from the message context if available, otherwise use the stored session ID
-              // NOLINTNEXTLINE(misc-const-correctness)
-              std::optional<std::string> targetSessionId = msgContext.sessionId.has_value() ? msgContext.sessionId : sessionId;
-              if (!streamableServer.enqueueServerMessage(message, targetSessionId))
-              {
-                // Log error but don't throw - server-initiated messages are best-effort
-              }
-            });
+              // Server-initiated messages are best-effort
+            }
+          });
 
-          // Start the server before handling any messages
-          server->start();
+        server->start();
 
-          // Now handle the initialize request - if this throws or returns an error, we clean up
+        try
+        {
+          result.response = server->handleRequest(context, request).get();
+        }
+        catch (...)
+        {
           try
           {
-            result.response = server->handleRequest(context, request).get();
+            server->stop();
           }
           catch (...)
           {
-            // Cleanup: stop the server and do NOT insert into sessionServers
-            try
-            {
-              server->stop();
-            }
-            catch (...)
-            {
-              ::detail::suppressException();
-            }
-            throw;
+            ::detail::suppressException();
           }
-
-          // Check if the response indicates a successful initialize
-          // If it's an error response, rollback the session creation
-          if (!result.response.has_value() || std::holds_alternative<jsonrpc::ErrorResponse>(*result.response))
-          {
-            // Rollback: stop the server and do NOT insert into sessionServers
-            try
-            {
-              server->stop();
-            }
-            catch (...)
-            {
-              ::detail::suppressException();
-            }
-            return result;
-          }
-
-          // SUCCESS: Atomically commit only if no-one beat us
-          {
-            const std::scoped_lock lock(sessionMutex);
-            auto [it, inserted] = sessionServers.try_emplace(*routingSessionId, SessionEntry {server, std::chrono::steady_clock::now()});
-
-            if (!inserted)
-            {
-              // Another thread committed first for this session.
-              // Our candidate loses — stop it and discard.
-              try
-              {
-                server->stop();
-              }
-              catch (...)
-              {
-                ::detail::suppressException();
-              }
-            }
-          }
-          return result;
+          throw;
         }
-        // NOLINTNEXTLINE(llvm-else-after-return,readability-else-after-return)
-        else
+
+        if (!result.response.has_value() || std::holds_alternative<jsonrpc::ErrorResponse>(*result.response))
         {
-          // Existing session - get the server
-          std::shared_ptr<Server> existingServer;
+          try
           {
-            const std::scoped_lock lock(sessionMutex);
-            const auto it = sessionServers.find(*routingSessionId);
-            if (it == sessionServers.end())
-            {
-              // Should not happen, but just in case
-              result.response = jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "Session not found"), request.id);
-              return result;
-            }
-            it->second.lastActivity = now;
-            existingServer = it->second.server;
+            server->stop();
           }
-
-          // Handle the request for existing session
-          result.response = existingServer->handleRequest(context, request).get();
+          catch (...)
+          {
+            ::detail::suppressException();
+          }
           return result;
         }
+
+        // Commit only if no other thread won the race for this session id.
+        // If concurrent creates pushed us over max, roll our insert back.
+        bool committed = false;
+        bool overCapacity = false;
+        {
+          const std::scoped_lock lock(sessionMutex);
+          auto [it, inserted] = sessionServers.try_emplace(*routingSessionId, SessionEntry {server, std::chrono::steady_clock::now()});
+          committed = inserted;
+          if (inserted && options.maxSessionCount.has_value() && sessionServers.size() > *options.maxSessionCount)
+          {
+            sessionServers.erase(it);
+            overCapacity = true;
+            committed = false;
+          }
+        }
+
+        if (!committed)
+        {
+          try
+          {
+            server->stop();
+          }
+          catch (...)
+          {
+            ::detail::suppressException();
+          }
+          if (overCapacity)
+          {
+            result.response = jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "Maximum session count reached"), request.id);
+          }
+        }
+        return result;
       }
-      else
+
+      // --- Single-server mode ---
+      server = loadSingleServer();
+      if (!server)
       {
-        // Single server mode - create/start ONLY on first initialize
-        // Fast check under lock to avoid unnecessary work
+        if (!isInitializeRequest)
+        {
+          result.response = jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "Server not initialized"), request.id);
+          return result;
+        }
+
+        auto candidate = createServerWithSharedPools();
+        candidate->setOutboundMessageSender(
+          [this](const jsonrpc::RequestContext & /*msgContext*/, const jsonrpc::Message &message) -> void
+          {
+            if (!streamableServer.enqueueServerMessage(message, std::nullopt))
+            {
+              // Server-initiated messages are best-effort
+            }
+          });
+
+        // Start BEFORE publishing so concurrent handlers never observe an unstarted server.
+        candidate->start();
+
         {
           const std::scoped_lock lock(sessionMutex);
           if (singleServer)
           {
+            // Another thread published first — use theirs and discard ours
             server = singleServer;
+          }
+          else
+          {
+            singleServer = candidate;
+            server = candidate;
           }
         }
 
-        if (!server)
+        if (server != candidate)
         {
-          // No server yet - only create for initialize request
-          if (!isInitializeRequest)
+          try
           {
-            // Non-initialize request before initialize - return error
-            result.response = jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "Server not initialized"), request.id);
-            return result;
+            candidate->stop();
           }
-
-          // Build candidate outside lock to minimize contention
-          auto candidate = serverFactory();
-
-          // Set up outbound message sender
-          candidate->setOutboundMessageSender(
-            [this](const jsonrpc::RequestContext & /*msgContext*/, const jsonrpc::Message &message) -> void
-            {
-              // In single-server mode, session ID is always nullopt
-              if (!streamableServer.enqueueServerMessage(message, std::nullopt))
-              {
-                // Log error but don't throw - server-initiated messages are best-effort
-              }
-            });
-
-          // Commit under lock with double-check
+          catch (...)
           {
-            const std::scoped_lock lock(sessionMutex);
-            if (singleServer)
-            {
-              // Another thread beat us — use their server
-              server = singleServer;
-            }
-            else
-            {
-              singleServer = candidate;
-              server = candidate;
-            }
-          }
-
-          // Start only the winning server, outside lock
-          if (server == candidate)
-          {
-            try
-            {
-              server->start();
-            }
-            catch (...)
-            {
-              // Rollback: remove our candidate from singleServer
-              {
-                const std::scoped_lock lock(sessionMutex);
-                if (singleServer == candidate)
-                {
-                  singleServer.reset();
-                }
-              }
-              throw;
-            }
+            ::detail::suppressException();
           }
         }
       }
 
-      // Handle the request
       result.response = server->handleRequest(context, request).get();
     }
     catch (const std::exception & /*error*/)
     {
-      // Return internal error response with original request ID
       result.response = jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "Internal error"), request.id);
     }
 
@@ -535,19 +571,8 @@ struct StreamableHttpServerRunner::Impl
 
   auto handleNotification(const jsonrpc::RequestContext &context, const jsonrpc::Notification &notification) -> bool
   {
-    evictStaleSessions();
-
     const bool requireSessionId = options.transportOptions.http.requireSessionId;
-
-    std::optional<std::string> routingSessionId;
-    if (requireSessionId)
-    {
-      routingSessionId = context.sessionId;
-    }
-    else
-    {
-      routingSessionId = std::nullopt;
-    }
+    const std::optional<std::string> routingSessionId = requireSessionId ? context.sessionId : std::nullopt;
 
     try
     {
@@ -555,30 +580,26 @@ struct StreamableHttpServerRunner::Impl
 
       if (requireSessionId)
       {
-        // For per-session mode, server must already exist (created by initialize request)
         if (!routingSessionId.has_value())
         {
           return false;
         }
+
+        server = resolveExistingSession(*routingSessionId);
+        if (!server)
         {
-          const std::scoped_lock lock(sessionMutex);
-          const auto it = sessionServers.find(*routingSessionId);
-          if (it == sessionServers.end())
-          {
-            return false;
-          }
-          it->second.lastActivity = std::chrono::steady_clock::now();
-          server = it->second.server;
+          evictStaleSessions();
+          return false;
         }
+        evictStaleSessions(routingSessionId);
       }
       else
       {
-        // For single-server mode, use existing single server
-        if (!singleServer)
+        server = loadSingleServer();
+        if (!server)
         {
           return false;
         }
-        server = singleServer;
       }
 
       server->handleNotification(context, notification);
@@ -586,26 +607,14 @@ struct StreamableHttpServerRunner::Impl
     }
     catch (const std::exception &)
     {
-      // For notification dispatch exceptions, return false
       return false;
     }
   }
 
   auto handleResponse(const jsonrpc::RequestContext &context, const jsonrpc::Response &response) -> bool
   {
-    evictStaleSessions();
-
     const bool requireSessionId = options.transportOptions.http.requireSessionId;
-
-    std::optional<std::string> routingSessionId;
-    if (requireSessionId)
-    {
-      routingSessionId = context.sessionId;
-    }
-    else
-    {
-      routingSessionId = std::nullopt;
-    }
+    const std::optional<std::string> routingSessionId = requireSessionId ? context.sessionId : std::nullopt;
 
     try
     {
@@ -613,37 +622,32 @@ struct StreamableHttpServerRunner::Impl
 
       if (requireSessionId)
       {
-        // For per-session mode, server must already exist (created by initialize request)
         if (!routingSessionId.has_value())
         {
           return false;
         }
+
+        server = resolveExistingSession(*routingSessionId);
+        if (!server)
         {
-          const std::scoped_lock lock(sessionMutex);
-          const auto it = sessionServers.find(*routingSessionId);
-          if (it == sessionServers.end())
-          {
-            return false;
-          }
-          it->second.lastActivity = std::chrono::steady_clock::now();
-          server = it->second.server;
+          evictStaleSessions();
+          return false;
         }
+        evictStaleSessions(routingSessionId);
       }
       else
       {
-        // For single-server mode, use existing single server
-        if (!singleServer)
+        server = loadSingleServer();
+        if (!server)
         {
           return false;
         }
-        server = singleServer;
       }
 
       return server->handleResponse(context, response);
     }
     catch (const std::exception &)
     {
-      // For response dispatch exceptions, return false
       return false;
     }
   }

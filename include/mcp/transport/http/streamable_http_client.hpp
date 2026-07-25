@@ -2,6 +2,8 @@
 
 #include <functional>
 #include <memory>
+#include <string>
+#include <string_view>
 
 #include <mcp/export.hpp>
 #include <mcp/jsonrpc/all.hpp>
@@ -27,6 +29,9 @@ namespace mcp::transport::http
 ///   overlap. The executor **must** be reentrant when this mode is used.
 /// - The listen stream methods (openListenStream, pollListenStream) are
 ///   thread-safe with respect to send() and each other.
+/// - POST response SSE streams are request-scoped and independent of the
+///   GET listen stream. Use resumeResponseStream() with lastEventId from
+///   StreamableHttpSendResult to continue a POST stream; never mix the two.
 /// - Legacy HTTP+SSE fallback mode serializes all operations.
 class MCP_SDK_EXPORT StreamableHttpClient
 {
@@ -44,7 +49,13 @@ public:
   auto send(const jsonrpc::Message &message) -> StreamableHttpSendResult;
   auto openListenStream() -> StreamableHttpListenResult;
   auto pollListenStream() -> StreamableHttpListenResult;
-  [[nodiscard]] auto hasActiveListenStream() const noexcept -> bool;
+  [[nodiscard]] auto hasActiveListenStream() const -> bool;
+
+  /// Resume a request-scoped POST SSE response stream via GET + Last-Event-ID.
+  /// Does not touch the GET listen stream state (openListenStream/pollListenStream).
+  /// @param lastEventId Event id from a prior StreamableHttpSendResult::lastEventId
+  /// @param awaitedRequestId When set, stops early once a matching JSON-RPC response arrives
+  auto resumeResponseStream(std::string_view lastEventId, const std::optional<jsonrpc::RequestId> &awaitedRequestId = std::nullopt) -> StreamableHttpSendResult;
 
   // Explicitly terminates the MCP session by sending HTTP DELETE.
   // Servers may return HTTP 405 if they don't support client-initiated termination.

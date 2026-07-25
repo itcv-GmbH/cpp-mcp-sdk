@@ -450,7 +450,85 @@ TEST_CASE("HTTP client supports GET listen stream alongside POST SSE resume with
 
   REQUIRE(resumedStreamIds.size() >= 2);
 }
+TEST_CASE("HTTP client POST response stream resume is independent of GET listen stream", "[transport][http][client]")
+{
+  LocalHttpServerFixture fixture;
 
+  // POST returns SSE with the JSON-RPC response but keeps the stream open.
+  // Without a GET listen stream, enqueued notifications fall back to the POST stream.
+  fixture.server.setRequestHandler(
+    [](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Request &request) -> mcp_http::StreamableRequestResult
+    {
+      mcp_http::StreamableRequestResult result;
+      result.useSse = true;
+      result.terminateSseAfterResponse = false;
+      result.closeSseConnection = false;
+      result.retryMilliseconds = 5;
+      result.response = mcp::jsonrpc::Response {mcp::jsonrpc::makeSuccessResponse(request.id, mcp::jsonrpc::JsonValue::object())};
+      return result;
+    });
+
+  std::atomic<bool> postSendCompleted {false};
+  std::atomic<bool> queuedFollowUp {false};
+  fixture.beforeHandle = [&fixture, &postSendCompleted, &queuedFollowUp](const mcp_http::ServerRequest &request) -> void
+  {
+    if (!postSendCompleted.load() || queuedFollowUp.load())
+    {
+      return;
+    }
+    if (request.method != mcp_http::ServerRequestMethod::kGet)
+    {
+      return;
+    }
+    const auto lastEventId = mcp_http::getHeader(request.headers, mcp_http::kHeaderLastEventId);
+    if (!lastEventId.has_value())
+    {
+      return;
+    }
+    REQUIRE(fixture.server.enqueueServerMessage(makeNotification("notifications/postStreamFollowUp")));
+    queuedFollowUp.store(true);
+  };
+
+  mcp_http::StreamableHttpClient client(makeClientOptions(), [&fixture](const mcp_http::ServerRequest &request) -> mcp_http::ServerResponse { return fixture.execute(request); });
+
+  // --- Phase 1: POST response stream metadata + independent resume ---
+  const auto sendResult = client.send(makeRequest(55, "work"));
+  REQUIRE(sendResult.response.has_value());
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(*sendResult.response));
+  REQUIRE(sendResult.responseStreamOpen);
+  REQUIRE(sendResult.lastEventId.has_value());
+  REQUIRE_FALSE(sendResult.lastEventId->empty());
+  // POST must not invent a GET listen stream
+  REQUIRE_FALSE(client.hasActiveListenStream());
+
+  postSendCompleted.store(true);
+
+  const auto resumed = client.resumeResponseStream(*sendResult.lastEventId);
+  REQUIRE(resumed.statusCode == 200);
+  REQUIRE(resumed.lastEventId.has_value());
+
+  bool sawFollowUp = false;
+  for (const auto &message : resumed.messages)
+  {
+    if (isNotificationMethod(message, "notifications/postStreamFollowUp"))
+    {
+      sawFollowUp = true;
+    }
+  }
+  REQUIRE(sawFollowUp);
+  // Still no GET listen stream after POST resume
+  REQUIRE_FALSE(client.hasActiveListenStream());
+
+  // --- Phase 2: GET listen can be opened after POST activity without interference ---
+  const auto opened = client.openListenStream();
+  REQUIRE(opened.streamOpen);
+  REQUIRE(client.hasActiveListenStream());
+
+  const auto listenPoll = client.pollListenStream();
+  REQUIRE(listenPoll.statusCode == 200);
+  REQUIRE(listenPoll.streamOpen);
+  REQUIRE(client.hasActiveListenStream());
+}
 TEST_CASE("HTTP client legacy fallback normalizes absolute endpoint targets", "[transport][http][client]")
 {
   mcp_http::StreamableHttpClientOptions options = makeClientOptions();

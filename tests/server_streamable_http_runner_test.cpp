@@ -7,6 +7,7 @@
 #include <string_view>
 #include <thread>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
@@ -881,6 +882,31 @@ TEST_CASE("StreamableHttpServerRunner default options preserve existing behavior
   REQUIRE(post2.statusCode == 202);
 
   REQUIRE(factoryCount == 1);
+
+  runner.stop();
+}
+
+TEST_CASE("StreamableHttpServerRunner rejects new sessions when maxSessionCount is zero", "[server][streamable_http_runner]")
+{
+  mcp::server::StreamableHttpServerRunnerOptions options;
+  options.transportOptions.http.endpoint.bindAddress = "127.0.0.1";
+  options.transportOptions.http.endpoint.path = "/mcp";
+  options.transportOptions.http.requireSessionId = true;
+  options.maxSessionCount = 0;
+
+  mcp::server::StreamableHttpServerRunner runner(createMinimalServer, std::move(options));
+  runner.start();
+
+  const std::string baseUrl = "http://127.0.0.1:" + std::to_string(runner.localPort()) + "/mcp";
+
+  mcp_transport::http::HttpClientOptions clientOptions;
+  clientOptions.endpointUrl = baseUrl;
+  mcp_transport::http::HttpClientRuntime client(std::move(clientOptions));
+
+  mcp_http::ServerResponse init = client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeInitializeRequestJson()));
+  REQUIRE(init.statusCode == 200);
+  const auto message = mcp::jsonrpc::parseMessage(init.body);
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::ErrorResponse>(message));
 
   runner.stop();
 }

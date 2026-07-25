@@ -94,6 +94,7 @@ mcp_add_test(mcp_sdk_test_detail_thread_boundary detail/thread_boundary_test.cpp
 mcp_add_test(mcp_sdk_test_client client_test.cpp)
 mcp_add_test(mcp_sdk_test_client_http_listen client_http_listen_test.cpp)
 mcp_add_test(mcp_sdk_test_server server_test.cpp)
+mcp_add_test(mcp_sdk_test_uri_template_matcher uri_template_matcher_test.cpp)
 mcp_add_test(mcp_sdk_test_server_factories server_factories_test.cpp)
 mcp_add_test(mcp_sdk_test_server_simple_server server_simple_server_test.cpp)
 mcp_add_test(mcp_sdk_test_tasks tasks_test.cpp)

@@ -217,6 +217,11 @@ private:
 
   auto dispatchOutboundMessage(const RequestContext &context, Message message) const -> std::optional<std::string>;
 
+  /// Lazily create a dedicated timeout pool when none was provided/shared.
+  auto ensureTimeoutPool() -> void;
+  /// Lazily create a dedicated completion pool when none was provided/shared.
+  auto ensureCompletionPool() -> void;
+
   mutable std::mutex mutex_;
   std::unordered_map<std::string, RequestHandler> requestHandlers_;
   std::unordered_map<std::string, NotificationHandler> notificationHandlers_;

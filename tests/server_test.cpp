@@ -1704,6 +1704,36 @@ TEST_CASE("Server returns method not found for unregistered methods", "[server][
   assertErrorCode(response, mcp::JsonRpcErrorCode::kMethodNotFound);
 }
 
+TEST_CASE("Server resources read matches reserved {+path} template", "[server][resources][template]")
+{
+  mcp::server::ServerConfiguration configuration;
+  configuration.capabilities = mcp::lifecycle::session::ServerCapabilities(
+    std::nullopt, std::nullopt, std::nullopt, mcp::lifecycle::session::ResourcesCapability {}, std::nullopt, std::nullopt, std::nullopt);
+
+  auto server = mcp::server::Server::create(std::move(configuration));
+
+  server->registerResourceTemplate(makeResourceTemplate("file:///{+path}", "files"),
+                                   [](const mcp::server::ResourceReadContext &context) -> std::vector<mcp::server::ResourceContent>
+                                   {
+                                     return {
+                                       mcp::server::ResourceContent::text(context.uri, context.templateVariables.at("path"), std::string("text/plain")),
+                                     };
+                                   });
+
+  completeInitialization(*server);
+
+  mcp::jsonrpc::Request readRequest;
+  readRequest.id = kResourceTemplateReadRequestId;
+  readRequest.method = "resources/read";
+  readRequest.params = mcp::jsonrpc::JsonValue::object();
+  (*readRequest.params)["uri"] = "file:///src/main.cpp";
+
+  const mcp::jsonrpc::Response response = dispatchRequest(*server, readRequest);
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(response));
+  const auto &success = std::get<mcp::jsonrpc::SuccessResponse>(response);
+  REQUIRE(success.result["contents"][0]["text"].as<std::string>() == "src/main.cpp");
+}
+
 TEST_CASE("Server resources read matches template URI and returns handler content", "[server][resources][template]")
 {
   mcp::server::ServerConfiguration configuration;

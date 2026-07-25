@@ -623,7 +623,7 @@ TEST_CASE("Concurrent initialize racing with DELETE does not corrupt session map
   runner.stop();
 }
 
-TEST_CASE("Concurrent initialize same session ID does not corrupt server map", "[runner][threading]")
+TEST_CASE("Concurrent requests on same session ID do not corrupt server map", "[runner][threading]")
 {
   std::atomic<int> factoryCount {0};
 

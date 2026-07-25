@@ -862,6 +862,8 @@ struct HttpServerRuntime::Impl
           auto session = std::make_shared<TlsSession>(std::move(socket), tlsContext_, options_, [this]() noexcept -> void { activeConnectionCount_.fetch_sub(1); }, handler);
           session->start();
 #else
+          // TLS configured but SDK built without TLS — reject and release the admission slot.
+          activeConnectionCount_.fetch_sub(1);
           beast::error_code closeEc;
           socket.cancel(closeEc);
           socket.shutdown(tcp::socket::shutdown_both, closeEc);

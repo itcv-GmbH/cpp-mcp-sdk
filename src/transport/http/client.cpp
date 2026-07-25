@@ -718,6 +718,12 @@ struct StreamableHttpClient::Impl
     return legacyFallbackEnabled && !legacyState.has_value() && isInitializeRequest(message) && isLegacyFallbackStatus(response.statusCode);
   }
 
+  static auto populateResponseStreamMetadata(StreamableHttpSendResult &result, const SseState &streamState) -> void
+  {
+    result.lastEventId = streamState.lastEventId;
+    result.responseStreamOpen = streamState.active;
+  }
+
   auto resumeSseStreamUntilResponse(const jsonrpc::RequestId &requestId, SseState &streamState) const -> StreamableHttpSendResult
   {
     StreamableHttpSendResult result;
@@ -743,11 +749,43 @@ struct StreamableHttpClient::Impl
       if (parsed.matchingResponse.has_value())
       {
         result.response = std::move(parsed.matchingResponse);
+        populateResponseStreamMetadata(result, streamState);
         return result;
       }
     }
 
     throw std::runtime_error("Exceeded configured SSE resume retry attempts without receiving a matching response.");
+  }
+
+  /// One-shot GET resume of a request-scoped POST SSE stream. Never touches listenState.
+  auto resumeResponseStreamOnce(std::string lastEventId, const std::optional<jsonrpc::RequestId> &awaitedRequestId, std::uint32_t retryMilliseconds) const
+    -> StreamableHttpSendResult
+  {
+    SseState streamState;
+    streamState.lastEventId = std::move(lastEventId);
+    streamState.retryMilliseconds = retryMilliseconds == 0 ? options.defaultRetryMilliseconds : retryMilliseconds;
+    streamState.active = true;
+
+    waitForReconnect(streamState.retryMilliseconds);
+    const ServerResponse resumed = executeRequestSerialized(makeGetRequest(streamState.lastEventId));
+
+    StreamableHttpSendResult result;
+    result.statusCode = resumed.statusCode;
+
+    if (resumed.statusCode == kStatusNotFound)
+    {
+      result.responseStreamOpen = false;
+      return result;
+    }
+
+    ParsedSsePayload parsed = parseSseResponse(resumed, awaitedRequestId, streamState);
+    result.messages = std::move(parsed.messages);
+    if (parsed.matchingResponse.has_value())
+    {
+      result.response = std::move(parsed.matchingResponse);
+    }
+    populateResponseStreamMetadata(result, streamState);
+    return result;
   }
 
   auto waitForLegacyResponse(const jsonrpc::RequestId &requestId, StreamableHttpSendResult &result) -> void
@@ -976,6 +1014,9 @@ struct StreamableHttpClient::Impl
       throw std::runtime_error("HTTP response content type was neither application/json nor text/event-stream.");
     }
 
+    // POST SSE is request-scoped and must not clobber the separate GET listenState.
+    // In-call resumption uses resumeSseStreamUntilResponse; external resumption uses
+    // resumeResponseStream() with StreamableHttpSendResult::lastEventId.
     SseState streamState;
     streamState.retryMilliseconds = options.defaultRetryMilliseconds;
 
@@ -987,6 +1028,9 @@ struct StreamableHttpClient::Impl
     if (parsed.matchingResponse.has_value())
     {
       result.response = std::move(parsed.matchingResponse);
+      populateResponseStreamMetadata(result, streamState);
+      // Re-acquire before return so concurrent listeners observe a consistent unlock point.
+      lock.lock();
       return result;
     }
 
@@ -994,6 +1038,9 @@ struct StreamableHttpClient::Impl
     result.messages.insert(result.messages.end(), resumed.messages.begin(), resumed.messages.end());
     result.response = std::move(resumed.response);
     result.statusCode = resumed.statusCode;
+    result.lastEventId = std::move(resumed.lastEventId);
+    result.responseStreamOpen = resumed.responseStreamOpen;
+    lock.lock();
     return result;
   }
 
@@ -1006,36 +1053,57 @@ struct StreamableHttpClient::Impl
       throw std::runtime_error("openListenStream is not supported after legacy HTTP+SSE fallback activation.");
     }
 
-    StreamableHttpListenResult result;
+    // Bump epoch so in-flight polls from a prior listen generation are discarded.
+    ++listenEpoch;
+    const std::uint64_t epochAtOpen = listenEpoch;
+    listenState.reset();
 
+    // Do not hold mutex_ across network I/O (avoids deadlock with concurrent send()).
+    lock.unlock();
+
+    StreamableHttpListenResult result;
     SseState streamState;
     streamState.retryMilliseconds = options.defaultRetryMilliseconds;
     const ServerResponse response = executeRequestSerialized(makeGetRequest(std::nullopt));
     result.statusCode = response.statusCode;
 
+    lock.lock();
+
     // Handle HTTP 404 - session has been terminated by server
     if (response.statusCode == kStatusNotFound)
     {
       options.headerState->clear();
-      listenState.reset();
+      if (epochAtOpen == listenEpoch)
+      {
+        listenState.reset();
+      }
       result.streamOpen = false;
       return result;
     }
 
     if (response.statusCode == kStatusMethodNotAllowed)
     {
-      listenState.reset();
+      if (epochAtOpen == listenEpoch)
+      {
+        listenState.reset();
+      }
       result.streamOpen = false;
       return result;
     }
 
+    // Parse outside the lock (CPU-only); commit under lock if this generation is still current.
     lock.unlock();
-
     ParsedSsePayload parsed = parseSseResponse(response, std::nullopt, streamState);
     result.messages = std::move(parsed.messages);
     result.streamOpen = streamState.active;
-
     lock.lock();
+
+    if (epochAtOpen != listenEpoch)
+    {
+      // A newer openListenStream/terminate won the race — do not install stale state.
+      result.streamOpen = false;
+      return result;
+    }
 
     if (streamState.active)
     {
@@ -1063,9 +1131,11 @@ struct StreamableHttpClient::Impl
       throw std::runtime_error("No active GET listen stream to poll.");
     }
 
-    SseState &streamState = listenState.value();
-    const std::optional<std::string> lastEventId = streamState.lastEventId;
-    const std::uint32_t retryMilliseconds = streamState.retryMilliseconds;
+    // Copy state — never hold a reference into listenState across unlock (UAF risk).
+    const std::uint64_t epochAtPoll = listenEpoch;
+    SseState localState = *listenState;
+    const std::optional<std::string> lastEventId = localState.lastEventId;
+    const std::uint32_t retryMilliseconds = localState.retryMilliseconds;
 
     lock.unlock();
 
@@ -1077,32 +1147,70 @@ struct StreamableHttpClient::Impl
     StreamableHttpListenResult result;
     result.statusCode = response.statusCode;
 
+    // Listen stream was replaced/closed while we were in I/O
+    if (epochAtPoll != listenEpoch || !listenState.has_value())
+    {
+      result.streamOpen = false;
+      return result;
+    }
+
     // Handle HTTP 404 - session has been terminated by server, terminate listen loop
     if (response.statusCode == kStatusNotFound)
     {
       options.headerState->clear();
       listenState.reset();
+      ++listenEpoch;
       result.streamOpen = false;
       return result;
     }
 
-    ParsedSsePayload parsed = parseSseResponse(response, std::nullopt, streamState);
+    ParsedSsePayload parsed = parseSseResponse(response, std::nullopt, localState);
     result.messages = std::move(parsed.messages);
-    result.streamOpen = streamState.active;
+    result.streamOpen = localState.active;
 
-    if (!streamState.active)
+    if (!localState.active)
     {
       listenState.reset();
+      ++listenEpoch;
+    }
+    else
+    {
+      // Install updated copy; if another poll advanced further with the same epoch,
+      // last-writer-wins on lastEventId (acceptable for concurrent poll).
+      *listenState = std::move(localState);
     }
 
     return result;
   }
 
-  [[nodiscard]] auto hasActiveListenStream() const noexcept -> bool { return listenState.has_value(); }
+  [[nodiscard]] auto hasActiveListenStream() const -> bool
+  {
+    const std::scoped_lock lock(mutex);
+    return listenState.has_value();
+  }
+
+  auto resumeResponseStream(std::string_view lastEventId, const std::optional<jsonrpc::RequestId> &awaitedRequestId) -> StreamableHttpSendResult
+  {
+    {
+      const std::scoped_lock lock(mutex);
+      if (legacyState.has_value())
+      {
+        throw std::runtime_error("resumeResponseStream is not supported after legacy HTTP+SSE fallback activation.");
+      }
+    }
+
+    if (lastEventId.empty())
+    {
+      throw std::invalid_argument("resumeResponseStream requires a non-empty lastEventId.");
+    }
+
+    // Entirely independent of GET listenState — request-scoped POST stream resume.
+    return resumeResponseStreamOnce(std::string(lastEventId), awaitedRequestId, options.defaultRetryMilliseconds);
+  }
 
   auto terminateSession() -> bool
   {
-    const std::unique_lock lock(mutex);
+    std::unique_lock lock(mutex);
 
     if (legacyState.has_value())
     {
@@ -1115,7 +1223,10 @@ struct StreamableHttpClient::Impl
       return true;  // No active session to terminate
     }
 
+    // Do not hold mutex_ across network I/O
+    lock.unlock();
     const ServerResponse response = executeRequestSerialized(makeDeleteRequest());
+    lock.lock();
 
     // Handle HTTP 405 Method Not Allowed - server doesn't support DELETE
     if (response.statusCode == kStatusMethodNotAllowed)
@@ -1128,6 +1239,7 @@ struct StreamableHttpClient::Impl
     {
       options.headerState->clear();
       listenState.reset();
+      ++listenEpoch;
       return true;
     }
 
@@ -1142,6 +1254,9 @@ struct StreamableHttpClient::Impl
   std::optional<ParsedHttpEndpointUrl> parsedBaseEndpoint;
   std::optional<LegacyState> legacyState;
   std::optional<SseState> listenState;
+  /// Incremented whenever the GET listen stream is opened, replaced, or closed.
+  /// In-flight poll/open operations capture the epoch and discard stale commits.
+  std::uint64_t listenEpoch {0};
 };
 
 StreamableHttpClient::StreamableHttpClient(StreamableHttpClientOptions options, RequestExecutor requestExecutor)
@@ -1170,9 +1285,14 @@ auto StreamableHttpClient::pollListenStream() -> StreamableHttpListenResult
   return impl_->pollListenStream();
 }
 
-auto StreamableHttpClient::hasActiveListenStream() const noexcept -> bool
+auto StreamableHttpClient::hasActiveListenStream() const -> bool
 {
   return impl_->hasActiveListenStream();
+}
+
+auto StreamableHttpClient::resumeResponseStream(std::string_view lastEventId, const std::optional<jsonrpc::RequestId> &awaitedRequestId) -> StreamableHttpSendResult
+{
+  return impl_->resumeResponseStream(lastEventId, awaitedRequestId);
 }
 
 auto StreamableHttpClient::terminateSession() -> bool

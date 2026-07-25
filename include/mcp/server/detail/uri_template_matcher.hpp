@@ -9,7 +9,7 @@ namespace mcp::server::detail
 
 struct UriTemplateMatch
 {
-  bool matched;
+  bool matched = false;
   std::unordered_map<std::string, std::string> captures;
 };
 
