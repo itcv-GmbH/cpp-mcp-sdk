@@ -2,6 +2,8 @@
 
 #include <optional>
 #include <string>
+#include <string_view>
+#include <vector>
 
 #include <jsoncons/json.hpp>
 #include <mcp/export.hpp>
@@ -73,5 +75,54 @@ MCP_SDK_EXPORT auto makeInternalError(std::optional<jsoncons::json> data = std::
  * @return JsonRpcError structure
  */
 MCP_SDK_EXPORT auto makeUrlElicitationRequiredError(std::optional<jsoncons::json> data = std::nullopt, std::string message = "URL elicitation required") -> JsonRpcError;
+
+/**
+ * @brief Create a header mismatch error (-32020, 2026-07-28 revision).
+ *
+ * Returned when the values in the HTTP headers do not match the
+ * corresponding values in the request body, or when required headers are
+ * missing or malformed. The HTTP response status MUST be 400 Bad Request.
+ *
+ * @param data Optional additional error data
+ * @param message Error message (default: "Header mismatch")
+ * @return JsonRpcError structure
+ */
+MCP_SDK_EXPORT auto makeHeaderMismatchError(std::optional<jsoncons::json> data = std::nullopt, std::string message = "Header mismatch") -> JsonRpcError;
+
+/**
+ * @brief Create a missing required client capability error (-32021,
+ * 2026-07-28 revision).
+ *
+ * Returned when processing a request requires a capability the client did
+ * not declare. Callers SHOULD pass decoded client capabilities (the
+ * required capabilities) as @p data; the spec places them under
+ * `data.requiredCapabilities`.
+ *
+ * @param data Optional additional error data
+ * @param message Error message (default: "Missing required client capability")
+ * @return JsonRpcError structure
+ */
+MCP_SDK_EXPORT auto makeMissingRequiredClientCapabilityError(std::optional<jsoncons::json> data = std::nullopt, std::string message = "Missing required client capability")
+  -> JsonRpcError;
+
+/**
+ * @brief Create an unsupported protocol version error (-32022,
+ * 2026-07-28 revision).
+ *
+ * Returned when the request's protocol version is unknown to or unsupported
+ * by the server. The error data carries the supported versions and the
+ * requested version (`data.supported`, `data.requested`) so the client can
+ * retry with a mutual version.
+ *
+ * @param requested The protocol version requested by the client
+ * @param supported Protocol versions the server supports
+ * @param data Optional additional error data merged into the payload
+ * @param message Error message (default: "Unsupported protocol version")
+ * @return JsonRpcError structure
+ */
+MCP_SDK_EXPORT auto makeUnsupportedProtocolVersionError(std::string_view requested,
+                                                        const std::vector<std::string_view> &supported,
+                                                        std::optional<jsoncons::json> data = std::nullopt,
+                                                        std::string message = "Unsupported protocol version") -> JsonRpcError;
 
 }  // namespace mcp::jsonrpc

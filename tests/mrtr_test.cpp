@@ -1,0 +1,843 @@
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include <catch2/catch_test_macros.hpp>
+#include <mcp/client/root_entry.hpp>
+#include <mcp/jsonrpc/error_factories.hpp>
+#include <mcp/jsonrpc/response_factories.hpp>
+#include <mcp/mrtr/codec.hpp>
+#include <mcp/mrtr/input_fetcher.hpp>
+#include <mcp/mrtr/round.hpp>
+#include <mcp/mrtr/types.hpp>
+#include <mcp/server/server.hpp>
+
+namespace
+{
+
+using mcp::jsonrpc::JsonValue;
+using mcp::jsonrpc::Request;
+using mcp::jsonrpc::RequestId;
+using mcp::jsonrpc::Response;
+using mcp::jsonrpc::SuccessResponse;
+using mcp::mrtr::InputRequests;
+using mcp::mrtr::InputResponses;
+using mcp::mrtr::MrtrRoundTrip;
+
+auto parse(std::string_view text) -> JsonValue
+{
+  return JsonValue::parse(std::string(text));
+}
+
+auto successResponse(std::int64_t id, JsonValue result) -> Response
+{
+  SuccessResponse response;
+  response.id = RequestId {id};
+  response.result = std::move(result);
+  return Response(std::move(response));
+}
+
+auto intId(const RequestId &id) -> std::int64_t
+{
+  return std::get<std::int64_t>(id);
+}
+
+}  // namespace
+
+TEST_CASE("mrtr classifyResultType", "[mrtr]")
+{
+  mcp::mrtr::ResultKind kind = mcp::mrtr::ResultKind::kComplete;
+  std::string error;
+
+  // Absent resultType is treated as complete (legacy peers).
+  REQUIRE(mcp::mrtr::classifyResultType(parse(R"({"content":[]})"), &kind, &error));
+  CHECK(kind == mcp::mrtr::ResultKind::kComplete);
+
+  REQUIRE(mcp::mrtr::classifyResultType(parse(R"({"resultType":"complete"})"), &kind, &error));
+  CHECK(kind == mcp::mrtr::ResultKind::kComplete);
+
+  REQUIRE(mcp::mrtr::classifyResultType(parse(R"({"resultType":"input_required"})"), &kind, &error));
+  CHECK(kind == mcp::mrtr::ResultKind::kInputRequired);
+
+  // Extension result type (e.g. the tasks extension's "task").
+  REQUIRE(mcp::mrtr::classifyResultType(parse(R"({"resultType":"task"})"), &kind, &error));
+  CHECK(kind == mcp::mrtr::ResultKind::kOther);
+
+  CHECK_FALSE(mcp::mrtr::classifyResultType(parse(R"({"resultType":42})"), &kind, &error));
+  CHECK_FALSE(error.empty());
+
+  CHECK_FALSE(mcp::mrtr::classifyResultType(parse(R"([1,2,3])"), &kind, &error));
+
+  CHECK(mcp::mrtr::resultKindToString(mcp::mrtr::ResultKind::kComplete) == "complete");
+  CHECK(mcp::mrtr::resultKindToString(mcp::mrtr::ResultKind::kInputRequired) == "input_required");
+}
+
+TEST_CASE("mrtr parseInputRequiredResult", "[mrtr]")
+{
+  mcp::mrtr::InputRequiredResult parsed;
+  std::string error;
+
+  const auto specExample = parse(R"({
+    "resultType": "input_required",
+    "inputRequests": {
+      "github_login": {
+        "method": "elicitation/create",
+        "params": {
+          "mode": "form",
+          "message": "Please provide your GitHub username",
+          "requestedSchema": { "type": "object", "properties": { "name": { "type": "string" } }, "required": ["name"] }
+        }
+      },
+      "capital_of_france": {
+        "method": "sampling/createMessage",
+        "params": { "messages": [ { "role": "user", "content": { "type": "text", "text": "What is the capital of France?" } } ], "maxTokens": 100 }
+      }
+    },
+    "requestState": "AEAD-protected blob"
+  })");
+
+  REQUIRE(mcp::mrtr::parseInputRequiredResult(specExample, parsed, &error));
+  REQUIRE(parsed.inputRequests.has_value());
+  REQUIRE(parsed.inputRequests->size() == 2);
+  CHECK(parsed.inputRequests->count("github_login") == 1);
+  CHECK(parsed.inputRequests->count("capital_of_france") == 1);
+  REQUIRE(parsed.requestState.has_value());
+  CHECK(*parsed.requestState == "AEAD-protected blob");
+
+  // requestState only (load shedding) is valid.
+  mcp::mrtr::InputRequiredResult stateOnly;
+  REQUIRE(mcp::mrtr::parseInputRequiredResult(parse(R"({"resultType":"input_required","requestState":"s"})"), stateOnly, &error));
+  CHECK_FALSE(stateOnly.inputRequests.has_value());
+  REQUIRE(stateOnly.requestState.has_value());
+
+  // Neither field is present: schema violation.
+  mcp::mrtr::InputRequiredResult neither;
+  CHECK_FALSE(mcp::mrtr::parseInputRequiredResult(parse(R"({"resultType":"input_required"})"), neither, &error));
+  CHECK_FALSE(error.empty());
+
+  // inputRequests with an unsupported method must be rejected.
+  CHECK_FALSE(mcp::mrtr::parseInputRequiredResult(parse(R"({"resultType":"input_required","inputRequests":{"x":{"method":"bogus/method","params":{}}}})"), parsed, &error));
+
+  // Malformed value (non-object) must be rejected.
+  CHECK_FALSE(mcp::mrtr::parseInputRequiredResult(parse(R"({"resultType":"input_required","inputRequests":{"x":[1,2]}})"), parsed, &error));
+
+  // requestState must be a string.
+  CHECK_FALSE(mcp::mrtr::parseInputRequiredResult(parse(R"({"resultType":"input_required","requestState":42})"), parsed, &error));
+}
+
+TEST_CASE("mrtr serializeInputRequiredResult", "[mrtr]")
+{
+  mcp::mrtr::InputRequiredResult inputRequired;
+  JsonValue serialized;
+
+  inputRequired.inputRequests = InputRequests {};
+  (*inputRequired.inputRequests)["q"] = parse(R"({"method":"roots/list","params":{}})");
+  inputRequired.requestState = "state-1";
+
+  mcp::mrtr::serializeInputRequiredResult(inputRequired, serialized);
+  CHECK(serialized.at("resultType").as<std::string>() == "input_required");
+  CHECK(serialized.at("inputRequests").at("q").at("method").as<std::string>() == "roots/list");
+  CHECK(serialized.at("requestState").as<std::string>() == "state-1");
+
+  // Round trip.
+  mcp::mrtr::InputRequiredResult reparsed;
+  std::string error;
+  REQUIRE(mcp::mrtr::parseInputRequiredResult(serialized, reparsed, &error));
+  CHECK(reparsed.inputRequests->count("q") == 1);
+  CHECK(*reparsed.requestState == "state-1");
+
+  // Both fields absent is a schema violation.
+  mcp::mrtr::InputRequiredResult empty;
+  CHECK_THROWS_AS(mcp::mrtr::serializeInputRequiredResult(empty, serialized), std::invalid_argument);
+}
+
+TEST_CASE("mrtr retry params", "[mrtr]")
+{
+  std::string error;
+
+  // addRetryInputs preserves original params and adds the modern fields.
+  JsonValue params = parse(R"({"name":"tool","arguments":{"x":1}})");
+  InputResponses responses;
+  responses["q"] = parse(R"({"action":"accept","content":{"name":"octocat"}})");
+  REQUIRE(mcp::mrtr::addRetryInputs(params, responses, std::string_view("state-1"), &error));
+  CHECK(params.at("name").as<std::string>() == "tool");
+  CHECK(params.at("inputResponses").at("q").at("action").as<std::string>() == "accept");
+  CHECK(params.at("requestState").as<std::string>() == "state-1");
+
+  // Empty responses and absent requestState must not emit fields.
+  JsonValue minimal = parse(R"({"name":"tool"})");
+  const InputResponses emptyResponses;
+  REQUIRE(mcp::mrtr::addRetryInputs(minimal, emptyResponses, std::nullopt, &error));
+  CHECK_FALSE(minimal.contains("inputResponses"));
+  CHECK_FALSE(minimal.contains("requestState"));
+
+  // Non-object params are rejected.
+  JsonValue arrayParams = parse(R"([1,2])");
+  CHECK_FALSE(mcp::mrtr::addRetryInputs(arrayParams, emptyResponses, std::nullopt, &error));
+
+  // extractRetryInputs round trips a retry payload.
+  InputResponses extracted;
+  std::optional<mcp::mrtr::RequestState> state;
+  REQUIRE(mcp::mrtr::extractRetryInputs(params, extracted, state, &error));
+  CHECK(extracted.count("q") == 1);
+  REQUIRE(state.has_value());
+  CHECK(*state == "state-1");
+
+  // Malformed response values are rejected.
+  CHECK_FALSE(mcp::mrtr::extractRetryInputs(parse(R"({"inputResponses":{"q":42}})"), extracted, state, &error));
+  CHECK_FALSE(mcp::mrtr::extractRetryInputs(parse(R"({"requestState":7})"), extracted, state, &error));
+
+  // checkInputResponseKeys: exact match, missing, unknown.
+  mcp::mrtr::InputRequests expected;
+  expected["a"] = parse(R"({"method":"roots/list"})");
+  expected["b"] = parse(R"({"method":"roots/list"})");
+  InputResponses full;
+  full["a"] = parse(R"({"roots":[]})");
+  full["b"] = parse(R"({"roots":[]})");
+  std::vector<std::string> missing;
+  std::vector<std::string> unknown;
+  REQUIRE(mcp::mrtr::checkInputResponseKeys(full, expected, missing, unknown, &error));
+  CHECK(missing.empty());
+
+  InputResponses partial;
+  partial["a"] = parse(R"({"roots":[]})");
+  // Unknown key delivers a hard error...
+  InputResponses withUnknown = partial;
+  withUnknown["stale_key"] = parse(R"({"roots":[]})");
+  CHECK_FALSE(mcp::mrtr::checkInputResponseKeys(withUnknown, expected, missing, unknown, &error));
+  CHECK(unknown.size() == 1);
+  // ...and missing keys are reported for the caller to re-request.
+  CHECK(mcp::mrtr::checkInputResponseKeys(partial, expected, missing, unknown, &error));
+  CHECK(missing.size() == 1);
+  CHECK(missing[0] == "b");
+}
+
+TEST_CASE("mrtr duplicate object keys", "[mrtr]")
+{
+  std::string duplicateKey;
+  CHECK_FALSE(mcp::mrtr::hasDuplicateObjectKeys(R"({"a":1,"b":{"c":2}})", &duplicateKey));
+
+  CHECK(mcp::mrtr::hasDuplicateObjectKeys(R"({"a":1,"a":2})", &duplicateKey));
+  CHECK(duplicateKey == "a");
+
+  // Duplicates nested inside objects are found too.
+  CHECK(mcp::mrtr::hasDuplicateObjectKeys(R"({"a":{"x":1,"x":2}})", nullptr));
+}
+
+TEST_CASE("mrtr elicit request parsing", "[mrtr]")
+{
+  mcp::mrtr::ElicitRequest request;
+  std::string error;
+
+  // Form mode defaults without an explicit mode; no elicitationId required
+  // in the 2026-07-28 revision.
+  REQUIRE(mcp::mrtr::parseElicitRequest(
+    parse(R"({"method":"elicitation/create","params":{"message":"Please provide your GitHub username","requestedSchema":{"type":"object","properties":{}}}})"), request, &error));
+  CHECK(request.mode == mcp::mrtr::ElicitationMode::kForm);
+  CHECK(request.message == "Please provide your GitHub username");
+  CHECK_FALSE(request.elicitationId.has_value());
+
+  // URL mode: url required, elicitationId optional.
+  REQUIRE(mcp::mrtr::parseElicitRequest(
+    parse(R"({"method":"elicitation/create","params":{"mode":"url","message":"Provide your API key","url":"https://mcp.example.com/ui/set_api_key"}})"), request, &error));
+  CHECK(request.mode == mcp::mrtr::ElicitationMode::kUrl);
+  CHECK(*request.url == "https://mcp.example.com/ui/set_api_key");
+
+  // Legacy shape with elicitationId still parses (kept for legacy peers).
+  REQUIRE(mcp::mrtr::parseElicitRequest(
+    parse(R"({"method":"elicitation/create","params":{"mode":"url","message":"m","url":"https://example.com","elicitationId":"id-1"}})"), request, &error));
+  CHECK(*request.elicitationId == "id-1");
+
+  CHECK_FALSE(mcp::mrtr::parseElicitRequest(parse(R"({"method":"elicitation/create","params":{"mode":"bogus"}})"), request, &error));
+  CHECK_FALSE(mcp::mrtr::parseElicitRequest(parse(R"({"method":"elicitation/create","params":{"mode":"url","message":"m"}})"), request, &error));
+  CHECK_FALSE(mcp::mrtr::parseElicitRequest(parse(R"({"method":"other/create","params":{}})"), request, &error));
+
+  // ElicitResult serialization.
+  mcp::mrtr::ElicitResult result;
+  result.action = mcp::mrtr::ElicitationAction::kAccept;
+  result.content = parse(R"({"name":"octocat"})");
+  JsonValue serialized;
+  mcp::mrtr::serializeElicitResult(result, serialized);
+  CHECK(serialized.at("action").as<std::string>() == "accept");
+  CHECK(serialized.at("content").at("name").as<std::string>() == "octocat");
+
+  result.action = mcp::mrtr::ElicitationAction::kDecline;
+  result.content.reset();
+  mcp::mrtr::serializeElicitResult(result, serialized);
+  CHECK(serialized.at("action").as<std::string>() == "decline");
+  CHECK_FALSE(serialized.contains("content"));
+}
+
+TEST_CASE("mrtr capability gating", "[mrtr]")
+{
+  mcp::mrtr::ClientCapabilityKinds kinds;
+
+  // Empty elicitation capability declares form mode only.
+  mcp::mrtr::parseClientCapabilityKinds(parse(R"({"elicitation":{}})"), kinds);
+  CHECK(kinds.elicitationForm);
+  CHECK_FALSE(kinds.elicitationUrl);
+  CHECK_FALSE(kinds.sampling);
+
+  mcp::mrtr::parseClientCapabilityKinds(parse(R"({"elicitation":{"form":{},"url":{}},"sampling":{},"roots":{}})"), kinds);
+  CHECK(kinds.elicitationForm);
+  CHECK(kinds.elicitationUrl);
+  CHECK(kinds.sampling);
+  CHECK(kinds.roots);
+
+  CHECK(mcp::mrtr::supportsElicitationMode(mcp::mrtr::ElicitationMode::kUrl, kinds));
+  CHECK(mcp::mrtr::supportsInputRequest(mcp::mrtr::InputRequestKind::kSampling, kinds));
+
+  mcp::mrtr::parseClientCapabilityKinds(parse(R"({})"), kinds);
+  CHECK_FALSE(kinds.elicitationForm);
+  CHECK_FALSE(mcp::mrtr::supportsInputRequest(mcp::mrtr::InputRequestKind::kRoots, kinds));
+}
+
+TEST_CASE("mrtr round end to end with two input rounds", "[mrtr]")
+{
+  std::int64_t nextWireId = 100;
+  std::vector<std::int64_t> issuedIds;
+  MrtrRoundTrip::WireIdProvider provider = [&]
+  {
+    issuedIds.push_back(nextWireId);
+    return RequestId {nextWireId++};
+  };
+
+  const JsonValue baseParams = parse(R"({"name":"deploy","arguments":{"env":"prod"}})");
+  const std::string state1 = "AEAD-protected blob v1";
+  std::optional<InputResponses> collected;
+  MrtrRoundTrip::InputFetcher fetcher = [&](const mcp::mrtr::InputRequiredResult &inputRequired) -> std::optional<InputResponses>
+  {
+    CHECK(inputRequired.requestState.has_value());
+    CHECK(*inputRequired.requestState == state1);
+    collected = inputRequired.inputRequests;
+    InputResponses responses;
+    responses["github_login"] = parse(R"({"action":"accept","content":{"name":"octocat"}})");
+    responses["project"] = parse(R"({"roots":[{"uri":"file:///repo"}]})");
+    return responses;
+  };
+
+  MrtrRoundTrip round("tools/call", baseParams, RequestId {std::int64_t {1}}, RequestId {std::int64_t {1}}, fetcher, provider);
+
+  CHECK(round.isAwaitingSend());
+  CHECK(!round.isAwaitingResponse());
+
+  const Request first = round.buildNextRequest();
+  CHECK(intId(first.id) == 100);
+  CHECK(round.attempts() == 1);
+  CHECK(round.isAwaitingResponse());
+  CHECK_FALSE(first.params->contains("inputResponses"));
+  CHECK_FALSE(first.params->contains("requestState"));
+
+  // Round 1: server asks for input (elicitation + roots) with requestState.
+  std::string problem;
+  const auto inputRequired1 = parse(R"({
+    "resultType": "input_required",
+    "inputRequests": {
+      "github_login": {
+        "method": "elicitation/create",
+        "params": { "mode": "form", "message": "Please provide your GitHub username", "requestedSchema": { "type": "object", "properties": {} } }
+      },
+      "project": { "method": "roots/list", "params": {} }
+    },
+    "requestState": "AEAD-protected blob v1"
+  })");
+
+  const auto out1 = round.accept(successResponse(intId(first.id), inputRequired1), &problem);
+  CHECK(out1 == MrtrRoundTrip::Outcome::kRetry);
+  CHECK(problem.empty());
+  CHECK(collected.has_value());
+
+  // Retry 1: fresh wire id, exact requestState echo, responses attached,
+  // original params preserved.
+  const Request attempt2 = round.buildNextRequest();
+  CHECK(intId(attempt2.id) == 101);
+  CHECK(round.attempts() == 2);
+  CHECK(round.logicalId() == RequestId {std::int64_t {1}});
+  REQUIRE(attempt2.params.has_value());
+  CHECK(attempt2.params->at("name").as<std::string>() == "deploy");
+  CHECK(attempt2.params->at("inputResponses").at("github_login").at("action").as<std::string>() == "accept");
+  CHECK(attempt2.params->at("inputResponses").at("project").at("roots").at(0).at("uri").as<std::string>() == "file:///repo");
+  CHECK(attempt2.params->at("requestState").as<std::string>() == state1);
+
+  // Round 2: input_required with requestState only (no inputRequests):
+  // retry immediately, requestState refreshed, no inputResponses carried.
+  const auto inputRequired2 = parse(R"({"resultType":"input_required","requestState":"AEAD-protected blob v2"})");
+  const auto out2 = round.accept(successResponse(intId(attempt2.id), inputRequired2), &problem);
+  CHECK(out2 == MrtrRoundTrip::Outcome::kRetry);
+
+  const Request attempt3 = round.buildNextRequest();
+  CHECK(intId(attempt3.id) == 102);
+  CHECK_FALSE(attempt3.params->contains("inputResponses"));
+  CHECK(attempt3.params->at("requestState").as<std::string>() == "AEAD-protected blob v2");
+
+  // Round 3: complete terminates the round.
+  const auto out3 = round.accept(successResponse(intId(attempt3.id), parse(R"({"resultType":"complete","content":[{"type":"text","text":"deployed"}]})")), &problem);
+  CHECK(out3 == MrtrRoundTrip::Outcome::kComplete);
+  CHECK(problem.empty());
+  CHECK(round.isFinished());
+  CHECK(round.attempts() == 3);
+
+  // Every wire id was distinct (initial + two retries).
+  REQUIRE(issuedIds.size() == 3);
+  CHECK(issuedIds[0] == 100);
+  CHECK(issuedIds[1] == 101);
+  CHECK(issuedIds[2] == 102);
+}
+
+TEST_CASE("mrtr round legacy result without resultType completes", "[mrtr]")
+{
+  MrtrRoundTrip round("tools/call", JsonValue::object(), RequestId {std::int64_t {7}});
+  const Request attempt = round.buildNextRequest();
+  std::string problem;
+  const auto outcome = round.accept(successResponse(intId(attempt.id), parse(R"({"content":[{"type":"text","text":"ok"}]})")), &problem);
+  CHECK(outcome == MrtrRoundTrip::Outcome::kComplete);
+  CHECK(problem.empty());
+}
+
+TEST_CASE("mrtr round rejects protocol violations deterministically", "[mrtr]")
+{
+  std::string problem;
+
+  SECTION("json rpc error response terminates the round")
+  {
+    MrtrRoundTrip round("tools/call", JsonValue::object(), RequestId {std::int64_t {1}});
+    const Request attempt = round.buildNextRequest();
+    const Response errorResponse = mcp::jsonrpc::makeErrorResponse(mcp::jsonrpc::makeInvalidParamsError(std::nullopt, "bad params"), attempt.id);
+    CHECK(round.accept(errorResponse, &problem) == MrtrRoundTrip::Outcome::kComplete);
+    CHECK(round.isFinished());
+  }
+
+  SECTION("response id mismatch is rejected without poisoning later requests")
+  {
+    MrtrRoundTrip round("tools/call", JsonValue::object(), RequestId {std::int64_t {1}});
+    const Request attempt = round.buildNextRequest();
+    CHECK(round.accept(successResponse(intId(attempt.id) + 1, parse(R"({"resultType":"complete"})")), &problem) == MrtrRoundTrip::Outcome::kRejected);
+    CHECK_FALSE(problem.empty());
+    CHECK(round.isFinished());
+  }
+
+  SECTION("duplicate accept of the same round is rejected")
+  {
+    MrtrRoundTrip round("tools/call", JsonValue::object(), RequestId {std::int64_t {1}});
+    const Request attempt = round.buildNextRequest();
+    REQUIRE(round.accept(successResponse(intId(attempt.id), parse(R"({"resultType":"input_required","requestState":"s"})")), &problem) == MrtrRoundTrip::Outcome::kRetry);
+    CHECK(round.accept(successResponse(intId(attempt.id), parse(R"({"resultType":"complete"})")), &problem) == MrtrRoundTrip::Outcome::kRejected);
+    CHECK_FALSE(problem.empty());
+  }
+
+  SECTION("double build while in flight throws")
+  {
+    MrtrRoundTrip round("tools/call", JsonValue::object(), RequestId {std::int64_t {1}});
+    round.buildNextRequest();
+    CHECK_THROWS_AS(round.buildNextRequest(), std::logic_error);
+  }
+
+  SECTION("input_required with neither field is rejected")
+  {
+    MrtrRoundTrip round("tools/call", JsonValue::object(), RequestId {std::int64_t {1}});
+    const Request attempt = round.buildNextRequest();
+    CHECK(round.accept(successResponse(intId(attempt.id), parse(R"({"resultType":"input_required"})")), &problem) == MrtrRoundTrip::Outcome::kRejected);
+    CHECK_FALSE(problem.empty());
+  }
+
+  SECTION("malformed resultType is rejected")
+  {
+    MrtrRoundTrip round("tools/call", JsonValue::object(), RequestId {std::int64_t {1}});
+    const Request attempt = round.buildNextRequest();
+    CHECK(round.accept(successResponse(intId(attempt.id), parse(R"({"resultType":7})")), &problem) == MrtrRoundTrip::Outcome::kRejected);
+  }
+
+  SECTION("inputRequests without a fetcher are rejected")
+  {
+    MrtrRoundTrip round("tools/call", JsonValue::object(), RequestId {std::int64_t {1}});
+    const Request attempt = round.buildNextRequest();
+    const auto outcome = round.accept(successResponse(intId(attempt.id), parse(R"({"resultType":"input_required","inputRequests":{"q":{"method":"roots/list"}}})")), &problem);
+    CHECK(outcome == MrtrRoundTrip::Outcome::kRejected);
+    CHECK(problem.find("no input fetcher") != std::string::npos);
+  }
+
+  SECTION("declined input collection is rejected")
+  {
+    MrtrRoundTrip round("tools/call",
+                        JsonValue::object(),
+                        RequestId {std::int64_t {1}},
+                        std::nullopt,
+                        [](const mcp::mrtr::InputRequiredResult &) -> std::optional<InputResponses> { return std::nullopt; });
+    const Request attempt = round.buildNextRequest();
+    CHECK(round.accept(successResponse(intId(attempt.id), parse(R"({"resultType":"input_required","inputRequests":{"q":{"method":"roots/list"}}})")), &problem)
+          == MrtrRoundTrip::Outcome::kRejected);
+    CHECK(problem.find("declined") != std::string::npos);
+  }
+
+  SECTION("response with unknown inputRequests key is rejected")
+  {
+    MrtrRoundTrip round("tools/call",
+                        JsonValue::object(),
+                        RequestId {std::int64_t {1}},
+                        std::nullopt,
+                        [](const mcp::mrtr::InputRequiredResult &) -> std::optional<InputResponses>
+                        {
+                          InputResponses responses;
+                          responses["stale"] = JsonValue::object();
+                          return responses;
+                        });
+    const Request attempt = round.buildNextRequest();
+    const auto outcome = round.accept(successResponse(intId(attempt.id), parse(R"({"resultType":"input_required","inputRequests":{"q":{"method":"roots/list"}}})")), &problem);
+    CHECK(outcome == MrtrRoundTrip::Outcome::kRejected);
+    CHECK(problem.find("stale") != std::string::npos);
+  }
+
+  SECTION("response missing an inputRequests entry is rejected")
+  {
+    MrtrRoundTrip round("tools/call",
+                        JsonValue::object(),
+                        RequestId {std::int64_t {1}},
+                        std::nullopt,
+                        [](const mcp::mrtr::InputRequiredResult &) -> std::optional<InputResponses>
+                        {
+                          InputResponses responses;
+                          responses["a"] = JsonValue::object();
+                          return responses;
+                        });
+    const Request attempt = round.buildNextRequest();
+    const auto outcome = round.accept(
+      successResponse(intId(attempt.id), parse(R"({"resultType":"input_required","inputRequests":{"a":{"method":"roots/list"},"b":{"method":"roots/list"}}})")), &problem);
+    CHECK(outcome == MrtrRoundTrip::Outcome::kRejected);
+    CHECK(problem.find("'b'") != std::string::npos);
+  }
+
+  SECTION("cancel rejects further activity")
+  {
+    MrtrRoundTrip round("tools/call", JsonValue::object(), RequestId {std::int64_t {1}});
+    round.cancel();
+    CHECK(round.cancelled());
+    CHECK(round.isFinished());
+    CHECK_THROWS_AS(round.buildNextRequest(), std::logic_error);
+    std::string cancelProblem;
+    CHECK(round.accept(successResponse(1, parse(R"({"resultType":"complete"})")), &cancelProblem) == MrtrRoundTrip::Outcome::kRejected);
+    CHECK(cancelProblem.find("cancelled") != std::string::npos);
+  }
+
+  SECTION("wire id reuse by the provider is rejected")
+  {
+    std::int64_t counter = 0;
+    MrtrRoundTrip round("tools/call", JsonValue::object(), RequestId {std::int64_t {1}}, std::nullopt, nullptr, [&] { return RequestId {counter}; });
+    const Request attempt = round.buildNextRequest();
+    CHECK(intId(attempt.id) == 0);
+    REQUIRE(round.accept(successResponse(intId(attempt.id), parse(R"({"resultType":"input_required","requestState":"s"})")), &problem) == MrtrRoundTrip::Outcome::kRetry);
+    // The provider returns the same id again: the round must refuse it.
+    CHECK_THROWS_AS(round.buildNextRequest(), std::logic_error);
+  }
+
+  SECTION("retries after a rejected round are not possible")
+  {
+    MrtrRoundTrip round("tools/call", JsonValue::object(), RequestId {std::int64_t {1}});
+    const Request attempt = round.buildNextRequest();
+    CHECK(round.accept(successResponse(intId(attempt.id) + 5, parse(R"({"resultType":"complete"})")), &problem) == MrtrRoundTrip::Outcome::kRejected);
+    CHECK_THROWS_AS(round.buildNextRequest(), std::logic_error);
+  }
+}
+
+TEST_CASE("mrtr logicalId is preserved across retries", "[mrtr]")
+{
+  const RequestId logicalId {std::string("user-visible-request-7")};
+  MrtrRoundTrip round("resources/read", JsonValue::object(), RequestId {std::int64_t {11}}, logicalId);
+  const Request attempt1 = round.buildNextRequest();
+  CHECK(round.logicalId() == logicalId);
+
+  std::string problem;
+  REQUIRE(round.accept(successResponse(intId(attempt1.id), parse(R"({"resultType":"input_required","requestState":"s"})")), &problem) == MrtrRoundTrip::Outcome::kRetry);
+  const Request attempt2 = round.buildNextRequest();
+  CHECK(round.logicalId() == logicalId);
+  // Fallback ids stay distinct from the initial wire id.
+  CHECK(intId(attempt2.id) == 12);
+}
+
+TEST_CASE("mrtr roots and sampling input requests", "[mrtr]")
+{
+  std::string error;
+
+  mcp::mrtr::ListRootsRequest rootsRequest;
+  REQUIRE(mcp::mrtr::parseListRootsRequest(parse(R"({"method":"roots/list","params":{}})"), rootsRequest, &error));
+  REQUIRE(rootsRequest.meta.has_value());
+  CHECK(rootsRequest.meta->is_object());
+
+  mcp::mrtr::ListRootsRequest rootsWithoutParams;
+  REQUIRE(mcp::mrtr::parseListRootsRequest(parse(R"({"method":"roots/list"})"), rootsWithoutParams, &error));
+  CHECK_FALSE(rootsWithoutParams.meta.has_value());
+
+  mcp::mrtr::CreateMessageRequest samplingRequest;
+  REQUIRE(mcp::mrtr::parseCreateMessageRequest(
+    parse(R"({"method":"sampling/createMessage","params":{"messages":[{"role":"user","content":{"type":"text","text":"hi"}}],"maxTokens":10}})"), samplingRequest, &error));
+  CHECK(samplingRequest.params.at("maxTokens").as<int>() == 10);
+
+  CHECK_FALSE(mcp::mrtr::parseListRootsRequest(parse(R"({"method":"roots/list","params":42})"), rootsRequest, &error));
+  CHECK_FALSE(mcp::mrtr::parseCreateMessageRequest(parse(R"({"method":"sampling/createMessage"})"), samplingRequest, &error));
+  CHECK_FALSE(mcp::mrtr::parseCreateMessageRequest(parse(R"({"method":"tools/call"})"), samplingRequest, &error));
+}
+
+TEST_CASE("mrtr server method gate and capability negatives", "[mrtr]")
+{
+  CHECK(mcp::mrtr::isInputRequiredSupportedMethod("tools/call"));
+  CHECK(mcp::mrtr::isInputRequiredSupportedMethod("resources/read"));
+  CHECK(mcp::mrtr::isInputRequiredSupportedMethod("prompts/get"));
+  CHECK_FALSE(mcp::mrtr::isInputRequiredSupportedMethod("resources/list"));
+  CHECK_FALSE(mcp::mrtr::isInputRequiredSupportedMethod("tasks/get"));
+
+  mcp::mrtr::ClientCapabilityKinds kinds;
+  mcp::mrtr::parseClientCapabilityKinds(parse(R"({"elicitation":{"url":{}}})"), kinds);
+  CHECK_FALSE(kinds.elicitationForm);
+  CHECK(kinds.elicitationUrl);
+  CHECK_FALSE(mcp::mrtr::supportsElicitationMode(mcp::mrtr::ElicitationMode::kForm, kinds));
+  CHECK(mcp::mrtr::supportsElicitationMode(mcp::mrtr::ElicitationMode::kUrl, kinds));
+
+  // Malformed JSON text reports no duplicates (callers reject unparseable
+  // payloads through the normal parse path).
+  CHECK_FALSE(mcp::mrtr::hasDuplicateObjectKeys(R"({"a": )", nullptr));
+}
+
+TEST_CASE("mrtr makeInputFetcher translates inputRequests", "[mrtr]")
+{
+  mcp::mrtr::InputHandlerSet handlers;
+  handlers.formElicitation = [](const mcp::client::ElicitationCreateContext &, const mcp::client::FormElicitationRequest &request)
+  {
+    mcp::client::FormElicitationResult result;
+    result.action = mcp::client::ElicitationAction::kAccept;
+    result.content = parse(R"({"name":"octocat"})");
+    return result;
+  };
+  handlers.roots = [](const mcp::client::RootsListContext &) -> std::vector<mcp::client::RootEntry>
+  {
+    mcp::client::RootEntry root;
+    root.uri = "file:///repo";
+    root.name = "repo";
+    return {root};
+  };
+
+  const auto fetcher = mcp::mrtr::makeInputFetcher(std::move(handlers), mcp::jsonrpc::RequestContext {});
+
+  mcp::mrtr::InputRequiredResult required;
+  required.inputRequests = mcp::mrtr::InputRequests {};
+  (*required.inputRequests)["github_login"] =
+    parse(R"({"method":"elicitation/create","params":{"message":"Please provide your GitHub username","requestedSchema":{"type":"object","properties":{}}}})");
+  (*required.inputRequests)["project"] = parse(R"({"method":"roots/list","params":{}})");
+
+  const auto responses = fetcher(required);
+  REQUIRE(responses.has_value());
+  CHECK(responses->at("github_login").at("action").as<std::string>() == "accept");
+  CHECK(responses->at("github_login").at("content").at("name").as<std::string>() == "octocat");
+  CHECK(responses->at("project").at("roots").at(0).at("uri").as<std::string>() == "file:///repo");
+
+  // A request kind with no registered handler declines the whole round.
+  mcp::mrtr::InputRequiredResult samplingOnly;
+  samplingOnly.inputRequests = mcp::mrtr::InputRequests {};
+  (*samplingOnly.inputRequests)["q"] = parse(R"({"method":"sampling/createMessage","params":{"maxTokens":1}})");
+  CHECK_FALSE(fetcher(samplingOnly).has_value());
+
+  // requestState-only rounds collect nothing (and are not a decline).
+  mcp::mrtr::InputRequiredResult stateOnly;
+  stateOnly.requestState = "s";
+  const auto emptyResponses = fetcher(stateOnly);
+  REQUIRE(emptyResponses.has_value());
+  CHECK(emptyResponses->empty());
+
+  // URL elicitation without elicitationId maps to the legacy handler with an
+  // empty id (the modern revision removed the field).
+  mcp::mrtr::InputHandlerSet urlHandlers;
+  urlHandlers.urlElicitation = [](const mcp::client::ElicitationCreateContext &, const mcp::client::UrlElicitationRequest &request)
+  {
+    CHECK(request.elicitationId.empty());
+    CHECK(request.url == "https://mcp.example.com/ui/set_api_key");
+    mcp::client::UrlElicitationResult result;
+    result.action = mcp::client::ElicitationAction::kAccept;
+    return result;
+  };
+  const auto urlFetcher = mcp::mrtr::makeInputFetcher(std::move(urlHandlers), mcp::jsonrpc::RequestContext {});
+  mcp::mrtr::InputRequiredResult urlRequired;
+  urlRequired.inputRequests = mcp::mrtr::InputRequests {};
+  (*urlRequired.inputRequests)["auth"] =
+    parse(R"({"method":"elicitation/create","params":{"mode":"url","message":"Provide your API key","url":"https://mcp.example.com/ui/set_api_key"}})");
+  const auto urlResponses = urlFetcher(urlRequired);
+  REQUIRE(urlResponses.has_value());
+  CHECK(urlResponses->at("auth").at("action").as<std::string>() == "accept");
+  CHECK_FALSE(urlResponses->at("auth").contains("content"));
+}
+
+TEST_CASE("mrtr server tools/call end-to-end two input rounds", "[mrtr][server]")
+{
+  mcp::server::ServerConfiguration configuration;
+  configuration.capabilities =
+    mcp::lifecycle::session::ServerCapabilities(std::nullopt, std::nullopt, std::nullopt, std::nullopt, mcp::lifecycle::session::ToolsCapability {}, std::nullopt, std::nullopt);
+
+  auto server = mcp::server::Server::create(std::move(configuration));
+
+  int handlerCalls = 0;
+  std::optional<InputResponses> lastInputResponses;
+  std::optional<mcp::mrtr::RequestState> lastRequestState;
+  mcp::server::ToolDefinition definition;
+  definition.name = "deploy";
+  definition.description = "Deploy";
+  definition.inputSchema = parse(R"({"type":"object"})");
+  server->registerTool(definition,
+                       [&](const mcp::server::ToolCallContext &context) -> mcp::server::CallToolResult
+                       {
+                         ++handlerCalls;
+                         lastInputResponses = context.inputResponses;
+                         lastRequestState = context.requestState;
+                         mcp::server::CallToolResult result;
+                         if (handlerCalls == 1)
+                         {
+                           mcp::mrtr::InputRequiredResult required;
+                           required.inputRequests = InputRequests {};
+                           (*required.inputRequests)["confirm"] =
+                             parse(R"({"method":"elicitation/create","params":{"message":"confirm?","requestedSchema":{"type":"object","properties":{}}}})");
+                           required.requestState = "state-1";
+                           result.inputRequired = std::move(required);
+                           return result;
+                         }
+                         if (handlerCalls == 2)
+                         {
+                           mcp::mrtr::InputRequiredResult required;
+                           required.requestState = "state-2";
+                           result.inputRequired = std::move(required);
+                           return result;
+                         }
+                         return mcp::server::CallToolResult::text("deployed");
+                       });
+
+  const auto makeModernCall = [](std::int64_t id)
+  {
+    mcp::jsonrpc::Request request;
+    request.id = id;
+    request.method = "tools/call";
+    request.params = JsonValue::object();
+    (*request.params)["name"] = "deploy";
+    (*request.params)["arguments"] = JsonValue::object();
+    (*request.params)["_meta"] = JsonValue::object();
+    (*request.params)["_meta"]["io.modelcontextprotocol/protocolVersion"] = std::string(mcp::sdk::kProtocolVersion20260728);
+    (*request.params)["_meta"]["io.modelcontextprotocol/clientCapabilities"] = JsonValue::object();
+    (*request.params)["_meta"]["io.modelcontextprotocol/clientCapabilities"]["elicitation"] = JsonValue::object();
+    (*request.params)["_meta"]["io.modelcontextprotocol/clientCapabilities"]["elicitation"]["form"] = JsonValue::object();
+    return request;
+  };
+
+  // Round 1: initial request -> input_required with elicitation inputRequest
+  // and requestState "state-1".
+  mcp::jsonrpc::Request initial = makeModernCall(1);
+  const mcp::jsonrpc::Response round1 = server->handleRequest(mcp::jsonrpc::RequestContext {}, initial).get();
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(round1));
+  const auto &result1 = std::get<mcp::jsonrpc::SuccessResponse>(round1).result;
+  CHECK(result1.at("resultType").as<std::string>() == "input_required");
+  CHECK(result1.at("inputRequests").at("confirm").at("method").as<std::string>() == "elicitation/create");
+  CHECK(result1.at("requestState").as<std::string>() == "state-1");
+  CHECK(handlerCalls == 1);
+
+  // Retry 1: inputResponses + exact requestState echo -> input_required with
+  // requestState "state-2" only (no inputRequests).
+  mcp::jsonrpc::Request retry1 = makeModernCall(2);
+  (*retry1.params)["inputResponses"] = JsonValue::object();
+  (*retry1.params)["inputResponses"]["confirm"] = parse(R"({"action":"accept","content":{"name":"octocat"}})");
+  (*retry1.params)["requestState"] = "state-1";
+  const mcp::jsonrpc::Response round2 = server->handleRequest(mcp::jsonrpc::RequestContext {}, retry1).get();
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(round2));
+  const auto &result2 = std::get<mcp::jsonrpc::SuccessResponse>(round2).result;
+  CHECK(result2.at("resultType").as<std::string>() == "input_required");
+  CHECK_FALSE(result2.contains("inputRequests"));
+  CHECK(result2.at("requestState").as<std::string>() == "state-2");
+  CHECK(handlerCalls == 2);
+  REQUIRE(lastInputResponses.has_value());
+  CHECK(lastInputResponses->at("confirm").at("action").as<std::string>() == "accept");
+  REQUIRE(lastRequestState.has_value());
+  CHECK(*lastRequestState == "state-1");
+
+  // Retry 2: requestState-only continuation -> complete.
+  mcp::jsonrpc::Request retry2 = makeModernCall(3);
+  (*retry2.params)["requestState"] = "state-2";
+  const mcp::jsonrpc::Response round3 = server->handleRequest(mcp::jsonrpc::RequestContext {}, retry2).get();
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(round3));
+  const auto &result3 = std::get<mcp::jsonrpc::SuccessResponse>(round3).result;
+  CHECK(result3.at("resultType").as<std::string>() == "complete");
+  CHECK(result3.at("content").at(0).at("text").as<std::string>() == "deployed");
+  CHECK(handlerCalls == 3);
+  REQUIRE(lastRequestState.has_value());
+  CHECK(*lastRequestState == "state-2");
+
+  // Malformed retry inputs fail deterministically with -32602.
+  mcp::jsonrpc::Request malformedRetry = makeModernCall(4);
+  (*malformedRetry.params)["inputResponses"] = parse(R"({"q":42})");
+  const mcp::jsonrpc::Response bad = server->handleRequest(mcp::jsonrpc::RequestContext {}, malformedRetry).get();
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::ErrorResponse>(bad));
+  CHECK(std::get<mcp::jsonrpc::ErrorResponse>(bad).error.code == static_cast<std::int32_t>(mcp::JsonRpcErrorCode::kInvalidParams));
+
+  // A retry is routed synchronously even when the tasks extension is
+  // declared (MRTR takes priority over task handles).
+  mcp::jsonrpc::Request taskRetry = makeModernCall(5);
+  (*taskRetry.params)["requestState"] = "state-2";
+  (*taskRetry.params)["_meta"]["io.modelcontextprotocol/clientCapabilities"]["extensions"] = JsonValue::object();
+  (*taskRetry.params)["_meta"]["io.modelcontextprotocol/clientCapabilities"]["extensions"]["io.modelcontextprotocol/tasks"] = JsonValue::object();
+  const mcp::jsonrpc::Response taskRetryResponse = server->handleRequest(mcp::jsonrpc::RequestContext {}, taskRetry).get();
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(taskRetryResponse));
+  CHECK(std::get<mcp::jsonrpc::SuccessResponse>(taskRetryResponse).result.at("resultType").as<std::string>() == "complete");
+  CHECK(handlerCalls == 4);
+}
+
+TEST_CASE("mrtr server rejects undeclared input capabilities with -32021", "[mrtr][server]")
+{
+  mcp::server::ServerConfiguration configuration;
+  configuration.capabilities =
+    mcp::lifecycle::session::ServerCapabilities(std::nullopt, std::nullopt, std::nullopt, std::nullopt, mcp::lifecycle::session::ToolsCapability {}, std::nullopt, std::nullopt);
+
+  auto server = mcp::server::Server::create(std::move(configuration));
+  mcp::server::ToolDefinition definition;
+  definition.name = "needs-elicitation";
+  definition.inputSchema = parse(R"({"type":"object"})");
+  server->registerTool(definition,
+                       [](const mcp::server::ToolCallContext &) -> mcp::server::CallToolResult
+                       {
+                         mcp::server::CallToolResult result;
+                         mcp::mrtr::InputRequiredResult required;
+                         required.inputRequests = InputRequests {};
+                         (*required.inputRequests)["github_login"] =
+                           parse(R"({"method":"elicitation/create","params":{"message":"username?","requestedSchema":{"type":"object","properties":{}}}})");
+                         (*required.inputRequests)["repo"] = parse(R"({"method":"roots/list","params":{}})");
+                         result.inputRequired = std::move(required);
+                         return result;
+                       });
+
+  // The client declares NO input capabilities: the server MUST NOT send a
+  // partial inputRequests; it fails all-or-nothing with -32021.
+  mcp::jsonrpc::Request request;
+  request.id = 1;
+  request.method = "tools/call";
+  request.params = JsonValue::object();
+  (*request.params)["name"] = "needs-elicitation";
+  (*request.params)["arguments"] = JsonValue::object();
+  (*request.params)["_meta"] = JsonValue::object();
+  (*request.params)["_meta"]["io.modelcontextprotocol/protocolVersion"] = std::string(mcp::sdk::kProtocolVersion20260728);
+  (*request.params)["_meta"]["io.modelcontextprotocol/clientCapabilities"] = JsonValue::object();
+
+  const mcp::jsonrpc::Response response = server->handleRequest(mcp::jsonrpc::RequestContext {}, request).get();
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::ErrorResponse>(response));
+  const auto &error = std::get<mcp::jsonrpc::ErrorResponse>(response).error;
+  CHECK(error.code == static_cast<std::int32_t>(mcp::JsonRpcErrorCode::kMissingRequiredClientCapability));
+  REQUIRE(error.data.has_value());
+  CHECK(error.data->at("requiredCapabilities").at(0).as<std::string>() == "elicitation/create");
+
+  // Mixed: roots declared, elicitation not -> still all-or-nothing -32021.
+  mcp::jsonrpc::Request mixedRequest;
+  mixedRequest.id = 2;
+  mixedRequest.method = "tools/call";
+  mixedRequest.params = JsonValue::object();
+  (*mixedRequest.params)["name"] = "needs-elicitation";
+  (*mixedRequest.params)["arguments"] = JsonValue::object();
+  (*mixedRequest.params)["_meta"] = JsonValue::object();
+  (*mixedRequest.params)["_meta"]["io.modelcontextprotocol/protocolVersion"] = std::string(mcp::sdk::kProtocolVersion20260728);
+  (*mixedRequest.params)["_meta"]["io.modelcontextprotocol/clientCapabilities"] = JsonValue::object();
+  (*mixedRequest.params)["_meta"]["io.modelcontextprotocol/clientCapabilities"]["roots"] = JsonValue::object();
+  const mcp::jsonrpc::Response mixedResponse = server->handleRequest(mcp::jsonrpc::RequestContext {}, mixedRequest).get();
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::ErrorResponse>(mixedResponse));
+  CHECK(std::get<mcp::jsonrpc::ErrorResponse>(mixedResponse).error.code == static_cast<std::int32_t>(mcp::JsonRpcErrorCode::kMissingRequiredClientCapability));
+}

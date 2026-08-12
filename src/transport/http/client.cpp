@@ -27,6 +27,8 @@
 #include "mcp/jsonrpc/types.hpp"
 #include "mcp/transport/http/header.hpp"
 #include "mcp/transport/http/header_utils.hpp"
+#include "mcp/transport/http/header_value_codec.hpp"
+#include "mcp/transport/http/request_header_validation.hpp"
 #include "mcp/transport/http/server_request.hpp"
 #include "mcp/transport/http/server_response.hpp"
 #include "mcp/transport/http/streamable_http_client.hpp"
@@ -440,7 +442,49 @@ struct StreamableHttpClient::Impl
     setHeader(request.headers, kHeaderAccept, std::string(kAcceptJsonAndSse));
     setHeader(request.headers, kHeaderContentType, std::string(kJsonContentType));
     applyCommonRequestHeaders(request.headers, isInitializeRequest(message));
+    applyModernRoutingHeaders(request.headers, message);
     return request;
+  }
+
+  // 2026-07-28 routing headers (SEP-2243). Emitted only when the negotiated
+  // protocol version is the modern revision; legacy requests (no negotiated
+  // version, or any pre-2026-07-28 version) keep their exact former header
+  // set.
+  auto applyModernRoutingHeaders(HeaderList &headers, const jsonrpc::Message &message) const -> void
+  {
+    const std::optional<std::string> negotiatedVersion = options.headerState->negotiatedProtocolVersion();
+    if (!negotiatedVersion.has_value() || *negotiatedVersion != kModernProtocolVersion)
+    {
+      return;
+    }
+
+    const std::optional<std::string_view> method = requestMethodOf(message);
+    if (!method.has_value())
+    {
+      return;
+    }
+
+    setHeader(headers, kHeaderMcpMethod, std::string(*method));
+
+    if (requiresMcpNameHeader(*method))
+    {
+      const std::optional<const jsonrpc::JsonValue *> params = requestParamsOf(message);
+      const char *fieldName = *method == "resources/read" ? "uri" : "name";
+      if (params.has_value() && (*params)->is_object() && (*params)->contains(fieldName) && (**params)[fieldName].is_string())
+      {
+        const std::string bodyValue = (**params)[fieldName].as<std::string>();
+        setHeader(headers, kHeaderMcpName, encodeMcpHeaderValue(bodyValue));
+      }
+    }
+
+    if (options.headerAnnotationProvider)
+    {
+      const HeaderList parameterHeaders = options.headerAnnotationProvider(message);
+      for (const Header &parameterHeader : parameterHeaders)
+      {
+        setHeader(headers, parameterHeader.name, parameterHeader.value);
+      }
+    }
   }
 
   auto makeLegacyPostRequest(const jsonrpc::Message &message, std::string_view targetPath) const -> ServerRequest

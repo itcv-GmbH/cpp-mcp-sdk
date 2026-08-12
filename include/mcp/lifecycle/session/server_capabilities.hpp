@@ -11,6 +11,7 @@
 #include <mcp/lifecycle/session/resources_capability.hpp>
 #include <mcp/lifecycle/session/tasks_capability.hpp>
 #include <mcp/lifecycle/session/tools_capability.hpp>
+#include <mcp/sdk/meta.hpp>
 
 namespace mcp::lifecycle::session
 {
@@ -28,7 +29,8 @@ public:
                      std::optional<ResourcesCapability> resources,
                      std::optional<ToolsCapability> tools,
                      std::optional<TasksCapability> tasks,
-                     std::optional<jsoncons::json> experimental);
+                     std::optional<jsoncons::json> experimental,
+                     std::optional<sdk::ExtensionsMap> extensions = std::nullopt);
 
   auto logging() const noexcept -> const std::optional<LoggingCapability> &;
   auto completions() const noexcept -> const std::optional<CompletionsCapability> &;
@@ -37,8 +39,10 @@ public:
   auto tools() const noexcept -> const std::optional<ToolsCapability> &;
   auto tasks() const noexcept -> const std::optional<TasksCapability> &;
   auto experimental() const noexcept -> const std::optional<jsoncons::json> &;
+  auto extensions() const noexcept -> const std::optional<sdk::ExtensionsMap> &;
 
   auto hasCapability(std::string_view capability) const -> bool;
+  auto hasExtension(std::string_view identifier) const -> bool;
 
 private:
   std::optional<LoggingCapability> logging_;
@@ -48,6 +52,7 @@ private:
   std::optional<ToolsCapability> tools_;
   std::optional<TasksCapability> tasks_;
   std::optional<jsoncons::json> experimental_;  // Passthrough for experimental features.
+  std::optional<sdk::ExtensionsMap> extensions_;  // Extension identifier -> settings object.
 };
 
 }  // namespace mcp::lifecycle::session

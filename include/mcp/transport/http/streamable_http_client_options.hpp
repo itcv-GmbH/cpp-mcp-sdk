@@ -6,6 +6,7 @@
 #include <optional>
 #include <string>
 
+#include <mcp/jsonrpc/message.hpp>
 #include <mcp/sdk/error_reporter.hpp>
 #include <mcp/security/limits.hpp>
 #include <mcp/transport/http/client_tls_configuration.hpp>
@@ -45,6 +46,15 @@ struct StreamableHttpClientOptions
   /// Error reporter callback for background execution context failures.
   /// If not set, errors are silently suppressed.
   ErrorReporter errorReporter;
+
+  /// Optional provider of `Mcp-Param-{name}` headers for 2026-07-28
+  /// requests (SEP-2243): when set, it is consulted for every modern POST
+  /// and its returned headers are appended to the request. The provider is
+  /// expected to mirror `x-mcp-header`-annotated tool arguments
+  /// (see extractMcpParamHeaders) and to omit headers whose values are
+  /// absent. Leave unset for legacy peers or transports without custom
+  /// header support.
+  std::function<HeaderList(const jsonrpc::Message &)> headerAnnotationProvider;
 };
 
 }  // namespace mcp::transport::http

@@ -6,12 +6,15 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include <mcp/export.hpp>
 #include <mcp/jsonrpc/request_context.hpp>
 #include <mcp/jsonrpc/response.hpp>
 #include <mcp/jsonrpc/types.hpp>
 #include <mcp/lifecycle/session/implementation.hpp>
+#include <mcp/lifecycle/session/server_capabilities.hpp>
+#include <mcp/mrtr/types.hpp>
 #include <mcp/schema/validator.hpp>
 #include <mcp/server/list_endpoint.hpp>
 #include <mcp/server/log_level.hpp>
@@ -23,6 +26,7 @@ namespace mcp::server::detail
 {
 
 inline constexpr std::string_view kInitializeMethod {"initialize", sizeof("initialize") - 1};
+inline constexpr std::string_view kDiscoverMethod {"server/discover", sizeof("server/discover") - 1};
 inline constexpr std::string_view kPingMethod {"ping", sizeof("ping") - 1};
 inline constexpr std::string_view kInitializedNotificationMethod {"notifications/initialized", sizeof("notifications/initialized") - 1};
 inline constexpr std::string_view kMessageNotificationMethod {"notifications/message", sizeof("notifications/message") - 1};
@@ -46,6 +50,8 @@ inline constexpr std::string_view kTasksResultMethod {"tasks/result", sizeof("ta
 inline constexpr std::string_view kTasksListMethod {"tasks/list", sizeof("tasks/list") - 1};
 inline constexpr std::string_view kTasksCancelMethod {"tasks/cancel", sizeof("tasks/cancel") - 1};
 inline constexpr std::string_view kTasksStatusNotificationMethod {"notifications/tasks/status", sizeof("notifications/tasks/status") - 1};
+inline constexpr std::string_view kRootsListChangedNotificationMethod {"notifications/roots/list_changed", sizeof("notifications/roots/list_changed") - 1};
+inline constexpr std::string_view kTasksExtensionIdentifier {"io.modelcontextprotocol/tasks", sizeof("io.modelcontextprotocol/tasks") - 1};
 inline constexpr std::string_view kDefaultServerName {"mcp-cpp-sdk", sizeof("mcp-cpp-sdk") - 1};
 inline constexpr std::string_view kCursorPrefix {"mcp:v1:", sizeof("mcp:v1:") - 1};
 inline constexpr std::size_t kToolsPageSize = 50;
@@ -70,7 +76,9 @@ MCP_SDK_EXPORT auto executeToolCall(const jsonrpc::RequestContext &context,
                                     const std::string &toolName,
                                     const ToolDefinition &definition,
                                     const ToolHandler &handler,
-                                    jsonrpc::JsonValue arguments) -> jsonrpc::Response;
+                                    jsonrpc::JsonValue arguments,
+                                    std::optional<mcp::mrtr::InputResponses> inputResponses = std::nullopt,
+                                    std::optional<mcp::mrtr::RequestState> requestState = std::nullopt) -> jsonrpc::Response;
 MCP_SDK_EXPORT auto mcpSchemaValidator() -> const schema::Validator &;
 MCP_SDK_EXPORT auto makeLifecycleRejectedResponse(const jsonrpc::RequestId &requestId, std::string_view method) -> jsonrpc::Response;
 MCP_SDK_EXPORT auto defaultServerInfo() -> lifecycle::session::Implementation;
@@ -82,6 +90,56 @@ MCP_SDK_EXPORT auto logLevelWeight(LogLevel level) -> int;
 MCP_SDK_EXPORT auto capabilityForMethod(std::string_view method) -> std::optional<std::string_view>;
 MCP_SDK_EXPORT auto endpointName(ListEndpoint endpoint) -> std::string_view;
 MCP_SDK_EXPORT auto validateParamsObject(const jsonrpc::Request &request, std::string_view methodName) -> std::optional<jsonrpc::Response>;
+
+/// Parsed per-request metadata from a modern (2026-07-28+) request envelope.
+struct ModernRequestMeta
+{
+  /// True when `params._meta` carries a string `io.modelcontextprotocol/protocolVersion`.
+  bool present = false;
+  /// The requested protocol version (empty when absent/invalid).
+  std::string protocolVersion;
+  /// False unless `io.modelcontextprotocol/clientCapabilities` is present and
+  /// an object (required on every modern request).
+  bool validCapabilities = false;
+  /// False when `io.modelcontextprotocol/logLevel` is present but not a recognized level.
+  bool validLogLevel = true;
+  /// Parsed `io.modelcontextprotocol/clientCapabilities` (object) when supplied.
+  std::optional<jsoncons::json> clientCapabilities;
+  /// Parsed `io.modelcontextprotocol/clientInfo` (object) when supplied.
+  std::optional<jsoncons::json> clientInfo;
+  /// Validated per-request log level when supplied.
+  std::optional<std::string> logLevel;
+};
+
+/// Parses modern per-request `_meta` for a request or notification body.
+/// Never throws; a request without the version key yields `present == false`.
+MCP_SDK_EXPORT auto parseModernRequestMeta(const std::optional<jsonrpc::JsonValue> &params) -> ModernRequestMeta;
+
+/// True when the message body is a modern envelope using the 2026-07-28 revision.
+MCP_SDK_EXPORT auto isModernRequest(const std::optional<jsonrpc::JsonValue> &params) -> bool;
+
+/// JSON-RPC -32022 error listing every supported revision (newest first).
+MCP_SDK_EXPORT auto makeUnsupportedProtocolVersionResponse(const jsonrpc::RequestId &requestId, std::string_view requested) -> jsonrpc::Response;
+
+/// Methods removed from the 2026-07-28 revision: unavailable to modern peers
+/// (legacy peers keep them). `initialize` is legacy-only in modern mode.
+MCP_SDK_EXPORT auto isRemovedModernMethod(std::string_view method) -> bool;
+
+/// Notifications removed from the 2026-07-28 revision (or legacy-only, like
+/// `notifications/initialized`): dropped for modern peers.
+MCP_SDK_EXPORT auto isRemovedModernNotification(std::string_view method) -> bool;
+
+/// Serializes server capabilities in the 2026-07-28 `ServerCapabilities`
+/// shape for `server/discover` (tasks advertised under `extensions`).
+MCP_SDK_EXPORT auto serializeServerCapabilitiesForDiscover(const lifecycle::session::ServerCapabilities &capabilities) -> jsoncons::json;
+
+/// Decorates a modern success result: sets `resultType` (first, never
+/// overwriting MRTR/task values) and merges configured serverInfo into
+/// `result._meta` (preserving all existing `_meta` keys). No-op for errors.
+MCP_SDK_EXPORT auto decorateModernResponse(jsonrpc::Response &response, const std::optional<lifecycle::session::Implementation> &serverInfo) -> void;
+
+/// True when `context.clientCapabilities` declares a capability as an object.
+MCP_SDK_EXPORT auto isRequiredClientCapabilityDeclared(const jsonrpc::RequestContext &context, std::string_view capability) -> bool;
 
 template<typename Container, typename GetNameFn>
 auto throwIfDuplicateExists(const Container &container, std::string_view name, GetNameFn &&getNameFn, std::string_view itemType) -> void

@@ -1,0 +1,5 @@
+{
+  "schema_version": 1,
+  "_comment": "File-level coverage exemptions, each with a mandatory reason. Exempted files are removed from both numerator and denominator of every mode. No blanket excludes: every product file excluded from the gate must be listed here. Patterns are repo-relative paths (fnmatch globs allowed, e.g. 'src/platform/stubs/*.cpp').",
+  "exempt_files": []
+}

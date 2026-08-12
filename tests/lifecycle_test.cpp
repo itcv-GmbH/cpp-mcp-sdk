@@ -42,7 +42,9 @@ TEST_CASE("Session defaults to standard protocol versions", "[lifecycle][session
 
   const auto &versions = session.supportedProtocolVersions();
   REQUIRE(versions.size() == 4);
-  REQUIRE(std::find(versions.begin(), versions.end(), std::string(kLatestProtocolVersion)) != versions.end());
+  // The default legacy session set tops out at 2025-11-25 (the stateless
+  // revision is dispatched per request, not negotiated via initialize).
+  REQUIRE(std::find(versions.begin(), versions.end(), std::string(mcp::sdk::kProtocolVersion20251125)) != versions.end());
   REQUIRE(std::find(versions.begin(), versions.end(), std::string(kStableProtocolVersion)) != versions.end());
   REQUIRE(std::find(versions.begin(), versions.end(), std::string(kFallbackProtocolVersion)) != versions.end());
   REQUIRE(std::find(versions.begin(), versions.end(), std::string(kLegacyProtocolVersion)) != versions.end());
@@ -165,14 +167,16 @@ TEST_CASE("Server handles initialize request with supported version", "[lifecycl
 
   const auto &successResp = std::get<jsonrpc::SuccessResponse>(response);
   REQUIRE(successResp.result.contains("protocolVersion"));
-  REQUIRE(successResp.result["protocolVersion"].as<std::string>() == std::string(kLatestProtocolVersion));
+  // The server downgrades the unsupported (stateless) proposal to its newest
+  // legacy revision.
+  REQUIRE(successResp.result["protocolVersion"].as<std::string>() == std::string(mcp::sdk::kProtocolVersion20251125));
   REQUIRE(successResp.result.contains("capabilities"));
   REQUIRE(successResp.result.contains("serverInfo"));
 
   // Server should transition to Initialized state
   REQUIRE(session.state() == SessionState::kInitialized);
   REQUIRE(session.negotiatedProtocolVersion().has_value());
-  REQUIRE(*session.negotiatedProtocolVersion() == kLatestProtocolVersion);
+  REQUIRE(*session.negotiatedProtocolVersion() == mcp::sdk::kProtocolVersion20251125);
 }
 
 TEST_CASE("Server suggests latest supported version when client proposes unsupported version", "[lifecycle][server][negotiation]")
@@ -195,7 +199,7 @@ TEST_CASE("Server suggests latest supported version when client proposes unsuppo
 
   const auto &successResp = std::get<jsonrpc::SuccessResponse>(response);
   REQUIRE(successResp.result.contains("protocolVersion"));
-  REQUIRE(successResp.result["protocolVersion"].as<std::string>() == std::string(kLatestProtocolVersion));
+  REQUIRE(successResp.result["protocolVersion"].as<std::string>() == std::string(mcp::sdk::kProtocolVersion20251125));
 }
 
 TEST_CASE("Server returns actionable error when it supports no protocol versions", "[lifecycle][server][negotiation]")
@@ -341,7 +345,7 @@ TEST_CASE("Client automatically transitions to operating after initialize respon
   jsonrpc::SuccessResponse initResponse;
   initResponse.id = std::int64_t {1};
   initResponse.result = jsoncons::json::object();
-  initResponse.result["protocolVersion"] = std::string(kLatestProtocolVersion);
+  initResponse.result["protocolVersion"] = std::string(mcp::sdk::kProtocolVersion20251125);
   initResponse.result["capabilities"] = jsoncons::json::object();
   initResponse.result["serverInfo"] = jsoncons::json::object();
   initResponse.result["serverInfo"]["name"] = "test-server";
@@ -408,7 +412,7 @@ TEST_CASE("Client negotiation failure reports actionable version error", "[lifec
     const std::string errorMessage = error.what();
     REQUIRE(errorMessage.find("unsupported protocol version") != std::string::npos);
     REQUIRE(errorMessage.find("1900-01-01") != std::string::npos);
-    REQUIRE(errorMessage.find(std::string(kLatestProtocolVersion)) != std::string::npos);
+    REQUIRE(errorMessage.find(std::string(mcp::sdk::kProtocolVersion20251125)) != std::string::npos);
     REQUIRE(errorMessage.find(std::string(kLegacyProtocolVersion)) != std::string::npos);
     REQUIRE(session.state() == SessionState::kCreated);
   }
@@ -452,7 +456,7 @@ TEST_CASE("Capability negotiation preserves experimental capabilities", "[lifecy
   jsonrpc::SuccessResponse initializeResponse;
   initializeResponse.id = std::int64_t {2};
   initializeResponse.result = jsoncons::json::object();
-  initializeResponse.result["protocolVersion"] = std::string(kLatestProtocolVersion);
+  initializeResponse.result["protocolVersion"] = std::string(mcp::sdk::kProtocolVersion20251125);
   initializeResponse.result["capabilities"] = jsoncons::json::object();
   initializeResponse.result["capabilities"]["tools"] = jsoncons::json::object();
   initializeResponse.result["capabilities"]["experimental"] = jsoncons::json::object();

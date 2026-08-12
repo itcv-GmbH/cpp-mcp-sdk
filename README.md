@@ -1,19 +1,19 @@
 # MCP C++ SDK
 
-[![C++17](https://img.shields.io/badge/C%2B%2B-17-blue.svg?logo=cplusplus)](https://isocpp.org/)
-[![MCP Spec](https://img.shields.io/badge/MCP-2025--11--25-green.svg)](https://modelcontextprotocol.io/)
+[![C++20](https://img.shields.io/badge/C%2B%2B-20-blue.svg?logo=cplusplus)](https://isocpp.org/)
+[![MCP Spec](https://img.shields.io/badge/MCP-2026--07--28-green.svg)](https://modelcontextprotocol.io/specification/2026-07-28)
 
-**The first fully MCP 2025-11-25 compliant C++ SDK** - Build production-ready MCP servers and clients with complete protocol support including Streamable HTTP transport and OAuth-based authorization.
+**MCP 2026-07-28 and legacy-compatible C++ SDK** - Build production-ready MCP servers and clients with stateless requests, Streamable HTTP, stdio, and OAuth-based authorization.
 
 ## Features
 
-### Complete MCP 2025-11-25 Implementation
+### MCP 2026-07-28 Implementation
 
-- **Transports**: stdio + Streamable HTTP (single endpoint, resumable SSE)
-- **Server Features**: Tools, Resources, Prompts with full CRUD operations
-- **Client Features**: Roots, Sampling, Elicitation (form + URL modes)
-- **Utilities**: Ping, Cancellation, Progress, Tasks, Pagination, Logging, Completion
-- **Authorization**: OAuth 2.1 + PKCE, RFC9728 discovery, WWW-Authenticate challenges
+- **Transports**: stdio + stateless Streamable HTTP, with legacy session-based interop
+- **Server Features**: Tools, Resources, Prompts, `server/discover`, subscriptions, and MRTR
+- **Client Features**: Stateless per-request metadata, discovery/fallback, caching, subscriptions, and tasks extension
+- **Utilities**: Cancellation, Progress, Pagination, JSON Schema 2020-12 validation, and revision-aware compatibility
+- **Authorization**: OAuth 2.1 + PKCE, RFC 9728/8414 discovery, RFC 9207 issuer validation, and Client ID Metadata Documents
 - **Security**: Origin validation, SSRF protection, runtime limits, token storage abstraction
 
 ### Cross-Platform Support
@@ -34,7 +34,7 @@
 ### Prerequisites
 
 - CMake 3.16+
-- C++17 compiler (GCC 7+, Clang 5+, MSVC 2017+)
+- C++20 compiler
 - vcpkg (for dependency management)
 - Python 3.12+ (for codebase checks)
 
@@ -116,8 +116,6 @@ auto main() -> int
     client->connectHttp(httpOptions);
     client->start();
 
-    // Initialize session
-    client->initialize().get();
 
     // List available tools
     const auto toolsResult = client->listTools();
@@ -237,17 +235,16 @@ ctest --test-dir build/vcpkg-unix-release -L integration
 
 ## Compliance
 
-This SDK is **fully compliant** with MCP specification 2025-11-25:
+This SDK implements MCP specification `2026-07-28` while retaining revision-aware interoperability with `2025-11-25`, `2025-06-18`, `2025-03-26`, and `2024-11-05` peers:
 
-- ✅ Streamable HTTP transport (single endpoint, resumable SSE)
-- ✅ OAuth 2.1 + PKCE authorization
-- ✅ RFC9728 resource metadata discovery
-- ✅ All server features (tools, resources, prompts)
-- ✅ All client features (roots, sampling, elicitation)
-- ✅ All utilities (ping, cancellation, progress, tasks)
-- ✅ Cross-platform (Linux, macOS, Windows)
+- Stateless requests with per-request protocol, client capability, and identity metadata
+- `server/discover`, MRTR, cache hints, header-based HTTP routing, and `subscriptions/listen`
+- `io.modelcontextprotocol/tasks` extension support
+- OAuth hardening, including issuer binding and Client ID Metadata Documents
+- Legacy initialize/session and optional HTTP+SSE compatibility paths
+- Cross-platform support for Linux, macOS, and Windows
 
-See the MCP specification in `.docs/requirements/mcp-spec-2025-11-25/` for detailed protocol requirements.
+The pinned `2026-07-28` requirements are in `.docs/requirements/mcp-spec-2026-07-28/`.
 
 ## Dependencies
 

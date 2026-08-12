@@ -16,6 +16,7 @@
 #include <mcp/server/registered_prompt.hpp>
 #include <mcp/server/registered_resource.hpp>
 #include <mcp/server/registered_tool.hpp>
+#include <mcp/server/request_id_hash.hpp>
 #include <mcp/server/resource_content.hpp>
 #include <mcp/server/resource_content_kind.hpp>
 #include <mcp/server/resource_definition.hpp>
@@ -31,6 +32,9 @@
 #include <mcp/server/stdio_server_runner_options.hpp>
 #include <mcp/server/streamable_http_runner.hpp>
 #include <mcp/server/streamable_http_server_runner_options.hpp>
+#include <mcp/server/subscription.hpp>
+#include <mcp/server/subscription_registry.hpp>
+#include <mcp/server/subscription_sink.hpp>
 #include <mcp/server/tool_call_context.hpp>
 #include <mcp/server/tool_definition.hpp>
 #include <mcp/server/tool_handler.hpp>

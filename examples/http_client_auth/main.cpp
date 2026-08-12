@@ -340,7 +340,12 @@ auto main() -> int
     std::cout << "loopback callback URL: " << callbackDispatchUrl << '\n';
     std::cout << "loopback callback status: " << callbackResponse.statusCode << '\n';
 
-    const mcp::auth::LoopbackAuthorizationCode callbackCode = receiver.waitForAuthorizationCode(state);
+    const mcp::auth::LoopbackAuthorizationCode callbackCode = receiver.waitForAuthorizationCode(state, std::nullopt, discovery.authorizationServerMetadata.issuer);
+
+    if (callbackCode.error.has_value())
+    {
+      throw std::runtime_error("authorization failed with OAuth error: " + *callbackCode.error);
+    }
 
     mcp::auth::OAuthTokenExchangeRequest tokenExchangeRequest;
     tokenExchangeRequest.authorizationServerMetadata = discovery.authorizationServerMetadata;
@@ -349,6 +354,7 @@ auto main() -> int
     tokenExchangeRequest.authorizationCode = callbackCode.code;
     tokenExchangeRequest.codeVerifier = pkce.codeVerifier;
     tokenExchangeRequest.resource = discovery.protectedResourceMetadata.resource;
+    tokenExchangeRequest.authorizationResponseIss = callbackCode.iss;
 
     const mcp::auth::OAuthTokenHttpRequest tokenHttpRequest = mcp::auth::buildTokenExchangeHttpRequest(tokenExchangeRequest);
 

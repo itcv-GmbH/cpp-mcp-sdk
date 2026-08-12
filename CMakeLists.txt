@@ -28,6 +28,9 @@ endif()
 # Include options before anything else
 include(cmake/Options.cmake)
 
+# Code coverage instrumentation (MCP_SDK_COVERAGE, default OFF)
+include(cmake/Coverage.cmake)
+
 # Set default build type if not specified (single-config generators)
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE "Release" CACHE STRING "Build type" FORCE)
@@ -56,8 +59,14 @@ endif()
 add_library(mcp_sdk)
 add_library(mcp::sdk ALIAS mcp_sdk)
 
+# Coverage report/gate targets (MCP_SDK_COVERAGE=ON only)
+if(MCP_SDK_COVERAGE)
+    mcp_sdk_add_coverage_targets(mcp_sdk)
+endif()
+
 set(MCP_SDK_SOURCES
     src/jsonrpc/messages.cpp
+    src/jsonrpc/meta.cpp
     src/jsonrpc/response_factories.cpp
     src/jsonrpc/router.cpp
     src/auth/client_registration.cpp
@@ -67,12 +76,16 @@ set(MCP_SDK_SOURCES
     src/detail/inbound_loop.cpp
     src/lifecycle/session.cpp
     src/detail/initialize_codec.cpp
+    src/mrtr/codec.cpp
+    src/mrtr/input_fetcher.cpp
+    src/mrtr/round.cpp
     src/security/crypto_random.cpp
     src/server/detail/helpers.cpp
     src/server/detail/list_handler_helpers.cpp
     src/server/detail/uri_template_matcher.cpp
     src/server/server.cpp
     src/server/simple_server.cpp
+    src/server/subscription.cpp
     src/server/stdio_runner.cpp
     src/server/streamable_http_runner.cpp
     src/server/combined_runner.cpp
@@ -94,30 +107,43 @@ endif()
 
 target_sources(mcp_sdk PRIVATE ${MCP_SDK_SOURCES})
 
-set(MCP_SDK_PINNED_MCP_SCHEMA_FILE "${CMAKE_CURRENT_SOURCE_DIR}/.docs/requirements/mcp-spec-2025-11-25/schema/schema.json")
-if(NOT EXISTS "${MCP_SDK_PINNED_MCP_SCHEMA_FILE}")
-    message(FATAL_ERROR "Pinned MCP schema file not found at: ${MCP_SDK_PINNED_MCP_SCHEMA_FILE}")
-endif()
-
-file(READ "${MCP_SDK_PINNED_MCP_SCHEMA_FILE}" MCP_SDK_PINNED_MCP_SCHEMA_JSON)
-
-string(LENGTH "${MCP_SDK_PINNED_MCP_SCHEMA_JSON}" MCP_SDK_PINNED_MCP_SCHEMA_JSON_LENGTH)
-set(MCP_SDK_PINNED_MCP_SCHEMA_JSON_CHUNKS "")
-
-set(MCP_SDK_PINNED_MCP_SCHEMA_CHUNK_SIZE 16384)
-set(MCP_SDK_PINNED_MCP_SCHEMA_POS 0)
-
-while(MCP_SDK_PINNED_MCP_SCHEMA_POS LESS "${MCP_SDK_PINNED_MCP_SCHEMA_JSON_LENGTH}")
-    math(EXPR MCP_SDK_PINNED_MCP_SCHEMA_CHUNK_LEN "${MCP_SDK_PINNED_MCP_SCHEMA_CHUNK_SIZE}")
-    math(EXPR MCP_SDK_PINNED_MCP_SCHEMA_END "${MCP_SDK_PINNED_MCP_SCHEMA_POS} + ${MCP_SDK_PINNED_MCP_SCHEMA_CHUNK_LEN}")
-    if(MCP_SDK_PINNED_MCP_SCHEMA_END GREATER "${MCP_SDK_PINNED_MCP_SCHEMA_JSON_LENGTH}")
-        math(EXPR MCP_SDK_PINNED_MCP_SCHEMA_CHUNK_LEN "${MCP_SDK_PINNED_MCP_SCHEMA_JSON_LENGTH} - ${MCP_SDK_PINNED_MCP_SCHEMA_POS}")
-        set(MCP_SDK_PINNED_MCP_SCHEMA_END "${MCP_SDK_PINNED_MCP_SCHEMA_JSON_LENGTH}")
+# Embed the pinned MCP protocol schemas (one per protocol era) as C++ string
+# chunks so the library validates against the authoritative local mirrors
+# without any file or network dependency at runtime.
+function(mcp_embed_pinned_schema SCHEMA_FILE CHUNKS_VAR FILE_VAR)
+    if(NOT EXISTS "${SCHEMA_FILE}")
+        message(FATAL_ERROR "Pinned MCP schema file not found at: ${SCHEMA_FILE}")
     endif()
-    string(SUBSTRING "${MCP_SDK_PINNED_MCP_SCHEMA_JSON}" "${MCP_SDK_PINNED_MCP_SCHEMA_POS}" "${MCP_SDK_PINNED_MCP_SCHEMA_CHUNK_LEN}" MCP_SDK_PINNED_MCP_SCHEMA_CHUNK)
-    set(MCP_SDK_PINNED_MCP_SCHEMA_JSON_CHUNKS "${MCP_SDK_PINNED_MCP_SCHEMA_JSON_CHUNKS}\n  R\"__chunk__(${MCP_SDK_PINNED_MCP_SCHEMA_CHUNK})__chunk__\"")
-    math(EXPR MCP_SDK_PINNED_MCP_SCHEMA_POS "${MCP_SDK_PINNED_MCP_SCHEMA_POS} + ${MCP_SDK_PINNED_MCP_SCHEMA_CHUNK_LEN}")
-endwhile()
+
+    file(READ "${SCHEMA_FILE}" MCP_EMBEDDED_SCHEMA_JSON)
+
+    string(LENGTH "${MCP_EMBEDDED_SCHEMA_JSON}" MCP_EMBEDDED_SCHEMA_JSON_LENGTH)
+    set(MCP_EMBEDDED_SCHEMA_JSON_CHUNKS "")
+
+    set(MCP_EMBEDDED_SCHEMA_CHUNK_SIZE 16384)
+    set(MCP_EMBEDDED_SCHEMA_POS 0)
+
+    while(MCP_EMBEDDED_SCHEMA_POS LESS "${MCP_EMBEDDED_SCHEMA_JSON_LENGTH}")
+        math(EXPR MCP_EMBEDDED_SCHEMA_CHUNK_LEN "${MCP_EMBEDDED_SCHEMA_CHUNK_SIZE}")
+        math(EXPR MCP_EMBEDDED_SCHEMA_END "${MCP_EMBEDDED_SCHEMA_POS} + ${MCP_EMBEDDED_SCHEMA_CHUNK_LEN}")
+        if(MCP_EMBEDDED_SCHEMA_END GREATER "${MCP_EMBEDDED_SCHEMA_JSON_LENGTH}")
+            math(EXPR MCP_EMBEDDED_SCHEMA_CHUNK_LEN "${MCP_EMBEDDED_SCHEMA_JSON_LENGTH} - ${MCP_EMBEDDED_SCHEMA_POS}")
+            set(MCP_EMBEDDED_SCHEMA_END "${MCP_EMBEDDED_SCHEMA_JSON_LENGTH}")
+        endif()
+        string(SUBSTRING "${MCP_EMBEDDED_SCHEMA_JSON}" "${MCP_EMBEDDED_SCHEMA_POS}" "${MCP_EMBEDDED_SCHEMA_CHUNK_LEN}" MCP_EMBEDDED_SCHEMA_CHUNK)
+        set(MCP_EMBEDDED_SCHEMA_JSON_CHUNKS "${MCP_EMBEDDED_SCHEMA_JSON_CHUNKS}\n  R\"__chunk__(${MCP_EMBEDDED_SCHEMA_CHUNK})__chunk__\"")
+        math(EXPR MCP_EMBEDDED_SCHEMA_POS "${MCP_EMBEDDED_SCHEMA_POS} + ${MCP_EMBEDDED_SCHEMA_CHUNK_LEN}")
+    endwhile()
+
+    set(${CHUNKS_VAR} "${MCP_EMBEDDED_SCHEMA_JSON_CHUNKS}" PARENT_SCOPE)
+    set(${FILE_VAR} "${SCHEMA_FILE}" PARENT_SCOPE)
+endfunction()
+
+set(MCP_SDK_PINNED_MCP_SCHEMA_FILE "${CMAKE_CURRENT_SOURCE_DIR}/.docs/requirements/mcp-spec-2025-11-25/schema/schema.json")
+mcp_embed_pinned_schema("${MCP_SDK_PINNED_MCP_SCHEMA_FILE}" MCP_SDK_PINNED_MCP_SCHEMA_JSON_CHUNKS MCP_SDK_PINNED_MCP_SCHEMA_FILE)
+
+set(MCP_SDK_PINNED_MODERN_MCP_SCHEMA_FILE "${CMAKE_CURRENT_SOURCE_DIR}/.docs/requirements/mcp-spec-2026-07-28/schema/schema.json")
+mcp_embed_pinned_schema("${MCP_SDK_PINNED_MODERN_MCP_SCHEMA_FILE}" MCP_SDK_PINNED_MODERN_MCP_SCHEMA_JSON_CHUNKS MCP_SDK_PINNED_MODERN_MCP_SCHEMA_FILE)
 
 configure_file(
     "${CMAKE_CURRENT_SOURCE_DIR}/src/schema/pinned_schema_data.cpp.in"

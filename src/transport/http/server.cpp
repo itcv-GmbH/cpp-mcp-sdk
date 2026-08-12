@@ -32,6 +32,7 @@
 #include "mcp/jsonrpc/error_factories.hpp"
 #include "mcp/jsonrpc/error_response.hpp"
 #include "mcp/jsonrpc/message_functions.hpp"
+#include "mcp/jsonrpc/meta.hpp"
 #include "mcp/jsonrpc/notification.hpp"
 #include "mcp/jsonrpc/request.hpp"
 #include "mcp/jsonrpc/request_context.hpp"
@@ -39,9 +40,11 @@
 #include "mcp/jsonrpc/response_factories.hpp"
 #include "mcp/jsonrpc/success_response.hpp"
 #include "mcp/jsonrpc/types.hpp"
+#include "mcp/sdk/meta.hpp"
 #include "mcp/security/crypto_random.hpp"
 #include "mcp/transport/http/header.hpp"
 #include "mcp/transport/http/header_utils.hpp"
+#include "mcp/transport/http/request_header_validation.hpp"
 #include "mcp/transport/http/request_kind.hpp"
 #include "mcp/transport/http/request_validation_options.hpp"
 #include "mcp/transport/http/request_validation_result.hpp"
@@ -312,6 +315,132 @@ static auto escapeHttpQuotedString(std::string_view value) -> std::string
   return escaped;
 }
 
+// ---------------------------------------------------------------------------
+// Stateless ("modern", 2026-07-28+) request handling.
+//
+// The modern revision is dispatched per request: no sessions, no
+// MCP-Session-Id issuance/capture/replay, no GET stream, no Last-Event-ID
+// resume; requests self-describe via `_meta`. The legacy paths below remain
+// intact for pre-2026-07-28 peers.
+// ---------------------------------------------------------------------------
+
+struct ModernRequestMetadata
+{
+  std::optional<std::string> protocolVersion;
+  std::optional<jsoncons::json> clientCapabilities;
+  std::optional<jsoncons::json> clientInfo;
+  std::optional<std::string> logLevel;
+};
+
+static auto extractModernRequestMetadata(const jsonrpc::Message &message) -> ModernRequestMetadata
+{
+  ModernRequestMetadata metadata;
+
+  const jsoncons::json *requestMeta = nullptr;
+  if (std::holds_alternative<jsonrpc::Request>(message))
+  {
+    requestMeta = jsonrpc::meta::metaOf(std::get<jsonrpc::Request>(message));
+  }
+  else if (std::holds_alternative<jsonrpc::Notification>(message))
+  {
+    requestMeta = jsonrpc::meta::metaOf(std::get<jsonrpc::Notification>(message));
+  }
+
+  if (requestMeta == nullptr)
+  {
+    return metadata;
+  }
+
+  metadata.protocolVersion = sdk::getMetaProtocolVersion(*requestMeta);
+  metadata.clientCapabilities = sdk::getMetaClientCapabilities(*requestMeta);
+  metadata.clientInfo = sdk::getMetaClientInfo(*requestMeta);
+  metadata.logLevel = sdk::getMetaLogLevel(*requestMeta);
+  return metadata;
+}
+
+/// A request is modern-shaped when either the `MCP-Protocol-Version` header or
+/// the body `_meta` declares a stateless revision (2026-07-28 or later).
+static auto isModernEraRequest(const std::optional<std::string> &headerVersion, const ModernRequestMetadata &metadata) -> bool
+{
+  return (headerVersion.has_value() && http::isModernProtocolVersion(*headerVersion))
+    || (metadata.protocolVersion.has_value() && http::isModernProtocolVersion(*metadata.protocolVersion));
+}
+
+static auto toSupportedStringViews(const std::vector<std::string> &versions) -> std::vector<std::string_view>
+{
+  std::vector<std::string_view> views;
+  views.reserve(versions.size());
+  for (const std::string &version : versions)
+  {
+    views.push_back(version);
+  }
+
+  return views;
+}
+
+/// Reads the `MCP-Protocol-Version` header, whitespace-trimmed; nullopt when
+/// absent or empty.
+static auto modernRequestHeaderVersion(const ServerRequest &request) -> std::optional<std::string>
+{
+  const auto header = getHeader(request.headers, kHeaderMcpProtocolVersion);
+  if (!header.has_value())
+  {
+    return std::nullopt;
+  }
+
+  const std::string_view normalized = detail::trimAsciiWhitespace(*header);
+  if (normalized.empty())
+  {
+    return std::nullopt;
+  }
+
+  return std::string(normalized);
+}
+
+/// The JSON-RPC id to echo in an error response, when the message has one
+/// (requests only; notifications and responses carry no id).
+static auto requestIdFor(const jsonrpc::Message &message) -> std::optional<jsonrpc::RequestId>
+{
+  if (std::holds_alternative<jsonrpc::Request>(message))
+  {
+    return std::get<jsonrpc::Request>(message).id;
+  }
+
+  return std::nullopt;
+}
+
+/// Maps a modern JSON-RPC error code to its HTTP status — the single source
+/// of truth for the 2026-07-28 Streamable HTTP mapping: MethodNotFound
+/// (-32601) -> 404 (the body distinguishes it from a legacy 404);
+/// protocol/validation failures (InvalidParams -32602, MissingRequired
+/// ClientCapability -32021, UnsupportedProtocolVersion -32022, HeaderMismatch
+/// -32020, InvalidRequest, ParseError) and any other code -> 400;
+/// InternalError -> 500.
+static auto modernErrorStatus(std::int32_t errorCode) -> std::uint16_t
+{
+  switch (errorCode)
+  {
+    case static_cast<std::int32_t>(mcp::JsonRpcErrorCode::kMethodNotFound):
+      return kStatusNotFound;
+    case static_cast<std::int32_t>(mcp::JsonRpcErrorCode::kInternalError):
+      return kStatusInternalServerError;
+    default:
+      return kStatusBadRequest;
+  }
+}
+
+/// Maps a modern JSON-RPC response to its HTTP status: success -> 200, error
+/// responses via @ref modernErrorStatus.
+static auto modernResultStatus(const jsonrpc::Message &responseMessage) -> std::uint16_t
+{
+  if (!std::holds_alternative<jsonrpc::ErrorResponse>(responseMessage))
+  {
+    return kStatusOk;
+  }
+
+  return modernErrorStatus(std::get<jsonrpc::ErrorResponse>(responseMessage).error.code);
+}
+
 static auto toProtectedResourceMetadataBody(const auth::OAuthProtectedResourceMetadata &metadata) -> std::string
 {
   jsonrpc::JsonValue metadataJson = jsonrpc::JsonValue::object();
@@ -416,6 +545,9 @@ struct StreamState
   std::string streamId;
   std::optional<std::string> sessionId;
   StreamKind kind = StreamKind::kGet;
+  /// True for stateless-revision streams: no SSE event ids, no priming/resume
+  /// events, no Last-Event-ID replay.
+  bool modern = false;
   std::uint64_t nextCursor = 1;
   std::chrono::steady_clock::time_point openedAt = std::chrono::steady_clock::now();
   bool terminated = false;
@@ -857,6 +989,13 @@ struct StreamableHttpServer::Impl
 
   auto appendPrimingEvent(StreamState &stream) const -> void
   {
+    // Priming events carry the resume cursor and only exist for legacy resume
+    // semantics; stateless streams must not emit them.
+    if (stream.modern)
+    {
+      return;
+    }
+
     const std::uint64_t cursor = stream.nextCursor++;
     std::string eventId = mcp::http::sse::makeEventId(stream.streamId, cursor);
     stream.events.push_back(StreamEventRecord {cursor, makeEvent(std::move(eventId), "")});
@@ -872,8 +1011,17 @@ struct StreamableHttpServer::Impl
     }
 
     const std::uint64_t cursor = stream.nextCursor++;
-    std::string eventId = mcp::http::sse::makeEventId(stream.streamId, cursor);
-    stream.events.push_back(StreamEventRecord {cursor, makeEvent(std::move(eventId), serializedMessage)});
+
+    mcp::http::sse::Event event;
+    if (!stream.modern)
+    {
+      // Legacy streams carry `<streamId>:<cursor>` event ids for Last-Event-ID
+      // resume; stateless revision removed resumability, so no id is emitted.
+      event.id = mcp::http::sse::makeEventId(stream.streamId, cursor);
+    }
+
+    event.data = serializedMessage;
+    stream.events.push_back(StreamEventRecord {cursor, std::move(event)});
     applySseBufferLimit(stream);
     return true;
   }
@@ -973,14 +1121,19 @@ struct StreamableHttpServer::Impl
     }
   }
 
-  auto createStream(std::optional<std::string> sessionId, StreamKind kind) -> StreamState &
+  /// Creates a stream. When `streamIdOverride` is set, the stream is created
+  /// under exactly that id (the stateless listen-stream seam: the request
+  /// handler chooses an addressable id, e.g. the subscription id). Callers
+  /// MUST ensure the id is not already registered (see handleModernPost).
+  auto createStream(std::optional<std::string> sessionId, StreamKind kind, bool modern = false, const std::optional<std::string> &streamIdOverride = std::nullopt) -> StreamState &
   {
-    const std::string streamId = "s" + std::to_string(++nextStreamOrdinal);
+    const std::string streamId = streamIdOverride.value_or("s" + std::to_string(++nextStreamOrdinal));
 
     StreamState stream;
     stream.streamId = streamId;
     stream.sessionId = std::move(sessionId);
     stream.kind = kind;
+    stream.modern = modern;
     appendPrimingEvent(stream);
 
     streamOrder.push_back(streamId);
@@ -1183,6 +1336,270 @@ struct StreamableHttpServer::Impl
     return jsonResponse(validation.statusCode, makeJsonRpcErrorBody(validation.reason));
   }
 
+  /// Builds an HTTP response carrying a JSON-RPC error, echoing the request id
+  /// when known (modern-revision error semantics). The HTTP status is derived
+  /// from the error code via @ref modernErrorStatus so MethodNotFound lands on
+  /// 404 while protocol/validation failures stay on 400.
+  static auto modernJsonRpcErrorResponse(const JsonRpcError &error, const std::optional<jsonrpc::RequestId> &id) -> ServerResponse
+  {
+    jsonrpc::Message responseMessage;
+    if (id.has_value())
+    {
+      responseMessage = jsonrpc::Message {jsonrpc::makeErrorResponse(error, id)};
+    }
+    else
+    {
+      responseMessage = jsonrpc::Message {jsonrpc::makeUnknownIdErrorResponse(error)};
+    }
+
+    return jsonResponse(modernErrorStatus(error.code), jsonrpc::serializeMessage(responseMessage));
+  }
+
+  /// True when the request's `MCP-Protocol-Version` header declares a
+  /// stateless revision (2026-07-28 or later). Used to reject modern-versioned
+  /// GET/DELETE traffic: the modern revision has no GET stream and no sessions
+  /// to delete, while the legacy GET/resume/DELETE semantics stay intact for
+  /// pre-2026-07-28 peers.
+  static auto requestDeclaresModernVersion(const ServerRequest &request) -> bool
+  {
+    const auto header = getHeader(request.headers, kHeaderMcpProtocolVersion);
+    return header.has_value() && isModernProtocolVersion(detail::trimAsciiWhitespace(*header));
+  }
+
+  // NOLINTNEXTLINE(readability-function-cognitive-complexity)
+  auto handleModernPost(const ServerRequest &request,
+                        std::unique_lock<std::mutex> &lock,
+                        const jsonrpc::Message &message,
+                        const ModernRequestMetadata &metadata,
+                        const std::optional<std::string> &headerVersion) -> ServerResponse
+  {
+    // --- Origin policy (mirrors the legacy validator's first phase) --------
+    if (options.http.originPolicy.validateOrigin)
+    {
+      const auto origin = getHeader(request.headers, kHeaderOrigin);
+      if (!origin.has_value() && !options.http.originPolicy.allowRequestsWithoutOrigin)
+      {
+        return statusResponse(detail::kHttpStatusForbidden);
+      }
+
+      if (origin.has_value() && !security::isOriginAllowed(*origin, options.http.originPolicy))
+      {
+        return statusResponse(detail::kHttpStatusForbidden);
+      }
+    }
+
+    // --- Version validation (modern semantics) ------------------------------
+    // The MCP-Protocol-Version header is REQUIRED on every modern POST and
+    // MUST match the `_meta` protocolVersion; failures use HeaderMismatch
+    // (-32020). Unsupported versions use UnsupportedProtocolVersion (-32022).
+    if (!headerVersion.has_value())
+    {
+      return modernJsonRpcErrorResponse(jsonrpc::makeHeaderMismatchError(std::nullopt, "Missing required MCP-Protocol-Version header"), requestIdFor(message));
+    }
+
+    if (!isValidProtocolVersion(*headerVersion))
+    {
+      return modernJsonRpcErrorResponse(jsonrpc::makeHeaderMismatchError(std::nullopt, "Invalid MCP-Protocol-Version header"), requestIdFor(message));
+    }
+
+    if (!metadata.protocolVersion.has_value() || *metadata.protocolVersion != *headerVersion)
+    {
+      return modernJsonRpcErrorResponse(
+        jsonrpc::makeHeaderMismatchError(std::nullopt, "MCP-Protocol-Version header does not match io.modelcontextprotocol/protocolVersion in the request body"),
+        requestIdFor(message));
+    }
+
+    if (!isSupportedProtocolVersion(*headerVersion, options.http.supportedProtocolVersions))
+    {
+      const JsonRpcError error = jsonrpc::makeUnsupportedProtocolVersionError(*headerVersion, toSupportedStringViews(options.http.supportedProtocolVersions));
+      return modernJsonRpcErrorResponse(error, requestIdFor(message));
+    }
+
+    // `initialize` is a legacy-era method and does not exist in the modern
+    // revision; reject before it can reach the shared stateless server.
+    if (isInitializeRequest(message))
+    {
+      return modernJsonRpcErrorResponse(jsonrpc::makeMethodNotFoundError(std::nullopt, "Method not found: initialize"), requestIdFor(message));
+    }
+
+    // Mcp-Method / Mcp-Name / Mcp-Param-* routing-header validation
+    // (2026-07-28 revision, SEP-2243): the required headers must be present
+    // and consistent with the request body; violations use HeaderMismatch
+    // (-32020). The effective protocol version is `*headerVersion` and is
+    // guaranteed supported at this point.
+    const std::optional<std::string> routingViolation = validateRoutingHeaders(request.headers, message);
+    if (routingViolation.has_value())
+    {
+      return modernJsonRpcErrorResponse(jsonrpc::makeHeaderMismatchError(std::nullopt, *routingViolation), requestIdFor(message));
+    }
+
+    RequestValidationResult validation;
+    validation.accepted = true;
+    validation.statusCode = detail::kHttpStatusOk;
+    validation.effectiveProtocolVersion = *headerVersion;
+
+    const std::optional<ServerResponse> authorizationRejection = authorizeRequest(request, validation);
+    if (authorizationRejection.has_value())
+    {
+      return *authorizationRejection;
+    }
+
+    jsonrpc::RequestContext context = toRequestContext(validation);
+    context.clientCapabilities = metadata.clientCapabilities;
+    context.clientInfo = metadata.clientInfo;
+    context.logLevel = metadata.logLevel;
+    context.transportHeaders.reserve(request.headers.size());
+    for (const Header &header : request.headers)
+    {
+      context.transportHeaders.emplace_back(header.name, header.value);
+    }
+
+    if (std::holds_alternative<jsonrpc::Notification>(message))
+    {
+      const auto &notification = std::get<jsonrpc::Notification>(message);
+      const StreamableNotificationHandler notificationHandlerCopy = notificationHandler;
+      bool accepted = true;
+      if (notificationHandlerCopy)
+      {
+        lock.unlock();
+        try
+        {
+          accepted = notificationHandlerCopy(context, notification);
+        }
+        catch (...)
+        {
+          lock.lock();
+          throw;
+        }
+
+        lock.lock();
+      }
+
+      return accepted ? statusResponse(kStatusAccepted) : jsonResponse(kStatusBadRequest, makeJsonRpcErrorBody("Notification was rejected by server policy"));
+    }
+
+    if (std::holds_alternative<jsonrpc::SuccessResponse>(message) || std::holds_alternative<jsonrpc::ErrorResponse>(message))
+    {
+      const jsonrpc::Response typedResponse = std::holds_alternative<jsonrpc::SuccessResponse>(message) ? jsonrpc::Response {std::get<jsonrpc::SuccessResponse>(message)}
+                                                                                                        : jsonrpc::Response {std::get<jsonrpc::ErrorResponse>(message)};
+
+      const StreamableResponseHandler responseHandlerCopy = responseHandler;
+      bool accepted = true;
+      if (responseHandlerCopy)
+      {
+        lock.unlock();
+        try
+        {
+          accepted = responseHandlerCopy(context, typedResponse);
+        }
+        catch (...)
+        {
+          lock.lock();
+          throw;
+        }
+
+        lock.lock();
+      }
+
+      return accepted ? statusResponse(kStatusAccepted) : jsonResponse(kStatusBadRequest, makeJsonRpcErrorBody("Response was rejected by server policy"));
+    }
+
+    const auto &typedRequest = std::get<jsonrpc::Request>(message);
+
+    StreamableRequestResult requestResult;
+    const StreamableRequestHandler requestHandlerCopy = requestHandler;
+    if (requestHandlerCopy)
+    {
+      lock.unlock();
+      try
+      {
+        requestResult = requestHandlerCopy(context, typedRequest);
+      }
+      catch (...)
+      {
+        lock.lock();
+        throw;
+      }
+
+      lock.lock();
+    }
+    else
+    {
+      requestResult.response = jsonrpc::Response {jsonrpc::makeErrorResponse(jsonrpc::makeMethodNotFoundError(), typedRequest.id)};
+    }
+
+    const bool shouldUseSse = requestResult.useSse || !requestResult.preResponseMessages.empty();
+    if (!shouldUseSse)
+    {
+      if (!requestResult.response.has_value())
+      {
+        return jsonResponse(kStatusInternalServerError, makeJsonRpcErrorBody("Request handler did not return a response"));
+      }
+
+      const jsonrpc::Message responseMessage = std::visit([](const auto &typedResponse) -> jsonrpc::Message { return jsonrpc::Message {typedResponse}; }, *requestResult.response);
+
+      // Centralized modern error-code -> HTTP status mapping: success -> 200,
+      // MethodNotFound -> 404, protocol/validation errors -> 400, internal -> 500.
+      // Stateless: never attach an MCP-Session-Id header.
+      return jsonResponse(modernResultStatus(responseMessage), jsonrpc::serializeMessage(responseMessage));
+    }
+
+    // Request-scoped SSE stream. A handler-chosen stream id (the
+    // subscriptions/listen seam) must not already be registered.
+    if (requestResult.streamId.has_value() && streams.find(*requestResult.streamId) != streams.end())
+    {
+      return jsonResponse(kStatusConflict, makeJsonRpcErrorBody("Requested stream id is already in use"));
+    }
+
+    StreamState &stream = createStream(std::nullopt, StreamKind::kPost, /*modern=*/true, requestResult.streamId);
+
+    for (const jsonrpc::Message &preResponse : requestResult.preResponseMessages)
+    {
+      if (!appendMessageEvent(stream, preResponse))
+      {
+        stream.terminated = true;
+        return jsonResponse(kStatusBadRequest, makeJsonRpcErrorBody("SSE message exceeds configured max message size."));
+      }
+    }
+
+    // Post-stream-creation hook (stateless streams with a handler-chosen id
+    // only). Fires under the transport lock right after the stream exists and
+    // the initial (ack) events are queued, so a concurrent fan-out delivery
+    // can never precede the ack: deliveries that win the lock afterwards
+    // block until the ack is in the stream; the callback itself must not
+    // re-enter the transport. Used by the runner to activate a pending
+    // subscriptions/listen registry entry.
+    const StreamOpenedHandler streamOpenedHandlerCopy = streamOpenedHandler;
+    if (streamOpenedHandlerCopy && requestResult.streamId.has_value())
+    {
+      streamOpenedHandlerCopy(*requestResult.streamId);
+    }
+
+    if (requestResult.response.has_value())
+    {
+      const jsonrpc::Message responseMessage = std::visit([](const auto &typedResponse) -> jsonrpc::Message { return jsonrpc::Message {typedResponse}; }, *requestResult.response);
+      if (!appendMessageEvent(stream, responseMessage))
+      {
+        stream.terminated = true;
+        return jsonResponse(kStatusBadRequest, makeJsonRpcErrorBody("SSE response exceeds configured max message size."));
+      }
+      if (requestResult.terminateSseAfterResponse)
+      {
+        stream.terminated = true;
+      }
+    }
+
+    if (requestResult.closeSseConnection && !stream.terminated)
+    {
+      stream.terminated = true;
+    }
+
+    // Stateless streams are not resumable: no event ids were emitted and no
+    // retry guidance is sent.
+    std::vector<mcp::http::sse::Event> outboundEvents = replayFromCursor(stream, 0);
+    return sseResponse(stream, std::move(outboundEvents), stream.terminated ? kTerminateStream : kKeepStreamOpen);
+  }
+
   // NOLINTNEXTLINE(readability-function-cognitive-complexity)
   auto handlePost(const ServerRequest &request, std::unique_lock<std::mutex> &lock) -> ServerResponse
   {
@@ -1211,6 +1628,17 @@ struct StreamableHttpServer::Impl
     catch (const std::exception &error)
     {
       return jsonResponse(kStatusBadRequest, makeJsonRpcErrorBody(std::string("Invalid JSON-RPC message: ") + error.what()));
+    }
+
+    // Dispatch by the revision the request carries. A modern-shaped request
+    // (MCP-Protocol-Version header or body `_meta` declaring 2026-07-28 or
+    // later) takes the stateless path: no sessions, no MCP-Session-Id
+    // issuance/capture/replay, no GET/Last-Event-ID semantics.
+    const ModernRequestMetadata modernMetadata = extractModernRequestMetadata(message);
+    const std::optional<std::string> headerVersion = modernRequestHeaderVersion(request);
+    if (isModernEraRequest(headerVersion, modernMetadata))
+    {
+      return handleModernPost(request, lock, message, modernMetadata, headerVersion);
     }
 
     const RequestKind requestKind = isInitializeRequest(message) ? RequestKind::kInitialize : RequestKind::kOther;
@@ -1492,6 +1920,16 @@ struct StreamableHttpServer::Impl
       return statusResponse(kStatusMethodNotAllowed);
     }
 
+    // The stateless revision removed the GET stream. Dispatch is by the
+    // carried revision: a GET declaring a stateless revision is rejected with
+    // 405 even if it carries a legacy MCP-Session-Id artifact (modern peers
+    // must not GET; modern requests ignore session ids). Legacy GET/resume
+    // semantics below remain intact for pre-2026-07-28 peers.
+    if (requestDeclaresModernVersion(request))
+    {
+      return statusResponse(kStatusMethodNotAllowed);
+    }
+
     RequestValidationResult validation = validate(request, RequestKind::kOther, options.http.requireSessionId);
     if (!validation.accepted)
     {
@@ -1569,6 +2007,15 @@ struct StreamableHttpServer::Impl
       return statusResponse(kStatusMethodNotAllowed);
     }
 
+    // The stateless revision has no sessions to terminate. Dispatch is by the
+    // carried revision: a DELETE declaring a stateless revision is rejected
+    // with 405 even if it carries an MCP-Session-Id; legacy DELETEs keep
+    // legacy session termination semantics.
+    if (requestDeclaresModernVersion(request))
+    {
+      return statusResponse(kStatusMethodNotAllowed);
+    }
+
     const bool sessionRequired = true;
     RequestValidationResult validation = validate(request, RequestKind::kOther, sessionRequired);
     if (!validation.accepted)
@@ -1638,6 +2085,32 @@ struct StreamableHttpServer::Impl
     return statusResponse(kStatusMethodNotAllowed);
   }
 
+  /// Pushes a message to a specific open stream (the stateless
+  /// subscriptions/listen seam). Returns false when the stream is unknown or
+  /// already terminated. Response messages terminate the stream, matching
+  /// enqueueServerMessage semantics.
+  auto enqueueServerMessageToStream(const std::string &streamId, const jsonrpc::Message &message) -> bool
+  {
+    const auto streamIt = streams.find(streamId);
+    if (streamIt == streams.end() || streamIt->second.terminated)
+    {
+      return false;
+    }
+
+    StreamState &stream = streamIt->second;
+    if (!appendMessageEvent(stream, message))
+    {
+      return false;
+    }
+
+    if (isResponseMessage(message) && stream.kind == StreamKind::kPost)
+    {
+      stream.terminated = true;
+    }
+
+    return true;
+  }
+
   auto enqueueServerMessage(const jsonrpc::Message &message, const std::optional<std::string> &sessionId) -> bool
   {
     StreamState *stream = chooseTargetStream(sessionId, message);
@@ -1676,6 +2149,7 @@ struct StreamableHttpServer::Impl
   StreamableRequestHandler requestHandler;
   StreamableNotificationHandler notificationHandler;
   StreamableResponseHandler responseHandler;
+  StreamOpenedHandler streamOpenedHandler;
   std::uint64_t nextStreamOrdinal = 0;
 
   std::unordered_map<std::string, SessionResolution> sessions;
@@ -1715,6 +2189,12 @@ auto StreamableHttpServer::setResponseHandler(StreamableResponseHandler handler)
   impl_->responseHandler = std::move(handler);
 }
 
+auto StreamableHttpServer::setStreamOpenedHandler(StreamOpenedHandler handler) -> void
+{
+  const std::scoped_lock lock(impl_->mutex);
+  impl_->streamOpenedHandler = std::move(handler);
+}
+
 auto StreamableHttpServer::upsertSession(std::string sessionId, SessionLookupState state, std::optional<std::string> negotiatedProtocolVersion) -> void
 {
   const std::scoped_lock lock(impl_->mutex);
@@ -1743,6 +2223,12 @@ auto StreamableHttpServer::enqueueServerMessage(const jsonrpc::Message &message,
 {
   const std::scoped_lock lock(impl_->mutex);
   return impl_->enqueueServerMessage(message, sessionId);
+}
+
+auto StreamableHttpServer::enqueueServerMessageToStream(const std::string &streamId, const jsonrpc::Message &message) -> bool
+{
+  const std::scoped_lock lock(impl_->mutex);
+  return impl_->enqueueServerMessageToStream(streamId, message);
 }
 
 auto StreamableHttpServer::removeSession(std::string_view sessionId) -> void

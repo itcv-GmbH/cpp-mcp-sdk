@@ -16,6 +16,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -26,6 +27,8 @@
 #include <boost/asio/thread_pool.hpp>
 
 #include "mcp/client/client_initialize_configuration.hpp"
+#include "mcp/client/detail/cache_eligibility.hpp"
+#include "mcp/client/detail/client_result_cache.hpp"
 #include "mcp/client/elicitation_action.hpp"
 #include "mcp/client/elicitation_context.hpp"
 #include "mcp/client/form_elicitation_handler.hpp"
@@ -69,10 +72,13 @@
 #include "mcp/lifecycle/session/response_callback.hpp"
 #include "mcp/lifecycle/session/session_options.hpp"
 #include "mcp/lifecycle/session/session_role.hpp"
+#include "mcp/mrtr/input_fetcher.hpp"
+#include "mcp/mrtr/round.hpp"
 #include "mcp/schema/format_diagnostics.hpp"
 #include "mcp/schema/validation_result.hpp"
 #include "mcp/schema/validator.hpp"
 #include "mcp/sdk/error_reporter.hpp"
+#include "mcp/sdk/meta.hpp"
 #include "mcp/sdk/version.hpp"
 #include "mcp/server/call_tool_result.hpp"
 #include "mcp/server/prompt_argument_definition.hpp"
@@ -83,7 +89,9 @@
 #include "mcp/server/resource_content_kind.hpp"
 #include "mcp/server/resource_definition.hpp"
 #include "mcp/server/resource_template_definition.hpp"
+#include "mcp/server/subscription.hpp"
 #include "mcp/server/tool_definition.hpp"
+#include "mcp/transport/http/header_annotations.hpp"
 #include "mcp/transport/http/http_client_options.hpp"
 #include "mcp/transport/http/http_client_runtime.hpp"
 #include "mcp/transport/http/server_request.hpp"
@@ -96,6 +104,7 @@
 #include "mcp/transport/stdio_transport.hpp"
 #include "mcp/transport/streamable_http_client_transport.hpp"
 #include "mcp/transport/transport.hpp"
+#include "mcp/util/cancellation.hpp"
 #include "mcp/util/create_task_result.hpp"
 #include "mcp/util/in_memory_task_store.hpp"
 #include "mcp/util/task.hpp"
@@ -109,6 +118,8 @@ static constexpr std::string_view kInitializeMethod = "initialize";
 static constexpr std::string_view kPingMethod = "ping";
 static constexpr std::string_view kInitializedNotificationMethod = "notifications/initialized";
 static constexpr std::string_view kDefaultClientName = "mcp-cpp-client";
+static constexpr std::string_view kServerDiscoverMethod = "server/discover";
+static constexpr std::string_view kSubscriptionsListenMethod = "subscriptions/listen";
 static constexpr std::string_view kToolsListMethod = "tools/list";
 static constexpr std::string_view kToolsCallMethod = "tools/call";
 static constexpr std::string_view kResourcesListMethod = "resources/list";
@@ -120,18 +131,27 @@ static constexpr std::string_view kRootsListMethod = "roots/list";
 static constexpr std::string_view kSamplingCreateMessageMethod = "sampling/createMessage";
 static constexpr std::string_view kElicitationCreateMethod = "elicitation/create";
 static constexpr std::string_view kTasksGetMethod = "tasks/get";
+static constexpr std::string_view kTasksUpdateMethod = "tasks/update";
 static constexpr std::string_view kTasksResultMethod = "tasks/result";
 static constexpr std::string_view kTasksListMethod = "tasks/list";
 static constexpr std::string_view kTasksCancelMethod = "tasks/cancel";
 static constexpr std::string_view kTasksStatusNotificationMethod = "notifications/tasks/status";
 static constexpr std::string_view kRootsListChangedNotificationMethod = "notifications/roots/list_changed";
 static constexpr std::string_view kElicitationCompleteNotificationMethod = "notifications/elicitation/complete";
+static constexpr std::string_view kToolsListChangedNotificationMethod = "notifications/tools/list_changed";
+static constexpr std::string_view kResourcesListChangedNotificationMethod = "notifications/resources/list_changed";
+static constexpr std::string_view kPromptsListChangedNotificationMethod = "notifications/prompts/list_changed";
+
+static constexpr std::string_view kAuthContextFingerprintSalt = "mcp-sdk-auth-context";
 
 static constexpr std::uint32_t kDecimalBase = 10U;
 static constexpr std::uint32_t kMaxValidPort = 65535U;
 static constexpr std::size_t kClientAsyncWorkerCount = 4U;
 static constexpr std::size_t kClientCallbackWorkerCount = 1U;
 static constexpr auto kAsyncCallbackPollInterval = std::chrono::milliseconds {10};
+// Bounds for the era probe: a silent legacy peer must not hang start() or
+// the first request forever.
+static constexpr auto kDiscoverProbeTimeout = std::chrono::milliseconds {5000};
 
 inline auto suppressException() noexcept -> void {}
 
@@ -154,15 +174,225 @@ static auto makeReadyResponseFuture(jsonrpc::Response response) -> std::future<j
   return promise.get_future();
 }
 
-static auto latestSupportedVersion(const std::vector<std::string> &supportedVersions) -> std::string
+// Opaque, non-reversible fingerprint of the transport credentials used to
+// scope private cache entries. The raw token is never stored or used as a
+// cache key.
+static auto makeAuthContextFingerprint(const std::string &token) -> std::string
 {
-  if (supportedVersions.empty())
+  const std::size_t hash = std::hash<std::string> {}(token + std::string(kAuthContextFingerprintSalt));
+  std::ostringstream stream;
+  stream << "fp:" << std::hex << hash;
+  return stream.str();
+}
+
+// Highest version usable in a legacy initialize handshake. The stateless
+// revision (2026-07-28) is excluded: it defines no initialize/initialized
+// handshake, so proposing it would break exact legacy behavior.
+static auto latestLegacySupportedVersion(const std::vector<std::string> &supportedVersions) -> std::string
+{
+  std::string best;
+  for (const auto &version : supportedVersions)
   {
-    return std::string(kLatestProtocolVersion);
+    if (version == kStatelessProtocolVersion)
+    {
+      continue;
+    }
+
+    if (best.empty() || version > best)
+    {
+      best = version;
+    }
   }
 
-  return *std::max_element(supportedVersions.begin(), supportedVersions.end());
+  if (best.empty())
+  {
+    return std::string(sdk::kProtocolVersion20251125);
+  }
+
+  return best;
 }
+
+static auto clientSupportedProtocolVersions() -> std::vector<std::string>
+{
+  std::vector<std::string> versions;
+  versions.reserve(sdk::kSupportedProtocolVersions.size());
+  for (const std::string_view version : sdk::kSupportedProtocolVersions)
+  {
+    versions.emplace_back(version);
+  }
+
+  return versions;
+}
+
+auto selectMutualProtocolVersion(const std::vector<std::string> &serverSupported, const std::vector<std::string> &clientSupported) -> std::optional<std::string>
+{
+  std::optional<std::string> best;
+  for (const auto &version : serverSupported)
+  {
+    const bool clientHas = std::find(clientSupported.begin(), clientSupported.end(), version) != clientSupported.end();
+    if (!clientHas)
+    {
+      continue;
+    }
+
+    if (!best.has_value() || version > *best)
+    {
+      best = version;
+    }
+  }
+
+  return best;
+}
+
+// Extracts the server's advertised supported protocol versions from an
+// UnsupportedProtocolVersionError (-32022) response body.
+static auto errorSupportedVersions(const jsonrpc::Response &response) -> std::vector<std::string>
+{
+  std::vector<std::string> versions;
+  if (!std::holds_alternative<jsonrpc::ErrorResponse>(response))
+  {
+    return versions;
+  }
+
+  const auto &error = std::get<jsonrpc::ErrorResponse>(response).error;
+  if (error.code != kUnsupportedProtocolVersionErrorCode || !error.data.has_value() || !error.data->is_object())
+  {
+    return versions;
+  }
+
+  const auto &data = *error.data;
+  if (!data.contains("supported") || !data["supported"].is_array())
+  {
+    return versions;
+  }
+
+  for (const auto &versionJson : data["supported"].array_range())
+  {
+    if (versionJson.is_string())
+    {
+      versions.push_back(versionJson.as<std::string>());
+    }
+  }
+
+  return versions;
+}
+
+static auto parseDiscoverResult(const jsonrpc::JsonValue &result) -> DiscoverResult
+{
+  if (!result.is_object() || !result.contains("supportedVersions") || !result["supportedVersions"].is_array())
+  {
+    throw std::runtime_error("Invalid server/discover response: supportedVersions must be an array");
+  }
+
+  DiscoverResult parsed;
+  parsed.resultType =
+    result.contains(sdk::kResultTypeKey) && result[sdk::kResultTypeKey].is_string() ? result[sdk::kResultTypeKey].as<std::string>() : std::string(sdk::kResultTypeComplete);
+
+  parsed.supportedVersions.reserve(result["supportedVersions"].size());
+  for (const auto &versionJson : result["supportedVersions"].array_range())
+  {
+    if (!versionJson.is_string())
+    {
+      throw std::runtime_error("Invalid server/discover response: supportedVersions entries must be strings");
+    }
+
+    parsed.supportedVersions.push_back(versionJson.as<std::string>());
+  }
+
+  if (result.contains("capabilities") && result["capabilities"].is_object())
+  {
+    parsed.capabilities = ::mcp::detail::parseServerCapabilities(result["capabilities"]);
+  }
+
+  if (result.contains("_meta") && result["_meta"].is_object())
+  {
+    parsed.metadata = result["_meta"];
+    const auto serverInfoJson = sdk::getMetaServerInfo(parsed.metadata);
+    if (serverInfoJson.has_value())
+    {
+      parsed.serverInfo = ::mcp::detail::parseImplementation(*serverInfoJson, std::string {}, std::string {});
+    }
+  }
+
+  if (result.contains("instructions") && result["instructions"].is_string())
+  {
+    parsed.instructions = result["instructions"].as<std::string>();
+  }
+
+  return parsed;
+}
+
+/**
+ * @brief Parsed modern result fields shared by every typed success path.
+ *
+ * ``resultType`` is "complete" when absent (legacy peers), per the 2026-07-28
+ * backward-compatibility rule; when ``enforce`` is set (stateless mode) an
+ * absent or malformed resultType is a hard error, and any unrecognized value
+ * (anything outside complete/input_required/task) is always rejected.
+ */
+struct ModernResultFields
+{
+  std::string resultType;
+  std::optional<lifecycle::session::Implementation> serverInfo;
+  jsoncons::json meta = jsoncons::json::object();
+};
+
+static auto extractModernResultFields(const jsonrpc::JsonValue &result, std::string_view method, bool enforce) -> ModernResultFields
+{
+  ModernResultFields fields;
+
+  if (result.contains("_meta") && result["_meta"].is_object())
+  {
+    fields.meta = result["_meta"];
+    const auto serverInfoJson = sdk::getMetaServerInfo(fields.meta);
+    if (serverInfoJson.has_value())
+    {
+      fields.serverInfo = ::mcp::detail::parseImplementation(*serverInfoJson, std::string {}, std::string {});
+    }
+  }
+
+  if (!result.contains(sdk::kResultTypeKey))
+  {
+    if (enforce)
+    {
+      throw std::runtime_error("Invalid '" + std::string(method) + "' response: modern results must include a resultType");
+    }
+
+    fields.resultType = std::string(sdk::kResultTypeComplete);
+    return fields;
+  }
+
+  const auto &typeValue = result[sdk::kResultTypeKey];
+  if (!typeValue.is_string() || typeValue.as_string_view().empty())
+  {
+    if (enforce)
+    {
+      throw std::runtime_error("Invalid '" + std::string(method) + "' response: resultType must be a non-empty string");
+    }
+
+    fields.resultType = std::string(sdk::kResultTypeComplete);
+    return fields;
+  }
+
+  const std::string_view type = typeValue.as_string_view();
+  if (type != sdk::kResultTypeComplete && type != sdk::kResultTypeInputRequired && type != sdk::kResultTypeTask)
+  {
+    throw std::runtime_error("Invalid '" + std::string(method) + "' response: unrecognized resultType '" + std::string(type) + "'");
+  }
+
+  fields.resultType = std::string(type);
+  return fields;
+}
+
+template<typename ResultType>
+static auto applyResultMetadata(ResultType &parsed, const jsonrpc::JsonValue &result, std::string_view method, bool enforce) -> void
+{
+  const ModernResultFields fields = extractModernResultFields(result, method, enforce);
+  parsed.resultType = fields.resultType;
+  parsed.serverInfo = std::move(fields.serverInfo);
+}
+
+static auto parseToolDefinition(const jsonrpc::JsonValue &toolJson) -> server::ToolDefinition;
 
 static auto extractResponseId(const jsonrpc::Response &response) -> std::optional<jsonrpc::RequestId>
 {
@@ -222,6 +452,77 @@ static auto parseCursor(const jsonrpc::JsonValue &result, std::string_view metho
   return result["nextCursor"].as<std::string>();
 }
 
+// Validates and parses the caching hints (ttlMs / cacheScope). Modern
+// complete cacheable results require both fields; legacy omissions use the
+// conservative defaults of immediately stale and private.
+static auto parseCacheControl(const jsonrpc::JsonValue &result, bool requireHints) -> server::CacheControl
+{
+  server::CacheControl cacheControl;
+
+  if (result.contains("ttlMs"))
+  {
+    if (!result["ttlMs"].is_int64())
+    {
+      throw std::runtime_error("Invalid cacheable result: ttlMs must be an integer");
+    }
+
+    const std::int64_t ttlMs = result["ttlMs"].as<std::int64_t>();
+    if (ttlMs < 0)
+    {
+      cacheControl.ttl = std::chrono::milliseconds(0);
+    }
+    else
+    {
+      cacheControl.ttl = std::chrono::milliseconds(ttlMs);
+    }
+  }
+  else if (requireHints)
+  {
+    throw std::runtime_error("Invalid modern cacheable result: required field ttlMs is missing");
+  }
+
+  if (result.contains("cacheScope"))
+  {
+    if (!result["cacheScope"].is_string())
+    {
+      throw std::runtime_error("Invalid cacheable result: cacheScope must be a string");
+    }
+
+    const auto scope = server::parseCacheScope(result["cacheScope"].as<std::string>());
+    if (!scope.has_value())
+    {
+      throw std::runtime_error(R"(Invalid cacheable result: cacheScope must be "public" or "private")");
+    }
+
+    cacheControl.scope = *scope;
+  }
+  else if (requireHints)
+  {
+    throw std::runtime_error("Invalid modern cacheable result: required field cacheScope is missing");
+  }
+
+  return cacheControl;
+}
+
+static auto parseListToolsPage(const jsonrpc::JsonValue &result, std::string_view method, bool requireHints) -> ListToolsResult
+{
+  if (!result.contains("tools") || !result["tools"].is_array())
+  {
+    throw std::runtime_error("Invalid tools/list response: tools must be an array");
+  }
+
+  ListToolsResult parsedResult;
+  parsedResult.nextCursor = parseCursor(result, method);
+  parsedResult.cacheControl = parseCacheControl(result, requireHints);
+  parsedResult.tools.reserve(result["tools"].size());
+  for (const auto &toolJson : result["tools"].array_range())
+  {
+    parsedResult.tools.push_back(parseToolDefinition(toolJson));
+  }
+
+  return parsedResult;
+}
+
 static auto parseToolDefinition(const jsonrpc::JsonValue &toolJson) -> server::ToolDefinition
 {
   if (!toolJson.is_object() || !toolJson.contains("name") || !toolJson["name"].is_string() || !toolJson.contains("inputSchema") || !toolJson["inputSchema"].is_object())
@@ -269,6 +570,30 @@ static auto parseToolDefinition(const jsonrpc::JsonValue &toolJson) -> server::T
   }
 
   return definition;
+}
+
+// 2026-07-28 (SEP-2243): clients MUST exclude tools whose x-mcp-header
+// annotations violate the mirroring constraints from tools/list. The
+// annotation validation predicate lives in the transport layer. Applied in
+// stateless mode only (legacy peers predate the annotation concept).
+static auto filterToolsWithInvalidHeaderAnnotations(ListToolsResult &parsedResult, bool modern) -> void
+{
+  if (!modern)
+  {
+    return;
+  }
+
+  std::vector<server::ToolDefinition> filtered;
+  filtered.reserve(parsedResult.tools.size());
+  for (auto &tool : parsedResult.tools)
+  {
+    if (transport::http::validateXMcpHeaderAnnotations(tool.inputSchema).empty())
+    {
+      filtered.push_back(std::move(tool));
+    }
+  }
+
+  parsedResult.tools = std::move(filtered);
 }
 
 static auto parseResourceDefinition(const jsonrpc::JsonValue &resourceJson) -> server::ResourceDefinition
@@ -320,6 +645,25 @@ static auto parseResourceDefinition(const jsonrpc::JsonValue &resourceJson) -> s
   return definition;
 }
 
+static auto parseListResourcesPage(const jsonrpc::JsonValue &result, std::string_view method, bool requireHints) -> ListResourcesResult
+{
+  if (!result.contains("resources") || !result["resources"].is_array())
+  {
+    throw std::runtime_error("Invalid resources/list response: resources must be an array");
+  }
+
+  ListResourcesResult parsedResult;
+  parsedResult.nextCursor = parseCursor(result, method);
+  parsedResult.cacheControl = parseCacheControl(result, requireHints);
+  parsedResult.resources.reserve(result["resources"].size());
+  for (const auto &resourceJson : result["resources"].array_range())
+  {
+    parsedResult.resources.push_back(parseResourceDefinition(resourceJson));
+  }
+
+  return parsedResult;
+}
+
 static auto parseResourceContent(const jsonrpc::JsonValue &contentJson) -> server::ResourceContent
 {
   if (!contentJson.is_object() || !contentJson.contains("uri") || !contentJson["uri"].is_string())
@@ -360,6 +704,24 @@ static auto parseResourceContent(const jsonrpc::JsonValue &contentJson) -> serve
   }
 
   throw std::runtime_error("Invalid resources/read response: content must include either text or blob");
+}
+
+static auto parseReadResourcePage(const jsonrpc::JsonValue &result, bool requireHints) -> ReadResourceResult
+{
+  if (!result.contains("contents") || !result["contents"].is_array())
+  {
+    throw std::runtime_error("Invalid resources/read response: contents must be an array");
+  }
+
+  ReadResourceResult parsedResult;
+  parsedResult.cacheControl = parseCacheControl(result, requireHints);
+  parsedResult.contents.reserve(result["contents"].size());
+  for (const auto &contentJson : result["contents"].array_range())
+  {
+    parsedResult.contents.push_back(parseResourceContent(contentJson));
+  }
+
+  return parsedResult;
 }
 
 static auto parseResourceTemplateDefinition(const jsonrpc::JsonValue &templateJson) -> server::ResourceTemplateDefinition
@@ -440,6 +802,25 @@ static auto parsePromptArgument(const jsonrpc::JsonValue &argumentJson) -> serve
   return argument;
 }
 
+static auto parseListResourceTemplatesPage(const jsonrpc::JsonValue &result, std::string_view method, bool requireHints) -> ListResourceTemplatesResult
+{
+  if (!result.contains("resourceTemplates") || !result["resourceTemplates"].is_array())
+  {
+    throw std::runtime_error("Invalid resources/templates/list response: resourceTemplates must be an array");
+  }
+
+  ListResourceTemplatesResult parsedResult;
+  parsedResult.nextCursor = parseCursor(result, method);
+  parsedResult.cacheControl = parseCacheControl(result, requireHints);
+  parsedResult.resourceTemplates.reserve(result["resourceTemplates"].size());
+  for (const auto &templateJson : result["resourceTemplates"].array_range())
+  {
+    parsedResult.resourceTemplates.push_back(parseResourceTemplateDefinition(templateJson));
+  }
+
+  return parsedResult;
+}
+
 static auto parsePromptDefinition(const jsonrpc::JsonValue &promptJson) -> server::PromptDefinition
 {
   if (!promptJson.is_object() || !promptJson.contains("name") || !promptJson["name"].is_string())
@@ -484,6 +865,25 @@ static auto parsePromptDefinition(const jsonrpc::JsonValue &promptJson) -> serve
   }
 
   return definition;
+}
+
+static auto parseListPromptsPage(const jsonrpc::JsonValue &result, std::string_view method, bool requireHints) -> ListPromptsResult
+{
+  if (!result.contains("prompts") || !result["prompts"].is_array())
+  {
+    throw std::runtime_error("Invalid prompts/list response: prompts must be an array");
+  }
+
+  ListPromptsResult parsedResult;
+  parsedResult.nextCursor = parseCursor(result, method);
+  parsedResult.cacheControl = parseCacheControl(result, requireHints);
+  parsedResult.prompts.reserve(result["prompts"].size());
+  for (const auto &promptJson : result["prompts"].array_range())
+  {
+    parsedResult.prompts.push_back(parsePromptDefinition(promptJson));
+  }
+
+  return parsedResult;
 }
 
 static auto parsePromptMessage(const jsonrpc::JsonValue &messageJson) -> server::PromptMessage
@@ -1083,7 +1483,7 @@ public:
       throw std::runtime_error("Failed to spawn stdio subprocess transport");
     }
 
-    readerLoop_ = std::make_unique<detail::InboundLoop>(
+    readerLoop_ = std::make_unique<::mcp::detail::InboundLoop>(
       [this]() noexcept -> void
       {
         try
@@ -1221,7 +1621,7 @@ private:
   transport::StdioClientOptions options_;
   std::weak_ptr<lifecycle::Session> attachedSession_;
   transport::StdioSubprocess subprocess_;
-  std::unique_ptr<detail::InboundLoop> readerLoop_;
+  std::unique_ptr<::mcp::detail::InboundLoop> readerLoop_;
   std::function<void(const jsonrpc::Message &)> inboundMessageHandler_;
   ErrorReporter errorReporter_;
 };
@@ -1886,6 +2286,14 @@ auto Client::attachTransport(std::shared_ptr<transport::Transport> transport) ->
 
   {
     const std::scoped_lock lock(mutex_);
+    // A new transport is a new peer: cached results, tool schemas, and any
+    // transport-scoped authorization identity must not leak across the
+    // boundary.
+    resultCache_.clear();
+    toolInputSchemas_.clear();
+    requestInputSchemas_.clear();
+    dynamicAuthContext_.reset();
+    discoveredServerCapabilities_.reset();
     transport_ = std::move(transport);
   }
 
@@ -1895,6 +2303,13 @@ auto Client::attachTransport(std::shared_ptr<transport::Transport> transport) ->
 
 auto Client::connectStdio(const transport::StdioClientOptions &options) -> void
 {
+  {
+    const std::scoped_lock lock(mutex_);
+    // The stdio subprocess carries no authorization identity; clear any
+    // inherited one so private cache entries cannot cross transports.
+    dynamicAuthContext_.reset();
+  }
+
   auto transport = std::make_shared<SubprocessStdioClientTransport>(
     options,
     [this](const jsonrpc::Message &inboundMessage) -> void
@@ -1915,7 +2330,14 @@ auto Client::connectStdio(const transport::StdioClientOptions &options) -> void
 
 auto Client::connectHttp(const transport::http::HttpClientOptions &options) -> void
 {
+  updateTransportAuthContext(options.bearerToken);
+
   auto sharedHeaderState = options.headerState;
+  {
+    const std::scoped_lock lock(mutex_);
+    httpHeaderState_ = sharedHeaderState;
+  }
+
   auto runtime = std::make_shared<transport::http::HttpClientRuntime>(options);
 
   transport::http::StreamableHttpClientOptions streamableOptions;
@@ -1929,12 +2351,22 @@ auto Client::connectHttp(const transport::http::HttpClientOptions &options) -> v
   streamableOptions.legacyFallbackSsePath = options.legacyFallbackSsePath;
   streamableOptions.enableGetListen = options.enableGetListen;
   streamableOptions.errorReporter = options.errorReporter;
+  streamableOptions.headerAnnotationProvider = [this](const jsonrpc::Message &message) -> transport::http::HeaderList { return buildMcpParamHeaders(message); };
 
   connectHttp(std::move(streamableOptions), [runtime](const transport::http::ServerRequest &request) -> transport::http::ServerResponse { return runtime->execute(request); });
 }
 
 auto Client::connectHttp(transport::http::StreamableHttpClientOptions options, transport::http::StreamableHttpClient::RequestExecutor requestExecutor) -> void
 {
+  updateTransportAuthContext(options.bearerToken);
+
+  {
+    const std::scoped_lock lock(mutex_);
+    httpHeaderState_ = options.headerState;
+  }
+
+  options.headerAnnotationProvider = [this](const jsonrpc::Message &message) -> transport::http::HeaderList { return buildMcpParamHeaders(message); };
+
   auto transport = transport::makeStreamableHttpClientTransport(std::move(options),
                                                                 std::move(requestExecutor),
                                                                 [this](const jsonrpc::Message &inboundMessage) -> void
@@ -1952,10 +2384,547 @@ auto Client::connectHttp(transport::http::StreamableHttpClientOptions options, t
   attachTransport(std::move(transport));
 }
 
-auto Client::setInitializeConfiguration(ClientInitializeConfiguration configuration) -> void
+auto Client::effectiveAuthContext(const lifecycle::session::RequestOptions &options) const -> std::string
 {
   const std::scoped_lock lock(mutex_);
-  initializeConfiguration_ = std::move(configuration);
+  return options.authContext.value_or(dynamicAuthContext_.value_or(std::string()));
+}
+
+auto Client::updateTransportAuthContext(const std::optional<std::string> &bearerToken) -> void
+{
+  std::optional<std::string> fingerprint = std::nullopt;
+  if (bearerToken.has_value() && !bearerToken->empty())
+  {
+    fingerprint = makeAuthContextFingerprint(*bearerToken);
+  }
+
+  const std::scoped_lock lock(mutex_);
+  if (fingerprint != dynamicAuthContext_)
+  {
+    dynamicAuthContext_ = std::move(fingerprint);
+    // Transport credentials changed: private cache entries scoped to the
+    // previous authorization context must not be served to the new one.
+    resultCache_.clearPrivateEntries();
+  }
+}
+
+auto Client::setInitializeConfiguration(ClientInitializeConfiguration configuration) -> void
+{
+  ClientProtocolMode resolvedMode = ClientProtocolMode::kLegacy;
+  {
+    const std::scoped_lock lock(mutex_);
+    initializeConfiguration_ = std::move(configuration);
+    if (!protocolModeExplicit_)
+    {
+      // A configuration whose protocolVersion is the stateless revision
+      // selects kStateless unless setProtocolMode overrode it explicitly.
+      const bool statelessConfigured = initializeConfiguration_.protocolVersion.has_value() && *initializeConfiguration_.protocolVersion == kStatelessProtocolVersion;
+      const ClientProtocolMode nextMode = statelessConfigured ? ClientProtocolMode::kStateless : ClientProtocolMode::kLegacy;
+      if (nextMode != protocolMode_)
+      {
+        protocolMode_ = nextMode;
+        activeMode_ = nextMode;
+        // Mode switch changes the result shape contract (resultType etc.):
+        // cached results from the previous mode must not be replayed.
+        resultCache_.clear();
+        toolInputSchemas_.clear();
+        discoveredServerCapabilities_.reset();
+      }
+    }
+
+    resolvedMode = protocolMode_;
+  }
+
+  session_->setStatelessMode(resolvedMode == ClientProtocolMode::kStateless);
+}
+
+auto Client::setProtocolMode(ClientProtocolMode mode) -> void
+{
+  {
+    const std::scoped_lock lock(mutex_);
+    protocolModeExplicit_ = true;
+    if (protocolMode_ == mode)
+    {
+      return;
+    }
+
+    protocolMode_ = mode;
+    activeMode_ = mode;
+    // Mode switch invalidates cached results (legacy results lack resultType
+    // and must not satisfy modern validation).
+    resultCache_.clear();
+    toolInputSchemas_.clear();
+    discoveredServerCapabilities_.reset();
+    if (mode == ClientProtocolMode::kStateless)
+    {
+      // Allow a fresh probe: an earlier fallback may have classified the
+      // peer as legacy, and the caller is now opting into stateless again.
+      probeAttempted_ = false;
+    }
+  }
+
+  session_->setStatelessMode(mode == ClientProtocolMode::kStateless);
+}
+
+auto Client::protocolMode() const noexcept -> ClientProtocolMode
+{
+  const std::scoped_lock lock(mutex_);
+  return protocolMode_;
+}
+
+auto Client::activeProtocolMode() const noexcept -> ClientProtocolMode
+{
+  const std::scoped_lock lock(mutex_);
+  return activeMode_;
+}
+
+auto Client::selectedProtocolVersion() const noexcept -> std::optional<std::string_view>
+{
+  {
+    const std::scoped_lock lock(mutex_);
+    if (activeMode_ == ClientProtocolMode::kStateless)
+    {
+      return std::string_view {activeProtocolVersion_};
+    }
+  }
+
+  return session_->negotiatedProtocolVersion();
+}
+
+auto Client::setMrtrInputFetcher(mrtr::MrtrRoundTrip::InputFetcher fetcher) -> void
+{
+  const std::scoped_lock lock(mutex_);
+  mrtrInputFetcher_ = std::move(fetcher);
+}
+
+auto Client::applyModernMeta(jsonrpc::Request &request, const lifecycle::session::RequestOptions &options) const -> void
+{
+  jsonrpc::JsonValue params = request.params.has_value() ? *request.params : jsonrpc::JsonValue::object();
+  if (!params.is_object())
+  {
+    params = jsonrpc::JsonValue::object();
+  }
+
+  ClientInitializeConfiguration configuration;
+  std::string activeVersion;
+  {
+    const std::scoped_lock lock(mutex_);
+    configuration = initializeConfiguration_;
+    activeVersion = activeProtocolVersion_;
+  }
+
+  jsonrpc::JsonValue meta = jsonrpc::JsonValue::object();
+  meta[sdk::kMetaProtocolVersionKey] = activeVersion;
+  meta[sdk::kMetaClientCapabilitiesKey] =
+    configuration.capabilities.has_value() ? ::mcp::detail::clientCapabilitiesToJson(*configuration.capabilities) : jsonrpc::JsonValue::object();
+  meta[sdk::kMetaClientInfoKey] = configuration.clientInfo.has_value()
+    ? ::mcp::detail::implementationToJson(*configuration.clientInfo)
+    : ::mcp::detail::implementationToJson(lifecycle::session::Implementation {std::string(kDefaultClientName), std::string(kSdkVersion)});
+  if (options.logLevel.has_value())
+  {
+    meta[sdk::kMetaLogLevelKey] = *options.logLevel;
+  }
+  else if (configuration.logLevel.has_value())
+  {
+    meta[sdk::kMetaLogLevelKey] = *configuration.logLevel;
+  }
+
+  if (params.contains("_meta") && params["_meta"].is_object())
+  {
+    for (const auto &member : meta.object_range())
+    {
+      params["_meta"][std::string(member.key())] = member.value();
+    }
+  }
+  else
+  {
+    params["_meta"] = std::move(meta);
+  }
+
+  // Last write wins for the version key: the selected protocol version always
+  // reflects the current client state (a -32022 retry may have re-selected it
+  // after this request was first built).
+  params["_meta"][sdk::kMetaProtocolVersionKey] = activeVersion;
+
+  request.params = std::move(params);
+}
+
+auto Client::discover(lifecycle::session::RequestOptions options) -> DiscoverResult  // NOLINT(misc-no-recursion, performance-unnecessary-value-param)
+{
+  // The probe itself must be a well-formed modern HTTP request: push the
+  // requested version into the shared header state up front so
+  // MCP-Protocol-Version and the Mcp-Method routing headers are emitted.
+  // Without this a strict modern server rejects the probe at the header
+  // layer and the peer is misclassified as legacy.
+  syncHttpProtocolVersionHeader();
+
+  jsonrpc::Request request;
+  request.id = nextRequestId();
+  request.method = std::string(kServerDiscoverMethod);
+  request.params = jsonrpc::JsonValue::object();
+  applyModernMeta(request, options);
+
+  jsonrpc::OutboundRequestOptions outboundOptions;
+  outboundOptions.timeout = options.timeout;
+  outboundOptions.cancelOnTimeout = options.cancelOnTimeout;
+  auto responseFuture = router_.sendRequest(jsonrpc::RequestContext {}, std::move(request), std::move(outboundOptions));
+
+  const jsonrpc::Response response = responseFuture.get();
+
+  if (std::holds_alternative<jsonrpc::ErrorResponse>(response))
+  {
+    const auto &errorResponse = std::get<jsonrpc::ErrorResponse>(response);
+    if (errorResponse.error.code == kUnsupportedProtocolVersionErrorCode)
+    {
+      // Modern server, incompatible requested version: retry with a mutually
+      // supported version (soft outcome — no lifecycle state is corrupted).
+      const auto retryVersion = Client::extractRetryVersion(response);
+      if (retryVersion.has_value())
+      {
+        std::string currentVersion;
+        {
+          const std::scoped_lock lock(mutex_);
+          currentVersion = activeProtocolVersion_;
+        }
+
+        if (*retryVersion != currentVersion)
+        {
+          {
+            const std::scoped_lock lock(mutex_);
+            activeProtocolVersion_ = *retryVersion;
+          }
+          syncHttpProtocolVersionHeader();
+          return discover(options);
+        }
+      }
+
+      // Confirmed modern server (recognized modern error) with no mutually
+      // supported version: soft unsupported-version outcome. The typed
+      // exception distinguishes this from a non-modern probe failure so the
+      // caller never falls back to initialize against a modern peer.
+      {
+        const std::scoped_lock lock(mutex_);
+        throw UnsupportedProtocolVersionError(activeProtocolVersion_, errorSupportedVersions(response));
+      }
+    }
+
+    throw std::runtime_error("server/discover failed with code " + std::to_string(errorResponse.error.code) + ": " + errorResponse.error.message
+                             + " (legacy server; fall back to the initialize handshake)");
+  }
+
+  const jsonrpc::JsonValue &result = std::get<jsonrpc::SuccessResponse>(response).result;
+  DiscoverResult parsed = parseDiscoverResult(result);
+
+  {
+    const std::scoped_lock lock(mutex_);
+    activeMode_ = ClientProtocolMode::kStateless;
+    probeAttempted_ = true;
+    const auto requestedVersion = std::find(parsed.supportedVersions.begin(), parsed.supportedVersions.end(), activeProtocolVersion_);
+    if (requestedVersion == parsed.supportedVersions.end())
+    {
+      const auto mutual = selectMutualProtocolVersion(parsed.supportedVersions, clientSupportedProtocolVersions());
+      if (mutual.has_value())
+      {
+        activeProtocolVersion_ = *mutual;
+      }
+    }
+    discoveredServerCapabilities_ = parsed.capabilities;
+  }
+
+  syncHttpProtocolVersionHeader();
+  session_->setStatelessMode(/*enabled=*/true);
+  return parsed;
+}
+
+auto Client::resolveProtocolModeBeforeSend() -> void
+{
+  {
+    const std::scoped_lock lock(mutex_);
+    if (activeMode_ != ClientProtocolMode::kStateless || probeAttempted_)
+    {
+      return;
+    }
+
+    // Serialize the probe: the first caller owns it, concurrent callers skip
+    // and dispatch immediately (their requests carry the configured version).
+    probeAttempted_ = true;
+  }
+
+  try
+  {
+    // Bounded probe: a silent legacy peer (no server/discover support) must
+    // not hang the caller; the router turns the timeout into an error
+    // response, which classifies as non-modern.
+    lifecycle::session::RequestOptions probeOptions;
+    probeOptions.timeout = kDiscoverProbeTimeout;
+    probeOptions.cancelOnTimeout = true;
+    static_cast<void>(discover(probeOptions));
+  }
+  catch (const UnsupportedProtocolVersionError &)
+  {
+    // Confirmed MODERN peer with no mutually supported version: this is a
+    // soft unsupported-version outcome, NOT a legacy signal. Stay stateless
+    // — a modern server rejects the initialize handshake, so falling back
+    // would poison the lifecycle. Individual requests surface -32022 as
+    // ordinary error responses.
+    session_->setStatelessMode(/*enabled=*/true);
+  }
+  catch (const std::exception &)
+  {
+    // Legacy or unreachable peer: fall back to the initialize handshake
+    // without corrupting lifecycle state (soft unsupported-version outcome).
+    std::shared_ptr<transport::http::SharedHeaderState> headerState;
+    {
+      const std::scoped_lock lock(mutex_);
+      activeMode_ = ClientProtocolMode::kLegacy;
+      discoveredServerCapabilities_.reset();
+      headerState = httpHeaderState_;
+    }
+
+    // The failed modern probe seeded MCP-Protocol-Version. Clear it before
+    // the legacy initialize request; otherwise the HTTP server classifies the
+    // handshake as modern from the header alone.
+    if (headerState)
+    {
+      // Preserve any captured legacy session id while removing only the
+      // modern probe version; clear() would discard both pieces of state.
+      headerState->setProtocolVersion({});
+    }
+
+    // Modern discovery temporarily disabled lifecycle enforcement; restore it
+    // before the caller performs the legacy initialize handshake.
+    session_->setStatelessMode(/*enabled=*/false);
+  }
+}
+
+auto Client::extractRetryVersion(const jsonrpc::Response &response) -> std::optional<std::string>
+{
+  return selectMutualProtocolVersion(errorSupportedVersions(response), clientSupportedProtocolVersions());
+}
+
+auto Client::syncHttpProtocolVersionHeader() -> void
+{
+  std::shared_ptr<transport::http::SharedHeaderState> headerState;
+  ClientProtocolMode activeMode = ClientProtocolMode::kLegacy;
+  std::string activeVersion;
+  {
+    const std::scoped_lock lock(mutex_);
+    headerState = httpHeaderState_;
+    activeMode = activeMode_;
+    activeVersion = activeProtocolVersion_;
+  }
+
+  if (headerState && activeMode == ClientProtocolMode::kStateless)
+  {
+    headerState->setProtocolVersion(activeVersion);
+  }
+}
+
+auto Client::isStatelessActive() const -> bool
+{
+  const std::scoped_lock lock(mutex_);
+  return activeMode_ == ClientProtocolMode::kStateless;
+}
+
+auto Client::defaultMrtrInputFetcher() const -> mrtr::MrtrRoundTrip::InputFetcher
+{
+  mrtr::InputHandlerSet handlers;
+  {
+    const std::scoped_lock lock(mutex_);
+    if (mrtrInputFetcher_)
+    {
+      return mrtrInputFetcher_;
+    }
+
+    // Fulfill modern inputRequests through the client's registered handler
+    // surfaces (also used by the legacy server-initiated RPC paths). Kinds
+    // without a registered handler make the fetcher decline the round.
+    if (formElicitationHandler_.has_value())
+    {
+      handlers.formElicitation = *formElicitationHandler_;
+    }
+
+    if (urlElicitationHandler_.has_value())
+    {
+      handlers.urlElicitation = *urlElicitationHandler_;
+    }
+
+    if (samplingCreateMessageHandler_.has_value())
+    {
+      handlers.sampling = *samplingCreateMessageHandler_;
+    }
+
+    if (rootsProvider_.has_value())
+    {
+      handlers.roots = *rootsProvider_;
+    }
+  }
+
+  return mrtr::makeInputFetcher(std::move(handlers), jsonrpc::RequestContext {});
+}
+
+auto Client::recordToolSchemas(const ListToolsResult &result) -> void
+{
+  const std::scoped_lock lock(mutex_);
+  toolInputSchemas_.clear();
+  for (const auto &tool : result.tools)
+  {
+    toolInputSchemas_[tool.name] = tool.inputSchema;
+  }
+}
+
+auto Client::buildMcpParamHeaders(const jsonrpc::Message &message) const -> transport::http::HeaderList
+{
+  if (!std::holds_alternative<jsonrpc::Request>(message))
+  {
+    return {};
+  }
+
+  const auto &request = std::get<jsonrpc::Request>(message);
+  if (!request.params.has_value() || !request.params->is_object())
+  {
+    return {};
+  }
+
+  const auto &params = *request.params;
+  const jsonrpc::JsonValue *arguments = &params;
+  if (request.method == kToolsCallMethod && params.contains("arguments") && params["arguments"].is_object())
+  {
+    arguments = &params["arguments"];
+  }
+  jsonrpc::JsonValue inputSchema;
+  {
+    const std::scoped_lock lock(mutex_);
+    const auto requestSchema = requestInputSchemas_.find(requestSchemaKey(request.id));
+    if (requestSchema != requestInputSchemas_.end())
+    {
+      inputSchema = requestSchema->second;
+    }
+    else if (request.method == kToolsCallMethod && params.contains("name") && params["name"].is_string())
+    {
+      const auto toolSchema = toolInputSchemas_.find(params["name"].as<std::string>());
+      if (toolSchema == toolInputSchemas_.end())
+      {
+        return {};
+      }
+      inputSchema = toolSchema->second;
+    }
+    else
+    {
+      return {};
+    }
+  }
+
+  return transport::http::extractMcpParamHeaders(inputSchema, *arguments);
+}
+
+auto Client::runModernRound(std::string_view method,
+                            jsonrpc::JsonValue params,
+                            lifecycle::session::RequestOptions options,  // NOLINT(performance-unnecessary-value-param)
+                            bool *didRetry) -> jsonrpc::Response  // NOLINT(performance-unnecessary-value-param)
+{
+  const jsonrpc::RequestId initialId = nextRequestId();
+  mrtr::MrtrRoundTrip round(std::string(method), std::move(params), initialId, initialId, defaultMrtrInputFetcher(), [this]() -> jsonrpc::RequestId { return nextRequestId(); });
+
+  std::size_t attempts = 0;
+  while (attempts < mrtr::kMrtrMaxRoundTrips)
+  {
+    jsonrpc::Request wireRequest = round.buildNextRequest();
+    applyModernMeta(wireRequest, options);
+    const jsonrpc::Response response = dispatchModernRequest(std::move(wireRequest), options).get();
+    ++attempts;
+
+    std::string problem;
+    switch (round.accept(response, &problem))
+    {
+      case mrtr::MrtrRoundTrip::Outcome::kRetry:
+        continue;
+      case mrtr::MrtrRoundTrip::Outcome::kComplete:
+        if (didRetry != nullptr)
+        {
+          *didRetry = attempts > 1;
+        }
+        return response;
+      case mrtr::MrtrRoundTrip::Outcome::kRejected:
+        throw std::runtime_error("MRTR round for '" + std::string(method) + "' rejected: " + problem);
+    }
+  }
+
+  throw std::runtime_error("MRTR round for '" + std::string(method) + "' exceeded " + std::to_string(mrtr::kMrtrMaxRoundTrips) + " attempts");
+}
+
+auto Client::dispatchModernRequest(jsonrpc::Request request, lifecycle::session::RequestOptions options) -> std::future<jsonrpc::Response>
+{
+  jsonrpc::OutboundRequestOptions outboundOptions;
+  outboundOptions.timeout = options.timeout;
+  outboundOptions.cancelOnTimeout = options.cancelOnTimeout;
+  if (options.inputSchema.has_value())
+  {
+    const std::scoped_lock lock(mutex_);
+    requestInputSchemas_[requestSchemaKey(request.id)] = *options.inputSchema;
+  }
+  auto firstFuture = router_.sendRequest(jsonrpc::RequestContext {}, request, std::move(outboundOptions));
+
+  auto requestPtr = std::make_shared<jsonrpc::Request>(std::move(request));
+  auto optionsPtr = std::make_shared<lifecycle::session::RequestOptions>(std::move(options));
+  auto firstFuturePtr = std::make_shared<std::future<jsonrpc::Response>>(std::move(firstFuture));
+  auto resultPromise = std::make_shared<std::promise<jsonrpc::Response>>();
+  std::future<jsonrpc::Response> resultFuture = resultPromise->get_future();
+
+  static_cast<void>(postManagedTask(
+    [this, requestPtr, optionsPtr, firstFuturePtr, resultPromise]() mutable -> void
+    {
+      try
+      {
+        jsonrpc::Response response = firstFuturePtr->get();
+
+        // Transparent single retry on UnsupportedProtocolVersionError: pick a
+        // mutually supported version, re-emit _meta, and resend with a fresh
+        // wire id (the original id is already consumed).
+        const auto retryVersion = Client::extractRetryVersion(response);
+        if (retryVersion.has_value())
+        {
+          std::string currentVersion;
+          {
+            const std::scoped_lock lock(mutex_);
+            currentVersion = activeProtocolVersion_;
+          }
+
+          if (*retryVersion != currentVersion)
+          {
+            {
+              const std::scoped_lock lock(mutex_);
+              activeProtocolVersion_ = *retryVersion;
+            }
+
+            syncHttpProtocolVersionHeader();
+
+            jsonrpc::Request retryRequest = *requestPtr;
+            retryRequest.id = nextRequestId();
+            applyModernMeta(retryRequest, *optionsPtr);
+            if (optionsPtr->inputSchema.has_value())
+            {
+              const std::scoped_lock lock(mutex_);
+              requestInputSchemas_[requestSchemaKey(retryRequest.id)] = *optionsPtr->inputSchema;
+            }
+
+            jsonrpc::OutboundRequestOptions retryOutbound;
+            retryOutbound.timeout = optionsPtr->timeout;
+            retryOutbound.cancelOnTimeout = optionsPtr->cancelOnTimeout;
+            resultPromise->set_value(router_.sendRequest(jsonrpc::RequestContext {}, std::move(retryRequest), std::move(retryOutbound)).get());
+            return;
+          }
+        }
+
+        resultPromise->set_value(std::move(response));
+      }
+      catch (...)
+      {
+        resultPromise->set_exception(std::current_exception());
+      }
+    }));
+
+  return resultFuture;
 }
 
 auto Client::initializeConfiguration() const -> ClientInitializeConfiguration
@@ -1966,34 +2935,51 @@ auto Client::initializeConfiguration() const -> ClientInitializeConfiguration
 
 auto Client::initialize(lifecycle::session::RequestOptions options) -> std::future<jsonrpc::Response>
 {
-  return sendRequest(std::string(kInitializeMethod), jsonrpc::JsonValue::object(), options);
+  return sendRequest(std::string(kInitializeMethod), jsonrpc::JsonValue::object(), std::move(options));
 }
 
-auto Client::listTools(std::optional<std::string> cursor, lifecycle::session::RequestOptions options) -> ListToolsResult
+auto Client::listTools(std::optional<std::string> cursor, lifecycle::session::RequestOptions options) -> ListToolsResult  // NOLINT(performance-unnecessary-value-param)
 {
   ensureServerCapabilityAvailable(*this, "tools", kToolsListMethod);
+
+  const bool modern = isStatelessActive();
+
+  const std::string authContext = effectiveAuthContext(options);
+  const std::string paramsKey = cursor.value_or(std::string());
+  if (const auto cachedPage = resultCache_.lookup(kToolsListMethod, paramsKey, authContext))
+  {
+    ListToolsResult cachedResult = parseListToolsPage(cachedPage->resultJson, kToolsListMethod, modern);
+    applyResultMetadata(cachedResult, cachedPage->resultJson, kToolsListMethod, modern);
+    filterToolsWithInvalidHeaderAnnotations(cachedResult, modern);
+    recordToolSchemas(cachedResult);
+    return cachedResult;
+  }
 
   jsonrpc::JsonValue params = jsonrpc::JsonValue::object();
   if (cursor.has_value())
   {
     params["cursor"] = *cursor;
   }
+  const bool carriesMrtrState = detail::requestCarriesMrtrState(params);
 
   const jsonrpc::Response response = sendRequest(std::string(kToolsListMethod), std::move(params), options).get();
+  if (cursor.has_value() && std::holds_alternative<jsonrpc::ErrorResponse>(response))
+  {
+    // A failed cursor page indicates the cursor may be invalid: discard all
+    // cached pages so the next access re-fetches the list from the beginning.
+    resultCache_.invalidateMethod(kToolsListMethod);
+  }
+
   const jsonrpc::JsonValue &result = responseToResultOrThrow(response, kToolsListMethod);
   ensureValidResultSchema(result, "ListToolsResult", kToolsListMethod);
 
-  if (!result.contains("tools") || !result["tools"].is_array())
+  ListToolsResult parsedResult = parseListToolsPage(result, kToolsListMethod, modern);
+  applyResultMetadata(parsedResult, result, kToolsListMethod, modern);
+  filterToolsWithInvalidHeaderAnnotations(parsedResult, modern);
+  recordToolSchemas(parsedResult);
+  if (!carriesMrtrState && !detail::isInputRequiredResult(result))
   {
-    throw std::runtime_error("Invalid tools/list response: tools must be an array");
-  }
-
-  ListToolsResult parsedResult;
-  parsedResult.nextCursor = parseCursor(result, kToolsListMethod);
-  parsedResult.tools.reserve(result["tools"].size());
-  for (const auto &toolJson : result["tools"].array_range())
-  {
-    parsedResult.tools.push_back(parseToolDefinition(toolJson));
+    resultCache_.store(kToolsListMethod, paramsKey, authContext, parsedResult.cacheControl, result);
   }
 
   return parsedResult;
@@ -2007,16 +2993,45 @@ auto Client::callTool(const std::string &name, jsonrpc::JsonValue arguments, lif
   params["name"] = name;
   params["arguments"] = std::move(arguments);
 
-  const jsonrpc::Response response = sendRequest(std::string(kToolsCallMethod), std::move(params), options).get();
+  {
+    const std::scoped_lock lock(mutex_);
+    const auto schema = toolInputSchemas_.find(name);
+    if (schema != toolInputSchemas_.end())
+    {
+      options.inputSchema = schema->second;
+    }
+  }
+
+  const bool modern = isStatelessActive();
+  const jsonrpc::Response response =
+    modern ? runModernRound(kToolsCallMethod, std::move(params), options) : sendRequest(std::string(kToolsCallMethod), std::move(params), options).get();
   const jsonrpc::JsonValue &result = responseToResultOrThrow(response, kToolsCallMethod);
-  ensureValidResultSchema(result, "CallToolResult", kToolsCallMethod);
+
+  const ModernResultFields fields = extractModernResultFields(result, kToolsCallMethod, modern);
+  const bool taskResult = modern && fields.resultType == sdk::kResultTypeTask;
+  if (!taskResult)
+  {
+    ensureValidResultSchema(result, "CallToolResult", kToolsCallMethod);
+  }
+
+  server::CallToolResult parsedResult;
+  parsedResult.resultType = fields.resultType;
+  parsedResult.serverInfo = fields.serverInfo;
+
+  if (taskResult)
+  {
+    // Task-creation handle (io.modelcontextprotocol/tasks extension): the
+    // raw result is surfaced for the extension's parsers
+    // (e.g. util::parseDetailedTask); there is no tool content.
+    parsedResult.structuredContent = result;
+    return parsedResult;
+  }
 
   if (!result.contains("content") || !result["content"].is_array())
   {
     throw std::runtime_error("Invalid tools/call response: content must be an array");
   }
 
-  server::CallToolResult parsedResult;
   parsedResult.content = result["content"];
 
   if (result.contains("structuredContent"))
@@ -2037,123 +3052,177 @@ auto Client::callTool(const std::string &name, jsonrpc::JsonValue arguments, lif
   return parsedResult;
 }
 
-auto Client::listResources(std::optional<std::string> cursor, lifecycle::session::RequestOptions options) -> ListResourcesResult
+auto Client::listResources(std::optional<std::string> cursor, lifecycle::session::RequestOptions options) -> ListResourcesResult  // NOLINT(performance-unnecessary-value-param)
 {
   ensureServerCapabilityAvailable(*this, "resources", kResourcesListMethod);
 
+  const bool modern = isStatelessActive();
+
+  const std::string authContext = effectiveAuthContext(options);
+  const std::string paramsKey = cursor.value_or(std::string());
+  if (const auto cachedPage = resultCache_.lookup(kResourcesListMethod, paramsKey, authContext))
+  {
+    ListResourcesResult cachedResult = parseListResourcesPage(cachedPage->resultJson, kResourcesListMethod, modern);
+    applyResultMetadata(cachedResult, cachedPage->resultJson, kResourcesListMethod, modern);
+    return cachedResult;
+  }
+
   jsonrpc::JsonValue params = jsonrpc::JsonValue::object();
   if (cursor.has_value())
   {
     params["cursor"] = *cursor;
   }
+  const bool carriesMrtrState = detail::requestCarriesMrtrState(params);
 
   const jsonrpc::Response response = sendRequest(std::string(kResourcesListMethod), std::move(params), options).get();
+  if (cursor.has_value() && std::holds_alternative<jsonrpc::ErrorResponse>(response))
+  {
+    // A failed cursor page indicates the cursor may be invalid: discard all
+    // cached pages so the next access re-fetches the list from the beginning.
+    resultCache_.invalidateMethod(kResourcesListMethod);
+  }
+
   const jsonrpc::JsonValue &result = responseToResultOrThrow(response, kResourcesListMethod);
   ensureValidResultSchema(result, "ListResourcesResult", kResourcesListMethod);
 
-  if (!result.contains("resources") || !result["resources"].is_array())
+  ListResourcesResult parsedResult = parseListResourcesPage(result, kResourcesListMethod, modern);
+  applyResultMetadata(parsedResult, result, kResourcesListMethod, modern);
+  if (!carriesMrtrState && !detail::isInputRequiredResult(result))
   {
-    throw std::runtime_error("Invalid resources/list response: resources must be an array");
-  }
-
-  ListResourcesResult parsedResult;
-  parsedResult.nextCursor = parseCursor(result, kResourcesListMethod);
-  parsedResult.resources.reserve(result["resources"].size());
-  for (const auto &resourceJson : result["resources"].array_range())
-  {
-    parsedResult.resources.push_back(parseResourceDefinition(resourceJson));
+    resultCache_.store(kResourcesListMethod, paramsKey, authContext, parsedResult.cacheControl, result);
   }
 
   return parsedResult;
 }
 
-auto Client::readResource(const std::string &uri, lifecycle::session::RequestOptions options) -> ReadResourceResult
+auto Client::readResource(const std::string &uri, lifecycle::session::RequestOptions options) -> ReadResourceResult  // NOLINT(performance-unnecessary-value-param)
 {
   ensureServerCapabilityAvailable(*this, "resources", kResourcesReadMethod);
 
+  const bool modern = isStatelessActive();
+
+  const std::string authContext = effectiveAuthContext(options);
+  if (const auto cachedPage = resultCache_.lookup(kResourcesReadMethod, uri, authContext))
+  {
+    ReadResourceResult cachedResult = parseReadResourcePage(cachedPage->resultJson, modern);
+    applyResultMetadata(cachedResult, cachedPage->resultJson, kResourcesReadMethod, modern);
+    return cachedResult;
+  }
+
   jsonrpc::JsonValue params = jsonrpc::JsonValue::object();
   params["uri"] = uri;
+  const bool carriesMrtrState = detail::requestCarriesMrtrState(params);
 
-  const jsonrpc::Response response = sendRequest(std::string(kResourcesReadMethod), std::move(params), options).get();
+  bool retried = false;
+  const jsonrpc::Response response =
+    modern ? runModernRound(kResourcesReadMethod, std::move(params), options, &retried) : sendRequest(std::string(kResourcesReadMethod), std::move(params), options).get();
   const jsonrpc::JsonValue &result = responseToResultOrThrow(response, kResourcesReadMethod);
   ensureValidResultSchema(result, "ReadResourceResult", kResourcesReadMethod);
 
-  if (!result.contains("contents") || !result["contents"].is_array())
+  ReadResourceResult parsedResult = parseReadResourcePage(result, modern);
+  applyResultMetadata(parsedResult, result, kResourcesReadMethod, modern);
+  // Results produced by an MRTR retry (attempts > 1, i.e. the wire request
+  // carried inputResponses/requestState) MUST NOT be cached.
+  if (!retried && !carriesMrtrState && !detail::isInputRequiredResult(result))
   {
-    throw std::runtime_error("Invalid resources/read response: contents must be an array");
-  }
-
-  ReadResourceResult parsedResult;
-  parsedResult.contents.reserve(result["contents"].size());
-  for (const auto &contentJson : result["contents"].array_range())
-  {
-    parsedResult.contents.push_back(parseResourceContent(contentJson));
+    resultCache_.store(kResourcesReadMethod, uri, authContext, parsedResult.cacheControl, result);
   }
 
   return parsedResult;
 }
 
-auto Client::listResourceTemplates(std::optional<std::string> cursor, lifecycle::session::RequestOptions options) -> ListResourceTemplatesResult
+auto Client::listResourceTemplates(std::optional<std::string> cursor,
+                                   lifecycle::session::RequestOptions options)  // NOLINT(performance-unnecessary-value-param)
+  -> ListResourceTemplatesResult  // NOLINT(performance-unnecessary-value-param)
 {
   ensureServerCapabilityAvailable(*this, "resources", kResourcesTemplatesListMethod);
 
+  const bool modern = isStatelessActive();
+
+  const std::string authContext = effectiveAuthContext(options);
+  const std::string paramsKey = cursor.value_or(std::string());
+  if (const auto cachedPage = resultCache_.lookup(kResourcesTemplatesListMethod, paramsKey, authContext))
+  {
+    ListResourceTemplatesResult cachedResult = parseListResourceTemplatesPage(cachedPage->resultJson, kResourcesTemplatesListMethod, modern);
+    applyResultMetadata(cachedResult, cachedPage->resultJson, kResourcesTemplatesListMethod, modern);
+    return cachedResult;
+  }
+
   jsonrpc::JsonValue params = jsonrpc::JsonValue::object();
   if (cursor.has_value())
   {
     params["cursor"] = *cursor;
   }
+  const bool carriesMrtrState = detail::requestCarriesMrtrState(params);
 
   const jsonrpc::Response response = sendRequest(std::string(kResourcesTemplatesListMethod), std::move(params), options).get();
+  if (cursor.has_value() && std::holds_alternative<jsonrpc::ErrorResponse>(response))
+  {
+    // A failed cursor page indicates the cursor may be invalid: discard all
+    // cached pages so the next access re-fetches the list from the beginning.
+    resultCache_.invalidateMethod(kResourcesTemplatesListMethod);
+  }
+
   const jsonrpc::JsonValue &result = responseToResultOrThrow(response, kResourcesTemplatesListMethod);
   ensureValidResultSchema(result, "ListResourceTemplatesResult", kResourcesTemplatesListMethod);
 
-  if (!result.contains("resourceTemplates") || !result["resourceTemplates"].is_array())
+  ListResourceTemplatesResult parsedResult = parseListResourceTemplatesPage(result, kResourcesTemplatesListMethod, modern);
+  applyResultMetadata(parsedResult, result, kResourcesTemplatesListMethod, modern);
+  if (!carriesMrtrState && !detail::isInputRequiredResult(result))
   {
-    throw std::runtime_error("Invalid resources/templates/list response: resourceTemplates must be an array");
-  }
-
-  ListResourceTemplatesResult parsedResult;
-  parsedResult.nextCursor = parseCursor(result, kResourcesTemplatesListMethod);
-  parsedResult.resourceTemplates.reserve(result["resourceTemplates"].size());
-  for (const auto &templateJson : result["resourceTemplates"].array_range())
-  {
-    parsedResult.resourceTemplates.push_back(parseResourceTemplateDefinition(templateJson));
+    resultCache_.store(kResourcesTemplatesListMethod, paramsKey, authContext, parsedResult.cacheControl, result);
   }
 
   return parsedResult;
 }
 
-auto Client::listPrompts(std::optional<std::string> cursor, lifecycle::session::RequestOptions options) -> ListPromptsResult
+auto Client::listPrompts(std::optional<std::string> cursor, lifecycle::session::RequestOptions options) -> ListPromptsResult  // NOLINT(performance-unnecessary-value-param)
 {
   ensureServerCapabilityAvailable(*this, "prompts", kPromptsListMethod);
+
+  const bool modern = isStatelessActive();
+
+  const std::string authContext = effectiveAuthContext(options);
+  const std::string paramsKey = cursor.value_or(std::string());
+  if (const auto cachedPage = resultCache_.lookup(kPromptsListMethod, paramsKey, authContext))
+  {
+    ListPromptsResult cachedResult = parseListPromptsPage(cachedPage->resultJson, kPromptsListMethod, modern);
+    applyResultMetadata(cachedResult, cachedPage->resultJson, kPromptsListMethod, modern);
+    return cachedResult;
+  }
 
   jsonrpc::JsonValue params = jsonrpc::JsonValue::object();
   if (cursor.has_value())
   {
     params["cursor"] = *cursor;
   }
+  const bool carriesMrtrState = detail::requestCarriesMrtrState(params);
 
   const jsonrpc::Response response = sendRequest(std::string(kPromptsListMethod), std::move(params), options).get();
+  if (cursor.has_value() && std::holds_alternative<jsonrpc::ErrorResponse>(response))
+  {
+    // A failed cursor page indicates the cursor may be invalid: discard all
+    // cached pages so the next access re-fetches the list from the beginning.
+    resultCache_.invalidateMethod(kPromptsListMethod);
+  }
+
   const jsonrpc::JsonValue &result = responseToResultOrThrow(response, kPromptsListMethod);
   ensureValidResultSchema(result, "ListPromptsResult", kPromptsListMethod);
 
-  if (!result.contains("prompts") || !result["prompts"].is_array())
+  ListPromptsResult parsedResult = parseListPromptsPage(result, kPromptsListMethod, modern);
+  applyResultMetadata(parsedResult, result, kPromptsListMethod, modern);
+  if (!carriesMrtrState && !detail::isInputRequiredResult(result))
   {
-    throw std::runtime_error("Invalid prompts/list response: prompts must be an array");
-  }
-
-  ListPromptsResult parsedResult;
-  parsedResult.nextCursor = parseCursor(result, kPromptsListMethod);
-  parsedResult.prompts.reserve(result["prompts"].size());
-  for (const auto &promptJson : result["prompts"].array_range())
-  {
-    parsedResult.prompts.push_back(parsePromptDefinition(promptJson));
+    resultCache_.store(kPromptsListMethod, paramsKey, authContext, parsedResult.cacheControl, result);
   }
 
   return parsedResult;
 }
 
-auto Client::getPrompt(const std::string &name, jsonrpc::JsonValue arguments, lifecycle::session::RequestOptions options) -> server::PromptGetResult
+auto Client::getPrompt(const std::string &name,
+                       jsonrpc::JsonValue arguments,
+                       lifecycle::session::RequestOptions options)  // NOLINT(performance-unnecessary-value-param)
+  -> server::PromptGetResult  // NOLINT(performance-unnecessary-value-param)
 {
   ensureServerCapabilityAvailable(*this, "prompts", kPromptsGetMethod);
 
@@ -2161,7 +3230,9 @@ auto Client::getPrompt(const std::string &name, jsonrpc::JsonValue arguments, li
   params["name"] = name;
   params["arguments"] = std::move(arguments);
 
-  const jsonrpc::Response response = sendRequest(std::string(kPromptsGetMethod), std::move(params), options).get();
+  const bool modern = isStatelessActive();
+  const jsonrpc::Response response =
+    modern ? runModernRound(kPromptsGetMethod, std::move(params), options) : sendRequest(std::string(kPromptsGetMethod), std::move(params), options).get();
   const jsonrpc::JsonValue &result = responseToResultOrThrow(response, kPromptsGetMethod);
   ensureValidResultSchema(result, "GetPromptResult", kPromptsGetMethod);
 
@@ -2171,6 +3242,7 @@ auto Client::getPrompt(const std::string &name, jsonrpc::JsonValue arguments, li
   }
 
   server::PromptGetResult parsedResult;
+  applyResultMetadata(parsedResult, result, kPromptsGetMethod, modern);
 
   if (result.contains("description") && result["description"].is_string())
   {
@@ -2283,6 +3355,22 @@ auto Client::start() -> void
   {
     transport->start();
   }
+
+  // Stateless-configured clients resolve the peer era up front with the
+  // server/discover probe (bounded), so activeProtocolMode() and the HTTP
+  // version header are settled before the first ordinary request. A legacy
+  // peer keeps the initialize handshake requirement (explicit initialize()
+  // by the caller, exactly as before).
+  ClientProtocolMode requestedMode = ClientProtocolMode::kLegacy;
+  {
+    const std::scoped_lock lock(mutex_);
+    requestedMode = protocolMode_;
+  }
+
+  if (requestedMode == ClientProtocolMode::kStateless)
+  {
+    resolveProtocolModeBeforeSend();
+  }
 }
 
 auto Client::stop() -> void
@@ -2341,12 +3429,35 @@ auto Client::stop() -> void
 
 auto Client::sendRequest(std::string method, jsonrpc::JsonValue params, lifecycle::session::RequestOptions options) -> std::future<jsonrpc::Response>
 {
+  ClientProtocolMode requestedMode = ClientProtocolMode::kLegacy;
+  {
+    const std::scoped_lock lock(mutex_);
+    requestedMode = protocolMode_;
+  }
+
+  if (requestedMode == ClientProtocolMode::kStateless)
+  {
+    resolveProtocolModeBeforeSend();
+  }
+
   jsonrpc::Request request;
   request.id = nextRequestId();
   request.method = std::move(method);
   request.params = std::move(params);
 
   const bool isInitializeRequest = request.method == kInitializeMethod;
+
+  bool stateless = false;
+  {
+    const std::scoped_lock lock(mutex_);
+    stateless = activeMode_ == ClientProtocolMode::kStateless;
+  }
+
+  if (stateless)
+  {
+    applyModernMeta(request, options);
+    return dispatchModernRequest(std::move(request), std::move(options));
+  }
 
   if (isInitializeRequest)
   {
@@ -2409,7 +3520,7 @@ auto Client::sendRequest(std::string method, jsonrpc::JsonValue params, lifecycl
 auto Client::sendRequestAsync(std::string method, jsonrpc::JsonValue params, const lifecycle::session::ResponseCallback &callback, lifecycle::session::RequestOptions options)
   -> void
 {
-  auto responseFuture = sendRequest(std::move(method), std::move(params), options);
+  auto responseFuture = sendRequest(std::move(method), std::move(params), std::move(options));
   auto responseFuturePtr = std::make_shared<std::future<jsonrpc::Response>>(std::move(responseFuture));
 
   static_cast<void>(postManagedTask(
@@ -2459,7 +3570,225 @@ auto Client::sendRequestAsync(std::string method, jsonrpc::JsonValue params, con
 
 auto Client::sendNotification(std::string method, std::optional<jsonrpc::JsonValue> params) -> void
 {
-  session_->sendNotification(std::move(method), std::move(params));
+  if (!isStatelessActive())
+  {
+    session_->sendNotification(std::move(method), std::move(params));
+    return;
+  }
+
+  jsonrpc::Request metadataCarrier;
+  metadataCarrier.method = method;
+  metadataCarrier.params = params.has_value() ? std::move(*params) : jsonrpc::JsonValue::object();
+  applyModernMeta(metadataCarrier, {});
+  session_->sendNotification(std::move(method), std::move(metadataCarrier.params));
+}
+
+auto Client::getTask(const std::string &taskId, lifecycle::session::RequestOptions options) -> jsonrpc::Response
+{
+  jsonrpc::JsonValue params = jsonrpc::JsonValue::object();
+  params["taskId"] = taskId;
+  return sendRequest(std::string(kTasksGetMethod), std::move(params), std::move(options)).get();
+}
+
+auto Client::updateTask(const std::string &taskId, mrtr::InputResponses inputResponses, lifecycle::session::RequestOptions options) -> jsonrpc::Response
+{
+  jsonrpc::JsonValue params = jsonrpc::JsonValue::object();
+  params["taskId"] = taskId;
+  jsonrpc::JsonValue responses = jsonrpc::JsonValue::object();
+  for (auto &[key, value] : inputResponses)
+  {
+    responses[std::string(key)] = std::move(value);
+  }
+
+  params["inputResponses"] = std::move(responses);
+  return sendRequest(std::string(kTasksUpdateMethod), std::move(params), std::move(options)).get();
+}
+
+auto Client::cancelTask(const std::string &taskId, lifecycle::session::RequestOptions options) -> jsonrpc::Response
+{
+  jsonrpc::JsonValue params = jsonrpc::JsonValue::object();
+  params["taskId"] = taskId;
+  return sendRequest(std::string(kTasksCancelMethod), std::move(params), std::move(options)).get();
+}
+
+auto Client::dispatchSubscriptionListen(jsonrpc::JsonValue params, lifecycle::session::RequestOptions options) -> std::pair<jsonrpc::RequestId, std::future<jsonrpc::Response>>
+{
+  if (!isStatelessActive())
+  {
+    throw std::runtime_error("subscriptions/listen requires stateless protocol mode (2026-07-28 and later)");
+  }
+
+  jsonrpc::Request request;
+  request.id = nextRequestId();
+  request.method = std::string(kSubscriptionsListenMethod);
+  request.params = std::move(params);
+  applyModernMeta(request, options);
+
+  // The listen response arrives only at graceful close, and the underlying
+  // transport send() blocks on the executor until then: run the dispatch on
+  // a worker so the caller (and the notification demux) never block. The
+  // returned future resolves with the graceful-close response.
+  auto requestPtr = std::make_shared<jsonrpc::Request>(std::move(request));
+  auto optionsPtr = std::make_shared<lifecycle::session::RequestOptions>(std::move(options));
+  auto resultPromise = std::make_shared<std::promise<jsonrpc::Response>>();
+  std::future<jsonrpc::Response> resultFuture = resultPromise->get_future();
+
+  static_cast<void>(postManagedTask(
+    [this, requestPtr, optionsPtr, resultPromise]() mutable -> void
+    {
+      try
+      {
+        jsonrpc::OutboundRequestOptions outboundOptions;
+        outboundOptions.timeout = optionsPtr->timeout;
+        outboundOptions.cancelOnTimeout = optionsPtr->cancelOnTimeout;
+        resultPromise->set_value(router_.sendRequest(jsonrpc::RequestContext {}, *requestPtr, std::move(outboundOptions)).get());
+      }
+      catch (...)
+      {
+        resultPromise->set_exception(std::current_exception());
+      }
+    }));
+
+  return {requestPtr->id, std::move(resultFuture)};
+}
+
+auto Client::cancelSubscription(const jsonrpc::RequestId &subscriptionId) -> void
+{
+  // The wire-correct cancellation on both transports (2026-07-28 patterns):
+  // the server closes the listen stream, which resolves the graceful-close
+  // future returned by dispatchSubscriptionListen.
+  jsonrpc::Notification cancelNotification = util::cancellation::makeCancelledNotification(subscriptionId, "Subscription cancelled");
+  sendNotification(std::string(util::cancellation::kCancelledNotificationMethod), std::move(cancelNotification.params));
+}
+
+auto Client::registerSubscriptionHandler(std::string subscriptionId, jsonrpc::NotificationHandler handler) -> void
+{
+  const std::scoped_lock lock(mutex_);
+  subscriptionHandlers_[std::move(subscriptionId)] = std::move(handler);
+}
+
+auto Client::unregisterSubscriptionHandler(const std::string &subscriptionId) -> void
+{
+  const std::scoped_lock lock(mutex_);
+  static_cast<void>(subscriptionHandlers_.erase(subscriptionId));
+}
+
+namespace
+{
+
+/// Converts a listen request id to the demux map key used by
+/// Client::handleNotification (string ids verbatim, integers as decimal).
+auto subscriptionIdKey(const jsonrpc::RequestId &id) -> std::string  // NOLINT(llvm-prefer-static-over-anonymous-namespace)
+{
+  if (std::holds_alternative<std::int64_t>(id))
+  {
+    return std::to_string(std::get<std::int64_t>(id));
+  }
+  return std::get<std::string>(id);
+}
+
+}  // namespace
+
+auto Client::listen(const server::SubscriptionFilter &filter, jsonrpc::NotificationHandler handler, lifecycle::session::RequestOptions options)
+  -> std::shared_ptr<ClientSubscription>
+{
+  if (!isStatelessActive())
+  {
+    throw std::runtime_error("Client::listen requires stateless protocol mode (2026-07-28 and later)");
+  }
+
+  jsonrpc::JsonValue params = jsonrpc::JsonValue::object();
+  params["notifications"] = server::subscriptionFilterToJson(filter);
+
+  // Avoid structured bindings: the response future is captured (by move) into
+  // the cleanup thread below, which is a C++20 extension under C++17.
+  auto dispatch = dispatchSubscriptionListen(std::move(params), std::move(options));
+  const jsonrpc::RequestId id = dispatch.first;
+  std::future<jsonrpc::Response> responseFuture = std::move(dispatch.second);
+  const std::string idKey = subscriptionIdKey(id);
+  registerSubscriptionHandler(idKey, std::move(handler));
+
+  auto subscription = std::make_shared<ClientSubscription>();
+  subscription->id_ = id;
+
+  std::weak_ptr<Client> weakClient;
+  try
+  {
+    weakClient = shared_from_this();
+  }
+  catch (const std::bad_weak_ptr &)
+  {
+    // Stack-allocated Client (no shared owner): cancellation and cleanup
+    // degrade to no-ops rather than throwing.
+  }
+
+  subscription->transportCancelFn_ = [weakClient, id, idKey]() -> void
+  {
+    const std::shared_ptr<Client> client = weakClient.lock();
+    if (!client)
+    {
+      return;
+    }
+    // Reap the demux entry immediately; cancelSubscription tells the server
+    // to close the stream (resolving the graceful-close future, which
+    // cancelling code no longer waits on).
+    client->unregisterSubscriptionHandler(idKey);
+    client->cancelSubscription(id);
+  };
+
+  // Reap the demux entry when the server closes the stream gracefully, so
+  // long-lived clients do not accumulate entries. Detached wait is bounded:
+  // the future resolves on server close, transport teardown, or request
+  // timeout, whichever comes first.
+  std::thread(
+    [weakClient, weakSubscription = std::weak_ptr<ClientSubscription>(subscription), idKey, future = std::move(responseFuture)]() mutable -> void
+    {
+      try
+      {
+        future.wait();
+      }
+      catch (...)
+      {
+      }
+
+      const std::shared_ptr<Client> client = weakClient.lock();
+      if (client)
+      {
+        client->unregisterSubscriptionHandler(idKey);
+      }
+
+      const std::shared_ptr<ClientSubscription> subscription = weakSubscription.lock();
+      if (subscription)
+      {
+        subscription->closed_.store(true);
+      }
+    })
+    .detach();
+
+  return subscription;
+}
+
+auto ClientSubscription::cancel() -> void
+{
+  if (closed_.exchange(true))
+  {
+    return;
+  }
+
+  if (transportCancelFn_)
+  {
+    transportCancelFn_();
+  }
+}
+
+auto ClientSubscription::isActive() const noexcept -> bool
+{
+  return !closed_.load();
+}
+
+auto ClientSubscription::subscriptionId() const noexcept -> const jsonrpc::RequestId &
+{
+  return id_;
 }
 
 auto Client::registerRequestHandler(std::string method, jsonrpc::RequestHandler handler) -> void
@@ -2479,9 +3808,66 @@ auto Client::handleRequest(const jsonrpc::RequestContext &context, const jsonrpc
 
 auto Client::handleNotification(const jsonrpc::RequestContext &context, const jsonrpc::Notification &notification) -> void
 {
+  // Modern subscriptions demux: notifications carrying
+  // io.modelcontextprotocol/subscriptionId belong to an active
+  // subscriptions/listen stream and bypass the router.
+  if (notification.params.has_value() && (*notification.params).is_object())
+  {
+    const auto &params = *notification.params;
+    if (params.contains("_meta") && params["_meta"].is_object() && params["_meta"].contains(sdk::kMetaSubscriptionIdKey))
+    {
+      const auto &idValue = params["_meta"][sdk::kMetaSubscriptionIdKey];
+      std::optional<std::string> subscriptionId;
+      if (idValue.is_string())
+      {
+        subscriptionId = idValue.as<std::string>();
+      }
+      else if (idValue.is_int64())
+      {
+        subscriptionId = std::to_string(idValue.as<std::int64_t>());
+      }
+
+      if (subscriptionId.has_value())
+      {
+        jsonrpc::NotificationHandler handler;
+        {
+          const std::scoped_lock lock(mutex_);
+          const auto it = subscriptionHandlers_.find(*subscriptionId);
+          if (it != subscriptionHandlers_.end())
+          {
+            handler = it->second;
+          }
+        }
+
+        if (handler)
+        {
+          handler(context, notification);
+          return;
+        }
+      }
+    }
+  }
+
   if (notification.method == kInitializedNotificationMethod)
   {
     session_->handleInitializedNotification();
+  }
+
+  // List-changed notifications are immediate invalidation signals: a server
+  // that advertises listChanged and provides ttlMs invalidates cached list
+  // pages (and the resources notification covers the templates list too).
+  if (notification.method == kToolsListChangedNotificationMethod)
+  {
+    resultCache_.invalidateMethod(kToolsListMethod);
+  }
+  else if (notification.method == kPromptsListChangedNotificationMethod)
+  {
+    resultCache_.invalidateMethod(kPromptsListMethod);
+  }
+  else if (notification.method == kResourcesListChangedNotificationMethod)
+  {
+    resultCache_.invalidateMethod(kResourcesListMethod);
+    resultCache_.invalidateMethod(kResourcesTemplatesListMethod);
   }
 
   router_.dispatchNotification(context, notification);
@@ -2529,7 +3915,17 @@ auto Client::handleMessage(const jsonrpc::RequestContext &context, const jsonrpc
   {
     const auto &request = std::get<jsonrpc::Request>(message);
     const jsonrpc::Response response = handleRequest(context, request).get();
-    std::visit([this](const auto &typedResponse) -> void { dispatchOutboundMessage(jsonrpc::Message {typedResponse}); }, response);
+    // Explicit alternative dispatch (std::visit trips clang-tidy's vararg
+    // checks through its internal implementation).
+    if (std::holds_alternative<jsonrpc::SuccessResponse>(response))
+    {
+      dispatchOutboundMessage(jsonrpc::Message {std::get<jsonrpc::SuccessResponse>(response)});
+    }
+    else
+    {
+      dispatchOutboundMessage(jsonrpc::Message {std::get<jsonrpc::ErrorResponse>(response)});
+    }
+
     return;
   }
 
@@ -2577,6 +3973,14 @@ auto Client::negotiatedClientCapabilities() const -> std::optional<lifecycle::se
 
 auto Client::negotiatedServerCapabilities() const -> std::optional<lifecycle::session::ServerCapabilities>
 {
+  {
+    const std::scoped_lock lock(mutex_);
+    if (activeMode_ == ClientProtocolMode::kStateless && discoveredServerCapabilities_.has_value())
+    {
+      return discoveredServerCapabilities_;
+    }
+  }
+
   const auto negotiated = negotiatedParameters();
   if (!negotiated.has_value())
   {
@@ -2619,7 +4023,7 @@ auto Client::applyInitializeDefaults(jsonrpc::Request &request) const -> void
     }
     else
     {
-      params["protocolVersion"] = latestSupportedVersion(session_->supportedProtocolVersions());
+      params["protocolVersion"] = latestLegacySupportedVersion(session_->supportedProtocolVersions());
     }
   }
 
@@ -2627,7 +4031,7 @@ auto Client::applyInitializeDefaults(jsonrpc::Request &request) const -> void
   {
     if (initializeConfiguration.capabilities.has_value())
     {
-      params["capabilities"] = detail::clientCapabilitiesToJson(*initializeConfiguration.capabilities);
+      params["capabilities"] = ::mcp::detail::clientCapabilitiesToJson(*initializeConfiguration.capabilities);
     }
     else
     {
@@ -2639,24 +4043,38 @@ auto Client::applyInitializeDefaults(jsonrpc::Request &request) const -> void
   {
     if (initializeConfiguration.clientInfo.has_value())
     {
-      params["clientInfo"] = detail::implementationToJson(*initializeConfiguration.clientInfo);
+      params["clientInfo"] = ::mcp::detail::implementationToJson(*initializeConfiguration.clientInfo);
     }
     else
     {
       const lifecycle::session::Implementation clientInfo {std::string(kDefaultClientName), std::string(kSdkVersion)};
-      params["clientInfo"] = detail::implementationToJson(clientInfo);
+      params["clientInfo"] = ::mcp::detail::implementationToJson(clientInfo);
     }
   }
 
   request.params = std::move(params);
 }
 
+auto Client::requestSchemaKey(const jsonrpc::RequestId &id) -> std::string
+{
+  if (std::holds_alternative<std::int64_t>(id))
+  {
+    return "i:" + std::to_string(std::get<std::int64_t>(id));
+  }
+  return "s:" + std::get<std::string>(id);
+}
+
 auto Client::dispatchOutboundMessage(jsonrpc::Message message) -> void
 {
   std::shared_ptr<transport::Transport> transport;
+  std::optional<std::string> requestKey;
   {
     const std::scoped_lock lock(mutex_);
     transport = transport_;
+    if (std::holds_alternative<jsonrpc::Request>(message))
+    {
+      requestKey = requestSchemaKey(std::get<jsonrpc::Request>(message).id);
+    }
   }
 
   if (!transport)
@@ -2669,7 +4087,25 @@ auto Client::dispatchOutboundMessage(jsonrpc::Message message) -> void
     throw std::runtime_error("Client transport must be running before sending messages");
   }
 
-  transport->send(std::move(message));
+  try
+  {
+    transport->send(std::move(message));
+  }
+  catch (...)
+  {
+    if (requestKey.has_value())
+    {
+      const std::scoped_lock lock(mutex_);
+      requestInputSchemas_.erase(*requestKey);
+    }
+    throw;
+  }
+
+  if (requestKey.has_value())
+  {
+    const std::scoped_lock lock(mutex_);
+    requestInputSchemas_.erase(*requestKey);
+  }
 }
 
 auto Client::isPendingInitializeResponse(const jsonrpc::Response &response) const -> bool

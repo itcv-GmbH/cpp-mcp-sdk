@@ -12,6 +12,7 @@
 #include "mcp/lifecycle/session/implementation.hpp"
 #include "mcp/lifecycle/session/logging_capability.hpp"
 #include "mcp/lifecycle/session/server_capabilities.hpp"
+#include "mcp/sdk/meta.hpp"
 
 namespace mcp::detail
 {
@@ -258,6 +259,23 @@ auto clientCapabilitiesToJson(const lifecycle::session::ClientCapabilities &capa
     capabilitiesJson["tasks"] = std::move(tasksJson);
   }
 
+  if (capabilities.extensions().has_value())
+  {
+    jsoncons::json extensionsJson = jsoncons::json::object();
+    for (const auto &[identifier, settings] : *capabilities.extensions())
+    {
+      if (sdk::isValidExtensionIdentifier(identifier) && settings.is_object())
+      {
+        extensionsJson[identifier] = settings;
+      }
+    }
+
+    if (!extensionsJson.empty())
+    {
+      capabilitiesJson["extensions"] = std::move(extensionsJson);
+    }
+  }
+
   return capabilitiesJson;
 }
 
@@ -341,7 +359,25 @@ auto parseClientCapabilities(const jsoncons::json &capabilitiesJson) -> lifecycl
     experimental = capabilitiesJson["experimental"];
   }
 
-  return {roots, sampling, elicitation, tasks, std::move(experimental)};
+  std::optional<sdk::ExtensionsMap> extensions;
+  if (capabilitiesJson.contains("extensions") && capabilitiesJson["extensions"].is_object())
+  {
+    sdk::ExtensionsMap parsedExtensions;
+    for (const auto &entry : capabilitiesJson["extensions"].object_range())
+    {
+      if (sdk::isValidExtensionIdentifier(entry.key()) && entry.value().is_object())
+      {
+        parsedExtensions.emplace(std::string(entry.key()), entry.value());
+      }
+    }
+
+    if (!parsedExtensions.empty())
+    {
+      extensions = std::move(parsedExtensions);
+    }
+  }
+
+  return {roots, sampling, elicitation, tasks, std::move(experimental), std::move(extensions)};
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
@@ -425,6 +461,23 @@ auto serverCapabilitiesToJson(const lifecycle::session::ServerCapabilities &capa
     }
 
     capabilitiesJson["tasks"] = std::move(tasksJson);
+  }
+
+  if (capabilities.extensions().has_value())
+  {
+    jsoncons::json extensionsJson = jsoncons::json::object();
+    for (const auto &[identifier, settings] : *capabilities.extensions())
+    {
+      if (sdk::isValidExtensionIdentifier(identifier) && settings.is_object())
+      {
+        extensionsJson[identifier] = settings;
+      }
+    }
+
+    if (!extensionsJson.empty())
+    {
+      capabilitiesJson["extensions"] = std::move(extensionsJson);
+    }
   }
 
   return capabilitiesJson;
@@ -517,7 +570,25 @@ auto parseServerCapabilities(const jsoncons::json &capabilitiesJson) -> lifecycl
     experimental = capabilitiesJson["experimental"];
   }
 
-  return {logging, completions, prompts, resources, tools, tasks, std::move(experimental)};
+  std::optional<sdk::ExtensionsMap> extensions;
+  if (capabilitiesJson.contains("extensions") && capabilitiesJson["extensions"].is_object())
+  {
+    sdk::ExtensionsMap parsedExtensions;
+    for (const auto &entry : capabilitiesJson["extensions"].object_range())
+    {
+      if (sdk::isValidExtensionIdentifier(entry.key()) && entry.value().is_object())
+      {
+        parsedExtensions.emplace(std::string(entry.key()), entry.value());
+      }
+    }
+
+    if (!parsedExtensions.empty())
+    {
+      extensions = std::move(parsedExtensions);
+    }
+  }
+
+  return {logging, completions, prompts, resources, tools, tasks, std::move(experimental), std::move(extensions)};
 }
 
 }  // namespace mcp::detail

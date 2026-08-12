@@ -15,6 +15,7 @@ enum class LoopbackReceiverErrorCode : std::uint8_t
   kStateMismatch,
   kTimeout,
   kProtocolViolation,
+  kIssuerMismatch,
 };
 
 class MCP_SDK_EXPORT LoopbackReceiverError : public std::runtime_error

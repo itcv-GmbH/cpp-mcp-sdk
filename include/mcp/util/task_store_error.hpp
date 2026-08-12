@@ -13,6 +13,7 @@ enum class TaskStoreError : std::uint8_t
   kInvalidTransition,
   kTerminalImmutable,
   kLimitExceeded,
+  kUnsupported,
 };
 
 }  // namespace mcp::util

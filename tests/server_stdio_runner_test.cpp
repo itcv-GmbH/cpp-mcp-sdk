@@ -1,8 +1,13 @@
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <utility>
 
 #include <catch2/catch_test_macros.hpp>
@@ -11,6 +16,7 @@
 #include <mcp/server.hpp>
 #include <mcp/server/all.hpp>
 #include <mcp/server/stdio_runner.hpp>
+#include <mcp/server/subscription.hpp>
 
 namespace
 {
@@ -55,6 +61,80 @@ static auto createMinimalServer() -> std::shared_ptr<mcp::server::Server>
 
   return server;
 }
+
+// Server advertising tools.listChanged so subscriptions/listen honors
+// toolsListChanged (needed for modern subscription fan-out tests).
+static auto createListChangedServer() -> std::shared_ptr<mcp::server::Server>
+{
+  mcp::lifecycle::session::ToolsCapability toolsCapability;
+  toolsCapability.listChanged = true;
+  mcp::lifecycle::session::ServerCapabilities capabilities(std::nullopt, std::nullopt, std::nullopt, std::nullopt, toolsCapability, std::nullopt, std::nullopt);
+
+  mcp::server::ServerConfiguration config;
+  config.capabilities = capabilities;
+  return mcp::server::Server::create(std::move(config));
+}
+
+// Modern (2026-07-28) subscriptions/listen request opting into
+// notifications/tools/list_changed.
+static auto makeModernListenRequestJson() -> std::string
+{
+  return R"({"jsonrpc":"2.0","id":1,"method":"subscriptions/listen","params":{)"
+         R"("_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28",)"
+         R"("io.modelcontextprotocol/clientCapabilities":{}},)"
+         R"("notifications":{"toolsListChanged":true}}})";
+}
+
+/// Thread-safe line source: the stdio runner reads from it while the test
+/// thread pushes lines, then closes it to end the input loop.
+class BlockingLineSource final : public std::streambuf
+{
+public:
+  auto push(std::string line) -> void
+  {
+    {
+      const std::scoped_lock lock(mutex_);
+      lines_.push_back(std::move(line));
+    }
+    cv_.notify_all();
+  }
+
+  auto close() -> void
+  {
+    {
+      const std::scoped_lock lock(mutex_);
+      closed_ = true;
+    }
+    cv_.notify_all();
+  }
+
+protected:
+  auto underflow() -> int_type override
+  {
+    std::unique_lock lock(mutex_);
+    cv_.wait(lock, [this] { return !lines_.empty() || closed_; });
+
+    if (lines_.empty())
+    {
+      return traits_type::eof();
+    }
+
+    current_ = std::move(lines_.front());
+    lines_.pop_front();
+    current_ += '\n';
+
+    char *data = current_.data();
+    setg(data, data, data + current_.size());
+    return traits_type::to_int_type(*data);
+  }
+
+private:
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  std::deque<std::string> lines_;
+  bool closed_ = false;
+  std::string current_;
+};
 
 }  // namespace
 
@@ -190,4 +270,231 @@ TEST_CASE("StdioServerRunner writes diagnostics to stderrOutput when allowed", "
   // stderrOutput may contain parse error diagnostics - verify it's not empty
   // (exact content depends on error handling path)
   REQUIRE_FALSE(stderrOutputStr.empty());
+}
+
+TEST_CASE("StdioServerRunner opens subscriptions/listen and closes it gracefully", "[server][stdio_runner][subscriptions]")
+{
+  // A modern subscriptions/listen request, then EOF. The runner must keep the
+  // input loop live (no blocking on the listen request), deliver the
+  // acknowledgment first, and on shutdown (input EOF) close the stream
+  // gracefully: notifications/cancelled followed by the final empty result.
+  std::ostringstream inputStream;
+  inputStream << makeModernListenRequestJson() << '\n';
+
+  std::istringstream input(inputStream.str());
+  std::ostringstream output;
+  std::ostringstream stderrOutput;
+
+  mcp::server::StdioServerRunner runner(createListChangedServer);
+  runner.run(input, output, stderrOutput);
+
+  std::istringstream outputLines(output.str());
+  std::string line;
+
+  // 1) Acknowledgment first, carrying the subscription id and honored filter
+  REQUIRE(std::getline(outputLines, line));
+  {
+    const auto message = mcp::jsonrpc::parseMessage(line);
+    REQUIRE(std::holds_alternative<mcp::jsonrpc::Notification>(message));
+    const auto &notification = std::get<mcp::jsonrpc::Notification>(message);
+    REQUIRE(notification.method == "notifications/subscriptions/acknowledged");
+    REQUIRE(notification.params.has_value());
+    REQUIRE((*notification.params)["_meta"]["io.modelcontextprotocol/subscriptionId"].as<std::int64_t>() == 1);
+    REQUIRE((*notification.params)["notifications"]["toolsListChanged"].as<bool>());
+  }
+
+  // 2) Graceful close: notifications/cancelled referencing the listen id
+  REQUIRE(std::getline(outputLines, line));
+  {
+    const auto message = mcp::jsonrpc::parseMessage(line);
+    REQUIRE(std::holds_alternative<mcp::jsonrpc::Notification>(message));
+    const auto &notification = std::get<mcp::jsonrpc::Notification>(message);
+    REQUIRE(notification.method == "notifications/cancelled");
+    REQUIRE((*notification.params)["requestId"].as<std::int64_t>() == 1);
+  }
+
+  // 3) Final empty result: the JSON-RPC response to the listen request
+  REQUIRE(std::getline(outputLines, line));
+  {
+    const auto message = mcp::jsonrpc::parseMessage(line);
+    REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(message));
+    const auto &response = std::get<mcp::jsonrpc::SuccessResponse>(message);
+    REQUIRE(std::get<std::int64_t>(response.id) == std::int64_t {1});
+    REQUIRE(response.result["resultType"].as<std::string>() == "complete");
+    REQUIRE(response.result["_meta"]["io.modelcontextprotocol/subscriptionId"].as<std::int64_t>() == 1);
+  }
+
+  // Nothing else on the channel
+  REQUIRE_FALSE(std::getline(outputLines, line));
+}
+
+TEST_CASE("StdioServerRunner multiplexes opted-in notifications on the listen stream", "[server][stdio_runner][subscriptions]")
+{
+  // Threaded: keep the runner alive on a blocking line source, register a
+  // tool (which fans out notifications/tools/list_changed), verify the
+  // notification arrives after the ack with the subscription id, then close
+  // the input and verify graceful shutdown.
+  std::shared_ptr<mcp::server::Server> capturedServer;
+  std::mutex serverMutex;
+
+  auto factory = [&capturedServer, &serverMutex]() -> std::shared_ptr<mcp::server::Server>
+  {
+    auto server = createListChangedServer();
+    {
+      const std::scoped_lock lock(serverMutex);
+      capturedServer = server;
+    }
+    return server;
+  };
+
+  BlockingLineSource source;
+  std::istream input(&source);
+  std::ostringstream output;
+  std::ostringstream stderrOutput;
+
+  mcp::server::StdioServerRunner runner(std::move(factory));
+  std::thread runnerThread([&runner, &input, &output, &stderrOutput]() -> void { runner.run(input, output, stderrOutput); });
+
+  // Open the subscription
+  source.push(makeModernListenRequestJson());
+
+  // Wait for the acknowledgment
+  bool ackSeen = false;
+  for (int attempt = 0; attempt < 100 && !ackSeen; ++attempt)
+  {
+    std::this_thread::sleep_for(std::chrono::milliseconds {10});
+    ackSeen = output.str().find("notifications/subscriptions/acknowledged") != std::string::npos;
+  }
+  REQUIRE(ackSeen);
+
+  // Trigger a tools-list-changed notification via the app-facing API
+  {
+    std::shared_ptr<mcp::server::Server> server;
+    {
+      const std::scoped_lock lock(serverMutex);
+      server = capturedServer;
+    }
+    REQUIRE(server != nullptr);
+
+    mcp::server::ToolDefinition toolDef;
+    toolDef.name = "late-tool";
+    toolDef.description = "registered after listen";
+    toolDef.inputSchema = mcp::jsonrpc::JsonValue::object();
+    toolDef.inputSchema["type"] = "object";
+    toolDef.inputSchema["properties"] = mcp::jsonrpc::JsonValue::object();
+    server->registerTool(std::move(toolDef),
+                         [](const mcp::server::ToolCallContext &) -> mcp::server::CallToolResult
+                         {
+                           mcp::server::CallToolResult result;
+                           result.content = mcp::jsonrpc::JsonValue::array();
+                           return result;
+                         });
+  }
+
+  // The notification must arrive after the ack, stamped with subscriptionId
+  bool notificationSeen = false;
+  for (int attempt = 0; attempt < 100 && !notificationSeen; ++attempt)
+  {
+    std::this_thread::sleep_for(std::chrono::milliseconds {10});
+    notificationSeen = output.str().find("notifications/tools/list_changed") != std::string::npos;
+  }
+  REQUIRE(notificationSeen);
+
+  const std::string outputWithNotification = output.str();
+  const std::size_t ackPos = outputWithNotification.find("notifications/subscriptions/acknowledged");
+  const std::size_t notifyPos = outputWithNotification.find("notifications/tools/list_changed");
+  REQUIRE(ackPos != std::string::npos);
+  REQUIRE(notifyPos != std::string::npos);
+  REQUIRE(ackPos < notifyPos);  // ack MUST precede any notification
+
+  // End the stream: input EOF triggers the graceful-close sequence
+  source.close();
+  runnerThread.join();
+
+  REQUIRE(output.str().find("notifications/cancelled") != std::string::npos);
+  REQUIRE(output.str().find("\"resultType\":\"complete\"") != std::string::npos);
+}
+
+TEST_CASE("StdioServerRunner honours spec-form notifications/cancelled and sends no final response", "[server][stdio_runner][subscriptions]")
+{
+  // The modern stdio cancellation form carries ONLY params.requestId (no
+  // `_meta`). It must cancel the subscription: no further notifications are
+  // delivered and NO response is written for the cancelled listen request.
+  std::shared_ptr<mcp::server::Server> capturedServer;
+  std::mutex serverMutex;
+
+  auto factory = [&capturedServer, &serverMutex]() -> std::shared_ptr<mcp::server::Server>
+  {
+    auto server = createListChangedServer();
+    {
+      const std::scoped_lock lock(serverMutex);
+      capturedServer = server;
+    }
+    return server;
+  };
+
+  BlockingLineSource source;
+  std::istream input(&source);
+  std::ostringstream output;
+  std::ostringstream stderrOutput;
+
+  mcp::server::StdioServerRunner runner(std::move(factory));
+  std::thread runnerThread([&runner, &input, &output, &stderrOutput]() -> void { runner.run(input, output, stderrOutput); });
+
+  // Open the subscription and wait for the ack
+  source.push(makeModernListenRequestJson());
+  bool ackSeen = false;
+  for (int attempt = 0; attempt < 100 && !ackSeen; ++attempt)
+  {
+    std::this_thread::sleep_for(std::chrono::milliseconds {10});
+    ackSeen = output.str().find("notifications/subscriptions/acknowledged") != std::string::npos;
+  }
+  REQUIRE(ackSeen);
+
+  // Spec-form cancellation: no `_meta`, just requestId
+  source.push(R"({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}})");
+
+  // Give the runner a beat to process the notification
+  std::this_thread::sleep_for(std::chrono::milliseconds {50});
+  const std::size_t outputAfterCancel = output.str().size();
+
+  // A subsequent tools-list change must NOT be delivered (subscription gone)
+  {
+    std::shared_ptr<mcp::server::Server> server;
+    {
+      const std::scoped_lock lock(serverMutex);
+      server = capturedServer;
+    }
+    REQUIRE(server != nullptr);
+
+    mcp::server::ToolDefinition toolDef;
+    toolDef.name = "after-cancel-tool";
+    toolDef.description = "registered after cancellation";
+    toolDef.inputSchema = mcp::jsonrpc::JsonValue::object();
+    toolDef.inputSchema["type"] = "object";
+    toolDef.inputSchema["properties"] = mcp::jsonrpc::JsonValue::object();
+    server->registerTool(std::move(toolDef),
+                         [](const mcp::server::ToolCallContext &) -> mcp::server::CallToolResult
+                         {
+                           mcp::server::CallToolResult result;
+                           result.content = mcp::jsonrpc::JsonValue::array();
+                           return result;
+                         });
+  }
+
+  std::this_thread::sleep_for(std::chrono::milliseconds {50});
+  REQUIRE(output.str().size() == outputAfterCancel);
+
+  // EOF: shutdown writes nothing for the cancelled request (no response, no
+  // server-side cancelled notification), so output stays exactly one message.
+  source.close();
+  runnerThread.join();
+
+  std::istringstream outputLines(output.str());
+  std::string line;
+  REQUIRE(std::getline(outputLines, line));
+  const auto message = mcp::jsonrpc::parseMessage(line);
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::Notification>(message));
+  REQUIRE(std::get<mcp::jsonrpc::Notification>(message).method == "notifications/subscriptions/acknowledged");
+  REQUIRE_FALSE(std::getline(outputLines, line));
 }

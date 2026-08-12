@@ -35,6 +35,13 @@ public:
   auto cancelTask(std::string_view taskId, std::optional<std::string> statusMessage, JsonRpcError cancellationError, const std::optional<std::string> &authContext)
     -> TaskRecordResult override;
   auto waitForTaskTerminal(std::string_view taskId, const std::optional<std::string> &authContext) -> TaskTerminalResult override;
+  auto setTaskInputRequired(std::string_view taskId,
+                            jsonrpc::JsonValue inputRequests,
+                            std::optional<std::string> requestState,
+                            std::optional<std::string> statusMessage,
+                            const std::optional<std::string> &authContext) -> TaskRecordResult override;
+  auto applyTaskInputResponses(std::string_view taskId, const jsonrpc::JsonValue &inputResponses, const std::optional<std::string> &authContext) -> TaskInputUpdateResult override;
+  auto waitForTaskInput(std::string_view taskId, const std::optional<std::string> &authContext) -> TaskInputResult override;
 
 private:
   struct Impl;

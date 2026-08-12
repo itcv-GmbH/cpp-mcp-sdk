@@ -632,6 +632,31 @@ auto validateRedirectUriForAuthorizationCodeFlow(std::string_view redirectUri) -
   throw OAuthClientError(OAuthClientErrorCode::kSecurityPolicyViolation, "redirect_uri must use HTTPS or be an http://localhost loopback URL");
 }
 
+auto validateAuthorizationResponseIss(const AuthorizationServerMetadata &metadata, std::optional<std::string_view> responseIss) -> void
+{
+  // RFC 9207 Section 2.4: a present iss is compared to the recorded issuer using simple
+  // string comparison (RFC 3986 Section 6.2.1) with no scheme/host case folding, default-port
+  // elision, trailing-slash, or percent-encoding normalization. An engaged-but-empty value is
+  // a malformed issuer and never matches.
+  if (responseIss.has_value())
+  {
+    if (*responseIss != metadata.issuer)
+    {
+      throw OAuthClientError(OAuthClientErrorCode::kSecurityPolicyViolation, "Authorization response iss does not match the recorded authorization server issuer");
+    }
+
+    return;
+  }
+
+  // When the authorization server advertises authorization_response_iss_parameter_supported,
+  // absence of iss in the response is itself a reason to reject before redeeming the code.
+  if (metadata.authorizationResponseIssParameterSupported)
+  {
+    throw OAuthClientError(OAuthClientErrorCode::kSecurityPolicyViolation,
+                           "Authorization server advertises authorization_response_iss_parameter_supported but the authorization response did not include iss");
+  }
+}
+
 auto generatePkceCodePair(std::size_t verifierEntropyBytes) -> PkceCodePair
 {
   if (verifierEntropyBytes == 0)
@@ -719,6 +744,10 @@ auto buildAuthorizationUrl(const OAuthAuthorizationUrlRequest &request) -> std::
 auto buildTokenExchangeHttpRequest(const OAuthTokenExchangeRequest &request) -> OAuthTokenHttpRequest
 {
   validateAuthorizationServerPkceS256Support(request.authorizationServerMetadata);
+
+  // RFC 9207: validate a present authorization response iss against the recorded issuer
+  // before the authorization code is transmitted to any token endpoint.
+  validateAuthorizationResponseIss(request.authorizationServerMetadata, request.authorizationResponseIss);
 
   if (!request.authorizationServerMetadata.tokenEndpoint.has_value())
   {

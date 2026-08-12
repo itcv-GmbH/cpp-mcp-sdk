@@ -639,3 +639,290 @@ TEST_CASE("CIMD inputs validate https scheme and required metadata fields", "[au
     REQUIRE(result.client.clientId == "https://client.example.com/.well-known/oauth/client-metadata.json");
   }
 }
+
+TEST_CASE("Dynamic registration payload includes OIDC application_type", "[auth][registration]")
+{
+  mcp::auth::ResolveClientRegistrationRequest request;
+  request.authorizationServerMetadata.issuer = "https://auth.example.com";
+  request.authorizationServerMetadata.registrationEndpoint = "https://auth.example.com/register";
+  request.authorizationServerMetadata.clientIdMetadataDocumentSupported = false;
+  request.strategyConfiguration.dynamic.enabled = true;
+  request.strategyConfiguration.dynamic.clientName = "SDK Dynamic Client";
+  request.strategyConfiguration.dynamic.redirectUris = {"http://127.0.0.1:8721/callback"};
+
+  std::vector<std::string> capturedBodies;
+  request.httpExecutor = [&capturedBodies](const mcp::auth::ClientRegistrationHttpRequest &httpRequest) -> mcp::auth::ClientRegistrationHttpResponse
+  {
+    capturedBodies.push_back(httpRequest.body);
+    return makeDynamicRegistrationSuccessResponse("dyn-client-123", {"http://127.0.0.1:8721/callback"}, "none");
+  };
+
+  SECTION("application_type defaults to web for backward compatibility")
+  {
+    static_cast<void>(mcp::auth::resolveClientRegistration(request));
+
+    const mcp::jsonrpc::JsonValue payload = mcp::jsonrpc::JsonValue::parse(capturedBodies.back());
+    REQUIRE(payload["application_type"].as<std::string>() == "web");
+  }
+
+  SECTION("native clients must be able to specify application_type")
+  {
+    request.strategyConfiguration.dynamic.applicationType = mcp::auth::ApplicationType::kNative;
+    static_cast<void>(mcp::auth::resolveClientRegistration(request));
+
+    const mcp::jsonrpc::JsonValue payload = mcp::jsonrpc::JsonValue::parse(capturedBodies.back());
+    REQUIRE(payload["application_type"].as<std::string>() == "native");
+  }
+}
+
+TEST_CASE("Dynamic client registration rejects invalid application_type values", "[auth][registration]")
+{
+  SECTION("parseApplicationType accepts only native and web")
+  {
+    REQUIRE(mcp::auth::parseApplicationType("native") == mcp::auth::ApplicationType::kNative);
+    REQUIRE(mcp::auth::parseApplicationType("web") == mcp::auth::ApplicationType::kWeb);
+    REQUIRE(mcp::auth::parseApplicationType("  Native ") == mcp::auth::ApplicationType::kNative);
+    REQUIRE_FALSE(mcp::auth::parseApplicationType("browser").has_value());
+    REQUIRE_FALSE(mcp::auth::parseApplicationType("").has_value());
+  }
+
+  SECTION("registration response echoing an invalid application_type is rejected")
+  {
+    mcp::auth::ResolveClientRegistrationRequest request;
+    request.authorizationServerMetadata.issuer = "https://auth.example.com";
+    request.authorizationServerMetadata.registrationEndpoint = "https://auth.example.com/register";
+    request.authorizationServerMetadata.clientIdMetadataDocumentSupported = false;
+    request.strategyConfiguration.dynamic.enabled = true;
+    request.strategyConfiguration.dynamic.redirectUris = {"http://127.0.0.1:8721/callback"};
+
+    request.httpExecutor = [](const mcp::auth::ClientRegistrationHttpRequest &) -> mcp::auth::ClientRegistrationHttpResponse
+    {
+      mcp::jsonrpc::JsonValue responseJson = mcp::jsonrpc::JsonValue::object();
+      responseJson["client_id"] = "dyn-client-invalid";
+      responseJson["redirect_uris"] = mcp::jsonrpc::JsonValue::array();
+      responseJson["redirect_uris"].push_back("http://127.0.0.1:8721/callback");
+      responseJson["application_type"] = "browser";
+      std::string encodedResponse;
+      responseJson.dump(encodedResponse);
+
+      mcp::auth::ClientRegistrationHttpResponse response;
+      response.statusCode = 201;
+      response.body = std::move(encodedResponse);
+      return response;
+    };
+
+    try
+    {
+      static_cast<void>(mcp::auth::resolveClientRegistration(request));
+      FAIL("Expected metadata validation failure for invalid application_type echo");
+    }
+    catch (const mcp::auth::ClientRegistrationError &error)
+    {
+      REQUIRE(error.code() == mcp::auth::ClientRegistrationErrorCode::kMetadataValidation);
+    }
+  }
+
+  SECTION("registration response echoing a valid application_type is accepted")
+  {
+    mcp::auth::ResolveClientRegistrationRequest request;
+    request.authorizationServerMetadata.issuer = "https://auth.example.com";
+    request.authorizationServerMetadata.registrationEndpoint = "https://auth.example.com/register";
+    request.authorizationServerMetadata.clientIdMetadataDocumentSupported = false;
+    request.strategyConfiguration.dynamic.enabled = true;
+    request.strategyConfiguration.dynamic.redirectUris = {"http://127.0.0.1:8721/callback"};
+
+    request.httpExecutor = [](const mcp::auth::ClientRegistrationHttpRequest &) -> mcp::auth::ClientRegistrationHttpResponse
+    {
+      mcp::jsonrpc::JsonValue responseJson = mcp::jsonrpc::JsonValue::object();
+      responseJson["client_id"] = "dyn-client-valid";
+      responseJson["redirect_uris"] = mcp::jsonrpc::JsonValue::array();
+      responseJson["redirect_uris"].push_back("http://127.0.0.1:8721/callback");
+      responseJson["application_type"] = "native";
+      std::string encodedResponse;
+      responseJson.dump(encodedResponse);
+
+      mcp::auth::ClientRegistrationHttpResponse response;
+      response.statusCode = 201;
+      response.body = std::move(encodedResponse);
+      return response;
+    };
+
+    const mcp::auth::ClientRegistrationResult result = mcp::auth::resolveClientRegistration(request);
+    REQUIRE(result.strategy == mcp::auth::ClientRegistrationStrategy::kDynamic);
+    REQUIRE(result.client.clientId == "dyn-client-valid");
+  }
+}
+
+TEST_CASE("Pre-registered credentials are bound to their issuing authorization server", "[auth][registration][security]")
+{
+  mcp::auth::ResolveClientRegistrationRequest request;
+  request.authorizationServerMetadata.issuer = "https://auth.example.com";
+  request.authorizationServerMetadata.clientIdMetadataDocumentSupported = false;
+  request.strategyConfiguration.dynamic.enabled = false;
+  request.strategyConfiguration.preRegistered = mcp::auth::PreRegisteredClientConfiguration {
+    "pre-client-001",
+    {"http://127.0.0.1:8721/callback"},
+    mcp::auth::ClientAuthenticationMethod::kNone,
+    std::nullopt,
+  };
+
+  SECTION("credentials without a recorded issuer resolve against any issuer")
+  {
+    const mcp::auth::ClientRegistrationResult result = mcp::auth::resolveClientRegistration(request);
+    REQUIRE(result.strategy == mcp::auth::ClientRegistrationStrategy::kPreRegistered);
+  }
+
+  SECTION("matching recorded issuer resolves")
+  {
+    request.strategyConfiguration.preRegistered->authorizationServerIssuer = "https://auth.example.com";
+    const mcp::auth::ClientRegistrationResult result = mcp::auth::resolveClientRegistration(request);
+    REQUIRE(result.strategy == mcp::auth::ClientRegistrationStrategy::kPreRegistered);
+  }
+
+  SECTION("mismatched recorded issuer is rejected")
+  {
+    request.strategyConfiguration.preRegistered->authorizationServerIssuer = "https://other-auth.example.com";
+
+    try
+    {
+      static_cast<void>(mcp::auth::resolveClientRegistration(request));
+      FAIL("Expected issuer binding rejection of mismatched pre-registered credentials");
+    }
+    catch (const mcp::auth::ClientRegistrationError &error)
+    {
+      REQUIRE(error.code() == mcp::auth::ClientRegistrationErrorCode::kInvalidInput);
+      REQUIRE(std::string(error.what()).find("different authorization server issuer") != std::string::npos);
+    }
+  }
+
+  SECTION("recorded issuer with unknown discovered issuer is rejected")
+  {
+    request.strategyConfiguration.preRegistered->authorizationServerIssuer = "https://auth.example.com";
+    request.authorizationServerMetadata.issuer = "";
+
+    try
+    {
+      static_cast<void>(mcp::auth::resolveClientRegistration(request));
+      FAIL("Expected issuer binding rejection when the discovered issuer is missing");
+    }
+    catch (const mcp::auth::ClientRegistrationError &error)
+    {
+      REQUIRE(error.code() == mcp::auth::ClientRegistrationErrorCode::kInvalidInput);
+    }
+  }
+}
+
+TEST_CASE("Dynamic registration credentials never cross issuer boundaries", "[auth][registration][security]")
+{
+  mcp::auth::ResolveClientRegistrationRequest request;
+  request.authorizationServerMetadata.registrationEndpoint = "https://auth.example.com/register";
+  request.authorizationServerMetadata.clientIdMetadataDocumentSupported = false;
+  request.strategyConfiguration.dynamic.enabled = true;
+  request.strategyConfiguration.dynamic.clientName = "SDK Dynamic Client";
+  request.strategyConfiguration.dynamic.redirectUris = {"http://127.0.0.1:8721/callback"};
+  request.credentialsStore = std::make_shared<mcp::auth::InMemoryClientCredentialsStore>();
+
+  std::size_t registrationCount = 0;
+  request.httpExecutor = [&registrationCount](const mcp::auth::ClientRegistrationHttpRequest &) -> mcp::auth::ClientRegistrationHttpResponse
+  {
+    ++registrationCount;
+    return makeDynamicRegistrationSuccessResponse("dyn-client-" + std::to_string(registrationCount), {"http://127.0.0.1:8721/callback"}, "none");
+  };
+
+  SECTION("a second registration occurs for a different issuer")
+  {
+    request.authorizationServerMetadata.issuer = "https://auth.example.com";
+    const mcp::auth::ClientRegistrationResult first = mcp::auth::resolveClientRegistration(request);
+    request.authorizationServerMetadata.issuer = "https://other-auth.example.com";
+    const mcp::auth::ClientRegistrationResult second = mcp::auth::resolveClientRegistration(request);
+
+    REQUIRE(first.client.clientId == "dyn-client-1");
+    REQUIRE(second.client.clientId == "dyn-client-2");
+
+    const auto firstIssuerCredentials = request.credentialsStore->load("https://auth.example.com");
+    const auto secondIssuerCredentials = request.credentialsStore->load("https://other-auth.example.com");
+    REQUIRE(firstIssuerCredentials.has_value());
+    REQUIRE(firstIssuerCredentials->clientId == "dyn-client-1");
+    REQUIRE(secondIssuerCredentials.has_value());
+    REQUIRE(secondIssuerCredentials->clientId == "dyn-client-2");
+  }
+
+  SECTION("cached credentials are reused for the same issuer")
+  {
+    request.authorizationServerMetadata.issuer = "https://auth.example.com";
+    const mcp::auth::ClientRegistrationResult first = mcp::auth::resolveClientRegistration(request);
+    const mcp::auth::ClientRegistrationResult second = mcp::auth::resolveClientRegistration(request);
+
+    REQUIRE(first.client.clientId == "dyn-client-1");
+    REQUIRE(second.client.clientId == "dyn-client-1");
+  }
+
+  SECTION("the store never returns credentials for a different issuer")
+  {
+    const mcp::auth::ResolvedClientIdentity identity;
+    request.credentialsStore->save("https://auth.example.com", identity);
+    const auto otherIssuer = request.credentialsStore->load("https://other-auth.example.com");
+    REQUIRE_FALSE(otherIssuer.has_value());
+  }
+}
+
+TEST_CASE("Client registration strategy precedence is deterministic", "[auth][registration]")
+{
+  mcp::auth::ResolveClientRegistrationRequest request;
+  request.authorizationServerMetadata.issuer = "https://auth.example.com";
+  request.authorizationServerMetadata.registrationEndpoint = "https://auth.example.com/register";
+  request.authorizationServerMetadata.clientIdMetadataDocumentSupported = true;
+  request.strategyConfiguration.dynamic.enabled = true;
+  request.strategyConfiguration.dynamic.clientName = "Dynamic Fallback Client";
+  request.strategyConfiguration.dynamic.redirectUris = {"http://127.0.0.1:8721/callback"};
+  request.strategyConfiguration.preRegistered = mcp::auth::PreRegisteredClientConfiguration {
+    "pre-client-001",
+    {"http://127.0.0.1:8721/callback"},
+    mcp::auth::ClientAuthenticationMethod::kNone,
+    std::nullopt,
+  };
+
+  bool dynamicExecutorCalled = false;
+  request.httpExecutor = [&dynamicExecutorCalled](const mcp::auth::ClientRegistrationHttpRequest &) -> mcp::auth::ClientRegistrationHttpResponse
+  {
+    dynamicExecutorCalled = true;
+    return makeDynamicRegistrationSuccessResponse("dyn-client-001", {"http://127.0.0.1:8721/callback"}, "none");
+  };
+
+  SECTION("pre-registered credentials take priority over CIMD and DCR")
+  {
+    const mcp::auth::ClientRegistrationResult result = mcp::auth::resolveClientRegistration(request);
+    REQUIRE(result.strategy == mcp::auth::ClientRegistrationStrategy::kPreRegistered);
+    REQUIRE(result.client.clientId == "pre-client-001");
+    REQUIRE_FALSE(dynamicExecutorCalled);
+  }
+
+  SECTION("CIMD takes priority over DCR when the AS advertises support")
+  {
+    request.strategyConfiguration.preRegistered.reset();
+    request.strategyConfiguration.clientIdMetadataDocument = mcp::auth::ClientIdMetadataDocumentConfiguration {
+      "https://client.example.com/oauth/client-metadata.json",
+      "Example MCP Client",
+      {"http://127.0.0.1:8721/callback"},
+      mcp::auth::ClientAuthenticationMethod::kNone,
+      std::nullopt,
+      std::nullopt,
+    };
+
+    const mcp::auth::ClientRegistrationResult result = mcp::auth::resolveClientRegistration(request);
+    REQUIRE(result.strategy == mcp::auth::ClientRegistrationStrategy::kClientIdMetadataDocument);
+    REQUIRE(result.client.clientId == "https://client.example.com/oauth/client-metadata.json");
+    REQUIRE_FALSE(dynamicExecutorCalled);
+  }
+
+  SECTION("DCR remains functional as a fallback when the AS does not advertise CIMD")
+  {
+    request.strategyConfiguration.preRegistered.reset();
+    request.authorizationServerMetadata.clientIdMetadataDocumentSupported = false;
+
+    const mcp::auth::ClientRegistrationResult result = mcp::auth::resolveClientRegistration(request);
+    REQUIRE(result.strategy == mcp::auth::ClientRegistrationStrategy::kDynamic);
+    REQUIRE(result.client.clientId == "dyn-client-001");
+    REQUIRE(dynamicExecutorCalled);
+  }
+}

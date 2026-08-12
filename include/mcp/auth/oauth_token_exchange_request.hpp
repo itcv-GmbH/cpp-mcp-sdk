@@ -17,6 +17,10 @@ struct OAuthTokenExchangeRequest
   std::string authorizationCode;
   std::string codeVerifier;
   std::string resource;
+  // RFC 9207 iss value observed in the authorization response, when present.
+  // Validated against the recorded authorization server issuer before the code
+  // is transmitted to the token endpoint.
+  std::optional<std::string> authorizationResponseIss;
   std::vector<OAuthQueryParameter> additionalParameters;
 };
 

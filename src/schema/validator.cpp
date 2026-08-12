@@ -1,12 +1,18 @@
+#include <algorithm>
 #include <array>
+#include <cstdint>
 #include <exception>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include "mcp/schema/validator.hpp"
 
+#include <jsoncons/utility/uri.hpp>
 #include <jsoncons_ext/jsonschema/common/validator.hpp>
 #include <jsoncons_ext/jsonschema/evaluation_options.hpp>
 #include <jsoncons_ext/jsonschema/json_schema.hpp>
@@ -27,6 +33,10 @@ using WalkResult = jsoncons::jsonschema::walk_result;
 constexpr std::string_view kPinnedSchemaUpstreamUrl = "https://raw.githubusercontent.com/modelcontextprotocol/specification/main/schema/2025-11-25/schema.json";
 constexpr std::string_view kPinnedSchemaUpstreamRef = "2025-11-25";
 constexpr std::string_view kPinnedSchemaSha256 = "1ffe4c5577974012f5fa02af14ea88df4b7146679df1abaaad497c8d9230ca8a";
+
+constexpr std::string_view kPinnedModernSchemaUpstreamUrl = "https://raw.githubusercontent.com/modelcontextprotocol/specification/main/schema/2026-07-28/schema.json";
+constexpr std::string_view kPinnedModernSchemaUpstreamRef = "2026-07-28";
+constexpr std::string_view kPinnedModernSchemaSha256 = "ef70b61f99b6d2e5e3b46863822eab08dff6a45bedc7a08914e0e5b133f40203";
 
 static auto makeInvalidResult(std::string message, std::string instanceLocation = {}, std::string evaluationPath = {}, std::string schemaLocation = {}) -> ValidationResult
 {
@@ -144,6 +154,436 @@ static auto validateAgainstCompiledSchema(const JsonValue &schemaObject, const J
   return result;
 }
 
+// ============================================================================
+// Tool-schema validation: modern 2020-12 loosening (2026-07-28 revision),
+// deterministic external $ref resolution, and resource budgets.
+// ============================================================================
+
+auto splitFragment(const std::string &uriString) -> std::pair<std::string, std::string>
+{
+  const std::size_t hashPosition = uriString.find('#');
+  if (hashPosition == std::string::npos)
+  {
+    return {uriString, std::string {}};
+  }
+
+  std::string documentPart = uriString.substr(0, hashPosition);
+  std::string fragment = uriString.substr(hashPosition + 1);
+  try
+  {
+    fragment = jsoncons::uri(uriString).fragment();
+  }
+  catch (const std::exception &)
+  {
+    // Malformed URI: keep the raw fragment; jsoncons reports precise details
+    // at compile time if the reference is genuinely unresolvable.
+  }
+
+  return {std::move(documentPart), std::move(fragment)};
+}
+
+auto resolveUriReference(const std::string &baseUri, const std::string &reference) -> std::optional<std::string>
+{
+  if (reference.empty())
+  {
+    return baseUri;
+  }
+
+  try
+  {
+    if (baseUri.empty())
+    {
+      // No base URI to resolve against (no rootDocumentUri, no $id): keep the
+      // reference as-is. jsoncons::uri("") is invalid, and fragment-only or
+      // absolute references need no resolution; relative references are
+      // diagnosed by the caller.
+      return jsoncons::uri(reference).string();
+    }
+
+    return jsoncons::uri(baseUri).resolve(reference).string();
+  }
+  catch (const std::exception &)
+  {
+    // Malformed URIs come from untrusted schemas and must surface as
+    // validation diagnostics, never as exceptions.
+    return std::nullopt;
+  }
+}
+
+auto isMetaSchemaDocumentUri(const std::string &documentUri) -> bool
+{
+  if (documentUri.empty())
+  {
+    return false;
+  }
+
+  static const std::array<std::string_view, 5> kMetaSchemaUris {{
+    std::string_view("http://json-schema.org/draft-04/schema"),
+    std::string_view("http://json-schema.org/draft-06/schema"),
+    std::string_view("http://json-schema.org/draft-07/schema"),
+    std::string_view("https://json-schema.org/draft/2019-09/schema"),
+    std::string_view("https://json-schema.org/draft/2020-12/schema"),
+  }};
+
+  return std::any_of(kMetaSchemaUris.begin(), kMetaSchemaUris.end(), [&documentUri](const std::string_view metaSchemaUri) -> bool { return documentUri == metaSchemaUri; });
+}
+
+enum class SchemaContainerKind : std::uint8_t
+{
+  kNotContainer,
+  kSingleSchema,
+  kSchemaMap,
+  kSchemaArray,
+};
+
+auto schemaContainerKind(std::string_view keyword) -> SchemaContainerKind
+{
+  if (keyword == "properties" || keyword == "patternProperties" || keyword == "$defs" || keyword == "definitions" || keyword == "dependentSchemas" || keyword == "dependencies")
+  {
+    return SchemaContainerKind::kSchemaMap;
+  }
+
+  if (keyword == "allOf" || keyword == "anyOf" || keyword == "oneOf" || keyword == "prefixItems")
+  {
+    return SchemaContainerKind::kSchemaArray;
+  }
+
+  if (keyword == "additionalProperties" || keyword == "propertyNames" || keyword == "unevaluatedProperties" || keyword == "items" || keyword == "unevaluatedItems"
+      || keyword == "contains" || keyword == "additionalItems" || keyword == "not" || keyword == "if" || keyword == "then" || keyword == "else" || keyword == "contentSchema")
+  {
+    return SchemaContainerKind::kSingleSchema;
+  }
+
+  return SchemaContainerKind::kNotContainer;
+}
+
+struct SchemaScanState
+{
+  SchemaValidationBudget budget;
+  SchemaDocumentResolver resolver;
+  std::unordered_map<std::string, JsonValue> documents;
+  std::size_t totalBytes = 0;
+  std::size_t objectCount = 0;
+  std::size_t referenceCount = 0;
+  std::string rootDocumentUri;
+  std::string errorMessage;
+  /// Documents currently being scanned (the active resolution chain).
+  /// Back-edges into this stack are external-document-load cycles.
+  std::vector<std::string> resolutionStack;
+  std::size_t cycleCount = 0;
+};
+// Recursive descent mirrors the bounded JSON Schema graph. The explicit
+// depth, reference, cycle, byte, and node budgets prevent unbounded input.
+// NOLINTBEGIN(misc-no-recursion, readability-function-cognitive-complexity)
+
+auto scanSchemaNode(SchemaScanState &scan,
+                    const JsonValue &node,
+                    std::size_t depth,
+                    const std::string &baseUri,
+                    bool isSchema,
+                    std::vector<std::string> &references) -> void  // NOLINT(readability-function-cognitive-complexity)
+{
+  if (!scan.errorMessage.empty())
+  {
+    return;
+  }
+
+  if (depth > scan.budget.maxSchemaDepth)
+  {
+    scan.errorMessage = "Schema exceeds the maximum nesting depth of " + std::to_string(scan.budget.maxSchemaDepth) + ".";
+    return;
+  }
+
+  if (node.is_object())
+  {
+    ++scan.objectCount;
+    if (scan.objectCount > scan.budget.maxSubschemas)
+    {
+      scan.errorMessage = "Schema exceeds the maximum subschema count of " + std::to_string(scan.budget.maxSubschemas) + ".";
+      return;
+    }
+
+    if (!isSchema)
+    {
+      // A schema map (e.g. "$defs", "properties"): every member is a schema.
+      for (const auto &member : node.object_range())
+      {
+        scanSchemaNode(scan, member.value(), depth + 1, baseUri, /*isSchema=*/true, references);
+        if (!scan.errorMessage.empty())
+        {
+          return;
+        }
+      }
+      return;
+    }
+
+    std::string memberBaseUri = baseUri;
+    if (node.contains("$id"))
+    {
+      const JsonValue &idValue = node.at("$id");
+      if (!idValue.is_string())
+      {
+        scan.errorMessage = "JSON Schema '$id' value must be a string.";
+        return;
+      }
+      const std::optional<std::string> resolvedId = resolveUriReference(baseUri, idValue.as<std::string>());
+      if (!resolvedId.has_value())
+      {
+        scan.errorMessage = "JSON Schema '$id' value is not a valid URI.";
+        return;
+      }
+      memberBaseUri = *resolvedId;
+      try
+      {
+        const jsoncons::uri parsedId(memberBaseUri);
+        if (parsedId.is_absolute() && !parsedId.has_fragment())
+        {
+          // Register the embedded resource so refs targeting this $id are
+          // recognized as same-schema references rather than external ones.
+          scan.documents.try_emplace(memberBaseUri, node);
+        }
+      }
+      catch (const std::exception &)
+      {
+        // Malformed $id: keep the previous base; refs fail with diagnostics.
+      }
+    }
+
+    if (node.contains("$ref"))
+    {
+      const JsonValue &refValue = node.at("$ref");
+      if (!refValue.is_string())
+      {
+        scan.errorMessage = "JSON Schema '$ref' value must be a string.";
+        return;
+      }
+      ++scan.referenceCount;
+      if (scan.referenceCount > scan.budget.maxRefCount)
+      {
+        scan.errorMessage = "Schema exceeds the maximum $ref count of " + std::to_string(scan.budget.maxRefCount) + ".";
+        return;
+      }
+      const std::optional<std::string> resolvedReference = resolveUriReference(memberBaseUri, refValue.as<std::string>());
+      if (!resolvedReference.has_value())
+      {
+        scan.errorMessage = "JSON Schema '$ref' value is not a valid URI.";
+        return;
+      }
+      references.push_back(*resolvedReference);
+    }
+
+    for (const auto &member : node.object_range())
+    {
+      const SchemaContainerKind containerKind = schemaContainerKind(member.key());
+      if (containerKind == SchemaContainerKind::kNotContainer)
+      {
+        continue;
+      }
+      // Only $ref/$id-bearing schema positions are traversed; annotation and
+      // data payloads (title, description, const, examples, default, ...)
+      // are never interpreted as schemas.
+      const bool childIsSchema = containerKind == SchemaContainerKind::kSingleSchema;
+      scanSchemaNode(scan, member.value(), depth + 1, memberBaseUri, childIsSchema, references);
+      if (!scan.errorMessage.empty())
+      {
+        return;
+      }
+    }
+  }
+  else if (node.is_array())
+  {
+    for (const auto &entry : node.array_range())
+    {
+      scanSchemaNode(scan, entry, depth + 1, baseUri, /*isSchema=*/true, references);
+      if (!scan.errorMessage.empty())
+      {
+        return;
+      }
+    }
+  }
+}
+
+auto scanSchemaDocument(SchemaScanState &scan, const JsonValue &document, const std::string &documentUri, std::size_t loadDepth) -> void;
+
+auto processSchemaReference(SchemaScanState &scan,
+                            const std::string &resolvedReference,
+                            std::size_t loadDepth,
+                            const std::string &currentDocumentUri) -> void  // NOLINT(readability-function-cognitive-complexity)
+{
+  const std::string documentUri = splitFragment(resolvedReference).first;
+
+  if (documentUri.empty() || documentUri == scan.rootDocumentUri || documentUri == currentDocumentUri || isMetaSchemaDocumentUri(documentUri))
+  {
+    // Same-document reference (fragment-only, the document's own URI, or the
+    // root document itself): legal in-document self-recursion that is exempt
+    // from the external cycle budget. Built-in meta-schemas need no load.
+    return;
+  }
+
+  bool isAbsoluteUri = false;
+  try
+  {
+    isAbsoluteUri = jsoncons::uri(documentUri).is_absolute();
+  }
+  catch (const std::exception &)
+  {
+    scan.errorMessage = "Invalid $ref URI '" + resolvedReference + "'.";
+    return;
+  }
+
+  if (!isAbsoluteUri)
+  {
+    scan.errorMessage = "Relative $ref '" + resolvedReference + "' cannot be resolved without a base URI.";
+    return;
+  }
+
+  if (scan.documents.count(documentUri) != 0)
+  {
+    if (std::find(scan.resolutionStack.begin(), scan.resolutionStack.end(), documentUri) != scan.resolutionStack.end())
+    {
+      // Back-edge into the active resolution chain: an external-document-load
+      // cycle. Cross-document recursion is legal but charged against the
+      // cycle budget.
+      ++scan.cycleCount;
+      if (scan.cycleCount > scan.budget.maxRefCycles)
+      {
+        scan.errorMessage = "External $ref cycle exceeds the maximum cycle budget of " + std::to_string(scan.budget.maxRefCycles) + ".";
+      }
+    }
+    return;
+  }
+
+  if (loadDepth >= scan.budget.maxRefDepth)
+  {
+    scan.errorMessage = "External $ref nesting or reference cycle exceeds the maximum depth of " + std::to_string(scan.budget.maxRefDepth) + ".";
+    return;
+  }
+
+  if (!scan.resolver)
+  {
+    scan.errorMessage = "External $ref '" + documentUri + "' cannot be resolved: no schema resolver is configured.";
+    return;
+  }
+
+  const JsonValue externalDocument = scan.resolver(documentUri);
+  if (!externalDocument.is_object() && !externalDocument.is_bool())
+  {
+    scan.errorMessage = "Schema resolver did not provide a schema document for '" + documentUri + "'.";
+    return;
+  }
+
+  scan.documents.emplace(documentUri, externalDocument);
+  scan.resolutionStack.push_back(documentUri);
+  scanSchemaDocument(scan, externalDocument, documentUri, loadDepth + 1);
+  scan.resolutionStack.pop_back();
+}
+
+auto scanSchemaDocument(SchemaScanState &scan, const JsonValue &document, const std::string &documentUri, std::size_t loadDepth) -> void
+{
+  std::string serializedDocument;
+  document.dump(serializedDocument);
+  scan.totalBytes += serializedDocument.size();
+  if (scan.totalBytes > scan.budget.maxSchemaBytes)
+  {
+    scan.errorMessage = "Schema documents exceed the maximum total size of " + std::to_string(scan.budget.maxSchemaBytes) + " bytes.";
+    return;
+  }
+
+  // Each document's refs resolve against its own retrieval URI, not the root.
+  std::vector<std::string> references;
+  scanSchemaNode(scan, document, 0, documentUri, /*isSchema=*/true, references);
+  if (!scan.errorMessage.empty())
+  {
+    return;
+  }
+
+  // Resolve this document's refs depth-first. Each document collects its
+  // refs into its own local list, so nested loads never re-enter this
+  // document's list; the active resolution chain (resolutionStack) exposes
+  // back-edges as cycles.
+  for (const std::string &reference : references)
+  {
+    processSchemaReference(scan, reference, loadDepth, documentUri);
+    if (!scan.errorMessage.empty())
+    {
+      return;
+    }
+  }
+}
+// NOLINTEND(misc-no-recursion, readability-function-cognitive-complexity)
+
+auto scanSchemaWithBudgets(const JsonValue &rootSchema, const SchemaValidationOptions &options) -> SchemaScanState
+{
+  SchemaDocumentResolver effectiveResolver = options.mode == ToolSchemaMode::kModern ? options.resolver : SchemaDocumentResolver {};
+
+  SchemaScanState scan {options.budget, std::move(effectiveResolver), {}, 0, 0, 0, {}, {}, {}, 0};
+
+  std::string rootBaseUri = options.rootDocumentUri;
+  if (rootSchema.is_object() && rootSchema.contains("$id"))
+  {
+    const JsonValue &idValue = rootSchema.at("$id");
+    if (idValue.is_string())
+    {
+      const std::optional<std::string> resolvedId = resolveUriReference(rootBaseUri, idValue.as<std::string>());
+      if (resolvedId.has_value())
+      {
+        try
+        {
+          const jsoncons::uri parsedId(*resolvedId);
+          if (parsedId.is_absolute() && !parsedId.has_fragment())
+          {
+            rootBaseUri = *resolvedId;
+          }
+        }
+        catch (const std::exception &)
+        {
+          // Malformed $id: keep the previous base; refs fail with diagnostics.
+        }
+      }
+    }
+  }
+
+  scan.rootDocumentUri = rootBaseUri;
+  scan.documents.emplace(rootBaseUri, rootSchema);
+  scanSchemaDocument(scan, rootSchema, rootBaseUri, 0);
+
+  return scan;
+}
+
+auto compileSchemaWithBudgets(const JsonValue &schemaObject,
+                              const std::string &effectiveDialect,
+                              const SchemaValidationOptions &options,
+                              const SchemaScanState &scan,
+                              std::string &errorMessage) -> std::optional<JsonSchema>
+{
+  const jsoncons::jsonschema::resolve_uri_type<JsonValue> resolver = [&scan](const jsoncons::uri &uri) -> JsonValue
+  {
+    const auto document = scan.documents.find(splitFragment(uri.string()).first);
+    return document == scan.documents.end() ? JsonValue::null() : document->second;
+  };
+
+  try
+  {
+    const jsoncons::jsonschema::evaluation_options compileOptions = jsoncons::jsonschema::evaluation_options {}.default_version(effectiveDialect);
+    if (options.rootDocumentUri.empty())
+    {
+      return jsoncons::jsonschema::make_json_schema(JsonValue(schemaObject), resolver, compileOptions);
+    }
+
+    return jsoncons::jsonschema::make_json_schema(JsonValue(schemaObject), options.rootDocumentUri, resolver, compileOptions);
+  }
+  catch (const std::exception &exception)
+  {
+    errorMessage = std::string("Schema compilation failed: ") + exception.what();
+    return std::nullopt;
+  }
+}
+
+auto isModernInputSchemaRoot(const JsonValue &schemaObject) -> bool
+{
+  return schemaObject.contains("type") && schemaObject.at("type").is_string() && schemaObject.at("type").as<std::string>() == "object";
+}
+
 static auto methodDefinitionName(std::string_view methodName) -> std::string_view
 {
   static const std::array<std::pair<std::string_view, std::string_view>, 31> kMethodDefinitions {{
@@ -191,6 +631,147 @@ static auto methodDefinitionName(std::string_view methodName) -> std::string_vie
   return {};
 }
 
+static auto modernMethodDefinitionName(std::string_view methodName) -> std::string_view
+{
+  static const std::array<std::pair<std::string_view, std::string_view>, 22> kModernMethodDefinitions {{
+    std::pair<std::string_view, std::string_view> {"server/discover", "DiscoverRequest"},
+    std::pair<std::string_view, std::string_view> {"tools/list", "ListToolsRequest"},
+    std::pair<std::string_view, std::string_view> {"tools/call", "CallToolRequest"},
+    std::pair<std::string_view, std::string_view> {"resources/list", "ListResourcesRequest"},
+    std::pair<std::string_view, std::string_view> {"resources/read", "ReadResourceRequest"},
+    std::pair<std::string_view, std::string_view> {"resources/templates/list", "ListResourceTemplatesRequest"},
+    std::pair<std::string_view, std::string_view> {"prompts/list", "ListPromptsRequest"},
+    std::pair<std::string_view, std::string_view> {"prompts/get", "GetPromptRequest"},
+    std::pair<std::string_view, std::string_view> {"completion/complete", "CompleteRequest"},
+    std::pair<std::string_view, std::string_view> {"tasks/get", "GetTaskRequest"},
+    std::pair<std::string_view, std::string_view> {"subscriptions/listen", "SubscriptionsListenRequest"},
+    std::pair<std::string_view, std::string_view> {"roots/list", "ListRootsRequest"},
+    std::pair<std::string_view, std::string_view> {"sampling/createMessage", "CreateMessageRequest"},
+    std::pair<std::string_view, std::string_view> {"elicitation/create", "ElicitRequest"},
+    std::pair<std::string_view, std::string_view> {"notifications/cancelled", "CancelledNotification"},
+    std::pair<std::string_view, std::string_view> {"notifications/progress", "ProgressNotification"},
+    std::pair<std::string_view, std::string_view> {"notifications/message", "LoggingMessageNotification"},
+    std::pair<std::string_view, std::string_view> {"notifications/tools/list_changed", "ToolListChangedNotification"},
+    std::pair<std::string_view, std::string_view> {"notifications/resources/list_changed", "ResourceListChangedNotification"},
+    std::pair<std::string_view, std::string_view> {"notifications/resources/updated", "ResourceUpdatedNotification"},
+    std::pair<std::string_view, std::string_view> {"notifications/prompts/list_changed", "PromptListChangedNotification"},
+    std::pair<std::string_view, std::string_view> {"notifications/subscriptions/acknowledged", "SubscriptionsAcknowledgedNotification"},
+  }};
+
+  for (const auto &entry : kModernMethodDefinitions)
+  {
+    if (entry.first == methodName)
+    {
+      return entry.second;
+    }
+  }
+
+  return {};
+}
+
+// Tasks extension (`io.modelcontextprotocol/tasks`) method definitions. The
+// pinned 2025-11-25 core schema predates the extension, so `tasks/update`
+// and the modern `notifications/tasks` notification validate against
+// embedded extension definitions mirroring the ext-tasks draft schema.
+static auto extensionMethodDefinitionName(std::string_view methodName) -> std::string_view
+{
+  if (methodName == "tasks/update")
+  {
+    return "UpdateTaskRequest";
+  }
+
+  if (methodName == "notifications/tasks")
+  {
+    return "TaskStatusNotification";
+  }
+
+  return {};
+}
+
+static auto tasksExtensionSchemaDocument() -> const JsonValue &
+{
+  static const JsonValue document = JsonValue::parse(R"json(
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "UpdateTaskRequest": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "oneOf": [
+            { "type": "integer" },
+            { "type": "string" },
+            { "type": "null" }
+          ]
+        },
+        "jsonrpc": { "const": "2.0" },
+        "method": { "const": "tasks/update" },
+        "params": {
+          "type": "object",
+          "properties": {
+            "taskId": { "type": "string" },
+            "inputResponses": { "type": "object" }
+          },
+          "required": ["taskId", "inputResponses"]
+        }
+      },
+      "required": ["id", "jsonrpc", "method", "params"]
+    },
+    "TaskStatusNotification": {
+      "type": "object",
+      "properties": {
+        "jsonrpc": { "const": "2.0" },
+        "method": { "const": "notifications/tasks" },
+        "params": {
+          "type": "object",
+          "properties": {
+            "taskId": { "type": "string" },
+            "status": {
+              "enum": ["working", "input_required", "completed", "failed", "cancelled"]
+            },
+            "statusMessage": { "type": "string" },
+            "createdAt": { "type": "string" },
+            "lastUpdatedAt": { "type": "string" },
+            "ttlMs": { "type": ["integer", "null"] },
+            "pollIntervalMs": { "type": "integer" },
+            "inputRequests": { "type": "object" },
+            "result": { "type": "object" },
+            "error": { "type": "object" }
+          },
+          "required": ["taskId", "status", "createdAt", "lastUpdatedAt", "ttlMs"]
+        }
+      },
+      "required": ["jsonrpc", "method", "params"]
+    }
+  }
+}
+)json");
+  return document;
+}
+
+static auto validateAgainstExtensionDefinition(const JsonValue &instance, std::string_view definitionName) -> ValidationResult
+{
+  const JsonValue &document = tasksExtensionSchemaDocument();
+  if (!document.contains("$defs") || !document.at("$defs").is_object())
+  {
+    return makeInvalidResult("Tasks extension schema document is missing an object '$defs'.");
+  }
+
+  const JsonValue &definitions = document.at("$defs");
+  const std::string definitionNameString(definitionName);
+  if (!definitions.contains(definitionNameString))
+  {
+    return makeInvalidResult("Tasks extension schema does not contain definition '#/$defs/" + definitionNameString + "'.");
+  }
+
+  JsonValue definitionSchema = JsonValue::object();
+  definitionSchema["$schema"] = jsoncons::jsonschema::schema_version::draft202012();
+  definitionSchema["$defs"] = definitions;
+  definitionSchema["$ref"] = "#/$defs/" + definitionNameString;
+
+  return validateAgainstCompiledSchema(definitionSchema, instance, jsoncons::jsonschema::schema_version::draft202012());
+}
+
 static auto diagnosticsJson(const ValidationResult &result) -> JsonValue
 {
   JsonValue diagnostics = JsonValue::array();
@@ -225,6 +806,31 @@ auto Validator::loadPinnedMcpSchema() -> Validator
   validator.metadata_.upstreamSchemaUrl = std::string(kPinnedSchemaUpstreamUrl);
   validator.metadata_.upstreamRef = std::string(kPinnedSchemaUpstreamRef);
   validator.metadata_.sha256 = std::string(kPinnedSchemaSha256);
+  return validator;
+}
+
+auto Validator::loadPinnedMcpSchemaForRevision(std::string_view protocolVersion) -> Validator
+{
+  if (toolSchemaModeForProtocolVersion(protocolVersion) != ToolSchemaMode::kModern)
+  {
+    return loadPinnedMcpSchema();
+  }
+
+  Validator validator;
+
+  try
+  {
+    validator.schemaDocument_ = JsonValue::parse(std::string(detail::pinnedModernSchemaJson()));
+  }
+  catch (const std::exception &exception)
+  {
+    throw std::runtime_error(std::string("Failed to parse embedded modern MCP schema: ") + exception.what());
+  }
+
+  validator.metadata_.localPath = std::string(detail::pinnedModernSchemaSourcePath());
+  validator.metadata_.upstreamSchemaUrl = std::string(kPinnedModernSchemaUpstreamUrl);
+  validator.metadata_.upstreamRef = std::string(kPinnedModernSchemaUpstreamRef);
+  validator.metadata_.sha256 = std::string(kPinnedModernSchemaSha256);
   return validator;
 }
 
@@ -268,10 +874,17 @@ auto Validator::validateMcpMethodMessage(const JsonValue &messageJson) const -> 
   }
 
   const std::string methodName = messageJson.at("method").as<std::string>();
-  const std::string_view definitionName = methodDefinitionName(methodName);
+  const bool modernSchema = metadata_.upstreamRef == kPinnedModernSchemaUpstreamRef;
+  const std::string_view definitionName = modernSchema ? modernMethodDefinitionName(methodName) : methodDefinitionName(methodName);
   if (!definitionName.empty())
   {
     return validateInstance(messageJson, definitionName);
+  }
+
+  const std::string_view extensionDefinitionName = extensionMethodDefinitionName(methodName);
+  if (!extensionDefinitionName.empty())
+  {
+    return validateAgainstExtensionDefinition(messageJson, extensionDefinitionName);
   }
 
   if (messageJson.contains("id"))
@@ -284,6 +897,11 @@ auto Validator::validateMcpMethodMessage(const JsonValue &messageJson) const -> 
 
 auto Validator::validateToolSchema(const JsonValue &schemaObject, ToolSchemaKind kind) const -> ValidationResult
 {
+  return validateToolSchema(schemaObject, kind, SchemaValidationOptions {});
+}
+
+auto Validator::validateToolSchema(const JsonValue &schemaObject, ToolSchemaKind kind, const SchemaValidationOptions &options) const -> ValidationResult
+{
   if (!schemaObject.is_object())
   {
     return makeInvalidResult("Tool schema must be a JSON object.");
@@ -295,14 +913,34 @@ auto Validator::validateToolSchema(const JsonValue &schemaObject, ToolSchemaKind
     return dialectResult;
   }
 
-  try
+  SchemaScanState scan = scanSchemaWithBudgets(schemaObject, options);
+  if (!scan.errorMessage.empty())
   {
-    const jsoncons::jsonschema::evaluation_options options = jsoncons::jsonschema::evaluation_options {}.default_version(dialectResult.effectiveDialect);
-    (void)jsoncons::jsonschema::make_json_schema(JsonValue(schemaObject), options);
+    ValidationResult result = makeInvalidResult(std::move(scan.errorMessage));
+    result.effectiveDialect = dialectResult.effectiveDialect;
+    return result;
   }
-  catch (const std::exception &exception)
+
+  std::string compileError;
+  const std::optional<JsonSchema> compiledSchema = compileSchemaWithBudgets(schemaObject, dialectResult.effectiveDialect, options, scan, compileError);
+  if (!compiledSchema.has_value())
   {
-    ValidationResult result = makeInvalidResult(std::string("Schema compilation failed: ") + exception.what());
+    ValidationResult result = makeInvalidResult(std::move(compileError));
+    result.effectiveDialect = dialectResult.effectiveDialect;
+    return result;
+  }
+
+  if (options.mode == ToolSchemaMode::kModern)
+  {
+    if (kind == ToolSchemaKind::kInput && !isModernInputSchemaRoot(schemaObject))
+    {
+      ValidationResult result = makeInvalidResult("Modern tool input schema requires root 'type' of 'object'.");
+      result.effectiveDialect = dialectResult.effectiveDialect;
+      return result;
+    }
+
+    ValidationResult result;
+    result.valid = true;
     result.effectiveDialect = dialectResult.effectiveDialect;
     return result;
   }
@@ -323,6 +961,61 @@ auto Validator::validateToolSchema(const JsonValue &schemaObject, ToolSchemaKind
   ValidationResult result = validateInstance(toolObject, "Tool");
   result.effectiveDialect = dialectResult.effectiveDialect;
   return result;
+}
+
+auto Validator::validateInstanceAgainstSchema(const JsonValue &schemaObject, const JsonValue &instance, const SchemaValidationOptions &options) -> ValidationResult
+{
+  if (!schemaObject.is_object())
+  {
+    return makeInvalidResult("Schema must be an object.");
+  }
+
+  ValidationResult dialectResult = resolveDialect(schemaObject);
+  if (!dialectResult.valid)
+  {
+    return dialectResult;
+  }
+
+  SchemaScanState scan = scanSchemaWithBudgets(schemaObject, options);
+  if (!scan.errorMessage.empty())
+  {
+    ValidationResult result = makeInvalidResult(std::move(scan.errorMessage));
+    result.effectiveDialect = dialectResult.effectiveDialect;
+    return result;
+  }
+
+  std::string compileError;
+  const std::optional<JsonSchema> compiledSchema = compileSchemaWithBudgets(schemaObject, dialectResult.effectiveDialect, options, scan, compileError);
+  if (!compiledSchema.has_value())
+  {
+    ValidationResult result = makeInvalidResult(std::move(compileError));
+    result.effectiveDialect = dialectResult.effectiveDialect;
+    return result;
+  }
+
+  ValidationResult result;
+  result.valid = true;
+  result.effectiveDialect = dialectResult.effectiveDialect;
+
+  compiledSchema->validate(instance,
+                           [&result](const jsoncons::jsonschema::validation_message &message) -> WalkResult
+                           {
+                             ValidationDiagnostic diagnostic;
+                             diagnostic.instanceLocation = message.instance_location().string();
+                             diagnostic.evaluationPath = message.eval_path().string();
+                             diagnostic.schemaLocation = message.schema_location().string();
+                             diagnostic.message = message.message();
+                             result.diagnostics.push_back(std::move(diagnostic));
+                             return WalkResult::advance;
+                           });
+
+  result.valid = result.diagnostics.empty();
+  return result;
+}
+
+auto toolSchemaModeForProtocolVersion(std::string_view protocolVersion) -> ToolSchemaMode
+{
+  return protocolVersion >= kModernProtocolRevision ? ToolSchemaMode::kModern : ToolSchemaMode::kLegacy;
 }
 
 auto Validator::metadata() const noexcept -> const PinnedSchemaMetadata &

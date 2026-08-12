@@ -11,11 +11,14 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <variant>
 #include <vector>
 
 #include "mcp/server/streamable_http_runner.hpp"
+
+#include <boost/asio/post.hpp>
 
 #include "mcp/jsonrpc/error_factories.hpp"
 #include "mcp/jsonrpc/error_response.hpp"
@@ -28,6 +31,8 @@
 #include "mcp/server/server.hpp"
 #include "mcp/server/server_factory.hpp"
 #include "mcp/server/streamable_http_server_runner_options.hpp"
+#include "mcp/server/subscription.hpp"
+#include "mcp/server/subscription_registry.hpp"
 #include "mcp/transport/http/header_utils.hpp"
 #include "mcp/transport/http/http_server_runtime.hpp"
 #include "mcp/transport/http/server_request.hpp"
@@ -55,6 +60,39 @@ inline auto suppressException() noexcept -> void {}  // NOLINT(llvm-prefer-stati
 namespace mcp::server
 {
 
+/// Subscriptions: pushes subscription-stream messages through the transport's
+/// request-scoped SSE stream. The transport writes the acknowledgment (from
+/// preResponseMessages) under its own lock when creating the stream, so any
+/// push that follows is ordered after the ack; a failed push means the stream
+/// is gone (client disconnect or termination), which the registry treats as
+/// cancellation.
+class StreamBackedSubscriptionSink final : public SubscriptionSink
+{
+public:
+  StreamBackedSubscriptionSink(transport::http::StreamableHttpServer &server, std::string streamId)
+    : server_(&server)
+    , streamId_(std::move(streamId))
+  {
+  }
+
+  auto write(const jsonrpc::Message &message) -> bool override { return server_->enqueueServerMessageToStream(streamId_, message); }
+
+private:
+  transport::http::StreamableHttpServer *server_;
+  std::string streamId_;
+};
+
+/// Encodes a JSON-RPC request id into an addressable stream id (the transport
+/// keys streams by string). Integer and string ids stay disjoint.
+inline auto subscriptionStreamId(const jsonrpc::RequestId &requestId) -> std::string
+{
+  if (std::holds_alternative<std::int64_t>(requestId))
+  {
+    return "sub:i:" + std::to_string(std::get<std::int64_t>(requestId));
+  }
+  return "sub:s:" + std::get<std::string>(requestId);
+}
+
 struct StreamableHttpServerRunner::Impl
 {
   explicit Impl(ServerFactory serverFactoryIn, StreamableHttpServerRunnerOptions optionsIn)
@@ -67,22 +105,22 @@ struct StreamableHttpServerRunner::Impl
     // When the user provides pools, use those; otherwise create defaults.
     if (options.sharedCompletionPool)
     {
-      completionPool_ = options.sharedCompletionPool;
+      completionPool = options.sharedCompletionPool;
     }
     else
     {
       // NOLINTNEXTLINE(cppcoreguidelines-owning-memory)
-      completionPool_ = std::make_shared<boost::asio::thread_pool>(kDefaultSharedCompletionWorkerCount);
+      completionPool = std::make_shared<boost::asio::thread_pool>(kDefaultSharedCompletionWorkerCount);
     }
 
     if (options.sharedTimeoutPool)
     {
-      timeoutPool_ = options.sharedTimeoutPool;
+      timeoutPool = options.sharedTimeoutPool;
     }
     else
     {
       // NOLINTNEXTLINE(cppcoreguidelines-owning-memory)
-      timeoutPool_ = std::make_shared<boost::asio::thread_pool>(1);
+      timeoutPool = std::make_shared<boost::asio::thread_pool>(1);
     }
   }
 
@@ -104,9 +142,24 @@ struct StreamableHttpServerRunner::Impl
   // Single server instance (used when requireSessionId == false)
   std::shared_ptr<Server> singleServer;
 
+  // Subscriptions: listen streams whose transport stream has not been created
+  // yet (streamId -> owning stateless server + listen request id). The
+  // transport invokes the stream-opened handler once the stream exists and
+  // the acknowledgment is queued; the registry entry is activated there so a
+  // concurrent fan-out can never observe a live-but-uncreated stream.
+  mutable std::mutex pendingActivationMutex;
+  std::unordered_map<std::string, std::pair<std::weak_ptr<Server>, jsonrpc::RequestId>> pendingActivations;
+
+  // Single shared server instance for stateless ("modern", 2026-07-28+)
+  // requests. Modern requests are dispatched per request by their carried
+  // revision and never create sessions; one instance serves all modern
+  // peers concurrently (the runner also owns the shared completion/timeout
+  // pools, so worker counts stay O(1)).
+  std::shared_ptr<Server> statelessServer;
+
   // Shared thread pools — O(1) thread count regardless of session count
-  std::shared_ptr<boost::asio::thread_pool> completionPool_;
-  std::shared_ptr<boost::asio::thread_pool> timeoutPool_;
+  std::shared_ptr<boost::asio::thread_pool> completionPool;
+  std::shared_ptr<boost::asio::thread_pool> timeoutPool;
 
   mutable std::mutex sessionMutex;
 
@@ -154,6 +207,7 @@ struct StreamableHttpServerRunner::Impl
   {
     std::vector<std::shared_ptr<Server>> serversToStop;
     std::shared_ptr<Server> singleServerToStop;
+    std::shared_ptr<Server> statelessServerToStop;
 
     {
       const std::scoped_lock lock(sessionMutex);
@@ -168,6 +222,10 @@ struct StreamableHttpServerRunner::Impl
       // Collect single server
       singleServerToStop = singleServer;
       singleServer.reset();
+
+      // Collect stateless server
+      statelessServerToStop = statelessServer;
+      statelessServer.reset();
     }
 
     // Stop all per-session servers outside lock
@@ -189,6 +247,19 @@ struct StreamableHttpServerRunner::Impl
       try
       {
         singleServerToStop->stop();
+      }
+      catch (...)
+      {
+        ::detail::suppressException();
+      }
+    }
+
+    // Stop stateless server outside lock
+    if (statelessServerToStop)
+    {
+      try
+      {
+        statelessServerToStop->stop();
       }
       catch (...)
       {
@@ -354,14 +425,163 @@ struct StreamableHttpServerRunner::Impl
     return singleServer;
   }
 
-  auto createServerWithSharedPools() -> std::shared_ptr<Server>
+  /// Returns the shared stateless ("modern") server instance, creating and
+  /// publishing it race-safely on first use. One instance serves all modern
+  /// requests concurrently; server-side outbound messages target the
+  /// request-scoped SSE stream via context.streamId when set, else fall back
+  /// to session-keyed delivery.
+  auto loadStatelessServer() -> std::shared_ptr<Server>
+  {
+    {
+      const std::scoped_lock lock(sessionMutex);
+      if (statelessServer)
+      {
+        return statelessServer;
+      }
+    }
+
+    auto candidate = createServerWithSharedPools();
+    candidate->setOutboundMessageSender(
+      [this](const jsonrpc::RequestContext &msgContext, const jsonrpc::Message &message) -> void
+      {
+        if (msgContext.streamId.has_value())
+        {
+          if (!streamableServer.enqueueServerMessageToStream(*msgContext.streamId, message))
+          {
+            // Stream gone (terminated/expired): server-initiated messages are best-effort.
+          }
+
+          return;
+        }
+
+        if (!streamableServer.enqueueServerMessage(message, msgContext.sessionId))
+        {
+          // Server-initiated messages are best-effort
+        }
+      });
+
+    // Start BEFORE publishing so concurrent handlers never observe an unstarted server.
+    candidate->start();
+
+    std::shared_ptr<Server> server;
+    {
+      const std::scoped_lock lock(sessionMutex);
+      if (statelessServer)
+      {
+        // Another thread published first — use theirs and discard ours
+        server = statelessServer;
+      }
+      else
+      {
+        statelessServer = candidate;
+        server = candidate;
+      }
+    }
+
+    if (server != candidate)
+    {
+      try
+      {
+        candidate->stop();
+      }
+      catch (...)
+      {
+        ::detail::suppressException();
+      }
+    }
+
+    return server;
+  }
+
+  auto createServerWithSharedPools() const -> std::shared_ptr<Server>
   {
     auto server = serverFactory();
     // Prefer construction-time injection via applySharedThreadPools before start().
     // Router lazily allocates dedicated pools only on first use, so this swap does
     // not create/destroy temporary worker threads when called before dispatch.
-    server->applySharedThreadPools(completionPool_, timeoutPool_);
+    server->applySharedThreadPools(completionPool, timeoutPool);
     return server;
+  }
+
+  // Subscriptions: opens a modern `subscriptions/listen` stream without
+  // blocking the request thread (the Router's completion workers block on
+  // handler futures, so a long-lived listen must never reach them). The
+  // acknowledgment travels in preResponseMessages — the transport writes it
+  // as the stream's first event — and subsequent notifications are pushed
+  // through the stream-backed sink.
+  auto handleListenStreamRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> transport::http::StreamableRequestResult
+  {
+    transport::http::StreamableRequestResult result;
+
+    const std::shared_ptr<Server> statelessServerInstance = loadStatelessServer();
+    if (!statelessServerInstance)
+    {
+      result.response = jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "Server unavailable"), request.id);
+      return result;
+    }
+
+    const std::string streamId = subscriptionStreamId(request.id);
+    std::vector<jsonrpc::Message> ackOut;
+    auto sink = std::make_shared<StreamBackedSubscriptionSink>(streamableServer, streamId);
+
+    // Graceful teardown writes the final response through the sink (which
+    // terminates the transport stream); client cancellation writes nothing.
+    auto completion = [](const std::optional<jsonrpc::Response> &) -> void {};
+
+    const std::optional<jsonrpc::Response> error = statelessServerInstance->openSubscriptionStream(context, request, std::move(sink), ackOut, std::move(completion));
+    if (error.has_value())
+    {
+      result.response = *error;
+      return result;
+    }
+
+    // Make the subscription deliverable only after the transport has created
+    // the stream AND queued the acknowledgment: the transport invokes
+    // onStreamOpened right after createStream + preResponseMessages under its
+    // own lock, and we activate there. This closes the race where a
+    // concurrent fan-out would enqueue against a not-yet-created stream and
+    // be treated as a client disconnect.
+    {
+      const std::scoped_lock lock(pendingActivationMutex);
+      pendingActivations.emplace(streamId, std::make_pair(std::weak_ptr<Server>(statelessServerInstance), request.id));
+    }
+
+    result.useSse = true;
+    result.terminateSseAfterResponse = false;
+    result.streamId = streamId;
+    result.preResponseMessages = std::move(ackOut);
+    return result;
+  }
+
+  /// Subscriptions: transport seam invoked (under the transport lock) once a
+  /// modern request-scoped stream exists and its acknowledgment is queued.
+  /// Activation is posted so the transport lock is never nested with the
+  /// subscription registry lock.
+  auto onStreamOpened(const std::string &streamId) -> void
+  {
+    std::weak_ptr<Server> weakServer;
+    jsonrpc::RequestId requestId;
+    {
+      const std::scoped_lock lock(pendingActivationMutex);
+      const auto it = pendingActivations.find(streamId);
+      if (it == pendingActivations.end())
+      {
+        return;
+      }
+      weakServer = it->second.first;
+      requestId = it->second.second;
+      pendingActivations.erase(it);
+    }
+
+    boost::asio::post(*completionPool,
+                      [weakServer = std::move(weakServer), requestId = std::move(requestId)]() -> void
+                      {
+                        const std::shared_ptr<Server> server = weakServer.lock();
+                        if (server && server->subscriptionRegistry())
+                        {
+                          static_cast<void>(server->subscriptionRegistry()->activate(requestId));
+                        }
+                      });
   }
 
   // NOLINTNEXTLINE(readability-function-cognitive-complexity)
@@ -374,6 +594,28 @@ struct StreamableHttpServerRunner::Impl
 
     try
     {
+      // Stateless ("modern", 2026-07-28+) requests are dispatched by the
+      // revision they carry: one shared Server instance serves all of them
+      // concurrently, with no session lookup, issuance, or replay.
+      if (transport::http::isModernProtocolVersion(context.protocolVersion))
+      {
+        // Subscriptions: `subscriptions/listen` is long-lived and must not
+        // block a Router completion worker; open the request-scoped stream.
+        if (request.method == kSubscriptionsListenMethod)
+        {
+          return handleListenStreamRequest(context, request);
+        }
+
+        const std::shared_ptr<Server> statelessServerInstance = loadStatelessServer();
+        if (const std::optional<std::string> violation = statelessServerInstance->validateToolParameterHeaders(context, request); violation.has_value())
+        {
+          result.response = jsonrpc::makeErrorResponse(jsonrpc::makeHeaderMismatchError(std::nullopt, *violation), request.id);
+          return result;
+        }
+        result.response = statelessServerInstance->handleRequest(context, request).get();
+        return result;
+      }
+
       const bool isInitializeRequest = (request.method == "initialize");
       std::shared_ptr<Server> server;
 
@@ -576,6 +818,14 @@ struct StreamableHttpServerRunner::Impl
 
     try
     {
+      // Stateless ("modern") notifications share the single server instance.
+      if (transport::http::isModernProtocolVersion(context.protocolVersion))
+      {
+        const std::shared_ptr<Server> statelessServerInstance = loadStatelessServer();
+        statelessServerInstance->handleNotification(context, notification);
+        return true;
+      }
+
       std::shared_ptr<Server> server;
 
       if (requireSessionId)
@@ -618,6 +868,13 @@ struct StreamableHttpServerRunner::Impl
 
     try
     {
+      // Stateless ("modern") responses share the single server instance.
+      if (transport::http::isModernProtocolVersion(context.protocolVersion))
+      {
+        const std::shared_ptr<Server> statelessServerInstance = loadStatelessServer();
+        return statelessServerInstance->handleResponse(context, response);
+      }
+
       std::shared_ptr<Server> server;
 
       if (requireSessionId)
@@ -692,6 +949,10 @@ auto StreamableHttpServerRunner::start() -> void
 
   impl_->streamableServer.setResponseHandler([this](const jsonrpc::RequestContext &context, const jsonrpc::Response &response) -> bool
                                              { return impl_->handleResponse(context, response); });
+
+  // Subscriptions: activate listen-stream registry entries once the transport
+  // has created the request-scoped stream and queued the acknowledgment.
+  impl_->streamableServer.setStreamOpenedHandler([this](const std::string &streamId) -> void { impl_->onStreamOpened(streamId); });
 
   // Set up the runtime to delegate to the streamable server
   impl_->runtime.setRequestHandler(

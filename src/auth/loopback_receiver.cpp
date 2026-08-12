@@ -219,6 +219,7 @@ public:
     }
 
     expectedState_.reset();
+    expectedIssuer_.reset();
     pendingAuthorizationCode_.reset();
     completionSignaled_ = false;
     resultConsumed_ = false;
@@ -289,7 +290,8 @@ public:
     return "http://localhost:" + std::to_string(port) + options_.callbackPath;
   }
 
-  auto waitForAuthorizationCode(std::string expectedState, std::optional<std::chrono::milliseconds> timeoutOverride) -> LoopbackAuthorizationCode
+  auto waitForAuthorizationCode(std::string expectedState, std::optional<std::chrono::milliseconds> timeoutOverride, std::optional<std::string> expectedIssuer)
+    -> LoopbackAuthorizationCode
   {
     std::future<LoopbackAuthorizationCode> *future = nullptr;
     std::chrono::milliseconds timeout = options_.authorizationTimeout;
@@ -313,6 +315,13 @@ public:
       }
 
       expectedState_ = std::string(trimmedState);
+
+      if (expectedIssuer.has_value())
+      {
+        const std::string_view trimmedIssuer = mcp::detail::trimAsciiWhitespace(*expectedIssuer);
+        expectedIssuer_ = trimmedIssuer.empty() ? std::nullopt : std::optional<std::string>(std::string(trimmedIssuer));
+      }
+
       if (pendingAuthorizationCode_.has_value() && !completionSignaled_)
       {
         finalizeAuthorizationCodeLocked(*pendingAuthorizationCode_);
@@ -378,27 +387,48 @@ public:
     }
 
     std::optional<std::string> code;
+    std::optional<std::string> error;
     std::optional<std::string> state;
+    std::optional<std::string> iss;
     try
     {
       code = parseQueryParameterValue(query, "code");
+      error = parseQueryParameterValue(query, "error");
       state = parseQueryParameterValue(query, "state");
+      iss = parseQueryParameterValue(query, "iss");
     }
-    catch (const LoopbackReceiverError &error)
+    catch (const LoopbackReceiverError &callbackError)
     {
-      signalFailure(LoopbackReceiverErrorCode::kProtocolViolation, std::string("Invalid callback query encoding: ") + error.what());
+      signalFailure(LoopbackReceiverErrorCode::kProtocolViolation, std::string("Invalid callback query encoding: ") + callbackError.what());
       return htmlResponse(kHttpStatusBadRequest, "<html><body><h1>Invalid callback query encoding</h1></body></html>");
     }
 
-    if (!code.has_value() || !state.has_value() || mcp::detail::trimAsciiWhitespace(*code).empty())
+    if (!state.has_value() || mcp::detail::trimAsciiWhitespace(*state).empty())
     {
-      signalFailure(LoopbackReceiverErrorCode::kProtocolViolation, "OAuth callback did not include required code/state parameters");
-      return htmlResponse(kHttpStatusBadRequest, "<html><body><h1>Missing code/state callback parameters</h1></body></html>");
+      signalFailure(LoopbackReceiverErrorCode::kProtocolViolation, "OAuth callback did not include the required state parameter");
+      return htmlResponse(kHttpStatusBadRequest, "<html><body><h1>Missing state callback parameter</h1></body></html>");
+    }
+
+    const bool hasCode = code.has_value() && !mcp::detail::trimAsciiWhitespace(*code).empty();
+    const bool hasError = error.has_value() && !mcp::detail::trimAsciiWhitespace(*error).empty();
+    if (hasCode == hasError)
+    {
+      // RFC 6749 section 4.1.2: an authorization response carries exactly one of code or error.
+      signalFailure(LoopbackReceiverErrorCode::kProtocolViolation, "OAuth callback must include exactly one of code or error parameters");
+      return htmlResponse(kHttpStatusBadRequest, "<html><body><h1>Invalid callback parameters</h1></body></html>");
     }
 
     LoopbackAuthorizationCode authorizationCode;
-    authorizationCode.code = *code;
     authorizationCode.state = *state;
+    authorizationCode.iss = std::move(iss);
+    if (hasCode)
+    {
+      authorizationCode.code = *code;
+    }
+    else
+    {
+      authorizationCode.error = *error;
+    }
 
     const bool stateMismatch = processAuthorizationCode(authorizationCode);
     if (stateMismatch)
@@ -442,6 +472,18 @@ public:
       return true;
     }
 
+    // RFC 9207 section 2.4: when an expected issuer was recorded, a present iss in the
+    // callback (success or error response) must match it exactly, before the caller can act
+    // on the code or on the error fields. No normalization of any kind is applied.
+    if (expectedIssuer_.has_value() && authorizationCode.iss.has_value() && *authorizationCode.iss != *expectedIssuer_)
+    {
+      completionSignaled_ = true;
+      resultPromise_.set_exception(std::make_exception_ptr(LoopbackReceiverError(LoopbackReceiverErrorCode::kIssuerMismatch,
+                                                                                 "OAuth callback iss does not match the recorded authorization server "
+                                                                                 "issuer; possible mix-up attack detected")));
+      return true;
+    }
+
     completionSignaled_ = true;
     resultPromise_.set_value(authorizationCode);
     return false;
@@ -467,6 +509,7 @@ private:
   std::promise<LoopbackAuthorizationCode> resultPromise_;
   std::future<LoopbackAuthorizationCode> resultFuture_;
   std::optional<std::string> expectedState_;
+  std::optional<std::string> expectedIssuer_;
   std::optional<LoopbackAuthorizationCode> pendingAuthorizationCode_;
   bool completionSignaled_ = false;
   bool resultConsumed_ = false;
@@ -524,9 +567,11 @@ auto LoopbackRedirectReceiver::redirectUri() const -> std::string
   return impl_->redirectUri();
 }
 
-auto LoopbackRedirectReceiver::waitForAuthorizationCode(std::string expectedState, std::optional<std::chrono::milliseconds> timeoutOverride) -> LoopbackAuthorizationCode
+auto LoopbackRedirectReceiver::waitForAuthorizationCode(std::string expectedState,
+                                                        std::optional<std::chrono::milliseconds> timeoutOverride,
+                                                        std::optional<std::string> expectedIssuer) -> LoopbackAuthorizationCode
 {
-  return impl_->waitForAuthorizationCode(std::move(expectedState), timeoutOverride);
+  return impl_->waitForAuthorizationCode(std::move(expectedState), timeoutOverride, std::move(expectedIssuer));
 }
 
 }  // namespace mcp::auth

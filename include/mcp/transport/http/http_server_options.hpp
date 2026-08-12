@@ -27,11 +27,14 @@ struct HttpServerOptions
   security::RuntimeLimits limits;
   std::optional<auth::OAuthServerAuthorizationOptions> authorization;
   bool requireSessionId = false;
+  // All five revisions this SDK speaks, newest first (2026-07-28 stateless
+  // core plus the four legacy handshake revisions).
   std::vector<std::string> supportedProtocolVersions = {
-    std::string(kLatestProtocolVersion),
-    std::string(kStableProtocolVersion),
-    std::string(kFallbackProtocolVersion),
-    std::string(kLegacyProtocolVersion),
+    std::string(sdk::kSupportedProtocolVersions[0]),
+    std::string(sdk::kSupportedProtocolVersions[1]),
+    std::string(sdk::kSupportedProtocolVersions[2]),
+    std::string(sdk::kSupportedProtocolVersions[3]),
+    std::string(sdk::kSupportedProtocolVersions[4]),
   };
   /// Error reporter callback for background execution context failures.
   /// If not set, errors are silently suppressed.

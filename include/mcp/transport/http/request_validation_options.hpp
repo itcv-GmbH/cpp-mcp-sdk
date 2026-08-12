@@ -19,10 +19,14 @@ struct RequestValidationOptions
 {
   RequestKind requestKind = RequestKind::kOther;
   bool sessionRequired = false;
+  // All five revisions this SDK speaks, newest first (2026-07-28 stateless
+  // core plus the four legacy handshake revisions).
   std::vector<std::string> supportedProtocolVersions = {
-    std::string(kLatestProtocolVersion),
-    std::string(kLegacyProtocolVersion),
-    std::string(kFallbackProtocolVersion),
+    std::string(sdk::kSupportedProtocolVersions[0]),
+    std::string(sdk::kSupportedProtocolVersions[1]),
+    std::string(sdk::kSupportedProtocolVersions[2]),
+    std::string(sdk::kSupportedProtocolVersions[3]),
+    std::string(sdk::kSupportedProtocolVersions[4]),
   };
   std::optional<std::string> inferredProtocolVersion;
   security::OriginPolicy originPolicy;

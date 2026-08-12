@@ -1,0 +1,33 @@
+{
+  "status": "COMMITTED",
+  "plan_path": "/Users/ben/Development/ordis/mcp/PLAN_simple_server_api.md",
+  "plan_title": "Implementation Plan: SimpleServer High-Level API + Onboarding Fixes",
+  "phases": [
+    {"phase": 1, "title": "Schema builder", "status": "PASS", "rounds": 2},
+    {"phase": 2, "title": "Result/content/prompt factories", "status": "PASS", "rounds": 1},
+    {"phase": 3, "title": "SimpleServer", "status": "PASS", "rounds": 1},
+    {"phase": 4, "title": "Example", "status": "PASS", "rounds": 1},
+    {"phase": 5, "title": "Docs", "status": "PASS", "rounds": 1},
+    {"phase": 6, "title": "Verification", "status": "PASS", "rounds": 2}
+  ],
+  "branch": "plan/simple-server-api",
+  "mr_url": null,
+  "mr_iid": null,
+  "reviews": {
+    "reviewer_1": "PASS",
+    "reviewer_2": "PASS",
+    "summary": "All phases passed dual review and final whole-plan completeness checking."
+  },
+  "commits": ["79cae83", "2273765", "5371e88", "4fba198", "9c70f19", "66e299f"],
+  "pipeline": {
+    "checked": false,
+    "status": null,
+    "url": null
+  },
+  "mergeability": {
+    "checked": false,
+    "status": null
+  },
+  "next_action": "PUSH",
+  "error": null
+}

@@ -16,6 +16,9 @@ struct ClientInitializeConfiguration
   std::optional<std::string> protocolVersion;
   std::optional<lifecycle::session::ClientCapabilities> capabilities;
   std::optional<lifecycle::session::Implementation> clientInfo;
+  // Per-request log level emitted in _meta for stateless (2026-07-28+) mode.
+  // A per-request RequestOptions::logLevel overrides this value.
+  std::optional<std::string> logLevel;
 };
 
 }  // namespace mcp::client

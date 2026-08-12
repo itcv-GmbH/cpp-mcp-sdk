@@ -6,34 +6,27 @@ This SDK tracks MCP protocol revisions as date strings (`YYYY-MM-DD`).
 
 Defined in `include/mcp/sdk/version.hpp`:
 
-- `2025-11-25` (`kLatestProtocolVersion`)
-- `2025-03-26` (`kFallbackProtocolVersion`)
-- `2024-11-05` (`kLegacyProtocolVersion`)
+- `2026-07-28` (`kLatestProtocolVersion`): stateless protocol core
+- `2025-11-25`, `2025-06-18`, `2025-03-26`, and `2024-11-05`: legacy initialize/session interoperability
 
-## Negotiation behavior
+## Revision selection
 
-### Lifecycle (`initialize`)
+### Stateless (`2026-07-28`)
 
-- Client default advertised support comes from `SessionOptions.supportedProtocolVersions`.
-- Default session list is:
-  - `2025-11-25`
-  - `2024-11-05`
-- If the client does not explicitly set `protocolVersion`, the client picks the latest value from its supported list.
-- Server selection behavior:
-  - If the client-proposed version is supported, server returns it.
-  - Otherwise, server returns the latest version from its own supported list.
+Set `ClientProtocolMode::kStateless`, or set `ClientInitializeConfiguration::protocolVersion` to `2026-07-28`. The client skips `initialize`, sends protocol/capability/identity metadata on every request, and probes `server/discover` before its first operation. It selects the newest mutually supported revision and falls back to the legacy lifecycle when the peer is not modern.
 
-If the server returns a version the client does not support, initialization fails with a lifecycle error.
+Streamable HTTP requests carry `MCP-Protocol-Version`, `Mcp-Method`, and `Mcp-Name`; modern traffic does not use `Mcp-Session-Id`. Servers dispatch each request independently.
 
-### HTTP request validation
+### Legacy (`2025-11-25` and earlier)
 
-`HttpServerOptions.supportedProtocolVersions` defaults to:
+Legacy mode retains the `initialize` / `notifications/initialized` lifecycle and, for Streamable HTTP, protocol-level session handling. `SessionOptions.supportedProtocolVersions` defaults to:
 
 - `2025-11-25`
-- `2024-11-05`
+- `2025-06-18`
 - `2025-03-26`
+- `2024-11-05`
 
-If `MCP-Protocol-Version` is absent and no version can be inferred from session state, request validation falls back to `2025-03-26`.
+If the server returns a revision the client does not support, initialization fails with a lifecycle error. When a legacy HTTP request has neither a protocol header nor session state, request validation falls back to `2025-03-26`.
 
 ## Upgrade strategy
 
@@ -47,21 +40,24 @@ Use a staged compatibility window when adding or removing protocol revisions.
 
 ## Recommended configuration patterns
 
-Strict latest-only mode:
+Stateless latest mode:
 
 ```cpp
-mcp::lifecycle::session::SessionOptions options;
-options.supportedProtocolVersions = {"2025-11-25"};
+auto client = mcp::client::Client::create();
+client->setProtocolMode(mcp::client::ClientProtocolMode::kStateless);
 ```
 
-Compatibility mode during migration:
+Legacy compatibility mode:
 
 ```cpp
 mcp::lifecycle::session::SessionOptions options;
 options.supportedProtocolVersions = {
   "2025-11-25",
+  "2025-06-18",
+  "2025-03-26",
   "2024-11-05",
 };
+auto client = mcp::client::Client::create(std::move(options));
 ```
 
-For HTTP server request validation, keep `HttpServerOptions.supportedProtocolVersions` aligned with your lifecycle/session policy.
+Keep HTTP server supported-version policy aligned with the client/session compatibility policy.

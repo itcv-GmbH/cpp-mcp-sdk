@@ -45,6 +45,9 @@ inline constexpr std::string_view kHeaderOrigin = "Origin";
 inline constexpr std::string_view kHeaderLastEventId = "Last-Event-ID";
 inline constexpr std::string_view kHeaderMcpSessionId = "MCP-Session-Id";
 inline constexpr std::string_view kHeaderMcpProtocolVersion = "MCP-Protocol-Version";
+inline constexpr std::string_view kHeaderMcpMethod = "Mcp-Method";
+inline constexpr std::string_view kHeaderMcpName = "Mcp-Name";
+inline constexpr std::string_view kHeaderMcpParamNamePrefix = "Mcp-Param-";
 inline constexpr std::string_view kHeaderAuthorization = "Authorization";
 inline constexpr std::string_view kHeaderWwwAuthenticate = "WWW-Authenticate";
 
@@ -125,6 +128,14 @@ inline auto isValidProtocolVersion(std::string_view version) noexcept -> bool
 inline auto isSupportedProtocolVersion(std::string_view version, const std::vector<std::string> &supportedVersions) noexcept -> bool
 {
   return std::any_of(supportedVersions.begin(), supportedVersions.end(), [version](const std::string &supportedVersion) -> bool { return supportedVersion == version; });
+}
+
+/// Returns true when `version` is a stateless ("modern") protocol revision:
+/// `2026-07-28` or later. Revisions sort chronologically as YYYY-MM-DD, so the
+/// lexicographic comparison is a date comparison.
+inline auto isModernProtocolVersion(std::string_view version) noexcept -> bool
+{
+  return isValidProtocolVersion(version) && version >= sdk::kProtocolVersion20260728;
 }
 
 }  // namespace mcp::transport::http

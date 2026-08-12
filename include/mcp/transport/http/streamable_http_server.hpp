@@ -24,6 +24,13 @@ using StreamableRequestHandler = std::function<StreamableRequestResult(const jso
 using StreamableNotificationHandler = std::function<bool(const jsonrpc::RequestContext &, const jsonrpc::Notification &)>;
 using StreamableResponseHandler = std::function<bool(const jsonrpc::RequestContext &, const jsonrpc::Response &)>;
 
+/// Invoked under the transport lock immediately after a stateless POST SSE
+/// stream with a handler-chosen id is created and its initial (ack) events
+/// are queued — before any other delivery can reach the stream, so nothing
+/// can precede the ack. MUST NOT re-enter StreamableHttpServer (the lock is
+/// held): activation bookkeeping only, no pushes.
+using StreamOpenedHandler = std::function<void(const std::string &streamId)>;
+
 class MCP_SDK_EXPORT StreamableHttpServer
 {
 public:
@@ -38,6 +45,7 @@ public:
   auto setRequestHandler(StreamableRequestHandler handler) -> void;
   auto setNotificationHandler(StreamableNotificationHandler handler) -> void;
   auto setResponseHandler(StreamableResponseHandler handler) -> void;
+  auto setStreamOpenedHandler(StreamOpenedHandler handler) -> void;
 
   auto upsertSession(std::string sessionId,
                      SessionLookupState state = SessionLookupState::kActive,
@@ -46,6 +54,11 @@ public:
 
   [[nodiscard]] auto handleRequest(const ServerRequest &request) -> ServerResponse;
   [[nodiscard]] auto enqueueServerMessage(const jsonrpc::Message &message, const std::optional<std::string> &sessionId = std::nullopt) -> bool;
+
+  /// Push a message onto a specific open request-scoped stream (stateless
+  /// subscriptions/listen seam). Returns false when the stream id is unknown
+  /// or already terminated.
+  auto enqueueServerMessageToStream(const std::string &streamId, const jsonrpc::Message &message) -> bool;
 
   /// Remove a session and all associated streams, pending messages,
   /// and legacy event buffers from the transport layer.

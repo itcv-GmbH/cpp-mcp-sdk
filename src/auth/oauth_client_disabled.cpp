@@ -35,6 +35,11 @@ auto validateRedirectUriForAuthorizationCodeFlow(std::string_view) -> void
   throw OAuthClientError(OAuthClientErrorCode::kSecurityPolicyViolation, authDisabledMessage());
 }
 
+auto validateAuthorizationResponseIss(const AuthorizationServerMetadata &, std::optional<std::string_view>) -> void
+{
+  throw OAuthClientError(OAuthClientErrorCode::kSecurityPolicyViolation, authDisabledMessage());
+}
+
 auto generatePkceCodePair(std::size_t) -> PkceCodePair
 {
   throw OAuthClientError(OAuthClientErrorCode::kSecurityPolicyViolation, authDisabledMessage());

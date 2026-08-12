@@ -66,7 +66,7 @@ TEST_CASE("mcp::client::Client receives and responds to server-initiated roots/l
         mcp::jsonrpc::SuccessResponse response;
         response.id = request.id;
         response.result = mcp::jsonrpc::JsonValue::object();
-        response.result["protocolVersion"] = std::string(mcp::kLatestProtocolVersion);
+        response.result["protocolVersion"] = std::string(mcp::sdk::kProtocolVersion20251125);
 
         // Include roots capability to indicate server supports server-initiated requests
         mcp::jsonrpc::JsonValue serverCapabilities = mcp::jsonrpc::JsonValue::object();

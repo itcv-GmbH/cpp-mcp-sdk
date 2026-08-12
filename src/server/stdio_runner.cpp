@@ -3,12 +3,14 @@
 #include <exception>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <utility>
 #include <variant>
+#include <vector>
 
 #include "mcp/server/stdio_runner.hpp"
 
@@ -28,6 +30,8 @@
 #include "mcp/server/server.hpp"
 #include "mcp/server/server_factory.hpp"
 #include "mcp/server/stdio_server_runner_options.hpp"
+#include "mcp/server/subscription.hpp"
+#include "mcp/server/subscription_registry.hpp"
 
 namespace
 {
@@ -38,6 +42,33 @@ constexpr std::string_view kName = "StdioServerRunner";  // NOLINT(llvm-prefer-s
 
 namespace mcp::server
 {
+
+/// Writes subscription-stream messages to the stdio output channel.
+/// All writers (the input loop and fan-out threads) serialize on the shared
+/// output mutex so stream messages never interleave with request responses.
+class StdioSubscriptionSink final : public SubscriptionSink
+{
+public:
+  StdioSubscriptionSink(std::ostream &output, std::mutex &outputMutex)
+    : output_(&output)
+    , outputMutex_(&outputMutex)
+  {
+  }
+
+  auto write(const jsonrpc::Message &message) -> bool override
+  {
+    const std::scoped_lock lock(*outputMutex_);
+    jsonrpc::EncodeOptions options;
+    options.disallowEmbeddedNewlines = true;
+    *output_ << jsonrpc::serializeMessage(message, options) << '\n';
+    output_->flush();
+    return true;
+  }
+
+private:
+  std::ostream *output_;
+  std::mutex *outputMutex_;
+};
 
 struct StdioServerRunner::Impl
 {
@@ -52,6 +83,11 @@ struct StdioServerRunner::Impl
   std::shared_ptr<Server> server;
   std::atomic<bool> stopRequested {false};
 
+  /// Serializes writes to the output channel. The input loop writes request
+  /// responses; subscription fan-out and graceful-close completions may write
+  /// from other threads, so every write takes this lock.
+  mutable std::mutex outputMutex;
+
   static auto writeMessage(const jsonrpc::Message &message, std::ostream &output) -> void
   {
     jsonrpc::EncodeOptions options;
@@ -59,6 +95,49 @@ struct StdioServerRunner::Impl
     const auto serialized = jsonrpc::serializeMessage(message, options);
     output << serialized << '\n';
     output.flush();
+  }
+
+  /// Serialized write: locks outputMutex then writes one message.
+  auto writeOutput(const jsonrpc::Message &message, std::ostream &output) const -> void
+  {
+    const std::scoped_lock lock(outputMutex);
+    writeMessage(message, output);
+  }
+
+  /// Subscriptions: long-lived `subscriptions/listen` handling that never
+  /// blocks the input loop (the listen request stays open until cancelled or
+  /// closed by the server; the ack is written synchronously and fan-out
+  /// deliveries flow through the subscription sink).
+  auto handleListenRequest(const jsonrpc::Request &request, const jsonrpc::RequestContext &context, std::ostream &output) const -> void
+  {
+    if (!server)
+    {
+      return;
+    }
+
+    std::vector<jsonrpc::Message> ackOut;
+    auto sink = std::make_shared<StdioSubscriptionSink>(output, outputMutex);
+
+    // Completion: invoked exactly once when the subscription ends. Graceful
+    // server teardown already wrote the final response via the sink (see
+    // SubscriptionRegistry::close); client cancellation writes nothing.
+    auto completion = [](const std::optional<jsonrpc::Response> &) -> void {};
+
+    const std::optional<jsonrpc::Response> error = server->openSubscriptionStream(context, request, std::move(sink), ackOut, std::move(completion));
+    if (error.has_value())
+    {
+      const jsonrpc::Message errorMessage = std::visit([](const auto &typedResponse) -> jsonrpc::Message { return jsonrpc::Message {typedResponse}; }, *error);
+      writeOutput(errorMessage, output);
+      return;
+    }
+
+    // Deliver the acknowledgment first, then make the subscription
+    // deliverable so no notification can precede it on the channel.
+    for (const jsonrpc::Message &ack : ackOut)
+    {
+      writeOutput(ack, output);
+    }
+    static_cast<void>(server->subscriptionRegistry()->activate(request.id));
   }
 
   auto writeError(const std::exception &error, std::ostream &errorStream) const -> void
@@ -185,7 +264,7 @@ auto StdioServerRunner::run(std::istream &input, std::ostream &output, std::ostr
     if (input.eof() && !line.empty())
     {
       // Reject unterminated EOF frame - write parse error to output
-      Impl::writeMessage(jsonrpc::Message {jsonrpc::makeUnknownIdErrorResponse(jsonrpc::makeParseError(std::nullopt, "Unterminated EOF frame: message not followed by newline"))},
+      impl_->writeOutput(jsonrpc::Message {jsonrpc::makeUnknownIdErrorResponse(jsonrpc::makeParseError(std::nullopt, "Unterminated EOF frame: message not followed by newline"))},
                          output);
       break;
     }
@@ -193,7 +272,7 @@ auto StdioServerRunner::run(std::istream &input, std::ostream &output, std::ostr
     // Reject lines that exceed maxMessageSizeBytes before parsing (unconditionally enforced)
     if (line.size() > static_cast<std::size_t>(maxMessageSize))
     {
-      Impl::writeMessage(jsonrpc::Message {jsonrpc::makeUnknownIdErrorResponse(
+      impl_->writeOutput(jsonrpc::Message {jsonrpc::makeUnknownIdErrorResponse(
                            jsonrpc::makeParseError(std::nullopt, "Message exceeds maximum size limit of " + std::to_string(maxMessageSize) + " bytes"))},
                          output);
       continue;
@@ -211,7 +290,7 @@ auto StdioServerRunner::run(std::istream &input, std::ostream &output, std::ostr
       // Report error through error reporter if configured
       reportError(impl_->options.errorReporter, "StdioServerRunner", error.what());
       // Emit parse error response with fixed non-sensitive message
-      Impl::writeMessage(jsonrpc::Message {jsonrpc::makeUnknownIdErrorResponse(jsonrpc::makeParseError(std::nullopt, "Parse error"))}, output);
+      impl_->writeOutput(jsonrpc::Message {jsonrpc::makeUnknownIdErrorResponse(jsonrpc::makeParseError(std::nullopt, "Parse error"))}, output);
     }
     catch (...)
     {
@@ -219,7 +298,7 @@ auto StdioServerRunner::run(std::istream &input, std::ostream &output, std::ostr
       // Report unknown exception through error reporter if configured
       reportError(impl_->options.errorReporter, "StdioServerRunner", "Unknown exception");
       // Emit parse error response with fixed non-sensitive message
-      Impl::writeMessage(jsonrpc::Message {jsonrpc::makeUnknownIdErrorResponse(jsonrpc::makeParseError(std::nullopt, "Parse error"))}, output);
+      impl_->writeOutput(jsonrpc::Message {jsonrpc::makeUnknownIdErrorResponse(jsonrpc::makeParseError(std::nullopt, "Parse error"))}, output);
     }
   }
 
@@ -233,15 +312,24 @@ auto StdioServerRunner::Impl::processMessage(const jsonrpc::Message &message, co
     const auto &request = std::get<jsonrpc::Request>(message);
     try
     {
+      // Subscriptions: `subscriptions/listen` is a long-lived request; handle
+      // it without blocking the input loop so cancellation notifications and
+      // other traffic keep flowing while the stream is open.
+      if (request.method == kSubscriptionsListenMethod)
+      {
+        handleListenRequest(request, context, output);
+        return;
+      }
+
       const jsonrpc::Response response = server->handleRequest(context, request).get();
       // Write response - convert Response variant to Message variant
       if (std::holds_alternative<jsonrpc::SuccessResponse>(response))
       {
-        Impl::writeMessage(jsonrpc::Message {std::get<jsonrpc::SuccessResponse>(response)}, output);
+        writeOutput(jsonrpc::Message {std::get<jsonrpc::SuccessResponse>(response)}, output);
       }
       else
       {
-        Impl::writeMessage(jsonrpc::Message {std::get<jsonrpc::ErrorResponse>(response)}, output);
+        writeOutput(jsonrpc::Message {std::get<jsonrpc::ErrorResponse>(response)}, output);
       }
     }
     catch (const std::exception &error)
@@ -250,7 +338,7 @@ auto StdioServerRunner::Impl::processMessage(const jsonrpc::Message &message, co
       // Report error through error reporter if configured
       reportError(options.errorReporter, "StdioServerRunner", error.what());
       // Emit internal error response with fixed non-sensitive message
-      Impl::writeMessage(jsonrpc::Message {jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "Internal error"), request.id)}, output);
+      writeOutput(jsonrpc::Message {jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "Internal error"), request.id)}, output);
     }
     catch (...)
     {

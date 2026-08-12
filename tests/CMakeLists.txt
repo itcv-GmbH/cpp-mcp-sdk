@@ -47,6 +47,12 @@ function(mcp_add_test TEST_NAME SOURCE_FILE)
     endif()
     
     add_test(NAME ${TEST_NAME} COMMAND ${TEST_NAME})
+    # Every suite registered through this helper exercises the legacy protocol
+    # core and participates in the per-mode coverage gate. Suites that also
+    # (or only) exercise the stateless 2026-07-28 path add/override LABELS
+    # afterwards, e.g.:
+    #   set_tests_properties(<name> PROPERTIES LABELS "mode_legacy;mode_stateless")
+    set_tests_properties(${TEST_NAME} PROPERTIES LABELS "mode_legacy")
 endfunction()
 
 # Helper function for tests without Catch2 (e.g., smoke tests)
@@ -68,6 +74,7 @@ function(mcp_add_test_no_catch2 TEST_NAME SOURCE_FILE)
     endif()
     
     add_test(NAME ${TEST_NAME} COMMAND ${TEST_NAME})
+    set_tests_properties(${TEST_NAME} PROPERTIES LABELS "mode_legacy")
 endfunction()
 
 mcp_add_test_no_catch2(mcp_sdk_test_smoke smoke_test.cpp)
@@ -83,21 +90,87 @@ mcp_add_test(mcp_sdk_test_conformance_legacy_server conformance/test_legacy_serv
 mcp_add_test(mcp_sdk_test_conformance_tasks conformance/test_tasks.cpp)
 mcp_add_test(mcp_sdk_test_conformance_authorization conformance/test_authorization.cpp)
 
+# Revision matrix model + executable lane driver (45 lanes over the five
+# revisions). Mode-neutral surface: legacy interop lanes run the legacy core;
+# modern lanes exercise the -32022/stateless contracts via wire-level fakes.
+# Runs in both the legacy and stateless coverage mode profiles.
+mcp_add_test(mcp_sdk_test_revision_matrix conformance/revision_matrix_test.cpp)
+set_tests_properties(mcp_sdk_test_revision_matrix
+    PROPERTIES
+        LABELS "conformance;revision_matrix;mode_legacy;mode_stateless"
+        TIMEOUT 900
+)
+
+# Modern (2026-07-28) protocol-surface conformance scenarios: spec error band,
+# _meta keys, resultType, modern HTTP headers, version classification, caching,
+# tasks extension, MRTR constants, subscriptions/listen stream seam. Stateless
+# mode coverage (wire-level modern contracts; fakes until product dispatch
+# lands).
+mcp_add_test(mcp_sdk_test_modern_conformance conformance/modern_conformance_test.cpp)
+set_tests_properties(mcp_sdk_test_modern_conformance
+    PROPERTIES
+        LABELS "conformance;modern_conformance;mode_stateless"
+        TIMEOUT 300
+)
+
+target_compile_definitions(mcp_sdk_test_modern_conformance
+    PRIVATE
+        MCP_TEST_MATRIX_STDIO_SERVER_PATH="$<TARGET_FILE:mcp_sdk_test_matrix_stdio_server>"
+)
+
+# Subprocess stdio fixture for the matrix lanes: a real per-revision server
+# (--server-revision <id>) that serves both legacy envelopes and modern-shaped
+# requests through Server::handleRequest.
+mcp_add_test_no_catch2(mcp_sdk_test_matrix_stdio_server conformance/matrix_stdio_server.cpp)
+
+target_compile_definitions(mcp_sdk_test_revision_matrix
+    PRIVATE
+        MCP_TEST_MATRIX_STDIO_SERVER_PATH="$<TARGET_FILE:mcp_sdk_test_matrix_stdio_server>"
+)
+
 mcp_add_test(mcp_sdk_test_jsonrpc_messages jsonrpc_messages_test.cpp)
+mcp_add_test(mcp_sdk_test_jsonrpc_meta jsonrpc_meta_test.cpp)
+set_tests_properties(mcp_sdk_test_jsonrpc_meta
+    PROPERTIES LABELS "jsonrpc;mode_stateless"
+)
 mcp_add_test(mcp_sdk_test_jsonrpc_router jsonrpc_router_test.cpp)
 mcp_add_test(mcp_sdk_test_jsonrpc_router_concurrency jsonrpc/router_concurrency_test.cpp)
 mcp_add_test(mcp_sdk_test_schema_validator schema_validator_test.cpp)
+mcp_add_test(mcp_sdk_test_schema_validation schema_validation_test.cpp)
+# Era-neutral validator suite (2020-12 loosening applies to both revisions'
+# inputSchema/outputSchema): counts in both coverage modes.
+set_tests_properties(mcp_sdk_test_schema_validation
+    PROPERTIES LABELS "schema;mode_legacy;mode_stateless"
+)
 mcp_add_test(mcp_sdk_test_schema_builder schema_builder_test.cpp)
 mcp_add_test(mcp_sdk_test_lifecycle lifecycle_test.cpp)
 mcp_add_test(mcp_sdk_test_detail_initialize_codec detail_initialize_codec_test.cpp)
 mcp_add_test(mcp_sdk_test_detail_thread_boundary detail/thread_boundary_test.cpp)
 mcp_add_test(mcp_sdk_test_client client_test.cpp)
+mcp_add_test(mcp_sdk_test_client_stateless client_stateless_test.cpp)
+set_tests_properties(mcp_sdk_test_client_stateless
+    PROPERTIES
+        LABELS "client;stateless;mode_stateless"
+)
 mcp_add_test(mcp_sdk_test_client_http_listen client_http_listen_test.cpp)
 mcp_add_test(mcp_sdk_test_server server_test.cpp)
+mcp_add_test(mcp_sdk_test_server_modern server_modern_test.cpp)
+set_tests_properties(mcp_sdk_test_server_modern
+    PROPERTIES LABELS "server;mode_stateless"
+)
 mcp_add_test(mcp_sdk_test_uri_template_matcher uri_template_matcher_test.cpp)
 mcp_add_test(mcp_sdk_test_server_factories server_factories_test.cpp)
 mcp_add_test(mcp_sdk_test_server_simple_server server_simple_server_test.cpp)
 mcp_add_test(mcp_sdk_test_tasks tasks_test.cpp)
+# Mixed suite: legacy tasks flow plus the 2026-07-28 tasks extension
+# (tasks/update, extension capabilities) - counts in both coverage modes.
+set_tests_properties(mcp_sdk_test_tasks
+    PROPERTIES LABELS "tasks;mode_legacy;mode_stateless"
+)
+mcp_add_test(mcp_sdk_test_mrtr mrtr_test.cpp)
+set_tests_properties(mcp_sdk_test_mrtr
+    PROPERTIES LABELS "mrtr;mode_stateless"
+)
 mcp_add_test(mcp_sdk_test_runtime_limits runtime_limits_test.cpp)
 mcp_add_test(mcp_sdk_test_auth_protected_resource_metadata auth_protected_resource_metadata_test.cpp)
 mcp_add_test(mcp_sdk_test_auth_client_registration auth_client_registration_test.cpp)
@@ -122,6 +195,10 @@ mcp_add_test(mcp_sdk_test_transport_http_common transport_http_common_test.cpp)
 mcp_add_test(mcp_sdk_test_transport_http_common_integration transport_http_common_integration_test.cpp)
 mcp_add_test(mcp_sdk_test_transport_http_server transport_http_server_test.cpp)
 mcp_add_test(mcp_sdk_test_transport_http_client transport_http_client_test.cpp)
+mcp_add_test(mcp_sdk_test_transport_http_headers transport_http_headers_test.cpp)
+set_tests_properties(mcp_sdk_test_transport_http_headers
+    PROPERTIES LABELS "transport;mode_stateless"
+)
 
 mcp_add_test(mcp_sdk_test_transport_http_tls transport_http_tls_test.cpp)
 target_compile_definitions(mcp_sdk_test_transport_http_tls
@@ -145,6 +222,10 @@ mcp_add_test(mcp_sdk_test_detail_ascii detail_ascii_test.cpp)
 mcp_add_test(mcp_sdk_test_detail_base64url detail_base64url_test.cpp)
 mcp_add_test(mcp_sdk_test_detail_url detail_url_test.cpp)
 mcp_add_test(mcp_sdk_test_server_stdio_runner server_stdio_runner_test.cpp)
+mcp_add_test(mcp_sdk_test_subscription_registry subscription_registry_test.cpp)
+set_tests_properties(mcp_sdk_test_subscription_registry
+    PROPERTIES LABELS "subscriptions;mode_stateless"
+)
 mcp_add_test(mcp_sdk_test_server_streamable_http_runner server_streamable_http_runner_test.cpp)
 mcp_add_test(mcp_sdk_test_server_combined_runner server_combined_runner_test.cpp)
 mcp_add_test(mcp_sdk_test_transport_threading transport_threading_test.cpp)

@@ -1,11 +1,14 @@
 #include <algorithm>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <variant>
+#include <vector>
 
 #include <catch2/catch_test_macros.hpp>
 #include <mcp/jsonrpc/all.hpp>
 #include <mcp/sdk/errors.hpp>
+#include <mcp/sdk/version.hpp>
 
 // NOLINTBEGIN(readability-function-cognitive-complexity)
 
@@ -134,6 +137,46 @@ TEST_CASE("Error helpers produce standard JSON-RPC codes", "[jsonrpc][messages]"
 
   const mcp::JsonRpcError internalError = mcp::jsonrpc::makeInternalError();
   REQUIRE(internalError.code == -32603);
+}
+
+TEST_CASE("Modern error codes occupy the spec-reserved band", "[jsonrpc][messages]")
+{
+  REQUIRE(static_cast<std::int32_t>(mcp::sdk::JsonRpcErrorCode::kHeaderMismatch) == -32020);
+  REQUIRE(static_cast<std::int32_t>(mcp::sdk::JsonRpcErrorCode::kMissingRequiredClientCapability) == -32021);
+  REQUIRE(static_cast<std::int32_t>(mcp::sdk::JsonRpcErrorCode::kUnsupportedProtocolVersion) == -32022);
+}
+
+TEST_CASE("Legacy error codes preserve pre-2026-07-28 allocations", "[jsonrpc][messages]")
+{
+  REQUIRE(static_cast<std::int32_t>(mcp::sdk::JsonRpcErrorCode::kLegacyHeaderMismatch) == -32001);
+  REQUIRE(static_cast<std::int32_t>(mcp::sdk::JsonRpcErrorCode::kLegacyMissingRequiredClientCapability) == -32003);
+  REQUIRE(static_cast<std::int32_t>(mcp::sdk::JsonRpcErrorCode::kLegacyUnsupportedProtocolVersion) == -32004);
+  REQUIRE(static_cast<std::int32_t>(mcp::sdk::JsonRpcErrorCode::kResourceNotFound) == -32002);
+  REQUIRE(static_cast<std::int32_t>(mcp::sdk::JsonRpcErrorCode::kResourceNotFoundModern) == -32602);
+  REQUIRE(mcp::sdk::JsonRpcErrorCode::kResourceNotFoundModern == mcp::sdk::JsonRpcErrorCode::kInvalidParams);
+}
+
+TEST_CASE("Modern error helpers carry the reserved codes and spec data", "[jsonrpc][messages]")
+{
+  const mcp::JsonRpcError headerMismatchError = mcp::jsonrpc::makeHeaderMismatchError();
+  REQUIRE(headerMismatchError.code == -32020);
+  REQUIRE(headerMismatchError.message == "Header mismatch");
+
+  jsoncons::json requiredCapabilities = jsoncons::json::object();
+  requiredCapabilities["tasks"] = jsoncons::json::object();
+  const mcp::JsonRpcError missingCapabilityError = mcp::jsonrpc::makeMissingRequiredClientCapabilityError(std::move(requiredCapabilities));
+  REQUIRE(missingCapabilityError.code == -32021);
+  REQUIRE(missingCapabilityError.data.has_value());
+  REQUIRE(missingCapabilityError.data->contains("tasks"));
+
+  const std::vector<std::string_view> supportedVersions = {mcp::sdk::kProtocolVersion20260728, mcp::sdk::kProtocolVersion20251125};
+  const mcp::JsonRpcError unsupportedVersionError = mcp::jsonrpc::makeUnsupportedProtocolVersionError(mcp::sdk::kProtocolVersion20260728, supportedVersions);
+  REQUIRE(unsupportedVersionError.code == -32022);
+  REQUIRE(unsupportedVersionError.data.has_value());
+  REQUIRE((*unsupportedVersionError.data)["requested"].as<std::string>() == "2026-07-28");
+  REQUIRE((*unsupportedVersionError.data)["supported"].is_array());
+  REQUIRE((*unsupportedVersionError.data)["supported"].size() == 2);
+  REQUIRE((*unsupportedVersionError.data)["supported"][0].as<std::string>() == "2026-07-28");
 }
 
 TEST_CASE("Single-line encoding mode rejects embedded newlines", "[jsonrpc][messages]")

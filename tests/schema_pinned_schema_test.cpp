@@ -56,4 +56,21 @@ TEST_CASE("Pinned schema uses draft-07 compatibility", "[schema][pinned]")
   REQUIRE(schemaUri.find("2020-12") != std::string::npos);
 }
 
+TEST_CASE("Modern pinned schema retrieval", "[schema][pinned][modern]")
+{
+  std::string_view schemaJson = mcp::schema::detail::pinnedModernSchemaJson();
+  REQUIRE_FALSE(schemaJson.empty());
+
+  jsoncons::json parsed = jsoncons::json::parse(schemaJson);
+  REQUIRE(parsed.is_object());
+  REQUIRE(parsed.contains("$schema"));
+  REQUIRE(parsed.contains("$defs"));
+
+  std::string schemaString {schemaJson};
+  REQUIRE(schemaString.find("https://json-schema.org/draft/2020-12/schema") != std::string::npos);
+
+  std::string_view sourcePath = mcp::schema::detail::pinnedModernSchemaSourcePath();
+  REQUIRE(sourcePath.find("mcp-spec-2026-07-28/schema/schema.json") != std::string_view::npos);
+}
+
 // NOLINTEND(readability-function-cognitive-complexity)

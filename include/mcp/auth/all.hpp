@@ -24,6 +24,7 @@
 #include <mcp/auth/oauth_token_verifier.hpp>
 
 // Client registration types
+#include <mcp/auth/application_type.hpp>
 #include <mcp/auth/client_authentication_method.hpp>
 #include <mcp/auth/client_credentials_store.hpp>
 #include <mcp/auth/client_id_metadata_document_configuration.hpp>

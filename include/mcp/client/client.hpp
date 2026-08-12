@@ -16,6 +16,11 @@
 
 #include <boost/asio/thread_pool.hpp>
 #include <mcp/client/client_initialize_configuration.hpp>
+#include <mcp/client/client_protocol_mode.hpp>
+#include <mcp/client/client_subscription.hpp>
+#include <mcp/client/detail/cache_eligibility.hpp>
+#include <mcp/client/detail/client_result_cache.hpp>
+#include <mcp/client/discover_result.hpp>
 #include <mcp/client/elicitation_action.hpp>
 #include <mcp/client/elicitation_context.hpp>
 #include <mcp/client/form_elicitation_handler.hpp>
@@ -31,6 +36,7 @@
 #include <mcp/client/roots_provider.hpp>
 #include <mcp/client/sampling.hpp>
 #include <mcp/client/sampling_create_message_context.hpp>
+#include <mcp/client/unsupported_protocol_version_error.hpp>
 #include <mcp/client/url_elicitation_completion.hpp>
 #include <mcp/client/url_elicitation_display_info.hpp>
 #include <mcp/client/url_elicitation_handler.hpp>
@@ -41,11 +47,14 @@
 #include <mcp/export.hpp>
 #include <mcp/jsonrpc/router.hpp>
 #include <mcp/lifecycle/session.hpp>
+#include <mcp/mrtr/round.hpp>
 #include <mcp/sdk/error_reporter.hpp>
 #include <mcp/server/call_tool_result.hpp>
 #include <mcp/server/prompt_get_result.hpp>
+#include <mcp/server/subscription.hpp>
 #include <mcp/session.hpp>
 #include <mcp/transport/all.hpp>
+#include <mcp/transport/http/shared_header_state.hpp>
 #include <mcp/transport/transport.hpp>
 #include <mcp/util/all.hpp>
 
@@ -170,6 +179,74 @@ public:
   auto initializeConfiguration() const -> ClientInitializeConfiguration;
   auto initialize(lifecycle::session::RequestOptions options = {}) -> std::future<jsonrpc::Response>;
 
+  // Protocol mode (revision-aware client behavior)
+  //
+  // kLegacy (default) retains the initialize/initialized handshake and session
+  // state machine exactly as before. kStateless targets protocol revision
+  // 2026-07-28 and later: initialize is skipped entirely and every request
+  // self-describes via _meta (protocol version, capabilities, optional client
+  // info and per-request log level). A stateless client lazily probes the peer
+  // with server/discover before its first request; a peer that answers with a
+  // non-modern error (or not at all) falls back to kLegacy behavior without
+  // corrupting lifecycle state. Setting a ClientInitializeConfiguration whose
+  // protocolVersion is "2026-07-28" also selects kStateless unless an explicit
+  // setProtocolMode call overrides it.
+  auto setProtocolMode(ClientProtocolMode mode) -> void;
+  auto protocolMode() const noexcept -> ClientProtocolMode;
+  // Mode actually in effect after probe/fallback; kLegacy until a probe
+  // confirms a modern peer.
+  auto activeProtocolMode() const noexcept -> ClientProtocolMode;
+  // Version in use for per-request _meta (stateless), or nullopt until the
+  // probe resolves.
+  auto selectedProtocolVersion() const noexcept -> std::optional<std::string_view>;
+
+  // Typed modern server/discover support. Sends the probe with the current
+  // stateless version and selects a mutually supported protocol version for
+  // subsequent requests. Throws std::runtime_error when the peer is legacy
+  // (any non-modern error) or fails to respond; the client state is left
+  // intact (soft unsupported-version outcomes never poison the lifecycle).
+  auto discover(lifecycle::session::RequestOptions options = {}) -> DiscoverResult;
+
+  // Modern MRTR (multi round-trip request) input fetcher (2026-07-28+).
+  // Collects client responses (roots/sampling/elicitation) for the server's
+  // inputRequests during an input_required round on tools/call, resources/read
+  // and prompts/get. Returning std::nullopt declines the round (surfaced as a
+  // runtime_error). Default: a fetcher that declines every input request;
+  // requestState-only rounds proceed without consulting it.
+  auto setMrtrInputFetcher(mrtr::MrtrRoundTrip::InputFetcher fetcher) -> void;
+
+  // io.modelcontextprotocol/tasks extension (2026-07-28+): thin stateless
+  // request wrappers. Responses are returned raw for the util layer parsers
+  // (mcp::util::parseDetailedTask, makeTaskUpdateCancellationAckResponse).
+  // In legacy mode they behave like any other sendRequest (tasks exist since
+  // 2025-11-25 with the same method names for get/cancel).
+  auto getTask(const std::string &taskId, lifecycle::session::RequestOptions options = {}) -> jsonrpc::Response;
+  auto updateTask(const std::string &taskId, mrtr::InputResponses inputResponses, lifecycle::session::RequestOptions options = {}) -> jsonrpc::Response;
+  auto cancelTask(const std::string &taskId, lifecycle::session::RequestOptions options = {}) -> jsonrpc::Response;
+
+  // Subscriptions/listen envelope (2026-07-28+): dispatches the long-lived
+  // listen request WITHOUT the MRTR round wrapper (its response arrives only
+  // at graceful close) and demuxes subscription notifications by
+  // io.modelcontextprotocol/subscriptionId in handleNotification. Returns
+  // the wire request id (the subscription id) and the response future, which
+  // resolves when the server closes the stream. Stateless mode only.
+  auto dispatchSubscriptionListen(jsonrpc::JsonValue params, lifecycle::session::RequestOptions options = {}) -> std::pair<jsonrpc::RequestId, std::future<jsonrpc::Response>>;
+  auto registerSubscriptionHandler(std::string subscriptionId, jsonrpc::NotificationHandler handler) -> void;
+  auto unregisterSubscriptionHandler(const std::string &subscriptionId) -> void;
+  // Cancels an active listen stream via notifications/cancelled (wire-correct
+  // on stdio and HTTP): the server closes the stream, resolving the
+  // graceful-close future from dispatchSubscriptionListen. Does not unregister
+  // the subscription handler; call unregisterSubscriptionHandler when the
+  // future resolves if no reissue is planned.
+  auto cancelSubscription(const jsonrpc::RequestId &subscriptionId) -> void;
+
+  // Subscriptions: opens a long-lived `subscriptions/listen` stream
+  // (2026-07-28+). Notifications delivered on the stream are demultiplexed by
+  // io.modelcontextprotocol/subscriptionId to `handler`; the returned handle
+  // cancels the stream (ClientSubscription::cancel). Stateless mode only.
+  auto listen(const server::SubscriptionFilter &filter, jsonrpc::NotificationHandler handler, lifecycle::session::RequestOptions options = {})
+    -> std::shared_ptr<ClientSubscription>;
+
   auto listTools(std::optional<std::string> cursor = std::nullopt, lifecycle::session::RequestOptions options = {}) -> ListToolsResult;
   auto callTool(const std::string &name, jsonrpc::JsonValue arguments = jsonrpc::JsonValue::object(), lifecycle::session::RequestOptions options = {}) -> server::CallToolResult;
   auto listResources(std::optional<std::string> cursor = std::nullopt, lifecycle::session::RequestOptions options = {}) -> ListResourcesResult;
@@ -269,15 +346,48 @@ public:
 private:
   auto nextRequestId() -> jsonrpc::RequestId;
   auto applyInitializeDefaults(jsonrpc::Request &request) const -> void;
+  auto applyModernMeta(jsonrpc::Request &request, const lifecycle::session::RequestOptions &options) const -> void;
   auto dispatchOutboundMessage(jsonrpc::Message message) -> void;
+  static auto requestSchemaKey(const jsonrpc::RequestId &id) -> std::string;
   auto isPendingInitializeResponse(const jsonrpc::Response &response) const -> bool;
   auto postManagedTask(std::function<void()> task) -> bool;
   auto postCallbackTask(std::function<void()> task) -> bool;
+  auto effectiveAuthContext(const lifecycle::session::RequestOptions &options) const -> std::string;
+  auto updateTransportAuthContext(const std::optional<std::string> &bearerToken) -> void;
+  // Stateless-mode helpers: lazy server/discover probe with legacy fallback,
+  // and transparent single retry on UnsupportedProtocolVersionError (-32022).
+  auto resolveProtocolModeBeforeSend() -> void;
+  auto dispatchModernRequest(jsonrpc::Request request, lifecycle::session::RequestOptions options) -> std::future<jsonrpc::Response>;
+  static auto extractRetryVersion(const jsonrpc::Response &response) -> std::optional<std::string>;
+  // Pushes the selected stateless version into the shared HTTP header state
+  // so MCP-Protocol-Version (and modern routing headers) match _meta.
+  auto syncHttpProtocolVersionHeader() -> void;
+  // Records the tool input schemas of the last tools/list page (used by the
+  // HTTP header annotation provider for Mcp-Param-* emission).
+  auto recordToolSchemas(const ListToolsResult &result) -> void;
+  // Builds Mcp-Param-{name} headers for a tools/call message from the
+  // recorded input schemas (2026-07-28, SEP-2243).
+  auto buildMcpParamHeaders(const jsonrpc::Message &message) const -> transport::http::HeaderList;
+  // Drives a modern request through the MRTR round-trip loop (stateless
+  // mode): build attempt -> dispatch -> accept, bounded to a few retries.
+  // `didRetry` (optional) reports whether the returned response was produced
+  // by a retry attempt (i.e. carried inputResponses/requestState); such
+  // results must not be cached.
+  auto runModernRound(std::string_view method, jsonrpc::JsonValue params, lifecycle::session::RequestOptions options, bool *didRetry = nullptr) -> jsonrpc::Response;
+  auto isStatelessActive() const -> bool;
+  auto defaultMrtrInputFetcher() const -> mrtr::MrtrRoundTrip::InputFetcher;
 
   mutable std::mutex mutex_;
   std::shared_ptr<Session> session_;
   std::shared_ptr<transport::Transport> transport_;
   ClientInitializeConfiguration initializeConfiguration_;
+  ClientProtocolMode protocolMode_ = ClientProtocolMode::kLegacy;
+  ClientProtocolMode activeMode_ = ClientProtocolMode::kLegacy;
+  bool protocolModeExplicit_ = false;
+  bool probeAttempted_ = false;
+  std::string activeProtocolVersion_ {std::string(kStatelessProtocolVersion)};
+  /// Capabilities advertised by the last successful stateless discover.
+  std::optional<lifecycle::session::ServerCapabilities> discoveredServerCapabilities_;
   std::optional<RootsProvider> rootsProvider_;
   std::optional<SamplingCreateMessageHandler> samplingCreateMessageHandler_;
   std::optional<FormElicitationHandler> formElicitationHandler_;
@@ -293,6 +403,23 @@ private:
   std::int64_t nextRequestId_ = 1;
   sdk::ErrorReporter errorReporter_;
   jsonrpc::Router router_;
+  /// Fingerprint of the transport credentials (never the raw token);
+  /// nullopt when the transport carries no explicit authorization identity.
+  std::optional<std::string> dynamicAuthContext_;
+  detail::ClientResultCache resultCache_;
+  /// Shared HTTP header state retained from connectHttp so stateless
+  /// version selection can drive the MCP-Protocol-Version header.
+  std::shared_ptr<transport::http::SharedHeaderState> httpHeaderState_;
+  /// Modern MRTR input fetcher (see setMrtrInputFetcher).
+  mrtr::MrtrRoundTrip::InputFetcher mrtrInputFetcher_;
+  /// Active subscriptions/listen notification demux, keyed by the listen
+  /// request id (io.modelcontextprotocol/subscriptionId).
+  std::unordered_map<std::string, jsonrpc::NotificationHandler> subscriptionHandlers_;
+  /// Last-known tool input schemas by tool name, for Mcp-Param-* emission.
+  std::unordered_map<std::string, jsonrpc::JsonValue> toolInputSchemas_;
+  /// Per-request schemas consumed synchronously by the HTTP annotation
+  /// provider, keyed by JSON-RPC request id.
+  std::unordered_map<std::string, jsonrpc::JsonValue> requestInputSchemas_;
 };
 
 }  // namespace mcp::client

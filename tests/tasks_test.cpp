@@ -6,6 +6,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <mcp/jsonrpc/all.hpp>
 #include <mcp/sdk/errors.hpp>
+#include <mcp/sdk/meta.hpp>
 #include <mcp/util/all.hpp>
 
 namespace
@@ -19,6 +20,40 @@ auto makeTaskRequest(std::string method, std::int64_t requestId, std::string tas
   request.params = mcp::jsonrpc::JsonValue::object();
   (*request.params)["taskId"] = std::move(taskId);
   return request;
+}
+
+// Modern (2026-07-28) requests declare the tasks extension in the
+// per-request `_meta` capabilities, per the extension specification.
+auto makeModernTaskRequest(std::string method, std::int64_t requestId, std::string taskId) -> mcp::jsonrpc::Request
+{
+  mcp::jsonrpc::Request request = makeTaskRequest(std::move(method), requestId, std::move(taskId));
+  (*request.params)["_meta"] = mcp::jsonrpc::JsonValue::object();
+  (*request.params)["_meta"][std::string(mcp::util::kClientCapabilitiesMetaKey)] = mcp::jsonrpc::JsonValue::object();
+  (*request.params)["_meta"][std::string(mcp::util::kClientCapabilitiesMetaKey)]["extensions"] = mcp::jsonrpc::JsonValue::object();
+  (*request.params)["_meta"][std::string(mcp::util::kClientCapabilitiesMetaKey)]["extensions"][std::string(mcp::util::kTasksExtensionId)] = mcp::jsonrpc::JsonValue::object();
+  return request;
+}
+
+auto assertMissingTaskExtensionCapability(const mcp::jsonrpc::Response &response) -> void
+{
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::ErrorResponse>(response));
+  const auto &error = std::get<mcp::jsonrpc::ErrorResponse>(response);
+  REQUIRE(error.error.code == static_cast<std::int32_t>(mcp::JsonRpcErrorCode::kMissingRequiredClientCapability));
+  REQUIRE(error.error.data.has_value());
+  REQUIRE((*error.error.data).contains("requiredCapabilities"));
+  REQUIRE((*error.error.data)["requiredCapabilities"].contains("extensions"));
+  REQUIRE((*error.error.data)["requiredCapabilities"]["extensions"].contains(std::string(mcp::util::kTasksExtensionId)));
+}
+
+auto makeElicitationInputRequests() -> mcp::jsonrpc::JsonValue
+{
+  mcp::jsonrpc::JsonValue inputRequests = mcp::jsonrpc::JsonValue::object();
+  inputRequests["name"] = mcp::jsonrpc::JsonValue::object();
+  inputRequests["name"]["method"] = "elicitation/create";
+  inputRequests["name"]["params"] = mcp::jsonrpc::JsonValue::object();
+  inputRequests["name"]["params"]["mode"] = "form";
+  inputRequests["name"]["params"]["message"] = "Please enter your name.";
+  return inputRequests;
 }
 
 auto assertInvalidParams(const mcp::jsonrpc::Response &response) -> void
@@ -321,4 +356,295 @@ TEST_CASE("TaskReceiver supports ttl:null and store enforces ttl upper bound", "
   const mcp::util::TaskRecordResult aboveLimitTask = constrainedStore.createTask(std::move(aboveLimit));
   REQUIRE(aboveLimitTask.error == mcp::util::TaskStoreError::kLimitExceeded);
   REQUIRE(aboveLimitTask.errorMessage.has_value());
+}
+
+TEST_CASE("Modern tasks extension gates tasks/get on the per-request declaration", "[tasks][modern][capability]")
+{
+  auto store = std::make_shared<mcp::util::InMemoryTaskStore>();
+  mcp::util::TaskReceiver receiver(store);
+  mcp::jsonrpc::RequestContext context;
+
+  mcp::util::TaskAugmentationRequest augmentation;
+  augmentation.requested = true;
+  const mcp::util::CreateTaskResult createdTask = receiver.createTask(context, augmentation);
+
+  // A modern tasks/get without the extension declaration is rejected with
+  // the modern MissingRequiredClientCapability code and capability data.
+  const mcp::jsonrpc::Response undeclearedGet = receiver.handleTasksGetRequestModern(context, makeTaskRequest("tasks/get", 1, createdTask.task.taskId));
+  assertMissingTaskExtensionCapability(undeclearedGet);
+
+  const mcp::jsonrpc::Response declaredGet = receiver.handleTasksGetRequestModern(context, makeModernTaskRequest("tasks/get", 2, createdTask.task.taskId));
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(declaredGet));
+  const auto &declaredResult = std::get<mcp::jsonrpc::SuccessResponse>(declaredGet).result;
+  REQUIRE(declaredResult["resultType"].as<std::string_view>() == mcp::util::kTaskResultTypeComplete);
+  REQUIRE(declaredResult["taskId"].as<std::string_view>() == createdTask.task.taskId);
+}
+
+TEST_CASE("Modern tasks extension create/get/update/complete flow is schema-correct", "[tasks][modern][flow]")
+{
+  auto store = std::make_shared<mcp::util::InMemoryTaskStore>();
+  mcp::util::TaskReceiver receiver(store, 150);
+  mcp::jsonrpc::RequestContext context;
+
+  mcp::util::TaskAugmentationRequest augmentation;
+  augmentation.requested = true;
+  augmentation.ttlProvided = true;
+  augmentation.ttl = 60000;
+  const mcp::util::CreateTaskResult createdTask = receiver.createTask(context, augmentation);
+  REQUIRE(createdTask.task.status == mcp::util::TaskStatus::kWorking);
+
+  // Modern CreateTaskResult serialization: flat task fields + resultType
+  // "task" (CreateTaskResult = Result & Task), ttlMs/pollIntervalMs names.
+  const mcp::jsonrpc::JsonValue modernCreateJson = mcp::util::createTaskResultToJsonModern(createdTask);
+  REQUIRE(modernCreateJson["resultType"].as<std::string_view>() == mcp::util::kTaskResultTypeTask);
+  REQUIRE(modernCreateJson["taskId"].as<std::string_view>() == createdTask.task.taskId);
+  REQUIRE(modernCreateJson["status"].as<std::string_view>() == "working");
+  REQUIRE(modernCreateJson["ttlMs"].as<std::int64_t>() == 60000);
+  REQUIRE(modernCreateJson["pollIntervalMs"].as<std::int64_t>() == 150);
+  REQUIRE_FALSE(modernCreateJson.contains("task"));
+
+  // Polling: working task with pollIntervalMs persisted across requests.
+  const mcp::jsonrpc::Response workingGet = receiver.handleTasksGetRequestModern(context, makeModernTaskRequest("tasks/get", 10, createdTask.task.taskId));
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(workingGet));
+  const auto &workingResult = std::get<mcp::jsonrpc::SuccessResponse>(workingGet).result;
+  REQUIRE(workingResult["resultType"].as<std::string_view>() == mcp::util::kTaskResultTypeComplete);
+  REQUIRE(workingResult["status"].as<std::string_view>() == "working");
+  REQUIRE(workingResult["ttlMs"].as<std::int64_t>() == 60000);
+  REQUIRE(workingResult["pollIntervalMs"].as<std::int64_t>() == 150);
+
+  // Server moves the task to input_required with an opaque requestState and
+  // outstanding inputRequests; polling surfaces them.
+  mcp::jsonrpc::JsonValue inputRequests = makeElicitationInputRequests();
+  const mcp::util::TaskRecordResult inputRequired = receiver.requestTaskInput(context, createdTask.task.taskId, inputRequests, std::string("opaque-state-blob"));
+  REQUIRE(inputRequired.error == mcp::util::TaskStoreError::kNone);
+  REQUIRE(inputRequired.task.status == mcp::util::TaskStatus::kInputRequired);
+  REQUIRE(inputRequired.task.inputRequests.has_value());
+
+  const mcp::jsonrpc::Response inputGet = receiver.handleTasksGetRequestModern(context, makeModernTaskRequest("tasks/get", 11, createdTask.task.taskId));
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(inputGet));
+  const auto &inputGetResult = std::get<mcp::jsonrpc::SuccessResponse>(inputGet).result;
+  REQUIRE(inputGetResult["status"].as<std::string_view>() == "input_required");
+  REQUIRE(inputGetResult.contains("inputRequests"));
+  REQUIRE(inputGetResult["inputRequests"].contains("name"));
+
+  // A worker waits for input; the client answers via tasks/update.
+  auto inputFuture =
+    std::async(std::launch::async, [&receiver, &context, taskId = createdTask.task.taskId]() -> mcp::util::TaskInputResult { return receiver.waitForTaskInput(context, taskId); });
+  REQUIRE(inputFuture.wait_for(std::chrono::milliseconds(20)) == std::future_status::timeout);
+
+  mcp::jsonrpc::Request updateRequest = makeModernTaskRequest("tasks/update", 12, createdTask.task.taskId);
+  (*updateRequest.params)["inputResponses"] = mcp::jsonrpc::JsonValue::object();
+  (*updateRequest.params)["inputResponses"]["name"] = mcp::jsonrpc::JsonValue::object();
+  (*updateRequest.params)["inputResponses"]["name"]["action"] = "accept";
+  (*updateRequest.params)["inputResponses"]["name"]["content"] = mcp::jsonrpc::JsonValue::object();
+  (*updateRequest.params)["inputResponses"]["name"]["content"]["input"] = "Luca";
+
+  const mcp::jsonrpc::Response updateResponse = receiver.handleTasksUpdateRequest(context, updateRequest);
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(updateResponse));
+  const auto &updateResult = std::get<mcp::jsonrpc::SuccessResponse>(updateResponse).result;
+  REQUIRE(updateResult["resultType"].as<std::string_view>() == mcp::util::kTaskResultTypeComplete);
+
+  const mcp::util::TaskInputResult inputResult = inputFuture.get();
+  REQUIRE(inputResult.error == mcp::util::TaskStoreError::kNone);
+  REQUIRE(inputResult.requestState.has_value());
+  REQUIRE(*inputResult.requestState == "opaque-state-blob");
+  REQUIRE(inputResult.inputResponses.has_value());
+  REQUIRE(inputResult.inputResponses->contains("name"));
+
+  // Worker resumes the task and completes it; the final result is inlined.
+  const mcp::util::TaskRecordResult resumed = receiver.updateTaskStatus(context, createdTask.task.taskId, mcp::util::TaskStatus::kWorking);
+  REQUIRE(resumed.error == mcp::util::TaskStoreError::kNone);
+
+  mcp::jsonrpc::SuccessResponse toolResult;
+  toolResult.id = std::int64_t {0};
+  toolResult.result = mcp::jsonrpc::JsonValue::object();
+  toolResult.result["content"] = mcp::jsonrpc::JsonValue::array();
+  toolResult.result["isError"] = false;
+  static_cast<void>(receiver.completeTaskWithResponse(context, createdTask.task.taskId, mcp::jsonrpc::Response {std::move(toolResult)}));
+
+  const mcp::jsonrpc::Response completedGet = receiver.handleTasksGetRequestModern(context, makeModernTaskRequest("tasks/get", 13, createdTask.task.taskId));
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(completedGet));
+  const auto &completedResult = std::get<mcp::jsonrpc::SuccessResponse>(completedGet).result;
+  REQUIRE(completedResult["status"].as<std::string_view>() == "completed");
+  REQUIRE(completedResult.contains("result"));
+  REQUIRE(completedResult["result"]["isError"].as<bool>() == false);
+}
+
+TEST_CASE("Modern tasks complete with isError:true tool results instead of failing", "[tasks][modern][flow]")
+{
+  auto store = std::make_shared<mcp::util::InMemoryTaskStore>();
+  mcp::util::TaskReceiver receiver(store);
+  mcp::jsonrpc::RequestContext context;
+
+  mcp::util::TaskAugmentationRequest augmentation;
+  augmentation.requested = true;
+  const mcp::util::CreateTaskResult createdTask = receiver.createTask(context, augmentation);
+
+  // A CallToolResult that completed with isError:true is still a JSON-RPC
+  // success; the extension reserves `failed` for JSON-RPC errors only.
+  mcp::jsonrpc::SuccessResponse toolError;
+  toolError.id = std::int64_t {0};
+  toolError.result = mcp::jsonrpc::JsonValue::object();
+  toolError.result["content"] = mcp::jsonrpc::JsonValue::array();
+  toolError.result["isError"] = true;
+  static_cast<void>(receiver.completeTaskWithResponse(context, createdTask.task.taskId, mcp::jsonrpc::Response {std::move(toolError)}));
+
+  const mcp::jsonrpc::Response completedGet = receiver.handleTasksGetRequestModern(context, makeModernTaskRequest("tasks/get", 1, createdTask.task.taskId));
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(completedGet));
+  const auto &completedResult = std::get<mcp::jsonrpc::SuccessResponse>(completedGet).result;
+  REQUIRE(completedResult["status"].as<std::string_view>() == "completed");
+  REQUIRE(completedResult.contains("result"));
+  REQUIRE(completedResult["result"]["isError"].as<bool>() == true);
+  REQUIRE_FALSE(completedResult.contains("error"));
+
+  // A genuine JSON-RPC error response fails the task with the error inlined.
+  const mcp::util::CreateTaskResult failingTask = receiver.createTask(context, augmentation);
+  mcp::jsonrpc::ErrorResponse toolFailure;
+  toolFailure.id = std::int64_t {0};
+  toolFailure.error.code = static_cast<std::int32_t>(mcp::JsonRpcErrorCode::kInternalError);
+  toolFailure.error.message = "boom";
+  static_cast<void>(receiver.completeTaskWithResponse(context, failingTask.task.taskId, mcp::jsonrpc::Response {std::move(toolFailure)}));
+
+  const mcp::jsonrpc::Response failedGet = receiver.handleTasksGetRequestModern(context, makeModernTaskRequest("tasks/get", 2, failingTask.task.taskId));
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(failedGet));
+  const auto &failedResult = std::get<mcp::jsonrpc::SuccessResponse>(failedGet).result;
+  REQUIRE(failedResult["status"].as<std::string_view>() == "failed");
+  REQUIRE(failedResult.contains("error"));
+  REQUIRE(failedResult["error"]["message"].as<std::string_view>() == "boom");
+  REQUIRE_FALSE(failedResult.contains("result"));
+}
+
+TEST_CASE("Modern tasks/update ignores unknown keys and accepts partial responses", "[tasks][modern][update]")
+{
+  auto store = std::make_shared<mcp::util::InMemoryTaskStore>();
+  mcp::util::TaskReceiver receiver(store);
+  mcp::jsonrpc::RequestContext context;
+
+  mcp::util::TaskAugmentationRequest augmentation;
+  augmentation.requested = true;
+  const mcp::util::CreateTaskResult createdTask = receiver.createTask(context, augmentation);
+
+  mcp::jsonrpc::JsonValue inputRequests = makeElicitationInputRequests();
+  inputRequests["second"] = mcp::jsonrpc::JsonValue::object();
+  inputRequests["second"]["method"] = "elicitation/create";
+  inputRequests["second"]["params"] = mcp::jsonrpc::JsonValue::object();
+  static_cast<void>(receiver.requestTaskInput(context, createdTask.task.taskId, inputRequests));
+
+  // Partial: answer only "name", leave "second" outstanding; unknown key
+  // "ghost" is ignored.
+  mcp::jsonrpc::Request partialUpdate = makeModernTaskRequest("tasks/update", 1, createdTask.task.taskId);
+  (*partialUpdate.params)["inputResponses"] = mcp::jsonrpc::JsonValue::object();
+  (*partialUpdate.params)["inputResponses"]["name"] = mcp::jsonrpc::JsonValue::object();
+  (*partialUpdate.params)["inputResponses"]["name"]["action"] = "accept";
+  (*partialUpdate.params)["inputResponses"]["ghost"] = mcp::jsonrpc::JsonValue::object();
+
+  const mcp::jsonrpc::Response partialResponse = receiver.handleTasksUpdateRequest(context, partialUpdate);
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(partialResponse));
+  const auto &partialSuccess = std::get<mcp::jsonrpc::SuccessResponse>(partialResponse).result;
+  REQUIRE(partialSuccess["resultType"].as<std::string_view>() == mcp::util::kTaskResultTypeComplete);
+
+  // The task must still be input_required with "second" outstanding.
+  const mcp::util::TaskRecordResult stillAwaiting = store->getTask(createdTask.task.taskId, std::nullopt);
+  REQUIRE(stillAwaiting.task.status == mcp::util::TaskStatus::kInputRequired);
+  REQUIRE(stillAwaiting.task.inputRequests.has_value());
+  REQUIRE_FALSE(stillAwaiting.task.inputRequests->contains("name"));
+  REQUIRE(stillAwaiting.task.inputRequests->contains("second"));
+
+  // Completing the remaining key satisfies the task.
+  mcp::jsonrpc::Request finishUpdate = makeModernTaskRequest("tasks/update", 2, createdTask.task.taskId);
+  (*finishUpdate.params)["inputResponses"] = mcp::jsonrpc::JsonValue::object();
+  (*finishUpdate.params)["inputResponses"]["second"] = mcp::jsonrpc::JsonValue::object();
+  static_cast<void>(receiver.handleTasksUpdateRequest(context, finishUpdate));
+
+  const mcp::util::TaskRecordResult satisfied = store->getTask(createdTask.task.taskId, std::nullopt);
+  REQUIRE(satisfied.task.status == mcp::util::TaskStatus::kInputRequired);
+  if (satisfied.task.inputRequests.has_value())
+  {
+    REQUIRE(satisfied.task.inputRequests->empty());
+  }
+}
+
+TEST_CASE("Modern tasks/cancel acknowledges with an empty result", "[tasks][modern][cancel]")
+{
+  auto store = std::make_shared<mcp::util::InMemoryTaskStore>();
+  mcp::util::TaskReceiver receiver(store);
+  mcp::jsonrpc::RequestContext context;
+
+  mcp::util::TaskAugmentationRequest augmentation;
+  augmentation.requested = true;
+  const mcp::util::CreateTaskResult createdTask = receiver.createTask(context, augmentation);
+
+  const mcp::jsonrpc::Response cancelResponse = receiver.handleTasksCancelRequestModern(context, makeModernTaskRequest("tasks/cancel", 1, createdTask.task.taskId));
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(cancelResponse));
+  const auto &cancelSuccess = std::get<mcp::jsonrpc::SuccessResponse>(cancelResponse).result;
+  REQUIRE(cancelSuccess["resultType"].as<std::string_view>() == mcp::util::kTaskResultTypeComplete);
+  REQUIRE_FALSE(cancelSuccess.contains("taskId"));
+
+  // The task itself is cancelled and observable via tasks/get.
+  const mcp::jsonrpc::Response getResponse = receiver.handleTasksGetRequestModern(context, makeModernTaskRequest("tasks/get", 2, createdTask.task.taskId));
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(getResponse));
+  REQUIRE(std::get<mcp::jsonrpc::SuccessResponse>(getResponse).result["status"].as<std::string_view>() == "cancelled");
+
+  // Cancelling an unknown task returns -32602.
+  assertInvalidParams(receiver.handleTasksCancelRequestModern(context, makeModernTaskRequest("tasks/cancel", 3, "missing")));
+
+  // Without the declaration the gate rejects the request.
+  assertMissingTaskExtensionCapability(receiver.handleTasksCancelRequestModern(context, makeTaskRequest("tasks/cancel", 4, createdTask.task.taskId)));
+}
+
+TEST_CASE("Modern detailed task serialization round-trips and preserves opaque fields", "[tasks][modern][serialization]")
+{
+  auto store = std::make_shared<mcp::util::InMemoryTaskStore>();
+  mcp::util::TaskReceiver receiver(store);
+  mcp::jsonrpc::RequestContext context;
+
+  mcp::util::TaskAugmentationRequest augmentation;
+  augmentation.requested = true;
+  augmentation.ttlProvided = true;
+  augmentation.ttl = 30000;
+  const mcp::util::CreateTaskResult createdTask = receiver.createTask(context, augmentation);
+
+  const mcp::jsonrpc::JsonValue encoded = mcp::util::detailedTaskToJson(createdTask.task);
+  REQUIRE(encoded["ttlMs"].as<std::int64_t>() == 30000);
+  // The receiver applies its default poll interval (kDefaultTaskPollIntervalMs)
+  // at creation, so pollIntervalMs is present and round-trips.
+  REQUIRE(encoded["pollIntervalMs"].as<std::int64_t>() == mcp::util::kDefaultTaskPollIntervalMs);
+
+  const std::optional<mcp::util::Task> decoded = mcp::util::parseDetailedTask(encoded);
+  REQUIRE(decoded.has_value());
+  REQUIRE(decoded->taskId == createdTask.task.taskId);
+  REQUIRE(decoded->status == mcp::util::TaskStatus::kWorking);
+  REQUIRE(decoded->ttl.has_value());
+  REQUIRE(*decoded->ttl == 30000);
+  REQUIRE(decoded->pollInterval.has_value());
+  REQUIRE(*decoded->pollInterval == mcp::util::kDefaultTaskPollIntervalMs);
+
+  // A task with no TTL encodes ttlMs as null and round-trips to no TTL.
+  mcp::util::TaskAugmentationRequest noTtlAugmentation;
+  noTtlAugmentation.requested = true;
+  const mcp::util::CreateTaskResult noTtlTask = receiver.createTask(context, noTtlAugmentation);
+  const mcp::jsonrpc::JsonValue noTtlEncoded = mcp::util::detailedTaskToJson(noTtlTask.task);
+  REQUIRE(noTtlEncoded["ttlMs"].is_null());
+
+  const std::optional<mcp::util::Task> noTtlDecoded = mcp::util::parseDetailedTask(noTtlEncoded);
+  REQUIRE(noTtlDecoded.has_value());
+  REQUIRE_FALSE(noTtlDecoded->ttl.has_value());
+
+  // Legacy serialization keeps the 2025-11-25 field names and never leaks
+  // modern payloads.
+  const mcp::jsonrpc::JsonValue legacyJson = mcp::util::taskToJson(createdTask.task);
+  REQUIRE(legacyJson.contains("ttl"));
+  REQUIRE(legacyJson["ttl"].as<std::int64_t>() == 30000);
+  REQUIRE_FALSE(legacyJson.contains("ttlMs"));
+  REQUIRE_FALSE(legacyJson.contains("pollIntervalMs"));
+  REQUIRE_FALSE(legacyJson.contains("resultType"));
+}
+
+TEST_CASE("makeTasksExtensionSettings declares the tasks extension with no settings", "[tasks][modern][capability]")
+{
+  const mcp::sdk::ExtensionsMap settings = mcp::util::makeTasksExtensionSettings();
+  REQUIRE(settings.size() == 1);
+  REQUIRE(settings.count(std::string(mcp::util::kTasksExtensionId)) == 1);
+  REQUIRE(settings.at(std::string(mcp::util::kTasksExtensionId)).is_object());
+  REQUIRE(settings.at(std::string(mcp::util::kTasksExtensionId)).empty());
 }

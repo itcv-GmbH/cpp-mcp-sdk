@@ -47,6 +47,7 @@
 #include "mcp/lifecycle/session/tasks_capability.hpp"
 #include "mcp/lifecycle/session/tools_capability.hpp"
 #include "mcp/sdk/errors.hpp"
+#include "mcp/sdk/meta.hpp"
 #include "mcp/sdk/version.hpp"
 #include "mcp/transport/transport.hpp"
 
@@ -123,7 +124,7 @@ static auto negotiationFailureMessage(std::string_view requested, const std::vec
   return "Protocol negotiation failed: requested '" + std::string(requested) + "', supported: " + formatVersionList(supported);
 }
 
-static auto ensureClientInitializeDefaults(jsonrpc::JsonValue &params, const std::vector<std::string> &supportedVersions) -> void
+static auto ensureClientInitializeDefaults(jsonrpc::JsonValue &params) -> void
 {
   if (!params.is_object())
   {
@@ -132,14 +133,10 @@ static auto ensureClientInitializeDefaults(jsonrpc::JsonValue &params, const std
 
   if (!params.contains("protocolVersion") || !params["protocolVersion"].is_string())
   {
-    if (!supportedVersions.empty())
-    {
-      params["protocolVersion"] = supportedVersions.front();
-    }
-    else
-    {
-      params["protocolVersion"] = std::string(kLatestProtocolVersion);
-    }
+    // A missing proposal comes from a legacy-era peer: default to the newest
+    // legacy revision, never the modern (stateless) 2026-07-28 revision,
+    // which legacy peers cannot negotiate over the initialize handshake.
+    params["protocolVersion"] = std::string(sdk::kProtocolVersion20251125);
   }
 
   if (!params.contains("capabilities") || !params["capabilities"].is_object())
@@ -193,12 +190,14 @@ ClientCapabilities::ClientCapabilities(std::optional<RootsCapability> roots,
                                        std::optional<SamplingCapability> sampling,
                                        std::optional<ElicitationCapability> elicitation,
                                        std::optional<TasksCapability> tasks,
-                                       std::optional<jsoncons::json> experimental)
+                                       std::optional<jsoncons::json> experimental,
+                                       std::optional<sdk::ExtensionsMap> extensions)
   : roots_(roots)
   , sampling_(sampling)
   , elicitation_(elicitation)
   , tasks_(tasks)
   , experimental_(std::move(experimental))
+  , extensions_(std::move(extensions))
 {
 }
 
@@ -227,10 +226,20 @@ auto ClientCapabilities::experimental() const noexcept -> const std::optional<js
   return experimental_;
 }
 
+auto ClientCapabilities::extensions() const noexcept -> const std::optional<sdk::ExtensionsMap> &
+{
+  return extensions_;
+}
+
 auto ClientCapabilities::hasCapability(std::string_view capability) const -> bool
 {
   return (capability == "roots" && roots_.has_value()) || (capability == "sampling" && sampling_.has_value()) || (capability == "elicitation" && elicitation_.has_value())
     || (capability == "tasks" && tasks_.has_value()) || (capability == "experimental" && experimental_.has_value());
+}
+
+auto ClientCapabilities::hasExtension(std::string_view identifier) const -> bool
+{
+  return extensions_.has_value() && extensions_->find(std::string(identifier)) != extensions_->end();
 }
 
 // ServerCapabilities implementation
@@ -240,7 +249,8 @@ ServerCapabilities::ServerCapabilities(std::optional<LoggingCapability> logging,
                                        std::optional<ResourcesCapability> resources,
                                        std::optional<ToolsCapability> tools,
                                        std::optional<TasksCapability> tasks,
-                                       std::optional<jsoncons::json> experimental)
+                                       std::optional<jsoncons::json> experimental,
+                                       std::optional<sdk::ExtensionsMap> extensions)
   : logging_(logging)
   , completions_(completions)
   , prompts_(prompts)
@@ -248,6 +258,7 @@ ServerCapabilities::ServerCapabilities(std::optional<LoggingCapability> logging,
   , tools_(tools)
   , tasks_(tasks)
   , experimental_(std::move(experimental))
+  , extensions_(std::move(extensions))
 {
 }
 
@@ -286,11 +297,21 @@ auto ServerCapabilities::experimental() const noexcept -> const std::optional<js
   return experimental_;
 }
 
+auto ServerCapabilities::extensions() const noexcept -> const std::optional<sdk::ExtensionsMap> &
+{
+  return extensions_;
+}
+
 auto ServerCapabilities::hasCapability(std::string_view capability) const -> bool
 {
   return (capability == "logging" && logging_.has_value()) || (capability == "completions" && completions_.has_value()) || (capability == "prompts" && prompts_.has_value())
     || (capability == "resources" && resources_.has_value()) || (capability == "tools" && tools_.has_value()) || (capability == "tasks" && tasks_.has_value())
     || (capability == "experimental" && experimental_.has_value());
+}
+
+auto ServerCapabilities::hasExtension(std::string_view identifier) const -> bool
+{
+  return extensions_.has_value() && extensions_->find(std::string(identifier)) != extensions_->end();
 }
 
 // NegotiatedParameters implementation
@@ -365,7 +386,7 @@ auto Session::registerNotificationHandler(std::string method, jsonrpc::Notificat
   router_.registerNotificationHandler(std::move(method), std::move(handler));
 }
 
-auto Session::enforceOutboundRequestLifecycle(std::string_view method, jsonrpc::JsonValue params, RequestOptions options) -> void
+auto Session::enforceOutboundRequestLifecycle(std::string_view method, jsonrpc::JsonValue params, const RequestOptions &options) -> void
 {
   static_cast<void>(options);
 
@@ -374,6 +395,14 @@ auto Session::enforceOutboundRequestLifecycle(std::string_view method, jsonrpc::
 
     if (role_ == SessionRole::kClient)
     {
+      if (statelessMode_)
+      {
+        // Stateless clients (2026-07-28 and later) never run the initialize
+        // state machine: every request self-describes via _meta, so lifecycle
+        // gating is suspended.
+        return;
+      }
+
       if (state_ == SessionState::kCreated && method != kInitializeMethod)
       {
         throw LifecycleError("Client must send 'initialize' as the first request");
@@ -396,7 +425,7 @@ auto Session::enforceOutboundRequestLifecycle(std::string_view method, jsonrpc::
           throw LifecycleError("Client can only send 'initialize' from Created state");
         }
 
-        ensureClientInitializeDefaults(params, options_.supportedProtocolVersions);
+        ensureClientInitializeDefaults(params);
         pendingClientCapabilities_ = detail::parseClientCapabilities(params["capabilities"]);
         pendingClientInfo_ = detail::parseImplementation(params["clientInfo"], std::string(kDefaultClientName), std::string(kSdkVersion));
         state_ = SessionState::kInitializing;
@@ -410,7 +439,7 @@ auto Session::enforceOutboundRequestLifecycle(std::string_view method, jsonrpc::
   }
 }
 
-auto Session::sendRequest(const std::string &method, jsonrpc::JsonValue params, RequestOptions options) -> std::future<jsonrpc::Response>
+auto Session::sendRequest(const std::string &method, jsonrpc::JsonValue params, const RequestOptions &options) -> std::future<jsonrpc::Response>
 {
   enforceOutboundRequestLifecycle(method, std::move(params), options);
 
@@ -420,7 +449,7 @@ auto Session::sendRequest(const std::string &method, jsonrpc::JsonValue params, 
   return promise.get_future();
 }
 
-auto Session::sendRequestAsync(const std::string &method, jsonrpc::JsonValue params, const ResponseCallback &callback, RequestOptions options) -> void
+auto Session::sendRequestAsync(const std::string &method, jsonrpc::JsonValue params, const ResponseCallback &callback, const RequestOptions &options) -> void
 {
   std::future<jsonrpc::Response> responseFuture = sendRequest(method, std::move(params), options);
   callback(responseFuture.get());
@@ -435,12 +464,18 @@ auto Session::sendNotification(std::string method, std::optional<jsonrpc::JsonVa
 
     if (role_ == SessionRole::kClient)
     {
-      if (state_ == SessionState::kInitialized && method != kNotificationInitialized)
+      if (statelessMode_)
+      {
+        // Stateless mode: notifications self-describe via _meta and do not
+        // depend on the initialize handshake.
+        static_cast<void>(method);
+      }
+      else if (state_ == SessionState::kInitialized && method != kNotificationInitialized)
       {
         throw LifecycleError("Client must send 'notifications/initialized' before other notifications");
       }
 
-      if (method == kNotificationInitialized)
+      if (method == kNotificationInitialized && !statelessMode_)
       {
         if (state_ != SessionState::kInitialized)
         {
@@ -525,6 +560,18 @@ auto Session::negotiatedParameters() const -> const std::optional<NegotiatedPara
 {
   const std::scoped_lock lock(mutex_);
   return negotiatedParams_;
+}
+
+auto Session::setStatelessMode(bool enabled) -> void
+{
+  const std::scoped_lock lock(mutex_);
+  statelessMode_ = enabled;
+}
+
+auto Session::statelessMode() const noexcept -> bool
+{
+  const std::scoped_lock lock(mutex_);
+  return statelessMode_;
 }
 
 auto Session::setRole(SessionRole role) -> void
@@ -769,6 +816,11 @@ auto Session::canSendRequest(std::string_view method) const -> bool
   // Client enforcement: pre-initialization request sending
   if (role_ == SessionRole::kClient)
   {
+    if (statelessMode_)
+    {
+      return true;
+    }
+
     if (state_ == SessionState::kCreated)
     {
       // Only initialize allowed
@@ -801,6 +853,11 @@ auto Session::canSendNotification(std::string_view method) const -> bool
 
   if (role_ == SessionRole::kClient)
   {
+    if (statelessMode_)
+    {
+      return true;
+    }
+
     if (method == kNotificationInitialized)
     {
       return state_ == SessionState::kInitialized;

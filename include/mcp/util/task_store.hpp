@@ -9,6 +9,8 @@
 
 #include <mcp/export.hpp>
 #include <mcp/util/task_create_options.hpp>
+#include <mcp/util/task_input_result.hpp>
+#include <mcp/util/task_input_update_result.hpp>
 #include <mcp/util/task_record_result.hpp>
 #include <mcp/util/task_terminal_result.hpp>
 
@@ -48,6 +50,20 @@ public:
     -> TaskRecordResult = 0;
 
   virtual auto waitForTaskTerminal(std::string_view taskId, const std::optional<std::string> &authContext) -> TaskTerminalResult = 0;
+
+  // Modern (2026-07-28 tasks extension) input-request operations. These are
+  // non-pure with default `kUnsupported` results so existing TaskStore
+  // implementations remain source-compatible; stores that serve the modern
+  // task lifecycle override them.
+  virtual auto setTaskInputRequired(std::string_view taskId,
+                                    jsonrpc::JsonValue inputRequests,
+                                    std::optional<std::string> requestState,
+                                    std::optional<std::string> statusMessage,
+                                    const std::optional<std::string> &authContext) -> TaskRecordResult;
+
+  virtual auto applyTaskInputResponses(std::string_view taskId, const jsonrpc::JsonValue &inputResponses, const std::optional<std::string> &authContext) -> TaskInputUpdateResult;
+
+  virtual auto waitForTaskInput(std::string_view taskId, const std::optional<std::string> &authContext) -> TaskInputResult;
 };
 
 }  // namespace mcp::util

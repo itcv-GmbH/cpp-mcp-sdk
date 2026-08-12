@@ -32,7 +32,13 @@ public:
   [[nodiscard]] auto callbackPath() const noexcept -> const std::string &;
   [[nodiscard]] auto redirectUri() const -> std::string;
 
-  auto waitForAuthorizationCode(std::string expectedState, std::optional<std::chrono::milliseconds> timeoutOverride = std::nullopt) -> LoopbackAuthorizationCode;
+  // Waits for the OAuth authorization callback. When `expectedIssuer` is set, an `iss`
+  // query parameter present in the callback (whether success or error response) is
+  // validated against it using exact string comparison (RFC 9207 section 2.4) and the
+  // callback is rejected on mismatch.
+  auto waitForAuthorizationCode(std::string expectedState,
+                                std::optional<std::chrono::milliseconds> timeoutOverride = std::nullopt,
+                                std::optional<std::string> expectedIssuer = std::nullopt) -> LoopbackAuthorizationCode;
 
 private:
   struct Impl;

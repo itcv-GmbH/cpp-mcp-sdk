@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -33,6 +34,7 @@ namespace mcp::auth
 
 MCP_SDK_EXPORT auto validateAuthorizationServerPkceS256Support(const AuthorizationServerMetadata &metadata) -> void;
 MCP_SDK_EXPORT auto validateRedirectUriForAuthorizationCodeFlow(std::string_view redirectUri) -> void;
+MCP_SDK_EXPORT auto validateAuthorizationResponseIss(const AuthorizationServerMetadata &metadata, std::optional<std::string_view> responseIss) -> void;
 MCP_SDK_EXPORT auto generatePkceCodePair(std::size_t verifierEntropyBytes = kDefaultPkceVerifierEntropyBytes) -> PkceCodePair;
 MCP_SDK_EXPORT auto buildAuthorizationUrl(const OAuthAuthorizationUrlRequest &request) -> std::string;
 MCP_SDK_EXPORT auto buildTokenExchangeHttpRequest(const OAuthTokenExchangeRequest &request) -> OAuthTokenHttpRequest;

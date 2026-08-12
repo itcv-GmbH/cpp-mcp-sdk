@@ -40,7 +40,7 @@ auto main() -> int
                                   mcp::jsonrpc::SuccessResponse response;
                                   response.id = request.id;
                                   response.result = mcp::jsonrpc::JsonValue::object();
-                                  response.result["protocolVersion"] = std::string(mcp::kLatestProtocolVersion);
+                                  response.result["protocolVersion"] = std::string(mcp::sdk::kProtocolVersion20251125);
                                   response.result["capabilities"] = mcp::jsonrpc::JsonValue::object();
                                   response.result["serverInfo"] = mcp::jsonrpc::JsonValue::object();
                                   response.result["serverInfo"]["name"] = "stdio-helper";

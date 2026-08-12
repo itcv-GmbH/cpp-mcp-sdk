@@ -10,6 +10,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <mcp/auth/all.hpp>
 #include <mcp/jsonrpc/all.hpp>
+#include <mcp/sdk/meta.hpp>
 #include <mcp/transport/all.hpp>
 #include <mcp/util/all.hpp>
 
@@ -92,6 +93,126 @@ auto lastEventId(const std::vector<mcp::http::sse::Event> &events) -> std::optio
   }
 
   return std::nullopt;
+}
+
+/// Builds a stateless ("modern") request body whose params carry `_meta` with
+/// the io.modelcontextprotocol/* protocol fields.
+auto makeModernRequestBody(std::int64_t id,
+                           std::string method,
+                           std::string_view protocolVersion = mcp::sdk::kProtocolVersion20260728,
+                           bool includeClientCapabilities = true,
+                           bool includeMeta = true) -> std::string
+{
+  mcp::jsonrpc::Request request;
+  request.id = id;
+  request.method = std::move(method);
+
+  mcp::jsonrpc::JsonValue params = mcp::jsonrpc::JsonValue::object();
+  if (includeMeta)
+  {
+    mcp::jsonrpc::JsonValue meta = mcp::jsonrpc::JsonValue::object();
+    meta[std::string(mcp::sdk::kMetaProtocolVersionKey)] = std::string(protocolVersion);
+    if (includeClientCapabilities)
+    {
+      meta[std::string(mcp::sdk::kMetaClientCapabilitiesKey)] = mcp::jsonrpc::JsonValue::object();
+    }
+
+    params["_meta"] = std::move(meta);
+  }
+
+  if (request.method == "subscriptions/listen")
+  {
+    params["notifications"] = mcp::jsonrpc::JsonValue::object();
+  }
+
+  request.params = std::move(params);
+  return mcp::jsonrpc::serializeMessage(mcp::jsonrpc::Message {request});
+}
+
+/// Builds a POST request carrying the modern MCP-Protocol-Version header and,
+/// optionally, routing headers (Mcp-Method) required by the modern revision.
+auto makeModernRequest(std::string body,
+                       std::optional<std::string_view> protocolVersion = std::string_view(mcp::sdk::kProtocolVersion20260728),
+                       std::optional<std::string_view> sessionId = std::nullopt,
+                       std::optional<std::string_view> mcpMethod = std::nullopt,
+                       std::optional<std::string_view> mcpName = std::nullopt) -> mcp_http::ServerRequest
+{
+  mcp_http::ServerRequest request = makeHeaderedRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", body, sessionId);
+
+  if (protocolVersion.has_value())
+  {
+    mcp_http::setHeader(request.headers, mcp_http::kHeaderMcpProtocolVersion, std::string(*protocolVersion));
+  }
+
+  if (mcpMethod.has_value())
+  {
+    mcp_http::setHeader(request.headers, mcp_http::kHeaderMcpMethod, std::string(*mcpMethod));
+  }
+
+  if (mcpName.has_value())
+  {
+    mcp_http::setHeader(request.headers, mcp_http::kHeaderMcpName, std::string(*mcpName));
+  }
+
+  return request;
+}
+
+/// Builds a schema-valid legacy initialize body (InitializeRequest requires
+/// params.protocolVersion, params.capabilities, and params.clientInfo).
+auto makeLegacyInitializeBody(std::int64_t id) -> std::string
+{
+  mcp::jsonrpc::Request request;
+  request.id = id;
+  request.method = "initialize";
+
+  mcp::jsonrpc::JsonValue params = mcp::jsonrpc::JsonValue::object();
+  params["protocolVersion"] = std::string(mcp::sdk::kProtocolVersion20251125);
+  params["capabilities"] = mcp::jsonrpc::JsonValue::object();
+  mcp::jsonrpc::JsonValue clientInfo = mcp::jsonrpc::JsonValue::object();
+  clientInfo["name"] = "test-client";
+  clientInfo["version"] = "1.0.0";
+  params["clientInfo"] = std::move(clientInfo);
+  request.params = std::move(params);
+
+  return mcp::jsonrpc::serializeMessage(mcp::jsonrpc::Message {request});
+}
+
+/// Builds a schema-valid initialize body that additionally carries the modern
+/// `_meta` protocol fields: the request is a well-formed legacy initialize
+/// that declares a stateless revision, exercising the transport's modern-era
+/// rejection (initialize is not a modern method) rather than the schema.
+auto makeModernInitializeBody(std::int64_t id) -> std::string
+{
+  mcp::jsonrpc::Request request;
+  request.id = id;
+  request.method = "initialize";
+
+  mcp::jsonrpc::JsonValue params = mcp::jsonrpc::JsonValue::object();
+  params["protocolVersion"] = std::string(mcp::sdk::kProtocolVersion20251125);
+  params["capabilities"] = mcp::jsonrpc::JsonValue::object();
+  mcp::jsonrpc::JsonValue clientInfo = mcp::jsonrpc::JsonValue::object();
+  clientInfo["name"] = "test-client";
+  clientInfo["version"] = "1.0.0";
+  params["clientInfo"] = std::move(clientInfo);
+
+  mcp::jsonrpc::JsonValue meta = mcp::jsonrpc::JsonValue::object();
+  meta[std::string(mcp::sdk::kMetaProtocolVersionKey)] = std::string(mcp::sdk::kProtocolVersion20260728);
+  meta[std::string(mcp::sdk::kMetaClientCapabilitiesKey)] = mcp::jsonrpc::JsonValue::object();
+  params["_meta"] = std::move(meta);
+
+  request.params = std::move(params);
+  return mcp::jsonrpc::serializeMessage(mcp::jsonrpc::Message {request});
+}
+
+/// Parses an ErrorResponse out of an HTTP response body, failing the test when
+/// the status code or body is wrong. Returns by value: the parsed Message is
+/// local and must not outlive the call.
+auto requireErrorResponse(const mcp_http::ServerResponse &response, std::uint16_t expectedStatus = mcp_http::detail::kHttpStatusBadRequest) -> mcp::jsonrpc::ErrorResponse
+{
+  REQUIRE(response.statusCode == expectedStatus);
+  const mcp::jsonrpc::Message message = mcp::jsonrpc::parseMessage(response.body);
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::ErrorResponse>(message));
+  return std::get<mcp::jsonrpc::ErrorResponse>(message);
 }
 
 class TestTokenVerifier final : public mcp::auth::OAuthTokenVerifier
@@ -728,6 +849,457 @@ TEST_CASE("HTTP authorization context binds into task isolation through RequestC
   const mcp::jsonrpc::Message deniedMessage = mcp::jsonrpc::parseMessage(deniedResponse.body);
   REQUIRE(std::holds_alternative<mcp::jsonrpc::ErrorResponse>(deniedMessage));
   REQUIRE(std::get<mcp::jsonrpc::ErrorResponse>(deniedMessage).error.code == static_cast<std::int32_t>(mcp::JsonRpcErrorCode::kInvalidParams));
+}
+
+TEST_CASE("HTTP server serves stateless modern requests without sessions", "[transport][http][server][stateless]")
+{
+  mcp_http::StreamableHttpServerOptions options;
+  options.http.requireSessionId = true;
+
+  std::optional<mcp::jsonrpc::RequestContext> seenContext;
+  mcp_http::StreamableHttpServer server(options);
+  server.setRequestHandler(
+    [&seenContext](const mcp::jsonrpc::RequestContext &context, const mcp::jsonrpc::Request &request) -> mcp_http::StreamableRequestResult
+    {
+      seenContext = context;
+      mcp_http::StreamableRequestResult result;
+      mcp::jsonrpc::SuccessResponse response;
+      response.id = request.id;
+      response.result = mcp::jsonrpc::JsonValue::object();
+      response.result["ok"] = true;
+
+      if (request.method == "initialize")
+      {
+        response.result = mcp::jsonrpc::JsonValue::object();
+        response.result["protocolVersion"] = std::string(mcp::sdk::kProtocolVersion20251125);
+        response.result["capabilities"] = mcp::jsonrpc::JsonValue::object();
+        response.result["serverInfo"] = mcp::jsonrpc::JsonValue::object();
+        response.result["serverInfo"]["name"] = "test-server";
+        response.result["serverInfo"]["version"] = "1.0.0";
+      }
+
+      result.response = response;
+      return result;
+    });
+
+  // A modern request needs no session, even with requireSessionId=true.
+  const std::string body = makeModernRequestBody(101, "ping");
+  const mcp_http::ServerResponse response = server.handleRequest(makeModernRequest(body, std::string_view(mcp::sdk::kProtocolVersion20260728), std::nullopt, "ping"));
+
+  REQUIRE(response.statusCode == 200);
+  REQUIRE_FALSE(mcp_http::getHeader(response.headers, mcp_http::kHeaderMcpSessionId).has_value());
+
+  const mcp::jsonrpc::Message responseMessage = mcp::jsonrpc::parseMessage(response.body);
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(responseMessage));
+  REQUIRE(std::get<mcp::jsonrpc::SuccessResponse>(responseMessage).id == mcp::jsonrpc::RequestId {std::int64_t {101}});
+
+  // Per-request metadata is parsed into the RequestContext for the stateless handler.
+  REQUIRE(seenContext.has_value());
+  REQUIRE(seenContext->protocolVersion == mcp::sdk::kProtocolVersion20260728);
+  REQUIRE_FALSE(seenContext->sessionId.has_value());
+  REQUIRE(seenContext->clientCapabilities.has_value());
+
+  // Legacy initialize on the same server still issues a session.
+  const mcp_http::ServerResponse initResponse = server.handleRequest(makeHeaderedRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeLegacyInitializeBody(102)));
+  REQUIRE(initResponse.statusCode == 200);
+  REQUIRE(mcp_http::getHeader(initResponse.headers, mcp_http::kHeaderMcpSessionId).has_value());
+}
+
+TEST_CASE("HTTP server ignores MCP-Session-Id on modern requests", "[transport][http][server][stateless]")
+{
+  mcp_http::StreamableHttpServerOptions options;
+  options.http.requireSessionId = true;
+
+  mcp_http::StreamableHttpServer server(options);
+  server.setRequestHandler(
+    [](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Request &request) -> mcp_http::StreamableRequestResult
+    {
+      mcp_http::StreamableRequestResult result;
+      mcp::jsonrpc::SuccessResponse response;
+      response.id = request.id;
+      response.result = mcp::jsonrpc::JsonValue::object();
+      response.result["ok"] = true;
+      result.response = response;
+      return result;
+    });
+
+  // A modern request carrying a session id must succeed (the header is
+  // ignored per the stateless revision) and must not echo or mint one.
+  const std::string body = makeModernRequestBody(103, "ping");
+  const mcp_http::ServerResponse response = server.handleRequest(makeModernRequest(body, std::string_view(mcp::sdk::kProtocolVersion20260728), "some-session", "ping"));
+
+  REQUIRE(response.statusCode == 200);
+  REQUIRE_FALSE(mcp_http::getHeader(response.headers, mcp_http::kHeaderMcpSessionId).has_value());
+}
+
+TEST_CASE("HTTP server rejects unsupported modern version with -32022", "[transport][http][server][stateless]")
+{
+  mcp_http::StreamableHttpServer server;
+
+  const std::string body = makeModernRequestBody(104, "ping", "2027-01-01");
+  const mcp_http::ServerResponse response = server.handleRequest(makeModernRequest(body, "2027-01-01", std::nullopt, "ping"));
+
+  const mcp::jsonrpc::ErrorResponse errorResponse = requireErrorResponse(response);
+  REQUIRE(errorResponse.error.code == static_cast<std::int32_t>(mcp::JsonRpcErrorCode::kUnsupportedProtocolVersion));
+  REQUIRE(errorResponse.id == mcp::jsonrpc::RequestId {std::int64_t {104}});
+  REQUIRE(errorResponse.error.data.has_value());
+  REQUIRE((*errorResponse.error.data)["requested"].as<std::string>() == "2027-01-01");
+
+  // The supported list is a JSON array; membership requires element iteration.
+  bool foundModern = false;
+  for (const auto &supportedVersion : (*errorResponse.error.data)["supported"].array_range())
+  {
+    if (supportedVersion.as<std::string>() == mcp::sdk::kProtocolVersion20260728)
+    {
+      foundModern = true;
+      break;
+    }
+  }
+
+  REQUIRE(foundModern);
+}
+
+TEST_CASE("HTTP server rejects modern header/body version mismatches with -32020", "[transport][http][server][stateless]")
+{
+  mcp_http::StreamableHttpServer server;
+
+  SECTION("Header and body versions differ")
+  {
+    const std::string body = makeModernRequestBody(105, "ping", "2025-11-25");
+    const mcp_http::ServerResponse response = server.handleRequest(makeModernRequest(body, std::string_view(mcp::sdk::kProtocolVersion20260728), std::nullopt, "ping"));
+
+    const mcp::jsonrpc::ErrorResponse errorResponse = requireErrorResponse(response);
+    REQUIRE(errorResponse.error.code == static_cast<std::int32_t>(mcp::JsonRpcErrorCode::kHeaderMismatch));
+    REQUIRE(errorResponse.id == mcp::jsonrpc::RequestId {std::int64_t {105}});
+  }
+
+  SECTION("Body carries no _meta protocolVersion")
+  {
+    const std::string body = makeModernRequestBody(106, "ping", mcp::sdk::kProtocolVersion20260728, true, false);
+    const mcp_http::ServerResponse response = server.handleRequest(makeModernRequest(body, std::string_view(mcp::sdk::kProtocolVersion20260728), std::nullopt, "ping"));
+
+    const mcp::jsonrpc::ErrorResponse errorResponse = requireErrorResponse(response);
+    REQUIRE(errorResponse.error.code == static_cast<std::int32_t>(mcp::JsonRpcErrorCode::kHeaderMismatch));
+  }
+
+  SECTION("Missing MCP-Protocol-Version header with modern body")
+  {
+    const std::string body = makeModernRequestBody(107, "ping");
+    const mcp_http::ServerResponse response = server.handleRequest(makeModernRequest(body, std::nullopt, std::nullopt, "ping"));
+
+    const mcp::jsonrpc::ErrorResponse errorResponse = requireErrorResponse(response);
+    REQUIRE(errorResponse.error.code == static_cast<std::int32_t>(mcp::JsonRpcErrorCode::kHeaderMismatch));
+    REQUIRE(errorResponse.error.message.find("MCP-Protocol-Version") != std::string::npos);
+  }
+}
+
+TEST_CASE("HTTP server rejects missing Mcp-Method header on modern requests with -32020", "[transport][http][server][stateless]")
+{
+  mcp_http::StreamableHttpServer server;
+
+  const std::string body = makeModernRequestBody(108, "ping");
+  const mcp_http::ServerResponse response = server.handleRequest(makeModernRequest(body, std::string_view(mcp::sdk::kProtocolVersion20260728), std::nullopt, std::nullopt));
+
+  const mcp::jsonrpc::ErrorResponse errorResponse = requireErrorResponse(response);
+  REQUIRE(errorResponse.error.code == static_cast<std::int32_t>(mcp::JsonRpcErrorCode::kHeaderMismatch));
+  REQUIRE(errorResponse.error.message.find("Mcp-Method") != std::string::npos);
+}
+
+TEST_CASE("HTTP server rejects modern initialize requests", "[transport][http][server][stateless]")
+{
+  mcp_http::StreamableHttpServer server;
+
+  // Schema-valid initialize (legacy params) that declares a stateless
+  // revision: the transport must reject it as an unknown modern method rather
+  // than letting the legacy session flow run on the modern path.
+  const std::string body = makeModernInitializeBody(109);
+  const mcp_http::ServerResponse response = server.handleRequest(makeModernRequest(body, std::string_view(mcp::sdk::kProtocolVersion20260728), std::nullopt, "initialize"));
+
+  const mcp::jsonrpc::ErrorResponse errorResponse = requireErrorResponse(response, mcp_http::detail::kHttpStatusNotFound);
+  REQUIRE(errorResponse.error.code == static_cast<std::int32_t>(mcp::JsonRpcErrorCode::kMethodNotFound));
+  REQUIRE(errorResponse.id == mcp::jsonrpc::RequestId {std::int64_t {109}});
+}
+
+TEST_CASE("HTTP server rejects modern GET and DELETE with 405", "[transport][http][server][stateless]")
+{
+  mcp_http::StreamableHttpServerOptions options;
+  options.http.requireSessionId = true;
+  options.allowDeleteSession = true;
+
+  mcp_http::StreamableHttpServer server(options);
+  server.upsertSession("legacy-session", mcp_http::SessionLookupState::kActive, std::string(mcp::sdk::kProtocolVersion20251125));
+
+  // Legacy GET stream still works (session-carried, pre-2026-07-28 shape).
+  const mcp_http::ServerResponse legacyGet = server.handleRequest(makeHeaderedRequest(mcp_http::ServerRequestMethod::kGet, "/mcp", std::nullopt, "legacy-session"));
+  REQUIRE(legacyGet.statusCode == 200);
+  REQUIRE(legacyGet.sse.has_value());
+
+  // Modern-versioned GET is rejected: the stateless revision removed the
+  // stream. Dispatch is by the carried revision, so a legacy session artifact
+  // does not change the outcome.
+  mcp_http::ServerRequest modernGet = makeHeaderedRequest(mcp_http::ServerRequestMethod::kGet, "/mcp");
+  mcp_http::setHeader(modernGet.headers, mcp_http::kHeaderMcpProtocolVersion, std::string(mcp::sdk::kProtocolVersion20260728));
+  REQUIRE(server.handleRequest(modernGet).statusCode == 405);
+
+  mcp_http::ServerRequest modernGetWithSession = makeHeaderedRequest(mcp_http::ServerRequestMethod::kGet, "/mcp", std::nullopt, "legacy-session");
+  mcp_http::setHeader(modernGetWithSession.headers, mcp_http::kHeaderMcpProtocolVersion, std::string(mcp::sdk::kProtocolVersion20260728));
+  REQUIRE(server.handleRequest(modernGetWithSession).statusCode == 405);
+
+  // Legacy DELETE still terminates the session.
+  const mcp_http::ServerResponse legacyDelete = server.handleRequest(makeHeaderedRequest(mcp_http::ServerRequestMethod::kDelete, "/mcp", std::nullopt, "legacy-session"));
+  REQUIRE(legacyDelete.statusCode == 204);
+
+  // Modern-versioned DELETE is rejected: there is no session to terminate.
+  server.upsertSession("legacy-session", mcp_http::SessionLookupState::kActive, std::string(mcp::sdk::kProtocolVersion20251125));
+  mcp_http::ServerRequest modernDelete = makeHeaderedRequest(mcp_http::ServerRequestMethod::kDelete, "/mcp");
+  mcp_http::setHeader(modernDelete.headers, mcp_http::kHeaderMcpProtocolVersion, std::string(mcp::sdk::kProtocolVersion20260728));
+  REQUIRE(server.handleRequest(modernDelete).statusCode == 405);
+
+  mcp_http::ServerRequest modernDeleteWithSession = makeHeaderedRequest(mcp_http::ServerRequestMethod::kDelete, "/mcp", std::nullopt, "legacy-session");
+  mcp_http::setHeader(modernDeleteWithSession.headers, mcp_http::kHeaderMcpProtocolVersion, std::string(mcp::sdk::kProtocolVersion20260728));
+  REQUIRE(server.handleRequest(modernDeleteWithSession).statusCode == 405);
+}
+
+TEST_CASE("HTTP server modern SSE streams carry no event ids and stay addressable", "[transport][http][server][stateless]")
+{
+  mcp_http::StreamableHttpServer server;
+  server.setRequestHandler(
+    [](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Request &request) -> mcp_http::StreamableRequestResult
+    {
+      mcp_http::StreamableRequestResult result;
+      result.useSse = true;
+      result.streamId = "subscription-1";
+
+      // Acknowledgment notification; no final response keeps the stream open.
+      mcp::jsonrpc::Notification ack;
+      ack.method = "notifications/subscriptions/acknowledged";
+      result.preResponseMessages.push_back(mcp::jsonrpc::Message {ack});
+      return result;
+    });
+
+  const std::string body = makeModernRequestBody(110, "subscriptions/listen");
+  const mcp_http::ServerResponse opened = server.handleRequest(makeModernRequest(body, std::string_view(mcp::sdk::kProtocolVersion20260728), std::nullopt, "subscriptions/listen"));
+
+  REQUIRE(opened.statusCode == 200);
+  REQUIRE(opened.sse.has_value());
+  REQUIRE_FALSE(opened.sse->terminateStream);
+  // No priming event and no event ids on the stateless stream.
+  REQUIRE(opened.sse->events.size() == 1);
+  REQUIRE_FALSE(opened.sse->events.front().id.has_value());
+  REQUIRE(opened.body.find("id:") == std::string::npos);
+
+  // A second listen with the same stream id conflicts.
+  const mcp_http::ServerResponse duplicate =
+    server.handleRequest(makeModernRequest(body, std::string_view(mcp::sdk::kProtocolVersion20260728), std::nullopt, "subscriptions/listen"));
+  REQUIRE(duplicate.statusCode == 409);
+
+  // Server-initiated change notification is pushed to the exact stream.
+  mcp::jsonrpc::Notification change;
+  change.method = "notifications/tools/list_changed";
+  REQUIRE(server.enqueueServerMessageToStream("subscription-1", mcp::jsonrpc::Message {change}));
+
+  // Unknown streams cannot be addressed.
+  mcp::jsonrpc::Notification stray;
+  stray.method = "notifications/tools/list_changed";
+  REQUIRE_FALSE(server.enqueueServerMessageToStream("no-such-stream", mcp::jsonrpc::Message {stray}));
+
+  // A response message terminates the stream; further pushes fail.
+  mcp::jsonrpc::SuccessResponse closeResponse;
+  closeResponse.id = std::int64_t {110};
+  closeResponse.result = mcp::jsonrpc::JsonValue::object();
+  REQUIRE(server.enqueueServerMessageToStream("subscription-1", mcp::jsonrpc::Message {closeResponse}));
+  REQUIRE_FALSE(server.enqueueServerMessageToStream("subscription-1", mcp::jsonrpc::Message {change}));
+}
+
+TEST_CASE("HTTP server modern SSE stream terminates after final response without ids", "[transport][http][server][stateless]")
+{
+  mcp_http::StreamableHttpServer server;
+  server.setRequestHandler(
+    [](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Request &request) -> mcp_http::StreamableRequestResult
+    {
+      mcp_http::StreamableRequestResult result;
+      result.useSse = true;
+
+      mcp::jsonrpc::Notification progress;
+      progress.method = "notifications/progress";
+      result.preResponseMessages.push_back(mcp::jsonrpc::Message {progress});
+
+      mcp::jsonrpc::SuccessResponse response;
+      response.id = request.id;
+      response.result = mcp::jsonrpc::JsonValue::object();
+      response.result["done"] = true;
+      result.response = response;
+      return result;
+    });
+
+  const std::string body = makeModernRequestBody(111, "longRunning");
+  const mcp_http::ServerResponse response = server.handleRequest(makeModernRequest(body, std::string_view(mcp::sdk::kProtocolVersion20260728), std::nullopt, "longRunning"));
+
+  REQUIRE(response.statusCode == 200);
+  REQUIRE(response.sse.has_value());
+  REQUIRE(response.sse->terminateStream);
+  // No priming event: exactly the pre-response and the final response.
+  REQUIRE(response.sse->events.size() == 2);
+  for (const mcp::http::sse::Event &event : response.sse->events)
+  {
+    REQUIRE_FALSE(event.id.has_value());
+  }
+
+  REQUIRE(response.body.find("id:") == std::string::npos);
+  REQUIRE(response.body.find("retry:") == std::string::npos);
+}
+
+TEST_CASE("HTTP server invokes stream-opened hook under lock after ack is queued", "[transport][http][server][stateless]")
+{
+  mcp_http::StreamableHttpServer server;
+
+  std::vector<std::string> openedStreamIds;
+  server.setStreamOpenedHandler([&openedStreamIds](const std::string &streamId) -> void { openedStreamIds.push_back(streamId); });
+
+  server.setRequestHandler(
+    [](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Request &) -> mcp_http::StreamableRequestResult
+    {
+      mcp_http::StreamableRequestResult result;
+      result.useSse = true;
+      result.streamId = "subscription-2";
+
+      mcp::jsonrpc::Notification ack;
+      ack.method = "notifications/subscriptions/acknowledged";
+      result.preResponseMessages.push_back(mcp::jsonrpc::Message {ack});
+      return result;
+    });
+
+  const std::string listenBody = makeModernRequestBody(112, "subscriptions/listen");
+  const mcp_http::ServerResponse opened =
+    server.handleRequest(makeModernRequest(listenBody, std::string_view(mcp::sdk::kProtocolVersion20260728), std::nullopt, "subscriptions/listen"));
+
+  REQUIRE(opened.statusCode == 200);
+  REQUIRE(opened.sse.has_value());
+
+  // The hook fired exactly once with the handler-chosen stream id, and the
+  // stream is immediately addressable (created + ack queued before the hook).
+  REQUIRE(openedStreamIds == std::vector<std::string> {"subscription-2"});
+  mcp::jsonrpc::Notification change;
+  change.method = "notifications/tools/list_changed";
+  REQUIRE(server.enqueueServerMessageToStream("subscription-2", mcp::jsonrpc::Message {change}));
+
+  // A request without a handler-chosen stream id does not trigger the hook.
+  server.setRequestHandler(
+    [](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Request &request) -> mcp_http::StreamableRequestResult
+    {
+      mcp_http::StreamableRequestResult result;
+      result.useSse = true;
+
+      mcp::jsonrpc::SuccessResponse response;
+      response.id = request.id;
+      response.result = mcp::jsonrpc::JsonValue::object();
+      response.result["done"] = true;
+      result.response = response;
+      return result;
+    });
+
+  const std::string plainBody = makeModernRequestBody(113, "longRunning");
+  const mcp_http::ServerResponse plain = server.handleRequest(makeModernRequest(plainBody, std::string_view(mcp::sdk::kProtocolVersion20260728), std::nullopt, "longRunning"));
+  REQUIRE(plain.statusCode == 200);
+  REQUIRE(openedStreamIds.size() == 1);
+}
+
+TEST_CASE("HTTP server maps modern handler error codes to HTTP status", "[transport][http][server][stateless]")
+{
+  mcp_http::StreamableHttpServer server;
+  server.setRequestHandler(
+    [](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Request &request) -> mcp_http::StreamableRequestResult
+    {
+      mcp_http::StreamableRequestResult result;
+
+      const std::int64_t id = std::get<std::int64_t>(request.id);
+      if (id == 205)
+      {
+        mcp::jsonrpc::SuccessResponse response;
+        response.id = request.id;
+        response.result = mcp::jsonrpc::JsonValue::object();
+        response.result["ok"] = true;
+        result.response = response;
+        return result;
+      }
+
+      mcp::JsonRpcError error;
+      error.message = "mapped";
+      switch (id)
+      {
+        case 200:
+          error.code = static_cast<std::int32_t>(mcp::JsonRpcErrorCode::kMethodNotFound);
+          break;
+        case 201:
+          error.code = static_cast<std::int32_t>(mcp::JsonRpcErrorCode::kInvalidParams);
+          break;
+        case 202:
+          error.code = static_cast<std::int32_t>(mcp::JsonRpcErrorCode::kMissingRequiredClientCapability);
+          break;
+        case 203:
+          error.code = static_cast<std::int32_t>(mcp::JsonRpcErrorCode::kUnsupportedProtocolVersion);
+          break;
+        default:
+          error.code = static_cast<std::int32_t>(mcp::JsonRpcErrorCode::kInternalError);
+          break;
+      }
+
+      result.response = mcp::jsonrpc::makeErrorResponse(error, request.id);
+      return result;
+    });
+
+  auto modernPost = [&server](std::int64_t id) -> mcp_http::ServerResponse
+  { return server.handleRequest(makeModernRequest(makeModernRequestBody(id, "someMethod"), std::string_view(mcp::sdk::kProtocolVersion20260728), std::nullopt, "someMethod")); };
+
+  SECTION("MethodNotFound maps to 404")
+  {
+    const mcp_http::ServerResponse response = modernPost(200);
+    const mcp::jsonrpc::ErrorResponse errorResponse = requireErrorResponse(response, mcp_http::detail::kHttpStatusNotFound);
+    REQUIRE(errorResponse.error.code == static_cast<std::int32_t>(mcp::JsonRpcErrorCode::kMethodNotFound));
+    REQUIRE(errorResponse.id == mcp::jsonrpc::RequestId {std::int64_t {200}});
+  }
+
+  SECTION("InvalidParams maps to 400")
+  {
+    const mcp_http::ServerResponse response = modernPost(201);
+    REQUIRE(response.statusCode == 400);
+    const mcp::jsonrpc::ErrorResponse errorResponse = requireErrorResponse(response);
+    REQUIRE(errorResponse.error.code == static_cast<std::int32_t>(mcp::JsonRpcErrorCode::kInvalidParams));
+  }
+
+  SECTION("MissingRequiredClientCapability maps to 400")
+  {
+    const mcp_http::ServerResponse response = modernPost(202);
+    REQUIRE(response.statusCode == 400);
+    const mcp::jsonrpc::ErrorResponse errorResponse = requireErrorResponse(response);
+    REQUIRE(errorResponse.error.code == static_cast<std::int32_t>(mcp::JsonRpcErrorCode::kMissingRequiredClientCapability));
+  }
+
+  SECTION("UnsupportedProtocolVersion from handler maps to 400")
+  {
+    const mcp_http::ServerResponse response = modernPost(203);
+    REQUIRE(response.statusCode == 400);
+    const mcp::jsonrpc::ErrorResponse errorResponse = requireErrorResponse(response);
+    REQUIRE(errorResponse.error.code == static_cast<std::int32_t>(mcp::JsonRpcErrorCode::kUnsupportedProtocolVersion));
+  }
+
+  SECTION("InternalError maps to 500")
+  {
+    const mcp_http::ServerResponse response = modernPost(204);
+    REQUIRE(response.statusCode == 500);
+    const mcp::jsonrpc::Message message = mcp::jsonrpc::parseMessage(response.body);
+    REQUIRE(std::holds_alternative<mcp::jsonrpc::ErrorResponse>(message));
+    REQUIRE(std::get<mcp::jsonrpc::ErrorResponse>(message).error.code == static_cast<std::int32_t>(mcp::JsonRpcErrorCode::kInternalError));
+  }
+
+  SECTION("Success stays 200")
+  {
+    const mcp_http::ServerResponse response = modernPost(205);
+    REQUIRE(response.statusCode == 200);
+    REQUIRE_FALSE(mcp_http::getHeader(response.headers, mcp_http::kHeaderMcpSessionId).has_value());
+    const mcp::jsonrpc::Message message = mcp::jsonrpc::parseMessage(response.body);
+    REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(message));
+  }
 }
 
 // NOLINTEND(llvm-prefer-static-over-anonymous-namespace, readability-function-cognitive-complexity, cppcoreguidelines-avoid-magic-numbers,

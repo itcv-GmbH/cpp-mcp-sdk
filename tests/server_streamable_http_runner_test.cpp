@@ -1,7 +1,9 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <future>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -13,6 +15,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <mcp/http/all.hpp>
 #include <mcp/jsonrpc/all.hpp>
+#include <mcp/sdk/meta.hpp>
 #include <mcp/sdk/version.hpp>
 #include <mcp/server.hpp>
 #include <mcp/server/all.hpp>
@@ -42,6 +45,40 @@ static auto makeInitializedNotificationJson() -> std::string
 static auto makeServerNotificationJson() -> std::string
 {
   return R"({"jsonrpc":"2.0","method":"test/notification","params":{}})";
+}
+
+// Helper to create a stateless ("modern") request body carrying `_meta` with
+// the io.modelcontextprotocol/* protocol fields.
+static auto makeModernRequestBodyJson(std::int64_t id, std::string method) -> std::string
+{
+  mcp::jsonrpc::JsonValue params = mcp::jsonrpc::JsonValue::object();
+  mcp::jsonrpc::JsonValue meta = mcp::jsonrpc::JsonValue::object();
+  meta[std::string(mcp::sdk::kMetaProtocolVersionKey)] = std::string(mcp::sdk::kProtocolVersion20260728);
+  meta[std::string(mcp::sdk::kMetaClientCapabilitiesKey)] = mcp::jsonrpc::JsonValue::object();
+  params["_meta"] = std::move(meta);
+
+  mcp::jsonrpc::Request request;
+  request.id = id;
+  request.method = std::move(method);
+  request.params = std::move(params);
+  return mcp::jsonrpc::serializeMessage(mcp::jsonrpc::Message {request});
+}
+
+static auto makeModernToolCallBodyJson(std::int64_t id, std::string toolName, mcp::jsonrpc::JsonValue arguments) -> std::string
+{
+  mcp::jsonrpc::JsonValue params = mcp::jsonrpc::JsonValue::object();
+  mcp::jsonrpc::JsonValue meta = mcp::jsonrpc::JsonValue::object();
+  meta[std::string(mcp::sdk::kMetaProtocolVersionKey)] = std::string(mcp::sdk::kProtocolVersion20260728);
+  meta[std::string(mcp::sdk::kMetaClientCapabilitiesKey)] = mcp::jsonrpc::JsonValue::object();
+  params["_meta"] = std::move(meta);
+  params["name"] = std::move(toolName);
+  params["arguments"] = std::move(arguments);
+
+  mcp::jsonrpc::Request request;
+  request.id = id;
+  request.method = "tools/call";
+  request.params = std::move(params);
+  return mcp::jsonrpc::serializeMessage(mcp::jsonrpc::Message {request});
 }
 
 // Helper to make HTTP request with optional session ID
@@ -83,6 +120,16 @@ static auto makeRequest(mcp_http::ServerRequestMethod method,
     mcp_http::setHeader(request.headers, mcp_http::kHeaderMcpProtocolVersion, std::string(*protocolVersion));
   }
 
+  if (protocolVersion.has_value() && body.has_value())
+  {
+    const mcp::jsonrpc::Message message = mcp::jsonrpc::parseMessage(*body);
+    const std::optional<std::string_view> requestMethod = mcp::transport::http::requestMethodOf(message);
+    if (requestMethod.has_value())
+    {
+      mcp_http::setHeader(request.headers, mcp_http::kHeaderMcpMethod, std::string(*requestMethod));
+    }
+  }
+
   return request;
 }
 
@@ -112,6 +159,65 @@ static auto createMinimalServer() -> std::shared_ptr<mcp::server::Server>
                        });
 
   return server;
+}
+
+static auto createHeaderAnnotatedServer() -> std::shared_ptr<mcp::server::Server>
+{
+  mcp::server::ServerConfiguration configuration;
+  configuration.capabilities =
+    mcp::lifecycle::session::ServerCapabilities(std::nullopt, std::nullopt, std::nullopt, std::nullopt, mcp::lifecycle::session::ToolsCapability {}, std::nullopt, std::nullopt);
+  auto server = mcp::server::Server::create(std::move(configuration));
+
+  mcp::server::ToolDefinition toolDef;
+  toolDef.name = "echo-region";
+  toolDef.inputSchema = mcp::jsonrpc::JsonValue::object();
+  toolDef.inputSchema["type"] = "object";
+  toolDef.inputSchema["properties"] = mcp::jsonrpc::JsonValue::object();
+  toolDef.inputSchema["properties"]["region"] = mcp::jsonrpc::JsonValue::object();
+  toolDef.inputSchema["properties"]["region"]["type"] = "string";
+  toolDef.inputSchema["properties"]["region"]["x-mcp-header"] = "Region";
+
+  server->registerTool(std::move(toolDef),
+                       [](const mcp::server::ToolCallContext &) -> mcp::server::CallToolResult
+                       {
+                         mcp::server::CallToolResult result;
+                         result.content = mcp::jsonrpc::JsonValue::array();
+                         return result;
+                       });
+  return server;
+}
+
+// Server advertising tools.listChanged so modern subscriptions/listen honors
+// toolsListChanged (needed for subscription fan-out tests).
+static auto createListChangedServer() -> std::shared_ptr<mcp::server::Server>
+{
+  mcp::lifecycle::session::ToolsCapability toolsCapability;
+  toolsCapability.listChanged = true;
+  mcp::lifecycle::session::ServerCapabilities capabilities(std::nullopt, std::nullopt, std::nullopt, std::nullopt, toolsCapability, std::nullopt, std::nullopt);
+
+  mcp::server::ServerConfiguration config;
+  config.capabilities = capabilities;
+  return mcp::server::Server::create(std::move(config));
+}
+
+// Modern (2026-07-28) subscriptions/listen request body opting into
+// notifications/tools/list_changed.
+static auto makeModernListenRequestBodyJson(std::int64_t id) -> std::string
+{
+  mcp::jsonrpc::JsonValue params = mcp::jsonrpc::JsonValue::object();
+  mcp::jsonrpc::JsonValue meta = mcp::jsonrpc::JsonValue::object();
+  meta[std::string(mcp::sdk::kMetaProtocolVersionKey)] = std::string(mcp::sdk::kProtocolVersion20260728);
+  meta[std::string(mcp::sdk::kMetaClientCapabilitiesKey)] = mcp::jsonrpc::JsonValue::object();
+  params["_meta"] = std::move(meta);
+  mcp::jsonrpc::JsonValue notifications = mcp::jsonrpc::JsonValue::object();
+  notifications["toolsListChanged"] = true;
+  params["notifications"] = std::move(notifications);
+
+  mcp::jsonrpc::Request request;
+  request.id = id;
+  request.method = std::string(mcp::server::kSubscriptionsListenMethod);
+  request.params = std::move(params);
+  return mcp::jsonrpc::serializeMessage(mcp::jsonrpc::Message {request});
 }
 
 }  // namespace
@@ -332,7 +438,7 @@ TEST_CASE("StreamableHttpServerRunner routes outbound notifications via SSE", "[
 
   // Step 2 & 3: Open SSE stream for session A via GET with Accept, MCP-Session-Id, and MCP-Protocol-Version
   mcp_http::ServerResponse sseResponse = client.execute(
-    makeRequest(mcp_http::ServerRequestMethod::kGet, "/mcp", std::nullopt, *sessionIdA, "text/event-stream", std::nullopt, std::string(mcp::kLatestProtocolVersion)));
+    makeRequest(mcp_http::ServerRequestMethod::kGet, "/mcp", std::nullopt, *sessionIdA, "text/event-stream", std::nullopt, std::string(mcp::sdk::kProtocolVersion20251125)));
 
   REQUIRE(sseResponse.statusCode == 200);
 
@@ -376,9 +482,12 @@ TEST_CASE("StreamableHttpServerRunner routes outbound notifications via SSE", "[
 
   serverA->sendNotification(context, testNotification);
 
-  // Step 6: Poll the SSE stream using Last-Event-ID
+  // Step 6: Poll the SSE stream using Last-Event-ID. The poll is a legacy
+  // GET/resume flow; its MCP-Protocol-Version header must stay pinned to a
+  // legacy revision (kLatestProtocolVersion now tracks the stateless
+  // 2026-07-28 revision, which has no GET stream).
   mcp_http::ServerResponse polledResponse = client.execute(
-    makeRequest(mcp_http::ServerRequestMethod::kGet, "/mcp", std::nullopt, *sessionIdA, "text/event-stream", *lastEventId, std::string(mcp::kLatestProtocolVersion)));
+    makeRequest(mcp_http::ServerRequestMethod::kGet, "/mcp", std::nullopt, *sessionIdA, "text/event-stream", *lastEventId, std::string(mcp::sdk::kProtocolVersion20251125)));
 
   REQUIRE(polledResponse.statusCode == 200);
 
@@ -965,6 +1074,298 @@ TEST_CASE("StreamableHttpServerRunner cleans transport state on idle eviction", 
   // Verify transport state is also cleaned: GET with old sessionId should be 404
   mcp_http::ServerResponse getAfterEviction = client.execute(makeRequest(mcp_http::ServerRequestMethod::kGet, "/mcp", std::nullopt, *sessionId, "text/event-stream", *lastEventId));
   REQUIRE(getAfterEviction.statusCode == 404);
+
+  runner.stop();
+}
+
+TEST_CASE("StreamableHttpServerRunner serves stateless modern requests from one shared Server instance", "[server][streamable_http_runner][stateless]")
+{
+  // Track factory invocations
+  std::atomic<int> factoryCount {0};
+
+  auto countingFactory = [&factoryCount]() -> std::shared_ptr<mcp::server::Server>
+  {
+    factoryCount++;
+    return createMinimalServer();
+  };
+
+  mcp::server::StreamableHttpServerRunnerOptions options;
+  options.transportOptions.http.endpoint.bindAddress = "127.0.0.1";
+  options.transportOptions.http.endpoint.path = "/mcp";
+  options.transportOptions.http.requireSessionId = true;
+
+  mcp::server::StreamableHttpServerRunner runner(std::move(countingFactory), std::move(options));
+  runner.start();
+
+  const std::string baseUrl = "http://127.0.0.1:" + std::to_string(runner.localPort()) + "/mcp";
+
+  mcp_transport::http::HttpClientOptions clientOptions;
+  clientOptions.endpointUrl = baseUrl;
+  mcp_transport::http::HttpClientRuntime client(std::move(clientOptions));
+
+  // Multiple modern requests: no session required (requireSessionId is on),
+  // no session issued, and exactly ONE shared server instance is created.
+  for (std::int64_t id = 1; id <= 5; ++id)
+  {
+    const mcp_http::ServerResponse response = client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost,
+                                                                         "/mcp",
+                                                                         makeModernRequestBodyJson(id, "ping"),
+                                                                         std::nullopt,
+                                                                         std::nullopt,
+                                                                         std::nullopt,
+                                                                         std::string_view(mcp::sdk::kProtocolVersion20260728)));
+
+    REQUIRE((response.statusCode == 200 || response.statusCode == 404));
+
+    REQUIRE_FALSE(mcp_http::getHeader(response.headers, mcp_http::kHeaderMcpSessionId).has_value());
+
+    const mcp::jsonrpc::Message responseMessage = mcp::jsonrpc::parseMessage(response.body);
+    if (std::holds_alternative<mcp::jsonrpc::ErrorResponse>(responseMessage))
+    {
+      // Modern status mapping: unknown methods answer -32601 with HTTP 404.
+      REQUIRE(response.statusCode == 404);
+      REQUIRE(std::get<mcp::jsonrpc::ErrorResponse>(responseMessage).id == mcp::jsonrpc::RequestId {id});
+    }
+    else
+    {
+      REQUIRE(response.statusCode == 200);
+      REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(responseMessage));
+      REQUIRE(std::get<mcp::jsonrpc::SuccessResponse>(responseMessage).id == mcp::jsonrpc::RequestId {id});
+    }
+  }
+
+  REQUIRE(factoryCount == 1);
+
+  // Legacy initialize on the same runner still creates its own per-session
+  // server instance alongside the shared stateless one.
+  const mcp_http::ServerResponse initResponse = client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeInitializeRequestJson()));
+  REQUIRE(initResponse.statusCode == 200);
+  REQUIRE(mcp_http::getHeader(initResponse.headers, mcp_http::kHeaderMcpSessionId).has_value());
+  REQUIRE(factoryCount == 2);
+
+  runner.stop();
+}
+
+TEST_CASE("StreamableHttpServerRunner handles concurrent stateless requests on one shared instance", "[server][streamable_http_runner][stateless][concurrency]")
+{
+  // Track factory invocations
+  std::atomic<int> factoryCount {0};
+
+  auto countingFactory = [&factoryCount]() -> std::shared_ptr<mcp::server::Server>
+  {
+    factoryCount++;
+    return createMinimalServer();
+  };
+
+  mcp::server::StreamableHttpServerRunnerOptions options;
+  options.transportOptions.http.endpoint.bindAddress = "127.0.0.1";
+  options.transportOptions.http.endpoint.path = "/mcp";
+  options.transportOptions.http.requireSessionId = true;
+
+  mcp::server::StreamableHttpServerRunner runner(std::move(countingFactory), std::move(options));
+  runner.start();
+
+  const std::string baseUrl = "http://127.0.0.1:" + std::to_string(runner.localPort()) + "/mcp";
+
+  constexpr int kThreadCount = 8;
+  constexpr int kRequestsPerThread = 5;
+
+  std::atomic<int> failures {0};
+  std::vector<std::thread> threads;
+  threads.reserve(kThreadCount);
+
+  for (int threadIndex = 0; threadIndex < kThreadCount; ++threadIndex)
+  {
+    threads.emplace_back(
+      [&failures, &baseUrl, threadIndex]()
+      {
+        mcp_transport::http::HttpClientOptions clientOptions;
+        clientOptions.endpointUrl = baseUrl;
+        mcp_transport::http::HttpClientRuntime client(std::move(clientOptions));
+
+        for (int requestIndex = 0; requestIndex < kRequestsPerThread; ++requestIndex)
+        {
+          const std::int64_t id = threadIndex * 100 + requestIndex;
+          const mcp_http::ServerResponse response = client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost,
+                                                                               "/mcp",
+                                                                               makeModernRequestBodyJson(id, "ping"),
+                                                                               std::nullopt,
+                                                                               std::nullopt,
+                                                                               std::nullopt,
+                                                                               std::string_view(mcp::sdk::kProtocolVersion20260728)));
+
+          // Modern status mapping: success -> 200; unknown method -> 404
+          // (the JSON-RPC body still echoes the request id).
+          if (response.statusCode != 200 && response.statusCode != 404)
+          {
+            failures++;
+            continue;
+          }
+
+          if (mcp_http::getHeader(response.headers, mcp_http::kHeaderMcpSessionId).has_value())
+          {
+            failures++;
+            continue;
+          }
+
+          const mcp::jsonrpc::Message responseMessage = mcp::jsonrpc::parseMessage(response.body);
+          if (std::holds_alternative<mcp::jsonrpc::ErrorResponse>(responseMessage))
+          {
+            if (std::get<mcp::jsonrpc::ErrorResponse>(responseMessage).id != mcp::jsonrpc::RequestId {id})
+            {
+              failures++;
+            }
+          }
+          else if (std::holds_alternative<mcp::jsonrpc::SuccessResponse>(responseMessage))
+          {
+            if (std::get<mcp::jsonrpc::SuccessResponse>(responseMessage).id != mcp::jsonrpc::RequestId {id})
+            {
+              failures++;
+            }
+          }
+          else
+          {
+            failures++;
+          }
+        }
+      });
+  }
+
+  for (std::thread &thread : threads)
+  {
+    thread.join();
+  }
+
+  // All concurrent stateless requests were served without failures and the
+  // runner constructed exactly one shared server instance.
+  REQUIRE(failures == 0);
+  REQUIRE(factoryCount == 1);
+
+  runner.stop();
+}
+
+TEST_CASE("StreamableHttpServerRunner activates listen subscriptions only after the ack is queued", "[server][streamable_http_runner][subscriptions][race]")
+{
+  // Regression test for the activation race: a fan-out between registry open
+  // and transport stream creation must never be misread as a client
+  // disconnect. The runner defers activation to the transport's
+  // stream-opened callback (fired under the transport lock after the ack is
+  // queued); the subscription must be active once the POST response returns
+  // and must survive concurrent app-side fan-out.
+  std::shared_ptr<mcp::server::Server> capturedServer;
+  std::mutex serverMutex;
+  auto factory = [&capturedServer, &serverMutex]() -> std::shared_ptr<mcp::server::Server>
+  {
+    auto server = createListChangedServer();
+    {
+      const std::scoped_lock lock(serverMutex);
+      capturedServer = server;
+    }
+    return server;
+  };
+
+  mcp::server::StreamableHttpServerRunnerOptions options;
+  options.transportOptions.http.endpoint.bindAddress = "127.0.0.1";
+  options.transportOptions.http.endpoint.path = "/mcp";
+  mcp::server::StreamableHttpServerRunner runner(std::move(factory), std::move(options));
+  runner.start();
+
+  const std::string baseUrl = "http://127.0.0.1:" + std::to_string(runner.localPort()) + "/mcp";
+  mcp_transport::http::HttpClientOptions clientOptions;
+  clientOptions.endpointUrl = baseUrl;
+  mcp_transport::http::HttpClientRuntime client(std::move(clientOptions));
+
+  constexpr int kIterations = 8;
+  for (int iteration = 1; iteration <= kIterations; ++iteration)
+  {
+    const std::int64_t requestId = iteration;
+
+    // Open the listen stream and race an app-side fan-out against stream
+    // creation.
+    std::future<mcp_http::ServerResponse> listenFuture = std::async(std::launch::async,
+                                                                    [&client, requestId]() -> mcp_http::ServerResponse
+                                                                    {
+                                                                      return client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost,
+                                                                                                        "/mcp",
+                                                                                                        makeModernListenRequestBodyJson(requestId),
+                                                                                                        std::nullopt,
+                                                                                                        std::nullopt,
+                                                                                                        std::nullopt,
+                                                                                                        std::string_view(mcp::sdk::kProtocolVersion20260728)));
+                                                                    });
+
+    // Wait for the server instance, then register a tool concurrently with
+    // the in-flight listen POST.
+    std::shared_ptr<mcp::server::Server> server;
+    for (int attempt = 0; attempt < 200 && !server; ++attempt)
+    {
+      std::this_thread::sleep_for(std::chrono::milliseconds {5});
+      const std::scoped_lock lock(serverMutex);
+      server = capturedServer;
+    }
+    REQUIRE(server != nullptr);
+
+    mcp::server::ToolDefinition toolDef;
+    toolDef.name = "race-tool-" + std::to_string(iteration);
+    toolDef.description = "races listen stream creation";
+    toolDef.inputSchema = mcp::jsonrpc::JsonValue::object();
+    toolDef.inputSchema["type"] = "object";
+    toolDef.inputSchema["properties"] = mcp::jsonrpc::JsonValue::object();
+    server->registerTool(std::move(toolDef),
+                         [](const mcp::server::ToolCallContext &) -> mcp::server::CallToolResult
+                         {
+                           mcp::server::CallToolResult result;
+                           result.content = mcp::jsonrpc::JsonValue::array();
+                           return result;
+                         });
+
+    // The POST returns once the transport has created the stream and queued
+    // the ack — and the stream-opened callback must already have activated
+    // the registry entry. A racy pre-creation fan-out must NOT have cancelled
+    // it.
+    const mcp_http::ServerResponse response = listenFuture.get();
+    REQUIRE(response.statusCode == 200);
+
+    const std::shared_ptr<mcp::server::SubscriptionRegistry> registry = server->subscriptionRegistry();
+    REQUIRE(registry != nullptr);
+    REQUIRE(registry->isActive(requestId));
+  }
+
+  runner.stop();
+}
+
+TEST_CASE("StreamableHttpServerRunner validates Mcp-Param headers against tool schemas", "[server][streamable_http_runner][stateless][headers]")
+{
+  mcp::server::StreamableHttpServerRunnerOptions options;
+  options.transportOptions.http.endpoint.bindAddress = "127.0.0.1";
+  options.transportOptions.http.endpoint.path = "/mcp";
+  mcp::server::StreamableHttpServerRunner runner(createHeaderAnnotatedServer, std::move(options));
+  runner.start();
+
+  const std::string baseUrl = "http://127.0.0.1:" + std::to_string(runner.localPort()) + "/mcp";
+  mcp_transport::http::HttpClientOptions clientOptions;
+  clientOptions.endpointUrl = baseUrl;
+  mcp_transport::http::HttpClientRuntime client(std::move(clientOptions));
+
+  mcp::jsonrpc::JsonValue arguments = mcp::jsonrpc::JsonValue::object();
+  arguments["region"] = "us-west1";
+  const std::string body = makeModernToolCallBodyJson(1, "echo-region", std::move(arguments));
+
+  mcp_http::ServerRequest missingHeader =
+    makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", body, std::nullopt, std::nullopt, std::nullopt, std::string_view(mcp::sdk::kProtocolVersion20260728));
+  mcp_http::setHeader(missingHeader.headers, mcp_http::kHeaderMcpName, "echo-region");
+  const mcp_http::ServerResponse rejected = client.execute(missingHeader);
+  REQUIRE(rejected.statusCode == 400);
+  const mcp::jsonrpc::Message rejectedMessage = mcp::jsonrpc::parseMessage(rejected.body);
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::ErrorResponse>(rejectedMessage));
+  REQUIRE(std::get<mcp::jsonrpc::ErrorResponse>(rejectedMessage).error.code == static_cast<std::int32_t>(mcp::JsonRpcErrorCode::kHeaderMismatch));
+
+  mcp_http::ServerRequest validRequest = std::move(missingHeader);
+  mcp_http::setHeader(validRequest.headers, "Mcp-Param-Region", "us-west1");
+  const mcp_http::ServerResponse accepted = client.execute(validRequest);
+  REQUIRE(accepted.statusCode == 200);
+  const mcp::jsonrpc::Message acceptedMessage = mcp::jsonrpc::parseMessage(accepted.body);
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(acceptedMessage));
 
   runner.stop();
 }

@@ -274,3 +274,191 @@ jobs:
 
       - name: Run Integration Tests
         run: ctest --test-dir "build/ci-integration-ref-${{ matrix.os }}" -C Release -R integration_reference --output-on-failure
+
+  # Per-mode (legacy + stateless) library line-coverage gate: MCP_SDK_COVERAGE
+  # instrumentation (llvm-cov on macOS/AppleClang, lcov/gcov on Linux/GCC),
+  # >= MCP_SDK_COVERAGE_THRESHOLD (default 80) per protocol mode. A mode that
+  # selects no tests is a hard failure (never a vacuous pass). Artifacts are
+  # published even on gate failure for inspection.
+  coverage-gate:
+    name: Coverage Gate / ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x86_64
+            os: ubuntu-24.04
+            triplet: x64-linux
+          - target: macos-arm64
+            os: macos-14
+            triplet: arm64-osx
+
+    env:
+      VCPKG_ROOT: ${{ github.workspace }}/.vcpkg
+      VCPKG_INSTALLED_DIR: ${{ github.workspace }}/vcpkg_installed
+      BUILD_DIR: build/ci-coverage-${{ matrix.target }}
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install lcov (Linux/GCC backend)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y lcov
+
+      - name: Validate pinned vcpkg baseline
+        run: |
+          baseline=$(jq -r '."builtin-baseline"' vcpkg.json)
+          if [ -z "$baseline" ]; then echo "ERROR: vcpkg.json missing builtin-baseline" && exit 1; fi
+
+      - name: Restore vcpkg cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ env.VCPKG_ROOT }}/downloads
+            ${{ env.VCPKG_INSTALLED_DIR }}
+          key: vcpkg-${{ runner.os }}-${{ matrix.triplet }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json') }}
+          restore-keys: |
+            vcpkg-${{ runner.os }}-${{ matrix.triplet }}-
+
+      - name: Bootstrap pinned vcpkg
+        run: |
+          if [ ! -d "$VCPKG_ROOT/.git" ]; then
+            rm -rf "$VCPKG_ROOT"
+            git clone https://github.com/microsoft/vcpkg.git "$VCPKG_ROOT"
+          fi
+          git -C "$VCPKG_ROOT" checkout "$(jq -r '."builtin-baseline"' vcpkg.json)"
+          "$VCPKG_ROOT/bootstrap-vcpkg.sh" -disableMetrics
+
+      - name: Install dependencies (manifest mode)
+        run: |
+          "$VCPKG_ROOT/vcpkg" install --triplet "${{ matrix.triplet }}" --x-manifest-root "$GITHUB_WORKSPACE" --x-install-root "$VCPKG_INSTALLED_DIR"
+
+      - name: Configure (coverage)
+        run: |
+          cmake --preset vcpkg-unix-coverage \
+            -B "$BUILD_DIR" \
+            -D VCPKG_TARGET_TRIPLET="${{ matrix.triplet }}" \
+            -D VCPKG_INSTALLED_DIR="$VCPKG_INSTALLED_DIR" \
+            -D MCP_SDK_BUILD_TESTS=ON
+
+      - name: Build
+        run: cmake --build "$BUILD_DIR" --parallel
+
+      - name: Enforce per-mode coverage gate
+        run: cmake --build "$BUILD_DIR" --target mcp-sdk-coverage-gate
+
+      - name: Publish coverage artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-${{ matrix.target }}
+          path: |
+            ${{ env.BUILD_DIR }}/coverage-report/**
+          if-no-files-found: error
+
+  # Baseline capture for the per-mode coverage gate. Runs only on manual
+  # workflow_dispatch; to pin the pre-migration baseline, run it on the
+  # pre-migration commit, download the artifacts, and commit them under
+  # tools/coverage/baseline/ (see tools/coverage/README.md).
+  coverage-baseline:
+    name: Coverage Baseline / ${{ matrix.target }}
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x86_64
+            os: ubuntu-24.04
+            triplet: x64-linux
+          - target: macos-arm64
+            os: macos-14
+            triplet: arm64-osx
+
+    env:
+      VCPKG_ROOT: ${{ github.workspace }}/.vcpkg
+      VCPKG_INSTALLED_DIR: ${{ github.workspace }}/vcpkg_installed
+      BUILD_DIR: build/ci-coverage-baseline-${{ matrix.target }}
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install lcov (Linux/GCC backend)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y lcov
+
+      - name: Validate pinned vcpkg baseline
+        run: |
+          baseline=$(jq -r '."builtin-baseline"' vcpkg.json)
+          if [ -z "$baseline" ]; then echo "ERROR: vcpkg.json missing builtin-baseline" && exit 1; fi
+
+      - name: Restore vcpkg cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ env.VCPKG_ROOT }}/downloads
+            ${{ env.VCPKG_INSTALLED_DIR }}
+          key: vcpkg-${{ runner.os }}-${{ matrix.triplet }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json') }}
+          restore-keys: |
+            vcpkg-${{ runner.os }}-${{ matrix.triplet }}-
+
+      - name: Bootstrap pinned vcpkg
+        run: |
+          if [ ! -d "$VCPKG_ROOT/.git" ]; then
+            rm -rf "$VCPKG_ROOT"
+            git clone https://github.com/microsoft/vcpkg.git "$VCPKG_ROOT"
+          fi
+          git -C "$VCPKG_ROOT" checkout "$(jq -r '."builtin-baseline"' vcpkg.json)"
+          "$VCPKG_ROOT/bootstrap-vcpkg.sh" -disableMetrics
+
+      - name: Install dependencies (manifest mode)
+        run: |
+          "$VCPKG_ROOT/vcpkg" install --triplet "${{ matrix.triplet }}" --x-manifest-root "$GITHUB_WORKSPACE" --x-install-root "$VCPKG_INSTALLED_DIR"
+
+      - name: Configure (coverage)
+        run: |
+          cmake --preset vcpkg-unix-coverage \
+            -B "$BUILD_DIR" \
+            -D VCPKG_TARGET_TRIPLET="${{ matrix.triplet }}" \
+            -D VCPKG_INSTALLED_DIR="$VCPKG_INSTALLED_DIR" \
+            -D MCP_SDK_BUILD_TESTS=ON
+
+      - name: Build
+        run: cmake --build "$BUILD_DIR" --parallel
+
+      - name: Record per-mode baselines
+        run: |
+          python3 tools/coverage/mcp_coverage.py baseline \
+            --build-dir "$BUILD_DIR" \
+            --profiles tools/coverage/coverage_profiles.json
+
+      - name: Publish baseline artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-baseline-${{ matrix.target }}
+          path: |
+            tools/coverage/baseline/**
+          if-no-files-found: error

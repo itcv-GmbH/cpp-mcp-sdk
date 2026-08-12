@@ -106,7 +106,7 @@ TEST_CASE("Experimental capabilities are passed through during negotiation", "[c
     mcp::jsonrpc::SuccessResponse initializeResponse;
     initializeResponse.id = std::int64_t {11};
     initializeResponse.result = mcp::jsonrpc::JsonValue::object();
-    initializeResponse.result["protocolVersion"] = std::string(mcp::kLatestProtocolVersion);
+    initializeResponse.result["protocolVersion"] = std::string(mcp::sdk::kProtocolVersion20251125);
     initializeResponse.result["capabilities"] = mcp::jsonrpc::JsonValue::object();
     initializeResponse.result["capabilities"]["experimental"] = mcp::jsonrpc::JsonValue::object();
     initializeResponse.result["capabilities"]["experimental"]["x-bar"] = mcp::jsonrpc::JsonValue::object();

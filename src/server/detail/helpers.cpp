@@ -15,20 +15,16 @@
 
 #include "mcp/server/detail/helpers.hpp"
 
-#include <jsoncons_ext/jsonschema/common/validator.hpp>
-#include <jsoncons_ext/jsonschema/evaluation_options.hpp>
-#include <jsoncons_ext/jsonschema/json_schema.hpp>
-#include <jsoncons_ext/jsonschema/json_schema_factory.hpp>
-#include <jsoncons_ext/jsonschema/validation_message.hpp>
-
 #include "mcp/detail/base64url.hpp"
 #include "mcp/jsonrpc/error_factories.hpp"
+#include "mcp/jsonrpc/meta_keys.hpp"
 #include "mcp/jsonrpc/request_context.hpp"
 #include "mcp/jsonrpc/response.hpp"
 #include "mcp/jsonrpc/response_factories.hpp"
 #include "mcp/jsonrpc/success_response.hpp"
 #include "mcp/jsonrpc/types.hpp"
 #include "mcp/lifecycle/session/implementation.hpp"
+#include "mcp/mrtr/codec.hpp"
 #include "mcp/schema/validation_diagnostic.hpp"
 #include "mcp/schema/validator.hpp"
 #include "mcp/sdk/errors.hpp"
@@ -65,16 +61,14 @@ constexpr int kLogLevelWeightCritical = 5;
 constexpr int kLogLevelWeightAlert = 6;
 constexpr int kLogLevelWeightEmergency = 7;
 
-using JsonSchema = jsoncons::jsonschema::json_schema<jsonrpc::JsonValue>;
-using WalkResult = jsoncons::jsonschema::walk_result;
-
 struct SchemaValidationResult
 {
   bool valid = false;
   std::vector<schema::ValidationDiagnostic> diagnostics;
 };
 
-auto validateJsonInstanceAgainstSchema(const jsonrpc::JsonValue &schemaObject, const jsonrpc::JsonValue &instance) -> SchemaValidationResult;
+auto validateJsonInstanceAgainstSchema(const jsonrpc::JsonValue &schemaObject, const jsonrpc::JsonValue &instance, schema::ToolSchemaMode mode = schema::ToolSchemaMode::kLegacy)
+  -> SchemaValidationResult;
 
 constexpr std::array<std::pair<std::string_view, LogLevel>, 8> kLogLevelMappings {
   std::pair<std::string_view, LogLevel> {"debug", LogLevel::kDebug},
@@ -226,17 +220,53 @@ auto makeSchemaValidationErrorResult(std::string_view message, const std::vector
   return result;
 }
 
+auto filterInputRequestsByClientCapabilities(const mcp::mrtr::InputRequests &requests,
+                                             const std::optional<jsonrpc::JsonValue> &clientCapabilities,
+                                             mcp::mrtr::InputRequests &kept,
+                                             std::vector<std::string> &requiredCapabilities) -> void
+{
+  mcp::mrtr::ClientCapabilityKinds kinds;
+  mcp::mrtr::parseClientCapabilityKinds(clientCapabilities.value_or(jsonrpc::JsonValue::object()), kinds);
+
+  for (const auto &[key, value] : requests)
+  {
+    mcp::mrtr::InputRequestKind kind = mcp::mrtr::InputRequestKind::kOther;
+    std::string error;
+    bool supported = mcp::mrtr::classifyInputRequest(value, &kind, &error) && mcp::mrtr::supportsInputRequest(kind, kinds);
+    if (supported && kind == mcp::mrtr::InputRequestKind::kElicit)
+    {
+      mcp::mrtr::ElicitRequest elicit;
+      if (mcp::mrtr::parseElicitRequest(value, elicit, &error))
+      {
+        supported = mcp::mrtr::supportsElicitationMode(elicit.mode, kinds);
+      }
+    }
+
+    if (supported)
+    {
+      kept.emplace(key, value);
+    }
+    else
+    {
+      std::string capability = value.is_object() && value.contains("method") && value.at("method").is_string() ? value.at("method").as<std::string>() : "unknown";
+      requiredCapabilities.push_back(std::move(capability));
+    }
+  }
+}
+
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 auto executeToolCall(const jsonrpc::RequestContext &context,
                      const jsonrpc::RequestId &requestId,
                      const std::string &toolName,
                      const ToolDefinition &definition,
                      const ToolHandler &handler,
-                     jsonrpc::JsonValue arguments) -> jsonrpc::Response
+                     jsonrpc::JsonValue arguments,
+                     std::optional<mcp::mrtr::InputResponses> inputResponses,
+                     std::optional<mcp::mrtr::RequestState> requestState) -> jsonrpc::Response
 {
-  static_cast<void>(context);
+  const schema::ToolSchemaMode schemaMode = schema::toolSchemaModeForProtocolVersion(context.protocolVersion);
 
-  const detail::SchemaValidationResult inputValidation = detail::validateJsonInstanceAgainstSchema(definition.inputSchema, arguments);
+  const detail::SchemaValidationResult inputValidation = detail::validateJsonInstanceAgainstSchema(definition.inputSchema, arguments, schemaMode);
   if (!inputValidation.valid)
   {
     const CallToolResult validationError = detail::makeSchemaValidationErrorResult("Tool input validation failed for '" + toolName + "'", inputValidation.diagnostics);
@@ -260,6 +290,8 @@ auto executeToolCall(const jsonrpc::RequestContext &context,
     callContext.requestContext = context;
     callContext.toolName = toolName;
     callContext.arguments = std::move(arguments);
+    callContext.inputResponses = std::move(inputResponses);
+    callContext.requestState = std::move(requestState);
     result = handler(callContext);
   }
   catch (const std::exception &exception)
@@ -273,6 +305,53 @@ auto executeToolCall(const jsonrpc::RequestContext &context,
     result.isError = true;
   }
 
+  if (result.inputRequired.has_value())
+  {
+    // Multi round-trip requests exist only on the 2026-07-28+ protocol.
+    if (schemaMode != schema::ToolSchemaMode::kModern)
+    {
+      result.content = detail::makeTextContentBlock("Tool requested additional input, but the peer protocol revision does not support multi round-trip requests");
+      result.isError = true;
+      result.inputRequired.reset();
+    }
+    else
+    {
+      mcp::mrtr::InputRequiredResult inputRequired = std::move(*result.inputRequired);
+      if (inputRequired.inputRequests.has_value())
+      {
+        mcp::mrtr::InputRequests kept;
+        std::vector<std::string> requiredCapabilities;
+        filterInputRequestsByClientCapabilities(*inputRequired.inputRequests, context.clientCapabilities, kept, requiredCapabilities);
+        if (!requiredCapabilities.empty())
+        {
+          // Spec requirement: a server MUST NOT send inputRequests the client
+          // did not declare support for. All-or-nothing: fail with -32021
+          // rather than send a partial map the client cannot fulfill.
+          jsonrpc::JsonValue errorData = jsonrpc::JsonValue::object();
+          jsonrpc::JsonValue capabilityList = jsonrpc::JsonValue::array();
+          for (const auto &capability : requiredCapabilities)
+          {
+            capabilityList.push_back(capability);
+          }
+          errorData["requiredCapabilities"] = std::move(capabilityList);
+          return jsonrpc::makeErrorResponse(
+            jsonrpc::makeMissingRequiredClientCapabilityError(std::move(errorData), "Tool requires client input capabilities not declared by the client"), requestId);
+        }
+        inputRequired.inputRequests = std::move(kept);
+      }
+
+      if (!inputRequired.inputRequests.has_value() && !inputRequired.requestState.has_value())
+      {
+        return detail::makeInvalidParamsResponse(requestId, "Tool produced an input_required result without inputRequests or requestState");
+      }
+
+      jsonrpc::SuccessResponse response;
+      response.id = requestId;
+      mcp::mrtr::serializeInputRequiredResult(inputRequired, response.result);
+      return response;
+    }
+  }
+
   if (!result.content.is_array())
   {
     result.content = detail::makeTextContentBlock("Tool returned invalid content payload");
@@ -281,14 +360,20 @@ auto executeToolCall(const jsonrpc::RequestContext &context,
 
   if (definition.outputSchema.has_value())
   {
-    if (!result.structuredContent.has_value() || !result.structuredContent->is_object())
+    if (!result.structuredContent.has_value())
+    {
+      result.content = detail::makeTextContentBlock(schemaMode == schema::ToolSchemaMode::kLegacy ? "Tool output schema requires structuredContent object"
+                                                                                                  : "Tool output schema requires structuredContent");
+      result.isError = true;
+    }
+    else if (schemaMode == schema::ToolSchemaMode::kLegacy && !result.structuredContent->is_object())
     {
       result.content = detail::makeTextContentBlock("Tool output schema requires structuredContent object");
       result.isError = true;
     }
     else
     {
-      const detail::SchemaValidationResult outputValidation = detail::validateJsonInstanceAgainstSchema(*definition.outputSchema, *result.structuredContent);
+      const detail::SchemaValidationResult outputValidation = detail::validateJsonInstanceAgainstSchema(*definition.outputSchema, *result.structuredContent, schemaMode);
       if (!outputValidation.valid)
       {
         const CallToolResult validationError = detail::makeSchemaValidationErrorResult("Tool output validation failed for '" + toolName + "'", outputValidation.diagnostics);
@@ -320,43 +405,17 @@ auto executeToolCall(const jsonrpc::RequestContext &context,
   return response;
 }
 
-auto validateJsonInstanceAgainstSchema(const jsonrpc::JsonValue &schemaObject, const jsonrpc::JsonValue &instance) -> SchemaValidationResult
+auto validateJsonInstanceAgainstSchema(const jsonrpc::JsonValue &schemaObject, const jsonrpc::JsonValue &instance, schema::ToolSchemaMode mode) -> SchemaValidationResult
 {
   SchemaValidationResult result;
 
-  if (!schemaObject.is_object())
-  {
-    schema::ValidationDiagnostic diagnostic;
-    diagnostic.message = "Schema must be an object.";
-    result.diagnostics.push_back(std::move(diagnostic));
-    return result;
-  }
+  schema::SchemaValidationOptions options;
+  options.mode = mode;
 
-  try
-  {
-    const jsoncons::jsonschema::evaluation_options options = jsoncons::jsonschema::evaluation_options {}.default_version(jsoncons::jsonschema::schema_version::draft202012());
-    const JsonSchema compiledSchema = jsoncons::jsonschema::make_json_schema(jsonrpc::JsonValue(schemaObject), options);
-    compiledSchema.validate(instance,
-                            [&result](const jsoncons::jsonschema::validation_message &validationMessage) -> WalkResult
-                            {
-                              schema::ValidationDiagnostic diagnostic;
-                              diagnostic.instanceLocation = validationMessage.instance_location().string();
-                              diagnostic.evaluationPath = validationMessage.eval_path().string();
-                              diagnostic.schemaLocation = validationMessage.schema_location().string();
-                              diagnostic.message = validationMessage.message();
-                              result.diagnostics.push_back(std::move(diagnostic));
-                              return WalkResult::advance;
-                            });
-  }
-  catch (const std::exception &exception)
-  {
-    schema::ValidationDiagnostic diagnostic;
-    diagnostic.message = std::string("Schema compilation failed: ") + exception.what();
-    result.diagnostics.push_back(std::move(diagnostic));
-    return result;
-  }
+  const schema::ValidationResult validationResult = schema::Validator::validateInstanceAgainstSchema(schemaObject, instance, options);
 
-  result.valid = result.diagnostics.empty();
+  result.valid = validationResult.valid;
+  result.diagnostics = validationResult.diagnostics;
   return result;
 }
 
@@ -544,7 +603,7 @@ auto capabilityForMethod(std::string_view method) -> std::optional<std::string_v
     return "logging";
   }
 
-  if (method == "tasks/get" || method == "tasks/result" || method == "tasks/list" || method == "tasks/cancel")
+  if (method == "tasks/get" || method == "tasks/result" || method == "tasks/list" || method == "tasks/cancel" || method == "tasks/update")
   {
     return "tasks";
   }
@@ -578,6 +637,246 @@ auto validateParamsObject(const jsonrpc::Request &request, std::string_view meth
     return detail::makeInvalidParamsResponse(request.id, std::string(methodName) + " requires params object");
   }
   return std::nullopt;
+}
+
+auto parseModernRequestMeta(const std::optional<jsonrpc::JsonValue> &params) -> ModernRequestMeta
+{
+  ModernRequestMeta meta;
+  if (!params.has_value() || !params->is_object() || !params->contains("_meta") || !(*params)["_meta"].is_object())
+  {
+    return meta;
+  }
+
+  const jsonrpc::JsonValue &metaJson = (*params)["_meta"];
+  if (!metaJson.contains(std::string(mcp::jsonrpc::meta::kProtocolVersionKey)) || !metaJson[std::string(mcp::jsonrpc::meta::kProtocolVersionKey)].is_string())
+  {
+    return meta;
+  }
+
+  meta.present = true;
+  meta.protocolVersion = metaJson[std::string(mcp::jsonrpc::meta::kProtocolVersionKey)].as<std::string>();
+
+  if (metaJson.contains(std::string(mcp::jsonrpc::meta::kClientCapabilitiesKey)))
+  {
+    if (metaJson[std::string(mcp::jsonrpc::meta::kClientCapabilitiesKey)].is_object())
+    {
+      meta.validCapabilities = true;
+      meta.clientCapabilities = metaJson[std::string(mcp::jsonrpc::meta::kClientCapabilitiesKey)];
+    }
+  }
+
+  if (metaJson.contains(std::string(mcp::jsonrpc::meta::kClientInfoKey)) && metaJson[std::string(mcp::jsonrpc::meta::kClientInfoKey)].is_object())
+  {
+    meta.clientInfo = metaJson[std::string(mcp::jsonrpc::meta::kClientInfoKey)];
+  }
+
+  if (metaJson.contains(std::string(mcp::jsonrpc::meta::kLogLevelKey)))
+  {
+    const jsonrpc::JsonValue &logLevelJson = metaJson[std::string(mcp::jsonrpc::meta::kLogLevelKey)];
+    if (logLevelJson.is_string())
+    {
+      const std::string level = logLevelJson.as<std::string>();
+      if (parseLogLevel(level).has_value())
+      {
+        meta.logLevel = level;
+      }
+      else
+      {
+        meta.validLogLevel = false;
+      }
+    }
+    else
+    {
+      meta.validLogLevel = false;
+    }
+  }
+
+  return meta;
+}
+
+auto isModernRequest(const std::optional<jsonrpc::JsonValue> &params) -> bool
+{
+  const ModernRequestMeta meta = parseModernRequestMeta(params);
+  return meta.present && meta.protocolVersion == mcp::sdk::kProtocolVersion20260728;
+}
+
+auto makeUnsupportedProtocolVersionResponse(const jsonrpc::RequestId &requestId, std::string_view requested) -> jsonrpc::Response
+{
+  const std::vector<std::string_view> supported(mcp::sdk::kSupportedProtocolVersions.begin(), mcp::sdk::kSupportedProtocolVersions.end());
+  return jsonrpc::makeErrorResponse(jsonrpc::makeUnsupportedProtocolVersionError(requested, supported, std::nullopt), requestId);
+}
+
+auto isRemovedModernMethod(std::string_view method) -> bool
+{
+  // Methods removed from the 2026-07-28 revision, plus initialize, which is a
+  // legacy-only method under the stateless protocol. Tasks moved to the
+  // io.modelcontextprotocol/tasks extension: tasks/list and the blocking
+  // tasks/result no longer exist in modern mode (tasks/get|cancel|update
+  // remain and self-gate on the extension declaration).
+  return method == kPingMethod || method == kLoggingSetLevelMethod || method == kResourcesSubscribeMethod || method == kResourcesUnsubscribeMethod || method == kInitializeMethod
+    || method == kTasksListMethod || method == kTasksResultMethod;
+}
+
+auto isRemovedModernNotification(std::string_view method) -> bool
+{
+  return method == kInitializedNotificationMethod || method == kRootsListChangedNotificationMethod;
+}
+
+auto serializeServerCapabilitiesForDiscover(const lifecycle::session::ServerCapabilities &capabilities) -> jsoncons::json  // NOLINT(readability-function-cognitive-complexity)
+{
+  jsoncons::json capabilitiesJson = jsoncons::json::object();
+
+  if (capabilities.experimental().has_value())
+  {
+    capabilitiesJson["experimental"] = *capabilities.experimental();
+  }
+
+  if (capabilities.logging().has_value())
+  {
+    capabilitiesJson["logging"] = jsoncons::json::object();
+  }
+
+  if (capabilities.completions().has_value())
+  {
+    capabilitiesJson["completions"] = jsoncons::json::object();
+  }
+
+  if (capabilities.prompts().has_value())
+  {
+    jsoncons::json promptsJson = jsoncons::json::object();
+    if (capabilities.prompts()->listChanged)
+    {
+      promptsJson["listChanged"] = true;
+    }
+
+    capabilitiesJson["prompts"] = std::move(promptsJson);
+  }
+
+  if (capabilities.resources().has_value())
+  {
+    jsoncons::json resourcesJson = jsoncons::json::object();
+    if (capabilities.resources()->subscribe)
+    {
+      resourcesJson["subscribe"] = true;
+    }
+
+    if (capabilities.resources()->listChanged)
+    {
+      resourcesJson["listChanged"] = true;
+    }
+
+    capabilitiesJson["resources"] = std::move(resourcesJson);
+  }
+
+  if (capabilities.tools().has_value())
+  {
+    jsoncons::json toolsJson = jsoncons::json::object();
+    if (capabilities.tools()->listChanged)
+    {
+      toolsJson["listChanged"] = true;
+    }
+
+    capabilitiesJson["tools"] = std::move(toolsJson);
+  }
+
+  // TasksExtension: the tasks extension moved out of core. Advertise it
+  // when configured via the modern `extensions` map OR the legacy `tasks`
+  // capability (bridge). The general `extensions` map is emitted below.
+  if (capabilities.tasks().has_value())
+  {
+    jsoncons::json extensionsJson = capabilitiesJson.contains("extensions") ? capabilitiesJson["extensions"] : jsoncons::json::object();
+    if (!extensionsJson.is_object())
+    {
+      extensionsJson = jsoncons::json::object();
+    }
+
+    extensionsJson[std::string(kTasksExtensionIdentifier)] = jsoncons::json::object();
+    capabilitiesJson["extensions"] = std::move(extensionsJson);
+  }
+
+  // TasksExtension: emit the negotiated `extensions` map verbatim so a
+  // server configured with `capabilities.extensions` (e.g. the tasks
+  // extension without the legacy `tasks` capability) advertises it to
+  // modern peers via server/discover.
+  if (capabilities.extensions().has_value())
+  {
+    jsoncons::json extensionsJson = capabilitiesJson.contains("extensions") ? capabilitiesJson["extensions"] : jsoncons::json::object();
+    if (!extensionsJson.is_object())
+    {
+      extensionsJson = jsoncons::json::object();
+    }
+
+    for (const auto &[identifier, settings] : *capabilities.extensions())
+    {
+      if (mcp::sdk::isValidExtensionIdentifier(identifier) && settings.is_object())
+      {
+        extensionsJson[identifier] = settings;
+      }
+    }
+
+    if (!extensionsJson.empty())
+    {
+      capabilitiesJson["extensions"] = std::move(extensionsJson);
+    }
+  }
+
+  return capabilitiesJson;
+}
+
+auto decorateModernSuccessResponse(jsonrpc::SuccessResponse &response, const std::optional<lifecycle::session::Implementation> &serverInfo) -> void
+{
+  if (!response.result.is_object())
+  {
+    return;
+  }
+
+  // Set resultType only when the handler did not (MRTR/tasks set their own).
+  if (!response.result.contains(std::string(mcp::jsonrpc::meta::kResultTypeKey)))
+  {
+    response.result[std::string(mcp::jsonrpc::meta::kResultTypeKey)] = std::string(mcp::jsonrpc::meta::kResultTypeComplete);
+  }
+
+  if (!serverInfo.has_value())
+  {
+    return;
+  }
+
+  if (!response.result.contains("_meta"))
+  {
+    response.result["_meta"] = jsoncons::json::object();
+  }
+
+  jsoncons::json &resultMeta = response.result["_meta"];
+  if (!resultMeta.is_object())
+  {
+    return;
+  }
+
+  if (!resultMeta.contains(std::string(mcp::jsonrpc::meta::kServerInfoKey)))
+  {
+    jsoncons::json serverInfoJson = jsoncons::json::object();
+    serverInfoJson["name"] = serverInfo->name();
+    serverInfoJson["version"] = serverInfo->version();
+    resultMeta[std::string(mcp::jsonrpc::meta::kServerInfoKey)] = std::move(serverInfoJson);
+  }
+}
+
+auto decorateModernResponse(jsonrpc::Response &response, const std::optional<lifecycle::session::Implementation> &serverInfo) -> void
+{
+  if (std::holds_alternative<jsonrpc::SuccessResponse>(response))
+  {
+    decorateModernSuccessResponse(std::get<jsonrpc::SuccessResponse>(response), serverInfo);
+  }
+}
+
+auto isRequiredClientCapabilityDeclared(const jsonrpc::RequestContext &context, std::string_view capability) -> bool
+{
+  if (!context.clientCapabilities.has_value() || !context.clientCapabilities->is_object())
+  {
+    return false;
+  }
+
+  return context.clientCapabilities->contains(std::string(capability)) && (*context.clientCapabilities)[std::string(capability)].is_object();
 }
 
 }  // namespace mcp::server::detail

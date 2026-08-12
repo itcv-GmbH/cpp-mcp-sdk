@@ -519,5 +519,88 @@ TEST_CASE("Roundtrip: ServerCapabilities encode then parse preserves data", "[in
   REQUIRE(parsed.tasks()->toolsCall == true);
 }
 
+TEST_CASE("ClientCapabilities extensions round trip preserves arbitrary object settings", "[initialize_codec][capabilities][extensions]")
+{
+  jsoncons::json tasksSettings = jsoncons::json::object();
+  tasksSettings["pollIntervalMs"] = 500;
+  tasksSettings["flags"] = jsoncons::json::array();
+  tasksSettings["flags"].push_back("a");
+  tasksSettings["flags"].push_back("b");
+
+  jsoncons::json uiSettings = jsoncons::json::object();  // Empty settings object: support with no settings.
+
+  mcp::sdk::ExtensionsMap extensions;
+  extensions.emplace(std::string(mcp::sdk::kExtensionTasksId), tasksSettings);
+  extensions.emplace(std::string(mcp::sdk::kExtensionUiId), uiSettings);
+
+  ClientCapabilities caps;
+  caps = {std::nullopt, std::nullopt, std::nullopt, std::nullopt, std::nullopt, std::move(extensions)};
+
+  const auto json = detail::clientCapabilitiesToJson(caps);
+  REQUIRE(json.contains("extensions"));
+  REQUIRE(json["extensions"].contains(mcp::sdk::kExtensionTasksId));
+  REQUIRE(json["extensions"][mcp::sdk::kExtensionTasksId]["pollIntervalMs"].as<int>() == 500);
+  REQUIRE(json["extensions"][mcp::sdk::kExtensionTasksId]["flags"].size() == 2);
+  REQUIRE(json["extensions"].contains(mcp::sdk::kExtensionUiId));
+  REQUIRE(json["extensions"][mcp::sdk::kExtensionUiId].is_object());
+  REQUIRE(json["extensions"][mcp::sdk::kExtensionUiId].empty());
+
+  const auto parsed = detail::parseClientCapabilities(json);
+  REQUIRE(parsed.extensions().has_value());
+  REQUIRE(parsed.hasExtension(mcp::sdk::kExtensionTasksId));
+  REQUIRE(parsed.hasExtension(mcp::sdk::kExtensionUiId));
+  REQUIRE_FALSE(parsed.hasExtension("io.modelcontextprotocol/unknown"));
+  REQUIRE((*parsed.extensions()).at(std::string(mcp::sdk::kExtensionTasksId))["pollIntervalMs"].as<int>() == 500);
+}
+
+TEST_CASE("parseClientCapabilities drops malformed extension entries", "[initialize_codec][capabilities][extensions]")
+{
+  jsoncons::json json;
+  json["extensions"] = jsoncons::json::object();
+  json["extensions"]["io.modelcontextprotocol/tasks"] = jsoncons::json::object();  // Valid identifier + object settings.
+  json["extensions"]["bad-identifier"] = jsoncons::json::object();  // No mandatory prefix.
+  json["extensions"]["io.modelcontextprotocol/valid-id"] = "not-an-object";  // Non-object settings.
+  json["extensions"]["noprefix"] = jsoncons::json::object();
+
+  const auto parsed = detail::parseClientCapabilities(json);
+  REQUIRE(parsed.extensions().has_value());
+  REQUIRE(parsed.extensions()->size() == 1);
+  REQUIRE(parsed.hasExtension(mcp::sdk::kExtensionTasksId));
+}
+
+TEST_CASE("parseClientCapabilities ignores non-object extensions field", "[initialize_codec][capabilities][extensions]")
+{
+  jsoncons::json json;
+  json["extensions"] = "not-an-object";
+
+  const auto parsed = detail::parseClientCapabilities(json);
+  REQUIRE_FALSE(parsed.extensions().has_value());
+}
+
+TEST_CASE("ServerCapabilities extensions round trip and malformed rejection", "[initialize_codec][capabilities][extensions]")
+{
+  jsoncons::json settings = jsoncons::json::object();
+  settings["optIn"] = true;
+
+  ServerCapabilities caps;
+  mcp::sdk::ExtensionsMap extensions;
+  extensions.emplace(std::string(mcp::sdk::kExtensionTasksId), settings);
+  caps = {std::nullopt, std::nullopt, std::nullopt, std::nullopt, std::nullopt, std::nullopt, std::nullopt, std::move(extensions)};
+
+  const auto json = detail::serverCapabilitiesToJson(caps);
+  REQUIRE(json.contains("extensions"));
+  REQUIRE(json["extensions"][mcp::sdk::kExtensionTasksId]["optIn"].as<bool>());
+
+  const auto parsed = detail::parseServerCapabilities(json);
+  REQUIRE(parsed.extensions().has_value());
+  REQUIRE(parsed.hasExtension(mcp::sdk::kExtensionTasksId));
+
+  jsoncons::json malformed;
+  malformed["extensions"] = jsoncons::json::object();
+  malformed["extensions"]["no-prefix"] = jsoncons::json::object();
+  const auto rejected = detail::parseServerCapabilities(malformed);
+  REQUIRE_FALSE(rejected.extensions().has_value());
+}
+
 // NOLINTEND(readability-function-cognitive-complexity, misc-const-correctness, bugprone-unchecked-optional-access, google-build-using-namespace, abseil-string-find-str-contains,
 // misc-include-cleaner)

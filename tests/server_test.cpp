@@ -112,6 +112,11 @@ static auto makeToolDefinition(std::string name) -> mcp::server::ToolDefinition
   return definition;
 }
 
+static auto emptyToolHandler(const mcp::server::ToolCallContext &) -> mcp::server::CallToolResult
+{
+  return {};
+}
+
 static auto makeResourceDefinition(std::string uri, std::string name) -> mcp::server::ResourceDefinition
 {
   mcp::server::ResourceDefinition definition;
@@ -1962,3 +1967,234 @@ TEST_CASE("Server subscribe fails for template URI after template is unregistere
 }
 
 // NOLINTEND(readability-function-cognitive-complexity)
+
+static auto makeModernEnvelope(std::string_view method, std::int64_t requestId) -> mcp::jsonrpc::Request
+{
+  mcp::jsonrpc::Request request;
+  request.id = requestId;
+  request.method = std::string(method);
+  request.params = mcp::jsonrpc::JsonValue::object();
+  (*request.params)["_meta"] = mcp::jsonrpc::JsonValue::object();
+  (*request.params)["_meta"]["io.modelcontextprotocol/protocolVersion"] = std::string(mcp::sdk::kProtocolVersion20260728);
+  (*request.params)["_meta"]["io.modelcontextprotocol/clientCapabilities"] = mcp::jsonrpc::JsonValue::object();
+  return request;
+}
+
+static auto makeModernReadResourceRequest(std::int64_t requestId) -> mcp::jsonrpc::Request
+{
+  mcp::jsonrpc::Request request = makeModernEnvelope("resources/read", requestId);
+  (*request.params)["uri"] = "resource://items/1";
+  return request;
+}
+
+static auto makeLegacyToolsListRequest(std::int64_t requestId) -> mcp::jsonrpc::Request
+{
+  mcp::jsonrpc::Request request;
+  request.id = requestId;
+  request.method = "tools/list";
+  request.params = mcp::jsonrpc::JsonValue::object();
+  return request;
+}
+
+static auto makeLegacyReadResourceRequest(std::int64_t requestId) -> mcp::jsonrpc::Request
+{
+  mcp::jsonrpc::Request request;
+  request.id = requestId;
+  request.method = "resources/read";
+  request.params = mcp::jsonrpc::JsonValue::object();
+  (*request.params)["uri"] = "resource://items/1";
+  return request;
+}
+
+static auto toolNamesFromResult(const mcp::jsonrpc::JsonValue &result) -> std::vector<std::string>
+{
+  std::vector<std::string> names;
+  for (const auto &tool : result["tools"].array_range())
+  {
+    names.push_back(tool["name"].as<std::string>());
+  }
+  return names;
+}
+
+TEST_CASE("Server cacheable list results carry ttlMs/cacheScope for modern requests only", "[server][caching][list]")
+{
+  mcp::server::ServerConfiguration configuration;
+  configuration.capabilities = mcp::lifecycle::session::ServerCapabilities(std::nullopt,
+                                                                           std::nullopt,
+                                                                           mcp::lifecycle::session::PromptsCapability {},
+                                                                           mcp::lifecycle::session::ResourcesCapability {},
+                                                                           mcp::lifecycle::session::ToolsCapability {},
+                                                                           std::nullopt,
+                                                                           std::nullopt);
+  configuration.toolsListCacheControl = mcp::server::CacheControl {std::chrono::milliseconds(300000), mcp::server::CacheScope::kPublic};
+
+  auto server = mcp::server::Server::create(std::move(configuration));
+  server->registerTool(makeToolDefinition("echo"), emptyToolHandler);
+  completeInitialization(*server);
+
+  SECTION("Modern tools/list carries the configured hints")
+  {
+    const mcp::jsonrpc::Response response = dispatchRequest(*server, makeModernEnvelope("tools/list", 9001));
+    REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(response));
+    const auto &result = std::get<mcp::jsonrpc::SuccessResponse>(response).result;
+    REQUIRE(result.contains("ttlMs"));
+    REQUIRE(result["ttlMs"].as<std::int64_t>() == 300000);
+    REQUIRE(result.contains("cacheScope"));
+    REQUIRE(result["cacheScope"].as<std::string>() == "public");
+  }
+
+  SECTION("Legacy tools/list carries no caching hints")
+  {
+    const mcp::jsonrpc::Response response = dispatchRequest(*server, makeLegacyToolsListRequest(9002));
+    REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(response));
+    const auto &result = std::get<mcp::jsonrpc::SuccessResponse>(response).result;
+    REQUIRE_FALSE(result.contains("ttlMs"));
+    REQUIRE_FALSE(result.contains("cacheScope"));
+  }
+}
+
+TEST_CASE("Server modern list results default to ttlMs 0 and private scope", "[server][caching][list]")
+{
+  mcp::server::ServerConfiguration configuration;
+  configuration.capabilities = mcp::lifecycle::session::ServerCapabilities(std::nullopt,
+                                                                           std::nullopt,
+                                                                           mcp::lifecycle::session::PromptsCapability {},
+                                                                           mcp::lifecycle::session::ResourcesCapability {},
+                                                                           mcp::lifecycle::session::ToolsCapability {},
+                                                                           std::nullopt,
+                                                                           std::nullopt);
+
+  auto server = mcp::server::Server::create(std::move(configuration));
+
+  SECTION("Modern prompts/list defaults to ttlMs 0 and private scope")
+  {
+    const mcp::jsonrpc::Response response = dispatchRequest(*server, makeModernEnvelope("prompts/list", 9010));
+    REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(response));
+    const auto &result = std::get<mcp::jsonrpc::SuccessResponse>(response).result;
+    REQUIRE(result.contains("ttlMs"));
+    REQUIRE(result["ttlMs"].as<std::int64_t>() == 0);
+    REQUIRE(result.contains("cacheScope"));
+    REQUIRE(result["cacheScope"].as<std::string>() == "private");
+  }
+
+  SECTION("Modern resources/templates/list defaults to ttlMs 0 and private scope")
+  {
+    const mcp::jsonrpc::Response response = dispatchRequest(*server, makeModernEnvelope("resources/templates/list", 9011));
+    REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(response));
+    const auto &result = std::get<mcp::jsonrpc::SuccessResponse>(response).result;
+    REQUIRE(result.contains("ttlMs"));
+    REQUIRE(result["ttlMs"].as<std::int64_t>() == 0);
+    REQUIRE(result.contains("cacheScope"));
+    REQUIRE(result["cacheScope"].as<std::string>() == "private");
+  }
+}
+
+TEST_CASE("Server resources/read carries caching hints for modern requests only", "[server][caching][read]")
+{
+  mcp::server::ServerConfiguration configuration;
+  configuration.capabilities = mcp::lifecycle::session::ServerCapabilities(
+    std::nullopt, std::nullopt, std::nullopt, mcp::lifecycle::session::ResourcesCapability {}, std::nullopt, std::nullopt, std::nullopt);
+  configuration.resourcesReadCacheControl = mcp::server::CacheControl {std::chrono::milliseconds(60000), mcp::server::CacheScope::kPrivate};
+
+  auto server = mcp::server::Server::create(std::move(configuration));
+  server->registerResource(makeResourceDefinition("resource://items/1", "item"),
+                           [](const mcp::server::ResourceReadContext &) -> std::vector<mcp::server::ResourceContent>
+                           {
+                             mcp::server::ResourceContent content;
+                             content.kind = mcp::server::ResourceContentKind::kText;
+                             content.value = "hello";
+                             return {content};
+                           });
+  completeInitialization(*server);
+
+  SECTION("Modern resources/read carries the configured hints")
+  {
+    const mcp::jsonrpc::Response response = dispatchRequest(*server, makeModernReadResourceRequest(9020));
+    REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(response));
+    const auto &result = std::get<mcp::jsonrpc::SuccessResponse>(response).result;
+    REQUIRE(result.contains("contents"));
+    REQUIRE(result.contains("ttlMs"));
+    REQUIRE(result["ttlMs"].as<std::int64_t>() == 60000);
+    REQUIRE(result.contains("cacheScope"));
+    REQUIRE(result["cacheScope"].as<std::string>() == "private");
+  }
+
+  SECTION("Legacy resources/read carries no caching hints")
+  {
+    const mcp::jsonrpc::Response response = dispatchRequest(*server, makeLegacyReadResourceRequest(9021));
+    REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(response));
+    const auto &result = std::get<mcp::jsonrpc::SuccessResponse>(response).result;
+    REQUIRE(result.contains("contents"));
+    REQUIRE_FALSE(result.contains("ttlMs"));
+    REQUIRE_FALSE(result.contains("cacheScope"));
+  }
+}
+
+TEST_CASE("Server tools/list ordering is deterministic by name in modern mode with configurable override", "[server][caching][tools][ordering]")
+{
+  mcp::server::ServerConfiguration configuration;
+  configuration.capabilities =
+    mcp::lifecycle::session::ServerCapabilities(std::nullopt, std::nullopt, std::nullopt, std::nullopt, mcp::lifecycle::session::ToolsCapability {}, std::nullopt, std::nullopt);
+
+  auto server = mcp::server::Server::create(std::move(configuration));
+  server->registerTool(makeToolDefinition("zeta"), emptyToolHandler);
+  server->registerTool(makeToolDefinition("alpha"), emptyToolHandler);
+  server->registerTool(makeToolDefinition("mike"), emptyToolHandler);
+  completeInitialization(*server);
+
+  SECTION("Modern default sorts tools by name")
+  {
+    const mcp::jsonrpc::Response response = dispatchRequest(*server, makeModernEnvelope("tools/list", 9030));
+    REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(response));
+    const auto &result = std::get<mcp::jsonrpc::SuccessResponse>(response).result;
+    const std::vector<std::string> names = toolNamesFromResult(result);
+    REQUIRE(names == std::vector<std::string> {"alpha", "mike", "zeta"});
+  }
+
+  SECTION("Legacy preserves registration order")
+  {
+    const mcp::jsonrpc::Response response = dispatchRequest(*server, makeLegacyToolsListRequest(9031));
+    REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(response));
+    const auto &result = std::get<mcp::jsonrpc::SuccessResponse>(response).result;
+    const std::vector<std::string> names = toolNamesFromResult(result);
+    REQUIRE(names == std::vector<std::string> {"zeta", "alpha", "mike"});
+  }
+}
+
+TEST_CASE("Server tools/list ordering override applies in both modes", "[server][caching][tools][ordering]")
+{
+  SECTION("Registration-order override applies in modern mode")
+  {
+    mcp::server::ServerConfiguration configuration;
+    configuration.capabilities =
+      mcp::lifecycle::session::ServerCapabilities(std::nullopt, std::nullopt, std::nullopt, std::nullopt, mcp::lifecycle::session::ToolsCapability {}, std::nullopt, std::nullopt);
+    configuration.toolListOrdering = mcp::server::ToolListOrdering::kRegistrationOrder;
+
+    auto server = mcp::server::Server::create(std::move(configuration));
+    server->registerTool(makeToolDefinition("zeta"), emptyToolHandler);
+    server->registerTool(makeToolDefinition("alpha"), emptyToolHandler);
+
+    const mcp::jsonrpc::Response response = dispatchRequest(*server, makeModernEnvelope("tools/list", 9040));
+    REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(response));
+    const auto &result = std::get<mcp::jsonrpc::SuccessResponse>(response).result;
+    REQUIRE(toolNamesFromResult(result) == std::vector<std::string> {"zeta", "alpha"});
+  }
+
+  SECTION("By-name override applies in legacy mode")
+  {
+    mcp::server::ServerConfiguration configuration;
+    configuration.capabilities =
+      mcp::lifecycle::session::ServerCapabilities(std::nullopt, std::nullopt, std::nullopt, std::nullopt, mcp::lifecycle::session::ToolsCapability {}, std::nullopt, std::nullopt);
+    configuration.toolListOrdering = mcp::server::ToolListOrdering::kByName;
+
+    auto server = mcp::server::Server::create(std::move(configuration));
+    server->registerTool(makeToolDefinition("zeta"), emptyToolHandler);
+    server->registerTool(makeToolDefinition("alpha"), emptyToolHandler);
+    completeInitialization(*server);
+
+    const mcp::jsonrpc::Response response = dispatchRequest(*server, makeLegacyToolsListRequest(9041));
+    REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(response));
+    const auto &result = std::get<mcp::jsonrpc::SuccessResponse>(response).result;
+    REQUIRE(toolNamesFromResult(result) == std::vector<std::string> {"alpha", "zeta"});
+  }
+}

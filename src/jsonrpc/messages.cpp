@@ -9,6 +9,7 @@
 #include <type_traits>
 #include <utility>
 #include <variant>
+#include <vector>
 
 #include "mcp/jsonrpc/message.hpp"
 
@@ -17,6 +18,7 @@
 #include "mcp/jsonrpc/error_response.hpp"
 #include "mcp/jsonrpc/message_functions.hpp"
 #include "mcp/jsonrpc/message_validation_error.hpp"
+#include "mcp/jsonrpc/meta_keys.hpp"
 #include "mcp/jsonrpc/notification.hpp"
 #include "mcp/jsonrpc/request.hpp"
 #include "mcp/jsonrpc/response_factories.hpp"
@@ -417,6 +419,42 @@ static auto mcpSchemaValidator() -> const mcp::schema::Validator &
   return validator;
 }
 
+static auto mcpModernSchemaValidator() -> const mcp::schema::Validator &
+{
+  static const mcp::schema::Validator validator = mcp::schema::Validator::loadPinnedMcpSchemaForRevision(mcp::schema::kModernProtocolRevision);
+  return validator;
+}
+
+static auto shouldUseModernSchema(const JsonValue &messageJson) -> bool
+{
+  if (!messageJson.is_object() || !messageJson.contains("method") || !messageJson.at("method").is_string())
+  {
+    return false;
+  }
+
+  if (messageJson.at("method").as<std::string>() == "initialize")
+  {
+    return false;
+  }
+
+  // Modern requests are stateless and self-describe via
+  // `io.modelcontextprotocol/protocolVersion` in `_meta`; anything without it
+  // is treated as legacy.
+  if (!messageJson.contains("params") || !messageJson.at("params").is_object())
+  {
+    return false;
+  }
+
+  const JsonValue &params = messageJson.at("params");
+  if (!params.contains("_meta") || !params.at("_meta").is_object())
+  {
+    return false;
+  }
+
+  const JsonValue &requestMeta = params.at("_meta");
+  return requestMeta.contains(meta::kProtocolVersionKey) && requestMeta.at(meta::kProtocolVersionKey).is_string();
+}
+
 static auto ensureMcpMethodMessageSchema(const JsonValue &messageJson) -> void
 {
   if (!messageJson.contains("method"))
@@ -424,7 +462,8 @@ static auto ensureMcpMethodMessageSchema(const JsonValue &messageJson) -> void
     return;
   }
 
-  const mcp::schema::ValidationResult validationResult = mcpSchemaValidator().validateMcpMethodMessage(messageJson);
+  const mcp::schema::Validator &validator = shouldUseModernSchema(messageJson) ? mcpModernSchemaValidator() : mcpSchemaValidator();
+  const mcp::schema::ValidationResult validationResult = validator.validateMcpMethodMessage(messageJson);
   if (!validationResult.valid)
   {
     throw MessageValidationError("MCP schema validation failed: " + mcp::schema::formatDiagnostics(validationResult));
@@ -559,6 +598,43 @@ auto makeInternalError(std::optional<JsonValue> data, std::string message) -> Js
 auto makeUrlElicitationRequiredError(std::optional<JsonValue> data, std::string message) -> JsonRpcError
 {
   return makeJsonRpcError(JsonRpcErrorCode::kUrlElicitationRequired, std::move(message), std::move(data));
+}
+
+auto makeHeaderMismatchError(std::optional<JsonValue> data, std::string message) -> JsonRpcError
+{
+  return makeJsonRpcError(JsonRpcErrorCode::kHeaderMismatch, std::move(message), std::move(data));
+}
+
+auto makeMissingRequiredClientCapabilityError(std::optional<JsonValue> data, std::string message) -> JsonRpcError
+{
+  return makeJsonRpcError(JsonRpcErrorCode::kMissingRequiredClientCapability, std::move(message), std::move(data));
+}
+
+auto makeUnsupportedProtocolVersionError(std::string_view requested, const std::vector<std::string_view> &supported, std::optional<JsonValue> data, std::string message)
+  -> JsonRpcError
+{
+  JsonValue errorData = JsonValue::object();
+  if (data.has_value())
+  {
+    if (data->is_object())
+    {
+      errorData = *data;
+    }
+    else
+    {
+      errorData["detail"] = *data;
+    }
+  }
+
+  JsonValue supportedJson = JsonValue::array();
+  for (const std::string_view version : supported)
+  {
+    supportedJson.push_back(version);
+  }
+
+  errorData["supported"] = std::move(supportedJson);
+  errorData["requested"] = std::string(requested);
+  return makeJsonRpcError(JsonRpcErrorCode::kUnsupportedProtocolVersion, std::move(message), std::move(errorData));
 }
 
 auto makeErrorResponse(JsonRpcError error, std::optional<RequestId> id) -> ErrorResponse

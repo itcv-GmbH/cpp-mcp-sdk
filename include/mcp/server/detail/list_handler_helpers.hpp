@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <optional>
 #include <string>
@@ -11,6 +12,7 @@
 #include <mcp/jsonrpc/response.hpp>
 #include <mcp/jsonrpc/success_response.hpp>
 #include <mcp/jsonrpc/types.hpp>
+#include <mcp/server/cache_control.hpp>
 #include <mcp/server/list_endpoint.hpp>
 #include <mcp/server/pagination_window.hpp>
 
@@ -30,7 +32,8 @@ auto buildListResponse(const jsonrpc::RequestId &requestId,
                        const std::vector<T> &items,
                        const PaginationWindow &window,
                        SerializeFn &&serializeFn,  // NOLINT(cppcoreguidelines-missing-std-forward) - called multiple times, cannot forward
-                       std::string_view resultKey) -> jsonrpc::SuccessResponse
+                       std::string_view resultKey,
+                       std::optional<CacheControl> cacheControl = std::nullopt) -> jsonrpc::SuccessResponse
 {
   jsonrpc::JsonValue itemsJson = jsonrpc::JsonValue::array();
   for (std::size_t index = window.startIndex; index < window.endIndex; ++index)
@@ -45,6 +48,12 @@ auto buildListResponse(const jsonrpc::RequestId &requestId,
   if (window.nextCursor.has_value())
   {
     response.result["nextCursor"] = *window.nextCursor;
+  }
+
+  if (cacheControl.has_value())
+  {
+    response.result["ttlMs"] = static_cast<std::int64_t>(cacheControl->ttl.count());
+    response.result["cacheScope"] = std::string(cacheScopeToString(cacheControl->scope));
   }
 
   return response;

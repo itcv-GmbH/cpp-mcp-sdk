@@ -22,8 +22,25 @@ namespace sdk
  * - kMethodNotFound (-32601): Method does not exist
  * - kInvalidParams (-32602): Invalid method parameters
  * - kInternalError (-32603): Internal JSON-RPC error
- * - kResourceNotFound (-32002): Resource not found (MCP-specific)
- * - kUrlElicitationRequired (-32042): URL elicitation required (MCP-specific)
+ * - kResourceNotFound (-32002): Resource not found (legacy revisions up to 2025-11-25)
+ * - kUrlElicitationRequired (-32042): URL elicitation required (legacy; grandfathered
+ *   in the implementation-defined range under the 2026-07-28 error-code allocation policy)
+ * - kResourceNotFoundModern (-32602): Resource not found for the 2026-07-28 revision,
+ *   mapped to Invalid Params per the spec
+ * - kHeaderMismatch (-32020): HTTP header/body mismatch or missing required headers
+ *   (2026-07-28 revision; pre-revision allocation -32001 under kLegacyHeaderMismatch)
+ * - kMissingRequiredClientCapability (-32021): Server requires a capability the client
+ *   did not declare (2026-07-28 revision; pre-revision allocation -32003 under
+ *   kLegacyMissingRequiredClientCapability)
+ * - kUnsupportedProtocolVersion (-32022): Requested protocol version unsupported
+ *   (2026-07-28 revision; pre-revision allocation -32004 under
+ *   kLegacyUnsupportedProtocolVersion)
+ *
+ * Under the 2026-07-28 error-code allocation policy the -32020..-32099 band is
+ * reserved for the MCP specification, while -32000..-32019 remains
+ * implementation-defined (existing SDK usage is grandfathered). The kLegacy*
+ * constants preserve the pre-2026-07-28 numeric behavior under explicit names
+ * for legacy-mode code paths.
  *
  * @subsection Error Code vs C++ Exception
  * - Protocol errors (kMethodNotFound, kInvalidParams) are returned as ErrorResponse objects
@@ -47,6 +64,21 @@ enum class JsonRpcErrorCode : std::int16_t
   kInternalError = -32603,
   kResourceNotFound = -32002,
   kUrlElicitationRequired = -32042,
+  // 2026-07-28 revision: -32020..-32099 is spec-reserved.
+  // kResourceNotFound (-32002) is replaced by kInvalidParams (-32602) for
+  // modern peers but stays reserved and is retained for legacy peers.
+  kHeaderMismatch = -32020,
+  kMissingRequiredClientCapability = -32021,
+  kUnsupportedProtocolVersion = -32022,
+
+  // Pre-2026-07-28 allocations, preserved under explicit legacy names for
+  // legacy-mode code paths.
+  kLegacyHeaderMismatch = -32001,
+  kLegacyMissingRequiredClientCapability = -32003,
+  kLegacyUnsupportedProtocolVersion = -32004,
+
+  // 2026-07-28 revision: resource-not-found maps to Invalid Params (-32602).
+  kResourceNotFoundModern = -32602,
 };
 
 struct JsonRpcError

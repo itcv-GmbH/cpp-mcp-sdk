@@ -7,6 +7,8 @@
 #include <mcp/jsonrpc/message.hpp>
 #include <mcp/jsonrpc/message_functions.hpp>
 #include <mcp/jsonrpc/message_validation_error.hpp>
+#include <mcp/jsonrpc/meta.hpp>
+#include <mcp/jsonrpc/meta_keys.hpp>
 #include <mcp/jsonrpc/notification.hpp>
 #include <mcp/jsonrpc/outbound_request_options.hpp>
 #include <mcp/jsonrpc/progress_update.hpp>

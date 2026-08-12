@@ -469,5 +469,44 @@ TEST_CASE("Discovery enforces redirect count limits", "[auth][discovery][securit
   }
 }
 
+TEST_CASE("Authorization server metadata parses RFC 9207 iss parameter support", "[auth][discovery][metadata]")
+{
+  SECTION("advertised support is parsed")
+  {
+    const mcp::auth::AuthorizationServerMetadata metadata = mcp::auth::parseAuthorizationServerMetadata(R"({
+      "issuer": "https://auth.example.com",
+      "authorization_response_iss_parameter_supported": true
+    })");
+
+    REQUIRE(metadata.issuer == "https://auth.example.com");
+    REQUIRE(metadata.authorizationResponseIssParameterSupported);
+  }
+
+  SECTION("absent advertisement defaults to false")
+  {
+    const mcp::auth::AuthorizationServerMetadata metadata = mcp::auth::parseAuthorizationServerMetadata(R"({
+      "issuer": "https://auth.example.com"
+    })");
+
+    REQUIRE_FALSE(metadata.authorizationResponseIssParameterSupported);
+  }
+
+  SECTION("non-boolean advertisement is rejected")
+  {
+    try
+    {
+      static_cast<void>(mcp::auth::parseAuthorizationServerMetadata(R"({
+        "issuer": "https://auth.example.com",
+        "authorization_response_iss_parameter_supported": "yes"
+      })"));
+      FAIL("Expected metadata validation failure for non-boolean iss parameter support");
+    }
+    catch (const mcp::auth::AuthorizationDiscoveryError &error)
+    {
+      REQUIRE(error.code() == mcp::auth::AuthorizationDiscoveryErrorCode::kMetadataValidation);
+    }
+  }
+}
+
 // NOLINTEND(llvm-prefer-static-over-anonymous-namespace, readability-function-cognitive-complexity, cppcoreguidelines-avoid-magic-numbers,
 // readability-magic-numbers, misc-const-correctness)

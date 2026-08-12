@@ -1,5 +1,8 @@
 #include <mcp/client/client.hpp>
 #include <mcp/client/client_initialize_configuration.hpp>
+#include <mcp/client/client_protocol_mode.hpp>
+#include <mcp/client/client_subscription.hpp>
+#include <mcp/client/discover_result.hpp>
 #include <mcp/client/elicitation_action.hpp>
 #include <mcp/client/elicitation_context.hpp>
 #include <mcp/client/form_elicitation_handler.hpp>
@@ -15,6 +18,7 @@
 #include <mcp/client/roots_provider.hpp>
 #include <mcp/client/sampling.hpp>
 #include <mcp/client/sampling_create_message_context.hpp>
+#include <mcp/client/unsupported_protocol_version_error.hpp>
 #include <mcp/client/url_elicitation_completion.hpp>
 #include <mcp/client/url_elicitation_display_info.hpp>
 #include <mcp/client/url_elicitation_handler.hpp>

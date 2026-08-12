@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "_comment": "Per-mode coverage gate selection. Mode isolation contract (agreed with Main/VersionMatrix/ClientCore): each mode's run sets env MCP_SDK_PROTOCOL_MODE, and the revision-matrix executable filters its lanes accordingly (legacy -> kLegacyInterop only; 2026-07-28 -> kDiscoverAndFallback + kUnsupportedVersion + kStatelessInterop; its model/invariant test cases stay mode-neutral and run in both). Suite selection stays label-based: every suite registered via mcp_add_test/mcp_add_test_no_catch2 carries LABELS mode_legacy (all default suites exercise the legacy protocol core and are pinned legacy), dual/modern suites add mode_stateless. A mode selecting zero tests is a hard gate failure, never a vacuous pass.",
+  "modes": [
+    {
+      "id": "legacy",
+      "label": "Legacy protocol mode (2025-11-25 and earlier)",
+      "ctest_args": ["-L", "mode_legacy"],
+      "env": {"MCP_SDK_PROTOCOL_MODE": "legacy"}
+    },
+    {
+      "id": "stateless",
+      "label": "Stateless protocol mode (2026-07-28)",
+      "ctest_args": ["-L", "mode_stateless"],
+      "env": {"MCP_SDK_PROTOCOL_MODE": "2026-07-28"}
+    }
+  ]
+}

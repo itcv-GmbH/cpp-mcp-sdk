@@ -148,10 +148,10 @@ public:
   auto registerNotificationHandler(std::string method, jsonrpc::NotificationHandler handler) -> void;
 
   // Message sending
-  auto enforceOutboundRequestLifecycle(std::string_view method, jsonrpc::JsonValue params, session::RequestOptions options = {}) -> void;
+  auto enforceOutboundRequestLifecycle(std::string_view method, jsonrpc::JsonValue params, const session::RequestOptions &options = {}) -> void;
   // Compatibility wrapper: enforces lifecycle and returns a placeholder response future.
-  auto sendRequest(const std::string &method, jsonrpc::JsonValue params, session::RequestOptions options = {}) -> std::future<jsonrpc::Response>;
-  auto sendRequestAsync(const std::string &method, jsonrpc::JsonValue params, const session::ResponseCallback &callback, session::RequestOptions options = {}) -> void;
+  auto sendRequest(const std::string &method, jsonrpc::JsonValue params, const session::RequestOptions &options = {}) -> std::future<jsonrpc::Response>;
+  auto sendRequestAsync(const std::string &method, jsonrpc::JsonValue params, const session::ResponseCallback &callback, const session::RequestOptions &options = {}) -> void;
   auto sendNotification(std::string method, std::optional<jsonrpc::JsonValue> params = std::nullopt) -> void;
 
   // Transport and lifecycle
@@ -164,6 +164,16 @@ public:
   auto negotiatedProtocolVersion() const noexcept -> std::optional<std::string_view>;
   auto supportedProtocolVersions() const -> const std::vector<std::string> &;
   auto negotiatedParameters() const -> const std::optional<session::NegotiatedParameters> &;
+
+  // Stateless protocol mode (revision 2026-07-28 and later)
+  //
+  // When enabled, client-side lifecycle enforcement of the initialize
+  // handshake is suspended: requests and notifications may be sent from any
+  // pre-stopped state because every message self-describes via _meta. The
+  // legacy initialize/session state machine remains fully intact and is
+  // re-enabled by disabling stateless mode.
+  auto setStatelessMode(bool enabled) -> void;
+  auto statelessMode() const noexcept -> bool;
 
   // Role management
   auto setRole(session::SessionRole role) -> void;
@@ -189,6 +199,7 @@ private:
   std::shared_ptr<transport::Transport> transport_;
   session::SessionState state_ = session::SessionState::kCreated;
   session::SessionRole role_ = session::SessionRole::kClient;
+  bool statelessMode_ = false;
   std::optional<session::NegotiatedParameters> negotiatedParams_;
   std::optional<session::ClientCapabilities> pendingClientCapabilities_;
   std::optional<session::Implementation> pendingClientInfo_;

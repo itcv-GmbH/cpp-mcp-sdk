@@ -13,6 +13,8 @@
 #include <mcp/util/create_task_result.hpp>
 #include <mcp/util/in_memory_task_store.hpp>
 #include <mcp/util/task_augmentation_request.hpp>
+#include <mcp/util/task_input_result.hpp>
+#include <mcp/util/task_input_update_result.hpp>
 #include <mcp/util/task_record_result.hpp>
 #include <mcp/util/task_status.hpp>
 #include <mcp/util/task_store.hpp>
@@ -26,6 +28,22 @@ inline constexpr std::size_t kDefaultTaskListPageSize = 50;
 using TaskStatusObserver = std::function<void(const jsonrpc::RequestContext &, const Task &)>;
 
 MCP_SDK_EXPORT auto authContextForRequest(const jsonrpc::RequestContext &context) -> std::optional<std::string>;
+
+// Modern (2026-07-28 tasks extension) capability declaration check. Returns
+// true when the request's `_meta` declares the tasks extension in
+// `io.modelcontextprotocol/clientCapabilities.extensions`. This is the
+// per-request opt-in that gates unsolicited task handles and the modern
+// `tasks/*` methods.
+MCP_SDK_EXPORT auto hasTaskExtensionDeclaration(const jsonrpc::Request &request) -> bool;
+
+// JSON-RPC error (-32021, MissingRequiredClientCapability modern code) sent
+// when a client issues modern task methods or requests task notifications
+// without declaring the tasks extension in the request's `_meta`.
+MCP_SDK_EXPORT auto makeMissingTaskExtensionCapabilityError() -> JsonRpcError;
+
+// Modern empty acknowledgement (`{"resultType": "complete"}`) for
+// `tasks/update` and `tasks/cancel`.
+MCP_SDK_EXPORT auto makeTaskUpdateCancellationAckResponse(const jsonrpc::RequestId &requestId) -> jsonrpc::Response;
 
 class MCP_SDK_EXPORT TaskReceiver
 {
@@ -58,6 +76,29 @@ public:
   auto handleTasksResultRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response;
   auto handleTasksListRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response;
   auto handleTasksCancelRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response;
+
+  // Modern (2026-07-28 tasks extension) handlers. `tasks/get` returns the
+  // detailed task state (`resultType: "complete"`); `tasks/update`
+  // accepts `inputResponses` and acknowledges with an empty result;
+  // `tasks/cancel` acknowledges with an empty result. All three reject
+  // requests that do not declare the tasks extension capability.
+  auto handleTasksGetRequestModern(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response;
+  auto handleTasksUpdateRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response;
+  auto handleTasksCancelRequestModern(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response;
+
+  // Modern task-side API for server implementations. Moves a `working` task
+  // to `input_required`, durably recording the outstanding
+  // `inputRequests` (keys are server-assigned identifiers unique over the
+  // task's lifetime) and an opaque server-owned `requestState`. The worker
+  // typically blocks on `waitForTaskInput` until the client satisfies the
+  // requests via `tasks/update`.
+  auto requestTaskInput(const jsonrpc::RequestContext &context,
+                        std::string_view taskId,
+                        jsonrpc::JsonValue inputRequests,
+                        std::optional<std::string> requestState = std::nullopt,
+                        std::optional<std::string> statusMessage = std::nullopt) -> TaskRecordResult;
+
+  auto waitForTaskInput(const jsonrpc::RequestContext &context, std::string_view taskId) -> TaskInputResult;
 
 private:
   auto notifyStatusObserver(const jsonrpc::RequestContext &context, const TaskRecordResult &result) -> void;

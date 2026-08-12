@@ -310,7 +310,7 @@ static auto defaultHttpExecutor(const ClientRegistrationHttpRequest &request) ->
   return response;
 }
 
-static auto resolvePreRegistered(const PreRegisteredClientConfiguration &configuration) -> ClientRegistrationResult
+static auto resolvePreRegistered(const PreRegisteredClientConfiguration &configuration, std::string_view discoveredAuthorizationServerIssuer) -> ClientRegistrationResult
 {
   ClientRegistrationResult result;
   result.strategy = ClientRegistrationStrategy::kPreRegistered;
@@ -326,6 +326,23 @@ static auto resolvePreRegistered(const PreRegisteredClientConfiguration &configu
       && (!result.client.clientSecret.has_value() || mcp::detail::trimAsciiWhitespace(*result.client.clientSecret).empty()))
   {
     throw ClientRegistrationError(ClientRegistrationErrorCode::kInvalidInput, "Pre-registered client authentication method requires a non-empty client_secret");
+  }
+
+  // Pre-registered credentials are inherently specific to the authorization server they
+  // were registered with: when the configuration records that issuer, it must match the
+  // authorization server indicated by protected resource metadata, otherwise the
+  // credentials could silently be reused with a different authorization server.
+  const std::string_view configuredIssuer =
+    configuration.authorizationServerIssuer.has_value() ? mcp::detail::trimAsciiWhitespace(*configuration.authorizationServerIssuer) : std::string_view {};
+  if (!configuredIssuer.empty())
+  {
+    const std::string_view metadataIssuer = mcp::detail::trimAsciiWhitespace(discoveredAuthorizationServerIssuer);
+    if (metadataIssuer.empty() || metadataIssuer != configuredIssuer)
+    {
+      throw ClientRegistrationError(ClientRegistrationErrorCode::kInvalidInput,
+                                    "Pre-registered client credentials are bound to a different authorization server issuer than the discovered "
+                                    "authorization server");
+    }
   }
 
   return result;
@@ -392,6 +409,11 @@ static auto buildDynamicClientRegistrationPayload(const DynamicClientRegistratio
   payload["response_types"].push_back("code");
 
   payload["token_endpoint_auth_method"] = toTokenEndpointAuthMethod(configuration.authenticationMethod);
+
+  // Required by the 2026-07-28 revision: MCP clients MUST specify an appropriate
+  // OIDC application_type during Dynamic Client Registration. Defaults to "web",
+  // which is the OIDC default for an omitted value; native clients should set kNative.
+  payload["application_type"] = toApplicationTypeText(configuration.applicationType);
 
   std::string encodedPayload;
   payload.dump(encodedPayload);
@@ -462,6 +484,16 @@ static auto parseDynamicClientRegistrationResponse(const ClientRegistrationHttpR
                                   "Dynamic client registration response selected a client_secret authentication method without returning client_secret");
   }
 
+  if (const auto responseApplicationType = parseOptionalStringField(parsedResponse, "application_type", ClientRegistrationErrorCode::kMetadataValidation);
+      responseApplicationType.has_value())
+  {
+    if (!parseApplicationType(*responseApplicationType).has_value())
+    {
+      throw ClientRegistrationError(ClientRegistrationErrorCode::kMetadataValidation,
+                                    "Dynamic client registration response application_type must be 'native' or 'web' when present");
+    }
+  }
+
   return identity;
 }
 
@@ -529,6 +561,35 @@ ClientRegistrationError::ClientRegistrationError(ClientRegistrationErrorCode cod
 auto ClientRegistrationError::code() const noexcept -> ClientRegistrationErrorCode
 {
   return code_;
+}
+
+auto toApplicationTypeText(ApplicationType applicationType) -> std::string_view
+{
+  switch (applicationType)
+  {
+    case ApplicationType::kNative:
+      return "native";
+    case ApplicationType::kWeb:
+      return "web";
+  }
+
+  return "web";
+}
+
+auto parseApplicationType(std::string_view applicationTypeText) -> std::optional<ApplicationType>
+{
+  const std::string normalized = mcp::detail::toLowerAscii(mcp::detail::trimAsciiWhitespace(applicationTypeText));
+  if (normalized == "native")
+  {
+    return ApplicationType::kNative;
+  }
+
+  if (normalized == "web")
+  {
+    return ApplicationType::kWeb;
+  }
+
+  return std::nullopt;
 }
 
 auto InMemoryClientCredentialsStore::load(std::string_view authorizationServerIssuer) const -> std::optional<ResolvedClientIdentity>
@@ -665,7 +726,7 @@ auto resolveClientRegistration(const ResolveClientRegistrationRequest &request) 
 {
   if (request.strategyConfiguration.preRegistered.has_value())
   {
-    return resolvePreRegistered(*request.strategyConfiguration.preRegistered);
+    return resolvePreRegistered(*request.strategyConfiguration.preRegistered, request.authorizationServerMetadata.issuer);
   }
 
   if (request.authorizationServerMetadata.clientIdMetadataDocumentSupported && request.strategyConfiguration.clientIdMetadataDocument.has_value())

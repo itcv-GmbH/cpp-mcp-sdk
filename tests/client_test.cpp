@@ -257,7 +257,9 @@ static auto makeSuccessfulInitializeResponse(const mcp::jsonrpc::RequestId &requ
   mcp::jsonrpc::SuccessResponse response;
   response.id = requestId;
   response.result = mcp::jsonrpc::JsonValue::object();
-  response.result["protocolVersion"] = std::string(mcp::kLatestProtocolVersion);
+  // Legacy negotiation: the response must land in the client session's
+  // supported (legacy) set; kLatestProtocolVersion is the stateless revision.
+  response.result["protocolVersion"] = std::string(mcp::sdk::kProtocolVersion20251125);
   response.result["capabilities"] = std::move(capabilities);
   response.result["serverInfo"] = mcp::jsonrpc::JsonValue::object();
   response.result["serverInfo"]["name"] = "server-test";
@@ -347,7 +349,7 @@ TEST_CASE("Client initialize defaults to latest supported version and auto-sends
 
   const auto negotiatedVersion = client->negotiatedProtocolVersion();
   REQUIRE(negotiatedVersion.has_value());
-  REQUIRE(negotiatedVersion.value_or("") == mcp::kLatestProtocolVersion);
+  REQUIRE(negotiatedVersion.value_or("") == mcp::sdk::kProtocolVersion20251125);
 }
 
 TEST_CASE("Client initialize configuration applies declared capabilities", "[client][core][initialize]")
@@ -2586,7 +2588,7 @@ TEST_CASE("Client connectHttp using HttpClientOptions performs lifecycle request
       response.result = mcp::jsonrpc::JsonValue::object();
       if (request.method == "initialize")
       {
-        response.result["protocolVersion"] = std::string(mcp::kLatestProtocolVersion);
+        response.result["protocolVersion"] = std::string(mcp::sdk::kProtocolVersion20251125);
         response.result["capabilities"] = mcp::jsonrpc::JsonValue::object();
         response.result["serverInfo"] = mcp::jsonrpc::JsonValue::object();
         response.result["serverInfo"]["name"] = "http-test-server";
@@ -2867,4 +2869,151 @@ TEST_CASE("Client provider exceptions result in deterministic JSON-RPC error res
     REQUIRE(error.error.message.find("elicitation/create url handling failed") != std::string::npos);
     REQUIRE(error.error.message.find("Simulated URL elicitation failure") != std::string::npos);
   }
+}
+
+TEST_CASE("Client result cache serves fresh pages and separates authorization contexts", "[client][caching]")
+{
+  mcp::client::detail::ClientResultCache cache;
+
+  const mcp::server::CacheControl privateCached {std::chrono::milliseconds(60000), mcp::server::CacheScope::kPrivate};
+  const mcp::server::CacheControl publicCached {std::chrono::milliseconds(60000), mcp::server::CacheScope::kPublic};
+
+  mcp::jsonrpc::JsonValue privatePage = mcp::jsonrpc::JsonValue::object();
+  privatePage["marker"] = "private-user-a";
+  mcp::jsonrpc::JsonValue publicPage = mcp::jsonrpc::JsonValue::object();
+  publicPage["marker"] = "public-page";
+
+  cache.store("tools/list", "", "user-a", privateCached, privatePage);
+  cache.store("tools/list", "", "user-a", publicCached, publicPage);
+
+  SECTION("Private page is served only to its own authorization context")
+  {
+    const auto ownLookup = cache.lookup("tools/list", "", "user-a");
+    REQUIRE(ownLookup.has_value());
+    REQUIRE(ownLookup->resultJson["marker"].as<std::string>() == "private-user-a");
+
+    // A different context never sees the private page; the shared public
+    // page stored under the same key is what it legitimately receives.
+    const auto otherLookup = cache.lookup("tools/list", "", "user-b");
+    REQUIRE(otherLookup.has_value());
+    REQUIRE(otherLookup->resultJson["marker"].as<std::string>() == "public-page");
+  }
+
+  SECTION("Public page is served across authorization contexts")
+  {
+    const auto crossContext = cache.lookup("tools/list", "", "user-b");
+    REQUIRE(crossContext.has_value());
+    REQUIRE(crossContext->resultJson["marker"].as<std::string>() == "public-page");
+  }
+
+  SECTION("Cache keys separate method and parameters")
+  {
+    REQUIRE_FALSE(cache.lookup("tools/list", "cursor-1", "user-a").has_value());
+    REQUIRE_FALSE(cache.lookup("prompts/list", "", "user-a").has_value());
+  }
+}
+
+TEST_CASE("Client result cache expires entries by TTL and never stores zero-TTL pages", "[client][caching]")
+{
+  mcp::client::detail::ClientResultCache cache;
+
+  const mcp::server::CacheControl shortLived {std::chrono::milliseconds(20), mcp::server::CacheScope::kPrivate};
+  const mcp::server::CacheControl stale {std::chrono::milliseconds(0), mcp::server::CacheScope::kPrivate};
+
+  mcp::jsonrpc::JsonValue shortPage = mcp::jsonrpc::JsonValue::object();
+  shortPage["marker"] = "short";
+  mcp::jsonrpc::JsonValue stalePage = mcp::jsonrpc::JsonValue::object();
+  stalePage["marker"] = "stale";
+
+  cache.store("resources/list", "", "user-a", shortLived, shortPage);
+  cache.store("resources/list", "", "user-a", stale, stalePage);
+
+  REQUIRE(cache.lookup("resources/list", "", "user-a").has_value());
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(40));
+  REQUIRE_FALSE(cache.lookup("resources/list", "", "user-a").has_value());
+  REQUIRE_FALSE(cache.lookup("resources/list", "", "user-a").has_value());
+}
+
+TEST_CASE("Client result cache invalidates methods and clears private entries only", "[client][caching]")
+{
+  mcp::client::detail::ClientResultCache cache;
+
+  const mcp::server::CacheControl cached {std::chrono::milliseconds(60000), mcp::server::CacheScope::kPrivate};
+  const mcp::server::CacheControl publicCached {std::chrono::milliseconds(60000), mcp::server::CacheScope::kPublic};
+
+  mcp::jsonrpc::JsonValue privatePage = mcp::jsonrpc::JsonValue::object();
+  privatePage["marker"] = "private";
+  mcp::jsonrpc::JsonValue publicPage = mcp::jsonrpc::JsonValue::object();
+  publicPage["marker"] = "public";
+
+  cache.store("tools/list", "", "user-a", cached, privatePage);
+  cache.store("tools/list", "", "user-b", cached, privatePage);
+  cache.store("tools/list", "", "user-a", publicCached, publicPage);
+  cache.store("resources/list", "", "user-a", cached, privatePage);
+
+  SECTION("invalidateMethod clears every page for the method across contexts")
+  {
+    cache.invalidateMethod("tools/list");
+    REQUIRE_FALSE(cache.lookup("tools/list", "", "user-a").has_value());
+    REQUIRE_FALSE(cache.lookup("tools/list", "", "user-b").has_value());
+    REQUIRE(cache.lookup("resources/list", "", "user-a").has_value());
+  }
+
+  SECTION("clearPrivateEntries keeps public entries and drops private ones")
+  {
+    cache.clearPrivateEntries();
+    // Both authorization contexts can use the surviving public page; only
+    // private buckets are discarded.
+    const auto otherPublicLookup = cache.lookup("tools/list", "", "user-b");
+    REQUIRE(otherPublicLookup.has_value());
+    REQUIRE(otherPublicLookup->resultJson["marker"].as<std::string>() == "public");
+    REQUIRE_FALSE(cache.lookup("resources/list", "", "user-a").has_value());
+    const auto publicLookup = cache.lookup("tools/list", "", "user-a");
+    REQUIRE(publicLookup.has_value());
+    REQUIRE(publicLookup->resultJson["marker"].as<std::string>() == "public");
+  }
+}
+
+TEST_CASE("Client result cache purges same-method pages on cacheScope mismatch", "[client][caching]")
+{
+  mcp::client::detail::ClientResultCache cache;
+
+  const mcp::server::CacheControl privateCached {std::chrono::milliseconds(60000), mcp::server::CacheScope::kPrivate};
+  const mcp::server::CacheControl publicCached {std::chrono::milliseconds(60000), mcp::server::CacheScope::kPublic};
+
+  mcp::jsonrpc::JsonValue page = mcp::jsonrpc::JsonValue::object();
+  page["marker"] = "page";
+
+  // First page of a list is private; a later page of the same list is public:
+  // the server violated the same-scope-per-list rule, so the earlier page is
+  // discarded and only the new page is retained.
+  cache.store("tools/list", "", "user-a", privateCached, page);
+  cache.store("tools/list", "cursor-1", "user-a", publicCached, page);
+
+  REQUIRE_FALSE(cache.lookup("tools/list", "", "user-a").has_value());
+  REQUIRE(cache.lookup("tools/list", "cursor-1", "user-a").has_value());
+}
+
+TEST_CASE("Client cache eligibility predicates reject MRTR state and input_required results", "[client][caching]")
+{
+  mcp::jsonrpc::JsonValue plainParams = mcp::jsonrpc::JsonValue::object();
+  REQUIRE_FALSE(mcp::client::detail::requestCarriesMrtrState(plainParams));
+
+  mcp::jsonrpc::JsonValue mrtrParams = mcp::jsonrpc::JsonValue::object();
+  mrtrParams["inputResponses"] = mcp::jsonrpc::JsonValue::object();
+  REQUIRE(mcp::client::detail::requestCarriesMrtrState(mrtrParams));
+
+  mcp::jsonrpc::JsonValue stateParams = mcp::jsonrpc::JsonValue::object();
+  stateParams["requestState"] = "opaque";
+  REQUIRE(mcp::client::detail::requestCarriesMrtrState(stateParams));
+
+  mcp::jsonrpc::JsonValue completeResult = mcp::jsonrpc::JsonValue::object();
+  REQUIRE_FALSE(mcp::client::detail::isInputRequiredResult(completeResult));
+  completeResult["resultType"] = "complete";
+  REQUIRE_FALSE(mcp::client::detail::isInputRequiredResult(completeResult));
+
+  mcp::jsonrpc::JsonValue inputRequiredResult = mcp::jsonrpc::JsonValue::object();
+  inputRequiredResult["resultType"] = "input_required";
+  REQUIRE(mcp::client::detail::isInputRequiredResult(inputRequiredResult));
 }

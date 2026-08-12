@@ -1117,6 +1117,17 @@ auto parseAuthorizationServerMetadata(std::string_view jsonDocument) -> Authoriz
     metadata.clientIdMetadataDocumentSupported = parsedMetadata["client_id_metadata_document_supported"].as<bool>();
   }
 
+  if (parsedMetadata.contains("authorization_response_iss_parameter_supported"))
+  {
+    if (!parsedMetadata["authorization_response_iss_parameter_supported"].is_bool())
+    {
+      throw AuthorizationDiscoveryError(AuthorizationDiscoveryErrorCode::kMetadataValidation,
+                                        "Authorization server metadata.authorization_response_iss_parameter_supported must be a boolean when present");
+    }
+
+    metadata.authorizationResponseIssParameterSupported = parsedMetadata["authorization_response_iss_parameter_supported"].as<bool>();
+  }
+
   return metadata;
 }
 

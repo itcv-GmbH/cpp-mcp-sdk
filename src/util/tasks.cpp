@@ -38,6 +38,8 @@
 #include "mcp/util/in_memory_task_store_options.hpp"
 #include "mcp/util/task_augmentation_request.hpp"
 #include "mcp/util/task_create_options.hpp"
+#include "mcp/util/task_input_result.hpp"
+#include "mcp/util/task_input_update_result.hpp"
 #include "mcp/util/task_receiver.hpp"
 #include "mcp/util/task_record_result.hpp"
 #include "mcp/util/task_status.hpp"
@@ -55,6 +57,7 @@ constexpr std::string_view kTaskGetMethod = "tasks/get";
 constexpr std::string_view kTaskResultMethod = "tasks/result";
 constexpr std::string_view kTaskListMethod = "tasks/list";
 constexpr std::string_view kTaskCancelMethod = "tasks/cancel";
+constexpr std::string_view kTaskUpdateMethod = "tasks/update";
 constexpr std::string_view kUnboundAuthContextKey = "__mcp_unbound_auth_context__";
 
 constexpr std::size_t kTaskIdRandomBytes = 24U;
@@ -234,6 +237,8 @@ auto taskStoreErrorMessage(TaskStoreError error) -> std::string
       return "Task is already in a terminal status";
     case TaskStoreError::kLimitExceeded:
       return "Task creation rejected by runtime limits";
+    case TaskStoreError::kUnsupported:
+      return "Task store does not support the requested operation";
   }
 
   return "Unknown task store error";
@@ -438,6 +443,183 @@ auto createTaskResultToJson(const CreateTaskResult &result) -> jsonrpc::JsonValu
   return payload;
 }
 
+auto detailedTaskToJson(const Task &task) -> jsonrpc::JsonValue
+{
+  jsonrpc::JsonValue taskJson = jsonrpc::JsonValue::object();
+  taskJson["taskId"] = task.taskId;
+  taskJson["status"] = std::string(toString(task.status));
+  if (task.statusMessage.has_value())
+  {
+    taskJson["statusMessage"] = *task.statusMessage;
+  }
+  taskJson["createdAt"] = task.createdAt;
+  taskJson["lastUpdatedAt"] = task.lastUpdatedAt;
+  if (task.ttl.has_value())
+  {
+    taskJson["ttlMs"] = *task.ttl;
+  }
+  else
+  {
+    taskJson["ttlMs"] = jsonrpc::JsonValue::null();
+  }
+
+  if (task.pollInterval.has_value())
+  {
+    taskJson["pollIntervalMs"] = *task.pollInterval;
+  }
+
+  switch (task.status)
+  {
+    case TaskStatus::kInputRequired:
+      if (task.inputRequests.has_value())
+      {
+        taskJson["inputRequests"] = *task.inputRequests;
+      }
+      break;
+    case TaskStatus::kCompleted:
+      if (task.result.has_value())
+      {
+        taskJson["result"] = *task.result;
+      }
+      break;
+    case TaskStatus::kFailed:
+      if (task.error.has_value())
+      {
+        taskJson["error"] = jsonrpc::JsonValue::object();
+        taskJson["error"]["code"] = task.error->code;
+        taskJson["error"]["message"] = task.error->message;
+        if (task.error->data.has_value())
+        {
+          taskJson["error"]["data"] = *task.error->data;
+        }
+      }
+      break;
+    case TaskStatus::kWorking:
+    case TaskStatus::kCancelled:
+      break;
+  }
+
+  return taskJson;
+}
+
+auto parseDetailedTask(const jsonrpc::JsonValue &value) -> std::optional<Task>  // NOLINT(readability-function-cognitive-complexity)
+{
+  if (!value.is_object())
+  {
+    return std::nullopt;
+  }
+
+  if (!value.contains("taskId") || !value["taskId"].is_string())
+  {
+    return std::nullopt;
+  }
+
+  if (!value.contains("status") || !value["status"].is_string())
+  {
+    return std::nullopt;
+  }
+
+  const auto status = taskStatusFromString(value["status"].as<std::string_view>());
+  if (!status.has_value())
+  {
+    return std::nullopt;
+  }
+
+  if (!value.contains("createdAt") || !value["createdAt"].is_string())
+  {
+    return std::nullopt;
+  }
+
+  if (!value.contains("lastUpdatedAt") || !value["lastUpdatedAt"].is_string())
+  {
+    return std::nullopt;
+  }
+
+  Task task;
+  task.taskId = value["taskId"].as<std::string>();
+  task.status = *status;
+  if (value.contains("statusMessage") && value["statusMessage"].is_string())
+  {
+    task.statusMessage = value["statusMessage"].as<std::string>();
+  }
+  task.createdAt = value["createdAt"].as<std::string>();
+  task.lastUpdatedAt = value["lastUpdatedAt"].as<std::string>();
+
+  if (value.contains("ttlMs") && !value["ttlMs"].is_null())
+  {
+    if (value["ttlMs"].is_int64())
+    {
+      task.ttl = value["ttlMs"].as<std::int64_t>();
+    }
+    else if (value["ttlMs"].is_uint64())
+    {
+      task.ttl = static_cast<std::int64_t>(value["ttlMs"].as<std::uint64_t>());
+    }
+    else
+    {
+      return std::nullopt;
+    }
+  }
+
+  if (value.contains("pollIntervalMs") && !value["pollIntervalMs"].is_null())
+  {
+    if (value["pollIntervalMs"].is_int64())
+    {
+      task.pollInterval = value["pollIntervalMs"].as<std::int64_t>();
+    }
+    else if (value["pollIntervalMs"].is_uint64())
+    {
+      task.pollInterval = static_cast<std::int64_t>(value["pollIntervalMs"].as<std::uint64_t>());
+    }
+    else
+    {
+      return std::nullopt;
+    }
+  }
+
+  if (value.contains("inputRequests") && value["inputRequests"].is_object())
+  {
+    task.inputRequests = value["inputRequests"];
+  }
+
+  if (value.contains("result") && value["result"].is_object())
+  {
+    task.result = value["result"];
+  }
+
+  if (value.contains("error") && value["error"].is_object())
+  {
+    JsonRpcError errorPayload;
+    errorPayload.code = 0;
+    if (value["error"].contains("code") && value["error"]["code"].is_int64())
+    {
+      errorPayload.code = static_cast<std::int32_t>(value["error"]["code"].as<std::int64_t>());
+    }
+    if (value["error"].contains("message") && value["error"]["message"].is_string())
+    {
+      errorPayload.message = value["error"]["message"].as<std::string>();
+    }
+    if (value["error"].contains("data"))
+    {
+      errorPayload.data = value["error"]["data"];
+    }
+    task.error = std::move(errorPayload);
+  }
+
+  return task;
+}
+
+auto createTaskResultToJsonModern(const CreateTaskResult &result) -> jsonrpc::JsonValue
+{
+  jsonrpc::JsonValue payload = detailedTaskToJson(result.task);
+  payload["resultType"] = std::string(kTaskResultTypeTask);
+  if (result.metadata.has_value())
+  {
+    payload["_meta"] = *result.metadata;
+  }
+  return payload;
+}
+
 auto injectRelatedTaskMetadata(jsonrpc::JsonValue &resultObject, std::string_view taskId) -> void
 {
   if (!resultObject.is_object())
@@ -459,6 +641,63 @@ auto authContextForRequest(const jsonrpc::RequestContext &context) -> std::optio
   return context.authContext;
 }
 
+auto hasTaskExtensionDeclaration(const jsonrpc::Request &request) -> bool
+{
+  if (!request.params.has_value() || !request.params->is_object())
+  {
+    return false;
+  }
+
+  const jsonrpc::JsonValue &params = *request.params;
+  if (!params.contains("_meta") || !params["_meta"].is_object())
+  {
+    return false;
+  }
+
+  const jsonrpc::JsonValue &meta = params["_meta"];
+  if (!meta.contains(std::string(kClientCapabilitiesMetaKey)) || !meta[std::string(kClientCapabilitiesMetaKey)].is_object())
+  {
+    return false;
+  }
+
+  const jsonrpc::JsonValue &clientCapabilities = meta[std::string(kClientCapabilitiesMetaKey)];
+  if (!clientCapabilities.contains("extensions") || !clientCapabilities["extensions"].is_object())
+  {
+    return false;
+  }
+
+  const jsonrpc::JsonValue &extensions = clientCapabilities["extensions"];
+  return extensions.contains(std::string(kTasksExtensionId));
+}
+
+auto makeMissingTaskExtensionCapabilityError() -> JsonRpcError
+{
+  JsonRpcError error;
+  error.code = static_cast<std::int32_t>(JsonRpcErrorCode::kMissingRequiredClientCapability);
+  error.message = "Missing required client capability";
+  error.data = jsonrpc::JsonValue::object();
+  (*error.data)["requiredCapabilities"] = jsonrpc::JsonValue::object();
+  (*error.data)["requiredCapabilities"]["extensions"] = jsonrpc::JsonValue::object();
+  (*error.data)["requiredCapabilities"]["extensions"][std::string(kTasksExtensionId)] = jsonrpc::JsonValue::object();
+  return error;
+}
+
+auto makeTasksExtensionSettings() -> mcp::sdk::ExtensionsMap
+{
+  mcp::sdk::ExtensionsMap settings;
+  settings[std::string(kTasksExtensionId)] = jsonrpc::JsonValue::object();
+  return settings;
+}
+
+auto makeTaskUpdateCancellationAckResponse(const jsonrpc::RequestId &requestId) -> jsonrpc::Response
+{
+  jsonrpc::SuccessResponse response;
+  response.id = requestId;
+  response.result = jsonrpc::JsonValue::object();
+  response.result["resultType"] = std::string(kTaskResultTypeComplete);
+  return jsonrpc::Response {std::move(response)};
+}
+
 struct InMemoryTaskStore::Impl
 {
   explicit Impl(InMemoryTaskStoreOptions options)
@@ -473,6 +712,11 @@ struct InMemoryTaskStore::Impl
     std::optional<std::chrono::system_clock::time_point> expiresAt;
     std::optional<jsonrpc::JsonValue> result;
     std::optional<JsonRpcError> errorPayload;
+    // Modern input-request state (2026-07-28 tasks extension): outstanding
+    // server-to-client requests for a task in `input_required`.
+    std::optional<jsonrpc::JsonValue> inputRequests;
+    std::optional<jsonrpc::JsonValue> collectedResponses;
+    std::optional<std::string> requestState;
     std::uint64_t sequence = 0;
   };
 
@@ -489,6 +733,18 @@ struct InMemoryTaskStore::Impl
     }
 
     return authContext.has_value() && *storedTask.authContext == *authContext;
+  }
+
+  // Projects the stored status-specific payloads (inputRequests, result,
+  // errorPayload) into the public Task so modern detailed serializers and
+  // status observers can emit them. Legacy serializers ignore these fields.
+  static auto toPublicTask(const StoredTask &storedTask) -> Task
+  {
+    Task task = storedTask.task;
+    task.inputRequests = storedTask.inputRequests;
+    task.result = storedTask.result;
+    task.error = storedTask.errorPayload;
+    return task;
   }
 
   auto purgeExpiredLocked() -> void
@@ -645,7 +901,7 @@ auto InMemoryTaskStore::getTask(std::string_view taskId, const std::optional<std
 
   TaskRecordResult result;
   result.error = TaskStoreError::kNone;
-  result.task = taskIter->second.task;
+  result.task = Impl::toPublicTask(taskIter->second);
   return result;
 }
 
@@ -718,10 +974,16 @@ auto InMemoryTaskStore::updateTaskStatus(std::string_view taskId, TaskStatus sta
   taskIter->second.task.status = status;
   taskIter->second.task.statusMessage = std::move(statusMessage);
   taskIter->second.task.lastUpdatedAt = detail::toIso8601Utc(impl_->nowSystem());
+  if (status != TaskStatus::kInputRequired)
+  {
+    taskIter->second.inputRequests.reset();
+    taskIter->second.collectedResponses.reset();
+    taskIter->second.requestState.reset();
+  }
 
   TaskRecordResult result;
   result.error = TaskStoreError::kNone;
-  result.task = taskIter->second.task;
+  result.task = Impl::toPublicTask(taskIter->second);
   impl_->condition.notify_all();
   return result;
 }
@@ -771,10 +1033,13 @@ auto InMemoryTaskStore::setTaskResult(std::string_view taskId,
   taskIter->second.task.lastUpdatedAt = detail::toIso8601Utc(impl_->nowSystem());
   taskIter->second.result = std::move(result);
   taskIter->second.errorPayload.reset();
+  taskIter->second.inputRequests.reset();
+  taskIter->second.collectedResponses.reset();
+  taskIter->second.requestState.reset();
 
   TaskRecordResult mutationResult;
   mutationResult.error = TaskStoreError::kNone;
-  mutationResult.task = taskIter->second.task;
+  mutationResult.task = Impl::toPublicTask(taskIter->second);
   impl_->condition.notify_all();
   return mutationResult;
 }
@@ -824,10 +1089,13 @@ auto InMemoryTaskStore::setTaskError(std::string_view taskId,
   taskIter->second.task.lastUpdatedAt = detail::toIso8601Utc(impl_->nowSystem());
   taskIter->second.errorPayload = std::move(error);
   taskIter->second.result.reset();
+  taskIter->second.inputRequests.reset();
+  taskIter->second.collectedResponses.reset();
+  taskIter->second.requestState.reset();
 
   TaskRecordResult mutationResult;
   mutationResult.error = TaskStoreError::kNone;
-  mutationResult.task = taskIter->second.task;
+  mutationResult.task = Impl::toPublicTask(taskIter->second);
   impl_->condition.notify_all();
   return mutationResult;
 }
@@ -836,6 +1104,229 @@ auto InMemoryTaskStore::cancelTask(std::string_view taskId, std::optional<std::s
   -> TaskRecordResult
 {
   return setTaskError(taskId, TaskStatus::kCancelled, std::move(statusMessage), std::move(cancellationError), authContext);
+}
+
+auto InMemoryTaskStore::setTaskInputRequired(std::string_view taskId,
+                                             jsonrpc::JsonValue inputRequests,
+                                             std::optional<std::string> requestState,
+                                             std::optional<std::string> statusMessage,
+                                             const std::optional<std::string> &authContext) -> TaskRecordResult
+{
+  const std::scoped_lock lock(impl_->mutex);
+  impl_->purgeExpiredLocked();
+
+  const auto taskIter = impl_->tasks.find(std::string(taskId));
+  if (taskIter == impl_->tasks.end())
+  {
+    TaskRecordResult result;
+    result.error = TaskStoreError::kNotFound;
+    return result;
+  }
+
+  if (!Impl::checkAccess(taskIter->second, authContext))
+  {
+    TaskRecordResult result;
+    result.error = TaskStoreError::kAccessDenied;
+    return result;
+  }
+
+  if (isTerminalTaskStatus(taskIter->second.task.status))
+  {
+    TaskRecordResult result;
+    result.error = TaskStoreError::kTerminalImmutable;
+    result.task = taskIter->second.task;
+    return result;
+  }
+
+  if (taskIter->second.task.status != TaskStatus::kWorking)
+  {
+    TaskRecordResult result;
+    result.error = TaskStoreError::kInvalidTransition;
+    result.task = taskIter->second.task;
+    return result;
+  }
+
+  if (!inputRequests.is_object() || inputRequests.empty())
+  {
+    TaskRecordResult result;
+    result.error = TaskStoreError::kInvalidTransition;
+    result.errorMessage = "inputRequests must be a non-empty object";
+    result.task = taskIter->second.task;
+    return result;
+  }
+
+  taskIter->second.task.status = TaskStatus::kInputRequired;
+  taskIter->second.task.statusMessage = std::move(statusMessage);
+  taskIter->second.task.lastUpdatedAt = detail::toIso8601Utc(impl_->nowSystem());
+  taskIter->second.inputRequests = std::move(inputRequests);
+  taskIter->second.collectedResponses = jsonrpc::JsonValue::object();
+  taskIter->second.requestState = std::move(requestState);
+
+  TaskRecordResult result;
+  result.error = TaskStoreError::kNone;
+  result.task = Impl::toPublicTask(taskIter->second);
+  impl_->condition.notify_all();
+  return result;
+}
+
+auto InMemoryTaskStore::applyTaskInputResponses(std::string_view taskId, const jsonrpc::JsonValue &inputResponses, const std::optional<std::string> &authContext)
+  -> TaskInputUpdateResult
+{
+  const std::scoped_lock lock(impl_->mutex);
+  impl_->purgeExpiredLocked();
+
+  const auto taskIter = impl_->tasks.find(std::string(taskId));
+  if (taskIter == impl_->tasks.end())
+  {
+    TaskInputUpdateResult result;
+    result.error = TaskStoreError::kNotFound;
+    return result;
+  }
+
+  if (!Impl::checkAccess(taskIter->second, authContext))
+  {
+    TaskInputUpdateResult result;
+    result.error = TaskStoreError::kAccessDenied;
+    return result;
+  }
+
+  TaskInputUpdateResult updateResult;
+  updateResult.error = TaskStoreError::kNone;
+
+  if (!taskIter->second.inputRequests.has_value() || taskIter->second.inputRequests->empty())
+  {
+    // Nothing outstanding: every received key is ignored.
+    if (inputResponses.is_object())
+    {
+      for (const auto &entry : inputResponses.object_range())
+      {
+        updateResult.ignoredKeys.emplace_back(entry.key());
+      }
+    }
+    updateResult.allOutstandingSatisfied = true;
+    updateResult.task = Impl::toPublicTask(taskIter->second);
+    return updateResult;
+  }
+
+  if (!inputResponses.is_object())
+  {
+    updateResult.error = TaskStoreError::kInvalidTransition;
+    updateResult.errorMessage = "inputResponses must be an object";
+    updateResult.task = taskIter->second.task;
+    return updateResult;
+  }
+
+  bool appliedAny = false;
+  jsonrpc::JsonValue &outstanding = *taskIter->second.inputRequests;
+  for (const auto &entry : inputResponses.object_range())
+  {
+    const std::string key = std::string(entry.key());
+    if (!outstanding.contains(key))
+    {
+      updateResult.ignoredKeys.push_back(key);
+      continue;
+    }
+
+    outstanding.erase(key);
+    if (!taskIter->second.collectedResponses.has_value())
+    {
+      taskIter->second.collectedResponses = jsonrpc::JsonValue::object();
+    }
+    (*taskIter->second.collectedResponses)[key] = entry.value();
+    appliedAny = true;
+  }
+
+  if (appliedAny)
+  {
+    taskIter->second.task.lastUpdatedAt = detail::toIso8601Utc(impl_->nowSystem());
+    if (outstanding.empty())
+    {
+      updateResult.allOutstandingSatisfied = true;
+      impl_->condition.notify_all();
+    }
+  }
+
+  updateResult.task = Impl::toPublicTask(taskIter->second);
+  return updateResult;
+}
+
+auto InMemoryTaskStore::waitForTaskInput(std::string_view taskId, const std::optional<std::string> &authContext) -> TaskInputResult
+{
+  std::unique_lock<std::mutex> lock(impl_->mutex);
+
+  while (true)
+  {
+    impl_->purgeExpiredLocked();
+
+    const auto taskIter = impl_->tasks.find(std::string(taskId));
+    if (taskIter == impl_->tasks.end())
+    {
+      TaskInputResult result;
+      result.error = TaskStoreError::kNotFound;
+      return result;
+    }
+
+    if (!Impl::checkAccess(taskIter->second, authContext))
+    {
+      TaskInputResult result;
+      result.error = TaskStoreError::kAccessDenied;
+      return result;
+    }
+
+    TaskInputResult result;
+    result.error = TaskStoreError::kNone;
+    result.task = Impl::toPublicTask(taskIter->second);
+    result.requestState = taskIter->second.requestState;
+    if (taskIter->second.collectedResponses.has_value() && !taskIter->second.collectedResponses->empty())
+    {
+      result.inputResponses = *taskIter->second.collectedResponses;
+    }
+
+    // Return once the task leaves `input_required` or has no outstanding
+    // requests left to satisfy.
+    if (taskIter->second.task.status != TaskStatus::kInputRequired || !taskIter->second.inputRequests.has_value() || taskIter->second.inputRequests->empty())
+    {
+      return result;
+    }
+
+    if (taskIter->second.expiresAt.has_value())
+    {
+      impl_->condition.wait_until(lock, *taskIter->second.expiresAt);
+    }
+    else
+    {
+      impl_->condition.wait(lock);
+    }
+  }
+}
+
+auto TaskStore::setTaskInputRequired(std::string_view /*taskId*/,
+                                     jsonrpc::JsonValue /*inputRequests*/,  // NOLINT(performance-unnecessary-value-param)
+                                     std::optional<std::string> /*requestState*/,  // NOLINT(performance-unnecessary-value-param)
+                                     std::optional<std::string> /*statusMessage*/,  // NOLINT(performance-unnecessary-value-param)
+                                     const std::optional<std::string> & /*authContext*/) -> TaskRecordResult
+{
+  TaskRecordResult result;
+  result.error = TaskStoreError::kUnsupported;
+  result.errorMessage = "Task store does not support the modern tasks extension input flow";
+  return result;
+}
+
+auto TaskStore::applyTaskInputResponses(std::string_view /*taskId*/, const jsonrpc::JsonValue & /*inputResponses*/, const std::optional<std::string> & /*authContext*/)
+  -> TaskInputUpdateResult
+{
+  TaskInputUpdateResult result;
+  result.error = TaskStoreError::kUnsupported;
+  result.errorMessage = "Task store does not support the modern tasks extension input flow";
+  return result;
+}
+
+auto TaskStore::waitForTaskInput(std::string_view /*taskId*/, const std::optional<std::string> & /*authContext*/) -> TaskInputResult
+{
+  TaskInputResult result;
+  result.error = TaskStoreError::kUnsupported;
+  result.errorMessage = "Task store does not support the modern tasks extension input flow";
+  return result;
 }
 
 auto InMemoryTaskStore::waitForTaskTerminal(std::string_view taskId, const std::optional<std::string> &authContext) -> TaskTerminalResult
@@ -1108,6 +1599,104 @@ auto TaskReceiver::notifyStatusObserver(const jsonrpc::RequestContext &context, 
   }
 
   statusObserver_(context, result.task);
+}
+
+auto TaskReceiver::requestTaskInput(const jsonrpc::RequestContext &context,
+                                    std::string_view taskId,
+                                    jsonrpc::JsonValue inputRequests,
+                                    std::optional<std::string> requestState,
+                                    std::optional<std::string> statusMessage) -> TaskRecordResult
+{
+  const TaskRecordResult result = store_->setTaskInputRequired(taskId, std::move(inputRequests), std::move(requestState), std::move(statusMessage), authContextForRequest(context));
+  notifyStatusObserver(context, result);
+  return result;
+}
+
+auto TaskReceiver::waitForTaskInput(const jsonrpc::RequestContext &context, std::string_view taskId) -> TaskInputResult
+{
+  return store_->waitForTaskInput(taskId, authContextForRequest(context));
+}
+
+auto TaskReceiver::handleTasksGetRequestModern(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response
+{
+  if (!hasTaskExtensionDeclaration(request))
+  {
+    return jsonrpc::makeErrorResponse(makeMissingTaskExtensionCapabilityError(), request.id);
+  }
+
+  std::string parseError;
+  const auto taskId = detail::parseTaskIdFromRequestParams(request, &parseError);
+  if (!taskId.has_value())
+  {
+    return detail::makeInvalidParamsResponse(request.id, parseError);
+  }
+
+  const TaskRecordResult taskResult = store_->getTask(*taskId, authContextForRequest(context));
+  if (taskResult.error != TaskStoreError::kNone)
+  {
+    return detail::makeInvalidParamsResponse(request.id, "Failed to retrieve task: Task not found");
+  }
+
+  jsonrpc::SuccessResponse response;
+  response.id = request.id;
+  response.result = detailedTaskToJson(taskResult.task);
+  response.result["resultType"] = std::string(kTaskResultTypeComplete);
+  return response;
+}
+
+auto TaskReceiver::handleTasksUpdateRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response
+{
+  if (!hasTaskExtensionDeclaration(request))
+  {
+    return jsonrpc::makeErrorResponse(makeMissingTaskExtensionCapabilityError(), request.id);
+  }
+
+  std::string parseError;
+  const auto taskId = detail::parseTaskIdFromRequestParams(request, &parseError);
+  if (!taskId.has_value())
+  {
+    return detail::makeInvalidParamsResponse(request.id, parseError);
+  }
+
+  if (!request.params.has_value() || !request.params->is_object() || !(*request.params).contains("inputResponses") || !(*request.params)["inputResponses"].is_object())
+  {
+    return detail::makeInvalidParamsResponse(request.id, "tasks/update requires params.inputResponses to be an object");
+  }
+
+  const TaskInputUpdateResult updateResult = store_->applyTaskInputResponses(*taskId, (*request.params)["inputResponses"], authContextForRequest(context));
+  if (updateResult.error != TaskStoreError::kNone)
+  {
+    return detail::makeInvalidParamsResponse(request.id, "Failed to update task: Task not found");
+  }
+
+  TaskRecordResult observerResult;
+  observerResult.task = updateResult.task;
+  notifyStatusObserver(context, observerResult);
+
+  return makeTaskUpdateCancellationAckResponse(request.id);
+}
+
+auto TaskReceiver::handleTasksCancelRequestModern(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response
+{
+  if (!hasTaskExtensionDeclaration(request))
+  {
+    return jsonrpc::makeErrorResponse(makeMissingTaskExtensionCapabilityError(), request.id);
+  }
+
+  std::string parseError;
+  const auto taskId = detail::parseTaskIdFromRequestParams(request, &parseError);
+  if (!taskId.has_value())
+  {
+    return detail::makeInvalidParamsResponse(request.id, parseError);
+  }
+
+  const TaskRecordResult cancellationResult = cancelTask(context, *taskId);
+  if (cancellationResult.error != TaskStoreError::kNone)
+  {
+    return detail::makeInvalidParamsResponse(request.id, "Failed to cancel task: Task not found");
+  }
+
+  return makeTaskUpdateCancellationAckResponse(request.id);
 }
 
 }  // namespace mcp::util

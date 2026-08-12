@@ -33,6 +33,16 @@ public:
     return true;
   }
 
+  // Stateless-mode seam: sets only the MCP-Protocol-Version header state
+  // without touching session state. Used by the client after server/discover
+  // selects a mutually supported revision (no initialize handshake exists to
+  // capture the version from).
+  auto setProtocolVersion(std::string_view protocolVersion) -> void
+  {
+    const std::scoped_lock lock(mutex_);
+    protocolVersionState_.setNegotiatedProtocolVersion(protocolVersion);
+  }
+
   auto clear() noexcept -> void
   {
     const std::scoped_lock lock(mutex_);

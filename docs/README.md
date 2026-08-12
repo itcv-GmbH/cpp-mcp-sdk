@@ -16,7 +16,7 @@ If you want to get up and running quickly with runnable examples, start here:
 ## Policies & Security
 
 - **[Security Notes and Defaults](security.md)** - Covers origin validation, token storage expectations, SSRF safeguards, URL validation, and runtime limits.
-- **[Version Policy](version_policy.md)** - Explains how the SDK tracks MCP protocol revisions (e.g., `2025-11-25`), fallback mechanics, and legacy compatibility.
+- **[Version Policy](version_policy.md)** - Explains `2026-07-28` stateless mode, revision selection, fallback mechanics, and legacy compatibility.
 - **[Schema Pinning](schema_pinning.md)** - Details how the SDK embeds and validates against a pinned copy of the canonical MCP JSON Schema.
 
 ## Maintenance

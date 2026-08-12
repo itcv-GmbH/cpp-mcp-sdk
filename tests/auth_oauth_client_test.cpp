@@ -549,3 +549,282 @@ TEST_CASE("Loopback receiver times out when no callback is received", "[auth][oa
     REQUIRE(error.code() == mcp::auth::LoopbackReceiverErrorCode::kTimeout);
   }
 }
+
+namespace
+{
+
+auto makeTokenExchangeRequest() -> mcp::auth::OAuthTokenExchangeRequest
+{
+  mcp::auth::OAuthTokenExchangeRequest request;
+  request.authorizationServerMetadata = makeAuthorizationServerMetadata();
+  request.clientId = "my-client";
+  request.redirectUri = "http://localhost:9123/callback";
+  request.authorizationCode = "auth-code-abc";
+  request.codeVerifier = std::string(43, 'a');
+  request.resource = "https://mcp.example.com/mcp";
+  return request;
+}
+
+}  // namespace
+
+TEST_CASE("Authorization response iss validation follows RFC 9207 before code redemption", "[auth][oauth][security]")
+{
+  SECTION("matching iss proceeds when the issuer parameter is advertised")
+  {
+    mcp::auth::OAuthTokenExchangeRequest request = makeTokenExchangeRequest();
+    request.authorizationServerMetadata.authorizationResponseIssParameterSupported = true;
+    request.authorizationResponseIss = "https://auth.example.com";
+
+    const mcp::auth::OAuthTokenHttpRequest tokenRequest = mcp::auth::buildTokenExchangeHttpRequest(request);
+    REQUIRE(tokenRequest.body.find("code=auth-code-abc") != std::string::npos);
+  }
+
+  SECTION("mismatched iss is rejected and prevents token exchange")
+  {
+    mcp::auth::OAuthTokenExchangeRequest request = makeTokenExchangeRequest();
+    request.authorizationServerMetadata.authorizationResponseIssParameterSupported = true;
+    request.authorizationResponseIss = "https://attacker.example.com";
+
+    try
+    {
+      static_cast<void>(mcp::auth::buildTokenExchangeHttpRequest(request));
+      FAIL("Expected iss mismatch rejection before code redemption");
+    }
+    catch (const mcp::auth::OAuthClientError &error)
+    {
+      REQUIRE(error.code() == mcp::auth::OAuthClientErrorCode::kSecurityPolicyViolation);
+    }
+  }
+
+  SECTION("absent iss is rejected when the issuer parameter is advertised")
+  {
+    mcp::auth::OAuthTokenExchangeRequest request = makeTokenExchangeRequest();
+    request.authorizationServerMetadata.authorizationResponseIssParameterSupported = true;
+
+    try
+    {
+      static_cast<void>(mcp::auth::buildTokenExchangeHttpRequest(request));
+      FAIL("Expected rejection of missing iss when the authorization server advertises iss support");
+    }
+    catch (const mcp::auth::OAuthClientError &error)
+    {
+      REQUIRE(error.code() == mcp::auth::OAuthClientErrorCode::kSecurityPolicyViolation);
+    }
+  }
+
+  SECTION("matching iss proceeds without advertisement (RFC 9207 local policy)")
+  {
+    mcp::auth::OAuthTokenExchangeRequest request = makeTokenExchangeRequest();
+    request.authorizationResponseIss = "https://auth.example.com";
+
+    static_cast<void>(mcp::auth::buildTokenExchangeHttpRequest(request));
+  }
+
+  SECTION("absent iss proceeds when the issuer parameter is not advertised")
+  {
+    static_cast<void>(mcp::auth::buildTokenExchangeHttpRequest(makeTokenExchangeRequest()));
+  }
+
+  SECTION("mismatched iss without advertisement is rejected")
+  {
+    mcp::auth::OAuthTokenExchangeRequest request = makeTokenExchangeRequest();
+    request.authorizationResponseIss = "https://other.example.com";
+
+    try
+    {
+      static_cast<void>(mcp::auth::buildTokenExchangeHttpRequest(request));
+      FAIL("Expected iss mismatch rejection even without metadata advertisement");
+    }
+    catch (const mcp::auth::OAuthClientError &error)
+    {
+      REQUIRE(error.code() == mcp::auth::OAuthClientErrorCode::kSecurityPolicyViolation);
+    }
+  }
+
+  SECTION("a present but empty iss is malformed and rejected")
+  {
+    mcp::auth::OAuthTokenExchangeRequest request = makeTokenExchangeRequest();
+    request.authorizationResponseIss = "";
+
+    try
+    {
+      static_cast<void>(mcp::auth::buildTokenExchangeHttpRequest(request));
+      FAIL("Expected malformed iss rejection");
+    }
+    catch (const mcp::auth::OAuthClientError &error)
+    {
+      REQUIRE(error.code() == mcp::auth::OAuthClientErrorCode::kSecurityPolicyViolation);
+    }
+  }
+
+  SECTION("comparison is exact with no normalization")
+  {
+    const std::vector<std::string> normalizedVariants = {
+      "HTTPS://AUTH.EXAMPLE.COM",
+      "https://auth.example.com/",
+      "https://Auth.Example.com",
+      "https://auth.example.com:443",
+      "https://auth.example.com%2F",
+    };
+
+    for (const std::string &variant : normalizedVariants)
+    {
+      mcp::auth::OAuthTokenExchangeRequest request = makeTokenExchangeRequest();
+      request.authorizationResponseIss = variant;
+
+      try
+      {
+        static_cast<void>(mcp::auth::buildTokenExchangeHttpRequest(request));
+        FAIL("Expected rejection of normalization variant: " + variant);
+      }
+      catch (const mcp::auth::OAuthClientError &error)
+      {
+        REQUIRE(error.code() == mcp::auth::OAuthClientErrorCode::kSecurityPolicyViolation);
+      }
+    }
+  }
+}
+
+TEST_CASE("Loopback receiver captures iss from the authorization callback", "[auth][oauth][loopback]")
+{
+  mcp::auth::LoopbackReceiverOptions options;
+  options.callbackPath = "/oauth/callback";
+  options.authorizationTimeout = std::chrono::milliseconds(2000);
+
+  mcp::auth::LoopbackRedirectReceiver receiver(options);
+  receiver.start();
+
+  const auto callbackResponse = sendLoopbackCallbackRequest(receiver.localPort(), "/oauth/callback?code=abc123&state=expected-state&iss=https%3A%2F%2Fauth.example.com");
+  REQUIRE(callbackResponse.statusCode == 200);
+
+  const mcp::auth::LoopbackAuthorizationCode callbackCode = receiver.waitForAuthorizationCode("expected-state");
+  REQUIRE(callbackCode.code == "abc123");
+  REQUIRE(callbackCode.iss.has_value());
+  REQUIRE(*callbackCode.iss == "https://auth.example.com");
+}
+
+TEST_CASE("Loopback receiver validates a present iss against the expected issuer", "[auth][oauth][loopback][security]")
+{
+  mcp::auth::LoopbackReceiverOptions options;
+  options.callbackPath = "/oauth/callback";
+  options.authorizationTimeout = std::chrono::milliseconds(2000);
+
+  SECTION("matching iss proceeds")
+  {
+    mcp::auth::LoopbackRedirectReceiver receiver(options);
+    receiver.start();
+
+    const auto callbackResponse = sendLoopbackCallbackRequest(receiver.localPort(), "/oauth/callback?code=abc123&state=expected-state&iss=https%3A%2F%2Fauth.example.com");
+    REQUIRE(callbackResponse.statusCode == 200);
+
+    const mcp::auth::LoopbackAuthorizationCode callbackCode = receiver.waitForAuthorizationCode("expected-state", std::nullopt, "https://auth.example.com");
+    REQUIRE(callbackCode.code == "abc123");
+  }
+
+  SECTION("mismatched iss is rejected on success callbacks")
+  {
+    mcp::auth::LoopbackRedirectReceiver receiver(options);
+    receiver.start();
+
+    const auto callbackResponse = sendLoopbackCallbackRequest(receiver.localPort(), "/oauth/callback?code=abc123&state=expected-state&iss=https%3A%2F%2Fattacker.example.com");
+    REQUIRE(callbackResponse.statusCode == 200);
+
+    try
+    {
+      static_cast<void>(receiver.waitForAuthorizationCode("expected-state", std::nullopt, "https://auth.example.com"));
+      FAIL("Expected issuer mismatch error from loopback receiver");
+    }
+    catch (const mcp::auth::LoopbackReceiverError &error)
+    {
+      REQUIRE(error.code() == mcp::auth::LoopbackReceiverErrorCode::kIssuerMismatch);
+    }
+  }
+
+  SECTION("absent iss proceeds when no expected issuer was recorded")
+  {
+    mcp::auth::LoopbackRedirectReceiver receiver(options);
+    receiver.start();
+
+    const auto callbackResponse = sendLoopbackCallbackRequest(receiver.localPort(), "/oauth/callback?code=abc123&state=expected-state");
+    REQUIRE(callbackResponse.statusCode == 200);
+
+    const mcp::auth::LoopbackAuthorizationCode callbackCode = receiver.waitForAuthorizationCode("expected-state");
+    REQUIRE(callbackCode.code == "abc123");
+    REQUIRE_FALSE(callbackCode.iss.has_value());
+  }
+}
+
+TEST_CASE("Loopback receiver surfaces OAuth error callbacks and validates their iss", "[auth][oauth][loopback]")
+{
+  mcp::auth::LoopbackReceiverOptions options;
+  options.callbackPath = "/oauth/callback";
+  options.authorizationTimeout = std::chrono::milliseconds(2000);
+
+  SECTION("error callback with matching iss is surfaced")
+  {
+    mcp::auth::LoopbackRedirectReceiver receiver(options);
+    receiver.start();
+
+    const auto callbackResponse = sendLoopbackCallbackRequest(receiver.localPort(), "/oauth/callback?error=access_denied&state=expected-state&iss=https%3A%2F%2Fauth.example.com");
+    REQUIRE(callbackResponse.statusCode == 200);
+
+    const mcp::auth::LoopbackAuthorizationCode callbackCode = receiver.waitForAuthorizationCode("expected-state", std::nullopt, "https://auth.example.com");
+    REQUIRE(callbackCode.error.has_value());
+    REQUIRE(*callbackCode.error == "access_denied");
+    REQUIRE(callbackCode.code.empty());
+    REQUIRE(callbackCode.iss.has_value());
+    REQUIRE(*callbackCode.iss == "https://auth.example.com");
+  }
+
+  SECTION("error callback with mismatched iss is rejected so error fields are never acted on")
+  {
+    mcp::auth::LoopbackRedirectReceiver receiver(options);
+    receiver.start();
+
+    const auto callbackResponse =
+      sendLoopbackCallbackRequest(receiver.localPort(), "/oauth/callback?error=access_denied&state=expected-state&iss=https%3A%2F%2Fattacker.example.com");
+    REQUIRE(callbackResponse.statusCode == 200);
+
+    try
+    {
+      static_cast<void>(receiver.waitForAuthorizationCode("expected-state", std::nullopt, "https://auth.example.com"));
+      FAIL("Expected issuer mismatch rejection of error callback");
+    }
+    catch (const mcp::auth::LoopbackReceiverError &error)
+    {
+      REQUIRE(error.code() == mcp::auth::LoopbackReceiverErrorCode::kIssuerMismatch);
+    }
+  }
+
+  SECTION("error callback without iss is surfaced when no expected issuer was recorded")
+  {
+    mcp::auth::LoopbackRedirectReceiver receiver(options);
+    receiver.start();
+
+    const auto callbackResponse = sendLoopbackCallbackRequest(receiver.localPort(), "/oauth/callback?error=access_denied&state=expected-state");
+    REQUIRE(callbackResponse.statusCode == 200);
+
+    const mcp::auth::LoopbackAuthorizationCode callbackCode = receiver.waitForAuthorizationCode("expected-state");
+    REQUIRE(callbackCode.error.has_value());
+    REQUIRE(*callbackCode.error == "access_denied");
+  }
+
+  SECTION("callback with both code and error is malformed")
+  {
+    mcp::auth::LoopbackRedirectReceiver receiver(options);
+    receiver.start();
+
+    const auto callbackResponse = sendLoopbackCallbackRequest(receiver.localPort(), "/oauth/callback?code=abc123&error=invalid_request&state=expected-state");
+    REQUIRE(callbackResponse.statusCode == 400);
+
+    try
+    {
+      static_cast<void>(receiver.waitForAuthorizationCode("expected-state"));
+      FAIL("Expected protocol violation for callback with both code and error");
+    }
+    catch (const mcp::auth::LoopbackReceiverError &error)
+    {
+      REQUIRE(error.code() == mcp::auth::LoopbackReceiverErrorCode::kProtocolViolation);
+    }
+  }
+}
