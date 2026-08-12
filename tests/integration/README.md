@@ -4,10 +4,10 @@ This directory contains end-to-end integration tests that exercise interoperabil
 
 ## Pinned Reference SDK Versions
 
-- `mcp==1.26.0`
-- `httpx==0.28.1`
+- Handshake-era lane: `mcp==1.26.0`, `httpx==0.28.1` from `reference_python_requirements.txt`
+- Stateless lane: `mcp==2.0.0`, `httpx2==2.10.0` from `reference_python_requirements_v2.txt`
 
-The pinned versions are captured in `tests/integration/fixtures/reference_python_requirements.txt`.
+The separate virtual environments keep the legacy compatibility suite unchanged while the v2 lane exercises protocol revision `2026-07-28`.
 
 ## Reference Python Server Capabilities
 
@@ -68,6 +68,15 @@ The server emits `notifications/message` notifications for:
   - authenticated initialize succeeds
   - tools/resources/prompts work end-to-end
   - reference server initiates `sampling/createMessage` and `elicitation/create`; C++ client handlers respond and server-side assertions enforce explicit timeouts
+- Python v2 reference client -> C++ SDK stateless server fixture
+  - `server/discover` negotiates `2026-07-28` without `initialize` or a session ID
+  - unauthenticated discovery fails with HTTP `401` and a Bearer challenge
+  - tools/resources/prompts, `resultType`, server identity metadata, and cache hints work end-to-end
+  - the C++ tool handler verifies per-request protocol, client capabilities, client identity, and absent session state
+- C++ SDK stateless client fixture -> Python v2 reference server
+  - `server/discover` selects `2026-07-28` and returns the Python server identity
+  - tools/resources/prompts, `resultType`, server identity metadata, and cache hints work end-to-end
+  - the Python tool handler verifies the C++ client's per-request capabilities and identity
 
 ## Verification
 

@@ -6,10 +6,19 @@ set(MCP_SDK_INTEGRATION_PYTHON_SETUP_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/scripts
 set(MCP_SDK_INTEGRATION_PYTHON_REQUIREMENTS "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/reference_python_requirements.txt")
 set(MCP_SDK_INTEGRATION_PYTHON_VENV_DIR "${CMAKE_CURRENT_BINARY_DIR}/python-venv")
 
+set(MCP_SDK_INTEGRATION_PYTHON_V2_REQUIREMENTS "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/reference_python_requirements_v2.txt")
+set(MCP_SDK_INTEGRATION_PYTHON_V2_VENV_DIR "${CMAKE_CURRENT_BINARY_DIR}/python-v2-venv")
+
 if(WIN32)
     set(MCP_SDK_INTEGRATION_PYTHON_EXECUTABLE "${MCP_SDK_INTEGRATION_PYTHON_VENV_DIR}/Scripts/python.exe")
 else()
     set(MCP_SDK_INTEGRATION_PYTHON_EXECUTABLE "${MCP_SDK_INTEGRATION_PYTHON_VENV_DIR}/bin/python")
+endif()
+
+if(WIN32)
+    set(MCP_SDK_INTEGRATION_PYTHON_V2_EXECUTABLE "${MCP_SDK_INTEGRATION_PYTHON_V2_VENV_DIR}/Scripts/python.exe")
+else()
+    set(MCP_SDK_INTEGRATION_PYTHON_V2_EXECUTABLE "${MCP_SDK_INTEGRATION_PYTHON_V2_VENV_DIR}/bin/python")
 endif()
 
 add_executable(mcp_sdk_test_integration_cpp_server cpp_server_fixture.cpp)
@@ -25,6 +34,12 @@ target_link_libraries(mcp_sdk_test_integration_cpp_client
     PRIVATE
         mcp::sdk
 )
+
+add_executable(mcp_sdk_test_integration_cpp_server_modern cpp_server_modern_fixture.cpp)
+target_link_libraries(mcp_sdk_test_integration_cpp_server_modern PRIVATE mcp::sdk)
+
+add_executable(mcp_sdk_test_integration_cpp_client_modern cpp_client_modern_fixture.cpp)
+target_link_libraries(mcp_sdk_test_integration_cpp_client_modern PRIVATE mcp::sdk)
 
 add_executable(mcp_sdk_test_integration_cpp_stdio_server cpp_stdio_server_fixture.cpp)
 
@@ -397,5 +412,61 @@ set_tests_properties(
         DEPENDS mcp_sdk_integration_reference_setup_python_sdk
         ENVIRONMENT "PYTHONUNBUFFERED=1"
         LABELS "integration;integration_reference"
+        TIMEOUT 300
+)
+
+add_test(
+    NAME mcp_sdk_integration_reference_setup_python_v2_sdk
+    COMMAND
+        "${Python3_EXECUTABLE}"
+        "${MCP_SDK_INTEGRATION_PYTHON_SETUP_SCRIPT}"
+        --venv
+        "${MCP_SDK_INTEGRATION_PYTHON_V2_VENV_DIR}"
+        --requirements
+        "${MCP_SDK_INTEGRATION_PYTHON_V2_REQUIREMENTS}"
+)
+
+set_tests_properties(
+    mcp_sdk_integration_reference_setup_python_v2_sdk
+    PROPERTIES
+        LABELS "integration;integration_reference;integration_reference_v2"
+        TIMEOUT 300
+)
+
+add_test(
+    NAME mcp_sdk_integration_reference_v2_client_to_cpp_server
+    COMMAND
+        "${MCP_SDK_INTEGRATION_PYTHON_V2_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/scripts/reference_v2_client_to_cpp_server.py"
+        --cpp-server
+        "$<TARGET_FILE:mcp_sdk_test_integration_cpp_server_modern>"
+)
+
+set_tests_properties(
+    mcp_sdk_integration_reference_v2_client_to_cpp_server
+    PROPERTIES
+        DEPENDS mcp_sdk_integration_reference_setup_python_v2_sdk
+        ENVIRONMENT "PYTHONUNBUFFERED=1"
+        LABELS "integration;integration_reference;integration_reference_v2"
+        TIMEOUT 300
+)
+
+add_test(
+    NAME mcp_sdk_integration_reference_cpp_client_to_v2_server
+    COMMAND
+        "${MCP_SDK_INTEGRATION_PYTHON_V2_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/scripts/cpp_client_to_reference_v2_server.py"
+        --cpp-client
+        "$<TARGET_FILE:mcp_sdk_test_integration_cpp_client_modern>"
+        --reference-server-script
+        "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/reference_python_server_v2.py"
+)
+
+set_tests_properties(
+    mcp_sdk_integration_reference_cpp_client_to_v2_server
+    PROPERTIES
+        DEPENDS mcp_sdk_integration_reference_setup_python_v2_sdk
+        ENVIRONMENT "PYTHONUNBUFFERED=1"
+        LABELS "integration;integration_reference;integration_reference_v2"
         TIMEOUT 300
 )
