@@ -13,6 +13,20 @@ cmake --build build/vcpkg-unix-release        # macOS/Linux
 cmake --build build/vcpkg-windows-release --config Release --parallel  # Windows
 ```
 
+### Build with Conan 2 (alternative to vcpkg)
+
+```bash
+conan install . --output-folder=build/conan --build=missing   # deps + presets (root CMakeUserPresets.json)
+cmake --preset conan-default                 # configure
+cmake --build --preset conan-release
+ctest --preset conan-release                 # Windows (multi-config); ctest --test-dir build/conan elsewhere
+```
+
+`Dependencies.cmake` auto-detects the provider: Conan's single `Boost` config
+(component targets `Boost::asio`/`Boost::beast`/`Boost::process`, ...) is preferred;
+vcpkg's per-library configs (`boost_asio`, ...) are the fallback. See
+`docs/dependencies.md` for pinned versions.
+
 ### Presets
 
 | Platform | First build / CI | Cached deps |

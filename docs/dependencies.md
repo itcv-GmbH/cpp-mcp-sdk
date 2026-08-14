@@ -61,6 +61,42 @@ To install with tests enabled via vcpkg features:
 vcpkg install --feature-flags=manifests --x-feature=tests
 ```
 
+### Using Conan (Conan 2)
+
+The repository ships a `conanfile.txt` as an alternative dependency provider. Only
+the Boost libraries the SDK actually uses are built (`system`, `filesystem`,
+`process`; `asio`/`beast` are header-only), so the install is much smaller than a
+full Boost build.
+
+```bash
+conan install . --output-folder=build/conan --build=missing
+```
+
+`conan install` generates a `conan_toolchain.cmake` plus presets: a root
+`CMakeUserPresets.json` (ignored in git) including the generated
+`build/conan/CMakePresets.json`. Configure and build with those presets:
+
+```bash
+cmake --preset conan-default       # configure (Visual Studio 17 2022 / Ninja)
+cmake --build --preset conan-release
+ctest --preset conan-release       # Windows (multi-config); plain ctest --test-dir build/conan elsewhere
+```
+
+Dependency versions are pinned in `conanfile.txt`:
+
+| Library | Conan Version | CMake Target (Conan) |
+|---------|---------------|----------------------|
+| Boost | 1.90.0 | `Boost::asio`, `Boost::beast`, `Boost::filesystem`, `Boost::process`, `Boost::system` |
+| jsoncons | 1.7.0 | `jsoncons` |
+| OpenSSL | 3.4.6 | `OpenSSL::SSL`, `OpenSSL::Crypto` |
+| Catch2 (tests) | 3.15.3 | `Catch2::Catch2`, `Catch2::Catch2WithMain` |
+
+**CMake provider detection**: `cmake/Dependencies.cmake` prefers the Conan-provided
+`Boost` config (single package, component targets) and falls back to the vcpkg
+per-library configs (`boost_asio`, `boost_beast`, `boost_process`). OpenSSL is
+looked up via `OpenSSL` config first, then the standard module. No CMake flags are
+needed to select the provider.
+
 ### Platform Notes
 
 - **Desktop OSes** (Linux, macOS, Windows): All dependencies are fully supported

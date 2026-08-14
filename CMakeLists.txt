@@ -21,8 +21,9 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 if(MSVC)
     # Enable /bigobj to handle large object files
     add_compile_options(/bigobj)
-    # Explicitly set C++17 standard flag (MSVC defaults to C++14 without this)
-    add_compile_options(/std:c++17)
+    # C++ standard is controlled per-target via CMAKE_CXX_STANDARD /
+    # target CXX_STANDARD properties; a hard-coded /std: flag here would
+    # override per-target standards (e.g. examples built at C++20).
 endif()
 
 # Include options before anything else

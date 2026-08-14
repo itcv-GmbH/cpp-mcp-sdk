@@ -1177,7 +1177,7 @@ TEST_CASE("StreamableHttpServerRunner handles concurrent stateless requests on o
   for (int threadIndex = 0; threadIndex < kThreadCount; ++threadIndex)
   {
     threads.emplace_back(
-      [&failures, &baseUrl, threadIndex]()
+      [&failures, &baseUrl, threadIndex, kRequestsPerThread]()
       {
         mcp_transport::http::HttpClientOptions clientOptions;
         clientOptions.endpointUrl = baseUrl;
