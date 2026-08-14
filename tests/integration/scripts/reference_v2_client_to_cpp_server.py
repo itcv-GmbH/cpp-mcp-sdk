@@ -71,11 +71,15 @@ def stop_process(process: subprocess.Popen[str]) -> None:
         process.wait(timeout=5)
 
 
-def stop_process_and_read_output(process: subprocess.Popen[str]) -> str:
-    stop_process(process)
+def read_process_output(process: subprocess.Popen[str]) -> str:
     if process.stdout is None:
         return ""
     return process.stdout.read()
+
+
+def stop_process_and_read_output(process: subprocess.Popen[str]) -> str:
+    stop_process(process)
+    return read_process_output(process)
 
 
 def wait_for_server_ready(
