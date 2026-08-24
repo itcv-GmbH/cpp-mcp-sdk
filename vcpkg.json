@@ -1,7 +1,7 @@
 {
   "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
   "name": "mcp-cpp-sdk",
-  "version": "0.1.6",
+  "version": "0.2.0",
   "description": "Model Context Protocol SDK for C++",
   "builtin-baseline": "c27eeddba73f608f10605d80bc0144c1166f8fb7",
   "dependencies": [
