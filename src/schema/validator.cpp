@@ -2,6 +2,9 @@
 #include <array>
 #include <cstdint>
 #include <exception>
+#include <list>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -119,38 +122,6 @@ static auto resolveDialect(const JsonValue &schemaObject) -> ValidationResult
   }
 
   result.effectiveDialect = resolvedDialect;
-  return result;
-}
-
-static auto validateAgainstCompiledSchema(const JsonValue &schemaObject, const JsonValue &instance, const std::string &effectiveDialect) -> ValidationResult
-{
-  ValidationResult result;
-  result.valid = true;
-  result.effectiveDialect = effectiveDialect;
-
-  try
-  {
-    const jsoncons::jsonschema::evaluation_options options = jsoncons::jsonschema::evaluation_options {}.default_version(effectiveDialect);
-    const JsonSchema compiledSchema = jsoncons::jsonschema::make_json_schema(JsonValue(schemaObject), options);
-
-    compiledSchema.validate(instance,
-                            [&result](const jsoncons::jsonschema::validation_message &message) -> WalkResult
-                            {
-                              ValidationDiagnostic diagnostic;
-                              diagnostic.instanceLocation = message.instance_location().string();
-                              diagnostic.evaluationPath = message.eval_path().string();
-                              diagnostic.schemaLocation = message.schema_location().string();
-                              diagnostic.message = message.message();
-                              result.diagnostics.push_back(std::move(diagnostic));
-                              return WalkResult::advance;
-                            });
-  }
-  catch (const std::exception &exception)
-  {
-    return makeInvalidResult(std::string("Schema compilation failed: ") + exception.what());
-  }
-
-  result.valid = result.diagnostics.empty();
   return result;
 }
 
@@ -550,33 +521,245 @@ auto scanSchemaWithBudgets(const JsonValue &rootSchema, const SchemaValidationOp
   return scan;
 }
 
+// ============================================================================
+// Compiled-schema cache
+// ============================================================================
+//
+// JSON-Schema compilation dominates validation cost: it is recursive,
+// template-heavy, and inlining-bound (roughly 7-10x slower at -O0 and a
+// further 3-4x under ASan/UBSan). Every validation site used to compile its
+// schema from scratch: each Server::registerTool call, each parseMessage,
+// and each tools/call request. A compile is a pure function of the schema
+// document set, the effective dialect, and the root document URI, so a
+// process-wide cache keyed by those inputs makes each unique schema compile
+// once.
+//
+// json_schema is move-only and a compiled pinned definition is ~1.4 MB, so
+// both pools are bounded LRUs. The pinned pool serves the embedded MCP
+// documents (keyed by document identity + definition name, avoiding a
+// 170+ KB serialization per lookup); the schema pool serves arbitrary tool
+// schemas (keyed by the serialized documents).
+class CompiledSchemaCache
+{
+public:
+  static auto instance() -> CompiledSchemaCache &
+  {
+    static CompiledSchemaCache cache;
+    return cache;
+  }
+
+  /// Compiles `schemaObject` (or returns a previously compiled entry) under
+  /// `effectiveDialect` with the documents resolved by `scan`. The documents
+  /// are copied into the entry so the resolver retained by the compiled tree
+  /// outlives the scan's stack lifetime.
+  [[nodiscard]] auto getOrCompile(const JsonValue &schemaObject,
+                                  const std::string &effectiveDialect,
+                                  const SchemaValidationOptions &options,
+                                  const SchemaScanState &scan,
+                                  std::string &errorMessage) const -> std::shared_ptr<JsonSchema>
+  {
+    const std::string key = makeKey(schemaObject, effectiveDialect, options, scan);
+
+    if (const std::shared_ptr<JsonSchema> cached = lookUp(key); cached != nullptr)
+    {
+      return cached;
+    }
+
+    auto documents = std::make_shared<const std::unordered_map<std::string, JsonValue>>(scan.documents);
+    std::shared_ptr<JsonSchema> compiled = compile(schemaObject, effectiveDialect, options.rootDocumentUri, documents, errorMessage);
+    if (compiled == nullptr)
+    {
+      return nullptr;
+    }
+
+    return insert(key, std::move(compiled));
+  }
+
+  /// Compiles a definition from an embedded document (pinned MCP schema,
+  /// tasks extension). The document is process-constant, so the key is the
+  /// document identity plus definition name.
+  [[nodiscard]] auto getOrCompilePinned(const JsonValue &schemaDocument, std::string_view documentId, std::string_view definitionName, std::string &errorMessage) const
+    -> std::shared_ptr<JsonSchema>
+  {
+    const std::string key = "pinned:" + std::string(documentId) + ":" + std::string(definitionName);
+
+    if (const std::shared_ptr<JsonSchema> cached = lookUpPinned(key); cached != nullptr)
+    {
+      return cached;
+    }
+
+    JsonValue definitionSchema = JsonValue::object();
+    definitionSchema["$schema"] = jsoncons::jsonschema::schema_version::draft202012();
+    definitionSchema["$defs"] = schemaDocument.at("$defs");
+    definitionSchema["$ref"] = "#/$defs/" + std::string(definitionName);
+
+    std::shared_ptr<JsonSchema> compiled = compile(definitionSchema, jsoncons::jsonschema::schema_version::draft202012(), {}, nullptr, errorMessage);
+    if (compiled == nullptr)
+    {
+      return nullptr;
+    }
+
+    return insertPinned(key, std::move(compiled));
+  }
+
+private:
+  static constexpr std::size_t kPinnedCacheCapacity = 24;
+  static constexpr std::size_t kSchemaCacheCapacity = 64;
+
+  using LruList = std::list<std::string>;
+
+  struct Entry
+  {
+    std::shared_ptr<JsonSchema> schema;
+    LruList::iterator lruPosition;
+  };
+
+  mutable std::mutex mutex_;
+  mutable std::unordered_map<std::string, Entry> pinnedEntries_;
+  mutable std::unordered_map<std::string, Entry> schemaEntries_;
+  mutable LruList pinnedLru_;
+  mutable LruList schemaLru_;
+
+  static auto makeKey(const JsonValue &schemaObject, const std::string &effectiveDialect, const SchemaValidationOptions &options, const SchemaScanState &scan) -> std::string
+  {
+    std::string serializedRoot;
+    schemaObject.dump(serializedRoot);
+
+    std::vector<std::pair<std::string, std::string>> documents;
+    documents.reserve(scan.documents.size());
+    for (const auto &[uri, document] : scan.documents)
+    {
+      std::string serializedDocument;
+      document.dump(serializedDocument);
+      documents.emplace_back(uri, std::move(serializedDocument));
+    }
+    std::sort(documents.begin(),
+              documents.end(),
+              [](const std::pair<std::string, std::string> &left, const std::pair<std::string, std::string> &right) -> bool { return left.first < right.first; });
+
+    std::string key = effectiveDialect;
+    key += '\n';
+    key += options.rootDocumentUri;
+    key += '\n';
+    key += serializedRoot;
+    for (const auto &[uri, serializedDocument] : documents)
+    {
+      // JSON dumps escape control characters, so these separators cannot
+      // appear inside a serialized document.
+      key += '\x1e';
+      key += uri;
+      key += '\x1f';
+      key += serializedDocument;
+    }
+    return key;
+  }
+
+  static auto compile(const JsonValue &schemaObject,
+                      const std::string &effectiveDialect,
+                      const std::string &rootDocumentUri,
+                      const std::shared_ptr<const std::unordered_map<std::string, JsonValue>> &documents,
+                      std::string &errorMessage) -> std::shared_ptr<JsonSchema>
+  {
+    const jsoncons::jsonschema::resolve_uri_type<JsonValue> resolver = [documents](const jsoncons::uri &uri) -> JsonValue
+    {
+      if (documents == nullptr)
+      {
+        return JsonValue::null();
+      }
+      const auto document = documents->find(splitFragment(uri.string()).first);
+      return document == documents->end() ? JsonValue::null() : document->second;
+    };
+
+    try
+    {
+      const jsoncons::jsonschema::evaluation_options compileOptions = jsoncons::jsonschema::evaluation_options {}.default_version(effectiveDialect);
+      if (rootDocumentUri.empty())
+      {
+        return std::make_shared<JsonSchema>(jsoncons::jsonschema::make_json_schema(JsonValue(schemaObject), resolver, compileOptions));
+      }
+
+      return std::make_shared<JsonSchema>(jsoncons::jsonschema::make_json_schema(JsonValue(schemaObject), rootDocumentUri, resolver, compileOptions));
+    }
+    catch (const std::exception &exception)
+    {
+      errorMessage = std::string("Schema compilation failed: ") + exception.what();
+      return nullptr;
+    }
+  }
+
+  auto lookUp(const std::string &key) const -> std::shared_ptr<JsonSchema>
+  {
+    const std::scoped_lock lock(mutex_);
+    const auto iter = schemaEntries_.find(key);
+    if (iter == schemaEntries_.end())
+    {
+      return nullptr;
+    }
+    schemaLru_.splice(schemaLru_.begin(), schemaLru_, iter->second.lruPosition);
+    return iter->second.schema;
+  }
+
+  auto lookUpPinned(const std::string &key) const -> std::shared_ptr<JsonSchema>
+  {
+    const std::scoped_lock lock(mutex_);
+    const auto iter = pinnedEntries_.find(key);
+    if (iter == pinnedEntries_.end())
+    {
+      return nullptr;
+    }
+    pinnedLru_.splice(pinnedLru_.begin(), pinnedLru_, iter->second.lruPosition);
+    return iter->second.schema;
+  }
+
+  /// Inserts `schema` under `key`, evicting the least-recently-used entry
+  /// when the pool is full. Returns the entry that won the race if another
+  /// thread compiled the same key while this thread compiled.
+  auto insert(const std::string &key, std::shared_ptr<JsonSchema> schema) const -> std::shared_ptr<JsonSchema>
+  {
+    const std::scoped_lock lock(mutex_);
+    const auto existing = schemaEntries_.find(key);
+    if (existing != schemaEntries_.end())
+    {
+      schemaLru_.splice(schemaLru_.begin(), schemaLru_, existing->second.lruPosition);
+      return existing->second.schema;
+    }
+    if (schemaEntries_.size() >= kSchemaCacheCapacity)
+    {
+      schemaEntries_.erase(schemaLru_.back());
+      schemaLru_.pop_back();
+    }
+    schemaLru_.push_front(key);
+    schemaEntries_.emplace(key, Entry {schema, schemaLru_.begin()});
+    return schema;
+  }
+
+  auto insertPinned(const std::string &key, std::shared_ptr<JsonSchema> schema) const -> std::shared_ptr<JsonSchema>
+  {
+    const std::scoped_lock lock(mutex_);
+    const auto existing = pinnedEntries_.find(key);
+    if (existing != pinnedEntries_.end())
+    {
+      pinnedLru_.splice(pinnedLru_.begin(), pinnedLru_, existing->second.lruPosition);
+      return existing->second.schema;
+    }
+    if (pinnedEntries_.size() >= kPinnedCacheCapacity)
+    {
+      pinnedEntries_.erase(pinnedLru_.back());
+      pinnedLru_.pop_back();
+    }
+    pinnedLru_.push_front(key);
+    pinnedEntries_.emplace(key, Entry {schema, pinnedLru_.begin()});
+    return schema;
+  }
+};
+
 auto compileSchemaWithBudgets(const JsonValue &schemaObject,
                               const std::string &effectiveDialect,
                               const SchemaValidationOptions &options,
                               const SchemaScanState &scan,
-                              std::string &errorMessage) -> std::optional<JsonSchema>
+                              std::string &errorMessage) -> std::shared_ptr<JsonSchema>
 {
-  const jsoncons::jsonschema::resolve_uri_type<JsonValue> resolver = [&scan](const jsoncons::uri &uri) -> JsonValue
-  {
-    const auto document = scan.documents.find(splitFragment(uri.string()).first);
-    return document == scan.documents.end() ? JsonValue::null() : document->second;
-  };
-
-  try
-  {
-    const jsoncons::jsonschema::evaluation_options compileOptions = jsoncons::jsonschema::evaluation_options {}.default_version(effectiveDialect);
-    if (options.rootDocumentUri.empty())
-    {
-      return jsoncons::jsonschema::make_json_schema(JsonValue(schemaObject), resolver, compileOptions);
-    }
-
-    return jsoncons::jsonschema::make_json_schema(JsonValue(schemaObject), options.rootDocumentUri, resolver, compileOptions);
-  }
-  catch (const std::exception &exception)
-  {
-    errorMessage = std::string("Schema compilation failed: ") + exception.what();
-    return std::nullopt;
-  }
+  return CompiledSchemaCache::instance().getOrCompile(schemaObject, effectiveDialect, options, scan, errorMessage);
 }
 
 auto isModernInputSchemaRoot(const JsonValue &schemaObject) -> bool
@@ -764,12 +947,31 @@ static auto validateAgainstExtensionDefinition(const JsonValue &instance, std::s
     return makeInvalidResult("Tasks extension schema does not contain definition '#/$defs/" + definitionNameString + "'.");
   }
 
-  JsonValue definitionSchema = JsonValue::object();
-  definitionSchema["$schema"] = jsoncons::jsonschema::schema_version::draft202012();
-  definitionSchema["$defs"] = definitions;
-  definitionSchema["$ref"] = "#/$defs/" + definitionNameString;
+  std::string compileError;
+  const std::shared_ptr<JsonSchema> compiledSchema = CompiledSchemaCache::instance().getOrCompilePinned(document, "ext-tasks", definitionNameString, compileError);
+  if (compiledSchema == nullptr)
+  {
+    return makeInvalidResult(std::move(compileError));
+  }
 
-  return validateAgainstCompiledSchema(definitionSchema, instance, jsoncons::jsonschema::schema_version::draft202012());
+  ValidationResult result;
+  result.valid = true;
+  result.effectiveDialect = jsoncons::jsonschema::schema_version::draft202012();
+
+  compiledSchema->validate(instance,
+                           [&result](const jsoncons::jsonschema::validation_message &message) -> WalkResult
+                           {
+                             ValidationDiagnostic diagnostic;
+                             diagnostic.instanceLocation = message.instance_location().string();
+                             diagnostic.evaluationPath = message.eval_path().string();
+                             diagnostic.schemaLocation = message.schema_location().string();
+                             diagnostic.message = message.message();
+                             result.diagnostics.push_back(std::move(diagnostic));
+                             return WalkResult::advance;
+                           });
+
+  result.valid = result.diagnostics.empty();
+  return result;
 }
 
 static auto diagnosticsJson(const ValidationResult &result) -> JsonValue
@@ -853,12 +1055,32 @@ auto Validator::validateInstance(const JsonValue &instance, std::string_view def
     return makeInvalidResult("Pinned MCP schema does not contain definition '#/$defs/" + definitionNameString + "'.");
   }
 
-  JsonValue definitionSchema = JsonValue::object();
-  definitionSchema["$schema"] = jsoncons::jsonschema::schema_version::draft202012();
-  definitionSchema["$defs"] = definitions;
-  definitionSchema["$ref"] = "#/$defs/" + definitionNameString;
+  const std::string documentId = metadata_.upstreamRef.empty() ? "embedded" : metadata_.upstreamRef;
+  std::string compileError;
+  const std::shared_ptr<JsonSchema> compiledSchema = CompiledSchemaCache::instance().getOrCompilePinned(schemaDocument_, documentId, definitionNameString, compileError);
+  if (compiledSchema == nullptr)
+  {
+    return makeInvalidResult(std::move(compileError));
+  }
 
-  return validateAgainstCompiledSchema(definitionSchema, instance, jsoncons::jsonschema::schema_version::draft202012());
+  ValidationResult result;
+  result.valid = true;
+  result.effectiveDialect = jsoncons::jsonschema::schema_version::draft202012();
+
+  compiledSchema->validate(instance,
+                           [&result](const jsoncons::jsonschema::validation_message &message) -> WalkResult
+                           {
+                             ValidationDiagnostic diagnostic;
+                             diagnostic.instanceLocation = message.instance_location().string();
+                             diagnostic.evaluationPath = message.eval_path().string();
+                             diagnostic.schemaLocation = message.schema_location().string();
+                             diagnostic.message = message.message();
+                             result.diagnostics.push_back(std::move(diagnostic));
+                             return WalkResult::advance;
+                           });
+
+  result.valid = result.diagnostics.empty();
+  return result;
 }
 
 auto Validator::validateMcpMethodMessage(const JsonValue &messageJson) const -> ValidationResult
@@ -922,8 +1144,8 @@ auto Validator::validateToolSchema(const JsonValue &schemaObject, ToolSchemaKind
   }
 
   std::string compileError;
-  const std::optional<JsonSchema> compiledSchema = compileSchemaWithBudgets(schemaObject, dialectResult.effectiveDialect, options, scan, compileError);
-  if (!compiledSchema.has_value())
+  const std::shared_ptr<JsonSchema> compiledSchema = compileSchemaWithBudgets(schemaObject, dialectResult.effectiveDialect, options, scan, compileError);
+  if (compiledSchema == nullptr)
   {
     ValidationResult result = makeInvalidResult(std::move(compileError));
     result.effectiveDialect = dialectResult.effectiveDialect;
@@ -985,8 +1207,8 @@ auto Validator::validateInstanceAgainstSchema(const JsonValue &schemaObject, con
   }
 
   std::string compileError;
-  const std::optional<JsonSchema> compiledSchema = compileSchemaWithBudgets(schemaObject, dialectResult.effectiveDialect, options, scan, compileError);
-  if (!compiledSchema.has_value())
+  const std::shared_ptr<JsonSchema> compiledSchema = compileSchemaWithBudgets(schemaObject, dialectResult.effectiveDialect, options, scan, compileError);
+  if (compiledSchema == nullptr)
   {
     ValidationResult result = makeInvalidResult(std::move(compileError));
     result.effectiveDialect = dialectResult.effectiveDialect;
