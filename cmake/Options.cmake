@@ -13,6 +13,11 @@ option(MCP_SDK_ENABLE_AUTH "Enable authorization features" ON)
 option(MCP_SDK_ENABLE_LEGACY_HTTP_SSE_FALLBACK "Enable legacy HTTP+SSE client fallback by default" OFF)
 option(MCP_SDK_ENABLE_LEGACY_HTTP_SSE_SERVER_COMPATIBILITY "Enable legacy HTTP+SSE server compatibility by default" OFF)
 
+# Static analysis during build (set OFF for package builds: a stray
+# clang-tidy on PATH would otherwise break builds whose config it can't
+# satisfy, e.g. Homebrew clang-tidy with no checks enabled).
+option(MCP_SDK_ENABLE_CLANG_TIDY "Run clang-tidy during build" ON)
+
 if(NOT MCP_SDK_ENABLE_AUTH AND NOT MCP_SDK_ENABLE_TLS)
     message(STATUS "Both MCP_SDK_ENABLE_AUTH and MCP_SDK_ENABLE_TLS are OFF")
 endif()

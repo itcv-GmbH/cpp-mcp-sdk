@@ -42,18 +42,20 @@ endif()
 include(cmake/Dependencies.cmake)
 
 # Enable clang-tidy during build if available
-find_program(CLANG_TIDY_EXE NAMES clang-tidy)
-if(CLANG_TIDY_EXE)
-    message(STATUS "clang-tidy found: ${CLANG_TIDY_EXE}")
-    # Note: --exclude-header-filter requires clang-tidy 18+
-    # We use --header-filter to only analyze project headers
-    set(CMAKE_CXX_CLANG_TIDY
-        "${CLANG_TIDY_EXE}"
-        "--header-filter=^(.*/)?(src|include)/.*"
-        "--extra-arg-before=--driver-mode=g++"
-    )
-else()
-    message(WARNING "clang-tidy not found - static analysis disabled")
+if(MCP_SDK_ENABLE_CLANG_TIDY)
+    find_program(CLANG_TIDY_EXE NAMES clang-tidy)
+    if(CLANG_TIDY_EXE)
+        message(STATUS "clang-tidy found: ${CLANG_TIDY_EXE}")
+        # Note: --exclude-header-filter requires clang-tidy 18+
+        # We use --header-filter to only analyze project headers
+        set(CMAKE_CXX_CLANG_TIDY
+            "${CLANG_TIDY_EXE}"
+            "--header-filter=^(.*/)?(src|include)/.*"
+            "--extra-arg-before=--driver-mode=g++"
+        )
+    else()
+        message(WARNING "clang-tidy not found - static analysis disabled")
+    endif()
 endif()
 
 # Create the main SDK library
