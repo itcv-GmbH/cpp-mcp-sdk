@@ -1,9 +1,11 @@
 [requires]
-# Versions mirror the vcpkg manifest baseline (vcpkg.json builtin-baseline):
-# boost 1.90.0, jsoncons 1.x, openssl 3.x, catch2 3.x
-boost/1.90.0
-jsoncons/1.7.0
-openssl/3.4.6
+# Minimum-version ranges (consumer/profile pins win): mirror the published
+# recipe's requires so the dev graph and the package graph agree. The
+# versions below are the floors validated against the vcpkg baseline
+# (vcpkg.json builtin-baseline): boost 1.83+, jsoncons 1.7+, openssl 3.4+.
+boost/[>=1.83 <2]
+jsoncons/[>=1.7 <2]
+openssl/[>=3.4 <4]
 
 [test_requires]
 catch2/3.15.3
