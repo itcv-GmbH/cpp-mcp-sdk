@@ -97,6 +97,32 @@ per-library configs (`boost_asio`, `boost_beast`, `boost_process`). OpenSSL is
 looked up via `OpenSSL` config first, then the standard module. No CMake flags are
 needed to select the provider.
 
+### Consuming as a Conan package
+
+The repository root carries a `conanfile.py` recipe (`cpp-mcp-sdk`), so the
+SDK is consumed as a regular Conan package from the Ordis project-214
+registry instead of a source checkout. Maintainers build/smoke-test it from
+this working tree with:
+
+```bash
+conan create . --version 0.2.1 --build=missing
+```
+
+Consumers add `cpp-mcp-sdk/[>=0.2.1 <0.3]` to their requirements and link
+the target exported by the package's own installed CMake config:
+
+```cmake
+find_package(mcp_sdk CONFIG REQUIRED)
+target_link_libraries(your_target PRIVATE mcp::mcp_sdk)
+```
+
+Boost / jsoncons / OpenSSL are required by the recipe as minimum-version
+ranges (`boost/[>=1.83 <2]`, `jsoncons/[>=1.7 <2]`, `openssl/[>=3.4 <4]`);
+a consumer's own (higher) pins win in the dependency graph. The recipe's
+`with_tls` / `with_auth` / `with_legacy_http_sse_*` options map to the
+`MCP_SDK_*` feature flags above; tests, examples and clang-tidy are always
+off in package builds.
+
 ### Platform Notes
 
 - **Desktop OSes** (Linux, macOS, Windows): All dependencies are fully supported

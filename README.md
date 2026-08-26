@@ -157,12 +157,38 @@ auto main() -> int
 
 ## Installation
 
+### Using Conan (Recommended)
+
+`cpp-mcp-sdk` is published as a Conan 2 package to the Ordis project-214
+registry (the same remote that serves `ovtools`). Add the remote once:
+
+```bash
+conan remote add ovtools https://gitlab.ordis.co.th/api/v4/projects/214/packages/conan
+```
+
+Require it (minimum-version range; pin higher in your graph if you like)
+and link the target carried by the package's own installed CMake config:
+
+```text
+# conanfile.txt / conanfile.py requires
+cpp-mcp-sdk/[>=0.2.1 <0.3]
+```
+
+```cmake
+# In your CMakeLists.txt
+find_package(mcp_sdk CONFIG REQUIRED)
+target_link_libraries(your_target PRIVATE mcp::mcp_sdk)
+```
+
+Boost / jsoncons / OpenSSL are pulled in by the package's requirements;
+the installed config wires them up for you.
+
 ### Using vcpkg (Overlay Port)
 
 ```cmake
 # In your CMakeLists.txt
 find_package(mcp_sdk CONFIG REQUIRED)
-target_link_libraries(your_target PRIVATE mcp::sdk)
+target_link_libraries(your_target PRIVATE mcp::mcp_sdk)
 ```
 
 ### Using CMake FetchContent
@@ -173,7 +199,7 @@ include(FetchContent)
 FetchContent_Declare(
   mcp_sdk
   GIT_REPOSITORY <repository-url>
-  GIT_TAG        v0.2.0  # or specific commit
+  GIT_TAG        v0.2.1  # or specific commit
 )
 
 FetchContent_MakeAvailable(mcp_sdk)
