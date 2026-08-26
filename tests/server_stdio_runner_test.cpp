@@ -17,6 +17,7 @@
 #include <mcp/server/all.hpp>
 #include <mcp/server/stdio_runner.hpp>
 #include <mcp/server/subscription.hpp>
+#include <mcp/server/subscription_registry.hpp>
 
 namespace
 {
@@ -134,6 +135,35 @@ private:
   std::deque<std::string> lines_;
   bool closed_ = false;
   std::string current_;
+};
+
+/// RAII: closes the input and joins the runner thread even when a REQUIRE
+/// throws mid-test. Without it, a failed assertion between thread creation
+/// and join() destroys a joinable std::thread -> std::terminate, which ctest
+/// reports as "Subprocess aborted" instead of the actual assertion failure.
+class RunnerShutdownGuard
+{
+public:
+  RunnerShutdownGuard(BlockingLineSource &sourceIn, std::thread &runnerThreadIn)
+    : source_(&sourceIn)
+    , runnerThread_(&runnerThreadIn)
+  {
+  }
+  RunnerShutdownGuard(const RunnerShutdownGuard &) = delete;
+  auto operator=(const RunnerShutdownGuard &) -> RunnerShutdownGuard & = delete;
+
+  ~RunnerShutdownGuard()
+  {
+    source_->close();
+    if (runnerThread_->joinable())
+    {
+      runnerThread_->join();
+    }
+  }
+
+private:
+  BlockingLineSource *source_;
+  std::thread *runnerThread_;
 };
 
 }  // namespace
@@ -354,6 +384,7 @@ TEST_CASE("StdioServerRunner multiplexes opted-in notifications on the listen st
 
   mcp::server::StdioServerRunner runner(std::move(factory));
   std::thread runnerThread([&runner, &input, &output, &stderrOutput]() -> void { runner.run(input, output, stderrOutput); });
+  RunnerShutdownGuard shutdownGuard {source, runnerThread};
 
   // Open the subscription
   source.push(makeModernListenRequestJson());
@@ -407,7 +438,9 @@ TEST_CASE("StdioServerRunner multiplexes opted-in notifications on the listen st
   REQUIRE(notifyPos != std::string::npos);
   REQUIRE(ackPos < notifyPos);  // ack MUST precede any notification
 
-  // End the stream: input EOF triggers the graceful-close sequence
+  // End the stream: input EOF triggers the graceful-close sequence. The join
+  // is explicit (rather than left to the guard) so the assertions below see
+  // the runner's final output.
   source.close();
   runnerThread.join();
 
@@ -440,6 +473,7 @@ TEST_CASE("StdioServerRunner honours spec-form notifications/cancelled and sends
 
   mcp::server::StdioServerRunner runner(std::move(factory));
   std::thread runnerThread([&runner, &input, &output, &stderrOutput]() -> void { runner.run(input, output, stderrOutput); });
+  RunnerShutdownGuard shutdownGuard {source, runnerThread};
 
   // Open the subscription and wait for the ack
   source.push(makeModernListenRequestJson());
@@ -454,19 +488,27 @@ TEST_CASE("StdioServerRunner honours spec-form notifications/cancelled and sends
   // Spec-form cancellation: no `_meta`, just requestId
   source.push(R"({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}})");
 
-  // Give the runner a beat to process the notification
-  std::this_thread::sleep_for(std::chrono::milliseconds {50});
+  // Wait until the runner has actually processed the cancellation: handling
+  // notifications/cancelled drops the subscription from the registry. A fixed
+  // sleep raced on loaded CI runners (Debug): the fan-out below then still
+  // found the subscription live and delivered a list_changed notification,
+  // tripping the size assertion.
+  std::shared_ptr<mcp::server::Server> server;
+  {
+    const std::scoped_lock lock(serverMutex);
+    server = capturedServer;
+  }
+  REQUIRE(server != nullptr);
+  const auto registry = server->subscriptionRegistry();
+  for (int attempt = 0; attempt < 500 && registry->activeCount() != 0; ++attempt)
+  {
+    std::this_thread::sleep_for(std::chrono::milliseconds {10});
+  }
+  REQUIRE(registry->activeCount() == 0);
   const std::size_t outputAfterCancel = output.str().size();
 
-  // A subsequent tools-list change must NOT be delivered (subscription gone)
+  // A subsequent tools-list change must NOT be delivered (subscription gone).
   {
-    std::shared_ptr<mcp::server::Server> server;
-    {
-      const std::scoped_lock lock(serverMutex);
-      server = capturedServer;
-    }
-    REQUIRE(server != nullptr);
-
     mcp::server::ToolDefinition toolDef;
     toolDef.name = "after-cancel-tool";
     toolDef.description = "registered after cancellation";

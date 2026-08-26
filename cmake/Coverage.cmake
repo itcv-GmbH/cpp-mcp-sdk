@@ -75,6 +75,7 @@ elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
     # gcov's default (non-atomic) counter updates race -> geninfo aborts with
     # "Unexpected negative count". Atomic updates cost a lock per counter bump,
     # which is irrelevant for an -O0 instrumentation build.
+    set(MCP_SDK_COVERAGE_BACKEND "lcov")
     set(MCP_SDK_COVERAGE_COMPILE_FLAGS "--coverage" "-fprofile-update=atomic")
     set(MCP_SDK_COVERAGE_LINK_FLAGS "--coverage")
 else()
