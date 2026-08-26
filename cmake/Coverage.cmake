@@ -71,8 +71,11 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "AppleClang|Clang")
     set(MCP_SDK_COVERAGE_COMPILE_FLAGS "-fprofile-instr-generate" "-fcoverage-mapping")
     set(MCP_SDK_COVERAGE_LINK_FLAGS "-fprofile-instr-generate")
 elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-    set(MCP_SDK_COVERAGE_BACKEND "lcov")
-    set(MCP_SDK_COVERAGE_COMPILE_FLAGS "--coverage")
+    # -fprofile-update=atomic: the suites run handlers on several threads, and
+    # gcov's default (non-atomic) counter updates race -> geninfo aborts with
+    # "Unexpected negative count". Atomic updates cost a lock per counter bump,
+    # which is irrelevant for an -O0 instrumentation build.
+    set(MCP_SDK_COVERAGE_COMPILE_FLAGS "--coverage" "-fprofile-update=atomic")
     set(MCP_SDK_COVERAGE_LINK_FLAGS "--coverage")
 else()
     message(FATAL_ERROR

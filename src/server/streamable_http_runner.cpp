@@ -432,12 +432,15 @@ struct StreamableHttpServerRunner::Impl
   /// to session-keyed delivery.
   auto loadStatelessServer() -> std::shared_ptr<Server>
   {
+    // Single-flight creation: the factory may be expensive and must run
+    // exactly once (the concurrency suite asserts factoryCount == 1 under 8
+    // simultaneous first requests). Constructing and starting under
+    // sessionMutex is what guarantees that; the critical section covers only
+    // the one-time bootstrap, never steady-state request handling.
+    const std::scoped_lock lock(sessionMutex);
+    if (statelessServer)
     {
-      const std::scoped_lock lock(sessionMutex);
-      if (statelessServer)
-      {
-        return statelessServer;
-      }
+      return statelessServer;
     }
 
     auto candidate = createServerWithSharedPools();
@@ -462,35 +465,8 @@ struct StreamableHttpServerRunner::Impl
 
     // Start BEFORE publishing so concurrent handlers never observe an unstarted server.
     candidate->start();
-
-    std::shared_ptr<Server> server;
-    {
-      const std::scoped_lock lock(sessionMutex);
-      if (statelessServer)
-      {
-        // Another thread published first — use theirs and discard ours
-        server = statelessServer;
-      }
-      else
-      {
-        statelessServer = candidate;
-        server = candidate;
-      }
-    }
-
-    if (server != candidate)
-    {
-      try
-      {
-        candidate->stop();
-      }
-      catch (...)
-      {
-        ::detail::suppressException();
-      }
-    }
-
-    return server;
+    statelessServer = candidate;
+    return statelessServer;
   }
 
   auto createServerWithSharedPools() const -> std::shared_ptr<Server>

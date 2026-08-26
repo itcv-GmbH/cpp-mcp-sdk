@@ -146,10 +146,10 @@ jobs:
         run: cmake --build "$BUILD_DIR" --parallel
 
       - name: Test - Auth Disabled Specific
-        run: ctest --test-dir "$BUILD_DIR" -C Release -R mcp_sdk_auth_oauth_client_disabled_test --output-on-failure --no-tests=error
+        run: ctest --test-dir "$BUILD_DIR" -C Release -R mcp_sdk_test_auth_oauth_client_disabled --output-on-failure --no-tests=error
 
       - name: Test - Remaining Compatible Tests
-        run: ctest --test-dir "$BUILD_DIR" -C Release --output-on-failure --no-tests=error --parallel 2 -E "authorization|mcp_sdk_test_auth_oauth_client|mcp_sdk_auth_oauth_client_disabled_test"
+        run: ctest --test-dir "$BUILD_DIR" -C Release --output-on-failure --no-tests=error --parallel 2 -E "authorization|mcp_sdk_test_auth_oauth_client"
 
   integration-reference-tests:
     name: Integration Reference Tests / ${{ matrix.os }}
