@@ -5,6 +5,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+$CNF = Join-Path $PSScriptRoot 'tls-test.cnf'
 $CA_KEY = Join-Path $OutputDir 'tls-ca-key.pem'
 $CA_CERT = Join-Path $OutputDir 'tls-ca-cert.pem'
 $SERVER_KEY = Join-Path $OutputDir 'tls-localhost-key.pem'
@@ -18,30 +19,25 @@ if ($OpenSSLExe) { $openssl = $OpenSSLExe } else { $openssl = (Get-Command opens
 
 # Generate CA private key and certificate
 & $openssl genrsa -out $CA_KEY 2048 2>$null
-& $openssl req -x509 -new -nodes -key $CA_KEY -sha256 -days 3650 `
+& $openssl req -config $CNF -x509 -new -nodes -key $CA_KEY -sha256 -days 3650 `
+  -extensions v3_ca `
   -subj '/CN=mcp-test-ca/O=MCP SDK Tests' `
   -out $CA_CERT
 
 # Generate server private key and certificate
 & $openssl genrsa -out $SERVER_KEY 2048 2>$null
-& $openssl req -new -key $SERVER_KEY -out $SERVER_CSR `
+& $openssl req -config $CNF -new -key $SERVER_KEY -out $SERVER_CSR `
   -subj '/CN=localhost/O=MCP SDK Tests'
 
-# Create SAN config file
-$SAN_CONFIG = Join-Path $OutputDir 'san.cnf'
-@'
-subjectAltName=DNS:localhost,IP:127.0.0.1
-'@ | Set-Content -Path $SAN_CONFIG -NoNewline
-
-# Sign server certificate with CA
+# Sign server certificate with CA (SAN + server-auth EKU from the shared
+# tls-test.cnf; no reliance on the CLI's compiled-in default config).
 & $openssl x509 -req -in $SERVER_CSR -CA $CA_CERT -CAkey $CA_KEY `
   -CAcreateserial -out $SERVER_CERT -days 825 -sha256 `
-  -extfile $SAN_CONFIG
+  -extfile $CNF -extensions server
 
 # Clean up intermediate files
 Remove-Item -Path $SERVER_CSR -ErrorAction SilentlyContinue
 Remove-Item -Path (Join-Path $OutputDir 'tls-ca-cert.srl') -ErrorAction SilentlyContinue
-Remove-Item -Path $SAN_CONFIG -ErrorAction SilentlyContinue
 
 Write-Host 'Generated test certificates:'
 Write-Host "  $CA_CERT"

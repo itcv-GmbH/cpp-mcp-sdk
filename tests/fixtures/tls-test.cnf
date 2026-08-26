@@ -1,0 +1,25 @@
+# Minimal OpenSSL configuration for the TLS test fixtures.
+#
+# The certificate scripts pass this file via -config / -extfile so they never
+# depend on the OpenSSL CLI's compiled-in OPENSSLDIR default. Conan-built
+# OpenSSL binaries bake OPENSSLDIR to a build-time path that no longer exists
+# once the package is consumed, which made `openssl req` fail on the macOS and
+# Windows runners while the system CLI on Linux worked fine.
+[req]
+distinguished_name = req_distinguished_name
+prompt = no
+
+[req_distinguished_name]
+
+# Extensions for the self-signed test CA (req -x509 -extensions v3_ca).
+[v3_ca]
+basicConstraints = critical,CA:TRUE
+keyUsage = critical,keyCertSign,cRLSign
+
+# Extensions for the localhost server certificate signed by the test CA
+# (x509 -req -extfile ... -extensions server).
+[server]
+basicConstraints = CA:FALSE
+keyUsage = critical,digitalSignature,keyEncipherment
+extendedKeyUsage = serverAuth
+subjectAltName = DNS:localhost,IP:127.0.0.1

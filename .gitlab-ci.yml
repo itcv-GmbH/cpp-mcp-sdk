@@ -36,6 +36,11 @@
 
 variables:
   CONAN_HOME: "$CI_PROJECT_DIR/.conan"
+  # The autoscaler Hetzner VMs expose more cores than RAM can feed for this
+  # codebase's heaviest TUs (jsoncons/Boost template churn peaks at >1.5 GB
+  # per cc1plus); unrestricted --parallel OOM-kills the compiler. 4 jobs is
+  # the configuration proven on GitHub's 4-core ubuntu-24.04 runners.
+  CMAKE_BUILD_PARALLEL_LEVEL: "4"
 
 stages:
   - lint
@@ -103,7 +108,7 @@ build:linux:gcc-14:
       cmake --fresh -S . -B build/ci
       -DCMAKE_TOOLCHAIN_FILE=build/dev/conan_generators/conan_toolchain.cmake
       -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
-    - cmake --build build/ci --parallel
+    - cmake --build build/ci --parallel 4
     - ctest --test-dir build/ci -C Release --output-on-failure --no-tests=error --parallel 2
     # Package contract: builds the library + runs test_package (a consumer
     # against find_package(mcp_sdk) -> mcp::mcp_sdk with exact dep pins).
@@ -126,7 +131,7 @@ build:linux:gcc-14:debug:
       cmake --fresh -S . -B build/ci
       -DCMAKE_TOOLCHAIN_FILE=build/dev/conan_generators/conan_toolchain.cmake
       -DCMAKE_BUILD_TYPE=Debug -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
-    - cmake --build build/ci --parallel
+    - cmake --build build/ci --parallel 4
     - ctest --test-dir build/ci -C Debug --output-on-failure --no-tests=error --parallel 2
 
 # Feature-matrix variant (mirrors the GitHub auth-off job): the OAuth client
@@ -145,7 +150,7 @@ build:linux:auth-off:
       cmake --fresh -S . -B build/ci
       -DCMAKE_TOOLCHAIN_FILE=build/dev/conan_generators/conan_toolchain.cmake
       -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
-    - cmake --build build/ci --parallel
+    - cmake --build build/ci --parallel 4
     - ctest --test-dir build/ci -C Release -R mcp_sdk_auth_oauth_client_disabled_test --output-on-failure --no-tests=error
     - ctest --test-dir build/ci -C Release --output-on-failure --no-tests=error --parallel 2 -E "authorization|mcp_sdk_test_auth_oauth_client"
 
@@ -172,7 +177,7 @@ coverage:linux:gcc:
       cmake --fresh -S . -B build/ci
       -DCMAKE_TOOLCHAIN_FILE=build/dev/conan_generators/conan_toolchain.cmake
       -DCMAKE_BUILD_TYPE=Debug -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
-    - cmake --build build/ci --parallel
+    - cmake --build build/ci --parallel 4
     - cmake --build build/ci --target mcp-sdk-coverage-gate
   artifacts:
     when: always
@@ -201,7 +206,7 @@ build:macos:
       cmake --fresh -S . -B build/ci
       -DCMAKE_TOOLCHAIN_FILE=build/dev/conan_generators/conan_toolchain.cmake
       -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
-    - cmake --build build/ci --parallel
+    - cmake --build build/ci --parallel 4
     - ctest --test-dir build/ci -C Release --output-on-failure --no-tests=error --parallel 2
     - conan remove "cpp-mcp-sdk/*" -c
     - conan create . --version="$(tr -d '[:space:]' < VERSION)" -s build_type=Release --build=missing
@@ -234,7 +239,7 @@ build:windows:msvc:
       cmake --fresh -S . -B build/ci
       "-DCMAKE_TOOLCHAIN_FILE=build/dev/conan_generators/conan_toolchain.cmake"
       -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
-    - cmake --build build/ci --config Release --parallel
+    - cmake --build build/ci --config Release --parallel 4
     - ctest --test-dir build/ci -C Release --output-on-failure --no-tests=error --parallel 2
     - conan remove "cpp-mcp-sdk/*" -c
     - $sdkVersion = (Get-Content VERSION -Raw).Trim()
