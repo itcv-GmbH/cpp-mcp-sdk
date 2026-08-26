@@ -9,8 +9,9 @@ This quickstart covers:
 ## Build the client-related examples
 
 ```bash
-cmake --preset vcpkg-unix-release -DMCP_SDK_BUILD_EXAMPLES=ON
-cmake --build build/vcpkg-unix-release --target \
+conan install . --output-folder=build/dev -o "&:with_tests=True" -s build_type=Release --build=missing
+cmake -S . -B build/ci -DCMAKE_TOOLCHAIN_FILE=build/dev/conan_generators/conan_toolchain.cmake -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DMCP_SDK_BUILD_EXAMPLES=ON
+cmake --build build/ci --target \
   mcp_sdk_example_http_client_auth \
   mcp_sdk_example_bidirectional_sampling_elicitation \
   mcp_sdk_example_stdio_server
@@ -29,7 +30,7 @@ Minimal pattern:
 auto client = mcp::Client::create();
 
 mcp::transport::StdioClientOptions stdioOptions;
-stdioOptions.executablePath = "./build/vcpkg-unix-release/examples/stdio_server/mcp_sdk_example_stdio_server";
+stdioOptions.executablePath = "./build/ci/examples/stdio_server/mcp_sdk_example_stdio_server";
 
 client->connectStdio(stdioOptions);
 client->start();
@@ -59,7 +60,7 @@ before calling request methods such as `listTools()`.
 Run the complete local flow:
 
 ```bash
-./build/vcpkg-unix-release/examples/http_client_auth/mcp_sdk_example_http_client_auth
+./build/ci/examples/http_client_auth/mcp_sdk_example_http_client_auth
 ```
 
 What this example demonstrates (`examples/http_client_auth/main.cpp`):
@@ -115,7 +116,7 @@ In production, the host application is responsible for opening the authorization
 Run:
 
 ```bash
-./build/vcpkg-unix-release/examples/bidirectional_sampling_elicitation/mcp_sdk_example_bidirectional_sampling_elicitation
+./build/ci/examples/bidirectional_sampling_elicitation/mcp_sdk_example_bidirectional_sampling_elicitation
 ```
 
 This demonstrates server-initiated requests and task-augmented flow:

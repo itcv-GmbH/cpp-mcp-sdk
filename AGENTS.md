@@ -7,37 +7,38 @@ Model Context Protocol (MCP) SDK for C++ - A CMake-based C++20 library for imple
 ### Quick Start (any platform)
 
 ```bash
-cmake --preset vcpkg-unix-release            # macOS/Linux
-cmake --preset vcpkg-windows-release          # Windows
-cmake --build build/vcpkg-unix-release        # macOS/Linux
-cmake --build build/vcpkg-windows-release --config Release --parallel  # Windows
+conan install . --output-folder=build/dev -o "&:with_tests=True" -s build_type=Release --build=missing
+cmake -S . -B build/ci -DCMAKE_TOOLCHAIN_FILE=build/dev/conan_generators/conan_toolchain.cmake -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+cmake --build build/ci --parallel
+ctest --test-dir build/ci -C Release --output-on-failure --parallel 2
 ```
 
-### Build with Conan 2 (alternative to vcpkg)
+### Build (Windows)
+
+Windows uses the multi-config Visual Studio generator:
 
 ```bash
-conan install . --output-folder=build/conan --build=missing   # deps + presets (root CMakeUserPresets.json)
-cmake --preset conan-default                 # configure
-cmake --build --preset conan-release
-ctest --preset conan-release                 # Windows (multi-config); ctest --test-dir build/conan elsewhere
+conan install . --output-folder=build/dev -o "&:with_tests=True" -s build_type=Release --build=missing
+
+cmake -S . -B build\ci -DCMAKE_TOOLCHAIN_FILE=build/dev/conan_generators/conan_toolchain.cmake
+cmake --build build\ci --config Release --parallel
+ctest --test-dir build\ci -C Release --output-on-failure
 ```
 
-`Dependencies.cmake` auto-detects the provider: Conan's single `Boost` config
-(component targets `Boost::asio`/`Boost::beast`/`Boost::process`, ...) is preferred;
-vcpkg's per-library configs (`boost_asio`, ...) are the fallback. See
-`docs/dependencies.md` for pinned versions.
+`Dependencies.cmake` resolves dependencies through the Conan-generated toolchain
+(single `Boost` config with component targets `Boost::asio`/`Boost::beast`/`Boost::process`,
+...). See `docs/dependencies.md` for pinned versions.
 
 ### Presets
 
-| Platform | First build / CI | Cached deps |
-|----------|-------------------|-------------|
-| macOS/Linux | `vcpkg-unix-release` | `unix-release` |
-| Windows | `vcpkg-windows-release` | `windows-release` |
+The repo provides plain `unix-release` / `windows-release` presets (and `-debug` /
+`unix-coverage` variants), but they do not provide dependencies — use the Conan
+toolchain commands above for any build.
 
-Debug variants: replace `-release` with `-debug`.
-
-Windows presets use Visual Studio 17 2022 generator (multi-config).
-Unix presets use Ninja (single-config).
+| Platform | Preset |
+|----------|--------|
+| macOS/Linux | `unix-release` (Ninja) |
+| Windows | `windows-release` (Visual Studio 17 2022, multi-config) |
 
 ### Build Options
 
@@ -61,45 +62,43 @@ timeout: 1200000
 
 ### Dependencies
 
-Managed via vcpkg (requires `VCPKG_ROOT` env var): jsoncons, Boost.Asio, Boost.Beast, Boost.Process, OpenSSL, Catch2.
+Managed via Conan 2 (`conanfile.py`): jsoncons, Boost.Asio, Boost.Beast, Boost.Process, OpenSSL, Catch2 (via `with_tests=True`).
 
 ## Test Commands
 
 ### Run All Tests
-
 ```bash
-ctest --test-dir build/vcpkg-unix-release                         # macOS/Linux
-ctest --test-dir build/vcpkg-windows-release -C Release -j4       # Windows
+ctest --test-dir build/ci -C Release --output-on-failure --parallel 2   # macOS/Linux
+ctest --test-dir build\ci -C Release --output-on-failure                 # Windows
 ```
 
 ### Run Single Test
 
 ```bash
-ctest --test-dir build/vcpkg-unix-release -R mcp_sdk_smoke_test -V
+ctest --test-dir build/ci -C Release -R mcp_sdk_smoke_test -V
 
-ctest --test-dir build/vcpkg-unix-release -R "jsonrpc_messages" -V
+ctest --test-dir build/ci -C Release -R "jsonrpc_messages" -V
 
 # Run test executable directly
-./build/vcpkg-unix-release/tests/mcp_sdk_test_smoke
+./build/ci/tests/mcp_sdk_test_smoke
 ```
 
 Windows (multi-config):
 ```bash
-ctest --test-dir build/vcpkg-windows-release -C Release -R mcp_sdk_smoke_test -V
-./build/vcpkg-windows-release/tests/Release/mcp_sdk_test_smoke.exe
+ctest --test-dir build\ci -C Release -R mcp_sdk_smoke_test -V
+./build/ci/tests/Release/mcp_sdk_test_smoke.exe
 ```
 
 ### Run Tests by Tag
 
 ```bash
-ctest --test-dir build/vcpkg-unix-release -L server
+ctest --test-dir build/ci -C Release -L server
 ```
 
 ## Lint / Format Commands
-
 ```bash
-cmake --build build/vcpkg-unix-release --target clang-format       # auto-format
-cmake --build build/vcpkg-unix-release --target clang-format-check  # check only
+cmake --build build/ci --target clang-format        # auto-format
+cmake --build build/ci --target clang-format-check  # check only
 ```
 
 clang-tidy runs automatically during build if installed. Resolve all warnings before committing.
@@ -190,7 +189,6 @@ tests/              Catch2 test files
 examples/           Example applications
 cmake/              CMake modules (Options.cmake, Dependencies.cmake)
 .tools/checks/      Python-based codebase enforcement checks
-vcpkg/ports/        vcpkg overlay ports
 ```
 
 ## Testing

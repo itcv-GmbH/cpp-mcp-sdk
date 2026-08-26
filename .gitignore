@@ -13,8 +13,11 @@ CTestTestfile.cmake
 _deps/
 CMakeUserPresets.json
 
-# vcpkg
-vcpkg_installed/
+# Conan (per-job CONAN_HOME + fetched portable binaries on Windows runners)
+.conan/
+conan-bin/
+conan-*-windows-x86_64.zip
+
 
 # IDE files
 .vscode/

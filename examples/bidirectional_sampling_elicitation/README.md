@@ -18,12 +18,13 @@ While clients normally drive the interaction, MCP allows servers to request acti
 ## Build
 
 ```bash
-cmake --preset vcpkg-unix-release -DMCP_SDK_BUILD_EXAMPLES=ON
-cmake --build build/vcpkg-unix-release --target mcp_sdk_example_bidirectional_sampling_elicitation
+conan install . --output-folder=build/dev -o "&:with_tests=True" -s build_type=Release --build=missing
+cmake -S . -B build/ci -DCMAKE_TOOLCHAIN_FILE=build/dev/conan_generators/conan_toolchain.cmake -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DMCP_SDK_BUILD_EXAMPLES=ON
+cmake --build build/ci --target mcp_sdk_example_bidirectional_sampling_elicitation
 ```
 
 ## Run
 
 ```bash
-./build/vcpkg-unix-release/examples/bidirectional_sampling_elicitation/mcp_sdk_example_bidirectional_sampling_elicitation
+./build/ci/examples/bidirectional_sampling_elicitation/mcp_sdk_example_bidirectional_sampling_elicitation
 ```

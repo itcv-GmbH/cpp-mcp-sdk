@@ -35,11 +35,11 @@
 
 - CMake 3.16+
 - C++20 compiler
-- vcpkg (for dependency management)
+- Conan 2 (with Python) for dependency management
 - Python 3.12+ (for codebase checks)
 
-Dependencies may be provided by either **vcpkg** (manifest mode) or **Conan 2**
-(`conanfile.txt`); see [Dependencies](docs/dependencies.md) for details.
+Dependencies are provided by **Conan 2** (`conanfile.py`); see
+[Dependencies](docs/dependencies.md) for details. vcpkg support is deprecated and has been removed.
 
 ### Build
 
@@ -48,26 +48,29 @@ Dependencies may be provided by either **vcpkg** (manifest mode) or **Conan 2**
 git clone <repository-url>
 cd cpp-mcp-sdk
 
-# Configure (macOS/Linux)
-cmake --preset vcpkg-unix-release
+# Install dependencies (Conan 2) and generate the CMake toolchain
+conan install . --output-folder=build/dev -o "&:with_tests=True" -s build_type=Release --build=missing
 
-# Configure (Windows)
-cmake --preset vcpkg-windows-release
+# Configure
+cmake -S . -B build/ci -DCMAKE_TOOLCHAIN_FILE=build/dev/conan_generators/conan_toolchain.cmake -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
 
 # Build
-cmake --build build/vcpkg-unix-release        # macOS/Linux
-cmake --build build/vcpkg-windows-release --config Release --parallel  # Windows
+cmake --build build/ci --parallel
 ```
 
-### Build with Conan 2
+Configure with the Conan toolchain file as above. For a Debug build, replace
+`Release` with `Debug` in all three commands.
+
+### Build (Windows)
+
+Windows uses the multi-config Visual Studio generator, so the build type is passed at
+build/test time instead of configure time:
 
 ```bash
-# Install dependencies (writes conan_toolchain.cmake + presets)
-conan install . --output-folder=build/conan --build=missing
+conan install . --output-folder=build/dev -o "&:with_tests=True" -s build_type=Release --build=missing
 
-# Configure and build
-cmake --preset conan-default
-cmake --build --preset conan-release
+cmake -S . -B build\ci -DCMAKE_TOOLCHAIN_FILE=build/dev/conan_generators/conan_toolchain.cmake
+cmake --build build\ci --config Release --parallel
 ```
 
 Note: on Windows hosts whose user profile path contains spaces, point
@@ -78,10 +81,10 @@ Note: on Windows hosts whose user profile path contains spaces, point
 
 ```bash
 # Run all tests
-ctest --test-dir build/vcpkg-unix-release
+ctest --test-dir build/ci -C Release --output-on-failure --parallel 2
 
 # Run specific test
-ctest --test-dir build/vcpkg-unix-release -R mcp_sdk_smoke_test -V
+ctest --test-dir build/ci -C Release -R mcp_sdk_smoke_test -V
 ```
 
 ### Basic Example - MCP Server
@@ -171,7 +174,7 @@ and link the target carried by the package's own installed CMake config:
 
 ```text
 # conanfile.txt / conanfile.py requires
-cpp-mcp-sdk/[>=0.2.1 <0.3]
+cpp-mcp-sdk/[>=0.2 <0.3]
 ```
 
 ```cmake
@@ -182,14 +185,6 @@ target_link_libraries(your_target PRIVATE mcp::mcp_sdk)
 
 Boost / jsoncons / OpenSSL are pulled in by the package's requirements;
 the installed config wires them up for you.
-
-### Using vcpkg (Overlay Port)
-
-```cmake
-# In your CMakeLists.txt
-find_package(mcp_sdk CONFIG REQUIRED)
-target_link_libraries(your_target PRIVATE mcp::mcp_sdk)
-```
 
 ### Using CMake FetchContent
 
@@ -227,7 +222,6 @@ See [`examples/`](examples/) directory for complete working examples:
 - `http_server_auth/` - HTTP server with OAuth (requires TLS)
 - `http_client_auth/` - HTTP client with authentication (requires TLS)
 - `consumer_find_package/` - CMake consumer example
-- `consumer_vcpkg_overlay/` - vcpkg overlay consumer example
 
 ## Architecture
 
@@ -257,13 +251,13 @@ include/mcp/
 
 ```bash
 # All tests
-ctest --test-dir build/vcpkg-unix-release
+ctest --test-dir build/ci -C Release --output-on-failure --parallel 2
 
 # Conformance tests only
-ctest --test-dir build/vcpkg-unix-release -L conformance
+ctest --test-dir build/ci -C Release -L conformance --output-on-failure
 
 # Integration tests (requires MCP_SDK_INTEGRATION_TESTS=ON)
-ctest --test-dir build/vcpkg-unix-release -L integration
+ctest --test-dir build/ci -C Release -L integration --output-on-failure
 ```
 
 ## Build Options
@@ -292,7 +286,7 @@ The pinned `2026-07-28` requirements are in `.docs/requirements/mcp-spec-2026-07
 
 ## Dependencies
 
-Managed via vcpkg:
+Managed via Conan 2 (see [docs/dependencies.md](docs/dependencies.md)):
 
 - [jsoncons](https://github.com/danielaparker/jsoncons) - JSON handling
 - [Boost.Asio](https://www.boost.org/) - Async I/O
@@ -306,18 +300,18 @@ Managed via vcpkg:
 1. Read [AGENTS.md](AGENTS.md) for development guidelines
 2. Create a feature branch
 3. Make changes following code style (clang-format/clang-tidy)
-4. Run tests: `ctest --test-dir build/vcpkg-unix-release`
-5. Run codebase checks: `cmake --build build/vcpkg-unix-release --target codebase-check`
+4. Run tests: `ctest --test-dir build/ci -C Release --output-on-failure --parallel 2`
+5. Run codebase checks: `cmake --build build/ci --target codebase-check`
 6. Submit a pull request
 
 ### Code Quality
 
 ```bash
 # Format code
-cmake --build build/vcpkg-unix-release --target clang-format
+cmake --build build/ci --target clang-format
 
 # Check formatting
-cmake --build build/vcpkg-unix-release --target clang-format-check
+cmake --build build/ci --target clang-format-check
 
 # Run all codebase checks
 python3 tools/checks/run_checks.py
@@ -326,5 +320,5 @@ python3 tools/checks/run_checks.py
 ## Acknowledgments
 
 - [Model Context Protocol](https://modelcontextprotocol.io/) specification team
-- [vcpkg](https://vcpkg.io/) for dependency management
+- [Conan](https://conan.io/) for dependency management
 - [Catch2](https://github.com/catchorg/Catch2) for testing framework

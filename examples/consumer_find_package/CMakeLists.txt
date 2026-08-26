@@ -38,5 +38,5 @@ add_executable(mcp_sdk_consumer
 
 target_link_libraries(mcp_sdk_consumer
   PRIVATE
-    mcp::sdk
+    mcp::mcp_sdk
 )

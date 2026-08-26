@@ -14,28 +14,24 @@ jobs:
   build-and-test:
     name: ${{ matrix.target }} / ${{ matrix.build_type }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
+        target: [linux-x86_64, macos-arm64, windows-x86_64]
         build_type: [Debug, Release]
         include:
           - target: linux-x86_64
             os: ubuntu-24.04
-            triplet: x64-linux
-            cmake_preset: vcpkg-unix-release
           - target: macos-arm64
             os: macos-14
-            triplet: arm64-osx
-            cmake_preset: vcpkg-unix-release
           - target: windows-x86_64
             os: windows-2022
-            triplet: x64-windows
-            cmake_preset: vcpkg-windows-release
 
     env:
-      VCPKG_ROOT: ${{ github.workspace }}/.vcpkg
-      VCPKG_INSTALLED_DIR: ${{ github.workspace }}/vcpkg_installed
+      # Isolated Conan cache per job: the Conan cache is not concurrency-safe.
+      CONAN_HOME: ${{ github.workspace }}/.conan
+      BUILD_DIR: build/ci-${{ matrix.target }}-${{ matrix.build_type }}
 
     defaults:
       run:
@@ -53,84 +49,52 @@ jobs:
       - name: Run codebase enforcement checks
         run: python3 tools/checks/run_checks.py
 
-      - name: Set up MSVC (Windows)
-        if: runner.os == 'Windows'
-        uses: ilammy/msvc-dev-cmd@v1
+      - name: Install Conan
+        run: python3 -m pip install conan==2.31.2
 
-      - name: Validate pinned vcpkg baseline
-        run: |
-          $baseline = (Get-Content -Raw vcpkg.json | ConvertFrom-Json)."builtin-baseline"
-          if (-not $baseline) { throw "vcpkg.json missing builtin-baseline" }
-
-      - name: Restore vcpkg cache
+      - name: Restore Conan cache
         uses: actions/cache@v4
         with:
-          path: |
-            ${{ env.VCPKG_ROOT }}/downloads
-            ${{ env.VCPKG_INSTALLED_DIR }}
-          key: vcpkg-${{ runner.os }}-${{ matrix.triplet }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json') }}
+          path: ${{ env.CONAN_HOME }}
+          key: conan-${{ runner.os }}-${{ matrix.target }}-${{ hashFiles('conanfile.py') }}
           restore-keys: |
-            vcpkg-${{ runner.os }}-${{ matrix.triplet }}-
+            conan-${{ runner.os }}-${{ matrix.target }}-
 
-      - name: Bootstrap pinned vcpkg
-        run: |
-          # Override system VCPKG_ROOT (Windows runners have it pre-set to VS installation)
-          $env:VCPKG_ROOT = "${{ github.workspace }}/.vcpkg"
-          
-          if (-not (Test-Path "$env:VCPKG_ROOT/.git")) {
-            Remove-Item -Recurse -Force "$env:VCPKG_ROOT" -ErrorAction SilentlyContinue
-            git clone https://github.com/microsoft/vcpkg.git $env:VCPKG_ROOT
-          }
-          git -C $env:VCPKG_ROOT checkout (jq -r '."builtin-baseline"' vcpkg.json)
+      - name: Detect Conan profile
+        run: conan profile detect --force
 
-          if ($IsWindows)
-          {
-            & "$env:VCPKG_ROOT\bootstrap-vcpkg.bat" -disableMetrics
-          }
-          else
-          {
-            & "$env:VCPKG_ROOT/bootstrap-vcpkg.sh" -disableMetrics
-          }
+      - name: Install dependencies (developer graph)
+        run: >-
+          conan install . --output-folder=build/dev -o "&:with_tests=True"
+          -s build_type=${{ matrix.build_type }} --build=missing
 
-      - name: Install dependencies (manifest mode)
-        run: |
-          # Ensure VCPKG_ROOT is set correctly (override system variable on Windows)
-          $env:VCPKG_ROOT = "${{ github.workspace }}/.vcpkg"
-          
-          $vcpkgExe = if ($IsWindows) { "$env:VCPKG_ROOT\vcpkg.exe" } else { "$env:VCPKG_ROOT/vcpkg" }
-          & $vcpkgExe install --triplet "${{ matrix.triplet }}" --x-manifest-root "$env:GITHUB_WORKSPACE" --x-install-root "$env:VCPKG_INSTALLED_DIR"
-
+      # Windows uses the default Visual Studio multi-config generator (found
+      # via vswhere, no vcvars/msvc-dev-cmd needed); -DCMAKE_BUILD_TYPE is a
+      # no-op there and --config/-C drive the configuration, matching the
+      # Windows job in .gitlab-ci.yml.
       - name: Configure
-        run: |
-          cmake --preset "${{ matrix.cmake_preset }}" `
-            -B "build/ci-${{ matrix.target }}-${{ matrix.build_type }}" `
-            -D CMAKE_BUILD_TYPE="${{ matrix.build_type }}" `
-            -D VCPKG_TARGET_TRIPLET="${{ matrix.triplet }}" `
-            -D VCPKG_INSTALLED_DIR="$env:VCPKG_INSTALLED_DIR" `
-            -D MCP_SDK_BUILD_TESTS=ON `
-            -D MCP_SDK_BUILD_EXAMPLES=OFF
+        run: >-
+          cmake -S . -B "${{ env.BUILD_DIR }}"
+          "-DCMAKE_TOOLCHAIN_FILE=build/dev/conan_generators/conan_toolchain.cmake"
+          -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
 
       - name: Build
-        run: cmake --build "build/ci-${{ matrix.target }}-${{ matrix.build_type }}" --config "${{ matrix.build_type }}" --parallel
+        run: cmake --build "${{ env.BUILD_DIR }}" --config "${{ matrix.build_type }}" --parallel
 
       - name: Test (ctest)
-        run: ctest --test-dir "build/ci-${{ matrix.target }}-${{ matrix.build_type }}" -C "${{ matrix.build_type }}" --output-on-failure
+        run: ctest --test-dir "${{ env.BUILD_DIR }}" -C "${{ matrix.build_type }}" --output-on-failure --no-tests=error --parallel 2
 
   feature-matrix-test:
     name: Feature Matrix / ${{ matrix.variant }} / Linux Release
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
         variant: [auth-off]
-        include:
-          - variant: auth-off
-            cmake_flags: -DMCP_SDK_ENABLE_AUTH=OFF
 
     env:
-      VCPKG_ROOT: ${{ github.workspace }}/.vcpkg
-      VCPKG_INSTALLED_DIR: ${{ github.workspace }}/vcpkg_installed
+      CONAN_HOME: ${{ github.workspace }}/.conan
       BUILD_DIR: build/ci-feature-matrix-${{ matrix.variant }}
 
     defaults:
@@ -149,70 +113,58 @@ jobs:
       - name: Run codebase enforcement checks
         run: python3 tools/checks/run_checks.py
 
-      - name: Validate pinned vcpkg baseline
-        run: |
-          baseline=$(jq -r '."builtin-baseline"' vcpkg.json)
-          if [ -z "$baseline" ]; then echo "ERROR: vcpkg.json missing builtin-baseline" && exit 1; fi
+      - name: Install Conan
+        run: python3 -m pip install conan==2.31.2
 
-      - name: Restore vcpkg cache
+      - name: Restore Conan cache
         uses: actions/cache@v4
         with:
-          path: |
-            ${{ env.VCPKG_ROOT }}/downloads
-            ${{ env.VCPKG_INSTALLED_DIR }}
-          key: vcpkg-linux-x64-linux-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json') }}
+          path: ${{ env.CONAN_HOME }}
+          key: conan-linux-${{ matrix.variant }}-${{ hashFiles('conanfile.py') }}
           restore-keys: |
-            vcpkg-linux-x64-linux-
+            conan-linux-${{ matrix.variant }}-
 
-      - name: Bootstrap pinned vcpkg
-        run: |
-          if [ ! -d "$VCPKG_ROOT/.git" ]; then
-            rm -rf "$VCPKG_ROOT"
-            git clone https://github.com/microsoft/vcpkg.git "$VCPKG_ROOT"
-          fi
-          git -C "$VCPKG_ROOT" checkout "$(jq -r '."builtin-baseline"' vcpkg.json)"
-          "$VCPKG_ROOT/bootstrap-vcpkg.sh" -disableMetrics
+      - name: Detect Conan profile
+        run: conan profile detect --force
 
-      - name: Install dependencies (manifest mode)
-        run: |
-          "$VCPKG_ROOT/vcpkg" install --triplet x64-linux --x-manifest-root "$GITHUB_WORKSPACE" --x-install-root "$VCPKG_INSTALLED_DIR"
+      # Auth-off is a Conan option, not a -D define: the recipe's toolchain
+      # propagates with_auth=False to MCP_SDK_ENABLE_AUTH. The OAuth client
+      # degrades to its disabled implementation; authorization suites are
+      # excluded.
+      - name: Install dependencies (auth disabled)
+        run: >-
+          conan install . --output-folder=build/dev -o "&:with_tests=True" -o "&:with_auth=False"
+          -s build_type=Release --build=missing
 
       - name: Configure
-        run: |
-          cmake --preset vcpkg-unix-release \
-            -B "$BUILD_DIR" \
-            -D CMAKE_BUILD_TYPE=Release \
-            -D VCPKG_TARGET_TRIPLET=x64-linux \
-            -D VCPKG_INSTALLED_DIR="$VCPKG_INSTALLED_DIR" \
-            -D MCP_SDK_BUILD_TESTS=ON \
-            -D MCP_SDK_BUILD_EXAMPLES=OFF \
-            ${{ matrix.cmake_flags }}
+        run: >-
+          cmake -S . -B "$BUILD_DIR"
+          "-DCMAKE_TOOLCHAIN_FILE=build/dev/conan_generators/conan_toolchain.cmake"
+          -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
 
       - name: Build
         run: cmake --build "$BUILD_DIR" --parallel
 
       - name: Test - Auth Disabled Specific
-        run: ctest --test-dir "$BUILD_DIR" -C Release -R mcp_sdk_auth_oauth_client_disabled_test --output-on-failure
+        run: ctest --test-dir "$BUILD_DIR" -C Release -R mcp_sdk_auth_oauth_client_disabled_test --output-on-failure --no-tests=error
 
       - name: Test - Remaining Compatible Tests
-        run: ctest --test-dir "$BUILD_DIR" -C Release --output-on-failure -E "authorization|mcp_sdk_test_auth_oauth_client|mcp_sdk_auth_oauth_client_disabled_test"
+        run: ctest --test-dir "$BUILD_DIR" -C Release --output-on-failure --no-tests=error --parallel 2 -E "authorization|mcp_sdk_test_auth_oauth_client|mcp_sdk_auth_oauth_client_disabled_test"
 
   integration-reference-tests:
     name: Integration Reference Tests / ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-24.04
-            triplet: x64-linux
           - os: macos-14
-            triplet: arm64-osx
 
     env:
-      VCPKG_ROOT: ${{ github.workspace }}/.vcpkg
-      VCPKG_INSTALLED_DIR: ${{ github.workspace }}/vcpkg_installed
+      CONAN_HOME: ${{ github.workspace }}/.conan
+      BUILD_DIR: build/ci-integration-ref-${{ matrix.os }}
 
     defaults:
       run:
@@ -230,50 +182,41 @@ jobs:
       - name: Run codebase enforcement checks
         run: python3 tools/checks/run_checks.py
 
-      - name: Validate pinned vcpkg baseline
-        run: |
-          baseline=$(jq -r '."builtin-baseline"' vcpkg.json)
-          if [ -z "$baseline" ]; then echo "ERROR: vcpkg.json missing builtin-baseline" && exit 1; fi
+      - name: Install Conan
+        run: python3 -m pip install conan==2.31.2
 
-      - name: Restore vcpkg cache
+      - name: Restore Conan cache
         uses: actions/cache@v4
         with:
-          path: |
-            ${{ env.VCPKG_ROOT }}/downloads
-            ${{ env.VCPKG_INSTALLED_DIR }}
-          key: vcpkg-${{ runner.os }}-${{ matrix.triplet }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json') }}
+          path: ${{ env.CONAN_HOME }}
+          key: conan-${{ runner.os }}-integration-${{ hashFiles('conanfile.py') }}
           restore-keys: |
-            vcpkg-${{ runner.os }}-${{ matrix.triplet }}-
+            conan-${{ runner.os }}-integration-
 
-      - name: Bootstrap pinned vcpkg
-        run: |
-          if [ ! -d "$VCPKG_ROOT/.git" ]; then
-            rm -rf "$VCPKG_ROOT"
-            git clone https://github.com/microsoft/vcpkg.git "$VCPKG_ROOT"
-          fi
-          git -C "$VCPKG_ROOT" checkout "$(jq -r '."builtin-baseline"' vcpkg.json)"
-          "$VCPKG_ROOT/bootstrap-vcpkg.sh" -disableMetrics
+      - name: Detect Conan profile
+        run: conan profile detect --force
 
-      - name: Install dependencies (manifest mode)
-        run: |
-          "$VCPKG_ROOT/vcpkg" install --triplet "${{ matrix.triplet }}" --x-manifest-root "$GITHUB_WORKSPACE" --x-install-root "$VCPKG_INSTALLED_DIR"
+      - name: Install dependencies (developer graph)
+        run: >-
+          conan install . --output-folder=build/dev -o "&:with_tests=True"
+          -s build_type=Release --build=missing
 
+      # The recipe's toolchain pins MCP_SDK_INTEGRATION_TESTS=OFF for the
+      # shared developer/published graph; the command-line -D (applied on top
+      # of the toolchain's non-FORCE cache set) enables the reference-SDK
+      # suites for this job only.
       - name: Configure
-        run: |
-          cmake --preset vcpkg-unix-release \
-            -B "build/ci-integration-ref-${{ matrix.os }}" \
-            -D CMAKE_BUILD_TYPE=Release \
-            -D VCPKG_TARGET_TRIPLET="${{ matrix.triplet }}" \
-            -D VCPKG_INSTALLED_DIR="$VCPKG_INSTALLED_DIR" \
-            -D MCP_SDK_BUILD_TESTS=ON \
-            -D MCP_SDK_INTEGRATION_TESTS=ON \
-            -D MCP_SDK_BUILD_EXAMPLES=OFF
+        run: >-
+          cmake -S . -B "$BUILD_DIR"
+          "-DCMAKE_TOOLCHAIN_FILE=build/dev/conan_generators/conan_toolchain.cmake"
+          -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+          -DMCP_SDK_INTEGRATION_TESTS=ON
 
       - name: Build
-        run: cmake --build "build/ci-integration-ref-${{ matrix.os }}" --parallel 4
+        run: cmake --build "$BUILD_DIR" --parallel 4
 
       - name: Run Integration Tests
-        run: ctest --test-dir "build/ci-integration-ref-${{ matrix.os }}" -C Release -R integration_reference --output-on-failure
+        run: ctest --test-dir "$BUILD_DIR" -C Release -R integration_reference --output-on-failure --no-tests=error
 
   # Per-mode (legacy + stateless) library line-coverage gate: MCP_SDK_COVERAGE
   # instrumentation (llvm-cov on macOS/AppleClang, lcov/gcov on Linux/GCC),
@@ -290,14 +233,11 @@ jobs:
         include:
           - target: linux-x86_64
             os: ubuntu-24.04
-            triplet: x64-linux
           - target: macos-arm64
             os: macos-14
-            triplet: arm64-osx
 
     env:
-      VCPKG_ROOT: ${{ github.workspace }}/.vcpkg
-      VCPKG_INSTALLED_DIR: ${{ github.workspace }}/vcpkg_installed
+      CONAN_HOME: ${{ github.workspace }}/.conan
       BUILD_DIR: build/ci-coverage-${{ matrix.target }}
 
     defaults:
@@ -317,41 +257,33 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y lcov
 
-      - name: Validate pinned vcpkg baseline
-        run: |
-          baseline=$(jq -r '."builtin-baseline"' vcpkg.json)
-          if [ -z "$baseline" ]; then echo "ERROR: vcpkg.json missing builtin-baseline" && exit 1; fi
+      - name: Install Conan
+        run: python3 -m pip install conan==2.31.2
 
-      - name: Restore vcpkg cache
+      - name: Restore Conan cache
         uses: actions/cache@v4
         with:
-          path: |
-            ${{ env.VCPKG_ROOT }}/downloads
-            ${{ env.VCPKG_INSTALLED_DIR }}
-          key: vcpkg-${{ runner.os }}-${{ matrix.triplet }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json') }}
+          path: ${{ env.CONAN_HOME }}
+          key: conan-${{ runner.os }}-${{ matrix.target }}-${{ hashFiles('conanfile.py') }}
           restore-keys: |
-            vcpkg-${{ runner.os }}-${{ matrix.triplet }}-
+            conan-${{ runner.os }}-${{ matrix.target }}-
 
-      - name: Bootstrap pinned vcpkg
-        run: |
-          if [ ! -d "$VCPKG_ROOT/.git" ]; then
-            rm -rf "$VCPKG_ROOT"
-            git clone https://github.com/microsoft/vcpkg.git "$VCPKG_ROOT"
-          fi
-          git -C "$VCPKG_ROOT" checkout "$(jq -r '."builtin-baseline"' vcpkg.json)"
-          "$VCPKG_ROOT/bootstrap-vcpkg.sh" -disableMetrics
+      - name: Detect Conan profile
+        run: conan profile detect --force
 
-      - name: Install dependencies (manifest mode)
-        run: |
-          "$VCPKG_ROOT/vcpkg" install --triplet "${{ matrix.triplet }}" --x-manifest-root "$GITHUB_WORKSPACE" --x-install-root "$VCPKG_INSTALLED_DIR"
+      # Coverage instrumentation rides on the user.cpp-mcp-sdk:coverage conf
+      # (never a recipe option), so it cannot fork published package binaries.
+      - name: Install dependencies (instrumented)
+        run: >-
+          conan install . --output-folder=build/dev -o "&:with_tests=True"
+          -c user.cpp-mcp-sdk:coverage=ON
+          -s build_type=Debug --build=missing
 
       - name: Configure (coverage)
-        run: |
-          cmake --preset vcpkg-unix-coverage \
-            -B "$BUILD_DIR" \
-            -D VCPKG_TARGET_TRIPLET="${{ matrix.triplet }}" \
-            -D VCPKG_INSTALLED_DIR="$VCPKG_INSTALLED_DIR" \
-            -D MCP_SDK_BUILD_TESTS=ON
+        run: >-
+          cmake -S . -B "$BUILD_DIR"
+          "-DCMAKE_TOOLCHAIN_FILE=build/dev/conan_generators/conan_toolchain.cmake"
+          -DCMAKE_BUILD_TYPE=Debug -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
 
       - name: Build
         run: cmake --build "$BUILD_DIR" --parallel
@@ -383,14 +315,11 @@ jobs:
         include:
           - target: linux-x86_64
             os: ubuntu-24.04
-            triplet: x64-linux
           - target: macos-arm64
             os: macos-14
-            triplet: arm64-osx
 
     env:
-      VCPKG_ROOT: ${{ github.workspace }}/.vcpkg
-      VCPKG_INSTALLED_DIR: ${{ github.workspace }}/vcpkg_installed
+      CONAN_HOME: ${{ github.workspace }}/.conan
       BUILD_DIR: build/ci-coverage-baseline-${{ matrix.target }}
 
     defaults:
@@ -410,41 +339,31 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y lcov
 
-      - name: Validate pinned vcpkg baseline
-        run: |
-          baseline=$(jq -r '."builtin-baseline"' vcpkg.json)
-          if [ -z "$baseline" ]; then echo "ERROR: vcpkg.json missing builtin-baseline" && exit 1; fi
+      - name: Install Conan
+        run: python3 -m pip install conan==2.31.2
 
-      - name: Restore vcpkg cache
+      - name: Restore Conan cache
         uses: actions/cache@v4
         with:
-          path: |
-            ${{ env.VCPKG_ROOT }}/downloads
-            ${{ env.VCPKG_INSTALLED_DIR }}
-          key: vcpkg-${{ runner.os }}-${{ matrix.triplet }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json') }}
+          path: ${{ env.CONAN_HOME }}
+          key: conan-${{ runner.os }}-${{ matrix.target }}-${{ hashFiles('conanfile.py') }}
           restore-keys: |
-            vcpkg-${{ runner.os }}-${{ matrix.triplet }}-
+            conan-${{ runner.os }}-${{ matrix.target }}-
 
-      - name: Bootstrap pinned vcpkg
-        run: |
-          if [ ! -d "$VCPKG_ROOT/.git" ]; then
-            rm -rf "$VCPKG_ROOT"
-            git clone https://github.com/microsoft/vcpkg.git "$VCPKG_ROOT"
-          fi
-          git -C "$VCPKG_ROOT" checkout "$(jq -r '."builtin-baseline"' vcpkg.json)"
-          "$VCPKG_ROOT/bootstrap-vcpkg.sh" -disableMetrics
+      - name: Detect Conan profile
+        run: conan profile detect --force
 
-      - name: Install dependencies (manifest mode)
-        run: |
-          "$VCPKG_ROOT/vcpkg" install --triplet "${{ matrix.triplet }}" --x-manifest-root "$GITHUB_WORKSPACE" --x-install-root "$VCPKG_INSTALLED_DIR"
+      - name: Install dependencies (instrumented)
+        run: >-
+          conan install . --output-folder=build/dev -o "&:with_tests=True"
+          -c user.cpp-mcp-sdk:coverage=ON
+          -s build_type=Debug --build=missing
 
       - name: Configure (coverage)
-        run: |
-          cmake --preset vcpkg-unix-coverage \
-            -B "$BUILD_DIR" \
-            -D VCPKG_TARGET_TRIPLET="${{ matrix.triplet }}" \
-            -D VCPKG_INSTALLED_DIR="$VCPKG_INSTALLED_DIR" \
-            -D MCP_SDK_BUILD_TESTS=ON
+        run: >-
+          cmake -S . -B "$BUILD_DIR"
+          "-DCMAKE_TOOLCHAIN_FILE=build/dev/conan_generators/conan_toolchain.cmake"
+          -DCMAKE_BUILD_TYPE=Debug -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
 
       - name: Build
         run: cmake --build "$BUILD_DIR" --parallel

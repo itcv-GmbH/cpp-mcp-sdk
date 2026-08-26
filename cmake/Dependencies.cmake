@@ -1,44 +1,31 @@
 # Dependencies configuration for MCP SDK
-# Packages come from vcpkg (manifest mode) or Conan 2 (conanfile.txt);
-# detection below is automatic based on what the toolchain provides.
+# Packages are provided by Conan 2 (conanfile.py; `conan install .` generates
+# the toolchain and dependency configs this file consumes). vcpkg support was
+# removed when the project went Conan-first.
 
 # Required dependencies
 
 # JSON and JSON Schema 2020-12 support
-# jsoncons is header-only and provides jsoncons target (vcpkg-generated usage)
+# jsoncons is header-only and provides the jsoncons target (CMakeDeps config)
 find_package(jsoncons CONFIG REQUIRED)
 
-# Boost libraries for networking, HTTP, and process management
-# Two package providers are supported:
-#   - Conan: a single `boost` package that exposes CMake components
-#     (Boost-config.cmake with Boost::asio, Boost::beast, Boost::process, ...)
-#   - vcpkg: separate per-library config packages (boost_asio, boost_beast, ...)
-find_package(Boost CONFIG QUIET)
-if(Boost_FOUND)
-    set(MCP_SDK_BOOST_PROVIDER "conan")
-    # Conan's boost package creates components only for compiled libraries
-    # (Boost::system, Boost::filesystem, Boost::process, ...). asio and beast
-    # are header-only and ship under the Boost::headers component; provide the
-    # Boost::asio / Boost::beast names the rest of the build uses.
-    if(NOT TARGET Boost::asio AND TARGET Boost::headers)
-        add_library(Boost::asio ALIAS Boost::headers)
-        add_library(Boost::beast ALIAS Boost::headers)
-    endif()
-else()
-    set(MCP_SDK_BOOST_PROVIDER "vcpkg")
-    find_package(boost_asio CONFIG REQUIRED)
-    find_package(boost_beast CONFIG REQUIRED)
-
-    # boost-process is not available on UWP platform
-    if(NOT CMAKE_SYSTEM_NAME STREQUAL "WindowsStore")
-        find_package(boost_process CONFIG REQUIRED)
-    endif()
+# Boost libraries for networking, HTTP, and process management: a single
+# `boost` Conan package exposing CMake components (Boost-config.cmake with
+# Boost::asio, Boost::beast, Boost::process, ...).
+# Conan's boost package creates imported targets only for compiled libraries
+# (Boost::system, Boost::filesystem, Boost::process, ...). asio and beast are
+# header-only and ship under the Boost::headers component; provide the
+# Boost::asio / Boost::beast names the rest of the build uses.
+find_package(Boost CONFIG REQUIRED)
+if(NOT TARGET Boost::asio AND TARGET Boost::headers)
+    add_library(Boost::asio ALIAS Boost::headers)
+    add_library(Boost::beast ALIAS Boost::headers)
 endif()
 
 # OpenSSL for TLS/HTTPS support.
-# Conan (CMakeDeps, cmake_find_mode "both") exposes openssl as "OpenSSL"
-# config/module; vcpkg resolves the standard FindOpenSSL module. Trying the
-# config form first keeps both providers working.
+# Conan (CMakeDeps, cmake_find_mode "both") exposes openssl as an "OpenSSL"
+# config/module; the config form is tried first so a non-Conan system OpenSSL
+# (FindOpenSSL module) remains usable as a fallback.
 if(MCP_SDK_ENABLE_TLS OR MCP_SDK_ENABLE_AUTH)
     find_package(OpenSSL CONFIG QUIET)
     if(NOT OpenSSL_FOUND)
@@ -59,20 +46,12 @@ endif()
 # Display dependency summary
 message(STATUS "MCP SDK Dependencies:")
 message(STATUS "  jsoncons: ${jsoncons_VERSION} (JSON + JSON Schema 2020-12)")
-if(MCP_SDK_BOOST_PROVIDER STREQUAL "conan")
-    message(STATUS "  Boost: ${Boost_VERSION} (Conan components: asio, beast, filesystem, process, system)")
-else()
-    message(STATUS "  Boost: ${boost_asio_VERSION} (vcpkg)")
-endif()
+message(STATUS "  Boost: ${Boost_VERSION} (Conan components: asio, beast, filesystem, process, system)")
 if(TARGET Boost::process)
-    if(MCP_SDK_BOOST_PROVIDER STREQUAL "conan")
-        message(STATUS "  Boost.Process: ${Boost_VERSION}")
-    else()
-        message(STATUS "  Boost.Process: ${boost_process_VERSION}")
-    endif()
+    message(STATUS "  Boost.Process: ${Boost_VERSION}")
 endif()
 if(MCP_SDK_ENABLE_TLS OR MCP_SDK_ENABLE_AUTH)
-    message(STATUS "  OpenSSL: ${OPENSSL_VERSION} (TLS/HTTPS + OAuth) [${MCP_SDK_BOOST_PROVIDER} provider]")
+    message(STATUS "  OpenSSL: ${OPENSSL_VERSION} (TLS/HTTPS + OAuth)")
 else()
     message(STATUS "  OpenSSL: disabled")
 endif()

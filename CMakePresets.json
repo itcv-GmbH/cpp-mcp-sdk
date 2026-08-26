@@ -16,15 +16,6 @@
       }
     },
     {
-      "name": "vcpkg-base",
-      "hidden": true,
-      "inherits": "base",
-      "toolchainFile": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
-      "cacheVariables": {
-        "VCPKG_MANIFEST_MODE": "ON"
-      }
-    },
-    {
       "name": "unix-release",
       "inherits": "base",
       "displayName": "Unix Release",
@@ -78,42 +69,6 @@
       }
     },
     {
-      "name": "vcpkg-unix-release",
-      "inherits": ["vcpkg-base"],
-      "displayName": "vcpkg Unix Release",
-      "description": "Release build with vcpkg for Unix-like systems",
-      "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Release"
-      },
-      "condition": {
-        "type": "not",
-        "condition": {
-          "type": "equals",
-          "lhs": "${hostSystemName}",
-          "rhs": "Windows"
-        }
-      }
-    },
-    {
-      "name": "vcpkg-unix-coverage",
-      "inherits": ["vcpkg-base"],
-      "displayName": "vcpkg Unix Coverage",
-      "description": "Coverage-instrumented Debug build with vcpkg (llvm-cov/lcov)",
-      "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Debug",
-        "MCP_SDK_COVERAGE": "ON",
-        "MCP_SDK_BUILD_EXAMPLES": "OFF"
-      },
-      "condition": {
-        "type": "not",
-        "condition": {
-          "type": "equals",
-          "lhs": "${hostSystemName}",
-          "rhs": "Windows"
-        }
-      }
-    },
-    {
       "name": "windows-release",
       "inherits": "base",
       "displayName": "Windows Release",
@@ -138,19 +93,6 @@
         "lhs": "${hostSystemName}",
         "rhs": "Windows"
       }
-    },
-    {
-      "name": "vcpkg-windows-release",
-      "inherits": ["vcpkg-base"],
-      "displayName": "vcpkg Windows Release",
-      "description": "Release build with vcpkg for Windows",
-      "generator": "Visual Studio 17 2022",
-      "architecture": "x64",
-      "condition": {
-        "type": "equals",
-        "lhs": "${hostSystemName}",
-        "rhs": "Windows"
-      }
     }
   ],
   "buildPresets": [
@@ -167,14 +109,6 @@
       "configurePreset": "unix-coverage"
     },
     {
-      "name": "vcpkg-unix-coverage",
-      "configurePreset": "vcpkg-unix-coverage"
-    },
-    {
-      "name": "vcpkg-unix-release",
-      "configurePreset": "vcpkg-unix-release"
-    },
-    {
       "name": "windows-release",
       "configurePreset": "windows-release",
       "configuration": "Release"
@@ -183,11 +117,6 @@
       "name": "windows-debug",
       "configurePreset": "windows-debug",
       "configuration": "Debug"
-    },
-    {
-      "name": "vcpkg-windows-release",
-      "configurePreset": "vcpkg-windows-release",
-      "configuration": "Release"
     }
   ],
   "testPresets": [

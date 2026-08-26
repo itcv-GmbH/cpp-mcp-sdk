@@ -32,7 +32,7 @@ Checks: "*,\
   -misc-include-cleaner"
 WarningsAsErrors: ''
 HeaderFilterRegex: '^(.*\/)?(src|include)\/.*'
-ExcludeHeaderFilterRegex: '.*/(build/.*/vcpkg_installed|vcpkg_installed|third_party|external)/.*'
+ExcludeHeaderFilterRegex: '.*/(build/.*|third_party|external)/.*'
 SystemHeaders: false
 
 CheckOptions:

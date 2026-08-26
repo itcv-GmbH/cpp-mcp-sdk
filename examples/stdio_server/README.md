@@ -18,14 +18,15 @@ This example demonstrates how to set up and expose core MCP capabilities:
 ## Build
 
 ```bash
-cmake --preset vcpkg-unix-release -DMCP_SDK_BUILD_EXAMPLES=ON
-cmake --build build/vcpkg-unix-release --target mcp_sdk_example_stdio_server
+conan install . --output-folder=build/dev -o "&:with_tests=True" -s build_type=Release --build=missing
+cmake -S . -B build/ci -DCMAKE_TOOLCHAIN_FILE=build/dev/conan_generators/conan_toolchain.cmake -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DMCP_SDK_BUILD_EXAMPLES=ON
+cmake --build build/ci --target mcp_sdk_example_stdio_server
 ```
 
 ## Run
 
 ```bash
-./build/vcpkg-unix-release/examples/stdio_server/mcp_sdk_example_stdio_server
+./build/ci/examples/stdio_server/mcp_sdk_example_stdio_server
 ```
 
 ## Quick manual smoke test
@@ -36,5 +37,5 @@ Because this uses stdio, you can interact with it directly in your terminal. In 
 printf '%s\n' \
 '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"manual-client","version":"0.1.0"}}}' \
 '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
-'{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' | ./build/vcpkg-unix-release/examples/stdio_server/mcp_sdk_example_stdio_server
+'{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' | ./build/ci/examples/stdio_server/mcp_sdk_example_stdio_server
 ```

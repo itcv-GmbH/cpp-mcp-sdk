@@ -14,14 +14,15 @@ Start with [`examples/simple_stdio_server/`](../examples/simple_stdio_server/) f
 Build the example:
 
 ```bash
-cmake --preset vcpkg-unix-release -DMCP_SDK_BUILD_EXAMPLES=ON
-cmake --build build/vcpkg-unix-release --target mcp_sdk_example_simple_stdio_server
+conan install . --output-folder=build/dev -o "&:with_tests=True" -s build_type=Release --build=missing
+cmake -S . -B build/ci -DCMAKE_TOOLCHAIN_FILE=build/dev/conan_generators/conan_toolchain.cmake -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DMCP_SDK_BUILD_EXAMPLES=ON
+cmake --build build/ci --target mcp_sdk_example_simple_stdio_server
 ```
 
 Run it:
 
 ```bash
-./build/vcpkg-unix-release/examples/simple_stdio_server/mcp_sdk_example_simple_stdio_server
+./build/ci/examples/simple_stdio_server/mcp_sdk_example_simple_stdio_server
 ```
 
 For an end-to-end protocol check, run the [example's smoke test](../examples/simple_stdio_server/README.md#smoke-test).
@@ -37,16 +38,17 @@ The SDK provides three high-level runners that handle transport lifecycle and se
 ## Prerequisites
 
 - CMake 3.16+
-- A configured vcpkg environment (`VCPKG_ROOT` set) for the `vcpkg-*` presets
-- Build tools supported by your platform (Ninja on Unix presets)
+- Conan 2 (with Python); dependencies resolve via the in-repo `conanfile.py`
+- Build tools supported by your platform (Ninja recommended)
 
 ## Build examples
 
-Use the same options and presets used by the example READMEs:
+Configure once with the Conan toolchain, then build the example targets:
 
 ```bash
-cmake --preset vcpkg-unix-release -DMCP_SDK_BUILD_EXAMPLES=ON
-cmake --build build/vcpkg-unix-release --target mcp_sdk_example_stdio_server mcp_sdk_example_http_server_auth mcp_sdk_example_dual_transport_server
+conan install . --output-folder=build/dev -o "&:with_tests=True" -s build_type=Release --build=missing
+cmake -S . -B build/ci -DCMAKE_TOOLCHAIN_FILE=build/dev/conan_generators/conan_toolchain.cmake -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DMCP_SDK_BUILD_EXAMPLES=ON
+cmake --build build/ci --target mcp_sdk_example_stdio_server mcp_sdk_example_http_server_auth mcp_sdk_example_dual_transport_server
 ```
 
 `MCP_SDK_BUILD_EXAMPLES` defaults to `ON`, but keeping it explicit in quickstart commands avoids confusion in custom builds.
@@ -58,7 +60,7 @@ The stdio server example uses `mcp::server::StdioServerRunner`, which guarantees
 Start the example:
 
 ```bash
-./build/vcpkg-unix-release/examples/stdio_server/mcp_sdk_example_stdio_server
+./build/ci/examples/stdio_server/mcp_sdk_example_stdio_server
 ```
 
 The server reads newline-delimited JSON-RPC from `stdin` and writes JSON-RPC responses to `stdout`.
@@ -70,7 +72,7 @@ printf '%s\n' \
 '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"manual-client","version":"0.1.0"}}}' \
 '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
 '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
-| ./build/vcpkg-unix-release/examples/stdio_server/mcp_sdk_example_stdio_server
+| ./build/ci/examples/stdio_server/mcp_sdk_example_stdio_server
 ```
 
 ## Run an HTTPS Streamable HTTP server with bearer auth
@@ -87,7 +89,7 @@ chmod +x examples/http_server_auth/tls/generate_local_certs.sh
 Start the server:
 
 ```bash
-./build/vcpkg-unix-release/examples/http_server_auth/mcp_sdk_example_http_server_auth \
+./build/ci/examples/http_server_auth/mcp_sdk_example_http_server_auth \
   --bind 127.0.0.1 \
   --port 8443 \
   --path /mcp \
@@ -168,7 +170,7 @@ The dual transport example uses `mcp::server::CombinedServerRunner` to run both 
 Start the example:
 
 ```bash
-./build/vcpkg-unix-release/examples/dual_transport_server/mcp_sdk_example_dual_transport_server
+./build/ci/examples/dual_transport_server/mcp_sdk_example_dual_transport_server
 ```
 
 The server starts:

@@ -11,17 +11,13 @@ If you want to get up and running quickly with runnable examples, start here:
 ## Architecture & API Reference
 
 - **[API Overview](api_overview.md)** - Comprehensive explanation of the SDK's module boundaries, runners, ownership model, and threading behavior.
-- **[Dependencies](dependencies.md)** - Lists the required and optional libraries (e.g., Boost, jsoncons, OpenSSL) and their integration strategy via vcpkg.
+- **[Dependencies](dependencies.md)** - Lists the required and optional libraries (e.g., Boost, jsoncons, OpenSSL) and their integration strategy via Conan 2.
 
 ## Policies & Security
 
 - **[Security Notes and Defaults](security.md)** - Covers origin validation, token storage expectations, SSRF safeguards, URL validation, and runtime limits.
 - **[Version Policy](version_policy.md)** - Explains `2026-07-28` stateless mode, revision selection, fallback mechanics, and legacy compatibility.
 - **[Schema Pinning](schema_pinning.md)** - Details how the SDK embeds and validates against a pinned copy of the canonical MCP JSON Schema.
-
-## Maintenance
-
-- **[vcpkg Upstream Checklist](vcpkg_upstream_checklist.md)** - Guidelines for maintaining and submitting the vcpkg port upstream.
 
 ---
 

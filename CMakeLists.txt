@@ -335,9 +335,6 @@ file(GLOB_RECURSE ALL_SOURCE_FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/examples/*.hpp
 )
 
-# Filter out vcpkg_installed directory
-list(FILTER ALL_SOURCE_FILES EXCLUDE REGEX ".*/vcpkg_installed/.*")
-
 if(CLANG_FORMAT_EXE)
     add_custom_target(clang-format
         COMMAND ${CLANG_FORMAT_EXE} -i ${ALL_SOURCE_FILES}

@@ -1,0 +1,272 @@
+# cpp-mcp-sdk platform-matrix pipeline (Conan 2 only — vcpkg is deprecated).
+#
+# Runner topology on this instance (verified 2026-08-27 via glab api):
+#   - Linux jobs: tags [linux, docker] -> runner-autoscaler-instance
+#     (id 80; instance runner, Docker executor on ephemeral Hetzner VMs,
+#     amd64).
+#   - Windows job: tags [windows, build] -> WINBUILD02/03/04 shared runners
+#     (shell executor, PowerShell, MSVC 14.3; CMake/Ninja on PATH). Conan is
+#     fetched as the portable standalone zip from the pinned GitHub release
+#     because those runners do not guarantee a Python interpreter on PATH.
+#   - macOS job: tags [macos, build] -> the Mac mini shared runner (id 72);
+#     Conan, CMake, and Ninja come from pip (no system toolchain assumed).
+#
+# Dependency provisioning is Conan-first: the in-repo conanfile.py is the
+# single graph for builds and packages. Developer/CI graphs enable
+# `-o "&:with_tests=True"` (Catch2 test_requires + openssl tool_require for
+# the ctest TLS fixtures — the recipe's with_tests option is stripped from
+# the package_id, so it never forks published binaries). The coverage gate
+# rides on the user.cpp-mcp-sdk:coverage conf for the same reason.
+#
+# Each job pins Conan 2.31.2 (the version the recipe was validated with).
+# Dependencies resolve from Conan Center (center2.conan.io); `boost`
+# (process/filesystem/date_time compiled) builds from source with
+# --build=missing, which is what sets the 90-minute job timeouts
+# (cpp-openai-sdk's comparable full-graph Windows job took ~39 min).
+#
+# Verification mirrors the GitHub Actions matrix: codebase enforcement
+# checks, full ctest suite (Release + Debug), the auth-off feature-matrix
+# variant, the per-mode coverage gate (Linux; GNU/lcov backend), and the
+# package consumer contract via `conan create` (test_package links
+# mcp::mcp_sdk against the exact boost/jsoncons/openssl pins).
+#
+# CONAN_HOME is isolated per job inside the project dir: the Conan cache is
+# not concurrency-safe, and the macOS/Windows runners are shared across
+# projects.
+
+variables:
+  CONAN_HOME: "$CI_PROJECT_DIR/.conan"
+
+stages:
+  - lint
+  - build
+
+# ---------------------------------------------------------------------------
+# Codebase enforcement checks (naming, include policy, namespace layout,
+# index hygiene, version consistency).
+# ---------------------------------------------------------------------------
+
+lint:codebase-checks:
+  stage: lint
+  image: python:3.12-slim
+  tags: [linux, docker]
+  timeout: 30m
+  before_script:
+    - apt-get update -qq
+    - apt-get install -y -qq --no-install-recommends git
+  script:
+    - python3 tools/checks/run_checks.py
+
+# ---------------------------------------------------------------------------
+# Linux (Conan Center binaries where available; boost builds from source
+# against the pinned profile).
+# ---------------------------------------------------------------------------
+
+.linux-base:
+  image: ubuntu:24.04
+  tags: [linux, docker]
+  before_script:
+    - apt-get update -qq
+    # g++ gives the stock-GCC jobs (coverage) a compiler; the gcc-14 jobs
+    # layer gcc-14/g++-14 on top. make is required: several Conan recipes
+    # (e.g. openssl) configure with the "Unix Makefiles" generator even when
+    # Ninja is installed.
+    - apt-get install -y -qq --no-install-recommends git ca-certificates g++ make pkg-config cmake ninja-build python3-pip
+    - python3 -m pip install -q --break-system-packages conan==2.31.2
+
+.linux-gcc-base:
+  extends: .linux-base
+  before_script:
+    - !reference [.linux-base, before_script]
+    - apt-get install -y -qq --no-install-recommends gcc-14 g++-14
+    - export CC=gcc-14 CXX=g++-14
+
+# Shared profile fragment for every Linux job: identical settings across the
+# dev graph and `conan create` so both reuse the same cached boost binaries.
+# No compiler.cppstd is set anywhere: the SDK pins C++17 per target in
+# CMake, and adding cppstd here would fork dependency package_ids.
+#
+#   CONAN_SETTINGS = -s compiler=gcc -s compiler.version=14 -s arch=x86_64
+
+build:linux:gcc-14:
+  extends: .linux-gcc-base
+  stage: build
+  timeout: 90m
+  script:
+    - conan profile detect --force
+    # Developer graph: full ctest suite.
+    - >-
+      conan install . --output-folder=build/dev -o "&:with_tests=True"
+      -s compiler=gcc -s compiler.version=14 -s arch=x86_64 -s build_type=Release
+      --build=missing
+    - >-
+      cmake --fresh -S . -B build/ci
+      -DCMAKE_TOOLCHAIN_FILE=build/dev/conan_generators/conan_toolchain.cmake
+      -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+    - cmake --build build/ci --parallel
+    - ctest --test-dir build/ci -C Release --output-on-failure --no-tests=error --parallel 2
+    # Package contract: builds the library + runs test_package (a consumer
+    # against find_package(mcp_sdk) -> mcp::mcp_sdk with exact dep pins).
+    - >-
+      conan create . --version="$(tr -d '[:space:]' < VERSION)"
+      -s compiler=gcc -s compiler.version=14 -s arch=x86_64 -s build_type=Release
+      --build=missing
+
+build:linux:gcc-14:debug:
+  extends: .linux-gcc-base
+  stage: build
+  timeout: 90m
+  script:
+    - conan profile detect --force
+    - >-
+      conan install . --output-folder=build/dev -o "&:with_tests=True"
+      -s compiler=gcc -s compiler.version=14 -s arch=x86_64 -s build_type=Debug
+      --build=missing
+    - >-
+      cmake --fresh -S . -B build/ci
+      -DCMAKE_TOOLCHAIN_FILE=build/dev/conan_generators/conan_toolchain.cmake
+      -DCMAKE_BUILD_TYPE=Debug -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+    - cmake --build build/ci --parallel
+    - ctest --test-dir build/ci -C Debug --output-on-failure --no-tests=error --parallel 2
+
+# Feature-matrix variant (mirrors the GitHub auth-off job): the OAuth client
+# degrades to its disabled implementation; authorization suites are excluded.
+build:linux:auth-off:
+  extends: .linux-gcc-base
+  stage: build
+  timeout: 90m
+  script:
+    - conan profile detect --force
+    - >-
+      conan install . --output-folder=build/dev -o "&:with_tests=True" -o "&:with_auth=False"
+      -s compiler=gcc -s compiler.version=14 -s arch=x86_64 -s build_type=Release
+      --build=missing
+    - >-
+      cmake --fresh -S . -B build/ci
+      -DCMAKE_TOOLCHAIN_FILE=build/dev/conan_generators/conan_toolchain.cmake
+      -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+    - cmake --build build/ci --parallel
+    - ctest --test-dir build/ci -C Release -R mcp_sdk_auth_oauth_client_disabled_test --output-on-failure --no-tests=error
+    - ctest --test-dir build/ci -C Release --output-on-failure --no-tests=error --parallel 2 -E "authorization|mcp_sdk_test_auth_oauth_client"
+
+# Per-mode (legacy + stateless) library line-coverage gate: MCP_SDK_COVERAGE
+# instrumentation (GNU/gcov/lcov backend), >= MCP_SDK_COVERAGE_THRESHOLD
+# (default 80) per protocol mode. A mode that selects no tests is a hard
+# failure (never a vacuous pass). Reports published even on gate failure.
+# Runs with the image's stock GCC (not gcc-14): the `lcov` package pairs with
+# the matching `gcov`, and gcov must be the same release as the compiler
+# that wrote the .gcda files.
+coverage:linux:gcc:
+  extends: .linux-base
+  stage: build
+  timeout: 90m
+  before_script:
+    - !reference [.linux-base, before_script]
+    - apt-get install -y -qq --no-install-recommends lcov
+  script:
+    - conan profile detect --force
+    - >-
+      conan install . --output-folder=build/dev -o "&:with_tests=True"
+      -c user.cpp-mcp-sdk:coverage=ON -s build_type=Debug --build=missing
+    - >-
+      cmake --fresh -S . -B build/ci
+      -DCMAKE_TOOLCHAIN_FILE=build/dev/conan_generators/conan_toolchain.cmake
+      -DCMAKE_BUILD_TYPE=Debug -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+    - cmake --build build/ci --parallel
+    - cmake --build build/ci --target mcp-sdk-coverage-gate
+  artifacts:
+    when: always
+    expire_in: 1 week
+    paths:
+      - build/ci/coverage-report/
+
+# ---------------------------------------------------------------------------
+# macOS (Mac mini runner) and Windows (WINBUILD shell runners): Release
+# ctest + package contract in one job each, mirroring the sibling SDKs.
+# ---------------------------------------------------------------------------
+
+build:macos:
+  stage: build
+  tags: [macos, build]
+  timeout: 90m
+  before_script:
+    - python3 -m pip install --user --break-system-packages conan==2.31.2 cmake ninja
+    - export PATH="$(python3 -c 'import site; print(site.USER_BASE + "/bin")'):$PATH"
+  script:
+    - conan profile detect --force
+    - >-
+      conan install . --output-folder=build/dev -o "&:with_tests=True"
+      -s build_type=Release --build=missing
+    - >-
+      cmake --fresh -S . -B build/ci
+      -DCMAKE_TOOLCHAIN_FILE=build/dev/conan_generators/conan_toolchain.cmake
+      -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+    - cmake --build build/ci --parallel
+    - ctest --test-dir build/ci -C Release --output-on-failure --no-tests=error --parallel 2
+    - conan remove "cpp-mcp-sdk/*" -c
+    - conan create . --version="$(tr -d '[:space:]' < VERSION)" -s build_type=Release --build=missing
+
+build:windows:msvc:
+  stage: build
+  tags: [windows, build]
+  timeout: 90m
+  before_script:
+    - $ErrorActionPreference = 'Stop'
+    - $conanBin = Join-Path $env:CI_PROJECT_DIR 'conan-bin'
+    - $conanExe = Join-Path $conanBin 'conan.exe'
+    - >-
+      if (-not (Test-Path $conanExe)) {
+        $zip = Join-Path $env:CI_PROJECT_DIR 'conan-2.31.2-windows-x86_64.zip'
+        Invoke-WebRequest -Uri 'https://github.com/conan-io/conan/releases/download/2.31.2/conan-2.31.2-windows-x86_64.zip' -OutFile $zip
+        New-Item -ItemType Directory -Force -Path $conanBin | Out-Null
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        [System.IO.Compression.ZipFile]::ExtractToDirectory($zip, $conanBin)
+        $conanExe = Get-ChildItem -Path $conanBin -Recurse -Filter conan.exe | Select-Object -First 1
+      }
+    - if (-not $conanExe) { throw 'conan.exe not found after extraction' }
+    - $env:PATH = "$($conanExe.DirectoryName);$env:PATH"
+  script:
+    - conan profile detect --force
+    - >-
+      conan install . --output-folder=build/dev -o "&:with_tests=True"
+      -s build_type=Release --build=missing
+    - >-
+      cmake --fresh -S . -B build/ci
+      "-DCMAKE_TOOLCHAIN_FILE=build/dev/conan_generators/conan_toolchain.cmake"
+      -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+    - cmake --build build/ci --config Release --parallel
+    - ctest --test-dir build/ci -C Release --output-on-failure --no-tests=error --parallel 2
+    - conan remove "cpp-mcp-sdk/*" -c
+    - $sdkVersion = (Get-Content VERSION -Raw).Trim()
+    - conan create . --version=$sdkVersion -s build_type=Release --build=missing
+
+# ---------------------------------------------------------------------------
+# Publishes the vMAJOR.MINOR.PATCH tag to the Ordis project Conan registry
+# (project 214). Auth: project-scoped gitlab-ci-token (CI_JOB_TOKEN — proven
+# working on this instance by cpp-openai-sdk's pipeline 27228), or masked
+# protected variables CONAN_REMOTE_USER/CONAN_REMOTE_PASSWORD when defined
+# (deploy-token path).
+# ---------------------------------------------------------------------------
+
+publish:conan:
+  stage: build
+  image: ubuntu:24.04
+  tags: [linux, docker]
+  timeout: 90m
+  rules:
+    - if: '$CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+$/'
+  before_script:
+    - apt-get update -qq
+    - apt-get install -y -qq --no-install-recommends git ca-certificates make pkg-config cmake ninja-build python3-pip
+    - python3 -m pip install -q --break-system-packages conan==2.31.2
+  script:
+    - conan profile detect --force
+    - export SDK_VERSION="${CI_COMMIT_TAG#v}"
+    - conan remote add gitlab-ordis https://gitlab.ordis.co.th/api/v4/projects/214/packages/conan
+    - if [ -n "${CONAN_REMOTE_USER:-}" ]; then
+        conan remote login gitlab-ordis "$CONAN_REMOTE_USER" -p "$CONAN_REMOTE_PASSWORD";
+      else
+        conan remote login gitlab-ordis gitlab-ci-token -p "$CI_JOB_TOKEN";
+      fi
+    - conan create . --version="$SDK_VERSION" --build=missing
+    - conan upload "cpp-mcp-sdk/$SDK_VERSION" --remote=gitlab-ordis --confirm

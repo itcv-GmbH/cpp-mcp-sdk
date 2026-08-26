@@ -41,14 +41,15 @@ When a client sets up a roots provider via `client->setRootsProvider(...)`, it b
 ## Build
 
 ```bash
-cmake --preset vcpkg-unix-release -DMCP_SDK_BUILD_EXAMPLES=ON
-cmake --build build/vcpkg-unix-release --target mcp_sdk_example_http_listen
+conan install . --output-folder=build/dev -o "&:with_tests=True" -s build_type=Release --build=missing
+cmake -S . -B build/ci -DCMAKE_TOOLCHAIN_FILE=build/dev/conan_generators/conan_toolchain.cmake -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DMCP_SDK_BUILD_EXAMPLES=ON
+cmake --build build/ci --target mcp_sdk_example_http_listen
 ```
 
 ## Run
 
 ```bash
-./build/vcpkg-unix-release/examples/http_listen_example/mcp_sdk_example_http_listen
+./build/ci/examples/http_listen_example/mcp_sdk_example_http_listen
 ```
 
 ## Expected Output

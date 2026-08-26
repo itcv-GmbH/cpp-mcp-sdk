@@ -5,26 +5,15 @@ include(CMakeFindDependencyMacro)
 set(mcp_sdk_ENABLE_TLS "@MCP_SDK_ENABLE_TLS@")
 set(mcp_sdk_ENABLE_AUTH "@MCP_SDK_ENABLE_AUTH@")
 
-get_filename_component(_mcp_sdk_prefix "${CMAKE_CURRENT_LIST_DIR}/../../.." ABSOLUTE)
-file(GLOB _mcp_sdk_vcpkg_triplets "${_mcp_sdk_prefix}/../vcpkg-*/vcpkg_installed/*")
-foreach(_mcp_sdk_triplet_dir IN LISTS _mcp_sdk_vcpkg_triplets)
-  if(IS_DIRECTORY "${_mcp_sdk_triplet_dir}")
-    list(APPEND CMAKE_PREFIX_PATH "${_mcp_sdk_triplet_dir}")
-  endif()
-endforeach()
-
 find_dependency(jsoncons CONFIG REQUIRED)
 
-# Two dependency providers are supported:
-#   - Conan: a single `boost` package whose CMakeDeps config exposes the
-#     compiled components (Boost::process, ...) while header-only asio and
-#     beast ship under Boost::headers. Alias the names the exported targets
-#     link against (mirrors cmake/Dependencies.cmake in the build tree).
-#   - vcpkg: separate per-library config packages (boost_asio, ...).
-# NOTE: plain find_package() (not find_dependency) for the optional probes:
-# find_dependency() aborts this config file with return() when the package
-# is missing, even when passed QUIET, which would make the fallbacks below
-# unreachable.
+# Dependency provider: Conan 2. The single `boost` package's CMakeDeps config
+# exposes the compiled components (Boost::process, ...) while header-only asio
+# and beast ship under Boost::headers. Alias the names the exported targets
+# link against (mirrors cmake/Dependencies.cmake in the build tree).
+# NOTE: plain find_package() (not find_dependency) for the optional probe:
+# find_dependency() aborts this config file with return() when the package is
+# missing, even when passed QUIET.
 find_package(Boost CONFIG QUIET)
 if(Boost_FOUND)
   if(NOT TARGET Boost::asio AND TARGET Boost::headers)
@@ -35,11 +24,9 @@ if(Boost_FOUND)
     add_library(Boost::process ALIAS Boost::headers)
   endif()
 else()
-  find_dependency(boost_asio CONFIG REQUIRED)
-  find_dependency(boost_beast CONFIG REQUIRED)
-  if(@MCP_SDK_USES_BOOST_PROCESS@ AND NOT TARGET Boost::process)
-    find_dependency(boost_process CONFIG REQUIRED)
-  endif()
+  message(FATAL_ERROR
+    "mcp_sdk: Boost (Conan package 'boost') not found. Install the Conan "
+    "dependencies of cpp-mcp-sdk (boost, jsoncons, openssl) into your graph.")
 endif()
 
 if(@MCP_SDK_REQUIRES_OPENSSL@)

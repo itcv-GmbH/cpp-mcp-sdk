@@ -8,81 +8,80 @@ These dependencies are always required to build the SDK:
 
 ### JSON and JSON Schema
 
-| Library | Vcpkg Port | CMake Target | Purpose |
-|---------|------------|--------------|---------|
-| jsoncons | `jsoncons` | `jsoncons` | JSON representation and JSON Schema 2020-12 validation (header-only) |
+| Library | Conan Package | CMake Target | Purpose |
+|---------|---------------|--------------|---------|
+| jsoncons | `jsoncons/1.7.0` | `jsoncons` | JSON representation and JSON Schema 2020-12 validation (header-only) |
 
 **Rationale**: jsoncons was selected because it explicitly supports JSON Schema draft 2020-12, which is required by the MCP specification. Other validators that only support draft-07 are insufficient.
 
 ### Networking and HTTP
 
-| Library | Vcpkg Port | CMake Target | Purpose |
-|---------|------------|--------------|---------|
-| Boost.Asio | `boost-asio` | `Boost::asio` | Asynchronous I/O and networking |
-| Boost.Beast | `boost-beast` | `Boost::beast` | HTTP/WebSocket protocols built on Asio |
+| Library | Conan Package | CMake Target | Purpose |
+|---------|---------------|--------------|---------|
+| Boost.Asio | `boost/1.90.0` | `Boost::asio` | Asynchronous I/O and networking |
+| Boost.Beast | `boost/1.90.0` | `Boost::beast` | HTTP/WebSocket protocols built on Asio |
 
 ### Process Management
 
-| Library | Vcpkg Port | CMake Target | Purpose |
-|---------|------------|--------------|---------|
-| Boost.Process | `boost-process` | `Boost::process` | Subprocess management for stdio transport |
+| Library | Conan Package | CMake Target | Purpose |
+|---------|---------------|--------------|---------|
+| Boost.Process | `boost/1.90.0` | `Boost::process` | Subprocess management for stdio transport |
 
 **Note**: Boost.Process is not supported on UWP (Universal Windows Platform). The stdio transport will not be available on that platform.
 
 ### TLS/SSL
 
-| Library | Vcpkg Port | CMake Target | Purpose |
-|---------|------------|--------------|---------|
-| OpenSSL | `openssl` | `OpenSSL::SSL`, `OpenSSL::Crypto` | HTTPS/TLS support for client and server |
+| Library | Conan Package | CMake Target | Purpose |
+|---------|---------------|--------------|---------|
+| OpenSSL | `openssl/3.4.6` | `OpenSSL::SSL`, `OpenSSL::Crypto` | HTTPS/TLS support for client and server |
 
 ## Optional Dependencies
 
 ### Testing Framework
 
-| Library | Vcpkg Port | CMake Target | Purpose |
-|---------|------------|--------------|---------|
-| Catch2 | `catch2` | `Catch2::Catch2`, `Catch2::Catch2WithMain` | Unit and conformance testing |
+| Library | Conan Package | CMake Target | Purpose |
+|---------|---------------|--------------|---------|
+| Catch2 | `catch2/3.15.3` (test_requires) | `Catch2::Catch2`, `Catch2::Catch2WithMain` | Unit and conformance testing |
 
-**When Required**: Catch2 is always installed as a default dependency since `MCP_SDK_BUILD_TESTS` defaults to ON. Tests are built by default; disable with `-DMCP_SDK_BUILD_TESTS=OFF` to skip test compilation.
+**When Required**: Catch2 is pulled in by the developer/CI graph (`conan install . -o "&:with_tests=True"`),
+which builds the ctest suite (`MCP_SDK_BUILD_TESTS=ON`, the default). Without `with_tests=True` the test
+dependency is not resolved and tests are skipped.
 
 ## Dependency Installation
 
-### Using vcpkg Manifest Mode (Recommended)
+### Using Conan 2
 
-The SDK uses vcpkg manifest mode. Dependencies are automatically installed when you configure the project:
+The repository ships an in-repo `conanfile.py` recipe (`cpp-mcp-sdk`) as the single
+dependency graph for builds and packages. Only the Boost libraries the SDK actually
+uses are built (`system`, `filesystem`, `process`; `asio`/`beast` are header-only),
+so the install is much smaller than a full Boost build.
 
-```bash
-cmake -S . -B build -DCMAKE_TOOLCHAIN_FILE="$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake"
-```
-
-To install with tests enabled via vcpkg features:
-
-```bash
-vcpkg install --feature-flags=manifests --x-feature=tests
-```
-
-### Using Conan (Conan 2)
-
-The repository ships a `conanfile.txt` as an alternative dependency provider. Only
-the Boost libraries the SDK actually uses are built (`system`, `filesystem`,
-`process`; `asio`/`beast` are header-only), so the install is much smaller than a
-full Boost build.
+Developer flow (macOS/Linux) — the `-o "&:with_tests=True"` option pulls the Catch2
+`test_requires` and the `openssl` tool-require used by the TLS test fixtures:
 
 ```bash
-conan install . --output-folder=build/conan --build=missing
+conan install . --output-folder=build/dev -o "&:with_tests=True" -s build_type=Release --build=missing
+cmake -S . -B build/ci -DCMAKE_TOOLCHAIN_FILE=build/dev/conan_generators/conan_toolchain.cmake -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+cmake --build build/ci --parallel
+ctest --test-dir build/ci -C Release --output-on-failure --parallel 2
 ```
 
-`conan install` generates a `conan_toolchain.cmake` plus presets: a root
-`CMakeUserPresets.json` (ignored in git) including the generated
-`build/conan/CMakePresets.json`. Configure and build with those presets:
+Windows (multi-config Visual Studio generator — omit `CMAKE_BUILD_TYPE` at configure,
+pass `--config`/`-C` at build/test time):
 
 ```bash
-cmake --preset conan-default       # configure (Visual Studio 17 2022 / Ninja)
-cmake --build --preset conan-release
-ctest --preset conan-release       # Windows (multi-config); plain ctest --test-dir build/conan elsewhere
+conan install . --output-folder=build/dev -o "&:with_tests=True" -s build_type=Release --build=missing
+
+cmake -S . -B build\ci -DCMAKE_TOOLCHAIN_FILE=build/dev/conan_generators/conan_toolchain.cmake
+cmake --build build\ci --config Release --parallel
+ctest --test-dir build\ci -C Release --output-on-failure
 ```
 
-Dependency versions are pinned in `conanfile.txt`:
+For a Debug build, replace `Release` with `Debug` in all three places. Coverage rides
+on the same graph via `-c user.cpp-mcp-sdk:coverage=ON`.
+
+Dependency versions are pinned in the developer graph (`conanfile.py`, mirroring
+`test_package`):
 
 | Library | Conan Version | CMake Target (Conan) |
 |---------|---------------|----------------------|
@@ -91,11 +90,11 @@ Dependency versions are pinned in `conanfile.txt`:
 | OpenSSL | 3.4.6 | `OpenSSL::SSL`, `OpenSSL::Crypto` |
 | Catch2 (tests) | 3.15.3 | `Catch2::Catch2`, `Catch2::Catch2WithMain` |
 
-**CMake provider detection**: `cmake/Dependencies.cmake` prefers the Conan-provided
-`Boost` config (single package, component targets) and falls back to the vcpkg
-per-library configs (`boost_asio`, `boost_beast`, `boost_process`). OpenSSL is
-looked up via `OpenSSL` config first, then the standard module. No CMake flags are
-needed to select the provider.
+**CMake provider detection**: `cmake/Dependencies.cmake` resolves dependencies only
+through the Conan-generated toolchain. The single `Boost` config exposes component
+targets, and header-only `asio`/`beast` are aliased from `Boost::headers`. OpenSSL is
+looked up via the `OpenSSL` config first, then the standard module. No CMake flags are
+needed.
 
 ### Consuming as a Conan package
 
@@ -105,10 +104,10 @@ registry instead of a source checkout. Maintainers build/smoke-test it from
 this working tree with:
 
 ```bash
-conan create . --version 0.2.1 --build=missing
+conan create . --version=0.2.1 --build=missing
 ```
 
-Consumers add `cpp-mcp-sdk/[>=0.2.1 <0.3]` to their requirements and link
+Consumers add `cpp-mcp-sdk/[>=0.2 <0.3]` to their requirements and link
 the target exported by the package's own installed CMake config:
 
 ```cmake
@@ -131,23 +130,21 @@ off in package builds.
 
 ## Version Pinning
 
-The SDK uses explicit version pinning via:
+The SDK pins dependency versions in the `conanfile.py` recipe:
 
-1. **`builtin-baseline`** in `vcpkg.json`: Pins the vcpkg registry commit
-2. **Minimum versions** in `vcpkg.json` dependencies: Ensures required features are available
+1. **Exact pins** in the developer/CI graph (`with_tests=True`): `boost/1.90.0`, `jsoncons/1.7.0`, `openssl/3.4.6`, `catch2/3.15.3` — keeping the dev build, the package build, and the consumer contract (`test_package`) on one cached dependency set.
+2. **Minimum-version ranges** in the published graph: `boost/[>=1.83 <2]`, `jsoncons/[>=1.7 <2]`, `openssl/[>=3.4 <4]` — floors that a consumer's own (higher) pins win against.
 
-The `vcpkg-configuration.json` file is reserved for overlay ports (local custom ports) and does not override the default registry. Upgrading dependencies requires updating the `builtin-baseline` in `vcpkg.json`.
+Dependencies resolve from **Conan Center**; the SDK package itself (`cpp-mcp-sdk`) is published to the **Ordis project-214 registry** (`https://gitlab.ordis.co.th/api/v4/projects/214/packages/conan`). Upgrading dependencies requires updating the pins in `conanfile.py`.
 
 ## CMake Integration
 
 Dependencies are located using standard CMake `find_package()`:
 
 ```cmake
-# Required dependencies
+# Required dependencies (resolved via the Conan toolchain)
 find_package(jsoncons CONFIG REQUIRED)
-find_package(boost_asio CONFIG REQUIRED)
-find_package(boost_beast CONFIG REQUIRED)
-find_package(boost_process CONFIG REQUIRED)  # Not available on UWP
+find_package(Boost CONFIG REQUIRED)  # components: Boost::asio, Boost::beast, Boost::process, ...
 find_package(OpenSSL REQUIRED)
 
 # Optional test dependency (only when tests enabled)

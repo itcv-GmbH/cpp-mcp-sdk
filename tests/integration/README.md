@@ -80,9 +80,10 @@ The server emits `notifications/message` notifications for:
 
 ## Verification
 
-- `cmake -S . -B build/vcpkg-unix-release -DMCP_SDK_INTEGRATION_TESTS=ON`
-- `cmake --build build/vcpkg-unix-release`
-- `ctest --test-dir build/vcpkg-unix-release -R integration_reference --output-on-failure`
+- `conan install . --output-folder=build/dev -o "&:with_tests=True" -s build_type=Release --build=missing`
+- `cmake -S . -B build/ci -DCMAKE_TOOLCHAIN_FILE=build/dev/conan_generators/conan_toolchain.cmake -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DMCP_SDK_INTEGRATION_TESTS=ON`
+- `cmake --build build/ci --parallel`
+- `ctest --test-dir build/ci -C Release -R integration_reference --output-on-failure`
 
 ## Manual Testing
 

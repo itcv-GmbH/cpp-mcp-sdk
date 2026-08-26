@@ -18,8 +18,7 @@ This directory contains complete, runnable examples demonstrating how to use the
 
 These examples demonstrate how external CMake projects can consume the SDK:
 
-- **[`consumer_find_package/`](consumer_find_package/)**: How to integrate the SDK into an external project using standard CMake `find_package()`.
-- **[`consumer_vcpkg_overlay/`](consumer_vcpkg_overlay/)**: How to consume the SDK using vcpkg manifest mode with a custom local overlay port.
+- **[`consumer_find_package/`](consumer_find_package/)**: How to integrate the SDK into an external project using standard CMake `find_package()` (resolved through the consumer's Conan toolchain or an install prefix).
 
 ## Minimal Examples
 
@@ -31,11 +30,12 @@ All examples are built automatically when configuring the main SDK project with 
 
 ```bash
 # From the project root (macOS/Linux)
-cmake --preset vcpkg-unix-release
-cmake --build build/vcpkg-unix-release
+conan install . --output-folder=build/dev -o "&:with_tests=True" -s build_type=Release --build=missing
+cmake -S . -B build/ci -DCMAKE_TOOLCHAIN_FILE=build/dev/conan_generators/conan_toolchain.cmake -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+cmake --build build/ci --parallel
 
 # The compiled examples will be located in:
-# build/vcpkg-unix-release/examples/
+# build/ci/examples/
 ```
 
 For detailed instructions on running each example, see the individual `README.md` files inside each example directory.

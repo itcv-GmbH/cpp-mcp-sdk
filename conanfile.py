@@ -35,6 +35,10 @@ class McpSdkConan(ConanFile):
         "with_auth": [True, False],
         "with_legacy_http_sse_fallback": [True, False],
         "with_legacy_http_sse_server_compatibility": [True, False],
+        # Developer/CI builds: resolve the Catch2 test dependency and build
+        # the ctest suite (MCP_SDK_BUILD_TESTS). Never enabled by the
+        # published package (test_package runs the consumer contract instead).
+        "with_tests": [True, False],
     }
     default_options = {
         "shared": False,
@@ -43,6 +47,7 @@ class McpSdkConan(ConanFile):
         "with_auth": True,
         "with_legacy_http_sse_fallback": False,
         "with_legacy_http_sse_server_compatibility": False,
+        "with_tests": False,
         # Only build the Boost libraries this SDK actually uses (asio/beast
         # are header-only and always available): system, filesystem (needs
         # atomic), process (needs context, filesystem, system, date_time).
@@ -102,14 +107,31 @@ class McpSdkConan(ConanFile):
         ".docs/requirements/mcp-spec-2026-07-28/schema/schema.json",
     )
 
-    # Minimum-version ranges: the consumer graph always wins (an exact
-    # pin upstream resolves these to the pinned version), so these are
-    # floors, not pins.
-    requires = (
-        "boost/[>=1.83 <2]",
-        "jsoncons/[>=1.7 <2]",
-        "openssl/[>=3.4 <4]",
-    )
+    def requirements(self):
+        if self.options.with_tests:
+            # Developer/CI graph (`conan install . -o "&:with_tests=True"`):
+            # exact pins (mirroring test_package) keep the dev build, the
+            # package build, and the consumer contract on one cached
+            # dependency set; ranges would float to newer center releases.
+            self.requires("boost/1.90.0")
+            self.requires("jsoncons/1.7.0")
+            self.requires("openssl/3.4.6")
+            self.test_requires("catch2/3.15.3")
+            # The ctest TLS fixtures are generated at build time by
+            # tests/fixtures/generate_test_certs.{sh,ps1}. tests/CMakeLists.txt
+            # resolves the `openssl` CLI via find_program REQUIRED, which
+            # searches CMAKE_PROGRAM_PATH — where CMakeToolchain places the
+            # bin dir of every tool_require — and hands the absolute path to
+            # the script. Certificate generation therefore works on Linux,
+            # macOS, and the Windows runners with no host-provided OpenSSL.
+            self.tool_requires("openssl/3.4.6")
+        else:
+            # Published graph: minimum-version ranges — the consumer graph
+            # always wins (an exact pin upstream resolves these to the
+            # pinned version), so these are floors, not pins.
+            self.requires("boost/[>=1.83 <2]")
+            self.requires("jsoncons/[>=1.7 <2]")
+            self.requires("openssl/[>=3.4 <4]")
 
     def config_options(self):
         if self.settings.os == "Windows":
@@ -118,6 +140,12 @@ class McpSdkConan(ConanFile):
     def configure(self):
         if self.options.shared:
             self.options.rm_safe("fPIC")
+
+    def package_id(self):
+        # with_tests only toggles the in-tree ctest suite; the packaged
+        # library is bit-identical either way (tests/examples are never
+        # installed), so it must not fork package binaries.
+        self.info.options.rm_safe("with_tests")
 
     def layout(self):
         # The SDK ships its own root CMakePresets.json; Conan's default
@@ -135,15 +163,26 @@ class McpSdkConan(ConanFile):
         tc.variables["MCP_SDK_ENABLE_LEGACY_HTTP_SSE_SERVER_COMPATIBILITY"] = (
             "ON" if self.options.with_legacy_http_sse_server_compatibility else "OFF"
         )
-        tc.variables["MCP_SDK_BUILD_TESTS"] = "OFF"
+        tc.variables["MCP_SDK_BUILD_TESTS"] = "ON" if self.options.with_tests else "OFF"
+        # Coverage instrumentation is a CI-only knob; it rides on a conf
+        # (not an option) so it can never fork package binaries:
+        #   conan install . -o "&:with_tests=True" -c user.cpp-mcp-sdk:coverage=ON
+        tc.variables["MCP_SDK_COVERAGE"] = (
+            "ON"
+            if self.conf.get("user.cpp-mcp-sdk:coverage", default=False, check_type=bool)
+            else "OFF"
+        )
         # The SDK gates static/shared on its own BUILD_SHARED_LIBS option;
         # CMakeToolchain does not set it from the conan `shared` option.
         tc.variables["BUILD_SHARED_LIBS"] = "ON" if self.options.shared else "OFF"
         tc.variables["MCP_SDK_BUILD_EXAMPLES"] = "OFF"
         tc.variables["MCP_SDK_INTEGRATION_TESTS"] = "OFF"
-        # Package builds must not depend on a stray host clang-tidy (a tidy
-        # whose default config enables no checks breaks the whole build).
-        tc.variables["MCP_SDK_ENABLE_CLANG_TIDY"] = "OFF"
+        if not self.options.with_tests:
+            # Package builds must not depend on a stray host clang-tidy (a
+            # tidy whose default config enables no checks breaks the whole
+            # build). Developer/CI graphs keep the CMake default: tidy runs
+            # when installed.
+            tc.variables["MCP_SDK_ENABLE_CLANG_TIDY"] = "OFF"
         tc.generate()
         # The SDK's own CMakeLists find_package()s boost/jsoncons/OpenSSL,
         # so the dependency configs must exist for this build.

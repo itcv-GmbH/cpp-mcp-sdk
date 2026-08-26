@@ -3,17 +3,17 @@
 # Exclude unit test targets from clang-tidy; keep analysis focused on SDK sources.
 set(CMAKE_CXX_CLANG_TIDY "")
 
-# Generate test TLS certificates before running tests
-find_program(OPENSSL_EXECUTABLE openssl REQUIRED)
+find_program(OPENSSL_EXECUTABLE NAMES openssl REQUIRED)
 set(TEST_FIXTURES_DIR "${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
 set(TEST_CERTS_GENERATED "${TEST_FIXTURES_DIR}/tls-localhost-key.pem")
 
 if(WIN32)
     # On Windows, use PowerShell script to avoid Git Bash path conversion issues
-    set(GENERATE_CERTS_CMD powershell -ExecutionPolicy Bypass -File ${TEST_FIXTURES_DIR}/generate_test_certs.ps1)
+    set(GENERATE_CERTS_CMD powershell -ExecutionPolicy Bypass -File ${TEST_FIXTURES_DIR}/generate_test_certs.ps1
+        "-OpenSSLExe" "${OPENSSL_EXECUTABLE}")
 else()
     # On Unix-like systems, use bash script
-    set(GENERATE_CERTS_CMD bash ${TEST_FIXTURES_DIR}/generate_test_certs.sh)
+    set(GENERATE_CERTS_CMD bash ${TEST_FIXTURES_DIR}/generate_test_certs.sh "${OPENSSL_EXECUTABLE}")
 endif()
 
 add_custom_command(

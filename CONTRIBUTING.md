@@ -100,7 +100,7 @@ class Client {
 
 Run formatting before committing:
 ```bash
-cmake --build build/vcpkg-unix-release --target clang-format
+cmake --build build/ci --target clang-format
 ```
 
 ### Include Order
@@ -144,7 +144,7 @@ Empty line between each group. clang-format enforces this.
 
 Run tests:
 ```bash
-ctest --test-dir build/vcpkg-unix-release -R mcp_sdk_server_test -V
+ctest --test-dir build/ci -C Release -R mcp_sdk_server_test -V
 ```
 
 ## Pull Request Guidelines

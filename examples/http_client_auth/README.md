@@ -30,12 +30,13 @@ These settings are only for local testing against `127.0.0.1`. Keep default SSRF
 ## Build
 
 ```bash
-cmake --preset vcpkg-unix-release -DMCP_SDK_BUILD_EXAMPLES=ON
-cmake --build build/vcpkg-unix-release --target mcp_sdk_example_http_client_auth
+conan install . --output-folder=build/dev -o "&:with_tests=True" -s build_type=Release --build=missing
+cmake -S . -B build/ci -DCMAKE_TOOLCHAIN_FILE=build/dev/conan_generators/conan_toolchain.cmake -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DMCP_SDK_BUILD_EXAMPLES=ON
+cmake --build build/ci --target mcp_sdk_example_http_client_auth
 ```
 
 ## Run
 
 ```bash
-./build/vcpkg-unix-release/examples/http_client_auth/mcp_sdk_example_http_client_auth
+./build/ci/examples/http_client_auth/mcp_sdk_example_http_client_auth
 ```
