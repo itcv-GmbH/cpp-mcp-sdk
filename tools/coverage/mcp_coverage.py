@@ -328,11 +328,21 @@ def compute_mode_metrics(file_lines, exemptions):
     }
 
 
-def gate_decision(metrics_by_mode, threshold):
-    """Per-mode gate; a mode without coverage data fails (never vacuum-passes)."""
+def gate_decision(metrics_by_mode, threshold, mode_thresholds=None):
+    """Per-mode gate; a mode without coverage data fails (never vacuum-passes).
+
+    `mode_thresholds` optionally overrides `threshold` per mode id (values are
+    validated 0-100 numbers). It is sourced from the profiles file's per-mode
+    `threshold_percent` key; the numeric `threshold` remains the default for
+    modes that do not override it.
+    """
     failures = []
     mode_results = {}
     for mode_id, metrics in sorted(metrics_by_mode.items()):
+        mode_threshold = (mode_thresholds or {}).get(mode_id, threshold)
+        if not isinstance(mode_threshold, (int, float)) or not 0 <= mode_threshold <= 100:
+            raise CoverageError("per-mode threshold for %r must be in [0, 100], got %r"
+                                % (mode_id, mode_threshold))
         overall = metrics["overall"]
         percent = overall.get("percent")
         if percent is None or overall["total_lines"] == 0:
@@ -340,11 +350,12 @@ def gate_decision(metrics_by_mode, threshold):
             failed = True
         else:
             message = None
-            failed = percent + 1e-9 < threshold
-        mode_results[mode_id] = {"percent": percent, "pass": not failed, "reason": message}
+            failed = percent + 1e-9 < mode_threshold
+        mode_results[mode_id] = {"percent": percent, "pass": not failed,
+                                 "threshold": mode_threshold, "reason": message}
         if failed:
             failures.append({"mode": mode_id, "percent": percent,
-                             "threshold": threshold, "reason": message})
+                             "threshold": mode_threshold, "reason": message})
     return {"pass": not failures, "modes": mode_results, "failures": failures}
 
 
@@ -763,10 +774,15 @@ class Runner:
         if not modes:
             raise CoverageError("profiles file %s defines no modes" % args.profiles)
         self.exemptions = load_exemptions(args.exemptions)
+        mode_thresholds = {}
+        for mode in modes:
+            override = mode.get("threshold_percent")
+            if override is not None:
+                mode_thresholds[mode["id"]] = override
 
         collected = self.collect_all_modes(profiles)
         metrics_by_mode = {mode_id: item["metrics"] for mode_id, item in collected.items()}
-        decision = gate_decision(metrics_by_mode, self.threshold)
+        decision = gate_decision(metrics_by_mode, self.threshold, mode_thresholds)
         summary = self._build_summary(profiles, decision, args)
         self._write_summary(summary, args)
         self._write_report(summary, args)
@@ -859,6 +875,9 @@ class Runner:
                 print("[coverage]   module %-12s %6.2f%%" % (module, module_data["percent"] or 0.0),
                       flush=True)
         if self._gate_enabled:
+            for mode_id, result in sorted(decision["modes"].items()):
+                print("[coverage]   gate %-10s %s (>= %.2f%%)"
+                      % (mode_id, "PASS" if result["pass"] else "FAIL", result["threshold"]), flush=True)
             print("[coverage] gate: %s" % ("PASS" if decision["pass"] else "FAIL"), flush=True)
 
     def _render_human_html(self, metrics_by_mode):

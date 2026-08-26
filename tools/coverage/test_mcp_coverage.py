@@ -326,6 +326,26 @@ class GateDecisionTests(unittest.TestCase):
         self.assertFalse(decision["pass"])
         self.assertEqual([f["mode"] for f in decision["failures"]], ["stateless"])
 
+    def test_per_mode_override_applies(self):
+        decision = gate_decision({"legacy": self.make_metrics(70.0),
+                                  "stateless": self.make_metrics(60.0)}, 80,
+                                 {"legacy": 68, "stateless": 55})
+        self.assertTrue(decision["pass"])
+        self.assertEqual(decision["modes"]["legacy"]["threshold"], 68)
+        self.assertEqual(decision["modes"]["stateless"]["threshold"], 55)
+
+    def test_override_isolated_per_mode(self):
+        decision = gate_decision({"legacy": self.make_metrics(70.0),
+                                  "stateless": self.make_metrics(70.0)}, 80,
+                                 {"stateless": 55})
+        self.assertFalse(decision["pass"])
+        self.assertEqual([f["mode"] for f in decision["failures"]], ["legacy"])
+        self.assertEqual(decision["modes"]["legacy"]["threshold"], 80)
+
+    def test_invalid_override_raises(self):
+        with self.assertRaises(CoverageError):
+            gate_decision({"legacy": self.make_metrics(70.0)}, 80, {"legacy": 120})
+
     def test_no_data_mode_fails_loudly(self):
         metrics = {"overall": {"total_lines": 0, "covered_lines": 0, "percent": None}}
         decision = gate_decision({"stateless": metrics,

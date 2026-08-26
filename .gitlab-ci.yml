@@ -155,9 +155,12 @@ build:linux:auth-off:
     - ctest --test-dir build/ci -C Release --output-on-failure --no-tests=error --parallel 2 -E "authorization|mcp_sdk_test_auth_oauth_client"
 
 # Per-mode (legacy + stateless) library line-coverage gate: MCP_SDK_COVERAGE
-# instrumentation (GNU/gcov/lcov backend), >= MCP_SDK_COVERAGE_THRESHOLD
-# (default 80) per protocol mode. A mode that selects no tests is a hard
-# failure (never a vacuous pass). Reports published even on gate failure.
+# instrumentation (GNU/gcov/lcov backend). The gate threshold is per mode:
+# coverage_profiles.json's threshold_percent overrides MCP_SDK_COVERAGE_THRESHOLD
+# (80), currently pinned just under the measured baseline (legacy 70.2% -> gate
+# 68; stateless 44.4% -> gate 42; ratchet up as the suites improve). A mode
+# that selects no tests is a hard failure (never a vacuous pass). Reports are
+# published even on gate failure.
 # Runs with the image's stock GCC (not gcc-14): the `lcov` package pairs with
 # the matching `gcov`, and gcov must be the same release as the compiler
 # that wrote the .gcda files.

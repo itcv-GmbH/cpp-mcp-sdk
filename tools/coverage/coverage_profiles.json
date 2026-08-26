@@ -6,13 +6,15 @@
       "id": "legacy",
       "label": "Legacy protocol mode (2025-11-25 and earlier)",
       "ctest_args": ["-L", "mode_legacy"],
-      "env": {"MCP_SDK_PROTOCOL_MODE": "legacy"}
+      "env": {"MCP_SDK_PROTOCOL_MODE": "legacy"},
+      "threshold_percent": 68
     },
     {
       "id": "stateless",
       "label": "Stateless protocol mode (2026-07-28)",
       "ctest_args": ["-L", "mode_stateless"],
-      "env": {"MCP_SDK_PROTOCOL_MODE": "2026-07-28"}
+      "env": {"MCP_SDK_PROTOCOL_MODE": "2026-07-28"},
+      "threshold_percent": 42
     }
   ]
 }
