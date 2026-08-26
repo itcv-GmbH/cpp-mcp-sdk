@@ -17,6 +17,8 @@ with (see package_info()).
 from conan import ConanFile
 from conan.tools.cmake import CMake, CMakeDeps, CMakeToolchain
 
+required_conan_version = ">=2.28"
+
 
 class McpSdkConan(ConanFile):
     name = "cpp-mcp-sdk"
