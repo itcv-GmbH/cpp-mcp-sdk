@@ -384,8 +384,11 @@ TEST_CASE("HttpServerRuntime max connections is enforced", "[transport][http][ru
   // The OS accept backlog absorbs the burst; the async accept chain
   // processes them sequentially. Connection #(maxConnections+1) is
   // rejected by the admission check.
-  std::vector<tcp::socket> sockets;
+  // The io_context must be declared before the sockets: at scope exit the
+  // sockets' destructors run first, and a socket must never outlive its
+  // io_context (its destructor touches the context's service).
   asio::io_context ioContext {1};
+  std::vector<tcp::socket> sockets;
   sockets.reserve(kMaxConns + 1);
 
   for (std::size_t i = 0; i < kMaxConns + 1; ++i)
@@ -395,10 +398,24 @@ TEST_CASE("HttpServerRuntime max connections is enforced", "[transport][http][ru
     sockets.push_back(std::move(socket));
   }
 
-  // Now send complete requests on all sockets.
-  // The server admits exactly kMaxConns; the kMaxConns+1'th connection
-  // sees a reset or gets a 200 from a session that finished its early
-  // response before the admission check.
+  // All kMaxConns admission slots are now held by the sessions serving the
+  // first connections (their reads are pending — nothing has been sent yet),
+  // so the extra connection must be rejected by the admission check. Wait
+  // until the server has processed it (the client observes EOF or a reset
+  // on the rejected socket) before sending anything: otherwise a slow accept
+  // chain could let the requests race the admission decision and free a slot
+  // early, which would make the success count below timing-dependent.
+  {
+    char probe = 0;
+    beast::error_code probeEc;
+    const std::size_t probeBytes = sockets.back().receive(asio::buffer(&probe, 1), 0, probeEc);
+    const bool rejectedProbe = probeBytes == 0 || static_cast<bool>(probeEc);
+    REQUIRE(rejectedProbe);
+  }
+
+  // Now send complete requests on all sockets: the first kMaxConns
+  // connections get a 200; the rejected one observes the reset/closed
+  // connection and is not counted.
   std::size_t successCount = 0;
   for (auto &socket : sockets)
   {
@@ -462,6 +479,67 @@ TEST_CASE("HttpServerRuntime connection error does not stop the server", "[trans
 
   server.stop();
   REQUIRE_FALSE(server.isRunning());
+}
+
+TEST_CASE("HttpServerRuntime stop returns with an idle connection and no deadlines", "[transport][http][runtime][async]")
+{
+  // connectionIoTimeout <= 0 disables the stream deadline entirely: an idle
+  // session's async_read would stay pending forever without cancellation.
+  // stop() must still terminate the session and return promptly.
+  mcp_http::HttpServerOptions options = makeServerOptions();
+  options.connectionIoTimeout = std::chrono::milliseconds(0);
+  options.limits.maxConnections = 1;
+  mcp_transport::http::HttpServerRuntime server(options);
+  server.setRequestHandler(makeOkResponseHandler());
+  server.start();
+
+  // A bare connect() only completes the TCP handshake — it does not prove
+  // the server admitted the connection. Use the single admission slot as a
+  // barrier: the second connection can only be rejected once the first
+  // connection's session is registered and holding the slot (its read is
+  // pending), which is the state stop() must cancel.
+  {
+    asio::io_context ioContext {1};
+    tcp::socket idleSocket {ioContext};
+    idleSocket.connect({asio::ip::address_v4::loopback(), server.localPort()});
+
+    tcp::socket probeSocket {ioContext};
+    probeSocket.connect({asio::ip::address_v4::loopback(), server.localPort()});
+    char probeByte = 0;
+    beast::error_code probeEc;
+    const std::size_t probeBytes = probeSocket.receive(asio::buffer(&probeByte, 1), 0, probeEc);
+    const bool rejectedProbe = probeBytes == 0 || static_cast<bool>(probeEc);
+    REQUIRE(rejectedProbe);
+    REQUIRE(server.isRunning());
+
+    // stop() must complete well short of the old 30s default deadline —
+    // and here there is no deadline at all, so a hang is the only failure
+    // mode for a regression (an uncancelled idle session holds the loop
+    // forever). Run stop() on a helper thread so the test itself fails
+    // visibly instead of wedging ctest outright.
+    std::atomic<bool> stopReturned {false};
+    std::thread stopThread(
+      [&server, &stopReturned]() -> void
+      {
+        server.stop();
+        stopReturned.store(true);
+      });
+
+    bool returned = false;
+    for (std::size_t i = 0; i < 100 && !stopReturned.load(); ++i)
+    {
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    returned = stopReturned.load();
+
+    REQUIRE(returned);
+    if (stopThread.joinable())
+    {
+      stopThread.join();
+    }
+
+    REQUIRE_FALSE(server.isRunning());
+  }
 }
 
 TEST_CASE("HttpServerRuntime concurrent request handling", "[transport][http][runtime][async]")

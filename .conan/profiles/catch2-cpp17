@@ -1,0 +1,18 @@
+# Project Conan profile for building the MCP C++ SDK.
+#
+# Inherits whatever host/build profiles the developer normally uses
+# (compiler, version, runtime, ...) and overrides a single package setting:
+#
+#   catch2/*:compiler.cppstd=17
+#
+# Catch2 compiles its StringMaker<std::string_view> specialization only when
+# built with C++17 or newer, and the SDK's tests stringify string_views.
+# Without this override the test executables fail to link against the
+# C++14-built catch2 library.
+#
+# Usage:
+#   conan install . --output-folder=build/conan --build=missing -pr:h .conan/profiles/catch2-cpp17
+include(default)
+
+[settings]
+catch2/*:compiler.cppstd=17

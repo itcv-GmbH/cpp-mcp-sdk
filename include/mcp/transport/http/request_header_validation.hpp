@@ -223,8 +223,10 @@ inline auto mcpParamValueMatches(std::string_view headerValue, std::string_view 
     }
 
     std::int64_t value = 0;
-    const auto result = std::from_chars(text.begin(), text.end(), value);
-    const auto *const end = text.end();
+    // std::from_chars only accepts pointers; MSVC's string_view iterators are
+    // checked iterator objects, so use data()/size() explicitly.
+    const auto *const end = text.data() + text.size();
+    const auto result = std::from_chars(text.data(), end, value);
     if (result.ec != std::errc {} || result.ptr != end)
     {
       return std::nullopt;

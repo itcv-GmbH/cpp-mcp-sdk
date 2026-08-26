@@ -38,6 +38,9 @@
 - vcpkg (for dependency management)
 - Python 3.12+ (for codebase checks)
 
+Dependencies may be provided by either **vcpkg** (manifest mode) or **Conan 2**
+(`conanfile.txt`); see [Dependencies](docs/dependencies.md) for details.
+
 ### Build
 
 ```bash
@@ -55,6 +58,21 @@ cmake --preset vcpkg-windows-release
 cmake --build build/vcpkg-unix-release        # macOS/Linux
 cmake --build build/vcpkg-windows-release --config Release --parallel  # Windows
 ```
+
+### Build with Conan 2
+
+```bash
+# Install dependencies (writes conan_toolchain.cmake + presets)
+conan install . --output-folder=build/conan --build=missing
+
+# Configure and build
+cmake --preset conan-default
+cmake --build --preset conan-release
+```
+
+Note: on Windows hosts whose user profile path contains spaces, point
+`CONAN_HOME` at a space-free location (e.g. a junction) — the Boost build tool
+(b2) cannot handle `--user-config=<path>` arguments with embedded spaces.
 
 ### Test
 

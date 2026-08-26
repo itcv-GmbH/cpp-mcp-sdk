@@ -5,6 +5,7 @@
 #include <exception>
 #include <functional>
 #include <future>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -56,6 +57,97 @@ namespace beast_http = boost::beast::http;
 namespace ssl = asio::ssl;
 #endif
 using tcp = asio::ip::tcp;
+
+/// Gives stop() a way to terminate in-flight session I/O: every session's
+/// operations (and its cancel) run on its own strand, so cancel is fully
+/// serialized with the session's read/write handlers.
+class Session
+{
+public:
+  virtual ~Session() = default;
+
+  /// Cancels the pending read/write/handshake; the completion handler then
+  /// observes operation_aborted and finishes. Runs on the session's strand.
+  virtual auto cancel() noexcept -> void = 0;
+};
+
+/// Registry of live sessions with O(1) unregister-on-finish and a bounded
+/// scan: a session unregisters itself when it ends, so a long-lived server
+/// keeps at most one entry per in-flight connection (the accept path holds
+/// a shared_ptr for the pushed entry, and finished sessions erase theirs —
+/// including the control block, since this registry holds the last
+/// weak_ptr). Registration also prunes any expired leftovers, so the entry
+/// count stays proportional to live sessions even after pathological
+/// teardowns (e.g. a dead event loop that abandoned handlers).
+class SessionRegistry
+{
+public:
+  using Position = std::list<std::weak_ptr<Session>>::iterator;
+
+  /// Adds a session and returns a stable position for unregisterSession.
+  /// The caller must keep the shared_ptr alive until the session starts.
+  auto registerSession(const std::shared_ptr<Session> &session) -> Position
+  {
+    const std::scoped_lock lock(mutex_);
+    sessions_.push_back(session);
+    const Position position = std::prev(sessions_.end());
+    for (auto it = sessions_.begin(); it != sessions_.end();)
+    {
+      if (it != position && it->expired())
+      {
+        it = sessions_.erase(it);
+      }
+      else
+      {
+        ++it;
+      }
+    }
+    return position;
+  }
+
+  /// Removes a finished session (called from finish(); position is stable
+  /// because the registry is a list and entry lifetimes are serialized here).
+  auto unregisterSession(Position position) -> void
+  {
+    const std::scoped_lock lock(mutex_);
+    sessions_.erase(position);
+  }
+
+  /// Cancels every live session, each on its own strand. No clear() here:
+  /// the aborted handlers finish their sessions during the shutdown drain,
+  /// and each unregisters itself — clearing first would leave their kept
+  /// positions dangling.
+  auto cancelAll() -> void
+  {
+    const std::scoped_lock lock(mutex_);
+    for (auto &weakSession : sessions_)
+    {
+      if (const auto session = weakSession.lock())
+      {
+        session->cancel();
+      }
+    }
+  }
+
+private:
+  std::mutex mutex_;
+  std::list<std::weak_ptr<Session>> sessions_;
+};
+
+/// Waits (bounded) for a handler posted onto the server's io_context to
+/// execute. Returns false when the event loop is not draining — the caller
+/// must then fall back to behavior that does not rely on the loop.
+auto waitForLoopHandler(std::future<void> &future) -> bool
+{
+  try
+  {
+    return future.wait_for(std::chrono::seconds {2}) == std::future_status::ready;
+  }
+  catch (...)
+  {
+    return false;
+  }
+}
 
 struct ParsedEndpointUrl
 {
@@ -337,23 +429,59 @@ auto applyConnectionTimeout(TlsServerStream &stream, std::chrono::milliseconds t
 // Async session classes
 // ---------------------------------------------------------------------------
 
-class PlainSession : public std::enable_shared_from_this<PlainSession>
+class PlainSession
+  : public Session
+  , public std::enable_shared_from_this<PlainSession>
 {
 public:
-  PlainSession(tcp::socket socket, HttpServerOptions options, std::function<void()> onDone, HttpRequestHandler requestHandler)
+  PlainSession(tcp::socket socket, HttpServerOptions options, SessionRegistry &registry, std::function<void()> onDone, HttpRequestHandler requestHandler)
     : stream_(std::move(socket))
+    , strand_(asio::make_strand(stream_.socket().get_executor()))
     , options_(std::move(options))
+    , registry_(registry)
     , onDone_(std::move(onDone))
     , requestHandler_(std::move(requestHandler))
   {
   }
 
-  auto start() -> void { doRead(); }
+  /// Registers this session's position before start(): finish() unregisters
+  /// itself so the registry stays proportional to live sessions.
+  auto setRegistryPosition(SessionRegistry::Position position) noexcept -> void { position_ = position; }
+
+  auto cancel() noexcept -> void override
+  {
+    // Runs on the session strand, serialized with this session's handlers:
+    // the socket cancel cannot race an in-flight read/write.
+    try
+    {
+      asio::dispatch(strand_,
+                     [self = shared_from_this()]() noexcept -> void
+                     {
+                       beast::error_code ec;
+                       self->stream_.socket().cancel(ec);
+                     });
+    }
+    catch (...)
+    {
+      // Dispatch failure (should not happen on a live loop): fall back to a
+      // direct cancellation.
+      beast::error_code ec;
+      stream_.socket().cancel(ec);
+    }
+  }
+
+  auto start() -> void
+  {
+    // Initiate the first operation on the strand: every subsequent op is
+    // initiated from a strand-dispatched handler, so the whole session is
+    // serialized on strand_.
+    asio::dispatch(strand_, beast::bind_front_handler(&PlainSession::doRead, shared_from_this()));
+  }
 
   auto doRead() -> void
   {
     applyConnectionTimeout(stream_, options_.connectionIoTimeout);
-    beast_http::async_read(stream_, buffer_, request_, beast::bind_front_handler(&PlainSession::onRead, shared_from_this()));
+    beast_http::async_read(stream_, buffer_, request_, asio::bind_executor(strand_, beast::bind_front_handler(&PlainSession::onRead, shared_from_this())));
   }
 
   auto onRead(beast::error_code ec, std::size_t) -> void
@@ -372,7 +500,7 @@ public:
   auto doWrite() -> void
   {
     applyConnectionTimeout(stream_, options_.connectionIoTimeout);
-    beast_http::async_write(stream_, response_, beast::bind_front_handler(&PlainSession::onWrite, shared_from_this()));
+    beast_http::async_write(stream_, response_, asio::bind_executor(strand_, beast::bind_front_handler(&PlainSession::onWrite, shared_from_this())));
   }
 
   auto onWrite(beast::error_code ec, std::size_t) -> void
@@ -388,6 +516,14 @@ public:
 
   auto finish() noexcept -> void
   {
+    // Unregister first: the registry keeps this control block alive until
+    // here (it holds the last weak_ptr), so completing the lifecycle now
+    // keeps a long-lived server's registry at ~live-session size.
+    if (position_.has_value())
+    {
+      registry_.unregisterSession(*position_);
+      position_.reset();
+    }
     if (onDone_)
       onDone_();
   }
@@ -443,33 +579,80 @@ private:
   }
 
   beast::tcp_stream stream_;
+  asio::strand<asio::any_io_executor> strand_;
   beast::flat_buffer buffer_;
   beast_http::request<beast_http::string_body> request_;
   beast_http::response<beast_http::string_body> response_;
   HttpServerOptions options_;
+  SessionRegistry &registry_;
+  std::optional<SessionRegistry::Position> position_;
   std::function<void()> onDone_;
   HttpRequestHandler requestHandler_;
 };
 
 #if MCP_SDK_ENABLE_TLS
-class TlsSession : public std::enable_shared_from_this<TlsSession>
+class TlsSession
+  : public Session
+  , public std::enable_shared_from_this<TlsSession>
 {
 public:
-  TlsSession(tcp::socket socket, std::shared_ptr<ssl::context> tlsContext, HttpServerOptions options, std::function<void()> onDone, HttpRequestHandler requestHandler)
+  TlsSession(tcp::socket socket,
+             std::shared_ptr<ssl::context> tlsContext,
+             HttpServerOptions options,
+             SessionRegistry &registry,
+             std::function<void()> onDone,
+             HttpRequestHandler requestHandler)
     : stream_(std::move(socket), *tlsContext)
+    , strand_(asio::make_strand(beast::get_lowest_layer(stream_).socket().get_executor()))
     , tlsContext_(std::move(tlsContext))
     , options_(std::move(options))
+    , registry_(registry)
     , onDone_(std::move(onDone))
     , requestHandler_(std::move(requestHandler))
   {
   }
 
-  auto start() -> void { doHandshake(); }
+  /// Registers this session's position before start(): finish() unregisters
+  /// itself so the registry stays proportional to live sessions.
+  auto setRegistryPosition(SessionRegistry::Position position) noexcept -> void { position_ = position; }
+
+  auto cancel() noexcept -> void override
+  {
+    // Runs on the session strand, serialized with this session's handlers:
+    // the socket cancel cannot race an in-flight handshake/read/write.
+    try
+    {
+      asio::dispatch(strand_,
+                     [self = shared_from_this()]() noexcept -> void
+                     {
+                       // Cancel on the underlying TCP stream: aborts a pending
+                       // handshake, read, or write; the corresponding handler
+                       // observes operation_aborted.
+                       beast::error_code ec;
+                       beast::get_lowest_layer(self->stream_).socket().cancel(ec);
+                     });
+    }
+    catch (...)
+    {
+      // Dispatch failure (should not happen on a live loop): fall back to a
+      // direct cancellation.
+      beast::error_code ec;
+      beast::get_lowest_layer(stream_).socket().cancel(ec);
+    }
+  }
+
+  auto start() -> void
+  {
+    // Initiate the first operation on the strand: every subsequent op is
+    // initiated from a strand-dispatched handler, so the whole session is
+    // serialized on strand_.
+    asio::dispatch(strand_, beast::bind_front_handler(&TlsSession::doHandshake, shared_from_this()));
+  }
 
   auto doHandshake() -> void
   {
     applyConnectionTimeout(stream_, options_.connectionIoTimeout);
-    stream_.async_handshake(ssl::stream_base::server, beast::bind_front_handler(&TlsSession::onHandshake, shared_from_this()));
+    stream_.async_handshake(ssl::stream_base::server, asio::bind_executor(strand_, beast::bind_front_handler(&TlsSession::onHandshake, shared_from_this())));
   }
 
   auto onHandshake(beast::error_code ec) -> void
@@ -485,7 +668,7 @@ public:
   auto doRead() -> void
   {
     applyConnectionTimeout(stream_, options_.connectionIoTimeout);
-    beast_http::async_read(stream_, buffer_, request_, beast::bind_front_handler(&TlsSession::onRead, shared_from_this()));
+    beast_http::async_read(stream_, buffer_, request_, asio::bind_executor(strand_, beast::bind_front_handler(&TlsSession::onRead, shared_from_this())));
   }
 
   auto onRead(beast::error_code ec, std::size_t) -> void
@@ -504,7 +687,7 @@ public:
   auto doWrite() -> void
   {
     applyConnectionTimeout(stream_, options_.connectionIoTimeout);
-    beast_http::async_write(stream_, response_, beast::bind_front_handler(&TlsSession::onWrite, shared_from_this()));
+    beast_http::async_write(stream_, response_, asio::bind_executor(strand_, beast::bind_front_handler(&TlsSession::onWrite, shared_from_this())));
   }
 
   auto onWrite(beast::error_code ec, std::size_t) -> void
@@ -527,6 +710,14 @@ public:
 
   auto finish() noexcept -> void
   {
+    // Unregister first: the registry keeps this control block alive until
+    // here (it holds the last weak_ptr), so completing the lifecycle now
+    // keeps a long-lived server's registry at ~live-session size.
+    if (position_.has_value())
+    {
+      registry_.unregisterSession(*position_);
+      position_.reset();
+    }
     if (onDone_)
       onDone_();
   }
@@ -582,11 +773,14 @@ private:
   }
 
   ssl::stream<beast::tcp_stream> stream_;
+  asio::strand<asio::any_io_executor> strand_;
   std::shared_ptr<ssl::context> tlsContext_;
   beast::flat_buffer buffer_;
   beast_http::request<beast_http::string_body> request_;
   beast_http::response<beast_http::string_body> response_;
   HttpServerOptions options_;
+  SessionRegistry &registry_;
+  std::optional<SessionRegistry::Position> position_;
   std::function<void()> onDone_;
   HttpRequestHandler requestHandler_;
 };
@@ -666,26 +860,87 @@ struct HttpServerRuntime::Impl
 
     stopRequested_.store(true);
 
-    // Step 1: Close acceptor — cancels pending async_accept
-    beast::error_code ec;
-    if (acceptor_)
-    {
-      acceptor_->close(ec);
-    }
-
-    // Step 2: Signal io_context to stop
+    // Step 1: Close the acceptor from inside the io_context. The loop is
+    // then *drained* rather than stopped: abandoning queued handlers with
+    // io_context::stop() would leave the acceptor's cancelled accept
+    // completion and any in-flight session I/O unprocessed, destroying those
+    // Asio objects (and the sessions' sockets) only later when the
+    // io_context is gone — a use-after-free of the context's service. The
+    // joins below wait for every run() to return, which happens only after
+    // the queue drained (operation_aborted accept completion, in-flight
+    // session reads/writes bounded by each session's connectionIoTimeout).
     if (ioContext_)
     {
-      ioContext_->stop();
+      std::promise<void> acceptorClosedPromise;
+      auto acceptorClosedFuture = acceptorClosedPromise.get_future();
+      try
+      {
+        // Close on the accept control strand so it is serialized with the
+        // accept completion handler (and its doAccept() re-arm): a close
+        // racing the accept chain from another thread is undefined behavior
+        // in Asio. The handler observes operation_aborted and terminates
+        // the chain by returning without re-accepting.
+        if (acceptStrand_)
+        {
+          asio::dispatch(*acceptStrand_,
+                         [this, closedPromise = std::move(acceptorClosedPromise)]() mutable -> void
+                         {
+                           beast::error_code ec;
+                           if (acceptor_)
+                           {
+                             acceptor_->close(ec);
+                           }
+                           closedPromise.set_value();
+                         });
+        }
+      }
+      catch (...)
+      {
+        // Strand unusable (e.g. the server never completed startup): the
+        // fallback below (after the bounded wait times out) closes directly.
+      }
+      if (!waitForLoopHandler(acceptorClosedFuture))
+      {
+        // Event loop not draining (e.g. it exited after a prior failure):
+        // fall back to a direct close, exactly like the pre-drain behavior.
+        beast::error_code ec;
+        if (acceptor_)
+        {
+          acceptor_->close(ec);
+        }
+      }
+
+      // Cancel every live session from inside the loop. Each session's
+      // cancel() is dispatched onto that session's strand, so it is
+      // serialized with the session's handlers (no concurrent socket
+      // access); the aborted handlers then finish and unregister their
+      // sessions during the drain below, so the registry empties itself.
+      // This is what terminates sessions whose reads would otherwise stay
+      // pending until connectionIoTimeout — including connectionIoTimeout
+      // <= 0, which disables the deadline entirely.
+      std::promise<void> sessionsCancelledPromise;
+      auto sessionsCancelledFuture = sessionsCancelledPromise.get_future();
+      asio::post(*ioContext_,
+                 [this, cancelledPromise = std::move(sessionsCancelledPromise)]() mutable -> void
+                 {
+                   sessions_.cancelAll();
+                   cancelledPromise.set_value();
+                 });
+      // No fallback needed: a dead loop makes the joins below return
+      // immediately, and a live loop executes this post before them.
+      static_cast<void>(waitForLoopHandler(sessionsCancelledFuture));
     }
 
-    // Step 3: Join the server thread first (ensures workers_ is populated)
+    // Step 2: Join the server thread first. With the accept chain closed and
+    // all sessions cancelled, its run() drains the remaining handlers
+    // (operation_aborted accept completion and aborted session ops) and
+    // returns — promptly even with idle connections and no deadlines.
     if (serverThread_.joinable())
     {
       serverThread_.join();
     }
 
-    // Step 4: Join worker threads
+    // Step 3: Join worker threads
     for (auto &w : workers_)
     {
       if (w.joinable())
@@ -722,8 +977,18 @@ struct HttpServerRuntime::Impl
         concurrencyHint = 256U;
       }
 
+      // Destroy the previous acceptor AND the previous accept strand before
+      // releasing the previous io_context: Asio io objects must not outlive
+      // their io_context (their destructors touch the context's service —
+      // an acceptor's socket service, a strand's strand_impl). stop()
+      // closed the old acceptor from inside the loop and drained the loop,
+      // so nothing is pending here and destruction is safe.
+      acceptor_.reset();
+      acceptStrand_.reset();
+
       ioContext_ = std::make_shared<asio::io_context>(static_cast<int>(concurrencyHint));
       acceptor_.emplace(*ioContext_);
+      acceptStrand_.emplace(asio::make_strand(ioContext_->get_executor()));
 
       beast::error_code error;
       acceptor_->open(tcp::v4(), error);
@@ -818,66 +1083,77 @@ struct HttpServerRuntime::Impl
 
   auto doAccept() -> void
   {
+    // The accept chain is serialized through the persistent control strand:
+    // in Asio the executor argument selects the peer socket's executor (the
+    // plain io_context, so sessions stay concurrent), while the completion
+    // handler is explicitly bound to the strand — that is what makes the
+    // close() dispatched by stop() on the same strand race-free with the
+    // handler's doAccept() re-arm.
     acceptor_->async_accept(
-      asio::make_strand(*ioContext_),
-      [this](beast::error_code ec, tcp::socket socket)
-      {
-        if (ec == asio::error::operation_aborted)
-        {
-          // acceptor.close() was called during stop — stop accepting
-          return;
-        }
-        if (ec)
-        {
-          // Transient error — retry the accept chain
-          doAccept();
-          return;
-        }
+      ioContext_->get_executor(),
+      asio::bind_executor(*acceptStrand_,
+                          [this](beast::error_code ec, tcp::socket socket)
+                          {
+                            if (ec == asio::error::operation_aborted)
+                            {
+                              // acceptor.close() was called during stop — stop accepting
+                              return;
+                            }
+                            if (ec)
+                            {
+                              // Transient error — retry the accept chain
+                              doAccept();
+                              return;
+                            }
 
-        // Connection admission check — use single atomic increment to avoid
-        // the load-then-add gap (counter decremented by session finish on
-        // arbitrary worker threads outside the accept strand).
-        const std::size_t currentCount = activeConnectionCount_.fetch_add(1);
-        if (currentCount >= options_.limits.maxConnections)
-        {
-          activeConnectionCount_.fetch_sub(1);
-          beast::error_code closeEc;
-          socket.cancel(closeEc);
-          socket.shutdown(tcp::socket::shutdown_both, closeEc);
-          socket.close(closeEc);
-          doAccept();
-          return;
-        }
+                            // Connection admission check — use single atomic increment to avoid
+                            // the load-then-add gap (counter decremented by session finish on
+                            // arbitrary worker threads outside the accept strand).
+                            const std::size_t currentCount = activeConnectionCount_.fetch_add(1);
+                            if (currentCount >= options_.limits.maxConnections)
+                            {
+                              activeConnectionCount_.fetch_sub(1);
+                              beast::error_code closeEc;
+                              socket.cancel(closeEc);
+                              socket.shutdown(tcp::socket::shutdown_both, closeEc);
+                              socket.close(closeEc);
+                              doAccept();
+                              return;
+                            }
 
-        // Snapshot the handler under mutex for thread safety
-        HttpRequestHandler handler;
-        {
-          const std::scoped_lock lock(mutex_);
-          handler = requestHandler_;
-        }
+                            // Snapshot the handler under mutex for thread safety
+                            HttpRequestHandler handler;
+                            {
+                              const std::scoped_lock lock(mutex_);
+                              handler = requestHandler_;
+                            }
 
-        if (options_.tls.has_value())
-        {
+                            if (options_.tls.has_value())
+                            {
 #if MCP_SDK_ENABLE_TLS
-          auto session = std::make_shared<TlsSession>(std::move(socket), tlsContext_, options_, [this]() noexcept -> void { activeConnectionCount_.fetch_sub(1); }, handler);
-          session->start();
+                              auto session = std::make_shared<TlsSession>(
+                                std::move(socket), tlsContext_, options_, sessions_, [this]() noexcept -> void { activeConnectionCount_.fetch_sub(1); }, handler);
+                              session->setRegistryPosition(sessions_.registerSession(session));
+                              session->start();
 #else
-          // TLS configured but SDK built without TLS — reject and release the admission slot.
-          activeConnectionCount_.fetch_sub(1);
-          beast::error_code closeEc;
-          socket.cancel(closeEc);
-          socket.shutdown(tcp::socket::shutdown_both, closeEc);
-          socket.close(closeEc);
+                              // TLS configured but SDK built without TLS — reject and release the admission slot.
+                              activeConnectionCount_.fetch_sub(1);
+                              beast::error_code closeEc;
+                              socket.cancel(closeEc);
+                              socket.shutdown(tcp::socket::shutdown_both, closeEc);
+                              socket.close(closeEc);
 #endif
-        }
-        else
-        {
-          auto session = std::make_shared<PlainSession>(std::move(socket), options_, [this]() noexcept -> void { activeConnectionCount_.fetch_sub(1); }, handler);
-          session->start();
-        }
+                            }
+                            else
+                            {
+                              auto session =
+                                std::make_shared<PlainSession>(std::move(socket), options_, sessions_, [this]() noexcept -> void { activeConnectionCount_.fetch_sub(1); }, handler);
+                              session->setRegistryPosition(sessions_.registerSession(session));
+                              session->start();
+                            }
 
-        doAccept();  // Accept the next connection
-      });
+                            doAccept();  // Accept the next connection
+                          }));
   }
 
   auto wakeAcceptLoop() noexcept -> void
@@ -891,12 +1167,20 @@ struct HttpServerRuntime::Impl
 
   HttpServerOptions options_;
   HttpRequestHandler requestHandler_;
+  SessionRegistry sessions_;
   std::thread serverThread_;
   std::atomic<bool> stopRequested_ {false};
   std::atomic<bool> running_ {false};
   mutable std::mutex lifecycleMutex_;
   mutable std::mutex mutex_;
   std::shared_ptr<asio::io_context> ioContext_;
+  // Control strand for the accept chain, engaged in run() once ioContext_
+  // exists. A default-constructed strand<any_io_executor> holds an empty
+  // executor (throws asio::bad_executor), and the strand object must not
+  // outlive the io_context (its strand_impl dereferences the context's
+  // service in the destructor) — hence optional + explicit reset ordering
+  // in run().
+  std::optional<asio::strand<asio::any_io_executor>> acceptStrand_;
   std::vector<std::thread> workers_;
   std::optional<tcp::acceptor> acceptor_;
   std::atomic<std::size_t> activeConnectionCount_ {0};
