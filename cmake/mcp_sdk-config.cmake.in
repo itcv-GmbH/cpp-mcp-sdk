@@ -14,18 +14,37 @@ foreach(_mcp_sdk_triplet_dir IN LISTS _mcp_sdk_vcpkg_triplets)
 endforeach()
 
 find_dependency(jsoncons CONFIG REQUIRED)
-find_dependency(Boost CONFIG QUIET)
-if(NOT TARGET Boost::asio)
+
+# Two dependency providers are supported:
+#   - Conan: a single `boost` package whose CMakeDeps config exposes the
+#     compiled components (Boost::process, ...) while header-only asio and
+#     beast ship under Boost::headers. Alias the names the exported targets
+#     link against (mirrors cmake/Dependencies.cmake in the build tree).
+#   - vcpkg: separate per-library config packages (boost_asio, ...).
+# NOTE: plain find_package() (not find_dependency) for the optional probes:
+# find_dependency() aborts this config file with return() when the package
+# is missing, even when passed QUIET, which would make the fallbacks below
+# unreachable.
+find_package(Boost CONFIG QUIET)
+if(Boost_FOUND)
+  if(NOT TARGET Boost::asio AND TARGET Boost::headers)
+    add_library(Boost::asio ALIAS Boost::headers)
+    add_library(Boost::beast ALIAS Boost::headers)
+  endif()
+  if(@MCP_SDK_USES_BOOST_PROCESS@ AND NOT TARGET Boost::process AND TARGET Boost::headers)
+    add_library(Boost::process ALIAS Boost::headers)
+  endif()
+else()
   find_dependency(boost_asio CONFIG REQUIRED)
   find_dependency(boost_beast CONFIG REQUIRED)
-endif()
-if(@MCP_SDK_USES_BOOST_PROCESS@ AND NOT TARGET Boost::process)
-  find_dependency(boost_process CONFIG REQUIRED)
+  if(@MCP_SDK_USES_BOOST_PROCESS@ AND NOT TARGET Boost::process)
+    find_dependency(boost_process CONFIG REQUIRED)
+  endif()
 endif()
 
 if(@MCP_SDK_REQUIRES_OPENSSL@)
-  find_dependency(OpenSSL CONFIG QUIET)
-  if(NOT TARGET OpenSSL::SSL)
+  find_package(OpenSSL CONFIG QUIET)
+  if(NOT OpenSSL_FOUND)
     find_dependency(OpenSSL REQUIRED)
   endif()
 endif()
