@@ -129,7 +129,13 @@ class McpSdkConan(ConanFile):
             # Published graph: minimum-version ranges — the consumer graph
             # always wins (an exact pin upstream resolves these to the
             # pinned version), so these are floors, not pins.
-            self.requires("boost/[>=1.83 <2]")
+            # boost stays below 1.91.0: that recipe builds boost_regex/
+            # boost_exception as Boost.Process dependencies even when the
+            # without_* options disable them, then package_info() rejects
+            # the package (conan-io/conan-center-index#28710), and no
+            # prebuilt binary exists for it. Same exclusion och's own
+            # graph documents.
+            self.requires("boost/[>=1.83 <1.91]")
             self.requires("jsoncons/[>=1.7 <2]")
             self.requires("openssl/[>=3.4 <4]")
 
