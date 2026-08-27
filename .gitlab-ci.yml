@@ -264,16 +264,11 @@ build:windows:msvc:
 # ---------------------------------------------------------------------------
 
 publish:conan:
+  extends: .linux-gcc-base
   stage: build
-  image: ubuntu:24.04
-  tags: [linux, docker]
   timeout: 90m
   rules:
     - if: '$CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+$/'
-  before_script:
-    - apt-get update -qq
-    - apt-get install -y -qq --no-install-recommends git ca-certificates make pkg-config cmake ninja-build python3-pip
-    - python3 -m pip install -q --break-system-packages conan==2.31.2
   script:
     - conan profile detect --force
     - export SDK_VERSION="${CI_COMMIT_TAG#v}"
@@ -283,5 +278,13 @@ publish:conan:
       else
         conan remote login gitlab-ordis gitlab-ci-token -p "$CI_JOB_TOKEN";
       fi
-    - conan create . --version="$SDK_VERSION" --build=missing
+    # Explicit gcc-14 settings, identical to build:linux:gcc-14's conan
+    # create: `conan profile detect` alone can produce a compiler-less
+    # profile in a bare container (boost's recipe rejects it), and pinned
+    # settings keep the published graph's dependency package_ids identical
+    # across the whole matrix.
+    - >-
+      conan create . --version="$SDK_VERSION"
+      -s compiler=gcc -s compiler.version=14 -s arch=x86_64 -s build_type=Release
+      --build=missing
     - conan upload "cpp-mcp-sdk/$SDK_VERSION" --remote=gitlab-ordis --confirm
