@@ -732,6 +732,15 @@ auto Router::handleRequestTimeout(const RequestId &requestId) -> void
 
   timedOutRequest->timeoutTimer.reset();
 
+  if (timedOutRequest->cancelOnTimeout && timedOutRequest->request.method != "initialize" && timedOutRequest->taskAugmented && !timedOutRequest->taskId.has_value())
+  {
+    // Publish the pending task-cancellation context BEFORE completing the
+    // response promise: a peer that races a late CreateTaskResult against
+    // the timeout must find the entry as soon as the future is observable.
+    const std::scoped_lock lock(mutex_);
+    pendingTaskCancellationByRequestId_[requestId] = timedOutRequest->context;
+  }
+
   detail::setPromiseValueNoThrow(timedOutRequest->promise, detail::makeInternalErrorResponse(requestId, "Request timed out.", std::nullopt));
 
   if (!timedOutRequest->cancelOnTimeout || timedOutRequest->request.method == "initialize")
@@ -749,11 +758,6 @@ auto Router::handleRequestTimeout(const RequestId &requestId) -> void
       {
         options_.errorReporter(mcp::sdk::ErrorEvent {"Router::handleRequestTimeout", "Failed to send task cancellation: " + *cancelError});
       }
-    }
-    else
-    {
-      const std::scoped_lock lock(mutex_);
-      pendingTaskCancellationByRequestId_[requestId] = timedOutRequest->context;
     }
 
     return;

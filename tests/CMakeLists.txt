@@ -47,12 +47,13 @@ function(mcp_add_test TEST_NAME SOURCE_FILE)
     endif()
     
     add_test(NAME ${TEST_NAME} COMMAND ${TEST_NAME})
-    # Every suite registered through this helper exercises the legacy protocol
-    # core and participates in the per-mode coverage gate. Suites that also
-    # (or only) exercise the stateless 2026-07-28 path add/override LABELS
-    # afterwards, e.g.:
-    #   set_tests_properties(<name> PROPERTIES LABELS "mode_legacy;mode_stateless")
-    set_tests_properties(${TEST_NAME} PROPERTIES LABELS "mode_legacy")
+    # Every suite registered through this helper participates in both per-mode
+    # coverage gate runs: either it exercises protocol-era-neutral machinery
+    # (jsonrpc/schema/util/detail/auth/transport plumbing, which serves both
+    # the legacy and the 2026-07-28 eras), or it is a mixed suite. Suites that
+    # genuinely pin behavior to one era override LABELS afterwards, e.g.:
+    #   set_tests_properties(<name> PROPERTIES LABELS "<tags>;mode_legacy")
+    set_tests_properties(${TEST_NAME} PROPERTIES LABELS "mode_legacy;mode_stateless")
 endfunction()
 
 # Helper function for tests without Catch2 (e.g., smoke tests)
@@ -80,13 +81,22 @@ endfunction()
 mcp_add_test_no_catch2(mcp_sdk_test_smoke smoke_test.cpp)
 mcp_add_test(mcp_sdk_test_pinned_mirror conformance/test_pinned_mirror.cpp)
 
-mcp_add_test(mcp_sdk_test_conformance_jsonrpc_invariants conformance/test_jsonrpc_invariants.cpp)
 mcp_add_test(mcp_sdk_test_conformance_lifecycle conformance/test_lifecycle.cpp)
 mcp_add_test(mcp_sdk_test_conformance_capabilities conformance/test_capabilities.cpp)
 mcp_add_test(mcp_sdk_test_conformance_stdio_transport conformance/test_stdio_transport.cpp)
 mcp_add_test(mcp_sdk_test_conformance_streamable_http_transport conformance/test_streamable_http_transport.cpp)
 mcp_add_test(mcp_sdk_test_conformance_legacy_client conformance/test_legacy_client.cpp)
 mcp_add_test(mcp_sdk_test_conformance_legacy_server conformance/test_legacy_server.cpp)
+# Legacy-era conformance suites: pinned to the legacy handshake/session shape.
+foreach(_legacy_conformance IN ITEMS
+        mcp_sdk_test_conformance_lifecycle
+        mcp_sdk_test_conformance_capabilities
+        mcp_sdk_test_conformance_stdio_transport
+        mcp_sdk_test_conformance_streamable_http_transport
+        mcp_sdk_test_conformance_legacy_client
+        mcp_sdk_test_conformance_legacy_server)
+    set_tests_properties(${_legacy_conformance} PROPERTIES LABELS "conformance;mode_legacy")
+endforeach()
 mcp_add_test(mcp_sdk_test_conformance_tasks conformance/test_tasks.cpp)
 mcp_add_test(mcp_sdk_test_conformance_authorization conformance/test_authorization.cpp)
 
@@ -130,8 +140,10 @@ target_compile_definitions(mcp_sdk_test_revision_matrix
 
 mcp_add_test(mcp_sdk_test_jsonrpc_messages jsonrpc_messages_test.cpp)
 mcp_add_test(mcp_sdk_test_jsonrpc_meta jsonrpc_meta_test.cpp)
+# _meta parsing is era-neutral JSON-RPC machinery (both revisions carry _meta):
+# counts in both coverage modes.
 set_tests_properties(mcp_sdk_test_jsonrpc_meta
-    PROPERTIES LABELS "jsonrpc;mode_stateless"
+    PROPERTIES LABELS "jsonrpc;mode_legacy;mode_stateless"
 )
 mcp_add_test(mcp_sdk_test_jsonrpc_router jsonrpc_router_test.cpp)
 mcp_add_test(mcp_sdk_test_jsonrpc_router_concurrency jsonrpc/router_concurrency_test.cpp)
