@@ -1040,9 +1040,6 @@ struct HttpServerRuntime::Impl
 
       tlsContext_ = tlsContext;
 
-      startupPromise.set_value(localPort_.load());
-      startupSignaled = true;
-
       // Start the async accept chain
       doAccept();
 
@@ -1065,6 +1062,17 @@ struct HttpServerRuntime::Impl
           });
       }
       workers_ = std::move(workers);
+
+      // The startup barrier is released LAST: start() returns (and releases
+      // lifecycleMutex_) the instant this fires, so a stop() on the caller
+      // thread must find every Impl mutation already done — the armed accept
+      // chain's strand copies and the workers_ move would otherwise
+      // race stop()'s unlocked reads of those members. The accept chain
+      // stays pending until an io thread runs the loop, and the worker
+      // threads above are already spinning, so arming before the barrier is
+      // race-free and services backlog connections immediately.
+      startupPromise.set_value(localPort_.load());
+      startupSignaled = true;
 
       // The server thread runs the io_context event loop as well
       ioContext_->run();
