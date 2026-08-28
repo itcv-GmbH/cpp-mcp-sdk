@@ -704,8 +704,11 @@ TEST_CASE("coverage stdio subprocess: default-state lifecycle queries", "[covera
 
 TEST_CASE("coverage stdio subprocess: TERM shutdown path and post-exit state", "[coverage][transport]")
 {
+  // The helper server blocks reading stdin, so it stays alive while the short
+  // shutdown grace expires and shutdown() falls through to terminate (SIGTERM
+  // on POSIX, TerminateProcess on Windows).
   mcp_stdio::StdioSubprocessSpawnOptions spawnOptions;
-  spawnOptions.argv = {"/bin/sh", "-c", "exec sleep 30"};
+  spawnOptions.argv = {MCP_TEST_STDIO_SUBPROCESS_HELPER_PATH};
   spawnOptions.envOverrides = {"MCP_COV_TEST_VAR=1"};  // exercises the KEY=VALUE override path
   spawnOptions.stderrMode = mcp_stdio::StdioClientStderrMode::kIgnore;
 
@@ -713,11 +716,11 @@ TEST_CASE("coverage stdio subprocess: TERM shutdown path and post-exit state", "
   REQUIRE(child.valid());
   REQUIRE(child.isRunning());  // live query
 
-  // Close stdin immediately: sleep ignores it, so the first wait must time out
-  // and shutdown must fall through to SIGTERM, which the helper dies from.
+  // stdin stays open: the helper never exits on its own, so the first wait must
+  // time out and shutdown must fall through to the terminate branch.
   mcp_stdio::StdioSubprocessShutdownOptions shutdownOptions;
   shutdownOptions.waitForExitTimeout = std::chrono::milliseconds {20};
-  shutdownOptions.waitAfterTerminateTimeout = std::chrono::milliseconds {200};
+  shutdownOptions.waitAfterTerminateTimeout = std::chrono::milliseconds {500};
   REQUIRE(child.shutdown(shutdownOptions));
 
   REQUIRE_FALSE(child.isRunning());  // post-exit: marks exited, reports false
@@ -749,22 +752,30 @@ TEST_CASE("coverage stdio subprocess: malformed env override is rejected before 
   }
 }
 
-TEST_CASE("coverage stdio subprocess: echo round-trip through pipes", "[coverage][transport]")
+TEST_CASE("coverage stdio subprocess: message round-trip through pipes", "[coverage][transport]")
 {
+  // The helper server echoes a JSON-RPC reply for a ping request: a real
+  // writeLine -> readLine round-trip through both pipes, cross-platform.
   mcp_stdio::StdioSubprocessSpawnOptions spawnOptions;
-  spawnOptions.argv = {"/bin/echo", "frame"};
+  spawnOptions.argv = {MCP_TEST_STDIO_SUBPROCESS_HELPER_PATH};
   spawnOptions.envOverrides = {"MCP_COV_TEST_VAR=1"};
   spawnOptions.stderrMode = mcp_stdio::StdioClientStderrMode::kCapture;
 
   mcp_stdio::StdioSubprocess child = mcp_stdio::StdioTransport::spawnSubprocess(spawnOptions);
   REQUIRE(child.valid());
-  child.closeStdin();
-  REQUIRE(child.waitForExit(std::chrono::milliseconds {200}));
 
+  child.writeLine(R"({"jsonrpc":"2.0","id":41,"method":"ping"})");
   std::string line;
   REQUIRE(child.readLine(line));
-  REQUIRE(line == "frame");
-  REQUIRE(child.capturedStderr().empty());
+  REQUIRE(line.find("\"id\":41") != std::string::npos);
+  REQUIRE(line.find("result") != std::string::npos);
+
+  child.closeStdin();
+  REQUIRE(child.waitForExit(std::chrono::milliseconds {2000}));
+  // kCapture retains the helper's startup banner; the capture thread is joined
+  // at exit, so the text is complete only now (same order as the existing
+  // transport_stdio_subprocess_test).
+  REQUIRE(child.capturedStderr().find("helper-server-started") != std::string::npos);
 }
 
 // ---------------------------------------------------------------------------

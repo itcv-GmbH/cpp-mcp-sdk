@@ -260,6 +260,12 @@ mcp_add_test(mcp_sdk_test_coverage_tasks coverage_tasks_test.cpp)
 mcp_add_test(mcp_sdk_test_coverage_prm_auth coverage_prm_auth_test.cpp)
 mcp_add_test(mcp_sdk_test_coverage_mrtr_codec coverage_mrtr_codec_test.cpp)
 mcp_add_test(mcp_sdk_test_coverage_transport coverage_transport_test.cpp)
+
+target_compile_definitions(mcp_sdk_test_coverage_transport
+    PRIVATE
+        MCP_TEST_STDIO_SUBPROCESS_HELPER_PATH="$<TARGET_FILE:mcp_sdk_test_stdio_subprocess_server>"
+)
+
 mcp_add_test(mcp_sdk_test_coverage_server coverage_server_test.cpp)
 mcp_add_test(mcp_sdk_test_coverage_server_infra coverage_server_infra_test.cpp)
 mcp_add_test(mcp_sdk_test_coverage_client coverage_client_test.cpp)
