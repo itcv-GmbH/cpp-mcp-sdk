@@ -652,8 +652,9 @@ TEST_CASE("Router request timeout completes future and emits cancellation notifi
   Request request;
   request.id = std::int64_t {500};
   request.method = "slow";
-  std::future<Response> future = router.sendRequest(RequestContext {}, request, mcp::jsonrpc::OutboundRequestOptions {.timeout = std::chrono::milliseconds {20}});
-
+  mcp::jsonrpc::OutboundRequestOptions sendOptions;
+  sendOptions.timeout = std::chrono::milliseconds {20};
+  std::future<Response> future = router.sendRequest(RequestContext {}, request, sendOptions);
   const Response timedOut = future.get();
   REQUIRE(std::holds_alternative<ErrorResponse>(timedOut));
   REQUIRE(std::get<ErrorResponse>(timedOut).error.message == "Request timed out.");
@@ -739,8 +740,9 @@ TEST_CASE("Router task-augmented timeout publishes pending cancellation instead 
   JsonValue params = JsonValue::object();
   params["task"] = JsonValue::object();  // marks the request task-augmented
   request.params = params;
-
-  Response timedOut = router.sendRequest(RequestContext {}, request, mcp::jsonrpc::OutboundRequestOptions {.timeout = std::chrono::milliseconds {20}}).get();
+  mcp::jsonrpc::OutboundRequestOptions sendOptions;
+  sendOptions.timeout = std::chrono::milliseconds {20};
+  Response timedOut = router.sendRequest(RequestContext {}, request, sendOptions).get();
   REQUIRE(std::get<ErrorResponse>(timedOut).error.message == "Request timed out.");
 
   // Only the original request went out: with taskAugmented and no taskId the

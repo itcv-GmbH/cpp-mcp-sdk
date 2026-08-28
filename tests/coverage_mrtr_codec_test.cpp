@@ -197,18 +197,30 @@ TEST_CASE("coverage mrtr scanner strings: escapes, control characters, raw bytes
 {
   // Escape sequences are copied verbatim (only the char after the backslash is kept), so
   // `a\b` reduces to the key `ab`.
-  CHECK(dupFound(R"j({"a\b":1,"a\b":2})j", "ab"));
+  // All payloads containing backslashes are hoisted to locals, never passed as raw
+  // string literals directly inside Catch macro arguments: MSVC re-tokenizes macro
+  // arguments as ordinary string literals, which hard-errors on `\"` (C2017/C3680),
+  // warns on unknown escapes like `\}` (C4129), and silently corrupts valid-looking
+  // escapes (`\b` -> backspace, `\u0041` -> 'A').
+  const std::string backspaceKeyDoc {R"j({"a\b":1,"a\b":2})j"};
+  CHECK(dupFound(backspaceKeyDoc, "ab"));
   // \u escapes are NOT decoded: the backslash consumes only the next character, so an escaped
   // `\u0041` collapses to the byte key `\u0041`...
-  CHECK(dupFound(R"j({"\\u0041":1,"\\u0041":2})j", R"j(\u0041)j"));
+  const std::string escapedUKeyDoc {R"j({"\\u0041":1,"\\u0041":2})j"};
+  const std::string rawUKey {R"j(\u0041)j"};
+  CHECK(dupFound(escapedUKeyDoc, rawUKey));
   // ... and JSON-escaped `\` + `\u0041` likewise, while the literal `A` stays a distinct key.
   std::string key;
-  CHECK_FALSE(hasDup(R"j({"A":1,"\\u0041":2})j", key));
+  const std::string literalADoc {R"j({"A":1,"\\u0041":2})j"};
+  CHECK_FALSE(hasDup(literalADoc, key));
 
   // Escapes of every structural character must not confuse the string terminator or separators.
-  CHECK(dupFound(R"j({"a\"b":1,"a\"b":2})j", "a\"b"));
-  CHECK(dupFound(R"j({"a\\b":1,"a\\b":2})j", "a\\b"));
-  CHECK(dupFound(R"j({"a\}b":1,"a\}b":2})j", "a}b"));
+  const std::string escapedQuoteDoc {R"j({"a\"b":1,"a\"b":2})j"};
+  CHECK(dupFound(escapedQuoteDoc, "a\"b"));
+  const std::string escapedBackslashDoc {R"j({"a\\b":1,"a\\b":2})j"};
+  CHECK(dupFound(escapedBackslashDoc, "a\\b"));
+  const std::string escapedBraceDoc {R"j({"a\}b":1,"a\}b":2})j"};
+  CHECK(dupFound(escapedBraceDoc, "a}b"));
   CHECK(dupFound(R"j({"a]:b":1,"a]:b":2})j", "a]:b"));
   CHECK(dupFound(R"j({"a,e":1,"a,e":2})j", "a,e"));
 
@@ -235,7 +247,8 @@ TEST_CASE("coverage mrtr scanner strings: escapes, control characters, raw bytes
   // Unterminated strings and dangling escapes.
   CHECK(dupRejected(R"j({"a":")j"));
   CHECK(dupRejected(R"j({"a":"b)j"));
-  CHECK(dupRejected(R"j({"a":"\)j"));
+  const std::string danglingEscapeDoc {R"j({"a":"\)j"};
+  CHECK(dupRejected(danglingEscapeDoc));
   CHECK(dupRejected(R"j({"a)j"));
   CHECK(dupRejected(R"j({"a":)j"));
   CHECK(dupRejected("\"unterminated"));
