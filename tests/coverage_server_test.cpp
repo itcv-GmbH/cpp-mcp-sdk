@@ -210,25 +210,39 @@ static auto okPromptHandler(const mcp::server::PromptGetContext &) -> mcp::serve
   return result;
 }
 
-struct OutboundCapture
+// Capture state is shared_ptr-owned: the product invokes outbound senders and
+// the error reporter from DETACHED task workers (server.cpp spawns
+// std::thread(...).detach() for task-augmented tools/call), which can outlive
+// the test-case frame. A callback capturing the raw stack object would be a
+// use-after-free once the frame pops (valgrind: invalid read on the capture's
+// mutex; glibc: intermittent fastbin double-free abort). Capturing a
+// shared_ptr copy instead keeps the state alive until the last holder —
+// including the worker thread — is done with it.
+struct OutboundState
 {
   std::mutex mutex;
   std::vector<mcp::jsonrpc::Message> messages;
+};
+
+struct OutboundCapture
+{
+  std::shared_ptr<OutboundState> state = std::make_shared<OutboundState>();
 
   auto sender() -> mcp::jsonrpc::OutboundMessageSender
   {
-    return [this](const mcp::jsonrpc::RequestContext &, mcp::jsonrpc::Message message) -> void
+    auto state = this->state;  // shared_ptr copy held by the callback
+    return [state](const mcp::jsonrpc::RequestContext &, mcp::jsonrpc::Message message) -> void
     {
-      const std::scoped_lock lock(mutex);
-      messages.push_back(std::move(message));
+      const std::scoped_lock lock(state->mutex);
+      state->messages.push_back(std::move(message));
     };
   }
 
   auto countNotifications(std::string_view method) -> std::size_t
   {
-    const std::scoped_lock lock(mutex);
+    const std::scoped_lock lock(state->mutex);
     std::size_t total = 0;
-    for (const auto &message : messages)
+    for (const auto &message : state->messages)
     {
       if (const auto *notification = std::get_if<mcp::jsonrpc::Notification>(&message); notification != nullptr && notification->method == method)
       {
@@ -239,25 +253,31 @@ struct OutboundCapture
   }
 };
 
-struct ReporterCapture
+struct ReporterState
 {
   std::mutex mutex;
   std::vector<std::string> components;
+};
 
+struct ReporterCapture
+{
   auto reporter() -> mcp::sdk::ErrorReporter
   {
-    return [this](const mcp::sdk::ErrorEvent &event) -> void
+    auto state = this->state;  // shared_ptr copy held by the callback
+    return [state](const mcp::sdk::ErrorEvent &event) -> void
     {
-      const std::scoped_lock lock(mutex);
-      components.emplace_back(event.component());
+      const std::scoped_lock lock(state->mutex);
+      state->components.emplace_back(event.component());
     };
   }
 
   auto hasComponent(std::string_view component) -> bool
   {
-    const std::scoped_lock lock(mutex);
-    return std::find(components.begin(), components.end(), std::string(component)) != components.end();
+    const std::scoped_lock lock(state->mutex);
+    return std::find(state->components.begin(), state->components.end(), std::string(component)) != state->components.end();
   }
+
+  std::shared_ptr<ReporterState> state = std::make_shared<ReporterState>();
 };
 
 enum class StoreFailure
