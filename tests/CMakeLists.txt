@@ -252,6 +252,17 @@ target_compile_definitions(mcp_sdk_test_concurrency_idempotent_lifecycle
 
 mcp_add_test(mcp_sdk_test_concurrency_destructor_safety concurrency/destructor_safety_test.cpp)
 
+# Coverage-targeted suites: each concentrates on error/edge branches in one
+# product area that the per-mode gate measured as never executed. Content is
+# protocol-era-neutral (public API surface, fakes/loopback only), so the
+# default mode_legacy;mode_stateless labels apply.
+mcp_add_test(mcp_sdk_test_coverage_tasks coverage_tasks_test.cpp)
+mcp_add_test(mcp_sdk_test_coverage_prm_auth coverage_prm_auth_test.cpp)
+mcp_add_test(mcp_sdk_test_coverage_mrtr_codec coverage_mrtr_codec_test.cpp)
+mcp_add_test(mcp_sdk_test_coverage_transport coverage_transport_test.cpp)
+mcp_add_test(mcp_sdk_test_coverage_server coverage_server_test.cpp)
+mcp_add_test(mcp_sdk_test_coverage_server_infra coverage_server_infra_test.cpp)
+mcp_add_test(mcp_sdk_test_coverage_client coverage_client_test.cpp)
 if(MCP_SDK_INTEGRATION_TESTS)
     add_subdirectory(integration)
 endif()

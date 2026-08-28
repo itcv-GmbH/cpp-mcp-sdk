@@ -157,8 +157,8 @@ build:linux:auth-off:
 # Per-mode (legacy + stateless) library line-coverage gate: MCP_SDK_COVERAGE
 # instrumentation (GNU/gcov/lcov backend). The gate threshold is per mode:
 # coverage_profiles.json's threshold_percent overrides MCP_SDK_COVERAGE_THRESHOLD
-# (80), currently pinned just under the measured baseline (legacy 70.2% -> gate
-# 68; stateless 44.4% -> gate 42; ratchet up as the suites improve). A mode
+# (80), pinned just under the measured baseline (legacy 83.8% -> gate 80;
+# stateless 88.7% -> gate 84; ratchet up as the suites improve). A mode
 # that selects no tests is a hard failure (never a vacuous pass). Reports are
 # published even on gate failure.
 # Runs with the image's stock GCC (not gcc-14): the `lcov` package pairs with
