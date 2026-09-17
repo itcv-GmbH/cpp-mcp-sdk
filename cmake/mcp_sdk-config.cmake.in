@@ -7,10 +7,11 @@ set(mcp_sdk_ENABLE_AUTH "@MCP_SDK_ENABLE_AUTH@")
 
 find_dependency(jsoncons CONFIG REQUIRED)
 
-# Dependency provider: Conan 2. The single `boost` package's CMakeDeps config
-# exposes the compiled components (Boost::process, ...) while header-only asio
-# and beast ship under Boost::headers. Alias the names the exported targets
-# link against (mirrors cmake/Dependencies.cmake in the build tree).
+# Boost is resolved through its own config package, from any provider (Conan
+# 2's single `boost` package, a system install, vcpkg's boost-cmake config).
+# Header-only asio/beast (and process where the provider declares no
+# component target) resolve onto Boost::headers — mirrors the aliasing in
+# cmake/Dependencies.cmake in the build tree.
 # NOTE: plain find_package() (not find_dependency) for the optional probe:
 # find_dependency() aborts this config file with return() when the package is
 # missing, even when passed QUIET.
@@ -18,6 +19,8 @@ find_package(Boost CONFIG QUIET)
 if(Boost_FOUND)
   if(NOT TARGET Boost::asio AND TARGET Boost::headers)
     add_library(Boost::asio ALIAS Boost::headers)
+  endif()
+  if(NOT TARGET Boost::beast AND TARGET Boost::headers)
     add_library(Boost::beast ALIAS Boost::headers)
   endif()
   if(@MCP_SDK_USES_BOOST_PROCESS@ AND NOT TARGET Boost::process AND TARGET Boost::headers)
@@ -25,8 +28,8 @@ if(Boost_FOUND)
   endif()
 else()
   message(FATAL_ERROR
-    "mcp_sdk: Boost (Conan package 'boost') not found. Install the Conan "
-    "dependencies of cpp-mcp-sdk (boost, jsoncons, openssl) into your graph.")
+    "mcp_sdk: Boost not found. Install the dependencies of cpp-mcp-sdk "
+    "(boost, jsoncons, openssl) into your dependency graph.")
 endif()
 
 if(@MCP_SDK_REQUIRES_OPENSSL@)

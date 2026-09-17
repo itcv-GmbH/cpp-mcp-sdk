@@ -90,11 +90,18 @@ Dependency versions are pinned in the developer graph (`conanfile.py`, mirroring
 | OpenSSL | 3.4.6 | `OpenSSL::SSL`, `OpenSSL::Crypto` |
 | Catch2 (tests) | 3.15.3 | `Catch2::Catch2`, `Catch2::Catch2WithMain` |
 
-**CMake provider detection**: `cmake/Dependencies.cmake` resolves dependencies only
-through the Conan-generated toolchain. The single `Boost` config exposes component
-targets, and header-only `asio`/`beast` are aliased from `Boost::headers`. OpenSSL is
-looked up via the `OpenSSL` config first, then the standard module. No CMake flags are
-needed.
+**CMake provider detection**: `cmake/Dependencies.cmake` resolves Boost once via
+`find_package(Boost CONFIG REQUIRED)`. Header-only `asio`/`beast`/`process` (v1) are
+aliased onto `Boost::headers` whenever the provider does not define the component
+target itself (Conan's CMakeDeps exposes `Boost::headers` and the component targets of
+the libraries its recipe builds, but no asio/beast targets). OpenSSL is looked up via
+the `OpenSSL` config first, then the standard module. No CMake flags are needed. The
+installed `mcp_sdkConfig.cmake` mirrors the same logic for consumers.
+
+The vcpkg-only per-port config names (`boost_asio`, `boost_beast`, `boost_process`) are
+not referenced anywhere. Modern vcpkg provides the monolithic Boost config through its
+`boost-cmake` port, so a vcpkg consumer resolves Boost through the same portable
+`find_package(Boost)` path.
 
 ### Consuming as a Conan package
 
@@ -144,7 +151,7 @@ Dependencies are located using standard CMake `find_package()`:
 ```cmake
 # Required dependencies (resolved via the Conan toolchain)
 find_package(jsoncons CONFIG REQUIRED)
-find_package(Boost CONFIG REQUIRED)  # components: Boost::asio, Boost::beast, Boost::process, ...
+find_package(Boost CONFIG REQUIRED)  # header-only asio/beast/process aliased onto Boost::headers when absent
 find_package(OpenSSL REQUIRED)
 
 # Optional test dependency (only when tests enabled)
