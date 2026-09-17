@@ -31,10 +31,11 @@
 
 #include <boost/version.hpp>
 
-// Boost.Process headers differ by version:
-// - Boost 1.71 and earlier: flat structure (boost/process/*.hpp)
-// - Boost 1.75+: v1 subdirectory (boost/process/v1/*.hpp)
-#if BOOST_VERSION < 107500
+// Boost.Process headers differ by version (the v1 API is the one in use):
+// - Boost 1.85 and earlier: v1 API at flat paths (boost/process/*.hpp)
+// - Boost 1.86 and later:   v1 API moved to boost/process/v1/*.hpp (with an
+//   inline namespace); flat paths switched to the v2 API file set
+#if BOOST_VERSION < 108600
 #  include <boost/process/args.hpp>
 #  include <boost/process/child.hpp>  // NOLINT(misc-include-cleaner)
 #  include <boost/process/env.hpp>
@@ -337,10 +338,10 @@ static auto routeFramedInput(jsonrpc::Router &router, std::istream &input, std::
 namespace
 {
 
-// Boost.Process namespace differs by version:
-// - Boost 1.71 and earlier: boost::process
-// - Boost 1.75+: boost::process::v1
-#if BOOST_VERSION < 107500
+// Boost.Process v1 namespace differs by version:
+// - Boost 1.85 and earlier: boost::process
+// - Boost 1.86 and later:   boost::process::v1 (inline namespace)
+#if BOOST_VERSION < 108600
 namespace bp = boost::process;
 #else
 namespace bp = boost::process::v1;
