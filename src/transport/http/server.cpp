@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <future>
 #include <iomanip>
 #include <ios>
 #include <limits>
@@ -856,7 +857,26 @@ struct StreamableHttpServer::Impl
     auth::OAuthTokenVerificationResult verificationResult;
     try
     {
-      verificationResult = authorization.tokenVerifier->verifyToken(verificationRequest);
+      const auto runVerification = [&verificationRequest, &authorization]() -> auth::OAuthTokenVerificationResult
+      {
+        return authorization.tokenVerifier->verifyToken(verificationRequest);
+      };
+      if (authorization.tokenVerificationExecutor)
+      {
+        // Offloaded verification: the verifier runs on the caller-provided
+        // executor instead of inline on the I/O worker; the calling worker
+        // blocks on the packaged result. The reference capture is safe
+        // because pending.get() cannot return before the executor has run
+        // the task (or the task has thrown through the packaged future).
+        std::packaged_task<auth::OAuthTokenVerificationResult()> task(runVerification);
+        std::future<auth::OAuthTokenVerificationResult> pending = task.get_future();
+        authorization.tokenVerificationExecutor([&task]() { task(); });
+        verificationResult = pending.get();
+      }
+      else
+      {
+        verificationResult = runVerification();
+      }
     }
     catch (...)
     {

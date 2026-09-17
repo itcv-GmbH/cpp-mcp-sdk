@@ -1,8 +1,11 @@
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -248,7 +251,8 @@ private:
   std::unordered_map<std::string, Rule> rules_;
 };
 
-auto makeAuthorizationOptions(std::shared_ptr<TestTokenVerifier> verifier, std::string endpointResource = "https://mcp.example.com/mcp")
+template <typename Verifier>
+auto makeAuthorizationOptions(std::shared_ptr<Verifier> verifier, std::string endpointResource = "https://mcp.example.com/mcp")
   -> mcp::auth::OAuthServerAuthorizationOptions
 {
   mcp::auth::OAuthServerAuthorizationOptions authorization;
@@ -266,6 +270,32 @@ auto requireChallengeContains(const mcp_http::ServerResponse &response, std::str
   REQUIRE(challenge.has_value());
   REQUIRE(challenge->find(fragment) != std::string::npos);
 }
+
+/// Verifier that records the thread running verifyToken() so tests can pin
+/// down where bearer-token verification executes.
+class RecordingTokenVerifier final : public mcp::auth::OAuthTokenVerifier
+{
+public:
+  bool throwOnVerify = false;
+  mutable std::thread::id verificationThreadId {};
+
+  auto verifyToken(const mcp::auth::OAuthTokenVerificationRequest & /*request*/) const
+    -> mcp::auth::OAuthTokenVerificationResult override
+  {
+    verificationThreadId = std::this_thread::get_id();
+    if (throwOnVerify)
+    {
+      throw std::runtime_error("verifier exploded");
+    }
+
+    mcp::auth::OAuthTokenVerificationResult result;
+    result.status = mcp::auth::OAuthTokenVerificationStatus::kValid;
+    result.audienceBound = true;
+    result.authorizationContext.taskIsolationKey = "principal-a";
+    result.authorizationContext.grantedScopes.values = {"mcp:read"};
+    return result;
+  }
+};
 
 }  // namespace
 
@@ -744,6 +774,129 @@ TEST_CASE("HTTP server rejects tokens without audience binding", "[transport][ht
 
   REQUIRE(response.statusCode == 401);
   requireChallengeContains(response, "resource_metadata=\"https://mcp.example.com/.well-known/oauth-protected-resource/mcp\"");
+}
+
+TEST_CASE("HTTP server verifies bearer tokens inline when no verification executor is configured", "[transport][http][server][auth]")
+{
+  auto verifier = std::make_shared<RecordingTokenVerifier>();
+
+  mcp_http::StreamableHttpServerOptions options;
+  options.http.authorization = makeAuthorizationOptions(verifier);
+  REQUIRE_FALSE(options.http.authorization->tokenVerificationExecutor);
+
+  mcp_http::StreamableHttpServer server(options);
+  server.setRequestHandler(
+    [](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Request &request) -> mcp_http::StreamableRequestResult
+    {
+      mcp_http::StreamableRequestResult result;
+      mcp::jsonrpc::SuccessResponse response;
+      response.id = request.id;
+      response.result = mcp::jsonrpc::JsonValue::object();
+      response.result["ok"] = true;
+      result.response = response;
+      return result;
+    });
+
+  const std::string body = makeRequestBody(98, "ping");
+  const mcp_http::ServerResponse response =
+    server.handleRequest(makeHeaderedRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", body, std::nullopt, std::nullopt, "Bearer valid-token"));
+
+  REQUIRE(response.statusCode == 200);
+  // Historical behavior: with the executor unset, verification runs inline on
+  // the thread driving the request pipeline.
+  REQUIRE(verifier->verificationThreadId == std::this_thread::get_id());
+}
+
+TEST_CASE("HTTP server offloads bearer-token verification to the configured executor", "[transport][http][server][auth]")
+{
+  auto verifier = std::make_shared<RecordingTokenVerifier>();
+
+  mcp::auth::OAuthServerAuthorizationOptions authorization = makeAuthorizationOptions(verifier);
+  std::thread::id executorThreadId;
+  authorization.tokenVerificationExecutor =
+    [&executorThreadId](std::function<void()> task) -> void
+    {
+      std::thread runner(
+        [&task, &executorThreadId]() -> void
+        {
+          executorThreadId = std::this_thread::get_id();
+          task();
+        });
+      runner.join();
+    };
+
+  mcp_http::StreamableHttpServerOptions options;
+  options.http.authorization = std::move(authorization);
+
+  mcp_http::StreamableHttpServer server(options);
+  server.setRequestHandler(
+    [](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Request &request) -> mcp_http::StreamableRequestResult
+    {
+      mcp_http::StreamableRequestResult result;
+      mcp::jsonrpc::SuccessResponse response;
+      response.id = request.id;
+      response.result = mcp::jsonrpc::JsonValue::object();
+      response.result["ok"] = true;
+      result.response = response;
+      return result;
+    });
+
+  const std::string body = makeRequestBody(99, "ping");
+  const mcp_http::ServerResponse response =
+    server.handleRequest(makeHeaderedRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", body, std::nullopt, std::nullopt, "Bearer valid-token"));
+
+  REQUIRE(response.statusCode == 200);
+  // The verification compute ran on the executor's thread, not the thread
+  // driving the request pipeline.
+  REQUIRE(verifier->verificationThreadId == executorThreadId);
+  REQUIRE(verifier->verificationThreadId != std::this_thread::get_id());
+}
+
+TEST_CASE("HTTP server surfaces executor-thread verifier failures as 401 challenge", "[transport][http][server][auth]")
+{
+  auto verifier = std::make_shared<RecordingTokenVerifier>();
+  verifier->throwOnVerify = true;
+
+  mcp::auth::OAuthServerAuthorizationOptions authorization = makeAuthorizationOptions(verifier);
+  std::thread::id executorThreadId;
+  authorization.tokenVerificationExecutor =
+    [&executorThreadId](std::function<void()> task) -> void
+    {
+      std::thread runner(
+        [&task, &executorThreadId]() -> void
+        {
+          executorThreadId = std::this_thread::get_id();
+          task();
+        });
+      runner.join();
+    };
+
+  mcp_http::StreamableHttpServerOptions options;
+  options.http.authorization = std::move(authorization);
+
+  mcp_http::StreamableHttpServer server(options);
+  server.setRequestHandler(
+    [](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Request &request) -> mcp_http::StreamableRequestResult
+    {
+      mcp_http::StreamableRequestResult result;
+      mcp::jsonrpc::SuccessResponse response;
+      response.id = request.id;
+      response.result = mcp::jsonrpc::JsonValue::object();
+      response.result["ok"] = true;
+      result.response = response;
+      return result;
+    });
+
+  const std::string body = makeRequestBody(100, "ping");
+  const mcp_http::ServerResponse response =
+    server.handleRequest(makeHeaderedRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", body, std::nullopt, std::nullopt, "Bearer valid-token"));
+
+  REQUIRE(response.statusCode == 401);
+  requireChallengeContains(response, "Bearer resource_metadata=\"https://mcp.example.com/.well-known/oauth-protected-resource/mcp\"");
+  // The throwing verifier ran on the executor's thread; the exception crossed
+  // the executor boundary through the packaged result.
+  REQUIRE(verifier->verificationThreadId == executorThreadId);
+  REQUIRE(verifier->verificationThreadId != std::this_thread::get_id());
 }
 
 TEST_CASE("HTTP server publishes OAuth protected resource metadata at root and path well-known URIs", "[transport][http][server][auth]")
