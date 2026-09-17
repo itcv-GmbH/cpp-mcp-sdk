@@ -9,17 +9,24 @@
 # jsoncons is header-only and provides the jsoncons target (CMakeDeps config)
 find_package(jsoncons CONFIG REQUIRED)
 
-# Boost libraries for networking, HTTP, and process management: a single
-# `boost` Conan package exposing CMake components (Boost-config.cmake with
-# Boost::asio, Boost::beast, Boost::process, ...).
-# Conan's boost package creates imported targets only for compiled libraries
-# (Boost::system, Boost::filesystem, Boost::process, ...). asio and beast are
-# header-only and ship under the Boost::headers component; provide the
-# Boost::asio / Boost::beast names the rest of the build uses.
+# Boost libraries for networking, HTTP, and process management. Resolve Boost
+# once through its own config package; Conan's single `boost` package exposes
+# Boost::headers plus the component targets of the libraries its recipe builds
+# (e.g. Boost::process), but no targets for the header-only asio/beast.
+# asio, beast, and process (v1 interface) are header-only in every Boost
+# version this SDK supports, so alias the three names the build links against
+# onto Boost::headers whenever a real component target is absent. This keeps
+# the build portable across providers (Conan, system installs, vcpkg's
+# boost-cmake config) without the vcpkg-only per-port config names.
 find_package(Boost CONFIG REQUIRED)
 if(NOT TARGET Boost::asio AND TARGET Boost::headers)
     add_library(Boost::asio ALIAS Boost::headers)
+endif()
+if(NOT TARGET Boost::beast AND TARGET Boost::headers)
     add_library(Boost::beast ALIAS Boost::headers)
+endif()
+if(NOT TARGET Boost::process AND TARGET Boost::headers)
+    add_library(Boost::process ALIAS Boost::headers)
 endif()
 
 # OpenSSL for TLS/HTTPS support.
@@ -46,7 +53,7 @@ endif()
 # Display dependency summary
 message(STATUS "MCP SDK Dependencies:")
 message(STATUS "  jsoncons: ${jsoncons_VERSION} (JSON + JSON Schema 2020-12)")
-message(STATUS "  Boost: ${Boost_VERSION} (Conan components: asio, beast, filesystem, process, system)")
+message(STATUS "  Boost: ${Boost_VERSION} (components: asio, beast, filesystem, process, system)")
 if(TARGET Boost::process)
     message(STATUS "  Boost.Process: ${Boost_VERSION}")
 endif()
