@@ -113,6 +113,17 @@ auto main() -> int
 }
 ```
 
+For a missing URI matched by a resource template, a handler may throw
+`mcp::server::ResourceReadError` carrying `kResourceNotFound`. The server
+returns the appropriate revision's resource-not-found code and the requested
+URI. Other deliberate, client-safe JSON-RPC errors can be carried by the same
+exception; unexpected exceptions remain internal errors. Do not put secrets
+or private resource contents in an error message or its data.
+
+Streamable HTTP populates `RequestContext::transportHeaders` independently for
+each request, including session-based revisions. Headers are request data, not
+authenticated identity; applications must authorize any requested scope.
+
 ### Basic Example - MCP Client
 
 ```cpp
@@ -194,7 +205,7 @@ include(FetchContent)
 FetchContent_Declare(
   mcp_sdk
   GIT_REPOSITORY <repository-url>
-  GIT_TAG        v0.2.4  # or specific commit
+  GIT_TAG        v0.2.5  # or specific commit
 )
 
 FetchContent_MakeAvailable(mcp_sdk)

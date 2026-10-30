@@ -96,16 +96,16 @@ inline auto decodeBase64UrlNoPad(std::string_view text) -> std::optional<std::st
     table.fill(-1);
     for (std::size_t i = 0; i < kUppercaseLetterCount; ++i)
     {
-      table[static_cast<std::size_t>('A' + i)] = static_cast<std::int8_t>(i);  // NOLINT(cppcoreguidelines-pro-bounds-constant-array-index)
+      table['A' + i] = static_cast<std::int8_t>(i);  // NOLINT(cppcoreguidelines-pro-bounds-constant-array-index)
     }
     for (std::size_t i = 0; i < kLowercaseLetterCount; ++i)
     {
-      table[static_cast<std::size_t>('a' + i)] = static_cast<std::int8_t>(kUppercaseLetterCount + i);  // NOLINT(cppcoreguidelines-pro-bounds-constant-array-index)
+      table['a' + i] = static_cast<std::int8_t>(kUppercaseLetterCount + i);  // NOLINT(cppcoreguidelines-pro-bounds-constant-array-index)
     }
     // NOLINTBEGIN(cppcoreguidelines-pro-bounds-constant-array-index)
     for (std::size_t i = 0; i < kDigitCount; ++i)
     {
-      table[static_cast<std::size_t>('0' + i)] = static_cast<std::int8_t>(kUppercaseLetterCount + kLowercaseLetterCount + i);
+      table['0' + i] = static_cast<std::int8_t>(kUppercaseLetterCount + kLowercaseLetterCount + i);
     }
     // NOLINTEND(cppcoreguidelines-pro-bounds-constant-array-index)
     table[static_cast<std::size_t>('-')] = static_cast<std::int8_t>(kBase64UrlValueMinus);  // NOLINT(cppcoreguidelines-pro-bounds-constant-array-index)

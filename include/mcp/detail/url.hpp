@@ -5,6 +5,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include <mcp/detail/parsed_absolute_url.hpp>
 
@@ -358,7 +359,7 @@ inline auto parseAbsoluteUrl(std::string_view rawUrl) -> std::optional<ParsedAbs
   detail::toLowerAscii(hostPort, result.host);
   result.port = hasExplicitPortFlag ? explicitPort : detail::getDefaultPort(result.scheme);
   result.path = std::string(pathQuery);
-  result.query = queryStr;
+  result.query = std::move(queryStr);
   result.ipv6Literal = isIpv6;
   result.hasExplicitPort = hasExplicitPortFlag;
   result.hasQuery = hasQueryFlag;

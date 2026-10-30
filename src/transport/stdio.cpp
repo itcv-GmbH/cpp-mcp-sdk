@@ -792,7 +792,7 @@ auto StdioTransport::spawnSubprocess(const StdioSubprocessSpawnOptions &options)
   impl->errorReporter = options.errorReporter;
 
   const bool useStartDir = !options.cwd.empty();
-  auto spawnChild = [&](auto &&...ioOptions) -> bp::child
+  const auto spawnChild = [&](auto &&...ioOptions) -> bp::child
   {
     if (useStartDir)
     {

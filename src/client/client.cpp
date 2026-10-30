@@ -161,7 +161,7 @@ static auto clientDeletionPool() -> boost::asio::thread_pool &
   return pool;
 }
 
-static auto deferClientDeletion(Client *client) -> void
+static auto deferClientDeletion(const Client *client) -> void
 {
   // NOLINTNEXTLINE(cppcoreguidelines-owning-memory) - Intentional ownership transfer to async worker
   boost::asio::post(clientDeletionPool(), [client]() noexcept -> void { delete client; });
@@ -2316,7 +2316,7 @@ auto Client::connectStdio(const transport::StdioClientOptions &options) -> void
     {
       try
       {
-        handleMessage(jsonrpc::RequestContext {}, inboundMessage);
+        handleMessage(jsonrpc::RequestContext(), inboundMessage);
       }
       catch (const std::exception &error)
       {
@@ -2338,7 +2338,7 @@ auto Client::connectHttp(const transport::http::HttpClientOptions &options) -> v
     httpHeaderState_ = sharedHeaderState;
   }
 
-  auto runtime = std::make_shared<transport::http::HttpClientRuntime>(options);
+  const auto runtime = std::make_shared<transport::http::HttpClientRuntime>(options);
 
   transport::http::StreamableHttpClientOptions streamableOptions;
   streamableOptions.endpointUrl = options.endpointUrl;
@@ -2353,7 +2353,8 @@ auto Client::connectHttp(const transport::http::HttpClientOptions &options) -> v
   streamableOptions.errorReporter = options.errorReporter;
   streamableOptions.headerAnnotationProvider = [this](const jsonrpc::Message &message) -> transport::http::HeaderList { return buildMcpParamHeaders(message); };
 
-  connectHttp(std::move(streamableOptions), [runtime](const transport::http::ServerRequest &request) -> transport::http::ServerResponse { return runtime->execute(request); });
+  connectHttp(std::move(streamableOptions),
+              [runtime = runtime](const transport::http::ServerRequest &request) -> transport::http::ServerResponse { return runtime->execute(request); });
 }
 
 auto Client::connectHttp(transport::http::StreamableHttpClientOptions options, transport::http::StreamableHttpClient::RequestExecutor requestExecutor) -> void
@@ -2373,7 +2374,7 @@ auto Client::connectHttp(transport::http::StreamableHttpClientOptions options, t
                                                                 {
                                                                   try
                                                                   {
-                                                                    handleMessage(jsonrpc::RequestContext {}, inboundMessage);
+                                                                    handleMessage(jsonrpc::RequestContext(), inboundMessage);
                                                                   }
                                                                   catch (const std::exception &error)
                                                                   {
@@ -2533,7 +2534,7 @@ auto Client::applyModernMeta(jsonrpc::Request &request, const lifecycle::session
   {
     for (const auto &member : meta.object_range())
     {
-      params["_meta"][std::string(member.key())] = member.value();
+      params["_meta"][member.key()] = member.value();
     }
   }
   else
@@ -2567,7 +2568,7 @@ auto Client::discover(lifecycle::session::RequestOptions options) -> DiscoverRes
   jsonrpc::OutboundRequestOptions outboundOptions;
   outboundOptions.timeout = options.timeout;
   outboundOptions.cancelOnTimeout = options.cancelOnTimeout;
-  auto responseFuture = router_.sendRequest(jsonrpc::RequestContext {}, std::move(request), std::move(outboundOptions));
+  auto responseFuture = router_.sendRequest(jsonrpc::RequestContext(), std::move(request), std::move(outboundOptions));
 
   const jsonrpc::Response response = responseFuture.get();
 
@@ -2863,16 +2864,16 @@ auto Client::dispatchModernRequest(jsonrpc::Request request, lifecycle::session:
     const std::scoped_lock lock(mutex_);
     requestInputSchemas_[requestSchemaKey(request.id)] = *options.inputSchema;
   }
-  auto firstFuture = router_.sendRequest(jsonrpc::RequestContext {}, request, std::move(outboundOptions));
+  auto firstFuture = router_.sendRequest(jsonrpc::RequestContext(), request, std::move(outboundOptions));
 
-  auto requestPtr = std::make_shared<jsonrpc::Request>(std::move(request));
-  auto optionsPtr = std::make_shared<lifecycle::session::RequestOptions>(std::move(options));
-  auto firstFuturePtr = std::make_shared<std::future<jsonrpc::Response>>(std::move(firstFuture));
-  auto resultPromise = std::make_shared<std::promise<jsonrpc::Response>>();
+  const auto requestPtr = std::make_shared<jsonrpc::Request>(std::move(request));
+  const auto optionsPtr = std::make_shared<lifecycle::session::RequestOptions>(std::move(options));
+  const auto firstFuturePtr = std::make_shared<std::future<jsonrpc::Response>>(std::move(firstFuture));
+  const auto resultPromise = std::make_shared<std::promise<jsonrpc::Response>>();
   std::future<jsonrpc::Response> resultFuture = resultPromise->get_future();
 
   static_cast<void>(postManagedTask(
-    [this, requestPtr, optionsPtr, firstFuturePtr, resultPromise]() mutable -> void
+    [this, requestPtr = requestPtr, optionsPtr = optionsPtr, firstFuturePtr = firstFuturePtr, resultPromise = resultPromise]() mutable -> void
     {
       try
       {
@@ -2911,7 +2912,7 @@ auto Client::dispatchModernRequest(jsonrpc::Request request, lifecycle::session:
             jsonrpc::OutboundRequestOptions retryOutbound;
             retryOutbound.timeout = optionsPtr->timeout;
             retryOutbound.cancelOnTimeout = optionsPtr->cancelOnTimeout;
-            resultPromise->set_value(router_.sendRequest(jsonrpc::RequestContext {}, std::move(retryRequest), std::move(retryOutbound)).get());
+            resultPromise->set_value(router_.sendRequest(jsonrpc::RequestContext(), std::move(retryRequest), std::move(retryOutbound)).get());
             return;
           }
         }
@@ -3478,7 +3479,7 @@ auto Client::sendRequest(std::string method, jsonrpc::JsonValue params, lifecycl
   jsonrpc::OutboundRequestOptions outboundOptions;
   outboundOptions.timeout = options.timeout;
   outboundOptions.cancelOnTimeout = options.cancelOnTimeout;
-  auto responseFuture = router_.sendRequest(jsonrpc::RequestContext {}, std::move(request), std::move(outboundOptions));
+  auto responseFuture = router_.sendRequest(jsonrpc::RequestContext(), std::move(request), std::move(outboundOptions));
 
   if (isInitializeRequest)
   {
@@ -3521,10 +3522,10 @@ auto Client::sendRequestAsync(std::string method, jsonrpc::JsonValue params, con
   -> void
 {
   auto responseFuture = sendRequest(std::move(method), std::move(params), std::move(options));
-  auto responseFuturePtr = std::make_shared<std::future<jsonrpc::Response>>(std::move(responseFuture));
+  const auto responseFuturePtr = std::make_shared<std::future<jsonrpc::Response>>(std::move(responseFuture));
 
   static_cast<void>(postManagedTask(
-    [this, callback, responseFuturePtr]() mutable -> void
+    [this, callback, responseFuturePtr = responseFuturePtr]() mutable -> void
     {
       while (asyncWorkEnabled_.load())
       {
@@ -3597,7 +3598,7 @@ auto Client::updateTask(const std::string &taskId, mrtr::InputResponses inputRes
   jsonrpc::JsonValue responses = jsonrpc::JsonValue::object();
   for (auto &[key, value] : inputResponses)
   {
-    responses[std::string(key)] = std::move(value);
+    responses[key] = std::move(value);
   }
 
   params["inputResponses"] = std::move(responses);
@@ -3628,20 +3629,20 @@ auto Client::dispatchSubscriptionListen(jsonrpc::JsonValue params, lifecycle::se
   // transport send() blocks on the executor until then: run the dispatch on
   // a worker so the caller (and the notification demux) never block. The
   // returned future resolves with the graceful-close response.
-  auto requestPtr = std::make_shared<jsonrpc::Request>(std::move(request));
-  auto optionsPtr = std::make_shared<lifecycle::session::RequestOptions>(std::move(options));
-  auto resultPromise = std::make_shared<std::promise<jsonrpc::Response>>();
+  const auto requestPtr = std::make_shared<jsonrpc::Request>(std::move(request));
+  const auto optionsPtr = std::make_shared<lifecycle::session::RequestOptions>(std::move(options));
+  const auto resultPromise = std::make_shared<std::promise<jsonrpc::Response>>();
   std::future<jsonrpc::Response> resultFuture = resultPromise->get_future();
 
   static_cast<void>(postManagedTask(
-    [this, requestPtr, optionsPtr, resultPromise]() mutable -> void
+    [this, requestPtr = requestPtr, optionsPtr = optionsPtr, resultPromise = resultPromise]() mutable -> void
     {
       try
       {
         jsonrpc::OutboundRequestOptions outboundOptions;
         outboundOptions.timeout = optionsPtr->timeout;
         outboundOptions.cancelOnTimeout = optionsPtr->cancelOnTimeout;
-        resultPromise->set_value(router_.sendRequest(jsonrpc::RequestContext {}, *requestPtr, std::move(outboundOptions)).get());
+        resultPromise->set_value(router_.sendRequest(jsonrpc::RequestContext(), *requestPtr, std::move(outboundOptions)).get());
       }
       catch (...)
       {

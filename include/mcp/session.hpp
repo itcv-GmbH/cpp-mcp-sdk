@@ -15,6 +15,6 @@ namespace mcp
 /**
  * @brief Top-level alias for mcp::lifecycle::Session.
  */
-using Session = lifecycle::Session;
+using lifecycle::Session;
 
 }  // namespace mcp

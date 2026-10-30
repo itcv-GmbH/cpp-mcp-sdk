@@ -2,6 +2,7 @@
 #include <future>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <variant>
@@ -469,4 +470,81 @@ TEST_CASE("unsupported protocol version error factory carries schema data", "[js
 
   const mcp::JsonRpcError header = mcp::jsonrpc::makeHeaderMismatchError();
   REQUIRE(header.code == static_cast<std::int32_t>(mcp::JsonRpcErrorCode::kHeaderMismatch));
+}
+
+TEST_CASE("resource handler errors distinguish absence, expected refusal and internal failure", "[server][resources][errors]")
+{
+  for (const std::string_view version : {mcp::sdk::kProtocolVersion20250326, mcp::sdk::kProtocolVersion20251125, mcp::sdk::kProtocolVersion20260728})
+  {
+    CAPTURE(version);
+    auto server = mcp::server::Server::create(makeDefaultConfiguration());
+    mcp::server::ResourceTemplateDefinition definition;
+    definition.uriTemplate = "resource://items/{id}";
+    definition.name = "items";
+    server->registerResourceTemplate(
+      std::move(definition),
+      [](const mcp::server::ResourceReadContext &context) -> std::vector<mcp::server::ResourceContent>
+      {
+        const auto &id = context.templateVariables.at("id");
+        if (id == "missing")
+        {
+          throw mcp::server::ResourceReadError {
+            mcp::jsonrpc::makeJsonRpcError(mcp::sdk::JsonRpcErrorCode::kResourceNotFound, "missing")};
+        }
+        if (id == "forbidden")
+        {
+          throw mcp::server::ResourceReadError {mcp::sdk::JsonRpcError {-32000, "Access denied", std::nullopt}};
+        }
+        if (id == "broken")
+        {
+          throw std::runtime_error("internal failure");
+        }
+        return {mcp::server::ResourceContent::text(context.uri, "actual content")};
+      });
+
+    const bool modern = version == mcp::sdk::kProtocolVersion20260728;
+    if (!modern)
+    {
+      auto init = makeLegacyInitializeRequest();
+      (*init.params)["protocolVersion"] = std::string(version);
+      REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(dispatchRequest(*server, init)));
+      mcp::jsonrpc::Notification initialized;
+      initialized.method = "notifications/initialized";
+      server->handleNotification(mcp::jsonrpc::RequestContext {}, initialized);
+    }
+    std::int64_t id = 100;
+    const auto read = [&](const std::string &uri)
+    {
+      mcp::jsonrpc::Request request;
+      if (modern)
+      {
+        request = makeModernRequest("resources/read", id++);
+      }
+      else
+      {
+        request.id = id++;
+        request.method = "resources/read";
+        request.params = mcp::jsonrpc::JsonValue::object();
+      }
+      (*request.params)["uri"] = uri;
+      mcp::jsonrpc::RequestContext context;
+      context.protocolVersion = std::string(version);
+      return server->handleRequest(context, request).get();
+    };
+
+    const auto existing = read("resource://items/existing");
+    REQUIRE(asSuccess(existing).result.at("contents").at(0).at("text") == "actual content");
+    for (const std::string uri : {"resource://items/missing", "resource://unregistered"})
+    {
+      const auto missing = read(uri);
+      assertErrorCode(missing, modern ? mcp::sdk::JsonRpcErrorCode::kResourceNotFoundModern : mcp::sdk::JsonRpcErrorCode::kResourceNotFound);
+      const auto &error = std::get<mcp::jsonrpc::ErrorResponse>(missing).error;
+      REQUIRE(error.data.has_value());
+      REQUIRE(error.data->at("uri") == uri);
+    }
+    const auto forbidden = read("resource://items/forbidden");
+    REQUIRE(std::holds_alternative<mcp::jsonrpc::ErrorResponse>(forbidden));
+    REQUIRE(std::get<mcp::jsonrpc::ErrorResponse>(forbidden).error.code == -32000);
+    assertErrorCode(read("resource://items/broken"), mcp::sdk::JsonRpcErrorCode::kInternalError);
+  }
 }

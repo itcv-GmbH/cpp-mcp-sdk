@@ -297,7 +297,7 @@ Router::~Router() noexcept
 
     inFlightRequests.clear();
 
-    for (auto &promiseEntry : pendingInboundPromises)
+    for (const auto &promiseEntry : pendingInboundPromises)
     {
       if (!promiseEntry.second)
       {
@@ -432,7 +432,7 @@ auto Router::dispatchRequest(const RequestContext &context, const Request &reque
 {
   RequestHandler handler;
   const std::string sender = detail::senderKey(context);
-  auto responsePromise = std::make_shared<std::promise<Response>>();
+  const auto responsePromise = std::make_shared<std::promise<Response>>();
   std::future<Response> responseFuture = responsePromise->get_future();
 
   {
@@ -504,7 +504,7 @@ auto Router::dispatchRequest(const RequestContext &context, const Request &reque
       // Construct lambda separately to ensure exception is caught by outer try/catch
       // NOLINTNEXTLINE(cppcoreguidelines-avoid-capturing-lambda-coroutines) - Intentional capture of error reporter
       auto completionHandler =
-        [inboundState, contextPtr, requestId = localRequestId, responsePromise, handlerFuture = std::move(handlerFuture), errorReporter = options_.errorReporter]() mutable noexcept
+        [inboundState, contextPtr, requestId = localRequestId, responsePromise = responsePromise, handlerFuture = std::move(handlerFuture), errorReporter = options_.errorReporter]() mutable noexcept
         -> void
       {
         // Wrap entire handler in try/catch to prevent any exceptions from escaping.
@@ -689,7 +689,7 @@ auto Router::armRequestTimeout(const std::shared_ptr<InFlightRequestState> &inFl
     return;
   }
 
-  auto timeoutTimer = std::make_shared<boost::asio::steady_timer>(timeoutPool_->get_executor());
+  const auto timeoutTimer = std::make_shared<boost::asio::steady_timer>(timeoutPool_->get_executor());
   timeoutTimer->expires_after(timeout);
 
   {
@@ -773,7 +773,7 @@ auto Router::handleRequestTimeout(const RequestId &requestId) -> void
 
 auto Router::sendRequest(const RequestContext &context, Request request, OutboundRequestOptions options) -> std::future<Response>
 {
-  auto inFlightRequest = std::make_shared<InFlightRequestState>();
+  const auto inFlightRequest = std::make_shared<InFlightRequestState>();
   inFlightRequest->context = context;
   inFlightRequest->request = std::move(request);
   inFlightRequest->cancelOnTimeout = options.cancelOnTimeout;
@@ -792,7 +792,7 @@ auto Router::sendRequest(const RequestContext &context, Request request, Outboun
 
   armRequestTimeout(inFlightRequest, options.timeout);
 
-  auto sendError = dispatchOutboundMessage(context, Message {inFlightRequest->request});
+  const auto sendError = dispatchOutboundMessage(context, Message {inFlightRequest->request});
   if (!sendError.has_value())
   {
     return responseFuture;
@@ -926,7 +926,7 @@ auto Router::emitProgress(const RequestContext &context, const RequestId &progre
   }
 
   Notification progressNotification = util::progress::makeProgressNotification(progressToken, progress, total, std::move(message));
-  auto progressError = dispatchOutboundMessage(context, Message {std::move(progressNotification)});
+  const auto progressError = dispatchOutboundMessage(context, Message {std::move(progressNotification)});
   return !progressError.has_value();
 }
 

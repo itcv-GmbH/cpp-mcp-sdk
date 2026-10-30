@@ -61,14 +61,14 @@ inline constexpr std::size_t kPromptsPageSize = 50;
 inline constexpr std::size_t kTasksPageSize = 50;
 inline constexpr std::size_t kCompletionMaxValues = 100;
 
-using ToolTaskSupport = mcp::server::ToolTaskSupport;
+using mcp::server::ToolTaskSupport;
 
 MCP_SDK_EXPORT auto makeReadyResponseFuture(jsonrpc::Response response) -> std::future<jsonrpc::Response>;
 MCP_SDK_EXPORT auto makePingResponse(const jsonrpc::RequestId &requestId) -> jsonrpc::Response;
 MCP_SDK_EXPORT auto makeMethodNotFoundResponse(const jsonrpc::RequestId &requestId, std::string_view method) -> jsonrpc::Response;
 MCP_SDK_EXPORT auto makeInvalidParamsResponse(const jsonrpc::RequestId &requestId, std::string message, std::optional<jsonrpc::JsonValue> data = std::nullopt) -> jsonrpc::Response;
 MCP_SDK_EXPORT auto parseToolTaskSupport(const ToolDefinition &definition) -> ToolTaskSupport;
-MCP_SDK_EXPORT auto makeResourceNotFoundResponse(const jsonrpc::RequestId &requestId, const std::string &uri) -> jsonrpc::Response;
+MCP_SDK_EXPORT auto makeResourceNotFoundResponse(const jsonrpc::RequestContext &context, const jsonrpc::RequestId &requestId, const std::string &uri) -> jsonrpc::Response;
 MCP_SDK_EXPORT auto sessionKeyForContext(const jsonrpc::RequestContext &context) -> std::string;
 MCP_SDK_EXPORT auto encodeStandardBase64(std::string_view bytes) -> std::string;
 MCP_SDK_EXPORT auto executeToolCall(const jsonrpc::RequestContext &context,

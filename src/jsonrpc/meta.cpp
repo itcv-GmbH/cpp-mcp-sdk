@@ -736,7 +736,7 @@ auto setTraceParent(JsonValue &meta, std::string_view value) -> void
     throw std::invalid_argument("invalid traceparent: must match the W3C Trace Context format");
   }
 
-  meta[std::string(kTraceParentKey)] = std::string(value);
+  meta[kTraceParentKey] = std::string(value);
 }
 
 auto setTraceState(JsonValue &meta, std::string_view value) -> void
@@ -747,7 +747,7 @@ auto setTraceState(JsonValue &meta, std::string_view value) -> void
     throw std::invalid_argument("invalid tracestate: must match the W3C Trace Context format");
   }
 
-  meta[std::string(kTraceStateKey)] = std::string(value);
+  meta[kTraceStateKey] = std::string(value);
 }
 
 auto setBaggage(JsonValue &meta, std::string_view value) -> void
@@ -758,7 +758,7 @@ auto setBaggage(JsonValue &meta, std::string_view value) -> void
     throw std::invalid_argument("invalid baggage: must match the W3C Baggage format");
   }
 
-  meta[std::string(kBaggageKey)] = std::string(value);
+  meta[kBaggageKey] = std::string(value);
 }
 
 auto setTraceContext(JsonValue &meta, const TraceContext &context) -> void
@@ -783,9 +783,9 @@ auto setTraceContext(JsonValue &meta, const TraceContext &context) -> void
 auto clearTraceContext(JsonValue &meta) -> void
 {
   detail::ensureMetaObject(meta, "meta");
-  meta.erase(std::string(kTraceParentKey));
-  meta.erase(std::string(kTraceStateKey));
-  meta.erase(std::string(kBaggageKey));
+  meta.erase(kTraceParentKey);
+  meta.erase(kTraceStateKey);
+  meta.erase(kBaggageKey);
 }
 
 }  // namespace mcp::jsonrpc::meta

@@ -29,7 +29,7 @@ auto classifyResultType(const jsonrpc::JsonValue &result, ResultKind *kind, std:
     return false;
   }
 
-  if (!result.contains(std::string(meta::kResultTypeKey)))
+  if (!result.contains(meta::kResultTypeKey))
   {
     // Backward compatibility: servers of earlier revisions do not emit
     // resultType; the client MUST treat the absent field as "complete".
@@ -37,7 +37,7 @@ auto classifyResultType(const jsonrpc::JsonValue &result, ResultKind *kind, std:
     return true;
   }
 
-  const auto &resultType = result.at(std::string(meta::kResultTypeKey));
+  const auto &resultType = result.at(meta::kResultTypeKey);
   if (!resultType.is_string())
   {
     setError(error, "result.resultType must be a string when present");
@@ -290,16 +290,16 @@ auto parseInputRequiredResult(const jsonrpc::JsonValue &result, InputRequiredRes
     return false;
   }
 
-  if (result.contains(std::string(meta::kResultTypeKey)) && !result.at(std::string(meta::kResultTypeKey)).is_string())
+  if (result.contains(meta::kResultTypeKey) && !result.at(meta::kResultTypeKey).is_string())
   {
     setError(error, "input_required result.resultType must be a string when present");
     return false;
   }
 
   InputRequiredResult parsed;
-  if (result.contains(std::string(kInputRequestsField)))
+  if (result.contains(kInputRequestsField))
   {
-    const auto &inputRequests = result.at(std::string(kInputRequestsField));
+    const auto &inputRequests = result.at(kInputRequestsField);
     if (!inputRequests.is_object())
     {
       setError(error, "inputRequests must be an object");
@@ -325,9 +325,9 @@ auto parseInputRequiredResult(const jsonrpc::JsonValue &result, InputRequiredRes
     parsed.inputRequests = std::move(requests);
   }
 
-  if (result.contains(std::string(kRequestStateField)))
+  if (result.contains(kRequestStateField))
   {
-    const auto &requestState = result.at(std::string(kRequestStateField));
+    const auto &requestState = result.at(kRequestStateField);
     if (!requestState.is_string())
     {
       setError(error, "requestState must be a string");
@@ -354,7 +354,7 @@ auto serializeInputRequiredResult(const InputRequiredResult &inputRequired, json
   }
 
   jsonrpc::JsonValue serialized = jsonrpc::JsonValue::object();
-  serialized[std::string(meta::kResultTypeKey)] = std::string(meta::kResultTypeInputRequired);
+  serialized[meta::kResultTypeKey] = std::string(meta::kResultTypeInputRequired);
   if (inputRequired.inputRequests.has_value())
   {
     jsonrpc::JsonValue requests = jsonrpc::JsonValue::object();
@@ -362,11 +362,11 @@ auto serializeInputRequiredResult(const InputRequiredResult &inputRequired, json
     {
       requests[key] = value;
     }
-    serialized[std::string(kInputRequestsField)] = std::move(requests);
+    serialized[kInputRequestsField] = std::move(requests);
   }
   if (inputRequired.requestState.has_value())
   {
-    serialized[std::string(kRequestStateField)] = *inputRequired.requestState;
+    serialized[kRequestStateField] = *inputRequired.requestState;
   }
   out = std::move(serialized);
 }
@@ -386,12 +386,12 @@ auto addRetryInputs(jsonrpc::JsonValue &params, const InputResponses &responses,
     {
       serialized[key] = value;
     }
-    params[std::string(kInputResponsesField)] = std::move(serialized);
+    params[kInputResponsesField] = std::move(serialized);
   }
 
   if (requestState.has_value())
   {
-    params[std::string(kRequestStateField)] = std::string(*requestState);
+    params[kRequestStateField] = std::string(*requestState);
   }
   return true;
 }
@@ -405,9 +405,9 @@ auto extractRetryInputs(const jsonrpc::JsonValue &params, InputResponses &respon
   }
 
   InputResponses parsedResponses;
-  if (params.contains(std::string(kInputResponsesField)))
+  if (params.contains(kInputResponsesField))
   {
-    const auto &inputResponses = params.at(std::string(kInputResponsesField));
+    const auto &inputResponses = params.at(kInputResponsesField);
     if (!inputResponses.is_object())
     {
       setError(error, "inputResponses must be an object");
@@ -426,9 +426,9 @@ auto extractRetryInputs(const jsonrpc::JsonValue &params, InputResponses &respon
   }
 
   std::optional<RequestState> parsedRequestState;
-  if (params.contains(std::string(kRequestStateField)))
+  if (params.contains(kRequestStateField))
   {
-    const auto &state = params.at(std::string(kRequestStateField));
+    const auto &state = params.at(kRequestStateField);
     if (!state.is_string())
     {
       setError(error, "requestState must be a string");
@@ -755,9 +755,9 @@ auto parseClientCapabilityKinds(const jsonrpc::JsonValue &clientCapabilities, Cl
   ClientCapabilityKinds parsed;
   if (clientCapabilities.is_object())
   {
-    if (clientCapabilities.contains(std::string(kElicitationCapability)))
+    if (clientCapabilities.contains(kElicitationCapability))
     {
-      const auto &elicitation = clientCapabilities.at(std::string(kElicitationCapability));
+      const auto &elicitation = clientCapabilities.at(kElicitationCapability);
       if (elicitation.is_object())
       {
         // Backward compatibility per the 2026-07-28 spec: an EMPTY
@@ -777,13 +777,13 @@ auto parseClientCapabilityKinds(const jsonrpc::JsonValue &clientCapabilities, Cl
         parsed.elicitationUrl = parsed.elicitationForm;
       }
     }
-    if (clientCapabilities.contains(std::string(kSamplingCapability)))
+    if (clientCapabilities.contains(kSamplingCapability))
     {
-      parsed.sampling = isDeclared(clientCapabilities.at(std::string(kSamplingCapability)));
+      parsed.sampling = isDeclared(clientCapabilities.at(kSamplingCapability));
     }
-    if (clientCapabilities.contains(std::string(kRootsCapability)))
+    if (clientCapabilities.contains(kRootsCapability))
     {
-      parsed.roots = isDeclared(clientCapabilities.at(std::string(kRootsCapability)));
+      parsed.roots = isDeclared(clientCapabilities.at(kRootsCapability));
     }
   }
   kinds = parsed;

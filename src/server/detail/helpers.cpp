@@ -129,11 +129,12 @@ auto parseToolTaskSupport(const ToolDefinition &definition) -> ToolTaskSupport
   return ToolTaskSupport::kForbidden;
 }
 
-auto makeResourceNotFoundResponse(const jsonrpc::RequestId &requestId, const std::string &uri) -> jsonrpc::Response
+auto makeResourceNotFoundResponse(const jsonrpc::RequestContext &context, const jsonrpc::RequestId &requestId, const std::string &uri) -> jsonrpc::Response
 {
   jsonrpc::JsonValue data = jsonrpc::JsonValue::object();
   data["uri"] = uri;
-  return jsonrpc::makeErrorResponse(jsonrpc::makeJsonRpcError(JsonRpcErrorCode::kResourceNotFound, "Resource not found", std::move(data)), requestId);
+  const auto code = context.protocolVersion == sdk::kProtocolVersion20260728 ? JsonRpcErrorCode::kResourceNotFoundModern : JsonRpcErrorCode::kResourceNotFound;
+  return jsonrpc::makeErrorResponse(jsonrpc::makeJsonRpcError(code, "Resource not found", std::move(data)), requestId);
 }
 
 auto sessionKeyForContext(const jsonrpc::RequestContext &context) -> std::string
@@ -648,31 +649,29 @@ auto parseModernRequestMeta(const std::optional<jsonrpc::JsonValue> &params) -> 
   }
 
   const jsonrpc::JsonValue &metaJson = (*params)["_meta"];
-  if (!metaJson.contains(std::string(mcp::jsonrpc::meta::kProtocolVersionKey)) || !metaJson[std::string(mcp::jsonrpc::meta::kProtocolVersionKey)].is_string())
+  if (!metaJson.contains(mcp::jsonrpc::meta::kProtocolVersionKey) || !metaJson[mcp::jsonrpc::meta::kProtocolVersionKey].is_string())
   {
     return meta;
   }
 
   meta.present = true;
-  meta.protocolVersion = metaJson[std::string(mcp::jsonrpc::meta::kProtocolVersionKey)].as<std::string>();
+  meta.protocolVersion = metaJson[mcp::jsonrpc::meta::kProtocolVersionKey].as<std::string>();
 
-  if (metaJson.contains(std::string(mcp::jsonrpc::meta::kClientCapabilitiesKey)))
+  if (metaJson.contains(mcp::jsonrpc::meta::kClientCapabilitiesKey) &&
+      metaJson[mcp::jsonrpc::meta::kClientCapabilitiesKey].is_object())
   {
-    if (metaJson[std::string(mcp::jsonrpc::meta::kClientCapabilitiesKey)].is_object())
-    {
-      meta.validCapabilities = true;
-      meta.clientCapabilities = metaJson[std::string(mcp::jsonrpc::meta::kClientCapabilitiesKey)];
-    }
+    meta.validCapabilities = true;
+    meta.clientCapabilities = metaJson[mcp::jsonrpc::meta::kClientCapabilitiesKey];
   }
 
-  if (metaJson.contains(std::string(mcp::jsonrpc::meta::kClientInfoKey)) && metaJson[std::string(mcp::jsonrpc::meta::kClientInfoKey)].is_object())
+  if (metaJson.contains(mcp::jsonrpc::meta::kClientInfoKey) && metaJson[mcp::jsonrpc::meta::kClientInfoKey].is_object())
   {
-    meta.clientInfo = metaJson[std::string(mcp::jsonrpc::meta::kClientInfoKey)];
+    meta.clientInfo = metaJson[mcp::jsonrpc::meta::kClientInfoKey];
   }
 
-  if (metaJson.contains(std::string(mcp::jsonrpc::meta::kLogLevelKey)))
+  if (metaJson.contains(mcp::jsonrpc::meta::kLogLevelKey))
   {
-    const jsonrpc::JsonValue &logLevelJson = metaJson[std::string(mcp::jsonrpc::meta::kLogLevelKey)];
+    const jsonrpc::JsonValue &logLevelJson = metaJson[mcp::jsonrpc::meta::kLogLevelKey];
     if (logLevelJson.is_string())
     {
       const std::string level = logLevelJson.as<std::string>();
@@ -790,7 +789,7 @@ auto serializeServerCapabilitiesForDiscover(const lifecycle::session::ServerCapa
       extensionsJson = jsoncons::json::object();
     }
 
-    extensionsJson[std::string(kTasksExtensionIdentifier)] = jsoncons::json::object();
+    extensionsJson[kTasksExtensionIdentifier] = jsoncons::json::object();
     capabilitiesJson["extensions"] = std::move(extensionsJson);
   }
 
@@ -831,9 +830,9 @@ auto decorateModernSuccessResponse(jsonrpc::SuccessResponse &response, const std
   }
 
   // Set resultType only when the handler did not (MRTR/tasks set their own).
-  if (!response.result.contains(std::string(mcp::jsonrpc::meta::kResultTypeKey)))
+  if (!response.result.contains(mcp::jsonrpc::meta::kResultTypeKey))
   {
-    response.result[std::string(mcp::jsonrpc::meta::kResultTypeKey)] = std::string(mcp::jsonrpc::meta::kResultTypeComplete);
+    response.result[mcp::jsonrpc::meta::kResultTypeKey] = std::string(mcp::jsonrpc::meta::kResultTypeComplete);
   }
 
   if (!serverInfo.has_value())
@@ -852,12 +851,12 @@ auto decorateModernSuccessResponse(jsonrpc::SuccessResponse &response, const std
     return;
   }
 
-  if (!resultMeta.contains(std::string(mcp::jsonrpc::meta::kServerInfoKey)))
+  if (!resultMeta.contains(mcp::jsonrpc::meta::kServerInfoKey))
   {
     jsoncons::json serverInfoJson = jsoncons::json::object();
     serverInfoJson["name"] = serverInfo->name();
     serverInfoJson["version"] = serverInfo->version();
-    resultMeta[std::string(mcp::jsonrpc::meta::kServerInfoKey)] = std::move(serverInfoJson);
+    resultMeta[mcp::jsonrpc::meta::kServerInfoKey] = std::move(serverInfoJson);
   }
 }
 
@@ -876,7 +875,7 @@ auto isRequiredClientCapabilityDeclared(const jsonrpc::RequestContext &context, 
     return false;
   }
 
-  return context.clientCapabilities->contains(std::string(capability)) && (*context.clientCapabilities)[std::string(capability)].is_object();
+  return context.clientCapabilities->contains(capability) && (*context.clientCapabilities)[capability].is_object();
 }
 
 }  // namespace mcp::server::detail

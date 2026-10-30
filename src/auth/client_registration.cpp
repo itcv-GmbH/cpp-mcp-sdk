@@ -132,7 +132,7 @@ static auto requireTrimmedValue(std::string_view value, std::string_view fieldNa
   return std::string(trimmed);
 }
 
-static auto toTokenEndpointAuthMethod(ClientAuthenticationMethod method) -> std::string
+static auto toTokenEndpointAuthMethod(ClientAuthenticationMethod method) -> std::string_view
 {
   switch (method)
   {
@@ -205,7 +205,7 @@ static auto parseJsonObject(std::string_view document, std::string_view context,
 static auto parseOptionalStringArray(const jsonrpc::JsonValue &object, std::string_view fieldName, ClientRegistrationErrorCode errorCode, bool required, bool requireNonEmpty)
   -> std::vector<std::string>
 {
-  if (!object.contains(std::string(fieldName)))
+  if (!object.contains(fieldName))
   {
     if (required)
     {
@@ -215,7 +215,7 @@ static auto parseOptionalStringArray(const jsonrpc::JsonValue &object, std::stri
     return {};
   }
 
-  const jsonrpc::JsonValue &fieldValue = object[std::string(fieldName)];  // NOLINT(cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+  const jsonrpc::JsonValue &fieldValue = object[fieldName];  // NOLINT(cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
   if (!fieldValue.is_array())
   {
     throw ClientRegistrationError(errorCode, std::string(fieldName) + " must be an array");
@@ -237,12 +237,12 @@ static auto parseOptionalStringArray(const jsonrpc::JsonValue &object, std::stri
 
 static auto parseOptionalStringField(const jsonrpc::JsonValue &object, std::string_view fieldName, ClientRegistrationErrorCode errorCode) -> std::optional<std::string>
 {
-  if (!object.contains(std::string(fieldName)))
+  if (!object.contains(fieldName))
   {
     return std::nullopt;
   }
 
-  const jsonrpc::JsonValue &fieldValue = object[std::string(fieldName)];  // NOLINT(cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+  const jsonrpc::JsonValue &fieldValue = object[fieldName];  // NOLINT(cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
   if (!fieldValue.is_string())
   {
     throw ClientRegistrationError(errorCode, std::string(fieldName) + " must be a string when present");

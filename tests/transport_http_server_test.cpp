@@ -327,6 +327,123 @@ TEST_CASE("HTTP server handles POST request with JSON response", "[transport][ht
   REQUIRE(std::get<mcp::jsonrpc::SuccessResponse>(responseMessage).id == mcp::jsonrpc::RequestId {std::int64_t {7}});
 }
 
+TEST_CASE("HTTP request headers remain request-scoped across protocol revisions", "[transport][http][server][headers]")
+{
+  for (const std::string_view version : {mcp::sdk::kProtocolVersion20250326, mcp::sdk::kProtocolVersion20251125, mcp::sdk::kProtocolVersion20260728})
+  {
+    CAPTURE(version);
+    auto verifier = std::make_shared<TestTokenVerifier>();
+    verifier->setRule("valid-token", {mcp::auth::OAuthTokenVerificationStatus::kValid, true, "principal-a", {"mcp:read"}});
+    mcp_http::StreamableHttpServerOptions options;
+    options.http.requireSessionId = true;
+    options.http.authorization = makeAuthorizationOptions(std::move(verifier));
+    mcp_http::StreamableHttpServer server(options);
+    server.setRequestHandler(
+      [](const mcp::jsonrpc::RequestContext &context, const mcp::jsonrpc::Request &request) -> mcp_http::StreamableRequestResult
+      {
+        mcp::jsonrpc::SuccessResponse response;
+        response.id = request.id;
+        response.result = mcp::jsonrpc::JsonValue::object();
+        if (request.method == "initialize")
+        {
+          response.result["protocolVersion"] = (*request.params)["protocolVersion"];
+          response.result["capabilities"] = mcp::jsonrpc::JsonValue::object();
+          response.result["serverInfo"] = mcp::jsonrpc::JsonValue::object();
+          response.result["serverInfo"]["name"] = "header-test";
+          response.result["serverInfo"]["version"] = "1";
+        }
+        else
+        {
+          response.result["principal"] = context.authContext.value_or("");
+          response.result["tenant"] = "";
+          response.result["graph"] = "";
+          for (const auto &[name, value] : context.transportHeaders)
+          {
+            if (name == "X-Tenant-Id")
+            {
+              response.result["tenant"] = value;
+            }
+            if (name == "X-Graph-Ids")
+            {
+              response.result["graph"] = value;
+            }
+          }
+        }
+        mcp_http::StreamableRequestResult result;
+        result.response = std::move(response);
+        return result;
+      });
+
+    const bool modern = version == mcp::sdk::kProtocolVersion20260728;
+    std::optional<std::string> session;
+    if (!modern)
+    {
+      auto init = std::get<mcp::jsonrpc::Request>(mcp::jsonrpc::parseMessage(makeLegacyInitializeBody(1)));
+      (*init.params)["protocolVersion"] = std::string(version);
+      auto post = makeHeaderedRequest(mcp_http::ServerRequestMethod::kPost,
+                                      "/mcp",
+                                      mcp::jsonrpc::serializeMessage(mcp::jsonrpc::Message {init}),
+                                      std::nullopt,
+                                      std::nullopt,
+                                      "Bearer valid-token");
+      mcp_http::setHeader(post.headers, "X-Graph-Ids", "initialize-only");
+      const auto initialized = server.handleRequest(post);
+      REQUIRE(initialized.statusCode == 200);
+      session = mcp_http::getHeader(initialized.headers, mcp_http::kHeaderMcpSessionId);
+      REQUIRE(session.has_value());
+    }
+
+    std::int64_t id = 2;
+    for (const std::string_view method : {"tools/call", "resources/read"})
+    {
+      for (const std::string_view graph : {"graph-a", "graph-b", ""})
+      {
+        mcp::jsonrpc::Request message;
+        message.id = id++;
+        message.method = std::string(method);
+        message.params = mcp::jsonrpc::JsonValue::object();
+        const std::string name = method == "tools/call" ? "echo" : "resource://test";
+        (*message.params)[method == "tools/call" ? "name" : "uri"] = name;
+        if (method == "tools/call")
+        {
+          (*message.params)["arguments"] = mcp::jsonrpc::JsonValue::object();
+        }
+        if (modern)
+        {
+          (*message.params)["_meta"] = mcp::jsonrpc::JsonValue::object();
+          (*message.params)["_meta"]["io.modelcontextprotocol/protocolVersion"] = std::string(version);
+          (*message.params)["_meta"]["io.modelcontextprotocol/clientCapabilities"] = mcp::jsonrpc::JsonValue::object();
+        }
+        auto post = makeHeaderedRequest(mcp_http::ServerRequestMethod::kPost,
+                                        "/mcp",
+                                        mcp::jsonrpc::serializeMessage(mcp::jsonrpc::Message {message}),
+                                        session.has_value() ? std::optional<std::string_view> {*session} : std::nullopt,
+                                        std::nullopt,
+                                        "Bearer valid-token");
+        mcp_http::setHeader(post.headers, mcp_http::kHeaderMcpProtocolVersion, std::string(version));
+        mcp_http::setHeader(post.headers, "X-Tenant-Id", "tenant-a");
+        if (!graph.empty())
+        {
+          mcp_http::setHeader(post.headers, "X-Graph-Ids", std::string(graph));
+        }
+        if (modern)
+        {
+          mcp_http::setHeader(post.headers, mcp_http::kHeaderMcpMethod, std::string(method));
+          mcp_http::setHeader(post.headers, mcp_http::kHeaderMcpName, name);
+        }
+        const auto response = server.handleRequest(post);
+        REQUIRE(response.statusCode == 200);
+        const auto parsed = mcp::jsonrpc::parseMessage(response.body);
+        REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(parsed));
+        const auto &result = std::get<mcp::jsonrpc::SuccessResponse>(parsed).result;
+        REQUIRE(result.at("principal").as<std::string>() == "principal-a");
+        REQUIRE(result.at("tenant").as<std::string>() == "tenant-a");
+        REQUIRE(result.at("graph").as<std::string>() == graph);
+      }
+    }
+  }
+}
+
 TEST_CASE("HTTP server handles POST request with SSE pre-response messages", "[transport][http][server]")
 {
   mcp_http::StreamableHttpServer server;

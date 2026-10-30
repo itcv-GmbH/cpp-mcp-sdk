@@ -215,7 +215,7 @@ inline auto mcpParamValueMatches(std::string_view headerValue, std::string_view 
     return false;
   }
 
-  auto parseIntegral = [](std::string_view text) -> std::optional<std::int64_t>
+  const auto parseIntegral = [](std::string_view text) -> std::optional<std::int64_t>
   {
     if (text.empty())
     {
@@ -223,9 +223,12 @@ inline auto mcpParamValueMatches(std::string_view headerValue, std::string_view 
     }
 
     std::int64_t value = 0;
-    // std::from_chars only accepts pointers; MSVC's string_view iterators are
-    // checked iterator objects, so use data()/size() explicitly.
+    // string_view may have checked iterators on MSVC; this non-empty view
+    // supplies a contiguous range and the end is at most one-past its data.
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
     const auto *const end = text.data() + text.size();
+    // from_chars reads [first, last) and does not require null termination.
+    // NOLINTNEXTLINE(bugprone-suspicious-stringview-data-usage)
     const auto result = std::from_chars(text.data(), end, value);
     if (result.ec != std::errc {} || result.ptr != end)
     {
@@ -234,7 +237,7 @@ inline auto mcpParamValueMatches(std::string_view headerValue, std::string_view 
     return value;
   };
 
-  auto parseIntegralDecimal = [parseIntegral](std::string_view text) -> std::optional<std::int64_t>
+  const auto parseIntegralDecimal = [parseIntegral](std::string_view text) -> std::optional<std::int64_t>
   {
     if (text.empty())
     {

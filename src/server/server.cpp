@@ -462,7 +462,7 @@ auto Server::decorateModernHandlerResponse(std::future<jsonrpc::Response> handle
   }
 
   // Async custom handler: decorate when it completes, on the shared pool.
-  auto responsePromise = std::make_shared<std::promise<jsonrpc::Response>>();
+  const auto responsePromise = std::make_shared<std::promise<jsonrpc::Response>>();
   std::future<jsonrpc::Response> decoratedFuture = responsePromise->get_future();
   const std::optional<lifecycle::session::Implementation> serverInfo = configuration_.serverInfo;
   const jsonrpc::RequestId requestId = request.id;
@@ -1792,7 +1792,7 @@ auto Server::handleResourcesReadRequest(const jsonrpc::RequestContext &context, 
 
       if (handler == nullptr)
       {
-        return detail::makeResourceNotFoundResponse(request.id, uri);
+        return detail::makeResourceNotFoundResponse(context, request.id, uri);
       }
     }
   }
@@ -1810,6 +1810,14 @@ auto Server::handleResourcesReadRequest(const jsonrpc::RequestContext &context, 
     readContext.uri = uri;
     readContext.templateVariables = std::move(templateVariables);
     contents = handler(readContext);
+  }
+  catch (const ResourceReadError &exception)
+  {
+    if (exception.error().code == static_cast<std::int32_t>(sdk::JsonRpcErrorCode::kResourceNotFound))
+    {
+      return detail::makeResourceNotFoundResponse(context, request.id, uri);
+    }
+    return jsonrpc::makeErrorResponse(exception.error(), request.id);
   }
   catch (const std::exception &exception)
   {
@@ -1961,7 +1969,7 @@ auto Server::handleResourcesSubscribeRequest(const jsonrpc::RequestContext &cont
 
     if (!uriFound)
     {
-      return detail::makeResourceNotFoundResponse(request.id, uri);
+      return detail::makeResourceNotFoundResponse(context, request.id, uri);
     }
 
     const auto existingSubscription =

@@ -194,7 +194,7 @@ auto isMetaSchemaDocumentUri(const std::string &documentUri) -> bool
     std::string_view("http://json-schema.org/draft-07/schema"),
     std::string_view("https://json-schema.org/draft/2019-09/schema"),
     std::string_view("https://json-schema.org/draft/2020-12/schema"),
-  }};
+  }, };
 
   return std::any_of(kMetaSchemaUris.begin(), kMetaSchemaUris.end(), [&documentUri](const std::string_view metaSchemaUri) -> bool { return documentUri == metaSchemaUri; });
 }
@@ -565,7 +565,7 @@ public:
       return cached;
     }
 
-    auto documents = std::make_shared<const std::unordered_map<std::string, JsonValue>>(scan.documents);
+    const auto documents = std::make_shared<const std::unordered_map<std::string, JsonValue>>(scan.documents);
     std::shared_ptr<JsonSchema> compiled = compile(schemaObject, effectiveDialect, options.rootDocumentUri, documents, errorMessage);
     if (compiled == nullptr)
     {
@@ -801,7 +801,7 @@ static auto methodDefinitionName(std::string_view methodName) -> std::string_vie
     std::pair<std::string_view, std::string_view> {"notifications/roots/list_changed", "RootsListChangedNotification"},
     std::pair<std::string_view, std::string_view> {"notifications/tasks/status", "TaskStatusNotification"},
     std::pair<std::string_view, std::string_view> {"notifications/elicitation/complete", "ElicitationCompleteNotification"},
-  }};
+  }, };
 
   for (const auto &entry : kMethodDefinitions)
   {
@@ -839,7 +839,7 @@ static auto modernMethodDefinitionName(std::string_view methodName) -> std::stri
     std::pair<std::string_view, std::string_view> {"notifications/resources/updated", "ResourceUpdatedNotification"},
     std::pair<std::string_view, std::string_view> {"notifications/prompts/list_changed", "PromptListChangedNotification"},
     std::pair<std::string_view, std::string_view> {"notifications/subscriptions/acknowledged", "SubscriptionsAcknowledgedNotification"},
-  }};
+  }, };
 
   for (const auto &entry : kModernMethodDefinitions)
   {

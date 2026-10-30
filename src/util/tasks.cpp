@@ -221,7 +221,7 @@ auto defaultCancellationError(const std::optional<std::string> &statusMessage) -
   return cancellationError;
 }
 
-auto taskStoreErrorMessage(TaskStoreError error) -> std::string
+auto taskStoreErrorMessage(TaskStoreError error) -> const char *
 {
   switch (error)
   {
@@ -632,8 +632,8 @@ auto injectRelatedTaskMetadata(jsonrpc::JsonValue &resultObject, std::string_vie
     resultObject["_meta"] = jsonrpc::JsonValue::object();
   }
 
-  resultObject["_meta"][std::string(kRelatedTaskMetadataKey)] = jsonrpc::JsonValue::object();
-  resultObject["_meta"][std::string(kRelatedTaskMetadataKey)]["taskId"] = std::string(taskId);
+  resultObject["_meta"][kRelatedTaskMetadataKey] = jsonrpc::JsonValue::object();
+  resultObject["_meta"][kRelatedTaskMetadataKey]["taskId"] = std::string(taskId);
 }
 
 auto authContextForRequest(const jsonrpc::RequestContext &context) -> std::optional<std::string>
@@ -655,19 +655,19 @@ auto hasTaskExtensionDeclaration(const jsonrpc::Request &request) -> bool
   }
 
   const jsonrpc::JsonValue &meta = params["_meta"];
-  if (!meta.contains(std::string(kClientCapabilitiesMetaKey)) || !meta[std::string(kClientCapabilitiesMetaKey)].is_object())
+  if (!meta.contains(kClientCapabilitiesMetaKey) || !meta[kClientCapabilitiesMetaKey].is_object())
   {
     return false;
   }
 
-  const jsonrpc::JsonValue &clientCapabilities = meta[std::string(kClientCapabilitiesMetaKey)];
+  const jsonrpc::JsonValue &clientCapabilities = meta[kClientCapabilitiesMetaKey];
   if (!clientCapabilities.contains("extensions") || !clientCapabilities["extensions"].is_object())
   {
     return false;
   }
 
   const jsonrpc::JsonValue &extensions = clientCapabilities["extensions"];
-  return extensions.contains(std::string(kTasksExtensionId));
+  return extensions.contains(kTasksExtensionId);
 }
 
 auto makeMissingTaskExtensionCapabilityError() -> JsonRpcError
@@ -678,7 +678,7 @@ auto makeMissingTaskExtensionCapabilityError() -> JsonRpcError
   error.data = jsonrpc::JsonValue::object();
   (*error.data)["requiredCapabilities"] = jsonrpc::JsonValue::object();
   (*error.data)["requiredCapabilities"]["extensions"] = jsonrpc::JsonValue::object();
-  (*error.data)["requiredCapabilities"]["extensions"][std::string(kTasksExtensionId)] = jsonrpc::JsonValue::object();
+  (*error.data)["requiredCapabilities"]["extensions"][kTasksExtensionId] = jsonrpc::JsonValue::object();
   return error;
 }
 
@@ -794,9 +794,9 @@ struct InMemoryTaskStore::Impl
     taskId.reserve(detail::kTaskIdRandomBytes * 2U);
     for (const std::uint8_t value : randomBytes)
     {
-      // NOLINTNEXTLINE(hicpp-signed-bitwise) - Bitwise ops on uint8_t are well-defined
-      taskId.push_back(hexAlphabet[(value >> 4U) & kHighNibbleMask]);
-      taskId.push_back(hexAlphabet[value & kLowNibbleMask]);
+      const auto byte = static_cast<std::uint32_t>(value);
+      taskId.push_back(hexAlphabet[(byte >> 4U) & kHighNibbleMask]);
+      taskId.push_back(hexAlphabet[byte & kLowNibbleMask]);
     }
 
     return taskId;

@@ -111,7 +111,7 @@ registry instead of a source checkout. Maintainers build/smoke-test it from
 this working tree with:
 
 ```bash
-conan create . --version=0.2.4 --build=missing
+conan create . --version=0.2.5 --build=missing
 ```
 
 Consumers add `cpp-mcp-sdk/[>=0.2 <0.3]` to their requirements and link

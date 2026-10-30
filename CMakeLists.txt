@@ -51,6 +51,8 @@ if(MCP_SDK_ENABLE_CLANG_TIDY)
         set(CMAKE_CXX_CLANG_TIDY
             "${CLANG_TIDY_EXE}"
             "--header-filter=^(.*/)?(src|include)/.*"
+            # The zircon name is a deprecated alias; keep its replacement active.
+            "--checks=-zircon-temporary-objects,fuchsia-temporary-objects"
             "--extra-arg-before=--driver-mode=g++"
         )
     else()

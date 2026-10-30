@@ -678,7 +678,7 @@ static auto extractProtocolVersionFromInitializeResult(const jsonrpc::JsonValue 
   return protocolVersion;  // NOLINT(performance-no-automatic-move)
 }
 
-static auto toRequestContext(const RequestValidationResult &validation) -> jsonrpc::RequestContext
+static auto toRequestContext(const RequestValidationResult &validation, const HeaderList &headers) -> jsonrpc::RequestContext
 {
   jsonrpc::RequestContext context;
   context.protocolVersion = validation.effectiveProtocolVersion;
@@ -686,6 +686,11 @@ static auto toRequestContext(const RequestValidationResult &validation) -> jsonr
   if (validation.authorizationContext.has_value())
   {
     context.authContext = validation.authorizationContext->taskIsolationKey;
+  }
+  context.transportHeaders.reserve(headers.size());
+  for (const Header &header : headers)
+  {
+    context.transportHeaders.emplace_back(header.name, header.value);
   }
 
   return context;
@@ -870,7 +875,7 @@ struct StreamableHttpServer::Impl
         // the task (or the task has thrown through the packaged future).
         std::packaged_task<auth::OAuthTokenVerificationResult()> task(runVerification);
         std::future<auth::OAuthTokenVerificationResult> pending = task.get_future();
-        authorization.tokenVerificationExecutor([&task]() { task(); });
+        authorization.tokenVerificationExecutor([&task]() -> void { task(); });
         verificationResult = pending.get();
       }
       else
@@ -1199,7 +1204,7 @@ struct StreamableHttpServer::Impl
     terminatedStreams.reserve(streamOrder.size());
     for (const std::string &streamId : streamOrder)
     {
-      auto streamIt = streams.find(streamId);
+      const auto streamIt = streams.find(streamId);
       if (streamIt == streams.end())
       {
         continue;
@@ -1265,7 +1270,7 @@ struct StreamableHttpServer::Impl
   auto emitPendingMessages(StreamState &stream) -> void
   {
     const std::string key = sessionKey(stream.sessionId);
-    auto pending = pendingMessagesBySession.find(key);
+    const auto pending = pendingMessagesBySession.find(key);
     if (pending == pendingMessagesBySession.end())
     {
       return;
@@ -1464,15 +1469,10 @@ struct StreamableHttpServer::Impl
       return *authorizationRejection;
     }
 
-    jsonrpc::RequestContext context = toRequestContext(validation);
+    jsonrpc::RequestContext context = toRequestContext(validation, request.headers);
     context.clientCapabilities = metadata.clientCapabilities;
     context.clientInfo = metadata.clientInfo;
     context.logLevel = metadata.logLevel;
-    context.transportHeaders.reserve(request.headers.size());
-    for (const Header &header : request.headers)
-    {
-      context.transportHeaders.emplace_back(header.name, header.value);
-    }
 
     if (std::holds_alternative<jsonrpc::Notification>(message))
     {
@@ -1681,7 +1681,7 @@ struct StreamableHttpServer::Impl
       generatedSessionId = generateSessionId();
     }
 
-    jsonrpc::RequestContext context = toRequestContext(validation);
+    jsonrpc::RequestContext context = toRequestContext(validation, request.headers);
     // If we generated a session ID for initialize, set it on the context
     if (generatedSessionId.has_value())
     {
@@ -1829,23 +1829,16 @@ struct StreamableHttpServer::Impl
         stream.terminated = true;
       }
 
-      // Handle session creation for initialize requests in SSE case
-      if (generatedSessionId.has_value())
+      // Only a successful initialize response can create a session.
+      if (generatedSessionId.has_value() && std::holds_alternative<jsonrpc::SuccessResponse>(responseMessage))
       {
-        // Check if the response is a successful initialize response
-        if (std::holds_alternative<jsonrpc::SuccessResponse>(responseMessage))
+        const auto &successResponse = std::get<jsonrpc::SuccessResponse>(responseMessage);
+        negotiatedProtocolVersionForSse = extractProtocolVersionFromInitializeResult(successResponse.result);
+        if (negotiatedProtocolVersionForSse.has_value())
         {
-          const auto &successResponse = std::get<jsonrpc::SuccessResponse>(responseMessage);
-          // Extract protocol version from the result
-          negotiatedProtocolVersionForSse = extractProtocolVersionFromInitializeResult(successResponse.result);
-          if (negotiatedProtocolVersionForSse.has_value())
-          {
-            isInitializeSuccessForSse = true;
-            // Success: upsert session as active with negotiated protocol version
-            upsertSession(*generatedSessionId, SessionLookupState::kActive, negotiatedProtocolVersionForSse);
-          }
+          isInitializeSuccessForSse = true;
+          upsertSession(*generatedSessionId, SessionLookupState::kActive, negotiatedProtocolVersionForSse);
         }
-        // On error or invalid response: no session entry remains (already handled by not upserting)
       }
     }
 
@@ -1983,7 +1976,7 @@ struct StreamableHttpServer::Impl
       return jsonResponse(kStatusBadRequest, makeJsonRpcErrorBody("Invalid Last-Event-ID"));
     }
 
-    auto streamIt = streams.find(eventCursor->streamId);
+    const auto streamIt = streams.find(eventCursor->streamId);
     if (streamIt == streams.end())
     {
       return statusResponse(kStatusNotFound);

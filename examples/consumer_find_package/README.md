@@ -25,7 +25,7 @@ Run from the repository root. First make the package available — either build 
 into your local Conan cache from this checkout:
 
 ```bash
-conan create . --version=0.2.4 --build=missing
+conan create . --version=0.2.5 --build=missing
 ```
 
 or resolve the published package from the Ordis project-214 registry:

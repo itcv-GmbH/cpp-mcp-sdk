@@ -213,7 +213,7 @@ struct StreamableHttpServerRunner::Impl
       const std::scoped_lock lock(sessionMutex);
 
       // Collect all per-session servers
-      for (auto &pair : sessionServers)
+      for (const auto &pair : sessionServers)
       {
         serversToStop.push_back(pair.second.server);
       }
@@ -229,7 +229,7 @@ struct StreamableHttpServerRunner::Impl
     }
 
     // Stop all per-session servers outside lock
-    for (auto &server : serversToStop)
+    for (const auto &server : serversToStop)
     {
       try
       {
@@ -465,7 +465,7 @@ struct StreamableHttpServerRunner::Impl
 
     // Start BEFORE publishing so concurrent handlers never observe an unstarted server.
     candidate->start();
-    statelessServer = candidate;
+    statelessServer = std::move(candidate);
     return statelessServer;
   }
 
@@ -737,7 +737,7 @@ struct StreamableHttpServerRunner::Impl
           return result;
         }
 
-        auto candidate = createServerWithSharedPools();
+        const auto candidate = createServerWithSharedPools();
         candidate->setOutboundMessageSender(
           [this](const jsonrpc::RequestContext & /*msgContext*/, const jsonrpc::Message &message) -> void
           {

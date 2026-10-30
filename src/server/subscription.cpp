@@ -43,7 +43,7 @@ auto stampSubscriptionId(jsonrpc::JsonValue &params, const jsonrpc::JsonValue &s
     params = jsonrpc::JsonValue::object();
   }
 
-  jsonrpc::JsonValue &meta = params[std::string(kMetaParamKey)];
+  jsonrpc::JsonValue &meta = params[kMetaParamKey];
   if (!meta.is_object())
   {
     // A missing `_meta` (null sentinel) or malformed non-object `_meta`
@@ -51,7 +51,7 @@ auto stampSubscriptionId(jsonrpc::JsonValue &params, const jsonrpc::JsonValue &s
     // still be attached.
     meta = jsonrpc::JsonValue::object();
   }
-  meta[std::string(kSubscriptionIdMetaKey)] = subscriptionId;
+  meta[kSubscriptionIdMetaKey] = subscriptionId;
 }
 
 auto parseBoolMember(const jsonrpc::JsonValue &object, std::string_view key) -> bool  // NOLINT(llvm-prefer-static-over-anonymous-namespace)
@@ -145,7 +145,7 @@ auto subscriptionFilterToJson(const SubscriptionFilter &filter) -> jsonrpc::Json
     {
       uris.push_back(uri);
     }
-    result[std::string(kResourceSubscriptionsKey)] = std::move(uris);
+    result[kResourceSubscriptionsKey] = std::move(uris);
   }
   if (!filter.taskIds.empty())
   {
@@ -154,7 +154,7 @@ auto subscriptionFilterToJson(const SubscriptionFilter &filter) -> jsonrpc::Json
     {
       ids.push_back(taskId);
     }
-    result[std::string(kTaskIdsKey)] = std::move(ids);
+    result[kTaskIdsKey] = std::move(ids);
   }
   return result;
 }
@@ -244,7 +244,7 @@ auto SubscriptionRegistry::open(const jsonrpc::RequestId &requestId,
     ack.method = std::string(kSubscriptionsAcknowledgedNotificationMethod);
     jsonrpc::JsonValue ackParams = jsonrpc::JsonValue::object();
     stampSubscriptionId(ackParams, requestIdToJson(requestId));
-    ackParams[std::string(kNotificationsParamKey)] = subscriptionFilterToJson(entry.honored);
+    ackParams[kNotificationsParamKey] = subscriptionFilterToJson(entry.honored);
     ack.params = std::move(ackParams);
     ackOut.emplace_back(std::move(ack));
 
@@ -368,7 +368,7 @@ auto SubscriptionRegistry::close(const jsonrpc::RequestId &requestId) -> bool
   jsonrpc::Notification cancelled;
   cancelled.method = std::string(kCancelledNotificationMethod);
   jsonrpc::JsonValue cancelledParams = jsonrpc::JsonValue::object();
-  cancelledParams[std::string(kRequestIdParamKey)] = requestIdToJson(id);
+  cancelledParams[kRequestIdParamKey] = requestIdToJson(id);
   cancelled.params = std::move(cancelledParams);
   if (sink)
   {
@@ -378,8 +378,8 @@ auto SubscriptionRegistry::close(const jsonrpc::RequestId &requestId) -> bool
   jsonrpc::JsonValue result = jsonrpc::JsonValue::object();
   result["resultType"] = std::string(kResultTypeComplete);
   jsonrpc::JsonValue meta = jsonrpc::JsonValue::object();
-  meta[std::string(kSubscriptionIdMetaKey)] = requestIdToJson(id);
-  result[std::string(kMetaParamKey)] = std::move(meta);
+  meta[kSubscriptionIdMetaKey] = requestIdToJson(id);
+  result[kMetaParamKey] = std::move(meta);
 
   const jsonrpc::Response finalResponse {jsonrpc::makeSuccessResponse(id, std::move(result))};
   if (sink)
@@ -461,7 +461,7 @@ auto SubscriptionRegistry::notifyResourceUpdated(std::string_view uri) -> std::s
   for (const auto &job : jobs)
   {
     jsonrpc::JsonValue params = jsonrpc::JsonValue::object();
-    params[std::string(kUriParamKey)] = uriString;
+    params[kUriParamKey] = uriString;
     writeNotification(job, kResourcesUpdatedNotificationMethod, params);
   }
   return jobs.size();
