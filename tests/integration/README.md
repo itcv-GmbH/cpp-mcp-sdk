@@ -4,8 +4,8 @@ This directory contains end-to-end integration tests that exercise interoperabil
 
 ## Pinned Reference SDK Versions
 
-- Handshake-era lane: `mcp==1.26.0`, `httpx==0.28.1` from `reference_python_requirements.txt`
-- Stateless lane: `mcp==2.0.0`, `httpx2==2.10.0` from `reference_python_requirements_v2.txt`
+- Handshake-era lane: `mcp==1.30.0`, `httpx==0.28.1` from `reference_python_requirements.txt`
+- Stateless lane: `mcp==2.2.0`, `httpx2==2.12.0` from `reference_python_requirements_v2.txt`
 
 The separate virtual environments keep the legacy compatibility suite unchanged while the v2 lane exercises protocol revision `2026-07-28`.
 
