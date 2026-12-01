@@ -133,7 +133,7 @@ class LlvmExportFixtureTests(unittest.TestCase):
 
     def test_parses_fixture_and_unions_across_data_sets(self):
         result = parse_llvm_export(self.export_obj)
-        covered, total = result["/tmp/ordis-checkout/src/server/detail/helpers.cpp"]
+        covered, total = result["/tmp/itcv-checkout/src/server/detail/helpers.cpp"]
         # Data set 1 covers lines 1..6; data set 2 covers lines 7..9; union = all.
         self.assertEqual(total, set(range(1, 10)))
         self.assertEqual(covered, set(range(1, 10)))
@@ -155,13 +155,13 @@ class LlvmCombinedFixtureTests(unittest.TestCase):
         # view must trust llvm-cov's own (gap/column aware) numbers, not the
         # naive segment union (which would claim 9/9).
         result = parse_llvm_combined(self.export_obj)
-        self.assertEqual(result["/tmp/ordis-checkout/src/server/detail/helpers.cpp"], (6, 9))
+        self.assertEqual(result["/tmp/itcv-checkout/src/server/detail/helpers.cpp"], (6, 9))
 
     def test_file_without_summary_is_omitted(self):
         # server.hpp has no summary in the fixture; the combined parse has no
         # authoritative numbers for it and must not guess.
         result = parse_llvm_combined(self.export_obj)
-        self.assertNotIn("/tmp/ordis-checkout/include/mcp/server/server.hpp", result)
+        self.assertNotIn("/tmp/itcv-checkout/include/mcp/server/server.hpp", result)
 
     def test_zero_coverage_file_kept_in_denominator(self):
         export_obj = {
@@ -195,10 +195,10 @@ class LcovTracefileFixtureTests(unittest.TestCase):
     def test_parses_files_and_counts(self):
         files = parse_lcov_tracefile(self.trace)
         self.assertEqual(
-            files["/tmp/ordis-checkout/src/server/detail/helpers.cpp"],
+            files["/tmp/itcv-checkout/src/server/detail/helpers.cpp"],
             {10: 1, 11: 1, 12: 0, 13: 1})
         self.assertEqual(
-            files["/tmp/ordis-checkout/src/client/client.cpp"],
+            files["/tmp/itcv-checkout/src/client/client.cpp"],
             {20: 0, 21: 3})
 
     def test_lines_to_counts(self):

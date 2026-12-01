@@ -106,7 +106,7 @@ not referenced anywhere. Modern vcpkg provides the monolithic Boost config throu
 ### Consuming as a Conan package
 
 The repository root carries a `conanfile.py` recipe (`cpp-mcp-sdk`), so the
-SDK is consumed as a regular Conan package from the Ordis project-214
+SDK is consumed as a regular Conan package from the itcv GmbH project-214
 registry instead of a source checkout. Maintainers build/smoke-test it from
 this working tree with:
 
@@ -142,7 +142,7 @@ The SDK pins dependency versions in the `conanfile.py` recipe:
 1. **Exact pins** in the developer/CI graph (`with_tests=True`): `boost/1.90.0`, `jsoncons/1.7.0`, `openssl/3.4.6`, `catch2/3.15.3` — keeping the dev build, the package build, and the consumer contract (`test_package`) on one cached dependency set.
 2. **Minimum-version ranges** in the published graph: `boost/[>=1.83 <2]`, `jsoncons/[>=1.7 <2]`, `openssl/[>=3.4 <4]` — floors that a consumer's own (higher) pins win against.
 
-Dependencies resolve from **Conan Center**; the SDK package itself (`cpp-mcp-sdk`) is published to the **Ordis project-214 registry** (`https://gitlab.ordis.co.th/api/v4/projects/214/packages/conan`). Upgrading dependencies requires updating the pins in `conanfile.py`.
+Dependencies resolve from **Conan Center**; the SDK package itself (`cpp-mcp-sdk`) is published to the **itcv GmbH project-214 registry** (`https://gitlab.ordis.co.th/api/v4/projects/214/packages/conan`). Upgrading dependencies requires updating the pins in `conanfile.py`.
 
 ## CMake Integration
 

@@ -173,8 +173,8 @@ auto main() -> int
 
 ### Using Conan (Recommended)
 
-`cpp-mcp-sdk` is published as a Conan 2 package to the Ordis project-214
-registry (the same remote that serves `ovtools`). Add the remote once:
+`cpp-mcp-sdk` is published as a Conan 2 package to the itcv GmbH
+project-214 registry (the same remote that serves `ovtools`). Add the remote once:
 
 ```bash
 conan remote add ovtools https://gitlab.ordis.co.th/api/v4/projects/214/packages/conan
@@ -327,6 +327,11 @@ cmake --build build/ci --target clang-format-check
 # Run all codebase checks
 python3 tools/checks/run_checks.py
 ```
+
+
+## License
+
+[MIT](LICENSE) © 2026 itcv GmbH
 
 ## Acknowledgments
 

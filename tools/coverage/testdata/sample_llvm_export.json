@@ -3,7 +3,7 @@
     {
       "files": [
         {
-          "filename": "/tmp/ordis-checkout/src/server/detail/helpers.cpp",
+          "filename": "/tmp/itcv-checkout/src/server/detail/helpers.cpp",
           "segments": [
             [1, 1, 2, 1, 1, 0],
             [4, 1, 2, 1, 0, 0],
@@ -13,7 +13,7 @@
           "summary": {"lines": {"count": 9, "covered": 6, "percent": 66.67}}
         },
         {
-          "filename": "/tmp/ordis-checkout/include/mcp/server/server.hpp",
+          "filename": "/tmp/itcv-checkout/include/mcp/server/server.hpp",
           "segments": [
             [3, 1, 7, 1, 1, 0],
             [5, 1, 7, 1, 0, 0]
@@ -24,7 +24,7 @@
     {
       "files": [
         {
-          "filename": "/tmp/ordis-checkout/src/server/detail/helpers.cpp",
+          "filename": "/tmp/itcv-checkout/src/server/detail/helpers.cpp",
           "segments": [
             [1, 1, 0, 1, 1, 0],
             [4, 1, 0, 1, 0, 0],

@@ -28,10 +28,10 @@ into your local Conan cache from this checkout:
 conan create . --version=0.2.5 --build=missing
 ```
 
-or resolve the published package from the Ordis project-214 registry:
+or resolve the published package from the itcv GmbH project-214 registry:
 
 ```bash
-conan remote add gitlab-ordis https://gitlab.ordis.co.th/api/v4/projects/214/packages/conan
+conan remote add gitlab-itcv https://gitlab.ordis.co.th/api/v4/projects/214/packages/conan
 ```
 
 Then give the example a consumer recipe — create `examples/consumer_find_package/conanfile.txt`:

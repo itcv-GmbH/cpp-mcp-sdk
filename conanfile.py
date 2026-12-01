@@ -6,7 +6,7 @@ and no credentials. The published package installs its own
 mcp_sdkConfig.cmake + mcp_sdkTargets.cmake under lib/cmake/mcp_sdk, which
 carry the real consumer target (mcp::mcp_sdk). Consumers therefore do:
 
-    conan require: cpp-mcp-sdk/[>=0.2 <0.3]  (Ordis project-214 registry)
+    conan require: cpp-mcp-sdk/[>=0.2 <0.3]  (itcv GmbH project-214 registry)
     cmake:         find_package(mcp_sdk CONFIG REQUIRED)
                    target_link_libraries(app PRIVATE mcp::mcp_sdk)
 
@@ -23,8 +23,8 @@ required_conan_version = ">=2.28"
 class McpSdkConan(ConanFile):
     name = "cpp-mcp-sdk"
     description = "Model Context Protocol SDK for C++ (server + client)"
-    license = "Proprietary"
-    url = "https://gitlab.ordis.co.th/ordis/cpp-mcp-sdk"
+    license = "MIT"
+    url = "https://github.com/itcv-GmbH/cpp-mcp-sdk"
     topics = ("mcp", "model-context-protocol", "ai", "agent")
     package_type = "library"
     settings = "os", "arch", "compiler", "build_type"
