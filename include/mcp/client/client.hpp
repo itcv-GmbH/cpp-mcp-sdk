@@ -467,6 +467,14 @@ private:
   auto isPendingInitializeResponse(const jsonrpc::Response &response) const -> bool;
   auto postManagedTask(std::function<void()> task) -> bool;
   auto postCallbackTask(std::function<void()> task) -> bool;
+  // Sends one subscriptions/listen request on an async worker (see
+  // dispatchSubscriptionListen) and reports how its stream ended: the final
+  // response, or the exception that ended it. @p onStreamEnd runs exactly
+  // once, on that worker, or on the calling or stopping thread when the
+  // client dropped the request because it is stopping. Returns the request id.
+  using SubscriptionStreamEnd = std::function<void(const jsonrpc::RequestId &, std::optional<jsonrpc::Response>, const std::exception_ptr &)>;
+  auto startSubscriptionListen(jsonrpc::JsonValue params, lifecycle::session::RequestOptions options, jsonrpc::NotificationHandler handler, SubscriptionStreamEnd onStreamEnd)
+    -> jsonrpc::RequestId;
   auto effectiveAuthContext(const lifecycle::session::RequestOptions &options) const -> std::string;
   auto updateTransportAuthContext(const std::optional<std::string> &bearerToken) -> void;
   // Stateless-mode helpers: lazy server/discover probe with legacy fallback,

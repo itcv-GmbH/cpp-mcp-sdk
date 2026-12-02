@@ -192,6 +192,9 @@ protocol revisions and known limits are in [docs/extensions.md](docs/extensions.
 - A client that is destroyed while a task-augmented `elicitation/create` is being handled now waits for that
   handler, as it does for all other in-flight work. Before, the handler's worker kept the client alive and its
   destruction finished later on a background thread, which could still be running when the process exited.
+- `Client::listen()` no longer starts a detached thread for each subscription. The end of a stream is now recorded by
+  the client's own worker, which the destructor waits for: that thread could outlive the client, and could be the
+  one that destroyed it. A `listen()` on a stopped client fails at once with "client is stopping".
 
 ### Fixed
 

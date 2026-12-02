@@ -4130,8 +4130,8 @@ auto subscriptionIdKey(const jsonrpc::RequestId &id) -> std::string  // NOLINT(l
 /// options set no timeout.
 constexpr std::chrono::milliseconds kListenAcknowledgmentTimeout {30000};
 
-/// Shared between Client::listen, its notification handler and the stream
-/// watcher thread.
+/// Shared between Client::listen, its notification handler and the report
+/// of how the stream ended.
 struct ListenStartState  // NOLINT(llvm-prefer-static-over-anonymous-namespace)
 {
   std::mutex mutex;
@@ -4143,10 +4143,74 @@ struct ListenStartState  // NOLINT(llvm-prefer-static-over-anonymous-namespace)
   std::optional<std::string> failure;
 };
 
+/// Reports how a listen stream ended, exactly once. A report that is
+/// destroyed unused belongs to a request the client dropped before it could
+/// be sent (the client was stopping); it then reports that.
+class StreamEndReport  // NOLINT(llvm-prefer-static-over-anonymous-namespace)
+{
+public:
+  using Callback = std::function<void(const jsonrpc::RequestId &, std::optional<jsonrpc::Response>, const std::exception_ptr &)>;
+
+  StreamEndReport(jsonrpc::RequestId id, Callback callback)
+    : id_(std::move(id))
+    , callback_(std::move(callback))
+  {
+  }
+  StreamEndReport(const StreamEndReport &) = delete;
+  auto operator=(const StreamEndReport &) -> StreamEndReport & = delete;
+  StreamEndReport(StreamEndReport &&) = delete;
+  auto operator=(StreamEndReport &&) -> StreamEndReport & = delete;
+
+  ~StreamEndReport() { report(std::nullopt, std::make_exception_ptr(std::runtime_error("subscriptions/listen was dropped because the client is stopping"))); }
+
+  auto report(std::optional<jsonrpc::Response> response, const std::exception_ptr &failure) noexcept -> void
+  {
+    if (reported_.exchange(true))
+    {
+      return;
+    }
+
+    try
+    {
+      callback_(id_, std::move(response), failure);
+    }
+    catch (...)
+    {
+      suppressException();
+    }
+  }
+
+private:
+  jsonrpc::RequestId id_;
+  Callback callback_;
+  std::atomic<bool> reported_ {false};
+};
+
 }  // namespace
 
 auto Client::dispatchSubscriptionListen(jsonrpc::JsonValue params, lifecycle::session::RequestOptions options, jsonrpc::NotificationHandler handler)
   -> std::pair<jsonrpc::RequestId, std::future<jsonrpc::Response>>
+{
+  const auto resultPromise = std::make_shared<std::promise<jsonrpc::Response>>();
+  std::future<jsonrpc::Response> resultFuture = resultPromise->get_future();
+  jsonrpc::RequestId id = startSubscriptionListen(std::move(params),
+                                                  std::move(options),
+                                                  std::move(handler),
+                                                  [resultPromise](const jsonrpc::RequestId &, std::optional<jsonrpc::Response> response, const std::exception_ptr &failure) -> void
+                                                  {
+                                                    if (failure != nullptr)
+                                                    {
+                                                      resultPromise->set_exception(failure);
+                                                      return;
+                                                    }
+
+                                                    resultPromise->set_value(std::move(*response));
+                                                  });
+  return {std::move(id), std::move(resultFuture)};
+}
+
+auto Client::startSubscriptionListen(jsonrpc::JsonValue params, lifecycle::session::RequestOptions options, jsonrpc::NotificationHandler handler, SubscriptionStreamEnd onStreamEnd)
+  -> jsonrpc::RequestId
 {
   if (!isStatelessActive())
   {
@@ -4166,14 +4230,15 @@ auto Client::dispatchSubscriptionListen(jsonrpc::JsonValue params, lifecycle::se
   // The listen response arrives only at graceful close, and the underlying
   // transport send() blocks on the executor until then: run the dispatch on
   // a worker so the caller (and the notification demux) never block. The
-  // returned future resolves with the graceful-close response.
+  // same worker reports how the stream ended, so no further thread waits on
+  // it. stop() joins that worker before the client is destroyed, which is
+  // what keeps `this` valid in the report.
   const auto requestPtr = std::make_shared<jsonrpc::Request>(std::move(request));
   const auto optionsPtr = std::make_shared<lifecycle::session::RequestOptions>(std::move(options));
-  const auto resultPromise = std::make_shared<std::promise<jsonrpc::Response>>();
-  std::future<jsonrpc::Response> resultFuture = resultPromise->get_future();
+  const auto streamEnd = std::make_shared<StreamEndReport>(requestPtr->id, std::move(onStreamEnd));
 
   static_cast<void>(postManagedTask(
-    [this, requestPtr = requestPtr, optionsPtr = optionsPtr, resultPromise = resultPromise]() mutable -> void
+    [this, requestPtr = requestPtr, optionsPtr = optionsPtr, streamEnd = streamEnd]() mutable -> void
     {
       try
       {
@@ -4181,21 +4246,21 @@ auto Client::dispatchSubscriptionListen(jsonrpc::JsonValue params, lifecycle::se
         outboundOptions.timeout = optionsPtr->timeout;
         outboundOptions.cancelOnTimeout = optionsPtr->cancelOnTimeout;
         auto listenFuture = router_.sendRequest(jsonrpc::RequestContext(), *requestPtr, std::move(outboundOptions));
-        if (std::exception_ptr failure = takeAuthorizationFailure(requestPtr->id); failure != nullptr)
+        if (const std::exception_ptr failure = takeAuthorizationFailure(requestPtr->id); failure != nullptr)
         {
-          resultPromise->set_exception(std::move(failure));
+          streamEnd->report(std::nullopt, failure);
           return;
         }
 
-        resultPromise->set_value(listenFuture.get());
+        streamEnd->report(listenFuture.get(), nullptr);
       }
       catch (...)
       {
-        resultPromise->set_exception(std::current_exception());
+        streamEnd->report(std::nullopt, std::current_exception());
       }
     }));
 
-  return {requestPtr->id, std::move(resultFuture)};
+  return requestPtr->id;
 }
 
 auto Client::cancelSubscription(const jsonrpc::RequestId &subscriptionId) -> void
@@ -4277,58 +4342,21 @@ auto Client::listen(const server::SubscriptionFilter &filter, jsonrpc::Notificat
 
   const std::chrono::milliseconds acknowledgmentTimeout = options.timeout.count() > 0 ? options.timeout : kListenAcknowledgmentTimeout;
 
-  // Avoid structured bindings: the response future is captured (by move) into
-  // the watcher thread below, which is a C++20 extension under C++17.
-  auto dispatch = dispatchSubscriptionListen(std::move(params), std::move(options), std::move(demuxHandler));
-  const jsonrpc::RequestId id = dispatch.first;
-  std::future<jsonrpc::Response> responseFuture = std::move(dispatch.second);
-  const std::string idKey = subscriptionIdKey(id);
-
   auto subscription = std::make_shared<ClientSubscription>();
-  subscription->id_ = id;
 
-  std::weak_ptr<Client> weakClient;
-  try
+  // When the stream ends: reap the demux entry so long-lived clients do not
+  // accumulate entries, record why the stream ended, and wake listen() when
+  // the server refused the subscription before acknowledging it. The stream
+  // ends on server close, transport teardown, or request timeout.
+  SubscriptionStreamEnd onStreamEnd = [this, weakSubscription = std::weak_ptr<ClientSubscription>(subscription), start](
+                                        const jsonrpc::RequestId &endedId, std::optional<jsonrpc::Response> finalResponse, const std::exception_ptr &streamFailure) -> void
   {
-    weakClient = shared_from_this();
-  }
-  catch (const std::bad_weak_ptr &)
-  {
-    // Stack-allocated Client (no shared owner): cancellation and cleanup
-    // degrade to no-ops rather than throwing.
-  }
-
-  subscription->transportCancelFn_ = [weakClient, id, idKey]() -> void
-  {
-    const std::shared_ptr<Client> client = weakClient.lock();
-    if (!client)
+    std::optional<std::string> failure;
+    if (streamFailure != nullptr)
     {
-      return;
-    }
-    // Reap the demux entry immediately; cancelSubscription ends the stream
-    // (resolving the graceful-close future, which cancelling code no longer
-    // waits on).
-    client->unregisterSubscriptionHandler(idKey);
-    client->cancelSubscription(id);
-  };
-
-  // Watches the stream end: reaps the demux entry so long-lived clients do
-  // not accumulate entries, records why the stream ended, and wakes listen()
-  // when the server refused the subscription before acknowledging it. The
-  // future resolves on server close, transport teardown, or request timeout.
-  std::thread(
-    [weakClient, weakSubscription = std::weak_ptr<ClientSubscription>(subscription), start, idKey, future = std::move(responseFuture)]() mutable -> void
-    {
-      std::optional<jsonrpc::Response> finalResponse;
-      std::optional<std::string> failure;
       try
       {
-        finalResponse = future.get();
-        if (std::holds_alternative<jsonrpc::ErrorResponse>(*finalResponse))
-        {
-          const auto &error = std::get<jsonrpc::ErrorResponse>(*finalResponse).error;
-          failure = "subscriptions/listen failed with code " + std::to_string(error.code) + ": " + error.message;
-        }
+        std::rethrow_exception(streamFailure);
       }
       catch (const std::exception &exception)
       {
@@ -4338,36 +4366,64 @@ auto Client::listen(const server::SubscriptionFilter &filter, jsonrpc::Notificat
       {
         failure = std::string("subscriptions/listen stream failed");
       }
+    }
+    else if (finalResponse.has_value() && std::holds_alternative<jsonrpc::ErrorResponse>(*finalResponse))
+    {
+      const auto &error = std::get<jsonrpc::ErrorResponse>(*finalResponse).error;
+      failure = "subscriptions/listen failed with code " + std::to_string(error.code) + ": " + error.message;
+    }
 
-      const std::shared_ptr<Client> client = weakClient.lock();
-      if (client)
-      {
-        client->unregisterSubscriptionHandler(idKey);
-      }
+    unregisterSubscriptionHandler(subscriptionIdKey(endedId));
 
-      const std::shared_ptr<ClientSubscription> subscription = weakSubscription.lock();
-      if (subscription)
+    const std::shared_ptr<ClientSubscription> endedSubscription = weakSubscription.lock();
+    if (endedSubscription)
+    {
       {
+        const std::scoped_lock lock(endedSubscription->stateMutex_);
+        // A stream that cancel() ended did not fail.
+        if (!endedSubscription->closed_.load())
         {
-          const std::scoped_lock lock(subscription->stateMutex_);
-          // A stream that cancel() ended did not fail.
-          if (!subscription->closed_.load())
-          {
-            subscription->error_ = failure;
-          }
+          endedSubscription->error_ = failure;
         }
-        subscription->closed_.store(true);
       }
+      endedSubscription->closed_.store(true);
+    }
 
-      {
-        const std::scoped_lock lock(start->mutex);
-        start->finished = true;
-        start->finalResponse = std::move(finalResponse);
-        start->failure = std::move(failure);
-      }
-      start->condition.notify_all();
-    })
-    .detach();
+    {
+      const std::scoped_lock lock(start->mutex);
+      start->finished = true;
+      start->finalResponse = std::move(finalResponse);
+      start->failure = std::move(failure);
+    }
+    start->condition.notify_all();
+  };
+  const jsonrpc::RequestId id = startSubscriptionListen(std::move(params), std::move(options), std::move(demuxHandler), std::move(onStreamEnd));
+  const std::string idKey = subscriptionIdKey(id);
+  subscription->id_ = id;
+
+  std::weak_ptr<Client> weakClient;
+  try
+  {
+    weakClient = shared_from_this();
+  }
+  catch (const std::bad_weak_ptr &)
+  {
+    // Stack-allocated Client (no shared owner): cancellation degrades to a
+    // no-op rather than throwing.
+  }
+
+  subscription->transportCancelFn_ = [weakClient, id, idKey]() -> void
+  {
+    const std::shared_ptr<Client> client = weakClient.lock();
+    if (!client)
+    {
+      return;
+    }
+    // Reap the demux entry immediately; cancelSubscription ends the stream,
+    // which cancelling code does not wait on.
+    client->unregisterSubscriptionHandler(idKey);
+    client->cancelSubscription(id);
+  };
 
   std::unique_lock<std::mutex> lock(start->mutex);
   const bool settled = start->condition.wait_for(lock, acknowledgmentTimeout, [&start]() -> bool { return start->acknowledged || start->finished; });

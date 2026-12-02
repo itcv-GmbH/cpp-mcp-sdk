@@ -643,6 +643,26 @@
       "lane": "L1",
       "test": "mcp_sdk_test_ext_framework_server",
       "case": "Start validators: an extension's refusing validator stops only servers that advertise the extension"
+    },
+    {
+      "id": "F1-P-110",
+      "polarity": "positive",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_framework_defects",
+      "case": "Subscriptions: destroying the client ends an open listen stream before the destructor returns"
+    },
+    {
+      "id": "F1-N-110",
+      "polarity": "negative",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_framework_defects",
+      "case": "Subscriptions: listen() on a stopped client fails at once instead of waiting for an acknowledgment"
     }
   ]
 }

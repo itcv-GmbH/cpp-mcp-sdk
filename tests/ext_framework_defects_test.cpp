@@ -871,6 +871,74 @@ TEST_CASE("Subscriptions: ClientSubscription::cancel() over Streamable HTTP clos
   runner.stop();
 }
 
+TEST_CASE("Subscriptions: destroying the client ends an open listen stream before the destructor returns", "[ext][ext_framework][F1-P-110]")
+{
+  const auto captured = std::make_shared<CapturedServer>();
+  mcp::server::StreamableHttpServerRunner runner(listChangedFactory(captured), makeRunnerOptions());
+  runner.start();
+
+  auto client = mcp::client::Client::create();
+  client->setProtocolMode(mcp::client::ClientProtocolMode::kStateless);
+  mcp_http::HttpClientOptions options;
+  options.endpointUrl = "http://127.0.0.1:" + std::to_string(runner.localPort()) + "/mcp";
+  client->connectHttp(options);
+  client->start();
+
+  mcp::server::SubscriptionFilter filter;
+  filter.toolsListChanged = true;
+  mcp::lifecycle::session::RequestOptions listenOptions;
+  listenOptions.timeout = std::chrono::milliseconds(5000);
+  const std::shared_ptr<mcp::client::ClientSubscription> subscription =
+    client->listen(filter, [](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Notification &) -> void {}, listenOptions);
+  REQUIRE(subscription->isActive());
+
+  // The end of the stream is recorded by a worker the destructor joins: once
+  // the client is gone, nothing of it is still running or still to come.
+  client.reset();
+  REQUIRE_FALSE(subscription->isActive());
+
+  const std::shared_ptr<mcp::server::Server> server = captured->get();
+  REQUIRE(server != nullptr);
+  REQUIRE(eventually([&server, &runner]() -> bool { return server->subscriptionRegistry()->activeCount() == 0 && runner.streamCount() == 0; }));
+  runner.stop();
+}
+
+TEST_CASE("Subscriptions: listen() on a stopped client fails at once instead of waiting for an acknowledgment", "[ext][ext_framework][F1-N-110]")
+{
+  const auto captured = std::make_shared<CapturedServer>();
+  mcp::server::StreamableHttpServerRunner runner(listChangedFactory(captured), makeRunnerOptions());
+  runner.start();
+
+  auto client = mcp::client::Client::create();
+  client->setProtocolMode(mcp::client::ClientProtocolMode::kStateless);
+  mcp_http::HttpClientOptions options;
+  options.endpointUrl = "http://127.0.0.1:" + std::to_string(runner.localPort()) + "/mcp";
+  client->connectHttp(options);
+  client->start();
+  client->stop();
+
+  mcp::server::SubscriptionFilter filter;
+  filter.toolsListChanged = true;
+  mcp::lifecycle::session::RequestOptions listenOptions;
+  listenOptions.timeout = std::chrono::milliseconds(5000);
+  std::string failure;
+  try
+  {
+    static_cast<void>(client->listen(filter, [](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Notification &) -> void {}, listenOptions));
+  }
+  catch (const std::exception &error)
+  {
+    failure = error.what();
+  }
+
+  // The request was never sent, and the caller hears that rather than the
+  // acknowledgment timeout.
+  REQUIRE(failure.find("client is stopping") != std::string::npos);
+  const std::shared_ptr<mcp::server::Server> server = captured->get();
+  REQUIRE((server == nullptr || server->subscriptionRegistry()->activeCount() == 0));
+  runner.stop();
+}
+
 TEST_CASE("Subscriptions: a peer that drops its listen connections leaves no stream or subscription behind", "[ext][ext_framework][F1-N-008]")
 {
   const auto captured = std::make_shared<CapturedServer>();
