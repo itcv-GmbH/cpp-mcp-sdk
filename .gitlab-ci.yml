@@ -1,9 +1,10 @@
 # cpp-mcp-sdk platform-matrix pipeline (Conan 2 only — vcpkg is deprecated).
 #
-# Runner topology on this instance (verified 2026-08-27 via glab api):
-#   - Linux jobs: tags [linux, docker] -> runner-autoscaler-instance
-#     (id 80; instance runner, Docker executor on ephemeral Hetzner VMs,
-#     amd64).
+# Runner topology on this instance (Linux verified 2026-12-03, the rest
+# 2026-08-27, via glab api):
+#   - Linux jobs: Docker executor on ephemeral Hetzner VMs, amd64. Tags
+#     [linux, docker] match both runner-autoscaler-4gb (id 81) and
+#     runner-autoscaler-8gb (id 82); the build jobs add the tag 8gb.
 #   - Windows job: tags [windows, build] -> WINBUILD02/03/04 shared runners
 #     (shell executor, PowerShell, MSVC 14.3; CMake/Ninja on PATH). Conan is
 #     fetched as the portable standalone zip from the pinned GitHub release
@@ -40,12 +41,14 @@
 
 variables:
   CONAN_HOME: "$CI_PROJECT_DIR/.conan"
-  # The heaviest sources (jsoncons/Boost template churn) peak above 1.5 GB per
-  # cc1plus, so the number of compile jobs is bounded by memory, not by cores.
-  # 4 jobs suit the macOS and Windows runners. The Linux jobs land on either
-  # the 4 GB or the 8 GB autoscaler runner and derive their own value from the
-  # VM's memory (see .linux-base): on 4 GB, four jobs got the coverage build's
-  # compiler OOM-killed (pipeline 31683).
+  # The number of compile jobs is bounded by memory, not by cores. One source,
+  # src/transport/http/runtime.cpp, needs 2.1 GB to compile (Release), 2.3 GB
+  # (Debug), 2.6 GB (coverage) and 3.1 GB (AddressSanitizer); every other
+  # source stays below 1.2 GB (measured with GCC 13/14 on 2026-12-03). 4 jobs
+  # suit the macOS and Windows runners. The Linux build jobs ask for the 8 GB
+  # autoscaler runner and derive their value from the VM's memory (see
+  # .linux-base): on the 4 GB runner the coverage and the AddressSanitizer
+  # builds had their compiler OOM-killed (pipelines 31683 and 31686).
   CMAKE_BUILD_PARALLEL_LEVEL: "4"
 
 stages:
@@ -75,7 +78,7 @@ lint:codebase-checks:
 
 .linux-base:
   image: ubuntu:24.04
-  tags: [linux, docker]
+  tags: [linux, docker, 8gb]
   before_script:
     - apt-get update -qq
     # g++ gives the stock-GCC jobs (coverage) a compiler; the gcc-14 jobs
@@ -84,10 +87,10 @@ lint:codebase-checks:
     # Ninja is installed.
     - apt-get install -y -qq --no-install-recommends git ca-certificates g++ make pkg-config cmake ninja-build python3-pip
     - python3 -m pip install -q --break-system-packages conan==2.31.2
-    # One compile job per 1.5 GB of memory, at most four: two on the 4 GB
-    # runner, four on the 8 GB one.
+    # Compile jobs from the VM's memory: 3 GB for the one heavy source, one
+    # more job per further 1.2 GB, at most four (four on 8 GB, one on 4 GB).
     - >-
-      export CMAKE_BUILD_PARALLEL_LEVEL="$(awk '/^MemTotal:/ { jobs = int($2 / 1572864); if (jobs < 1) jobs = 1; if (jobs > 4) jobs = 4; print jobs }' /proc/meminfo)"
+      export CMAKE_BUILD_PARALLEL_LEVEL="$(awk '/^MemTotal:/ { jobs = 1 + int(($2 - 3145728) / 1258291); if (jobs < 1) jobs = 1; if (jobs > 4) jobs = 4; print jobs }' /proc/meminfo)"
     - echo "compile jobs $CMAKE_BUILD_PARALLEL_LEVEL"
 
 .linux-gcc-base:
