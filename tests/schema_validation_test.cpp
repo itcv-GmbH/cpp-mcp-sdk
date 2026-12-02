@@ -613,7 +613,7 @@ TEST_CASE("Modern pinned schema metadata matches the pinned mirror", "[schema][v
   const mcp::schema::PinnedSchemaMetadata &metadata = modernValidator.metadata();
 
   REQUIRE(metadata.upstreamRef == "2026-07-28");
-  REQUIRE(metadata.sha256 == "ef70b61f99b6d2e5e3b46863822eab08dff6a45bedc7a08914e0e5b133f40203");
+  REQUIRE(metadata.sha256 == "2e3a8972df2154523045cd33e388f8856b3505cbcd7d38d048f3cd3cf6c5d937");
   REQUIRE(metadata.localPath.find("mcp-spec-2026-07-28/schema/schema.json") != std::string::npos);
   REQUIRE(metadata.upstreamSchemaUrl.find("2026-07-28") != std::string::npos);
 }

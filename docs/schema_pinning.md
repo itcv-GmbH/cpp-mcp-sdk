@@ -6,7 +6,7 @@ This SDK validates MCP messages and tool schemas against revision-pinned MCP JSO
 
 | Revision | Local file | SHA-256 |
 |---|---|---|
-| `2026-07-28` | `.docs/requirements/mcp-spec-2026-07-28/schema/schema.json` | `ef70b61f99b6d2e5e3b46863822eab08dff6a45bedc7a08914e0e5b133f40203` |
+| `2026-07-28` | `.docs/requirements/mcp-spec-2026-07-28/schema/schema.json` | `2e3a8972df2154523045cd33e388f8856b3505cbcd7d38d048f3cd3cf6c5d937` |
 | `2025-11-25` | `.docs/requirements/mcp-spec-2025-11-25/schema/schema.json` | `1ffe4c5577974012f5fa02af14ea88df4b7146679df1abaaad497c8d9230ca8a` |
 
 ## Upstream Sources

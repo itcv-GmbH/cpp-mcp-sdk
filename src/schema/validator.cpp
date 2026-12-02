@@ -39,7 +39,7 @@ constexpr std::string_view kPinnedSchemaSha256 = "1ffe4c5577974012f5fa02af14ea88
 
 constexpr std::string_view kPinnedModernSchemaUpstreamUrl = "https://raw.githubusercontent.com/modelcontextprotocol/specification/main/schema/2026-07-28/schema.json";
 constexpr std::string_view kPinnedModernSchemaUpstreamRef = "2026-07-28";
-constexpr std::string_view kPinnedModernSchemaSha256 = "ef70b61f99b6d2e5e3b46863822eab08dff6a45bedc7a08914e0e5b133f40203";
+constexpr std::string_view kPinnedModernSchemaSha256 = "2e3a8972df2154523045cd33e388f8856b3505cbcd7d38d048f3cd3cf6c5d937";
 
 static auto makeInvalidResult(std::string message, std::string instanceLocation = {}, std::string evaluationPath = {}, std::string schemaLocation = {}) -> ValidationResult
 {
