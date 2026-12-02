@@ -575,8 +575,8 @@ if(MCP_SDK_ENABLE_AUTH)
         ext_auth_interop.py cpp-client-insufficient-scope "${MCP_SDK_INTEGRATION_EXT_GATING_LABELS}" ${MCP_SDK_INTEGRATION_EXT_AUTH_ARGUMENTS})
     mcp_add_reference_v2_ext_test(mcp_sdk_integration_reference_v2_ext_auth_cpp_client_enterprise
         ext_auth_interop.py cpp-client-enterprise "${MCP_SDK_INTEGRATION_EXT_GATING_LABELS}" ${MCP_SDK_INTEGRATION_EXT_AUTH_ARGUMENTS})
-    # Known gap, C++ side: authorization failures of the start-up server/discover probe are
-    # classified as a legacy peer (src/client/client.cpp, Client::resolveProtocolModeBeforeSend).
+    # Authorization failures of the client's first request (the start-up server/discover
+    # probe) reach the application: 401/403 with their status, a refused token exchange typed.
     mcp_add_reference_v2_ext_test(mcp_sdk_integration_reference_v2_ext_auth_cpp_client_auth_failure_reporting
-        ext_auth_interop.py cpp-client-auth-failure-reporting "${MCP_SDK_INTEGRATION_EXT_GAP_LABELS}" ${MCP_SDK_INTEGRATION_EXT_AUTH_ARGUMENTS})
+        ext_auth_interop.py cpp-client-auth-failure-reporting "${MCP_SDK_INTEGRATION_EXT_GATING_LABELS}" ${MCP_SDK_INTEGRATION_EXT_AUTH_ARGUMENTS})
 endif()

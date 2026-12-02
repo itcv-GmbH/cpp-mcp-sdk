@@ -31,6 +31,7 @@
 #include "mcp/transport/http/header.hpp"
 #include "mcp/transport/http/header_utils.hpp"
 #include "mcp/transport/http/header_value_codec.hpp"
+#include "mcp/transport/http/http_status_error.hpp"
 #include "mcp/transport/http/request_header_validation.hpp"
 #include "mcp/transport/http/server_request.hpp"
 #include "mcp/transport/http/server_response.hpp"
@@ -250,9 +251,24 @@ static auto responseMatchesRequestId(const jsonrpc::Response &response, const js
   return errorResponse.id.has_value() && *errorResponse.id == requestId;
 }
 
-static auto statusMessage(std::uint16_t statusCode, std::string_view expectation) -> std::string
+static auto wwwAuthenticateValues(const ServerResponse &response) -> std::vector<std::string>
 {
-  return "Unexpected HTTP status " + std::to_string(statusCode) + " (expected " + std::string(expectation) + ").";
+  std::vector<std::string> values;
+  for (const Header &header : response.headers)
+  {
+    if (detail::equalsIgnoreCaseAscii(header.name, kHeaderWwwAuthenticate))
+    {
+      values.push_back(header.value);
+    }
+  }
+
+  return values;
+}
+
+/// The error for an HTTP status the client cannot use.
+static auto unexpectedStatus(const ServerResponse &response, std::string_view expectation) -> HttpStatusError
+{
+  return {response.statusCode, "Unexpected HTTP status " + std::to_string(response.statusCode) + " (expected " + std::string(expectation) + ").", wwwAuthenticateValues(response)};
 }
 
 struct ParsedSsePayload
@@ -697,13 +713,7 @@ struct StreamableHttpClient::Impl
 
     auth::AccessTokenRejection rejection;
     rejection.rejectedToken = std::move(token);
-    for (const Header &header : response.headers)
-    {
-      if (detail::equalsIgnoreCaseAscii(header.name, kHeaderWwwAuthenticate))
-      {
-        rejection.wwwAuthenticate.push_back(header.value);
-      }
-    }
+    rejection.wwwAuthenticate = wwwAuthenticateValues(response);
 
     options.accessTokenProvider->handleUnauthorized(rejection);
     const std::optional<std::string> renewed = options.accessTokenProvider->accessToken();
@@ -799,7 +809,7 @@ struct StreamableHttpClient::Impl
   {
     if (response.statusCode != kStatusOk)
     {
-      throw std::runtime_error(statusMessage(response.statusCode, "200"));
+      throw unexpectedStatus(response, "200");
     }
 
     const ResponseContentType contentType = responseContentType(response);
@@ -828,7 +838,7 @@ struct StreamableHttpClient::Impl
   {
     if (response.statusCode != kStatusOk)
     {
-      throw std::runtime_error(statusMessage(response.statusCode, "200"));
+      throw unexpectedStatus(response, "200");
     }
 
     const ResponseContentType contentType = responseContentType(response);
@@ -1039,7 +1049,7 @@ struct StreamableHttpClient::Impl
     {
       if (response.statusCode != kStatusAccepted && response.statusCode != kStatusOk)
       {
-        throw std::runtime_error(statusMessage(response.statusCode, "202 or 200"));
+        throw unexpectedStatus(response, "202 or 200");
       }
 
       if (response.statusCode == kStatusOk && responseContentType(response) == ResponseContentType::kSse)
@@ -1064,7 +1074,7 @@ struct StreamableHttpClient::Impl
     const auto requestId = std::get<jsonrpc::Request>(message).id;
     if (response.statusCode != kStatusAccepted && response.statusCode != kStatusOk)
     {
-      throw std::runtime_error(statusMessage(response.statusCode, "202 or 200"));
+      throw unexpectedStatus(response, "202 or 200");
     }
 
     if (response.statusCode == kStatusOk)
@@ -1377,14 +1387,14 @@ struct StreamableHttpClient::Impl
     {
       options.headerState->clear();
       listenState.reset();
-      throw std::runtime_error(statusMessage(response.statusCode, "200"));
+      throw unexpectedStatus(response, "200");
     }
 
     // Handle HTTP 400 - session required but not provided
     if (response.statusCode == kStatusBadRequest)
     {
       const auto errorBody = detail::trimAsciiWhitespace(response.body);
-      throw std::runtime_error("HTTP 400: " + std::string(errorBody));
+      throw HttpStatusError(response.statusCode, "HTTP 400: " + std::string(errorBody), wwwAuthenticateValues(response));
     }
 
     captureSessionFromInitializeResponse(message, response);
@@ -1396,7 +1406,7 @@ struct StreamableHttpClient::Impl
     {
       if (response.statusCode != kStatusAccepted)
       {
-        throw std::runtime_error(statusMessage(response.statusCode, "202"));
+        throw unexpectedStatus(response, "202");
       }
 
       return result;
@@ -1409,7 +1419,7 @@ struct StreamableHttpClient::Impl
 
     if (response.statusCode != kStatusOk)
     {
-      throw std::runtime_error(statusMessage(response.statusCode, "200"));
+      throw unexpectedStatus(response, "200");
     }
 
     const ResponseContentType contentType = responseContentType(response);
@@ -1676,7 +1686,7 @@ struct StreamableHttpClient::Impl
     }
 
     // For other error codes, throw an exception
-    throw std::runtime_error(statusMessage(response.statusCode, "2xx"));
+    throw unexpectedStatus(response, "2xx");
   }
 
   StreamableHttpClientOptions options;

@@ -27,6 +27,8 @@
 #include <boost/asio/post.hpp>
 #include <boost/asio/thread_pool.hpp>
 
+#include "mcp/auth/access_token_provider.hpp"
+#include "mcp/auth/access_token_rejection.hpp"
 #include "mcp/client/client_initialize_configuration.hpp"
 #include "mcp/client/detail/cache_eligibility.hpp"
 #include "mcp/client/detail/client_result_cache.hpp"
@@ -99,6 +101,7 @@
 #include "mcp/transport/http/header_value_codec.hpp"
 #include "mcp/transport/http/http_client_options.hpp"
 #include "mcp/transport/http/http_client_runtime.hpp"
+#include "mcp/transport/http/http_status_error.hpp"
 #include "mcp/transport/http/server_request.hpp"
 #include "mcp/transport/http/server_response.hpp"
 #include "mcp/transport/http/streamable_http_client.hpp"
@@ -157,6 +160,8 @@ static constexpr auto kAsyncCallbackPollInterval = std::chrono::milliseconds {10
 // Bounds for the era probe: a silent legacy peer must not hang start() or
 // the first request forever.
 static constexpr auto kDiscoverProbeTimeout = std::chrono::milliseconds {5000};
+// Bound for peer-supplied error data quoted in an exception message.
+static constexpr std::size_t kMaxQuotedErrorDataBytes = 512U;
 
 inline auto suppressException() noexcept -> void {}
 
@@ -178,6 +183,107 @@ static auto makeReadyResponseFuture(jsonrpc::Response response) -> std::future<j
   promise.set_value(std::move(response));
   return promise.get_future();
 }
+
+static auto makeFailedResponseFuture(std::exception_ptr failure) -> std::future<jsonrpc::Response>
+{
+  std::promise<jsonrpc::Response> promise;
+  promise.set_exception(std::move(failure));
+  return promise.get_future();
+}
+
+static auto describeException(const std::exception_ptr &failure) -> std::string
+{
+  try
+  {
+    std::rethrow_exception(failure);
+  }
+  catch (const std::exception &error)
+  {
+    return error.what();
+  }
+  catch (...)
+  {
+    return "unknown error";
+  }
+}
+
+// JSON-RPC error data for an exception message: strings as is, anything else
+// serialized; cut at kMaxQuotedErrorDataBytes.
+static auto quoteErrorData(const jsonrpc::JsonValue &data) -> std::string
+{
+  std::string text = data.is_string() ? data.as<std::string>() : data.to_string();
+  if (text.size() > kMaxQuotedErrorDataBytes)
+  {
+    text.resize(kMaxQuotedErrorDataBytes);
+    text += "...";
+  }
+
+  return text;
+}
+
+namespace
+{
+
+/// An authorization failure inside the client (HTTP 401/403, or an exception
+/// of the transport's AccessTokenProvider) with the original exception
+/// attached. The application never sees this type: it gets cause() rethrown.
+class AuthorizationFailure final : public std::runtime_error
+{
+public:
+  explicit AuthorizationFailure(std::exception_ptr cause)
+    : std::runtime_error(describeException(cause))
+    , cause_(std::move(cause))
+  {
+  }
+
+  [[nodiscard]] auto cause() const noexcept -> const std::exception_ptr & { return cause_; }
+
+private:
+  std::exception_ptr cause_;
+};
+
+/// The application's token provider as the HTTP transport sees it: every
+/// exception it throws leaves as an AuthorizationFailure, so a failed send can
+/// be told apart from a legacy server's answer (Client::dispatchOutboundMessage).
+class AuthorizationMarkingTokenProvider final : public auth::AccessTokenProvider
+{
+public:
+  explicit AuthorizationMarkingTokenProvider(std::shared_ptr<auth::AccessTokenProvider> provider)
+    : provider_(std::move(provider))
+  {
+  }
+
+  [[nodiscard]] auto accessToken() -> std::optional<std::string> override
+  {
+    try
+    {
+      return provider_->accessToken();
+    }
+    catch (...)
+    {
+      throw AuthorizationFailure(std::current_exception());
+    }
+  }
+
+  auto handleUnauthorized(const auth::AccessTokenRejection &rejection) -> void override
+  {
+    try
+    {
+      provider_->handleUnauthorized(rejection);
+    }
+    catch (...)
+    {
+      throw AuthorizationFailure(std::current_exception());
+    }
+  }
+
+  [[nodiscard]] auto authorizationContext() const -> std::optional<std::string> override { return provider_->authorizationContext(); }
+
+private:
+  std::shared_ptr<auth::AccessTokenProvider> provider_;
+};
+
+}  // namespace
 
 // Opaque, non-reversible fingerprint of the transport credentials used to
 // scope private cache entries. The raw token is never stored or used as a
@@ -2420,6 +2526,10 @@ auto Client::connectHttp(transport::http::StreamableHttpClientOptions options, t
   // With a token provider the static bearer token is never sent (see the transport options).
   updateTransportAuthContext(options.accessTokenProvider ? std::nullopt : options.bearerToken);
   std::shared_ptr<auth::AccessTokenProvider> tokenProvider = options.accessTokenProvider;
+  if (tokenProvider)
+  {
+    options.accessTokenProvider = std::make_shared<AuthorizationMarkingTokenProvider>(tokenProvider);
+  }
 
   {
     const std::scoped_lock lock(mutex_);
@@ -2493,6 +2603,18 @@ auto Client::setInitializeConfiguration(ClientInitializeConfiguration configurat
   {
     const std::scoped_lock lock(mutex_);
     initializeConfiguration_ = std::move(configuration);
+    if (!declaredExtensions_.empty())
+    {
+      // declareExtension() declarations outlive a configuration change and
+      // override the configuration's entry for the same id.
+      lifecycle::session::ClientCapabilities capabilities = initializeConfiguration_.capabilities.value_or(lifecycle::session::ClientCapabilities {});
+      for (const auto &[extensionId, settings] : declaredExtensions_)
+      {
+        capabilities.setExtension(extensionId, settings);
+      }
+      initializeConfiguration_.capabilities = std::move(capabilities);
+    }
+
     if (!protocolModeExplicit_)
     {
       // A configuration whose protocolVersion is the stateless revision
@@ -2628,7 +2750,19 @@ auto Client::applyModernMeta(jsonrpc::Request &request, const lifecycle::session
   request.params = std::move(params);
 }
 
-auto Client::discover(lifecycle::session::RequestOptions options) -> DiscoverResult  // NOLINT(misc-no-recursion, performance-unnecessary-value-param)
+auto Client::discover(lifecycle::session::RequestOptions options) -> DiscoverResult  // NOLINT(performance-unnecessary-value-param)
+{
+  try
+  {
+    return discoverPeer(std::move(options));
+  }
+  catch (const AuthorizationFailure &failure)
+  {
+    std::rethrow_exception(failure.cause());
+  }
+}
+
+auto Client::discoverPeer(lifecycle::session::RequestOptions options) -> DiscoverResult  // NOLINT(misc-no-recursion, performance-unnecessary-value-param)
 {
   // The probe itself must be a well-formed modern HTTP request: push the
   // requested version into the shared header state up front so
@@ -2646,7 +2780,12 @@ auto Client::discover(lifecycle::session::RequestOptions options) -> DiscoverRes
   jsonrpc::OutboundRequestOptions outboundOptions;
   outboundOptions.timeout = options.timeout;
   outboundOptions.cancelOnTimeout = options.cancelOnTimeout;
+  const jsonrpc::RequestId requestId = request.id;
   auto responseFuture = router_.sendRequest(jsonrpc::RequestContext(), std::move(request), std::move(outboundOptions));
+  if (std::exception_ptr failure = takeAuthorizationFailure(requestId); failure != nullptr)
+  {
+    throw AuthorizationFailure(std::move(failure));
+  }
 
   const jsonrpc::Response response = responseFuture.get();
 
@@ -2673,7 +2812,7 @@ auto Client::discover(lifecycle::session::RequestOptions options) -> DiscoverRes
             activeProtocolVersion_ = *retryVersion;
           }
           syncHttpProtocolVersionHeader();
-          return discover(options);
+          return discoverPeer(options);
         }
       }
 
@@ -2687,8 +2826,13 @@ auto Client::discover(lifecycle::session::RequestOptions options) -> DiscoverRes
       }
     }
 
-    throw std::runtime_error("server/discover failed with code " + std::to_string(errorResponse.error.code) + ": " + errorResponse.error.message
-                             + " (legacy server; fall back to the initialize handshake)");
+    std::string failure = "server/discover failed with code " + std::to_string(errorResponse.error.code) + ": " + errorResponse.error.message;
+    if (errorResponse.error.data.has_value())
+    {
+      failure += " (" + quoteErrorData(*errorResponse.error.data) + ")";
+    }
+
+    throw std::runtime_error(failure + " (legacy server; fall back to the initialize handshake)");
   }
 
   const jsonrpc::JsonValue &result = std::get<jsonrpc::SuccessResponse>(response).result;
@@ -2737,7 +2881,19 @@ auto Client::resolveProtocolModeBeforeSend() -> void
     lifecycle::session::RequestOptions probeOptions;
     probeOptions.timeout = kDiscoverProbeTimeout;
     probeOptions.cancelOnTimeout = true;
-    static_cast<void>(discover(probeOptions));
+    static_cast<void>(discoverPeer(probeOptions));
+  }
+  catch (const AuthorizationFailure &failure)
+  {
+    // HTTP 401/403 or a token provider error says nothing about the server's
+    // era: keep the 2026-07-28 mode and headers, leave the era unresolved so
+    // the next request probes again, and report the failure to the caller.
+    {
+      const std::scoped_lock lock(mutex_);
+      probeAttempted_ = false;
+    }
+
+    std::rethrow_exception(failure.cause());
   }
   catch (const UnsupportedProtocolVersionError &)
   {
@@ -2943,6 +3099,10 @@ auto Client::dispatchModernRequest(jsonrpc::Request request, lifecycle::session:
     requestInputSchemas_[requestSchemaKey(request.id)] = *options.inputSchema;
   }
   auto firstFuture = router_.sendRequest(jsonrpc::RequestContext(), request, std::move(outboundOptions));
+  if (std::exception_ptr failure = takeAuthorizationFailure(request.id); failure != nullptr)
+  {
+    return makeFailedResponseFuture(std::move(failure));
+  }
 
   const auto requestPtr = std::make_shared<jsonrpc::Request>(std::move(request));
   const auto optionsPtr = std::make_shared<lifecycle::session::RequestOptions>(std::move(options));
@@ -2990,7 +3150,15 @@ auto Client::dispatchModernRequest(jsonrpc::Request request, lifecycle::session:
             jsonrpc::OutboundRequestOptions retryOutbound;
             retryOutbound.timeout = optionsPtr->timeout;
             retryOutbound.cancelOnTimeout = optionsPtr->cancelOnTimeout;
-            resultPromise->set_value(router_.sendRequest(jsonrpc::RequestContext(), std::move(retryRequest), std::move(retryOutbound)).get());
+            const jsonrpc::RequestId retryId = retryRequest.id;
+            auto retryFuture = router_.sendRequest(jsonrpc::RequestContext(), std::move(retryRequest), std::move(retryOutbound));
+            if (std::exception_ptr failure = takeAuthorizationFailure(retryId); failure != nullptr)
+            {
+              resultPromise->set_exception(std::move(failure));
+              return;
+            }
+
+            resultPromise->set_value(retryFuture.get());
             return;
           }
         }
@@ -3641,7 +3809,11 @@ auto Client::sendRequest(std::string method, jsonrpc::JsonValue params, lifecycl
   jsonrpc::OutboundRequestOptions outboundOptions;
   outboundOptions.timeout = options.timeout;
   outboundOptions.cancelOnTimeout = options.cancelOnTimeout;
+  const jsonrpc::RequestId requestId = request.id;
   auto responseFuture = router_.sendRequest(jsonrpc::RequestContext(), std::move(request), std::move(outboundOptions));
+  // Legacy mode keeps the -32603 error response for a failed send; its data
+  // names the cause (HTTP status or the provider's message).
+  static_cast<void>(takeAuthorizationFailure(requestId));
 
   if (isInitializeRequest)
   {
@@ -4005,7 +4177,14 @@ auto Client::dispatchSubscriptionListen(jsonrpc::JsonValue params, lifecycle::se
         jsonrpc::OutboundRequestOptions outboundOptions;
         outboundOptions.timeout = optionsPtr->timeout;
         outboundOptions.cancelOnTimeout = optionsPtr->cancelOnTimeout;
-        resultPromise->set_value(router_.sendRequest(jsonrpc::RequestContext(), *requestPtr, std::move(outboundOptions)).get());
+        auto listenFuture = router_.sendRequest(jsonrpc::RequestContext(), *requestPtr, std::move(outboundOptions));
+        if (std::exception_ptr failure = takeAuthorizationFailure(requestPtr->id); failure != nullptr)
+        {
+          resultPromise->set_exception(std::move(failure));
+          return;
+        }
+
+        resultPromise->set_value(listenFuture.get());
       }
       catch (...)
       {
@@ -4451,13 +4630,21 @@ auto Client::declareExtension(std::string extensionId, jsoncons::json settings) 
 {
   const std::scoped_lock lock(mutex_);
   lifecycle::session::ClientCapabilities capabilities = initializeConfiguration_.capabilities.value_or(lifecycle::session::ClientCapabilities {});
-  capabilities.setExtension(std::move(extensionId), std::move(settings));
+  // setExtension validates the id and settings before anything is recorded.
+  capabilities.setExtension(extensionId, settings);
   initializeConfiguration_.capabilities = std::move(capabilities);
+  declaredExtensions_.insert_or_assign(std::move(extensionId), std::move(settings));
 }
 
 auto Client::withdrawExtension(std::string_view extensionId) -> bool
 {
   const std::scoped_lock lock(mutex_);
+  const auto declared = declaredExtensions_.find(extensionId);
+  if (declared != declaredExtensions_.end())
+  {
+    declaredExtensions_.erase(declared);
+  }
+
   return initializeConfiguration_.capabilities.has_value() && initializeConfiguration_.capabilities->removeExtension(extensionId);
 }
 
@@ -4624,25 +4811,59 @@ auto Client::dispatchOutboundMessage(jsonrpc::Message message) -> void
     throw std::runtime_error("Client transport must be running before sending messages");
   }
 
+  // An authorization failure (HTTP 401/403, or an exception of the token
+  // provider) is recorded for the request, so the caller of
+  // router_.sendRequest() can report it as is; the router itself gets the
+  // original exception, as for any other failed send.
+  std::exception_ptr failure;
+  bool authorizationFailure = false;
   try
   {
     transport->send(std::move(message));
   }
+  catch (const AuthorizationFailure &marked)
+  {
+    failure = marked.cause();
+    authorizationFailure = true;
+  }
+  catch (const transport::http::HttpStatusError &error)
+  {
+    failure = std::current_exception();
+    authorizationFailure = error.isAuthorizationFailure();
+  }
   catch (...)
   {
-    if (requestKey.has_value())
-    {
-      const std::scoped_lock lock(mutex_);
-      requestInputSchemas_.erase(*requestKey);
-    }
-    throw;
+    failure = std::current_exception();
   }
 
   if (requestKey.has_value())
   {
     const std::scoped_lock lock(mutex_);
     requestInputSchemas_.erase(*requestKey);
+    if (authorizationFailure)
+    {
+      authorizationFailures_[*requestKey] = failure;
+    }
   }
+
+  if (failure != nullptr)
+  {
+    std::rethrow_exception(failure);
+  }
+}
+
+auto Client::takeAuthorizationFailure(const jsonrpc::RequestId &id) -> std::exception_ptr
+{
+  const std::scoped_lock lock(mutex_);
+  const auto recorded = authorizationFailures_.find(requestSchemaKey(id));
+  if (recorded == authorizationFailures_.end())
+  {
+    return nullptr;
+  }
+
+  std::exception_ptr failure = std::move(recorded->second);
+  authorizationFailures_.erase(recorded);
+  return failure;
 }
 
 auto Client::isPendingInitializeResponse(const jsonrpc::Response &response) const -> bool

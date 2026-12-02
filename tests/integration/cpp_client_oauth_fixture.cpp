@@ -7,8 +7,9 @@
 // --flow enterprise           EnterpriseManagedAuthorizationProvider: token exchange at the
 //                             test IdP (--idp-*) for an ID-JAG, then jwt-bearer at the AS.
 // --expect ok|refused         ok: server/discover and --calls whoami calls (--pause-ms apart)
-//                             succeed; prints a JSON summary. refused: the first request must
-//                             fail; prints the failure so the driver can assert on it.
+//                             succeed; prints a JSON summary. refused: the first request (the
+//                             server/discover probe of start()) must fail; prints the failure
+//                             so the driver can assert on it.
 
 #include <chrono>
 #include <exception>
@@ -279,12 +280,13 @@ auto main(int argc, char **argv) -> int
       };
       mcp::auth::connectEnterpriseManagedAuthorization(*client, std::make_shared<mcp::auth::EnterpriseManagedAuthorizationProvider>(std::move(enterprise)), transportOptions);
     }
-    client->start();
 
     if (options.expect == "refused")
     {
       try
       {
+        // start() sends the server/discover probe: an authorization failure surfaces there.
+        client->start();
         static_cast<void>(exercise(*client, 1, std::chrono::milliseconds {0}));
       }
       catch (const mcp::auth::EnterpriseAuthorizationError &error)
@@ -311,6 +313,7 @@ auto main(int argc, char **argv) -> int
       return 1;
     }
 
+    client->start();
     mcp::jsonrpc::JsonValue summary = exercise(*client, options.calls, options.pause);
     summary["assertionCallbacks"] = *assertionCallbacks;
     client->stop();

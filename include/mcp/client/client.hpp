@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <future>
 #include <memory>
@@ -10,6 +11,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -142,6 +144,13 @@ namespace mcp::client
  *   server capability is missing, or std::runtime_error on request failure
  * - forEachPage(), collectAllPages() throw std::runtime_error on pagination cycle or limit exceeded
  * - start(), stop() may throw on failure
+ * - Authorization failures in stateless mode (2026-07-28): when the server answers a request,
+ *   the server/discover probe included, with HTTP 401 (after the token provider's single
+ *   retry) or 403, the call throws transport::http::HttpStatusError. When the transport's
+ *   AccessTokenProvider throws, the call rethrows the provider's own exception. start()
+ *   reports such a failure of its probe the same way. The response future of sendRequest()
+ *   holds that exception rather than a -32603 error response. In legacy mode a send failure
+ *   stays a -32603 error response whose data names the cause.
  *
  * @subsection Operation Methods (noexcept)
  * - session() noexcept
@@ -180,6 +189,11 @@ public:
   auto connectHttp(const transport::http::HttpClientOptions &options) -> void;
   auto connectHttp(transport::http::StreamableHttpClientOptions options, transport::http::StreamableHttpClient::RequestExecutor requestExecutor) -> void;
 
+  /// Replaces the initialize configuration. Extensions declared with declareExtension()
+  /// (or a helper built on it) stay declared: they are applied on top of
+  /// @p configuration's capabilities (which are created when absent), and their
+  /// settings win over an entry with the same id in @p configuration. Only
+  /// withdrawExtension() removes them.
   auto setInitializeConfiguration(ClientInitializeConfiguration configuration) -> void;
   auto initializeConfiguration() const -> ClientInitializeConfiguration;
   auto initialize(lifecycle::session::RequestOptions options = {}) -> std::future<jsonrpc::Response>;
@@ -190,10 +204,13 @@ public:
   // state machine exactly as before. kStateless targets protocol revision
   // 2026-07-28 and later: initialize is skipped entirely and every request
   // self-describes via _meta (protocol version, capabilities, optional client
-  // info and per-request log level). A stateless client lazily probes the peer
-  // with server/discover before its first request; a peer that answers with a
-  // non-modern error (or not at all) falls back to kLegacy behavior without
-  // corrupting lifecycle state. Setting a ClientInitializeConfiguration whose
+  // info and per-request log level). A stateless client probes the peer with
+  // server/discover (in start(), else before its first request); a peer that
+  // answers with a non-modern error (or not at all) falls back to kLegacy
+  // behavior without corrupting lifecycle state. An authorization failure
+  // (HTTP 401/403 or a token provider error) is not a legacy signal: the
+  // failure is thrown, the client stays in kStateless with the era unresolved,
+  // and the next request probes again. Setting a ClientInitializeConfiguration whose
   // protocolVersion is "2026-07-28" also selects kStateless unless an explicit
   // setProtocolMode call overrides it.
   auto setProtocolMode(ClientProtocolMode mode) -> void;
@@ -208,8 +225,10 @@ public:
   // Typed modern server/discover support. Sends the probe with the current
   // stateless version and selects a mutually supported protocol version for
   // subsequent requests. Throws std::runtime_error when the peer is legacy
-  // (any non-modern error) or fails to respond; the client state is left
-  // intact (soft unsupported-version outcomes never poison the lifecycle).
+  // (any non-modern error, its data included in the message) or fails to
+  // respond; the client state is left intact (soft unsupported-version
+  // outcomes never poison the lifecycle). Authorization failures throw as
+  // described in the class documentation.
   auto discover(lifecycle::session::RequestOptions options = {}) -> DiscoverResult;
 
   // Modern MRTR (multi round-trip request) input fetcher (2026-07-28+).
@@ -367,6 +386,10 @@ public:
     return allItems;
   }
 
+  /// Starts the session and the transport. In kStateless mode it then sends the
+  /// server/discover probe: a legacy answer selects kLegacy, and an
+  /// authorization failure is thrown (see Exceptions) with the client left
+  /// started and the era unresolved.
   auto start() -> void;
   auto stop() -> void;
 
@@ -401,9 +424,13 @@ public:
   /// F1-02: declares @p extensionId client-wide in the configured client
   /// capabilities (creating them when absent). Stateless requests carry it
   /// from the next request on; legacy sessions send it with `initialize`.
+  /// The declaration survives later setInitializeConfiguration() calls and
+  /// overrides their settings for the same id; declaring again replaces the
+  /// settings.
   /// @throws std::invalid_argument for an invalid id or non-object settings.
   auto declareExtension(std::string extensionId, jsoncons::json settings = jsoncons::json::object()) -> void;
-  /// Withdraws a declaration; false when it was not declared.
+  /// Withdraws a declaration, whether made with declareExtension() or through
+  /// the initialize configuration; false when it was not declared.
   auto withdrawExtension(std::string_view extensionId) -> bool;
 
   /// F1-09: extensions the server advertised (`server/discover` in stateless
@@ -444,6 +471,13 @@ private:
   // Stateless-mode helpers: lazy server/discover probe with legacy fallback,
   // and transparent single retry on UnsupportedProtocolVersionError (-32022).
   auto resolveProtocolModeBeforeSend() -> void;
+  // discover() without unwrapping: an authorization failure is thrown wrapped
+  // (client.cpp), so the probe can tell it apart from a legacy answer.
+  auto discoverPeer(lifecycle::session::RequestOptions options) -> DiscoverResult;
+  // The authorization failure (HTTP 401/403 or token provider exception)
+  // recorded while sending request @p id, if any; removes the record. Every
+  // router_.sendRequest() call is followed by this call.
+  auto takeAuthorizationFailure(const jsonrpc::RequestId &id) -> std::exception_ptr;
   auto dispatchModernRequest(jsonrpc::Request request, lifecycle::session::RequestOptions options) -> std::future<jsonrpc::Response>;
   static auto extractRetryVersion(const jsonrpc::Response &response) -> std::optional<std::string>;
   // Pushes the selected stateless version into the shared HTTP header state
@@ -518,6 +552,12 @@ private:
   /// Per-request schemas consumed synchronously by the HTTP annotation
   /// provider, keyed by JSON-RPC request id.
   std::unordered_map<std::string, jsonrpc::JsonValue> requestInputSchemas_;
+  /// Authorization failures of request sends, keyed like requestInputSchemas_;
+  /// recorded by dispatchOutboundMessage and taken right after the send.
+  std::unordered_map<std::string, std::exception_ptr> authorizationFailures_;
+  /// Declarations made with declareExtension(), re-applied by
+  /// setInitializeConfiguration().
+  sdk::ExtensionsMap declaredExtensions_;
   /// Extensions this client implements (see extensionRegistry()).
   ext::ExtensionRegistry extensionRegistry_;
 };

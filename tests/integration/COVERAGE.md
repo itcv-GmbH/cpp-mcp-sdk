@@ -215,6 +215,7 @@ coverage for another row.
 | wrong issued_token_type refused before the jwt-bearer leg | Covered |
 | expired access token re-acquired exactly once | Covered |
 | 403 insufficient_scope without step-up | Covered |
+| authorization failure reported on the first request | Covered |
 
 ### JWT Verifier
 
@@ -242,7 +243,6 @@ coverage for another row.
 | Python server Apps advertisement in initialize result | Python (mcp 2.2.0) | python-sdk#3776; plan deviation DEV-2 |
 | Python stateless server sees the legacy client extension declaration | Python (mcp 2.2.0) | python-sdk#3800 (open): with stateless_http=True later legacy requests never see the initialize capabilities; plan deviation DEV-2 |
 | Python stateless server sees the legacy Apps declaration | Python (mcp 2.2.0) | python-sdk#3800 (open); plan deviation DEV-2 |
-| authorization failure reported on the first request | C++ SDK | Client::resolveProtocolModeBeforeSend (src/client/client.cpp) treats a failed start-up server/discover probe (HTTP 401/403 or a token-provider error) as a legacy peer |
 
 ### Test Mapping (extensions)
 

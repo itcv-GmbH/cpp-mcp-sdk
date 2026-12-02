@@ -19,9 +19,14 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 #include <mcp/client/client.hpp>
+#include <mcp/client/client_initialize_configuration.hpp>
 #include <mcp/client/client_protocol_mode.hpp>
 #include <mcp/ext/all.hpp>
+#include <mcp/ext/apps/apps_client.hpp>
+#include <mcp/ext/apps/constants.hpp>
 #include <mcp/jsonrpc/all.hpp>
+#include <mcp/lifecycle/session/client_capabilities.hpp>
+#include <mcp/lifecycle/session/implementation.hpp>
 #include <mcp/sdk/meta.hpp>
 #include <mcp/sdk/version.hpp>
 #include <mcp/transport/all.hpp>
@@ -294,6 +299,101 @@ TEST_CASE("F1-02: an undeclared or withdrawn extension is absent from requests",
   {
     REQUIRE_FALSE(declaredExtensionsOf(request, /*modern=*/true).contains(kExtensionId));
   }
+  harness.client->stop();
+}
+
+namespace
+{
+
+/// A configuration that sets clientInfo, declares a second extension and
+/// declares kExtensionId again with other settings.
+auto replacementConfiguration() -> mcp::client::ClientInitializeConfiguration
+{
+  mcp::lifecycle::session::ClientCapabilities capabilities;
+  capabilities.setExtension("com.example/other");
+  JsonValue conflicting = JsonValue::object();
+  conflicting["mimeTypes"] = JsonValue::array();
+  conflicting["mimeTypes"].push_back("text/plain");
+  capabilities.setExtension(std::string(kExtensionId), std::move(conflicting));
+
+  mcp::client::ClientInitializeConfiguration configuration;
+  configuration.clientInfo = mcp::lifecycle::session::Implementation("configured-client", "2.0.0");
+  configuration.capabilities = std::move(capabilities);
+  return configuration;
+}
+
+}  // namespace
+
+TEST_CASE("F1-02: declarations made with declareExtension survive a later setInitializeConfiguration", "[ext][ext_framework][F1-P-023]")
+{
+  const auto script = std::make_shared<PeerScript>();
+  const auto declareThenConfigure = [](mcp::client::Client &client) -> void
+  {
+    client.declareExtension(std::string(kExtensionId), settingsWithRevision(std::nullopt));
+    mcp::ext::apps::declareAppsSupport(client);
+    client.setInitializeConfiguration(replacementConfiguration());
+  };
+
+  ClientHarness modern = makeHarness(Mode::kStateless, script, declareThenConfigure);
+  static_cast<void>(modern.client->sendRequest("custom/ping", JsonValue::object()).get());
+  const auto modernRequests = modern.transport->requestsFor("custom/ping");
+  REQUIRE(modernRequests.size() == 1);
+  const JsonValue declared = declaredExtensionsOf(modernRequests.front(), /*modern=*/true);
+  // The declareExtension settings win over the configuration's entry for the same id.
+  REQUIRE(declared[std::string(kExtensionId)]["mimeTypes"].size() == 1);
+  REQUIRE(declared[std::string(kExtensionId)]["mimeTypes"][0].as<std::string>() == "text/html");
+  REQUIRE(declared[std::string(mcp::ext::apps::kExtensionId)]["mimeTypes"][0].as<std::string>() == mcp::ext::apps::kMimeType);
+  REQUIRE(declared.contains("com.example/other"));
+  // The rest of the configuration took effect.
+  REQUIRE(modernRequests.front().params.value()["_meta"][std::string(mcp::sdk::kMetaClientInfoKey)]["name"].as<std::string>() == "configured-client");
+  const auto configured = modern.client->initializeConfiguration().capabilities;
+  REQUIRE(configured.has_value());
+  REQUIRE(configured->extensionSettings(kExtensionId).value()["mimeTypes"][0].as<std::string>() == "text/html");
+  modern.client->stop();
+
+  // Legacy initialize, and a configuration without any capabilities: the
+  // declarations are still sent.
+  const auto declareThenConfigureBare = [](mcp::client::Client &client) -> void
+  {
+    client.declareExtension(std::string(kExtensionId));
+    mcp::client::ClientInitializeConfiguration configuration;
+    configuration.clientInfo = mcp::lifecycle::session::Implementation("bare-client", "1.0.0");
+    client.setInitializeConfiguration(configuration);
+  };
+  ClientHarness legacy = makeHarness(Mode::kLegacy, script, declareThenConfigureBare);
+  const auto initializeRequests = legacy.transport->requestsFor("initialize");
+  REQUIRE(initializeRequests.size() == 1);
+  REQUIRE(declaredExtensionsOf(initializeRequests.front(), /*modern=*/false).contains(kExtensionId));
+  REQUIRE(initializeRequests.front().params.value()["clientInfo"]["name"].as<std::string>() == "bare-client");
+  legacy.client->stop();
+}
+
+TEST_CASE("F1-02: a withdrawn declaration stays absent across setInitializeConfiguration", "[ext][ext_framework][F1-N-023]")
+{
+  const auto script = std::make_shared<PeerScript>();
+  const auto declareConfigureWithdraw = [](mcp::client::Client &client) -> void
+  {
+    client.declareExtension(std::string(kExtensionId));
+    mcp::ext::apps::declareAppsSupport(client);
+    client.setInitializeConfiguration(mcp::client::ClientInitializeConfiguration {});
+    // Withdrawing after the configuration was replaced removes the declaration.
+    REQUIRE(client.withdrawExtension(kExtensionId));
+    REQUIRE(client.withdrawExtension(mcp::ext::apps::kExtensionId));
+    REQUIRE_FALSE(client.withdrawExtension(kExtensionId));
+    // A later configuration does not bring a withdrawn declaration back.
+    client.setInitializeConfiguration(mcp::client::ClientInitializeConfiguration {});
+  };
+
+  ClientHarness harness = makeHarness(Mode::kStateless, script, declareConfigureWithdraw);
+  static_cast<void>(harness.client->sendRequest("custom/ping", JsonValue::object()).get());
+  const auto requests = harness.transport->requestsFor("custom/ping");
+  REQUIRE(requests.size() == 1);
+  const JsonValue declared = declaredExtensionsOf(requests.front(), /*modern=*/true);
+  REQUIRE_FALSE(declared.contains(kExtensionId));
+  REQUIRE_FALSE(declared.contains(mcp::ext::apps::kExtensionId));
+  const auto configured = harness.client->initializeConfiguration().capabilities;
+  const bool stillConfigured = configured.has_value() && configured->hasExtension(kExtensionId);
+  REQUIRE_FALSE(stillConfigured);
   harness.client->stop();
 }
 

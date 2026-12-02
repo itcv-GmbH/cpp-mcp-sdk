@@ -512,11 +512,10 @@ def enterprise_arguments(server: TestAuthorizationServer, *, client_id: str, idp
 
 
 def cpp_client_auth_failure_reporting(group: ProcessGroup, args: argparse.Namespace, server: TestAuthorizationServer, work: Path) -> None:
-    """Known C++ defect (label reference_gap): an authorization failure on the client's first
-    request (HTTP 401 or 403 from the resource server, or a refused token exchange) reaches the
-    application as "-32603 Failed to send outbound request ... (legacy server)": the lazy
-    server/discover probe classifies it as a legacy peer, falls back, and the explicit discover
-    is sent again without the 2026-07-28 headers. Every expectation is checked and all
+    """An authorization failure on the client's first request (the server/discover probe of
+    Client::start()) reaches the application as such: HTTP 401 or 403 with its status, a refused
+    token exchange as the typed EnterpriseAuthorizationError. The probe never falls back to the
+    legacy handshake, so nothing is sent or exchanged twice. Every expectation is checked and all
     violations are reported together."""
     endpoint = start_python_resource_server(group, args.python_resource_server_script, server)
     problems: list[str] = []
@@ -527,13 +526,15 @@ def cpp_client_auth_failure_reporting(group: ProcessGroup, args: argparse.Namesp
     if "403" not in refused["refused"]:
         problems.append(f"a 403 insufficient_scope reached the application as {refused['refused']!r}")
 
-    # Wrong audience: every token is refused with 401; exactly one re-acquisition, and the
-    # application must learn that the server answered 401.
+    # Wrong audience: every token is refused with 401. The probe goes out without a token (the
+    # provider has none before the first challenge); the 401 challenge leads to exactly one token
+    # request and one retry (AU0-07), whose 401 reaches the application. A second token request
+    # would mean a further retry or a legacy re-send.
     server.register_client(ClientRegistration("gap-wrong-aud", secret="s", audience_override="http://127.0.0.1:9/other"))
     refused = run_cpp_client(args, endpoint, "--flow", "client-credentials", "--client-id", "gap-wrong-aud", "--client-secret", "s", "--expect", "refused")
     attempts = len(requests_for(server, "as", "gap-wrong-aud"))
-    if attempts != 2:
-        problems.append(f"a token refused with 401 caused {attempts} token requests, expected the initial one plus exactly one retry")
+    if attempts != 1:
+        problems.append(f"a token refused with 401 caused {attempts} token requests, expected exactly one (after the challenge, refused on the single retry)")
     if "401" not in refused["refused"]:
         problems.append(f"a 401 invalid_token reached the application as {refused['refused']!r}")
 
@@ -559,7 +560,7 @@ def cpp_client_auth_failure_reporting(group: ProcessGroup, args: argparse.Namesp
     if refused["assertionCallbacks"] != 1 or exchanges != 1:
         problems.append(f"one refused exchange ran the identity assertion callback {refused['assertionCallbacks']} times and {exchanges} token exchanges")
 
-    require(not problems, "C++ defect (authorization failures on the first request):\n- " + "\n- ".join(problems))
+    require(not problems, "authorization failures on the first request:\n- " + "\n- ".join(problems))
 
 
 def cpp_client_enterprise(group: ProcessGroup, args: argparse.Namespace, server: TestAuthorizationServer, work: Path) -> None:

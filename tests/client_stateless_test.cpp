@@ -6,17 +6,26 @@
 // The tests run against a scripted in-memory transport (no real I/O). Legacy
 // behavior (initialize handshake, no _meta) remains covered by client_test.cpp.
 //
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
+#include <string_view>
+#include <utility>
+#include <variant>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
+#include <mcp/auth/access_token_provider.hpp>
+#include <mcp/auth/access_token_rejection.hpp>
 #include <mcp/client/client.hpp>
 #include <mcp/client/client_protocol_mode.hpp>
 #include <mcp/jsonrpc/message.hpp>
@@ -30,8 +39,10 @@
 #include <mcp/transport/http/header_utils.hpp>
 #include <mcp/transport/http/http_server_options.hpp>
 #include <mcp/transport/http/http_server_runtime.hpp>
+#include <mcp/transport/http/http_status_error.hpp>
 #include <mcp/transport/http/server_request.hpp>
 #include <mcp/transport/http/server_response.hpp>
+#include <mcp/transport/http/streamable_http_client.hpp>
 #include <mcp/transport/http/streamable_http_client_options.hpp>
 #include <mcp/transport/http/streamable_http_server.hpp>
 
@@ -901,4 +912,377 @@ TEST_CASE("stateless client: Mcp-Param headers emitted through Client::connectHt
 
   client->stop();
   serverRuntime.stop();
+}
+
+// ---------------------------------------------------------------------------
+// Authorization failures (HTTP 401/403, token provider errors) are reported to
+// the caller and never classify the peer as a legacy server.
+// ---------------------------------------------------------------------------
+
+namespace
+{
+
+namespace http = mcp::transport::http;
+
+constexpr std::uint16_t kStatusOk = 200;
+constexpr std::uint16_t kStatusUnauthorized = 401;
+constexpr std::uint16_t kStatusForbidden = 403;
+constexpr std::uint16_t kStatusNotFound = 404;
+
+/// One POST as the in-process endpoint received it.
+struct ReceivedPost
+{
+  std::string method;
+  std::optional<std::string> protocolVersionHeader;
+  std::optional<std::string> authorization;
+};
+
+/// In-process Streamable HTTP endpoint behind Client::connectHttp. Each POST
+/// gets the status `statusFor(method, attempt)` returns (attempt counts the
+/// POSTs of that method from 1). A 200 carries a complete 2026-07-28 result;
+/// 401 and 403 carry a Bearer challenge.
+class ScriptedHttpEndpoint
+{
+public:
+  using StatusPolicy = std::function<std::uint16_t(const std::string &method, std::size_t attempt)>;
+
+  explicit ScriptedHttpEndpoint(StatusPolicy statusFor) { state_->statusFor = std::move(statusFor); }
+
+  [[nodiscard]] auto executor() const -> http::StreamableHttpClient::RequestExecutor
+  {
+    return [state = state_](const http::ServerRequest &request) -> http::ServerResponse { return state->answer(request); };
+  }
+
+  [[nodiscard]] auto posts() const -> std::vector<ReceivedPost>
+  {
+    const std::scoped_lock lock(state_->mutex);
+    return state_->posts;
+  }
+
+private:
+  struct State
+  {
+    std::mutex mutex;
+    StatusPolicy statusFor;
+    std::vector<ReceivedPost> posts;
+
+    auto answer(const http::ServerRequest &request) -> http::ServerResponse
+    {
+      const mcp::jsonrpc::JsonValue body = mcp::jsonrpc::JsonValue::parse(request.body);
+      ReceivedPost post;
+      post.method = body["method"].as<std::string>();
+      post.protocolVersionHeader = http::getHeader(request.headers, http::kHeaderMcpProtocolVersion);
+      post.authorization = http::getHeader(request.headers, http::kHeaderAuthorization);
+
+      std::size_t attempt = 0;
+      {
+        const std::scoped_lock lock(mutex);
+        posts.push_back(post);
+        for (const ReceivedPost &earlier : posts)
+        {
+          attempt += earlier.method == post.method ? 1U : 0U;
+        }
+      }
+
+      http::ServerResponse response;
+      response.statusCode = statusFor(post.method, attempt);
+      if (response.statusCode == kStatusUnauthorized)
+      {
+        http::setHeader(response.headers, http::kHeaderWwwAuthenticate, R"(Bearer error="invalid_token")");
+      }
+      else if (response.statusCode == kStatusForbidden)
+      {
+        http::setHeader(response.headers, http::kHeaderWwwAuthenticate, R"(Bearer error="insufficient_scope", scope="mcp")");
+      }
+
+      if (response.statusCode != kStatusOk)
+      {
+        return response;
+      }
+
+      mcp::jsonrpc::JsonValue result = mcp::jsonrpc::JsonValue::object();
+      if (post.method == "server/discover")
+      {
+        result = makeDiscoverResult(mcp::jsonrpc::JsonValue::object());
+      }
+      else
+      {
+        result["resultType"] = mcp::sdk::kResultTypeComplete;
+        result["tools"] = mcp::jsonrpc::JsonValue::array();
+        result["ttlMs"] = std::int64_t {0};
+        result["cacheScope"] = "private";
+      }
+
+      mcp::jsonrpc::JsonValue message = mcp::jsonrpc::JsonValue::object();
+      message["jsonrpc"] = "2.0";
+      message["id"] = body["id"];
+      message["result"] = std::move(result);
+      http::setHeader(response.headers, http::kHeaderContentType, "application/json");
+      response.body = message.to_string();
+      return response;
+    }
+  };
+
+  std::shared_ptr<State> state_ = std::make_shared<State>();
+};
+
+/// The test provider's own error type: it must reach the application as is.
+class ProviderRefusal final : public std::runtime_error
+{
+public:
+  explicit ProviderRefusal(std::string reason)
+    : std::runtime_error("identity provider refused: " + reason)
+    , reason_(std::move(reason))
+  {
+  }
+
+  [[nodiscard]] auto reason() const -> const std::string & { return reason_; }
+
+private:
+  std::string reason_;
+};
+
+/// Hands out tok-1, tok-2, ... (a new one after each 401), or refuses every
+/// acquisition with ProviderRefusal.
+class CountingTokenProvider final : public mcp::auth::AccessTokenProvider
+{
+public:
+  explicit CountingTokenProvider(bool refuse = false)
+    : refuse_(refuse)
+  {
+  }
+
+  [[nodiscard]] auto accessToken() -> std::optional<std::string> override
+  {
+    const std::scoped_lock lock(mutex_);
+    ++calls_;
+    if (refuse_)
+    {
+      throw ProviderRefusal("invalid_token_exchange_response");
+    }
+
+    if (!token_.has_value())
+    {
+      token_ = "tok-" + std::to_string(++issued_);
+    }
+    return token_;
+  }
+
+  auto handleUnauthorized(const mcp::auth::AccessTokenRejection &rejection) -> void override
+  {
+    const std::scoped_lock lock(mutex_);
+    ++rejections_;
+    if (rejection.rejectedToken == token_)
+    {
+      token_.reset();
+    }
+  }
+
+  [[nodiscard]] auto authorizationContext() const -> std::optional<std::string> override
+  {
+    const std::scoped_lock lock(mutex_);
+    return token_.has_value() ? std::optional<std::string>("context-" + std::to_string(issued_)) : std::nullopt;
+  }
+
+  [[nodiscard]] auto calls() const -> int
+  {
+    const std::scoped_lock lock(mutex_);
+    return calls_;
+  }
+
+  [[nodiscard]] auto issued() const -> int
+  {
+    const std::scoped_lock lock(mutex_);
+    return issued_;
+  }
+
+  [[nodiscard]] auto rejections() const -> int
+  {
+    const std::scoped_lock lock(mutex_);
+    return rejections_;
+  }
+
+private:
+  mutable std::mutex mutex_;
+  bool refuse_;
+  std::optional<std::string> token_;
+  int calls_ = 0;
+  int issued_ = 0;
+  int rejections_ = 0;
+};
+
+/// A stateless client in front of @p endpoint; not started.
+auto connectToEndpoint(const ScriptedHttpEndpoint &endpoint, std::shared_ptr<mcp::auth::AccessTokenProvider> provider = nullptr) -> std::shared_ptr<Client>
+{
+  auto client = Client::create();
+  client->setProtocolMode(ClientProtocolMode::kStateless);
+  http::StreamableHttpClientOptions options;
+  options.endpointUrl = "https://mcp.example.com/mcp";
+  options.enableGetListen = false;
+  options.accessTokenProvider = std::move(provider);
+  client->connectHttp(std::move(options), endpoint.executor());
+  return client;
+}
+
+/// The @p Error that @p action throws; std::nullopt when it returns. Any other
+/// exception propagates and fails the test.
+template<typename Error, typename Action>
+auto captureError(Action &&action) -> std::optional<Error>
+{
+  try
+  {
+    std::forward<Action>(action)();
+  }
+  catch (const Error &error)
+  {
+    return error;
+  }
+
+  return std::nullopt;
+}
+
+auto allCarryModernHeader(const std::vector<ReceivedPost> &posts) -> bool
+{
+  return std::all_of(
+    posts.begin(), posts.end(), [](const ReceivedPost &post) -> bool { return post.protocolVersionHeader == std::optional<std::string>(mcp::sdk::kProtocolVersion20260728); });
+}
+
+}  // namespace
+
+TEST_CASE("stateless client: a 403 on the start-up probe reaches the caller and never selects legacy mode", "[client][stateless][auth][AU0-N-073]")
+{
+  const ScriptedHttpEndpoint endpoint([](const std::string &, std::size_t) -> std::uint16_t { return kStatusForbidden; });
+  const auto client = connectToEndpoint(endpoint);
+
+  const auto refused = captureError<http::HttpStatusError>([&client]() -> void { client->start(); });
+  REQUIRE(refused.has_value());
+  REQUIRE(refused->statusCode() == kStatusForbidden);
+  REQUIRE(refused->isAuthorizationFailure());
+  REQUIRE(refused->wwwAuthenticate().size() == 1);
+  REQUIRE_THAT(refused->wwwAuthenticate().front(), Catch::Matchers::ContainsSubstring("insufficient_scope"));
+  REQUIRE_THAT(refused->what(), Catch::Matchers::ContainsSubstring("403"));
+
+  // No legacy fallback: the mode stays stateless, the probe is not re-sent
+  // without the 2026-07-28 headers and no initialize goes out.
+  REQUIRE(client->activeProtocolMode() == ClientProtocolMode::kStateless);
+  REQUIRE(endpoint.posts().size() == 1);
+
+  const auto again = captureError<http::HttpStatusError>([&client]() -> void { static_cast<void>(client->discover()); });
+  REQUIRE(again.has_value());
+  REQUIRE(again->statusCode() == kStatusForbidden);
+  REQUIRE(client->activeProtocolMode() == ClientProtocolMode::kStateless);
+
+  const auto posts = endpoint.posts();
+  REQUIRE(posts.size() == 2);
+  for (const ReceivedPost &post : posts)
+  {
+    REQUIRE(post.method == "server/discover");
+  }
+  REQUIRE(allCarryModernHeader(posts));
+  client->stop();
+}
+
+TEST_CASE("stateless client: a persistent 401 on the probe gets one re-acquisition and one retry, then reaches the caller", "[client][stateless][auth][AU0-N-074]")
+{
+  const ScriptedHttpEndpoint endpoint([](const std::string &, std::size_t) -> std::uint16_t { return kStatusUnauthorized; });
+  const auto provider = std::make_shared<CountingTokenProvider>();
+  const auto client = connectToEndpoint(endpoint, provider);
+
+  const auto refused = captureError<http::HttpStatusError>([&client]() -> void { client->start(); });
+  REQUIRE(refused.has_value());
+  REQUIRE(refused->statusCode() == kStatusUnauthorized);
+  REQUIRE_THAT(refused->what(), Catch::Matchers::ContainsSubstring("401"));
+
+  // Exactly one 401 report and one renewed token: the initial request and its single retry.
+  REQUIRE(provider->rejections() == 1);
+  REQUIRE(provider->issued() == 2);
+  const auto posts = endpoint.posts();
+  REQUIRE(posts.size() == 2);
+  REQUIRE(posts[0].authorization == std::optional<std::string>("Bearer tok-1"));
+  REQUIRE(posts[1].authorization == std::optional<std::string>("Bearer tok-2"));
+  REQUIRE(allCarryModernHeader(posts));
+  REQUIRE(client->activeProtocolMode() == ClientProtocolMode::kStateless);
+  client->stop();
+}
+
+TEST_CASE("stateless client: a token provider error on the probe reaches the caller with the provider's type, once", "[client][stateless][auth][AU0-N-075]")
+{
+  const ScriptedHttpEndpoint endpoint([](const std::string &, std::size_t) -> std::uint16_t { return kStatusOk; });
+  const auto provider = std::make_shared<CountingTokenProvider>(/*refuse=*/true);
+  const auto client = connectToEndpoint(endpoint, provider);
+
+  const auto refused = captureError<ProviderRefusal>([&client]() -> void { client->start(); });
+  REQUIRE(refused.has_value());
+  REQUIRE(refused->reason() == "invalid_token_exchange_response");
+  // The provider ran once; nothing was sent and the client did not fall back.
+  REQUIRE(provider->calls() == 1);
+  REQUIRE(endpoint.posts().empty());
+  REQUIRE(client->activeProtocolMode() == ClientProtocolMode::kStateless);
+
+  // The next request asks the provider exactly once more and gets the same typed error.
+  const auto again = captureError<ProviderRefusal>([&client]() -> void { static_cast<void>(client->discover()); });
+  REQUIRE(again.has_value());
+  REQUIRE(provider->calls() == 2);
+  REQUIRE(endpoint.posts().empty());
+  client->stop();
+}
+
+TEST_CASE("stateless client: an authorization failure on a modern request reaches the caller typed", "[client][stateless][auth][AU0-N-076]")
+{
+  const ScriptedHttpEndpoint endpoint([](const std::string &method, std::size_t) -> std::uint16_t { return method == "server/discover" ? kStatusOk : kStatusForbidden; });
+  const auto client = connectToEndpoint(endpoint);
+  client->start();
+  REQUIRE(client->activeProtocolMode() == ClientProtocolMode::kStateless);
+
+  const auto typed = captureError<http::HttpStatusError>([&client]() -> void { static_cast<void>(client->listTools()); });
+  REQUIRE(typed.has_value());
+  REQUIRE(typed->statusCode() == kStatusForbidden);
+
+  const auto untyped = captureError<http::HttpStatusError>([&client]() -> void { static_cast<void>(client->sendRequest("tools/list", mcp::jsonrpc::JsonValue::object()).get()); });
+  REQUIRE(untyped.has_value());
+  REQUIRE(untyped->statusCode() == kStatusForbidden);
+
+  REQUIRE(client->activeProtocolMode() == ClientProtocolMode::kStateless);
+  const auto posts = endpoint.posts();
+  REQUIRE(posts.size() == 3);
+  REQUIRE(allCarryModernHeader(posts));
+  client->stop();
+}
+
+TEST_CASE("stateless client: after an authorization failure at start the next request probes again", "[client][stateless][auth][AU0-P-070]")
+{
+  const ScriptedHttpEndpoint endpoint([](const std::string &method, std::size_t attempt) -> std::uint16_t
+                                      { return method == "server/discover" && attempt == 1 ? kStatusForbidden : kStatusOk; });
+  const auto client = connectToEndpoint(endpoint);
+  REQUIRE(captureError<http::HttpStatusError>([&client]() -> void { client->start(); }).has_value());
+
+  const auto tools = client->listTools();
+  REQUIRE(tools.tools.empty());
+  REQUIRE(client->activeProtocolMode() == ClientProtocolMode::kStateless);
+
+  const auto posts = endpoint.posts();
+  REQUIRE(posts.size() == 3);
+  REQUIRE(posts[0].method == "server/discover");
+  REQUIRE(posts[1].method == "server/discover");
+  REQUIRE(posts[2].method == "tools/list");
+  REQUIRE(allCarryModernHeader(posts));
+  client->stop();
+}
+
+TEST_CASE("stateless client: a 404 on the probe still selects legacy mode and the failure keeps its detail", "[client][stateless][auth][AU0-P-071]")
+{
+  const ScriptedHttpEndpoint endpoint([](const std::string &, std::size_t) -> std::uint16_t { return kStatusNotFound; });
+  const auto provider = std::make_shared<CountingTokenProvider>();
+  const auto client = connectToEndpoint(endpoint, provider);
+
+  REQUIRE_NOTHROW(client->start());
+  REQUIRE(client->activeProtocolMode() == ClientProtocolMode::kLegacy);
+  REQUIRE(provider->issued() == 1);
+  REQUIRE(endpoint.posts().size() == 1);
+  REQUIRE(endpoint.posts().front().authorization == std::optional<std::string>("Bearer tok-1"));
+
+  // An explicit discover against the legacy peer names the HTTP status
+  // (error.data of the send failure) in its message.
+  REQUIRE_THROWS_WITH(client->discover(), Catch::Matchers::ContainsSubstring("HTTP status 404"));
+  client->stop();
 }

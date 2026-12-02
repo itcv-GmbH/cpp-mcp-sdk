@@ -9,6 +9,7 @@
 #include <mcp/transport/http/http_route.hpp>
 #include <mcp/transport/http/http_server_options.hpp>
 #include <mcp/transport/http/http_server_runtime.hpp>
+#include <mcp/transport/http/http_status_error.hpp>
 #include <mcp/transport/http/protocol_version_header_state.hpp>
 #include <mcp/transport/http/request_header_validation.hpp>
 #include <mcp/transport/http/request_kind.hpp>

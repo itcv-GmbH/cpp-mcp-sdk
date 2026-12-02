@@ -563,6 +563,26 @@
       "lane": "L1",
       "test": "mcp_sdk_test_ext_framework_server",
       "case": "Resources: unregistering an unlisted resource sends no list_changed"
+    },
+    {
+      "id": "F1-P-023",
+      "polarity": "positive",
+      "rows": [
+        "F1-02"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_framework_client",
+      "case": "F1-02: declarations made with declareExtension survive a later setInitializeConfiguration"
+    },
+    {
+      "id": "F1-N-023",
+      "polarity": "negative",
+      "rows": [
+        "F1-02"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_framework_client",
+      "case": "F1-02: a withdrawn declaration stays absent across setInitializeConfiguration"
     }
   ]
 }

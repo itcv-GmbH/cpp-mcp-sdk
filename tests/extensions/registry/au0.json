@@ -837,6 +837,66 @@
       "lane": "L1",
       "test": "mcp_sdk_test_auth_oauth_client_token_provider",
       "case": "Private results cached under one access token are never served under another"
+    },
+    {
+      "id": "AU0-N-073",
+      "polarity": "negative",
+      "rows": [
+        "AU0-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_client_stateless",
+      "case": "stateless client: a 403 on the start-up probe reaches the caller and never selects legacy mode"
+    },
+    {
+      "id": "AU0-N-074",
+      "polarity": "negative",
+      "rows": [
+        "AU0-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_client_stateless",
+      "case": "stateless client: a persistent 401 on the probe gets one re-acquisition and one retry, then reaches the caller"
+    },
+    {
+      "id": "AU0-N-075",
+      "polarity": "negative",
+      "rows": [
+        "AU0-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_client_stateless",
+      "case": "stateless client: a token provider error on the probe reaches the caller with the provider's type, once"
+    },
+    {
+      "id": "AU0-N-076",
+      "polarity": "negative",
+      "rows": [
+        "AU0-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_client_stateless",
+      "case": "stateless client: an authorization failure on a modern request reaches the caller typed"
+    },
+    {
+      "id": "AU0-P-070",
+      "polarity": "positive",
+      "rows": [
+        "AU0-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_client_stateless",
+      "case": "stateless client: after an authorization failure at start the next request probes again"
+    },
+    {
+      "id": "AU0-P-071",
+      "polarity": "positive",
+      "rows": [
+        "AU0-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_client_stateless",
+      "case": "stateless client: a 404 on the probe still selects legacy mode and the failure keeps its detail"
     }
   ]
 }
