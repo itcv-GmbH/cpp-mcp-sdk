@@ -1515,18 +1515,36 @@ TEST_CASE("TSK-18: a tasks/update that applies nothing notifies no subscriber", 
 {
   const auto store = std::make_shared<ObservedTaskStore>();
   const auto server = tsk_test::makeServer(store);
-  tsk_test::registerTool(*server, "greet", greetTool());
+  // The tool asks for input only after the subscription is open, so the
+  // input_required notification is observed before the update under test.
+  const auto gate = std::make_shared<tsk_test::Gate>();
+  tsk_test::registerTool(*server,
+                         "greet",
+                         [gate](const ToolCallContext &) -> CallToolResult
+                         {
+                           return CallToolResult::runAsTask(
+                             [gate](ToolTaskContext &task) -> CallToolResult
+                             {
+                               gate->wait();
+                               mcp::mrtr::InputRequests requests;
+                               requests.emplace("name", tsk_test::nameElicitation());
+                               const auto answers = task.requestInput(std::move(requests));
+                               return CallToolResult::text(answers.has_value() ? "answered" : "no input");
+                             });
+                         });
   const std::string taskId = taskIdOf(tsk_test::callTool(*server, 1, "greet", JsonValue::object(), true, std::string("alice"), tsk_test::elicitationCapabilities()));
-  REQUIRE(store->waitForStatus(taskId, TaskStatus::kInputRequired));
   const auto sink = std::make_shared<RecordingSink>();
   REQUIRE_FALSE(openTaskSubscription(*server, 60, {taskId}, std::string("alice"), sink).first.has_value());
+  gate->open();
+  REQUIRE(sink->waitForTaskStatus("input_required"));
+  const std::vector<std::string> beforeGhost = sink->taskStatuses();
 
   // Keys that are not outstanding change nothing, so nothing is pushed (the
   // fan-out of an update runs before its acknowledgment returns).
   JsonValue ghost = JsonValue::object();
   ghost["ghost"] = tsk_test::acceptedName("Nobody");
   REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(updateTask(*server, taskId, ghost, std::string("alice"))));
-  REQUIRE(sink->taskStatuses().empty());
+  REQUIRE(sink->taskStatuses() == beforeGhost);
 
   // Control: an answer that applies is pushed, through to completion.
   JsonValue answer = JsonValue::object();
