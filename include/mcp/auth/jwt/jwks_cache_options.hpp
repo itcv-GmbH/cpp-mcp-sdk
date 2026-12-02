@@ -22,7 +22,8 @@ inline constexpr std::chrono::seconds kDefaultJwksMinimumFetchInterval {30};
 struct JwksCacheOptions
 {
   /// The authorization server's "jwks_uri" (RFC 8414 section 2). HTTPS is required unless
-  /// `securityPolicy.requireHttps` is cleared, which is meant for loopback test fixtures only.
+  /// `securityPolicy.allowLoopbackHttp` is set for a loopback host or
+  /// `securityPolicy.requireHttps` is cleared; both are meant for local test fixtures only.
   std::string jwksUri;
 
   /// Transport for the GET. Empty uses the SDK's discovery fetcher: HTTPS with certificate

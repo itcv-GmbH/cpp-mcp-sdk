@@ -1,0 +1,105 @@
+{
+  "package": "EMA",
+  "scenarios": [
+    {
+      "id": "EMA-P-800",
+      "polarity": "positive",
+      "rows": [
+        "EMA-01"
+      ],
+      "lane": "L3",
+      "test": "mcp_sdk_integration_reference_v2_ext_auth_cpp_client_enterprise"
+    },
+    {
+      "id": "EMA-P-801",
+      "polarity": "positive",
+      "rows": [
+        "EMA-02"
+      ],
+      "lane": "L3",
+      "test": "mcp_sdk_integration_reference_v2_ext_auth_cpp_client_enterprise"
+    },
+    {
+      "id": "EMA-N-800",
+      "polarity": "negative",
+      "rows": [
+        "EMA-02"
+      ],
+      "lane": "L3",
+      "test": "mcp_sdk_integration_reference_v2_ext_auth_cpp_client_enterprise"
+    },
+    {
+      "id": "EMA-P-802",
+      "polarity": "positive",
+      "rows": [
+        "EMA-03"
+      ],
+      "lane": "L3",
+      "test": "mcp_sdk_integration_reference_v2_ext_auth_cpp_client_enterprise"
+    },
+    {
+      "id": "EMA-N-801",
+      "polarity": "negative",
+      "rows": [
+        "EMA-03"
+      ],
+      "lane": "L3",
+      "test": "mcp_sdk_integration_reference_v2_ext_auth_cpp_client_enterprise"
+    },
+    {
+      "id": "EMA-P-803",
+      "polarity": "positive",
+      "rows": [
+        "EMA-05"
+      ],
+      "lane": "L3",
+      "test": "mcp_sdk_integration_reference_v2_ext_auth_cpp_client_enterprise"
+    },
+    {
+      "id": "EMA-P-804",
+      "polarity": "positive",
+      "rows": [
+        "EMA-06"
+      ],
+      "lane": "L3",
+      "test": "mcp_sdk_integration_reference_v2_ext_auth_cpp_client_enterprise"
+    },
+    {
+      "id": "EMA-P-805",
+      "polarity": "positive",
+      "rows": [
+        "EMA-06"
+      ],
+      "lane": "L3",
+      "test": "mcp_sdk_integration_reference_v2_ext_auth_python_identity_assertion"
+    },
+    {
+      "id": "EMA-P-806",
+      "polarity": "positive",
+      "rows": [
+        "EMA-07"
+      ],
+      "lane": "L3",
+      "test": "mcp_sdk_integration_reference_v2_ext_auth_cpp_client_enterprise"
+    },
+    {
+      "id": "EMA-P-807",
+      "polarity": "positive",
+      "rows": [
+        "EMA-03"
+      ],
+      "lane": "L3",
+      "test": "mcp_sdk_integration_reference_v2_ext_auth_python_identity_assertion"
+    },
+    {
+      "id": "EMA-N-802",
+      "polarity": "negative",
+      "rows": [
+        "EMA-02",
+        "EMA-07"
+      ],
+      "lane": "L3",
+      "test": "mcp_sdk_integration_reference_v2_ext_auth_cpp_client_auth_failure_reporting"
+    }
+  ]
+}

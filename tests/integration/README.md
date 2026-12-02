@@ -5,7 +5,7 @@ This directory contains end-to-end integration tests that exercise interoperabil
 ## Pinned Reference SDK Versions
 
 - Handshake-era lane: `mcp==1.30.0`, `httpx==0.28.1` from `reference_python_requirements.txt`
-- Stateless lane: `mcp==2.2.0`, `httpx2==2.12.0` from `reference_python_requirements_v2.txt`
+- Stateless lane: `mcp==2.2.0`, `httpx2==2.12.0` from `reference_python_requirements_v2.txt`, plus `PyJWT==2.15.1` and `cryptography==51.0.0` (already dependencies of `mcp`, pinned for the extension auth fixtures)
 
 The separate virtual environments keep the legacy compatibility suite unchanged while the v2 lane exercises protocol revision `2026-07-28`.
 
@@ -123,6 +123,37 @@ an unrelated stateless request (suspected defect D2, see
 ```
 cmake -S . -B build/ci ... -DMCP_SDK_INTEGRATION_TESTS=ON -DMCP_SDK_TS_INTEROP_TESTS=ON -DMCP_SDK_CONFORMANCE_TESTS=ON
 ctest --test-dir build/ci -L "conformance_official|interop_ts" --output-on-failure --timeout 300
+```
+
+### L3 extension interop (`mcp==2.2.0`)
+
+`mcp_sdk_integration_reference_v2_ext_*` (label `integration_reference_ext`)
+run the extension framework, MCP Apps, the auth extensions and the JWT verifier
+against the Python reference SDK in both directions; scenarios are registered in
+`tests/extensions/registry/*_l3.json` and mapped in the Extensions section of
+`COVERAGE.md`.
+
+- `scripts/ext_framework_interop.py`, `scripts/ext_apps_interop.py`: the C++
+  fixtures `cpp_server_extensions_fixture.cpp` / `cpp_client_extensions_fixture.cpp`
+  against the Python `Client` (`advertise`) and
+  `fixtures/reference_python_extensions_server_v2.py` (`Extension`, `Apps`).
+- `scripts/ext_auth_interop.py`: runs the test-owned authorization server and
+  IdP from `python/oauth_test_server.py` in-process; the C++ resource server
+  (`cpp_resource_server_jwt_fixture.cpp`, HTTPS with a throwaway CA, built-in
+  `AccessTokenVerifier`) faces the Python providers, and the C++ providers
+  (`cpp_client_oauth_fixture.cpp`) face
+  `fixtures/reference_python_resource_server_v2.py`.
+- Children are drained, bounded and stopped on every exit path by
+  `python/ext_interop.py` (servers on ephemeral ports where the URL need not be
+  known in advance; SIGTERM from a CTest timeout stops them too).
+
+Known gaps run under the separate, non-gating label `reference_gap` (not
+matched by `-L integration`); each names the side at fault in its failure and
+in `COVERAGE.md` (`### Known Gaps`):
+
+```
+ctest --test-dir build/ci -L integration_reference_ext --output-on-failure --timeout 300
+ctest --test-dir build/ci -L reference_gap --output-on-failure --timeout 300   # needs the v2 venv from the run above
 ```
 
 ## Manual Testing

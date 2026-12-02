@@ -20,6 +20,7 @@
 #include "mcp/auth/jwt/key_resolution_status.hpp"
 #include "mcp/auth/jwt/key_set.hpp"
 #include "mcp/detail/ascii.hpp"
+#include "mcp/detail/url.hpp"
 
 // NOLINTBEGIN(llvm-prefer-static-over-anonymous-namespace)
 
@@ -45,8 +46,11 @@ auto validateOptions(const JwksCacheOptions &options) -> void
     throw std::invalid_argument("JWKS cache requires a jwks_uri without surrounding whitespace");
   }
 
-  // RFC 8414 section 2: jwks_uri is an https URL. Plain HTTP only when the policy allows it.
-  const bool allowedScheme = hasScheme(uri, kHttpsScheme) || (hasScheme(uri, kHttpScheme) && !options.securityPolicy.requireHttps);
+  // RFC 8414 section 2: jwks_uri is an https URL. Plain HTTP only when the policy allows it:
+  // requireHttps cleared, or allowLoopbackHttp for a loopback host (as the fetch itself does).
+  const auto parsed = mcp::detail::parseAbsoluteUrl(uri);
+  const bool loopbackHttp = options.securityPolicy.allowLoopbackHttp && hasScheme(uri, kHttpScheme) && parsed.has_value() && mcp::detail::isLoopbackHost(parsed->host);
+  const bool allowedScheme = hasScheme(uri, kHttpsScheme) || (hasScheme(uri, kHttpScheme) && !options.securityPolicy.requireHttps) || loopbackHttp;
   if (!allowedScheme)
   {
     throw std::invalid_argument("JWKS cache requires an https jwks_uri");
