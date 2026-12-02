@@ -396,7 +396,8 @@ auto mimeTypeFor(std::string_view fileName) -> std::string
   std::string extension(fileName.substr(dot + 1));
   std::transform(
     extension.begin(), extension.end(), extension.begin(), [](char character) -> char { return static_cast<char>(std::tolower(static_cast<unsigned char>(character))); });
-  const auto *const match = std::find_if(kByExtension.begin(), kByExtension.end(), [&extension](const auto &entry) -> bool { return entry.first == extension; });
+  // NOLINTNEXTLINE(readability-qualified-auto): the iterator is a pointer only on some standard libraries.
+  const auto match = std::find_if(kByExtension.begin(), kByExtension.end(), [&extension](const auto &entry) -> bool { return entry.first == extension; });
   return match == kByExtension.end() ? std::string("application/octet-stream") : std::string(match->second);
 }
 
