@@ -28,10 +28,11 @@
 # checks, full ctest suite (Release + Debug), the auth-off feature-matrix
 # variant, the per-mode coverage gate (Linux; GNU/lcov backend), and the
 # package consumer contract via `conan create` (test_package links
-# mcp::mcp_sdk against the exact boost/jsoncons/openssl pins). GitLab is the
-# gating host for the interop and conformance lanes (L3 Python reference
-# SDKs, L4 TypeScript SDK, L5 official conformance suite); see the lane
-# section below.
+# mcp::mcp_sdk against the exact boost/jsoncons/openssl pins). GitLab also
+# runs the sanitizer lanes (AddressSanitizer with UBSan, ThreadSanitizer) and
+# is the gating host for the interop and conformance lanes (L3 Python
+# reference SDKs, L4 TypeScript SDK, L5 official conformance suite); see the
+# lane section below.
 #
 # CONAN_HOME is isolated per job inside the project dir: the Conan cache is
 # not concurrency-safe, and the macOS/Windows runners are shared across
@@ -201,6 +202,54 @@ coverage:linux:gcc:
     expire_in: 1 week
     paths:
       - build/ci/coverage-report/
+
+# ---------------------------------------------------------------------------
+# Sanitizer lanes: the full ctest suite, instrumented through
+# MCP_SDK_SANITIZER (cmake/Sanitizers.cmake). Dependencies are not
+# instrumented. The Hetzner VMs run with vm.mmap_rnd_bits=32, under which
+# ThreadSanitizer cannot map its shadow memory (36 of 40 starts failed in a
+# probe on 2026-12-03), so that lane runs its tests with address-space
+# randomisation switched off. Three compile jobs instead of four: an
+# AddressSanitizer compile of the largest sources needs about 40 % more
+# memory than a plain one (1.17 GB against 0.85 GB for src/client/client.cpp).
+# ---------------------------------------------------------------------------
+
+.linux-sanitize:
+  extends: .linux-gcc-base
+  stage: build
+  timeout: 90m
+  script:
+    - conan profile detect --force
+    - >-
+      conan install . --output-folder=build/dev -o "&:with_tests=True"
+      -s compiler=gcc -s compiler.version=14 -s arch=x86_64 -s build_type=Release
+      --build=missing
+    - >-
+      cmake --fresh -S . -B build/ci
+      -DCMAKE_TOOLCHAIN_FILE=build/dev/conan_generators/conan_toolchain.cmake
+      -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+      -DMCP_SDK_SANITIZER="$SANITIZER"
+    - cmake --build build/ci --parallel 3
+    - >-
+      $TEST_WRAPPER ctest --test-dir build/ci -C Release --output-on-failure --no-tests=error --parallel 2
+      --output-junit "$CI_PROJECT_DIR/build/ci/junit-sanitize-$SANITIZER.xml"
+  artifacts:
+    when: always
+    expire_in: 1 week
+    reports:
+      junit: build/ci/junit-sanitize-*.xml
+
+sanitize:linux:address:
+  extends: .linux-sanitize
+  variables:
+    SANITIZER: address
+    TEST_WRAPPER: ""
+
+sanitize:linux:thread:
+  extends: .linux-sanitize
+  variables:
+    SANITIZER: thread
+    TEST_WRAPPER: "setarch x86_64 -R"
 
 # ---------------------------------------------------------------------------
 # Interop and conformance lanes (plan section 7: L3, L4, L5). Each lane is a

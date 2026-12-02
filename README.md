@@ -304,6 +304,7 @@ ctest --test-dir build/ci -C Release -L interop_ts --output-on-failure
 | `MCP_SDK_INTEGRATION_TESTS` | OFF | Build integration tests |
 | `MCP_SDK_CONFORMANCE_TESTS` | OFF | Build the official MCP conformance suite lane (needs Node.js and npm) |
 | `MCP_SDK_TS_INTEROP_TESTS` | OFF | Build interop tests against the TypeScript MCP SDK (needs Node.js and npm) |
+| `MCP_SDK_SANITIZER` | (none) | `address` builds with AddressSanitizer and UndefinedBehaviorSanitizer, `thread` with ThreadSanitizer (GCC and Clang) |
 
 Skills hashes skill files with OpenSSL, so `MCP_SDK_ENABLE_SKILLS=ON` requires
 `MCP_SDK_ENABLE_TLS=ON` and `MCP_SDK_ENABLE_AUTH=ON`. Turning TLS or auth off while
@@ -316,6 +317,17 @@ Skill files travel whole in one message, and a skill may hold 16 MiB. The SDK's 
 the server also in `SkillCatalogOptions::maxMessageSizeBytes`, to at least
 `mcp::ext::skills::kRequiredMaxMessageSizeBytes` (24 MiB); see
 [docs/extensions.md](docs/extensions.md#skills).
+
+Sanitizer builds instrument the library, tests and examples, for example
+`-DMCP_SDK_SANITIZER=address`, and run with the usual `ctest` command. Two toolchain limits apply
+on Linux:
+
+- GCC before 13.4 and 14.3 (Ubuntu 24.04 ships 13.3 and 14.2) never releases the frames that
+  AddressSanitizer uses for use-after-return detection, which slows instrumented code down by orders
+  of magnitude. The build leaves that one detection out on those compilers.
+- ThreadSanitizer cannot start under high-entropy address-space randomisation (for example
+  `vm.mmap_rnd_bits=32`, the default on Ubuntu 24.04 hosts). Run the tests as
+  `setarch "$(uname -m)" -R ctest ...`.
 
 ## Compliance
 

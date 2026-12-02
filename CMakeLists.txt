@@ -32,6 +32,9 @@ include(cmake/Options.cmake)
 # Code coverage instrumentation (MCP_SDK_COVERAGE, default OFF)
 include(cmake/Coverage.cmake)
 
+# Sanitizer instrumentation (MCP_SDK_SANITIZER, default none)
+include(cmake/Sanitizers.cmake)
+
 # Set default build type if not specified (single-config generators)
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE "Release" CACHE STRING "Build type" FORCE)
