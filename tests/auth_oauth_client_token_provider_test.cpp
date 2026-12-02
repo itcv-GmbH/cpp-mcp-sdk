@@ -1,6 +1,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -13,7 +14,10 @@
 
 #include <catch2/catch_test_macros.hpp>
 #include <mcp/auth/all.hpp>
+#include <mcp/client/client.hpp>
+#include <mcp/client/client_protocol_mode.hpp>
 #include <mcp/jsonrpc/all.hpp>
+#include <mcp/sdk/version.hpp>
 #include <mcp/transport/all.hpp>
 
 // NOLINTBEGIN(llvm-prefer-static-over-anonymous-namespace, readability-function-cognitive-complexity, cppcoreguidelines-avoid-magic-numbers,
@@ -121,6 +125,8 @@ public:
     inner_->handleUnauthorized(rejection);
   }
 
+  [[nodiscard]] auto authorizationContext() const -> std::optional<std::string> override { return inner_->authorizationContext(); }
+
   [[nodiscard]] auto rejections() const -> std::vector<auth::AccessTokenRejection>
   {
     const std::scoped_lock lock(mutex_);
@@ -161,6 +167,142 @@ auto ping() -> mcp::jsonrpc::Message
 auto bearer(std::string_view token) -> std::optional<std::string>
 {
   return "Bearer " + std::string(token);
+}
+
+/// Provider that never has a token, for checking that nothing else is sent in its place.
+class TokenlessProvider final : public auth::AccessTokenProvider
+{
+public:
+  [[nodiscard]] auto accessToken() -> std::optional<std::string> override { return std::nullopt; }
+
+  auto handleUnauthorized(const auth::AccessTokenRejection & /*rejection*/) -> void override {}
+
+  [[nodiscard]] auto authorizationContext() const -> std::optional<std::string> override { return std::nullopt; }
+};
+
+/// The SDK's HTTP server on 127.0.0.1 in front of a scripted 2026-07-28 MCP endpoint. It
+/// records the Authorization header of every request by JSON-RPC method and answers
+/// tools/list with a private result that may be cached for a minute.
+class LoopbackMcpServer
+{
+public:
+  LoopbackMcpServer()
+  {
+    streamable_->setRequestHandler(
+      [](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Request &request) -> http::StreamableRequestResult
+      {
+        mcp::jsonrpc::JsonValue result = mcp::jsonrpc::JsonValue::object();
+        result["resultType"] = "complete";
+        if (request.method == "server/discover")
+        {
+          result["supportedVersions"] = mcp::jsonrpc::JsonValue::array();
+          result["supportedVersions"].push_back(std::string(mcp::sdk::kProtocolVersion20260728));
+          result["capabilities"] = mcp::jsonrpc::JsonValue::object();
+          result["capabilities"]["tools"] = mcp::jsonrpc::JsonValue::object();
+        }
+        else if (request.method == "tools/list")
+        {
+          result["tools"] = mcp::jsonrpc::JsonValue::array();
+          result["ttlMs"] = std::int64_t {60000};
+          result["cacheScope"] = "private";
+        }
+
+        mcp::jsonrpc::SuccessResponse response;
+        response.id = request.id;
+        response.result = std::move(result);
+        http::StreamableRequestResult handled;
+        handled.response = mcp::jsonrpc::Response {std::move(response)};
+        return handled;
+      });
+
+    http::HttpServerOptions options;
+    options.endpoint.path = "/mcp";
+    options.endpoint.bindAddress = "127.0.0.1";
+    options.endpoint.bindLocalhostOnly = true;
+    options.endpoint.port = 0;
+    runtime_ = std::make_unique<http::HttpServerRuntime>(options);
+    runtime_->setRequestHandler(
+      [state = state_, streamable = streamable_](const http::ServerRequest &request) -> http::ServerResponse
+      {
+        std::string method = "-";
+        try
+        {
+          const mcp::jsonrpc::JsonValue message = mcp::jsonrpc::JsonValue::parse(request.body);
+          if (message.is_object() && message.contains("method"))
+          {
+            method = message["method"].as<std::string>();
+          }
+        }
+        catch (const std::exception &)
+        {
+          // Not a JSON-RPC body (GET): recorded as "-".
+        }
+
+        {
+          const std::scoped_lock lock(state->mutex);
+          state->authorizations[method].push_back(http::getHeader(request.headers, http::kHeaderAuthorization));
+        }
+        return streamable->handleRequest(request);
+      });
+    runtime_->start();
+  }
+
+  LoopbackMcpServer(const LoopbackMcpServer &) = delete;
+  LoopbackMcpServer(LoopbackMcpServer &&) = delete;
+  auto operator=(const LoopbackMcpServer &) -> LoopbackMcpServer & = delete;
+  auto operator=(LoopbackMcpServer &&) -> LoopbackMcpServer & = delete;
+  ~LoopbackMcpServer() { runtime_->stop(); }
+
+  [[nodiscard]] auto url() const -> std::string { return "http://127.0.0.1:" + std::to_string(runtime_->localPort()) + "/mcp"; }
+
+  /// Authorization header of each request for `method`, in arrival order.
+  [[nodiscard]] auto authorizations(const std::string &method) const -> std::vector<std::optional<std::string>>
+  {
+    const std::scoped_lock lock(state_->mutex);
+    const auto found = state_->authorizations.find(method);
+    return found == state_->authorizations.end() ? std::vector<std::optional<std::string>> {} : found->second;
+  }
+
+  /// Every Authorization header received, whatever the method.
+  [[nodiscard]] auto allAuthorizations() const -> std::vector<std::optional<std::string>>
+  {
+    const std::scoped_lock lock(state_->mutex);
+    std::vector<std::optional<std::string>> all;
+    for (const auto &entry : state_->authorizations)
+    {
+      all.insert(all.end(), entry.second.begin(), entry.second.end());
+    }
+
+    return all;
+  }
+
+private:
+  struct State
+  {
+    std::mutex mutex;
+    std::map<std::string, std::vector<std::optional<std::string>>> authorizations;
+  };
+
+  std::shared_ptr<State> state_ = std::make_shared<State>();
+  std::shared_ptr<http::StreamableHttpServer> streamable_ = std::make_shared<http::StreamableHttpServer>();
+  std::unique_ptr<http::HttpServerRuntime> runtime_;
+};
+
+/// A stateless Client connected through Client::connectHttp(HttpClientOptions), so requests
+/// travel through HttpClientRuntime over a real socket.
+auto connectThroughRuntime(const LoopbackMcpServer &server, std::shared_ptr<auth::AccessTokenProvider> provider, std::optional<std::string> bearerToken = std::nullopt)
+  -> std::shared_ptr<mcp::client::Client>
+{
+  auto client = mcp::client::Client::create();
+  client->setProtocolMode(mcp::client::ClientProtocolMode::kStateless);
+  http::HttpClientOptions options;
+  options.endpointUrl = server.url();
+  options.enableGetListen = false;
+  options.accessTokenProvider = std::move(provider);
+  options.bearerToken = std::move(bearerToken);
+  client->connectHttp(options);
+  client->start();
+  return client;
 }
 
 }  // namespace
@@ -463,6 +605,83 @@ TEST_CASE("Token endpoint errors surface as typed errors and nothing is sent", "
   }
 
   REQUIRE(resourceServer.requests->empty());
+}
+
+TEST_CASE("Client::connectHttp sends the provider token through the HTTP client runtime", "[auth][oauth][token_provider][AU0-P-068]")
+{
+  const LoopbackMcpServer server;
+  const FakeClock clock;
+  const FakeAuthorizationServer authorizationServer(kIssuerA);
+  const auto client = connectThroughRuntime(server, makeProvider(authorizationServer, clock));
+
+  static_cast<void>(client->listTools());
+  client->stop();
+
+  REQUIRE(server.authorizations("tools/list") == std::vector<std::optional<std::string>> {bearer("as-a-tok-1")});
+  const std::vector<std::optional<std::string>> all = server.allAuthorizations();
+  REQUIRE_FALSE(all.empty());
+  for (const std::optional<std::string> &authorization : all)
+  {
+    REQUIRE(authorization == bearer("as-a-tok-1"));
+  }
+  REQUIRE(*authorizationServer.acquisitions == 1);
+}
+
+TEST_CASE("A static bearer token never travels next to a provider that has no token", "[auth][oauth][token_provider][AU0-N-071]")
+{
+  const LoopbackMcpServer server;
+  const auto client = connectThroughRuntime(server, std::make_shared<TokenlessProvider>(), std::string("static-secret-token"));
+
+  static_cast<void>(client->listTools());
+  client->stop();
+
+  const std::vector<std::optional<std::string>> all = server.allAuthorizations();
+  REQUIRE_FALSE(all.empty());
+  for (const std::optional<std::string> &authorization : all)
+  {
+    REQUIRE_FALSE(authorization.has_value());
+  }
+}
+
+TEST_CASE("Private results are served from the cache while the access token stays the same", "[auth][oauth][token_provider][AU0-P-069]")
+{
+  const LoopbackMcpServer server;
+  const FakeClock clock;
+  const FakeAuthorizationServer authorizationServer(kIssuerA);
+  const auto client = connectThroughRuntime(server, makeProvider(authorizationServer, clock));
+
+  static_cast<void>(client->listTools());
+  static_cast<void>(client->listTools());
+  clock.advance(std::chrono::seconds(60));
+  static_cast<void>(client->listTools());
+  client->stop();
+
+  REQUIRE(server.authorizations("tools/list") == std::vector<std::optional<std::string>> {bearer("as-a-tok-1")});
+}
+
+TEST_CASE("Private results cached under one access token are never served under another", "[auth][oauth][token_provider][AU0-N-072]")
+{
+  const LoopbackMcpServer server;
+  const FakeClock clock;
+  const FakeAuthorizationServer serverA(kIssuerA);
+  const FakeAuthorizationServer serverB(kIssuerB);
+  const auto provider = makeProvider(serverA, clock);
+  const auto client = connectThroughRuntime(server, provider);
+
+  static_cast<void>(client->listTools());
+
+  // Another authorization server: the result fetched with AS A's token is not reused.
+  provider->rebind(serverB.issuer, serverB.acquirer());
+  static_cast<void>(client->listTools());
+  static_cast<void>(client->listTools());
+
+  // The token is due for renewal: its successor is another authorization context.
+  clock.advance(std::chrono::seconds(3590));
+  static_cast<void>(client->listTools());
+  client->stop();
+
+  const std::vector<std::optional<std::string>> expected = {bearer("as-a-tok-1"), bearer("as-b-tok-1"), bearer("as-b-tok-2")};
+  REQUIRE(server.authorizations("tools/list") == expected);
 }
 
 // NOLINTEND(llvm-prefer-static-over-anonymous-namespace, readability-function-cognitive-complexity, cppcoreguidelines-avoid-magic-numbers,

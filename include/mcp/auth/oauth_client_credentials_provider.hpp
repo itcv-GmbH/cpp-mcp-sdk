@@ -31,8 +31,9 @@ class MCP_SDK_EXPORT OAuthClientCredentialsProvider final : public AccessTokenPr
 public:
   /// Validates `options` before any network traffic. Throws OAuthClientError when the
   /// endpoint is not an http(s) URL (the extension serves HTTP transports only), when plain
-  /// http is not permitted by the discovery policy, when the client id is missing, or when
-  /// neither a client secret nor an assertion signer is configured.
+  /// http is not permitted by the discovery policy, when the client id is missing, when
+  /// neither a client secret nor an assertion signer is configured, or when a client secret
+  /// has no `client.issuer` and bindCredentialsOnFirstDiscovery is not set.
   explicit OAuthClientCredentialsProvider(OAuthResourceAuthorizationOptions options);
   OAuthClientCredentialsProvider(const OAuthClientCredentialsProvider &) = delete;
   auto operator=(const OAuthClientCredentialsProvider &) -> OAuthClientCredentialsProvider & = delete;
@@ -44,6 +45,9 @@ public:
   /// Runs discovery for the challenge; throws AuthorizationDiscoveryError when it fails or
   /// names an authorization server other than the one the credentials belong to.
   auto handleUnauthorized(const AccessTokenRejection &rejection) -> void override;
+  /// Context of the cached token (issuer and token generation); std::nullopt before the first
+  /// challenge.
+  [[nodiscard]] auto authorizationContext() const -> std::optional<std::string> override;
 
   [[nodiscard]] auto mcpEndpointUrl() const -> std::string;
   /// Issuer the credentials are bound to; empty before the first discovery of an unpinned client.

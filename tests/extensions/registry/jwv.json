@@ -322,6 +322,16 @@
     {"id": "JWV-P-700", "polarity": "positive", "rows": ["JWV-04"], "lane": "L1", "test": "mcp_sdk_test_auth_oauth_client_jwt_ported_jwtcpp", "case": "jwt-cpp TokenTest.VerifyTokenRS256"},
     {"id": "JWV-P-701", "polarity": "positive", "rows": ["JWV-04"], "lane": "L1", "test": "mcp_sdk_test_auth_oauth_client_jwt_ported_jwtcpp", "case": "jwt-cpp TokenTest.VerifyTokenES256"},
     {"id": "JWV-P-702", "polarity": "positive", "rows": ["JWV-06"], "lane": "L1", "test": "mcp_sdk_test_auth_oauth_client_jwt_ported_jwtcpp", "case": "jwt-cpp JwksTest.MultiKeysParse"},
-    {"id": "JWV-P-703", "polarity": "positive", "rows": ["JWV-09"], "lane": "L1", "test": "mcp_sdk_test_auth_oauth_client_jwt_ported_jwtcpp", "case": "jwt-cpp JwksTest.Missingx5c"}
+    {"id": "JWV-P-703", "polarity": "positive", "rows": ["JWV-09"], "lane": "L1", "test": "mcp_sdk_test_auth_oauth_client_jwt_ported_jwtcpp", "case": "jwt-cpp JwksTest.Missingx5c"},
+    {"id": "JWV-N-316", "polarity": "negative", "rows": ["JWV-09"], "lane": "L1", "test": "mcp_sdk_test_auth_oauth_client_jwt_jwks", "case": "JWV refuses a plain-HTTP jwks_uri on any host but loopback, whatever requireHttps says"},
+    {"id": "JWV-P-310", "polarity": "positive", "rows": ["JWV-09"], "lane": "L1", "test": "mcp_sdk_test_auth_oauth_client_jwt_jwks", "case": "JWV retrieves a JWKS over plain HTTP from a loopback host with the loopback opt-in"},
+    {"id": "JWV-N-317", "polarity": "negative", "rows": ["JWV-09"], "lane": "L1", "test": "mcp_sdk_test_auth_oauth_client_jwt_jwks", "case": "JWV waits for an in-flight retrieval at most the fetch timeout, then applies the outage rule"},
+    {"id": "JWV-N-318", "polarity": "negative", "rows": ["JWV-09"], "lane": "L1", "test": "mcp_sdk_test_auth_oauth_client_jwt_jwks", "case": "JWV recovers when the clock throws while a retrieval completes"},
+    {"id": "JWV-N-319", "polarity": "negative", "rows": ["JWV-09"], "lane": "L1", "test": "mcp_sdk_test_auth_oauth_client_jwt_jwks", "case": "JWV's built-in fetcher gives up on a JWKS endpoint that accepts and never answers"},
+    {"id": "JWV-N-320", "polarity": "negative", "rows": ["JWV-09"], "lane": "L1", "test": "mcp_sdk_test_auth_oauth_client_jwt_jwks", "case": "JWV stops reading a JWKS response whose announced size exceeds the limit"},
+    {"id": "JWV-P-311", "polarity": "positive", "rows": ["JWV-09", "JWV-12"], "lane": "L1", "test": "mcp_sdk_test_auth_oauth_client_jwt_jwks", "case": "JWV with a refresh executor answers a stale set whose key is cached at once and refreshes it in the background"},
+    {"id": "JWV-P-312", "polarity": "positive", "rows": ["JWV-09"], "lane": "L1", "test": "mcp_sdk_test_auth_oauth_client_jwt_jwks", "case": "JWV applies the outage rule while a retrieval is stalled past the fetch timeout, and recovers when it ends"},
+    {"id": "JWV-P-405", "polarity": "positive", "rows": ["JWV-12"], "lane": "L1", "test": "mcp_sdk_test_auth_oauth_client_jwt_server", "case": "JWV answers a request whose key is cached while the refresh executor's refresh stalls"},
+    {"id": "JWV-N-405", "polarity": "negative", "rows": ["JWV-12"], "lane": "L1", "test": "mcp_sdk_test_auth_oauth_client_jwt_server", "case": "JWV with a refresh executor never fetches keys on the request or verification threads"}
   ]
 }

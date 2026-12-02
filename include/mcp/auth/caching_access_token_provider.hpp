@@ -1,6 +1,7 @@
 #pragma once
 
 #include <chrono>
+#include <cstdint>
 #include <functional>
 #include <mutex>
 #include <optional>
@@ -27,6 +28,9 @@ public:
 
   [[nodiscard]] auto accessToken() -> std::optional<std::string> override;
   auto handleUnauthorized(const AccessTokenRejection &rejection) -> void override;
+  /// "<provider>:<token generation>:<issuer>". The generation advances whenever the cached
+  /// token is dropped (401, rebind) or due for renewal, so each token has its own key.
+  [[nodiscard]] auto authorizationContext() const -> std::optional<std::string> override;
 
   /// Switches to another authorization server: the cached token is discarded so it can never
   /// be sent again, and later tokens must come from `issuer`.
@@ -35,8 +39,13 @@ public:
   [[nodiscard]] auto issuer() const -> std::string;
 
 private:
+  /// Forgets the cached token; the caller holds mutex_.
+  auto dropToken() -> void;
+
   mutable std::mutex mutex_;
   CachingAccessTokenProviderOptions options_;
+  std::uint64_t instance_ = 0;
+  std::uint64_t epoch_ = 0;
   std::optional<std::string> token_;
   std::optional<std::chrono::system_clock::time_point> refreshAt_;
 };

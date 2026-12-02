@@ -8,6 +8,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <fstream>
@@ -462,10 +463,12 @@ public:
   struct State
   {
     std::mutex mutex;
+    std::condition_variable gate;
     std::string document;
     std::uint16_t status = 200;
     std::vector<mcp::auth::DiscoveryHeader> headers;
     bool down = false;
+    bool held = false;
     std::chrono::milliseconds delay {0};
     std::vector<std::string> urls;
     std::vector<std::thread::id> threads;
@@ -495,7 +498,8 @@ public:
         std::this_thread::sleep_for(delay);
       }
 
-      const std::scoped_lock lock(state->mutex);
+      std::unique_lock<std::mutex> lock(state->mutex);
+      state->gate.wait(lock, [&state]() -> bool { return !state->held; });
       if (state->down)
       {
         throw mcp::auth::AuthorizationDiscoveryError(mcp::auth::AuthorizationDiscoveryErrorCode::kNetworkFailure, "JWKS endpoint unreachable");
@@ -537,6 +541,39 @@ public:
     state_->delay = delay;
   }
 
+  /// Fetches block after being counted until release(): a peer that stalls.
+  auto hold() -> void
+  {
+    const std::scoped_lock lock(state_->mutex);
+    state_->held = true;
+  }
+
+  auto release() -> void
+  {
+    {
+      const std::scoped_lock lock(state_->mutex);
+      state_->held = false;
+    }
+    state_->gate.notify_all();
+  }
+
+  /// Waits (at most five seconds) until `count` fetches have started.
+  [[nodiscard]] auto awaitFetches(std::size_t count) const -> bool
+  {
+    const auto giveUp = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (fetchCount() < count)
+    {
+      if (std::chrono::steady_clock::now() > giveUp)
+      {
+        return false;
+      }
+
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+
+    return true;
+  }
+
   [[nodiscard]] auto fetchCount() const -> std::size_t
   {
     const std::scoped_lock lock(state_->mutex);
@@ -557,6 +594,87 @@ public:
 
 private:
   std::shared_ptr<State> state_;
+};
+
+/// Releases a held endpoint when the scope ends, so threads blocked in a fetch can finish
+/// before anything they use is destroyed.
+class EndpointRelease
+{
+public:
+  explicit EndpointRelease(FakeJwksEndpoint &endpoint)
+    : endpoint_(endpoint)
+  {
+  }
+
+  EndpointRelease(const EndpointRelease &) = delete;
+  EndpointRelease(EndpointRelease &&) = delete;
+  auto operator=(const EndpointRelease &) -> EndpointRelease & = delete;
+  auto operator=(EndpointRelease &&) -> EndpointRelease & = delete;
+  ~EndpointRelease() { endpoint_.release(); }
+
+private:
+  FakeJwksEndpoint &endpoint_;
+};
+
+/// Executor that runs every task on a thread of its own and records which threads ran tasks.
+/// join() (and the destructor) wait for every task started so far.
+class ThreadExecutor
+{
+public:
+  ThreadExecutor() = default;
+  ThreadExecutor(const ThreadExecutor &) = delete;
+  ThreadExecutor(ThreadExecutor &&) = delete;
+  auto operator=(const ThreadExecutor &) -> ThreadExecutor & = delete;
+  auto operator=(ThreadExecutor &&) -> ThreadExecutor & = delete;
+  ~ThreadExecutor() { join(); }
+
+  [[nodiscard]] auto function() const -> std::function<void(std::function<void()>)>
+  {
+    const std::shared_ptr<State> state = state_;
+    return [state](std::function<void()> task) -> void
+    {
+      const std::scoped_lock lock(state->mutex);
+      state->workers.emplace_back(
+        [state, work = std::move(task)]() -> void
+        {
+          {
+            const std::scoped_lock recordLock(state->mutex);
+            state->threadIds.push_back(std::this_thread::get_id());
+          }
+          work();
+        });
+    };
+  }
+
+  auto join() -> void
+  {
+    std::vector<std::thread> workers;
+    {
+      const std::scoped_lock lock(state_->mutex);
+      workers.swap(state_->workers);
+    }
+
+    for (std::thread &worker : workers)
+    {
+      worker.join();
+    }
+  }
+
+  [[nodiscard]] auto threadIds() const -> std::vector<std::thread::id>
+  {
+    const std::scoped_lock lock(state_->mutex);
+    return state_->threadIds;
+  }
+
+private:
+  struct State
+  {
+    std::mutex mutex;
+    std::vector<std::thread> workers;
+    std::vector<std::thread::id> threadIds;
+  };
+
+  std::shared_ptr<State> state_ = std::make_shared<State>();
 };
 
 /// Public address for the discovery policy's private-address check; no DNS is queried.

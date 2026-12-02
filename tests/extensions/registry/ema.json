@@ -216,6 +216,16 @@
       "lane": "L1",
       "test": "mcp_sdk_test_auth_oauth_client_enterprise",
       "case": "EMA-01/03/06: over real loopback HTTP a public IdP client and a Basic resource client complete the flow"
+    },
+    {
+      "id": "EMA-N-021",
+      "polarity": "negative",
+      "rows": [
+        "EMA-03"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_enterprise",
+      "case": "EMA-03: a resource client secret without a pinned issuer is refused before the IdP or any server sees anything"
     }
   ]
 }

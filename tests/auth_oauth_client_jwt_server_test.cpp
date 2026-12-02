@@ -2,9 +2,11 @@
 // challenge), JWV-08 (invalid_token challenge, fail closed) and JWV-12 (verification and key
 // retrieval on the verification executor, not the I/O thread) of plan section 6.8.
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -182,6 +184,46 @@ auto recordingExecutor(const std::shared_ptr<ExecutorLog> &log) -> std::function
   };
 }
 
+/// Runs `operation` on its own thread and waits at most five seconds. True when it finished;
+/// a thread still blocked is left behind so the failure is reported instead of hanging.
+auto finishesWithinFiveSeconds(std::function<void()> operation) -> bool
+{
+  auto done = std::make_shared<std::promise<void>>();
+  std::future<void> finished = done->get_future();
+  std::thread worker(
+    [done, work = std::move(operation)]() -> void
+    {
+      work();
+      done->set_value();
+    });
+
+  if (finished.wait_for(std::chrono::seconds(5)) != std::future_status::ready)
+  {
+    worker.detach();
+    return false;
+  }
+
+  worker.join();
+  return true;
+}
+
+/// True when no element of `fetchThreads` is in `forbidden`.
+auto noneOf(const std::vector<std::thread::id> &fetchThreads, const std::vector<std::thread::id> &forbidden) -> bool
+{
+  for (const std::thread::id fetchThread : fetchThreads)
+  {
+    for (const std::thread::id other : forbidden)
+    {
+      if (fetchThread == other)
+      {
+        return false;
+      }
+    }
+  }
+
+  return true;
+}
+
 }  // namespace
 
 // ------------------------------------------------------------------------------ positive
@@ -253,6 +295,7 @@ TEST_CASE("JWV refusals produce a 401 invalid_token challenge with resource_meta
 
 TEST_CASE("JWV verification and a slow JWKS fetch run on the verification executor", "[jwv][JWV-P-404][JWV-12]")
 {
+  // Without a refresh executor the retrieval runs inline, on the verification worker.
   VerifierFixture fixture;
   fixture.endpoint.setDelay(std::chrono::milliseconds(250));
   fixture.build();
@@ -266,6 +309,37 @@ TEST_CASE("JWV verification and a slow JWKS fetch run on the verification execut
   REQUIRE(response.statusCode == 200);
   REQUIRE(executorLog->workers.size() == 1U);
   REQUIRE(fixture.endpoint.threads() == std::vector<std::thread::id> {executorLog->workers.front()});
+}
+
+TEST_CASE("JWV answers a request whose key is cached while the refresh executor's refresh stalls", "[jwv][JWV-P-405][JWV-12]")
+{
+  ThreadExecutor refresher;
+  VerifierFixture fixture;
+  fixture.cacheOptions.refreshExecutor = refresher.function();
+  fixture.build();
+  const EndpointRelease release(fixture.endpoint);
+  auto executorLog = std::make_shared<ExecutorLog>();
+  mcp::auth::OAuthServerAuthorizationOptions authorization = authorizationOptions(fixture.verifier);
+  authorization.tokenVerificationExecutor = recordingExecutor(executorLog);
+  auto log = std::make_shared<HandlerLog>();
+  const std::shared_ptr<mcp_http::StreamableHttpServer> server = serverWith(std::move(authorization), log);
+  REQUIRE(server->handleRequest(bearerRequest(rsaToken(), 40)).statusCode == 200);
+
+  // An inline refresh would hold this request on the stalled endpoint.
+  fixture.endpoint.hold();
+  fixture.clocks.advance(std::chrono::seconds(600));
+  auto status = std::make_shared<std::atomic<int>>(0);
+  const std::string tokenText = rsaToken();
+  REQUIRE(finishesWithinFiveSeconds([server, status, tokenText]() -> void { status->store(server->handleRequest(bearerRequest(tokenText, 41)).statusCode); }));
+  REQUIRE(status->load() == 200);
+  REQUIRE(fixture.endpoint.awaitFetches(2U));
+
+  fixture.endpoint.release();
+  refresher.join();
+  REQUIRE(log->calls() == 2U);
+  REQUIRE(fixture.endpoint.threads() == refresher.threadIds());
+  REQUIRE(noneOf(fixture.endpoint.threads(), executorLog->workers));
+  REQUIRE(noneOf(fixture.endpoint.threads(), {std::this_thread::get_id()}));
 }
 
 // ------------------------------------------------------------------------------ negative
@@ -372,6 +446,33 @@ TEST_CASE("JWV never verifies or fetches keys on the request thread when an exec
       REQUIRE(fetchThread != caller);
     }
   }
+}
+
+TEST_CASE("JWV with a refresh executor never fetches keys on the request or verification threads", "[jwv][JWV-N-405][JWV-12]")
+{
+  ThreadExecutor refresher;
+  VerifierFixture fixture;
+  fixture.cacheOptions.refreshExecutor = refresher.function();
+  fixture.build();
+  auto executorLog = std::make_shared<ExecutorLog>();
+  mcp::auth::OAuthServerAuthorizationOptions authorization = authorizationOptions(fixture.verifier);
+  authorization.tokenVerificationExecutor = recordingExecutor(executorLog);
+  auto log = std::make_shared<HandlerLog>();
+  auto server = serverWith(std::move(authorization), log);
+
+  // The initial retrieval, a refetch for a rotated key, and a refresh of a stale set.
+  REQUIRE(server->handleRequest(bearerRequest(rsaToken(), 50)).statusCode == 200);
+  fixture.endpoint.serve(jwks({rsaKey().publicJwk(std::string(kRsaKeyId)), secondRsaKey().publicJwk("rsa-2")}));
+  fixture.clocks.advance(std::chrono::seconds(31));
+  REQUIRE(server->handleRequest(bearerRequest(token(header(secondRsaKey(), "rsa-2"), claims(), secondRsaKey()), 51)).statusCode == 200);
+  fixture.clocks.advance(std::chrono::seconds(600));
+  REQUIRE(server->handleRequest(bearerRequest(rsaToken(), 52)).statusCode == 200);
+  refresher.join();
+
+  REQUIRE(fixture.endpoint.fetchCount() == 3U);
+  REQUIRE(fixture.endpoint.threads() == refresher.threadIds());
+  REQUIRE(noneOf(fixture.endpoint.threads(), executorLog->workers));
+  REQUIRE(noneOf(fixture.endpoint.threads(), executorLog->callers));
 }
 
 // NOLINTEND(llvm-prefer-static-over-anonymous-namespace, readability-function-cognitive-complexity, cppcoreguidelines-avoid-magic-numbers,

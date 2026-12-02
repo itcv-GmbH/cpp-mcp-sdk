@@ -34,6 +34,8 @@
 #include "mcp/auth/jose/jws_signer.hpp"
 #include "mcp/auth/jose/pem_jws_signer.hpp"
 #include "mcp/auth/jose/verified_jws.hpp"
+#include "mcp/auth/jwt/strict_json.hpp"
+#include "mcp/auth/jwt/strict_json_status.hpp"
 #include "mcp/jsonrpc/types.hpp"
 
 // NOLINTBEGIN(llvm-prefer-static-over-anonymous-namespace, cppcoreguidelines-pro-type-reinterpret-cast, cppcoreguidelines-avoid-magic-numbers,
@@ -840,6 +842,13 @@ auto verifyJwsSignature(JwsAlgorithm algorithm, const JwsPublicKey &key, std::st
 auto verifyJwsCompact(std::string_view token, const JwsPublicKey &key, const std::vector<JwsAlgorithm> &allowedAlgorithms, std::size_t maxLength) -> VerifiedJws
 {
   JwsCompactParts parts = parseJwsCompact(token, maxLength);
+
+  // RFC 7515 section 4: duplicate Header Parameter names are refused, and jsoncons would keep
+  // the first silently (and accept comments), so the strict scan decides before it parses.
+  if (jwt::scanStrictJsonObject(parts.header) != jwt::StrictJsonStatus::kValid)
+  {
+    throw JoseError(JoseErrorCode::kMalformed, "JWS protected header must be one JSON object with unique member names");
+  }
 
   jsonrpc::JsonValue header;
   try

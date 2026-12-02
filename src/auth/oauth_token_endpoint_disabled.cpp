@@ -92,6 +92,11 @@ auto CachingAccessTokenProvider::handleUnauthorized(const AccessTokenRejection &
   throwAuthDisabled();
 }
 
+auto CachingAccessTokenProvider::authorizationContext() const -> std::optional<std::string>
+{
+  throwAuthDisabled();
+}
+
 auto CachingAccessTokenProvider::rebind(std::string /*issuer*/, std::function<OAuthTokenResult()> /*acquireToken*/) -> void
 {
   throwAuthDisabled();

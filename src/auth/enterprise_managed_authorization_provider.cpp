@@ -364,6 +364,11 @@ auto EnterpriseManagedAuthorizationProvider::handleUnauthorized(const AccessToke
   impl_->session.handleUnauthorized(rejection);
 }
 
+auto EnterpriseManagedAuthorizationProvider::authorizationContext() const -> std::optional<std::string>
+{
+  return impl_->session.authorizationContext();
+}
+
 auto EnterpriseManagedAuthorizationProvider::mcpEndpointUrl() const -> std::string
 {
   return impl_->session.options().mcpEndpointUrl;

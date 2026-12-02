@@ -197,6 +197,9 @@ auto loopbackResourceAuthorization(const Invocation &invocation) -> mcp::auth::O
   // The suite serves every endpoint on http://localhost.
   options.discoverySecurityPolicy.allowLoopbackHttp = true;
   options.tokenEndpointSecurityPolicy.allowLoopbackHttp = true;
+  // The harness names its authorization server only in the protected resource metadata, so a
+  // client secret binds to the first server discovery finds.
+  options.bindCredentialsOnFirstDiscovery = true;
   return options;
 }
 

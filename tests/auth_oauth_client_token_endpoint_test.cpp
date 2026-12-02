@@ -313,6 +313,7 @@ TEST_CASE("Client authentication method is chosen from metadata with client_secr
   REQUIRE(auth::selectClientAuthenticationMethod(metadata, both) == auth::ClientAuthenticationMethod::kClientSecretBasic);
 
   metadata.tokenEndpointAuthMethodsSupported = std::vector<std::string> {"client_secret_basic", "private_key_jwt"};
+  metadata.tokenEndpointAuthSigningAlgValuesSupported = std::vector<std::string> {"ES256"};
   REQUIRE(auth::selectClientAuthenticationMethod(metadata, both) == auth::ClientAuthenticationMethod::kPrivateKeyJwt);
   REQUIRE(auth::selectClientAuthenticationMethod(metadata, makeSecretClient()) == auth::ClientAuthenticationMethod::kClientSecretBasic);
 
@@ -554,6 +555,37 @@ TEST_CASE("Grant parameters that collide with SDK-owned names are refused", "[au
     requireOAuthError([&]() { static_cast<void>(auth::requestToken(request, recorder.executor())); }, auth::OAuthClientErrorCode::kInvalidInput);
   }
 
+  REQUIRE(recorder.requests->empty());
+}
+
+TEST_CASE("A signer whose algorithm is not advertised falls back to client_secret_basic", "[auth][oauth][token_endpoint][AU0-P-067]")
+{
+  RecordingExecutor recorder;
+  auth::OAuthClientAuthentication both = makeJwtClient();
+  both.clientSecret = std::string(kClientSecret);
+  auth::OAuthTokenRequest request = makeTokenRequest(both);
+  request.authorizationServerMetadata.tokenEndpointAuthMethodsSupported = std::vector<std::string> {"private_key_jwt", "client_secret_basic"};
+  request.authorizationServerMetadata.tokenEndpointAuthSigningAlgValuesSupported = std::vector<std::string> {"RS256"};
+
+  REQUIRE(auth::selectClientAuthenticationMethod(request.authorizationServerMetadata, both) == auth::ClientAuthenticationMethod::kClientSecretBasic);
+  static_cast<void>(auth::requestToken(request, recorder.executor()));
+
+  REQUIRE(recorder.requests->size() == 1U);
+  const auth::OAuthTokenHttpRequest &sent = recorder.requests->front();
+  REQUIRE(headerValue(sent.headers, "Authorization") == std::optional<std::string>("Basic czZCaGRSa3F0Mzo3RmpmcDBaQnIxS3REUmJuZlZkbUl3"));
+  REQUIRE(sent.body.find("client_assertion") == std::string::npos);
+}
+
+TEST_CASE("private_key_jwt is not selected when the signer's algorithm is not advertised", "[auth][oauth][token_endpoint][AU0-N-070]")
+{
+  RecordingExecutor recorder;
+  auth::OAuthTokenRequest request = makeTokenRequest(makeJwtClient());
+  request.authorizationServerMetadata.tokenEndpointAuthMethodsSupported = std::vector<std::string> {"private_key_jwt"};
+  request.authorizationServerMetadata.tokenEndpointAuthSigningAlgValuesSupported = std::vector<std::string> {"RS256"};
+
+  requireOAuthError([&]() { static_cast<void>(auth::selectClientAuthenticationMethod(request.authorizationServerMetadata, request.client)); },
+                    auth::OAuthClientErrorCode::kMetadataValidation);
+  requireOAuthError([&]() { static_cast<void>(auth::requestToken(request, recorder.executor())); }, auth::OAuthClientErrorCode::kMetadataValidation);
   REQUIRE(recorder.requests->empty());
 }
 

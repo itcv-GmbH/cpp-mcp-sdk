@@ -218,6 +218,15 @@ auto unsignedToken(std::string_view headerJson) -> std::string
   return jose::encodeBase64Url(headerJson) + "." + std::string(kRfc7515PayloadSegment) + "." + jose::encodeBase64Url(std::string(64, '\x01'));
 }
 
+/// A compact JWS over `headerJson` exactly as written (duplicates, comments and all), signed
+/// with the RFC 7515 A.3 key, so only the header text decides whether it is accepted.
+auto handSignedEs256(std::string_view headerJson) -> std::string
+{
+  const jose::PemJwsSigner signer(kRfc7515A3PrivateKeyPem);
+  const std::string signingInput = jose::encodeBase64Url(headerJson) + "." + jose::encodeBase64Url(R"({"sub":"client"})");
+  return signingInput + "." + jose::encodeBase64Url(signer.sign(signingInput));
+}
+
 }  // namespace
 
 TEST_CASE("RFC 7515 A.2 RS256 example verifies with its public key", "[auth][jose][AU0-P-001]")
@@ -513,6 +522,36 @@ TEST_CASE("Signature verification against a different key fails and errors carry
                                                jose::JoseErrorCode::kInvalidSignature);
   REQUIRE(message.find(std::string(kRfc7515PayloadSegment.substr(0, 16))) == std::string::npos);
   REQUIRE(message.find("DtEhU3lj") == std::string::npos);
+}
+
+TEST_CASE("A JWS header that repeats a member name is refused, whichever value comes first", "[auth][jose][AU0-N-068]")
+{
+  const std::vector<jose::JwsAlgorithm> both = {jose::JwsAlgorithm::kEs256, jose::JwsAlgorithm::kRs256};
+  for (const std::string_view headerJson :
+       {std::string_view(R"({"alg":"ES256","alg":"RS256"})"), std::string_view(R"({"alg":"RS256","alg":"ES256"})"), std::string_view(R"({"alg":"ES256","\u0061lg":"ES256"})")})
+  {
+    CAPTURE(headerJson);
+    const std::string token = handSignedEs256(headerJson);
+    requireJoseError([&]() { static_cast<void>(jose::verifyJwsCompact(token, rfc7515A3Key(), both)); }, jose::JoseErrorCode::kMalformed);
+  }
+}
+
+TEST_CASE("A JWS header with a JSON comment is refused", "[auth][jose][AU0-N-069]")
+{
+  for (const std::string_view headerJson : {std::string_view(R"({"alg":"ES256"/* note */})"), std::string_view("{\"alg\":\"ES256\"// note\n}")})
+  {
+    CAPTURE(headerJson);
+    const std::string token = handSignedEs256(headerJson);
+    requireJoseError([&]() { static_cast<void>(jose::verifyJwsCompact(token, rfc7515A3Key(), {jose::JwsAlgorithm::kEs256})); }, jose::JoseErrorCode::kMalformed);
+  }
+}
+
+TEST_CASE("A hand-signed JWS with a plain header still verifies", "[auth][jose][AU0-P-066]")
+{
+  const jose::VerifiedJws verified = jose::verifyJwsCompact(handSignedEs256(R"({"alg":"ES256","kid":"k-1"})"), rfc7515A3Key(), {jose::JwsAlgorithm::kEs256});
+  REQUIRE(verified.algorithm == jose::JwsAlgorithm::kEs256);
+  REQUIRE(verified.header["kid"].as<std::string>() == "k-1");
+  REQUIRE(verified.payload == R"({"sub":"client"})");
 }
 
 // NOLINTEND(llvm-prefer-static-over-anonymous-namespace, readability-function-cognitive-complexity, cppcoreguidelines-avoid-magic-numbers,

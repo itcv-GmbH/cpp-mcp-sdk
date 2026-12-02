@@ -744,6 +744,99 @@
       "lane": "L1",
       "test": "mcp_sdk_test_auth_oauth_client_token_provider",
       "case": "Token endpoint errors surface as typed errors and nothing is sent"
+    },
+    {
+      "id": "AU0-N-068",
+      "polarity": "negative",
+      "rows": [
+        "AU0-03"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_jose",
+      "case": "A JWS header that repeats a member name is refused, whichever value comes first"
+    },
+    {
+      "id": "AU0-N-069",
+      "polarity": "negative",
+      "rows": [
+        "AU0-03"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_jose",
+      "case": "A JWS header with a JSON comment is refused"
+    },
+    {
+      "id": "AU0-P-066",
+      "polarity": "positive",
+      "rows": [
+        "AU0-03"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_jose",
+      "case": "A hand-signed JWS with a plain header still verifies"
+    },
+    {
+      "id": "AU0-P-067",
+      "polarity": "positive",
+      "rows": [
+        "AU0-02"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_token_endpoint",
+      "case": "A signer whose algorithm is not advertised falls back to client_secret_basic"
+    },
+    {
+      "id": "AU0-N-070",
+      "polarity": "negative",
+      "rows": [
+        "AU0-02",
+        "AU0-04"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_token_endpoint",
+      "case": "private_key_jwt is not selected when the signer's algorithm is not advertised"
+    },
+    {
+      "id": "AU0-P-068",
+      "polarity": "positive",
+      "rows": [
+        "AU0-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_token_provider",
+      "case": "Client::connectHttp sends the provider token through the HTTP client runtime"
+    },
+    {
+      "id": "AU0-N-071",
+      "polarity": "negative",
+      "rows": [
+        "AU0-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_token_provider",
+      "case": "A static bearer token never travels next to a provider that has no token"
+    },
+    {
+      "id": "AU0-P-069",
+      "polarity": "positive",
+      "rows": [
+        "AU0-07",
+        "AU0-09"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_token_provider",
+      "case": "Private results are served from the cache while the access token stays the same"
+    },
+    {
+      "id": "AU0-N-072",
+      "polarity": "negative",
+      "rows": [
+        "AU0-07",
+        "AU0-09"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_token_provider",
+      "case": "Private results cached under one access token are never served under another"
     }
   ]
 }

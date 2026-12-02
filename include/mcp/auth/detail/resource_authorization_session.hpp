@@ -44,9 +44,10 @@ public:
   /// Performs one token acquisition. `options` has its defaults resolved.
   using Grant = std::function<OAuthTokenResult(const GrantTarget &target, const OAuthResourceAuthorizationOptions &options)>;
 
-  /// Validates `options` without network traffic (HTTP(S) endpoint, client id) and resolves
-  /// the default token executor. `flowName` starts every error message. Throws
-  /// OAuthClientError.
+  /// Validates `options` without network traffic (HTTP(S) endpoint, client id, an issuer for a
+  /// client secret unless bindCredentialsOnFirstDiscovery is set), turns the loopback-HTTP
+  /// opt-ins off unless the endpoint is a loopback host, and resolves the default token
+  /// executor. `flowName` starts every error message. Throws OAuthClientError.
   ResourceAuthorizationSession(OAuthResourceAuthorizationOptions options, std::string flowName, Grant grant);
 
   /// std::nullopt until the first challenge was handled; then the cached token, acquiring a
@@ -56,6 +57,8 @@ public:
   /// Throws AuthorizationDiscoveryError when discovery fails, including when the resource
   /// names another authorization server than the one the credentials belong to.
   auto handleUnauthorized(const AccessTokenRejection &rejection) -> void;
+  /// The token cache's authorization context; std::nullopt before the first challenge.
+  [[nodiscard]] auto authorizationContext() const -> std::optional<std::string>;
 
   /// Options with defaults resolved (tokenHttpExecutor is never empty).
   [[nodiscard]] auto options() const noexcept -> const OAuthResourceAuthorizationOptions &;

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -15,13 +16,29 @@
 namespace mcp::transport::http
 {
 
+inline constexpr std::chrono::milliseconds kDefaultHttpClientConnectTimeout {30000};
+
 struct HttpClientOptions
 {
   std::string endpointUrl;
+  /// Static bearer token. Ignored when accessTokenProvider is set.
   std::optional<std::string> bearerToken;
-  /// See StreamableHttpClientOptions::accessTokenProvider. Use instead of `bearerToken`, not
-  /// together with it.
+  /// See StreamableHttpClientOptions::accessTokenProvider. When set, `bearerToken` is never
+  /// sent.
   std::shared_ptr<auth::AccessTokenProvider> accessTokenProvider;
+  /// Deadline for opening a connection: the TCP connect and, for https, the TLS handshake
+  /// (name resolution is bounded by the system resolver). Zero disables it.
+  std::chrono::milliseconds connectTimeout = kDefaultHttpClientConnectTimeout;
+  /// Deadline for one whole exchange of HttpClientRuntime::execute: connecting, sending the
+  /// request and reading a response that is read whole. A response handed over as a live
+  /// stream (ServerRequest::streamResponse) is bounded only while connecting. Zero, the
+  /// default, waits as long as the server takes, which MCP requests need (a long tool call,
+  /// a GET listen stream); short exchanges such as token and metadata requests set it.
+  std::chrono::milliseconds requestTimeout {0};
+  /// Largest response body read whole, in bytes: a longer body, or a longer announced
+  /// Content-Length, fails the request while it is read. Zero keeps the transport default
+  /// (8 MiB).
+  std::uint64_t maxResponseBodyBytes = 0;
   http::ClientTlsConfiguration tls;
   security::RuntimeLimits limits;
   std::shared_ptr<http::SharedHeaderState> headerState = std::make_shared<http::SharedHeaderState>();

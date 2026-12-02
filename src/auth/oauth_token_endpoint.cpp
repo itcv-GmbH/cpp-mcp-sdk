@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -9,6 +10,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -233,6 +235,19 @@ auto isAdvertised(const AuthorizationServerMetadata &metadata, ClientAuthenticat
   return std::find(methods.begin(), methods.end(), clientAuthenticationMethodName(method)) != methods.end();
 }
 
+/// RFC 8414 section 2: private_key_jwt is usable only with an algorithm the server lists in
+/// token_endpoint_auth_signing_alg_values_supported.
+auto signerAlgorithmAdvertised(const AuthorizationServerMetadata &metadata, const OAuthClientAuthentication &client) -> bool
+{
+  if (client.assertionSigner == nullptr || !metadata.tokenEndpointAuthSigningAlgValuesSupported.has_value())
+  {
+    return false;
+  }
+
+  const std::vector<std::string> &algorithms = *metadata.tokenEndpointAuthSigningAlgValuesSupported;
+  return std::find(algorithms.begin(), algorithms.end(), jose::jwsAlgorithmName(client.assertionSigner->algorithm())) != algorithms.end();
+}
+
 /// Characters RFC 6749 section 5.2 allows in "error" and "error_description".
 auto isErrorText(std::string_view text) -> bool
 {
@@ -372,12 +387,13 @@ auto parseExpiresIn(const jsonrpc::JsonValue &value) -> std::chrono::seconds
 auto parseScopeText(std::string_view scopeText) -> OAuthScopeSet
 {
   OAuthScopeSet scopes;
+  std::unordered_set<std::string_view> seen;
   std::size_t begin = 0;
   while (begin < scopeText.size())
   {
     const std::size_t end = std::min(scopeText.find(' ', begin), scopeText.size());
     const std::string_view scope = scopeText.substr(begin, end - begin);
-    if (!scope.empty() && std::find(scopes.values.begin(), scopes.values.end(), scope) == scopes.values.end())
+    if (!scope.empty() && seen.insert(scope).second)
     {
       scopes.values.emplace_back(scope);
     }
@@ -386,6 +402,13 @@ auto parseScopeText(std::string_view scopeText) -> OAuthScopeSet
   }
 
   return scopes;
+}
+
+/// Distinguishes providers in authorization context keys.
+auto nextProviderInstance() -> std::uint64_t
+{
+  static std::atomic<std::uint64_t> instances {0};
+  return instances.fetch_add(1U, std::memory_order_relaxed) + 1U;
 }
 
 auto parseSuccess(const jsonrpc::JsonValue &object, std::string_view issuer) -> OAuthTokenSuccess
@@ -465,7 +488,8 @@ auto selectClientAuthenticationMethod(const AuthorizationServerMetadata &metadat
 
   for (const ClientAuthenticationMethod method : kPreferenceOrder)
   {
-    if (hasCredentialFor(method, client) && isAdvertised(metadata, method))
+    const bool usable = method != ClientAuthenticationMethod::kPrivateKeyJwt || signerAlgorithmAdvertised(metadata, client);
+    if (usable && hasCredentialFor(method, client) && isAdvertised(metadata, method))
     {
       return method;
     }
@@ -681,6 +705,7 @@ auto requestToken(const OAuthTokenRequest &request, const OAuthHttpRequestExecut
 
 CachingAccessTokenProvider::CachingAccessTokenProvider(CachingAccessTokenProviderOptions options)
   : options_(std::move(options))
+  , instance_(nextProviderInstance())
 {
   if (options_.issuer.empty() || !options_.acquireToken)
   {
@@ -702,8 +727,7 @@ auto CachingAccessTokenProvider::accessToken() -> std::optional<std::string>
     return token_;
   }
 
-  token_.reset();
-  refreshAt_.reset();
+  dropToken();
 
   OAuthTokenResult result = options_.acquireToken();
   if (const auto *error = std::get_if<OAuthTokenErrorResponse>(&result); error != nullptr)
@@ -744,9 +768,17 @@ auto CachingAccessTokenProvider::handleUnauthorized(const AccessTokenRejection &
   // Only the rejected token is dropped; a token another thread already renewed stays.
   if (token_.has_value() && rejection.rejectedToken == token_)
   {
-    token_.reset();
-    refreshAt_.reset();
+    dropToken();
   }
+}
+
+auto CachingAccessTokenProvider::authorizationContext() const -> std::optional<std::string>
+{
+  const std::scoped_lock lock(mutex_);
+  // A token due for renewal is replaced by the next request: that request already belongs to
+  // the successor's context.
+  const bool renewalDue = token_.has_value() && refreshAt_.has_value() && currentTime(options_.clock) >= *refreshAt_;
+  return std::to_string(instance_) + ":" + std::to_string(epoch_ + (renewalDue ? 1U : 0U)) + ":" + options_.issuer;
 }
 
 auto CachingAccessTokenProvider::rebind(std::string issuer, std::function<OAuthTokenResult()> acquireToken) -> void
@@ -759,6 +791,19 @@ auto CachingAccessTokenProvider::rebind(std::string issuer, std::function<OAuthT
   const std::scoped_lock lock(mutex_);
   options_.issuer = std::move(issuer);
   options_.acquireToken = std::move(acquireToken);
+  token_.reset();
+  refreshAt_.reset();
+  ++epoch_;
+}
+
+auto CachingAccessTokenProvider::dropToken() -> void
+{
+  if (token_.has_value())
+  {
+    // The next token is another authorization context.
+    ++epoch_;
+  }
+
   token_.reset();
   refreshAt_.reset();
 }

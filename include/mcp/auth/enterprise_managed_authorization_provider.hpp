@@ -34,7 +34,9 @@ class MCP_SDK_EXPORT EnterpriseManagedAuthorizationProvider final : public Acces
 public:
   /// Validates `options` before any network traffic. Throws OAuthClientError when the MCP
   /// endpoint is not an http(s) URL, a client id, the IdP issuer or token endpoint, or the
-  /// identity assertion callback is missing, or the IdP client is bound to another issuer.
+  /// identity assertion callback is missing, the IdP client is bound to another issuer, or a
+  /// resource-side client secret has no `client.issuer` and bindCredentialsOnFirstDiscovery
+  /// is not set.
   explicit EnterpriseManagedAuthorizationProvider(EnterpriseManagedAuthorizationOptions options);
   EnterpriseManagedAuthorizationProvider(const EnterpriseManagedAuthorizationProvider &) = delete;
   auto operator=(const EnterpriseManagedAuthorizationProvider &) -> EnterpriseManagedAuthorizationProvider & = delete;
@@ -45,6 +47,9 @@ public:
   /// Throws EnterpriseAuthorizationError for failures of the exchange or the jwt-bearer grant.
   [[nodiscard]] auto accessToken() -> std::optional<std::string> override;
   auto handleUnauthorized(const AccessTokenRejection &rejection) -> void override;
+  /// Context of the cached access token (issuer and token generation); std::nullopt before the
+  /// first challenge.
+  [[nodiscard]] auto authorizationContext() const -> std::optional<std::string> override;
 
   [[nodiscard]] auto mcpEndpointUrl() const -> std::string;
   /// Issuer the resource-side credentials are bound to; empty before the first discovery of an

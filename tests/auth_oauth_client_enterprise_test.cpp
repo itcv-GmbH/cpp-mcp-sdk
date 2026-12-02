@@ -307,6 +307,8 @@ auto makeOptions(const std::shared_ptr<Peers> &peers, const AssertionSource &ass
   resource.discoveryHttpFetcher = discoveryFetcher(peers);
   resource.discoveryDnsResolver = [](std::string_view) -> std::vector<std::string> { return {"93.184.216.34"}; };
   resource.clock = clock.clock();
+  // These scripted peers exercise binding on first discovery; EMA-N-021 covers the default.
+  resource.bindCredentialsOnFirstDiscovery = true;
 
   options.identityProvider.issuer = std::string(kIdpIssuer);
   options.identityProvider.tokenEndpoint = std::string(kIdpTokenEndpoint);
@@ -945,6 +947,24 @@ TEST_CASE("EMA-03: no authorization redirect is ever used and an unauthenticated
   REQUIRE(unauthenticated->asRequests.empty());
 }
 
+TEST_CASE("EMA-03: a resource client secret without a pinned issuer is refused before the IdP or any server sees anything", "[auth][oauth][ema][EMA-N-021]")
+{
+  // A hostile resource names its own authorization server as the ID-JAG audience and secret holder.
+  const auto peers = makePeers();
+  peers->documents[std::string(kPrmPathUrl)] = protectedResourceMetadata(kEndpoint, "https://evil.example.com");
+  peers->documents["https://evil.example.com/.well-known/oauth-authorization-server"] = authorizationServerMetadata("https://evil.example.com", R"(["client_secret_basic"])");
+  auth::EnterpriseManagedAuthorizationOptions options = makeOptions(peers);
+  options.resourceAuthorization.bindCredentialsOnFirstDiscovery = false;
+
+  const auto [code, message] = captureOAuthError([&peers, &options]() -> void { static_cast<void>(makeTransport(peers, options)->send(ping())); });
+
+  REQUIRE(code == auth::OAuthClientErrorCode::kInvalidInput);
+  requireNoSecrets(message, *peers);
+  REQUIRE(peers->log.empty());
+  REQUIRE(peers->idpRequests.empty());
+  REQUIRE(peers->asRequests.empty());
+}
+
 // ---------------------------------------------------------------------------
 // EMA-04 authorization_grant_profiles_supported is advisory
 // ---------------------------------------------------------------------------
@@ -1216,6 +1236,7 @@ TEST_CASE("EMA-01/03/06: over real loopback HTTP a public IdP client and a Basic
   options.resourceAuthorization.client.clientSecret = std::string(kClientSecret);
   options.resourceAuthorization.discoverySecurityPolicy.allowLoopbackHttp = true;
   options.resourceAuthorization.tokenEndpointSecurityPolicy.allowLoopbackHttp = true;
+  options.resourceAuthorization.bindCredentialsOnFirstDiscovery = true;
   options.identityProvider.issuer = peers.base() + "/idp";
   options.identityProvider.tokenEndpoint = peers.base() + "/idp/token";
   options.identityProvider.tokenEndpointAuthMethodsSupported = std::vector<std::string> {"none"};

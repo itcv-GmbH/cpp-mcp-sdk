@@ -243,6 +243,57 @@
       "lane": "L1",
       "test": "mcp_sdk_test_auth_oauth_client_credentials",
       "case": "OCC-04: the SDK server challenges with resource_metadata and accepts a token issued for its resource"
+    },
+    {
+      "id": "OCC-N-014",
+      "polarity": "negative",
+      "rows": [
+        "OCC-02"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_credentials",
+      "case": "OCC-02: a client secret without a pinned issuer is refused before any traffic, whatever server the resource names"
+    },
+    {
+      "id": "OCC-P-013",
+      "polarity": "positive",
+      "rows": [
+        "OCC-02"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_credentials",
+      "case": "OCC-02: an assertion-signer client binds to the first discovered server without any opt-in"
+    },
+    {
+      "id": "OCC-N-015",
+      "polarity": "negative",
+      "rows": [
+        "OCC-01",
+        "OCC-02"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_credentials",
+      "case": "OCC-02: loopback HTTP opt-ins have no effect unless the MCP endpoint itself is a loopback host"
+    },
+    {
+      "id": "OCC-N-016",
+      "polarity": "negative",
+      "rows": [
+        "OCC-01"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_credentials",
+      "case": "OCC-01: the built-in token executor gives up on a token endpoint that accepts and never answers"
+    },
+    {
+      "id": "OCC-N-017",
+      "polarity": "negative",
+      "rows": [
+        "OCC-02"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_credentials",
+      "case": "OCC-02: the built-in discovery fetcher gives up on a metadata endpoint that accepts and never answers"
     }
   ]
 }

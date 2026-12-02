@@ -1,3 +1,5 @@
+#include <chrono>
+#include <cstdint>
 #include <exception>
 #include <memory>
 #include <mutex>
@@ -35,9 +37,14 @@ namespace mcp::auth::detail
 namespace
 {
 
+/// The token endpoint client refuses responses above 1 MiB; the built-in executor stops
+/// reading there instead of buffering more.
+constexpr std::uint64_t kMaximumTokenResponseBytes = 1048576U;
+
 /// Built-in token endpoint executor: one HTTP/1.1 POST per call over the SDK's HTTP client
-/// runtime (TLS peer verification on). Transport failures become kNetworkFailure.
-auto executeTokenHttpRequest(const OAuthTokenHttpRequest &request) -> OAuthHttpResponse
+/// runtime (TLS peer verification on), bounded by `timeout` from connecting to the last
+/// response byte. Transport failures, the deadline included, become kNetworkFailure.
+auto executeTokenHttpRequest(const OAuthTokenHttpRequest &request, std::chrono::milliseconds timeout) -> OAuthHttpResponse
 {
   if (request.method != "POST")
   {
@@ -59,6 +66,8 @@ auto executeTokenHttpRequest(const OAuthTokenHttpRequest &request) -> OAuthHttpR
     transport::http::HttpClientOptions options;
     options.endpointUrl = request.url;
     options.tls.verifyPeer = true;
+    options.requestTimeout = timeout;
+    options.maxResponseBodyBytes = kMaximumTokenResponseBytes;
     const transport::http::HttpClientRuntime runtime(std::move(options));
     httpResponse = runtime.execute(httpRequest);
   }
@@ -115,8 +124,17 @@ ResourceAuthorizationSession::ResourceAuthorizationSession(OAuthResourceAuthoriz
                            flowName_ + " requires an HTTP transport: mcpEndpointUrl must be an absolute http or https URL (stdio is not supported)");
   }
 
+  if (!mcp::detail::isLoopbackHost(endpoint->host))
+  {
+    // The loopback opt-ins exist for local harnesses that serve everything on loopback. A
+    // remote resource must not use them to reach local ports or to receive the credentials
+    // over plain HTTP.
+    options_.discoverySecurityPolicy.allowLoopbackHttp = false;
+    options_.tokenEndpointSecurityPolicy.allowLoopbackHttp = false;
+  }
+
   const DiscoverySecurityPolicy &policy = options_.discoverySecurityPolicy;
-  if (endpoint->scheme == "http" && policy.requireHttps && !(policy.allowLoopbackHttp && mcp::detail::isLoopbackHost(endpoint->host)))
+  if (endpoint->scheme == "http" && policy.requireHttps && !policy.allowLoopbackHttp)
   {
     throw OAuthClientError(OAuthClientErrorCode::kSecurityPolicyViolation,
                            flowName_ + " requires an https mcpEndpointUrl; plain http is accepted only for a loopback host with allowLoopbackHttp");
@@ -127,14 +145,29 @@ ResourceAuthorizationSession::ResourceAuthorizationSession(OAuthResourceAuthoriz
     throw OAuthClientError(OAuthClientErrorCode::kInvalidInput, flowName_ + " requires the client_id registered with the authorization server");
   }
 
+  const bool hasSecret = options_.client.clientSecret.has_value() && !options_.client.clientSecret->empty();
+  if (hasSecret && options_.client.issuer.empty() && !options_.bindCredentialsOnFirstDiscovery)
+  {
+    // MCP "Authorization Server Binding": a pre-registered secret belongs to one issuer.
+    // Without it the resource server would choose who receives the secret.
+    throw OAuthClientError(OAuthClientErrorCode::kInvalidInput,
+                           flowName_ + " requires client.issuer, the authorization server the client secret is registered with (or bindCredentialsOnFirstDiscovery)");
+  }
+
   if (!grant_)
   {
     throw OAuthClientError(OAuthClientErrorCode::kInvalidInput, flowName_ + " requires a grant");
   }
 
+  if (options_.tokenRequestTimeout <= std::chrono::milliseconds::zero())
+  {
+    throw OAuthClientError(OAuthClientErrorCode::kInvalidInput, flowName_ + " requires a positive tokenRequestTimeout");
+  }
+
   if (!options_.tokenHttpExecutor)
   {
-    options_.tokenHttpExecutor = executeTokenHttpRequest;
+    options_.tokenHttpExecutor = [timeout = options_.tokenRequestTimeout](const OAuthTokenHttpRequest &request) -> OAuthHttpResponse
+    { return executeTokenHttpRequest(request, timeout); };
   }
 }
 
@@ -197,6 +230,22 @@ auto ResourceAuthorizationSession::handleUnauthorized(const AccessTokenRejection
   }
 
   target_ = std::move(target);
+}
+
+auto ResourceAuthorizationSession::authorizationContext() const -> std::optional<std::string>
+{
+  std::shared_ptr<CachingAccessTokenProvider> tokens;
+  {
+    const std::scoped_lock lock(mutex_);
+    tokens = tokens_;
+  }
+
+  if (!tokens)
+  {
+    return std::nullopt;
+  }
+
+  return tokens->authorizationContext();
 }
 
 auto ResourceAuthorizationSession::options() const noexcept -> const OAuthResourceAuthorizationOptions &

@@ -174,6 +174,9 @@ auto makeResourceAuthorization(const Options &options) -> mcp::auth::OAuthResour
   // Test-only: the Python resource server and authorization server listen on plain loopback HTTP.
   resource.discoverySecurityPolicy.allowLoopbackHttp = true;
   resource.tokenEndpointSecurityPolicy.allowLoopbackHttp = true;
+  // Test-only: the test authorization server gets an ephemeral port, so the secret is bound to
+  // the issuer the resource names. Applications pin `client.issuer` instead.
+  resource.bindCredentialsOnFirstDiscovery = true;
   return resource;
 }
 

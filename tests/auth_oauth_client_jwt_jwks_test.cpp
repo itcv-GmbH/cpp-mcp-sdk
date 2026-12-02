@@ -5,6 +5,9 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
+#include <functional>
+#include <future>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -16,6 +19,12 @@
 #include <utility>
 #include <vector>
 
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/ip/address_v4.hpp>
+#include <boost/asio/ip/tcp.hpp>
+#include <boost/asio/read_until.hpp>
+#include <boost/asio/streambuf.hpp>
+#include <boost/asio/write.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <mcp/auth/discovery_header.hpp>
 #include <mcp/auth/jwt/all.hpp>
@@ -117,6 +126,111 @@ auto rotatedToken() -> std::string
 auto requireConstructionRefused(const jwt::JwksCacheOptions &options) -> void
 {
   REQUIRE_THROWS_AS(jwt::JwksCache(options), std::invalid_argument);
+}
+
+/// Runs `operation` on its own thread and waits at most `limit`. True when it finished; a
+/// thread still blocked after `limit` is left behind so the failure is reported, not hung.
+auto finishesWithin(std::function<void()> operation, std::chrono::milliseconds limit) -> bool
+{
+  auto done = std::make_shared<std::promise<void>>();
+  std::future<void> finished = done->get_future();
+  std::thread worker(
+    [done, work = std::move(operation)]() -> void
+    {
+      work();
+      done->set_value();
+    });
+
+  if (finished.wait_for(limit) != std::future_status::ready)
+  {
+    worker.detach();
+    return false;
+  }
+
+  worker.join();
+  return true;
+}
+
+/// Verifies `tokenText` on another thread; std::nullopt when it did not finish within five
+/// seconds.
+auto verifyWithin(const std::shared_ptr<jwt::AccessTokenVerifier> &verifier, const std::string &tokenText) -> std::optional<jwt::VerificationOutcome>
+{
+  auto outcome = std::make_shared<jwt::VerificationOutcome>();
+  if (!finishesWithin([verifier, outcome, tokenText]() -> void { *outcome = verifier->verify(tokenText, kAudience, {}); }, std::chrono::seconds(5)))
+  {
+    return std::nullopt;
+  }
+
+  return *outcome;
+}
+
+/// A loopback HTTP peer that accepts one connection, reads the request head, writes `answer`
+/// and then keeps the connection open without sending anything more. Later connections wait
+/// in the kernel backlog unanswered.
+class StallingLoopbackServer
+{
+public:
+  explicit StallingLoopbackServer(std::string answer)
+    : acceptor_(io_, boost::asio::ip::tcp::endpoint(boost::asio::ip::address_v4::loopback(), 0))
+    , socket_(io_)
+  {
+    worker_ = std::thread(
+      [this, reply = std::move(answer)]() -> void
+      {
+        boost::system::error_code error;
+        acceptor_.accept(socket_, error);
+        accepted_ = true;
+        if (error)
+        {
+          return;
+        }
+
+        boost::asio::streambuf head;
+        boost::asio::read_until(socket_, head, "\r\n\r\n", error);
+        if (!error && !reply.empty())
+        {
+          boost::asio::write(socket_, boost::asio::buffer(reply), error);
+        }
+      });
+  }
+
+  StallingLoopbackServer(const StallingLoopbackServer &) = delete;
+  StallingLoopbackServer(StallingLoopbackServer &&) = delete;
+  auto operator=(const StallingLoopbackServer &) -> StallingLoopbackServer & = delete;
+  auto operator=(StallingLoopbackServer &&) -> StallingLoopbackServer & = delete;
+
+  ~StallingLoopbackServer()
+  {
+    if (!accepted_)
+    {
+      // Unblock the pending accept with a connection of our own.
+      boost::system::error_code error;
+      boost::asio::ip::tcp::socket poke(io_);
+      poke.connect(acceptor_.local_endpoint(), error);
+    }
+
+    boost::system::error_code error;
+    socket_.shutdown(boost::asio::ip::tcp::socket::shutdown_both, error);
+    worker_.join();
+  }
+
+  [[nodiscard]] auto uri() const -> std::string { return "http://127.0.0.1:" + std::to_string(acceptor_.local_endpoint().port()) + "/jwks"; }
+
+private:
+  boost::asio::io_context io_;
+  boost::asio::ip::tcp::acceptor acceptor_;
+  boost::asio::ip::tcp::socket socket_;
+  std::atomic<bool> accepted_ {false};
+  std::thread worker_;
+};
+
+/// The cache wired to the SDK's own fetcher for a plain-HTTP loopback jwks_uri.
+auto builtInLoopbackFetcher(VerifierFixture &fixture, std::string uri) -> void
+{
+  fixture.cacheOptions.jwksUri = std::move(uri);
+  fixture.cacheOptions.httpFetcher = {};
+  fixture.cacheOptions.dnsResolver = {};
+  fixture.cacheOptions.securityPolicy.allowLoopbackHttp = true;
 }
 
 }  // namespace
@@ -470,6 +584,198 @@ TEST_CASE("JWV keeps the cached set when a refresh returns an unusable document"
   fixture.clocks.advance(seconds(600));
   requireRefused(fixture.verify(rotatedToken()), VerificationFailure::kUnknownKey);
   requireAccepted(fixture.verify(rsaToken()));
+}
+
+TEST_CASE("JWV refuses a plain-HTTP jwks_uri on any host but loopback, whatever requireHttps says", "[jwv][JWV-N-316][JWV-09]")
+{
+  VerifierFixture fixture;
+  for (const bool loopbackOptIn : {false, true})
+  {
+    CAPTURE(loopbackOptIn);
+    jwt::JwksCacheOptions options = fixture.cacheOptions;
+    options.jwksUri = "http://as.example.com/jwks";
+    options.securityPolicy.requireHttps = false;
+    options.securityPolicy.allowLoopbackHttp = loopbackOptIn;
+    requireConstructionRefused(options);
+  }
+
+  // Loopback over plain HTTP needs the explicit loopback opt-in.
+  jwt::JwksCacheOptions loopback = fixture.cacheOptions;
+  loopback.jwksUri = "http://127.0.0.1:9/jwks";
+  requireConstructionRefused(loopback);
+  REQUIRE(fixture.endpoint.fetchCount() == 0U);
+}
+
+TEST_CASE("JWV retrieves a JWKS over plain HTTP from a loopback host with the loopback opt-in", "[jwv][JWV-P-310][JWV-09]")
+{
+  mcp::transport::http::HttpServerOptions serverOptions;
+  serverOptions.endpoint.path = "/jwks";
+  serverOptions.endpoint.bindAddress = "127.0.0.1";
+  serverOptions.endpoint.bindLocalhostOnly = true;
+  serverOptions.endpoint.port = 0;
+  mcp::transport::http::HttpServerRuntime server(serverOptions);
+  auto requests = std::make_shared<std::atomic<int>>(0);
+  server.setRequestHandler(
+    [requests, document = defaultJwks()](const mcp::transport::http::ServerRequest & /*request*/) -> mcp::transport::http::ServerResponse
+    {
+      requests->fetch_add(1);
+      mcp::transport::http::ServerResponse response;
+      response.statusCode = 200;
+      response.body = document;
+      return response;
+    });
+  server.start();
+
+  VerifierFixture fixture;
+  builtInLoopbackFetcher(fixture, "http://127.0.0.1:" + std::to_string(server.localPort()) + "/jwks");
+  requireAccepted(fixture.verify(rsaToken()));
+  server.stop();
+  REQUIRE(requests->load() == 1);
+}
+
+TEST_CASE("JWV waits for an in-flight retrieval at most the fetch timeout, then applies the outage rule", "[jwv][JWV-N-317][JWV-09]")
+{
+  const ThreadExecutor background;
+  VerifierFixture fixture;
+  fixture.cacheOptions.fetchTimeout = std::chrono::milliseconds(300);
+  fixture.endpoint.hold();
+  fixture.build();
+  const EndpointRelease release(fixture.endpoint);
+  const std::shared_ptr<jwt::AccessTokenVerifier> verifier = fixture.verifier;
+  background.function()([verifier, first = rsaToken()]() -> void { static_cast<void>(verifier->verify(first, kAudience, {})); });
+  REQUIRE(fixture.endpoint.awaitFetches(1U));
+
+  const auto started = std::chrono::steady_clock::now();
+  const std::optional<jwt::VerificationOutcome> waiting = verifyWithin(verifier, ecToken());
+  REQUIRE(waiting.has_value());
+  REQUIRE(std::chrono::steady_clock::now() - started < std::chrono::seconds(3));
+  requireRefused(*waiting, VerificationFailure::kKeySetUnavailable);
+  REQUIRE(fixture.endpoint.fetchCount() == 1U);
+}
+
+TEST_CASE("JWV recovers when the clock throws while a retrieval completes", "[jwv][JWV-N-318][JWV-09]")
+{
+  VerifierFixture fixture;
+  auto calls = std::make_shared<std::atomic<int>>(0);
+  const std::function<std::chrono::steady_clock::time_point()> steady = fixture.clocks.steady();
+  fixture.cacheOptions.clock = [calls, steady]() -> std::chrono::steady_clock::time_point
+  {
+    // The second reading is the one taken when the first retrieval finishes.
+    if (calls->fetch_add(1) == 1)
+    {
+      throw std::runtime_error("clock failure");
+    }
+
+    return steady();
+  };
+  fixture.build();
+
+  REQUIRE(fixture.verify(rsaToken()).failure.has_value());
+  const std::optional<jwt::VerificationOutcome> next = verifyWithin(fixture.verifier, rsaToken());
+  REQUIRE(next.has_value());
+  requireRefused(*next, VerificationFailure::kKeySetUnavailable);
+
+  fixture.clocks.advance(seconds(30));
+  requireAccepted(fixture.verify(rsaToken()));
+  REQUIRE(fixture.endpoint.fetchCount() == 2U);
+}
+
+TEST_CASE("JWV's built-in fetcher gives up on a JWKS endpoint that accepts and never answers", "[jwv][JWV-N-319][JWV-09]")
+{
+  const StallingLoopbackServer silent {std::string()};
+  VerifierFixture fixture;
+  builtInLoopbackFetcher(fixture, silent.uri());
+  fixture.cacheOptions.fetchTimeout = std::chrono::milliseconds(300);
+  fixture.build();
+
+  // A second retrieval after the throttle interval is bounded as well: the cache is not wedged.
+  for (int attempt = 0; attempt < 2; ++attempt)
+  {
+    const auto started = std::chrono::steady_clock::now();
+    const std::optional<jwt::VerificationOutcome> outcome = verifyWithin(fixture.verifier, rsaToken());
+    REQUIRE(outcome.has_value());
+    REQUIRE(std::chrono::steady_clock::now() - started < std::chrono::seconds(3));
+    requireRefused(*outcome, VerificationFailure::kKeySetUnavailable);
+    fixture.clocks.advance(seconds(30));
+  }
+}
+
+TEST_CASE("JWV stops reading a JWKS response whose announced size exceeds the limit", "[jwv][JWV-N-320][JWV-09]")
+{
+  // 1 MiB announced, a few bytes sent, then silence: only the size limit can end this early.
+  const StallingLoopbackServer server {"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 1048576\r\n\r\n{\"keys\":["};
+  VerifierFixture fixture;
+  builtInLoopbackFetcher(fixture, server.uri());
+  fixture.cacheOptions.maxDocumentBytes = 1024U;
+  fixture.cacheOptions.fetchTimeout = std::chrono::seconds(10);
+  fixture.build();
+
+  const auto started = std::chrono::steady_clock::now();
+  const std::optional<jwt::VerificationOutcome> outcome = verifyWithin(fixture.verifier, rsaToken());
+  REQUIRE(outcome.has_value());
+  REQUIRE(std::chrono::steady_clock::now() - started < std::chrono::seconds(3));
+  requireRefused(*outcome, VerificationFailure::kKeySetUnavailable);
+}
+
+TEST_CASE("JWV with a refresh executor answers a stale set whose key is cached at once and refreshes it in the background", "[jwv][JWV-P-311][JWV-12]")
+{
+  ThreadExecutor refresher;
+  VerifierFixture fixture;
+  fixture.cacheOptions.refreshExecutor = refresher.function();
+  fixture.build();
+  const EndpointRelease release(fixture.endpoint);
+  requireAccepted(fixture.verify(rsaToken()));
+
+  // The refresh stalls; the request whose key is cached must not wait for it.
+  fixture.endpoint.hold();
+  fixture.clocks.advance(seconds(600));
+  const std::optional<jwt::VerificationOutcome> stale = verifyWithin(fixture.verifier, rsaToken());
+  REQUIRE(stale.has_value());
+  requireAccepted(*stale);
+  REQUIRE(fixture.endpoint.awaitFetches(2U));
+
+  // The background refresh delivers the rotated set; no request fetched it.
+  fixture.endpoint.serve(jwks({rsaKey().publicJwk(std::string(kRsaKeyId)), secondRsaKey().publicJwk("rsa-2")}));
+  fixture.endpoint.release();
+  refresher.join();
+  requireAccepted(fixture.verify(rotatedToken()));
+  REQUIRE(fixture.endpoint.fetchCount() == 2U);
+  REQUIRE(fixture.endpoint.threads() == refresher.threadIds());
+}
+
+TEST_CASE("JWV applies the outage rule while a retrieval is stalled past the fetch timeout, and recovers when it ends", "[jwv][JWV-P-312][JWV-09]")
+{
+  ThreadExecutor refresher;
+  VerifierFixture fixture;
+  fixture.cacheOptions.refreshExecutor = refresher.function();
+  fixture.cacheOptions.fetchTimeout = std::chrono::milliseconds(300);
+  fixture.build();
+  const EndpointRelease release(fixture.endpoint);
+  requireAccepted(fixture.verify(rsaToken()));
+  fixture.endpoint.hold();
+  fixture.clocks.advance(seconds(600));
+  requireAccepted(fixture.verify(rsaToken()));
+  REQUIRE(fixture.endpoint.awaitFetches(2U));
+
+  // An unknown key waits at most the fetch timeout for the stalled retrieval, then is refused.
+  const auto started = std::chrono::steady_clock::now();
+  const std::optional<jwt::VerificationOutcome> unknown = verifyWithin(fixture.verifier, rotatedToken());
+  REQUIRE(unknown.has_value());
+  REQUIRE(std::chrono::steady_clock::now() - started < std::chrono::seconds(3));
+  requireRefused(*unknown, VerificationFailure::kUnknownKey);
+  requireAccepted(fixture.verify(rsaToken()));
+
+  // Past the maximum age every token is refused, without waiting.
+  fixture.clocks.advance(seconds(3000));
+  const std::optional<jwt::VerificationOutcome> expired = verifyWithin(fixture.verifier, rsaToken());
+  REQUIRE(expired.has_value());
+  requireRefused(*expired, VerificationFailure::kKeySetExpired);
+
+  // Once the stalled retrieval ends the cache is fresh again: nothing stays wedged.
+  fixture.endpoint.release();
+  refresher.join();
+  requireAccepted(fixture.verify(rsaToken()));
+  REQUIRE(fixture.endpoint.fetchCount() == 2U);
 }
 
 #if MCP_SDK_ENABLE_TLS

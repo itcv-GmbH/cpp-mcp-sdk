@@ -643,8 +643,8 @@ auto defaultHttpFetcher(const DiscoveryHttpRequest &request) -> DiscoveryHttpRes
   transport::http::HttpClientOptions options;
   options.endpointUrl = request.url;
   options.tls.verifyPeer = true;
-
-  transport::http::HttpClientRuntime runtime(std::move(options));
+  options.requestTimeout = request.timeout;
+  options.maxResponseBodyBytes = request.maxResponseBytes;
 
   transport::http::ServerRequest runtimeRequest;
   runtimeRequest.method = ServerRequestMethod::kGet;
@@ -654,11 +654,21 @@ auto defaultHttpFetcher(const DiscoveryHttpRequest &request) -> DiscoveryHttpRes
     runtimeRequest.headers.push_back(transport::http::Header {header.name, header.value});
   }
 
-  const transport::http::ServerResponse runtimeResponse = runtime.execute(runtimeRequest);
+  transport::http::ServerResponse runtimeResponse;
+  try
+  {
+    const transport::http::HttpClientRuntime runtime(std::move(options));
+    runtimeResponse = runtime.execute(runtimeRequest);
+  }
+  catch (const std::exception &error)
+  {
+    // Connection, TLS, deadline and size-limit failures alike.
+    throw AuthorizationDiscoveryError(AuthorizationDiscoveryErrorCode::kNetworkFailure, std::string("Discovery request failed: ") + error.what());
+  }
 
   DiscoveryHttpResponse response;
   response.statusCode = runtimeResponse.statusCode;
-  response.body = runtimeResponse.body;
+  response.body = std::move(runtimeResponse.body);
   response.headers.reserve(runtimeResponse.headers.size());
   for (const transport::http::Header &header : runtimeResponse.headers)
   {
@@ -668,8 +678,11 @@ auto defaultHttpFetcher(const DiscoveryHttpRequest &request) -> DiscoveryHttpRes
   return response;
 }
 
-auto executeDiscoveryGet(std::string initialUrl, const DiscoveryHttpFetcher &fetcher, const DiscoveryDnsResolver &resolver, const DiscoverySecurityPolicy &policy)
-  -> DiscoveryHttpResponse
+auto executeDiscoveryGet(std::string initialUrl,
+                         const DiscoveryHttpFetcher &fetcher,
+                         const DiscoveryDnsResolver &resolver,
+                         const DiscoverySecurityPolicy &policy,
+                         std::size_t maxResponseBytes = 0) -> DiscoveryHttpResponse
 {
   std::size_t redirects = 0;
   ParsedUrl currentUrl = parseAbsoluteUrl(initialUrl, true);
@@ -686,6 +699,8 @@ auto executeDiscoveryGet(std::string initialUrl, const DiscoveryHttpFetcher &fet
     DiscoveryHttpRequest request;
     request.method = "GET";
     request.url = serializeUrl(currentUrl);
+    request.timeout = policy.requestTimeout;
+    request.maxResponseBytes = maxResponseBytes;
     const DiscoveryHttpResponse response = fetcher(request);
 
     if (!isRedirectStatusCode(response.statusCode))
@@ -1113,10 +1128,13 @@ auto selectScopesForAuthorization(const std::vector<BearerWwwAuthenticateChallen
   return std::nullopt;
 }
 
-auto fetchDiscoveryResource(const std::string &url, const DiscoveryHttpFetcher &fetcher, const DiscoveryDnsResolver &resolver, const DiscoverySecurityPolicy &policy)
-  -> DiscoveryHttpResponse
+auto fetchDiscoveryResource(const std::string &url,
+                            const DiscoveryHttpFetcher &fetcher,
+                            const DiscoveryDnsResolver &resolver,
+                            const DiscoverySecurityPolicy &policy,
+                            std::size_t maxResponseBytes) -> DiscoveryHttpResponse
 {
-  return executeDiscoveryGet(url, resolveHttpFetcher(fetcher), resolveDnsResolver(resolver), policy);
+  return executeDiscoveryGet(url, resolveHttpFetcher(fetcher), resolveDnsResolver(resolver), policy, maxResponseBytes);
 }
 
 auto discoverAuthorizationMetadata(const AuthorizationDiscoveryRequest &request) -> AuthorizationDiscoveryResult
@@ -1130,7 +1148,11 @@ auto discoverAuthorizationMetadata(const AuthorizationDiscoveryRequest &request)
   const DiscoveryHttpFetcher httpFetcher = resolveHttpFetcher(request.httpFetcher);
 
   const ParsedUrl endpointUrl = parseAbsoluteUrl(request.mcpEndpointUrl, true);
-  if (request.securityPolicy.requireHttps && endpointUrl.scheme != "https" && !isOptedInLoopbackHttp(endpointUrl, request.securityPolicy.allowLoopbackHttp))
+  DiscoverySecurityPolicy policy = request.securityPolicy;
+  // The loopback opt-in serves local harnesses whose MCP endpoint is on loopback too: a remote
+  // resource must not use it to send discovery to local ports.
+  policy.allowLoopbackHttp = policy.allowLoopbackHttp && mcp::detail::isLoopbackHost(endpointUrl.host);
+  if (policy.requireHttps && endpointUrl.scheme != "https" && !isOptedInLoopbackHttp(endpointUrl, policy.allowLoopbackHttp))
   {
     throw AuthorizationDiscoveryError(AuthorizationDiscoveryErrorCode::kSecurityPolicyViolation, "Authorization discovery requires an HTTPS MCP endpoint URL");
   }
@@ -1153,14 +1175,14 @@ auto discoverAuthorizationMetadata(const AuthorizationDiscoveryRequest &request)
       throw AuthorizationDiscoveryError(AuthorizationDiscoveryErrorCode::kInvalidInput, "WWW-Authenticate resource_metadata must not be empty");
     }
 
-    const DiscoveryHttpResponse metadataResponse = executeDiscoveryGet(std::string(challengeUrl), httpFetcher, dnsResolver, request.securityPolicy);
+    const DiscoveryHttpResponse metadataResponse = executeDiscoveryGet(std::string(challengeUrl), httpFetcher, dnsResolver, policy);
     if (metadataResponse.statusCode != kHttpStatusOk)
     {
       throw AuthorizationDiscoveryError(AuthorizationDiscoveryErrorCode::kNotFound, "Protected resource metadata fetch failed using WWW-Authenticate resource_metadata URL");
     }
 
     result.protectedResourceMetadataUrl = std::string(challengeUrl);
-    result.protectedResourceMetadata = parseProtectedResourceMetadataDocument(metadataResponse.body, request.securityPolicy.allowLoopbackHttp);
+    result.protectedResourceMetadata = parseProtectedResourceMetadataDocument(metadataResponse.body, policy.allowLoopbackHttp);
   }
   else
   {
@@ -1172,7 +1194,7 @@ auto discoverAuthorizationMetadata(const AuthorizationDiscoveryRequest &request)
     bool metadataResolved = false;
     for (const std::string &candidateUrl : metadataCandidates)
     {
-      const DiscoveryHttpResponse metadataResponse = executeDiscoveryGet(candidateUrl, httpFetcher, dnsResolver, request.securityPolicy);
+      const DiscoveryHttpResponse metadataResponse = executeDiscoveryGet(candidateUrl, httpFetcher, dnsResolver, policy);
       if (metadataResponse.statusCode == kHttpStatusNotFound)
       {
         continue;
@@ -1184,7 +1206,7 @@ auto discoverAuthorizationMetadata(const AuthorizationDiscoveryRequest &request)
       }
 
       result.protectedResourceMetadataUrl = candidateUrl;
-      result.protectedResourceMetadata = parseProtectedResourceMetadataDocument(metadataResponse.body, request.securityPolicy.allowLoopbackHttp);
+      result.protectedResourceMetadata = parseProtectedResourceMetadataDocument(metadataResponse.body, policy.allowLoopbackHttp);
       metadataResolved = true;
       break;
     }
@@ -1200,13 +1222,13 @@ auto discoverAuthorizationMetadata(const AuthorizationDiscoveryRequest &request)
     throw AuthorizationDiscoveryError(AuthorizationDiscoveryErrorCode::kMetadataValidation, "Protected resource metadata.resource does not match the MCP endpoint URL");
   }
 
-  result.selectedAuthorizationServer = selectAuthorizationServer(result.protectedResourceMetadata, request.authorizationServerIssuer, request.securityPolicy.allowLoopbackHttp);
+  result.selectedAuthorizationServer = selectAuthorizationServer(result.protectedResourceMetadata, request.authorizationServerIssuer, policy.allowLoopbackHttp);
   const std::vector<std::string> metadataEndpoints = buildAuthorizationServerMetadataCandidateUrls(result.selectedAuthorizationServer);
 
   bool authorizationMetadataResolved = false;
   for (const std::string &metadataEndpoint : metadataEndpoints)
   {
-    const DiscoveryHttpResponse authorizationMetadataResponse = executeDiscoveryGet(metadataEndpoint, httpFetcher, dnsResolver, request.securityPolicy);
+    const DiscoveryHttpResponse authorizationMetadataResponse = executeDiscoveryGet(metadataEndpoint, httpFetcher, dnsResolver, policy);
     if (authorizationMetadataResponse.statusCode == kHttpStatusNotFound)
     {
       continue;
@@ -1220,7 +1242,7 @@ auto discoverAuthorizationMetadata(const AuthorizationDiscoveryRequest &request)
     AuthorizationServerMetadata parsedAuthorizationMetadata;
     try
     {
-      parsedAuthorizationMetadata = parseAuthorizationServerMetadataDocument(authorizationMetadataResponse.body, request.securityPolicy.allowLoopbackHttp);
+      parsedAuthorizationMetadata = parseAuthorizationServerMetadataDocument(authorizationMetadataResponse.body, policy.allowLoopbackHttp);
     }
     catch (const AuthorizationDiscoveryError &)
     {

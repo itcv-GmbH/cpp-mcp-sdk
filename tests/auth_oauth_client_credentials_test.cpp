@@ -7,7 +7,9 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <exception>
 #include <functional>
+#include <future>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -15,10 +17,14 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <variant>
 #include <vector>
 
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/ip/address_v4.hpp>
+#include <boost/asio/ip/tcp.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <mcp/auth/all.hpp>
 #include <mcp/client/client.hpp>
@@ -245,6 +251,8 @@ auto makeOptions(const std::shared_ptr<Peers> &peers, auth::OAuthClientAuthentic
   options.discoveryHttpFetcher = discoveryFetcher(peers);
   options.discoveryDnsResolver = publicResolver();
   options.clock = []() -> std::chrono::system_clock::time_point { return kNow; };
+  // These scripted peers exercise binding on first discovery; OCC-N-014 covers the default.
+  options.bindCredentialsOnFirstDiscovery = true;
   return options;
 }
 
@@ -308,6 +316,93 @@ auto countPrefix(const std::vector<std::string> &log, std::string_view prefix) -
   }
 
   return count;
+}
+
+/// A loopback TCP port whose connections complete in the kernel backlog and are never read
+/// or answered: a peer that accepts and then stalls forever.
+class SilentLoopbackPort
+{
+public:
+  SilentLoopbackPort()
+    : acceptor_(io_, boost::asio::ip::tcp::endpoint(boost::asio::ip::address_v4::loopback(), 0))
+  {
+  }
+
+  [[nodiscard]] auto base() const -> std::string { return "http://127.0.0.1:" + std::to_string(acceptor_.local_endpoint().port()); }
+
+private:
+  boost::asio::io_context io_;
+  boost::asio::ip::tcp::acceptor acceptor_;
+};
+
+/// Runs `operation` on its own thread and waits at most `limit`. Returns the exception the
+/// operation ended with (null when it returned), or std::nullopt while it is still running.
+auto runWithin(std::function<void()> operation, std::chrono::milliseconds limit) -> std::optional<std::exception_ptr>
+{
+  auto outcome = std::make_shared<std::promise<std::exception_ptr>>();
+  std::future<std::exception_ptr> finished = outcome->get_future();
+  std::thread worker(
+    [outcome, operation = std::move(operation)]() -> void
+    {
+      try
+      {
+        operation();
+        outcome->set_value(nullptr);
+      }
+      catch (...)
+      {
+        outcome->set_value(std::current_exception());
+      }
+    });
+
+  if (finished.wait_for(limit) != std::future_status::ready)
+  {
+    // Still blocked: leave it behind so the failure is reported instead of hanging the run.
+    worker.detach();
+    return std::nullopt;
+  }
+
+  worker.join();
+  return finished.get();
+}
+
+/// The OAuthClientError code inside `failure`; fails the test for anything else.
+auto oauthErrorCode(const std::exception_ptr &failure) -> auth::OAuthClientErrorCode
+{
+  REQUIRE(failure != nullptr);
+  try
+  {
+    std::rethrow_exception(failure);
+  }
+  catch (const auth::OAuthClientError &error)
+  {
+    return error.code();
+  }
+  catch (const std::exception &error)
+  {
+    FAIL("Expected an OAuthClientError, got: " << error.what());
+  }
+
+  return {};
+}
+
+auto discoveryErrorCode(const std::exception_ptr &failure) -> auth::AuthorizationDiscoveryErrorCode
+{
+  REQUIRE(failure != nullptr);
+  try
+  {
+    std::rethrow_exception(failure);
+  }
+  catch (const auth::AuthorizationDiscoveryError &error)
+  {
+    return error.code();
+  }
+  catch (const std::exception &error)
+  {
+    FAIL("Expected an AuthorizationDiscoveryError, got: " << error.what());
+  }
+
+  return {};
 }
 
 // ---------------------------------------------------------------------------
@@ -1058,6 +1153,7 @@ TEST_CASE("OCC-02/03/05: over real loopback HTTP the opt-in policy runs the whol
   options.client = secretClient();
   options.discoverySecurityPolicy.allowLoopbackHttp = true;
   options.tokenEndpointSecurityPolicy.allowLoopbackHttp = true;
+  options.bindCredentialsOnFirstDiscovery = true;
   const auto provider = std::make_shared<auth::OAuthClientCredentialsProvider>(std::move(options));
 
   auto client = mcp::client::Client::create();
@@ -1131,6 +1227,146 @@ TEST_CASE("OCC-02: loopback HTTP is refused by default for the endpoint, discove
   REQUIRE(captureOAuthError([&transport]() -> void { static_cast<void>(transport.send(ping())); }).first == auth::OAuthClientErrorCode::kSecurityPolicyViolation);
   REQUIRE(countPrefix(loopback->log, "GET http://localhost:9000") == 1U);
   REQUIRE(loopback->tokenRequests.empty());
+}
+
+TEST_CASE("OCC-02: a client secret without a pinned issuer is refused before any traffic, whatever server the resource names", "[auth][oauth][occ][OCC-N-014]")
+{
+  // A hostile resource names its own authorization server, which would accept the secret.
+  const auto peers = makePeers();
+  peers->documents[std::string(kPrmPathUrl)] = protectedResourceMetadata(kEndpoint, "https://evil.example.com");
+  peers->documents["https://evil.example.com/.well-known/oauth-authorization-server"] =
+    authorizationServerMetadata("https://evil.example.com", R"(["client_secret_basic","client_secret_post"])");
+  auth::OAuthResourceAuthorizationOptions options = makeOptions(peers, secretClient());
+  options.bindCredentialsOnFirstDiscovery = false;
+
+  const auto [code, message] = captureOAuthError(
+    [&options, &peers]() -> void
+    {
+      const auto provider = std::make_shared<auth::OAuthClientCredentialsProvider>(options);
+      static_cast<void>(makeTransport(provider, mcpExecutor(peers))->send(ping()));
+    });
+
+  REQUIRE(code == auth::OAuthClientErrorCode::kInvalidInput);
+  REQUIRE(contains(message, "issuer"));
+  REQUIRE_FALSE(contains(message, kClientSecret));
+  REQUIRE(peers->log.empty());
+  REQUIRE(peers->tokenRequests.empty());
+}
+
+TEST_CASE("OCC-02: an assertion-signer client binds to the first discovered server without any opt-in", "[auth][oauth][occ][OCC-P-013]")
+{
+  const auto peers = makePeers(R"(["private_key_jwt"])", R"(,"token_endpoint_auth_signing_alg_values_supported":["ES256"])");
+  const auto signer = std::make_shared<jose::PemJwsSigner>(kEcPrivateKeyPem);
+  auth::OAuthResourceAuthorizationOptions options = makeOptions(peers, jwtClient(signer));
+  options.bindCredentialsOnFirstDiscovery = false;
+  const auto provider = std::make_shared<auth::OAuthClientCredentialsProvider>(std::move(options));
+
+  REQUIRE(makeTransport(provider, mcpExecutor(peers))->send(ping()).statusCode == 200);
+
+  REQUIRE(provider->authorizationServerIssuer() == kIssuer);
+  REQUIRE(peers->tokenRequests.size() == 1U);
+  const std::optional<std::string> assertion = formValue(peers->tokenRequests.front().body, "client_assertion");
+  REQUIRE(assertion.has_value());
+  const jose::VerifiedJws verified = jose::verifyJwsCompact(*assertion, signer->publicKey(), {jose::JwsAlgorithm::kEs256});
+  REQUIRE(JsonValue::parse(verified.payload)["aud"].as<std::string>() == kIssuer);
+}
+
+TEST_CASE("OCC-02: loopback HTTP opt-ins have no effect unless the MCP endpoint itself is a loopback host", "[auth][oauth][occ][OCC-N-015]")
+{
+  const auto send = [](const std::shared_ptr<Peers> &peers) -> std::function<void()>
+  {
+    auth::OAuthResourceAuthorizationOptions options = makeOptions(peers, secretClient());
+    options.discoverySecurityPolicy.allowLoopbackHttp = true;
+    options.tokenEndpointSecurityPolicy.allowLoopbackHttp = true;
+    const auto transport = std::shared_ptr<http::StreamableHttpClient>(makeTransport(std::make_shared<auth::OAuthClientCredentialsProvider>(options), mcpExecutor(peers)));
+    return [transport]() -> void { static_cast<void>(transport->send(ping())); };
+  };
+
+  // The resource names an authorization server on a loopback port.
+  const auto loopbackIssuer = makePeers();
+  loopbackIssuer->documents[std::string(kPrmPathUrl)] = protectedResourceMetadata(kEndpoint, "http://127.0.0.1:9000");
+  loopbackIssuer->documents["http://127.0.0.1:9000/.well-known/oauth-authorization-server"] = authorizationServerMetadata("http://127.0.0.1:9000", R"(["client_secret_basic"])");
+  REQUIRE(captureDiscoveryError(send(loopbackIssuer)).first == auth::AuthorizationDiscoveryErrorCode::kMetadataValidation);
+  REQUIRE(countPrefix(loopbackIssuer->log, "GET http://127.0.0.1") == 0U);
+  REQUIRE(loopbackIssuer->tokenRequests.empty());
+
+  // The challenge points discovery at a loopback port.
+  const auto loopbackMetadata = makePeers();
+  loopbackMetadata->challenge = {R"(Bearer resource_metadata="http://127.0.0.1:8080/.well-known/oauth-protected-resource/mcp")"};
+  loopbackMetadata->documents["http://127.0.0.1:8080/.well-known/oauth-protected-resource/mcp"] = protectedResourceMetadata(kEndpoint, kIssuer);
+  REQUIRE(captureDiscoveryError(send(loopbackMetadata)).first == auth::AuthorizationDiscoveryErrorCode::kSecurityPolicyViolation);
+  REQUIRE(countPrefix(loopbackMetadata->log, "GET http://127.0.0.1") == 0U);
+  REQUIRE(loopbackMetadata->tokenRequests.empty());
+
+  // The HTTPS authorization server names a token endpoint on a loopback port.
+  const auto loopbackTokenEndpoint = makePeers();
+  loopbackTokenEndpoint->documents[std::string(kAsMetadataUrl)] =
+    R"({"issuer":"https://auth.example.com","token_endpoint":"http://127.0.0.1:9000/token","token_endpoint_auth_methods_supported":["client_secret_basic"]})";
+  REQUIRE(captureOAuthError(send(loopbackTokenEndpoint)).first == auth::OAuthClientErrorCode::kSecurityPolicyViolation);
+  REQUIRE(loopbackTokenEndpoint->tokenRequests.empty());
+  REQUIRE(countPrefix(loopbackTokenEndpoint->log, "MCP Bearer") == 0U);
+}
+
+TEST_CASE("OCC-01: the built-in token executor gives up on a token endpoint that accepts and never answers", "[auth][oauth][occ][OCC-N-016]")
+{
+  const SilentLoopbackPort silent;
+  const std::string issuer = silent.base();
+  constexpr std::string_view kLoopbackEndpoint = "http://localhost:8080/mcp";
+  const auto peers = std::make_shared<Peers>();
+  peers->tokenEndpoint = issueBearerToken;
+  peers->challenge = {R"(Bearer resource_metadata="http://localhost:8080/.well-known/oauth-protected-resource/mcp")"};
+  peers->documents["http://localhost:8080/.well-known/oauth-protected-resource/mcp"] = protectedResourceMetadata(kLoopbackEndpoint, issuer);
+  peers->documents[issuer + "/.well-known/oauth-authorization-server"] = authorizationServerMetadata(issuer, R"(["client_secret_basic"])");
+  auth::OAuthResourceAuthorizationOptions options = makeOptions(peers, secretClient());
+  options.mcpEndpointUrl = std::string(kLoopbackEndpoint);
+  options.tokenHttpExecutor = {};
+  options.discoverySecurityPolicy.allowLoopbackHttp = true;
+  options.tokenEndpointSecurityPolicy.allowLoopbackHttp = true;
+  options.tokenRequestTimeout = std::chrono::milliseconds(300);
+  http::StreamableHttpClientOptions transportOptions;
+  transportOptions.endpointUrl = std::string(kLoopbackEndpoint);
+  transportOptions.accessTokenProvider = std::make_shared<auth::OAuthClientCredentialsProvider>(std::move(options));
+  transportOptions.enableGetListen = false;
+  const auto transport = std::make_shared<http::StreamableHttpClient>(std::move(transportOptions), mcpExecutor(peers));
+
+  // Twice: a timed-out acquisition leaves the provider usable, and the next one is bounded too.
+  for (int attempt = 0; attempt < 2; ++attempt)
+  {
+    const auto started = std::chrono::steady_clock::now();
+    const std::optional<std::exception_ptr> outcome = runWithin([transport]() -> void { static_cast<void>(transport->send(ping())); }, std::chrono::seconds(10));
+    REQUIRE(outcome.has_value());
+    REQUIRE(std::chrono::steady_clock::now() - started < std::chrono::seconds(5));
+    REQUIRE(oauthErrorCode(*outcome) == auth::OAuthClientErrorCode::kNetworkFailure);
+  }
+
+  REQUIRE(countPrefix(peers->log, "MCP Bearer") == 0U);
+}
+
+TEST_CASE("OCC-02: the built-in discovery fetcher gives up on a metadata endpoint that accepts and never answers", "[auth][oauth][occ][OCC-N-017]")
+{
+  const SilentLoopbackPort silent;
+  const std::string endpoint = silent.base() + "/mcp";
+  const auto peers = std::make_shared<Peers>();
+  peers->tokenEndpoint = issueBearerToken;
+  peers->challenge = {R"(Bearer resource_metadata=")" + silent.base() + R"(/.well-known/oauth-protected-resource/mcp")"};
+  auth::OAuthResourceAuthorizationOptions options = makeOptions(peers, secretClient());
+  options.mcpEndpointUrl = endpoint;
+  options.discoveryHttpFetcher = {};
+  options.discoverySecurityPolicy.allowLoopbackHttp = true;
+  options.discoverySecurityPolicy.requestTimeout = std::chrono::milliseconds(300);
+  options.tokenEndpointSecurityPolicy.allowLoopbackHttp = true;
+  http::StreamableHttpClientOptions transportOptions;
+  transportOptions.endpointUrl = endpoint;
+  transportOptions.accessTokenProvider = std::make_shared<auth::OAuthClientCredentialsProvider>(std::move(options));
+  transportOptions.enableGetListen = false;
+  const auto transport = std::make_shared<http::StreamableHttpClient>(std::move(transportOptions), mcpExecutor(peers));
+
+  const auto started = std::chrono::steady_clock::now();
+  const std::optional<std::exception_ptr> outcome = runWithin([transport]() -> void { static_cast<void>(transport->send(ping())); }, std::chrono::seconds(10));
+  REQUIRE(outcome.has_value());
+  REQUIRE(std::chrono::steady_clock::now() - started < std::chrono::seconds(5));
+  REQUIRE(discoveryErrorCode(*outcome) == auth::AuthorizationDiscoveryErrorCode::kNetworkFailure);
+  REQUIRE(peers->tokenRequests.empty());
 }
 
 // ---------------------------------------------------------------------------

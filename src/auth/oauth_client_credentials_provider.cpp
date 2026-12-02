@@ -78,6 +78,11 @@ auto OAuthClientCredentialsProvider::handleUnauthorized(const AccessTokenRejecti
   impl_->session.handleUnauthorized(rejection);
 }
 
+auto OAuthClientCredentialsProvider::authorizationContext() const -> std::optional<std::string>
+{
+  return impl_->session.authorizationContext();
+}
+
 auto OAuthClientCredentialsProvider::mcpEndpointUrl() const -> std::string
 {
   return impl_->session.options().mcpEndpointUrl;

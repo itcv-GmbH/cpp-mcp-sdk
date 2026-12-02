@@ -16,25 +16,42 @@ inline constexpr std::size_t kDefaultMaxJwksDocumentBytes = 65536U;
 inline constexpr std::chrono::seconds kDefaultJwksRefreshInterval {600};
 inline constexpr std::chrono::seconds kDefaultJwksMaximumAge {3600};
 inline constexpr std::chrono::seconds kDefaultJwksMinimumFetchInterval {30};
+inline constexpr std::chrono::milliseconds kDefaultJwksFetchTimeout {10000};
 
 /// Configuration of a JwksCache. The cache, throttle and size limits are SDK policy; no RFC
 /// sets them (RFC 7517, RFC 8414 and RFC 9068 contain no caching rules).
 struct JwksCacheOptions
 {
-  /// The authorization server's "jwks_uri" (RFC 8414 section 2). HTTPS is required unless
-  /// `securityPolicy.allowLoopbackHttp` is set for a loopback host or
-  /// `securityPolicy.requireHttps` is cleared; both are meant for local test fixtures only.
+  /// The authorization server's "jwks_uri" (RFC 8414 section 2): https. Plain http only for a
+  /// loopback host (localhost, 127.0.0.0/8, [::1]) with `securityPolicy.allowLoopbackHttp`,
+  /// meant for local test fixtures; `securityPolicy.requireHttps` cannot relax this.
   std::string jwksUri;
 
   /// Transport for the GET. Empty uses the SDK's discovery fetcher: HTTPS with certificate
-  /// verification. Every request goes through the discovery security policy below.
+  /// verification, bounded by `fetchTimeout` and `maxDocumentBytes` while it reads. Every
+  /// request goes through the discovery security policy below.
   DiscoveryHttpFetcher httpFetcher;
 
   /// DNS resolver for the private-address check. Empty uses the system resolver.
   DiscoveryDnsResolver dnsResolver;
 
-  /// HTTPS, same-origin redirects and no private or loopback addresses by default.
+  /// HTTPS, same-origin redirects and no private or loopback addresses by default. Its
+  /// requestTimeout is replaced by `fetchTimeout`.
   DiscoverySecurityPolicy securityPolicy;
+
+  /// Bounds one retrieval: the deadline of the GET (the built-in fetcher enforces it; a custom
+  /// fetcher receives it as DiscoveryHttpRequest::timeout), and the longest a lookup waits
+  /// for a retrieval in flight before it answers from the cache as during an outage. Must be
+  /// positive.
+  std::chrono::milliseconds fetchTimeout = kDefaultJwksFetchTimeout;
+
+  /// Optional executor for retrievals (for example a thread pool's post). When set, no
+  /// retrieval runs on a thread that calls resolve(): a set past its refresh interval whose
+  /// key is still cached within the maximum age is answered at once and refreshed in the
+  /// background, and a lookup that needs the retrieval (no set, unknown key, set past the
+  /// maximum age) waits for it at most `fetchTimeout`. When empty, retrievals run inline on
+  /// the calling thread. A task the executor drops ends the retrieval as failed.
+  std::function<void(std::function<void()>)> refreshExecutor;
 
   /// A cached key set older than this is refreshed before its next use.
   std::chrono::seconds refreshInterval = kDefaultJwksRefreshInterval;

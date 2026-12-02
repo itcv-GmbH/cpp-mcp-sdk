@@ -29,6 +29,13 @@ public:
   /// Called once per HTTP 401 before the single retry; drop the rejected token so the next
   /// accessToken() call re-acquires.
   virtual auto handleUnauthorized(const AccessTokenRejection &rejection) -> void = 0;
+
+  /// Opaque key of the authorization context the next request belongs to: it must change
+  /// whenever the token that request carries changes (another token, another issuer) and must
+  /// never contain the token. The client scopes private cached results by it (MCP caching: "a
+  /// different access token requires a different cache"). Called before requests are sent, so
+  /// it must not perform network I/O. std::nullopt: no token is held yet.
+  [[nodiscard]] virtual auto authorizationContext() const -> std::optional<std::string> = 0;
 };
 
 }  // namespace mcp::auth
