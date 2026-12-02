@@ -1848,7 +1848,50 @@ auto TaskReceiver::notifyStatusObserver(const jsonrpc::RequestContext &context, 
     return;
   }
 
-  statusObserver_(context, result.task);
+  // A mutation and its notification are not one atomic step: two threads that change the
+  // same task (a tasks/update handler and the task's worker) can arrive here in the opposite
+  // order. Deliveries are serialized, and each one reports the task as the store holds it now,
+  // so a subscriber never receives an older state after a newer one. The mutex is recursive
+  // because an observer may change a task itself.
+  const std::scoped_lock lock(statusNotifyMutex_);
+  const TaskRecordResult current = store_->getTask(result.task.taskId, authContextForRequest(context));
+  const Task &task = current.error == TaskStoreError::kNone ? current.task : result.task;
+
+  std::string state(toString(task.status));
+  state += '\n';
+  state += task.statusMessage.value_or(std::string {});
+  state += '\n';
+  state += task.lastUpdatedAt;
+  state += '\n';
+  if (task.inputRequests.has_value())
+  {
+    state += task.inputRequests->to_string();
+  }
+
+  // The state just read may already have been reported by the notification of a later
+  // mutation; reporting it twice would add nothing.
+  constexpr std::size_t kRememberedTasks = 4096;
+  const auto known = notifiedTaskStates_.find(task.taskId);
+  if (known != notifiedTaskStates_.end())
+  {
+    if (known->second == state)
+    {
+      return;
+    }
+    known->second = std::move(state);
+  }
+  else
+  {
+    if (notifiedTaskOrder_.size() >= kRememberedTasks)
+    {
+      notifiedTaskStates_.erase(notifiedTaskOrder_.front());
+      notifiedTaskOrder_.pop_front();
+    }
+    notifiedTaskOrder_.push_back(task.taskId);
+    notifiedTaskStates_.emplace(task.taskId, std::move(state));
+  }
+
+  statusObserver_(context, task);
 }
 
 auto TaskReceiver::requestTaskInput(const jsonrpc::RequestContext &context,

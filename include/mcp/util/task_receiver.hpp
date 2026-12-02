@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -136,6 +137,11 @@ private:
   std::optional<std::int64_t> defaultPollInterval_;
   std::size_t listPageSize_ = kDefaultTaskListPageSize;
   TaskStatusObserver statusObserver_;
+  // Serializes status notifications and remembers the state last reported per task, so a
+  // subscriber never sees an older state of a task after a newer one.
+  std::recursive_mutex statusNotifyMutex_;
+  std::unordered_map<std::string, std::string> notifiedTaskStates_;
+  std::deque<std::string> notifiedTaskOrder_;
   mutable std::mutex cancellationMutex_;
   std::unordered_map<std::string, std::shared_ptr<CancellationState>> cancellations_;
 };
