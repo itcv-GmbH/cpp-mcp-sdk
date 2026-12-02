@@ -2,10 +2,18 @@
 """L4 interop runner: the pinned TypeScript MCP SDK against C++ fixtures.
 
 Directions:
-  ts-client-to-cpp-server  C++ server fixture on an ephemeral port, TypeScript
-                           client lists its tools.
-  cpp-client-to-ts-server  TypeScript server on an ephemeral port, C++ client
-                           fixture lists its tools.
+  ts-client-to-cpp-server         C++ server fixture on an ephemeral port,
+                                  TypeScript client lists its tools.
+  cpp-client-to-ts-server         TypeScript server on an ephemeral port, C++
+                                  client fixture lists its tools.
+  skills-ts-client-to-cpp-server  C++ Skills server fixture serving
+                                  --skills-dir, TypeScript SkillsClient
+                                  (ts_skills_client.mjs) runs --skills-case.
+  skills-cpp-client-to-ts-server  TypeScript Skills server (ts_skills_server.mjs)
+                                  serving --skills-dir, C++ SkillsClient fixture
+                                  runs --skills-case.
+
+Skills directions run on --protocol 2026-07-28 or 2025-11-25 (legacy session).
 
 Servers bind port 0 and print their URL; the runner reads it, runs the client
 under a hard timeout, and always stops the server (stdin EOF, SIGTERM,
@@ -35,6 +43,13 @@ LISTEN_PATTERN = re.compile(r"listening on (http://\S+)")
 CPP_SERVER_TOOL = "cpp_modern_echo"
 TS_SERVER_NAME = "ts-interop-server"
 TS_SERVER_TOOL = "ts_interop_echo"
+SKILLS_DIRECTIONS = ("skills-ts-client-to-cpp-server", "skills-cpp-client-to-ts-server")
+SKILLS_CASES = {
+    "skills-ts-client-to-cpp-server": ("verify", "no-directory-read", "tampered"),
+    "skills-cpp-client-to-ts-server": ("verify", "tampered"),
+}
+# The file the "tampered" C++ server serves with bytes that differ from its manifest.
+SKILLS_TAMPERED_URI = "skill://interop-skill/references/GUIDE.md"
 
 
 class HarnessError(RuntimeError):
@@ -107,14 +122,29 @@ def raise_on_signal(signum: int, _frame: Any) -> None:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("direction", choices=["ts-client-to-cpp-server", "cpp-client-to-ts-server"])
+    parser.add_argument("direction", choices=["ts-client-to-cpp-server", "cpp-client-to-ts-server", *SKILLS_DIRECTIONS])
     parser.add_argument("--node", required=True, help="Node.js executable")
     parser.add_argument("--node-dir", required=True, help="npm ci install holding the TypeScript scripts")
-    parser.add_argument("--cpp-server", help="C++ modern server fixture (ts-client-to-cpp-server)")
-    parser.add_argument("--cpp-client", help="C++ list-tools client fixture (cpp-client-to-ts-server)")
+    parser.add_argument("--cpp-server", help="C++ server fixture (ts-client-to-cpp-server, skills-ts-client-to-cpp-server)")
+    parser.add_argument("--cpp-client", help="C++ client fixture (cpp-client-to-ts-server, skills-cpp-client-to-ts-server)")
+    parser.add_argument("--skills-dir", help="Skill fixture tree both sides serve and compare against (Skills directions)")
+    parser.add_argument("--skills-case", help="Skills case: verify, no-directory-read (TypeScript client only) or tampered")
+    parser.add_argument("--protocol", choices=["2026-07-28", "2025-11-25"], default="2026-07-28", help="Protocol revision of a Skills run")
     parser.add_argument("--results-dir", required=True, help="Directory for the JSON result and logs")
     parser.add_argument("--timeout", type=float, default=120.0, help="Hard timeout in seconds for the client run")
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.direction in SKILLS_DIRECTIONS:
+        if not args.skills_dir:
+            parser.error("--skills-dir is required for the Skills directions")
+        if args.skills_case not in SKILLS_CASES[args.direction]:
+            parser.error(f"--skills-case must be one of {', '.join(SKILLS_CASES[args.direction])} for {args.direction}")
+    return args
+
+
+def result_stem(args: argparse.Namespace) -> str:
+    if args.direction in SKILLS_DIRECTIONS:
+        return f"{args.direction}-{args.skills_case}-{args.protocol}"
+    return args.direction
 
 
 def package_versions(node_dir: Path) -> dict[str, str]:
@@ -168,12 +198,15 @@ def main() -> int:
     node_dir = Path(args.node_dir).resolve()
     results_dir = Path(args.results_dir).resolve()
     results_dir.mkdir(parents=True, exist_ok=True)
-    stem = args.direction
+    stem = result_stem(args)
     result_path = results_dir / f"{stem}.json"
     if result_path.exists():
         result_path.unlink()
 
     record: dict[str, Any] = {"lane": LANE, "direction": args.direction, "commit": source_commit(), "started_at": utc_now(), "result": "error"}
+    if args.direction in SKILLS_DIRECTIONS:
+        record["skills_case"] = args.skills_case
+        record["protocol"] = args.protocol
     exit_code = 2
     server: Optional[ManagedProcess] = None
     started = time.monotonic()
@@ -190,13 +223,45 @@ def main() -> int:
             client_exit = run_client(
                 [args.node, "ts_client_list_tools.mjs", "--url", url, "--expect-tool", CPP_SERVER_TOOL], client_log, args.timeout, env=env, cwd=node_dir
             )
-        else:
+        elif args.direction == "cpp-client-to-ts-server":
             if not args.cpp_client:
                 raise HarnessError("--cpp-client is required")
             server = ManagedProcess([args.node, "ts_server.mjs", "--port", "0"], results_dir / f"{stem}.server.log", cwd=node_dir)
             url = server.wait_for(LISTEN_PATTERN, SERVER_READY_TIMEOUT_SECONDS).group(1)
             client_exit = run_client(
                 [args.cpp_client, "--endpoint", url, "--expect-tool", TS_SERVER_TOOL, "--expect-server", TS_SERVER_NAME], client_log, args.timeout
+            )
+        elif args.direction == "skills-ts-client-to-cpp-server":
+            if not args.cpp_server:
+                raise HarnessError("--cpp-server is required")
+            skills_dir = str(Path(args.skills_dir).resolve())
+            server_argv = [args.cpp_server, "--port", "0", "--skills-dir", skills_dir]
+            if args.skills_case != "no-directory-read":
+                server_argv.append("--directory-read")
+            if args.skills_case == "tampered":
+                server_argv += ["--tamper-uri", SKILLS_TAMPERED_URI]
+            server = ManagedProcess(server_argv, results_dir / f"{stem}.server.log")
+            url = server.wait_for(LISTEN_PATTERN, SERVER_READY_TIMEOUT_SECONDS).group(1)
+            client_exit = run_client(
+                [args.node, "ts_skills_client.mjs", "--url", url, "--protocol", args.protocol, "--skills-dir", skills_dir, "--case", args.skills_case],
+                client_log,
+                args.timeout,
+                cwd=node_dir,
+            )
+        else:
+            if not args.cpp_client:
+                raise HarnessError("--cpp-client is required")
+            skills_dir = str(Path(args.skills_dir).resolve())
+            server = ManagedProcess(
+                [args.node, "ts_skills_server.mjs", "--port", "0", "--skills-dir", skills_dir, "--case", args.skills_case],
+                results_dir / f"{stem}.server.log",
+                cwd=node_dir,
+            )
+            url = server.wait_for(LISTEN_PATTERN, SERVER_READY_TIMEOUT_SECONDS).group(1)
+            client_exit = run_client(
+                [args.cpp_client, "--endpoint", url, "--protocol", args.protocol, "--skills-dir", skills_dir, "--case", args.skills_case],
+                client_log,
+                args.timeout,
             )
         record["server_url"] = url
         record["client_exit_code"] = client_exit
@@ -214,7 +279,7 @@ def main() -> int:
         record["exit_code"] = exit_code
         result_path.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
 
-    print(f"{args.direction}: {record['result']} ({result_path})")
+    print(f"{stem}: {record['result']} ({result_path})")
     for log_name in (f"{stem}.client.log", f"{stem}.server.log"):
         log_path = results_dir / log_name
         if exit_code != 0 and log_path.is_file():

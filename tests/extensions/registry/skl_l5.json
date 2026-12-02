@@ -1,0 +1,109 @@
+{
+  "package": "SKL",
+  "scenarios": [
+    {
+      "id": "SKL-P-900",
+      "polarity": "positive",
+      "rows": [
+        "SKL-01",
+        "SKL-02",
+        "SKL-03",
+        "SKL-04",
+        "SKL-05"
+      ],
+      "lane": "L5",
+      "test": "mcp_sdk_conformance_official_server_sep-2640-skills-enumeration"
+    },
+    {
+      "id": "SKL-P-901",
+      "polarity": "positive",
+      "rows": [
+        "SKL-05"
+      ],
+      "lane": "L5",
+      "test": "mcp_sdk_conformance_official_server_sep-2640-skills-manifest"
+    },
+    {
+      "id": "SKL-P-902",
+      "polarity": "positive",
+      "rows": [
+        "SKL-01",
+        "SKL-06"
+      ],
+      "lane": "L5",
+      "test": "mcp_sdk_conformance_official_server_sep-2640-skills-directory"
+    },
+    {
+      "id": "SKL-N-903",
+      "polarity": "negative",
+      "rows": [
+        "SKL-12"
+      ],
+      "lane": "L5",
+      "test": "mcp_sdk_conformance_official_client_sep-2640-client-no-prefetch"
+    },
+    {
+      "id": "SKL-N-904",
+      "polarity": "negative",
+      "rows": [
+        "SKL-12"
+      ],
+      "lane": "L5",
+      "test": "mcp_sdk_conformance_official_client_sep-2640-client-no-prefetch_2026-07-28"
+    },
+    {
+      "id": "SKL-N-905",
+      "polarity": "negative",
+      "rows": [
+        "SKL-10"
+      ],
+      "lane": "L5",
+      "test": "mcp_sdk_conformance_official_client_sep-2640-client-verify-digest"
+    },
+    {
+      "id": "SKL-N-906",
+      "polarity": "negative",
+      "rows": [
+        "SKL-10"
+      ],
+      "lane": "L5",
+      "test": "mcp_sdk_conformance_official_client_sep-2640-client-verify-digest_2026-07-28"
+    },
+    {
+      "id": "SKL-N-907",
+      "polarity": "negative",
+      "rows": [
+        "SKL-10"
+      ],
+      "lane": "L5",
+      "test": "mcp_sdk_conformance_official_client_sep-2640-client-verify-size"
+    },
+    {
+      "id": "SKL-N-908",
+      "polarity": "negative",
+      "rows": [
+        "SKL-10"
+      ],
+      "lane": "L5",
+      "test": "mcp_sdk_conformance_official_client_sep-2640-client-verify-size_2026-07-28"
+    },
+    {
+      "id": "SKL-N-909",
+      "polarity": "negative",
+      "rows": [
+        "SKL-11"
+      ],
+      "lane": "L5",
+      "test": "mcp_sdk_conformance_official_client_sep-2640-client-verify-frontmatter"
+    },
+    {
+      "id": "SKL-N-910",
+      "polarity": "negative",
+      "rows": [
+        "SKL-11"
+      ],
+      "lane": "L5",
+      "test": "mcp_sdk_conformance_official_client_sep-2640-client-verify-frontmatter_2026-07-28"
+    }
+  ]
+}

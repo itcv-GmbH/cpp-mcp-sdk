@@ -1,0 +1,49 @@
+{
+  "package": "OCC",
+  "scenarios": [
+    {
+      "id": "OCC-P-900",
+      "polarity": "positive",
+      "rows": [
+        "OCC-01",
+        "OCC-02",
+        "OCC-05"
+      ],
+      "lane": "L5",
+      "test": "mcp_sdk_conformance_official_client_auth_client-credentials-jwt"
+    },
+    {
+      "id": "OCC-P-901",
+      "polarity": "positive",
+      "rows": [
+        "OCC-01",
+        "OCC-02",
+        "OCC-05"
+      ],
+      "lane": "L5",
+      "test": "mcp_sdk_conformance_official_client_auth_client-credentials-jwt_2026-07-28"
+    },
+    {
+      "id": "OCC-P-902",
+      "polarity": "positive",
+      "rows": [
+        "OCC-01",
+        "OCC-02",
+        "OCC-05"
+      ],
+      "lane": "L5",
+      "test": "mcp_sdk_conformance_official_client_auth_client-credentials-basic"
+    },
+    {
+      "id": "OCC-P-903",
+      "polarity": "positive",
+      "rows": [
+        "OCC-01",
+        "OCC-02",
+        "OCC-05"
+      ],
+      "lane": "L5",
+      "test": "mcp_sdk_conformance_official_client_auth_client-credentials-basic_2026-07-28"
+    }
+  ]
+}

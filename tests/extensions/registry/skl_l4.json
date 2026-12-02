@@ -1,0 +1,12 @@
+{
+  "package": "SKL",
+  "scenarios": [
+    {"id": "SKL-P-850", "polarity": "positive", "rows": ["SKL-01", "SKL-02", "SKL-03", "SKL-04", "SKL-05", "SKL-06"], "lane": "L4", "test": "mcp_sdk_interop_ts_skills_ts_client_to_cpp_server_modern"},
+    {"id": "SKL-P-851", "polarity": "positive", "rows": ["SKL-08"], "lane": "L4", "test": "mcp_sdk_interop_ts_skills_ts_client_to_cpp_server_legacy"},
+    {"id": "SKL-N-850", "polarity": "negative", "rows": ["SKL-06"], "lane": "L4", "test": "mcp_sdk_interop_ts_skills_ts_client_to_cpp_server_no_directory_read"},
+    {"id": "SKL-N-851", "polarity": "negative", "rows": ["SKL-04"], "lane": "L4", "test": "mcp_sdk_interop_ts_skills_ts_client_to_cpp_server_tampered"},
+    {"id": "SKL-P-860", "polarity": "positive", "rows": ["SKL-09", "SKL-10", "SKL-11", "SKL-12", "SKL-13"], "lane": "L4", "test": "mcp_sdk_interop_ts_skills_cpp_client_to_ts_server_modern"},
+    {"id": "SKL-P-861", "polarity": "positive", "rows": ["SKL-09", "SKL-10", "SKL-11", "SKL-12"], "lane": "L4", "test": "mcp_sdk_interop_ts_skills_cpp_client_to_ts_server_legacy"},
+    {"id": "SKL-N-860", "polarity": "negative", "rows": ["SKL-10", "SKL-11"], "lane": "L4", "test": "mcp_sdk_interop_ts_skills_cpp_client_to_ts_server_tampered"}
+  ]
+}
