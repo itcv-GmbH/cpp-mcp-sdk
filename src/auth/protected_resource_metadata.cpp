@@ -222,6 +222,12 @@ auto originForUrl(const ParsedUrl &url) -> std::string
   return origin;
 }
 
+/// Plain http to a loopback host, accepted only when the policy opts in.
+auto isOptedInLoopbackHttp(const ParsedUrl &url, bool allowLoopbackHttp) -> bool
+{
+  return allowLoopbackHttp && url.scheme == "http" && mcp::detail::isLoopbackHost(url.host);
+}
+
 auto normalizeEndpointPath(std::string path) -> std::string
 {
   if (path.empty())
@@ -583,7 +589,7 @@ auto resolveHostWithSystemDns(std::string_view host) -> std::vector<std::string>
 
 auto validateHostAddressability(const ParsedUrl &url, const DiscoveryDnsResolver &resolver, const DiscoverySecurityPolicy &policy) -> void
 {
-  if (policy.allowPrivateAndLocalAddresses)
+  if (policy.allowPrivateAndLocalAddresses || (policy.allowLoopbackHttp && mcp::detail::isLoopbackHost(url.host)))
   {
     return;
   }
@@ -670,7 +676,7 @@ auto executeDiscoveryGet(std::string initialUrl, const DiscoveryHttpFetcher &fet
 
   while (true)
   {
-    if (policy.requireHttps && currentUrl.scheme != "https")
+    if (policy.requireHttps && currentUrl.scheme != "https" && !isOptedInLoopbackHttp(currentUrl, policy.allowLoopbackHttp))
     {
       throw AuthorizationDiscoveryError(AuthorizationDiscoveryErrorCode::kSecurityPolicyViolation, "Discovery URLs must use HTTPS");
     }
@@ -699,7 +705,7 @@ auto executeDiscoveryGet(std::string initialUrl, const DiscoveryHttpFetcher &fet
     }
 
     ParsedUrl redirectedUrl = parseAbsoluteUrl(resolveRedirectUrl(currentUrl, *redirectLocation), true);
-    if (policy.requireHttps && redirectedUrl.scheme != "https")
+    if (policy.requireHttps && redirectedUrl.scheme != "https" && !isOptedInLoopbackHttp(redirectedUrl, policy.allowLoopbackHttp))
     {
       throw AuthorizationDiscoveryError(AuthorizationDiscoveryErrorCode::kSecurityPolicyViolation, "Discovery redirect downgraded away from HTTPS");
     }
@@ -744,14 +750,30 @@ auto firstResourceMetadataChallenge(const std::vector<BearerWwwAuthenticateChall
   return std::nullopt;
 }
 
-auto selectAuthorizationServer(const ProtectedResourceMetadata &metadata) -> std::string
+auto selectAuthorizationServer(const ProtectedResourceMetadata &metadata, std::string_view requiredIssuer, bool allowLoopbackHttp) -> std::string
 {
+  if (!requiredIssuer.empty())
+  {
+    // Pre-registered credentials belong to one issuer: only that server may be used, and the
+    // comparison is exact (RFC 8414 section 3.3 identity).
+    if (std::find(metadata.authorizationServers.begin(), metadata.authorizationServers.end(), requiredIssuer) == metadata.authorizationServers.end())
+    {
+      throw AuthorizationDiscoveryError(AuthorizationDiscoveryErrorCode::kMetadataValidation,
+                                        "Protected resource metadata does not list the authorization server the client is registered with");
+    }
+  }
+
   for (const std::string &candidate : metadata.authorizationServers)
   {
+    if (!requiredIssuer.empty() && candidate != requiredIssuer)
+    {
+      continue;
+    }
+
     try
     {
       const ParsedUrl issuer = parseAbsoluteUrl(candidate, false);
-      if (issuer.scheme != "https")
+      if (issuer.scheme != "https" && !isOptedInLoopbackHttp(issuer, allowLoopbackHttp))
       {
         continue;
       }
@@ -873,6 +895,124 @@ auto resolveHttpFetcher(const DiscoveryHttpFetcher &fetcher) -> DiscoveryHttpFet
   return defaultHttpFetcher;
 }
 
+auto parseProtectedResourceMetadataDocument(std::string_view jsonDocument, bool allowLoopbackHttp) -> ProtectedResourceMetadata
+{
+  const jsonrpc::JsonValue parsedMetadata = parseJsonObject(jsonDocument, "Protected resource metadata");
+
+  if (!parsedMetadata.contains("resource") || !parsedMetadata["resource"].is_string())
+  {
+    throw AuthorizationDiscoveryError(AuthorizationDiscoveryErrorCode::kMetadataValidation, "Protected resource metadata.resource must be a string");
+  }
+
+  const std::string resource = std::string(mcp::detail::trimAsciiWhitespace(parsedMetadata["resource"].as<std::string>()));
+  if (resource.empty())
+  {
+    throw AuthorizationDiscoveryError(AuthorizationDiscoveryErrorCode::kMetadataValidation, "Protected resource metadata.resource must not be empty");
+  }
+
+  const ParsedUrl resourceUrl = parseAbsoluteUrl(resource, true);
+  if (resourceUrl.scheme != "https" && !isOptedInLoopbackHttp(resourceUrl, allowLoopbackHttp))
+  {
+    throw AuthorizationDiscoveryError(AuthorizationDiscoveryErrorCode::kMetadataValidation, "Protected resource metadata.resource must use HTTPS");
+  }
+
+  if (!parsedMetadata.contains("authorization_servers"))
+  {
+    throw AuthorizationDiscoveryError(AuthorizationDiscoveryErrorCode::kMetadataValidation,
+                                      "Protected resource metadata.authorization_servers must be present for MCP authorization");
+  }
+
+  ProtectedResourceMetadata metadata;
+  metadata.resource = canonicalResourceIdentifier(resourceUrl);
+  metadata.authorizationServers = parseStringArray(parsedMetadata["authorization_servers"], "authorization_servers");
+  if (metadata.authorizationServers.empty())
+  {
+    throw AuthorizationDiscoveryError(AuthorizationDiscoveryErrorCode::kMetadataValidation, "Protected resource metadata.authorization_servers must contain at least one issuer");
+  }
+
+  if (parsedMetadata.contains("scopes_supported"))
+  {
+    OAuthScopeSet scopes;
+    scopes.values = parseStringArray(parsedMetadata["scopes_supported"], "scopes_supported");
+    scopes = sanitizeScopeSet(scopes);
+    if (!scopes.values.empty())
+    {
+      metadata.scopesSupported = scopes;
+    }
+  }
+
+  return metadata;
+}
+
+auto parseAuthorizationServerMetadataDocument(std::string_view jsonDocument, bool allowLoopbackHttp) -> AuthorizationServerMetadata
+{
+  const jsonrpc::JsonValue parsedMetadata = parseJsonObject(jsonDocument, "Authorization server metadata");
+
+  if (!parsedMetadata.contains("issuer") || !parsedMetadata["issuer"].is_string())
+  {
+    throw AuthorizationDiscoveryError(AuthorizationDiscoveryErrorCode::kMetadataValidation, "Authorization server metadata.issuer must be a string");
+  }
+
+  // RFC 8414 section 3.3: the issuer is compared for identity with the issuer the
+  // well-known URL was built from, so it is kept exactly as published.
+  const std::string issuerValue = parsedMetadata["issuer"].as<std::string>();
+  if (mcp::detail::trimAsciiWhitespace(issuerValue).empty())
+  {
+    throw AuthorizationDiscoveryError(AuthorizationDiscoveryErrorCode::kMetadataValidation, "Authorization server metadata.issuer must not be empty");
+  }
+
+  if (mcp::detail::trimAsciiWhitespace(issuerValue).size() != issuerValue.size())
+  {
+    throw AuthorizationDiscoveryError(AuthorizationDiscoveryErrorCode::kMetadataValidation, "Authorization server metadata.issuer must not contain surrounding whitespace");
+  }
+
+  ParsedUrl issuerUrl = parseAbsoluteUrl(issuerValue, false);
+  if (issuerUrl.scheme != "https" && !isOptedInLoopbackHttp(issuerUrl, allowLoopbackHttp))
+  {
+    throw AuthorizationDiscoveryError(AuthorizationDiscoveryErrorCode::kMetadataValidation, "Authorization server metadata.issuer must use HTTPS");
+  }
+
+  AuthorizationServerMetadata metadata;
+  metadata.issuer = issuerValue;
+  metadata.authorizationEndpoint = parseOptionalString(parsedMetadata, "authorization_endpoint");
+  metadata.tokenEndpoint = parseOptionalString(parsedMetadata, "token_endpoint");
+  metadata.registrationEndpoint = parseOptionalString(parsedMetadata, "registration_endpoint");
+  metadata.jwksUri = parseOptionalString(parsedMetadata, "jwks_uri");
+  metadata.tokenEndpointAuthMethodsSupported = parseOptionalStringArray(parsedMetadata, "token_endpoint_auth_methods_supported");
+  metadata.tokenEndpointAuthSigningAlgValuesSupported = parseOptionalStringArray(parsedMetadata, "token_endpoint_auth_signing_alg_values_supported");
+  metadata.grantTypesSupported = parseOptionalStringArray(parsedMetadata, "grant_types_supported");
+  metadata.authorizationGrantProfilesSupported = parseOptionalStringArray(parsedMetadata, "authorization_grant_profiles_supported");
+
+  if (parsedMetadata.contains("code_challenge_methods_supported"))
+  {
+    metadata.codeChallengeMethodsSupported = parseStringArray(parsedMetadata["code_challenge_methods_supported"], "code_challenge_methods_supported");
+  }
+
+  if (parsedMetadata.contains("client_id_metadata_document_supported"))
+  {
+    if (!parsedMetadata["client_id_metadata_document_supported"].is_bool())
+    {
+      throw AuthorizationDiscoveryError(AuthorizationDiscoveryErrorCode::kMetadataValidation,
+                                        "Authorization server metadata.client_id_metadata_document_supported must be a boolean when present");
+    }
+
+    metadata.clientIdMetadataDocumentSupported = parsedMetadata["client_id_metadata_document_supported"].as<bool>();
+  }
+
+  if (parsedMetadata.contains("authorization_response_iss_parameter_supported"))
+  {
+    if (!parsedMetadata["authorization_response_iss_parameter_supported"].is_bool())
+    {
+      throw AuthorizationDiscoveryError(AuthorizationDiscoveryErrorCode::kMetadataValidation,
+                                        "Authorization server metadata.authorization_response_iss_parameter_supported must be a boolean when present");
+    }
+
+    metadata.authorizationResponseIssParameterSupported = parsedMetadata["authorization_response_iss_parameter_supported"].as<bool>();
+  }
+
+  return metadata;
+}
+
 }  // namespace
 
 AuthorizationDiscoveryError::AuthorizationDiscoveryError(AuthorizationDiscoveryErrorCode code, std::string message)
@@ -937,120 +1077,12 @@ auto parseBearerWwwAuthenticateChallenges(const std::vector<std::string> &header
 
 auto parseProtectedResourceMetadata(std::string_view jsonDocument) -> ProtectedResourceMetadata
 {
-  const jsonrpc::JsonValue parsedMetadata = parseJsonObject(jsonDocument, "Protected resource metadata");
-
-  if (!parsedMetadata.contains("resource") || !parsedMetadata["resource"].is_string())
-  {
-    throw AuthorizationDiscoveryError(AuthorizationDiscoveryErrorCode::kMetadataValidation, "Protected resource metadata.resource must be a string");
-  }
-
-  const std::string resource = std::string(mcp::detail::trimAsciiWhitespace(parsedMetadata["resource"].as<std::string>()));
-  if (resource.empty())
-  {
-    throw AuthorizationDiscoveryError(AuthorizationDiscoveryErrorCode::kMetadataValidation, "Protected resource metadata.resource must not be empty");
-  }
-
-  const ParsedUrl resourceUrl = parseAbsoluteUrl(resource, true);
-  if (resourceUrl.scheme != "https")
-  {
-    throw AuthorizationDiscoveryError(AuthorizationDiscoveryErrorCode::kMetadataValidation, "Protected resource metadata.resource must use HTTPS");
-  }
-
-  if (!parsedMetadata.contains("authorization_servers"))
-  {
-    throw AuthorizationDiscoveryError(AuthorizationDiscoveryErrorCode::kMetadataValidation,
-                                      "Protected resource metadata.authorization_servers must be present for MCP authorization");
-  }
-
-  ProtectedResourceMetadata metadata;
-  metadata.resource = canonicalResourceIdentifier(resourceUrl);
-  metadata.authorizationServers = parseStringArray(parsedMetadata["authorization_servers"], "authorization_servers");
-  if (metadata.authorizationServers.empty())
-  {
-    throw AuthorizationDiscoveryError(AuthorizationDiscoveryErrorCode::kMetadataValidation, "Protected resource metadata.authorization_servers must contain at least one issuer");
-  }
-
-  if (parsedMetadata.contains("scopes_supported"))
-  {
-    OAuthScopeSet scopes;
-    scopes.values = parseStringArray(parsedMetadata["scopes_supported"], "scopes_supported");
-    scopes = sanitizeScopeSet(scopes);
-    if (!scopes.values.empty())
-    {
-      metadata.scopesSupported = scopes;
-    }
-  }
-
-  return metadata;
+  return parseProtectedResourceMetadataDocument(jsonDocument, false);
 }
 
 auto parseAuthorizationServerMetadata(std::string_view jsonDocument) -> AuthorizationServerMetadata
 {
-  const jsonrpc::JsonValue parsedMetadata = parseJsonObject(jsonDocument, "Authorization server metadata");
-
-  if (!parsedMetadata.contains("issuer") || !parsedMetadata["issuer"].is_string())
-  {
-    throw AuthorizationDiscoveryError(AuthorizationDiscoveryErrorCode::kMetadataValidation, "Authorization server metadata.issuer must be a string");
-  }
-
-  // RFC 8414 section 3.3: the issuer is compared for identity with the issuer the
-  // well-known URL was built from, so it is kept exactly as published.
-  const std::string issuerValue = parsedMetadata["issuer"].as<std::string>();
-  if (mcp::detail::trimAsciiWhitespace(issuerValue).empty())
-  {
-    throw AuthorizationDiscoveryError(AuthorizationDiscoveryErrorCode::kMetadataValidation, "Authorization server metadata.issuer must not be empty");
-  }
-
-  if (mcp::detail::trimAsciiWhitespace(issuerValue).size() != issuerValue.size())
-  {
-    throw AuthorizationDiscoveryError(AuthorizationDiscoveryErrorCode::kMetadataValidation, "Authorization server metadata.issuer must not contain surrounding whitespace");
-  }
-
-  ParsedUrl issuerUrl = parseAbsoluteUrl(issuerValue, false);
-  if (issuerUrl.scheme != "https")
-  {
-    throw AuthorizationDiscoveryError(AuthorizationDiscoveryErrorCode::kMetadataValidation, "Authorization server metadata.issuer must use HTTPS");
-  }
-
-  AuthorizationServerMetadata metadata;
-  metadata.issuer = issuerValue;
-  metadata.authorizationEndpoint = parseOptionalString(parsedMetadata, "authorization_endpoint");
-  metadata.tokenEndpoint = parseOptionalString(parsedMetadata, "token_endpoint");
-  metadata.registrationEndpoint = parseOptionalString(parsedMetadata, "registration_endpoint");
-  metadata.jwksUri = parseOptionalString(parsedMetadata, "jwks_uri");
-  metadata.tokenEndpointAuthMethodsSupported = parseOptionalStringArray(parsedMetadata, "token_endpoint_auth_methods_supported");
-  metadata.tokenEndpointAuthSigningAlgValuesSupported = parseOptionalStringArray(parsedMetadata, "token_endpoint_auth_signing_alg_values_supported");
-  metadata.grantTypesSupported = parseOptionalStringArray(parsedMetadata, "grant_types_supported");
-  metadata.authorizationGrantProfilesSupported = parseOptionalStringArray(parsedMetadata, "authorization_grant_profiles_supported");
-
-  if (parsedMetadata.contains("code_challenge_methods_supported"))
-  {
-    metadata.codeChallengeMethodsSupported = parseStringArray(parsedMetadata["code_challenge_methods_supported"], "code_challenge_methods_supported");
-  }
-
-  if (parsedMetadata.contains("client_id_metadata_document_supported"))
-  {
-    if (!parsedMetadata["client_id_metadata_document_supported"].is_bool())
-    {
-      throw AuthorizationDiscoveryError(AuthorizationDiscoveryErrorCode::kMetadataValidation,
-                                        "Authorization server metadata.client_id_metadata_document_supported must be a boolean when present");
-    }
-
-    metadata.clientIdMetadataDocumentSupported = parsedMetadata["client_id_metadata_document_supported"].as<bool>();
-  }
-
-  if (parsedMetadata.contains("authorization_response_iss_parameter_supported"))
-  {
-    if (!parsedMetadata["authorization_response_iss_parameter_supported"].is_bool())
-    {
-      throw AuthorizationDiscoveryError(AuthorizationDiscoveryErrorCode::kMetadataValidation,
-                                        "Authorization server metadata.authorization_response_iss_parameter_supported must be a boolean when present");
-    }
-
-    metadata.authorizationResponseIssParameterSupported = parsedMetadata["authorization_response_iss_parameter_supported"].as<bool>();
-  }
-
-  return metadata;
+  return parseAuthorizationServerMetadataDocument(jsonDocument, false);
 }
 
 auto selectScopesForAuthorization(const std::vector<BearerWwwAuthenticateChallenge> &bearerChallenges, const ProtectedResourceMetadata &metadata) -> std::optional<OAuthScopeSet>
@@ -1092,7 +1124,7 @@ auto discoverAuthorizationMetadata(const AuthorizationDiscoveryRequest &request)
   const DiscoveryHttpFetcher httpFetcher = resolveHttpFetcher(request.httpFetcher);
 
   const ParsedUrl endpointUrl = parseAbsoluteUrl(request.mcpEndpointUrl, true);
-  if (request.securityPolicy.requireHttps && endpointUrl.scheme != "https")
+  if (request.securityPolicy.requireHttps && endpointUrl.scheme != "https" && !isOptedInLoopbackHttp(endpointUrl, request.securityPolicy.allowLoopbackHttp))
   {
     throw AuthorizationDiscoveryError(AuthorizationDiscoveryErrorCode::kSecurityPolicyViolation, "Authorization discovery requires an HTTPS MCP endpoint URL");
   }
@@ -1122,7 +1154,7 @@ auto discoverAuthorizationMetadata(const AuthorizationDiscoveryRequest &request)
     }
 
     result.protectedResourceMetadataUrl = std::string(challengeUrl);
-    result.protectedResourceMetadata = parseProtectedResourceMetadata(metadataResponse.body);
+    result.protectedResourceMetadata = parseProtectedResourceMetadataDocument(metadataResponse.body, request.securityPolicy.allowLoopbackHttp);
   }
   else
   {
@@ -1146,7 +1178,7 @@ auto discoverAuthorizationMetadata(const AuthorizationDiscoveryRequest &request)
       }
 
       result.protectedResourceMetadataUrl = candidateUrl;
-      result.protectedResourceMetadata = parseProtectedResourceMetadata(metadataResponse.body);
+      result.protectedResourceMetadata = parseProtectedResourceMetadataDocument(metadataResponse.body, request.securityPolicy.allowLoopbackHttp);
       metadataResolved = true;
       break;
     }
@@ -1162,7 +1194,7 @@ auto discoverAuthorizationMetadata(const AuthorizationDiscoveryRequest &request)
     throw AuthorizationDiscoveryError(AuthorizationDiscoveryErrorCode::kMetadataValidation, "Protected resource metadata.resource does not match the MCP endpoint URL");
   }
 
-  result.selectedAuthorizationServer = selectAuthorizationServer(result.protectedResourceMetadata);
+  result.selectedAuthorizationServer = selectAuthorizationServer(result.protectedResourceMetadata, request.authorizationServerIssuer, request.securityPolicy.allowLoopbackHttp);
   const std::vector<std::string> metadataEndpoints = buildAuthorizationServerMetadataCandidateUrls(result.selectedAuthorizationServer);
 
   bool authorizationMetadataResolved = false;
@@ -1182,7 +1214,7 @@ auto discoverAuthorizationMetadata(const AuthorizationDiscoveryRequest &request)
     AuthorizationServerMetadata parsedAuthorizationMetadata;
     try
     {
-      parsedAuthorizationMetadata = parseAuthorizationServerMetadata(authorizationMetadataResponse.body);
+      parsedAuthorizationMetadata = parseAuthorizationServerMetadataDocument(authorizationMetadataResponse.body, request.securityPolicy.allowLoopbackHttp);
     }
     catch (const AuthorizationDiscoveryError &)
     {

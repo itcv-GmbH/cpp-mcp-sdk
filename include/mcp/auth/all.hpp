@@ -96,5 +96,16 @@
 #include <mcp/auth/oauth_token_success.hpp>
 #include <mcp/auth/pkce_code_pair.hpp>
 
+// Non-interactive token providers: OAuth client credentials (OCC) and enterprise-managed
+// authorization (EMA) extensions
+#include <mcp/auth/authorization_extensions.hpp>
+#include <mcp/auth/enterprise_authorization_error.hpp>
+#include <mcp/auth/enterprise_identity_assertion.hpp>
+#include <mcp/auth/enterprise_managed_authorization_options.hpp>
+#include <mcp/auth/enterprise_managed_authorization_provider.hpp>
+#include <mcp/auth/enterprise_subject_token_type.hpp>
+#include <mcp/auth/oauth_client_credentials_provider.hpp>
+#include <mcp/auth/oauth_resource_authorization_options.hpp>
+
 // JOSE (JWS signing and verification)
 #include <mcp/auth/jose/all.hpp>

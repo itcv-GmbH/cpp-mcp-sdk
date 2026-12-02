@@ -846,7 +846,9 @@ auto executeTokenRequestWithPolicy(const OAuthTokenRequestExecutionRequest &requ
 
   OAuthTokenHttpRequest currentRequest = toTokenRequest(request.tokenRequest);
   ParsedUrl currentUrl = parseAbsoluteUrl(currentRequest.url, "token request URL");
-  if (request.securityPolicy.requireHttps && currentUrl.scheme != "https")
+  const auto isOptedInLoopbackHttp = [&request](const ParsedUrl &url) -> bool
+  { return request.securityPolicy.allowLoopbackHttp && url.scheme == "http" && mcp::detail::isLoopbackHost(url.host); };
+  if (request.securityPolicy.requireHttps && currentUrl.scheme != "https" && !isOptedInLoopbackHttp(currentUrl))
   {
     throw OAuthClientError(OAuthClientErrorCode::kSecurityPolicyViolation, "Token endpoint interactions must use HTTPS");
   }
@@ -872,7 +874,7 @@ auto executeTokenRequestWithPolicy(const OAuthTokenRequestExecutionRequest &requ
     }
 
     const ParsedUrl redirectedUrl = parseAbsoluteUrl(resolveRedirectUrl(currentUrl, *location), "token endpoint redirect URL");
-    if (request.securityPolicy.requireHttps && redirectedUrl.scheme != "https")
+    if (request.securityPolicy.requireHttps && redirectedUrl.scheme != "https" && !isOptedInLoopbackHttp(redirectedUrl))
     {
       throw OAuthClientError(OAuthClientErrorCode::kSecurityPolicyViolation, "Token endpoint redirect downgraded away from HTTPS");
     }

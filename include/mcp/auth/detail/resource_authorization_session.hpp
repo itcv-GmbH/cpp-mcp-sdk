@@ -1,0 +1,74 @@
+#pragma once
+
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <string_view>
+
+#include <mcp/auth/access_token_rejection.hpp>
+#include <mcp/auth/authorization_server_metadata.hpp>
+#include <mcp/auth/caching_access_token_provider.hpp>
+#include <mcp/auth/oauth_client_authentication.hpp>
+#include <mcp/auth/oauth_resource_authorization_options.hpp>
+#include <mcp/auth/oauth_scope_set.hpp>
+#include <mcp/auth/oauth_token_result.hpp>
+
+namespace mcp::auth::detail
+{
+
+/// Shared core of the non-interactive token providers (client credentials, enterprise-managed
+/// authorization). No token exists until the resource server challenges: the first request
+/// goes out without credentials, and its HTTP 401 starts discovery (the challenge's
+/// resource_metadata or the RFC 9728 well-known fallbacks, then RFC 8414 / OpenID metadata
+/// with the exact issuer check). The grant then runs against the discovered authorization
+/// server, and its tokens are cached by a CachingAccessTokenProvider bound to that issuer.
+/// Every later 401 repeats discovery, so a server that changed its authorization server is
+/// noticed and refused instead of receiving the credentials.
+class ResourceAuthorizationSession
+{
+public:
+  /// Everything one token request for the protected resource needs.
+  struct GrantTarget
+  {
+    /// Metadata of the resource authorization server, issuer verified by discovery.
+    AuthorizationServerMetadata authorizationServer;
+    /// Canonical resource identifier confirmed by the protected resource metadata.
+    std::string resource;
+    std::optional<OAuthScopeSet> scopes;
+    /// The configured credentials, with `issuer` bound to authorizationServer.issuer.
+    OAuthClientAuthentication client;
+  };
+
+  /// Performs one token acquisition. `options` has its defaults resolved.
+  using Grant = std::function<OAuthTokenResult(const GrantTarget &target, const OAuthResourceAuthorizationOptions &options)>;
+
+  /// Validates `options` without network traffic (HTTP(S) endpoint, client id) and resolves
+  /// the default token executor. `flowName` starts every error message. Throws
+  /// OAuthClientError.
+  ResourceAuthorizationSession(OAuthResourceAuthorizationOptions options, std::string flowName, Grant grant);
+
+  /// std::nullopt until the first challenge was handled; then the cached token, acquiring a
+  /// new one when needed (may throw).
+  [[nodiscard]] auto accessToken() -> std::optional<std::string>;
+  /// Runs discovery for the challenge and binds, rebinds or invalidates the token cache.
+  /// Throws AuthorizationDiscoveryError when discovery fails, including when the resource
+  /// names another authorization server than the one the credentials belong to.
+  auto handleUnauthorized(const AccessTokenRejection &rejection) -> void;
+
+  /// Options with defaults resolved (tokenHttpExecutor is never empty).
+  [[nodiscard]] auto options() const noexcept -> const OAuthResourceAuthorizationOptions &;
+  /// Issuer the credentials are bound to: the pinned issuer, else the discovered one, else empty.
+  [[nodiscard]] auto boundIssuer() const -> std::string;
+
+private:
+  OAuthResourceAuthorizationOptions options_;
+  std::string flowName_;
+  Grant grant_;
+  mutable std::mutex mutex_;
+  std::optional<GrantTarget> target_;
+  std::shared_ptr<CachingAccessTokenProvider> tokens_;
+};
+
+}  // namespace mcp::auth::detail

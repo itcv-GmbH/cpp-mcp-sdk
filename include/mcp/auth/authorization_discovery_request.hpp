@@ -18,6 +18,11 @@ struct AuthorizationDiscoveryRequest
   DiscoveryHttpFetcher httpFetcher;
   DiscoveryDnsResolver dnsResolver;
   DiscoverySecurityPolicy securityPolicy;
+  /// When non-empty, the authorization server to use: the protected resource metadata must
+  /// list exactly this issuer, otherwise discovery fails with kMetadataValidation. Clients
+  /// with pre-registered credentials pass the issuer they are registered with (MCP
+  /// "Authorization Server Binding"). When empty, the first HTTPS issuer listed is used.
+  std::string authorizationServerIssuer;
 };
 
 }  // namespace mcp::auth

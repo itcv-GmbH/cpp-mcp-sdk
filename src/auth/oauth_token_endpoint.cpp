@@ -546,7 +546,8 @@ auto buildTokenEndpointHttpRequest(const OAuthTokenRequest &request) -> OAuthTok
   }
 
   const mcp::detail::ParsedAbsoluteUrl tokenEndpoint = requireAbsoluteUrl(*metadata.tokenEndpoint, "token_endpoint");
-  const bool allowedScheme = tokenEndpoint.scheme == "https" || (tokenEndpoint.scheme == "http" && !request.securityPolicy.requireHttps);
+  const bool loopbackHttp = request.securityPolicy.allowLoopbackHttp && tokenEndpoint.scheme == "http" && mcp::detail::isLoopbackHost(tokenEndpoint.host);
+  const bool allowedScheme = tokenEndpoint.scheme == "https" || (tokenEndpoint.scheme == "http" && (!request.securityPolicy.requireHttps || loopbackHttp));
   if (!allowedScheme)
   {
     throw OAuthClientError(OAuthClientErrorCode::kSecurityPolicyViolation, "token_endpoint must use HTTPS");

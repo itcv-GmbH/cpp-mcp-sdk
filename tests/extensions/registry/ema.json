@@ -1,0 +1,221 @@
+{
+  "package": "EMA",
+  "scenarios": [
+    {
+      "id": "EMA-N-001",
+      "polarity": "negative",
+      "rows": [
+        "EMA-01",
+        "EMA-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_enterprise",
+      "case": "EMA-01/07: without an identity assertion nothing is exchanged"
+    },
+    {
+      "id": "EMA-N-002",
+      "polarity": "negative",
+      "rows": [
+        "EMA-01"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_enterprise",
+      "case": "EMA-01: the subject token never travels over plain http or to an IdP the client is not bound to"
+    },
+    {
+      "id": "EMA-N-003",
+      "polarity": "negative",
+      "rows": [
+        "EMA-01",
+        "EMA-03"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_enterprise",
+      "case": "EMA-01/03: RFC 6749 errors, including the draft-06 invalid_target and access_denied, surface as typed errors"
+    },
+    {
+      "id": "EMA-N-010",
+      "polarity": "negative",
+      "rows": [
+        "EMA-02"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_enterprise",
+      "case": "EMA-02: exchange responses that are not an ID-JAG are refused and never presented"
+    },
+    {
+      "id": "EMA-N-020",
+      "polarity": "negative",
+      "rows": [
+        "EMA-03"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_enterprise",
+      "case": "EMA-03: no authorization redirect is ever used and an unauthenticated grant is refused before the IdP"
+    },
+    {
+      "id": "EMA-N-030",
+      "polarity": "negative",
+      "rows": [
+        "EMA-04"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_enterprise",
+      "case": "EMA-04: a server advertising other profiles is neither refused nor sent another grant"
+    },
+    {
+      "id": "EMA-N-040",
+      "polarity": "negative",
+      "rows": [
+        "EMA-05"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_enterprise",
+      "case": "EMA-05: refresh tokens are never used, even when servers return them"
+    },
+    {
+      "id": "EMA-N-041",
+      "polarity": "negative",
+      "rows": [
+        "EMA-05"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_enterprise",
+      "case": "EMA-05: when the fresh ID-JAG is refused too, the failure is typed and not retried again"
+    },
+    {
+      "id": "EMA-N-050",
+      "polarity": "negative",
+      "rows": [
+        "EMA-06"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_enterprise",
+      "case": "EMA-06: neither side announces the extension unless asked to"
+    },
+    {
+      "id": "EMA-N-060",
+      "polarity": "negative",
+      "rows": [
+        "EMA-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_enterprise",
+      "case": "EMA-07: the SDK performs no single sign-on: no callback, no provider; a failing callback stops the flow"
+    },
+    {
+      "id": "EMA-P-001",
+      "polarity": "positive",
+      "rows": [
+        "EMA-01",
+        "EMA-03"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_enterprise",
+      "case": "EMA-01/03: the token exchange and the jwt-bearer grant carry exactly the profile parameters"
+    },
+    {
+      "id": "EMA-P-002",
+      "polarity": "positive",
+      "rows": [
+        "EMA-01"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_enterprise",
+      "case": "EMA-01: subject_token_type follows the assertion and a public IdP client sends only its client_id"
+    },
+    {
+      "id": "EMA-P-010",
+      "polarity": "positive",
+      "rows": [
+        "EMA-02"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_enterprise",
+      "case": "EMA-02: an ID-JAG response is accepted with token_type N_A in any case and no expires_in"
+    },
+    {
+      "id": "EMA-P-020",
+      "polarity": "positive",
+      "rows": [
+        "EMA-03"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_enterprise",
+      "case": "EMA-03: private_key_jwt authenticates the jwt-bearer grant with an assertion for the AS issuer"
+    },
+    {
+      "id": "EMA-P-030",
+      "polarity": "positive",
+      "rows": [
+        "EMA-04"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_enterprise",
+      "case": "EMA-04: the flow is the same whether the id-jag profile is advertised or absent"
+    },
+    {
+      "id": "EMA-P-040",
+      "polarity": "positive",
+      "rows": [
+        "EMA-05"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_enterprise",
+      "case": "EMA-05: an expired access token is renewed by presenting the still valid ID-JAG again"
+    },
+    {
+      "id": "EMA-P-041",
+      "polarity": "positive",
+      "rows": [
+        "EMA-05",
+        "EMA-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_enterprise",
+      "case": "EMA-05/07: an expired ID-JAG is replaced through a new exchange with a fresh assertion"
+    },
+    {
+      "id": "EMA-P-042",
+      "polarity": "positive",
+      "rows": [
+        "EMA-05"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_enterprise",
+      "case": "EMA-05: a refused re-presentation is answered with one fresh ID-JAG"
+    },
+    {
+      "id": "EMA-P-050",
+      "polarity": "positive",
+      "rows": [
+        "EMA-06"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_enterprise",
+      "case": "EMA-06: the client declares and the server advertises the extension with settings {}"
+    },
+    {
+      "id": "EMA-P-060",
+      "polarity": "positive",
+      "rows": [
+        "EMA-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_enterprise",
+      "case": "EMA-07: the callback is consulted only when an ID-JAG is needed and its token is sent unchanged"
+    },
+    {
+      "id": "EMA-P-070",
+      "polarity": "positive",
+      "rows": [
+        "EMA-01",
+        "EMA-03",
+        "EMA-06"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_enterprise",
+      "case": "EMA-01/03/06: over real loopback HTTP a public IdP client and a Basic resource client complete the flow"
+    }
+  ]
+}

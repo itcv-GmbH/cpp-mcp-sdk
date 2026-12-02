@@ -202,6 +202,11 @@ if(MCP_SDK_ENABLE_AUTH)
         mcp_sdk_test_auth_oauth_client_token_provider
         PROPERTIES LABELS "auth;ext;ext_au0;mode_legacy;mode_stateless"
     )
+    # OCC client credentials and EMA enterprise-managed authorization (plan sections 6.6, 6.7).
+    mcp_add_test(mcp_sdk_test_auth_oauth_client_credentials auth_oauth_client_credentials_test.cpp)
+    mcp_add_test(mcp_sdk_test_auth_oauth_client_enterprise auth_oauth_client_enterprise_test.cpp)
+    set_tests_properties(mcp_sdk_test_auth_oauth_client_credentials PROPERTIES LABELS "auth;ext;ext_occ;mode_legacy;mode_stateless" TIMEOUT 120)
+    set_tests_properties(mcp_sdk_test_auth_oauth_client_enterprise PROPERTIES LABELS "auth;ext;ext_ema;mode_legacy;mode_stateless" TIMEOUT 120)
 endif()
 mcp_add_test(mcp_sdk_test_transport_stdio transport_stdio_test.cpp)
 

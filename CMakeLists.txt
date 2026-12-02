@@ -111,6 +111,13 @@ set(MCP_SDK_SOURCES
     src/ext/server_card/server_card.cpp
     src/ext/server_card/server_card_client.cpp
     src/ext/server_card/server_card_publisher.cpp
+    # OCC client credentials and EMA enterprise-managed authorization providers (plan
+    # sections 6.6 and 6.7). Built in both auth modes: they reach token endpoints only
+    # through the token endpoint client, which throws its "disabled" error when auth is OFF.
+    src/auth/resource_authorization_session.cpp
+    src/auth/oauth_client_credentials_provider.cpp
+    src/auth/enterprise_managed_authorization_provider.cpp
+    src/auth/authorization_extensions.cpp
 )
 
 if(MCP_SDK_ENABLE_AUTH)

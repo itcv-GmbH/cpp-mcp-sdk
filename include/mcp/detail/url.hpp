@@ -1,6 +1,8 @@
 #pragma once
 
+#include <algorithm>
 #include <cctype>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -365,6 +367,58 @@ inline auto parseAbsoluteUrl(std::string_view rawUrl) -> std::optional<ParsedAbs
   result.hasQuery = hasQueryFlag;
 
   return result;
+}
+
+/**
+ * True for a host that always names the local machine: "localhost", an IPv4 literal in
+ * 127.0.0.0/8 (four decimal octets without leading zeros) or the IPv6 literal "::1".
+ * Expects the host as parseAbsoluteUrl returns it: lowercased, IPv6 without brackets.
+ */
+inline auto isLoopbackHost(std::string_view host) -> bool
+{
+  if (host == "localhost" || host == "::1")
+  {
+    return true;
+  }
+
+  constexpr std::size_t kIpv4OctetCount = 4;
+  constexpr std::size_t kIpv4OctetDigitsMax = 3;
+  constexpr std::uint32_t kIpv4OctetMax = 255;
+  constexpr std::uint32_t kLoopbackFirstOctet = 127;
+  std::size_t octetIndex = 0;
+  std::size_t begin = 0;
+  while (true)
+  {
+    const std::size_t end = std::min(host.find('.', begin), host.size());
+    const std::string_view octet = host.substr(begin, end - begin);
+    if (octet.empty() || octet.size() > kIpv4OctetDigitsMax || (octet.size() > 1 && octet.front() == '0') || octetIndex == kIpv4OctetCount)
+    {
+      return false;
+    }
+
+    std::uint32_t value = 0;
+    for (const char digit : octet)
+    {
+      if (digit < '0' || digit > '9')
+      {
+        return false;
+      }
+      value = (value * kDecimalBase) + static_cast<std::uint32_t>(digit - '0');
+    }
+
+    if (value > kIpv4OctetMax || (octetIndex == 0 && value != kLoopbackFirstOctet))
+    {
+      return false;
+    }
+
+    ++octetIndex;
+    if (end == host.size())
+    {
+      return octetIndex == kIpv4OctetCount;
+    }
+
+    begin = end + 1;
+  }
 }
 
 }  // namespace mcp::detail
