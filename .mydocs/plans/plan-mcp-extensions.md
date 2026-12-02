@@ -1,6 +1,6 @@
 # Plan: official MCP extensions in cpp-mcp-sdk
 
-Status: planning. Owner decisions of 2026-12-02 are recorded in section 13. Research snapshot: 2026-12-02. SDK baseline: `main` at `17e06b1`, `VERSION` 0.2.5.
+Status: implemented on branch `feat/extensions`, locally verified, not pushed. No requirement row is acceptance-verified yet: that needs evidence records from GitLab CI (section 15). Owner decisions of 2026-12-02 are recorded in section 13. Research snapshot: 2026-12-02. SDK baseline: `main` at `17e06b1`, `VERSION` 0.2.5.
 
 This file is committed on the branch `feat/extensions` (owner decision, replacing an earlier "do not commit"). The research reports stay uncommitted. `main` is mirrored to a public repository.
 
@@ -567,6 +567,68 @@ Set by the implementer, no objection raised:
 ## 14. Definition of done
 
 The work is done when, for one named commit on `feat/extensions`: every requirement row in section 6 that is not under a recorded deviation is acceptance-verified by an evidence record from that commit; every lane in section 7 exists on GitLab CI and has a passing record for that commit; the 73 core and 20 integration tests that pass today still pass; the gate script, coverage gate and lint checks pass; `docs/extensions.md` describes only behaviour that has evidence; every deviation is listed with its unlock path; and the owner has declared gate M4 passed. GitHub Actions results are reported but do not gate. Merging, tagging 0.3.0 and publishing are recorded separately and are not part of this definition.
+
+## 15. Implementation record (2026-12-02)
+
+Work happened on `feat/extensions` (22 commits on top of `17e06b1`), nothing pushed. Each package was implemented by a separate agent in its own worktree, merged and re-verified by the coordinator, then spot-checked by reviewer agents that had not seen the implementation; their findings were fixed in three rounds and the fixes of the first round were re-checked. The last round of fixes (subscription cancel over HTTP, shared SSE buffer caps, extension start validators, card-client deadlines, JWKS retrieval budget) passed its tests and the full verification below but was not reviewed again.
+
+### 15.1 State per package
+
+Every row is **locally exercised** at most. None is acceptance-verified: no evidence record from GitLab CI exists, because the branch has not been pushed.
+
+| Package | Rows | Unit scenarios (L1) | Python (L3) | TypeScript (L4) | Conformance (L5) | Rows without any cross-implementation scenario |
+|---|---|---|---|---|---|---|
+| F1 | 10 | 64 | 15 | 0 | 0 | F1-03 to F1-07, F1-10 |
+| TSK | 27 | 84 | 0 | 8 | 12 | TSK-05, 13, 14, 17 to 20, 23, 24, 27 (client rows fall under DEV-1) |
+| APP | 11 | 32 | 23 | 0 | 0 | APP-04 |
+| AU0 | 9 | 89 | 0 | 0 | 0 | all (exercised indirectly through the OCC and EMA lanes) |
+| OCC | 5 | 29 | 12 | 4 | 0 | none |
+| EMA | 7 | 22 | 11 | 2 | 0 | none |
+| JWV | 12 | 336 | 13 | 0 | 0 | JWV-02, 03, 10, 11, 12 |
+| SKL | 13 | 54 | 0 | 7 | 11 | SKL-07 |
+| CRD | 9 | 51 | 0 | 0 | 0 | all (DEV-3) |
+
+879 registered scenarios in total. Every row has at least one positive and one negative unit scenario; the gate script enforces this for all 103 rows.
+
+### 15.2 Verification run on the final tree (local, macOS arm64, Apple Clang, Node 26)
+
+| Check | Result |
+|---|---|
+| Gating tests, all lanes (`ctest -LE "conformance_gap|reference_gap"`) | 220 of 220 pass: 104 unit, 38 Python interop, 60 conformance, 18 TypeScript interop |
+| Known-gap tests | 9 fail as recorded: 4 are `mcp` 2.2.0 defects (python-sdk #3776, #3800), 5 are core 2026-07-28 conformance gaps that predate this work (15.4) |
+| Auth-off build (`with_auth=False`, `with_skills=False`) | builds; 1 + 84 tests pass |
+| AddressSanitizer + UBSan, unit lane | 104 of 104 pass (one test-code bug found and fixed) |
+| ThreadSanitizer, tasks, subscriptions, transport, JWKS, client | 48 of 48 pass |
+| Coverage gate | passes: legacy 83.50 % (threshold 80), stateless 85.17 % (threshold 84) |
+| Package contract (`conan create` with `test_package`) | passes |
+| `run_checks.py` including the scenario gate | passes |
+| clang-format | no finding in new code; 124 findings remain in six files, all present at the baseline (local clang-format version differs from the one the code was formatted with) |
+
+Not run: GCC 14 and MSVC builds, Linux, Node 24, and every GitLab job. The new GitLab jobs pass `glab ci lint` only.
+
+### 15.3 Deviations recorded during implementation
+
+| ID | What | Why | Unlock or decision needed |
+|---|---|---|---|
+| DEV-1 | As planned: the C++ tasks client has no cross-implementation peer | No released reference server implements 2026-07-28 tasks | unchanged |
+| DEV-2 | Confirmed: on legacy sessions `mcp` 2.2.0 servers drop `capabilities.extensions` and stateless servers lose per-request declarations; four scenarios run non-gating under `reference_gap` | python-sdk #3776, #3800 | a Python release with the fixes |
+| DEV-3 | As planned: Server Cards have no cross-implementation test | nothing released; conformance PR open | unchanged |
+| DEV-5 | **JWV-12 is not met as worded.** Verification runs on the configured executor, retrievals are bounded by `fetchTimeout`, and with a refresh executor a request whose key is cached never waits. But the HTTP server's I/O worker still waits for the verification result, so a request that needs a retrieval holds a worker for up to `fetchTimeout` (10 s default) | The server's authorization step is synchronous by design; making it asynchronous is a core redesign outside this plan | **Owner:** accept the reworded row ("verification on the configured executor; with a refresh executor retrievals run off the request path; a request needing a retrieval waits at most `fetchTimeout`") or commission the redesign |
+| DEV-6 | Scenario registry is one file per package and lane under `tests/extensions/registry/`, not a single `scenario_registry.json` | Parallel packages could not share one file | none; the gate reads the directory |
+| DEV-7 | Conformance suite pinned to the published npm package 0.2.0-alpha.12 (commit `f44482b`), not `96a6f94` | `96a6f94` is unpublished; the Skills checks are identical | none |
+| DEV-8 | TypeScript peers are `@modelcontextprotocol/client` and `server` 2.4.0, `node` 2.1.2, `ext-tasks` 0.2.3; there is no `@modelcontextprotocol/sdk` 2.4.0 | the v2 SDK is split into packages | none |
+| DEV-9 | `tasks-status-notifications` (conformance) is not wired | the pinned suite only returns a skipped check for it | a suite release that implements it |
+| DEV-10 | APP-04 holds for every server that advertises Apps through `enableApps()`; a server that writes the capability by hand and never calls an Apps helper is not checked | core has no dependency on `ext/apps`; the check is installed by the helper | documented; none planned |
+| DEV-11 | Version files were not changed to 0.3.0 | version bump is an owner action (section 12) | owner |
+| DEV-12 | GitHub Actions lanes were not mirrored and `.github/workflows/ci.yml` was not touched | owner-only file | owner: at minimum the auth-off job there needs `-o "&:with_skills=False"` or it fails in Conan `validate()` |
+
+### 15.4 Findings outside the plan's scope
+
+The official conformance suite, run for the first time, shows five core 2026-07-28 server gaps that predate this work (`tests/conformance_official/KNOWN_GAPS.md`): seven failing checks in `server-stateless` (error codes for a missing or unsupported protocol version, HTTP status for `initialize`, list-change notifications on listen streams), no progress access from tool handlers, no input-required results for prompts, and no JSON-RPC error return from plain tool handlers. They run non-gating under `conformance_gap`.
+
+### 15.5 Behaviour changes for existing users
+
+Listed in `CHANGELOG.md` under "Unreleased". The ones most likely to be noticed: yaml-cpp is a default dependency and `with_auth=False` also needs `with_skills=False`; discovery compares issuers exactly; a rejected bearer token gets `error="invalid_token"`; a client secret without a pinned issuer is refused; HTTP client connects time out after 30 s; `Client::start()` can throw on an authorization failure; `subscriptions/listen` responses stream live and are cancelled by closing the stream; cancelling a finished task on 2026-07-28 returns an ack.
 
 ## Appendix A: Events (deferred)
 

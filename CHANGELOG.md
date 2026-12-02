@@ -180,6 +180,13 @@ protocol revisions and known limits are in [docs/extensions.md](docs/extensions.
   negotiated by a legacy `initialize`.
 - `waitForTask()` waits at most `TaskWaitOptions::maxPollInterval` (1 minute) between polls, whatever `pollIntervalMs`
   the server sends, and polls once more at its `timeout`.
+- An authorization failure on a `2026-07-28` request is reported as such: HTTP 401 and 403 reach the caller as
+  `transport::http::HttpStatusError` (status code and `WWW-Authenticate` values), and an exception thrown by an
+  `AccessTokenProvider` reaches the caller with its own type. `Client::start()` can therefore throw when its
+  `server/discover` probe is refused. Before, these failures made the client fall back to the `initialize` handshake
+  and surfaced as `-32603`.
+- Extension declarations made with `Client::declareExtension()` survive a later `setInitializeConfiguration()`; use
+  `withdrawExtension()` to remove one.
 
 ### Fixed
 
