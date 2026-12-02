@@ -10,6 +10,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -240,6 +241,8 @@ auto taskStoreErrorMessage(TaskStoreError error) -> const char *
       return "Task creation rejected by runtime limits";
     case TaskStoreError::kUnsupported:
       return "Task store does not support the requested operation";
+    case TaskStoreError::kInputKeyReused:
+      return "Input request key was already used for this task";
   }
 
   return "Unknown task store error";
@@ -546,7 +549,14 @@ auto parseDetailedTask(const jsonrpc::JsonValue &value) -> std::optional<Task>  
   task.createdAt = value["createdAt"].as<std::string>();
   task.lastUpdatedAt = value["lastUpdatedAt"].as<std::string>();
 
-  if (value.contains("ttlMs") && !value["ttlMs"].is_null())
+  // ttlMs is required (null for unlimited); each status carries its payload
+  // (tasks.md "Task Status": DetailedTask variants).
+  if (!value.contains("ttlMs"))
+  {
+    return std::nullopt;
+  }
+
+  if (!value["ttlMs"].is_null())
   {
     if (value["ttlMs"].is_int64())
     {
@@ -578,33 +588,48 @@ auto parseDetailedTask(const jsonrpc::JsonValue &value) -> std::optional<Task>  
     }
   }
 
-  if (value.contains("inputRequests") && value["inputRequests"].is_object())
+  switch (task.status)
   {
-    task.inputRequests = value["inputRequests"];
-  }
+    case TaskStatus::kInputRequired:
+      if (!value.contains("inputRequests") || !value["inputRequests"].is_object())
+      {
+        return std::nullopt;
+      }
+      task.inputRequests = value["inputRequests"];
+      break;
+    case TaskStatus::kCompleted:
+      if (!value.contains("result") || !value["result"].is_object())
+      {
+        return std::nullopt;
+      }
+      task.result = value["result"];
+      break;
+    case TaskStatus::kFailed:
+    {
+      if (!value.contains("error") || !value["error"].is_object())
+      {
+        return std::nullopt;
+      }
 
-  if (value.contains("result") && value["result"].is_object())
-  {
-    task.result = value["result"];
-  }
+      const jsonrpc::JsonValue &errorValue = value["error"];
+      if (!errorValue.contains("code") || !errorValue["code"].is_int64() || !errorValue.contains("message") || !errorValue["message"].is_string())
+      {
+        return std::nullopt;
+      }
 
-  if (value.contains("error") && value["error"].is_object())
-  {
-    JsonRpcError errorPayload;
-    errorPayload.code = 0;
-    if (value["error"].contains("code") && value["error"]["code"].is_int64())
-    {
-      errorPayload.code = static_cast<std::int32_t>(value["error"]["code"].as<std::int64_t>());
+      JsonRpcError errorPayload;
+      errorPayload.code = static_cast<std::int32_t>(errorValue["code"].as<std::int64_t>());
+      errorPayload.message = errorValue["message"].as<std::string>();
+      if (errorValue.contains("data"))
+      {
+        errorPayload.data = errorValue["data"];
+      }
+      task.error = std::move(errorPayload);
+      break;
     }
-    if (value["error"].contains("message") && value["error"]["message"].is_string())
-    {
-      errorPayload.message = value["error"]["message"].as<std::string>();
-    }
-    if (value["error"].contains("data"))
-    {
-      errorPayload.data = value["error"]["data"];
-    }
-    task.error = std::move(errorPayload);
+    case TaskStatus::kWorking:
+    case TaskStatus::kCancelled:
+      break;
   }
 
   return task;
@@ -695,7 +720,7 @@ auto makeTaskUpdateCancellationAckResponse(const jsonrpc::RequestId &requestId) 
 struct InMemoryTaskStore::Impl
 {
   explicit Impl(InMemoryTaskStoreOptions options)
-    : options(options)
+    : options(std::move(options))
   {
   }
 
@@ -703,6 +728,7 @@ struct InMemoryTaskStore::Impl
   {
     Task task;
     std::optional<std::string> authContext;
+    std::chrono::system_clock::time_point createdAtTime;
     std::optional<std::chrono::system_clock::time_point> expiresAt;
     std::optional<jsonrpc::JsonValue> result;
     std::optional<JsonRpcError> errorPayload;
@@ -711,11 +737,27 @@ struct InMemoryTaskStore::Impl
     std::optional<jsonrpc::JsonValue> inputRequests;
     std::optional<jsonrpc::JsonValue> collectedResponses;
     std::optional<std::string> requestState;
+    // Every inputRequests key issued over the task's lifetime: a key is never
+    // reused for another request (tasks.md "Task Update Requests").
+    std::set<std::string> issuedInputKeys;
     std::uint64_t sequence = 0;
   };
 
-  // NOLINTNEXTLINE(readability-convert-member-functions-to-static) - Intentionally non-static for testing/mocking
-  auto nowSystem() const -> std::chrono::system_clock::time_point { return std::chrono::system_clock::now(); }
+  auto nowSystem() const -> std::chrono::system_clock::time_point { return options.clock ? options.clock() : std::chrono::system_clock::now(); }
+
+  /// Waits for a store change; with the system clock until @p deadline at
+  /// the latest. A custom clock cannot drive timed waits, so expiry is then
+  /// evaluated by the next store operation (which notifies waiters).
+  auto waitLocked(std::unique_lock<std::mutex> &lock, const std::optional<std::chrono::system_clock::time_point> &deadline) -> void
+  {
+    if (deadline.has_value() && !options.clock)
+    {
+      condition.wait_until(lock, *deadline);
+      return;
+    }
+
+    condition.wait(lock);
+  }
 
   static auto normalizedAuthContextKey(const std::optional<std::string> &authContext) -> std::string { return authContext.value_or(std::string(detail::kUnboundAuthContextKey)); }
 
@@ -744,15 +786,23 @@ struct InMemoryTaskStore::Impl
   auto purgeExpiredLocked() -> void
   {
     const auto now = nowSystem();
+    bool purged = false;
     for (auto it = tasks.begin(); it != tasks.end();)
     {
       if (it->second.expiresAt.has_value() && now >= *it->second.expiresAt)
       {
         it = tasks.erase(it);
+        purged = true;
         continue;
       }
 
       ++it;
+    }
+
+    if (purged)
+    {
+      // Workers waiting on an expired task observe its removal.
+      condition.notify_all();
     }
   }
 
@@ -804,7 +854,7 @@ struct InMemoryTaskStore::Impl
 };
 
 InMemoryTaskStore::InMemoryTaskStore(InMemoryTaskStoreOptions options)
-  : impl_(std::make_shared<Impl>(options))
+  : impl_(std::make_shared<Impl>(std::move(options)))
 {
 }
 
@@ -861,6 +911,7 @@ auto InMemoryTaskStore::createTask(TaskCreateOptions options) -> TaskRecordResul
   storedTask.task.pollInterval = options.pollInterval;
   storedTask.authContext = std::move(options.authContext);
   storedTask.sequence = impl_->nextSequence++;
+  storedTask.createdAtTime = now;
 
   if (options.ttl.has_value())
   {
@@ -1149,6 +1200,23 @@ auto InMemoryTaskStore::setTaskInputRequired(std::string_view taskId,
     return result;
   }
 
+  for (const auto &entry : inputRequests.object_range())
+  {
+    if (taskIter->second.issuedInputKeys.count(std::string(entry.key())) != 0)
+    {
+      TaskRecordResult result;
+      result.error = TaskStoreError::kInputKeyReused;
+      result.errorMessage = "inputRequests key '" + std::string(entry.key()) + "' was already used for this task";
+      result.task = taskIter->second.task;
+      return result;
+    }
+  }
+
+  for (const auto &entry : inputRequests.object_range())
+  {
+    taskIter->second.issuedInputKeys.insert(std::string(entry.key()));
+  }
+
   taskIter->second.task.status = TaskStatus::kInputRequired;
   taskIter->second.task.statusMessage = std::move(statusMessage);
   taskIter->second.task.lastUpdatedAt = detail::toIso8601Utc(impl_->nowSystem());
@@ -1283,14 +1351,8 @@ auto InMemoryTaskStore::waitForTaskInput(std::string_view taskId, const std::opt
       return result;
     }
 
-    if (taskIter->second.expiresAt.has_value())
-    {
-      impl_->condition.wait_until(lock, *taskIter->second.expiresAt);
-    }
-    else
-    {
-      impl_->condition.wait(lock);
-    }
+    const std::optional<std::chrono::system_clock::time_point> deadline = taskIter->second.expiresAt;
+    impl_->waitLocked(lock, deadline);
   }
 }
 
@@ -1320,6 +1382,82 @@ auto TaskStore::waitForTaskInput(std::string_view /*taskId*/, const std::optiona
   TaskInputResult result;
   result.error = TaskStoreError::kUnsupported;
   result.errorMessage = "Task store does not support the modern tasks extension input flow";
+  return result;
+}
+
+auto TaskStore::updateTaskMetadata(std::string_view /*taskId*/, const TaskMetadataUpdate & /*update*/, const std::optional<std::string> & /*authContext*/) -> TaskRecordResult
+{
+  TaskRecordResult result;
+  result.error = TaskStoreError::kUnsupported;
+  result.errorMessage = "Task store does not support task metadata updates";
+  return result;
+}
+
+auto InMemoryTaskStore::updateTaskMetadata(std::string_view taskId, const TaskMetadataUpdate &update, const std::optional<std::string> &authContext) -> TaskRecordResult
+{
+  const std::scoped_lock lock(impl_->mutex);
+  impl_->purgeExpiredLocked();
+
+  const auto taskIter = impl_->tasks.find(std::string(taskId));
+  if (taskIter == impl_->tasks.end())
+  {
+    TaskRecordResult result;
+    result.error = TaskStoreError::kNotFound;
+    return result;
+  }
+
+  if (!Impl::checkAccess(taskIter->second, authContext))
+  {
+    TaskRecordResult result;
+    result.error = TaskStoreError::kAccessDenied;
+    return result;
+  }
+
+  Impl::StoredTask &stored = taskIter->second;
+  if (isTerminalTaskStatus(stored.task.status))
+  {
+    TaskRecordResult result;
+    result.error = TaskStoreError::kTerminalImmutable;
+    result.task = stored.task;
+    return result;
+  }
+
+  if (update.ttl.has_value() && update.ttl->has_value() && (**update.ttl < 0 || **update.ttl > impl_->options.maxTaskTtlMilliseconds))
+  {
+    TaskRecordResult result;
+    result.error = TaskStoreError::kLimitExceeded;
+    result.errorMessage = std::string("Task ttl must be between 0 and ") + std::to_string(impl_->options.maxTaskTtlMilliseconds) + " milliseconds";
+    result.task = stored.task;
+    return result;
+  }
+
+  if (update.statusMessage.has_value())
+  {
+    stored.task.statusMessage = *update.statusMessage;
+  }
+
+  if (update.pollInterval.has_value())
+  {
+    stored.task.pollInterval = *update.pollInterval;
+  }
+
+  if (update.ttl.has_value())
+  {
+    // ttlMs counts from createdAt (tasks.md "Tasks").
+    stored.task.ttl = *update.ttl;
+    stored.expiresAt.reset();
+    if (update.ttl->has_value())
+    {
+      stored.expiresAt = stored.createdAtTime + std::chrono::milliseconds(**update.ttl);
+    }
+  }
+
+  stored.task.lastUpdatedAt = detail::toIso8601Utc(impl_->nowSystem());
+
+  TaskRecordResult result;
+  result.error = TaskStoreError::kNone;
+  result.task = Impl::toPublicTask(stored);
+  impl_->condition.notify_all();
   return result;
 }
 
@@ -1362,14 +1500,8 @@ auto InMemoryTaskStore::waitForTaskTerminal(std::string_view taskId, const std::
       return terminalResult;
     }
 
-    if (taskIter->second.expiresAt.has_value())
-    {
-      impl_->condition.wait_until(lock, *taskIter->second.expiresAt);
-    }
-    else
-    {
-      impl_->condition.wait(lock);
-    }
+    const std::optional<std::chrono::system_clock::time_point> deadline = taskIter->second.expiresAt;
+    impl_->waitLocked(lock, deadline);
   }
 }
 
@@ -1396,11 +1528,19 @@ auto TaskReceiver::createTask(const jsonrpc::RequestContext &context, const Task
   {
     createOptions.ttl = augmentation.ttl;
   }
-  createOptions.pollInterval = defaultPollInterval_;
   createOptions.statusMessage = std::move(statusMessage);
-  createOptions.authContext = authContextForRequest(context);
+  return createTask(context, std::move(createOptions));
+}
 
-  const TaskRecordResult createResult = store_->createTask(std::move(createOptions));
+auto TaskReceiver::createTask(const jsonrpc::RequestContext &context, TaskCreateOptions options) -> CreateTaskResult
+{
+  if (!options.pollInterval.has_value())
+  {
+    options.pollInterval = defaultPollInterval_;
+  }
+  options.authContext = authContextForRequest(context);
+
+  const TaskRecordResult createResult = store_->createTask(std::move(options));
   if (createResult.error != TaskStoreError::kNone)
   {
     if (createResult.errorMessage.has_value())
@@ -1414,6 +1554,111 @@ auto TaskReceiver::createTask(const jsonrpc::RequestContext &context, const Task
   CreateTaskResult response;
   response.task = createResult.task;
   return response;
+}
+
+auto TaskReceiver::updateTaskMetadata(const jsonrpc::RequestContext &context, std::string_view taskId, const TaskMetadataUpdate &update) -> TaskRecordResult
+{
+  const TaskRecordResult result = store_->updateTaskMetadata(taskId, update, authContextForRequest(context));
+  notifyStatusObserver(context, result);
+  return result;
+}
+
+struct TaskReceiver::CancellationState
+{
+  mutable std::mutex mutex;
+  mutable std::condition_variable condition;
+  bool raised = false;
+  std::vector<std::function<void()>> callbacks;
+};
+
+auto TaskReceiver::cancellationState(std::string_view taskId) const -> std::shared_ptr<CancellationState>
+{
+  const std::scoped_lock lock(cancellationMutex_);
+  const auto entry = cancellations_.find(std::string(taskId));
+  return entry == cancellations_.end() ? nullptr : entry->second;
+}
+
+auto TaskReceiver::trackCancellation(std::string_view taskId) -> void
+{
+  const std::scoped_lock lock(cancellationMutex_);
+  cancellations_.try_emplace(std::string(taskId), std::make_shared<CancellationState>());
+}
+
+auto TaskReceiver::releaseCancellation(std::string_view taskId) -> void
+{
+  const std::scoped_lock lock(cancellationMutex_);
+  cancellations_.erase(std::string(taskId));
+}
+
+auto TaskReceiver::isCancellationRequested(std::string_view taskId) const -> bool
+{
+  const std::shared_ptr<CancellationState> state = cancellationState(taskId);
+  if (!state)
+  {
+    return false;
+  }
+
+  const std::scoped_lock lock(state->mutex);
+  return state->raised;
+}
+
+auto TaskReceiver::waitForCancellation(std::string_view taskId, std::chrono::milliseconds timeout) const -> bool
+{
+  const std::shared_ptr<CancellationState> state = cancellationState(taskId);
+  if (!state)
+  {
+    return false;
+  }
+
+  std::unique_lock<std::mutex> lock(state->mutex);
+  return state->condition.wait_for(lock, timeout, [&state]() -> bool { return state->raised; });
+}
+
+auto TaskReceiver::onCancellation(std::string_view taskId, std::function<void()> callback) -> bool
+{
+  const std::shared_ptr<CancellationState> state = cancellationState(taskId);
+  if (!state || !callback)
+  {
+    return false;
+  }
+
+  {
+    const std::scoped_lock lock(state->mutex);
+    if (!state->raised)
+    {
+      state->callbacks.push_back(std::move(callback));
+      return true;
+    }
+  }
+
+  callback();
+  return true;
+}
+
+auto TaskReceiver::raiseCancellation(std::string_view taskId) -> void
+{
+  const std::shared_ptr<CancellationState> state = cancellationState(taskId);
+  if (!state)
+  {
+    return;
+  }
+
+  std::vector<std::function<void()>> callbacks;
+  {
+    const std::scoped_lock lock(state->mutex);
+    if (state->raised)
+    {
+      return;
+    }
+    state->raised = true;
+    callbacks.swap(state->callbacks);
+  }
+  state->condition.notify_all();
+
+  for (const std::function<void()> &callback : callbacks)
+  {
+    callback();
+  }
 }
 
 auto TaskReceiver::updateTaskStatus(const jsonrpc::RequestContext &context, std::string_view taskId, TaskStatus status, std::optional<std::string> statusMessage)
@@ -1455,6 +1700,10 @@ auto TaskReceiver::cancelTask(const jsonrpc::RequestContext &context,
 {
   const JsonRpcError effectiveError = cancellationError.value_or(detail::defaultCancellationError(statusMessage));
   const TaskRecordResult result = store_->cancelTask(taskId, std::move(statusMessage), effectiveError, authContextForRequest(context));
+  if (result.error == TaskStoreError::kNone)
+  {
+    raiseCancellation(taskId);
+  }
   notifyStatusObserver(context, result);
   return result;
 }
@@ -1684,8 +1933,11 @@ auto TaskReceiver::handleTasksCancelRequestModern(const jsonrpc::RequestContext 
     return detail::makeInvalidParamsResponse(request.id, parseError);
   }
 
+  // tasks/cancel is an idempotent acknowledgement (tasks.md "Task
+  // Cancellation"): a task that already reached a terminal status is
+  // acknowledged too; only an unknown or foreign task is an error.
   const TaskRecordResult cancellationResult = cancelTask(context, *taskId);
-  if (cancellationResult.error != TaskStoreError::kNone)
+  if (cancellationResult.error != TaskStoreError::kNone && cancellationResult.error != TaskStoreError::kTerminalImmutable)
   {
     return detail::makeInvalidParamsResponse(request.id, "Failed to cancel task: Task not found");
   }

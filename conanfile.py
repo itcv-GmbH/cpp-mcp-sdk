@@ -111,6 +111,7 @@ class McpSdkConan(ConanFile):
         "include/*",
         ".docs/requirements/mcp-spec-2025-11-25/schema/schema.json",
         ".docs/requirements/mcp-spec-2026-07-28/schema/schema.json",
+        ".docs/requirements/ext-specs/ext-tasks/schema/2026-07-28/schema.json",
     )
 
     def requirements(self):

@@ -233,6 +233,7 @@ if(MCP_SDK_ENABLE_AUTH)
     target_compile_definitions(mcp_sdk_test_auth_oauth_client_jwt_jwks PRIVATE MCP_TEST_TLS_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
 endif()
 mcp_add_test(mcp_sdk_test_transport_stdio transport_stdio_test.cpp)
+mcp_add_test(mcp_sdk_test_transport_http_live_stream transport_http_live_stream_test.cpp)
 
 mcp_add_test_no_catch2(mcp_sdk_test_stdio_subprocess_server transport_stdio_subprocess_server.cpp)
 
@@ -368,6 +369,11 @@ if(MCP_SDK_ENABLE_SKILLS)
         )
     endforeach()
 endif()
+
+# TSK tasks extension (plan section 6.3).
+mcp_add_ext_test(mcp_sdk_test_ext_tasks_wire ext_tasks_wire_test.cpp ext_tasks)
+mcp_add_ext_test(mcp_sdk_test_ext_tasks_server ext_tasks_server_test.cpp ext_tasks)
+mcp_add_ext_test(mcp_sdk_test_ext_tasks_client ext_tasks_client_test.cpp ext_tasks)
 
 if(MCP_SDK_INTEGRATION_TESTS)
     add_subdirectory(integration)

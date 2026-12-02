@@ -39,6 +39,7 @@
 #include "mcp/lifecycle/session/session_options.hpp"
 #include "mcp/lifecycle/session/session_role.hpp"
 #include "mcp/mrtr/codec.hpp"
+#include "mcp/mrtr/core_types.hpp"
 #include "mcp/schema/format_diagnostics.hpp"
 #include "mcp/schema/tool_schema_kind.hpp"
 #include "mcp/schema/validation_result.hpp"
@@ -70,8 +71,12 @@
 #include "mcp/server/server_configuration.hpp"
 #include "mcp/server/subscription.hpp"
 #include "mcp/server/subscription_registry.hpp"
+#include "mcp/server/tool_call_context.hpp"
+#include "mcp/server/tool_call_error.hpp"
 #include "mcp/server/tool_definition.hpp"
 #include "mcp/server/tool_handler.hpp"
+#include "mcp/server/tool_task_context.hpp"
+#include "mcp/server/tool_task_launch.hpp"
 #include "mcp/transport/http/request_header_validation.hpp"
 #include "mcp/util/create_task_result.hpp"
 #include "mcp/util/in_memory_task_store.hpp"
@@ -211,26 +216,32 @@ Server::Server(std::shared_ptr<lifecycle::Session> session, ServerConfiguration 
   taskReceiver_ = std::make_shared<util::TaskReceiver>(configuration_.taskStore, configuration_.defaultTaskPollInterval, detail::kTasksPageSize);
   subscriptionRegistry_ = std::make_shared<SubscriptionRegistry>();
   taskReceiver_->setStatusObserver(
-    [this, weakObserverState = std::weak_ptr<TaskStatusObserverState>(taskStatusObserverState_)](const jsonrpc::RequestContext &context, const util::Task &task) -> void
+    [weakRegistry = std::weak_ptr<SubscriptionRegistry>(subscriptionRegistry_), weakObserverState = std::weak_ptr<TaskStatusObserverState>(taskStatusObserverState_)](
+      const jsonrpc::RequestContext &context, const util::Task &task) -> void
     {
       const std::shared_ptr<TaskStatusObserverState> observerState = weakObserverState.lock();
-      if (!observerState || !observerState->emitTaskStatusNotifications)
+      if (!observerState)
       {
         return;
       }
 
       // TasksExtension: 2026-07-28 status delivery is exclusively the
-      // `notifications/tasks` subscription hook (Subscriptions consumes the
-      // observer). The direct legacy `notifications/tasks/status` stream is
-      // for pre-2026-07-28 peers only.
+      // `notifications/tasks` subscription hook: every change is fanned out
+      // to subscriptions/listen streams watching this task id (the registry
+      // stamps io.modelcontextprotocol/subscriptionId; only callers that
+      // could access the task subscribed to it). The direct legacy
+      // `notifications/tasks/status` stream is for pre-2026-07-28 peers.
       if (context.protocolVersion == mcp::sdk::kProtocolVersion20260728)
       {
-        // Subscriptions: fan out to subscriptions/listen streams watching
-        // this task id, stamping io.modelcontextprotocol/subscriptionId.
-        if (subscriptionRegistry_)
+        if (const std::shared_ptr<SubscriptionRegistry> registry = weakRegistry.lock())
         {
-          static_cast<void>(subscriptionRegistry_->notifyTaskUpdated(task.taskId, util::detailedTaskToJson(task)));
+          static_cast<void>(registry->notifyTaskUpdated(task.taskId, util::detailedTaskToJson(task)));
         }
+        return;
+      }
+
+      if (!observerState->emitTaskStatusNotifications)
+      {
         return;
       }
 
@@ -271,6 +282,14 @@ Server::Server(std::shared_ptr<lifecycle::Session> session, ServerConfiguration 
   ext::ExtensionDescriptor tasksExtension;
   tasksExtension.id = std::string(mcp::sdk::kExtensionTasksId);
   tasksExtension.methods = {std::string(util::kTasksGetMethod), std::string(util::kTasksUpdateMethod), std::string(util::kTasksCancelMethod)};
+  // Streamable HTTP: `Mcp-Name` carries params.taskId (tasks.md "Routing
+  // Headers"); a mismatch is answered with HTTP 400 and -32020.
+  tasksExtension.mcpNameMappings = {
+    ext::McpNameMapping {std::string(util::kTasksGetMethod), "taskId"},
+    ext::McpNameMapping {std::string(util::kTasksUpdateMethod), "taskId"},
+    ext::McpNameMapping {std::string(util::kTasksCancelMethod), "taskId"},
+  };
+  tasksExtension.resultTypes = {ext::ResultTypeMapping {std::string(util::kTaskResultTypeTask), {std::string(detail::kToolsCallMethod)}}};
   extensionRegistry_.registerExtension(std::move(tasksExtension));
 
   configureSessionInitialization();
@@ -1195,8 +1214,9 @@ auto Server::supportedSubscriptionFilter() const -> SubscriptionFilter
   }
 
   // Task status notifications (io.modelcontextprotocol/tasks extension) are
-  // emitted whenever the task status observer is enabled.
-  if (configuration_.emitTaskStatusNotifications)
+  // delivered whenever the extension is enabled; which task ids a
+  // subscription honors is decided per caller in openSubscriptionStream.
+  if (isExtensionEnabled(mcp::sdk::kExtensionTasksId))
   {
     supported.taskIds.emplace_back("io.modelcontextprotocol/tasks");
   }
@@ -1204,7 +1224,7 @@ auto Server::supportedSubscriptionFilter() const -> SubscriptionFilter
   return supported;
 }
 
-auto Server::openSubscriptionStream(const jsonrpc::RequestContext & /*context*/,
+auto Server::openSubscriptionStream(const jsonrpc::RequestContext &context,
                                     const jsonrpc::Request &request,
                                     std::shared_ptr<SubscriptionSink> sink,
                                     std::vector<jsonrpc::Message> &ackOut,
@@ -1253,7 +1273,24 @@ auto Server::openSubscriptionStream(const jsonrpc::RequestContext & /*context*/,
     return jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "Subscription registry unavailable"), request.id);
   }
 
-  return subscriptionRegistry_->open(request.id, *requested, supported, std::move(sink), ackOut, std::move(completion));
+  // The acknowledgment lists only the task ids the server agreed to: tasks
+  // that exist and that this caller may access, checked like tasks/get
+  // (auth binding, tasks.md "Security Considerations"). Unknown and foreign
+  // ids are omitted alike, so the ack does not reveal other callers' tasks.
+  std::vector<std::string> agreedTaskIds;
+  if (!supported.taskIds.empty() && configuration_.taskStore)
+  {
+    for (const std::string &taskId : requested->taskIds)
+    {
+      const bool duplicate = std::find(agreedTaskIds.begin(), agreedTaskIds.end(), taskId) != agreedTaskIds.end();
+      if (!duplicate && configuration_.taskStore->getTask(taskId, util::authContextForRequest(context)).error == util::TaskStoreError::kNone)
+      {
+        agreedTaskIds.push_back(taskId);
+      }
+    }
+  }
+
+  return subscriptionRegistry_->open(request.id, *requested, supported, std::move(sink), ackOut, std::move(completion), std::move(agreedTaskIds));
 }
 
 auto Server::handleSubscriptionCancelled(const jsonrpc::Notification &notification) -> void
@@ -1554,11 +1591,14 @@ auto Server::handleToolsListRequest(const jsonrpc::RequestContext &context, cons
     return *errorResponse;
   }
 
+  // `execution` (2025-11-25 taskSupport) is not part of the 2026-07-28 Tool
+  // schema: task creation is server-directed there.
+  const bool emitExecution = !isModernRequestContext(context);
   return detail::buildListResponse(
     request.id,
     toolDefinitions,
     window,
-    [](const ToolDefinition &def) -> jsonrpc::JsonValue
+    [emitExecution](const ToolDefinition &def) -> jsonrpc::JsonValue
     {
       jsonrpc::JsonValue toolJson = jsonrpc::JsonValue::object();
       toolJson["name"] = def.name;
@@ -1583,7 +1623,7 @@ auto Server::handleToolsListRequest(const jsonrpc::RequestContext &context, cons
       {
         toolJson["annotations"] = *def.annotations;
       }
-      if (def.execution.has_value())
+      if (emitExecution && def.execution.has_value())
       {
         toolJson["execution"] = *def.execution;
       }
@@ -1595,6 +1635,67 @@ auto Server::handleToolsListRequest(const jsonrpc::RequestContext &context, cons
     },
     "tools",
     cacheControlFor(context, configuration_.toolsListCacheControl));
+}
+
+/// Runs a tool handler as task work (static `execution.taskSupport` policy).
+/// Multi round-trip input the handler asks for is bridged into the task's
+/// `inputRequests`; keys of later rounds are prefixed with the round number
+/// because a key is never reused within a task.
+static auto runToolHandlerInTask(const ToolHandler &handler, ToolTaskContext &task) -> CallToolResult
+{
+  std::optional<mrtr::InputResponses> inputResponses;
+  std::optional<mrtr::RequestState> requestState;
+  for (std::size_t round = 0; round < mrtr::kMrtrMaxRoundTrips; ++round)
+  {
+    ToolCallContext callContext;
+    callContext.requestContext = task.requestContext();
+    callContext.toolName = task.toolName();
+    callContext.arguments = task.arguments();
+    callContext.inputResponses = std::move(inputResponses);
+    callContext.requestState = std::move(requestState);
+    CallToolResult result = handler(callContext);
+    inputResponses.reset();
+    requestState.reset();
+
+    if (result.task.has_value())
+    {
+      // Already inside a task: run the requested work here.
+      const ToolTaskLaunch launch = std::move(*result.task);
+      return launch.work ? launch.work(task) : CallToolResult::errorText("Tool execution failed: the task has no work");
+    }
+
+    if (!result.inputRequired.has_value())
+    {
+      return result;
+    }
+
+    requestState = std::move(result.inputRequired->requestState);
+    if (!result.inputRequired->inputRequests.has_value())
+    {
+      continue;
+    }
+
+    const std::string keyPrefix = round == 0 ? std::string() : std::to_string(round) + ":";
+    mrtr::InputRequests taskRequests;
+    for (auto &[key, value] : *result.inputRequired->inputRequests)
+    {
+      taskRequests.emplace(keyPrefix + key, std::move(value));
+    }
+
+    std::optional<mrtr::InputResponses> answered = task.requestInput(std::move(taskRequests));
+    if (!answered.has_value())
+    {
+      return CallToolResult::errorText("The task ended before the client answered its input requests");
+    }
+
+    inputResponses.emplace();
+    for (auto &[key, value] : *answered)
+    {
+      inputResponses->emplace(key.substr(keyPrefix.size()), std::move(value));
+    }
+  }
+
+  throw ToolCallError(jsonrpc::makeInternalError(std::nullopt, "Tool exceeded the multi round-trip limit inside a task"));
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
@@ -1668,112 +1769,51 @@ auto Server::handleToolsCallRequest(const jsonrpc::RequestContext &context, cons
     return jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "Tool registration is incomplete"), request.id);
   }
 
-  // TasksExtension: for 2026-07-28 peers the server-side opt-in for
-  // unsolicited task handles is the `io.modelcontextprotocol/tasks`
-  // extension capability (legacy `tasks` capability kept as a bridge);
-  // legacy peers keep the legacy `tasks.requests.tools.call` gate.
-  const bool taskCapabilityEnabled = context.protocolVersion == mcp::sdk::kProtocolVersion20260728
-    ? configuration_.capabilities.hasExtension(mcp::sdk::kExtensionTasksId) || configuration_.capabilities.tasks().has_value()
-    : configuration_.capabilities.tasks().has_value() && configuration_.capabilities.tasks()->toolsCall;
-  if (!taskCapabilityEnabled)
-  {
-    return detail::executeToolCall(context, request.id, toolName, *definition, handler, std::move(arguments), std::move(retryInputResponses), std::move(retryRequestState));
-  }
-
-  // TasksExtension: 2026-07-28 unsolicited task handles. Task creation is
-  // server-directed: the client's per-request extension declaration is
-  // support only, and the server picks task vs synchronous from the tool
-  // policy. The removed legacy `params.task` opt-in is never consulted here.
+  // TasksExtension (2026-07-28): task creation is server-directed and
+  // decided per request. A request may be answered with a task when the
+  // server enabled io.modelcontextprotocol/tasks and this request's `_meta`
+  // declares it; the removed legacy `params.task` opt-in is never consulted.
   if (context.protocolVersion == mcp::sdk::kProtocolVersion20260728)
   {
-    // MRTR takes priority over task handles: a request carrying
-    // inputResponses/requestState is a continuation of a synchronous
-    // multi round-trip exchange, never a new task.
-    if (retryInputResponses.has_value() || retryRequestState.has_value())
-    {
-      return detail::executeToolCall(context, request.id, toolName, *definition, handler, std::move(arguments), std::move(retryInputResponses), std::move(retryRequestState));
-    }
-
+    const bool tasksEnabled = isExtensionEnabled(mcp::sdk::kExtensionTasksId);
     const bool clientDeclaredExtension = util::hasTaskExtensionDeclaration(request);
-    const detail::ToolTaskSupport modernTaskSupport = detail::parseToolTaskSupport(*definition);
-    if (modernTaskSupport == detail::ToolTaskSupport::kRequired && !clientDeclaredExtension)
+    const bool taskCreationAllowed = tasksEnabled && clientDeclaredExtension;
+    const detail::ToolTaskSupport taskPolicy = tasksEnabled ? detail::parseToolTaskSupport(*definition) : detail::ToolTaskSupport::kForbidden;
+    if (taskPolicy == detail::ToolTaskSupport::kRequired && !clientDeclaredExtension)
     {
       return jsonrpc::makeErrorResponse(util::makeMissingTaskExtensionCapabilityError(), request.id);
     }
 
-    const bool createModernTask = clientDeclaredExtension && (modernTaskSupport == detail::ToolTaskSupport::kRequired || modernTaskSupport == detail::ToolTaskSupport::kOptional);
-    if (!createModernTask)
+    // Static tool policy (`execution.taskSupport`): every declaring request
+    // becomes a task and the handler runs inside it. A multi round-trip
+    // retry continues its synchronous exchange instead.
+    const bool retry = retryInputResponses.has_value() || retryRequestState.has_value();
+    if (taskCreationAllowed && !retry && (taskPolicy == detail::ToolTaskSupport::kRequired || taskPolicy == detail::ToolTaskSupport::kOptional))
     {
-      return detail::executeToolCall(context, request.id, toolName, *definition, handler, std::move(arguments), std::move(retryInputResponses), std::move(retryRequestState));
+      ToolTaskLaunch launch;
+      launch.work = [handler](ToolTaskContext &task) -> CallToolResult { return runToolHandlerInTask(handler, task); };
+      launch.options.ttlMs = configuration_.defaultTaskTtl;
+      return launchToolTask(context, request.id, toolName, *definition, std::move(arguments), std::move(launch));
     }
 
-    if (!taskReceiver_)
+    // Handler-directed: the handler may answer this request with a task
+    // (CallToolResult::runAsTask), after resolving any multi round-trip
+    // input synchronously.
+    std::optional<ToolTaskLaunch> launch;
+    jsonrpc::Response response = detail::executeToolCall(
+      context, request.id, toolName, *definition, handler, arguments, std::move(retryInputResponses), std::move(retryRequestState), taskCreationAllowed ? &launch : nullptr);
+    if (launch.has_value())
     {
-      return jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "Task receiver is unavailable"), request.id);
+      return launchToolTask(context, request.id, toolName, *definition, std::move(arguments), std::move(*launch));
     }
-
-    util::TaskAugmentationRequest modernAugmentation;
-    modernAugmentation.requested = true;
-
-    util::CreateTaskResult createTaskResult;
-    try
-    {
-      createTaskResult = taskReceiver_->createTask(context, modernAugmentation, std::string("The operation is now in progress."));
-    }
-    catch (const std::exception &error)
-    {
-      return detail::makeInvalidParamsResponse(request.id, std::string("Task creation rejected: ") + error.what());
-    }
-
-    std::string modernTaskId = createTaskResult.task.taskId;
-    ToolDefinition modernDefinitionCopy = *definition;
-    ToolHandler modernHandlerCopy = handler;
-    jsonrpc::JsonValue modernArgumentsCopy = std::move(arguments);
-    jsonrpc::RequestContext modernBackgroundContext = context;
-    const std::shared_ptr<util::TaskReceiver> modernTaskReceiver = taskReceiver_;
-    const ErrorReporter modernErrorReporter = configuration_.sessionOptions.errorReporter;
-    std::thread(::mcp::detail::threadBoundary(
-                  // NOLINTNEXTLINE(bugprone-exception-escape) - All exceptions are handled inside this lambda and via threadBoundary.
-                  [modernTaskId = std::move(modernTaskId),
-                   toolName,
-                   modernDefinitionCopy = std::move(modernDefinitionCopy),
-                   modernHandlerCopy = std::move(modernHandlerCopy),
-                   modernArgumentsCopy = std::move(modernArgumentsCopy),
-                   modernBackgroundContext = std::move(modernBackgroundContext),
-                   modernTaskReceiver,
-                   modernErrorReporter]() mutable noexcept -> void
-                  {
-                    try
-                    {
-                      const jsonrpc::Response toolResponse = detail::executeToolCall(modernBackgroundContext,
-                                                                                     jsonrpc::RequestId {std::string("task-") + modernTaskId},
-                                                                                     toolName,
-                                                                                     modernDefinitionCopy,
-                                                                                     modernHandlerCopy,
-                                                                                     std::move(modernArgumentsCopy),
-                                                                                     std::nullopt,
-                                                                                     std::nullopt);
-
-                      // TasksExtension: `completed` covers every JSON-RPC
-                      // success, including CallToolResult with isError:true
-                      // (the extension reserves `failed` for JSON-RPC errors
-                      // only). `completeTaskWithResponse` maps an
-                      // ErrorResponse to kFailed automatically.
-                      static_cast<void>(modernTaskReceiver->completeTaskWithResponse(modernBackgroundContext, modernTaskId, toolResponse));
-                    }
-                    catch (...)
-                    {
-                      reportCurrentException(modernErrorReporter, "ServerToolTask");
-                    }
-                  },
-                  modernErrorReporter,
-                  "ServerToolTask"))
-      .detach();
-
-    jsonrpc::SuccessResponse response;
-    response.id = request.id;
-    response.result = util::createTaskResultToJsonModern(createTaskResult);
     return response;
+  }
+
+  // Legacy peers keep the 2025-11-25 `tasks.requests.tools.call` gate.
+  const bool taskCapabilityEnabled = configuration_.capabilities.tasks().has_value() && configuration_.capabilities.tasks()->toolsCall;
+  if (!taskCapabilityEnabled)
+  {
+    return detail::executeToolCall(context, request.id, toolName, *definition, handler, std::move(arguments), std::move(retryInputResponses), std::move(retryRequestState));
   }
 
   std::string taskParseError;
@@ -1862,6 +1902,93 @@ auto Server::handleToolsCallRequest(const jsonrpc::RequestContext &context, cons
   jsonrpc::SuccessResponse response;
   response.id = request.id;
   response.result = util::createTaskResultToJson(createTaskResult);
+  return response;
+}
+
+auto Server::launchToolTask(const jsonrpc::RequestContext &context,
+                            const jsonrpc::RequestId &requestId,
+                            const std::string &toolName,
+                            const ToolDefinition &definition,
+                            jsonrpc::JsonValue arguments,
+                            ToolTaskLaunch launch) -> jsonrpc::Response
+{
+  if (!taskReceiver_)
+  {
+    return jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "Task receiver is unavailable"), requestId);
+  }
+
+  util::TaskCreateOptions createOptions;
+  createOptions.ttl = launch.options.ttlMs.has_value() ? launch.options.ttlMs : configuration_.defaultTaskTtl;
+  createOptions.pollInterval = launch.options.pollIntervalMs;
+  createOptions.statusMessage = launch.options.statusMessage;
+
+  // The task is durably created before the CreateTaskResult is returned
+  // (tasks.md "Task Creation").
+  util::CreateTaskResult createTaskResult;
+  try
+  {
+    createTaskResult = taskReceiver_->createTask(context, std::move(createOptions));
+  }
+  catch (const std::exception &error)
+  {
+    return detail::makeInvalidParamsResponse(requestId, std::string("Task creation rejected: ") + error.what());
+  }
+
+  const std::string taskId = createTaskResult.task.taskId;
+  taskReceiver_->trackCancellation(taskId);
+
+  const std::shared_ptr<util::TaskReceiver> taskReceiver = taskReceiver_;
+  const ErrorReporter errorReporter = configuration_.sessionOptions.errorReporter;
+  std::thread(::mcp::detail::threadBoundary(
+                // NOLINTNEXTLINE(bugprone-exception-escape) - All exceptions are handled inside this lambda and via threadBoundary.
+                [taskId, toolName, definition, arguments = std::move(arguments), context, taskReceiver, errorReporter, launch = std::move(launch)]() mutable noexcept -> void
+                {
+                  try
+                  {
+                    ToolTaskContext taskContext(taskId, context, toolName, std::move(arguments), taskReceiver);
+                    jsonrpc::Response toolResponse;
+                    std::optional<std::string> statusMessage;
+                    try
+                    {
+                      CallToolResult result = detail::invokeToolTaskWork(launch.work, taskContext);
+                      result.task.reset();
+                      if (result.inputRequired.has_value())
+                      {
+                        throw ToolCallError(jsonrpc::makeInternalError(std::nullopt, "Task work returned input_required; use ToolTaskContext::requestInput"));
+                      }
+                      toolResponse = detail::makeToolCallResponse(context, jsonrpc::RequestId {std::string("task-") + taskId}, toolName, definition, std::move(result));
+                    }
+                    catch (const ToolCallError &error)
+                    {
+                      // A JSON-RPC error fails the task; failed SHOULD carry a
+                      // statusMessage (tasks.md "Task Execution Errors").
+                      statusMessage = error.statusMessage().value_or(error.error().message);
+                      toolResponse = jsonrpc::makeErrorResponse(error.error(), jsonrpc::RequestId {std::string("task-") + taskId});
+                    }
+
+                    if (std::holds_alternative<jsonrpc::ErrorResponse>(toolResponse) && !statusMessage.has_value())
+                    {
+                      statusMessage = std::get<jsonrpc::ErrorResponse>(toolResponse).error.message;
+                    }
+
+                    // `completed` covers every result, `isError: true` included;
+                    // an ErrorResponse moves the task to `failed`. A task that
+                    // was cancelled meanwhile stays cancelled.
+                    static_cast<void>(taskReceiver->completeTaskWithResponse(context, taskId, toolResponse, util::TaskStatus::kCompleted, std::move(statusMessage)));
+                  }
+                  catch (...)
+                  {
+                    reportCurrentException(errorReporter, "ServerToolTask");
+                  }
+                  taskReceiver->releaseCancellation(taskId);
+                },
+                errorReporter,
+                "ServerToolTask"))
+    .detach();
+
+  jsonrpc::SuccessResponse response;
+  response.id = requestId;
+  response.result = util::createTaskResultToJsonModern(createTaskResult);
   return response;
 }
 

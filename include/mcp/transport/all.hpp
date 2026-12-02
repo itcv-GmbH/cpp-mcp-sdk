@@ -22,7 +22,9 @@
 #include <mcp/transport/http/session_lookup_state.hpp>
 #include <mcp/transport/http/session_resolution.hpp>
 #include <mcp/transport/http/shared_header_state.hpp>
+#include <mcp/transport/http/sse_stream_channel.hpp>
 #include <mcp/transport/http/sse_stream_response.hpp>
+#include <mcp/transport/http/sse_stream_source.hpp>
 #include <mcp/transport/http/streamable_http_client.hpp>
 #include <mcp/transport/http/streamable_http_client_options.hpp>
 #include <mcp/transport/http/streamable_http_listen_result.hpp>

@@ -384,10 +384,12 @@ static auto extractModernResultFields(const jsonrpc::JsonValue &result, std::str
   }
 
   const std::string_view type = typeValue.as_string_view();
-  const bool coreOrTasks = type == sdk::kResultTypeComplete || type == sdk::kResultTypeInputRequired || type == sdk::kResultTypeTask;
+  const bool core = type == sdk::kResultTypeComplete || type == sdk::kResultTypeInputRequired;
   // 2026-07-28 basic/index: "A `resultType` of any value unrecognized by the
-  // client MUST be considered invalid."
-  if (!coreOrTasks && !(isExtensionResultType && isExtensionResultType(type)))
+  // client MUST be considered invalid." Extension values (the tasks
+  // extension's "task" included) are recognized only through the
+  // extension registry, for a negotiated extension and this method.
+  if (!core && !(isExtensionResultType && isExtensionResultType(type)))
   {
     throw std::runtime_error("Invalid '" + std::string(method) + "' response: unrecognized resultType '" + std::string(type) + "'");
   }
@@ -431,6 +433,22 @@ static auto ensureValidResultSchema(const jsonrpc::JsonValue &result, std::strin
   }
 }
 
+/// The vendored io.modelcontextprotocol/tasks schema (task results).
+static auto tasksSchemaValidator() -> const schema::Validator &
+{
+  static const schema::Validator validator = schema::Validator::loadTasksExtensionSchema();
+  return validator;
+}
+
+static auto ensureValidTaskResultSchema(const jsonrpc::JsonValue &result, std::string_view definitionName, std::string_view method) -> void
+{
+  const schema::ValidationResult validationResult = tasksSchemaValidator().validateInstance(result, definitionName);
+  if (!validationResult.valid)
+  {
+    throw std::runtime_error("Schema validation failed for '" + std::string(method) + "' result: " + schema::formatDiagnostics(validationResult));
+  }
+}
+
 static auto responseToResultOrThrow(const jsonrpc::Response &response, std::string_view method) -> const jsonrpc::JsonValue &
 {
   if (std::holds_alternative<jsonrpc::ErrorResponse>(response))
@@ -441,6 +459,16 @@ static auto responseToResultOrThrow(const jsonrpc::Response &response, std::stri
     if (!errorResponse.error.message.empty())
     {
       stream << ": " << errorResponse.error.message;
+    }
+
+    if (errorResponse.error.code == static_cast<std::int32_t>(JsonRpcErrorCode::kMissingRequiredClientCapability))
+    {
+      jsonrpc::JsonValue required = jsonrpc::JsonValue::object();
+      if (errorResponse.error.data.has_value() && errorResponse.error.data->is_object() && errorResponse.error.data->contains("requiredCapabilities"))
+      {
+        required = (*errorResponse.error.data)["requiredCapabilities"];
+      }
+      throw MissingRequiredCapabilityError(stream.str(), std::move(required));
     }
 
     throw std::runtime_error(stream.str());
@@ -1702,6 +1730,21 @@ Client::Client(std::shared_ptr<lifecycle::Session> session, sdk::ErrorReporter e
   session_->setRole(lifecycle::session::SessionRole::kClient);
 
   router_.setOutboundMessageSender([this](const jsonrpc::RequestContext &, jsonrpc::Message message) -> void { dispatchOutboundMessage(std::move(message)); });
+
+  // io.modelcontextprotocol/tasks: `Mcp-Name` carries params.taskId on the
+  // task methods (tasks.md "Routing Headers"), and `resultType: "task"` is
+  // accepted on tools/call only while both peers negotiated the extension
+  // (a CreateTaskResult anywhere else is an invalid response).
+  ext::ExtensionDescriptor tasksExtension;
+  tasksExtension.id = std::string(util::kTasksExtensionId);
+  tasksExtension.methods = {std::string(kTasksGetMethod), std::string(kTasksUpdateMethod), std::string(kTasksCancelMethod)};
+  tasksExtension.mcpNameMappings = {
+    ext::McpNameMapping {std::string(kTasksGetMethod), "taskId"},
+    ext::McpNameMapping {std::string(kTasksUpdateMethod), "taskId"},
+    ext::McpNameMapping {std::string(kTasksCancelMethod), "taskId"},
+  };
+  tasksExtension.resultTypes = {ext::ResultTypeMapping {std::string(util::kTaskResultTypeTask), {std::string(kToolsCallMethod)}}};
+  extensionRegistry_.registerExtension(std::move(tasksExtension));
 
   taskReceiver_ = std::make_shared<util::TaskReceiver>(std::make_shared<util::InMemoryTaskStore>());
   taskReceiver_->setStatusObserver(
@@ -3019,31 +3062,81 @@ auto Client::callTool(const std::string &name, jsonrpc::JsonValue arguments, lif
   const bool modern = isStatelessActive();
   const jsonrpc::Response response =
     modern ? runModernRound(kToolsCallMethod, std::move(params), options) : sendRequest(std::string(kToolsCallMethod), std::move(params), options).get();
+  ToolCallOutcome outcome = parseToolCallResponse(response, modern);
+  if (outcome.result.has_value())
+  {
+    return std::move(*outcome.result);
+  }
+
+  // Task-creation handle (io.modelcontextprotocol/tasks): the raw
+  // CreateTaskResult is surfaced for callers of the untyped API; use
+  // callToolOrTask for a TaskHandle.
+  const jsonrpc::JsonValue &result = std::get<jsonrpc::SuccessResponse>(response).result;
+  const ModernResultFields fields =
+    extractModernResultFields(result, kToolsCallMethod, modern, [this](std::string_view type) -> bool { return isExtensionResultTypeAccepted(kToolsCallMethod, type); });
+  server::CallToolResult parsedResult;
+  parsedResult.resultType = fields.resultType;
+  parsedResult.serverInfo = fields.serverInfo;
+  parsedResult.structuredContent = result;
+  return parsedResult;
+}
+
+/// Base task fields of a CreateTaskResult (validated against the ext-tasks
+/// schema beforehand).
+static auto taskFromCreateTaskResult(const jsonrpc::JsonValue &result) -> util::Task
+{
+  util::Task task;
+  task.taskId = result["taskId"].as<std::string>();
+  task.status = util::taskStatusFromString(result["status"].as<std::string>()).value_or(util::TaskStatus::kWorking);
+  if (result.contains("statusMessage") && result["statusMessage"].is_string())
+  {
+    task.statusMessage = result["statusMessage"].as<std::string>();
+  }
+  task.createdAt = result["createdAt"].as<std::string>();
+  task.lastUpdatedAt = result["lastUpdatedAt"].as<std::string>();
+  if (result["ttlMs"].is_int64())
+  {
+    task.ttl = result["ttlMs"].as<std::int64_t>();
+  }
+  if (result.contains("pollIntervalMs") && result["pollIntervalMs"].is_int64())
+  {
+    task.pollInterval = result["pollIntervalMs"].as<std::int64_t>();
+  }
+  return task;
+}
+
+auto Client::parseToolCallResponse(const jsonrpc::Response &response, bool modern) const -> ToolCallOutcome
+{
   const jsonrpc::JsonValue &result = responseToResultOrThrow(response, kToolsCallMethod);
 
   const ModernResultFields fields =
     extractModernResultFields(result, kToolsCallMethod, modern, [this](std::string_view type) -> bool { return isExtensionResultTypeAccepted(kToolsCallMethod, type); });
-  const bool taskResult = modern && fields.resultType == sdk::kResultTypeTask;
-  const bool extensionResult = fields.resultType != sdk::kResultTypeComplete && fields.resultType != sdk::kResultTypeInputRequired && fields.resultType != sdk::kResultTypeTask;
-  if (!taskResult && !extensionResult)
+
+  ToolCallOutcome outcome;
+  if (fields.resultType == sdk::kResultTypeTask)
   {
-    ensureValidResultSchema(result, "CallToolResult", kToolsCallMethod);
+    ensureValidTaskResultSchema(result, "CreateTaskResult", kToolsCallMethod);
+    TaskHandle handle;
+    handle.method = std::string(kToolsCallMethod);
+    handle.task = taskFromCreateTaskResult(result);
+    outcome.task = std::move(handle);
+    return outcome;
   }
 
   server::CallToolResult parsedResult;
   parsedResult.resultType = fields.resultType;
   parsedResult.serverInfo = fields.serverInfo;
 
-  if (taskResult || extensionResult)
+  if (fields.resultType != sdk::kResultTypeComplete && fields.resultType != sdk::kResultTypeInputRequired)
   {
-    // Task-creation handle (io.modelcontextprotocol/tasks extension) or an
-    // accepted extension resultType (F1-07): the raw result is surfaced for
-    // the extension's parsers (e.g. util::parseDetailedTask); there is no
-    // tool content.
+    // An accepted extension resultType (F1-07): the raw result is surfaced
+    // for the extension's parsers; there is no tool content.
     parsedResult.structuredContent = result;
-    return parsedResult;
+    outcome.result = std::move(parsedResult);
+    return outcome;
   }
 
+  ensureValidResultSchema(result, "CallToolResult", kToolsCallMethod);
   if (!result.contains("content") || !result["content"].is_array())
   {
     throw std::runtime_error("Invalid tools/call response: content must be an array");
@@ -3066,7 +3159,31 @@ auto Client::callTool(const std::string &name, jsonrpc::JsonValue arguments, lif
     parsedResult.metadata = result["_meta"];
   }
 
-  return parsedResult;
+  outcome.result = std::move(parsedResult);
+  return outcome;
+}
+
+auto Client::callToolOrTask(const std::string &name, jsonrpc::JsonValue arguments, lifecycle::session::RequestOptions options) -> ToolCallOutcome
+{
+  ensureServerCapabilityAvailable(*this, "tools", kToolsCallMethod);
+
+  jsonrpc::JsonValue params = jsonrpc::JsonValue::object();
+  params["name"] = name;
+  params["arguments"] = std::move(arguments);
+
+  {
+    const std::scoped_lock lock(mutex_);
+    const auto schema = toolInputSchemas_.find(name);
+    if (schema != toolInputSchemas_.end())
+    {
+      options.inputSchema = schema->second;
+    }
+  }
+
+  const bool modern = isStatelessActive();
+  const jsonrpc::Response response =
+    modern ? runModernRound(kToolsCallMethod, std::move(params), options) : sendRequest(std::string(kToolsCallMethod), std::move(params), options).get();
+  return parseToolCallResponse(response, modern);
 }
 
 auto Client::listResources(std::optional<std::string> cursor, lifecycle::session::RequestOptions options) -> ListResourcesResult  // NOLINT(performance-unnecessary-value-param)
@@ -3412,6 +3529,13 @@ auto Client::stop() -> void
     transport = transport_;
   }
 
+  // Long-lived response streams (subscriptions/listen over Streamable HTTP)
+  // block an async worker until they end: end them before joining.
+  if (transport)
+  {
+    transport->closeStreams();
+  }
+
   if (asyncWorkPool)
   {
     asyncWorkPool->stop();
@@ -3628,7 +3752,188 @@ auto Client::cancelTask(const std::string &taskId, lifecycle::session::RequestOp
   return sendRequest(std::string(kTasksCancelMethod), std::move(params), std::move(options)).get();
 }
 
-auto Client::dispatchSubscriptionListen(jsonrpc::JsonValue params, lifecycle::session::RequestOptions options) -> std::pair<jsonrpc::RequestId, std::future<jsonrpc::Response>>
+/// A task method's empty acknowledgement must be a `complete` result.
+static auto ensureTaskAcknowledgement(const jsonrpc::Response &response, std::string_view method) -> void
+{
+  const jsonrpc::JsonValue &result = responseToResultOrThrow(response, method);
+  ensureValidTaskResultSchema(result, "UpdateTaskResult", method);
+  if (!result[sdk::kResultTypeKey].is_string() || result[sdk::kResultTypeKey].as_string_view() != sdk::kResultTypeComplete)
+  {
+    throw std::runtime_error("Invalid '" + std::string(method) + "' response: resultType must be \"complete\"");
+  }
+}
+
+auto Client::fetchTask(const std::string &taskId, lifecycle::session::RequestOptions options) -> util::Task
+{
+  const jsonrpc::Response response = getTask(taskId, std::move(options));
+  const jsonrpc::JsonValue &result = responseToResultOrThrow(response, kTasksGetMethod);
+  ensureValidTaskResultSchema(result, "GetTaskResult", kTasksGetMethod);
+  if (result[sdk::kResultTypeKey].as_string_view() != sdk::kResultTypeComplete)
+  {
+    throw std::runtime_error("Invalid 'tasks/get' response: resultType must be \"complete\"");
+  }
+
+  std::optional<util::Task> task = util::parseDetailedTask(result);
+  if (!task.has_value() || task->taskId != taskId)
+  {
+    throw std::runtime_error("Invalid 'tasks/get' response: not the detailed state of task '" + taskId + "'");
+  }
+  return std::move(*task);
+}
+
+auto Client::provideTaskInput(const std::string &taskId, mrtr::InputResponses inputResponses, lifecycle::session::RequestOptions options) -> void
+{
+  ensureTaskAcknowledgement(updateTask(taskId, std::move(inputResponses), std::move(options)), kTasksUpdateMethod);
+}
+
+auto Client::requestTaskCancellation(const std::string &taskId, lifecycle::session::RequestOptions options) -> void
+{
+  ensureTaskAcknowledgement(cancelTask(taskId, std::move(options)), kTasksCancelMethod);
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity) - One polling loop with input fulfilment.
+auto Client::waitForTask(TaskHandle &handle, TaskWaitOptions options) -> util::Task
+{
+  const auto now = [&options]() -> std::chrono::steady_clock::time_point { return options.clock ? options.clock() : std::chrono::steady_clock::now(); };
+  const auto sleep = [&options](std::chrono::milliseconds interval) -> void
+  {
+    if (options.sleep)
+    {
+      options.sleep(interval);
+      return;
+    }
+    std::this_thread::sleep_for(interval);
+  };
+
+  const std::optional<std::chrono::steady_clock::time_point> deadline =
+    options.timeout.has_value() ? std::optional<std::chrono::steady_clock::time_point>(now() + *options.timeout) : std::nullopt;
+  const mrtr::MrtrRoundTrip::InputFetcher inputFetcher = options.inputFetcher ? options.inputFetcher : defaultMrtrInputFetcher();
+
+  while (true)
+  {
+    util::Task task = fetchTask(handle.taskId(), options.requestOptions);
+    handle.task = task;
+    handle.task.inputRequests.reset();
+    handle.task.result.reset();
+    handle.task.error.reset();
+    if (options.onStatus)
+    {
+      options.onStatus(task);
+    }
+
+    if (util::isTerminalTaskStatus(task.status))
+    {
+      return task;
+    }
+
+    if (task.status == util::TaskStatus::kInputRequired && options.fulfilInput && task.inputRequests.has_value() && task.inputRequests->is_object())
+    {
+      // Keys are unique for the task's lifetime: answer each one once, even
+      // when later polls still list it (tasks.md "Task Update Requests").
+      mrtr::InputRequiredResult pending;
+      pending.inputRequests = mrtr::InputRequests {};
+      for (const auto &entry : task.inputRequests->object_range())
+      {
+        const std::string key(entry.key());
+        if (handle.answeredInputKeys.count(key) == 0)
+        {
+          pending.inputRequests->emplace(key, entry.value());
+        }
+      }
+
+      if (!pending.inputRequests->empty())
+      {
+        std::optional<mrtr::InputResponses> responses = inputFetcher ? inputFetcher(pending) : std::nullopt;
+        if (!responses.has_value())
+        {
+          throw std::runtime_error("Task '" + handle.taskId() + "' requires input the client declined to provide");
+        }
+
+        std::vector<std::string> answeredKeys;
+        for (const auto &[key, value] : *responses)
+        {
+          static_cast<void>(value);
+          if (pending.inputRequests->count(key) != 0)
+          {
+            answeredKeys.push_back(key);
+          }
+        }
+
+        provideTaskInput(handle.taskId(), std::move(*responses), options.requestOptions);
+        handle.answeredInputKeys.insert(answeredKeys.begin(), answeredKeys.end());
+        continue;
+      }
+    }
+
+    // Respect the server's suggested interval; it MAY change per poll.
+    const std::chrono::milliseconds interval =
+      task.pollInterval.has_value() && *task.pollInterval > 0 ? std::chrono::milliseconds(*task.pollInterval) : options.defaultPollInterval;
+    if (deadline.has_value() && now() + interval > *deadline)
+    {
+      throw std::runtime_error("Timed out waiting for task '" + handle.taskId() + "' to finish");
+    }
+    sleep(interval);
+  }
+}
+
+auto Client::listenTasks(std::vector<std::string> taskIds, std::function<void(const util::Task &)> handler, lifecycle::session::RequestOptions options)
+  -> std::shared_ptr<ClientSubscription>
+{
+  server::SubscriptionFilter filter;
+  filter.taskIds = std::move(taskIds);
+  return listen(
+    filter,
+    [handler = std::move(handler)](const jsonrpc::RequestContext &, const jsonrpc::Notification &notification) -> void
+    {
+      if (notification.method != util::kModernTasksStatusNotificationMethod || !notification.params.has_value() || !handler)
+      {
+        return;
+      }
+
+      const std::optional<util::Task> task = util::parseDetailedTask(*notification.params);
+      if (task.has_value())
+      {
+        handler(*task);
+      }
+    },
+    std::move(options));
+}
+
+namespace
+{
+
+/// Converts a listen request id to the demux map key used by
+/// Client::handleNotification (string ids verbatim, integers as decimal).
+auto subscriptionIdKey(const jsonrpc::RequestId &id) -> std::string  // NOLINT(llvm-prefer-static-over-anonymous-namespace)
+{
+  if (std::holds_alternative<std::int64_t>(id))
+  {
+    return std::to_string(std::get<std::int64_t>(id));
+  }
+  return std::get<std::string>(id);
+}
+
+/// How long Client::listen waits for the acknowledgment when the request
+/// options set no timeout.
+constexpr std::chrono::milliseconds kListenAcknowledgmentTimeout {30000};
+
+/// Shared between Client::listen, its notification handler and the stream
+/// watcher thread.
+struct ListenStartState  // NOLINT(llvm-prefer-static-over-anonymous-namespace)
+{
+  std::mutex mutex;
+  std::condition_variable condition;
+  bool acknowledged = false;
+  bool finished = false;
+  std::optional<server::SubscriptionFilter> acknowledgedFilter;
+  std::optional<jsonrpc::Response> finalResponse;
+  std::optional<std::string> failure;
+};
+
+}  // namespace
+
+auto Client::dispatchSubscriptionListen(jsonrpc::JsonValue params, lifecycle::session::RequestOptions options, jsonrpc::NotificationHandler handler)
+  -> std::pair<jsonrpc::RequestId, std::future<jsonrpc::Response>>
 {
   if (!isStatelessActive())
   {
@@ -3640,6 +3945,10 @@ auto Client::dispatchSubscriptionListen(jsonrpc::JsonValue params, lifecycle::se
   request.method = std::string(kSubscriptionsListenMethod);
   request.params = std::move(params);
   applyModernMeta(request, options);
+  if (handler)
+  {
+    registerSubscriptionHandler(subscriptionIdKey(request.id), std::move(handler));
+  }
 
   // The listen response arrives only at graceful close, and the underlying
   // transport send() blocks on the executor until then: run the dispatch on
@@ -3690,22 +3999,7 @@ auto Client::unregisterSubscriptionHandler(const std::string &subscriptionId) ->
   static_cast<void>(subscriptionHandlers_.erase(subscriptionId));
 }
 
-namespace
-{
-
-/// Converts a listen request id to the demux map key used by
-/// Client::handleNotification (string ids verbatim, integers as decimal).
-auto subscriptionIdKey(const jsonrpc::RequestId &id) -> std::string  // NOLINT(llvm-prefer-static-over-anonymous-namespace)
-{
-  if (std::holds_alternative<std::int64_t>(id))
-  {
-    return std::to_string(std::get<std::int64_t>(id));
-  }
-  return std::get<std::string>(id);
-}
-
-}  // namespace
-
+// NOLINTNEXTLINE(readability-function-cognitive-complexity) - Dispatch, acknowledgment wait and error mapping of one request.
 auto Client::listen(const server::SubscriptionFilter &filter, jsonrpc::NotificationHandler handler, lifecycle::session::RequestOptions options)
   -> std::shared_ptr<ClientSubscription>
 {
@@ -3717,13 +4011,46 @@ auto Client::listen(const server::SubscriptionFilter &filter, jsonrpc::Notificat
   jsonrpc::JsonValue params = jsonrpc::JsonValue::object();
   params["notifications"] = server::subscriptionFilterToJson(filter);
 
+  // The acknowledgment is the first message of the stream; it carries the
+  // filter the server agreed to honor (2026-07-28 subscriptions).
+  const auto start = std::make_shared<ListenStartState>();
+  // NOLINTNEXTLINE(clang-analyzer-cplusplus.NewDeleteLeaks) - std::function owns the lambda; the analyzer loses track through the move.
+  jsonrpc::NotificationHandler demuxHandler = [start, handler = std::move(handler)](const jsonrpc::RequestContext &context, const jsonrpc::Notification &notification) -> void
+  {
+    if (notification.method == server::kSubscriptionsAcknowledgedNotificationMethod)
+    {
+      std::optional<server::SubscriptionFilter> agreed;
+      if (notification.params.has_value() && notification.params->is_object() && notification.params->contains("notifications"))
+      {
+        std::string parseError;
+        agreed = server::parseSubscriptionFilter((*notification.params)["notifications"], parseError);
+      }
+
+      {
+        const std::scoped_lock lock(start->mutex);
+        if (!start->acknowledged)
+        {
+          start->acknowledged = true;
+          start->acknowledgedFilter = agreed.value_or(server::SubscriptionFilter {});
+        }
+      }
+      start->condition.notify_all();
+    }
+
+    if (handler)
+    {
+      handler(context, notification);
+    }
+  };
+
+  const std::chrono::milliseconds acknowledgmentTimeout = options.timeout.count() > 0 ? options.timeout : kListenAcknowledgmentTimeout;
+
   // Avoid structured bindings: the response future is captured (by move) into
-  // the cleanup thread below, which is a C++20 extension under C++17.
-  auto dispatch = dispatchSubscriptionListen(std::move(params), std::move(options));
+  // the watcher thread below, which is a C++20 extension under C++17.
+  auto dispatch = dispatchSubscriptionListen(std::move(params), std::move(options), std::move(demuxHandler));
   const jsonrpc::RequestId id = dispatch.first;
   std::future<jsonrpc::Response> responseFuture = std::move(dispatch.second);
   const std::string idKey = subscriptionIdKey(id);
-  registerSubscriptionHandler(idKey, std::move(handler));
 
   auto subscription = std::make_shared<ClientSubscription>();
   subscription->id_ = id;
@@ -3753,19 +4080,31 @@ auto Client::listen(const server::SubscriptionFilter &filter, jsonrpc::Notificat
     client->cancelSubscription(id);
   };
 
-  // Reap the demux entry when the server closes the stream gracefully, so
-  // long-lived clients do not accumulate entries. Detached wait is bounded:
-  // the future resolves on server close, transport teardown, or request
-  // timeout, whichever comes first.
+  // Watches the stream end: reaps the demux entry so long-lived clients do
+  // not accumulate entries, records why the stream ended, and wakes listen()
+  // when the server refused the subscription before acknowledging it. The
+  // future resolves on server close, transport teardown, or request timeout.
   std::thread(
-    [weakClient, weakSubscription = std::weak_ptr<ClientSubscription>(subscription), idKey, future = std::move(responseFuture)]() mutable -> void
+    [weakClient, weakSubscription = std::weak_ptr<ClientSubscription>(subscription), start, idKey, future = std::move(responseFuture)]() mutable -> void
     {
+      std::optional<jsonrpc::Response> finalResponse;
+      std::optional<std::string> failure;
       try
       {
-        future.wait();
+        finalResponse = future.get();
+        if (std::holds_alternative<jsonrpc::ErrorResponse>(*finalResponse))
+        {
+          const auto &error = std::get<jsonrpc::ErrorResponse>(*finalResponse).error;
+          failure = "subscriptions/listen failed with code " + std::to_string(error.code) + ": " + error.message;
+        }
+      }
+      catch (const std::exception &exception)
+      {
+        failure = std::string("subscriptions/listen stream failed: ") + exception.what();
       }
       catch (...)
       {
+        failure = std::string("subscriptions/listen stream failed");
       }
 
       const std::shared_ptr<Client> client = weakClient.lock();
@@ -3777,12 +4116,60 @@ auto Client::listen(const server::SubscriptionFilter &filter, jsonrpc::Notificat
       const std::shared_ptr<ClientSubscription> subscription = weakSubscription.lock();
       if (subscription)
       {
+        {
+          const std::scoped_lock lock(subscription->stateMutex_);
+          subscription->error_ = failure;
+        }
         subscription->closed_.store(true);
       }
+
+      {
+        const std::scoped_lock lock(start->mutex);
+        start->finished = true;
+        start->finalResponse = std::move(finalResponse);
+        start->failure = std::move(failure);
+      }
+      start->condition.notify_all();
     })
     .detach();
 
-  return subscription;
+  std::unique_lock<std::mutex> lock(start->mutex);
+  const bool settled = start->condition.wait_for(lock, acknowledgmentTimeout, [&start]() -> bool { return start->acknowledged || start->finished; });
+  if (settled && start->acknowledged)
+  {
+    const std::scoped_lock stateLock(subscription->stateMutex_);
+    subscription->acknowledged_ = start->acknowledgedFilter;
+    return subscription;
+  }
+
+  if (!settled)
+  {
+    lock.unlock();
+    subscription->cancel();
+    throw std::runtime_error("subscriptions/listen was not acknowledged within " + std::to_string(acknowledgmentTimeout.count()) + " ms");
+  }
+
+  // The stream ended without an acknowledgment: surface the server's error.
+  if (start->finalResponse.has_value() && std::holds_alternative<jsonrpc::ErrorResponse>(*start->finalResponse))
+  {
+    const jsonrpc::Response refusal = *start->finalResponse;
+    lock.unlock();
+    static_cast<void>(responseToResultOrThrow(refusal, kSubscriptionsListenMethod));
+  }
+
+  throw std::runtime_error(start->failure.value_or(std::string("subscriptions/listen stream closed before it was acknowledged")));
+}
+
+auto ClientSubscription::acknowledgedFilter() const -> std::optional<server::SubscriptionFilter>
+{
+  const std::scoped_lock lock(stateMutex_);
+  return acknowledged_;
+}
+
+auto ClientSubscription::error() const -> std::optional<std::string>
+{
+  const std::scoped_lock lock(stateMutex_);
+  return error_;
 }
 
 auto ClientSubscription::cancel() -> void

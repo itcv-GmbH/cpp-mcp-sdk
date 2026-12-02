@@ -99,10 +99,14 @@ set(MCP_SDK_SOURCES
     src/transport/http/client.cpp
     src/transport/http/runtime.cpp
     src/transport/http/server.cpp
+    src/transport/http/sse_stream_channel.cpp
     src/transport/stdio.cpp
     src/transport/streamable_http_client_transport.cpp
     src/util/tasks.cpp
     src/sdk/version.cpp
+    # TSK tasks extension (plan section 6.3)
+    src/server/tool_task_context.cpp
+    src/client/task_handle.cpp
     # APP: MCP Apps extension (plan section 6.4).
     src/ext/apps/apps_client.cpp
     src/ext/apps/apps_server.cpp
@@ -208,6 +212,12 @@ mcp_embed_pinned_schema("${MCP_SDK_PINNED_MCP_SCHEMA_FILE}" MCP_SDK_PINNED_MCP_S
 
 set(MCP_SDK_PINNED_MODERN_MCP_SCHEMA_FILE "${CMAKE_CURRENT_SOURCE_DIR}/.docs/requirements/mcp-spec-2026-07-28/schema/schema.json")
 mcp_embed_pinned_schema("${MCP_SDK_PINNED_MODERN_MCP_SCHEMA_FILE}" MCP_SDK_PINNED_MODERN_MCP_SCHEMA_JSON_CHUNKS MCP_SDK_PINNED_MODERN_MCP_SCHEMA_FILE)
+
+# Vendored io.modelcontextprotocol/tasks extension schema (ext-tasks v0.2.3,
+# see .docs/requirements/ext-specs/MANIFEST.md): task messages and results are
+# validated against it.
+set(MCP_SDK_PINNED_TASKS_EXTENSION_SCHEMA_FILE "${CMAKE_CURRENT_SOURCE_DIR}/.docs/requirements/ext-specs/ext-tasks/schema/2026-07-28/schema.json")
+mcp_embed_pinned_schema("${MCP_SDK_PINNED_TASKS_EXTENSION_SCHEMA_FILE}" MCP_SDK_PINNED_TASKS_EXTENSION_SCHEMA_JSON_CHUNKS MCP_SDK_PINNED_TASKS_EXTENSION_SCHEMA_FILE)
 
 configure_file(
     "${CMAKE_CURRENT_SOURCE_DIR}/src/schema/pinned_schema_data.cpp.in"

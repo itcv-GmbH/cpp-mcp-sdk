@@ -41,7 +41,7 @@ public:
   StreamableHttpClientTransport(http::StreamableHttpClientOptions options,
                                 http::StreamableHttpClient::RequestExecutor requestExecutor,
                                 std::function<void(const jsonrpc::Message &)> inboundMessageHandler)
-    : options_(std::move(options))
+    : options_(withLiveMessageHandler(std::move(options), inboundMessageHandler))
     , client_(std::move(options_), std::move(requestExecutor))
     , inboundMessageHandler_(std::move(inboundMessageHandler))
     , enableGetListen_(options_.enableGetListen)
@@ -81,6 +81,9 @@ public:
 
   auto stop() noexcept -> void override
   {
+    // Unblock send() calls reading long-lived response streams first.
+    closeStreams();
+
     std::unique_ptr<detail::InboundLoop> inboundLoop;
     {
       // Idempotent: check if already stopped
@@ -133,6 +136,8 @@ public:
     return running_;
   }
 
+  auto closeStreams() noexcept -> void override { client_.closeLiveStreams(); }
+
   auto send(jsonrpc::Message message) -> void override
   {
     std::function<void(const jsonrpc::Message &)> inboundMessageHandler;
@@ -179,6 +184,15 @@ public:
   }
 
 private:
+  /// Messages of response streams read live reach the transport's inbound
+  /// handler as they arrive, like every other inbound message.
+  static auto withLiveMessageHandler(http::StreamableHttpClientOptions options, const std::function<void(const jsonrpc::Message &)> &inboundMessageHandler)
+    -> http::StreamableHttpClientOptions
+  {
+    options.liveMessageHandler = inboundMessageHandler;
+    return options;
+  }
+
   auto startListenLoop() -> void
   {
     const std::scoped_lock lock(mutex_);

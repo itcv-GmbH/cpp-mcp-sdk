@@ -25,4 +25,14 @@ auto pinnedModernSchemaSourcePath() -> std::string_view
   return "@MCP_SDK_PINNED_MODERN_MCP_SCHEMA_FILE@";
 }
 
+auto pinnedTasksExtensionSchemaJson() -> std::string_view
+{
+  return@MCP_SDK_PINNED_TASKS_EXTENSION_SCHEMA_JSON_CHUNKS@;
+}
+
+auto pinnedTasksExtensionSchemaSourcePath() -> std::string_view
+{
+  return "@MCP_SDK_PINNED_TASKS_EXTENSION_SCHEMA_FILE@";
+}
+
 }  // namespace mcp::schema::detail

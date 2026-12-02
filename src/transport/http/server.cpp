@@ -58,6 +58,7 @@
 #include "mcp/transport/http/server_response.hpp"
 #include "mcp/transport/http/session_lookup_state.hpp"
 #include "mcp/transport/http/session_resolution.hpp"
+#include "mcp/transport/http/sse_stream_channel.hpp"
 #include "mcp/transport/http/streamable_http_server.hpp"
 #include "mcp/transport/http/streamable_http_server_options.hpp"
 #include "mcp/transport/http/streamable_request_result.hpp"
@@ -575,6 +576,9 @@ struct StreamState
   std::chrono::steady_clock::time_point openedAt = std::chrono::steady_clock::now();
   bool terminated = false;
   std::vector<StreamEventRecord> events;
+  /// Live tail of an open stateless POST stream (subscriptions/listen seam):
+  /// events pushed after the response was built go here instead of `events`.
+  std::shared_ptr<SseStreamChannel> live;
 };
 
 struct LegacyCompatibilityConfiguration
@@ -725,6 +729,30 @@ struct StreamableHttpServer::Impl
   {
     initializeLegacyCompatibilityConfiguration();
     initializeAuthorizationConfiguration();
+  }
+
+  Impl(const Impl &) = delete;
+  Impl(Impl &&) = delete;
+  auto operator=(const Impl &) -> Impl & = delete;
+  auto operator=(Impl &&) -> Impl & = delete;
+
+  ~Impl()
+  {
+    // Live readers of still-open streams see the end of their stream.
+    for (const auto &entry : streams)
+    {
+      if (entry.second.live)
+      {
+        try
+        {
+          entry.second.live->finish();
+        }
+        catch (...)
+        {
+          // Destructors must not throw.
+        }
+      }
+    }
   }
 
   auto initializeLegacyCompatibilityConfiguration() -> void
@@ -1073,6 +1101,55 @@ struct StreamableHttpServer::Impl
     return true;
   }
 
+  /// Marks a stream terminated; live readers see the end of the stream.
+  static auto endStream(StreamState &stream) -> void
+  {
+    stream.terminated = true;
+    if (stream.live)
+    {
+      stream.live->finish();
+    }
+  }
+
+  /// True while a stream can still carry events: not terminated and, for a
+  /// live tail, not closed by its reader.
+  static auto isStreamOpen(const StreamState &stream) -> bool { return !stream.terminated && !(stream.live && stream.live->isClosed()); }
+
+  auto eraseStream(std::unordered_map<std::string, StreamState>::iterator streamIt) -> void
+  {
+    const std::string streamId = streamIt->first;
+    endStream(streamIt->second);
+    streams.erase(streamIt);
+    streamOrder.erase(std::remove(streamOrder.begin(), streamOrder.end(), streamId), streamOrder.end());
+  }
+
+  /// Writes a message to a stream's live tail. A stream whose reader closed
+  /// the tail is removed (false); a response message ends and removes the
+  /// stream once its event is written. Live tails exist only on stateless
+  /// streams, so no event id is emitted.
+  auto deliverToLiveTail(std::unordered_map<std::string, StreamState>::iterator streamIt, const jsonrpc::Message &message) -> bool
+  {
+    mcp::http::sse::Event event;
+    event.data = jsonrpc::serializeMessage(message);
+    if (event.data.size() > options.http.limits.maxMessageSizeBytes)
+    {
+      return false;
+    }
+
+    if (!streamIt->second.live->write(mcp::http::sse::encodeEvent(event)))
+    {
+      eraseStream(streamIt);
+      return false;
+    }
+
+    if (isResponseMessage(message))
+    {
+      eraseStream(streamIt);
+    }
+
+    return true;
+  }
+
   auto applyLegacyBufferLimit(LegacySessionEventBuffer &buffer) const -> void
   {
     const std::size_t maxBufferedMessages = options.http.limits.maxSseBufferedMessages;
@@ -1233,9 +1310,9 @@ struct StreamableHttpServer::Impl
       }
 
       StreamState &stream = streamIt->second;
-      if (isStreamExpired(stream))
+      if (isStreamExpired(stream) || (stream.live && stream.live->isClosed()))
       {
-        stream.terminated = true;
+        endStream(stream);
       }
 
       if (stream.terminated)
@@ -1244,7 +1321,9 @@ struct StreamableHttpServer::Impl
         continue;
       }
 
-      if (stream.sessionId != sessionId)
+      // A live tail belongs to one request and is addressed by its stream id
+      // only (enqueueServerMessageToStream), never by session routing.
+      if (stream.live || stream.sessionId != sessionId)
       {
         continue;
       }
@@ -1334,7 +1413,9 @@ struct StreamableHttpServer::Impl
     return response;
   }
 
-  static auto sseResponse(StreamState &stream, std::vector<mcp::http::sse::Event> events, bool terminateStream) -> ServerResponse
+  /// `live` is the stream's live tail, set only for the response that opens
+  /// a live stream (never for replays).
+  static auto sseResponse(StreamState &stream, std::vector<mcp::http::sse::Event> events, bool terminateStream, std::shared_ptr<SseStreamSource> live = nullptr) -> ServerResponse
   {
     ServerResponse response;
     response.statusCode = kStatusOk;
@@ -1345,6 +1426,7 @@ struct StreamableHttpServer::Impl
     sse.streamId = stream.streamId;
     sse.events = std::move(events);
     sse.terminateStream = terminateStream;
+    sse.live = std::move(live);
     response.sse = std::move(sse);
     return response;
   }
@@ -1618,10 +1700,20 @@ struct StreamableHttpServer::Impl
     }
 
     // Request-scoped SSE stream. A handler-chosen stream id (the
-    // subscriptions/listen seam) must not already be registered.
-    if (requestResult.streamId.has_value() && streams.find(*requestResult.streamId) != streams.end())
+    // subscriptions/listen seam) must not belong to a stream that is still
+    // open; the record of an ended stream is replaced.
+    if (requestResult.streamId.has_value())
     {
-      return jsonResponse(kStatusConflict, makeJsonRpcErrorBody("Requested stream id is already in use"));
+      const auto existing = streams.find(*requestResult.streamId);
+      if (existing != streams.end())
+      {
+        if (isStreamOpen(existing->second))
+        {
+          return jsonResponse(kStatusConflict, makeJsonRpcErrorBody("Requested stream id is already in use"));
+        }
+
+        eraseStream(existing);
+      }
     }
 
     StreamState &stream = createStream(std::nullopt, StreamKind::kPost, /*modern=*/true, requestResult.streamId.value_or(requestStreamId));
@@ -1667,10 +1759,18 @@ struct StreamableHttpServer::Impl
       stream.terminated = true;
     }
 
+    // A stream that stays open awaiting its response (the subscriptions/listen
+    // seam) is delivered live: the body carries what is queued now, later
+    // events go to the live tail, which ends with the response.
+    if (!stream.terminated && !requestResult.response.has_value())
+    {
+      stream.live = std::make_shared<SseStreamChannel>();
+    }
+
     // Stateless streams are not resumable: no event ids were emitted and no
     // retry guidance is sent.
     std::vector<mcp::http::sse::Event> outboundEvents = replayFromCursor(stream, 0);
-    return sseResponse(stream, std::move(outboundEvents), stream.terminated ? kTerminateStream : kKeepStreamOpen);
+    return sseResponse(stream, std::move(outboundEvents), stream.terminated ? kTerminateStream : kKeepStreamOpen, stream.live);
   }
 
   // NOLINTNEXTLINE(readability-function-cognitive-complexity)
@@ -2231,9 +2331,10 @@ struct StreamableHttpServer::Impl
   /// Pushes a message to a specific stream. While a stateless request is
   /// still being handled its stream is pending: messages are buffered and
   /// written ahead of the response (see handleModernPost). Otherwise this is
-  /// the open-stream seam (subscriptions/listen). Returns false when the
-  /// stream is unknown, terminated, or the message exceeds the configured
-  /// limits. Response messages terminate the stream, matching
+  /// the open-stream seam (subscriptions/listen), delivered through the
+  /// stream's live tail when it has one. Returns false when the stream is
+  /// unknown, terminated, closed by its live reader, or the message exceeds
+  /// the configured limits. Response messages terminate the stream, matching
   /// enqueueServerMessage semantics.
   auto enqueueServerMessageToStream(const std::string &streamId, const jsonrpc::Message &message) -> bool
   {
@@ -2254,6 +2355,11 @@ struct StreamableHttpServer::Impl
       return false;
     }
 
+    if (streamIt->second.live)
+    {
+      return deliverToLiveTail(streamIt, message);
+    }
+
     StreamState &stream = streamIt->second;
     if (!appendMessageEvent(stream, message))
     {
@@ -2263,6 +2369,26 @@ struct StreamableHttpServer::Impl
     if (isResponseMessage(message) && stream.kind == StreamKind::kPost)
     {
       stream.terminated = true;
+    }
+
+    return true;
+  }
+
+  auto terminateStream(const std::string &streamId) -> bool
+  {
+    const auto streamIt = streams.find(streamId);
+    if (streamIt == streams.end() || streamIt->second.terminated)
+    {
+      return false;
+    }
+
+    if (streamIt->second.live)
+    {
+      eraseStream(streamIt);
+    }
+    else
+    {
+      endStream(streamIt->second);
     }
 
     return true;
@@ -2397,6 +2523,12 @@ auto StreamableHttpServer::enqueueServerMessageToStream(const std::string &strea
 {
   const std::scoped_lock lock(impl_->mutex);
   return impl_->enqueueServerMessageToStream(streamId, message);
+}
+
+auto StreamableHttpServer::terminateStream(const std::string &streamId) -> bool
+{
+  const std::scoped_lock lock(impl_->mutex);
+  return impl_->terminateStream(streamId);
 }
 
 auto StreamableHttpServer::removeSession(std::string_view sessionId) -> void

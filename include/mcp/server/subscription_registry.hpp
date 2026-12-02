@@ -4,6 +4,8 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <string>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
@@ -66,6 +68,10 @@ public:
    * @param completion Invoked exactly once when the subscription closes:
    *        with the final empty result for graceful (server-initiated)
    *        teardown, or std::nullopt for client cancellation/abort.
+   * @param agreedTaskIds When set, the task ids the subscription honors and
+   *        acknowledges instead of the requested ones (the server keeps only
+   *        tasks the caller may access); the requested filter still decides
+   *        whether the request opted in to anything.
    * @return Error response when the request is invalid (bad id type, missing
    *         sink, duplicate subscription); std::nullopt on success.
    */
@@ -74,7 +80,8 @@ public:
             const SubscriptionFilter &supported,
             std::shared_ptr<SubscriptionSink> sink,
             std::vector<jsonrpc::Message> &ackOut,
-            Completion completion) -> std::optional<jsonrpc::Response>;
+            Completion completion,
+            std::optional<std::vector<std::string>> agreedTaskIds = std::nullopt) -> std::optional<jsonrpc::Response>;
 
   /// Make a pending subscription deliverable. Idempotent.
   auto activate(const jsonrpc::RequestId &requestId) -> bool;

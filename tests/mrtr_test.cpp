@@ -824,7 +824,9 @@ TEST_CASE("mrtr server rejects undeclared input capabilities with -32021", "[mrt
   const auto &error = std::get<mcp::jsonrpc::ErrorResponse>(response).error;
   CHECK(error.code == static_cast<std::int32_t>(mcp::JsonRpcErrorCode::kMissingRequiredClientCapability));
   REQUIRE(error.data.has_value());
-  CHECK(error.data->at("requiredCapabilities").at(0).as<std::string>() == "elicitation/create");
+  // requiredCapabilities is a ClientCapabilities object (2026-07-28).
+  CHECK(error.data->at("requiredCapabilities").at("elicitation").contains("form"));
+  CHECK(error.data->at("requiredCapabilities").at("roots").is_object());
 
   // Mixed: roots declared, elicitation not -> still all-or-nothing -32021.
   mcp::jsonrpc::Request mixedRequest;

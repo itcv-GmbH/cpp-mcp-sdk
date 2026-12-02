@@ -12,12 +12,16 @@
 #include <mcp/client/list_resource_templates_result.hpp>
 #include <mcp/client/list_resources_result.hpp>
 #include <mcp/client/list_tools_result.hpp>
+#include <mcp/client/missing_required_capability_error.hpp>
 #include <mcp/client/read_resource_result.hpp>
 #include <mcp/client/root_entry.hpp>
 #include <mcp/client/roots_list_context.hpp>
 #include <mcp/client/roots_provider.hpp>
 #include <mcp/client/sampling.hpp>
 #include <mcp/client/sampling_create_message_context.hpp>
+#include <mcp/client/task_handle.hpp>
+#include <mcp/client/task_wait_options.hpp>
+#include <mcp/client/tool_call_outcome.hpp>
 #include <mcp/client/unsupported_protocol_version_error.hpp>
 #include <mcp/client/url_elicitation_completion.hpp>
 #include <mcp/client/url_elicitation_display_info.hpp>

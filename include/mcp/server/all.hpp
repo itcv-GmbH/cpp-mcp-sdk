@@ -36,6 +36,10 @@
 #include <mcp/server/subscription_registry.hpp>
 #include <mcp/server/subscription_sink.hpp>
 #include <mcp/server/tool_call_context.hpp>
+#include <mcp/server/tool_call_error.hpp>
 #include <mcp/server/tool_definition.hpp>
 #include <mcp/server/tool_handler.hpp>
+#include <mcp/server/tool_task_context.hpp>
+#include <mcp/server/tool_task_launch.hpp>
+#include <mcp/server/tool_task_options.hpp>
 #include <mcp/server/tool_task_support.hpp>

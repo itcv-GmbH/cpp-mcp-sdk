@@ -36,6 +36,7 @@ class MCP_SDK_EXPORT StreamableHttpServer
 {
 public:
   explicit StreamableHttpServer(StreamableHttpServerOptions options = {});
+  /// Ends the live tail (SseStreamResponse::live) of every open stream.
   ~StreamableHttpServer();
 
   StreamableHttpServer(const StreamableHttpServer &) = delete;
@@ -63,8 +64,16 @@ public:
 
   /// Push a message onto a specific open request-scoped stream (stateless
   /// subscriptions/listen seam). Returns false when the stream id is unknown
-  /// or already terminated.
+  /// or already terminated, or when the consumer of the stream's live tail
+  /// closed it (client disconnect). For a stream with a live tail
+  /// (SseStreamResponse::live) the event goes straight to that tail; a
+  /// response message delivers its event and then ends the stream.
   auto enqueueServerMessageToStream(const std::string &streamId, const jsonrpc::Message &message) -> bool;
+
+  /// Ends a request-scoped stream: live readers see the end of the stream and
+  /// later enqueueServerMessageToStream calls for it return false. Returns
+  /// false when the stream id is unknown or already terminated.
+  auto terminateStream(const std::string &streamId) -> bool;
 
   /// Remove a session and all associated streams, pending messages,
   /// and legacy event buffers from the transport layer.

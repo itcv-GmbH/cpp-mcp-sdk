@@ -10,6 +10,7 @@
 #include <mcp/util/task_create_options.hpp>
 #include <mcp/util/task_input_result.hpp>
 #include <mcp/util/task_input_update_result.hpp>
+#include <mcp/util/task_metadata_update.hpp>
 #include <mcp/util/task_receiver.hpp>
 #include <mcp/util/task_record_result.hpp>
 #include <mcp/util/task_status.hpp>

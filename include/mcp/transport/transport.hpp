@@ -65,6 +65,10 @@ public:
   virtual auto stop() -> void = 0;
   virtual auto isRunning() const noexcept -> bool = 0;
   virtual auto send(jsonrpc::Message message) -> void = 0;
+
+  /// Ends every open long-lived response stream, so blocked send() calls on
+  /// them return; default no-op.
+  virtual auto closeStreams() noexcept -> void {}
 };
 
 }  // namespace mcp::transport

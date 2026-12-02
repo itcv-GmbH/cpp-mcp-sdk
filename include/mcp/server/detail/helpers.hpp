@@ -16,10 +16,13 @@
 #include <mcp/lifecycle/session/server_capabilities.hpp>
 #include <mcp/mrtr/types.hpp>
 #include <mcp/schema/validator.hpp>
+#include <mcp/sdk/errors.hpp>
+#include <mcp/server/call_tool_result.hpp>
 #include <mcp/server/list_endpoint.hpp>
 #include <mcp/server/log_level.hpp>
 #include <mcp/server/tool_definition.hpp>
 #include <mcp/server/tool_handler.hpp>
+#include <mcp/server/tool_task_launch.hpp>
 #include <mcp/server/tool_task_support.hpp>
 
 namespace mcp::server::detail
@@ -71,6 +74,12 @@ MCP_SDK_EXPORT auto parseToolTaskSupport(const ToolDefinition &definition) -> To
 MCP_SDK_EXPORT auto makeResourceNotFoundResponse(const jsonrpc::RequestContext &context, const jsonrpc::RequestId &requestId, const std::string &uri) -> jsonrpc::Response;
 MCP_SDK_EXPORT auto sessionKeyForContext(const jsonrpc::RequestContext &context) -> std::string;
 MCP_SDK_EXPORT auto encodeStandardBase64(std::string_view bytes) -> std::string;
+/// Runs a tool handler for one `tools/call` and builds its response. When
+/// @p taskLaunch is set the request may be answered with a task: a handler
+/// returning CallToolResult::runAsTask moves its launch into *@p taskLaunch
+/// and an empty placeholder response is returned (the caller creates the
+/// task). Without @p taskLaunch such work runs inline. A thrown
+/// ToolCallError becomes the JSON-RPC error response.
 MCP_SDK_EXPORT auto executeToolCall(const jsonrpc::RequestContext &context,
                                     const jsonrpc::RequestId &requestId,
                                     const std::string &toolName,
@@ -78,7 +87,28 @@ MCP_SDK_EXPORT auto executeToolCall(const jsonrpc::RequestContext &context,
                                     const ToolHandler &handler,
                                     jsonrpc::JsonValue arguments,
                                     std::optional<mcp::mrtr::InputResponses> inputResponses = std::nullopt,
-                                    std::optional<mcp::mrtr::RequestState> requestState = std::nullopt) -> jsonrpc::Response;
+                                    std::optional<mcp::mrtr::RequestState> requestState = std::nullopt,
+                                    std::optional<ToolTaskLaunch> *taskLaunch = nullptr) -> jsonrpc::Response;
+/// Builds the `tools/call` response for a tool result: content checks,
+/// output-schema validation and the multi round-trip `input_required` shape.
+MCP_SDK_EXPORT auto makeToolCallResponse(const jsonrpc::RequestContext &context,
+                                         const jsonrpc::RequestId &requestId,
+                                         const std::string &toolName,
+                                         const ToolDefinition &definition,
+                                         CallToolResult result) -> jsonrpc::Response;
+/// Runs task work; exceptions other than ToolCallError become a tool error
+/// result (`isError: true`), a ToolCallError propagates.
+MCP_SDK_EXPORT auto invokeToolTaskWork(const ToolTaskWork &work, ToolTaskContext &taskContext) -> CallToolResult;
+/// Splits @p requests into those the client declared support for (@p kept)
+/// and fills @p requiredCapabilities with a ClientCapabilities object naming
+/// what the others need. False when a request is malformed or of an unknown
+/// kind.
+MCP_SDK_EXPORT auto filterInputRequestsByClientCapabilities(const mcp::mrtr::InputRequests &requests,
+                                                            const std::optional<jsonrpc::JsonValue> &clientCapabilities,
+                                                            mcp::mrtr::InputRequests &kept,
+                                                            jsonrpc::JsonValue &requiredCapabilities) -> bool;
+/// -32021 with `data.requiredCapabilities` = @p requiredCapabilities.
+MCP_SDK_EXPORT auto makeMissingInputCapabilityError(jsonrpc::JsonValue requiredCapabilities) -> sdk::JsonRpcError;
 MCP_SDK_EXPORT auto mcpSchemaValidator() -> const schema::Validator &;
 MCP_SDK_EXPORT auto makeLifecycleRejectedResponse(const jsonrpc::RequestId &requestId, std::string_view method) -> jsonrpc::Response;
 MCP_SDK_EXPORT auto defaultServerInfo() -> lifecycle::session::Implementation;

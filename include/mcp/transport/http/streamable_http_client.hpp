@@ -62,6 +62,13 @@ public:
   // Returns true if termination was successful (2xx response), false if server doesn't support it (405).
   auto terminateSession() -> bool;
 
+  /// Closes every open response stream send() is currently reading live
+  /// (SseStreamResponse::live, e.g. a 2026-07-28 `subscriptions/listen`), so
+  /// those send() calls return by throwing the stream-termination error.
+  /// A send() whose request was issued before this call and whose live stream
+  /// arrives afterwards is closed as well.
+  auto closeLiveStreams() noexcept -> void;
+
 private:
   struct Impl;
   std::unique_ptr<Impl> impl_;

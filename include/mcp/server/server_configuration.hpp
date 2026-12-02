@@ -37,6 +37,13 @@ struct ServerConfiguration
   std::optional<std::string> instructions;
   std::shared_ptr<util::TaskStore> taskStore;
   std::optional<std::int64_t> defaultTaskPollInterval = util::kDefaultTaskPollIntervalMs;
+  /// Time-to-live (ms) of tasks created by tools/call when the tool sets
+  /// none (ToolTaskOptions::ttlMs); unset means unlimited. Expired tasks are
+  /// discarded and `tasks/get` answers -32602.
+  std::optional<std::int64_t> defaultTaskTtl;
+  /// Legacy (2025-11-25) `notifications/tasks/status` push to the session.
+  /// 2026-07-28 `notifications/tasks` are delivered to `subscriptions/listen`
+  /// streams whenever the tasks extension is enabled.
   bool emitTaskStatusNotifications = false;
 
   /// Optional override for RouterOptions (e.g., shared thread pools).

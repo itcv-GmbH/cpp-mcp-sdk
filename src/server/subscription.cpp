@@ -212,7 +212,8 @@ auto SubscriptionRegistry::open(const jsonrpc::RequestId &requestId,
                                 const SubscriptionFilter &supported,
                                 std::shared_ptr<SubscriptionSink> sink,
                                 std::vector<jsonrpc::Message> &ackOut,
-                                Completion completion) -> std::optional<jsonrpc::Response>
+                                Completion completion,
+                                std::optional<std::vector<std::string>> agreedTaskIds) -> std::optional<jsonrpc::Response>
 {
   if (isSubscriptionFilterEmpty(requested))
   {
@@ -225,6 +226,10 @@ auto SubscriptionRegistry::open(const jsonrpc::RequestId &requestId,
 
   Entry entry;
   entry.honored = intersectSubscriptionFilters(requested, supported);
+  if (agreedTaskIds.has_value())
+  {
+    entry.honored.taskIds = std::move(*agreedTaskIds);
+  }
   entry.sink = std::move(sink);
   entry.completion = std::move(completion);
   entry.requestId = requestId;

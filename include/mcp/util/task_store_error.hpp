@@ -14,6 +14,9 @@ enum class TaskStoreError : std::uint8_t
   kTerminalImmutable,
   kLimitExceeded,
   kUnsupported,
+  /// An `inputRequests` key was already issued earlier in the task's
+  /// lifetime (keys are unique per task).
+  kInputKeyReused,
 };
 
 }  // namespace mcp::util

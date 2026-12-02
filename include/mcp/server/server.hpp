@@ -37,6 +37,7 @@
 #include <mcp/server/subscription_registry.hpp>
 #include <mcp/server/tool_definition.hpp>
 #include <mcp/server/tool_handler.hpp>
+#include <mcp/server/tool_task_launch.hpp>
 #include <mcp/session.hpp>
 #include <mcp/util/all.hpp>
 
@@ -168,6 +169,15 @@ private:
   auto decorateModernHandlerResponse(std::future<jsonrpc::Response> handlerFuture, const jsonrpc::Request &request) -> std::future<jsonrpc::Response>;
   auto handleToolsListRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response;
   auto handleToolsCallRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response;
+  /// Tasks extension (2026-07-28): creates the task of a tools/call answered
+  /// with a task (durably, before the response), starts @p launch's work on
+  /// a worker and returns the `CreateTaskResult` response.
+  auto launchToolTask(const jsonrpc::RequestContext &context,
+                      const jsonrpc::RequestId &requestId,
+                      const std::string &toolName,
+                      const ToolDefinition &definition,
+                      jsonrpc::JsonValue arguments,
+                      ToolTaskLaunch launch) -> jsonrpc::Response;
   auto handleResourcesListRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response;
   auto handleResourcesReadRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response;
   auto handleResourceTemplatesListRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response;

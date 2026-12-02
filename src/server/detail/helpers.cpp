@@ -33,8 +33,10 @@
 #include "mcp/server/list_endpoint.hpp"
 #include "mcp/server/log_level.hpp"
 #include "mcp/server/tool_call_context.hpp"
+#include "mcp/server/tool_call_error.hpp"
 #include "mcp/server/tool_definition.hpp"
 #include "mcp/server/tool_handler.hpp"
+#include "mcp/server/tool_task_context.hpp"
 
 namespace mcp::server::detail
 {
@@ -221,90 +223,83 @@ auto makeSchemaValidationErrorResult(std::string_view message, const std::vector
   return result;
 }
 
+// NOLINTNEXTLINE(readability-function-cognitive-complexity) - One switch over the input request kinds.
 auto filterInputRequestsByClientCapabilities(const mcp::mrtr::InputRequests &requests,
                                              const std::optional<jsonrpc::JsonValue> &clientCapabilities,
                                              mcp::mrtr::InputRequests &kept,
-                                             std::vector<std::string> &requiredCapabilities) -> void
+                                             jsonrpc::JsonValue &requiredCapabilities) -> bool
 {
   mcp::mrtr::ClientCapabilityKinds kinds;
   mcp::mrtr::parseClientCapabilityKinds(clientCapabilities.value_or(jsonrpc::JsonValue::object()), kinds);
 
+  requiredCapabilities = jsonrpc::JsonValue::object();
+  bool wellFormed = true;
   for (const auto &[key, value] : requests)
   {
     mcp::mrtr::InputRequestKind kind = mcp::mrtr::InputRequestKind::kOther;
     std::string error;
-    bool supported = mcp::mrtr::classifyInputRequest(value, &kind, &error) && mcp::mrtr::supportsInputRequest(kind, kinds);
-    if (supported && kind == mcp::mrtr::InputRequestKind::kElicit)
+    if (!mcp::mrtr::classifyInputRequest(value, &kind, &error) || kind == mcp::mrtr::InputRequestKind::kOther)
     {
-      mcp::mrtr::ElicitRequest elicit;
-      if (mcp::mrtr::parseElicitRequest(value, elicit, &error))
-      {
-        supported = mcp::mrtr::supportsElicitationMode(elicit.mode, kinds);
-      }
+      wellFormed = false;
+      continue;
     }
 
-    if (supported)
+    // requiredCapabilities is a ClientCapabilities object naming what is
+    // missing (2026-07-28 MissingRequiredClientCapabilityError).
+    switch (kind)
     {
-      kept.emplace(key, value);
-    }
-    else
-    {
-      std::string capability = value.is_object() && value.contains("method") && value.at("method").is_string() ? value.at("method").as<std::string>() : "unknown";
-      requiredCapabilities.push_back(std::move(capability));
+      case mcp::mrtr::InputRequestKind::kElicit:
+      {
+        mcp::mrtr::ElicitRequest elicit;
+        const bool urlMode = mcp::mrtr::parseElicitRequest(value, elicit, &error) && elicit.mode == mcp::mrtr::ElicitationMode::kUrl;
+        if (mcp::mrtr::supportsInputRequest(kind, kinds)
+            && mcp::mrtr::supportsElicitationMode(urlMode ? mcp::mrtr::ElicitationMode::kUrl : mcp::mrtr::ElicitationMode::kForm, kinds))
+        {
+          kept.emplace(key, value);
+          break;
+        }
+
+        if (!requiredCapabilities.contains("elicitation"))
+        {
+          requiredCapabilities["elicitation"] = jsonrpc::JsonValue::object();
+        }
+        requiredCapabilities["elicitation"][urlMode ? "url" : "form"] = jsonrpc::JsonValue::object();
+        break;
+      }
+      case mcp::mrtr::InputRequestKind::kSampling:
+      case mcp::mrtr::InputRequestKind::kRoots:
+        if (mcp::mrtr::supportsInputRequest(kind, kinds))
+        {
+          kept.emplace(key, value);
+        }
+        else
+        {
+          requiredCapabilities[kind == mcp::mrtr::InputRequestKind::kSampling ? "sampling" : "roots"] = jsonrpc::JsonValue::object();
+        }
+        break;
+      case mcp::mrtr::InputRequestKind::kOther:
+        break;
     }
   }
+
+  return wellFormed;
+}
+
+auto makeMissingInputCapabilityError(jsonrpc::JsonValue requiredCapabilities) -> JsonRpcError
+{
+  jsonrpc::JsonValue errorData = jsonrpc::JsonValue::object();
+  errorData["requiredCapabilities"] = std::move(requiredCapabilities);
+  return jsonrpc::makeMissingRequiredClientCapabilityError(std::move(errorData), "Tool requires client input capabilities not declared by the client");
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
-auto executeToolCall(const jsonrpc::RequestContext &context,
-                     const jsonrpc::RequestId &requestId,
-                     const std::string &toolName,
-                     const ToolDefinition &definition,
-                     const ToolHandler &handler,
-                     jsonrpc::JsonValue arguments,
-                     std::optional<mcp::mrtr::InputResponses> inputResponses,
-                     std::optional<mcp::mrtr::RequestState> requestState) -> jsonrpc::Response
+auto makeToolCallResponse(const jsonrpc::RequestContext &context,
+                          const jsonrpc::RequestId &requestId,
+                          const std::string &toolName,
+                          const ToolDefinition &definition,
+                          CallToolResult result) -> jsonrpc::Response
 {
   const schema::ToolSchemaMode schemaMode = schema::toolSchemaModeForProtocolVersion(context.protocolVersion);
-
-  const detail::SchemaValidationResult inputValidation = detail::validateJsonInstanceAgainstSchema(definition.inputSchema, arguments, schemaMode);
-  if (!inputValidation.valid)
-  {
-    const CallToolResult validationError = detail::makeSchemaValidationErrorResult("Tool input validation failed for '" + toolName + "'", inputValidation.diagnostics);
-
-    jsonrpc::SuccessResponse response;
-    response.id = requestId;
-    response.result = jsonrpc::JsonValue::object();
-    response.result["content"] = validationError.content;
-    if (validationError.metadata.has_value())
-    {
-      response.result["_meta"] = *validationError.metadata;
-    }
-    response.result["isError"] = true;
-    return response;
-  }
-
-  CallToolResult result;
-  try
-  {
-    ToolCallContext callContext;
-    callContext.requestContext = context;
-    callContext.toolName = toolName;
-    callContext.arguments = std::move(arguments);
-    callContext.inputResponses = std::move(inputResponses);
-    callContext.requestState = std::move(requestState);
-    result = handler(callContext);
-  }
-  catch (const std::exception &exception)
-  {
-    result.content = detail::makeTextContentBlock(std::string("Tool execution failed: ") + exception.what());
-    result.isError = true;
-  }
-  catch (...)
-  {
-    result.content = detail::makeTextContentBlock("Tool execution failed: unknown error");
-    result.isError = true;
-  }
 
   if (result.inputRequired.has_value())
   {
@@ -321,22 +316,18 @@ auto executeToolCall(const jsonrpc::RequestContext &context,
       if (inputRequired.inputRequests.has_value())
       {
         mcp::mrtr::InputRequests kept;
-        std::vector<std::string> requiredCapabilities;
-        filterInputRequestsByClientCapabilities(*inputRequired.inputRequests, context.clientCapabilities, kept, requiredCapabilities);
+        jsonrpc::JsonValue requiredCapabilities;
+        if (!filterInputRequestsByClientCapabilities(*inputRequired.inputRequests, context.clientCapabilities, kept, requiredCapabilities))
+        {
+          return jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "Tool produced a malformed input request"), requestId);
+        }
+
         if (!requiredCapabilities.empty())
         {
           // Spec requirement: a server MUST NOT send inputRequests the client
           // did not declare support for. All-or-nothing: fail with -32021
           // rather than send a partial map the client cannot fulfill.
-          jsonrpc::JsonValue errorData = jsonrpc::JsonValue::object();
-          jsonrpc::JsonValue capabilityList = jsonrpc::JsonValue::array();
-          for (const auto &capability : requiredCapabilities)
-          {
-            capabilityList.push_back(capability);
-          }
-          errorData["requiredCapabilities"] = std::move(capabilityList);
-          return jsonrpc::makeErrorResponse(
-            jsonrpc::makeMissingRequiredClientCapabilityError(std::move(errorData), "Tool requires client input capabilities not declared by the client"), requestId);
+          return jsonrpc::makeErrorResponse(makeMissingInputCapabilityError(std::move(requiredCapabilities)), requestId);
         }
         inputRequired.inputRequests = std::move(kept);
       }
@@ -404,6 +395,118 @@ auto executeToolCall(const jsonrpc::RequestContext &context,
   }
 
   return response;
+}
+
+auto invokeToolTaskWork(const ToolTaskWork &work, ToolTaskContext &taskContext) -> CallToolResult
+{
+  try
+  {
+    if (!work)
+    {
+      return CallToolResult::errorText("Tool execution failed: the task has no work");
+    }
+    return work(taskContext);
+  }
+  catch (const ToolCallError &)
+  {
+    throw;
+  }
+  catch (const std::exception &exception)
+  {
+    return CallToolResult::errorText(std::string("Tool execution failed: ") + exception.what());
+  }
+  catch (...)
+  {
+    return CallToolResult::errorText("Tool execution failed: unknown error");
+  }
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+auto executeToolCall(const jsonrpc::RequestContext &context,
+                     const jsonrpc::RequestId &requestId,
+                     const std::string &toolName,
+                     const ToolDefinition &definition,
+                     const ToolHandler &handler,
+                     jsonrpc::JsonValue arguments,
+                     std::optional<mcp::mrtr::InputResponses> inputResponses,
+                     std::optional<mcp::mrtr::RequestState> requestState,
+                     std::optional<ToolTaskLaunch> *taskLaunch) -> jsonrpc::Response
+{
+  const schema::ToolSchemaMode schemaMode = schema::toolSchemaModeForProtocolVersion(context.protocolVersion);
+
+  const detail::SchemaValidationResult inputValidation = detail::validateJsonInstanceAgainstSchema(definition.inputSchema, arguments, schemaMode);
+  if (!inputValidation.valid)
+  {
+    const CallToolResult validationError = detail::makeSchemaValidationErrorResult("Tool input validation failed for '" + toolName + "'", inputValidation.diagnostics);
+
+    jsonrpc::SuccessResponse response;
+    response.id = requestId;
+    response.result = jsonrpc::JsonValue::object();
+    response.result["content"] = validationError.content;
+    if (validationError.metadata.has_value())
+    {
+      response.result["_meta"] = *validationError.metadata;
+    }
+    response.result["isError"] = true;
+    return response;
+  }
+
+  CallToolResult result;
+  try
+  {
+    ToolCallContext callContext;
+    callContext.requestContext = context;
+    callContext.toolName = toolName;
+    callContext.arguments = arguments;
+    callContext.inputResponses = std::move(inputResponses);
+    callContext.requestState = std::move(requestState);
+    callContext.taskCreationAllowed = taskLaunch != nullptr;
+    result = handler(callContext);
+  }
+  catch (const ToolCallError &error)
+  {
+    return jsonrpc::makeErrorResponse(error.error(), requestId);
+  }
+  catch (const std::exception &exception)
+  {
+    result = CallToolResult {};
+    result.content = detail::makeTextContentBlock(std::string("Tool execution failed: ") + exception.what());
+    result.isError = true;
+  }
+  catch (...)
+  {
+    result = CallToolResult {};
+    result.content = detail::makeTextContentBlock("Tool execution failed: unknown error");
+    result.isError = true;
+  }
+
+  if (result.task.has_value())
+  {
+    if (taskLaunch != nullptr)
+    {
+      // The caller creates the task and answers with CreateTaskResult.
+      *taskLaunch = std::move(result.task);
+      jsonrpc::SuccessResponse placeholder;
+      placeholder.id = requestId;
+      placeholder.result = jsonrpc::JsonValue::object();
+      return placeholder;
+    }
+
+    // No task may be created for this request: the work runs inline.
+    const ToolTaskLaunch launch = std::move(*result.task);
+    ToolTaskContext inlineContext(std::string {}, context, toolName, std::move(arguments), nullptr);
+    try
+    {
+      result = invokeToolTaskWork(launch.work, inlineContext);
+    }
+    catch (const ToolCallError &error)
+    {
+      return jsonrpc::makeErrorResponse(error.error(), requestId);
+    }
+    result.task.reset();
+  }
+
+  return makeToolCallResponse(context, requestId, toolName, definition, std::move(result));
 }
 
 auto validateJsonInstanceAgainstSchema(const jsonrpc::JsonValue &schemaObject, const jsonrpc::JsonValue &instance, schema::ToolSchemaMode mode) -> SchemaValidationResult

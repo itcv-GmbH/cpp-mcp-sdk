@@ -1285,13 +1285,17 @@ TEST_CASE("StreamableHttpServerRunner activates listen subscriptions only after 
     std::future<mcp_http::ServerResponse> listenFuture = std::async(std::launch::async,
                                                                     [&client, requestId]() -> mcp_http::ServerResponse
                                                                     {
-                                                                      return client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost,
-                                                                                                        "/mcp",
-                                                                                                        makeModernListenRequestBodyJson(requestId),
-                                                                                                        std::nullopt,
-                                                                                                        std::nullopt,
-                                                                                                        std::nullopt,
-                                                                                                        std::string_view(mcp::sdk::kProtocolVersion20260728)));
+                                                                      mcp_http::ServerRequest listenRequest = makeRequest(mcp_http::ServerRequestMethod::kPost,
+                                                                                                                          "/mcp",
+                                                                                                                          makeModernListenRequestBodyJson(requestId),
+                                                                                                                          std::nullopt,
+                                                                                                                          std::nullopt,
+                                                                                                                          std::nullopt,
+                                                                                                                          std::string_view(mcp::sdk::kProtocolVersion20260728));
+                                                                      // The listen response stays open: return after its
+                                                                      // headers and acknowledgment.
+                                                                      listenRequest.streamResponse = true;
+                                                                      return client.execute(listenRequest);
                                                                     });
 
     // Wait for the server instance, then register a tool concurrently with
@@ -1323,6 +1327,13 @@ TEST_CASE("StreamableHttpServerRunner activates listen subscriptions only after 
     // the ack — and the stream-opened callback must already have activated
     // the registry entry. A racy pre-creation fan-out must NOT have cancelled
     // it.
+    const bool listenReturned = listenFuture.wait_for(std::chrono::seconds {10}) == std::future_status::ready;
+    if (!listenReturned)
+    {
+      // Ends the open stream so the blocked read (and the future) returns.
+      runner.stop();
+    }
+    REQUIRE(listenReturned);
     const mcp_http::ServerResponse response = listenFuture.get();
     REQUIRE(response.statusCode == 200);
 

@@ -30,12 +30,16 @@
 #include <mcp/client/list_resource_templates_result.hpp>
 #include <mcp/client/list_resources_result.hpp>
 #include <mcp/client/list_tools_result.hpp>
+#include <mcp/client/missing_required_capability_error.hpp>
 #include <mcp/client/read_resource_result.hpp>
 #include <mcp/client/root_entry.hpp>
 #include <mcp/client/roots_list_context.hpp>
 #include <mcp/client/roots_provider.hpp>
 #include <mcp/client/sampling.hpp>
 #include <mcp/client/sampling_create_message_context.hpp>
+#include <mcp/client/task_handle.hpp>
+#include <mcp/client/task_wait_options.hpp>
+#include <mcp/client/tool_call_outcome.hpp>
 #include <mcp/client/unsupported_protocol_version_error.hpp>
 #include <mcp/client/url_elicitation_completion.hpp>
 #include <mcp/client/url_elicitation_display_info.hpp>
@@ -225,13 +229,51 @@ public:
   auto updateTask(const std::string &taskId, mrtr::InputResponses inputResponses, lifecycle::session::RequestOptions options = {}) -> jsonrpc::Response;
   auto cancelTask(const std::string &taskId, lifecycle::session::RequestOptions options = {}) -> jsonrpc::Response;
 
+  // io.modelcontextprotocol/tasks typed API (2026-07-28). The client declares
+  // the extension per request (declareExtension(util::kTasksExtensionId))
+  // and the server advertises it in server/discover; task results are
+  // validated against the vendored ext-tasks schema. Error responses throw
+  // std::runtime_error (MissingRequiredCapabilityError for -32021).
+
+  /// `tools/call` whose answer may be a task: the tool result, or a
+  /// TaskHandle when the server answered with `CreateTaskResult`.
+  auto callToolOrTask(const std::string &name, jsonrpc::JsonValue arguments = jsonrpc::JsonValue::object(), lifecycle::session::RequestOptions options = {}) -> ToolCallOutcome;
+  /// Typed `tasks/get`: the task's current status variant (result, error or
+  /// inputRequests inlined).
+  auto fetchTask(const std::string &taskId, lifecycle::session::RequestOptions options = {}) -> util::Task;
+  /// Typed `tasks/update`: answers outstanding inputRequests; returns once
+  /// the server acknowledged.
+  auto provideTaskInput(const std::string &taskId, mrtr::InputResponses inputResponses, lifecycle::session::RequestOptions options = {}) -> void;
+  /// Typed `tasks/cancel`: returns once the server acknowledged (the task
+  /// may still finish differently; cancellation is cooperative).
+  auto requestTaskCancellation(const std::string &taskId, lifecycle::session::RequestOptions options = {}) -> void;
+  /**
+   * @brief Polls `tasks/get` until the task is terminal and returns its
+   * final state, waiting `pollIntervalMs` (as the server suggests at each
+   * poll) between polls and answering `input_required` tasks through
+   * TaskWaitOptions::inputFetcher. Updates @p handle (state and answered
+   * input keys) after every step, so a persisted handle resumes correctly.
+   * @throws std::runtime_error on error responses, declined input or
+   * timeout.
+   */
+  auto waitForTask(TaskHandle &handle, TaskWaitOptions options = {}) -> util::Task;
+  /// subscriptions/listen for `notifications/tasks` of @p taskIds: @p
+  /// handler receives each parsed task state. The returned subscription's
+  /// acknowledgedFilter() lists the task ids the server agreed to.
+  auto listenTasks(std::vector<std::string> taskIds, std::function<void(const util::Task &)> handler, lifecycle::session::RequestOptions options = {})
+    -> std::shared_ptr<ClientSubscription>;
+
   // Subscriptions/listen envelope (2026-07-28+): dispatches the long-lived
   // listen request WITHOUT the MRTR round wrapper (its response arrives only
   // at graceful close) and demuxes subscription notifications by
   // io.modelcontextprotocol/subscriptionId in handleNotification. Returns
   // the wire request id (the subscription id) and the response future, which
-  // resolves when the server closes the stream. Stateless mode only.
-  auto dispatchSubscriptionListen(jsonrpc::JsonValue params, lifecycle::session::RequestOptions options = {}) -> std::pair<jsonrpc::RequestId, std::future<jsonrpc::Response>>;
+  // resolves when the server closes the stream. @p handler, when set, is
+  // registered for the subscription id before the request is sent, so no
+  // stream message (the acknowledgment first) can precede it. Stateless mode
+  // only.
+  auto dispatchSubscriptionListen(jsonrpc::JsonValue params, lifecycle::session::RequestOptions options = {}, jsonrpc::NotificationHandler handler = nullptr)
+    -> std::pair<jsonrpc::RequestId, std::future<jsonrpc::Response>>;
   auto registerSubscriptionHandler(std::string subscriptionId, jsonrpc::NotificationHandler handler) -> void;
   auto unregisterSubscriptionHandler(const std::string &subscriptionId) -> void;
   // Cancels an active listen stream via notifications/cancelled (wire-correct
@@ -244,7 +286,11 @@ public:
   // Subscriptions: opens a long-lived `subscriptions/listen` stream
   // (2026-07-28+). Notifications delivered on the stream are demultiplexed by
   // io.modelcontextprotocol/subscriptionId to `handler`; the returned handle
-  // cancels the stream (ClientSubscription::cancel). Stateless mode only.
+  // cancels the stream (ClientSubscription::cancel). Returns once the server
+  // acknowledged the subscription (ClientSubscription::acknowledgedFilter);
+  // throws std::runtime_error when it answered with an error instead
+  // (MissingRequiredCapabilityError for -32021) or did not acknowledge within
+  // options.timeout (30 s when unset). Stateless mode only.
   auto listen(const server::SubscriptionFilter &filter, jsonrpc::NotificationHandler handler, lifecycle::session::RequestOptions options = {})
     -> std::shared_ptr<ClientSubscription>;
 
@@ -372,10 +418,11 @@ public:
    * @brief F1-07: validates the `resultType` of a @p method result and
    * returns it ("complete" when absent on a legacy peer).
    *
-   * Accepted: the core values, the tasks extension's "task", and a value an
-   * extension registered for @p method in extensionRegistry() while this
-   * client declares the extension and the server advertises it. Any other
-   * value is invalid. `callTool` surfaces an accepted extension result raw
+   * Accepted: the core values, and a value an extension registered for
+   * @p method in extensionRegistry() while this client declares the
+   * extension and the server advertises it (the tasks extension registers
+   * "task" for tools/call). Any other value is invalid. `callTool` surfaces
+   * an accepted extension result raw
    * in `CallToolResult::structuredContent`; for other methods use
    * sendRequest and this check.
    * @throws std::runtime_error for an invalid or (stateless mode) missing
@@ -420,6 +467,8 @@ private:
   // by a retry attempt (i.e. carried inputResponses/requestState); such
   // results must not be cached.
   auto runModernRound(std::string_view method, jsonrpc::JsonValue params, lifecycle::session::RequestOptions options, bool *didRetry = nullptr) -> jsonrpc::Response;
+  // Shared tools/call result parsing (callTool, callToolOrTask).
+  auto parseToolCallResponse(const jsonrpc::Response &response, bool modern) const -> ToolCallOutcome;
   auto isStatelessActive() const -> bool;
   auto defaultMrtrInputFetcher() const -> mrtr::MrtrRoundTrip::InputFetcher;
 

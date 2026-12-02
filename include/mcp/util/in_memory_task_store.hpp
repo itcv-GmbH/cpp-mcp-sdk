@@ -42,6 +42,7 @@ public:
                             const std::optional<std::string> &authContext) -> TaskRecordResult override;
   auto applyTaskInputResponses(std::string_view taskId, const jsonrpc::JsonValue &inputResponses, const std::optional<std::string> &authContext) -> TaskInputUpdateResult override;
   auto waitForTaskInput(std::string_view taskId, const std::optional<std::string> &authContext) -> TaskInputResult override;
+  auto updateTaskMetadata(std::string_view taskId, const TaskMetadataUpdate &update, const std::optional<std::string> &authContext) -> TaskRecordResult override;
 
 private:
   struct Impl;

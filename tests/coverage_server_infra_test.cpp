@@ -1121,7 +1121,7 @@ TEST_CASE("Pinned validator routes tasks methods through the extension definitio
   bool located = false;
   for (const schema_ns::ValidationDiagnostic &diagnostic : badResult.diagnostics)
   {
-    if (!diagnostic.instanceLocation.empty())
+    if (!diagnostic.schemaLocation.empty())
     {
       located = true;
     }

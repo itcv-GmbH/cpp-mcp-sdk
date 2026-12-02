@@ -506,8 +506,17 @@ struct StreamableHttpServerRunner::Impl
     auto sink = std::make_shared<StreamBackedSubscriptionSink>(streamableServer, streamId);
 
     // Graceful teardown writes the final response through the sink (which
-    // terminates the transport stream); client cancellation writes nothing.
-    auto completion = [](const std::optional<jsonrpc::Response> &) -> void {};
+    // terminates the transport stream). Client cancellation writes nothing,
+    // so the stream is ended here: its live reader sees the end instead of
+    // an idle stream. The transport outlives every subscription (as for the
+    // sink: the runner stops its servers before the transport goes away).
+    auto completion = [transportServer = &streamableServer, streamId](const std::optional<jsonrpc::Response> &finalResponse) -> void
+    {
+      if (!finalResponse.has_value())
+      {
+        static_cast<void>(transportServer->terminateStream(streamId));
+      }
+    };
 
     const std::optional<jsonrpc::Response> error = statelessServerInstance->openSubscriptionStream(context, request, std::move(sink), ackOut, std::move(completion));
     if (error.has_value())

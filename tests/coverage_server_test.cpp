@@ -1589,7 +1589,8 @@ TEST_CASE("coverage: openSubscriptionStream validations and supported-filter fan
   REQUIRE(missingExtensionError.has_value());
   assertErrorCode(*missingExtensionError, mcp::JsonRpcErrorCode::kMissingRequiredClientCapability);
 
-  // Accepted listen honoring resourceSubscriptions + taskIds markers.
+  // Accepted listen: resourceSubscriptions honored; the unknown task id is
+  // left out of the acknowledgment (only accessible tasks are agreed to).
   mcp::jsonrpc::Request goodListen = makeModernRequest(237, "subscriptions/listen", /*declareTasksExtension=*/true);
   (*goodListen.params)["notifications"] = mcp::jsonrpc::JsonValue::object();
   (*goodListen.params)["notifications"]["resourceSubscriptions"] = mcp::jsonrpc::JsonValue::array();
@@ -1605,7 +1606,7 @@ TEST_CASE("coverage: openSubscriptionStream validations and supported-filter fan
   REQUIRE(ack->params.has_value());
   REQUIRE(ack->params->contains("notifications"));
   REQUIRE((*ack->params)["notifications"].contains("resourceSubscriptions"));
-  REQUIRE((*ack->params)["notifications"].contains("taskIds"));
+  REQUIRE_FALSE((*ack->params)["notifications"].contains("taskIds"));
 
   // Duplicate request id: rejected.
   std::vector<mcp::jsonrpc::Message> duplicateAck;
