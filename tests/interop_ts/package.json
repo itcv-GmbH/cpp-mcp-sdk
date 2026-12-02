@@ -1,0 +1,14 @@
+{
+  "name": "cpp-mcp-sdk-interop-ts",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Pinned TypeScript MCP SDK peers for the L4 interop lane (installed by npm ci from package-lock.json into the build tree)",
+  "license": "MIT",
+  "type": "module",
+  "dependencies": {
+    "@modelcontextprotocol/client": "2.4.0",
+    "@modelcontextprotocol/ext-tasks": "0.2.3",
+    "@modelcontextprotocol/node": "2.1.2",
+    "@modelcontextprotocol/server": "2.4.0"
+  }
+}

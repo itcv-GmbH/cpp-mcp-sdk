@@ -28,7 +28,10 @@
 # checks, full ctest suite (Release + Debug), the auth-off feature-matrix
 # variant, the per-mode coverage gate (Linux; GNU/lcov backend), and the
 # package consumer contract via `conan create` (test_package links
-# mcp::mcp_sdk against the exact boost/jsoncons/openssl pins).
+# mcp::mcp_sdk against the exact boost/jsoncons/openssl pins). GitLab is the
+# gating host for the interop and conformance lanes (L3 Python reference
+# SDKs, L4 TypeScript SDK, L5 official conformance suite); see the lane
+# section below.
 #
 # CONAN_HOME is isolated per job inside the project dir: the Conan cache is
 # not concurrency-safe, and the macOS/Windows runners are shared across
@@ -109,13 +112,24 @@ build:linux:gcc-14:
       -DCMAKE_TOOLCHAIN_FILE=build/dev/conan_generators/conan_toolchain.cmake
       -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
     - cmake --build build/ci --parallel 4
-    - ctest --test-dir build/ci -C Release --output-on-failure --no-tests=error --parallel 2
+    - >-
+      ctest --test-dir build/ci -C Release --output-on-failure --no-tests=error --parallel 2
+      --output-junit "$CI_PROJECT_DIR/build/ci/junit-release.xml"
     # Package contract: builds the library + runs test_package (a consumer
     # against find_package(mcp_sdk) -> mcp::mcp_sdk with exact dep pins).
     - >-
       conan create . --version="$(tr -d '[:space:]' < VERSION)"
       -s compiler=gcc -s compiler.version=14 -s arch=x86_64 -s build_type=Release
       --build=missing
+  # Evidence records (plan section 4) are built from these JUnit files; they
+  # must outlast the release, hence six months instead of the usual week.
+  artifacts:
+    when: always
+    expire_in: 6 months
+    reports:
+      junit: build/ci/junit-release.xml
+    paths:
+      - build/ci/junit-release.xml
 
 build:linux:gcc-14:debug:
   extends: .linux-gcc-base
@@ -187,6 +201,145 @@ coverage:linux:gcc:
     expire_in: 1 week
     paths:
       - build/ci/coverage-report/
+
+# ---------------------------------------------------------------------------
+# Interop and conformance lanes (plan section 7: L3, L4, L5). Each lane is a
+# CTest label behind an opt-in CMake option, so the same command runs
+# locally; these jobs are the gating hosts (GitHub Actions mirrors them as
+# advisory). Linux/gcc-14 only, as on GitHub. Every lane job publishes its
+# `ctest --output-junit` file and the runners' JSON results for six months:
+# the plan's evidence records are built from them and must outlast the
+# release.
+# ---------------------------------------------------------------------------
+
+# L3: Python reference SDKs (mcp 1.30.0 handshake lane, mcp 2.2.0 stateless
+# lane), pinned by tests/integration/fixtures/*requirements*.txt.
+interop:linux:python-reference:
+  extends: .linux-gcc-base
+  stage: build
+  timeout: 90m
+  before_script:
+    - !reference [.linux-gcc-base, before_script]
+    # The setup tests create virtual environments; Ubuntu's python3 needs
+    # python3-venv for that (ensurepip is split out of the base package).
+    - apt-get install -y -qq --no-install-recommends python3-venv
+  script:
+    - conan profile detect --force
+    - >-
+      conan install . --output-folder=build/dev -o "&:with_tests=True"
+      -s compiler=gcc -s compiler.version=14 -s arch=x86_64 -s build_type=Release
+      --build=missing
+    # The recipe's toolchain pins MCP_SDK_INTEGRATION_TESTS=OFF for the shared
+    # developer/published graph; the command-line -D (applied on top of the
+    # toolchain's non-FORCE cache set) enables the lane for this job only.
+    - >-
+      cmake --fresh -S . -B build/ci
+      -DCMAKE_TOOLCHAIN_FILE=build/dev/conan_generators/conan_toolchain.cmake
+      -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+      -DMCP_SDK_INTEGRATION_TESTS=ON
+    - cmake --build build/ci --parallel 4
+    # Sequential, like the GitHub job: the reference tests order themselves
+    # behind the venv setup tests.
+    - >-
+      ctest --test-dir build/ci -C Release -L integration --output-on-failure --no-tests=error
+      --output-junit "$CI_PROJECT_DIR/build/ci/junit-integration.xml"
+  artifacts:
+    when: always
+    expire_in: 6 months
+    reports:
+      junit: build/ci/junit-integration.xml
+    paths:
+      - build/ci/junit-integration.xml
+
+# Node.js for the L4/L5 lanes: Node 24 LTS (supported until 2028-04). The
+# lockfiles need node >= 22 (strictest `engines` entry; Node 20 is end of
+# life), and Node 24 is what both upstreams build with (the conformance
+# suite's CI, the TypeScript SDK's release workflow). Ubuntu 24.04's own
+# nodejs (18.x) is too old, so the official tarball is fetched and its
+# SHA-256 (from nodejs.org/dist/v24.23.0/SHASUMS256.txt) checked before use.
+.linux-node-base:
+  extends: .linux-gcc-base
+  variables:
+    NODE_VERSION: "24.23.0"
+    NODE_DIST_SHA256: "87245483164e626bcc267117435d5642609c53df37a26cc51d9545cc9956b49a"
+  before_script:
+    - !reference [.linux-gcc-base, before_script]
+    - apt-get install -y -qq --no-install-recommends curl
+    - curl -fsSL --retry 3 -o /tmp/node.tar.gz "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.gz"
+    - echo "${NODE_DIST_SHA256}  /tmp/node.tar.gz" | sha256sum -c -
+    - mkdir -p /opt/node && tar -xzf /tmp/node.tar.gz -C /opt/node --strip-components=1
+    - export PATH="/opt/node/bin:$PATH"
+    - node --version && npm --version
+
+# L4: TypeScript SDK interop (@modelcontextprotocol/client and /server
+# 2.4.0, /node 2.1.2, /ext-tasks 0.2.3), pinned by
+# tests/interop_ts/package-lock.json and installed by an `npm ci` setup test.
+interop:linux:typescript:
+  extends: .linux-node-base
+  stage: build
+  timeout: 90m
+  script:
+    - conan profile detect --force
+    - >-
+      conan install . --output-folder=build/dev -o "&:with_tests=True"
+      -s compiler=gcc -s compiler.version=14 -s arch=x86_64 -s build_type=Release
+      --build=missing
+    - >-
+      cmake --fresh -S . -B build/ci
+      -DCMAKE_TOOLCHAIN_FILE=build/dev/conan_generators/conan_toolchain.cmake
+      -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+      -DMCP_SDK_TS_INTEROP_TESTS=ON
+    - cmake --build build/ci --parallel 4
+    - >-
+      ctest --test-dir build/ci -C Release -L interop_ts --output-on-failure --no-tests=error
+      --output-junit "$CI_PROJECT_DIR/build/ci/junit-interop-ts.xml"
+  artifacts:
+    when: always
+    expire_in: 6 months
+    reports:
+      junit: build/ci/junit-interop-ts.xml
+    paths:
+      - build/ci/junit-interop-ts.xml
+      - build/ci/tests/interop_ts/results/
+
+# L5: official conformance suite (@modelcontextprotocol/conformance
+# 0.2.0-alpha.12), pinned by tests/conformance_official/package-lock.json.
+# `conformance_official` gates: the core 2026-07-28 server scenarios that pass
+# today. `conformance_gap` runs the core scenarios that still fail
+# (tests/conformance_official/KNOWN_GAPS.md) first and never fails the job;
+# its JUnit file and JSON results are kept so each commit records their state.
+conformance:linux:official:
+  extends: .linux-node-base
+  stage: build
+  timeout: 90m
+  script:
+    - conan profile detect --force
+    - >-
+      conan install . --output-folder=build/dev -o "&:with_tests=True"
+      -s compiler=gcc -s compiler.version=14 -s arch=x86_64 -s build_type=Release
+      --build=missing
+    - >-
+      cmake --fresh -S . -B build/ci
+      -DCMAKE_TOOLCHAIN_FILE=build/dev/conan_generators/conan_toolchain.cmake
+      -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+      -DMCP_SDK_CONFORMANCE_TESTS=ON
+    - cmake --build build/ci --parallel 4
+    - >-
+      ctest --test-dir build/ci -C Release -L conformance_gap --output-on-failure --no-tests=error
+      --output-junit "$CI_PROJECT_DIR/build/ci/junit-conformance-gap.xml"
+      || echo "Known conformance gaps still fail (non-gating): tests/conformance_official/KNOWN_GAPS.md"
+    - >-
+      ctest --test-dir build/ci -C Release -L conformance_official --output-on-failure --no-tests=error --parallel 2
+      --output-junit "$CI_PROJECT_DIR/build/ci/junit-conformance-official.xml"
+  artifacts:
+    when: always
+    expire_in: 6 months
+    reports:
+      junit: build/ci/junit-conformance-official.xml
+    paths:
+      - build/ci/junit-conformance-official.xml
+      - build/ci/junit-conformance-gap.xml
+      - build/ci/tests/conformance_official/results/
 
 # ---------------------------------------------------------------------------
 # macOS (Mac mini runner) and Windows (WINBUILD shell runners): Release
