@@ -576,13 +576,14 @@ TEST_CASE("Streamable HTTP avoids deadlock when handler enqueues server message"
   auto server = std::make_shared<mcp_http::StreamableHttpServer>();
   auto state = std::make_shared<DeadlockProbeState>();
 
+  // The handler is owned by the server, so it must not own the server in turn.
   server->setRequestHandler(
-    [server, state](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Request &request) -> mcp_http::StreamableRequestResult
+    [serverPtr = server.get(), state](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Request &request) -> mcp_http::StreamableRequestResult
     {
       mcp::jsonrpc::Notification queuedFromHandler;
       queuedFromHandler.method = "notifications/queued-from-handler";
       state->enqueueCalls.fetch_add(1);
-      state->enqueueSucceeded.store(server->enqueueServerMessage(mcp::jsonrpc::Message {queuedFromHandler}));
+      state->enqueueSucceeded.store(serverPtr->enqueueServerMessage(mcp::jsonrpc::Message {queuedFromHandler}));
 
       mcp_http::StreamableRequestResult result;
       result.useSse = true;

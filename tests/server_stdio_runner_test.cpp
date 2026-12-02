@@ -137,6 +137,40 @@ private:
   std::string current_;
 };
 
+/// Output sink the runner thread writes to while the test thread reads what
+/// has arrived so far. std::ostringstream is not safe for that.
+class SharedOutput final : public std::streambuf
+{
+public:
+  [[nodiscard]] auto str() const -> std::string
+  {
+    const std::scoped_lock lock(mutex_);
+    return text_;
+  }
+
+protected:
+  auto overflow(int_type character) -> int_type override
+  {
+    if (!traits_type::eq_int_type(character, traits_type::eof()))
+    {
+      const std::scoped_lock lock(mutex_);
+      text_ += traits_type::to_char_type(character);
+    }
+    return traits_type::not_eof(character);
+  }
+
+  auto xsputn(const char_type *data, std::streamsize count) -> std::streamsize override
+  {
+    const std::scoped_lock lock(mutex_);
+    text_.append(data, static_cast<std::size_t>(count));
+    return count;
+  }
+
+private:
+  mutable std::mutex mutex_;
+  std::string text_;
+};
+
 /// RAII: closes the input and joins the runner thread even when a REQUIRE
 /// throws mid-test. Without it, a failed assertion between thread creation
 /// and join() destroys a joinable std::thread -> std::terminate, which ctest
@@ -379,7 +413,8 @@ TEST_CASE("StdioServerRunner multiplexes opted-in notifications on the listen st
 
   BlockingLineSource source;
   std::istream input(&source);
-  std::ostringstream output;
+  SharedOutput outputBuffer;
+  std::ostream output(&outputBuffer);
   std::ostringstream stderrOutput;
 
   mcp::server::StdioServerRunner runner(std::move(factory));
@@ -394,7 +429,7 @@ TEST_CASE("StdioServerRunner multiplexes opted-in notifications on the listen st
   for (int attempt = 0; attempt < 100 && !ackSeen; ++attempt)
   {
     std::this_thread::sleep_for(std::chrono::milliseconds {10});
-    ackSeen = output.str().find("notifications/subscriptions/acknowledged") != std::string::npos;
+    ackSeen = outputBuffer.str().find("notifications/subscriptions/acknowledged") != std::string::npos;
   }
   REQUIRE(ackSeen);
 
@@ -427,11 +462,11 @@ TEST_CASE("StdioServerRunner multiplexes opted-in notifications on the listen st
   for (int attempt = 0; attempt < 100 && !notificationSeen; ++attempt)
   {
     std::this_thread::sleep_for(std::chrono::milliseconds {10});
-    notificationSeen = output.str().find("notifications/tools/list_changed") != std::string::npos;
+    notificationSeen = outputBuffer.str().find("notifications/tools/list_changed") != std::string::npos;
   }
   REQUIRE(notificationSeen);
 
-  const std::string outputWithNotification = output.str();
+  const std::string outputWithNotification = outputBuffer.str();
   const std::size_t ackPos = outputWithNotification.find("notifications/subscriptions/acknowledged");
   const std::size_t notifyPos = outputWithNotification.find("notifications/tools/list_changed");
   REQUIRE(ackPos != std::string::npos);
@@ -444,8 +479,8 @@ TEST_CASE("StdioServerRunner multiplexes opted-in notifications on the listen st
   source.close();
   runnerThread.join();
 
-  REQUIRE(output.str().find("notifications/cancelled") != std::string::npos);
-  REQUIRE(output.str().find("\"resultType\":\"complete\"") != std::string::npos);
+  REQUIRE(outputBuffer.str().find("notifications/cancelled") != std::string::npos);
+  REQUIRE(outputBuffer.str().find("\"resultType\":\"complete\"") != std::string::npos);
 }
 
 TEST_CASE("StdioServerRunner honours spec-form notifications/cancelled and sends no final response", "[server][stdio_runner][subscriptions]")
@@ -468,7 +503,8 @@ TEST_CASE("StdioServerRunner honours spec-form notifications/cancelled and sends
 
   BlockingLineSource source;
   std::istream input(&source);
-  std::ostringstream output;
+  SharedOutput outputBuffer;
+  std::ostream output(&outputBuffer);
   std::ostringstream stderrOutput;
 
   mcp::server::StdioServerRunner runner(std::move(factory));
@@ -481,7 +517,7 @@ TEST_CASE("StdioServerRunner honours spec-form notifications/cancelled and sends
   for (int attempt = 0; attempt < 100 && !ackSeen; ++attempt)
   {
     std::this_thread::sleep_for(std::chrono::milliseconds {10});
-    ackSeen = output.str().find("notifications/subscriptions/acknowledged") != std::string::npos;
+    ackSeen = outputBuffer.str().find("notifications/subscriptions/acknowledged") != std::string::npos;
   }
   REQUIRE(ackSeen);
 
@@ -505,7 +541,7 @@ TEST_CASE("StdioServerRunner honours spec-form notifications/cancelled and sends
     std::this_thread::sleep_for(std::chrono::milliseconds {10});
   }
   REQUIRE(registry->activeCount() == 0);
-  const std::size_t outputAfterCancel = output.str().size();
+  const std::size_t outputAfterCancel = outputBuffer.str().size();
 
   // A subsequent tools-list change must NOT be delivered (subscription gone).
   {
@@ -525,14 +561,14 @@ TEST_CASE("StdioServerRunner honours spec-form notifications/cancelled and sends
   }
 
   std::this_thread::sleep_for(std::chrono::milliseconds {50});
-  REQUIRE(output.str().size() == outputAfterCancel);
+  REQUIRE(outputBuffer.str().size() == outputAfterCancel);
 
   // EOF: shutdown writes nothing for the cancelled request (no response, no
   // server-side cancelled notification), so output stays exactly one message.
   source.close();
   runnerThread.join();
 
-  std::istringstream outputLines(output.str());
+  std::istringstream outputLines(outputBuffer.str());
   std::string line;
   REQUIRE(std::getline(outputLines, line));
   const auto message = mcp::jsonrpc::parseMessage(line);

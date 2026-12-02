@@ -58,6 +58,9 @@ static auto makeReadyResponseFuture(mcp::jsonrpc::Response response) -> std::fut
   return promise.get_future();
 }
 
+/// Declare a capture before the router that writes to it: the router's
+/// timeout thread may still be inside record() when the test body ends, and
+/// it is the router's destructor that joins that thread.
 class MessageCapture
 {
 public:
@@ -162,8 +165,8 @@ TEST_CASE("Router allows same request id from different senders", "[jsonrpc][rou
 
 TEST_CASE("Router correlates concurrent outbound responses to the correct waiters", "[jsonrpc][router]")
 {
-  mcp::jsonrpc::Router router;
   MessageCapture outboundMessages;
+  mcp::jsonrpc::Router router;
   router.setOutboundMessageSender([&outboundMessages](const mcp::jsonrpc::RequestContext &, mcp::jsonrpc::Message message) -> void
                                   { outboundMessages.record(std::move(message)); });
 
@@ -207,8 +210,8 @@ TEST_CASE("Router correlates concurrent outbound responses to the correct waiter
 
 TEST_CASE("Router times out outbound requests, emits cancellation, and ignores late responses", "[jsonrpc][router]")
 {
-  mcp::jsonrpc::Router router;
   MessageCapture outboundMessages;
+  mcp::jsonrpc::Router router;
   router.setOutboundMessageSender([&outboundMessages](const mcp::jsonrpc::RequestContext &, mcp::jsonrpc::Message message) -> void
                                   { outboundMessages.record(std::move(message)); });
 
@@ -300,8 +303,8 @@ TEST_CASE("Router ignores unknown response ids and rejects responses to notifica
 
 TEST_CASE("Router does not emit cancellation notification when initialize times out", "[jsonrpc][router]")
 {
-  mcp::jsonrpc::Router router;
   MessageCapture outboundMessages;
+  mcp::jsonrpc::Router router;
   std::promise<void> cancelPromise;
   std::future<void> cancelFuture = cancelPromise.get_future();
   std::atomic_bool cancelObserved {false};
@@ -529,8 +532,8 @@ TEST_CASE("Router routes progress notifications by token without leaks", "[jsonr
 
 TEST_CASE("Router can emit progress notifications from an inbound request progress token", "[jsonrpc][router]")
 {
-  mcp::jsonrpc::Router router;
   MessageCapture outboundMessages;
+  mcp::jsonrpc::Router router;
   router.setOutboundMessageSender([&outboundMessages](const mcp::jsonrpc::RequestContext &, mcp::jsonrpc::Message message) -> void
                                   { outboundMessages.record(std::move(message)); });
 
@@ -646,8 +649,8 @@ TEST_CASE("Router destruction completes promptly and resolves blocked inbound re
 
 TEST_CASE("Router timeout sends protocol-valid tasks/cancel after late CreateTaskResult", "[jsonrpc][router]")
 {
-  mcp::jsonrpc::Router router;
   MessageCapture outboundMessages;
+  mcp::jsonrpc::Router router;
   router.setOutboundMessageSender([&outboundMessages](const mcp::jsonrpc::RequestContext &, mcp::jsonrpc::Message message) -> void
                                   { outboundMessages.record(std::move(message)); });
 
@@ -697,8 +700,8 @@ TEST_CASE("Router timeout sends protocol-valid tasks/cancel after late CreateTas
 
 TEST_CASE("Router scopes inbound cancellation by sender and direction", "[jsonrpc][router]")
 {
-  mcp::jsonrpc::Router router;
   MessageCapture outboundMessages;
+  mcp::jsonrpc::Router router;
   router.setOutboundMessageSender([&outboundMessages](const mcp::jsonrpc::RequestContext &, mcp::jsonrpc::Message message) -> void
                                   { outboundMessages.record(std::move(message)); });
 
