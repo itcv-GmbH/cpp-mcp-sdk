@@ -2159,14 +2159,17 @@ Client::Client(std::shared_ptr<lifecycle::Session> session, sdk::ErrorReporter e
             weakClient.reset();
           }
 
+          // The worker runs on asyncWorkPool_, which stop() joins before the client is destroyed, so `this` stays
+          // valid for as long as it runs. It must not own the client: a worker that dropped the last reference would
+          // push the destruction onto the deletion pool, where nothing can wait for it before the process exits.
           const std::function<void()> taskWorker =
             // NOLINTNEXTLINE(bugprone-exception-escape) - Exception handling is intentional
-            [weakClient, taskReceiver, taskContext, internalRequest, taskId]() mutable -> void
+            [this, weakClient, taskReceiver, taskContext, internalRequest, taskId]() mutable -> void
           {
             jsonrpc::Response taskResponse;
-            if (const std::shared_ptr<Client> client = weakClient.lock())
+            if (!weakClient.expired())
             {
-              taskResponse = client->handleRequest(taskContext, internalRequest).get();
+              taskResponse = handleRequest(taskContext, internalRequest).get();
             }
             else
             {

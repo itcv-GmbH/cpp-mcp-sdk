@@ -84,6 +84,8 @@ protocol revisions and known limits are in [docs/extensions.md](docs/extensions.
   records its owner (optional `stream` arguments, `cancelOwned()`, `cancelStream()`).
 - Build options `MCP_SDK_CONFORMANCE_TESTS` (official conformance suite lane) and `MCP_SDK_TS_INTEROP_TESTS`
   (TypeScript SDK interop lane), both off by default.
+- Build option `MCP_SDK_SANITIZER` (`address` for AddressSanitizer with UndefinedBehaviorSanitizer, `thread` for
+  ThreadSanitizer), off by default.
 - Examples `tasks_extension`, `apps_extension`, `skills_extension`, `server_card`, `oauth_client_credentials`,
   `enterprise_managed_authorization` and `jwt_resource_server`; documentation in `docs/extensions.md`.
 
@@ -187,6 +189,9 @@ protocol revisions and known limits are in [docs/extensions.md](docs/extensions.
   and surfaced as `-32603`.
 - Extension declarations made with `Client::declareExtension()` survive a later `setInitializeConfiguration()`; use
   `withdrawExtension()` to remove one.
+- A client that is destroyed while a task-augmented `elicitation/create` is being handled now waits for that
+  handler, as it does for all other in-flight work. Before, the handler's worker kept the client alive and its
+  destruction finished later on a background thread, which could still be running when the process exited.
 
 ### Fixed
 
