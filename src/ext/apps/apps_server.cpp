@@ -11,7 +11,6 @@
 
 #include <jsoncons/json.hpp>
 
-#include "mcp/ext/apps/apps_client.hpp"
 #include "mcp/ext/apps/constants.hpp"
 #include "mcp/ext/apps/tool_ui_link.hpp"
 #include "mcp/ext/apps/ui_resource.hpp"
@@ -28,6 +27,8 @@
 #include "mcp/server/tool_call_context.hpp"
 #include "mcp/server/tool_definition.hpp"
 #include "mcp/server/tool_handler.hpp"
+#include "mcp/server/tool_task_context.hpp"
+#include "mcp/server/tool_task_launch.hpp"
 
 namespace mcp::ext::apps
 {
@@ -125,21 +126,30 @@ static auto validateVisibility(const std::vector<std::string> &visibility) -> vo
   }
 }
 
-/// True when the tool `_meta` names a UI link at all (nested key, or the
-/// flat key when the nested one is absent), whatever its value.
-static auto hasUiLink(const std::optional<jsoncons::json> &meta) -> bool
+/// Apps stable, "Graceful Degradation": tools MUST return a meaningful
+/// content array even when UI is available. MRTR `inputRequired` results
+/// carry no content by design and pass.
+static auto requireContent(const server::CallToolResult &result, const std::string &toolName) -> void
 {
-  if (!meta.has_value() || !meta->is_object())
+  if (!result.inputRequired.has_value() && (!result.content.is_array() || result.content.empty()))
   {
-    return false;
+    throw std::logic_error("MCP Apps tool '" + toolName + "' returned no content; it must return content for every client");
+  }
+}
+
+/// Checks one UI link value of tool @p toolName found under @p key.
+static auto requireReadableUiLink(const server::Server &server, const std::string &toolName, std::string_view key, const jsoncons::json &value) -> void
+{
+  if (!value.is_string() || !isUiResourceUri(value.as_string_view()))
+  {
+    throw std::runtime_error("Tool '" + toolName + "' links a UI resource URI (" + std::string(key) + ") that is not a ui:// string");
   }
 
-  if (meta->contains(kMetaKey) && meta->at(kMetaKey).is_object() && meta->at(kMetaKey).contains(kResourceUriKey))
+  if (!server.canReadResource(value.as_string_view()))
   {
-    return true;
+    throw std::runtime_error("Tool '" + toolName + "' links UI resource " + value.as<std::string>() + " (" + std::string(key)
+                             + "), which no registered resource or template serves");
   }
-
-  return meta->contains(kDeprecatedResourceUriMetaKey);
 }
 
 auto enableApps(lifecycle::session::ServerCapabilities &capabilities) -> void
@@ -151,6 +161,15 @@ auto enableApps(server::SimpleServer &server) -> void
 {
   server.extension(std::string(kExtensionId), jsoncons::json::object());
   server.configure([](server::Server &built) -> void { requireReadableUiLinks(built); });
+}
+
+auto enableApps(server::Server &server) -> void
+{
+  if (!appsEnabled(server))
+  {
+    throw std::invalid_argument("Server does not advertise " + std::string(kExtensionId) + "; call enableApps() on its ServerCapabilities before creating it");
+  }
+  requireReadableUiLinks(server);
 }
 
 auto appsEnabled(const server::Server &server) -> bool
@@ -189,7 +208,7 @@ auto registerUiResource(server::Server &server, UiResource resource) -> void
   requireReadableUiLinks(server);
 }
 
-auto linkTool(server::ToolDefinition &definition, const ToolUiLink &link) -> void
+auto linkTool(server::Server &server, server::ToolDefinition &definition, const ToolUiLink &link) -> void
 {
   if (!isUiResourceUri(link.resourceUri))
   {
@@ -238,6 +257,7 @@ auto linkTool(server::ToolDefinition &definition, const ToolUiLink &link) -> voi
   }
 
   definition.metadata = std::move(meta);
+  requireReadableUiLinks(server);
 }
 
 auto registerAppTool(server::Server &server, server::ToolDefinition definition, const ToolUiLink &link, server::ToolHandler handler) -> void
@@ -247,40 +267,52 @@ auto registerAppTool(server::Server &server, server::ToolDefinition definition, 
     throw std::invalid_argument("Tool handler must not be null");
   }
 
-  linkTool(definition, link);
+  linkTool(server, definition, link);
   server.registerTool(std::move(definition),
                       [handler = std::move(handler)](const server::ToolCallContext &context) -> server::CallToolResult
                       {
                         server::CallToolResult result = handler(context);
-                        if (!result.inputRequired.has_value() && (!result.content.is_array() || result.content.empty()))
+                        if (!result.task.has_value())
                         {
-                          // Apps stable, "Graceful Degradation": tools MUST return a meaningful
-                          // content array even when UI is available.
-                          throw std::logic_error("MCP Apps tool '" + context.toolName + "' returned no content; it must return content for every client");
+                          requireContent(result, context.toolName);
+                          return result;
+                        }
+
+                        // runAsTask: the content comes from the work, which runs in the
+                        // task or inline; both paths get the same rule. A launch without
+                        // work is left to the server, which answers it with an error.
+                        if (result.task->work)
+                        {
+                          result.task->work = [work = std::move(result.task->work)](server::ToolTaskContext &task) -> server::CallToolResult
+                          {
+                            server::CallToolResult taskResult = work(task);
+                            requireContent(taskResult, task.toolName());
+                            return taskResult;
+                          };
                         }
                         return result;
                       });
-  requireReadableUiLinks(server);
 }
 
 auto validateToolUiLinks(const server::Server &server) -> void
 {
   for (const server::ToolDefinition &tool : server.toolDefinitions())
   {
-    if (!hasUiLink(tool.metadata))
+    if (!tool.metadata.has_value() || !tool.metadata->is_object())
     {
       continue;
     }
 
-    const std::optional<std::string> uri = resolveToolUiResourceUri(tool.metadata);
-    if (!uri.has_value())
+    // Hosts read the nested key first; hosts that predate it read only the
+    // flat key, so a flat key that differs from the nested one must hold too.
+    const jsoncons::json &meta = *tool.metadata;
+    if (meta.contains(kMetaKey) && meta.at(kMetaKey).is_object() && meta.at(kMetaKey).contains(kResourceUriKey))
     {
-      throw std::runtime_error("Tool '" + tool.name + "' links a UI resource URI that does not start with ui://");
+      requireReadableUiLink(server, tool.name, "_meta.ui.resourceUri", meta.at(kMetaKey).at(kResourceUriKey));
     }
-
-    if (!server.canReadResource(*uri))
+    if (meta.contains(kDeprecatedResourceUriMetaKey))
     {
-      throw std::runtime_error("Tool '" + tool.name + "' links UI resource " + *uri + ", which no registered resource or template serves");
+      requireReadableUiLink(server, tool.name, kDeprecatedResourceUriMetaKey, meta.at(kDeprecatedResourceUriMetaKey));
     }
   }
 }

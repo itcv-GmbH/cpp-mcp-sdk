@@ -52,6 +52,26 @@
       "case": "APP-04: hand-written links that are not ui:// or unreadable also stop the start"
     },
     {
+      "id": "APP-N-042",
+      "polarity": "negative",
+      "rows": [
+        "APP-04"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_apps_server",
+      "case": "APP-04: linkTool with core registerTool stops the start when no resource serves the link"
+    },
+    {
+      "id": "APP-N-043",
+      "polarity": "negative",
+      "rows": [
+        "APP-04"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_apps_server",
+      "case": "APP-04: a flat ui/resourceUri that differs from a readable nested key is checked too"
+    },
+    {
       "id": "APP-N-050",
       "polarity": "negative",
       "rows": [
@@ -70,6 +90,16 @@
       "lane": "L1",
       "test": "mcp_sdk_test_ext_apps_server",
       "case": "APP-06: an empty content result never reaches the client and no client loses the linked tool"
+    },
+    {
+      "id": "APP-N-061",
+      "polarity": "negative",
+      "rows": [
+        "APP-06"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_apps_server",
+      "case": "APP-06: runAsTask work that returns no content never delivers empty content, on the task or inline"
     },
     {
       "id": "APP-N-070",
@@ -173,6 +203,26 @@
       "case": "APP-04: an unlisted or template-served UI resource stays readable and satisfies the start check"
     },
     {
+      "id": "APP-P-042",
+      "polarity": "positive",
+      "rows": [
+        "APP-04"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_apps_server",
+      "case": "APP-04: linkTool with core registerTool passes the start check when a core resource serves the link"
+    },
+    {
+      "id": "APP-P-043",
+      "polarity": "positive",
+      "rows": [
+        "APP-04"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_apps_server",
+      "case": "APP-04: a flat key that differs from the nested key passes the start check when both are readable"
+    },
+    {
       "id": "APP-P-050",
       "polarity": "positive",
       "rows": [
@@ -191,6 +241,16 @@
       "lane": "L1",
       "test": "mcp_sdk_test_ext_apps_server",
       "case": "APP-06: a linked tool answers identical fallback content with and without Apps support"
+    },
+    {
+      "id": "APP-P-061",
+      "polarity": "positive",
+      "rows": [
+        "APP-06"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_apps_server",
+      "case": "APP-06: an Apps tool that answers with runAsTask returns the work's content as a task result and inline"
     },
     {
       "id": "APP-P-070",

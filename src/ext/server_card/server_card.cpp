@@ -24,6 +24,7 @@
 #include "mcp/lifecycle/session/icon.hpp"
 #include "mcp/lifecycle/session/implementation.hpp"
 #include "mcp/sdk/meta.hpp"
+#include "mcp/transport/http/header_value_codec.hpp"
 
 namespace mcp::ext::server_card
 {
@@ -352,7 +353,13 @@ public:
       return;
     }
 
-    stringMember(value, "name", path + ".", Presence::kRequired);
+    // RFC 9110 section 5.1: field-name = token. A name outside that grammar
+    // (CR, LF, ':' or whitespace) could split or forge request headers.
+    const std::optional<std::string> name = stringMember(value, "name", path + ".", Presence::kRequired);
+    if (name.has_value() && !transport::http::isAsciiToken(*name))
+    {
+      add(path + ".name", "must be an HTTP field name (RFC 9110 token)");
+    }
     inputMap(value, "variables", path + ".");
   }
 

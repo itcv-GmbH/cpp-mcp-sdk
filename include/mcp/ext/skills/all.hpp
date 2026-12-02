@@ -13,6 +13,7 @@
 #include <mcp/ext/skills/skill_catalog_options.hpp>
 #include <mcp/ext/skills/skill_directory_entry.hpp>
 #include <mcp/ext/skills/skill_directory_listing.hpp>
+#include <mcp/ext/skills/skill_entry_problem.hpp>
 #include <mcp/ext/skills/skill_file.hpp>
 #include <mcp/ext/skills/skill_file_content.hpp>
 #include <mcp/ext/skills/skill_get_result.hpp>

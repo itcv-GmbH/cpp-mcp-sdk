@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -26,6 +27,7 @@
 #include "mcp/ext/skills/skill.hpp"
 #include "mcp/ext/skills/skill_directory_entry.hpp"
 #include "mcp/ext/skills/skill_directory_listing.hpp"
+#include "mcp/ext/skills/skill_entry_problem.hpp"
 #include "mcp/ext/skills/skill_file_content.hpp"
 #include "mcp/ext/skills/skill_get_result.hpp"
 #include "mcp/ext/skills/skill_key.hpp"
@@ -170,42 +172,78 @@ static auto nextCursorOf(const jsoncons::json &result, std::string_view method) 
   return result["nextCursor"].as<std::string>();
 }
 
-/// Validates every entry; refuses the page naming each invalid or repeated one.
-static auto parseEntries(const jsoncons::json &values, const SkillsClient &owner) -> std::vector<RemoteSkill>
+/// The `uri` of a received entry, for reporting; empty when it has none.
+static auto reportedUri(const jsoncons::json &value) -> std::string
 {
-  std::vector<RemoteSkill> skills;
-  std::vector<std::string> problems;
-  std::map<std::string, std::size_t> seen;
+  return value.is_object() && value.contains("uri") && value["uri"].is_string() ? value["uri"].as<std::string>() : std::string();
+}
+
+/// The valid entries of a listing. An invalid entry is not loaded (spec
+/// "Resources") and every copy of a URI listed more than once is left out
+/// (none can be preferred); each goes to @p problems, in listing order, and
+/// the other entries stay usable.
+static auto parseEntries(const jsoncons::json &values, const SkillsClient &owner, std::vector<SkillEntryProblem> &problems) -> std::vector<RemoteSkill>
+{
+  std::vector<std::pair<std::size_t, Skill>> parsed;
+  std::map<std::string, std::size_t> copies;
   std::size_t index = 0;
   for (const jsoncons::json &value : values.array_range())
   {
     try
     {
       Skill entry = Skill::fromJson(value);
-      if (!seen.emplace(entry.uri, index).second)
-      {
-        problems.push_back("#" + std::to_string(index) + " " + entry.uri + ": the same uri is listed more than once");
-      }
-      SkillKey key = owner.keyFor(entry);
-      skills.push_back(RemoteSkill {std::move(key), std::move(entry)});
+      ++copies[entry.uri];
+      parsed.emplace_back(index, std::move(entry));
     }
     catch (const std::invalid_argument &error)
     {
-      problems.push_back("#" + std::to_string(index) + ": " + error.what());
+      problems.push_back(SkillEntryProblem {index, reportedUri(value), error.what()});
     }
     ++index;
   }
 
-  if (!problems.empty())
+  std::vector<RemoteSkill> skills;
+  skills.reserve(parsed.size());
+  for (auto &[position, entry] : parsed)
   {
-    std::string message = "skills/list returned invalid entries:";
-    for (const std::string &problem : problems)
+    if (copies[entry.uri] > 1)
     {
-      message += "\n  " + problem;
+      problems.push_back(SkillEntryProblem {position, entry.uri, "the same uri is listed more than once"});
+      continue;
     }
-    throw SkillVerificationError(SkillVerificationFailure::kInvalidEntry, std::string(), message);
+    SkillKey key = owner.keyFor(entry);
+    skills.push_back(RemoteSkill {std::move(key), std::move(entry)});
   }
+  std::sort(problems.begin(), problems.end(), [](const SkillEntryProblem &lhs, const SkillEntryProblem &rhs) -> bool { return lhs.index < rhs.index; });
   return skills;
+}
+
+/// One `skills/list` page as received, its entries not yet validated.
+struct ReceivedSkillPage
+{
+  jsoncons::json entries = jsoncons::json::array();
+  std::optional<std::string> nextCursor;
+  std::optional<server::CacheControl> cacheControl;
+};
+
+static auto receiveSkillPage(client::Client &client, std::optional<std::string> cursor, const lifecycle::session::RequestOptions &options) -> ReceivedSkillPage
+{
+  jsoncons::json params = jsoncons::json::object();
+  if (cursor.has_value())
+  {
+    params["cursor"] = *cursor;
+  }
+  jsoncons::json result = requestResult(client, kSkillsListMethod, std::move(params), options);
+  if (!result.contains("skills") || !result["skills"].is_array())
+  {
+    throw std::runtime_error("Invalid 'skills/list' response: skills must be an array");
+  }
+
+  ReceivedSkillPage page;
+  page.cacheControl = cacheControlOf(result, kSkillsListMethod, isModernSession(client));
+  page.nextCursor = nextCursorOf(result, kSkillsListMethod);
+  page.entries = std::move(result["skills"]);
+  return page;
 }
 
 // ---------------------------------------------------------------------------
@@ -216,48 +254,36 @@ auto SkillsClient::listSkills(std::optional<std::string> cursor, const lifecycle
 {
   requireSupported(kSkillsListMethod);
 
-  jsoncons::json params = jsoncons::json::object();
-  if (cursor.has_value())
-  {
-    params["cursor"] = *cursor;
-  }
-  const jsoncons::json result = requestResult(*client_, kSkillsListMethod, std::move(params), options);
-  if (!result.contains("skills") || !result["skills"].is_array())
-  {
-    throw std::runtime_error("Invalid 'skills/list' response: skills must be an array");
-  }
-
+  ReceivedSkillPage received = receiveSkillPage(*client_, std::move(cursor), options);
   SkillListPage page;
-  page.cacheControl = cacheControlOf(result, kSkillsListMethod, isModernSession(*client_));
-  page.nextCursor = nextCursorOf(result, kSkillsListMethod);
-  page.skills = parseEntries(result["skills"], *this);
+  page.cacheControl = received.cacheControl;
+  page.nextCursor = std::move(received.nextCursor);
+  page.skills = parseEntries(received.entries, *this, page.problems);
   return page;
 }
 
 auto SkillsClient::listAllSkills(const lifecycle::session::RequestOptions &options) const -> SkillListPage
 {
+  requireSupported(kSkillsListMethod);
+
+  // Validated as one listing, so a URI on two pages is a repeat like any other.
+  jsoncons::json entries = jsoncons::json::array();
   SkillListPage all;
   bool first = true;
-  client_->forEachPage([this, &options](const std::optional<std::string> &cursor) -> SkillListPage { return listSkills(cursor, options); },
-                       [&all, &first](const SkillListPage &page) -> void
+  client_->forEachPage([this, &options](const std::optional<std::string> &cursor) -> ReceivedSkillPage { return receiveSkillPage(*client_, cursor, options); },
+                       [&entries, &all, &first](const ReceivedSkillPage &page) -> void
                        {
                          if (first)
                          {
                            all.cacheControl = page.cacheControl;
                            first = false;
                          }
-                         all.skills.insert(all.skills.end(), page.skills.begin(), page.skills.end());
+                         for (const jsoncons::json &entry : page.entries.array_range())
+                         {
+                           entries.push_back(entry);
+                         }
                        });
-
-  // An entry is atomic and listed once: a URI on two pages is a server fault.
-  std::map<std::string, std::size_t> seen;
-  for (const RemoteSkill &skill : all.skills)
-  {
-    if (++seen[skill.entry.uri] > 1)
-    {
-      throw SkillVerificationError(SkillVerificationFailure::kInvalidEntry, skill.entry.uri, "skills/list returned " + skill.entry.uri + " on more than one page");
-    }
-  }
+  all.skills = parseEntries(entries, *this, all.problems);
   return all;
 }
 
@@ -546,7 +572,7 @@ auto SkillsClient::readSkillFile(const RemoteSkill &skill, std::string_view refe
   SkillMarkdown markdown;
   try
   {
-    markdown = SkillMarkdown::parse(file.bytes);
+    markdown = SkillMarkdown::parseRemote(file.bytes);
   }
   catch (const FrontmatterError &error)
   {

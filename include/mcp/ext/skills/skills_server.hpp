@@ -33,6 +33,17 @@ namespace mcp::ext::skills
  * `initialize` result's `capabilities.extensions` and get the bare result
  * shape of the TypeScript SDK 2.4.0 (`{skills, nextCursor?}`, `{skill}`,
  * `{resources, nextCursor?}`).
+ *
+ * Message size: every file is served whole in one `resources/read`
+ * response, and the SDK's transports refuse a message above their
+ * `limits.maxMessageSizeBytes`, by default 1 MiB, far below the 16 MiB a
+ * skill may hold (spec "Limits"). Configure the transport (for Streamable
+ * HTTP `StreamableHttpServerOptions::http.limits`) and
+ * SkillCatalogOptions::maxMessageSizeBytes to the same value, at least
+ * kRequiredMaxMessageSizeBytes to serve every skill within the limits:
+ * registration then warns about each file and skill entry that does not
+ * fit, and pages of `skills/list` and `resources/directory/read` end before
+ * they would exceed it (a page always holds at least one entry).
  */
 class MCP_SDK_EXPORT SkillsServer
 {

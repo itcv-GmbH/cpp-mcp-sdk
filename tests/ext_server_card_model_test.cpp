@@ -403,3 +403,75 @@ TEST_CASE("CRD-01: the builder refuses an identity or option that makes the card
   REQUIRE(emptyTitle.has_value());
   CHECK(hasProblemStartingWith(emptyTitle->problems(), "title: length"));
 }
+
+namespace
+{
+
+/// A card with one remote that declares a single header named @p name.
+auto withHeaderNamed(const std::string &name) -> Json
+{
+  Json header = Json::object();
+  header["name"] = name;
+  header["value"] = "1";
+  Json remote = remoteJson("streamable-http", "https://mcp.example.com/mcp");
+  remote["headers"] = Json::array();
+  remote["headers"].push_back(std::move(header));
+  return withRemote(std::move(remote));
+}
+
+auto remoteWithHeaderNamed(const std::string &name) -> card::Remote
+{
+  card::KeyValueInput header;
+  header.name = name;
+  header.value = "1";
+  card::Remote remote;
+  remote.url = "https://mcp.example.com/mcp";
+  remote.headers = std::vector<card::KeyValueInput> {header};
+  return remote;
+}
+
+}  // namespace
+
+TEST_CASE("CRD-01: header names made of RFC 9110 token characters are accepted", "[ext][ext_server_card][CRD-P-013]")
+{
+  for (const std::string name : {"X-Api-Key", "authorization", "X_Tenant.v2", "!#$%&'*+-.^_`|~09AZaz"})
+  {
+    INFO(name);
+    const Json document = withHeaderNamed(name);
+    CHECK(card::ServerCard::validate(document).empty());
+    const card::ServerCard parsed = card::ServerCard::fromJson(document);
+    REQUIRE(parsed.remotes().front().headers.has_value());
+    CHECK(parsed.remotes().front().headers->front().name == name);
+
+    const card::ServerCard built = card::ServerCardBuilder("com.example/weather", "1.0.0", "Forecasts.").remote(remoteWithHeaderNamed(name)).build();
+    CHECK(built.toJson()["remotes"][0]["headers"][0]["name"].as<std::string>() == name);
+  }
+}
+
+TEST_CASE("CRD-01: header names that are not RFC 9110 tokens are rejected at construction", "[ext][ext_server_card][CRD-N-013]")
+{
+  // RFC 9110 section 5.1: field-name = token; token = 1*tchar.
+  for (const std::string name : {"X-A\r\nInjected: 1", "", "X Api Key", ":authority", "X-A:", "X-\"quoted\"", "X-(comment)", "X-Caf\xC3\xA9", "X-A\x7F", "X-A\tB"})
+  {
+    INFO(name);
+    const Json document = withHeaderNamed(name);
+    CHECK(hasProblemStartingWith(card::ServerCard::validate(document), "remotes[0].headers[0].name: must be an HTTP field name"));
+
+    const std::optional<card::ServerCardError> parsed = errorOf([&document]() -> void { (void)card::ServerCard::fromJson(document); });
+    REQUIRE(parsed.has_value());
+    CHECK(parsed->code() == card::ServerCardErrorCode::kInvalidDocument);
+    // The refusal never repeats the offending name.
+    CHECK(std::string(parsed->what()).find("Injected") == std::string::npos);
+
+    std::string text;
+    document.dump(text);
+    CHECK_THROWS_AS(card::ServerCard::parse(text), card::ServerCardError);
+
+    const card::Remote remote = remoteWithHeaderNamed(name);
+    const std::optional<card::ServerCardError> built =
+      errorOf([&remote]() -> void { (void)card::ServerCardBuilder("com.example/weather", "1.0.0", "Forecasts.").remote(remote).build(); });
+    REQUIRE(built.has_value());
+    CHECK(built->code() == card::ServerCardErrorCode::kInvalidDocument);
+    CHECK(hasProblemStartingWith(built->problems(), "remotes[0].headers[0].name: must be an HTTP field name"));
+  }
+}

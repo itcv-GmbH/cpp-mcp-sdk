@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <fstream>
 #include <functional>
@@ -575,6 +576,420 @@ TEST_CASE("CRD-07: an unusable AI Catalog or entry yields no card", "[ext][ext_s
   web->requests.clear();
   CHECK_THROWS_AS(client.discoverDomain("example.com/evil"), card::ServerCardError);
   CHECK(web->requests.empty());
+}
+
+TEST_CASE("CRD-07: header names that are RFC 9110 tokens resolve unchanged, from a fetched card too", "[ext][ext_server_card][CRD-P-076]")
+{
+  card::Remote remote;
+  remote.url = std::string(kRemoteUrl);
+  card::KeyValueInput apiKey;
+  apiKey.name = "X-Api-Key";
+  apiKey.isSecret = true;
+  card::KeyValueInput tenant;
+  tenant.name = "x_tenant.v2";
+  tenant.value = "acme";
+  card::KeyValueInput language;
+  language.name = "Accept-Language";
+  language.defaultValue = "en";
+  remote.headers = std::vector<card::KeyValueInput> {apiKey, tenant, language};
+
+  card::RemoteInputValues values;
+  values.headers = {{"x-api-key", "k-1"}};
+  const card::ResolvedRemote resolved = card::resolveRemote(remote, values);
+  REQUIRE(resolved.headers.size() == 3);
+  CHECK(resolved.headers[0].name == "X-Api-Key");
+  CHECK(resolved.headers[0].value == "k-1");
+  CHECK(resolved.headers[1].name == "x_tenant.v2");
+  CHECK(resolved.headers[1].value == "acme");
+  CHECK(resolved.headers[2].name == "Accept-Language");
+  CHECK(resolved.headers[2].value == "en");
+
+  const auto web = std::make_shared<FakeWeb>();
+  web->routes[std::string(kCardUrl)] = ok(card::ServerCardBuilder("com.example/weather", "1.2.0", "Forecasts.").remote(remote).build().serialize());
+  card::ServerCardClient client(options(web));
+  const card::RetrievedServerCard fetched = client.fetch(std::string(kCardUrl));
+  const card::ResolvedRemote fromWire = card::resolveRemote(fetched.card().remotes().front(), values);
+  REQUIRE(fromWire.headers.size() == 3);
+  CHECK(fromWire.headers[1].name == "x_tenant.v2");
+}
+
+TEST_CASE("CRD-07: a remote's hop-by-hop, framing or non-token header names are never resolved into headers", "[ext][ext_server_card][CRD-N-076]")
+{
+  for (const std::string name :
+       {"Connection", "keep-alive", "Proxy-Connection", "TE", "Trailer", "Transfer-Encoding", "Upgrade", "Content-Length", "HOST", "X-A\r\nInjected: 1", "X Bad", ""})
+  {
+    INFO(name);
+    card::Remote remote;
+    remote.url = std::string(kRemoteUrl);
+    card::KeyValueInput header;
+    header.name = name;
+    header.value = "1";
+    remote.headers = std::vector<card::KeyValueInput> {header};
+
+    std::optional<card::ResolvedRemote> resolved;
+    const std::optional<card::ServerCardError> error = errorOf([&remote, &resolved]() -> void { resolved = card::resolveRemote(remote, {}); });
+    REQUIRE(error.has_value());
+    CHECK(error->code() == card::ServerCardErrorCode::kInvalidDocument);
+    CHECK_FALSE(resolved.has_value());
+    CHECK(std::string(error->what()).find("Injected") == std::string::npos);
+  }
+
+  // A value the caller supplies for a forbidden header is refused as well.
+  card::Remote supplied;
+  supplied.url = std::string(kRemoteUrl);
+  card::KeyValueInput host;
+  host.name = "Host";
+  supplied.headers = std::vector<card::KeyValueInput> {host};
+  card::RemoteInputValues values;
+  values.headers = {{"Host", "internal.example"}};
+  const std::optional<card::ServerCardError> hostError = errorOf([&supplied, &values]() -> void { (void)card::resolveRemote(supplied, values); });
+  REQUIRE(hostError.has_value());
+  CHECK(hostError->code() == card::ServerCardErrorCode::kInvalidDocument);
+
+  // A fetched card declaring a CRLF in a header name is not returned at all;
+  // one declaring Content-Length is returned, but never resolves.
+  Json injected = Json::parse(cardBody(std::string(kRemoteUrl)));
+  injected["remotes"][0]["headers"] = Json::parse(R"([{"name":"X-A\r\nInjected: 1","value":"1"}])");
+  std::string injectedBody;
+  injected.dump(injectedBody);
+  Json framing = Json::parse(cardBody(std::string(kRemoteUrl)));
+  framing["remotes"][0]["headers"] = Json::parse(R"([{"name":"Content-Length","value":"0"}])");
+  std::string framingBody;
+  framing.dump(framingBody);
+
+  const auto web = std::make_shared<FakeWeb>();
+  web->routes["https://mcp.example.com/injected"] = ok(injectedBody);
+  web->routes["https://mcp.example.com/framing"] = ok(framingBody);
+  card::ServerCardClient client(options(web));
+
+  std::optional<card::RetrievedServerCard> injectedCard;
+  const std::optional<card::ServerCardError> invalid = errorOf([&client, &injectedCard]() -> void { injectedCard = client.fetch("https://mcp.example.com/injected"); });
+  REQUIRE(invalid.has_value());
+  CHECK(invalid->code() == card::ServerCardErrorCode::kInvalidDocument);
+  CHECK_FALSE(injectedCard.has_value());
+
+  const card::RetrievedServerCard framingCard = client.fetch("https://mcp.example.com/framing");
+  std::optional<card::ResolvedRemote> framingRemote;
+  const std::optional<card::ServerCardError> refused =
+    errorOf([&framingCard, &framingRemote]() -> void { framingRemote = card::resolveRemote(framingCard.card().remotes().front(), {}); });
+  REQUIRE(refused.has_value());
+  CHECK(refused->code() == card::ServerCardErrorCode::kInvalidDocument);
+  CHECK_FALSE(framingRemote.has_value());
+}
+
+TEST_CASE("CRD-07: allowLoopbackHttp fetches a card over plain HTTP from a loopback host", "[ext][ext_server_card][CRD-P-077]")
+{
+  const auto web = std::make_shared<FakeWeb>();
+  const std::string body = cardBody(std::string(kRemoteUrl));
+  const std::vector<std::string> urls = {"http://127.0.0.1:8080/mcp/server-card", "http://localhost:8080/mcp/server-card", "http://[::1]:8080/mcp/server-card"};
+  for (const std::string &url : urls)
+  {
+    web->routes[url] = ok(body);
+  }
+  web->routes["http://127.0.0.1:8080/moved"] = redirectTo("/mcp/server-card");
+
+  card::ServerCardClientOptions clientOptions = options(web);
+  clientOptions.securityPolicy.allowLoopbackHttp = true;
+  REQUIRE(clientOptions.securityPolicy.requireHttps);
+  REQUIRE_FALSE(clientOptions.securityPolicy.allowPrivateAndLocalAddresses);
+  card::ServerCardClient client(std::move(clientOptions));
+
+  for (const std::string &url : urls)
+  {
+    INFO(url);
+    web->requests.clear();
+    const card::RetrievedServerCard retrieved = client.fetch(url);
+    REQUIRE(web->requests.size() == 1);
+    CHECK(web->requests.front().url == url);
+    CHECK(retrieved.card().name() == "com.example/weather");
+    // Plain HTTP: extensionsInfo is still never trusted.
+    CHECK(retrieved.extensionsInfoTrust(0) == card::ExtensionsInfoTrust::kNotHttps);
+  }
+
+  web->requests.clear();
+  const card::RetrievedServerCard moved = client.fetch("http://127.0.0.1:8080/moved");
+  CHECK(moved.urlChain() == std::vector<std::string> {"http://127.0.0.1:8080/moved", "http://127.0.0.1:8080/mcp/server-card"});
+  CHECK(web->requests.size() == 2);
+}
+
+TEST_CASE("CRD-07: allowLoopbackHttp opens neither plain HTTP to other hosts nor private addresses", "[ext][ext_server_card][CRD-N-077]")
+{
+  const auto web = std::make_shared<FakeWeb>();
+  const std::string body = cardBody(std::string(kRemoteUrl));
+  for (const std::string url : {"http://127.0.0.1:8080/mcp/server-card",
+                                "http://mcp.example.com/mcp/server-card",
+                                "http://10.0.0.5/mcp/server-card",
+                                "https://10.0.0.5/mcp/server-card",
+                                "https://192.168.1.10/mcp/server-card"})
+  {
+    web->routes[url] = ok(body);
+  }
+  web->routes["http://127.0.0.1:8080/to-public"] = redirectTo("http://mcp.example.com/mcp/server-card");
+  web->routes["http://127.0.0.1:8080/to-private"] = redirectTo("http://10.0.0.5/mcp/server-card");
+  web->routes["http://127.0.0.1:8080/to-private-https"] = redirectTo("https://192.168.1.10/mcp/server-card");
+
+  // Without the opt-in, loopback plain HTTP stays refused.
+  card::ServerCardClient strict(options(web));
+  const std::optional<card::ServerCardError> loopback = errorOf([&strict]() -> void { (void)strict.fetch("http://127.0.0.1:8080/mcp/server-card"); });
+  REQUIRE(loopback.has_value());
+  CHECK(loopback->code() == card::ServerCardErrorCode::kSecurityPolicy);
+  CHECK(web->requests.empty());
+
+  card::ServerCardClientOptions clientOptions = options(web);
+  clientOptions.securityPolicy.allowLoopbackHttp = true;
+  clientOptions.securityPolicy.requireSameOriginRedirects = false;
+  card::ServerCardClient client(std::move(clientOptions));
+
+  for (const std::string url : {"http://mcp.example.com/mcp/server-card", "http://10.0.0.5/mcp/server-card", "https://10.0.0.5/mcp/server-card"})
+  {
+    INFO(url);
+    web->requests.clear();
+    const std::optional<card::ServerCardError> error = errorOf([&client, &url]() -> void { (void)client.fetch(url); });
+    REQUIRE(error.has_value());
+    CHECK(error->code() == card::ServerCardErrorCode::kSecurityPolicy);
+    CHECK(web->requests.empty());
+  }
+
+  for (const std::string url : {"http://127.0.0.1:8080/to-public", "http://127.0.0.1:8080/to-private", "http://127.0.0.1:8080/to-private-https"})
+  {
+    INFO(url);
+    web->requests.clear();
+    const std::optional<card::ServerCardError> error = errorOf([&client, &url]() -> void { (void)client.fetch(url); });
+    REQUIRE(error.has_value());
+    CHECK(error->code() == card::ServerCardErrorCode::kSecurityPolicy);
+    // Only the loopback hop was requested, never the redirect target.
+    REQUIRE(web->requests.size() == 1);
+    CHECK(web->requests.front().url == url);
+  }
+}
+
+namespace
+{
+
+/// An AI Catalog whose entries are @p entries (JSON objects), as text.
+auto catalogText(const std::vector<Json> &entries) -> std::string
+{
+  Json catalog = Json::object();
+  catalog["specVersion"] = "0.9";
+  catalog["entries"] = Json::array();
+  for (const Json &entry : entries)
+  {
+    catalog["entries"].push_back(entry);
+  }
+  std::string text;
+  catalog.dump(text);
+  return text;
+}
+
+auto urlEntry(const std::string &identifier, const std::string &url) -> Json
+{
+  Json entry = Json::object();
+  entry["identifier"] = identifier;
+  entry["type"] = std::string(card::kServerCardMediaType);
+  entry["url"] = url;
+  return entry;
+}
+
+auto requestedUrls(const FakeWeb &web) -> std::vector<std::string>
+{
+  std::vector<std::string> urls;
+  for (const auth::DiscoveryHttpRequest &request : web.requests)
+  {
+    urls.push_back(request.url);
+  }
+  return urls;
+}
+
+constexpr std::string_view kCatalogUrl = "https://example.com/.well-known/ai-catalog.json";
+
+/// Four url entries (cards/1 to cards/4) with an inline entry after the second.
+auto limitedCatalogWeb() -> std::shared_ptr<FakeWeb>
+{
+  const auto web = std::make_shared<FakeWeb>();
+  const std::string body = cardBody(std::string(kRemoteUrl));
+  Json inlineEntry = Json::object();
+  inlineEntry["identifier"] = "urn:air:example.com:mcp:inline";
+  inlineEntry["type"] = std::string(card::kServerCardMediaType);
+  inlineEntry["data"] = Json::parse(body);
+  web->routes[std::string(kCatalogUrl)] = ok(catalogText({urlEntry("urn:air:example.com:mcp:1", "https://mcp.example.com/cards/1"),
+                                                          urlEntry("urn:air:example.com:mcp:2", "https://mcp.example.com/cards/2"),
+                                                          inlineEntry,
+                                                          urlEntry("urn:air:example.com:mcp:3", "https://mcp.example.com/cards/3"),
+                                                          urlEntry("urn:air:example.com:mcp:4", "https://mcp.example.com/cards/4")}));
+  for (const std::string url : {"https://mcp.example.com/cards/1", "https://mcp.example.com/cards/2", "https://mcp.example.com/cards/3", "https://mcp.example.com/cards/4"})
+  {
+    web->routes[url] = ok(body);
+  }
+  return web;
+}
+
+}  // namespace
+
+TEST_CASE("CRD-07: catalog url entries beyond the fetch limit are returned unresolved and fetched on demand", "[ext][ext_server_card][CRD-P-078]")
+{
+  const auto web = limitedCatalogWeb();
+  card::ServerCardClientOptions clientOptions = options(web);
+  clientOptions.maxCatalogEntryFetches = 2;
+  card::ServerCardClient client(std::move(clientOptions));
+
+  const card::CatalogDiscoveryResult result = client.discoverCatalog(std::string(kCatalogUrl));
+  CHECK(result.problems.empty());
+  REQUIRE(result.cards.size() == 3);
+  CHECK(result.cards[0].catalogEntryIdentifier() == std::optional<std::string>("urn:air:example.com:mcp:1"));
+  CHECK(result.cards[0].retrievedFrom() == std::optional<std::string>("https://mcp.example.com/cards/1"));
+  CHECK(result.cards[1].catalogEntryIdentifier() == std::optional<std::string>("urn:air:example.com:mcp:2"));
+  CHECK(result.cards[2].fromInlineCatalogEntry());
+
+  REQUIRE(result.unresolved.size() == 2);
+  CHECK(result.unresolved[0].catalogUrl == kCatalogUrl);
+  CHECK(result.unresolved[0].identifier == "urn:air:example.com:mcp:3");
+  CHECK(result.unresolved[0].url == "https://mcp.example.com/cards/3");
+  CHECK(result.unresolved[1].identifier == "urn:air:example.com:mcp:4");
+  CHECK(result.unresolved[1].url == "https://mcp.example.com/cards/4");
+
+  // The caller fetches the entry it picks; the card keeps its catalog provenance.
+  web->requests.clear();
+  const card::RetrievedServerCard picked = client.fetchCatalogEntry(result.unresolved[1]);
+  CHECK(requestedUrls(*web) == std::vector<std::string> {"https://mcp.example.com/cards/4"});
+  CHECK(picked.card().name() == "com.example/weather");
+  CHECK(picked.catalogUrl() == std::optional<std::string>(std::string(kCatalogUrl)));
+  CHECK(picked.catalogEntryIdentifier() == std::optional<std::string>("urn:air:example.com:mcp:4"));
+  CHECK_FALSE(picked.fromInlineCatalogEntry());
+  CHECK(picked.retrievedFrom() == std::optional<std::string>("https://mcp.example.com/cards/4"));
+
+  // A limit of 0 returns every url entry unresolved; inline entries still count.
+  card::ServerCardClientOptions unresolvedOptions = options(web);
+  unresolvedOptions.maxCatalogEntryFetches = 0;
+  card::ServerCardClient lazy(std::move(unresolvedOptions));
+  const card::CatalogDiscoveryResult listed = lazy.discoverCatalog(std::string(kCatalogUrl));
+  REQUIRE(listed.unresolved.size() == 4);
+  CHECK(listed.unresolved[0].identifier == "urn:air:example.com:mcp:1");
+  CHECK(listed.unresolved[3].identifier == "urn:air:example.com:mcp:4");
+  REQUIRE(listed.cards.size() == 1);
+  CHECK(listed.cards.front().fromInlineCatalogEntry());
+}
+
+TEST_CASE("CRD-07: discovering a catalog never requests more url entries than the fetch limit", "[ext][ext_server_card][CRD-N-078]")
+{
+  const auto web = limitedCatalogWeb();
+  // A failing fetch counts against the limit too.
+  web->routes["https://mcp.example.com/cards/1"] = [](const auth::DiscoveryHttpRequest &) -> auth::DiscoveryHttpResponse { return {500, {}, ""}; };
+  card::ServerCardClientOptions clientOptions = options(web);
+  clientOptions.maxCatalogEntryFetches = 2;
+  card::ServerCardClient client(std::move(clientOptions));
+
+  const card::CatalogDiscoveryResult result = client.discoverCatalog(std::string(kCatalogUrl));
+  CHECK(requestedUrls(*web) == std::vector<std::string> {std::string(kCatalogUrl), "https://mcp.example.com/cards/1", "https://mcp.example.com/cards/2"});
+  REQUIRE(result.problems.size() == 1);
+  CHECK(result.problems.front().rfind("entries[0] (urn:air:example.com:mcp:1)", 0) == 0);
+  for (const card::RetrievedServerCard &found : result.cards)
+  {
+    CHECK(found.retrievedFrom() != std::optional<std::string>("https://mcp.example.com/cards/3"));
+    CHECK(found.retrievedFrom() != std::optional<std::string>("https://mcp.example.com/cards/4"));
+  }
+
+  // A limit of 0 requests nothing but the catalog.
+  web->requests.clear();
+  card::ServerCardClientOptions noFetchOptions = options(web);
+  noFetchOptions.maxCatalogEntryFetches = 0;
+  card::ServerCardClient noFetch(std::move(noFetchOptions));
+  (void)noFetch.discoverCatalog(std::string(kCatalogUrl));
+  CHECK(requestedUrls(*web) == std::vector<std::string> {std::string(kCatalogUrl)});
+
+  // The default options bound the fetches too: one entry more than the
+  // default limit leaves exactly that entry unrequested.
+  const auto many = std::make_shared<FakeWeb>();
+  std::vector<Json> entries;
+  for (std::size_t index = 0; index <= card::kDefaultMaxCatalogEntryFetches; ++index)
+  {
+    const std::string url = "https://mcp.example.com/cards/" + std::to_string(index);
+    entries.push_back(urlEntry("urn:air:example.com:mcp:" + std::to_string(index), url));
+    many->routes[url] = ok(cardBody(std::string(kRemoteUrl)));
+  }
+  many->routes[std::string(kCatalogUrl)] = ok(catalogText(entries));
+  card::ServerCardClient defaults(options(many));
+  const card::CatalogDiscoveryResult bounded = defaults.discoverCatalog(std::string(kCatalogUrl));
+  CHECK(many->requests.size() == card::kDefaultMaxCatalogEntryFetches + 1);
+  REQUIRE(bounded.unresolved.size() == 1);
+  CHECK(bounded.unresolved.front().url == "https://mcp.example.com/cards/" + std::to_string(card::kDefaultMaxCatalogEntryFetches));
+}
+
+namespace
+{
+
+/// Cards /a, /b and /c, each fresh for ten minutes and carrying an ETag.
+auto cacheableWeb() -> std::shared_ptr<FakeWeb>
+{
+  const auto web = std::make_shared<FakeWeb>();
+  const std::string body = cardBody(std::string(kRemoteUrl));
+  for (const std::string url : {"https://mcp.example.com/a", "https://mcp.example.com/b", "https://mcp.example.com/c"})
+  {
+    web->routes[url] = ok(body, {{"ETag", "\"v1\""}, {"Cache-Control", "max-age=600"}});
+  }
+  return web;
+}
+
+auto boundedCacheOptions(const std::shared_ptr<FakeWeb> &web, std::size_t maxCachedCards) -> card::ServerCardClientOptions
+{
+  card::ServerCardClientOptions clientOptions = options(web);
+  clientOptions.maxCachedCards = maxCachedCards;
+  clientOptions.clock = []() -> Clock::time_point { return Clock::time_point {} + std::chrono::hours(1); };
+  return clientOptions;
+}
+
+}  // namespace
+
+TEST_CASE("CRD-07: the most recently used cards stay cached up to maxCachedCards", "[ext][ext_server_card][CRD-P-079]")
+{
+  const auto web = cacheableWeb();
+  card::ServerCardClient client(boundedCacheOptions(web, 2));
+
+  (void)client.fetch("https://mcp.example.com/a");
+  (void)client.fetch("https://mcp.example.com/b");
+  REQUIRE(web->requests.size() == 2);
+  (void)client.fetch("https://mcp.example.com/a");
+  (void)client.fetch("https://mcp.example.com/b");
+  CHECK(web->requests.size() == 2);
+
+  // /c evicts the least recently used card (/a); /b and /c stay cached.
+  (void)client.fetch("https://mcp.example.com/c");
+  REQUIRE(web->requests.size() == 3);
+  const card::RetrievedServerCard cachedB = client.fetch("https://mcp.example.com/b");
+  const card::RetrievedServerCard cachedC = client.fetch("https://mcp.example.com/c");
+  CHECK(web->requests.size() == 3);
+  CHECK(cachedB.retrievedFrom() == std::optional<std::string>("https://mcp.example.com/b"));
+  CHECK(cachedC.card().name() == "com.example/weather");
+}
+
+TEST_CASE("CRD-07: the card cache never holds more than maxCachedCards", "[ext][ext_server_card][CRD-N-079]")
+{
+  const auto web = cacheableWeb();
+  card::ServerCardClient client(boundedCacheOptions(web, 2));
+
+  for (const std::string url : {"https://mcp.example.com/a", "https://mcp.example.com/b", "https://mcp.example.com/c"})
+  {
+    (void)client.fetch(url);
+  }
+  REQUIRE(web->requests.size() == 3);
+
+  // /a was evicted: fetched again, unconditionally (no validator was kept).
+  web->requests.clear();
+  (void)client.fetch("https://mcp.example.com/a");
+  REQUIRE(requestedUrls(*web) == std::vector<std::string> {"https://mcp.example.com/a"});
+  CHECK_FALSE(requestHeader(web->requests.front(), "If-None-Match").has_value());
+
+  // Caching /a again evicted /b, the least recently used.
+  web->requests.clear();
+  (void)client.fetch("https://mcp.example.com/b");
+  CHECK(requestedUrls(*web) == std::vector<std::string> {"https://mcp.example.com/b"});
+
+  // maxCachedCards = 0 stores nothing.
+  const auto uncachedWeb = cacheableWeb();
+  card::ServerCardClient uncached(boundedCacheOptions(uncachedWeb, 0));
+  (void)uncached.fetch("https://mcp.example.com/a");
+  (void)uncached.fetch("https://mcp.example.com/a");
+  REQUIRE(uncachedWeb->requests.size() == 2);
+  CHECK_FALSE(requestHeader(uncachedWeb->requests[1], "If-None-Match").has_value());
 }
 
 // ---------------------------------------------------------------------------

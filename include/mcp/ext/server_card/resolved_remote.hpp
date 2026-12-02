@@ -35,13 +35,19 @@ struct ResolvedRemote
 /**
  * @brief Resolves @p remote from @p values.
  *
- * A variable takes the supplied value, else its `default`. A header takes its
- * pre-set `value` with `{name}` placeholders replaced from its own variables
- * (then the remote's), else the supplied header value, else its `default`.
+ * A variable takes its pre-set `value` (fixed by the card, not
+ * user-configurable; schema.ts `Input.value`), else the supplied value, else
+ * its `default`. A header takes its pre-set `value` with `{name}` placeholders
+ * replaced from its own variables (then the remote's), else the supplied
+ * header value, else its `default`.
  * Throws ServerCardError (kUnresolvedInput) when a required input or a
  * referenced variable has no value, a value is not one of `choices` or does
  * not match `format`, a value contains control characters, or the resulting
- * URL is not an absolute `http(s)` URL without user information.
+ * URL is not an absolute `http(s)` URL without user information; and
+ * ServerCardError (kInvalidDocument) when a header name is not an RFC 9110
+ * token or names a hop-by-hop or message-framing field (Connection,
+ * Keep-Alive, Proxy-Connection, TE, Trailer, Transfer-Encoding, Upgrade,
+ * Content-Length, Host).
  */
 MCP_SDK_EXPORT auto resolveRemote(const Remote &remote, const RemoteInputValues &values) -> ResolvedRemote;
 

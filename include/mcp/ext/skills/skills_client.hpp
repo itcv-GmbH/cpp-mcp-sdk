@@ -31,6 +31,16 @@ namespace mcp::ext::skills
  * lists it, and returns it only after its size, SHA-256 digest and (for the
  * skill's SKILL.md) frontmatter match the entry. Approval, origin tagging
  * and caching policy stay with the host.
+ *
+ * Message size: each file arrives whole in one `resources/read` response,
+ * and the client's transport refuses a response above its
+ * `limits.maxMessageSizeBytes`, by default 1 MiB. Hosts **MUST** support
+ * skills of up to 16 MiB (spec "Limits"); configure the transport the client
+ * connects with (`HttpClientOptions::limits`, `StdioClientOptions::limits`)
+ * to at least kRequiredMaxMessageSizeBytes. With a lower limit a larger file
+ * is never returned: over Streamable HTTP the call fails with
+ * std::runtime_error (error -32603); over stdio the response is dropped and
+ * the call ends only at its RequestOptions::timeout, so set one.
  */
 class MCP_SDK_EXPORT SkillsClient
 {
@@ -53,13 +63,19 @@ public:
 
   /**
    * @brief One `skills/list` page.
-   * @throws SkillsUnsupportedError, SkillVerificationError (kInvalidEntry,
-   * a repeated URI included), std::runtime_error for an error response or a
-   * 2026-07-28 page without `resultType`, `ttlMs` or `cacheScope`.
+   *
+   * An invalid entry, or every copy of a URI the page lists more than once,
+   * is left out of `skills` and reported in `problems`; the page's other
+   * entries are returned.
+   * @throws SkillsUnsupportedError, std::runtime_error for an error response,
+   * a result without a `skills` array, or a 2026-07-28 page without
+   * `resultType`, `ttlMs` or `cacheScope`.
    */
   [[nodiscard]] auto listSkills(std::optional<std::string> cursor = std::nullopt, const lifecycle::session::RequestOptions &options = {}) const -> SkillListPage;
 
-  /// Every `skills/list` page walked into one (cycle and page-count bounded).
+  /// Every `skills/list` page walked into one (cycle and page-count
+  /// bounded). As within a page, every copy of a URI listed more than once
+  /// is left out and reported in `problems`.
   [[nodiscard]] auto listAllSkills(const lifecycle::session::RequestOptions &options = {}) const -> SkillListPage;
 
   /// The entry for the skill whose SKILL.md is @p uri, listed or not.

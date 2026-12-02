@@ -16,3 +16,4 @@
 #include <mcp/ext/server_card/server_card_error.hpp>
 #include <mcp/ext/server_card/server_card_publisher.hpp>
 #include <mcp/ext/server_card/server_card_publisher_options.hpp>
+#include <mcp/ext/server_card/unresolved_catalog_entry.hpp>

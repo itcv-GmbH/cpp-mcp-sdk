@@ -3,6 +3,8 @@
 // reads, registration from disk and memory, and legacy sessions. Every
 // 2026-07-28 result is validated against the vendored ext-skills schema.
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -283,6 +285,61 @@ struct WarningLog
     const std::scoped_lock lock(mutex);
     return warnings.size();
   }
+
+  auto paths() -> std::set<std::string>
+  {
+    const std::scoped_lock lock(mutex);
+    std::set<std::string> found;
+    for (const skills::SkillWarning &warning : warnings)
+    {
+      found.insert(warning.path);
+    }
+    return found;
+  }
+
+  auto messages() -> std::vector<std::string>
+  {
+    const std::scoped_lock lock(mutex);
+    std::vector<std::string> found;
+    for (const skills::SkillWarning &warning : warnings)
+    {
+      found.push_back(warning.message);
+    }
+    return found;
+  }
+};
+
+/// The bytes a transport carries for @p response.
+auto serializedSize(const mcp::jsonrpc::Response &response) -> std::size_t
+{
+  return std::visit([](const auto &typed) -> std::size_t { return mcp::jsonrpc::serializeMessage(mcp::jsonrpc::Message {typed}).size(); }, response);
+}
+
+/// The size of the 2026-07-28 `resources/read` response @p server sends for @p uri.
+auto readResponseSize(mcp::server::Server &server, std::string_view uri) -> std::size_t
+{
+  const mcp::jsonrpc::Response response = call(server, modernRequest(7, "resources/read", uriParams(uri)));
+  REQUIRE_FALSE(errorCodeOf(response).has_value());
+  return serializedSize(response);
+}
+
+/// Every path a generated skill's callbacks were given (shared with them).
+struct CallbackLog
+{
+  std::mutex mutex;
+  std::vector<std::string> paths;
+
+  auto record(std::string_view path) -> void
+  {
+    const std::scoped_lock lock(mutex);
+    paths.emplace_back(path);
+  }
+
+  auto snapshot() -> std::vector<std::string>
+  {
+    const std::scoped_lock lock(mutex);
+    return paths;
+  }
 };
 
 }  // namespace
@@ -406,6 +463,91 @@ TEST_CASE("SKL-02: an invalid cursor returns -32602 and no skills", "[ext][ext_s
   JsonValue numericCursor = JsonValue::object();
   numericCursor["cursor"] = 7;
   REQUIRE(errorCodeOf(call(*server, modernRequest(2, "skills/list", numericCursor))) == kInvalidParams);
+}
+
+TEST_CASE("SKL-02: pages end before they would exceed the message limit", "[ext][ext_skills][SKL-P-022]")
+{
+  // Scaled down: a 4 KiB limit and six entries of about 1 KiB each, so the
+  // default page of 100 entries would not fit in one message.
+  constexpr std::size_t kLimit = 4096;
+  std::vector<skills::SkillFile> files;
+  for (const char letter : std::string("abcdef"))
+  {
+    const std::string name = std::string("skill-") + letter;
+    files.push_back({name + "/SKILL.md", "---\nname: " + name + "\ndescription: One of six skills\n---\n"});
+    for (int part = 0; part < 8; ++part)
+    {
+      files.push_back({name + "/part-" + std::to_string(part) + ".md", "x"});
+    }
+  }
+  WarningLog log;
+  skills::SkillCatalogOptions catalogOptions = log.options();
+  catalogOptions.maxMessageSizeBytes = kLimit;
+  skills::SkillCatalog catalog(catalogOptions);
+  catalog.addFiles(files);
+  REQUIRE(log.count() == 0);
+  skills::SkillsServerOptions options;
+  options.directoryRead = true;
+  const auto server = makeServer(skills::SkillsServer(std::move(catalog), options));
+
+  std::set<std::string> seen;
+  std::size_t pages = 0;
+  std::optional<std::string> cursor;
+  do
+  {
+    const mcp::jsonrpc::Response response =
+      call(*server, modernRequest(static_cast<std::int64_t>(pages) + 1, "skills/list", cursor.has_value() ? cursorParams(*cursor) : JsonValue::object()));
+    REQUIRE(serializedSize(response) <= kLimit);
+    const JsonValue result = resultOf(response);
+    requireSchemaValid("ListSkillsResult", result);
+    REQUIRE_FALSE(result["skills"].empty());
+    for (const JsonValue &entry : result["skills"].array_range())
+    {
+      REQUIRE(seen.insert(entry["uri"].as<std::string>()).second);
+    }
+    ++pages;
+    cursor = result.contains("nextCursor") ? std::optional<std::string>(result["nextCursor"].as<std::string>()) : std::nullopt;
+  } while (cursor.has_value() && pages < 10);
+  REQUIRE_FALSE(cursor.has_value());
+  REQUIRE(seen.size() == 6);
+  REQUIRE(pages > 1);
+
+  // Directory pages follow the same budget: 30 children of about 90 bytes
+  // each do not fit in one 2 KiB message.
+  std::vector<skills::SkillFile> wideFiles = {{"wide/SKILL.md", "---\nname: wide\ndescription: A wide directory\n---\n"}};
+  for (int part = 0; part < 30; ++part)
+  {
+    wideFiles.push_back({"wide/docs/part-" + std::to_string(part) + ".md", "x"});
+  }
+  WarningLog wideLog;
+  skills::SkillCatalogOptions wideOptions = wideLog.options();
+  wideOptions.maxMessageSizeBytes = 2048;
+  skills::SkillCatalog wideCatalog(wideOptions);
+  wideCatalog.addFiles(wideFiles);
+  const auto wideServer = makeServer(skills::SkillsServer(std::move(wideCatalog), options));
+  std::set<std::string> children;
+  std::size_t directoryPages = 0;
+  cursor.reset();
+  do
+  {
+    JsonValue params = uriParams("skill://wide/docs");
+    if (cursor.has_value())
+    {
+      params["cursor"] = *cursor;
+    }
+    const mcp::jsonrpc::Response response = call(*wideServer, modernRequest(static_cast<std::int64_t>(directoryPages) + 20, "resources/directory/read", params));
+    REQUIRE(serializedSize(response) <= 2048);
+    const JsonValue result = resultOf(response);
+    for (const JsonValue &child : result["resources"].array_range())
+    {
+      REQUIRE(children.insert(child["uri"].as<std::string>()).second);
+    }
+    ++directoryPages;
+    cursor = result.contains("nextCursor") ? std::optional<std::string>(result["nextCursor"].as<std::string>()) : std::nullopt;
+  } while (cursor.has_value() && directoryPages < 10);
+  REQUIRE_FALSE(cursor.has_value());
+  REQUIRE(children.size() == 30);
+  REQUIRE(directoryPages > 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -769,6 +911,30 @@ TEST_CASE("SKL-07: paths that leave a skill directory are refused", "[ext][ext_s
   skills::SkillCatalog linked;
   REQUIRE_THROWS_AS(linked.addDirectory(directory.path()), std::invalid_argument);
   REQUIRE(linked.skills().empty());
+
+  // A symlinked directory inside a skill is refused the same way.
+  outside.write("docs/secret.md", "secret\n");
+  const TemporaryDirectory linkedDirectoryTree;
+  linkedDirectoryTree.write("git-workflow/SKILL.md", kGitSkillMarkdown);
+  fs::create_directory_symlink(outside.path() / "docs", linkedDirectoryTree.path() / "git-workflow" / "references");
+  skills::SkillCatalog linkedDirectory;
+  REQUIRE_THROWS_AS(linkedDirectory.addDirectory(linkedDirectoryTree.path()), std::invalid_argument);
+  REQUIRE(linkedDirectory.skills().empty());
+  REQUIRE_FALSE(linkedDirectory.readFile("skill://git-workflow/references/secret.md").has_value());
+
+  // A symlinked directory outside every skill is skipped, never walked: the
+  // skill behind it is not registered.
+  outside.write("elsewhere/hidden-skill/SKILL.md", "---\nname: hidden-skill\ndescription: Behind a directory link\n---\n");
+  const TemporaryDirectory skippedTree;
+  skippedTree.write("git-workflow/SKILL.md", kGitSkillMarkdown);
+  fs::create_directory_symlink(outside.path() / "elsewhere", skippedTree.path() / "elsewhere");
+  WarningLog skippedLog;
+  skills::SkillCatalog skipped(skippedLog.options());
+  skipped.addDirectory(skippedTree.path());
+  REQUIRE(skipped.skills().size() == 1);
+  REQUIRE_FALSE(skipped.findSkill("skill://elsewhere/hidden-skill/SKILL.md").has_value());
+  REQUIRE_FALSE(skipped.readFile("skill://elsewhere/hidden-skill/SKILL.md").has_value());
+  REQUIRE(skippedLog.paths() == std::set<std::string> {"elsewhere"});
 #endif
 
   // Reads that try to leave a skill reach no file.
@@ -783,6 +949,175 @@ TEST_CASE("SKL-07: paths that leave a skill directory are refused", "[ext][ext_s
     const mcp::jsonrpc::Response response = call(*server, modernRequest(1, "resources/read", uriParams(uri)));
     REQUIRE(errorCodeOf(response) == kInvalidParams);
   }
+}
+
+TEST_CASE("SKL-07: request paths of a generated skill are checked before its callbacks run", "[ext][ext_skills][SKL-N-072]")
+{
+  // Every request path reaches a callback that would answer it, so only the
+  // check can refuse; the log is shared with callbacks run on request threads.
+  const auto log = std::make_shared<CallbackLog>();
+  skills::DynamicSkill daily;
+  daily.skillPath = "reports/daily";
+  daily.readFile = [log](std::string_view path) -> std::optional<std::string>
+  {
+    log->record(path);
+    if (path == "SKILL.md")
+    {
+      return std::string("---\nname: daily\ndescription: Assemble today's operational report\n---\n");
+    }
+    return std::string("generated\n");
+  };
+  daily.listDirectory = [log](std::string_view path) -> std::optional<std::vector<std::string>>
+  {
+    log->record(path);
+    return std::vector<std::string> {"today.md", "C:evil.md", "back\\slash.md"};
+  };
+  skills::SkillCatalog catalog;
+  catalog.addDynamicSkill(daily);
+  skills::SkillsServerOptions options;
+  options.directoryRead = true;
+  const auto server = makeServer(skills::SkillsServer(std::move(catalog), options));
+
+  const std::vector<std::string> unsafe = {
+    "C:%5CWindows%5Cwin.ini",  // a drive with backslashes
+    "%5C%5Chost%5Cshare%5Cx",  // a UNC share
+    "data%5C..%5C..%5Csecret.md",  // backslash traversal
+    "C:secret.md",  // a drive-relative path
+    "data/report.md:stream",  // an NTFS alternate data stream
+    "data/%FF.md",  // not UTF-8
+    "data/nul%00.md",  // NUL
+  };
+  std::int64_t id = 1;
+  for (const std::string &path : unsafe)
+  {
+    CAPTURE(path);
+    const std::string uri = "skill://reports/daily/" + path;
+    CHECK(errorCodeOf(call(*server, modernRequest(id++, "resources/read", uriParams(uri)))) == kInvalidParams);
+    CHECK(errorCodeOf(call(*server, modernRequest(id++, "resources/directory/read", uriParams(uri)))) == kInvalidParams);
+  }
+  // Only the registration read of SKILL.md reached a callback.
+  REQUIRE(log->snapshot() == std::vector<std::string> {"SKILL.md"});
+
+  // Control: safe paths do reach the callbacks; unsafe listed names are left out.
+  REQUIRE(servedBytes(resultOf(call(*server, modernRequest(id++, "resources/read", uriParams("skill://reports/daily/data/today.md"))))) == "generated\n");
+  const JsonValue listing = resultOf(call(*server, modernRequest(id++, "resources/directory/read", uriParams("skill://reports/daily/data"))));
+  REQUIRE(listing["resources"].size() == 1);
+  REQUIRE(listing["resources"][0]["uri"].as<std::string>() == "skill://reports/daily/data/today.md");
+  REQUIRE(log->snapshot() == std::vector<std::string> {"SKILL.md", "data/today.md", "data"});
+}
+
+TEST_CASE("SKL-07: files and skills whose responses exceed the message limit are reported", "[ext][ext_skills][SKL-P-072]")
+{
+  // Scaled down: a 4 KiB message limit and files of a few KiB.
+  constexpr std::size_t kLimit = 4096;
+  const std::string binary(3000, '\xFF');  // base64: 4000 bytes
+  const std::string quoted(2100, '"');  // JSON text: 4200 bytes from 2100
+  const std::vector<skills::SkillFile> files = {
+    {"big-files/SKILL.md", "---\nname: big-files\ndescription: Files above the message limit\n---\n"},
+    {"big-files/assets/blob.bin", binary},
+    {"big-files/notes/quoted.txt", quoted},
+    {"big-files/notes/small.md", "# Small\n"},
+  };
+  const std::set<std::string> expected = {"big-files/assets/blob.bin", "big-files/notes/quoted.txt"};
+
+  WarningLog memoryLog;
+  skills::SkillCatalogOptions memoryOptions = memoryLog.options();
+  memoryOptions.maxMessageSizeBytes = kLimit;
+  skills::SkillCatalog memory(memoryOptions);
+  memory.addFiles(files);
+  REQUIRE(memoryLog.paths() == expected);
+  for (const std::string &message : memoryLog.messages())
+  {
+    CAPTURE(message);
+    REQUIRE(message.find("4096") != std::string::npos);
+  }
+
+  // Disk-backed files are measured while they are hashed.
+  const TemporaryDirectory directory;
+  for (const skills::SkillFile &file : files)
+  {
+    directory.write(file.path, file.content);
+  }
+  WarningLog diskLog;
+  skills::SkillCatalogOptions diskOptions = diskLog.options();
+  diskOptions.maxMessageSizeBytes = kLimit;
+  skills::SkillCatalog disk(diskOptions);
+  disk.addDirectory(directory.path());
+  REQUIRE(diskLog.paths() == expected);
+
+  // A skill with many files: its entry alone does not fit a skills/get response.
+  std::vector<skills::SkillFile> wideFiles = {{"wide/SKILL.md", "---\nname: wide\ndescription: Many small files\n---\n"}};
+  for (int part = 0; part < 40; ++part)
+  {
+    wideFiles.push_back({"wide/part-" + std::to_string(part) + ".md", "x"});
+  }
+  WarningLog wideLog;
+  skills::SkillCatalogOptions wideOptions = wideLog.options();
+  wideOptions.maxMessageSizeBytes = kLimit;
+  skills::SkillCatalog wide(wideOptions);
+  wide.addFiles(wideFiles);
+  REQUIRE(wideLog.paths() == std::set<std::string> {"wide"});
+  REQUIRE(serializedSize(call(*makeServer(skills::SkillsServer(std::move(wide))), modernRequest(1, "skills/get", uriParams("skill://wide/SKILL.md")))) > kLimit);
+
+  // No false alarm: the responses really exceed the limit.
+  const auto server = makeServer(skills::SkillsServer(std::move(memory)));
+  const std::size_t blobResponse = readResponseSize(*server, "skill://big-files/assets/blob.bin");
+  REQUIRE(blobResponse > kLimit);
+  REQUIRE(readResponseSize(*server, "skill://big-files/notes/quoted.txt") > kLimit);
+  REQUIRE(readResponseSize(*server, "skill://big-files/notes/small.md") <= kLimit);
+
+  // The estimate never runs low: one byte below the real response warns.
+  WarningLog edgeLog;
+  skills::SkillCatalogOptions edgeOptions = edgeLog.options();
+  edgeOptions.maxMessageSizeBytes = blobResponse - 1;
+  skills::SkillCatalog edge(edgeOptions);
+  edge.addFiles(files);
+  REQUIRE(edgeLog.paths().count("big-files/assets/blob.bin") == 1);
+}
+
+TEST_CASE("SKL-07: no message-limit warning for responses that fit", "[ext][ext_skills][SKL-N-073]")
+{
+  const std::vector<skills::SkillFile> files = {
+    {"fits/SKILL.md", "---\nname: fits\ndescription: Every response fits\n---\n"},
+    {"fits/assets/logo.bin", std::string(1500, '\xFE')},
+    {"fits/notes/lines.md", std::string(600, '\n')},
+  };
+  // The largest response this skill causes, measured on a server.
+  skills::SkillCatalogOptions unlimited;
+  unlimited.onWarning = [](const skills::SkillWarning &) -> void {};
+  unlimited.maxMessageSizeBytes = skills::kRequiredMaxMessageSizeBytes;
+  skills::SkillCatalog probe(unlimited);
+  probe.addFiles(files);
+  const auto server = makeServer(skills::SkillsServer(std::move(probe)));
+  std::size_t largest = serializedSize(call(*server, modernRequest(1, "skills/get", uriParams("skill://fits/SKILL.md"))));
+  for (const std::string uri : {"skill://fits/SKILL.md", "skill://fits/assets/logo.bin", "skill://fits/notes/lines.md"})
+  {
+    largest = std::max(largest, readResponseSize(*server, uri));
+  }
+
+  // The estimate allows 512 bytes for the JSON-RPC envelope and what the
+  // server adds (`resultType`, cache fields, `_meta`), so it errs high by at
+  // most that: with that room above the largest response nothing is reported.
+  WarningLog log;
+  skills::SkillCatalogOptions options = log.options();
+  options.maxMessageSizeBytes = largest + 512;
+  skills::SkillCatalog catalog(options);
+  catalog.addFiles(files);
+  REQUIRE(log.count() == 0);
+  REQUIRE(catalog.findSkill("skill://fits/SKILL.md").has_value());
+
+  // A disk file is measured while it is read in 64 KiB chunks: a character
+  // cut by a chunk's end is still text (65.5 KiB), not base64 (85.3 KiB).
+  const TemporaryDirectory directory;
+  directory.write("straddle/SKILL.md", "---\nname: straddle\ndescription: A character across a read chunk\n---\n");
+  directory.write("straddle/notes.md", std::string(65535, 'a') + "\xC3\xA9");
+  WarningLog diskLog;
+  skills::SkillCatalogOptions diskOptions = diskLog.options();
+  diskOptions.maxMessageSizeBytes = 70000;
+  skills::SkillCatalog disk(diskOptions);
+  disk.addDirectory(directory.path());
+  CAPTURE(diskLog.messages());
+  REQUIRE(diskLog.count() == 0);
 }
 
 // ---------------------------------------------------------------------------

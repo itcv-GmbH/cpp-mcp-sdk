@@ -10,6 +10,7 @@
 #include <mcp/ext/server_card/catalog_discovery_result.hpp>
 #include <mcp/ext/server_card/retrieved_server_card.hpp>
 #include <mcp/ext/server_card/server_card_client_options.hpp>
+#include <mcp/ext/server_card/unresolved_catalog_entry.hpp>
 
 namespace mcp::ext::server_card
 {
@@ -18,7 +19,8 @@ namespace mcp::ext::server_card
  * @brief Fetches, validates and caches MCP Server Cards and AI Catalogs.
  *
  * Requests go through the injectable `auth::DiscoveryHttpFetcher` under an
- * `auth::DiscoverySecurityPolicy`. Cards are cached per requested URL: a
+ * `auth::DiscoverySecurityPolicy`. Cards are cached per requested URL, at
+ * most `maxCachedCards` of them (least recently used evicted first): a
  * fresh copy (`Cache-Control: max-age`) is returned without a request; a
  * stale copy with an `ETag` is revalidated with `If-None-Match` and reused on
  * `304`; `no-store` is never cached and `no-cache` is always revalidated.
@@ -41,9 +43,15 @@ public:
   [[nodiscard]] auto fetch(const std::string &cardUrl) -> RetrievedServerCard;
 
   /// Fetches the AI Catalog at @p catalogUrl (`specVersion` major 0, or
-  /// "1.0" from older producers) and the Server Card entries it lists.
-  /// Throws ServerCardError when the catalog itself cannot be used.
+  /// "1.0" from older producers) and the Server Card entries it lists: the
+  /// first `maxCatalogEntryFetches` `url` entries are fetched, later ones
+  /// are returned unresolved. Throws ServerCardError when the catalog itself
+  /// cannot be used.
   [[nodiscard]] auto discoverCatalog(const std::string &catalogUrl) -> CatalogDiscoveryResult;
+
+  /// fetch() of an entry discoverCatalog() returned unresolved; the card
+  /// records the entry's catalog URL and identifier.
+  [[nodiscard]] auto fetchCatalogEntry(const UnresolvedCatalogEntry &entry) -> RetrievedServerCard;
 
   /// discoverCatalog() of `https://<domain>/.well-known/ai-catalog.json`.
   [[nodiscard]] auto discoverDomain(std::string_view domain) -> CatalogDiscoveryResult;

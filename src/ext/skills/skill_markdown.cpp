@@ -219,22 +219,27 @@ static auto decimalIntegerJson(std::string_view text) -> jsoncons::json
   return numberJson(-magnitude.as<double>(), text);
 }
 
-/// Resolves a plain scalar under the YAML 1.2 core schema (null is reported
-/// by yaml-cpp as a null event, so it does not reach this function).
-static auto resolvePlain(const std::string &text) -> jsoncons::json
+static auto isCoreNull(std::string_view text) -> bool
+{
+  return text == "~" || text == "null" || text == "Null" || text == "NULL";
+}
+
+static auto coreBool(std::string_view text) -> std::optional<bool>
 {
   if (text == "true" || text == "True" || text == "TRUE")
   {
-    return toJson(/*value=*/true);
+    return true;
   }
   if (text == "false" || text == "False" || text == "FALSE")
   {
-    return toJson(/*value=*/false);
+    return false;
   }
-  if (text == "~" || text == "null" || text == "Null" || text == "NULL")
-  {
-    return jsoncons::json::null();
-  }
+  return std::nullopt;
+}
+
+/// A core-schema integer (decimal, `0o` octal, `0x` hex), or std::nullopt.
+static auto coreInteger(const std::string &text) -> std::optional<jsoncons::json>
+{
   if (isCoreInteger(text))
   {
     return decimalIntegerJson(text);
@@ -247,6 +252,13 @@ static auto resolvePlain(const std::string &text) -> jsoncons::json
   {
     return radixJson(std::string_view(text).substr(kRadixPrefixLength), kHexBase, text);
   }
+  return std::nullopt;
+}
+
+/// A core-schema float, or std::nullopt. @throws FrontmatterError for
+/// `.inf` and `.nan`, which have no JSON form.
+static auto coreFloat(const std::string &text) -> std::optional<jsoncons::json>
+{
   if (isCoreFloat(text))
   {
     return numberJson(parseDouble(text), text);
@@ -258,7 +270,74 @@ static auto resolvePlain(const std::string &text) -> jsoncons::json
   {
     throw FrontmatterError("\"" + text + "\" cannot be represented in JSON; quote it");
   }
+  return std::nullopt;
+}
+
+/// Resolves a plain scalar under the YAML 1.2 core schema (null is reported
+/// by yaml-cpp as a null event, so it does not reach this function).
+static auto resolvePlain(const std::string &text) -> jsoncons::json
+{
+  if (const std::optional<bool> boolean = coreBool(text))
+  {
+    return toJson(*boolean);
+  }
+  if (isCoreNull(text))
+  {
+    return jsoncons::json::null();
+  }
+  if (std::optional<jsoncons::json> integer = coreInteger(text))
+  {
+    return std::move(*integer);
+  }
+  if (std::optional<jsoncons::json> number = coreFloat(text))
+  {
+    return std::move(*number);
+  }
   return toJson(text);
+}
+
+static constexpr std::string_view kCoreTagPrefix = "tag:yaml.org,2002:";
+
+/// Resolves a scalar carrying the explicit core-schema tag @p tag (`!!int`
+/// is `tag:yaml.org,2002:int`) as that schema defines it.
+/// @throws FrontmatterError for another tag or a value the tag refuses.
+static auto resolveTagged(std::string_view tag, const std::string &text) -> jsoncons::json
+{
+  const std::string_view name = tag.substr(0, kCoreTagPrefix.size()) == kCoreTagPrefix ? tag.substr(kCoreTagPrefix.size()) : std::string_view();
+  if (name == "str")
+  {
+    return toJson(text);
+  }
+  std::optional<jsoncons::json> resolved;
+  if (name == "null" && (text.empty() || isCoreNull(text)))
+  {
+    resolved = jsoncons::json::null();
+  }
+  else if (name == "bool")
+  {
+    if (const std::optional<bool> boolean = coreBool(text))
+    {
+      resolved = toJson(*boolean);
+    }
+  }
+  else if (name == "int")
+  {
+    resolved = coreInteger(text);
+  }
+  else if (name == "float")
+  {
+    resolved = coreFloat(text);
+  }
+  else if (name != "null")
+  {
+    throw FrontmatterError("the tag " + std::string(tag) + " is not supported on a value");
+  }
+
+  if (!resolved.has_value())
+  {
+    throw FrontmatterError("\"" + text + "\" is not a valid !!" + std::string(name));
+  }
+  return std::move(*resolved);
 }
 
 /// True when the quoted scalar starting at @p start of @p source has its
@@ -301,9 +380,11 @@ namespace
 class FrontmatterBuilder final : public YAML::EventHandler
 {
 public:
-  FrontmatterBuilder(std::string_view source, int firstLine)
+  /// @p coreTags accepts the explicit tags of the core schema (parseRemote).
+  FrontmatterBuilder(std::string_view source, int firstLine, bool coreTags)
     : source_(source)
     , firstLine_(firstLine)
+    , coreTags_(coreTags)
   {
   }
 
@@ -326,21 +407,30 @@ public:
   void OnScalar(const YAML::Mark &mark, const std::string &tag, YAML::anchor_t anchor, const std::string &value) override
   {
     rejectAnchor(mark, anchor);
-    if (tag != "?" && tag != "!")
+    // yaml-cpp reports a plain scalar as `?`, and a quoted or block scalar,
+    // like one with the non-specific tag `!`, as `!`: a string.
+    if (tag != "?" && tag != "!" && !coreTags_)
     {
       fail(mark, "anchors, aliases and tags are not supported");
     }
-
-    // `!` is yaml-cpp's tag for quoted and block scalars: always strings.
-    if (tag == "!" && mark.pos >= 0)
+    if (tag != "?")
     {
-      const auto start = static_cast<std::size_t>(mark.pos);
-      if (start < source_.size() && (source_[start] == '"' || source_[start] == '\'') && !quotedScalarCloses(source_, start))
-      {
-        fail(mark, "a quoted value is never closed");
-      }
+      requireClosedQuote(mark);
     }
-    jsoncons::json resolved = tag == "!" ? jsoncons::json(value) : resolvePlainAt(mark, value);
+
+    jsoncons::json resolved;
+    if (tag == "?")
+    {
+      resolved = resolvePlainAt(mark, value);
+    }
+    else if (tag == "!")
+    {
+      resolved = jsoncons::json(value);
+    }
+    else
+    {
+      resolved = resolveTaggedAt(mark, tag, value);
+    }
     if (expectingKey())
     {
       if (!resolved.is_string())
@@ -408,6 +498,71 @@ private:
     }
   }
 
+  [[nodiscard]] auto resolveTaggedAt(const YAML::Mark &mark, const std::string &tag, const std::string &value) const -> jsoncons::json
+  {
+    try
+    {
+      return resolveTagged(tag, value);
+    }
+    catch (const FrontmatterError &error)
+    {
+      fail(mark, error.what());
+    }
+  }
+
+  /// Where the content of the node at @p position starts: past its tag and
+  /// the spaces, line breaks and comments that separate them.
+  [[nodiscard]] auto contentStart(std::size_t position) const -> std::size_t
+  {
+    const auto isBlank = [](char character) -> bool { return character == ' ' || character == '\t' || character == '\n'; };
+    if (position < source_.size() && source_[position] == '!')
+    {
+      while (position < source_.size() && !isBlank(source_[position]))
+      {
+        ++position;
+      }
+    }
+    while (position < source_.size() && (isBlank(source_[position]) || source_[position] == '#'))
+    {
+      if (source_[position] == '#')
+      {
+        position = std::min(source_.find('\n', position), source_.size());
+        continue;
+      }
+      ++position;
+    }
+    return position;
+  }
+
+  /// yaml-cpp 0.9.0 lets end of input close a quoted scalar; YAML does not.
+  auto requireClosedQuote(const YAML::Mark &mark) const -> void
+  {
+    if (mark.pos < 0)
+    {
+      return;
+    }
+    const std::size_t start = contentStart(static_cast<std::size_t>(mark.pos));
+    if (start < source_.size() && (source_[start] == '"' || source_[start] == '\'') && !quotedScalarCloses(source_, start))
+    {
+      fail(mark, "a quoted value is never closed");
+    }
+  }
+
+  /// An explicit tag is accepted on a collection only by parseRemote, and
+  /// only `!`, `!!map` on a mapping or `!!seq` on a sequence.
+  [[nodiscard]] auto acceptsCollectionTag(const std::string &tag, bool mapping) const -> bool
+  {
+    if (tag == "?")
+    {
+      return true;
+    }
+    if (!coreTags_)
+    {
+      return false;
+    }
+    return tag == "!" || tag == std::string(kCoreTagPrefix) + (mapping ? "map" : "seq");
+  }
+
   [[nodiscard]] auto expectingKey() const -> bool { return !frames_.empty() && frames_.back().value.is_object() && !frames_.back().pendingKey.has_value(); }
 
   auto acceptKey(const YAML::Mark &mark, const std::string &key) -> void
@@ -449,9 +604,9 @@ private:
   auto openCollection(const YAML::Mark &mark, const std::string &tag, YAML::anchor_t anchor, jsoncons::json empty) -> void
   {
     rejectAnchor(mark, anchor);
-    if (tag != "?")
+    if (!acceptsCollectionTag(tag, empty.is_object()))
     {
-      fail(mark, "anchors, aliases and tags are not supported");
+      fail(mark, coreTags_ ? "the tag " + tag + " does not apply to this collection" : std::string("anchors, aliases and tags are not supported"));
     }
     if (expectingKey())
     {
@@ -473,6 +628,7 @@ private:
 
   std::string_view source_;
   int firstLine_;
+  bool coreTags_;
   std::vector<Frame> frames_;
   std::optional<jsoncons::json> root_;
 };
@@ -548,7 +704,7 @@ static auto splitFrontmatter(std::string_view markdown) -> SplitMarkdown
   throw FrontmatterError("frontmatter has no closing \"---\" line");
 }
 
-static auto parseFrontmatterYaml(const std::string &yaml) -> jsoncons::json
+static auto parseFrontmatterYaml(const std::string &yaml, bool coreTags) -> jsoncons::json
 {
   if (yaml.size() > kMaxFrontmatterBytes)
   {
@@ -567,7 +723,7 @@ static auto parseFrontmatterYaml(const std::string &yaml) -> jsoncons::json
   static constexpr int kFirstYamlLine = 2;
   std::istringstream stream(yaml);
   YAML::Parser parser(stream);
-  FrontmatterBuilder builder(yaml, kFirstYamlLine);
+  FrontmatterBuilder builder(yaml, kFirstYamlLine, coreTags);
   try
   {
     if (!parser.HandleNextDocument(builder))
@@ -575,7 +731,7 @@ static auto parseFrontmatterYaml(const std::string &yaml) -> jsoncons::json
       return jsoncons::json::object();
     }
 
-    FrontmatterBuilder extra(yaml, kFirstYamlLine);
+    FrontmatterBuilder extra(yaml, kFirstYamlLine, coreTags);
     if (parser.HandleNextDocument(extra))
     {
       throw FrontmatterError("frontmatter must hold a single YAML document");
@@ -598,13 +754,23 @@ static auto parseFrontmatterYaml(const std::string &yaml) -> jsoncons::json
   return std::move(*root);
 }
 
-auto SkillMarkdown::parse(std::string_view markdown) -> SkillMarkdown
+static auto parseMarkdown(std::string_view markdown, bool coreTags) -> SkillMarkdown
 {
   SplitMarkdown split = splitFrontmatter(markdown);
   SkillMarkdown result;
-  result.frontmatter = parseFrontmatterYaml(split.yaml);
+  result.frontmatter = parseFrontmatterYaml(split.yaml, coreTags);
   result.body = std::move(split.body);
   return result;
+}
+
+auto SkillMarkdown::parse(std::string_view markdown) -> SkillMarkdown
+{
+  return parseMarkdown(markdown, /*coreTags=*/false);
+}
+
+auto SkillMarkdown::parseRemote(std::string_view markdown) -> SkillMarkdown
+{
+  return parseMarkdown(markdown, /*coreTags=*/true);
 }
 
 // ---------------------------------------------------------------------------

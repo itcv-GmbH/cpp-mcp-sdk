@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -39,8 +40,10 @@
 #include "mcp/ext/server_card/server_card.hpp"
 #include "mcp/ext/server_card/server_card_client_options.hpp"
 #include "mcp/ext/server_card/server_card_error.hpp"
+#include "mcp/ext/server_card/unresolved_catalog_entry.hpp"
 #include "mcp/lifecycle/session/implementation.hpp"
 #include "mcp/transport/http/header.hpp"
+#include "mcp/transport/http/header_value_codec.hpp"
 #include "mcp/transport/http/http_client_options.hpp"
 #include "mcp/transport/http/http_client_runtime.hpp"
 #include "mcp/transport/http/server_request.hpp"
@@ -69,6 +72,21 @@ constexpr std::int64_t kMaxAgeCapSeconds = 365LL * 24 * 60 * 60;
 constexpr std::int64_t kDecimalBase = 10;
 constexpr unsigned char kAsciiDelete = 0x7FU;
 constexpr unsigned char kAsciiSpace = 0x20U;
+
+/// Hop-by-hop fields (RFC 9110 section 7.6.1: Connection and the fields it
+/// names as requiring removal) and fields that frame or route the message
+/// (Content-Length, Transfer-Encoding, Trailer, Host).
+constexpr std::array<std::string_view, 9> kForbiddenHeaderNames = {
+  "connection",
+  "content-length",
+  "host",
+  "keep-alive",
+  "proxy-connection",
+  "te",
+  "trailer",
+  "transfer-encoding",
+  "upgrade",
+};
 
 [[noreturn]] auto fail(ServerCardErrorCode code, std::string problem) -> void
 {
@@ -422,6 +440,24 @@ auto parseMajorVersion(std::string_view specVersion) -> std::optional<std::strin
   return specVersion.substr(0, dot);
 }
 
+/// A card names the headers a client sends. Refuses names outside the RFC
+/// 9110 field-name grammar (never echoed: they may hold CR or LF), hop-by-hop
+/// fields and fields that frame or route the message; the client's HTTP
+/// stack owns those.
+auto checkHeaderName(const std::string &name, std::size_t index) -> void
+{
+  if (!transport::http::isAsciiToken(name))
+  {
+    fail(ServerCardErrorCode::kInvalidDocument, "headers[" + std::to_string(index) + "]: name is not an HTTP field name (RFC 9110 token)");
+  }
+
+  const std::string lowered = mcp::detail::toLowerAscii(name);
+  if (std::find(kForbiddenHeaderNames.begin(), kForbiddenHeaderNames.end(), lowered) != kForbiddenHeaderNames.end())
+  {
+    fail(ServerCardErrorCode::kInvalidDocument, "header " + name + ": a hop-by-hop or message-framing field cannot be set by a card");
+  }
+}
+
 // NOLINTEND(llvm-prefer-static-over-anonymous-namespace)
 
 }  // namespace
@@ -442,8 +478,10 @@ auto resolveRemote(const Remote &remote, const RemoteInputValues &values) -> Res
     return resolved;
   }
 
-  for (const KeyValueInput &header : *remote.headers)
+  for (std::size_t index = 0; index < remote.headers->size(); ++index)
   {
+    const KeyValueInput &header = (*remote.headers)[index];
+    checkHeaderName(header.name, index);
     const std::string label = "header " + header.name;
     std::optional<std::string> value;
     if (header.value.has_value())
@@ -592,6 +630,8 @@ struct ServerCardClient::Impl
     RetrievedServerCard card;
     CachePolicy policy;
     Clock::time_point freshUntil;
+    /// Value of `useCounter` when the card was last stored or returned.
+    std::uint64_t lastUse = 0;
   };
 
   struct Exchange
@@ -608,12 +648,47 @@ struct ServerCardClient::Impl
   ServerCardClientOptions options;
   std::mutex mutex;
   std::map<std::string, CacheEntry> cache;
+  std::uint64_t useCounter = 0;
 
   [[nodiscard]] auto now() const -> Clock::time_point { return options.clock ? options.clock() : Clock::now(); }
 
+  /// Stores @p entry for @p url (the caller holds `mutex`), evicting the
+  /// least recently used cards so that at most `maxCachedCards` remain.
+  auto storeLocked(const std::string &url, CacheEntry entry) -> void
+  {
+    if (options.maxCachedCards == 0)
+    {
+      cache.erase(url);
+      return;
+    }
+
+    if (cache.find(url) == cache.end())
+    {
+      while (cache.size() >= options.maxCachedCards)
+      {
+        cache.erase(std::min_element(cache.begin(),
+                                     cache.end(),
+                                     [](const std::pair<const std::string, CacheEntry> &left, const std::pair<const std::string, CacheEntry> &right) -> bool
+                                     { return left.second.lastUse < right.second.lastUse; }));
+      }
+    }
+    entry.lastUse = ++useCounter;
+    cache.insert_or_assign(url, std::move(entry));
+  }
+
+  /// `requireHttps` admits plain `http` only to a loopback host, and only
+  /// when `allowLoopbackHttp` opts in (as authorization discovery does).
+  [[nodiscard]] auto schemeAllowed(const ParsedAbsoluteUrl &url) const -> bool
+  {
+    const auth::DiscoverySecurityPolicy &policy = options.securityPolicy;
+    return !policy.requireHttps || url.scheme == "https" || (policy.allowLoopbackHttp && url.scheme == "http" && mcp::detail::isLoopbackHost(url.host));
+  }
+
   auto checkHost(const ParsedAbsoluteUrl &url) const -> void
   {
-    if (options.securityPolicy.allowPrivateAndLocalAddresses)
+    // `allowLoopbackHttp` exempts exactly the loopback hosts from the
+    // private-address block (auth::DiscoverySecurityPolicy).
+    if (options.securityPolicy.allowPrivateAndLocalAddresses || (options.securityPolicy.allowLoopbackHttp && mcp::detail::isLoopbackHost(url.host)))
     {
       return;
     }
@@ -687,7 +762,7 @@ struct ServerCardClient::Impl
     std::size_t redirects = 0;
     while (true)
     {
-      if (policy.requireHttps && current->scheme != "https")
+      if (!schemeAllowed(*current))
       {
         fail(ServerCardErrorCode::kSecurityPolicy, "HTTPS is required: " + exchange.urlChain.back());
       }
@@ -726,7 +801,7 @@ struct ServerCardClient::Impl
       {
         fail(ServerCardErrorCode::kHttpFailure, "redirect to an invalid URL");
       }
-      if (policy.requireHttps && next->scheme != "https")
+      if (!schemeAllowed(*next))
       {
         fail(ServerCardErrorCode::kSecurityPolicy, "redirect downgraded away from HTTPS");
       }
@@ -755,6 +830,7 @@ struct ServerCardClient::Impl
         {
           if (requestTime < found->second.freshUntil)
           {
+            found->second.lastUse = ++useCounter;
             return found->second.card;
           }
           if (allowConditional && found->second.card.etag().has_value())
@@ -797,7 +873,7 @@ struct ServerCardClient::Impl
         cached->freshUntil = freshUntil(cached->policy, now());
         {
           const std::scoped_lock lock(mutex);
-          cache.insert_or_assign(cardUrl, *cached);
+          storeLocked(cardUrl, *cached);
         }
         return cached->card;
       }
@@ -816,7 +892,7 @@ struct ServerCardClient::Impl
         const std::scoped_lock lock(mutex);
         if (policy.store && (retrieved.etag().has_value() || fresh > requestTime))
         {
-          cache.insert_or_assign(cardUrl, CacheEntry {retrieved, policy, fresh});
+          storeLocked(cardUrl, CacheEntry {retrieved, policy, fresh, 0});
         }
         else
         {
@@ -861,6 +937,7 @@ struct ServerCardClient::Impl
 
     CatalogDiscoveryResult result;
     std::size_t index = 0;
+    std::size_t fetches = 0;
     for (const Json &entry : catalog.at("entries").array_range())
     {
       const std::string label = "entries[" + std::to_string(index++) + "]";
@@ -891,7 +968,14 @@ struct ServerCardClient::Impl
             result.problems.push_back(label + ": url must be a string");
             continue;
           }
-          card = fetch(entry.at("url").as<std::string>());
+          std::string url = entry.at("url").as<std::string>();
+          if (fetches >= options.maxCatalogEntryFetches)
+          {
+            result.unresolved.push_back(UnresolvedCatalogEntry {exchange.urlChain.back(), identifier, std::move(url)});
+            continue;
+          }
+          ++fetches;
+          card = fetch(url);
         }
         else
         {
@@ -948,6 +1032,11 @@ auto ServerCardClient::fetch(const std::string &cardUrl) -> RetrievedServerCard
 auto ServerCardClient::discoverCatalog(const std::string &catalogUrl) -> CatalogDiscoveryResult
 {
   return impl_->discoverCatalog(catalogUrl);
+}
+
+auto ServerCardClient::fetchCatalogEntry(const UnresolvedCatalogEntry &entry) -> RetrievedServerCard
+{
+  return withCatalog(impl_->fetch(entry.url), entry.catalogUrl, entry.identifier);
 }
 
 auto ServerCardClient::discoverDomain(std::string_view domain) -> CatalogDiscoveryResult

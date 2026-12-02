@@ -363,6 +363,126 @@
       "lane": "L1",
       "test": "mcp_sdk_test_ext_server_card_client",
       "case": "CRD-09: server/discover values replace the card's and the contradictions are reported"
+    },
+    {
+      "id": "CRD-P-013",
+      "polarity": "positive",
+      "rows": [
+        "CRD-01"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_model",
+      "case": "CRD-01: header names made of RFC 9110 token characters are accepted"
+    },
+    {
+      "id": "CRD-N-013",
+      "polarity": "negative",
+      "rows": [
+        "CRD-01"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_model",
+      "case": "CRD-01: header names that are not RFC 9110 tokens are rejected at construction"
+    },
+    {
+      "id": "CRD-P-022",
+      "polarity": "positive",
+      "rows": [
+        "CRD-02"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_server",
+      "case": "CRD-02: credential headers with user-supplied variables and public trailing-dot hosts are published"
+    },
+    {
+      "id": "CRD-N-022",
+      "polarity": "negative",
+      "rows": [
+        "CRD-02"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_server",
+      "case": "CRD-02: credential header variables, templated URL credentials and trailing-dot internal hosts are never published"
+    },
+    {
+      "id": "CRD-P-076",
+      "polarity": "positive",
+      "rows": [
+        "CRD-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_client",
+      "case": "CRD-07: header names that are RFC 9110 tokens resolve unchanged, from a fetched card too"
+    },
+    {
+      "id": "CRD-N-076",
+      "polarity": "negative",
+      "rows": [
+        "CRD-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_client",
+      "case": "CRD-07: a remote's hop-by-hop, framing or non-token header names are never resolved into headers"
+    },
+    {
+      "id": "CRD-P-077",
+      "polarity": "positive",
+      "rows": [
+        "CRD-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_client",
+      "case": "CRD-07: allowLoopbackHttp fetches a card over plain HTTP from a loopback host"
+    },
+    {
+      "id": "CRD-N-077",
+      "polarity": "negative",
+      "rows": [
+        "CRD-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_client",
+      "case": "CRD-07: allowLoopbackHttp opens neither plain HTTP to other hosts nor private addresses"
+    },
+    {
+      "id": "CRD-P-078",
+      "polarity": "positive",
+      "rows": [
+        "CRD-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_client",
+      "case": "CRD-07: catalog url entries beyond the fetch limit are returned unresolved and fetched on demand"
+    },
+    {
+      "id": "CRD-N-078",
+      "polarity": "negative",
+      "rows": [
+        "CRD-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_client",
+      "case": "CRD-07: discovering a catalog never requests more url entries than the fetch limit"
+    },
+    {
+      "id": "CRD-P-079",
+      "polarity": "positive",
+      "rows": [
+        "CRD-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_client",
+      "case": "CRD-07: the most recently used cards stay cached up to maxCachedCards"
+    },
+    {
+      "id": "CRD-N-079",
+      "polarity": "negative",
+      "rows": [
+        "CRD-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_client",
+      "case": "CRD-07: the card cache never holds more than maxCachedCards"
     }
   ]
 }

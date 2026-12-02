@@ -185,6 +185,37 @@ auto isTemplateReference(std::string_view text) -> bool
   return open != std::string_view::npos && text.find('}', open) != std::string_view::npos;
 }
 
+/// The `{identifier}` placeholders of a remote URL or header value template.
+auto templateVariables(std::string_view text) -> std::vector<std::string>
+{
+  const auto isIdentifier = [](std::string_view name) -> bool
+  {
+    const auto isLetter = [](char character) -> bool { return (character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z') || character == '_'; };
+    return !name.empty() && isLetter(name.front())
+      && std::all_of(name.begin(), name.end(), [&isLetter](char character) -> bool { return isLetter(character) || (character >= '0' && character <= '9'); });
+  };
+
+  std::vector<std::string> names;
+  std::size_t open = text.find('{');
+  while (open != std::string_view::npos)
+  {
+    const std::size_t close = text.find('}', open);
+    if (close == std::string_view::npos)
+    {
+      break;
+    }
+    const std::string_view name = text.substr(open + 1, close - open - 1);
+    if (isIdentifier(name))
+    {
+      names.emplace_back(name);
+    }
+    open = text.find('{', close + 1);
+  }
+  return names;
+}
+
+/// @p host (lowercased) is a reserved or single-label name; a trailing dot
+/// (absolute DNS name) does not change that.
 auto isInternalHostName(std::string_view host) -> bool
 {
   if (host == "localhost" || host.find('.') == std::string_view::npos)
@@ -197,59 +228,76 @@ auto isInternalHostName(std::string_view host) -> bool
                      [host](std::string_view suffix) -> bool { return host.size() > suffix.size() && host.substr(host.size() - suffix.size()) == suffix; });
 }
 
-/// Flags credentials (user information, credential query parameters) and,
-/// unless @p allowPrivate, internal hosts in an http(s) URL. Other schemes
-/// (data: icons, template-led remote URLs) carry no host to judge.
-auto checkUrl(std::string_view url, const std::string &path, bool allowPrivate, Problems &problems) -> void  // NOLINT(readability-function-cognitive-complexity)
+/// Flags credential query parameters in the query of @p url (up to the
+/// fragment), whether or not the URL parses: templated hosts and ports do not.
+auto checkQuery(std::string_view url, const std::string &path, Problems &problems) -> void
+{
+  const std::string_view beforeFragment = url.substr(0, url.find('#'));
+  const std::size_t questionMark = beforeFragment.find('?');
+  if (questionMark == std::string_view::npos)
+  {
+    return;
+  }
+
+  std::string_view query = beforeFragment.substr(questionMark + 1);
+  while (!query.empty())
+  {
+    const std::size_t ampersand = query.find('&');
+    const std::string_view pair = query.substr(0, ampersand);
+    const std::string key = mcp::detail::toLowerAscii(pair.substr(0, pair.find('=')));
+    if (std::find(kCredentialQueryParameters.begin(), kCredentialQueryParameters.end(), key) != kCredentialQueryParameters.end())
+    {
+      std::string problem = path;
+      problem += ": query parameter \"";
+      problem += key;
+      problem += "\" carries a credential";
+      problems.push_back(std::move(problem));
+    }
+    query = ampersand == std::string_view::npos ? std::string_view {} : query.substr(ampersand + 1);
+  }
+}
+
+/// Flags credentials (user information, credential query parameters) in an
+/// http(s) or template-led URL and, unless @p allowPrivate, internal hosts in
+/// an http(s) URL. Other schemes (data: icons) carry no host to judge.
+auto checkUrl(std::string_view url, const std::string &path, bool allowPrivate, Problems &problems) -> void
 {
   const std::string lowered = mcp::detail::toLowerAscii(url);
   const std::size_t schemeEnd = lowered.find("://");
-  if (schemeEnd == std::string::npos || (lowered.substr(0, schemeEnd) != "http" && lowered.substr(0, schemeEnd) != "https"))
+  const bool templateLed = !url.empty() && url.front() == '{';
+  const bool http = schemeEnd != std::string::npos && (lowered.substr(0, schemeEnd) == "http" || lowered.substr(0, schemeEnd) == "https");
+  if (!templateLed && !http)
   {
     return;
   }
 
-  const std::string_view afterScheme = url.substr(schemeEnd + 3);
-  const std::string_view authority = afterScheme.substr(0, afterScheme.find_first_of("/?#"));
-  if (authority.find('@') != std::string_view::npos)
+  if (schemeEnd != std::string::npos)
   {
-    problems.push_back(path + ": must not carry user information (credentials)");
-    return;
-  }
-
-  const std::optional<mcp::detail::ParsedAbsoluteUrl> parsed = mcp::detail::parseAbsoluteUrl(url);
-  if (!parsed.has_value())
-  {
-    return;
-  }
-
-  if (parsed->query.has_value())
-  {
-    std::string_view query = *parsed->query;
-    while (!query.empty())
+    const std::string_view afterScheme = url.substr(schemeEnd + 3);
+    if (afterScheme.substr(0, afterScheme.find_first_of("/?#")).find('@') != std::string_view::npos)
     {
-      const std::size_t ampersand = query.find('&');
-      const std::string_view pair = query.substr(0, ampersand);
-      const std::string key = mcp::detail::toLowerAscii(pair.substr(0, pair.find('=')));
-      if (std::find(kCredentialQueryParameters.begin(), kCredentialQueryParameters.end(), key) != kCredentialQueryParameters.end())
-      {
-        std::string problem = path;
-        problem += ": query parameter \"";
-        problem += key;
-        problem += "\" carries a credential";
-        problems.push_back(std::move(problem));
-      }
-      query = ampersand == std::string_view::npos ? std::string_view {} : query.substr(ampersand + 1);
+      problems.push_back(path + ": must not carry user information (credentials)");
+      return;
     }
   }
 
-  if (allowPrivate || isTemplateReference(authority))
+  checkQuery(url, path, problems);
+
+  const std::optional<mcp::detail::ParsedAbsoluteUrl> parsed = http ? mcp::detail::parseAbsoluteUrl(url) : std::nullopt;
+  if (allowPrivate || !parsed.has_value() || isTemplateReference(parsed->host))
   {
     return;
   }
 
+  // "localhost." and "10.0.0.1." name the same hosts as without the dot.
+  std::string_view host = parsed->host;
+  while (!host.empty() && host.back() == '.')
+  {
+    host.remove_suffix(1);
+  }
+
   boost::system::error_code addressError;
-  const boost::asio::ip::address address = boost::asio::ip::make_address(parsed->host, addressError);
+  const boost::asio::ip::address address = boost::asio::ip::make_address(host, addressError);
   if (!addressError)
   {
     if (mcp::detail::isBlockedAddress(address))
@@ -259,28 +307,34 @@ auto checkUrl(std::string_view url, const std::string &path, bool allowPrivate, 
     return;
   }
 
-  if (isInternalHostName(parsed->host))
+  if (isInternalHostName(host))
   {
     problems.push_back(path + ": points at an internal host name");
   }
 }
 
-/// A secret input never carries a literal value or a default.
-auto checkInput(const Input &input, const std::string &path, Problems &problems) -> void
+/// A secret input, or a variable a credential header refers to (@p kind),
+/// never carries a literal value or a default.
+auto checkNoLiteral(const Input &input, const std::string &path, std::string_view kind, Problems &problems) -> void
 {
-  if (input.isSecret != true)
-  {
-    return;
-  }
-
   if (input.defaultValue.has_value())
   {
-    problems.push_back(path + ": a secret input must not carry a default");
+    problems.push_back(path + ": " + std::string(kind) + " must not carry a default");
   }
   if (input.value.has_value() && !isTemplateReference(*input.value))
   {
-    problems.push_back(path + ": a secret input must not carry a literal value");
+    problems.push_back(path + ": " + std::string(kind) + " must not carry a literal value");
   }
+}
+
+/// `<base>["<name>"]`, the JSON path of an input in a map.
+auto inputPath(const std::string &base, const std::string &name) -> std::string
+{
+  std::string path = base;
+  path += "[\"";
+  path += name;
+  path += "\"]";
+  return path;
 }
 
 auto checkInputs(const std::optional<std::map<std::string, Input>> &inputs, const std::string &path, Problems &problems) -> void
@@ -292,11 +346,49 @@ auto checkInputs(const std::optional<std::map<std::string, Input>> &inputs, cons
 
   for (const auto &[name, input] : *inputs)
   {
-    std::string inputPath = path;
-    inputPath += "[\"";
-    inputPath += name;
-    inputPath += "\"]";
-    checkInput(input, inputPath, problems);
+    if (input.isSecret == true)
+    {
+      checkNoLiteral(input, inputPath(path, name), "a secret input", problems);
+    }
+  }
+}
+
+auto findInput(const std::optional<std::map<std::string, Input>> &inputs, const std::string &name) -> const Input *
+{
+  if (!inputs.has_value())
+  {
+    return nullptr;
+  }
+  const auto found = inputs->find(name);
+  return found == inputs->end() ? nullptr : &found->second;
+}
+
+/// The variables a credential header's value refers to are credentials too,
+/// whatever their `isSecret`: `Bearer {token}` with a literal `token` default
+/// publishes the token. Looked up as resolveRemote() does: the header's own
+/// variables first, then the remote's. Secret ones are checked already.
+auto checkCredentialVariables(const Remote &remote, const KeyValueInput &header, const std::string &remotePath, const std::string &headerPath, Problems &problems) -> void
+{
+  if (!header.value.has_value())
+  {
+    return;
+  }
+
+  std::vector<std::string> checked;
+  for (const std::string &name : templateVariables(*header.value))
+  {
+    if (std::find(checked.begin(), checked.end(), name) != checked.end())
+    {
+      continue;
+    }
+    checked.push_back(name);
+
+    const Input *own = findInput(header.variables, name);
+    const Input *definition = own != nullptr ? own : findInput(remote.variables, name);
+    if (definition != nullptr && definition->isSecret != true)
+    {
+      checkNoLiteral(*definition, inputPath((own != nullptr ? headerPath : remotePath) + ".variables", name), "a variable of a credential header", problems);
+    }
   }
 }
 
@@ -332,11 +424,15 @@ auto disclosureProblems(const ServerCard &card, bool allowPrivate) -> Problems  
     {
       const KeyValueInput &header = (*remote.headers)[headerIndex];
       const std::string headerPath = path + ".headers[" + std::to_string(headerIndex) + "]";
-      checkInput(header, headerPath, problems);
+      if (header.isSecret == true)
+      {
+        checkNoLiteral(header, headerPath, "a secret input", problems);
+      }
       checkInputs(header.variables, headerPath + ".variables", problems);
 
       const std::string lowered = mcp::detail::toLowerAscii(header.name);
-      if (header.isSecret != true && std::find(kCredentialHeaders.begin(), kCredentialHeaders.end(), lowered) != kCredentialHeaders.end())
+      const bool credentialName = std::find(kCredentialHeaders.begin(), kCredentialHeaders.end(), lowered) != kCredentialHeaders.end();
+      if (header.isSecret != true && credentialName)
       {
         if (header.value.has_value() && !isTemplateReference(*header.value))
         {
@@ -346,6 +442,10 @@ auto disclosureProblems(const ServerCard &card, bool allowPrivate) -> Problems  
         {
           problems.push_back(headerPath + ": a default " + header.name + " value is a credential");
         }
+      }
+      if (header.isSecret == true || credentialName)
+      {
+        checkCredentialVariables(remote, header, path, headerPath, problems);
       }
     }
   }

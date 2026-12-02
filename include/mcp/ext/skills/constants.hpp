@@ -30,6 +30,23 @@ inline constexpr std::string_view kDigestPrefix = "sha256:";
 inline constexpr std::size_t kMaxSkillFiles = 512;
 inline constexpr std::uint64_t kMaxSkillBytes = 16ULL * 1024ULL * 1024ULL;
 
+/**
+ * @brief The `limits.maxMessageSizeBytes` both peers need for every skill
+ * within those limits: 24 MiB.
+ *
+ * Each file travels whole in one `resources/read` response, as base64 when
+ * its bytes are not UTF-8 (a 16 MiB file becomes 21.3 MiB) and as JSON text
+ * otherwise, where every quote, backslash and line break costs two bytes and
+ * other control characters six. The SDK's default limit,
+ * security::kDefaultMaxMessageSizeBytes (1 MiB), is far lower: with it a
+ * binary file above about 750 KiB cannot be read. Hosts **MUST** support
+ * skills up to 16 MiB (spec "Limits"), so a host configures its client
+ * transport (`HttpClientOptions::limits`, `StdioClientOptions::limits`) and a
+ * server its transport and SkillCatalogOptions::maxMessageSizeBytes to at
+ * least this value.
+ */
+inline constexpr std::size_t kRequiredMaxMessageSizeBytes = 24ULL * 1024ULL * 1024ULL;
+
 /// Default `skills/list` and `resources/directory/read` page size.
 inline constexpr std::size_t kDefaultSkillsPageSize = 100;
 

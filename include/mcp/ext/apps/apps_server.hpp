@@ -17,12 +17,28 @@ namespace mcp::ext::apps
  * @brief APP-07: advertises `extensions["io.modelcontextprotocol/ui"] = {}`
  * (in `server/discover` and in the `initialize` result). Apps stays off
  * unless a server opts in.
+ *
+ * The APP-04 start check is installed by every helper below that takes the
+ * Server (enableApps(Server&), registerUiResource, linkTool,
+ * registerAppTool). A server that writes `_meta.ui` itself and uses none of
+ * them must call enableApps(Server&) or requireReadableUiLinks().
  */
 MCP_SDK_EXPORT auto enableApps(lifecycle::session::ServerCapabilities &capabilities) -> void;
 
 /// APP-07 for SimpleServer: advertises the extension and installs the
 /// start-time link check (requireReadableUiLinks) on every built Server.
 MCP_SDK_EXPORT auto enableApps(server::SimpleServer &server) -> void;
+
+/**
+ * @brief APP-04 for a Server created with capabilities that
+ * enableApps(ServerCapabilities&) prepared: installs the start-time link
+ * check (requireReadableUiLinks).
+ *
+ * A Server's capabilities are fixed when it is created, so this advertises
+ * nothing itself.
+ * @throws std::invalid_argument when @p server does not advertise Apps.
+ */
+MCP_SDK_EXPORT auto enableApps(server::Server &server) -> void;
 
 /// Whether @p server advertises the Apps extension.
 [[nodiscard]] MCP_SDK_EXPORT auto appsEnabled(const server::Server &server) -> bool;
@@ -40,7 +56,9 @@ MCP_SDK_EXPORT auto enableApps(server::SimpleServer &server) -> void;
 MCP_SDK_EXPORT auto registerUiResource(server::Server &server, UiResource resource) -> void;
 
 /**
- * @brief APP-03: writes the link into @p definition's `_meta`.
+ * @brief APP-03: writes the link into @p definition's `_meta` and installs
+ * the start-time link check on @p server, the server @p definition is
+ * registered on (Server::registerTool or registerAppTool).
  *
  * Sets `_meta.ui.resourceUri` and, when given, `_meta.ui.visibility`;
  * writes the flat `ui/resourceUri` key only when
@@ -52,7 +70,7 @@ MCP_SDK_EXPORT auto registerUiResource(server::Server &server, UiResource resour
  * or holds keys other than `resourceUri` and `visibility` (the stable
  * schema allows no others). @p definition is unchanged then.
  */
-MCP_SDK_EXPORT auto linkTool(server::ToolDefinition &definition, const ToolUiLink &link) -> void;
+MCP_SDK_EXPORT auto linkTool(server::Server &server, server::ToolDefinition &definition, const ToolUiLink &link) -> void;
 
 /**
  * @brief APP-03/06: linkTool() plus Server::registerTool().
@@ -62,25 +80,29 @@ MCP_SDK_EXPORT auto linkTool(server::ToolDefinition &definition, const ToolUiLin
  * clientSupportsApps(). A result without content (an empty or missing
  * `content` array) is never sent: it becomes an error result that says so,
  * because an Apps tool must return meaningful content for every client.
- * MRTR `inputRequired` results pass through. Also installs the start-time
- * link check.
+ * MRTR `inputRequired` results pass through. A CallToolResult::runAsTask
+ * answer passes through too; the result its work returns, as the task's
+ * result or inline, gets the same content rule.
  * @throws std::invalid_argument as linkTool() and Server::registerTool().
  */
 MCP_SDK_EXPORT auto registerAppTool(server::Server &server, server::ToolDefinition definition, const ToolUiLink &link, server::ToolHandler handler) -> void;
 
 /**
- * @brief APP-04: checks every registered tool's UI link.
+ * @brief APP-04: checks every registered tool's UI links.
  *
- * A tool links through `_meta.ui.resourceUri`, or through the flat key when
- * the nested one is absent. The link must start with `ui://` and
- * `resources/read` must resolve it (Server::canReadResource; listed or not).
- * @throws std::runtime_error naming the first tool that breaks a rule.
+ * Checks `_meta.ui.resourceUri` and the flat `ui/resourceUri` key, each
+ * when present: hosts that predate the nested key read only the flat one.
+ * Each must be a string that starts with `ui://`, and `resources/read` must
+ * resolve it (Server::canReadResource; listed or not).
+ * @throws std::runtime_error naming the first tool and key that break a
+ * rule.
  */
 MCP_SDK_EXPORT auto validateToolUiLinks(const server::Server &server) -> void;
 
 /// APP-04: makes Server::start() run validateToolUiLinks(), so links are
 /// checked once registration is complete, whatever the registration order.
-/// Idempotent; registerUiResource() and registerAppTool() call it.
+/// Idempotent; enableApps(Server&), registerUiResource(), linkTool() and
+/// registerAppTool() call it.
 MCP_SDK_EXPORT auto requireReadableUiLinks(server::Server &server) -> void;
 
 /**

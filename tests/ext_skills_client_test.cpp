@@ -4,6 +4,7 @@
 // against the vendored ext-skills schema.
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <fstream>
 #include <functional>
@@ -31,6 +32,9 @@
 #include <mcp/sdk/meta.hpp>
 #include <mcp/sdk/version.hpp>
 #include <mcp/server/all.hpp>
+#include <mcp/server/streamable_http_runner.hpp>
+#include <mcp/server/streamable_http_server_runner_options.hpp>
+#include <mcp/transport/http/http_client_options.hpp>
 #include <mcp/transport/transport.hpp>
 
 namespace
@@ -358,6 +362,126 @@ auto countedSkill(const std::shared_ptr<CountedDynamicSkill> &state) -> skills::
     return std::nullopt;
   };
   return daily;
+}
+
+/// Warnings of a catalog, shared with its callback.
+struct SharedWarnings
+{
+  std::mutex mutex;
+  std::vector<std::string> paths;
+
+  /// Catalog options limited to @p limit bytes per message, reporting to @p log.
+  static auto options(const std::shared_ptr<SharedWarnings> &log, std::size_t limit) -> skills::SkillCatalogOptions
+  {
+    skills::SkillCatalogOptions options;
+    options.maxMessageSizeBytes = limit;
+    options.onWarning = [log](const skills::SkillWarning &warning) -> void
+    {
+      const std::scoped_lock lock(log->mutex);
+      log->paths.push_back(warning.path);
+    };
+    return options;
+  }
+
+  auto snapshot() -> std::vector<std::string>
+  {
+    const std::scoped_lock lock(mutex);
+    return paths;
+  }
+};
+
+const std::string kLargeAsset(3000, '\xFF');  // 4000 bytes as base64
+constexpr std::string_view kLargeAssetSkillUri = "skill://large-asset/SKILL.md";
+
+auto largeAssetFiles() -> std::vector<skills::SkillFile>
+{
+  return {
+    {"large-asset/SKILL.md", "---\nname: large-asset\ndescription: Carries a binary file of 3000 bytes\n---\n"},
+    {"large-asset/assets/blob.bin", kLargeAsset},
+  };
+}
+
+/// A Skills server behind a Streamable HTTP runner on 127.0.0.1 and a
+/// 2026-07-28 client connected to it; both transports are limited to
+/// @p limit bytes per message. Stops both on scope exit.
+class HttpHarness
+{
+public:
+  HttpHarness(const skills::SkillsServer &skillsServer, std::size_t limit)
+  {
+    mcp::server::StreamableHttpServerRunnerOptions options;
+    options.transportOptions.http.endpoint.bindAddress = "127.0.0.1";
+    options.transportOptions.http.endpoint.path = "/mcp";
+    options.transportOptions.http.endpoint.port = 0;
+    options.transportOptions.http.limits.maxMessageSizeBytes = limit;
+    runner_ = std::make_unique<mcp::server::StreamableHttpServerRunner>(
+      [skillsServer]() -> std::shared_ptr<mcp::server::Server>
+      {
+        mcp::server::ServerConfiguration configuration = resourcesOnlyConfiguration();
+        skillsServer.declare(configuration.capabilities);
+        auto server = mcp::server::Server::create(std::move(configuration));
+        skillsServer.attach(*server);
+        return server;
+      },
+      std::move(options));
+    runner_->start();
+
+    client_ = mcp::client::Client::create();
+    client_->setProtocolMode(mcp::client::ClientProtocolMode::kStateless);
+    mcp::transport::http::HttpClientOptions clientOptions;
+    clientOptions.endpointUrl = "http://127.0.0.1:" + std::to_string(runner_->localPort()) + "/mcp";
+    clientOptions.limits.maxMessageSizeBytes = limit;
+    client_->connectHttp(clientOptions);
+    client_->start();
+    static_cast<void>(client_->discover());
+    skills_ = std::make_unique<skills::SkillsClient>(client_, "http-server");
+  }
+
+  ~HttpHarness()
+  {
+    client_->stop();
+    runner_->stop();
+  }
+
+  HttpHarness(const HttpHarness &) = delete;
+  auto operator=(const HttpHarness &) -> HttpHarness & = delete;
+  HttpHarness(HttpHarness &&) = delete;
+  auto operator=(HttpHarness &&) -> HttpHarness & = delete;
+
+  [[nodiscard]] auto skills() const -> const skills::SkillsClient & { return *skills_; }
+
+private:
+  std::unique_ptr<mcp::server::StreamableHttpServerRunner> runner_;
+  std::shared_ptr<mcp::client::Client> client_;
+  std::unique_ptr<skills::SkillsClient> skills_;
+};
+
+/// Makes the server of @p harness serve one hand-made skill: skills/get
+/// answers @p entry and resources/read of its SKILL.md answers @p markdown.
+auto scriptSkill(const Harness &harness, const JsonValue &entry, const std::string &markdown) -> void
+{
+  const std::string uri = entry["uri"].as<std::string>();
+  harness.transport().setOverride(
+    [entry, uri, markdown](const mcp::jsonrpc::Request &request) -> std::optional<mcp::jsonrpc::Response>
+    {
+      if (request.method == "skills/get" && requestedUri(request) == uri)
+      {
+        JsonValue result = JsonValue::parse(R"({"resultType": "complete", "ttlMs": 0, "cacheScope": "private"})");
+        result["skill"] = entry;
+        return mcp::jsonrpc::Response {mcp::jsonrpc::makeSuccessResponse(request.id, std::move(result))};
+      }
+      if (request.method == "resources/read" && requestedUri(request) == uri)
+      {
+        JsonValue result = JsonValue::parse(R"({"resultType": "complete", "ttlMs": 0, "cacheScope": "private", "contents": []})");
+        JsonValue content = JsonValue::object();
+        content["uri"] = uri;
+        content["mimeType"] = "text/markdown";
+        content["text"] = markdown;
+        result["contents"].push_back(std::move(content));
+        return mcp::jsonrpc::Response {mcp::jsonrpc::makeSuccessResponse(request.id, std::move(result))};
+      }
+      return std::nullopt;
+    });
 }
 
 }  // namespace
@@ -759,4 +883,188 @@ TEST_CASE("SKL-13: a skill is never read from another server or inferred from it
   }
   REQUIRE_THROWS_AS(harness.skills().getSkill("skill://fake/SKILL.md"), std::runtime_error);
   REQUIRE(harness.transport().count("resources/read") == 0);
+}
+
+// ---------------------------------------------------------------------------
+// SKL-04 entries on receipt: one bad entry never hides the others
+// ---------------------------------------------------------------------------
+
+TEST_CASE("SKL-04: one invalid entry does not hide the other entries of its page", "[ext][ext_skills][SKL-P-044]")
+{
+  const Harness harness(Mode::kModern, fixtureServer());
+  harness.transport().setMutator(
+    [](const mcp::jsonrpc::Request &request, mcp::jsonrpc::Response &response) -> void
+    {
+      if (request.method != "skills/list")
+      {
+        return;
+      }
+      // [git-workflow, broken, pdf-processing]: `resources` "static" is invalid.
+      JsonValue &entries = successResult(response)["skills"];
+      JsonValue broken = JsonValue::parse(R"({"uri": "skill://broken/SKILL.md", "frontmatter": {"name": "broken", "description": "Invalid"}, "resources": "static"})");
+      JsonValue reordered = JsonValue::array();
+      reordered.push_back(entries[0]);
+      reordered.push_back(std::move(broken));
+      reordered.push_back(entries[1]);
+      entries = std::move(reordered);
+    });
+
+  const skills::SkillListPage page = harness.skills().listSkills();
+  REQUIRE(page.skills.size() == 2);
+  REQUIRE(page.skills[0].entry.uri == kGitUri);
+  REQUIRE(page.skills[1].entry.uri == "skill://pdf-processing/SKILL.md");
+  REQUIRE(page.skills[1].key == skills::SkillKey {"docs-server", "skill://pdf-processing/SKILL.md"});
+  REQUIRE(page.problems.size() == 1);
+  REQUIRE(page.problems[0].index == 1);
+  REQUIRE(page.problems[0].uri == "skill://broken/SKILL.md");
+  REQUIRE_FALSE(page.problems[0].message.empty());
+
+  // The valid entries are usable as they are.
+  const skills::SkillFileContent manifest = harness.skills().readSkillFile(page.skills[1]);
+  REQUIRE(manifest.verified);
+  REQUIRE(manifest.bytes == kPdfSkillMarkdown);
+}
+
+TEST_CASE("SKL-04: invalid and repeated entries are never returned as skills", "[ext][ext_skills][SKL-N-044]")
+{
+  // Within a page: a copy of git-workflow and an entry without resources.
+  const Harness harness(Mode::kModern, fixtureServer());
+  harness.transport().setMutator(
+    [](const mcp::jsonrpc::Request &request, mcp::jsonrpc::Response &response) -> void
+    {
+      if (request.method != "skills/list")
+      {
+        return;
+      }
+      JsonValue &entries = successResult(response)["skills"];
+      entries.push_back(entries[0]);
+      entries.push_back(JsonValue::parse(R"({"uri": "skill://bare/SKILL.md", "frontmatter": {"name": "bare", "description": "No resources"}})"));
+    });
+  const skills::SkillListPage page = harness.skills().listSkills();
+  REQUIRE(page.skills.size() == 1);
+  REQUIRE(page.skills[0].entry.uri == "skill://pdf-processing/SKILL.md");
+  std::vector<std::size_t> indexes;
+  for (const skills::SkillEntryProblem &problem : page.problems)
+  {
+    indexes.push_back(problem.index);
+  }
+  REQUIRE(indexes == std::vector<std::size_t> {0, 2, 3});
+  REQUIRE(page.problems[0].uri == kGitUri);
+  REQUIRE(page.problems[1].uri == kGitUri);
+
+  // Across pages: git-workflow is listed again on the second page.
+  skills::SkillsServerOptions options;
+  options.pageSize = 1;
+  const Harness paged(Mode::kLegacy, fixtureServer(options));
+  paged.transport().setMutator(
+    [](const mcp::jsonrpc::Request &request, mcp::jsonrpc::Response &response) -> void
+    {
+      const bool secondPage = request.params.has_value() && request.params->contains("cursor");
+      if (request.method == "skills/list" && secondPage)
+      {
+        successResult(response)["skills"].push_back(
+          JsonValue::parse(R"({"uri": "skill://git-workflow/SKILL.md", "frontmatter": {"name": "git-workflow", "description": "Copy"}, "resources": "dynamic"})"));
+      }
+    });
+  const skills::SkillListPage all = paged.skills().listAllSkills();
+  REQUIRE(all.skills.size() == 1);
+  REQUIRE(all.skills[0].entry.uri == "skill://pdf-processing/SKILL.md");
+  REQUIRE(all.problems.size() == 2);
+  REQUIRE(all.problems[0].index == 0);
+  REQUIRE(all.problems[1].index == 2);
+  REQUIRE(all.problems[0].uri == kGitUri);
+  REQUIRE(all.problems[1].uri == kGitUri);
+  REQUIRE(paged.transport().count("resources/read") == 0);
+}
+
+// ---------------------------------------------------------------------------
+// SKL-10 over Streamable HTTP: the message limit
+// ---------------------------------------------------------------------------
+
+TEST_CASE("SKL-10: over Streamable HTTP a file whose response exceeds the message limit is never returned", "[ext][ext_skills][SKL-N-103]")
+{
+  // Scaled down: both transports and the catalog allow 4 KiB per message;
+  // the file's base64 response needs a little more.
+  constexpr std::size_t kLimit = 4096;
+  const auto warnings = std::make_shared<SharedWarnings>();
+  skills::SkillCatalog catalog(SharedWarnings::options(warnings, kLimit));
+  catalog.addFiles(largeAssetFiles());
+  // Registration predicted the refusal.
+  REQUIRE(warnings->snapshot() == std::vector<std::string> {"large-asset/assets/blob.bin"});
+
+  const HttpHarness harness(skills::SkillsServer(std::move(catalog)), kLimit);
+  const skills::RemoteSkill skill = harness.skills().getSkill(std::string(kLargeAssetSkillUri)).skill;
+  // Control: the transport carries the small SKILL.md.
+  REQUIRE(harness.skills().readSkillFile(skill).verified);
+
+  mcp::lifecycle::session::RequestOptions options;
+  options.timeout = std::chrono::seconds(10);
+  std::optional<skills::SkillFileContent> returned;
+  std::optional<std::string> transportError;
+  bool verificationFailure = false;
+  try
+  {
+    returned = harness.skills().readSkillFile(skill, "assets/blob.bin", options);
+  }
+  catch (const skills::SkillVerificationError &)
+  {
+    verificationFailure = true;
+  }
+  catch (const std::exception &error)
+  {
+    transportError = error.what();
+  }
+  CAPTURE(transportError.value_or("<none>"));
+  REQUIRE_FALSE(returned.has_value());
+  REQUIRE_FALSE(verificationFailure);
+  REQUIRE(transportError.has_value());
+}
+
+TEST_CASE("SKL-10: over Streamable HTTP a file arrives verified when the message limit carries it", "[ext][ext_skills][SKL-P-101]")
+{
+  constexpr std::size_t kLimit = 64ULL * 1024ULL;
+  const auto warnings = std::make_shared<SharedWarnings>();
+  skills::SkillCatalog catalog(SharedWarnings::options(warnings, kLimit));
+  catalog.addFiles(largeAssetFiles());
+  REQUIRE(warnings->snapshot().empty());
+
+  const HttpHarness harness(skills::SkillsServer(std::move(catalog)), kLimit);
+  const skills::RemoteSkill skill = harness.skills().getSkill(std::string(kLargeAssetSkillUri)).skill;
+  const skills::SkillFileContent file = harness.skills().readSkillFile(skill, "assets/blob.bin");
+  REQUIRE(file.uri == "skill://large-asset/assets/blob.bin");
+  REQUIRE(file.verified);
+  REQUIRE(file.bytes == kLargeAsset);
+}
+
+// ---------------------------------------------------------------------------
+// SKL-11 a peer's SKILL.md in any core-schema YAML
+// ---------------------------------------------------------------------------
+
+TEST_CASE("SKL-11: a SKILL.md written with YAML core-schema tags verifies against its entry", "[ext][ext_skills][SKL-P-112]")
+{
+  const std::string tagged =
+    "---\nname: !!str tagged\ndescription: !!str 12\nversion: !!float 2\ncount: !!int \"7\"\nenabled: !!bool true\nnothing: !!null\nlabels: !!seq [a, !!str 1]\n"
+    "extra: !!map {k: v}\nplain: ! 0x10\ntail: !!str\n---\n\n# Tagged\n";
+  JsonValue entry = JsonValue::object();
+  entry["uri"] = "skill://tagged/SKILL.md";
+  entry["frontmatter"] = JsonValue::parse(
+    R"({"name": "tagged", "description": "12", "version": 2, "count": 7, "enabled": true, "nothing": null, "labels": ["a", "1"], "extra": {"k": "v"}, "plain": "0x10", "tail": ""})");
+  entry["resources"] = JsonValue::array();
+  JsonValue manifest = JsonValue::object();
+  manifest["uri"] = "skill://tagged/SKILL.md";
+  manifest["digest"] = skills::computeSkillDigest(tagged);
+  manifest["size"] = tagged.size();
+  entry["resources"].push_back(std::move(manifest));
+
+  const Harness harness(Mode::kModern, fixtureServer(), "tagged-server");
+  scriptSkill(harness, entry, tagged);
+  const skills::RemoteSkill skill = harness.skill("skill://tagged/SKILL.md");
+  const skills::SkillFileContent file = harness.skills().readSkillFile(skill);
+  REQUIRE(file.verified);
+  REQUIRE(file.bytes == tagged);
+  REQUIRE(file.frontmatter.has_value());
+  REQUIRE(skills::frontmatterDifferences(entry["frontmatter"], *file.frontmatter).empty());
+  REQUIRE((*file.frontmatter)["description"].is_string());
+  REQUIRE((*file.frontmatter)["count"].as<std::int64_t>() == 7);
+  REQUIRE(file.body == std::optional<std::string>("\n# Tagged\n"));
 }

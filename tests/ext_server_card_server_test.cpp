@@ -304,6 +304,140 @@ TEST_CASE("CRD-02: a card carrying credentials or internal addresses is never pu
   CHECK(website->problems().front().rfind("websiteUrl: points at a private or local address", 0) == 0);
 }
 
+TEST_CASE("CRD-02: credential headers with user-supplied variables and public trailing-dot hosts are published", "[ext][ext_server_card][CRD-P-022]")
+{
+  card::Remote remote = publicRemote();
+  remote.url = "https://mcp.example.com./{path}?region={region}";
+  card::Input path;
+  path.defaultValue = "mcp";
+  card::Input region;
+  region.value = "eu";
+  remote.variables = std::map<std::string, card::Input> {{"path", path}, {"region", region}};
+
+  card::KeyValueInput authorization;
+  authorization.name = "Authorization";
+  authorization.value = "Bearer {token}";
+  card::Input token;
+  token.isRequired = true;
+  token.description = "Your API token";
+  authorization.variables = std::map<std::string, card::Input> {{"token", token}};
+  card::KeyValueInput regionHeader;
+  regionHeader.name = "X-Region";
+  regionHeader.value = "{region}";
+  card::KeyValueInput apiKey;
+  apiKey.name = "X-Api-Key";
+  apiKey.value = "{key}";
+  remote.headers = std::vector<card::KeyValueInput> {authorization, regionHeader, apiKey};
+
+  card::Remote templated = publicRemote();
+  templated.url = "{base_url}/mcp?region=eu";
+
+  const card::ServerCard published = card::ServerCardBuilder(identity()).websiteUrl("https://weather.example.com./docs").remote(remote).remote(templated).build();
+  const card::ServerCardPublisher publisher(published);
+  const auto mcpServer = serverWith(identity());
+  const std::vector<mcp_http::HttpRoute> routes = publisher.routes(*mcpServer, "/mcp");
+  REQUIRE(routes.size() == 1);
+  const mcp_http::ServerResponse response = routes.front().handler(request(mcp_http::ServerRequestMethod::kGet, kCardPath));
+  REQUIRE(response.statusCode == 200);
+  const card::ServerCard served = card::ServerCard::parse(response.body);
+  REQUIRE(served.remotes().size() == 2);
+  CHECK(served.remotes()[0].url == "https://mcp.example.com./{path}?region={region}");
+  CHECK(served.remotes()[0].headers->front().value == std::optional<std::string>("Bearer {token}"));
+  CHECK(served.remotes()[1].url == "{base_url}/mcp?region=eu");
+  CHECK(served.websiteUrl() == std::optional<std::string>("https://weather.example.com./docs"));
+}
+
+TEST_CASE("CRD-02: credential header variables, templated URL credentials and trailing-dot internal hosts are never published", "[ext][ext_server_card][CRD-N-022]")
+{
+  const std::string secret = "sk-live-0123456789";
+
+  const auto bearerHeader = [](std::optional<std::map<std::string, card::Input>> variables) -> card::KeyValueInput
+  {
+    card::KeyValueInput authorization;
+    authorization.name = "Authorization";
+    authorization.value = "Bearer {token}";
+    authorization.variables = std::move(variables);
+    return authorization;
+  };
+  const auto literal = [](std::optional<std::string> defaultValue, std::optional<std::string> value) -> card::Input
+  {
+    card::Input input;
+    input.defaultValue = std::move(defaultValue);
+    input.value = std::move(value);
+    return input;
+  };
+
+  struct Leak
+  {
+    std::string label;
+    std::function<void(card::Remote &)> mutate;
+    std::string problem;
+  };
+
+  const std::vector<Leak> leaks = {
+    {"Authorization variable with a default",
+     [&](card::Remote &remote) { remote.headers = std::vector<card::KeyValueInput> {bearerHeader(std::map<std::string, card::Input> {{"token", literal(secret, std::nullopt)}})}; },
+     "remotes[0].headers[0].variables[\"token\"]: a variable of a credential header must not carry a default"},
+    {"Authorization variable with a literal value",
+     [&](card::Remote &remote) { remote.headers = std::vector<card::KeyValueInput> {bearerHeader(std::map<std::string, card::Input> {{"token", literal(std::nullopt, secret)}})}; },
+     "remotes[0].headers[0].variables[\"token\"]: a variable of a credential header must not carry a literal value"},
+    {"remote-level variable of an API key header",
+     [&](card::Remote &remote)
+     {
+       card::KeyValueInput apiKey;
+       apiKey.name = "X-API-Key";
+       apiKey.value = "{key}";
+       remote.headers = std::vector<card::KeyValueInput> {apiKey};
+       remote.variables = std::map<std::string, card::Input> {{"key", literal(secret, std::nullopt)}};
+     },
+     "remotes[0].variables[\"key\"]: a variable of a credential header must not carry a default"},
+    {"variable of a secret header",
+     [&](card::Remote &remote)
+     {
+       card::KeyValueInput tenantKey;
+       tenantKey.name = "X-Tenant-Key";
+       tenantKey.isSecret = true;
+       tenantKey.value = "{k}";
+       tenantKey.variables = std::map<std::string, card::Input> {{"k", literal(std::nullopt, secret)}};
+       remote.headers = std::vector<card::KeyValueInput> {tenantKey};
+     },
+     "remotes[0].headers[0].variables[\"k\"]: a variable of a credential header must not carry a literal value"},
+    {"credential query on a template-led URL",
+     [&](card::Remote &remote) { remote.url = "{base}/mcp?api_key=" + secret; },
+     "remotes[0].url: query parameter \"api_key\" carries a credential"},
+    {"credential query behind a templated port",
+     [&](card::Remote &remote) { remote.url = "https://{tenant}.example.com:{port}/mcp?access_token=" + secret; },
+     "remotes[0].url: query parameter \"access_token\" carries a credential"},
+    {"localhost with a trailing dot", [](card::Remote &remote) { remote.url = "https://localhost./mcp"; }, "remotes[0].url: points at an internal host name"},
+    {".internal host with a trailing dot", [](card::Remote &remote) { remote.url = "https://mcp.corp.internal./mcp"; }, "remotes[0].url: points at an internal host name"},
+    {".local host with a trailing dot", [](card::Remote &remote) { remote.url = "https://printer.local./mcp"; }, "remotes[0].url: points at an internal host name"},
+    {"single-label host with a trailing dot", [](card::Remote &remote) { remote.url = "https://intranet./mcp"; }, "remotes[0].url: points at an internal host name"},
+    {"loopback address with a trailing dot", [](card::Remote &remote) { remote.url = "https://127.0.0.1./mcp"; }, "remotes[0].url: points at a private or local address"},
+  };
+
+  for (const Leak &leak : leaks)
+  {
+    INFO(leak.label);
+    card::Remote remote = publicRemote();
+    leak.mutate(remote);
+    const card::ServerCard leaking = card::ServerCardBuilder(identity()).remote(remote).build();
+
+    std::optional<card::ServerCardPublisher> publisher;
+    const std::optional<card::ServerCardError> error = errorOf([&leaking, &publisher]() -> void { publisher.emplace(leaking); });
+    REQUIRE(error.has_value());
+    CHECK_FALSE(publisher.has_value());
+    CHECK(error->code() == card::ServerCardErrorCode::kDisclosure);
+    REQUIRE_FALSE(error->problems().empty());
+    CHECK(error->problems().front().rfind(leak.problem, 0) == 0);
+    CHECK(std::string(error->what()).find(secret) == std::string::npos);
+  }
+
+  const card::ServerCard internalWebsite = card::ServerCardBuilder(identity()).websiteUrl("http://localhost./docs").build();
+  const std::optional<card::ServerCardError> website = errorOf([&internalWebsite]() -> void { const card::ServerCardPublisher publisher(internalWebsite); });
+  REQUIRE(website.has_value());
+  CHECK(website->problems().front().rfind("websiteUrl: points at an internal host name", 0) == 0);
+}
+
 // ---------------------------------------------------------------------------
 // CRD-03: CORS
 // ---------------------------------------------------------------------------

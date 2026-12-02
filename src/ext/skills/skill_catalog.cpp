@@ -49,6 +49,12 @@ namespace fs = std::filesystem;
 static constexpr std::size_t kHashChunkBytes = 64ULL * 1024ULL;
 static constexpr std::uint64_t kMaxSkillMarkdownBytes = kMaxSkillBytes;
 static constexpr std::string_view kNotFollowed = "symlinks and other special files are not followed; copy the file instead";
+/// Room for what surrounds a result's content in a response: the JSON-RPC
+/// envelope with any integer id, `resultType`, `ttlMs`, `cacheScope` and the
+/// `_meta` serverInfo a 2026-07-28 server adds (about 200 bytes with a short
+/// server name), so estimates err high unless that name runs to hundreds of
+/// bytes.
+static constexpr std::uint64_t kResponseOverheadBytes = 512;
 
 enum class TreeEntryKind : std::uint8_t
 {
@@ -156,6 +162,13 @@ static auto isSafeRelativePath(std::string_view path) -> bool
   return std::all_of(segments.begin(), segments.end(), [](const std::string &segment) -> bool { return !segment.empty() && segment != "." && segment != ".."; });
 }
 
+/// A path a DynamicSkill callback may be given: a safe relative path without
+/// `:`, so it never names a Windows drive (`C:`), a device or a stream.
+static auto isSafeDynamicPath(std::string_view path) -> bool
+{
+  return isSafeRelativePath(path) && path.find(':') == std::string_view::npos;
+}
+
 static auto uriOfPath(std::string_view path) -> std::string
 {
   return detail::skillUriFor(detail::splitPath(path));
@@ -170,6 +183,126 @@ struct HashedFile
 {
   std::uint64_t size = 0;
   std::string digest;
+  /// Length of the JSON string the file is served as (ServedLength).
+  std::uint64_t servedLength = 0;
+};
+
+/// Measures, chunk by chunk, the JSON string value contentFor() serves a
+/// file's bytes as: the text with jsoncons' default escaping when they are
+/// UTF-8, base64 otherwise. UTF-8 is checked with detail::isValidUtf8 on
+/// whole sequences; one cut at a chunk's end is completed by the next chunk.
+class ServedLength
+{
+public:
+  auto update(std::string_view chunk) -> void
+  {
+    size_ += chunk.size();
+    for (const char character : chunk)
+    {
+      escaped_ += escapedLength(static_cast<unsigned char>(character));
+    }
+    if (!utf8_)
+    {
+      return;
+    }
+    if (!pending_.empty())
+    {
+      const std::size_t width = sequenceWidth(pending_.front());
+      const std::size_t missing = std::min(width - pending_.size(), chunk.size());
+      pending_.append(chunk.substr(0, missing));
+      chunk.remove_prefix(missing);
+      if (pending_.size() < width)
+      {
+        return;
+      }
+      utf8_ = detail::isValidUtf8(pending_);
+      pending_.clear();
+    }
+    const std::size_t complete = completeLength(chunk);
+    utf8_ = utf8_ && detail::isValidUtf8(chunk.substr(0, complete));
+    pending_.assign(chunk.substr(complete));
+  }
+
+  [[nodiscard]] auto finish() const -> std::uint64_t
+  {
+    if (utf8_ && pending_.empty())
+    {
+      return escaped_;
+    }
+    return (size_ + kBase64GroupBytes - 1) / kBase64GroupBytes * kBase64GroupChars;
+  }
+
+  [[nodiscard]] static auto of(std::string_view bytes) -> std::uint64_t
+  {
+    ServedLength length;
+    length.update(bytes);
+    return length.finish();
+  }
+
+private:
+  static constexpr std::uint64_t kBase64GroupBytes = 3;
+  static constexpr std::uint64_t kBase64GroupChars = 4;
+  static constexpr unsigned char kFirstPrintable = 0x20U;
+  static constexpr unsigned char kDelete = 0x7FU;
+  static constexpr std::uint64_t kShortEscapeLength = 2;  // `\n`
+  static constexpr std::uint64_t kUnicodeEscapeLength = 6;  // `\u0001`
+  static constexpr std::size_t kMaxSequenceWidth = 4;
+  static constexpr unsigned char kContinuationMask = 0xC0U;
+  static constexpr unsigned char kContinuationTag = 0x80U;
+  static constexpr unsigned char kTwoByteMask = 0xE0U;
+  static constexpr unsigned char kTwoByteTag = 0xC0U;
+  static constexpr unsigned char kThreeByteMask = 0xF0U;
+  static constexpr unsigned char kThreeByteTag = 0xE0U;
+  static constexpr unsigned char kFourByteMask = 0xF8U;
+  static constexpr unsigned char kFourByteTag = 0xF0U;
+
+  /// Bytes @p byte takes inside a JSON string as jsoncons writes it.
+  static auto escapedLength(unsigned char byte) -> std::uint64_t
+  {
+    if (byte == '"' || byte == '\\' || byte == '\b' || byte == '\f' || byte == '\n' || byte == '\r' || byte == '\t')
+    {
+      return kShortEscapeLength;
+    }
+    return byte < kFirstPrintable || byte == kDelete ? kUnicodeEscapeLength : 1;
+  }
+
+  /// The length of the UTF-8 sequence @p lead starts; 1 for any other byte.
+  static auto sequenceWidth(char lead) -> std::size_t
+  {
+    const auto byte = static_cast<unsigned char>(lead);
+    if ((byte & kTwoByteMask) == kTwoByteTag)
+    {
+      return 2;
+    }
+    if ((byte & kThreeByteMask) == kThreeByteTag)
+    {
+      return 3;
+    }
+    if ((byte & kFourByteMask) == kFourByteTag)
+    {
+      return kMaxSequenceWidth;
+    }
+    return 1;
+  }
+
+  /// The length of @p chunk without a sequence cut at its end.
+  static auto completeLength(std::string_view chunk) -> std::size_t
+  {
+    for (std::size_t back = 1; back < kMaxSequenceWidth && back <= chunk.size(); ++back)
+    {
+      const char last = chunk[chunk.size() - back];
+      if ((static_cast<unsigned char>(last) & kContinuationMask) != kContinuationTag)
+      {
+        return sequenceWidth(last) > back ? chunk.size() - back : chunk.size();
+      }
+    }
+    return chunk.size();
+  }
+
+  std::uint64_t size_ = 0;
+  std::uint64_t escaped_ = 0;
+  bool utf8_ = true;
+  std::string pending_;
 };
 
 using Sha256Bytes = std::array<unsigned char, SHA256_DIGEST_LENGTH>;
@@ -206,6 +339,7 @@ static auto hashDiskFile(const fs::path &path) -> HashedFile
   }
 
   HashedFile hashed;
+  ServedLength served;
   std::vector<char> buffer(kHashChunkBytes);
   while (stream)
   {
@@ -218,6 +352,7 @@ static auto hashDiskFile(const fs::path &path) -> HashedFile
         throw std::runtime_error("SHA-256 digest computation failed");
       }
       hashed.size += static_cast<std::uint64_t>(count);
+      served.update(std::string_view(buffer.data(), static_cast<std::size_t>(count)));
     }
   }
   if (stream.bad())
@@ -232,6 +367,7 @@ static auto hashDiskFile(const fs::path &path) -> HashedFile
     throw std::runtime_error("SHA-256 digest computation failed");
   }
   hashed.digest = hexDigest(digest);
+  hashed.servedLength = served.finish();
   return hashed;
 }
 
@@ -278,7 +414,7 @@ static auto hashEntry(const TreeEntry &entry) -> HashedFile
 {
   if (entry.bytes)
   {
-    return HashedFile {static_cast<std::uint64_t>(entry.bytes->size()), computeSkillDigest(*entry.bytes)};
+    return HashedFile {static_cast<std::uint64_t>(entry.bytes->size()), computeSkillDigest(*entry.bytes), ServedLength::of(*entry.bytes)};
   }
   if (!entry.diskPath.has_value())
   {
@@ -531,7 +667,7 @@ private:
     try
     {
       const std::string bytes = entryBytes(*manifest, kMaxSkillMarkdownBytes);
-      hashes_.emplace(manifest->path, HashedFile {static_cast<std::uint64_t>(bytes.size()), computeSkillDigest(bytes)});
+      hashes_.emplace(manifest->path, HashedFile {static_cast<std::uint64_t>(bytes.size()), computeSkillDigest(bytes), ServedLength::of(bytes)});
       return SkillMarkdown::parse(bytes).frontmatter;
     }
     catch (const FrontmatterError &error)
@@ -559,11 +695,36 @@ private:
     }
 
     const std::string uri = uriOfPath(entry.path);
+    std::string mimeType = detail::mimeTypeFor(basenameOf(entry.path));
+    // A file of a nested skill is in two skills' manifests: report it once.
+    if (measured_.insert(entry.path).second)
+    {
+      // `{"uri": ..., "mimeType": ..., "text": ...}`: a URI and a MIME type need no JSON escaping.
+      reportOversized(entry.path, "resources/read", kResponseOverheadBytes + uri.size() + mimeType.size() + file.servedLength);
+    }
     skill.resources.push_back(SkillResource {uri, file.digest, file.size});
     totalBytes += file.size;
-    part_.files.emplace(uri,
-                        CatalogFile {uri, std::string(basenameOf(entry.path)), detail::mimeTypeFor(basenameOf(entry.path)), file.size, file.digest, entry.diskPath, entry.bytes});
+    part_.files.emplace(uri, CatalogFile {uri, std::string(basenameOf(entry.path)), std::move(mimeType), file.size, file.digest, entry.diskPath, entry.bytes});
     return true;
+  }
+
+  /// Reports a @p method response for @p path of about @p bytes that the
+  /// configured message limit would refuse.
+  auto reportOversized(const std::string &path, std::string_view method, std::uint64_t bytes) const -> void
+  {
+    const std::size_t limit = catalog_.options.maxMessageSizeBytes;
+    if (bytes <= static_cast<std::uint64_t>(limit))
+    {
+      return;
+    }
+    std::string message = "its ";
+    message += method;
+    message += " response needs about ";
+    message += std::to_string(bytes);
+    message += " bytes, above the message limit of ";
+    message += std::to_string(limit);
+    message += " bytes (SkillCatalogOptions::maxMessageSizeBytes): a peer whose transport keeps that limit cannot receive it";
+    catalog_.warn(SkillWarning {path, std::move(message)});
   }
 
   auto buildSkill(const std::string &directory) -> void
@@ -609,6 +770,9 @@ private:
       message += problem;
       problems_.push_back(std::move(message));
     }
+    std::string entryJson;
+    skill.toJson().dump(entryJson);
+    reportOversized(directory, "skills/get", kResponseOverheadBytes + entryJson.size());
     if (skill.resources.size() > catalog_.options.warnFileCount || totalBytes > catalog_.options.warnTotalBytes)
     {
       std::string message = std::to_string(skill.resources.size());
@@ -666,6 +830,7 @@ private:
   std::vector<std::string> &problems_;  // NOLINT(cppcoreguidelines-avoid-const-or-ref-data-members)
   std::set<std::string> skillDirectories_;
   std::map<std::string, HashedFile> hashes_;
+  std::set<std::string> measured_;
   CatalogPart part_;
 };
 
@@ -845,6 +1010,11 @@ auto SkillCatalog::skills() const -> std::vector<Skill>
   return entries;
 }
 
+auto SkillCatalog::options() const noexcept -> const SkillCatalogOptions &
+{
+  return impl_->options;
+}
+
 auto SkillCatalog::findSkill(std::string_view uri) const -> std::optional<Skill>
 {
   const auto match = impl_->skills.find(std::string(uri));
@@ -938,7 +1108,13 @@ auto SkillCatalog::readFile(std::string_view uri) const -> std::optional<server:
     {
       continue;
     }
+    // The decoded request path reaches user code: the static-path rule, plus
+    // no `:`, before any callback runs (`C:%5Cx` decodes to `C:\x`).
     const std::string relative = relativePathBelow(entry.rootUri, uri);
+    if (!isSafeDynamicPath(relative))
+    {
+      return std::nullopt;
+    }
     std::optional<std::string> bytes = entry.source.readFile(relative);
     if (!bytes.has_value())
     {
@@ -952,6 +1128,10 @@ auto SkillCatalog::readFile(std::string_view uri) const -> std::optional<server:
 static auto dynamicChildren(const DynamicEntry &entry, std::string_view uri) -> std::optional<std::vector<SkillDirectoryEntry>>
 {
   const std::string relative = uri == entry.rootUri ? std::string() : relativePathBelow(entry.rootUri, uri);
+  if (!relative.empty() && !isSafeDynamicPath(relative))
+  {
+    return std::nullopt;
+  }
   const std::optional<std::vector<std::string>> names = entry.source.listDirectory(relative);
   if (!names.has_value())
   {
@@ -963,7 +1143,7 @@ static auto dynamicChildren(const DynamicEntry &entry, std::string_view uri) -> 
   {
     const bool directory = !listed.empty() && listed.back() == '/';
     const std::string name = directory ? listed.substr(0, listed.size() - 1) : listed;
-    if (!isSafeRelativePath(name) || name.find('/') != std::string::npos)
+    if (!isSafeDynamicPath(name) || name.find('/') != std::string::npos)
     {
       continue;
     }

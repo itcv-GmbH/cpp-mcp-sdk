@@ -298,3 +298,37 @@ TEST_CASE("SKL-11: every differing frontmatter field is reported", "[ext][ext_sk
   REQUIRE(reports("metadata.k"));
   REQUIRE(reports("added"));
 }
+
+TEST_CASE("SKL-11: a peer's SKILL.md is refused for tags outside the core schema and values their tag rejects", "[ext][ext_skills][SKL-N-112]")
+{
+  const std::vector<std::string> refused = {
+    "name: a\ndescription: !custom value\n",
+    "name: a\ndescription: !!binary aGk=\n",
+    "name: a\ndescription: !!int abc\n",
+    "name: a\ndescription: !!int 1.5\n",
+    "name: a\ndescription: !!float abc\n",
+    "name: a\ndescription: !!float .inf\n",
+    "name: a\ndescription: !!bool yes\n",
+    "name: a\ndescription: !!null value\n",
+    "name: a\ndescription: !!map [a]\n",
+    "name: a\ndescription: !!seq {k: v}\n",
+    "name: a\ndescription: !!str [a]\n",
+    "name: a\ndescription: x\n!!int 1: number key\n",
+    "name: a\ndescription: &anchor text\nother: *anchor\n",
+    "name: a\ndescription: x\nlast: !custom\n",
+    "name: a\ndescription: !!str \"never closed\n",
+  };
+  for (const std::string &yaml : refused)
+  {
+    CAPTURE(yaml);
+    REQUIRE_THROWS_AS(skills::SkillMarkdown::parseRemote(markdownWith(yaml)), skills::FrontmatterError);
+  }
+
+  // Registration stays strict: no tag is accepted there, including one on
+  // an empty value that ends the frontmatter.
+  for (const std::string &yaml : {std::string("name: a\ndescription: !!str 12\n"), std::string("name: a\ndescription: x\nlast: !!str\n")})
+  {
+    CAPTURE(yaml);
+    REQUIRE_THROWS_AS(parseYaml(yaml), skills::FrontmatterError);
+  }
+}

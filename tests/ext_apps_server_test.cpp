@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <fstream>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -27,6 +28,9 @@
 #include <mcp/server/all.hpp>
 #include <mcp/server/simple_server.hpp>
 #include <mcp/server/stdio_runner.hpp>
+#include <mcp/util/all.hpp>
+
+#include "ext_tasks_test_support.hpp"
 
 namespace
 {
@@ -328,6 +332,53 @@ auto makeWeatherServer(bool enableApps = true) -> std::shared_ptr<mcp::server::S
   return server;
 }
 
+/// A UI resource served through core Server::registerResource, the route for
+/// HTML generated on each read (no Apps helper involved).
+auto registerCoreWidget(mcp::server::Server &server, std::string_view uri = kWidgetUri) -> void
+{
+  mcp::server::ResourceDefinition definition;
+  definition.uri = std::string(uri);
+  definition.name = "generated_dashboard";
+  definition.mimeType = std::string(apps::kMimeType);
+  server.registerResource(std::move(definition),
+                          [](const mcp::server::ResourceReadContext &context) -> std::vector<mcp::server::ResourceContent>
+                          { return {mcp::server::ResourceContent::text(context.uri, std::string(kWidgetHtml), std::string(apps::kMimeType))}; });
+}
+
+/// An Apps server that also enables the tasks extension (2026-07-28).
+auto makeAppsTaskServer(const std::shared_ptr<tsk_test::ObservedTaskStore> &store) -> std::shared_ptr<mcp::server::Server>
+{
+  mcp::server::ServerConfiguration configuration;
+  configuration.capabilities = serverCapabilities(true);
+  configuration.capabilities.setExtension(std::string(mcp::util::kTasksExtensionId));
+  configuration.taskStore = store;
+  return mcp::server::Server::create(std::move(configuration));
+}
+
+/// Apps tool handler that answers with runAsTask; the work returns @p result.
+auto taskHandler(mcp::server::CallToolResult result) -> mcp::server::ToolHandler
+{
+  return [result](const mcp::server::ToolCallContext & /*context*/) -> mcp::server::CallToolResult
+  { return mcp::server::CallToolResult::runAsTask([result](mcp::server::ToolTaskContext & /*task*/) -> mcp::server::CallToolResult { return result; }); };
+}
+
+/// tools/call from an Apps host; @p declareTasks lets the server answer with a task.
+auto callAppsTool(mcp::server::Server &server, std::int64_t id, const std::string &tool, bool declareTasks) -> JsonValue
+{
+  return resultOf(tsk_test::callTool(server, id, tool, JsonValue::object(), declareTasks, std::nullopt, appsCapabilities()));
+}
+
+/// The tool result a finished task holds, as `tasks/get` returns it.
+auto finishedTaskResult(mcp::server::Server &server, tsk_test::ObservedTaskStore &store, const JsonValue &created) -> JsonValue
+{
+  REQUIRE(created["resultType"].as<std::string>() == "task");
+  const std::string taskId = created["taskId"].as<std::string>();
+  REQUIRE(store.awaitTerminal(taskId).task.status == mcp::util::TaskStatus::kCompleted);
+  const JsonValue task = resultOf(tsk_test::taskRequest(server, 990, "tasks/get", taskId));
+  REQUIRE(task.contains("result"));
+  return task["result"];
+}
+
 /// Records clientSupportsApps() for every probe tool call.
 struct SupportLog
 {
@@ -581,7 +632,7 @@ TEST_CASE("APP-03: a linked tool lists _meta.ui.resourceUri and visibility, and 
   apps::ToolUiLink both = widgetLink();
   both.visibility = std::vector<std::string> {"model", "app"};
   mcp::server::ToolDefinition direct = weatherTool("direct");
-  apps::linkTool(direct, both);
+  apps::linkTool(*server, direct, both);
   REQUIRE(direct.metadata.has_value());
   CHECK(direct.metadata->at("ui") == parseJson(R"({"resourceUri": "ui://weather/dashboard", "visibility": ["model", "app"]})"));
 
@@ -651,7 +702,7 @@ TEST_CASE("APP-03: the flat key is off by default and invalid links are refused"
     INFO(refusal.label);
     mcp::server::ToolDefinition definition = weatherTool("refused");
     definition.metadata = refusal.existingMeta;
-    CHECK_THROWS_AS(apps::linkTool(definition, refusal.link), std::invalid_argument);
+    CHECK_THROWS_AS(apps::linkTool(*server, definition, refusal.link), std::invalid_argument);
     CHECK(definition.metadata == refusal.existingMeta);
     mcp::server::ToolDefinition registered = weatherTool("refused");
     registered.metadata = refusal.existingMeta;
@@ -761,16 +812,41 @@ TEST_CASE("APP-04: hand-written links that are not ui:// or unreadable also stop
     {"nested wins over a readable flat key", JsonValue::parse(R"({"ui": {"resourceUri": "ui://weather/missing"}, "ui/resourceUri": "ui://weather/dashboard"})")},
   };
 
-  for (const Case &testCase : cases)
+  // Every Server-taking Apps helper installs the check by itself. The
+  // readable resource comes from core registerResource, so no other helper
+  // installs it on the way.
+  struct Installer
   {
-    INFO(testCase.label);
-    auto server = makeServer();
-    apps::registerUiResource(*server, widgetResource());
-    mcp::server::ToolDefinition tool = weatherTool("hand_linked");
-    tool.metadata = testCase.meta;
-    server->registerTool(tool, fallbackHandler());
-    CHECK_THROWS_AS(server->start(), std::runtime_error);
-    CHECK_THROWS_AS(apps::validateToolUiLinks(*server), std::runtime_error);
+    std::string label;
+    std::function<void(mcp::server::Server &)> install;
+  };
+  const std::vector<Installer> installers = {
+    {"enableApps(Server&)", [](mcp::server::Server &server) -> void { apps::enableApps(server); }},
+    {"requireReadableUiLinks", [](mcp::server::Server &server) -> void { apps::requireReadableUiLinks(server); }},
+    {"registerUiResource", [](mcp::server::Server &server) -> void { apps::registerUiResource(server, widgetResource("ui://weather/other")); }},
+    {"linkTool",
+     [](mcp::server::Server &server) -> void
+     {
+       mcp::server::ToolDefinition unregistered = weatherTool("unregistered");
+       apps::linkTool(server, unregistered, widgetLink());
+     }},
+    {"registerAppTool", [](mcp::server::Server &server) -> void { apps::registerAppTool(server, weatherTool("valid_app_tool"), widgetLink(), fallbackHandler()); }},
+  };
+
+  for (const Installer &installer : installers)
+  {
+    for (const Case &testCase : cases)
+    {
+      INFO(installer.label << ": " << testCase.label);
+      auto server = makeServer();
+      registerCoreWidget(*server);
+      installer.install(*server);
+      mcp::server::ToolDefinition tool = weatherTool("hand_linked");
+      tool.metadata = testCase.meta;
+      server->registerTool(tool, fallbackHandler());
+      CHECK_THROWS_WITH(server->start(), Catch::Matchers::ContainsSubstring("hand_linked"));
+      CHECK_THROWS_AS(apps::validateToolUiLinks(*server), std::runtime_error);
+    }
   }
 
   // SimpleServer: enableApps installs the same check on every built server.
@@ -785,6 +861,96 @@ TEST_CASE("APP-04: hand-written links that are not ui:// or unreadable also stop
     });
   auto built = simple.build();
   CHECK_THROWS_AS(built->start(), std::runtime_error);
+}
+
+TEST_CASE("APP-04: linkTool with core registerTool passes the start check when a core resource serves the link", "[ext][ext_apps][APP-P-042]")
+{
+  // Plain Server: enableApps(capabilities), linkTool, core registerTool and
+  // core registerResource, no other Apps helper.
+  auto server = makeServer();
+  mcp::server::ToolDefinition tool = weatherTool("core_linked");
+  apps::linkTool(*server, tool, widgetLink());
+  server->registerTool(tool, fallbackHandler());
+  registerCoreWidget(*server);
+
+  server->start();
+
+  const JsonValue listed = resultOf(modern(*server, 2, "tools/list", JsonValue::object()));
+  REQUIRE(listed["tools"].size() == 1);
+  CHECK(listed["tools"][0]["_meta"]["ui"] == parseJson(R"({"resourceUri": "ui://weather/dashboard"})"));
+  const JsonValue read = resultOf(modern(*server, 3, "resources/read", uriParams(kWidgetUri)));
+  REQUIRE(read["contents"].size() == 1);
+  CHECK(read["contents"][0]["text"].as<std::string>() == kWidgetHtml);
+  server->stop();
+}
+
+TEST_CASE("APP-04: linkTool with core registerTool stops the start when no resource serves the link", "[ext][ext_apps][APP-N-042]")
+{
+  bool registrationAccepted = false;
+  mcp::server::StdioServerRunner runner(
+    [&registrationAccepted]() -> std::shared_ptr<mcp::server::Server>
+    {
+      // Plain Server: enableApps(capabilities), linkTool, core registerTool and
+      // core registerResource (for another URI), no other Apps helper.
+      auto server = makeServer();
+      registerCoreWidget(*server);
+      mcp::server::ToolDefinition tool = weatherTool("core_dangling");
+      apps::linkTool(*server, tool, widgetLink("ui://weather/missing"));
+      server->registerTool(tool, fallbackHandler());
+      registrationAccepted = true;
+      return server;
+    });
+
+  std::istringstream input(stdioLine(makeModernRequest(7, "tools/list", JsonValue::object(), JsonValue::object())));
+  std::ostringstream output;
+  std::ostringstream errors;
+  REQUIRE_THROWS_WITH(runner.run(input, output, errors), Catch::Matchers::ContainsSubstring("core_dangling") && Catch::Matchers::ContainsSubstring("ui://weather/missing"));
+  CHECK(registrationAccepted);
+  CHECK(output.str().empty());
+}
+
+TEST_CASE("APP-04: a flat key that differs from the nested key passes the start check when both are readable", "[ext][ext_apps][APP-P-043]")
+{
+  auto server = makeServer();
+  apps::registerUiResource(*server, widgetResource());
+  apps::registerUiResource(*server, widgetResource("ui://weather/legacy"));
+  mcp::server::ToolDefinition tool = weatherTool("two_keys");
+  tool.metadata = parseJson(R"({"ui": {"resourceUri": "ui://weather/dashboard"}, "ui/resourceUri": "ui://weather/legacy"})");
+  server->registerTool(tool, fallbackHandler());
+
+  server->start();
+
+  const JsonValue listed = resultOf(modern(*server, 2, "tools/list", JsonValue::object()));
+  REQUIRE(listed["tools"].size() == 1);
+  CHECK(listed["tools"][0]["_meta"] == *tool.metadata);
+  server->stop();
+}
+
+TEST_CASE("APP-04: a flat ui/resourceUri that differs from a readable nested key is checked too", "[ext][ext_apps][APP-N-043]")
+{
+  struct Case
+  {
+    std::string label;
+    JsonValue flat;
+  };
+  const std::vector<Case> cases = {
+    {"flat unreadable", JsonValue("ui://weather/missing")},
+    {"flat https", JsonValue("https://evil.example/app")},
+    {"flat not a string", JsonValue(42)},
+  };
+
+  for (const Case &testCase : cases)
+  {
+    INFO(testCase.label);
+    auto server = makeServer();
+    apps::registerUiResource(*server, widgetResource());
+    mcp::server::ToolDefinition tool = weatherTool("stale_flat");
+    tool.metadata = parseJson(R"({"ui": {"resourceUri": "ui://weather/dashboard"}})");
+    (*tool.metadata)[apps::kDeprecatedResourceUriMetaKey] = testCase.flat;
+    server->registerTool(tool, fallbackHandler());
+    CHECK_THROWS_WITH(server->start(), Catch::Matchers::ContainsSubstring("stale_flat") && Catch::Matchers::ContainsSubstring("ui/resourceUri"));
+    CHECK_THROWS_AS(apps::validateToolUiLinks(*server), std::runtime_error);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -914,6 +1080,48 @@ TEST_CASE("APP-06: an empty content result never reaches the client and no clien
   CHECK(weather->at("_meta").at("ui") == parseJson(R"({"resourceUri": "ui://weather/dashboard"})"));
 }
 
+TEST_CASE("APP-06: an Apps tool that answers with runAsTask returns the work's content as a task result and inline", "[ext][ext_apps][APP-P-061]")
+{
+  const auto store = std::make_shared<tsk_test::ObservedTaskStore>();
+  auto server = makeAppsTaskServer(store);
+  apps::registerUiResource(*server, widgetResource());
+  apps::registerAppTool(*server, weatherTool("forecast"), widgetLink(), taskHandler(mcp::server::CallToolResult::text(kFallbackText)));
+
+  // Task path: the request declares the tasks extension.
+  const JsonValue taskResult = finishedTaskResult(*server, *store, callAppsTool(*server, 1, "forecast", true));
+  REQUIRE(taskResult["content"].size() == 1);
+  CHECK(taskResult["content"][0]["text"].as<std::string>() == kFallbackText);
+  CHECK_FALSE(taskResult.contains("isError"));
+  REQUIRE(store->createdTaskIds().size() == 1);
+
+  // Inline path: no task may be created, so the work runs inside tools/call.
+  const JsonValue inlineResult = callAppsTool(*server, 2, "forecast", false);
+  CHECK(inlineResult["resultType"].as<std::string>() == "complete");
+  REQUIRE(inlineResult["content"].size() == 1);
+  CHECK(inlineResult["content"][0]["text"].as<std::string>() == kFallbackText);
+  CHECK_FALSE(inlineResult.contains("isError"));
+  CHECK(store->createdTaskIds().size() == 1);
+}
+
+TEST_CASE("APP-06: runAsTask work that returns no content never delivers empty content, on the task or inline", "[ext][ext_apps][APP-N-061]")
+{
+  const auto store = std::make_shared<tsk_test::ObservedTaskStore>();
+  auto server = makeAppsTaskServer(store);
+  apps::registerUiResource(*server, widgetResource());
+  apps::registerAppTool(*server, weatherTool("empty_task"), widgetLink(), taskHandler(mcp::server::CallToolResult {}));
+
+  // The task is created and completes with an error result that names the rule.
+  const JsonValue taskResult = finishedTaskResult(*server, *store, callAppsTool(*server, 1, "empty_task", true));
+  const JsonValue inlineResult = callAppsTool(*server, 2, "empty_task", false);
+  for (const JsonValue *result : {&taskResult, &inlineResult})
+  {
+    REQUIRE(result->at("content").size() == 1);
+    CHECK(result->at("isError").as<bool>());
+    CHECK_THAT(result->at("content")[0]["text"].as<std::string>(), Catch::Matchers::ContainsSubstring("returned no content"));
+  }
+  CHECK(store->createdTaskIds().size() == 1);
+}
+
 // ---------------------------------------------------------------------------
 // APP-07: advertisement
 // ---------------------------------------------------------------------------
@@ -940,6 +1148,9 @@ TEST_CASE("APP-07: a server that did not enable Apps advertises nothing for it",
   // Using the helpers alone does not advertise the extension.
   auto server = makeWeatherServer(false);
   CHECK_FALSE(apps::appsEnabled(*server));
+  CHECK_FALSE(advertisedUi(discoverCapabilities(*server)).has_value());
+  // enableApps(Server&) cannot advertise after creation: it refuses instead.
+  CHECK_THROWS_AS(apps::enableApps(*server), std::invalid_argument);
   CHECK_FALSE(advertisedUi(discoverCapabilities(*server)).has_value());
 
   auto legacyServer = makeWeatherServer(false);

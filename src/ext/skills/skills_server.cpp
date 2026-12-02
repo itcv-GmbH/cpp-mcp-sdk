@@ -9,6 +9,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "mcp/ext/skills/skills_server.hpp"
@@ -24,12 +25,16 @@
 #include "mcp/ext/skills/skill_resource.hpp"
 #include "mcp/ext/skills/skills_server_options.hpp"
 #include "mcp/jsonrpc/error_factories.hpp"
+#include "mcp/jsonrpc/message.hpp"
+#include "mcp/jsonrpc/message_functions.hpp"
 #include "mcp/jsonrpc/response_factories.hpp"
+#include "mcp/lifecycle/session/implementation.hpp"
 #include "mcp/lifecycle/session/resources_capability.hpp"
 #include "mcp/lifecycle/session/server_capabilities.hpp"
 #include "mcp/sdk/errors.hpp"
 #include "mcp/sdk/version.hpp"
 #include "mcp/server/cache_control.hpp"
+#include "mcp/server/detail/helpers.hpp"
 #include "mcp/server/resource_content.hpp"
 #include "mcp/server/resource_definition.hpp"
 #include "mcp/server/resource_read_context.hpp"
@@ -121,19 +126,44 @@ static auto requiredUri(const ParsedParams &parsed) -> std::optional<std::string
   return parsed.params["uri"].as<std::string>();
 }
 
-struct PageWindow
+/// The server state a handler needs beyond its catalog.
+struct HandlerScope
 {
-  std::size_t begin = 0;
-  std::size_t end = 0;
+  SkillsServerOptions options;
+  /// Added to 2026-07-28 results by the server (`_meta`), so counted in pages.
+  std::optional<lifecycle::session::Implementation> serverInfo;
+};
+
+/// The bytes of the response carrying @p result as the server sends it.
+static auto responseSize(const HandlerScope &scope, const jsonrpc::RequestContext &context, const jsonrpc::RequestId &requestId, const jsonrpc::JsonValue &result) -> std::size_t
+{
+  jsonrpc::Response response = success(requestId, result);
+  if (isModern(context))
+  {
+    server::detail::decorateModernResponse(response, scope.serverInfo);
+  }
+  return std::visit([](const auto &typed) -> std::size_t { return jsonrpc::serializeMessage(jsonrpc::Message {typed}).size(); }, response);
+}
+
+struct Page
+{
+  jsonrpc::JsonValue items = jsonrpc::JsonValue::array();
   std::optional<std::string> nextCursor;
 };
 
 /// One page of URI-sorted items after @p cursor: whole items only, so a
-/// skill's manifest is never split. std::nullopt for a cursor not issued here.
-template<typename Item, typename KeyOf>
-static auto paginate(const std::vector<Item> &items, const std::optional<std::string> &cursor, std::size_t pageSize, KeyOf keyOf) -> std::optional<PageWindow>
+/// skill's manifest is never split, at most pageSize of them, and no more
+/// than keep the response within @p budget bytes (the message limit less
+/// the rest of the response); never fewer than one. std::nullopt for a
+/// cursor not issued here.
+template<typename Item, typename KeyOf, typename JsonOf>
+static auto paginate(const std::vector<Item> &items, const std::optional<std::string> &cursor, std::size_t pageSize, std::size_t budget, KeyOf keyOf, JsonOf jsonOf)
+  -> std::optional<Page>
 {
-  PageWindow window;
+  // `,"nextCursor":""` around the cursor itself.
+  static constexpr std::size_t kCursorFieldBytes = 16;
+
+  std::size_t begin = 0;
   if (cursor.has_value())
   {
     const std::optional<std::string> after = detail::decodeCursor(*cursor);
@@ -142,20 +172,48 @@ static auto paginate(const std::vector<Item> &items, const std::optional<std::st
       return std::nullopt;
     }
     const auto first = std::find_if(items.begin(), items.end(), [&after, &keyOf](const Item &item) -> bool { return keyOf(item) > *after; });
-    window.begin = static_cast<std::size_t>(std::distance(items.begin(), first));
+    begin = static_cast<std::size_t>(std::distance(items.begin(), first));
   }
 
-  window.end = std::min(items.size(), window.begin + pageSize);
-  if (window.end < items.size() && window.end > window.begin)
+  Page page;
+  std::size_t used = 0;
+  std::size_t end = begin;
+  for (; end < items.size() && end - begin < pageSize; ++end)
   {
-    window.nextCursor = detail::encodeCursor(keyOf(items[window.end - 1]));
+    jsonrpc::JsonValue item = jsonOf(items[end]);
+    std::string serialized;
+    item.dump(serialized);
+    // The item, its separator, and the cursor needed if the page ends here.
+    const std::size_t cursorBytes = end + 1 < items.size() ? kCursorFieldBytes + detail::encodeCursor(keyOf(items[end])).size() : 0;
+    if (end > begin && used + serialized.size() + 1 + cursorBytes > budget)
+    {
+      break;
+    }
+    used += serialized.size() + 1;
+    page.items.push_back(std::move(item));
   }
-  return window;
+  if (end < items.size() && end > begin)
+  {
+    page.nextCursor = detail::encodeCursor(keyOf(items[end - 1]));
+  }
+  return page;
 }
 
-static auto handleList(const SkillCatalog &catalog, const SkillsServerOptions &options, const jsonrpc::RequestContext &context, const jsonrpc::Request &request)
-  -> jsonrpc::Response
+/// What the message limit leaves for the items of @p emptyResult's page.
+static auto pageBudget(const SkillCatalog &catalog,
+                       const HandlerScope &scope,
+                       const jsonrpc::RequestContext &context,
+                       const jsonrpc::Request &request,
+                       const jsonrpc::JsonValue &emptyResult) -> std::size_t
 {
+  const std::size_t limit = catalog.options().maxMessageSizeBytes;
+  const std::size_t envelope = responseSize(scope, context, request.id, emptyResult);
+  return limit > envelope ? limit - envelope : 0;
+}
+
+static auto handleList(const SkillCatalog &catalog, const HandlerScope &scope, const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response
+{
+  const SkillsServerOptions &options = scope.options;
   const ParsedParams parsed = parseParams(request, kSkillsListMethod);
   if (parsed.error.has_value())
   {
@@ -169,25 +227,27 @@ static auto handleList(const SkillCatalog &catalog, const SkillsServerOptions &o
                               [&options](const Skill &skill) -> bool
                               { return std::find(options.unlistedSkills.begin(), options.unlistedSkills.end(), skill.uri) != options.unlistedSkills.end(); }),
                skills.end());
-  const std::optional<PageWindow> window = paginate(skills, parsed.cursor, options.pageSize, [](const Skill &skill) -> const std::string & { return skill.uri; });
-  if (!window.has_value())
+
+  jsonrpc::JsonValue result = jsonrpc::JsonValue::object();
+  result["skills"] = jsonrpc::JsonValue::array();
+  applyCacheFields(result, context, options.cacheControl);
+  std::optional<Page> page = paginate(
+    skills,
+    parsed.cursor,
+    options.pageSize,
+    pageBudget(catalog, scope, context, request, result),
+    [](const Skill &skill) -> const std::string & { return skill.uri; },
+    [](const Skill &skill) -> jsonrpc::JsonValue { return skill.toJson(); });
+  if (!page.has_value())
   {
     return invalidParams(request.id, "Invalid cursor");
   }
 
-  jsonrpc::JsonValue entries = jsonrpc::JsonValue::array();
-  for (std::size_t index = window->begin; index < window->end; ++index)
+  result["skills"] = std::move(page->items);
+  if (page->nextCursor.has_value())
   {
-    entries.push_back(skills[index].toJson());
+    result["nextCursor"] = *page->nextCursor;
   }
-
-  jsonrpc::JsonValue result = jsonrpc::JsonValue::object();
-  result["skills"] = std::move(entries);
-  if (window->nextCursor.has_value())
-  {
-    result["nextCursor"] = *window->nextCursor;
-  }
-  applyCacheFields(result, context, options.cacheControl);
   return success(request.id, std::move(result));
 }
 
@@ -217,7 +277,7 @@ static auto handleGet(const SkillCatalog &catalog, const SkillsServerOptions &op
   return success(request.id, std::move(result));
 }
 
-static auto handleDirectoryRead(const SkillCatalog &catalog, const SkillsServerOptions &options, const jsonrpc::RequestContext &context, const jsonrpc::Request &request)
+static auto handleDirectoryRead(const SkillCatalog &catalog, const HandlerScope &scope, const jsonrpc::RequestContext &context, const jsonrpc::Request &request)
   -> jsonrpc::Response
 {
   const ParsedParams parsed = parseParams(request, kResourcesDirectoryReadMethod);
@@ -237,25 +297,26 @@ static auto handleDirectoryRead(const SkillCatalog &catalog, const SkillsServerO
     return invalidParams(request.id, *uri + " is not a directory resource");
   }
 
-  const std::optional<PageWindow> window = paginate(*children, parsed.cursor, options.pageSize, [](const SkillDirectoryEntry &entry) -> const std::string & { return entry.uri; });
-  if (!window.has_value())
+  jsonrpc::JsonValue result = jsonrpc::JsonValue::object();
+  result["resources"] = jsonrpc::JsonValue::array();
+  applyCacheFields(result, context, scope.options.cacheControl);
+  std::optional<Page> page = paginate(
+    *children,
+    parsed.cursor,
+    scope.options.pageSize,
+    pageBudget(catalog, scope, context, request, result),
+    [](const SkillDirectoryEntry &entry) -> const std::string & { return entry.uri; },
+    [](const SkillDirectoryEntry &entry) -> jsonrpc::JsonValue { return entry.toJson(); });
+  if (!page.has_value())
   {
     return invalidParams(request.id, "Invalid cursor");
   }
 
-  jsonrpc::JsonValue resources = jsonrpc::JsonValue::array();
-  for (std::size_t index = window->begin; index < window->end; ++index)
+  result["resources"] = std::move(page->items);
+  if (page->nextCursor.has_value())
   {
-    resources.push_back((*children)[index].toJson());
+    result["nextCursor"] = *page->nextCursor;
   }
-
-  jsonrpc::JsonValue result = jsonrpc::JsonValue::object();
-  result["resources"] = std::move(resources);
-  if (window->nextCursor.has_value())
-  {
-    result["nextCursor"] = *window->nextCursor;
-  }
-  applyCacheFields(result, context, options.cacheControl);
   return success(request.id, std::move(result));
 }
 
@@ -370,20 +431,20 @@ auto SkillsServer::serveOn(server::Server &server) const -> void
   }
 
   const std::shared_ptr<const SkillCatalog> catalog = catalog_;
-  const SkillsServerOptions options = options_;
+  const auto scope = std::make_shared<const HandlerScope>(HandlerScope {options_, server.configuration().serverInfo});
   server.registerRequestHandler(std::string(kSkillsListMethod),
-                                [catalog, options](const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> ResponseFuture
-                                { return ready(handleList(*catalog, options, context, request)); });
+                                [catalog, scope](const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> ResponseFuture
+                                { return ready(handleList(*catalog, *scope, context, request)); });
   server.registerRequestHandler(std::string(kSkillsGetMethod),
-                                [catalog, options](const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> ResponseFuture
-                                { return ready(handleGet(*catalog, options, context, request)); });
+                                [catalog, scope](const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> ResponseFuture
+                                { return ready(handleGet(*catalog, scope->options, context, request)); });
   // Without directoryRead the method stays unknown (-32601), as the base
   // protocol answers any unknown method.
   if (options_.directoryRead)
   {
     server.registerRequestHandler(std::string(kResourcesDirectoryReadMethod),
-                                  [catalog, options](const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> ResponseFuture
-                                  { return ready(handleDirectoryRead(*catalog, options, context, request)); });
+                                  [catalog, scope](const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> ResponseFuture
+                                  { return ready(handleDirectoryRead(*catalog, *scope, context, request)); });
   }
 }
 

@@ -184,7 +184,8 @@ auto linkedWeatherTool() -> mcp::server::ToolDefinition
 {
   mcp::server::ToolDefinition tool = weatherTool("show_weather");
   tool.metadata = vendorMeta();
-  apps::linkTool(tool, weatherLink());
+  const auto scratch = mcp::server::Server::create();
+  apps::linkTool(*scratch, tool, weatherLink());
   return tool;
 }
 

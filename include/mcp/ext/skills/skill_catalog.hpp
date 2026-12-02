@@ -26,7 +26,8 @@ namespace mcp::ext::skills
  * directory (nested skills' files included) is in its manifest with the
  * SHA-256 digest and size of the exact bytes served. Names starting with `.`
  * are skipped. A skill above 512 files or 16 MiB is registered and reported
- * through SkillCatalogOptions::onWarning.
+ * through SkillCatalogOptions::onWarning, as is every file or skill entry
+ * whose response would exceed SkillCatalogOptions::maxMessageSizeBytes.
  *
  * Every add is all or nothing and throws std::invalid_argument naming each
  * problem: malformed or missing frontmatter, a `name` that breaks the Agent
@@ -36,7 +37,9 @@ namespace mcp::ext::skills
  * Disk-backed files are hashed at registration and re-checked on every read;
  * a file that changed since is not served.
  *
- * Not thread-safe while being built; a SkillsServer holds it read-only.
+ * Not thread-safe while being built; a SkillsServer holds it read-only and
+ * reads it from concurrent request threads, so the SkillCatalogOptions and
+ * DynamicSkill callbacks must be thread-safe.
  */
 class MCP_SDK_EXPORT SkillCatalog
 {
@@ -61,6 +64,8 @@ public:
 
   /// Every entry, sorted by URI.
   [[nodiscard]] auto skills() const -> std::vector<Skill>;
+
+  [[nodiscard]] auto options() const noexcept -> const SkillCatalogOptions &;
 
   /// The entry whose SKILL.md URI is @p uri.
   [[nodiscard]] auto findSkill(std::string_view uri) const -> std::optional<Skill>;
