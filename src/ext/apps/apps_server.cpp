@@ -155,6 +155,9 @@ static auto requireReadableUiLink(const server::Server &server, const std::strin
 auto enableApps(lifecycle::session::ServerCapabilities &capabilities) -> void
 {
   capabilities.setExtension(std::string(kExtensionId), jsoncons::json::object());
+  // APP-04 for every server that advertises Apps, also one that writes
+  // _meta.ui itself and registers its tools with core registerTool only.
+  server::Server::setExtensionStartValidator(std::string(kStartValidatorName), &validateToolUiLinks);
 }
 
 auto enableApps(server::SimpleServer &server) -> void

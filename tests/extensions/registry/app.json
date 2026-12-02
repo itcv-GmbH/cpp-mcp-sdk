@@ -302,6 +302,26 @@
       "lane": "L1",
       "test": "mcp_sdk_test_ext_apps_client",
       "case": "APP-11: the typed _meta.ui parse reads known fields and ignores unknown keys"
+    },
+    {
+      "id": "APP-N-044",
+      "polarity": "negative",
+      "rows": [
+        "APP-04"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_apps_server",
+      "case": "APP-04: a server that advertises Apps and writes _meta.ui by hand with core registerTool only does not start with a dangling link"
+    },
+    {
+      "id": "APP-P-044",
+      "polarity": "positive",
+      "rows": [
+        "APP-04"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_apps_server",
+      "case": "APP-04: a hand-written readable link with core registerTool only starts, and a server without Apps keeps core behaviour"
     }
   ]
 }

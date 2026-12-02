@@ -18,10 +18,15 @@ namespace mcp::ext::apps
  * (in `server/discover` and in the `initialize` result). Apps stays off
  * unless a server opts in.
  *
- * The APP-04 start check is installed by every helper below that takes the
- * Server (enableApps(Server&), registerUiResource, linkTool,
- * registerAppTool). A server that writes `_meta.ui` itself and uses none of
- * them must call enableApps(Server&) or requireReadableUiLinks().
+ * APP-04: also registers the start-time link check (validateToolUiLinks)
+ * for the extension (Server::setExtensionStartValidator), so every server
+ * that advertises Apps checks its links when it starts, also one that writes
+ * `_meta.ui` itself and uses only core registerTool. Every helper below
+ * that takes the Server installs the check on that server too. Unchecked
+ * are only servers that use none of those helpers and either do not
+ * advertise Apps or name it in capabilities written by hand while no
+ * enableApps() call ran in the process (call enableApps(Server&) or
+ * requireReadableUiLinks() there).
  */
 MCP_SDK_EXPORT auto enableApps(lifecycle::session::ServerCapabilities &capabilities) -> void;
 
@@ -32,7 +37,8 @@ MCP_SDK_EXPORT auto enableApps(server::SimpleServer &server) -> void;
 /**
  * @brief APP-04 for a Server created with capabilities that
  * enableApps(ServerCapabilities&) prepared: installs the start-time link
- * check (requireReadableUiLinks).
+ * check (requireReadableUiLinks) on @p server itself, also when its
+ * capabilities name Apps without enableApps().
  *
  * A Server's capabilities are fixed when it is created, so this advertises
  * nothing itself.

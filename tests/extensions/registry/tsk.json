@@ -810,6 +810,36 @@
       "lane": "L1",
       "test": "mcp_sdk_test_ext_tasks_wire",
       "case": "2026-07-28: a request refused by schema validation is answered with its own id"
+    },
+    {
+      "id": "TSK-P-183",
+      "polarity": "positive",
+      "rows": [
+        "TSK-18"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_live_stream",
+      "case": "A live stream takes a maximum-size message even when maxSseBufferedBytes is smaller"
+    },
+    {
+      "id": "TSK-P-184",
+      "polarity": "positive",
+      "rows": [
+        "TSK-18"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_live_stream",
+      "case": "maxSseBufferedMessages = 0 sets no event limit on a live stream and its byte limit still holds"
+    },
+    {
+      "id": "TSK-N-187",
+      "polarity": "negative",
+      "rows": [
+        "TSK-18"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_live_stream",
+      "case": "Notifications a request emits while it is handled are capped by maxSseBufferedBytes"
     }
   ]
 }

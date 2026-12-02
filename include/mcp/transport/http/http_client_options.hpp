@@ -27,13 +27,16 @@ struct HttpClientOptions
   /// sent.
   std::shared_ptr<auth::AccessTokenProvider> accessTokenProvider;
   /// Deadline for opening a connection: the TCP connect and, for https, the TLS handshake
-  /// (name resolution is bounded by the system resolver). Zero disables it.
+  /// (name resolution is bounded by the system resolver). Zero disables it, and so does a
+  /// value too large for the clock.
   std::chrono::milliseconds connectTimeout = kDefaultHttpClientConnectTimeout;
   /// Deadline for one whole exchange of HttpClientRuntime::execute: connecting, sending the
-  /// request and reading a response that is read whole. A response handed over as a live
-  /// stream (ServerRequest::streamResponse) is bounded only while connecting. Zero, the
+  /// request and reading a response that is read whole, also when a streamed request
+  /// (ServerRequest::streamResponse) gets a plain response. A response handed over as a live
+  /// stream is bounded until its header arrives, not while the stream is read. Zero, the
   /// default, waits as long as the server takes, which MCP requests need (a long tool call,
-  /// a GET listen stream); short exchanges such as token and metadata requests set it.
+  /// a GET listen stream); short exchanges such as token and metadata requests set it. A
+  /// value too large for the clock means no deadline.
   std::chrono::milliseconds requestTimeout {0};
   /// Largest response body read whole, in bytes: a longer body, or a longer announced
   /// Content-Length, fails the request while it is read. Zero keeps the transport default

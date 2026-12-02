@@ -115,6 +115,12 @@ public:
   /// is the cancellation. Returns the number cancelled.
   auto cancelOwned(const jsonrpc::RequestId &requestId, const std::optional<std::string> &owner) -> std::size_t;
 
+  /// Transport abort of one per-request stream (Streamable HTTP: its reader
+  /// went away, which is the cancellation): cancels every subscription
+  /// opened on @p stream (SubscriptionScope::stream) without any message.
+  /// Returns whether one was registered.
+  auto cancelStream(std::string_view stream) -> bool;
+
   /// Server-initiated graceful teardown of one subscription. Unknown ids are
   /// ignored (returns false).
   auto close(const jsonrpc::RequestId &requestId, std::optional<std::string_view> stream = std::nullopt) -> bool;

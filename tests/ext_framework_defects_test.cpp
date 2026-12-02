@@ -778,6 +778,137 @@ TEST_CASE("Subscriptions: two stateless callers hold subscriptions/listen with t
 }
 
 // ---------------------------------------------------------------------------
+// Subscription cancellation on Streamable HTTP: closing the listen stream
+// ---------------------------------------------------------------------------
+
+namespace
+{
+
+/// The stateless server a runner built, captured from its factory.
+struct CapturedServer
+{
+  std::mutex mutex;
+  std::shared_ptr<mcp::server::Server> server;
+
+  [[nodiscard]] auto get() -> std::shared_ptr<mcp::server::Server>
+  {
+    const std::scoped_lock lock(mutex);
+    return server;
+  }
+};
+
+/// Servers that honor `toolsListChanged` subscriptions; the last one built is captured.
+auto listChangedFactory(const std::shared_ptr<CapturedServer> &captured) -> mcp::server::ServerFactory
+{
+  return [captured]() -> std::shared_ptr<mcp::server::Server>
+  {
+    mcp::lifecycle::session::ToolsCapability tools;
+    tools.listChanged = true;
+    mcp::server::ServerConfiguration configuration;
+    configuration.capabilities = mcp::lifecycle::session::ServerCapabilities(std::nullopt, std::nullopt, std::nullopt, std::nullopt, tools, std::nullopt, std::nullopt);
+    auto server = mcp::server::Server::create(std::move(configuration));
+    const std::scoped_lock lock(captured->mutex);
+    captured->server = server;
+    return server;
+  };
+}
+
+/// Polls @p condition until it holds or a bounded wait passes.
+auto eventually(const std::function<bool()> &condition) -> bool
+{
+  const auto deadline = std::chrono::steady_clock::now() + kGateTimeout;
+  while (!condition())
+  {
+    if (std::chrono::steady_clock::now() >= deadline)
+    {
+      return false;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  return true;
+}
+
+}  // namespace
+
+TEST_CASE("Subscriptions: ClientSubscription::cancel() over Streamable HTTP closes the stream and the server ends the subscription", "[ext][ext_framework][F1-P-008]")
+{
+  const auto captured = std::make_shared<CapturedServer>();
+  mcp::server::StreamableHttpServerRunner runner(listChangedFactory(captured), makeRunnerOptions());
+  runner.start();
+
+  auto client = mcp::client::Client::create();
+  client->setProtocolMode(mcp::client::ClientProtocolMode::kStateless);
+  mcp_http::HttpClientOptions options;
+  options.endpointUrl = "http://127.0.0.1:" + std::to_string(runner.localPort()) + "/mcp";
+  client->connectHttp(options);
+  client->start();
+
+  mcp::server::SubscriptionFilter filter;
+  filter.toolsListChanged = true;
+  mcp::lifecycle::session::RequestOptions listenOptions;
+  listenOptions.timeout = std::chrono::milliseconds(5000);
+  // More rounds than the client has async workers (4): a listen whose stream
+  // stayed open after cancel() would keep its worker, and a later listen
+  // could not start.
+  for (int round = 0; round < 5; ++round)
+  {
+    INFO("round " << round);
+    const std::shared_ptr<mcp::client::ClientSubscription> subscription =
+      client->listen(filter, [](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Notification &) -> void {}, listenOptions);
+    REQUIRE(subscription->isActive());
+    const std::shared_ptr<mcp::server::Server> server = captured->get();
+    REQUIRE(server != nullptr);
+    REQUIRE(server->subscriptionRegistry()->activeCount() == 1);
+
+    subscription->cancel();
+    REQUIRE_FALSE(subscription->isActive());
+    REQUIRE(eventually([&server, &runner]() -> bool { return server->subscriptionRegistry()->activeCount() == 0 && runner.streamCount() == 0; }));
+    // Ended by cancel(), not by a failure.
+    REQUIRE_FALSE(subscription->error().has_value());
+  }
+
+  client->stop();
+  runner.stop();
+}
+
+TEST_CASE("Subscriptions: a peer that drops its listen connections leaves no stream or subscription behind", "[ext][ext_framework][F1-N-008]")
+{
+  const auto captured = std::make_shared<CapturedServer>();
+  mcp::server::StreamableHttpServerRunner runner(listChangedFactory(captured), makeRunnerOptions());
+  runner.start();
+
+  mcp::jsonrpc::Request listen = makeModernRequest(1, "subscriptions/listen");
+  (*listen.params)["notifications"] = JsonValue::object();
+  (*listen.params)["notifications"]["toolsListChanged"] = true;
+  const std::string body = mcp::jsonrpc::serializeMessage(mcp::jsonrpc::Message {listen});
+  const auto acknowledged = [](const std::vector<mcp::jsonrpc::Message> &messages) -> bool { return countNotifications(messages, "notifications/subscriptions/acknowledged") > 0; };
+
+  for (int round = 0; round < 3; ++round)
+  {
+    INFO("round " << round);
+    const mcp_http::HttpClientRuntime client = makeHttpClient(runner.localPort());
+    mcp_http::ServerRequest request = makeHttpRequest(body, "subscriptions/listen");
+    request.streamResponse = true;
+    const mcp_http::ServerResponse stream = client.execute(request);
+    REQUIRE(stream.statusCode == 200);
+    REQUIRE(stream.sse.has_value());
+    REQUIRE(stream.sse->live != nullptr);
+    std::string bytes = stream.body;
+    REQUIRE(countNotifications(readLiveUntil(*stream.sse->live, bytes, acknowledged), "notifications/subscriptions/acknowledged") == 1);
+
+    // The peer goes away without a word: no notifications/cancelled, no delivery.
+    stream.sse->live->close();
+    const std::shared_ptr<mcp::server::Server> server = captured->get();
+    REQUIRE(server != nullptr);
+    REQUIRE(eventually([&server, &runner]() -> bool { return server->subscriptionRegistry()->activeCount() == 0 && runner.streamCount() == 0; }));
+  }
+
+  // Nothing is left to deliver to.
+  REQUIRE(captured->get()->subscriptionRegistry()->notifyToolsListChanged() == 0);
+  runner.stop();
+}
+
+// ---------------------------------------------------------------------------
 // D4: client result validation and extension fields (refuted)
 // ---------------------------------------------------------------------------
 

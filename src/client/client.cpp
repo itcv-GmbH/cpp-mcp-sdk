@@ -4197,9 +4197,21 @@ auto Client::dispatchSubscriptionListen(jsonrpc::JsonValue params, lifecycle::se
 
 auto Client::cancelSubscription(const jsonrpc::RequestId &subscriptionId) -> void
 {
-  // The wire-correct cancellation on both transports (2026-07-28 patterns):
-  // the server closes the listen stream, which resolves the graceful-close
-  // future returned by dispatchSubscriptionListen.
+  // 2026-07-28 "Transport-Specific Cancellation": on Streamable HTTP closing
+  // the listen request's response stream is the cancellation; stdio sends
+  // notifications/cancelled, after which the server closes the stream.
+  // Either way the dispatch worker's graceful-close future resolves.
+  std::shared_ptr<transport::Transport> transport;
+  {
+    const std::scoped_lock lock(mutex_);
+    transport = transport_;
+  }
+
+  if (transport && transport->closeRequestStream(subscriptionId))
+  {
+    return;
+  }
+
   jsonrpc::Notification cancelNotification = util::cancellation::makeCancelledNotification(subscriptionId, "Subscription cancelled");
   sendNotification(std::string(util::cancellation::kCancelledNotificationMethod), std::move(cancelNotification.params));
 }
@@ -4290,9 +4302,9 @@ auto Client::listen(const server::SubscriptionFilter &filter, jsonrpc::Notificat
     {
       return;
     }
-    // Reap the demux entry immediately; cancelSubscription tells the server
-    // to close the stream (resolving the graceful-close future, which
-    // cancelling code no longer waits on).
+    // Reap the demux entry immediately; cancelSubscription ends the stream
+    // (resolving the graceful-close future, which cancelling code no longer
+    // waits on).
     client->unregisterSubscriptionHandler(idKey);
     client->cancelSubscription(id);
   };
@@ -4335,7 +4347,11 @@ auto Client::listen(const server::SubscriptionFilter &filter, jsonrpc::Notificat
       {
         {
           const std::scoped_lock lock(subscription->stateMutex_);
-          subscription->error_ = failure;
+          // A stream that cancel() ended did not fail.
+          if (!subscription->closed_.load())
+          {
+            subscription->error_ = failure;
+          }
         }
         subscription->closed_.store(true);
       }

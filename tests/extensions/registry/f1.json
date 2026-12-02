@@ -583,6 +583,66 @@
       "lane": "L1",
       "test": "mcp_sdk_test_ext_framework_client",
       "case": "F1-02: a withdrawn declaration stays absent across setInitializeConfiguration"
+    },
+    {
+      "id": "F1-P-008",
+      "polarity": "positive",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_framework_defects",
+      "case": "Subscriptions: ClientSubscription::cancel() over Streamable HTTP closes the stream and the server ends the subscription"
+    },
+    {
+      "id": "F1-N-008",
+      "polarity": "negative",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_framework_defects",
+      "case": "Subscriptions: a peer that drops its listen connections leaves no stream or subscription behind"
+    },
+    {
+      "id": "F1-N-009",
+      "polarity": "negative",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_live_stream",
+      "case": "A streamed request gives up at requestTimeout when its reply stalls before or inside a plain JSON body"
+    },
+    {
+      "id": "F1-P-009",
+      "polarity": "positive",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_live_stream",
+      "case": "Timeouts too large for the clock mean no deadline instead of one already passed"
+    },
+    {
+      "id": "F1-P-102",
+      "polarity": "positive",
+      "rows": [
+        "APP-04"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_framework_server",
+      "case": "Start validators: an extension's start validator runs for every server that advertises the extension"
+    },
+    {
+      "id": "F1-N-102",
+      "polarity": "negative",
+      "rows": [
+        "APP-04"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_framework_server",
+      "case": "Start validators: an extension's refusing validator stops only servers that advertise the extension"
     }
   ]
 }

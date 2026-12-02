@@ -509,7 +509,8 @@ TEST_CASE("Client subscriptions/listen delivers, demuxes, and cancels over HTTP"
 {
   // Fake modern server: serves server/discover (probe), returns a complete
   // listen response stream (ack + tools/list_changed + graceful-close final
-  // response) in one POST, and records inbound notifications/cancelled.
+  // response) in one POST, and records any inbound notifications/cancelled
+  // (Streamable HTTP cancels by closing the stream, so none must arrive).
   mcp::transport::http::StreamableHttpServer fakeServer;
   std::mutex serverMutex;
   std::optional<jsoncons::json> receivedCancelledParams;
@@ -651,25 +652,15 @@ TEST_CASE("Client subscriptions/listen delivers, demuxes, and cancels over HTTP"
     }
   }
 
-  // HTTP cancel: notifications/cancelled referencing the listen id reaches
-  // the server (the stream-close signal for real transports; the wire
-  // message is the transport-agnostic cancellation per spec).
+  // HTTP cancel: on Streamable HTTP closing the listen request's response
+  // stream is the cancellation (cancellation.md "Transport-Specific
+  // Cancellation": "No notifications/cancelled message is required or
+  // expected"), so the client sends none.
   client->cancelSubscription(listenId);
-  bool cancelled = false;
-  for (int attempt = 0; attempt < 100 && !cancelled; ++attempt)
-  {
-    std::this_thread::sleep_for(std::chrono::milliseconds {10});
-    const std::scoped_lock lock(serverMutex);
-    cancelled = receivedCancelledParams.has_value();
-  }
-  REQUIRE(cancelled);
+  std::this_thread::sleep_for(std::chrono::milliseconds {100});
   {
     const std::scoped_lock lock(serverMutex);
-    REQUIRE(receivedCancelledParams.has_value());
-    if (receivedCancelledParams.has_value())
-    {
-      REQUIRE((*receivedCancelledParams)["requestId"].as<std::int64_t>() == std::get<std::int64_t>(listenId));
-    }
+    REQUIRE_FALSE(receivedCancelledParams.has_value());
   }
 
   // The handle closes once the stream ends (graceful close here).

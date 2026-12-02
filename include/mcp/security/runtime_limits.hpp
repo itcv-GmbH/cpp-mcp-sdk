@@ -24,12 +24,16 @@ struct RuntimeLimits
   std::size_t maxConcurrentInFlightRequests = kDefaultMaxConcurrentInFlightRequests;
   std::size_t maxConnections = kDefaultMaxConnections;
   std::chrono::milliseconds maxSseStreamDuration {kDefaultMaxSseStreamDurationMilliseconds};
+  /// Events one SSE stream keeps (unread, or for `Last-Event-ID` replay on legacy streams).
+  /// Zero keeps none on legacy streams and sets no event limit on stateless ones, where
+  /// `maxSseBufferedBytes` still applies.
   std::size_t maxSseBufferedMessages = kDefaultMaxSseBufferedMessages;
-  /// Bytes one live SSE stream may hold for a reader that does not keep up.
-  /// The server closes a live response stream (`subscriptions/listen`) whose
-  /// buffer would grow past it or past `maxSseBufferedMessages` events; a
-  /// client stops reading a streamed response while it holds this much
-  /// unread, so TCP flow control slows the server down.
+  /// Bytes one stateless SSE stream may hold for a reader that does not keep up, never less
+  /// than one message of `maxMessageSizeBytes`. The server closes a live response stream
+  /// (`subscriptions/listen`) whose buffer would grow past it or past
+  /// `maxSseBufferedMessages` events, and refuses notifications a request emits while it
+  /// is handled beyond these limits; a client stops reading a streamed response while it
+  /// holds this much unread, so TCP flow control slows the server down.
   std::size_t maxSseBufferedBytes = kDefaultMaxSseBufferedBytes;
   std::uint32_t maxRetryAttempts = kDefaultMaxRetryAttempts;
   std::uint32_t maxRetryDelayMilliseconds = kDefaultMaxRetryDelayMilliseconds;

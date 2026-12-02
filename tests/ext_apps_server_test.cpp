@@ -953,6 +953,72 @@ TEST_CASE("APP-04: a flat ui/resourceUri that differs from a readable nested key
   }
 }
 
+TEST_CASE("APP-04: a server that advertises Apps and writes _meta.ui by hand with core registerTool only does not start with a dangling link", "[ext][ext_apps][APP-N-044]")
+{
+  // enableApps(capabilities) is the only Apps call: the tools and the
+  // readable resource go through core registerTool and registerResource.
+  const std::vector<JsonValue> dangling = {
+    JsonValue::parse(R"({"ui": {"resourceUri": "ui://weather/missing"}})"),
+    JsonValue::parse(R"({"ui/resourceUri": "ui://weather/missing"})"),
+    JsonValue::parse(R"({"ui": {"resourceUri": "https://evil.example/app"}})"),
+  };
+
+  for (const JsonValue &meta : dangling)
+  {
+    INFO(serialize(meta));
+    auto server = makeServer();
+    registerCoreWidget(*server);
+    mcp::server::ToolDefinition tool = weatherTool("hand_linked");
+    tool.metadata = meta;
+    server->registerTool(tool, fallbackHandler());
+    CHECK_THROWS_WITH(server->validateStart(), Catch::Matchers::ContainsSubstring("hand_linked"));
+    CHECK_THROWS_WITH(server->start(), Catch::Matchers::ContainsSubstring("hand_linked"));
+  }
+
+  // A runner never serves such a server.
+  mcp::server::StdioServerRunner runner(
+    []() -> std::shared_ptr<mcp::server::Server>
+    {
+      auto server = makeServer();
+      registerCoreWidget(*server);
+      mcp::server::ToolDefinition tool = weatherTool("hand_dangling");
+      tool.metadata = JsonValue::parse(R"({"ui": {"resourceUri": "ui://weather/missing"}})");
+      server->registerTool(tool, fallbackHandler());
+      return server;
+    });
+  std::istringstream input(stdioLine(makeModernRequest(7, "tools/list", JsonValue::object(), JsonValue::object())));
+  std::ostringstream output;
+  std::ostringstream errors;
+  REQUIRE_THROWS_WITH(runner.run(input, output, errors), Catch::Matchers::ContainsSubstring("hand_dangling") && Catch::Matchers::ContainsSubstring("ui://weather/missing"));
+  CHECK(output.str().empty());
+}
+
+TEST_CASE("APP-04: a hand-written readable link with core registerTool only starts, and a server without Apps keeps core behaviour", "[ext][ext_apps][APP-P-044]")
+{
+  auto server = makeServer();
+  mcp::server::ToolDefinition tool = weatherTool("hand_linked");
+  tool.metadata = parseJson(R"({"ui": {"resourceUri": "ui://weather/dashboard"}})");
+  server->registerTool(tool, fallbackHandler());
+  registerCoreWidget(*server);
+
+  server->start();
+  const JsonValue listed = resultOf(modern(*server, 2, "tools/list", JsonValue::object()));
+  REQUIRE(listed["tools"].size() == 1);
+  CHECK(listed["tools"][0]["_meta"]["ui"] == parseJson(R"({"resourceUri": "ui://weather/dashboard"})"));
+  server->stop();
+
+  // Apps off: core registerTool keeps whatever _meta it is given.
+  auto plain = makeServer(/*enableApps=*/false);
+  mcp::server::ToolDefinition opaque = weatherTool("opaque_meta");
+  opaque.metadata = parseJson(R"({"ui": {"resourceUri": "ui://weather/missing"}})");
+  plain->registerTool(opaque, fallbackHandler());
+  plain->start();
+  const JsonValue plainListed = resultOf(modern(*plain, 3, "tools/list", JsonValue::object()));
+  REQUIRE(plainListed["tools"].size() == 1);
+  CHECK(plainListed["tools"][0]["name"].as<std::string>() == "opaque_meta");
+  plain->stop();
+}
+
 // ---------------------------------------------------------------------------
 // APP-05: clientSupportsApps
 // ---------------------------------------------------------------------------

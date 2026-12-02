@@ -387,6 +387,11 @@ auto SubscriptionRegistry::cancelOwned(const jsonrpc::RequestId &requestId, cons
     });
 }
 
+auto SubscriptionRegistry::cancelStream(std::string_view stream) -> bool
+{
+  return cancelMatching([stream](const Key &key, const Entry &) -> bool { return !stream.empty() && key.first == stream; }) > 0;
+}
+
 auto SubscriptionRegistry::close(const jsonrpc::RequestId &requestId, std::optional<std::string_view> stream) -> bool
 {
   std::vector<std::pair<std::shared_ptr<SubscriptionSink>, Completion>> closing;

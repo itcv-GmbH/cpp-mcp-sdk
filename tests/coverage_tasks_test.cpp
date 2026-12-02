@@ -1259,7 +1259,8 @@ TEST_CASE("updateTaskStatus clears stale input state on non-input statuses", "[c
   // Re-entering input_required works with keys new to the task; a key is
   // never reused within a task (TSK-13).
   JsonValue fresh = JsonValue::object();
-  for (const auto &entry : makeInputRequests().object_range())
+  const JsonValue issued = makeInputRequests();
+  for (const auto &entry : issued.object_range())
   {
     fresh[std::string(entry.key()) + "-2"] = entry.value();
   }

@@ -21,6 +21,7 @@
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 #include <mcp/ext/all.hpp>
 #include <mcp/jsonrpc/all.hpp>
 #include <mcp/lifecycle/session/client_capabilities.hpp>
@@ -949,4 +950,94 @@ TEST_CASE("Resources: unregistering an unlisted resource sends no list_changed",
   server->registerResource(shown, readHandler);
   REQUIRE(server->unregisterResource("test://shown"));
   REQUIRE(sink->count("notifications/resources/list_changed") == 2);
+}
+
+// ---------------------------------------------------------------------------
+// Extension start validators (Server::setExtensionStartValidator)
+// ---------------------------------------------------------------------------
+
+namespace
+{
+
+constexpr std::string_view kCheckedExtensionId = "com.example/start-checked";
+
+/// A server whose capabilities advertise @p extensionId, or no extension.
+auto serverAdvertising(std::optional<std::string_view> extensionId) -> std::shared_ptr<mcp::server::Server>
+{
+  mcp::server::ServerConfiguration configuration;
+  if (extensionId.has_value())
+  {
+    configuration.capabilities.setExtension(std::string(*extensionId));
+  }
+  return mcp::server::Server::create(std::move(configuration));
+}
+
+/// Installs the process-wide validator of kCheckedExtensionId for one scope.
+class ExtensionValidatorScope
+{
+public:
+  explicit ExtensionValidatorScope(mcp::server::Server::StartValidator validator)
+  {
+    mcp::server::Server::setExtensionStartValidator(std::string(kCheckedExtensionId), std::move(validator));
+  }
+
+  ~ExtensionValidatorScope() { mcp::server::Server::setExtensionStartValidator(std::string(kCheckedExtensionId), nullptr); }
+
+  ExtensionValidatorScope(const ExtensionValidatorScope &) = delete;
+  ExtensionValidatorScope(ExtensionValidatorScope &&) = delete;
+  auto operator=(const ExtensionValidatorScope &) -> ExtensionValidatorScope & = delete;
+  auto operator=(ExtensionValidatorScope &&) -> ExtensionValidatorScope & = delete;
+};
+
+}  // namespace
+
+TEST_CASE("Start validators: an extension's start validator runs for every server that advertises the extension", "[ext][ext_framework][F1-P-102]")
+{
+  const auto checked = std::make_shared<std::vector<const mcp::server::Server *>>();
+  const ExtensionValidatorScope scope([checked](const mcp::server::Server &server) -> void { checked->push_back(&server); });
+
+  // Installed once, before or after the servers exist.
+  auto first = serverAdvertising(kCheckedExtensionId);
+  auto second = serverAdvertising(kCheckedExtensionId);
+  first->validateStart();
+  second->start();
+  REQUIRE(*checked == std::vector<const mcp::server::Server *> {first.get(), second.get()});
+  second->stop();
+
+  // A validator the server installed under the extension id runs instead.
+  auto own = serverAdvertising(kCheckedExtensionId);
+  const auto ownRuns = std::make_shared<int>(0);
+  own->setStartValidator(std::string(kCheckedExtensionId), [ownRuns](const mcp::server::Server &) -> void { ++*ownRuns; });
+  own->validateStart();
+  REQUIRE(*ownRuns == 1);
+  REQUIRE(checked->size() == 2);
+}
+
+TEST_CASE("Start validators: an extension's refusing validator stops only servers that advertise the extension", "[ext][ext_framework][F1-N-102]")
+{
+  const auto runs = std::make_shared<std::atomic<int>>(0);
+  const ExtensionValidatorScope scope(
+    [runs](const mcp::server::Server &) -> void
+    {
+      ++*runs;
+      throw std::runtime_error("start-checked refused");
+    });
+
+  // Not advertised: never run, and the servers start.
+  auto plain = serverAdvertising(std::nullopt);
+  auto other = serverAdvertising(kOtherExtensionId);
+  plain->validateStart();
+  other->start();
+  other->stop();
+  REQUIRE(runs->load() == 0);
+
+  // Advertised: the start is refused.
+  auto advertising = serverAdvertising(kCheckedExtensionId);
+  REQUIRE_THROWS_WITH(advertising->start(), "start-checked refused");
+  REQUIRE(runs->load() == 1);
+
+  // Removed: it no longer runs.
+  mcp::server::Server::setExtensionStartValidator(std::string(kCheckedExtensionId), nullptr);
+  advertising->validateStart();
+  REQUIRE(runs->load() == 1);
 }

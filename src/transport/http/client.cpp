@@ -1122,50 +1122,43 @@ struct StreamableHttpClient::Impl
     return result;
   }
 
-  /// Keeps a live response stream registered while send() reads it, so
-  /// closeLiveStreams() can end it, and closes it once send() is done with it.
+  /// One send() call's entry among the live response streams that
+  /// closeLiveStreams() and closeRequestStream() end. It is registered before
+  /// the request is issued, so a close that comes first still ends the
+  /// stream the response opens.
+  struct LiveStreamEntry
+  {
+    std::uint64_t key = 0;
+    std::optional<jsonrpc::RequestId> requestId;
+    std::shared_ptr<SseStreamSource> source;
+    bool closeRequested = false;
+  };
+
+  /// Keeps a send() call's entry registered while send() reads its live
+  /// response stream, and closes that stream once send() is done with it.
   class LiveStreamLease
   {
   public:
-    /// A stream whose request was issued before the latest closeLiveStreams()
-    /// call is closed right away.
-    LiveStreamLease(Impl &impl, std::shared_ptr<SseStreamSource> source, std::uint64_t epochAtIssue)
+    LiveStreamLease(Impl &impl, std::optional<jsonrpc::RequestId> requestId)
       : impl_(&impl)
-      , source_(std::move(source))
+      , key_(impl.registerLiveStream(std::move(requestId)))
     {
-      if (!source_)
-      {
-        return;
-      }
-
-      bool closedMeanwhile = false;
-      {
-        const std::scoped_lock lock(impl_->liveStreamsMutex);
-        impl_->liveStreams.push_back(source_);
-        closedMeanwhile = impl_->liveStreamsEpoch != epochAtIssue;
-      }
-
-      if (closedMeanwhile)
-      {
-        source_->close();
-      }
     }
 
     ~LiveStreamLease()
     {
-      if (!source_)
-      {
-        return;
-      }
-
       try
       {
         {
           const std::scoped_lock lock(impl_->liveStreamsMutex);
-          impl_->liveStreams.erase(std::remove(impl_->liveStreams.begin(), impl_->liveStreams.end(), source_), impl_->liveStreams.end());
+          std::vector<LiveStreamEntry> &entries = impl_->liveStreams;
+          entries.erase(std::remove_if(entries.begin(), entries.end(), [this](const LiveStreamEntry &entry) -> bool { return entry.key == key_; }), entries.end());
         }
 
-        source_->close();
+        if (source_)
+        {
+          source_->close();
+        }
       }
       catch (...)
       {
@@ -1178,31 +1171,77 @@ struct StreamableHttpClient::Impl
     auto operator=(const LiveStreamLease &) -> LiveStreamLease & = delete;
     auto operator=(LiveStreamLease &&) -> LiveStreamLease & = delete;
 
+    /// Attaches the live stream the response opened, if any. A close that
+    /// was requested before it arrived closes it at once.
+    auto attach(std::shared_ptr<SseStreamSource> source) -> void
+    {
+      if (!source)
+      {
+        return;
+      }
+
+      bool closeRequested = false;
+      {
+        const std::scoped_lock lock(impl_->liveStreamsMutex);
+        for (LiveStreamEntry &entry : impl_->liveStreams)
+        {
+          if (entry.key == key_)
+          {
+            entry.source = source;
+            closeRequested = entry.closeRequested;
+            break;
+          }
+        }
+      }
+
+      source_ = std::move(source);
+      if (closeRequested)
+      {
+        source_->close();
+      }
+    }
+
     [[nodiscard]] auto source() const noexcept -> const std::shared_ptr<SseStreamSource> & { return source_; }
 
   private:
     Impl *impl_;
+    std::uint64_t key_ = 0;
     std::shared_ptr<SseStreamSource> source_;
   };
 
-  [[nodiscard]] auto currentLiveStreamsEpoch() const -> std::uint64_t
+  /// Adds a send() call's entry (LiveStreamLease) and returns its key.
+  auto registerLiveStream(std::optional<jsonrpc::RequestId> requestId) -> std::uint64_t
   {
     const std::scoped_lock lock(liveStreamsMutex);
-    return liveStreamsEpoch;
+    const std::uint64_t key = ++nextLiveStreamKey;
+    liveStreams.push_back(LiveStreamEntry {key, std::move(requestId), nullptr, false});
+    return key;
   }
 
-  auto closeLiveStreams() noexcept -> void
+  /// Marks the live stream entries @p selects as closed and closes the
+  /// streams they already hold.
+  template<typename Predicate>
+  auto closeLiveStreamsWhere(const Predicate &selects) noexcept -> void
   {
     std::vector<std::shared_ptr<SseStreamSource>> sources;
     try
     {
       const std::scoped_lock lock(liveStreamsMutex);
-      ++liveStreamsEpoch;
-      sources = liveStreams;
+      for (LiveStreamEntry &entry : liveStreams)
+      {
+        if (selects(entry))
+        {
+          entry.closeRequested = true;
+          if (entry.source)
+          {
+            sources.push_back(entry.source);
+          }
+        }
+      }
     }
     catch (...)
     {
-      return;
+      // Out of memory: the streams collected so far still close below.
     }
 
     for (const std::shared_ptr<SseStreamSource> &source : sources)
@@ -1216,6 +1255,29 @@ struct StreamableHttpClient::Impl
         // Keep closing the remaining streams.
       }
     }
+  }
+
+  auto closeLiveStreams() noexcept -> void
+  {
+    closeLiveStreamsWhere([](const LiveStreamEntry &) -> bool { return true; });
+  }
+
+  auto closeRequestStream(const jsonrpc::RequestId &requestId) noexcept -> bool
+  {
+    try
+    {
+      if (!isModernNegotiated())
+      {
+        return false;
+      }
+    }
+    catch (...)
+    {
+      return false;
+    }
+
+    closeLiveStreamsWhere([&requestId](const LiveStreamEntry &entry) -> bool { return entry.requestId == requestId; });
+    return true;
   }
 
   /// Modern `subscriptions/listen` answers with a stream that stays open for
@@ -1358,10 +1420,12 @@ struct StreamableHttpClient::Impl
     request.streamResponse = expectsLongLivedResponse(message);
     lock.unlock();
 
-    const std::uint64_t liveStreamsEpochAtIssue = currentLiveStreamsEpoch();
+    // Registered before the request is issued, so closeLiveStreams() and
+    // closeRequestStream() reach the stream the response may open; every way
+    // out of send() closes it.
+    LiveStreamLease liveLease(*this, std::holds_alternative<jsonrpc::Request>(message) ? std::optional<jsonrpc::RequestId>(std::get<jsonrpc::Request>(message).id) : std::nullopt);
     const ServerResponse response = executeRequestSerialized(request);
-    // Every way out of send() closes an open live response stream.
-    const LiveStreamLease liveLease(*this, response.sse.has_value() ? response.sse->live : nullptr, liveStreamsEpochAtIssue);
+    liveLease.attach(response.sse.has_value() ? response.sse->live : nullptr);
 
     lock.lock();
 
@@ -1699,11 +1763,10 @@ struct StreamableHttpClient::Impl
   /// Incremented whenever the GET listen stream is opened, replaced, or closed.
   /// In-flight poll/open operations capture the epoch and discard stale commits.
   std::uint64_t listenEpoch {0};
-  /// Live response streams send() is currently reading (see LiveStreamLease).
+  /// One entry per send() in progress (see LiveStreamLease).
   mutable std::mutex liveStreamsMutex;
-  std::vector<std::shared_ptr<SseStreamSource>> liveStreams;
-  /// Counts closeLiveStreams() calls.
-  std::uint64_t liveStreamsEpoch {0};
+  std::vector<LiveStreamEntry> liveStreams;
+  std::uint64_t nextLiveStreamKey {0};
 };
 
 StreamableHttpClient::StreamableHttpClient(StreamableHttpClientOptions options, RequestExecutor requestExecutor)
@@ -1753,6 +1816,11 @@ auto StreamableHttpClient::closeLiveStreams() noexcept -> void
   {
     impl_->closeLiveStreams();
   }
+}
+
+auto StreamableHttpClient::closeRequestStream(const jsonrpc::RequestId &requestId) noexcept -> bool
+{
+  return impl_ && impl_->closeRequestStream(requestId);
 }
 
 }  // namespace mcp::transport::http

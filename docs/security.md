@@ -287,10 +287,13 @@ Where limits apply:
 - task store TTL and per-auth-context active-task caps
 
 Live `subscriptions/listen` streams (for example the ones that carry `notifications/tasks`) are bounded on both
-sides. The server holds at most `maxSseBufferedBytes` and `maxSseBufferedMessages` events unread per stream: a reader
-that falls further behind has its stream closed and its subscription ended, instead of growing server memory. A live
-stream also ends at `maxSseStreamDuration`, checked on delivery and on an idle stream. The client stops reading a
-streamed response while it holds `maxSseBufferedBytes` unread, so TCP flow control slows the server down.
+sides. The server holds at most `maxSseBufferedBytes` (never less than one message of `maxMessageSizeBytes`) and
+`maxSseBufferedMessages` events (zero sets no event limit) unread per stream: a reader that falls further behind has
+its stream closed and its subscription ended, instead of growing server memory. The notifications a stateless request
+emits while it is handled are held under the same limits. A live stream also ends at `maxSseStreamDuration`, checked
+on delivery and on an idle stream, and a stream whose client goes away is freed and its subscription ended at once.
+The client stops reading a streamed response while it holds `maxSseBufferedBytes` unread, so TCP flow control slows
+the server down.
 
 ## Minimal hardening checklist
 

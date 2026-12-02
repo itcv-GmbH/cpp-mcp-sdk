@@ -33,6 +33,16 @@ using StreamableResponseHandler = std::function<bool(const jsonrpc::RequestConte
 /// held): activation bookkeeping only, no pushes.
 using StreamOpenedHandler = std::function<void(const std::string &streamId)>;
 
+/// Invoked outside the transport lock when the reader of a live stream
+/// (SseStreamResponse::live) closed it before the transport ended it:
+/// the client went away, or the HTTP runtime ended the response at
+/// `limits.maxSseStreamDuration`. On Streamable HTTP that is the request's
+/// cancellation (streamable-http.md "Cancellation"). The transport has
+/// already freed the stream. Also invoked for a stream with a handler-chosen
+/// id that could not be opened (its initial events exceed the message size
+/// limit), so whoever tracks the id can release it.
+using StreamClosedHandler = std::function<void(const std::string &streamId)>;
+
 class MCP_SDK_EXPORT StreamableHttpServer
 {
 public:
@@ -49,6 +59,7 @@ public:
   auto setNotificationHandler(StreamableNotificationHandler handler) -> void;
   auto setResponseHandler(StreamableResponseHandler handler) -> void;
   auto setStreamOpenedHandler(StreamOpenedHandler handler) -> void;
+  auto setStreamClosedHandler(StreamClosedHandler handler) -> void;
 
   /// Registers an extra `GET` route next to the MCP endpoint (see HttpRoute).
   /// Throws std::invalid_argument for an invalid, colliding or duplicate path
@@ -68,7 +79,12 @@ public:
   /// or already terminated, or when the consumer of the stream's live tail
   /// closed it (client disconnect). For a stream with a live tail
   /// (SseStreamResponse::live) the event goes straight to that tail; a
-  /// response message delivers its event and then ends the stream.
+  /// response message delivers its event and then ends the stream. While the
+  /// stream's request is still handled, only notifications are taken, up to
+  /// the stream's buffer limits (RuntimeLimits::maxSseBufferedBytes, never
+  /// less than one maximum-size message, and maxSseBufferedMessages, where
+  /// zero sets no count limit); the same limits bound a live tail's unread
+  /// events, and a tail that would exceed them is closed.
   auto enqueueServerMessageToStream(const std::string &streamId, const jsonrpc::Message &message) -> bool;
 
   /// Ends a request-scoped stream: live readers see the end of the stream and
@@ -82,7 +98,8 @@ public:
 
   /// Number of stream records the transport holds: open streams, plus legacy
   /// streams kept for `Last-Event-ID` resumption. A stateless stream is freed
-  /// once its response is built, or when its live tail ends.
+  /// once its response is built, when its live tail ends, or as soon as the
+  /// tail's reader closes it.
   [[nodiscard]] auto streamCount() const -> std::size_t;
 
 private:

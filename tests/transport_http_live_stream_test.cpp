@@ -1,7 +1,9 @@
+#include <array>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <future>
 #include <memory>
@@ -14,6 +16,12 @@
 #include <variant>
 #include <vector>
 
+#include <boost/asio/buffer.hpp>
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/ip/address_v4.hpp>
+#include <boost/asio/ip/tcp.hpp>
+#include <boost/asio/write.hpp>
+#include <boost/system/error_code.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 #include <mcp/http/all.hpp>
@@ -640,8 +648,10 @@ TEST_CASE("A live stream whose reader falls behind is closed at the configured b
   REQUIRE_FALSE(eventsTail->read(std::chrono::milliseconds {0}).has_value());
   REQUIRE_FALSE(byEvents.enqueueServerMessageToStream(listenId, makeNotification(kPushedNotificationMethod)));
 
-  // Byte limit: 64 KiB holds three events of 20 KiB, not a fourth.
+  // Byte limit: 64 KiB holds three events of 20 KiB, not a fourth (the limit
+  // stays above one maximum-size message of 32 KiB).
   mcp_http::StreamableHttpServerOptions byteLimited;
+  byteLimited.http.limits.maxMessageSizeBytes = 32U * 1024U;
   byteLimited.http.limits.maxSseBufferedBytes = 64U * 1024U;
   mcp_http::StreamableHttpServer byBytes(byteLimited);
   installRequestHandler(byBytes);
@@ -701,7 +711,9 @@ TEST_CASE("The HTTP runtime ends a live response at maxSseStreamDuration", "[tra
   }
   REQUIRE(ended);
   REQUIRE(std::chrono::steady_clock::now() - started >= std::chrono::milliseconds {250});
-  // The server's stream is gone with it.
+  // The server freed the stream when the runtime ended the response, before
+  // anything else touched it.
+  REQUIRE(server.streamCount() == 0);
   REQUIRE_FALSE(server.enqueueServerMessageToStream(std::string(kListenStreamId), makeNotification(kPushedNotificationMethod)));
 }
 
@@ -813,6 +825,302 @@ TEST_CASE("A paused streamed response resumes when read and delivers every event
   {
     REQUIRE(event.data.size() == kFlowEventPayload);
   }
+}
+
+// ---------------------------------------------------------------------------
+// Buffer limits against the message size, and the notifications a request
+// buffers while it is handled. Small configured limits, never large data.
+// ---------------------------------------------------------------------------
+
+namespace
+{
+
+/// A notification whose serialized JSON is exactly @p bytes long.
+auto notificationOfSize(std::size_t bytes) -> mcp::jsonrpc::Message
+{
+  const std::size_t overhead = mcp::jsonrpc::serializeMessage(paddedNotification(0)).size();
+  REQUIRE(bytes >= overhead);
+  mcp::jsonrpc::Message message = paddedNotification(bytes - overhead);
+  REQUIRE(mcp::jsonrpc::serializeMessage(message).size() == bytes);
+  return message;
+}
+
+/// The events a live tail holds right now (in process, every write is whole).
+auto takeEvents(mcp_http::SseStreamSource &tail) -> std::vector<mcp::http::sse::Event>
+{
+  const std::optional<std::string> bytes = tail.read(std::chrono::milliseconds {0});
+  REQUIRE(bytes.has_value());
+  return mcp::http::sse::parseEvents(*bytes);
+}
+
+}  // namespace
+
+TEST_CASE("A live stream takes a maximum-size message even when maxSseBufferedBytes is smaller", "[transport][http][live][TSK-P-183]")
+{
+  constexpr std::size_t kMaxMessage = 16U * 1024U;
+  mcp_http::StreamableHttpServerOptions options;
+  options.http.limits.maxMessageSizeBytes = kMaxMessage;
+  options.http.limits.maxSseBufferedBytes = 4U * 1024U;
+  mcp_http::StreamableHttpServer server(options);
+  installRequestHandler(server);
+  const std::shared_ptr<mcp_http::SseStreamSource> tail = openListen(server);
+  const std::string listenId(kListenStreamId);
+
+  const mcp::jsonrpc::Message largest = notificationOfSize(kMaxMessage);
+  REQUIRE(server.enqueueServerMessageToStream(listenId, largest));
+  const std::vector<mcp::http::sse::Event> events = takeEvents(*tail);
+  REQUIRE(events.size() == 1);
+  REQUIRE(events.front().data == mcp::jsonrpc::serializeMessage(largest));
+
+  // Once read, the next one fits as well and the stream stays open.
+  REQUIRE(server.enqueueServerMessageToStream(listenId, largest));
+  REQUIRE(server.streamCount() == 1);
+  REQUIRE(takeEvents(*tail).size() == 1);
+}
+
+TEST_CASE("maxSseBufferedMessages = 0 sets no event limit on a live stream and its byte limit still holds", "[transport][http][live][TSK-P-184]")
+{
+  mcp_http::StreamableHttpServerOptions options;
+  options.http.limits.maxSseBufferedMessages = 0;
+  options.http.limits.maxMessageSizeBytes = 1024;
+  options.http.limits.maxSseBufferedBytes = 4096;
+  mcp_http::StreamableHttpServer server(options);
+  installRequestHandler(server);
+  const std::shared_ptr<mcp_http::SseStreamSource> tail = openListen(server);
+  const std::string listenId(kListenStreamId);
+
+  // Twenty small unread events (under 2 KiB) are all kept and delivered.
+  for (int pushed = 0; pushed < 20; ++pushed)
+  {
+    REQUIRE(server.enqueueServerMessageToStream(listenId, makeNotification(kPushedNotificationMethod)));
+  }
+  const std::vector<mcp::http::sse::Event> events = takeEvents(*tail);
+  REQUIRE(events.size() == 20);
+  for (const mcp::http::sse::Event &event : events)
+  {
+    REQUIRE(isNotification(mcp::jsonrpc::parseMessage(event.data), kPushedNotificationMethod));
+  }
+
+  // 4096 bytes hold four unread events of 1000-byte messages, not a fifth.
+  const mcp::jsonrpc::Message padded = notificationOfSize(1000);
+  for (int pushed = 0; pushed < 4; ++pushed)
+  {
+    REQUIRE(server.enqueueServerMessageToStream(listenId, padded));
+  }
+  REQUIRE_FALSE(server.enqueueServerMessageToStream(listenId, padded));
+  REQUIRE(server.streamCount() == 0);
+}
+
+TEST_CASE("Notifications a request emits while it is handled are capped by maxSseBufferedBytes", "[transport][http][live][TSK-N-187]")
+{
+  mcp_http::StreamableHttpServerOptions options;
+  options.http.limits.maxMessageSizeBytes = 1024;
+  options.http.limits.maxSseBufferedBytes = 2048;
+  mcp_http::StreamableHttpServer server(options);
+  mcp_http::StreamableHttpServer *const serverPtr = &server;
+  const mcp::jsonrpc::Message emitted = notificationOfSize(900);
+  const auto accepted = std::make_shared<std::vector<bool>>();
+  server.setRequestHandler(
+    [serverPtr, emitted, accepted](const mcp::jsonrpc::RequestContext &context, const mcp::jsonrpc::Request &request) -> mcp_http::StreamableRequestResult
+    {
+      for (int count = 0; count < 4; ++count)
+      {
+        accepted->push_back(serverPtr->enqueueServerMessageToStream(context.streamId.value_or(std::string()), emitted));
+      }
+
+      mcp::jsonrpc::SuccessResponse response;
+      response.id = request.id;
+      response.result = mcp::jsonrpc::JsonValue::object();
+      mcp_http::StreamableRequestResult result;
+      result.response = mcp::jsonrpc::Response {response};
+      return result;
+    });
+
+  const mcp_http::ServerResponse response = server.handleRequest(makeRawPost(makeModernRequest(2, "work"), "work", /*modern=*/true));
+  // Two 900-byte notifications fit in 2048 bytes; the rest are refused.
+  REQUIRE(*accepted == std::vector<bool> {true, true, false, false});
+  REQUIRE(response.statusCode == 200);
+  const std::vector<mcp::http::sse::Event> events = mcp::http::sse::parseEvents(response.body);
+  REQUIRE(events.size() == 3);
+  REQUIRE(isNotification(mcp::jsonrpc::parseMessage(events[0].data), kPushedNotificationMethod));
+  REQUIRE(isNotification(mcp::jsonrpc::parseMessage(events[1].data), kPushedNotificationMethod));
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(mcp::jsonrpc::parseMessage(events[2].data)));
+  REQUIRE(server.streamCount() == 0);
+}
+
+// ---------------------------------------------------------------------------
+// HttpClientRuntime deadlines on streamed requests and for huge timeouts.
+// ---------------------------------------------------------------------------
+
+namespace
+{
+
+namespace asio = boost::asio;
+
+/// A loopback TCP port whose connections complete in the kernel backlog and
+/// are never read or answered: a peer that accepts and then stalls.
+class SilentLoopbackPort
+{
+public:
+  SilentLoopbackPort()
+    : acceptor_(io_, asio::ip::tcp::endpoint(asio::ip::address_v4::loopback(), 0))
+  {
+  }
+
+  [[nodiscard]] auto endpointUrl() const -> std::string { return "http://127.0.0.1:" + std::to_string(acceptor_.local_endpoint().port()) + "/mcp"; }
+
+private:
+  asio::io_context io_;
+  asio::ip::tcp::acceptor acceptor_;
+};
+
+/// A loopback server whose one connection gets the header of a JSON
+/// response (with Content-Length) and the start of its body, then nothing
+/// until the server is destroyed: a reply that turns out to be plain JSON
+/// and stalls. Every wait is bounded.
+class StalledJsonServer
+{
+public:
+  StalledJsonServer()
+    : acceptor_(io_, asio::ip::tcp::endpoint(asio::ip::address_v4::loopback(), 0))
+    , socket_(io_)
+  {
+    acceptor_.async_accept(socket_,
+                           [this](const boost::system::error_code &error) -> void
+                           {
+                             if (!error)
+                             {
+                               socket_.async_read_some(asio::buffer(request_), [this](const boost::system::error_code &readError, std::size_t) -> void { onRequest(readError); });
+                             }
+                           });
+    worker_ = std::thread(
+      [this]() -> void
+      {
+        io_.run_for(kWaitLimit);
+        static_cast<void>(released_.wait_for(kWaitLimit));
+      });
+  }
+
+  ~StalledJsonServer()
+  {
+    release_.set_value();
+    worker_.join();
+  }
+
+  StalledJsonServer(const StalledJsonServer &) = delete;
+  StalledJsonServer(StalledJsonServer &&) = delete;
+  auto operator=(const StalledJsonServer &) -> StalledJsonServer & = delete;
+  auto operator=(StalledJsonServer &&) -> StalledJsonServer & = delete;
+
+  [[nodiscard]] auto endpointUrl() const -> std::string { return "http://127.0.0.1:" + std::to_string(acceptor_.local_endpoint().port()) + "/mcp"; }
+
+private:
+  auto onRequest(const boost::system::error_code &error) -> void
+  {
+    if (!error)
+    {
+      asio::async_write(socket_, asio::buffer(kStalledReply), [](const boost::system::error_code &, std::size_t) -> void {});
+    }
+  }
+
+  static constexpr std::string_view kStalledReply = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 64\r\n\r\n{\"jsonrpc\":";
+
+  asio::io_context io_;
+  asio::ip::tcp::acceptor acceptor_;
+  asio::ip::tcp::socket socket_;
+  std::array<char, 4096> request_ {};
+  std::promise<void> release_;
+  std::future<void> released_ = release_.get_future();
+  std::thread worker_;
+};
+
+/// Runs @p operation on its own thread and waits at most @p limit. Returns
+/// the exception it ended with (null when it returned), or std::nullopt while
+/// it is still running (the thread is then left behind, so the failure is
+/// reported instead of hanging the run).
+auto runWithin(std::function<void()> operation, std::chrono::milliseconds limit) -> std::optional<std::exception_ptr>
+{
+  auto outcome = std::make_shared<std::promise<std::exception_ptr>>();
+  std::future<std::exception_ptr> finished = outcome->get_future();
+  std::thread worker(
+    [outcome, operation = std::move(operation)]() -> void
+    {
+      try
+      {
+        operation();
+        outcome->set_value(nullptr);
+      }
+      catch (...)
+      {
+        outcome->set_value(std::current_exception());
+      }
+    });
+
+  if (finished.wait_for(limit) != std::future_status::ready)
+  {
+    worker.detach();
+    return std::nullopt;
+  }
+
+  worker.join();
+  return finished.get();
+}
+
+/// Sends a streamed `work` request through a client whose requestTimeout is
+/// 300 ms and checks that it fails at that deadline, not before and not never.
+auto requireStreamedRequestTimesOut(const std::string &endpointUrl) -> void
+{
+  mcp_http::HttpClientOptions options;
+  options.endpointUrl = endpointUrl;
+  options.requestTimeout = std::chrono::milliseconds {300};
+  const auto client = std::make_shared<mcp_http::HttpClientRuntime>(std::move(options));
+  mcp_http::ServerRequest request = makeRawPost(makeModernRequest(2, "work"), "work", /*modern=*/true);
+  request.streamResponse = true;
+
+  const auto started = std::chrono::steady_clock::now();
+  const std::optional<std::exception_ptr> outcome = runWithin([client, request]() -> void { static_cast<void>(client->execute(request)); }, std::chrono::seconds {5});
+  REQUIRE(outcome.has_value());
+  REQUIRE(*outcome != nullptr);
+  const auto elapsed = std::chrono::steady_clock::now() - started;
+  REQUIRE(elapsed >= std::chrono::milliseconds {250});
+  REQUIRE(elapsed < std::chrono::seconds {3});
+}
+
+}  // namespace
+
+TEST_CASE("A streamed request gives up at requestTimeout when its reply stalls before or inside a plain JSON body", "[transport][http][live][F1-N-009]")
+{
+  SECTION("no response header at all")
+  {
+    const SilentLoopbackPort silent;
+    requireStreamedRequestTimesOut(silent.endpointUrl());
+  }
+
+  SECTION("a JSON response header, then part of the body and nothing more")
+  {
+    const StalledJsonServer stalled;
+    requireStreamedRequestTimesOut(stalled.endpointUrl());
+  }
+}
+
+TEST_CASE("Timeouts too large for the clock mean no deadline instead of one already passed", "[transport][http][live][F1-P-009]")
+{
+  NetworkFixture fixture;
+  mcp_http::HttpClientOptions options;
+  options.endpointUrl = fixture.endpointUrl;
+  options.connectTimeout = std::chrono::milliseconds::max();
+  options.requestTimeout = std::chrono::milliseconds::max();
+  const mcp_http::HttpClientRuntime client(std::move(options));
+
+  const mcp_http::ServerResponse whole = client.execute(makeRawPost(makeModernRequest(2, "work"), "work", /*modern=*/true));
+  REQUIRE(whole.statusCode == 200);
+  REQUIRE(whole.body.find("\"id\":2") != std::string::npos);
+
+  mcp_http::ServerRequest streamed = makeRawPost(makeModernRequest(3, "work"), "work", /*modern=*/true);
+  streamed.streamResponse = true;
+  const mcp_http::ServerResponse read = client.execute(streamed);
+  REQUIRE(read.statusCode == 200);
+  REQUIRE(read.body.find("\"id\":3") != std::string::npos);
 }
 
 // NOLINTEND(llvm-prefer-static-over-anonymous-namespace, readability-function-cognitive-complexity, cppcoreguidelines-avoid-magic-numbers,

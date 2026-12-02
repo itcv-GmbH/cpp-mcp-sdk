@@ -75,11 +75,13 @@ protocol revisions and known limits are in [docs/extensions.md](docs/extensions.
   `DiscoverySecurityPolicy::requestTimeout` (default 30 s), passed to a custom fetcher as
   `DiscoveryHttpRequest::timeout` together with `DiscoveryHttpRequest::maxResponseBytes`, and a `maxResponseBytes`
   parameter on `fetchDiscoveryResource()`. Defaults are listed in [docs/security.md](docs/security.md).
-- `Server::validateStart()` runs a server's start validators without starting it.
-- Lower-level transport and server APIs: `StreamableHttpServer::streamCount()`,
-  `SseStreamChannel(maxBufferedBytes, maxBufferedWrites)` and `bufferedBytes()`, and `SubscriptionScope`, with which
-  `SubscriptionRegistry` keys a subscription by stream and records its owner (optional `stream` arguments,
-  `cancelOwned()`).
+- `Server::validateStart()` runs a server's start validators without starting it, including those registered for the
+  extensions it advertises with `Server::setExtensionStartValidator()`.
+- Lower-level transport and server APIs: `StreamableHttpServer::streamCount()` and `setStreamClosedHandler()`,
+  `StreamableHttpServerRunner::streamCount()`, `Transport::closeRequestStream()` and
+  `StreamableHttpClient::closeRequestStream()`, `SseStreamChannel(maxBufferedBytes, maxBufferedWrites)` and
+  `bufferedBytes()`, and `SubscriptionScope`, with which `SubscriptionRegistry` keys a subscription by stream and
+  records its owner (optional `stream` arguments, `cancelOwned()`, `cancelStream()`).
 - Build options `MCP_SDK_CONFORMANCE_TESTS` (official conformance suite lane) and `MCP_SDK_TS_INTEROP_TESTS`
   (TypeScript SDK interop lane), both off by default.
 - Examples `tasks_extension`, `apps_extension`, `skills_extension`, `server_card`, `oauth_client_credentials`,
@@ -110,9 +112,10 @@ protocol revisions and known limits are in [docs/extensions.md](docs/extensions.
   `with_auth=False` (or `with_tls=False`) now also needs `with_skills=False`.
 - README and AGENTS.md state the language level as C++17, which the build has always pinned.
 - `apps::linkTool()` takes the `Server` the definition is registered on (`linkTool(server, definition, link)` instead
-  of `linkTool(definition, link)`) and installs the start-time link check there. A server that writes `_meta.ui`
-  itself calls `apps::enableApps(server)`. The check also covers the deprecated flat `ui/resourceUri` key, and its
-  error messages name the tool and the key.
+  of `linkTool(definition, link)`) and installs the start-time link check there. `apps::enableApps(capabilities)`
+  registers the check for every server that advertises Apps, so a server that writes `_meta.ui` itself and uses only
+  core `registerTool()` is checked too. The check also covers the deprecated flat `ui/resourceUri` key, and its error
+  messages name the tool and the key.
 - `OAuthClientCredentialsProvider` and `EnterpriseManagedAuthorizationProvider` refuse a client secret without
   `client.issuer` at construction (`OAuthClientError`, `kInvalidInput`, nothing sent). Set the issuer the secret is
   registered with, or set `bindCredentialsOnFirstDiscovery`. Clients with an assertion signer still bind to the first
@@ -155,12 +158,19 @@ protocol revisions and known limits are in [docs/extensions.md](docs/extensions.
   start with a template or have a templated port, and internal hosts written with a trailing dot. The card client
   honours `allowLoopbackHttp`.
 - A slow reader of a live `subscriptions/listen` stream is disconnected once the server holds `maxSseBufferedBytes`
-  (default 4 MiB) or `maxSseBufferedMessages` (1024) unread for it, and its subscription ends, instead of growing
-  server memory; a live stream also ends at `maxSseStreamDuration`. The client stops reading while it holds
-  `maxSseBufferedBytes` unread, so TCP flow control slows the server down.
+  (default 4 MiB, never less than one message of `maxMessageSizeBytes`) or `maxSseBufferedMessages` (1024; zero sets
+  no event limit) unread for it, and its subscription ends, instead of growing server memory. The notifications a
+  stateless request emits while it is handled are held under the same limits. A live stream also ends at
+  `maxSseStreamDuration`. The client stops reading while it holds `maxSseBufferedBytes` unread, so TCP flow control
+  slows the server down.
 - Subscriptions are keyed by the request's stream and record their owner: `notifications/cancelled` cancels only the
   caller's own subscription, and on a shared stateless HTTP server an anonymous caller's cancellation is ignored
-  (closing the stream cancels).
+  (closing the stream cancels). On Streamable HTTP `ClientSubscription::cancel()` closes the listen stream and sends
+  no `notifications/cancelled`. The server ends the subscription and frees the stream as soon as the client goes away
+  or the runtime ends the stream at `maxSseStreamDuration`, not at the next delivery.
+- `HttpClientOptions::requestTimeout` also bounds a streamed request (`ServerRequest::streamResponse`) until its
+  response header arrives, and the whole read of a plain response. A `connectTimeout` or `requestTimeout` too large
+  for the clock means no deadline instead of one already passed.
 - On `2026-07-28`, `Server::sendRequest()` answers `-32600` (servers send no requests in that revision; use
   `InputRequiredResult` input requests), and a response stream carries only notifications while its request is
   handled.

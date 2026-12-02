@@ -612,6 +612,10 @@ struct StreamEventRecord
   mcp::http::sse::Event event;
 };
 
+/// Bytes an SSE event adds around one serialized message (`data: `, its line
+/// end and the blank line; a serialized message has no raw line break).
+static constexpr std::size_t kSseDataEventFramingBytes = 8;
+
 struct StreamState
 {
   std::string streamId;
@@ -628,6 +632,107 @@ struct StreamState
   /// events pushed after the response was built go here instead of `events`.
   std::shared_ptr<SseStreamChannel> live;
 };
+
+/// Server messages a stateless request emits while it is handled, written
+/// ahead of its response (handleModernPost).
+struct PendingRequestStream
+{
+  std::vector<jsonrpc::Message> messages;
+  /// Serialized size of `messages`.
+  std::size_t bytes = 0;
+};
+
+namespace
+{
+
+/// Lets the live tails a transport handed out reach it while it exists. A
+/// report runs the transport's callback under the relay lock, so the
+/// transport's detach() waits for a report in progress; the follow-up the
+/// callback returns (the stream-closed handler) runs after that lock.
+class LiveTailCloseRelay
+{
+public:
+  using Callback = std::function<StreamClosedHandler(const std::string &streamId, const SseStreamChannel *channel)>;
+
+  auto attach(Callback callback) -> void
+  {
+    const std::scoped_lock lock(mutex_);
+    callback_ = std::move(callback);
+  }
+
+  auto detach() -> void
+  {
+    Callback previous;
+    {
+      const std::scoped_lock lock(mutex_);
+      previous = std::exchange(callback_, Callback {});
+    }
+  }
+
+  auto report(const std::string &streamId, const SseStreamChannel *channel) -> void
+  {
+    StreamClosedHandler followUp;
+    {
+      const std::scoped_lock lock(mutex_);
+      if (callback_)
+      {
+        followUp = callback_(streamId, channel);
+      }
+    }
+
+    if (followUp)
+    {
+      followUp(streamId);
+    }
+  }
+
+private:
+  std::mutex mutex_;
+  Callback callback_;
+};
+
+/// The live tail a stateless stream's response hands to its reader. Reads go
+/// to the stream's channel. A close by the reader (the client went away, or
+/// the HTTP runtime ended the response at its duration limit) is the
+/// request's cancellation: the transport frees the stream at once instead
+/// of at the next delivery.
+class LiveTailReader final : public SseStreamSource
+{
+public:
+  LiveTailReader(std::shared_ptr<SseStreamChannel> channel, std::shared_ptr<LiveTailCloseRelay> relay, std::string streamId)
+    : channel_(std::move(channel))
+    , relay_(std::move(relay))
+    , streamId_(std::move(streamId))
+  {
+  }
+
+  auto read(std::chrono::milliseconds maxWait) -> std::optional<std::string> override { return channel_->read(maxWait); }
+
+  auto setAvailabilityCallback(std::function<void()> callback) -> void override { channel_->setAvailabilityCallback(std::move(callback)); }
+
+  auto close() -> void override
+  {
+    channel_->close();
+    try
+    {
+      relay_->report(streamId_, channel_.get());
+    }
+    catch (...)
+    {
+      // The reader is often the HTTP runtime's event loop: a failing
+      // stream-closed handler must not reach it. The stream is closed anyway.
+    }
+  }
+
+  [[nodiscard]] auto isClosed() const -> bool override { return channel_->isClosed(); }
+
+private:
+  std::shared_ptr<SseStreamChannel> channel_;
+  std::shared_ptr<LiveTailCloseRelay> relay_;
+  std::string streamId_;
+};
+
+}  // namespace
 
 struct LegacyCompatibilityConfiguration
 {
@@ -777,6 +882,7 @@ struct StreamableHttpServer::Impl
   {
     initializeLegacyCompatibilityConfiguration();
     initializeAuthorizationConfiguration();
+    liveTailCloseRelay->attach([this](const std::string &streamId, const SseStreamChannel *channel) -> StreamClosedHandler { return onLiveTailClosed(streamId, channel); });
   }
 
   Impl(const Impl &) = delete;
@@ -786,6 +892,16 @@ struct StreamableHttpServer::Impl
 
   ~Impl()
   {
+    try
+    {
+      // Readers that close their tail later no longer reach this transport.
+      liveTailCloseRelay->detach();
+    }
+    catch (...)
+    {
+      // Destructors must not throw.
+    }
+
     // Live readers of still-open streams see the end of their stream.
     for (const auto &entry : streams)
     {
@@ -801,6 +917,64 @@ struct StreamableHttpServer::Impl
         }
       }
     }
+  }
+
+  /// A live tail's reader closed it (LiveTailReader): frees the stream,
+  /// unless the transport ended it already or its id now names another
+  /// stream, and returns the stream-closed handler to run then.
+  auto onLiveTailClosed(const std::string &streamId, const SseStreamChannel *channel) -> StreamClosedHandler
+  {
+    const std::scoped_lock lock(mutex);
+    const auto streamIt = streams.find(streamId);
+    if (streamIt == streams.end() || streamIt->second.live.get() != channel)
+    {
+      return {};
+    }
+
+    eraseStream(streamIt);
+    return streamClosedHandler;
+  }
+
+  /// Unread bytes one stateless stream may hold, in its live tail or in what
+  /// its request emits while it is handled: maxSseBufferedBytes, never less
+  /// than one maximum-size message's event.
+  [[nodiscard]] auto streamBufferBytes() const -> std::size_t
+  {
+    const std::size_t maxMessage = options.http.limits.maxMessageSizeBytes;
+    const std::size_t oneEvent =
+      maxMessage > std::numeric_limits<std::size_t>::max() - kSseDataEventFramingBytes ? std::numeric_limits<std::size_t>::max() : maxMessage + kSseDataEventFramingBytes;
+    return std::max(options.http.limits.maxSseBufferedBytes, oneEvent);
+  }
+
+  /// Unread events one stateless stream may hold: maxSseBufferedMessages,
+  /// where zero sets no count limit (the byte limit still applies).
+  [[nodiscard]] auto streamBufferEvents() const -> std::size_t
+  {
+    const std::size_t limit = options.http.limits.maxSseBufferedMessages;
+    return limit == 0 ? std::numeric_limits<std::size_t>::max() : limit;
+  }
+
+  /// Tells whoever tracks the handler-chosen stream id @p chosenStreamId
+  /// (StreamClosedHandler) that its stream could not be opened. Runs the
+  /// handler outside the transport lock.
+  auto reportStreamNotOpened(const std::optional<std::string> &chosenStreamId, std::unique_lock<std::mutex> &lock) const -> void
+  {
+    const StreamClosedHandler handler = streamClosedHandler;
+    if (!chosenStreamId.has_value() || !handler)
+    {
+      return;
+    }
+
+    lock.unlock();
+    try
+    {
+      handler(*chosenStreamId);
+    }
+    catch (...)
+    {
+      // The request is refused either way.
+    }
+    lock.lock();
   }
 
   auto initializeLegacyCompatibilityConfiguration() -> void
@@ -1701,7 +1875,7 @@ struct StreamableHttpServer::Impl
     // written to this request's response stream ahead of its response.
     const std::string requestStreamId = "s" + std::to_string(++nextStreamOrdinal);
     context.streamId = requestStreamId;
-    pendingRequestStreams.emplace(requestStreamId, std::vector<jsonrpc::Message> {});
+    pendingRequestStreams.emplace(requestStreamId, PendingRequestStream {});
 
     StreamableRequestResult requestResult;
     const StreamableRequestHandler requestHandlerCopy = requestHandler;
@@ -1731,7 +1905,7 @@ struct StreamableHttpServer::Impl
     {
       // After any handler-provided pre-response messages (a listen
       // acknowledgment must stay first), before the response.
-      std::move(pendingStream->second.begin(), pendingStream->second.end(), std::back_inserter(requestResult.preResponseMessages));
+      std::move(pendingStream->second.messages.begin(), pendingStream->second.messages.end(), std::back_inserter(requestResult.preResponseMessages));
       pendingRequestStreams.erase(pendingStream);
     }
 
@@ -1776,6 +1950,7 @@ struct StreamableHttpServer::Impl
       if (!appendMessageEvent(stream, preResponse))
       {
         eraseStream(streams.find(streamId));
+        reportStreamNotOpened(requestResult.streamId, lock);
         return jsonResponse(kStatusBadRequest, makeJsonRpcErrorBody("SSE message exceeds configured max message size."));
       }
     }
@@ -1799,6 +1974,7 @@ struct StreamableHttpServer::Impl
       if (!appendMessageEvent(stream, responseMessage))
       {
         eraseStream(streams.find(streamId));
+        reportStreamNotOpened(requestResult.streamId, lock);
         return jsonResponse(kStatusBadRequest, makeJsonRpcErrorBody("SSE response exceeds configured max message size."));
       }
       if (requestResult.terminateSseAfterResponse)
@@ -1815,16 +1991,19 @@ struct StreamableHttpServer::Impl
     // A stream that stays open awaiting its response (the subscriptions/listen
     // seam) is delivered live: the body carries what is queued now, later
     // events go to the live tail, which ends with the response. The tail
-    // holds at most the configured SSE buffer for a reader that falls behind.
+    // holds at most the stream's buffer limits for a reader that falls
+    // behind, and its reader closing it frees the stream (LiveTailReader).
+    std::shared_ptr<SseStreamSource> liveReader;
     if (!stream.terminated && !requestResult.response.has_value())
     {
-      stream.live = std::make_shared<SseStreamChannel>(options.http.limits.maxSseBufferedBytes, options.http.limits.maxSseBufferedMessages);
+      stream.live = std::make_shared<SseStreamChannel>(streamBufferBytes(), streamBufferEvents());
+      liveReader = std::make_shared<LiveTailReader>(stream.live, liveTailCloseRelay, streamId);
     }
 
     // Stateless streams are not resumable: no event ids were emitted and no
     // retry guidance is sent.
     std::vector<mcp::http::sse::Event> outboundEvents = replayFromCursor(stream, 0);
-    ServerResponse response = sseResponse(stream, std::move(outboundEvents), stream.terminated ? kTerminateStream : kKeepStreamOpen, stream.live);
+    ServerResponse response = sseResponse(stream, std::move(outboundEvents), stream.terminated ? kTerminateStream : kKeepStreamOpen, std::move(liveReader));
 
     // Everything a stream without a live tail will ever carry is in this
     // response, and a stateless stream cannot be resumed (streamable-http.md
@@ -2418,13 +2597,21 @@ struct StreamableHttpServer::Impl
   {
     if (const auto pending = pendingRequestStreams.find(streamId); pending != pendingRequestStreams.end())
     {
-      if (!std::holds_alternative<jsonrpc::Notification>(message) || pending->second.size() >= options.http.limits.maxSseBufferedMessages
-          || jsonrpc::serializeMessage(message).size() > options.http.limits.maxMessageSizeBytes)
+      PendingRequestStream &buffered = pending->second;
+      if (!std::holds_alternative<jsonrpc::Notification>(message) || buffered.messages.size() >= streamBufferEvents())
       {
         return false;
       }
 
-      pending->second.push_back(message);
+      // buffered.bytes never exceeds streamBufferBytes().
+      const std::size_t messageBytes = jsonrpc::serializeMessage(message).size();
+      if (messageBytes > options.http.limits.maxMessageSizeBytes || messageBytes > streamBufferBytes() - buffered.bytes)
+      {
+        return false;
+      }
+
+      buffered.messages.push_back(message);
+      buffered.bytes += messageBytes;
       return true;
     }
 
@@ -2517,6 +2704,9 @@ struct StreamableHttpServer::Impl
   StreamableNotificationHandler notificationHandler;
   StreamableResponseHandler responseHandler;
   StreamOpenedHandler streamOpenedHandler;
+  StreamClosedHandler streamClosedHandler;
+  /// Shared with every LiveTailReader this transport hands out.
+  std::shared_ptr<LiveTailCloseRelay> liveTailCloseRelay = std::make_shared<LiveTailCloseRelay>();
   std::uint64_t nextStreamOrdinal = 0;
 
   std::unordered_map<std::string, SessionResolution> sessions;
@@ -2526,7 +2716,7 @@ struct StreamableHttpServer::Impl
   std::unordered_map<std::string, LegacySessionEventBuffer> legacyEventsBySession;
   /// Stateless requests currently being handled: request-scoped stream id ->
   /// server messages emitted while handling (flushed ahead of the response).
-  std::unordered_map<std::string, std::vector<jsonrpc::Message>> pendingRequestStreams;
+  std::unordered_map<std::string, PendingRequestStream> pendingRequestStreams;
   /// Extra GET routes keyed by exact path (see HttpRoute).
   std::map<std::string, HttpRoute, std::less<>> routes;
   mutable std::mutex mutex;
@@ -2565,6 +2755,12 @@ auto StreamableHttpServer::setStreamOpenedHandler(StreamOpenedHandler handler) -
 {
   const std::scoped_lock lock(impl_->mutex);
   impl_->streamOpenedHandler = std::move(handler);
+}
+
+auto StreamableHttpServer::setStreamClosedHandler(StreamClosedHandler handler) -> void
+{
+  const std::scoped_lock lock(impl_->mutex);
+  impl_->streamClosedHandler = std::move(handler);
 }
 
 auto StreamableHttpServer::addRoute(HttpRoute route) -> void

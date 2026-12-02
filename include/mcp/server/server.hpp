@@ -63,10 +63,12 @@ public:
   auto start() -> void;
   auto stop() -> void;
 
-  /// Runs every start validator (setStartValidator) in name order without
-  /// starting anything; the first exception propagates. Runners call it
-  /// before they accept connections, so a server that would refuse to start
-  /// stops the runner's start instead of failing each request.
+  /// Runs every start validator in name order without starting anything;
+  /// the first exception propagates. These are the validators installed on
+  /// this server (setStartValidator) and those of the extensions it
+  /// advertises (setExtensionStartValidator). Runners call it before they
+  /// accept connections, so a server that would refuse to start stops the
+  /// runner's start instead of failing each request.
   auto validateStart() const -> void;
 
   auto registerRequestHandler(std::string method, jsonrpc::RequestHandler handler) -> void;
@@ -118,6 +120,17 @@ public:
   /// starts; the first exception propagates from start() and the server stays
   /// unstarted.
   auto setStartValidator(std::string name, StartValidator validator) -> void;
+
+  /// Installs @p validator for the extension @p extensionId on every Server
+  /// of the process: validateStart() and start() of a server that advertises
+  /// the extension (isExtensionEnabled) run it under the name @p extensionId,
+  /// unless the server installed a validator of that name itself
+  /// (setStartValidator), which then runs instead. Replaces an earlier
+  /// validator for @p extensionId; an empty @p validator removes it.
+  /// Extension helpers that advertise an extension call it, so core needs no
+  /// knowledge of the extension and a server that advertises it is checked
+  /// whatever else it calls.
+  static auto setExtensionStartValidator(std::string extensionId, StartValidator validator) -> void;
 
   /// Snapshot of the registered tool definitions, in registration order.
   [[nodiscard]] auto toolDefinitions() const -> std::vector<ToolDefinition>;

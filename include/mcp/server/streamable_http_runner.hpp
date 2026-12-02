@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 
@@ -33,6 +34,10 @@ public:
   [[nodiscard]] auto isRunning() const noexcept -> bool;
   [[nodiscard]] auto localPort() const noexcept -> std::uint16_t;
   [[nodiscard]] auto options() const -> const StreamableHttpServerRunnerOptions &;
+
+  /// Number of stream records the runner's transport holds
+  /// (transport::http::StreamableHttpServer::streamCount()).
+  [[nodiscard]] auto streamCount() const -> std::size_t;
 
 private:
   struct Impl;

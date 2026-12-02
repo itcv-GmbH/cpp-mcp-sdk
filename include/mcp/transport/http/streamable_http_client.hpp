@@ -69,6 +69,14 @@ public:
   /// arrives afterwards is closed as well.
   auto closeLiveStreams() noexcept -> void;
 
+  /// Cancels request @p requestId on 2026-07-28, where closing its response
+  /// stream is the cancellation: closes the live stream send() reads for it,
+  /// or, when its response has not arrived yet, the stream that response
+  /// opens. The send() then throws the stream-termination error. Returns
+  /// false, closing nothing, before 2026-07-28 is negotiated (a disconnect
+  /// is not a cancellation there).
+  auto closeRequestStream(const jsonrpc::RequestId &requestId) noexcept -> bool;
+
 private:
   struct Impl;
   std::unique_ptr<Impl> impl_;

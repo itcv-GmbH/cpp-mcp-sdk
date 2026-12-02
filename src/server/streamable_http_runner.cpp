@@ -642,6 +642,30 @@ struct StreamableHttpServerRunner::Impl
                       });
   }
 
+  /// Subscriptions: transport seam invoked (outside the transport lock) when
+  /// a listen stream's reader went away, which on Streamable HTTP cancels
+  /// the request (the client disconnected or closed the stream, or the
+  /// runtime ended it at maxSseStreamDuration), or when the stream could not
+  /// be opened. The subscription ends at once instead of at the next delivery.
+  auto onStreamClosed(const std::string &streamId) -> void
+  {
+    {
+      const std::scoped_lock lock(pendingActivationMutex);
+      static_cast<void>(pendingActivations.erase(streamId));
+    }
+
+    std::shared_ptr<Server> server;
+    {
+      const std::scoped_lock lock(sessionMutex);
+      server = statelessServer;
+    }
+
+    if (server && server->subscriptionRegistry())
+    {
+      static_cast<void>(server->subscriptionRegistry()->cancelStream(streamId));
+    }
+  }
+
   // NOLINTNEXTLINE(readability-function-cognitive-complexity)
   auto handleRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> transport::http::StreamableRequestResult
   {
@@ -1030,8 +1054,10 @@ auto StreamableHttpServerRunner::start() -> void
                                              { return impl_->handleResponse(context, response); });
 
   // Subscriptions: activate listen-stream registry entries once the transport
-  // has created the request-scoped stream and queued the acknowledgment.
+  // has created the request-scoped stream and queued the acknowledgment, and
+  // cancel them as soon as their stream's reader goes away.
   impl_->streamableServer.setStreamOpenedHandler([this](const std::string &streamId) -> void { impl_->onStreamOpened(streamId); });
+  impl_->streamableServer.setStreamClosedHandler([this](const std::string &streamId) -> void { impl_->onStreamClosed(streamId); });
 
   // Set up the runtime to delegate to the streamable server
   impl_->runtime.setRequestHandler(
@@ -1102,6 +1128,11 @@ auto StreamableHttpServerRunner::isRunning() const noexcept -> bool
 auto StreamableHttpServerRunner::localPort() const noexcept -> std::uint16_t
 {
   return impl_->runtime.localPort();
+}
+
+auto StreamableHttpServerRunner::streamCount() const -> std::size_t
+{
+  return impl_->streamableServer.streamCount();
 }
 
 auto StreamableHttpServerRunner::options() const -> const StreamableHttpServerRunnerOptions &

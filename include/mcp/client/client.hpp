@@ -295,11 +295,12 @@ public:
     -> std::pair<jsonrpc::RequestId, std::future<jsonrpc::Response>>;
   auto registerSubscriptionHandler(std::string subscriptionId, jsonrpc::NotificationHandler handler) -> void;
   auto unregisterSubscriptionHandler(const std::string &subscriptionId) -> void;
-  // Cancels an active listen stream via notifications/cancelled (wire-correct
-  // on stdio and HTTP): the server closes the stream, resolving the
-  // graceful-close future from dispatchSubscriptionListen. Does not unregister
-  // the subscription handler; call unregisterSubscriptionHandler when the
-  // future resolves if no reissue is planned.
+  // Cancels an active listen stream: on 2026-07-28 Streamable HTTP by closing
+  // its response stream (the cancellation signal there), otherwise via
+  // notifications/cancelled, after which the server closes the stream. Either
+  // way the future from dispatchSubscriptionListen resolves. Does not
+  // unregister the subscription handler; call unregisterSubscriptionHandler
+  // when the future resolves if no reissue is planned.
   auto cancelSubscription(const jsonrpc::RequestId &subscriptionId) -> void;
 
   // Subscriptions: opens a long-lived `subscriptions/listen` stream

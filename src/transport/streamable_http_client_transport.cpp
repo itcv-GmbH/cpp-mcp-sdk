@@ -138,6 +138,8 @@ public:
 
   auto closeStreams() noexcept -> void override { client_.closeLiveStreams(); }
 
+  auto closeRequestStream(const jsonrpc::RequestId &requestId) noexcept -> bool override { return client_.closeRequestStream(requestId); }
+
   auto send(jsonrpc::Message message) -> void override
   {
     std::function<void(const jsonrpc::Message &)> inboundMessageHandler;

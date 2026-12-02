@@ -432,18 +432,6 @@ auto shutdownClientConnection(tcp::socket &socket) -> void
   socket.shutdown(tcp::socket::shutdown_both, error);
 }
 
-#if MCP_SDK_ENABLE_TLS
-auto shutdownClientConnection(ssl::stream<tcp::socket> &stream) -> void
-{
-  beast::error_code error;
-  stream.shutdown(error);
-  if (error && !shouldIgnoreTlsShutdownError(error))
-  {
-    throw beast::system_error(error);
-  }
-}
-#endif
-
 /// Runs the asynchronous operation `start` begins (it receives the completion handler) on
 /// the connection's own event loop until it completes. When the connection's deadline
 /// passes first, the socket is closed, which ends the operation, and the result is
@@ -739,8 +727,9 @@ private:
 /// With `streamResponse`, an open `text/event-stream` response returns after
 /// its header and the body bytes already received; the connection then moves
 /// into the response's live source, which holds at most
-/// @p maxStreamedBufferBytes unread (see StreamedResponseSource). Every other
-/// response is read whole.
+/// @p maxStreamedBufferBytes unread (see StreamedResponseSource) and reads
+/// without a deadline. Every other response is read whole. The write, the
+/// header and a body read whole run within the connection's deadline.
 template<typename Stream>
 auto exchangeOverConnection(std::unique_ptr<ClientConnection<Stream>> connection,
                             const beast_http::request<beast_http::string_body> &outbound,
@@ -752,14 +741,17 @@ auto exchangeOverConnection(std::unique_ptr<ClientConnection<Stream>> connection
     return exchangeWhole(*connection, outbound);
   }
 
-  beast_http::write(*connection->stream, outbound);
-  beast_http::response_parser<beast_http::string_body> &parser = connection->parser;
-  beast_http::read_header(*connection->stream, connection->buffer, parser);
+  ClientConnection<Stream> &exchange = *connection;
+  beast_http::response_parser<beast_http::string_body> &parser = exchange.parser;
+  throwIfFailed(runClientOperation(exchange, [&exchange, &outbound](auto handler) -> void { beast_http::async_write(*exchange.stream, outbound, std::move(handler)); }));
+  throwIfFailed(
+    runClientOperation(exchange, [&exchange, &parser](auto handler) -> void { beast_http::async_read_header(*exchange.stream, exchange.buffer, parser, std::move(handler)); }));
   if (!isOpenEventStream(parser))
   {
-    beast_http::read(*connection->stream, connection->buffer, parser);
+    throwIfFailed(
+      runClientOperation(exchange, [&exchange, &parser](auto handler) -> void { beast_http::async_read(*exchange.stream, exchange.buffer, parser, std::move(handler)); }));
     http::ServerResponse response = toServerResponse(parser.get());
-    shutdownClientConnection(*connection->stream);
+    closeAfterExchange(exchange);
     return response;
   }
 
@@ -1914,20 +1906,28 @@ struct HttpClientRuntime::Impl
     ClientDeadline request;
   };
 
+  /// @p started plus @p timeout; no deadline when @p timeout is not positive
+  /// or the deadline does not fit the clock (a huge timeout must not wrap
+  /// into one that already passed).
+  [[nodiscard]] static auto deadlineAfter(std::chrono::steady_clock::time_point started, std::chrono::milliseconds timeout) -> ClientDeadline
+  {
+    if (timeout.count() <= 0 || timeout >= std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::time_point::max() - started))
+    {
+      return std::nullopt;
+    }
+
+    return started + timeout;
+  }
+
   [[nodiscard]] auto execute(const http::ServerRequest &request) const -> http::ServerResponse
   {
     const std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
     Deadlines deadlines;
-    if (options_.requestTimeout.count() > 0)
-    {
-      deadlines.request = started + options_.requestTimeout;
-    }
-
+    deadlines.request = deadlineAfter(started, options_.requestTimeout);
     deadlines.connect = deadlines.request;
-    if (options_.connectTimeout.count() > 0)
+    if (const ClientDeadline connectBy = deadlineAfter(started, options_.connectTimeout); connectBy.has_value())
     {
-      const std::chrono::steady_clock::time_point connectBy = started + options_.connectTimeout;
-      deadlines.connect = deadlines.connect.has_value() ? std::min(*deadlines.connect, connectBy) : connectBy;
+      deadlines.connect = deadlines.connect.has_value() ? std::min(*deadlines.connect, *connectBy) : *connectBy;
     }
 
     if (endpoint_.useTls)

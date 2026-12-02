@@ -4,7 +4,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <functional>
 #include <future>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -137,6 +139,25 @@ auto ResourceContent::blobBytes(std::string uri,
 
 namespace mcp::server
 {
+
+namespace
+{
+
+/// Start validators of extensions (Server::setExtensionStartValidator),
+/// shared by every Server of the process.
+struct ExtensionStartValidators
+{
+  std::mutex mutex;
+  std::map<std::string, Server::StartValidator, std::less<>> validators;
+};
+
+}  // namespace
+
+static auto extensionStartValidators() -> ExtensionStartValidators &
+{
+  static ExtensionStartValidators registry;
+  return registry;
+}
 
 struct Server::TaskStatusObserverState
 {
@@ -311,19 +332,32 @@ auto Server::session() const noexcept -> const std::shared_ptr<lifecycle::Sessio
 
 auto Server::validateStart() const -> void
 {
-  std::vector<StartValidator> validators;
+  std::map<std::string, StartValidator, std::less<>> validators;
   {
     const std::scoped_lock lock(utilityMutex_);
-    validators.reserve(startValidators_.size());
-    for (const auto &entry : startValidators_)
+    validators = startValidators_;
+  }
+
+  std::map<std::string, StartValidator, std::less<>> extensionValidators;
+  {
+    ExtensionStartValidators &registry = extensionStartValidators();
+    const std::scoped_lock lock(registry.mutex);
+    extensionValidators = registry.validators;
+  }
+
+  // An extension's validator runs for a server that advertises the
+  // extension, unless the server installed its own under that name.
+  for (auto &[extensionId, validator] : extensionValidators)
+  {
+    if (validators.count(extensionId) == 0 && isExtensionEnabled(extensionId))
     {
-      validators.push_back(entry.second);
+      validators.emplace(extensionId, std::move(validator));
     }
   }
 
-  for (const StartValidator &validator : validators)
+  for (const auto &entry : validators)
   {
-    validator(*this);
+    entry.second(*this);
   }
 }
 
@@ -838,6 +872,19 @@ auto Server::setStartValidator(std::string name, StartValidator validator) -> vo
 
   const std::scoped_lock lock(utilityMutex_);
   startValidators_[std::move(name)] = std::move(validator);
+}
+
+auto Server::setExtensionStartValidator(std::string extensionId, StartValidator validator) -> void
+{
+  ExtensionStartValidators &registry = extensionStartValidators();
+  const std::scoped_lock lock(registry.mutex);
+  if (validator == nullptr)
+  {
+    static_cast<void>(registry.validators.erase(extensionId));
+    return;
+  }
+
+  registry.validators[std::move(extensionId)] = std::move(validator);
 }
 
 auto Server::toolDefinitions() const -> std::vector<ToolDefinition>

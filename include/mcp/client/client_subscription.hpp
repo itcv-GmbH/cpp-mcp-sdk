@@ -41,8 +41,10 @@ public:
    * @brief Cancels the subscription.
    *
    * On stdio this sends `notifications/cancelled` referencing the listen
-   * request id; on HTTP it closes/aborts the listen response stream (the
-   * transport cancel seam). Idempotent: a second call is a no-op.
+   * request id; on Streamable HTTP it closes the listen response stream,
+   * which is the cancellation there (no `notifications/cancelled` is sent).
+   * Idempotent: a second call is a no-op. A stream ended this way leaves
+   * error() empty.
    */
   auto cancel() -> void;
 
