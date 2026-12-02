@@ -715,12 +715,14 @@ TEST_CASE("StreamableHttpServer survives repeated create/terminate cycles withou
 
 TEST_CASE("StreamableHttpServerRunner evicts idle sessions after idleSessionTimeout", "[server][streamable_http_runner]")
 {
-  // Create runner with very short idle timeout
+  // The idle timeout is far above what a request takes on a loaded machine
+  // or under a sanitizer: with 100 ms the "immediate" post below arrived too
+  // late on the ThreadSanitizer lane and found the session evicted.
   mcp::server::StreamableHttpServerRunnerOptions options;
   options.transportOptions.http.endpoint.bindAddress = "127.0.0.1";
   options.transportOptions.http.endpoint.path = "/mcp";
   options.transportOptions.http.requireSessionId = true;
-  options.idleSessionTimeout = std::chrono::milliseconds(100);
+  options.idleSessionTimeout = std::chrono::milliseconds(1000);
 
   mcp::server::StreamableHttpServerRunner runner(createMinimalServer, std::move(options));
   runner.start();
@@ -746,7 +748,7 @@ TEST_CASE("StreamableHttpServerRunner evicts idle sessions after idleSessionTime
   REQUIRE(immediatePost.statusCode == 202);
 
   // Wait past idle timeout
-  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  std::this_thread::sleep_for(std::chrono::milliseconds(1500));
 
   // Post again - this triggers eviction. The notification handler returns false
   // because the session was removed, resulting in HTTP 400.
@@ -763,7 +765,7 @@ TEST_CASE("StreamableHttpServerRunner activity refreshes idle timer", "[server][
   options.transportOptions.http.endpoint.bindAddress = "127.0.0.1";
   options.transportOptions.http.endpoint.path = "/mcp";
   options.transportOptions.http.requireSessionId = true;
-  options.idleSessionTimeout = std::chrono::milliseconds(300);
+  options.idleSessionTimeout = std::chrono::milliseconds(1500);
 
   mcp::server::StreamableHttpServerRunner runner(createMinimalServer, std::move(options));
   runner.start();
@@ -784,10 +786,10 @@ TEST_CASE("StreamableHttpServerRunner activity refreshes idle timer", "[server][
   mcp_http::ServerResponse notificationResponse = client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeInitializedNotificationJson(), *sessionId));
   REQUIRE(notificationResponse.statusCode == 202);
 
-  // Wiggle activity below timeout threshold (every 150ms < 300ms TTL)
+  // Wiggle activity below timeout threshold (every 500ms < 1500ms TTL)
   for (int i = 0; i < 3; ++i)
   {
-    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
     mcp_http::ServerResponse wiggle = client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeServerNotificationJson(), *sessionId));
     REQUIRE(wiggle.statusCode == 202);
   }
@@ -1027,7 +1029,7 @@ TEST_CASE("StreamableHttpServerRunner cleans transport state on idle eviction", 
   options.transportOptions.http.endpoint.bindAddress = "127.0.0.1";
   options.transportOptions.http.endpoint.path = "/mcp";
   options.transportOptions.http.requireSessionId = true;
-  options.idleSessionTimeout = std::chrono::milliseconds(100);
+  options.idleSessionTimeout = std::chrono::milliseconds(1000);
 
   mcp::server::StreamableHttpServerRunner runner(createMinimalServer, std::move(options));
   runner.start();
@@ -1065,7 +1067,7 @@ TEST_CASE("StreamableHttpServerRunner cleans transport state on idle eviction", 
   REQUIRE(lastEventId.has_value());
 
   // Wait past idle timeout
-  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  std::this_thread::sleep_for(std::chrono::milliseconds(1500));
 
   // Trigger eviction by making a POST - session should be gone.
   // The notification handler returns false, resulting in HTTP 400.
