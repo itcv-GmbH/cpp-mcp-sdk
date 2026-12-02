@@ -1,6 +1,6 @@
 # MCP C++ SDK
 
-[![C++20](https://img.shields.io/badge/C%2B%2B-20-blue.svg?logo=cplusplus)](https://isocpp.org/)
+[![C++17](https://img.shields.io/badge/C%2B%2B-17-blue.svg?logo=cplusplus)](https://isocpp.org/)
 [![MCP Spec](https://img.shields.io/badge/MCP-2026--07--28-green.svg)](https://modelcontextprotocol.io/specification/2026-07-28)
 
 **MCP 2026-07-28 and legacy-compatible C++ SDK** - Build production-ready MCP servers and clients with stateless requests, Streamable HTTP, stdio, and OAuth-based authorization.
@@ -11,9 +11,10 @@
 
 - **Transports**: stdio + stateless Streamable HTTP, with legacy session-based interop
 - **Server Features**: Tools, Resources, Prompts, `server/discover`, subscriptions, and MRTR
-- **Client Features**: Stateless per-request metadata, discovery/fallback, caching, subscriptions, and tasks extension
+- **Client Features**: Stateless per-request metadata, discovery/fallback, caching, and subscriptions
 - **Utilities**: Cancellation, Progress, Pagination, JSON Schema 2020-12 validation, and revision-aware compatibility
-- **Authorization**: OAuth 2.1 + PKCE, RFC 9728/8414 discovery, RFC 9207 issuer validation, and Client ID Metadata Documents
+- **Authorization**: OAuth 2.1 + PKCE, RFC 9728/8414 discovery, RFC 9207 issuer validation, Client ID Metadata Documents, client authentication (`client_secret_basic`, `client_secret_post`, `private_key_jwt`), and a built-in JWT access-token verifier with a JWKS cache
+- **Extensions** (each off until enabled, see [docs/extensions.md](docs/extensions.md)): Tasks, MCP Apps, Skills, Server Cards, OAuth Client Credentials, Enterprise-Managed Authorization, and a public framework for custom extensions
 - **Security**: Origin validation, SSRF protection, runtime limits, token storage abstraction
 
 ### Cross-Platform Support
@@ -34,7 +35,7 @@
 ### Prerequisites
 
 - CMake 3.16+
-- C++20 compiler
+- C++17 compiler
 - Conan 2 (with Python) for dependency management
 - Python 3.12+ (for codebase checks)
 
@@ -194,8 +195,9 @@ find_package(mcp_sdk CONFIG REQUIRED)
 target_link_libraries(your_target PRIVATE mcp::mcp_sdk)
 ```
 
-Boost / jsoncons / OpenSSL are pulled in by the package's requirements;
-the installed config wires them up for you.
+Boost / jsoncons / OpenSSL, and yaml-cpp while Skills is on (`with_skills=True`, the
+default), are pulled in by the package's requirements; the installed config wires
+them up for you.
 
 ### Using CMake FetchContent
 
@@ -217,6 +219,7 @@ target_link_libraries(your_target PRIVATE mcp::sdk)
 - [API Overview](docs/api_overview.md) - High-level architecture
 - [Server Quickstart](docs/quickstart_server.md) - Building MCP servers
 - [Client Quickstart](docs/quickstart_client.md) - Building MCP clients
+- [Extensions](docs/extensions.md) - Supported extensions, how to enable them, and their limits
 - [Security Guidelines](docs/security.md) - Security best practices
 - [Dependencies](docs/dependencies.md) - Dependency management
 - [Version Policy](docs/version_policy.md) - Protocol versioning strategy
@@ -232,6 +235,13 @@ See [`examples/`](examples/) directory for complete working examples:
 - `bidirectional_sampling_elicitation/` - Client sampling and elicitation
 - `http_server_auth/` - HTTP server with OAuth (requires TLS)
 - `http_client_auth/` - HTTP client with authentication (requires TLS)
+- `tasks_extension/` - Tool that runs as a task with in-task input, and a polling client
+- `apps_extension/` - MCP Apps UI resource and linked tool with a text fallback
+- `skills_extension/` - Skills server and verifying host (requires Skills)
+- `server_card/` - Server Card published next to the endpoint
+- `oauth_client_credentials/` - OAuth client credentials client (requires TLS and auth)
+- `enterprise_managed_authorization/` - Enterprise-managed authorization client (requires TLS and auth)
+- `jwt_resource_server/` - Resource server using the built-in JWT verifier (requires TLS and auth)
 - `consumer_find_package/` - CMake consumer example
 
 ## Architecture
@@ -242,7 +252,8 @@ include/mcp/
 ├── client/          # Client component (roots, sampling, elicitation)
 ├── transport/       # Transports (stdio, Streamable HTTP)
 ├── jsonrpc/         # JSON-RPC 2.0 layer
-├── auth/            # OAuth authorization
+├── auth/            # OAuth authorization (jose/: JWS primitives, jwt/: JWT verifier)
+├── ext/             # Extension framework and extensions (apps/, skills/, server_card/)
 ├── security/        # Security policies and limits
 ├── schema/          # JSON Schema validation
 ├── lifecycle/       # Session lifecycle management
@@ -269,6 +280,15 @@ ctest --test-dir build/ci -C Release -L conformance --output-on-failure
 
 # Integration tests (requires MCP_SDK_INTEGRATION_TESTS=ON)
 ctest --test-dir build/ci -C Release -L integration --output-on-failure
+
+# Extension tests (unit and in-process)
+ctest --test-dir build/ci -C Release -L ext --output-on-failure
+
+# Official conformance suite (requires MCP_SDK_CONFORMANCE_TESTS=ON, Node.js and npm)
+ctest --test-dir build/ci -C Release -L conformance_official --output-on-failure
+
+# TypeScript SDK interop (requires MCP_SDK_TS_INTEROP_TESTS=ON, Node.js and npm)
+ctest --test-dir build/ci -C Release -L interop_ts --output-on-failure
 ```
 
 ## Build Options
@@ -276,11 +296,20 @@ ctest --test-dir build/ci -C Release -L integration --output-on-failure
 | Option | Default | Description |
 |--------|---------|-------------|
 | `MCP_SDK_BUILD_TESTS` | ON | Build test suite |
-| `MCP_SDK_BUILD_EXAMPLES` | ON | Build examples |
+| `MCP_SDK_BUILD_EXAMPLES` | ON | Build examples (the Conan toolchain sets it to OFF; pass `-DMCP_SDK_BUILD_EXAMPLES=ON`) |
 | `BUILD_SHARED_LIBS` | OFF | Build shared libraries |
 | `MCP_SDK_ENABLE_TLS` | ON | Enable TLS (requires OpenSSL) |
 | `MCP_SDK_ENABLE_AUTH` | ON | Enable OAuth features |
+| `MCP_SDK_ENABLE_SKILLS` | ON | Build the Skills extension (requires yaml-cpp, TLS and auth) |
 | `MCP_SDK_INTEGRATION_TESTS` | OFF | Build integration tests |
+| `MCP_SDK_CONFORMANCE_TESTS` | OFF | Build the official MCP conformance suite lane (needs Node.js and npm) |
+| `MCP_SDK_TS_INTEROP_TESTS` | OFF | Build interop tests against the TypeScript MCP SDK (needs Node.js and npm) |
+
+Skills hashes skill files with OpenSSL, so `MCP_SDK_ENABLE_SKILLS=ON` requires
+`MCP_SDK_ENABLE_TLS=ON` and `MCP_SDK_ENABLE_AUTH=ON`. Turning TLS or auth off while
+Skills is on is a configure-time error that names the fix; an explicit option is never
+switched back on silently. With Conan, `with_auth=False` or `with_tls=False` therefore
+also needs `-o "&:with_skills=False"`.
 
 ## Compliance
 
@@ -288,12 +317,25 @@ This SDK implements MCP specification `2026-07-28` while retaining revision-awar
 
 - Stateless requests with per-request protocol, client capability, and identity metadata
 - `server/discover`, MRTR, cache hints, header-based HTTP routing, and `subscriptions/listen`
-- `io.modelcontextprotocol/tasks` extension support
-- OAuth hardening, including issuer binding and Client ID Metadata Documents
+- OAuth hardening, including exact issuer matching, issuer binding and Client ID Metadata Documents
 - Legacy initialize/session and optional HTTP+SSE compatibility paths
 - Cross-platform support for Linux, macOS, and Windows
 
-The pinned `2026-07-28` requirements are in `.docs/requirements/mcp-spec-2026-07-28/`.
+Extensions, each off until the application enables it ([docs/extensions.md](docs/extensions.md)
+lists the pinned specification commits, protocol revisions and known limits):
+
+| Extension | Identifier | Upstream stage |
+|---|---|---|
+| Tasks | `io.modelcontextprotocol/tasks` | Beta |
+| MCP Apps | `io.modelcontextprotocol/ui` | Stable (revision 2026-01-26) |
+| Skills | `io.modelcontextprotocol/skills` | Beta |
+| Server Cards | `io.modelcontextprotocol/server-card` | Beta |
+| OAuth Client Credentials | `io.modelcontextprotocol/oauth-client-credentials` | Stable |
+| Enterprise-Managed Authorization | `io.modelcontextprotocol/enterprise-managed-authorization` | Stable |
+| Events | `io.modelcontextprotocol/events` | Not implemented (deferred) |
+
+The pinned `2026-07-28` requirements are in `.docs/requirements/mcp-spec-2026-07-28/`; the
+pinned extension specifications are in `.docs/requirements/ext-specs/`.
 
 ## Dependencies
 
@@ -304,6 +346,7 @@ Managed via Conan 2 (see [docs/dependencies.md](docs/dependencies.md)):
 - [Boost.Beast](https://www.boost.org/) - HTTP/WebSocket
 - [Boost.Process](https://www.boost.org/) - Process management
 - [OpenSSL](https://www.openssl.org/) - TLS/crypto (optional)
+- [yaml-cpp](https://github.com/jbeder/yaml-cpp) - `SKILL.md` frontmatter for the Skills extension (default; not needed with `MCP_SDK_ENABLE_SKILLS=OFF`)
 - [Catch2](https://github.com/catchorg/Catch2) - Testing framework
 
 ## Contributing

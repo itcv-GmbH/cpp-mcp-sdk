@@ -33,7 +33,9 @@ These dependencies are always required to build the SDK:
 
 | Library | Conan Package | CMake Target | Purpose |
 |---------|---------------|--------------|---------|
-| OpenSSL | `openssl/3.4.6` | `OpenSSL::SSL`, `OpenSSL::Crypto` | HTTPS/TLS support for client and server |
+| OpenSSL | `openssl/3.4.6` | `OpenSSL::SSL`, `OpenSSL::Crypto` | HTTPS/TLS for client and server; JWS signing and verification (OAuth client authentication, the JWT verifier); SHA-256 for Skills |
+
+**When Required**: whenever `MCP_SDK_ENABLE_TLS` or `MCP_SDK_ENABLE_AUTH` is on (both are the default).
 
 ### Skills extension (on by default)
 
@@ -44,7 +46,7 @@ These dependencies are always required to build the SDK:
 **When Required**: only while Skills is on (`MCP_SDK_ENABLE_SKILLS=ON`, Conan option `with_skills=True`, both the
 default). Skills also needs OpenSSL for SHA-256, so it requires `MCP_SDK_ENABLE_TLS=ON` and `MCP_SDK_ENABLE_AUTH=ON`;
 configuring Skills on with TLS or auth off is an error that names the fix (`-DMCP_SDK_ENABLE_SKILLS=OFF`, or
-`-o "&:with_skills=False"` together with `-o "&:with_auth=False"`). With Skills off nothing of the extension is
+`-o "&:with_skills=False"` together with `-o "&:with_auth=False"` or `-o "&:with_tls=False"`). With Skills off nothing of the extension is
 compiled or installed and yaml-cpp is not needed. A static `mcp_sdk` with Skills names yaml-cpp in its link interface,
 so the installed `mcp_sdkConfig.cmake` finds it for consumers.
 
@@ -137,7 +139,7 @@ target_link_libraries(your_target PRIVATE mcp::mcp_sdk)
 ```
 
 Boost / jsoncons / OpenSSL / yaml-cpp are required by the recipe as minimum-version
-ranges (`boost/[>=1.83 <2]`, `jsoncons/[>=1.7 <2]`, `openssl/[>=3.4 <4]`,
+ranges (`boost/[>=1.83 <1.91]`, `jsoncons/[>=1.7 <2]`, `openssl/[>=3.4 <4]`,
 `yaml-cpp/[>=0.9 <1]` while `with_skills=True`); a consumer's own (higher) pins win in
 the dependency graph. The recipe's `with_tls` / `with_auth` / `with_skills` /
 `with_legacy_http_sse_*` options map to the `MCP_SDK_*` feature flags above; tests,
@@ -154,7 +156,7 @@ examples and clang-tidy are always off in package builds.
 The SDK pins dependency versions in the `conanfile.py` recipe:
 
 1. **Exact pins** in the developer/CI graph (`with_tests=True`): `boost/1.90.0`, `jsoncons/1.7.0`, `openssl/3.4.6`, `yaml-cpp/0.9.0` (Skills), `catch2/3.15.3` — keeping the dev build, the package build, and the consumer contract (`test_package`) on one cached dependency set.
-2. **Minimum-version ranges** in the published graph: `boost/[>=1.83 <2]`, `jsoncons/[>=1.7 <2]`, `openssl/[>=3.4 <4]`, `yaml-cpp/[>=0.9 <1]` (Skills) — floors that a consumer's own (higher) pins win against.
+2. **Minimum-version ranges** in the published graph: `boost/[>=1.83 <1.91]` (Boost 1.91.0 is excluded: its recipe rejects the package built with the `without_*` options this SDK sets, conan-center-index#28710), `jsoncons/[>=1.7 <2]`, `openssl/[>=3.4 <4]`, `yaml-cpp/[>=0.9 <1]` (Skills) — floors that a consumer's own (higher) pins win against.
 
 Dependencies resolve from **Conan Center**; the SDK package itself (`cpp-mcp-sdk`) is published to the **itcv GmbH project-214 registry** (`https://gitlab.ordis.co.th/api/v4/projects/214/packages/conan`). Upgrading dependencies requires updating the pins in `conanfile.py`.
 
@@ -166,7 +168,16 @@ Dependencies are located using standard CMake `find_package()`:
 # Required dependencies (resolved via the Conan toolchain)
 find_package(jsoncons CONFIG REQUIRED)
 find_package(Boost CONFIG REQUIRED)  # header-only asio/beast/process aliased onto Boost::headers when absent
-find_package(OpenSSL REQUIRED)
+
+# OpenSSL: TLS and/or auth builds (config package first, then the FindOpenSSL module)
+if(MCP_SDK_ENABLE_TLS OR MCP_SDK_ENABLE_AUTH)
+    find_package(OpenSSL REQUIRED)
+endif()
+
+# yaml-cpp: Skills builds only (linked PRIVATE)
+if(MCP_SDK_ENABLE_SKILLS)
+    find_package(yaml-cpp CONFIG REQUIRED)
+endif()
 
 # Optional test dependency (only when tests enabled)
 if(MCP_SDK_BUILD_TESTS)

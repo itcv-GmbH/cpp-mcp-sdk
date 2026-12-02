@@ -1,6 +1,6 @@
 # AGENTS.md - MCP C++ SDK Development Guide
 
-Model Context Protocol (MCP) SDK for C++ - A CMake-based C++20 library for implementing MCP servers and clients.
+Model Context Protocol (MCP) SDK for C++ - A CMake-based C++17 library for implementing MCP servers and clients.
 
 ## Build Commands
 
@@ -50,6 +50,9 @@ toolchain commands above for any build.
 | `MCP_SDK_ENABLE_TLS` | ON | Enable TLS (requires OpenSSL) |
 | `MCP_SDK_ENABLE_AUTH` | ON | Enable OAuth features |
 | `MCP_SDK_INTEGRATION_TESTS` | OFF | Build integration tests |
+| `MCP_SDK_ENABLE_SKILLS` | ON | Build the Skills extension (needs yaml-cpp; requires `MCP_SDK_ENABLE_TLS=ON` and `MCP_SDK_ENABLE_AUTH=ON`, else configuring fails) |
+| `MCP_SDK_CONFORMANCE_TESTS` | OFF | Build the official MCP conformance suite lane (needs Node.js and npm) |
+| `MCP_SDK_TS_INTEROP_TESTS` | OFF | Build interop tests against the TypeScript MCP SDK (needs Node.js and npm) |
 
 ### Build Timeout
 
@@ -107,7 +110,7 @@ clang-tidy runs automatically during build if installed. Resolve all warnings be
 
 ### Language
 
-- C++20, CMake 3.16+
+- C++17, CMake 3.16+
 - `.cpp` source, `.hpp` headers
 - `#pragma once` for header guards
 
@@ -144,6 +147,7 @@ In `.cpp` files, always include the corresponding `.hpp` first among project hea
 | Namespaces | `lower_case` | `mcp::server`, `mcp::detail` |
 | Macros | `UPPER_CASE` | `MCP_SDK_ENABLE_TLS` |
 | Template params | `CamelCase` | `ProcessType`, `Allocator` |
+| Extension code | `include/mcp/ext/<name>/` maps to namespace `mcp::ext::<name>`, one top-level class/struct per public header; sources in `src/ext/<name>/`, listed in the root `CMakeLists.txt`; tests `tests/ext_<name>_*_test.cpp` | `include/mcp/ext/apps/ui_resource.hpp` → `mcp::ext::apps::UiResource` |
 
 ### Return Types
 

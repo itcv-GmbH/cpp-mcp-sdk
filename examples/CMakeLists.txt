@@ -23,7 +23,19 @@ add_subdirectory(bidirectional_sampling_elicitation)
 add_subdirectory(dual_transport_server)
 add_subdirectory(http_listen_example)
 
+# Extension examples. Each extension is off at run time until the example enables it.
+add_subdirectory(tasks_extension)
+add_subdirectory(apps_extension)
+add_subdirectory(server_card)
+
+if(MCP_SDK_ENABLE_SKILLS)
+    add_subdirectory(skills_extension)
+endif()
+
 if(MCP_SDK_ENABLE_TLS AND MCP_SDK_ENABLE_AUTH)
     add_subdirectory(http_server_auth)
     add_subdirectory(http_client_auth)
+    add_subdirectory(oauth_client_credentials)
+    add_subdirectory(enterprise_managed_authorization)
+    add_subdirectory(jwt_resource_server)
 endif()

@@ -11,11 +11,12 @@ If you want to get up and running quickly with runnable examples, start here:
 ## Architecture & API Reference
 
 - **[API Overview](api_overview.md)** - Comprehensive explanation of the SDK's module boundaries, runners, ownership model, and threading behavior.
-- **[Dependencies](dependencies.md)** - Lists the required and optional libraries (e.g., Boost, jsoncons, OpenSSL) and their integration strategy via Conan 2.
+- **[Extensions](extensions.md)** - The MCP extensions the SDK supports (Tasks, MCP Apps, Skills, Server Cards, OAuth Client Credentials, Enterprise-Managed Authorization), the built-in JWT verifier, how to enable each, and their limits.
+- **[Dependencies](dependencies.md)** - Lists the required and optional libraries (e.g., Boost, jsoncons, OpenSSL, yaml-cpp) and their integration strategy via Conan 2.
 
 ## Policies & Security
 
-- **[Security Notes and Defaults](security.md)** - Covers origin validation, token storage expectations, SSRF safeguards, URL validation, and runtime limits.
+- **[Security Notes and Defaults](security.md)** - Covers origin validation, token storage expectations, access token providers and issuer binding, bearer-token challenges and the JWT verifier, SSRF safeguards, URL validation, and runtime limits.
 - **[Version Policy](version_policy.md)** - Explains `2026-07-28` stateless mode, revision selection, fallback mechanics, and legacy compatibility.
 - **[Schema Pinning](schema_pinning.md)** - Details how the SDK embeds and validates against a pinned copy of the canonical MCP JSON Schema.
 

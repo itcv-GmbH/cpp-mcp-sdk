@@ -68,7 +68,13 @@ The SDK provides runners for different transport types. The following rules defi
 - **Start**: The runner must call `mcp::Server::start()` for every `Server` instance it creates before handling any messages.
 - **Stop**: The runner must call `mcp::Server::stop()` before dropping a `Server` instance due to HTTP DELETE, HTTP 404 cleanup, runner stop, or runner destruction.
 - Auth:
-  - `include/mcp/auth/all.hpp` is the umbrella header for all auth types including async auth providers, verifiers, OAuth server/client types, and protected resource metadata.
+  - `include/mcp/auth/all.hpp` is the umbrella header for all auth types including async auth providers, verifiers, OAuth server/client types, protected resource metadata, the token endpoint client, the token providers and the authorization extension helpers. It includes `include/mcp/auth/jose/all.hpp` and, through the extension helpers, `include/mcp/client/client.hpp`; the JWT verifier has its own umbrella header (below).
+  - `include/mcp/auth/oauth_token_endpoint.hpp` is the token endpoint client: `requestToken()` sends a form-encoded token request (any grant type, `resource` always included) with client authentication (`client_secret_basic`, `client_secret_post`, `private_key_jwt`, chosen from the server metadata) and parses the RFC 6749 success and error responses.
+  - `include/mcp/auth/access_token_provider.hpp` defines `AccessTokenProvider`, the token source of the HTTP client transport (`HttpClientOptions::accessTokenProvider`, `StreamableHttpClientOptions::accessTokenProvider`): the transport asks it for a token before each request and reports a `401` through `handleUnauthorized()`. `CachingAccessTokenProvider` caches a token, refreshes it before expiry and is bound to one issuer.
+  - `OAuthClientCredentialsProvider` and `EnterpriseManagedAuthorizationProvider` implement it for the two authorization extensions; `include/mcp/auth/authorization_extensions.hpp` connects a client with one of them and declares or advertises the extension.
+  - `include/mcp/auth/jose/all.hpp` holds the JWS primitives (RS256, ES256): compact parse, sign and verify, JWK and PEM key import, and the `JwsSigner` interface (`PemJwsSigner`, or an HSM/KMS-backed implementation).
+  - `include/mcp/auth/jwt/all.hpp` holds the built-in JWT access-token verifier (`AccessTokenVerifier`, an `OAuthTokenVerifier`) and its `JwksCache`.
+  - With `MCP_SDK_ENABLE_AUTH=OFF` these headers stay available, and every token-endpoint, JOSE and JWT entry point throws the "disabled" error.
 - Core constants and protocol errors:
   - `include/mcp/sdk/version.hpp` defines protocol and SDK version constants and negotiated-version accessors.
   - `include/mcp/sdk/errors.hpp` defines structured JSON-RPC error data (`code`, `message`, `data`).
@@ -77,6 +83,16 @@ The SDK provides runners for different transport types. The following rules defi
   - `include/mcp/server/stdio_runner.hpp` defines `mcp::server::StdioServerRunner` for STDIO transport.
   - `include/mcp/server/streamable_http_runner.hpp` defines `mcp::server::StreamableHttpServerRunner` for Streamable HTTP.
   - `include/mcp/server/combined_runner.hpp` defines `mcp::server::CombinedServerRunner` for multi-transport servers.
+- Extensions (every extension is off until the application enables it; see [extensions.md](extensions.md)):
+  - `include/mcp/ext/all.hpp` is the extension framework: `ExtensionRegistry` and `ExtensionDescriptor` (methods, `Mcp-Name` sources and `resultType` values bound to an extension id), `clientDeclaresExtension()`/`clientExtensionSettings()` for handlers, and `makeMissingExtensionError()` (`-32021`). It does not include the extension modules below.
+  - `include/mcp/ext/apps/all.hpp`: MCP Apps (`enableApps`, `registerUiResource`, `registerAppTool`, `clientSupportsApps`; client `declareAppsSupport`, `resolveToolUiResourceUri`).
+  - `include/mcp/ext/skills/all.hpp`: Skills (`SkillCatalog`, `SkillsServer`, `SkillsClient`). Present only when built with `MCP_SDK_ENABLE_SKILLS=ON`.
+  - `include/mcp/ext/server_card/all.hpp`: Server Cards (`ServerCardBuilder`, `ServerCardPublisher`, `ServerCardClient`).
+  - Tasks live in the server and client modules: `CallToolResult::runAsTask()` with `ToolTaskContext` (`include/mcp/server/tool_task_context.hpp`), and `Client::callToolOrTask()`, `fetchTask()`, `provideTaskInput()`, `requestTaskCancellation()`, `waitForTask()` and `listenTasks()` with `TaskHandle`.
+  - Capabilities: `ServerCapabilities::setExtension()`, `ClientCapabilities::setExtension()`, `SimpleServer::extension()` and `Client::declareExtension()` opt in; `Client::serverExtensions()` reads the server's advertisement.
+  - `jsonrpc::RequestContext` carries `clientExtensions` (the caller's validated declarations) and `requestMeta` (the raw request `_meta`).
+- Extra HTTP routes:
+  - `include/mcp/transport/http/http_route.hpp` defines `HttpRoute` (path, handler, whether it is served before authorization, `OPTIONS` headers). Routes are added with `StreamableHttpServer::addRoute()` or `StreamableHttpServerRunnerOptions::routes`; they answer `GET` and `OPTIONS` next to the MCP endpoint.
 
 ## Ownership Model
 
