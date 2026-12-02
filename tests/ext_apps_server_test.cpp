@@ -1059,10 +1059,10 @@ TEST_CASE("APP-05: missing, malformed or inexact mimeTypes, or no declaration, m
   declarations.push_back(capabilitiesWith(JsonValue::object()));
   declarations.push_back(capabilitiesWith(appsDeclaration(JsonValue::object())));
   declarations.push_back(capabilitiesWith(appsDeclaration(mimeTypesSettings(JsonValue(std::string(apps::kMimeType))))));
-  for (const std::string_view near : {"text/html", "text/html; profile=mcp-app", "TEXT/HTML;PROFILE=MCP-APP", " text/html;profile=mcp-app", "text/html;profile=mcp-app;x=1"})
+  for (const std::string_view nearMiss : {"text/html", "text/html; profile=mcp-app", "TEXT/HTML;PROFILE=MCP-APP", " text/html;profile=mcp-app", "text/html;profile=mcp-app;x=1"})
   {
     JsonValue mimeTypes = JsonValue::array();
-    mimeTypes.push_back(std::string(near));
+    mimeTypes.push_back(std::string(nearMiss));
     declarations.push_back(capabilitiesWith(appsDeclaration(mimeTypesSettings(std::move(mimeTypes)))));
   }
   declarations.push_back(capabilitiesWith(appsDeclaration(mimeTypesSettings(JsonValue::parse("[42, null, {}]")))));
