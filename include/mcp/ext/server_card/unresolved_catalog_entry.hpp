@@ -11,11 +11,13 @@ namespace mcp::ext::server_card
  *
  * The fields come from the catalog and are untrusted. Fetch the entries you
  * want with ServerCardClient::fetchCatalogEntry(), which applies the same
- * security policy as any other fetch.
+ * security policy as discovery did.
  */
 struct UnresolvedCatalogEntry
 {
-  /// URL the AI Catalog was finally served from.
+  /// URL the AI Catalog was finally served from. The loopback opt-in
+  /// (DiscoverySecurityPolicy::allowLoopbackHttp) applies to the entry only
+  /// when this is a loopback host.
   std::string catalogUrl;
 
   /// The entry's `identifier`.

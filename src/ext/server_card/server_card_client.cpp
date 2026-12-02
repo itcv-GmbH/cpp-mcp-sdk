@@ -255,11 +255,42 @@ auto resolveHostWithSystemDns(std::string_view host) -> std::vector<std::string>
   return addresses;
 }
 
+/// Deadline of one retrieval (DiscoverySecurityPolicy::requestTimeout),
+/// redirects included; std::nullopt for none: a zero timeout, or one too
+/// large for the clock.
+auto retrievalDeadline(std::chrono::milliseconds timeout) -> std::optional<Clock::time_point>
+{
+  const Clock::time_point start = Clock::now();
+  if (timeout.count() <= 0 || timeout >= std::chrono::duration_cast<std::chrono::milliseconds>(Clock::time_point::max() - start))
+  {
+    return std::nullopt;
+  }
+  return start + timeout;
+}
+
+/// The deadline of the next request: the time left until @p deadline, or
+/// @p configured when there is none. No request is sent once it has passed.
+auto timeLeft(const std::optional<Clock::time_point> &deadline, std::chrono::milliseconds configured) -> std::chrono::milliseconds
+{
+  if (!deadline.has_value())
+  {
+    return configured;
+  }
+  const auto left = std::chrono::ceil<std::chrono::milliseconds>(*deadline - Clock::now());
+  if (left.count() <= 0)
+  {
+    fail(ServerCardErrorCode::kHttpFailure, "request deadline exceeded");
+  }
+  return left;
+}
+
 auto defaultHttpFetcher(const auth::DiscoveryHttpRequest &request) -> auth::DiscoveryHttpResponse
 {
   transport::http::HttpClientOptions options;
   options.endpointUrl = request.url;
   options.tls.verifyPeer = true;
+  options.requestTimeout = request.timeout;
+  options.maxResponseBodyBytes = request.maxResponseBytes;
   const transport::http::HttpClientRuntime runtime(std::move(options));
 
   transport::http::ServerRequest runtimeRequest;
@@ -676,21 +707,35 @@ struct ServerCardClient::Impl
     cache.insert_or_assign(url, std::move(entry));
   }
 
-  /// `requireHttps` admits plain `http` only to a loopback host, and only
-  /// when `allowLoopbackHttp` opts in (as authorization discovery does).
-  [[nodiscard]] auto schemeAllowed(const ParsedAbsoluteUrl &url) const -> bool
+  /// The policy of a retrieval the caller started at @p topLevelUrl (the card
+  /// or AI Catalog URL), starting from @p base: the loopback opt-in holds only
+  /// when that URL is itself loopback, so a remote catalog cannot send
+  /// requests to local ports (as authorization discovery narrows it to a
+  /// loopback MCP endpoint).
+  [[nodiscard]] static auto policyFor(const auth::DiscoverySecurityPolicy &base, std::string_view topLevelUrl) -> auth::DiscoverySecurityPolicy
   {
-    const auth::DiscoverySecurityPolicy &policy = options.securityPolicy;
+    auth::DiscoverySecurityPolicy policy = base;
+    const std::optional<ParsedAbsoluteUrl> parsed = parseHttpUrl(topLevelUrl);
+    policy.allowLoopbackHttp = policy.allowLoopbackHttp && parsed.has_value() && mcp::detail::isLoopbackHost(parsed->host);
+    return policy;
+  }
+
+  /// `requireHttps` admits plain `http` only to a loopback host, and only
+  /// when `allowLoopbackHttp` opts in.
+  [[nodiscard]] static auto schemeAllowed(const ParsedAbsoluteUrl &url, const auth::DiscoverySecurityPolicy &policy) -> bool
+  {
     return !policy.requireHttps || url.scheme == "https" || (policy.allowLoopbackHttp && url.scheme == "http" && mcp::detail::isLoopbackHost(url.host));
   }
 
-  auto checkHost(const ParsedAbsoluteUrl &url) const -> void
+  /// The host checks that need no DNS: localhost names and address literals.
+  /// True when @p url names a host that still has to be resolved.
+  [[nodiscard]] static auto checkHostWithoutDns(const ParsedAbsoluteUrl &url, const auth::DiscoverySecurityPolicy &policy) -> bool
   {
     // `allowLoopbackHttp` exempts exactly the loopback hosts from the
     // private-address block (auth::DiscoverySecurityPolicy).
-    if (options.securityPolicy.allowPrivateAndLocalAddresses || (options.securityPolicy.allowLoopbackHttp && mcp::detail::isLoopbackHost(url.host)))
+    if (policy.allowPrivateAndLocalAddresses || (policy.allowLoopbackHttp && mcp::detail::isLoopbackHost(url.host)))
     {
-      return;
+      return false;
     }
 
     if (url.host == "localhost"
@@ -701,12 +746,21 @@ struct ServerCardClient::Impl
 
     boost::system::error_code literalError;
     const boost::asio::ip::address literal = boost::asio::ip::make_address(url.host, literalError);
-    if (!literalError)
+    if (literalError)
     {
-      if (mcp::detail::isBlockedAddress(literal))
-      {
-        fail(ServerCardErrorCode::kSecurityPolicy, "URL points at a private or local address");
-      }
+      return true;
+    }
+    if (mcp::detail::isBlockedAddress(literal))
+    {
+      fail(ServerCardErrorCode::kSecurityPolicy, "URL points at a private or local address");
+    }
+    return false;
+  }
+
+  auto checkHost(const ParsedAbsoluteUrl &url, const auth::DiscoverySecurityPolicy &policy) const -> void
+  {
+    if (!checkHostWithoutDns(url, policy))
+    {
       return;
     }
 
@@ -747,31 +801,35 @@ struct ServerCardClient::Impl
     }
   }
 
-  /// One GET, following redirects under the security policy.
-  auto get(const std::string &url, const std::vector<auth::DiscoveryHeader> &headers) const -> Exchange  // NOLINT(readability-function-cognitive-complexity)
+  /// One GET, following redirects under @p policy. `requestTimeout` bounds
+  /// the whole of it: each hop is sent with the time left.
+  // NOLINTNEXTLINE(readability-function-cognitive-complexity)
+  auto get(const std::string &url, const std::vector<auth::DiscoveryHeader> &headers, const auth::DiscoverySecurityPolicy &policy) const -> Exchange
   {
+    const std::optional<Clock::time_point> deadline = retrievalDeadline(policy.requestTimeout);
     std::optional<ParsedAbsoluteUrl> current = parseHttpUrl(url);
     if (!current.has_value())
     {
       fail(ServerCardErrorCode::kInvalidArgument, "not an absolute http(s) URL: " + url);
     }
 
-    const auth::DiscoverySecurityPolicy &policy = options.securityPolicy;
     Exchange exchange;
     exchange.urlChain.push_back(url);
     std::size_t redirects = 0;
     while (true)
     {
-      if (!schemeAllowed(*current))
+      if (!schemeAllowed(*current, policy))
       {
         fail(ServerCardErrorCode::kSecurityPolicy, "HTTPS is required: " + exchange.urlChain.back());
       }
-      checkHost(*current);
+      checkHost(*current, policy);
 
       auth::DiscoveryHttpRequest request;
       request.method = "GET";
       request.url = exchange.urlChain.back();
       request.headers = headers;
+      request.timeout = timeLeft(deadline, policy.requestTimeout);
+      request.maxResponseBytes = options.maxDocumentBytes;
       exchange.response = send(request);
 
       if (exchange.response.body.size() > options.maxDocumentBytes)
@@ -801,7 +859,7 @@ struct ServerCardClient::Impl
       {
         fail(ServerCardErrorCode::kHttpFailure, "redirect to an invalid URL");
       }
-      if (!schemeAllowed(*next))
+      if (!schemeAllowed(*next, policy))
       {
         fail(ServerCardErrorCode::kSecurityPolicy, "redirect downgraded away from HTTPS");
       }
@@ -816,8 +874,22 @@ struct ServerCardClient::Impl
     }
   }
 
-  auto fetch(const std::string &cardUrl) -> RetrievedServerCard  // NOLINT(readability-function-cognitive-complexity)
+  /// fetch() of @p cardUrl under @p policy (see policyFor()).
+  auto fetch(const std::string &cardUrl, const auth::DiscoverySecurityPolicy &policy) -> RetrievedServerCard  // NOLINT(readability-function-cognitive-complexity)
   {
+    // The policy decides before the cache does, so a card cached under the
+    // loopback opt-in is never handed to a retrieval without it.
+    const std::optional<ParsedAbsoluteUrl> parsed = parseHttpUrl(cardUrl);
+    if (!parsed.has_value())
+    {
+      fail(ServerCardErrorCode::kInvalidArgument, "not an absolute http(s) URL: " + cardUrl);
+    }
+    if (!schemeAllowed(*parsed, policy))
+    {
+      fail(ServerCardErrorCode::kSecurityPolicy, "HTTPS is required: " + cardUrl);
+    }
+    (void)checkHostWithoutDns(*parsed, policy);
+
     bool allowConditional = true;
     while (true)
     {
@@ -847,7 +919,7 @@ struct ServerCardClient::Impl
         headers.push_back({"If-None-Match", *validator});
       }
 
-      Exchange exchange = get(cardUrl, headers);
+      Exchange exchange = get(cardUrl, headers, policy);
       const std::optional<std::string> cacheControl = headerValue(exchange.response.headers, "Cache-Control");
 
       if (exchange.response.statusCode == kStatusNotModified && cached.has_value())
@@ -903,9 +975,10 @@ struct ServerCardClient::Impl
     }
   }
 
-  auto discoverCatalog(const std::string &catalogUrl) -> CatalogDiscoveryResult  // NOLINT(readability-function-cognitive-complexity)
+  /// discoverCatalog() of @p catalogUrl under @p policy (see policyFor()).
+  auto discoverCatalog(const std::string &catalogUrl, const auth::DiscoverySecurityPolicy &policy) -> CatalogDiscoveryResult  // NOLINT(readability-function-cognitive-complexity)
   {
-    const Exchange exchange = get(catalogUrl, {{"Accept", std::string(kAiCatalogMediaType)}});
+    const Exchange exchange = get(catalogUrl, {{"Accept", std::string(kAiCatalogMediaType)}}, policy);
     if (exchange.response.statusCode != kStatusOk)
     {
       fail(ServerCardErrorCode::kHttpFailure, "GET " + catalogUrl + " answered HTTP " + std::to_string(exchange.response.statusCode));
@@ -935,6 +1008,9 @@ struct ServerCardClient::Impl
       fail(ServerCardErrorCode::kInvalidDocument, "unsupported AI Catalog specVersion " + specVersion);
     }
 
+    // Entries keep the loopback opt-in only while the catalog was served
+    // from a loopback host too (what fetchCatalogEntry() can check later).
+    const auth::DiscoverySecurityPolicy entryPolicy = policyFor(policy, exchange.urlChain.back());
     CatalogDiscoveryResult result;
     std::size_t index = 0;
     std::size_t fetches = 0;
@@ -975,7 +1051,7 @@ struct ServerCardClient::Impl
             continue;
           }
           ++fetches;
-          card = fetch(url);
+          card = fetch(url, entryPolicy);
         }
         else
         {
@@ -1026,17 +1102,18 @@ auto ServerCardClient::withCatalog(RetrievedServerCard card, std::string catalog
 
 auto ServerCardClient::fetch(const std::string &cardUrl) -> RetrievedServerCard
 {
-  return impl_->fetch(cardUrl);
+  return impl_->fetch(cardUrl, Impl::policyFor(impl_->options.securityPolicy, cardUrl));
 }
 
 auto ServerCardClient::discoverCatalog(const std::string &catalogUrl) -> CatalogDiscoveryResult
 {
-  return impl_->discoverCatalog(catalogUrl);
+  return impl_->discoverCatalog(catalogUrl, Impl::policyFor(impl_->options.securityPolicy, catalogUrl));
 }
 
 auto ServerCardClient::fetchCatalogEntry(const UnresolvedCatalogEntry &entry) -> RetrievedServerCard
 {
-  return withCatalog(impl_->fetch(entry.url), entry.catalogUrl, entry.identifier);
+  // The catalog URL decides the loopback opt-in, as during discovery.
+  return withCatalog(impl_->fetch(entry.url, Impl::policyFor(impl_->options.securityPolicy, entry.catalogUrl)), entry.catalogUrl, entry.identifier);
 }
 
 auto ServerCardClient::discoverDomain(std::string_view domain) -> CatalogDiscoveryResult
@@ -1045,7 +1122,7 @@ auto ServerCardClient::discoverDomain(std::string_view domain) -> CatalogDiscove
   {
     fail(ServerCardErrorCode::kInvalidArgument, "not a domain name: " + std::string(domain));
   }
-  return impl_->discoverCatalog("https://" + std::string(domain) + std::string(kAiCatalogPath));
+  return discoverCatalog("https://" + std::string(domain) + std::string(kAiCatalogPath));
 }
 
 auto ServerCardClient::serverCardUrl(std::string_view endpointUrl) -> std::string

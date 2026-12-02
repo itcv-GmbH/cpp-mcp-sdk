@@ -483,6 +483,36 @@
       "lane": "L1",
       "test": "mcp_sdk_test_ext_server_card_client",
       "case": "CRD-07: the card cache never holds more than maxCachedCards"
+    },
+    {
+      "id": "CRD-P-170",
+      "polarity": "positive",
+      "rows": [
+        "CRD-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_client",
+      "case": "CRD-07: a custom fetcher receives the request deadline and the document limit, and a redirect hop only the time left"
+    },
+    {
+      "id": "CRD-N-170",
+      "polarity": "negative",
+      "rows": [
+        "CRD-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_client",
+      "case": "CRD-07: a redirect hop is never requested once the request deadline has passed"
+    },
+    {
+      "id": "CRD-N-171",
+      "polarity": "negative",
+      "rows": [
+        "CRD-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_client",
+      "case": "CRD-07: the built-in fetcher gives up on a card host that never answers or announces an oversized body"
     }
   ]
 }

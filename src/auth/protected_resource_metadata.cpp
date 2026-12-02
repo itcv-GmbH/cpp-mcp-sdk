@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -678,12 +679,26 @@ auto defaultHttpFetcher(const DiscoveryHttpRequest &request) -> DiscoveryHttpRes
   return response;
 }
 
+/// Deadline of one retrieval (DiscoverySecurityPolicy::requestTimeout), redirects included;
+/// std::nullopt for none: a zero timeout, or one too large for the clock.
+auto retrievalDeadline(std::chrono::milliseconds timeout) -> std::optional<std::chrono::steady_clock::time_point>
+{
+  const std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+  if (timeout.count() <= 0 || timeout >= std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::time_point::max() - start))
+  {
+    return std::nullopt;
+  }
+
+  return start + timeout;
+}
+
 auto executeDiscoveryGet(std::string initialUrl,
                          const DiscoveryHttpFetcher &fetcher,
                          const DiscoveryDnsResolver &resolver,
                          const DiscoverySecurityPolicy &policy,
                          std::size_t maxResponseBytes = 0) -> DiscoveryHttpResponse
 {
+  const std::optional<std::chrono::steady_clock::time_point> deadline = retrievalDeadline(policy.requestTimeout);
   std::size_t redirects = 0;
   ParsedUrl currentUrl = parseAbsoluteUrl(initialUrl, true);
 
@@ -699,7 +714,16 @@ auto executeDiscoveryGet(std::string initialUrl,
     DiscoveryHttpRequest request;
     request.method = "GET";
     request.url = serializeUrl(currentUrl);
+    // Each hop gets the time left of the retrieval, and none is sent once it has passed.
     request.timeout = policy.requestTimeout;
+    if (deadline.has_value())
+    {
+      request.timeout = std::chrono::ceil<std::chrono::milliseconds>(*deadline - std::chrono::steady_clock::now());
+      if (request.timeout.count() <= 0)
+      {
+        throw AuthorizationDiscoveryError(AuthorizationDiscoveryErrorCode::kNetworkFailure, "Discovery request deadline exceeded");
+      }
+    }
     request.maxResponseBytes = maxResponseBytes;
     const DiscoveryHttpResponse response = fetcher(request);
 

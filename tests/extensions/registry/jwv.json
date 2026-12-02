@@ -331,6 +331,10 @@
     {"id": "JWV-N-320", "polarity": "negative", "rows": ["JWV-09"], "lane": "L1", "test": "mcp_sdk_test_auth_oauth_client_jwt_jwks", "case": "JWV stops reading a JWKS response whose announced size exceeds the limit"},
     {"id": "JWV-P-311", "polarity": "positive", "rows": ["JWV-09", "JWV-12"], "lane": "L1", "test": "mcp_sdk_test_auth_oauth_client_jwt_jwks", "case": "JWV with a refresh executor answers a stale set whose key is cached at once and refreshes it in the background"},
     {"id": "JWV-P-312", "polarity": "positive", "rows": ["JWV-09"], "lane": "L1", "test": "mcp_sdk_test_auth_oauth_client_jwt_jwks", "case": "JWV applies the outage rule while a retrieval is stalled past the fetch timeout, and recovers when it ends"},
+    {"id": "JWV-P-313", "polarity": "positive", "rows": ["JWV-09"], "lane": "L1", "test": "mcp_sdk_test_auth_oauth_client_jwt_jwks", "case": "JWV gives a redirect hop only the time left of the fetch timeout"},
+    {"id": "JWV-N-321", "polarity": "negative", "rows": ["JWV-09"], "lane": "L1", "test": "mcp_sdk_test_auth_oauth_client_jwt_jwks", "case": "JWV never requests a redirect hop once the fetch timeout has passed"},
+    {"id": "JWV-P-314", "polarity": "positive", "rows": ["JWV-09"], "lane": "L1", "test": "mcp_sdk_test_auth_oauth_client_jwt_jwks", "case": "JWV with a fetch timeout as large as the clock's range waits for the retrieval in flight"},
+    {"id": "JWV-N-322", "polarity": "negative", "rows": ["JWV-12"], "lane": "L1", "test": "mcp_sdk_test_auth_oauth_client_jwt_jwks", "case": "JWV never destroys the refresh executor on an executor thread when a background refresh outlives the cache"},
     {"id": "JWV-P-405", "polarity": "positive", "rows": ["JWV-12"], "lane": "L1", "test": "mcp_sdk_test_auth_oauth_client_jwt_server", "case": "JWV answers a request whose key is cached while the refresh executor's refresh stalls"},
     {"id": "JWV-N-405", "polarity": "negative", "rows": ["JWV-12"], "lane": "L1", "test": "mcp_sdk_test_auth_oauth_client_jwt_server", "case": "JWV with a refresh executor never fetches keys on the request or verification threads"}
   ]

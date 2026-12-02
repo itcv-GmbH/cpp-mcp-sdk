@@ -76,7 +76,7 @@ auto validateOptions(const JwksCacheOptions &options) -> void
 }
 
 /// The discovery policy of every retrieval: HTTPS (plain http stays limited to the loopback
-/// opt-in, redirects included) and the fetch timeout as the request deadline.
+/// opt-in, redirects included) and the fetch timeout as the deadline of the whole retrieval.
 auto retrievalPolicy(const JwksCacheOptions &options) -> DiscoverySecurityPolicy
 {
   DiscoverySecurityPolicy policy = options.securityPolicy;
@@ -121,7 +121,13 @@ struct JwksCache::Impl
     {
       state_->fetching = true;
       state_->lastAttempt = startedAt;
-      state_->waitLimit = std::chrono::steady_clock::now() + state_->options.fetchTimeout;
+      // A fetch timeout too large for the clock means no limit (no overflow).
+      const std::chrono::steady_clock::time_point realNow = std::chrono::steady_clock::now();
+      state_->waitLimit.reset();
+      if (state_->options.fetchTimeout < std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::time_point::max() - realNow))
+      {
+        state_->waitLimit = realNow + state_->options.fetchTimeout;
+      }
       begun_ = true;
     }
 
@@ -226,16 +232,19 @@ struct JwksCache::Impl
     lock.lock();
   }
 
-  /// Hands one retrieval to the refresh executor. The lock is released while the executor
-  /// is called, because a task it drops (or runs at once) finishes the attempt.
-  auto retrieveInBackground(std::unique_lock<std::mutex> &lock, const std::shared_ptr<Impl> &self, TimePoint startedAt) const -> void
+  /// Hands one retrieval to @p executor. The lock is released while the executor is called,
+  /// because a task it drops (or runs at once) finishes the attempt.
+  static auto retrieveInBackground(std::unique_lock<std::mutex> &lock,
+                                   const std::shared_ptr<Impl> &self,
+                                   TimePoint startedAt,
+                                   const std::function<void(std::function<void()>)> &executor) -> void
   {
     auto attempt = std::make_shared<Attempt>(self);
     attempt->begin(startedAt);
     lock.unlock();
     try
     {
-      options.refreshExecutor([attempt]() -> void { attempt->run(); });
+      executor([attempt]() -> void { attempt->run(); });
     }
     catch (...)
     {
@@ -253,15 +262,18 @@ struct JwksCache::Impl
   std::optional<KeySet> keys;
   std::optional<TimePoint> fetchedAt;
   std::optional<TimePoint> lastAttempt;
-  /// Real time until which lookups wait for the retrieval in flight.
-  std::chrono::steady_clock::time_point waitLimit;
+  /// Real time until which lookups wait for the retrieval in flight; none when the fetch
+  /// timeout is too large for the clock.
+  std::optional<std::chrono::steady_clock::time_point> waitLimit;
   bool fetching = false;
   std::uint64_t generation = 0;
 };
 
 JwksCache::JwksCache(JwksCacheOptions options)
+  : refreshExecutor_(std::move(options.refreshExecutor))  // owned here, not by Impl: see the member
 {
   validateOptions(options);
+  options.refreshExecutor = nullptr;
   impl_ = std::make_shared<Impl>(std::move(options));
 }
 
@@ -288,7 +300,13 @@ auto JwksCache::resolve(jose::JwsAlgorithm algorithm, const std::optional<std::s
       }
 
       const std::uint64_t awaited = state.generation;
-      if (!state.retrievalFinished.wait_until(lock, state.waitLimit, [&state, awaited]() -> bool { return state.generation != awaited; }))
+      const auto retrievalEnded = [&state, awaited]() -> bool { return state.generation != awaited; };
+      const std::optional<std::chrono::steady_clock::time_point> waitLimit = state.waitLimit;
+      if (!waitLimit.has_value())
+      {
+        state.retrievalFinished.wait(lock, retrievalEnded);
+      }
+      else if (!state.retrievalFinished.wait_until(lock, *waitLimit, retrievalEnded))
       {
         // Still running after fetchTimeout: answer as during an outage.
         return state.answer(state.now(), algorithm, keyId, maxCandidates);
@@ -308,14 +326,14 @@ auto JwksCache::resolve(jose::JwsAlgorithm algorithm, const std::optional<std::s
       return cached;
     }
 
-    if (!state.options.refreshExecutor)
+    if (!refreshExecutor_)
     {
       Impl::retrieveInline(lock, impl_, instant);
       retrievalSeen = true;
       continue;
     }
 
-    state.retrieveInBackground(lock, impl_, instant);
+    Impl::retrieveInBackground(lock, impl_, instant, refreshExecutor_);
     retrievalStarted = true;
     if (cached.status == KeyResolutionStatus::kFound)
     {

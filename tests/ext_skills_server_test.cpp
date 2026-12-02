@@ -550,6 +550,54 @@ TEST_CASE("SKL-02: pages end before they would exceed the message limit", "[ext]
   REQUIRE(directoryPages > 1);
 }
 
+TEST_CASE("SKL-02: an entry larger than the page budget is served alone and the cursor moves past it", "[ext][ext_skills][SKL-P-023]")
+{
+  // Scaled down: a 2 KiB limit, and skill-b's manifest of 40 files is larger
+  // than that on its own.
+  constexpr std::size_t kLimit = 2048;
+  std::vector<skills::SkillFile> files;
+  for (const char letter : std::string("abc"))
+  {
+    const std::string name = std::string("skill-") + letter;
+    files.push_back({name + "/SKILL.md", "---\nname: " + name + "\ndescription: One of three skills\n---\n"});
+  }
+  for (int part = 0; part < 40; ++part)
+  {
+    files.push_back({"skill-b/part-" + std::to_string(part) + ".md", "x"});
+  }
+  WarningLog log;
+  skills::SkillCatalogOptions catalogOptions = log.options();
+  catalogOptions.maxMessageSizeBytes = kLimit;
+  skills::SkillCatalog catalog(catalogOptions);
+  catalog.addFiles(files);
+  const auto server = makeServer(skills::SkillsServer(std::move(catalog), skills::SkillsServerOptions {}));
+
+  std::vector<std::vector<std::string>> pages;
+  std::vector<std::size_t> sizes;
+  std::optional<std::string> cursor;
+  do
+  {
+    const mcp::jsonrpc::Response response =
+      call(*server, modernRequest(static_cast<std::int64_t>(pages.size()) + 1, "skills/list", cursor.has_value() ? cursorParams(*cursor) : JsonValue::object()));
+    sizes.push_back(serializedSize(response));
+    const JsonValue result = resultOf(response);
+    std::vector<std::string> uris;
+    for (const JsonValue &entry : result["skills"].array_range())
+    {
+      uris.push_back(entry["uri"].as<std::string>());
+    }
+    pages.push_back(std::move(uris));
+    cursor = result.contains("nextCursor") ? std::optional<std::string>(result["nextCursor"].as<std::string>()) : std::nullopt;
+  } while (cursor.has_value() && pages.size() < 10);
+
+  // The oversized entry gets a page of its own; the entries around it stay
+  // within the limit and are still reached.
+  REQUIRE(pages == std::vector<std::vector<std::string>> {{"skill://skill-a/SKILL.md"}, {"skill://skill-b/SKILL.md"}, {"skill://skill-c/SKILL.md"}});
+  REQUIRE(sizes[0] <= kLimit);
+  REQUIRE(sizes[1] > kLimit);
+  REQUIRE(sizes[2] <= kLimit);
+}
+
 // ---------------------------------------------------------------------------
 // SKL-03 skills/get
 // ---------------------------------------------------------------------------
@@ -1004,6 +1052,81 @@ TEST_CASE("SKL-07: request paths of a generated skill are checked before its cal
   REQUIRE(listing["resources"].size() == 1);
   REQUIRE(listing["resources"][0]["uri"].as<std::string>() == "skill://reports/daily/data/today.md");
   REQUIRE(log->snapshot() == std::vector<std::string> {"SKILL.md", "data/today.md", "data"});
+}
+
+TEST_CASE("SKL-07: Windows device names and segments ending in a dot or a space never reach a generated skill's callbacks", "[ext][ext_skills][SKL-N-074]")
+{
+  const auto log = std::make_shared<CallbackLog>();
+  skills::DynamicSkill daily;
+  daily.skillPath = "reports/daily";
+  daily.readFile = [log](std::string_view path) -> std::optional<std::string>
+  {
+    log->record(path);
+    if (path == "SKILL.md")
+    {
+      return std::string("---\nname: daily\ndescription: Assemble today's operational report\n---\n");
+    }
+    return std::string("generated\n");
+  };
+  daily.listDirectory = [log](std::string_view path) -> std::optional<std::vector<std::string>>
+  {
+    log->record(path);
+    return std::vector<std::string> {"today.md", "CON", "nul.txt", "Com1.md", "LPT\xC2\xB9", "conin$", "trailing.", "space ", "console.md"};
+  };
+  skills::SkillCatalog catalog;
+  catalog.addDynamicSkill(daily);
+  skills::SkillsServerOptions options;
+  options.directoryRead = true;
+  const auto server = makeServer(skills::SkillsServer(std::move(catalog), options));
+
+  // Reserved DOS device names in any case, with or without an extension and
+  // as any segment; and segments Windows would trim.
+  const std::vector<std::string> unsafe = {
+    "CON",
+    "con",
+    "nul.md",
+    "data/NUL",
+    "Aux.tar.gz",
+    "prn",
+    "COM1",
+    "data/com9.log",
+    "LPT1/report.md",
+    "COM%C2%B9.md",  // COM with a superscript one
+    "lpt%C2%B3",  // LPT with a superscript three
+    "NUL%20.md",  // a space before the extension
+    "CONIN$",  // console input
+    "conout$.txt",  // console output
+    "data/report.md.",  // a trailing dot
+    "data/report.md%20",  // a trailing space
+    "data./today.md",
+    "data%20/today.md",
+  };
+  std::int64_t id = 1;
+  for (const std::string &path : unsafe)
+  {
+    CAPTURE(path);
+    const std::string uri = "skill://reports/daily/" + path;
+    CHECK(errorCodeOf(call(*server, modernRequest(id++, "resources/read", uriParams(uri)))) == kInvalidParams);
+    CHECK(errorCodeOf(call(*server, modernRequest(id++, "resources/directory/read", uriParams(uri)))) == kInvalidParams);
+  }
+  // Only the registration read of SKILL.md reached a callback.
+  REQUIRE(log->snapshot() == std::vector<std::string> {"SKILL.md"});
+
+  // Control: names that merely start like a device do reach the callbacks;
+  // listed device names and trimmed names are left out.
+  for (const std::string path : {"data/console.md", "data/com10.md", "data/nullable.md", "data/lpt.md"})
+  {
+    CAPTURE(path);
+    REQUIRE(servedBytes(resultOf(call(*server, modernRequest(id++, "resources/read", uriParams("skill://reports/daily/" + path))))) == "generated\n");
+  }
+  const JsonValue listing = resultOf(call(*server, modernRequest(id++, "resources/directory/read", uriParams("skill://reports/daily/data"))));
+  std::vector<std::string> listed;
+  for (const JsonValue &child : listing["resources"].array_range())
+  {
+    listed.push_back(child["uri"].as<std::string>());
+  }
+  REQUIRE(listed == std::vector<std::string> {"skill://reports/daily/data/console.md", "skill://reports/daily/data/today.md"});
+  REQUIRE(log->snapshot() == std::vector<std::string> {"SKILL.md", "data/console.md", "data/com10.md", "data/nullable.md", "data/lpt.md", "data"});
 }
 
 TEST_CASE("SKL-07: files and skills whose responses exceed the message limit are reported", "[ext][ext_skills][SKL-P-072]")

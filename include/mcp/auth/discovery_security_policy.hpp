@@ -20,9 +20,10 @@ struct DiscoverySecurityPolicy
   bool requireSameOriginRedirects = true;
   bool allowPrivateAndLocalAddresses = false;
   std::size_t maxRedirects = 4;
-  /// Deadline of each discovery GET, from connecting to the last body byte. The built-in
-  /// fetcher enforces it; a custom fetcher receives it as DiscoveryHttpRequest::timeout.
-  /// Zero disables it.
+  /// Deadline of each discovery retrieval, redirects included, from the first connection to
+  /// the last body byte. Every hop is sent with the time left, which the built-in fetcher
+  /// enforces and a custom fetcher receives as DiscoveryHttpRequest::timeout; no hop is sent
+  /// once it has passed. Zero disables it.
   std::chrono::milliseconds requestTimeout = kDefaultDiscoveryRequestTimeout;
 };
 

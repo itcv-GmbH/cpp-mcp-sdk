@@ -4,7 +4,9 @@
 // SDK's card client and a card served by the SDK's runner.
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <fstream>
@@ -16,9 +18,16 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/ip/address_v4.hpp>
+#include <boost/asio/ip/tcp.hpp>
+#include <boost/asio/read_until.hpp>
+#include <boost/asio/streambuf.hpp>
+#include <boost/asio/write.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <jsoncons/json.hpp>
 #include <mcp/auth/discovery_header.hpp>
@@ -153,6 +162,40 @@ auto variables(std::map<std::string, std::string> values) -> card::RemoteInputVa
   card::RemoteInputValues result;
   result.variables = std::move(values);
   return result;
+}
+
+/// An AI Catalog whose entries are @p entries (JSON objects), as text.
+auto catalogText(const std::vector<Json> &entries) -> std::string
+{
+  Json catalog = Json::object();
+  catalog["specVersion"] = "0.9";
+  catalog["entries"] = Json::array();
+  for (const Json &entry : entries)
+  {
+    catalog["entries"].push_back(entry);
+  }
+  std::string text;
+  catalog.dump(text);
+  return text;
+}
+
+auto urlEntry(const std::string &identifier, const std::string &url) -> Json
+{
+  Json entry = Json::object();
+  entry["identifier"] = identifier;
+  entry["type"] = std::string(card::kServerCardMediaType);
+  entry["url"] = url;
+  return entry;
+}
+
+auto requestedUrls(const FakeWeb &web) -> std::vector<std::string>
+{
+  std::vector<std::string> urls;
+  for (const auth::DiscoveryHttpRequest &request : web.requests)
+  {
+    urls.push_back(request.url);
+  }
+  return urls;
 }
 
 }  // namespace
@@ -710,6 +753,26 @@ TEST_CASE("CRD-07: allowLoopbackHttp fetches a card over plain HTTP from a loopb
   const card::RetrievedServerCard moved = client.fetch("http://127.0.0.1:8080/moved");
   CHECK(moved.urlChain() == std::vector<std::string> {"http://127.0.0.1:8080/moved", "http://127.0.0.1:8080/mcp/server-card"});
   CHECK(web->requests.size() == 2);
+
+  // A loopback catalog's loopback entries are fetched under the same opt-in,
+  // during discovery and on demand.
+  const std::string localCatalog = "http://127.0.0.1:8080/.well-known/ai-catalog.json";
+  web->routes[localCatalog] =
+    ok(catalogText({urlEntry("urn:air:local:1", "http://127.0.0.1:8080/mcp/server-card"), urlEntry("urn:air:local:2", "http://localhost:8080/mcp/server-card")}));
+  card::ServerCardClientOptions catalogOptions = options(web);
+  catalogOptions.securityPolicy.allowLoopbackHttp = true;
+  catalogOptions.maxCatalogEntryFetches = 1;
+  card::ServerCardClient catalogClient(std::move(catalogOptions));
+  web->requests.clear();
+  const card::CatalogDiscoveryResult discovered = catalogClient.discoverCatalog(localCatalog);
+  CHECK(discovered.problems.empty());
+  REQUIRE(discovered.cards.size() == 1);
+  CHECK(discovered.cards.front().retrievedFrom() == std::optional<std::string>("http://127.0.0.1:8080/mcp/server-card"));
+  REQUIRE(discovered.unresolved.size() == 1);
+  CHECK(discovered.unresolved.front().catalogUrl == localCatalog);
+  const card::RetrievedServerCard picked = catalogClient.fetchCatalogEntry(discovered.unresolved.front());
+  CHECK(picked.retrievedFrom() == std::optional<std::string>("http://localhost:8080/mcp/server-card"));
+  CHECK(requestedUrls(*web) == std::vector<std::string> {localCatalog, "http://127.0.0.1:8080/mcp/server-card", "http://localhost:8080/mcp/server-card"});
 }
 
 TEST_CASE("CRD-07: allowLoopbackHttp opens neither plain HTTP to other hosts nor private addresses", "[ext][ext_server_card][CRD-N-077]")
@@ -761,44 +824,44 @@ TEST_CASE("CRD-07: allowLoopbackHttp opens neither plain HTTP to other hosts nor
     REQUIRE(web->requests.size() == 1);
     CHECK(web->requests.front().url == url);
   }
+
+  // The opt-in holds only when the card or catalog URL the caller asked for
+  // is itself loopback: a remote catalog's loopback entries are refused
+  // before any request, during discovery, on demand and from the cache.
+  const std::string localCard = "http://127.0.0.1:8080/mcp/server-card";
+  web->routes[localCard] = ok(body, {{"Cache-Control", "max-age=600"}});
+  const std::string remoteCatalog = "https://catalog.example/.well-known/ai-catalog.json";
+  web->routes[remoteCatalog] = ok(catalogText({urlEntry("urn:air:catalog.example:1", "http://127.0.0.1:6379/"),
+                                               urlEntry("urn:air:catalog.example:2", localCard),
+                                               urlEntry("urn:air:catalog.example:3", "https://127.0.0.1:6379/"),
+                                               urlEntry("urn:air:catalog.example:4", "http://localhost:6379/")}));
+  card::ServerCardClientOptions catalogOptions = options(web);
+  catalogOptions.securityPolicy.allowLoopbackHttp = true;
+  catalogOptions.maxCatalogEntryFetches = 2;
+  card::ServerCardClient catalogClient(std::move(catalogOptions));
+  // A direct fetch of the loopback card is allowed, and caches it.
+  (void)catalogClient.fetch(localCard);
+
+  web->requests.clear();
+  const card::CatalogDiscoveryResult discovered = catalogClient.discoverCatalog(remoteCatalog);
+  CHECK(discovered.cards.empty());
+  CHECK(discovered.problems.size() == 2);
+  REQUIRE(discovered.unresolved.size() == 2);
+  std::vector<card::UnresolvedCatalogEntry> entries = discovered.unresolved;
+  // The caller's own copy of the cached entry does not unlock it either.
+  entries.push_back(card::UnresolvedCatalogEntry {remoteCatalog, "urn:air:catalog.example:2", localCard});
+  for (const card::UnresolvedCatalogEntry &entry : entries)
+  {
+    INFO(entry.url);
+    const std::optional<card::ServerCardError> error = errorOf([&catalogClient, &entry]() -> void { (void)catalogClient.fetchCatalogEntry(entry); });
+    REQUIRE(error.has_value());
+    CHECK(error->code() == card::ServerCardErrorCode::kSecurityPolicy);
+  }
+  CHECK(requestedUrls(*web) == std::vector<std::string> {remoteCatalog});
 }
 
 namespace
 {
-
-/// An AI Catalog whose entries are @p entries (JSON objects), as text.
-auto catalogText(const std::vector<Json> &entries) -> std::string
-{
-  Json catalog = Json::object();
-  catalog["specVersion"] = "0.9";
-  catalog["entries"] = Json::array();
-  for (const Json &entry : entries)
-  {
-    catalog["entries"].push_back(entry);
-  }
-  std::string text;
-  catalog.dump(text);
-  return text;
-}
-
-auto urlEntry(const std::string &identifier, const std::string &url) -> Json
-{
-  Json entry = Json::object();
-  entry["identifier"] = identifier;
-  entry["type"] = std::string(card::kServerCardMediaType);
-  entry["url"] = url;
-  return entry;
-}
-
-auto requestedUrls(const FakeWeb &web) -> std::vector<std::string>
-{
-  std::vector<std::string> urls;
-  for (const auth::DiscoveryHttpRequest &request : web.requests)
-  {
-    urls.push_back(request.url);
-  }
-  return urls;
-}
 
 constexpr std::string_view kCatalogUrl = "https://example.com/.well-known/ai-catalog.json";
 
@@ -990,6 +1053,172 @@ TEST_CASE("CRD-07: the card cache never holds more than maxCachedCards", "[ext][
   (void)uncached.fetch("https://mcp.example.com/a");
   REQUIRE(uncachedWeb->requests.size() == 2);
   CHECK_FALSE(requestHeader(uncachedWeb->requests[1], "If-None-Match").has_value());
+}
+
+namespace
+{
+
+/// A card URL whose answer, a redirect to kCardUrl, takes 150 ms.
+constexpr std::string_view kSlowRedirectUrl = "https://mcp.example.com/old-card";
+
+auto slowRedirectWeb() -> std::shared_ptr<FakeWeb>
+{
+  const auto web = std::make_shared<FakeWeb>();
+  web->routes[std::string(kSlowRedirectUrl)] = [](const auth::DiscoveryHttpRequest &) -> auth::DiscoveryHttpResponse
+  {
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    return auth::DiscoveryHttpResponse {302, {{"Location", "/mcp/server-card"}}, ""};
+  };
+  web->routes[std::string(kCardUrl)] = ok(cardBody(std::string(kRemoteUrl)));
+  return web;
+}
+
+/// A loopback HTTP peer for one connection: it reads the request head,
+/// writes @p answer and then sends nothing more until it is destroyed, or
+/// for at most three seconds, so a client without a deadline fails late
+/// instead of hanging.
+class SilentLoopbackPeer
+{
+public:
+  explicit SilentLoopbackPeer(std::string answer)
+    : acceptor_(io_, boost::asio::ip::tcp::endpoint(boost::asio::ip::address_v4::loopback(), 0))
+    , socket_(io_)
+  {
+    worker_ = std::thread(
+      [this, reply = std::move(answer)]() -> void
+      {
+        boost::system::error_code error;
+        acceptor_.accept(socket_, error);
+        accepted_ = true;
+        if (!error)
+        {
+          boost::asio::streambuf head;
+          boost::asio::read_until(socket_, head, "\r\n\r\n", error);
+          if (!error && !reply.empty())
+          {
+            boost::asio::write(socket_, boost::asio::buffer(reply), error);
+          }
+        }
+
+        std::unique_lock<std::mutex> lock(mutex_);
+        released_.wait_for(lock, std::chrono::seconds(3), [this]() -> bool { return stopping_; });
+        socket_.close(error);
+      });
+  }
+
+  SilentLoopbackPeer(const SilentLoopbackPeer &) = delete;
+  SilentLoopbackPeer(SilentLoopbackPeer &&) = delete;
+  auto operator=(const SilentLoopbackPeer &) -> SilentLoopbackPeer & = delete;
+  auto operator=(SilentLoopbackPeer &&) -> SilentLoopbackPeer & = delete;
+
+  ~SilentLoopbackPeer()
+  {
+    {
+      const std::scoped_lock lock(mutex_);
+      stopping_ = true;
+    }
+    released_.notify_all();
+    if (!accepted_)
+    {
+      // Unblock the pending accept with a connection of our own.
+      boost::system::error_code error;
+      boost::asio::ip::tcp::socket poke(io_);
+      poke.connect(acceptor_.local_endpoint(), error);
+    }
+    worker_.join();
+  }
+
+  [[nodiscard]] auto url() const -> std::string { return "http://127.0.0.1:" + std::to_string(acceptor_.local_endpoint().port()) + "/mcp/server-card"; }
+
+private:
+  boost::asio::io_context io_;
+  boost::asio::ip::tcp::acceptor acceptor_;
+  boost::asio::ip::tcp::socket socket_;
+  std::mutex mutex_;
+  std::condition_variable released_;
+  bool stopping_ = false;
+  std::atomic<bool> accepted_ {false};
+  std::thread worker_;
+};
+
+/// The built-in fetcher, allowed to reach a loopback peer over plain HTTP.
+auto builtInLoopbackOptions(std::chrono::milliseconds requestTimeout) -> card::ServerCardClientOptions
+{
+  card::ServerCardClientOptions result;
+  result.securityPolicy.allowLoopbackHttp = true;
+  result.securityPolicy.requestTimeout = requestTimeout;
+  return result;
+}
+
+}  // namespace
+
+TEST_CASE("CRD-07: a custom fetcher receives the request deadline and the document limit, and a redirect hop only the time left", "[ext][ext_server_card][CRD-P-170]")
+{
+  const auto web = slowRedirectWeb();
+  card::ServerCardClientOptions clientOptions = options(web);
+  clientOptions.securityPolicy.requestTimeout = std::chrono::milliseconds(400);
+  clientOptions.maxDocumentBytes = 65536;
+  card::ServerCardClient client(std::move(clientOptions));
+
+  const card::RetrievedServerCard retrieved = client.fetch(std::string(kSlowRedirectUrl));
+  CHECK(retrieved.retrievedFrom() == std::optional<std::string>(std::string(kCardUrl)));
+  REQUIRE(requestedUrls(*web) == std::vector<std::string> {std::string(kSlowRedirectUrl), std::string(kCardUrl)});
+  CHECK(web->requests[0].maxResponseBytes == 65536);
+  CHECK(web->requests[1].maxResponseBytes == 65536);
+  CHECK(web->requests[0].timeout > std::chrono::milliseconds(250));
+  CHECK(web->requests[0].timeout <= std::chrono::milliseconds(400));
+  // The first hop took 150 ms of the 400.
+  CHECK(web->requests[1].timeout > std::chrono::milliseconds(0));
+  CHECK(web->requests[1].timeout <= std::chrono::milliseconds(250));
+
+  // Zero disables the deadline: every hop is sent without one.
+  web->requests.clear();
+  card::ServerCardClientOptions unboundedOptions = options(web);
+  unboundedOptions.securityPolicy.requestTimeout = std::chrono::milliseconds(0);
+  card::ServerCardClient unbounded(std::move(unboundedOptions));
+  (void)unbounded.fetch(std::string(kSlowRedirectUrl));
+  REQUIRE(web->requests.size() == 2);
+  CHECK(web->requests[0].timeout == std::chrono::milliseconds(0));
+  CHECK(web->requests[1].timeout == std::chrono::milliseconds(0));
+  CHECK(web->requests[1].maxResponseBytes == card::kDefaultMaxServerCardDocumentBytes);
+}
+
+TEST_CASE("CRD-07: a redirect hop is never requested once the request deadline has passed", "[ext][ext_server_card][CRD-N-170]")
+{
+  const auto web = slowRedirectWeb();
+  card::ServerCardClientOptions clientOptions = options(web);
+  clientOptions.securityPolicy.requestTimeout = std::chrono::milliseconds(100);
+  card::ServerCardClient client(std::move(clientOptions));
+
+  const std::optional<card::ServerCardError> error = errorOf([&client]() -> void { (void)client.fetch(std::string(kSlowRedirectUrl)); });
+  REQUIRE(error.has_value());
+  CHECK(error->code() == card::ServerCardErrorCode::kHttpFailure);
+  CHECK(requestedUrls(*web) == std::vector<std::string> {std::string(kSlowRedirectUrl)});
+}
+
+TEST_CASE("CRD-07: the built-in fetcher gives up on a card host that never answers or announces an oversized body", "[ext][ext_server_card][CRD-N-171]")
+{
+  // Without the deadline this fetch would last until the peer closes, three
+  // seconds later.
+  const SilentLoopbackPeer silent {std::string()};
+  card::ServerCardClient client(builtInLoopbackOptions(std::chrono::milliseconds(300)));
+  Clock::time_point started = Clock::now();
+  const std::optional<card::ServerCardError> stalled = errorOf([&client, &silent]() -> void { (void)client.fetch(silent.url()); });
+  CHECK(Clock::now() - started < std::chrono::seconds(2));
+  REQUIRE(stalled.has_value());
+  CHECK(stalled->code() == card::ServerCardErrorCode::kHttpFailure);
+
+  // 1 MiB announced, one byte sent, then silence: within a 10 s deadline
+  // only the 1 KiB document limit can end this early.
+  const SilentLoopbackPeer oversized {"HTTP/1.1 200 OK\r\nContent-Type: application/mcp-server-card+json\r\nContent-Length: 1048576\r\n\r\n{"};
+  card::ServerCardClientOptions limitedOptions = builtInLoopbackOptions(std::chrono::seconds(10));
+  limitedOptions.maxDocumentBytes = 1024;
+  card::ServerCardClient limited(std::move(limitedOptions));
+  started = Clock::now();
+  const std::optional<card::ServerCardError> refused = errorOf([&limited, &oversized]() -> void { (void)limited.fetch(oversized.url()); });
+  CHECK(Clock::now() - started < std::chrono::seconds(2));
+  REQUIRE(refused.has_value());
+  CHECK(refused->code() == card::ServerCardErrorCode::kHttpFailure);
 }
 
 // ---------------------------------------------------------------------------

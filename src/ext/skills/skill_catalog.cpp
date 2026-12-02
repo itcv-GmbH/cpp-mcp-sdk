@@ -24,6 +24,7 @@
 #include <openssl/evp.h>
 #include <openssl/sha.h>
 
+#include "mcp/detail/ascii.hpp"
 #include "mcp/ext/skills/constants.hpp"
 #include "mcp/ext/skills/detail/skill_uri.hpp"
 #include "mcp/ext/skills/digest.hpp"
@@ -162,11 +163,43 @@ static auto isSafeRelativePath(std::string_view path) -> bool
   return std::all_of(segments.begin(), segments.end(), [](const std::string &segment) -> bool { return !segment.empty() && segment != "." && segment != ".."; });
 }
 
+/// Reserved DOS device names, lowercase (Win32 "Naming Files, Paths, and
+/// Namespaces"; Windows also takes the superscript digits one to three,
+/// UTF-8 C2 B9, C2 B2 and C2 B3, in COM and LPT names), and the console
+/// names CreateFile opens.
+constexpr std::array<std::string_view, 30> kDosDeviceNames = {
+  "con",         "prn",  "aux",  "nul",  "com1", "com2", "com3", "com4", "com5", "com6", "com7",        "com8",        "com9",        "com\xC2\xB9", "com\xC2\xB2",
+  "com\xC2\xB3", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9", "lpt\xC2\xB9", "lpt\xC2\xB2", "lpt\xC2\xB3", "conin$",      "conout$",
+};
+
+/// A segment Windows would not open as the file it names: a reserved device
+/// name in any case and with any extension (`CON`, `nul.md`, `NUL .txt`), or
+/// a name ending in `.` or a space, which Windows trims.
+static auto isWindowsSpecialSegment(std::string_view segment) -> bool
+{
+  if (segment.empty() || segment.back() == '.' || segment.back() == ' ')
+  {
+    return true;
+  }
+  std::string_view base = segment.substr(0, segment.find('.'));
+  while (!base.empty() && base.back() == ' ')
+  {
+    base.remove_suffix(1);
+  }
+  return std::find(kDosDeviceNames.begin(), kDosDeviceNames.end(), mcp::detail::toLowerAscii(base)) != kDosDeviceNames.end();
+}
+
 /// A path a DynamicSkill callback may be given: a safe relative path without
-/// `:`, so it never names a Windows drive (`C:`), a device or a stream.
+/// `:`, so it never names a Windows drive (`C:`) or a stream, and without a
+/// segment that Windows opens as a device or trims (isWindowsSpecialSegment).
 static auto isSafeDynamicPath(std::string_view path) -> bool
 {
-  return isSafeRelativePath(path) && path.find(':') == std::string_view::npos;
+  if (!isSafeRelativePath(path) || path.find(':') != std::string_view::npos)
+  {
+    return false;
+  }
+  const std::vector<std::string> segments = detail::splitPath(path);
+  return std::none_of(segments.begin(), segments.end(), [](const std::string &segment) -> bool { return isWindowsSpecialSegment(segment); });
 }
 
 static auto uriOfPath(std::string_view path) -> std::string
@@ -1109,7 +1142,8 @@ auto SkillCatalog::readFile(std::string_view uri) const -> std::optional<server:
       continue;
     }
     // The decoded request path reaches user code: the static-path rule, plus
-    // no `:`, before any callback runs (`C:%5Cx` decodes to `C:\x`).
+    // no `:` (`C:%5Cx` decodes to `C:\x`) and no Windows device or trimmed
+    // segment, before any callback runs.
     const std::string relative = relativePathBelow(entry.rootUri, uri);
     if (!isSafeDynamicPath(relative))
     {

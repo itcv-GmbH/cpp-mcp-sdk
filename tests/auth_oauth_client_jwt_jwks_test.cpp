@@ -778,6 +778,170 @@ TEST_CASE("JWV applies the outage rule while a retrieval is stalled past the fet
   REQUIRE(fixture.endpoint.fetchCount() == 2U);
 }
 
+namespace
+{
+
+/// A custom fetcher for kJwksUri: it answers a same-origin redirect after `firstHopTakes`,
+/// then the default key set, and records the deadline each hop was given.
+class TimedRedirect
+{
+public:
+  struct Hop
+  {
+    std::string url;
+    std::chrono::milliseconds timeout {0};
+  };
+
+  [[nodiscard]] auto fetcher(std::chrono::milliseconds firstHopTakes) const -> mcp::auth::DiscoveryHttpFetcher
+  {
+    const std::shared_ptr<State> state = state_;
+    return [state, firstHopTakes](const mcp::auth::DiscoveryHttpRequest &request) -> mcp::auth::DiscoveryHttpResponse
+    {
+      {
+        const std::scoped_lock lock(state->mutex);
+        state->hops.push_back(Hop {request.url, request.timeout});
+      }
+
+      mcp::auth::DiscoveryHttpResponse response;
+      if (request.url == kJwksUri)
+      {
+        std::this_thread::sleep_for(firstHopTakes);
+        response.statusCode = 302;
+        response.headers.push_back(mcp::auth::DiscoveryHeader {"Location", "/keys"});
+        return response;
+      }
+
+      response.statusCode = 200;
+      response.body = defaultJwks();
+      return response;
+    };
+  }
+
+  [[nodiscard]] auto hops() const -> std::vector<Hop>
+  {
+    const std::scoped_lock lock(state_->mutex);
+    return state_->hops;
+  }
+
+private:
+  struct State
+  {
+    std::mutex mutex;
+    std::vector<Hop> hops;
+  };
+
+  std::shared_ptr<State> state_ = std::make_shared<State>();
+};
+
+}  // namespace
+
+TEST_CASE("JWV gives a redirect hop only the time left of the fetch timeout", "[jwv][JWV-P-313][JWV-09]")
+{
+  const TimedRedirect web;
+  VerifierFixture fixture;
+  fixture.cacheOptions.httpFetcher = web.fetcher(std::chrono::milliseconds(150));
+  fixture.cacheOptions.fetchTimeout = std::chrono::milliseconds(400);
+  requireAccepted(fixture.verify(rsaToken()));
+
+  const std::vector<TimedRedirect::Hop> hops = web.hops();
+  REQUIRE(hops.size() == 2U);
+  REQUIRE(hops[0].url == kJwksUri);
+  REQUIRE(hops[0].timeout > std::chrono::milliseconds(250));
+  REQUIRE(hops[0].timeout <= std::chrono::milliseconds(400));
+  // The first hop took 150 ms of the 400.
+  REQUIRE(hops[1].url == "https://as.example.com/keys");
+  REQUIRE(hops[1].timeout > std::chrono::milliseconds(0));
+  REQUIRE(hops[1].timeout <= std::chrono::milliseconds(250));
+}
+
+TEST_CASE("JWV never requests a redirect hop once the fetch timeout has passed", "[jwv][JWV-N-321][JWV-09]")
+{
+  const TimedRedirect web;
+  VerifierFixture fixture;
+  fixture.cacheOptions.httpFetcher = web.fetcher(std::chrono::milliseconds(150));
+  fixture.cacheOptions.fetchTimeout = std::chrono::milliseconds(100);
+  requireRefused(fixture.verify(rsaToken()), VerificationFailure::kKeySetUnavailable);
+
+  const std::vector<TimedRedirect::Hop> hops = web.hops();
+  REQUIRE(hops.size() == 1U);
+  REQUIRE(hops[0].url == kJwksUri);
+}
+
+TEST_CASE("JWV with a fetch timeout as large as the clock's range waits for the retrieval in flight", "[jwv][JWV-P-314][JWV-09]")
+{
+  ThreadExecutor background;
+  VerifierFixture fixture;
+  fixture.cacheOptions.refreshExecutor = background.function();
+  // now() plus this overflows the clock's representation.
+  fixture.cacheOptions.fetchTimeout = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::duration::max());
+  fixture.endpoint.setDelay(std::chrono::milliseconds(100));
+  fixture.build();
+
+  const std::optional<jwt::VerificationOutcome> outcome = verifyWithin(fixture.verifier, rsaToken());
+  REQUIRE(outcome.has_value());
+  requireAccepted(*outcome);
+  background.join();
+  REQUIRE(fixture.endpoint.fetchCount() == 1U);
+}
+
+TEST_CASE("JWV never destroys the refresh executor on an executor thread when a background refresh outlives the cache", "[jwv][JWV-N-322][JWV-12]")
+{
+  /// Stands for a thread pool the executor owns: destroying it on one of its own threads would
+  /// join that thread from itself. It records the thread that destroys it instead.
+  class OwnedPool
+  {
+  public:
+    struct Record
+    {
+      std::mutex mutex;
+      std::optional<std::thread::id> destroyedOn;
+    };
+
+    explicit OwnedPool(std::shared_ptr<Record> record)
+      : record_(std::move(record))
+    {
+    }
+
+    OwnedPool(const OwnedPool &) = delete;
+    OwnedPool(OwnedPool &&) = delete;
+    auto operator=(const OwnedPool &) -> OwnedPool & = delete;
+    auto operator=(OwnedPool &&) -> OwnedPool & = delete;
+
+    ~OwnedPool()
+    {
+      const std::scoped_lock lock(record_->mutex);
+      record_->destroyedOn = std::this_thread::get_id();
+    }
+
+  private:
+    std::shared_ptr<Record> record_;
+  };
+
+  ThreadExecutor refresher;
+  const auto record = std::make_shared<OwnedPool::Record>();
+  VerifierFixture fixture;
+  fixture.cacheOptions.refreshExecutor = [pool = std::make_shared<OwnedPool>(record), post = refresher.function()](std::function<void()> task) -> void { post(std::move(task)); };
+  fixture.build();
+  // The cache holds the only copy of the executor, and so the only owner of the pool.
+  fixture.cacheOptions.refreshExecutor = nullptr;
+  const EndpointRelease release(fixture.endpoint);
+  requireAccepted(fixture.verify(rsaToken()));
+
+  // A stale set: its refresh runs in the background and stalls.
+  fixture.endpoint.hold();
+  fixture.clocks.advance(seconds(600));
+  requireAccepted(fixture.verify(rsaToken()));
+  REQUIRE(fixture.endpoint.awaitFetches(2U));
+
+  // The last owner lets the cache go while the refresh still runs, which then finishes.
+  fixture.verifier.reset();
+  fixture.options.keys.reset();
+  fixture.endpoint.release();
+  refresher.join();
+  const std::scoped_lock lock(record->mutex);
+  REQUIRE(record->destroyedOn == std::this_thread::get_id());
+}
+
 #if MCP_SDK_ENABLE_TLS
 
 namespace

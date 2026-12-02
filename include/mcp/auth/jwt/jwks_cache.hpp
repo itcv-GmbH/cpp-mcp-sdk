@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -29,6 +30,11 @@ namespace mcp::auth::jwt
 ///   unusable document, a throwing clock) keeps the cached set. So does a retrieval still
 ///   running after `fetchTimeout`. Cached keys keep verifying until the set is older than
 ///   `maximumAge`; unknown keys are refused; past the maximum age every lookup is refused.
+///
+/// A retrieval on the refresh executor can outlive the cache: `httpFetcher`, `dnsResolver`
+/// and `clock` may still run after the destructor returns, and are then destroyed on the
+/// executor's thread. They must own what they use. `refreshExecutor` itself is not handed
+/// to retrievals: the destructor destroys it, on the thread that destroys the cache.
 class MCP_SDK_EXPORT JwksCache
 {
 public:
@@ -52,6 +58,9 @@ private:
   struct Impl;
   /// Shared with retrievals running on the refresh executor.
   std::shared_ptr<Impl> impl_;
+  /// Kept out of Impl: a retrieval that outlives the cache releases Impl on an executor
+  /// thread, which must not destroy the executor (a pool would join its own thread).
+  std::function<void(std::function<void()>)> refreshExecutor_;
 };
 
 }  // namespace mcp::auth::jwt
