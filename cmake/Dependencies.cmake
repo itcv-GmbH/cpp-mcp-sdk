@@ -40,6 +40,12 @@ if(MCP_SDK_ENABLE_TLS OR MCP_SDK_ENABLE_AUTH)
     endif()
 endif()
 
+# yaml-cpp for the Skills extension (SKILL.md frontmatter). Linked PRIVATE and
+# only when Skills is on; a Skills-off build does not need it.
+if(MCP_SDK_ENABLE_SKILLS)
+    find_package(yaml-cpp CONFIG REQUIRED)
+endif()
+
 # Optional dependencies based on build options
 
 if(MCP_SDK_BUILD_TESTS)
@@ -61,6 +67,11 @@ if(MCP_SDK_ENABLE_TLS OR MCP_SDK_ENABLE_AUTH)
     message(STATUS "  OpenSSL: ${OPENSSL_VERSION} (TLS/HTTPS + OAuth)")
 else()
     message(STATUS "  OpenSSL: disabled")
+endif()
+if(MCP_SDK_ENABLE_SKILLS)
+    message(STATUS "  yaml-cpp: ${yaml-cpp_VERSION} (Skills extension)")
+else()
+    message(STATUS "  yaml-cpp: disabled (MCP_SDK_ENABLE_SKILLS=OFF)")
 endif()
 if(MCP_SDK_BUILD_TESTS)
     message(STATUS "  Catch2: ${Catch2_VERSION} (testing)")

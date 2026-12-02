@@ -331,6 +331,20 @@ endforeach()
 # Private/local address classification shared by the discovery fetchers.
 mcp_add_test(mcp_sdk_test_detail_blocked_address detail_blocked_address_test.cpp)
 
+# SKL Skills extension (plan section 6.9). Built only with MCP_SDK_ENABLE_SKILLS;
+# 2026-07-28 results are validated against the vendored ext-skills schema.
+if(MCP_SDK_ENABLE_SKILLS)
+    mcp_add_ext_test(mcp_sdk_test_ext_skills_frontmatter ext_skills_frontmatter_test.cpp ext_skills)
+    mcp_add_ext_test(mcp_sdk_test_ext_skills_server ext_skills_server_test.cpp ext_skills)
+    mcp_add_ext_test(mcp_sdk_test_ext_skills_client ext_skills_client_test.cpp ext_skills)
+    foreach(_skills_suite IN ITEMS frontmatter server client)
+        target_compile_definitions(mcp_sdk_test_ext_skills_${_skills_suite}
+            PRIVATE
+                MCP_TEST_SKILLS_SCHEMA_PATH="${PROJECT_SOURCE_DIR}/.docs/requirements/ext-specs/ext-skills/schema/beta/schema.json"
+        )
+    endforeach()
+endif()
+
 if(MCP_SDK_INTEGRATION_TESTS)
     add_subdirectory(integration)
 endif()

@@ -14,6 +14,9 @@ option(MCP_SDK_ENABLE_TLS "Enable TLS support" ON)
 option(MCP_SDK_ENABLE_AUTH "Enable authorization features" ON)
 option(MCP_SDK_ENABLE_LEGACY_HTTP_SSE_FALLBACK "Enable legacy HTTP+SSE client fallback by default" OFF)
 option(MCP_SDK_ENABLE_LEGACY_HTTP_SSE_SERVER_COMPATIBILITY "Enable legacy HTTP+SSE server compatibility by default" OFF)
+# Skills extension (io.modelcontextprotocol/skills). Needs yaml-cpp (SKILL.md
+# frontmatter) and OpenSSL (SHA-256 manifest digests).
+option(MCP_SDK_ENABLE_SKILLS "Enable the Skills extension (needs yaml-cpp, TLS and auth)" ON)
 
 # Static analysis during build (set OFF for package builds: a stray
 # clang-tidy on PATH would otherwise break builds whose config it can't
@@ -22,6 +25,16 @@ option(MCP_SDK_ENABLE_CLANG_TIDY "Run clang-tidy during build" ON)
 
 if(NOT MCP_SDK_ENABLE_AUTH AND NOT MCP_SDK_ENABLE_TLS)
     message(STATUS "Both MCP_SDK_ENABLE_AUTH and MCP_SDK_ENABLE_TLS are OFF")
+endif()
+
+# Skills hashes skill files with OpenSSL, which the build links only for TLS
+# and auth. An explicit TLS-off or auth-off build is never switched back on.
+if(MCP_SDK_ENABLE_SKILLS AND (NOT MCP_SDK_ENABLE_TLS OR NOT MCP_SDK_ENABLE_AUTH))
+    message(FATAL_ERROR
+        "MCP_SDK_ENABLE_SKILLS=ON requires MCP_SDK_ENABLE_TLS=ON and MCP_SDK_ENABLE_AUTH=ON "
+        "(OpenSSL provides SHA-256 for the Skills extension). "
+        "Configure with -DMCP_SDK_ENABLE_SKILLS=OFF to build without Skills "
+        "(Conan: -o \"&:with_skills=False\").")
 endif()
 
 # Export compile commands for IDE support

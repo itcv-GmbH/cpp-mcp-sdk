@@ -157,7 +157,7 @@ build:linux:auth-off:
   script:
     - conan profile detect --force
     - >-
-      conan install . --output-folder=build/dev -o "&:with_tests=True" -o "&:with_auth=False"
+      conan install . --output-folder=build/dev -o "&:with_tests=True" -o "&:with_auth=False" -o "&:with_skills=False"
       -s compiler=gcc -s compiler.version=14 -s arch=x86_64 -s build_type=Release
       --build=missing
     - >-

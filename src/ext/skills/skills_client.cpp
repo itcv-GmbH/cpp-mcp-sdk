@@ -1,0 +1,572 @@
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <optional>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <variant>
+#include <vector>
+
+#include "mcp/ext/skills/skills_client.hpp"
+
+#include <jsoncons/json.hpp>
+
+#include "mcp/client/client.hpp"
+#include "mcp/client/client_protocol_mode.hpp"
+#include "mcp/ext/skills/constants.hpp"
+#include "mcp/ext/skills/detail/skill_uri.hpp"
+#include "mcp/ext/skills/digest.hpp"
+#include "mcp/ext/skills/frontmatter_error.hpp"
+#include "mcp/ext/skills/remote_skill.hpp"
+#include "mcp/ext/skills/skill.hpp"
+#include "mcp/ext/skills/skill_directory_entry.hpp"
+#include "mcp/ext/skills/skill_directory_listing.hpp"
+#include "mcp/ext/skills/skill_file_content.hpp"
+#include "mcp/ext/skills/skill_get_result.hpp"
+#include "mcp/ext/skills/skill_key.hpp"
+#include "mcp/ext/skills/skill_list_page.hpp"
+#include "mcp/ext/skills/skill_markdown.hpp"
+#include "mcp/ext/skills/skill_resource.hpp"
+#include "mcp/ext/skills/skill_verification_error.hpp"
+#include "mcp/ext/skills/skills_unsupported_error.hpp"
+#include "mcp/jsonrpc/error_response.hpp"
+#include "mcp/jsonrpc/response.hpp"
+#include "mcp/jsonrpc/success_response.hpp"
+#include "mcp/lifecycle/session/request_options.hpp"
+#include "mcp/sdk/meta.hpp"
+#include "mcp/server/cache_control.hpp"
+
+namespace mcp::ext::skills
+{
+
+static constexpr std::string_view kResourcesReadMethod = "resources/read";
+
+/// What readSkillFile requests and checks.
+struct ReadTarget
+{
+  std::string uri;
+  std::optional<SkillResource> listed;
+  bool manifest = false;
+};
+
+SkillsClient::SkillsClient(std::shared_ptr<client::Client> client, std::string serverLabel)
+  : client_(std::move(client))
+  , serverLabel_(std::move(serverLabel))
+{
+  if (!client_)
+  {
+    throw std::invalid_argument("SkillsClient requires a client");
+  }
+  if (serverLabel_.empty())
+  {
+    throw std::invalid_argument("SkillsClient requires the host's label for the server");
+  }
+}
+
+auto SkillsClient::serverLabel() const noexcept -> const std::string &
+{
+  return serverLabel_;
+}
+
+auto SkillsClient::supported() const -> bool
+{
+  return client_->serverSupportsExtension(kSkillsExtensionId);
+}
+
+auto SkillsClient::directoryRead() const -> bool
+{
+  const std::optional<jsoncons::json> settings = client_->serverExtensionSettings(kSkillsExtensionId);
+  return settings.has_value() && settings->contains(kDirectoryReadSetting) && (*settings)[kDirectoryReadSetting].is_bool() && (*settings)[kDirectoryReadSetting].as<bool>();
+}
+
+auto SkillsClient::keyFor(const Skill &entry) const -> SkillKey
+{
+  return SkillKey {serverLabel_, entry.uri};
+}
+
+auto SkillsClient::requireSupported(std::string_view method) const -> void
+{
+  if (!supported())
+  {
+    throw SkillsUnsupportedError("the server does not advertise " + std::string(kSkillsExtensionId) + " (required for " + std::string(method) + ")");
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Requests and result envelopes
+// ---------------------------------------------------------------------------
+
+static auto requestResult(client::Client &client, std::string_view method, jsoncons::json params, const lifecycle::session::RequestOptions &options) -> jsoncons::json
+{
+  const jsonrpc::Response response = client.sendRequest(std::string(method), std::move(params), options).get();
+  if (std::holds_alternative<jsonrpc::ErrorResponse>(response))
+  {
+    const auto &error = std::get<jsonrpc::ErrorResponse>(response).error;
+    std::ostringstream message;
+    message << "Request '" << method << "' failed with code " << error.code;
+    if (!error.message.empty())
+    {
+      message << ": " << error.message;
+    }
+    throw std::runtime_error(message.str());
+  }
+
+  jsoncons::json result = std::get<jsonrpc::SuccessResponse>(response).result;
+  if (!result.is_object())
+  {
+    throw std::runtime_error("Invalid '" + std::string(method) + "' response: result must be an object");
+  }
+  // Throws for a missing (2026-07-28) or unrecognized resultType.
+  if (client.validateResultType(method, result) != sdk::kResultTypeComplete)
+  {
+    throw std::runtime_error("Invalid '" + std::string(method) + "' response: resultType must be \"complete\"");
+  }
+  return result;
+}
+
+static auto isModernSession(const client::Client &client) -> bool
+{
+  return client.activeProtocolMode() == client::ClientProtocolMode::kStateless;
+}
+
+/// `ttlMs` / `cacheScope`: required on 2026-07-28, read when present otherwise.
+static auto cacheControlOf(const jsoncons::json &result, std::string_view method, bool modern) -> std::optional<server::CacheControl>
+{
+  const bool hasTtl = result.contains("ttlMs");
+  const bool hasScope = result.contains("cacheScope");
+  if (!hasTtl && !hasScope && !modern)
+  {
+    return std::nullopt;
+  }
+
+  const bool validTtl = hasTtl && result["ttlMs"].is_uint64();
+  const std::optional<server::CacheScope> scope = hasScope && result["cacheScope"].is_string() ? server::parseCacheScope(result["cacheScope"].as_string_view()) : std::nullopt;
+  if (!validTtl || !scope.has_value())
+  {
+    throw std::runtime_error("Invalid '" + std::string(method) + "' response: ttlMs must be a non-negative integer and cacheScope 'public' or 'private'");
+  }
+
+  server::CacheControl cacheControl;
+  cacheControl.ttl = std::chrono::milliseconds(static_cast<std::int64_t>(result["ttlMs"].as<std::uint64_t>()));
+  cacheControl.scope = *scope;
+  return cacheControl;
+}
+
+static auto nextCursorOf(const jsoncons::json &result, std::string_view method) -> std::optional<std::string>
+{
+  if (!result.contains("nextCursor"))
+  {
+    return std::nullopt;
+  }
+  if (!result["nextCursor"].is_string())
+  {
+    throw std::runtime_error("Invalid '" + std::string(method) + "' response: nextCursor must be a string");
+  }
+  return result["nextCursor"].as<std::string>();
+}
+
+/// Validates every entry; refuses the page naming each invalid or repeated one.
+static auto parseEntries(const jsoncons::json &values, const SkillsClient &owner) -> std::vector<RemoteSkill>
+{
+  std::vector<RemoteSkill> skills;
+  std::vector<std::string> problems;
+  std::map<std::string, std::size_t> seen;
+  std::size_t index = 0;
+  for (const jsoncons::json &value : values.array_range())
+  {
+    try
+    {
+      Skill entry = Skill::fromJson(value);
+      if (!seen.emplace(entry.uri, index).second)
+      {
+        problems.push_back("#" + std::to_string(index) + " " + entry.uri + ": the same uri is listed more than once");
+      }
+      SkillKey key = owner.keyFor(entry);
+      skills.push_back(RemoteSkill {std::move(key), std::move(entry)});
+    }
+    catch (const std::invalid_argument &error)
+    {
+      problems.push_back("#" + std::to_string(index) + ": " + error.what());
+    }
+    ++index;
+  }
+
+  if (!problems.empty())
+  {
+    std::string message = "skills/list returned invalid entries:";
+    for (const std::string &problem : problems)
+    {
+      message += "\n  " + problem;
+    }
+    throw SkillVerificationError(SkillVerificationFailure::kInvalidEntry, std::string(), message);
+  }
+  return skills;
+}
+
+// ---------------------------------------------------------------------------
+// skills/list, skills/get, resources/directory/read
+// ---------------------------------------------------------------------------
+
+auto SkillsClient::listSkills(std::optional<std::string> cursor, const lifecycle::session::RequestOptions &options) const -> SkillListPage
+{
+  requireSupported(kSkillsListMethod);
+
+  jsoncons::json params = jsoncons::json::object();
+  if (cursor.has_value())
+  {
+    params["cursor"] = *cursor;
+  }
+  const jsoncons::json result = requestResult(*client_, kSkillsListMethod, std::move(params), options);
+  if (!result.contains("skills") || !result["skills"].is_array())
+  {
+    throw std::runtime_error("Invalid 'skills/list' response: skills must be an array");
+  }
+
+  SkillListPage page;
+  page.cacheControl = cacheControlOf(result, kSkillsListMethod, isModernSession(*client_));
+  page.nextCursor = nextCursorOf(result, kSkillsListMethod);
+  page.skills = parseEntries(result["skills"], *this);
+  return page;
+}
+
+auto SkillsClient::listAllSkills(const lifecycle::session::RequestOptions &options) const -> SkillListPage
+{
+  SkillListPage all;
+  bool first = true;
+  client_->forEachPage([this, &options](const std::optional<std::string> &cursor) -> SkillListPage { return listSkills(cursor, options); },
+                       [&all, &first](const SkillListPage &page) -> void
+                       {
+                         if (first)
+                         {
+                           all.cacheControl = page.cacheControl;
+                           first = false;
+                         }
+                         all.skills.insert(all.skills.end(), page.skills.begin(), page.skills.end());
+                       });
+
+  // An entry is atomic and listed once: a URI on two pages is a server fault.
+  std::map<std::string, std::size_t> seen;
+  for (const RemoteSkill &skill : all.skills)
+  {
+    if (++seen[skill.entry.uri] > 1)
+    {
+      throw SkillVerificationError(SkillVerificationFailure::kInvalidEntry, skill.entry.uri, "skills/list returned " + skill.entry.uri + " on more than one page");
+    }
+  }
+  return all;
+}
+
+auto SkillsClient::getSkill(const std::string &uri, const lifecycle::session::RequestOptions &options) const -> SkillGetResult
+{
+  requireSupported(kSkillsGetMethod);
+
+  jsoncons::json params = jsoncons::json::object();
+  params["uri"] = uri;
+  const jsoncons::json result = requestResult(*client_, kSkillsGetMethod, std::move(params), options);
+  if (!result.contains("skill"))
+  {
+    throw std::runtime_error("Invalid 'skills/get' response: skill is required");
+  }
+
+  Skill entry;
+  try
+  {
+    entry = Skill::fromJson(result["skill"]);
+  }
+  catch (const std::invalid_argument &error)
+  {
+    throw SkillVerificationError(SkillVerificationFailure::kInvalidEntry, uri, std::string("skills/get returned an invalid entry for ") + uri + ": " + error.what());
+  }
+
+  const std::string root = entry.rootUri();
+  if (detail::fileKey(root, entry.uri) != detail::fileKey(root, uri))
+  {
+    throw SkillVerificationError(SkillVerificationFailure::kInvalidEntry, uri, "skills/get for " + uri + " returned " + entry.uri);
+  }
+
+  SkillGetResult got;
+  got.cacheControl = cacheControlOf(result, kSkillsGetMethod, isModernSession(*client_));
+  got.skill.key = keyFor(entry);
+  got.skill.entry = std::move(entry);
+  return got;
+}
+
+/// One `resources/directory/read` page, walked by Client::forEachPage.
+struct DirectoryPage
+{
+  std::vector<SkillDirectoryEntry> resources;
+  std::optional<std::string> nextCursor;
+  std::optional<server::CacheControl> cacheControl;
+};
+
+static auto readDirectoryPage(client::Client &client, const std::string &uri, const std::optional<std::string> &cursor, const lifecycle::session::RequestOptions &options)
+  -> DirectoryPage
+{
+  jsoncons::json params = jsoncons::json::object();
+  params["uri"] = uri;
+  if (cursor.has_value())
+  {
+    params["cursor"] = *cursor;
+  }
+  const jsoncons::json result = requestResult(client, kResourcesDirectoryReadMethod, std::move(params), options);
+  if (!result.contains("resources") || !result["resources"].is_array())
+  {
+    throw std::runtime_error("Invalid 'resources/directory/read' response: resources must be an array");
+  }
+
+  DirectoryPage page;
+  page.nextCursor = nextCursorOf(result, kResourcesDirectoryReadMethod);
+  page.cacheControl = cacheControlOf(result, kResourcesDirectoryReadMethod, isModernSession(client));
+  for (const jsoncons::json &value : result["resources"].array_range())
+  {
+    try
+    {
+      page.resources.push_back(SkillDirectoryEntry::fromJson(value));
+    }
+    catch (const std::invalid_argument &error)
+    {
+      throw std::runtime_error(std::string("Invalid 'resources/directory/read' response: ") + error.what());
+    }
+  }
+  return page;
+}
+
+auto SkillsClient::readDirectory(const std::string &uri, const lifecycle::session::RequestOptions &options) const -> SkillDirectoryListing
+{
+  requireSupported(kResourcesDirectoryReadMethod);
+  if (!directoryRead())
+  {
+    throw SkillsUnsupportedError("the server does not advertise directoryRead for " + std::string(kSkillsExtensionId) + " (required for "
+                                 + std::string(kResourcesDirectoryReadMethod) + ")");
+  }
+
+  SkillDirectoryListing listing;
+  bool first = true;
+  client_->forEachPage([this, &uri, &options](const std::optional<std::string> &cursor) -> DirectoryPage { return readDirectoryPage(*client_, uri, cursor, options); },
+                       [&listing, &first](const DirectoryPage &page) -> void
+                       {
+                         if (first)
+                         {
+                           listing.cacheControl = page.cacheControl;
+                           first = false;
+                         }
+                         listing.resources.insert(listing.resources.end(), page.resources.begin(), page.resources.end());
+                       });
+  return listing;
+}
+
+// ---------------------------------------------------------------------------
+// resources/read with verification
+// ---------------------------------------------------------------------------
+
+/// Resolves @p reference against the skill root without leaving it.
+static auto resolveReference(const std::string &root, std::string_view reference) -> std::optional<std::string>
+{
+  const std::string_view withoutFragment = reference.substr(0, reference.find('#'));
+  const std::size_t colon = withoutFragment.find(':');
+  const std::size_t slash = withoutFragment.find('/');
+  if (colon != std::string_view::npos && (slash == std::string_view::npos || colon < slash))
+  {
+    return std::string(withoutFragment);
+  }
+  if (withoutFragment.empty() || withoutFragment.front() == '/')
+  {
+    return std::nullopt;
+  }
+
+  std::vector<std::string> segments;
+  for (const std::string &segment : detail::splitPath(withoutFragment))
+  {
+    if (segment == ".")
+    {
+      continue;
+    }
+    if (segment == "..")
+    {
+      if (segments.empty())
+      {
+        return std::nullopt;
+      }
+      segments.pop_back();
+      continue;
+    }
+    if (segment.empty())
+    {
+      return std::nullopt;
+    }
+    segments.push_back(segment);
+  }
+  if (segments.empty())
+  {
+    return std::nullopt;
+  }
+
+  std::string uri = root;
+  for (const std::string &segment : segments)
+  {
+    uri.push_back('/');
+    const std::string decoded = detail::percentDecode(segment);
+    uri += detail::percentEncodePathSegment(detail::isValidUtf8(decoded) ? decoded : segment);
+  }
+  return uri;
+}
+
+static auto resolveTarget(const Skill &entry, std::string_view reference) -> ReadTarget
+{
+  const std::string root = entry.rootUri();
+  const std::optional<std::string> candidate = resolveReference(root, reference);
+  const std::string shown = candidate.value_or(std::string(reference));
+  if (!candidate.has_value())
+  {
+    throw SkillVerificationError(SkillVerificationFailure::kUnlisted, shown, std::string(reference) + " is not a file of the skill " + entry.uri);
+  }
+
+  ReadTarget target;
+  target.manifest = detail::fileKey(root, *candidate) == detail::fileKey(root, entry.uri);
+  if (entry.dynamic)
+  {
+    if (!target.manifest && !detail::isWithinRoot(root, *candidate))
+    {
+      throw SkillVerificationError(SkillVerificationFailure::kUnlisted, shown, shown + " is not a file of the skill " + entry.uri);
+    }
+    target.uri = target.manifest ? entry.uri : *candidate;
+    return target;
+  }
+
+  // While acting on a skill, only files of the held manifest may be read.
+  target.listed = entry.findResource(*candidate);
+  if (!target.listed.has_value())
+  {
+    throw SkillVerificationError(SkillVerificationFailure::kUnlisted, shown, shown + " is not listed in the manifest of " + entry.uri);
+  }
+  target.uri = target.listed->uri;
+  return target;
+}
+
+struct FetchedContent
+{
+  std::string bytes;
+  std::optional<std::string> mimeType;
+};
+
+static auto fetchContent(client::Client &client, const std::string &root, const std::string &uri, const lifecycle::session::RequestOptions &options) -> FetchedContent
+{
+  jsoncons::json params = jsoncons::json::object();
+  params["uri"] = uri;
+  const jsoncons::json result = requestResult(client, kResourcesReadMethod, std::move(params), options);
+  if (!result.contains("contents") || !result["contents"].is_array())
+  {
+    throw SkillVerificationError(SkillVerificationFailure::kInvalidContent, uri, "resources/read returned no contents for " + uri);
+  }
+
+  const std::string key = detail::fileKey(root, uri);
+  for (const jsoncons::json &content : result["contents"].array_range())
+  {
+    if (!content.is_object() || !content.contains("uri") || !content["uri"].is_string() || detail::fileKey(root, content["uri"].as_string_view()) != key)
+    {
+      continue;
+    }
+
+    FetchedContent fetched;
+    if (content.contains("mimeType") && content["mimeType"].is_string())
+    {
+      fetched.mimeType = content["mimeType"].as<std::string>();
+    }
+    if (content.contains("text") && content["text"].is_string())
+    {
+      fetched.bytes = content["text"].as<std::string>();
+      return fetched;
+    }
+    if (content.contains("blob") && content["blob"].is_string())
+    {
+      std::optional<std::string> decoded = detail::decodeStandardBase64(content["blob"].as_string_view());
+      if (!decoded.has_value())
+      {
+        throw SkillVerificationError(SkillVerificationFailure::kInvalidContent, uri, "resources/read returned an invalid base64 blob for " + uri);
+      }
+      fetched.bytes = std::move(*decoded);
+      return fetched;
+    }
+  }
+  throw SkillVerificationError(SkillVerificationFailure::kInvalidContent, uri, "resources/read returned no contents for " + uri);
+}
+
+auto SkillsClient::readSkillFile(const RemoteSkill &skill, std::string_view reference, const lifecycle::session::RequestOptions &options) const -> SkillFileContent
+{
+  requireSupported(kResourcesReadMethod);
+
+  // A skill served by another server never causes a read here.
+  if (skill.key.server != serverLabel_)
+  {
+    throw std::invalid_argument("skill " + skill.key.uri + " belongs to server \"" + skill.key.server + "\", not \"" + serverLabel_ + "\"");
+  }
+  if (skill.key.uri != skill.entry.uri)
+  {
+    throw std::invalid_argument("skill key " + skill.key.uri + " does not match its entry " + skill.entry.uri);
+  }
+  const std::vector<std::string> problems = skill.entry.problems();
+  if (!problems.empty())
+  {
+    throw std::invalid_argument(skill.entry.uri + " is not a valid skill entry: " + problems.front());
+  }
+
+  const ReadTarget target = resolveTarget(skill.entry, reference);
+  FetchedContent fetched = fetchContent(*client_, skill.entry.rootUri(), target.uri, options);
+
+  if (target.listed.has_value())
+  {
+    if (static_cast<std::uint64_t>(fetched.bytes.size()) != target.listed->size)
+    {
+      throw SkillVerificationError(SkillVerificationFailure::kSize,
+                                   target.uri,
+                                   target.uri + " is " + std::to_string(fetched.bytes.size()) + " bytes; the skill entry lists " + std::to_string(target.listed->size));
+    }
+    const std::string digest = computeSkillDigest(fetched.bytes);
+    if (digest != target.listed->digest)
+    {
+      throw SkillVerificationError(SkillVerificationFailure::kDigest, target.uri, target.uri + " has digest " + digest + "; the skill entry lists " + target.listed->digest);
+    }
+  }
+
+  SkillFileContent file;
+  file.uri = target.uri;
+  file.mimeType = std::move(fetched.mimeType);
+  file.verified = target.listed.has_value();
+  file.bytes = std::move(fetched.bytes);
+  if (!target.manifest)
+  {
+    return file;
+  }
+
+  SkillMarkdown markdown;
+  try
+  {
+    markdown = SkillMarkdown::parse(file.bytes);
+  }
+  catch (const FrontmatterError &error)
+  {
+    throw SkillVerificationError(SkillVerificationFailure::kFrontmatter, target.uri, "the frontmatter of " + target.uri + " cannot be read: " + error.what());
+  }
+
+  const std::vector<std::string> differences = frontmatterDifferences(skill.entry.frontmatter, markdown.frontmatter);
+  if (!differences.empty())
+  {
+    std::string message = "the frontmatter of " + target.uri + " differs from the skill entry:";
+    for (const std::string &difference : differences)
+    {
+      message += " " + difference + ";";
+    }
+    throw SkillVerificationError(SkillVerificationFailure::kFrontmatter, target.uri, message);
+  }
+
+  file.frontmatter = std::move(markdown.frontmatter);
+  file.body = std::move(markdown.body);
+  return file;
+}
+
+}  // namespace mcp::ext::skills

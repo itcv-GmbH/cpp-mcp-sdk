@@ -134,6 +134,26 @@ else()
     )
 endif()
 
+# SKL: Skills extension (io.modelcontextprotocol/skills, plan section 6.9).
+# Compiled only with MCP_SDK_ENABLE_SKILLS; yaml-cpp is linked PRIVATE.
+set(MCP_SDK_REQUIRES_YAML_CPP OFF)
+if(MCP_SDK_ENABLE_SKILLS)
+    list(APPEND MCP_SDK_SOURCES
+        src/ext/skills/skill.cpp
+        src/ext/skills/skill_catalog.cpp
+        src/ext/skills/skill_markdown.cpp
+        src/ext/skills/skill_uri.cpp
+        src/ext/skills/skills_client.cpp
+        src/ext/skills/skills_server.cpp
+    )
+    target_link_libraries(mcp_sdk PRIVATE yaml-cpp::yaml-cpp)
+    # A static mcp_sdk names its PRIVATE dependencies in its link interface.
+    if(NOT BUILD_SHARED_LIBS)
+        set(MCP_SDK_REQUIRES_YAML_CPP ON)
+    endif()
+endif()
+target_compile_definitions(mcp_sdk PUBLIC MCP_SDK_ENABLE_SKILLS=$<BOOL:${MCP_SDK_ENABLE_SKILLS}>)
+
 target_sources(mcp_sdk PRIVATE ${MCP_SDK_SOURCES})
 
 # Embed the pinned MCP protocol schemas (one per protocol era) as C++ string
@@ -304,9 +324,14 @@ install(TARGETS mcp_sdk
     PUBLIC_HEADER DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
 )
 
-# Install headers
+# Install headers (a Skills-off build ships no Skills headers: SKL)
+set(MCP_SDK_HEADER_INSTALL_EXCLUDES)
+if(NOT MCP_SDK_ENABLE_SKILLS)
+    set(MCP_SDK_HEADER_INSTALL_EXCLUDES REGEX "/mcp/ext/skills(/|$)" EXCLUDE)
+endif()
 install(DIRECTORY include/
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+    ${MCP_SDK_HEADER_INSTALL_EXCLUDES}
 )
 
 install(FILES
