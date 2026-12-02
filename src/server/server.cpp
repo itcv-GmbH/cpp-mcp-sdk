@@ -45,6 +45,7 @@
 #include "mcp/schema/validation_result.hpp"
 #include "mcp/schema/validator.hpp"
 #include "mcp/sdk/error_reporter.hpp"
+#include "mcp/sdk/meta.hpp"
 #include "mcp/sdk/version.hpp"
 #include "mcp/server/completion_request.hpp"
 #include "mcp/server/completion_result.hpp"
@@ -1957,6 +1958,13 @@ auto Server::launchToolTask(const jsonrpc::RequestContext &context,
                         throw ToolCallError(jsonrpc::makeInternalError(std::nullopt, "Task work returned input_required; use ToolTaskContext::requestInput"));
                       }
                       toolResponse = detail::makeToolCallResponse(context, jsonrpc::RequestId {std::string("task-") + taskId}, toolName, definition, std::move(result));
+                      // The inlined result is the 2026-07-28 CallToolResult (tasks.md
+                      // "CompletedTask": the original request's result structure), whose
+                      // resultType is required; a direct response gets it on the way out.
+                      if (auto *success = std::get_if<jsonrpc::SuccessResponse>(&toolResponse); success != nullptr && !success->result.contains(mcp::sdk::kResultTypeKey))
+                      {
+                        success->result[mcp::sdk::kResultTypeKey] = std::string(mcp::sdk::kResultTypeComplete);
+                      }
                     }
                     catch (const ToolCallError &error)
                     {

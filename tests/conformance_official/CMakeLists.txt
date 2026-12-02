@@ -1,6 +1,7 @@
 # L5 lane: the official MCP conformance suite (@modelcontextprotocol/conformance,
 # pinned by package-lock.json) run against C++ fixtures: the core server, the
-# Skills server and, in client mode, the C++ client. See README.md.
+# Skills server, the Tasks server and, in client mode, the C++ client. See
+# README.md.
 
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 find_program(MCP_SDK_NODE_EXECUTABLE NAMES node REQUIRED)
@@ -26,6 +27,10 @@ if(MCP_SDK_ENABLE_SKILLS)
     add_executable(mcp_sdk_test_conformance_cpp_skills_server cpp_conformance_skills_server_fixture.cpp)
     target_link_libraries(mcp_sdk_test_conformance_cpp_skills_server PRIVATE mcp::sdk)
 endif()
+
+# Tasks extension server; the L4 lane (tests/interop_ts) reuses it.
+add_executable(mcp_sdk_test_conformance_cpp_tasks_server cpp_conformance_tasks_server_fixture.cpp)
+target_link_libraries(mcp_sdk_test_conformance_cpp_tasks_server PRIVATE mcp::sdk)
 
 add_test(
     NAME mcp_sdk_conformance_official_setup_npm
@@ -202,3 +207,35 @@ if(MCP_SDK_ENABLE_SKILLS)
         mcp_add_conformance_client_scenario(sep-2640-client-verify-${kind} "conformance_official" --expect-client-output "skill verification failed [(]${kind}[)]")
     endforeach()
 endif()
+
+# TSK (tasks extension, plan section 6.3; registry
+# tests/extensions/registry/tsk_l5.json): every tasks-* scenario the pinned
+# suite runs, each against a fresh Tasks server fixture on the 2026-07-28 wire
+# (the suite's choice for extension scenarios). The tenth scenario,
+# tasks-status-notifications, is not registered: at this pin it returns one
+# SKIPPED check without contacting the server (its harness awaits a rewrite
+# against subscriptions/listen), and a skipped check cannot pass a test.
+set(MCP_SDK_CONFORMANCE_TASKS_SCENARIOS
+    tasks-lifecycle
+    tasks-capability-negotiation
+    tasks-wire-fields
+    tasks-request-state-removal
+    tasks-mrtr-input
+    tasks-request-headers
+    tasks-required-task-error
+    tasks-mrtr-composition
+)
+# Failing today; the defect is described in KNOWN_GAPS.md ("Tasks extension").
+set(MCP_SDK_CONFORMANCE_TASKS_KNOWN_GAPS
+    tasks-dispatch-and-envelope
+)
+foreach(scenario IN LISTS MCP_SDK_CONFORMANCE_TASKS_SCENARIOS MCP_SDK_CONFORMANCE_TASKS_KNOWN_GAPS)
+    if(scenario IN_LIST MCP_SDK_CONFORMANCE_TASKS_KNOWN_GAPS)
+        set(label "conformance_gap")
+    else()
+        set(label "conformance_official")
+    endif()
+    mcp_add_conformance_extension_test(
+        mcp_sdk_conformance_official_server_${scenario} "${label}" --fixture "$<TARGET_FILE:mcp_sdk_test_conformance_cpp_tasks_server>" --scenario "${scenario}"
+    )
+endforeach()

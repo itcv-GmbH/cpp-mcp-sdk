@@ -1,11 +1,13 @@
-# Known gaps: core 2026-07-28 server scenarios
+# Known gaps: core 2026-07-28 server scenarios and the Tasks extension
 
 Suite `@modelcontextprotocol/conformance` 0.2.0-alpha.12, server mode, against
 `cpp_conformance_server_fixture.cpp`, measured on 2026-12-02 at `feat/extensions`
 commit `13e07ac`. The frozen 2026-07-28 requirement set names 37 server
 scenarios: 33 pass and gate the lane (label `conformance_official`), 4 fail and
 are listed below (label `conformance_gap`, non-gating). Nothing below is fixed by
-the lane; each entry names the SDK surface involved.
+the lane; each entry names the SDK surface involved. The Tasks extension
+scenarios run against `cpp_conformance_tasks_server_fixture.cpp`; the one that
+fails is in "Tasks extension" below.
 
 Reproduce: `ctest --test-dir <build> -L conformance_gap --output-on-failure`. The
 runner writes every check, with the suite's error message, to
@@ -13,7 +15,10 @@ runner writes every check, with the suite's error message, to
 
 ## server-stateless
 
-21 checks pass, 8 fail, 2 warn.
+Re-measured on 2026-12-02 at commit `e7b7551` (Tasks extension merged): 24 checks
+pass, 7 fail, none warn. `sep-2575-server-rejects-undeclared-capability` now
+passes (`data.requiredCapabilities` is a ClientCapabilities object), and so do
+both list-changed delivery checks, which warned before.
 
 | Check | Observed | Required |
 |---|---|---|
@@ -22,14 +27,11 @@ runner writes every check, with the suite's error message, to
 | `sep-2575-request-meta-invalid-missing-client-capabilities` | `_meta` without `io.modelcontextprotocol/clientCapabilities`: `-32600` "MCP schema validation failed", `id: null` | `-32602` carrying the request id |
 | `sep-2575-http-server-error-jsonrpc-id` (twice, ids 104 and 301) | the error responses of the probe above and of the unsupported-version probe carry `id: null` | every error response carries the request id |
 | `sep-2575-server-unsupported-version-error` | `MCP-Protocol-Version: v999.0.0` with matching `_meta`: `-32600` "Invalid MCP-Protocol-Version", no `data` | `-32022` UnsupportedProtocolVersionError with `data.supported` (a subset of `server/discover` `supportedVersions`) and `data.requested` echoing the request (HTTP 400 passes) |
-| `sep-2575-server-rejects-undeclared-capability` | `-32021` with `data.requiredCapabilities: ["sampling/createMessage"]` (built in `src/server/detail/helpers.cpp`, `executeToolCall`) | `data.requiredCapabilities` is a ClientCapabilities object, e.g. `{"sampling": {}}` |
 | `sep-2575-http-server-method-not-found-404-initialize` | `initialize` with a 2026-07-28 `_meta`: HTTP 400, `-32600` (InitializeRequest schema validation) | HTTP 404, `-32601` for a removed method (`ping`, `logging/setLevel`, `resources/subscribe`, `resources/unsubscribe` pass) |
-| `sep-2575-server-sends-tools-list-changed-on-subscription` (WARNING, SHOULD) | after the `subscriptions/listen` acknowledgment, the fixture's `test_trigger_tool_change` calls `Server::notifyToolsListChanged`; no `notifications/tools/list_changed` reaches the open stream | the change is delivered to open listen streams that asked for it |
-| `sep-2575-server-sends-prompts-list-changed-on-subscription` (WARNING, SHOULD) | same for `test_trigger_prompt_change` / `Server::notifyPromptsListChanged` | same |
 
-The acknowledgment, subscription-id tagging and notification-filter checks pass.
-Whether the missing delivery is suspected defect D3 (`RequestContext::streamId`,
-plan section 6.1) was not diagnosed here.
+The subscription checks pass: the acknowledgment, subscription-id tagging, the
+notification filter, and the delivery of `notifications/tools/list_changed` and
+`notifications/prompts/list_changed` to an open `subscriptions/listen` stream.
 
 Configuration note: with `requireSessionId = true` the unsupported-version probe
 is answered `-32600` "Missing required MCP-Session-Id" (the session check runs
@@ -83,7 +85,43 @@ see `tests/integration/README.md`).
 
 The same run also executes what the requirement set runs without scoring (the
 ten `tasks-*` extension scenarios and the pending `json-schema-2020-12`,
-`http-header-validation`, `http-custom-header-server-validation`). All of them
-fail today except `tasks-status-notifications`, which reports no checks. They do
-not affect the suite's exit code and are not core gaps; their checks are in the
-same JSON result.
+`http-header-validation`, `http-custom-header-server-validation`). The `tasks-*`
+scenarios fail there because the core fixture does not serve the tasks tools;
+their own tests run against the Tasks fixture (next section).
+`tasks-status-notifications` returns one SKIPPED check without contacting the
+server. None of them affects the suite's exit code and none is a core gap; their
+checks are in the same JSON result.
+
+## Tasks extension
+
+Measured on 2026-12-02 at commit `e7b7551` plus this lane's changes, against
+`cpp_conformance_tasks_server_fixture.cpp`, one fresh fixture per scenario. Eight
+of the nine scenarios the harness runs pass and gate the lane
+(`conformance_official`); `tasks-status-notifications` is not registered (it
+only returns a SKIPPED check at this pin). One fails:
+
+### tasks-dispatch-and-envelope
+
+7 of 9 checks pass (8 scenario checks plus `wire-schema-valid`), among them the
+removed `tasks/result` and `tasks/list` (`-32601`), the legacy `task` param,
+strong consistency and `-32602` for an unknown task. Two checks fail, both on one
+request:
+
+| Check | Observed | Required |
+|---|---|---|
+| `tasks-result-type-complete-on-non-task-responses` | The fixture's `confirm_delete` task is `input_required` (key `confirm`). The suite sends `tasks/update` with `inputResponses: {"unknown-key": {"ignored": true}}`, correct `Mcp-Name` and `_meta`. The server answers HTTP 400, `{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid JSON-RPC message: MCP schema validation failed: [... #/$defs/UpdateTaskRequest/allOf]"}}`. | The `{"resultType":"complete"}` ack. tasks.md "Task Update Requests", Response: a server SHOULD ignore `inputResponses` mapped to a key that is not outstanding, "including keys that were never issued". |
+| `wire-schema-valid` | The same error response carries `id: null` although the request has a readable id. | `JSONRPCErrorResponse.id` is the request id (string or integer). |
+
+Cause: `jsonrpc::parseMessage` validates every task message against the vendored
+ext-tasks schema (row TSK-26). There `UpdateTaskRequest.params.inputResponses`
+maps each key to an `InputResponse` (`CreateMessageResult`, `ListRootsResult` or
+`ElicitResult`), so a value such as `{"ignored": true}` under a key that is not
+outstanding makes the whole request invalid before `TaskReceiver::handleTasksUpdateRequest`
+(`src/util/tasks.cpp`), which would ignore the key, ever sees it. The mapping is
+`extensionMethodDefinitionName` in `src/schema/validator.cpp` (line 867); the
+HTTP transport turns the parse failure into the `id: null` error in
+`src/transport/http/server.cpp` (line 1803, `makeJsonRpcErrorBody` without the
+request id; the same path as `sep-2575-http-server-error-jsonrpc-id` above). The
+pinned schema and the spec's SHOULD disagree on such a request; the fix (validate
+only outstanding keys, or validate the envelope and leave the values to the
+handler) changes the TSK-26 validation contract, so it is not made here.

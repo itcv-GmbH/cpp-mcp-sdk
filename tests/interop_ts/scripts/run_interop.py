@@ -12,6 +12,9 @@ Directions:
   skills-cpp-client-to-ts-server  TypeScript Skills server (ts_skills_server.mjs)
                                   serving --skills-dir, C++ SkillsClient fixture
                                   runs --skills-case.
+  tasks-ts-client-to-cpp-server   C++ tasks server fixture, TypeScript ext-tasks
+                                  requester (ts_tasks_client.mjs) runs
+                                  --tasks-case on protocol revision 2026-07-28.
 
 Skills directions run on --protocol 2026-07-28 or 2025-11-25 (legacy session).
 
@@ -48,6 +51,8 @@ SKILLS_CASES = {
     "skills-ts-client-to-cpp-server": ("verify", "no-directory-read", "tampered"),
     "skills-cpp-client-to-ts-server": ("verify", "tampered"),
 }
+TASKS_DIRECTION = "tasks-ts-client-to-cpp-server"
+TASKS_CASES = ("lifecycle", "input", "cancel", "failed", "mcp-name", "mcp-name-mismatch", "undeclared", "unknown-task")
 # The file the "tampered" C++ server serves with bytes that differ from its manifest.
 SKILLS_TAMPERED_URI = "skill://interop-skill/references/GUIDE.md"
 
@@ -122,13 +127,14 @@ def raise_on_signal(signum: int, _frame: Any) -> None:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("direction", choices=["ts-client-to-cpp-server", "cpp-client-to-ts-server", *SKILLS_DIRECTIONS])
+    parser.add_argument("direction", choices=["ts-client-to-cpp-server", "cpp-client-to-ts-server", *SKILLS_DIRECTIONS, TASKS_DIRECTION])
     parser.add_argument("--node", required=True, help="Node.js executable")
     parser.add_argument("--node-dir", required=True, help="npm ci install holding the TypeScript scripts")
-    parser.add_argument("--cpp-server", help="C++ server fixture (ts-client-to-cpp-server, skills-ts-client-to-cpp-server)")
+    parser.add_argument("--cpp-server", help="C++ server fixture (ts-client-to-cpp-server, skills-ts-client-to-cpp-server, tasks-ts-client-to-cpp-server)")
     parser.add_argument("--cpp-client", help="C++ client fixture (cpp-client-to-ts-server, skills-cpp-client-to-ts-server)")
     parser.add_argument("--skills-dir", help="Skill fixture tree both sides serve and compare against (Skills directions)")
     parser.add_argument("--skills-case", help="Skills case: verify, no-directory-read (TypeScript client only) or tampered")
+    parser.add_argument("--tasks-case", choices=TASKS_CASES, help="Tasks case run by ts_tasks_client.mjs (tasks-ts-client-to-cpp-server)")
     parser.add_argument("--protocol", choices=["2026-07-28", "2025-11-25"], default="2026-07-28", help="Protocol revision of a Skills run")
     parser.add_argument("--results-dir", required=True, help="Directory for the JSON result and logs")
     parser.add_argument("--timeout", type=float, default=120.0, help="Hard timeout in seconds for the client run")
@@ -138,12 +144,16 @@ def parse_args() -> argparse.Namespace:
             parser.error("--skills-dir is required for the Skills directions")
         if args.skills_case not in SKILLS_CASES[args.direction]:
             parser.error(f"--skills-case must be one of {', '.join(SKILLS_CASES[args.direction])} for {args.direction}")
+    if args.direction == TASKS_DIRECTION and args.tasks_case is None:
+        parser.error(f"--tasks-case is required for {TASKS_DIRECTION}")
     return args
 
 
 def result_stem(args: argparse.Namespace) -> str:
     if args.direction in SKILLS_DIRECTIONS:
         return f"{args.direction}-{args.skills_case}-{args.protocol}"
+    if args.direction == TASKS_DIRECTION:
+        return f"{args.direction}-{args.tasks_case}"
     return args.direction
 
 
@@ -207,6 +217,9 @@ def main() -> int:
     if args.direction in SKILLS_DIRECTIONS:
         record["skills_case"] = args.skills_case
         record["protocol"] = args.protocol
+    if args.direction == TASKS_DIRECTION:
+        record["tasks_case"] = args.tasks_case
+        record["protocol"] = "2026-07-28"
     exit_code = 2
     server: Optional[ManagedProcess] = None
     started = time.monotonic()
@@ -248,6 +261,12 @@ def main() -> int:
                 args.timeout,
                 cwd=node_dir,
             )
+        elif args.direction == TASKS_DIRECTION:
+            if not args.cpp_server:
+                raise HarnessError("--cpp-server is required")
+            server = ManagedProcess([args.cpp_server, "--port", "0"], results_dir / f"{stem}.server.log")
+            url = server.wait_for(LISTEN_PATTERN, SERVER_READY_TIMEOUT_SECONDS).group(1)
+            client_exit = run_client([args.node, "ts_tasks_client.mjs", "--url", url, "--case", args.tasks_case], client_log, args.timeout, cwd=node_dir)
         else:
             if not args.cpp_client:
                 raise HarnessError("--cpp-client is required")

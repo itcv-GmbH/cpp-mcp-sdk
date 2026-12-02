@@ -4,8 +4,10 @@ Runs `@modelcontextprotocol/conformance` against C++ fixtures, one CTest test pe
 scenario (and, for client scenarios, per wire):
 
 - server mode against `cpp_conformance_server_fixture.cpp` (the core 2026-07-28
-  scenarios) and `cpp_conformance_skills_server_fixture.cpp` (the Skills
-  extension scenarios);
+  scenarios), `cpp_conformance_skills_server_fixture.cpp` (the Skills extension
+  scenarios) and `cpp_conformance_tasks_server_fixture.cpp` (the Tasks extension
+  scenarios; the L4 lane in `tests/interop_ts` runs the TypeScript ext-tasks
+  requester against the same binary);
 - client mode with `cpp_conformance_client_fixture.cpp`, which the suite starts
   against its own mock authorization server, IdP and MCP server (the OAuth client
   credentials, enterprise-managed authorization and Skills host scenarios).
@@ -39,8 +41,8 @@ Python 3 for the runner.
 
 | Label | Tests |
 |---|---|
-| `conformance_official` | `mcp_sdk_conformance_official_setup_npm` (the `npm ci` fixture setup), `mcp_sdk_conformance_official_server_<scenario>` for the 33 core scenarios that pass and the 3 Skills server scenarios, and `mcp_sdk_conformance_official_client_<scenario>[_2026-07-28]` for the 7 client scenarios on both wires (see "Extension scenarios") |
-| `conformance_gap` | the 4 core scenarios that fail today, and `mcp_sdk_conformance_official_server_requirements_2026-07-28` (the whole requirement set against one long-lived fixture). See `KNOWN_GAPS.md`. |
+| `conformance_official` | `mcp_sdk_conformance_official_setup_npm` (the `npm ci` fixture setup), `mcp_sdk_conformance_official_server_<scenario>` for the 33 core scenarios that pass, the 3 Skills server scenarios and 8 Tasks scenarios, and `mcp_sdk_conformance_official_client_<scenario>[_2026-07-28]` for the 7 client scenarios on both wires (see "Extension scenarios") |
+| `conformance_gap` | the 4 core scenarios that fail today, `mcp_sdk_conformance_official_server_tasks-dispatch-and-envelope`, and `mcp_sdk_conformance_official_server_requirements_2026-07-28` (the whole requirement set against one long-lived fixture). See `KNOWN_GAPS.md`. |
 
 The client fixture and the auth scenarios need `MCP_SDK_ENABLE_AUTH`; the Skills
 fixture and scenarios need `MCP_SDK_ENABLE_SKILLS`. Without them those tests are
@@ -126,14 +128,15 @@ verifies its SHA-256 before use.
 ## Extension scenarios
 
 Extension scenarios are off the spec timeline and not scored by any requirement
-set, so they never appear in `KNOWN_GAPS.md`. The pinned CLI selects them by name
+set; the only extension entry in `KNOWN_GAPS.md` is the failing Tasks scenario.
+The pinned CLI selects them by name
 (`--scenario`); `--suite extensions` would run all of them, Tasks, DPoP and WIF
 included, in one process. Without `--spec-version` the suite picks the wire:
 2026-07-28 for server scenarios and 2025-11-25 (initialize handshake) for client
 scenarios. Each client scenario therefore runs twice: on that default wire and,
 with `--spec-version 2026-07-28 --force`, on the stateless wire the SDK targets.
-Scenario ids are in `tests/extensions/registry/occ_l5.json`, `ema_l5.json` and
-`skl_l5.json`.
+Scenario ids are in `tests/extensions/registry/occ_l5.json`, `ema_l5.json`,
+`skl_l5.json` and `tsk_l5.json`.
 
 ### Wired (label `conformance_official`)
 
@@ -154,20 +157,66 @@ All 17 tests pass. The mock servers of the client scenarios exchange no
 instrumented traffic (suite issue #418), so client runs carry no
 `wire-schema-valid` check.
 
+### Tasks (`io.modelcontextprotocol/tasks`)
+
+Server mode, 2026-07-28 wire (the suite's choice), one fresh
+`cpp_conformance_tasks_server_fixture` per scenario, test
+`mcp_sdk_conformance_official_server_<scenario>`. The fixture advertises the
+extension in `server/discover`, keeps tasks for 5 minutes (`ttlMs` 300000) and
+suggests polling every 250 ms. Its tools, as the scenario sources at the pin
+(`src/scenarios/server/tasks/*.ts`) call them:
+
+| Tool | How the fixture serves it |
+|---|---|
+| `greet` | sync only: `Hello, {name}!` |
+| `slow_compute(seconds, label)` | the handler returns `CallToolResult::runAsTask`; the work waits `seconds` on `ToolTaskContext::waitForCancellation`, so `tasks/cancel` ends it at once (inline, without a task, it just waits) |
+| `failing_job` | static `execution.taskSupport: "required"`: `-32021` without a declaration; in a task, a tool error (`isError`) after about 1 s, so the task completes |
+| `protocol_error_job` | `runAsTask`; the work throws `ToolCallError` (`-32603`), so the task fails with that error and a `statusMessage` |
+| `confirm_delete(filename)` | static `"optional"` with an ordinary multi round-trip handler asking for `confirm`; the SDK turns it into `input_required` plus `tasks/update` inside the task |
+| `multi_input` | `runAsTask`; the work calls `requestInput` with two keys at once (`name`, `confirm`) |
+| `test_tool_with_task` | handler-directed: `-32021` when the request may not create a task, `input_required` (`user_name`) on `tools/call`, then `runAsTask` on the retry. The static `"required"` policy would create the task on the first round, before the multi round-trip input. |
+
+| Scenario | Label | Checks at the pin |
+|---|---|---|
+| `tasks-lifecycle` | `conformance_official` | 8 plus `wire-schema-valid`: sync call, flat `CreateTaskResult`, `tasks/get` working/completed/failed, tool error vs protocol error, cancel ack, idempotent cancel |
+| `tasks-capability-negotiation` | `conformance_official` | 4 plus `wire-schema-valid`: advertised extension, `-32021` for `tasks/*` without a declaration, sync fallback, per-request opt-in |
+| `tasks-wire-fields` | `conformance_official` | 3 plus `wire-schema-valid`: `ttlMs`/`pollIntervalMs`, no early expiry, no `related-task` `_meta` |
+| `tasks-request-state-removal` | `conformance_official` | 2 plus `wire-schema-valid`: no `requestState` on `CreateTaskResult` or `tasks/get` |
+| `tasks-mrtr-input` | `conformance_official` | 3 plus `wire-schema-valid`: `inputRequests` on `tasks/get`, `tasks/update` resumes, partial fulfilment |
+| `tasks-request-headers` | `conformance_official` | 4 plus `wire-schema-valid`: matched `Mcp-Method`/`Mcp-Name` accepted, mismatched `Mcp-Method` and `Mcp-Name` refused with `-32020` |
+| `tasks-required-task-error` | `conformance_official` | 2 plus `wire-schema-valid`: `-32021` and `data.requiredCapabilities.extensions` |
+| `tasks-mrtr-composition` | `conformance_official` | 1 plus `wire-schema-valid`: multi round-trip input, then the task, whose result carries the answer |
+| `tasks-dispatch-and-envelope` | `conformance_gap` | 7 of 9 pass; `tasks/update` with a never-issued key whose value is not an `InputResponse` is refused by schema validation (`KNOWN_GAPS.md`) |
+| `tasks-status-notifications` | not registered | at the pin it returns one SKIPPED check without contacting the server (its harness awaits a rewrite against `subscriptions/listen`); a skipped check cannot pass a test |
+
+The plan (section 7) counted 9 `tasks-*` scenarios; the pin has 10, and the
+harness runs 9 of them.
+
+**L4, the TypeScript requester.** `tests/interop_ts` runs
+`@modelcontextprotocol/ext-tasks` 0.2.3 (its V2 requester:
+`createTaskSessionFromClient` with the `rawDispatch` and `v2RequestFraming` a
+2026-07-28 Tasks server needs) against the same fixture, one case per test
+(`mcp_sdk_interop_ts_tasks_ts_client_to_cpp_server_<case>`, registry
+`tsk_l4.json`): `lifecycle`, `input`, `cancel`, `failed`, `mcp-name` and the
+negative cases `mcp-name-mismatch`, `undeclared`, `unknown-task`. A fetch
+wrapper records every request; each case asserts that `tasks/get`,
+`tasks/update` and `tasks/cancel` carried `Mcp-Name: <taskId>` supplied by the
+package (the script's `rawDispatch` only forwards the package's headers), and
+checks the raw results next to what the package reports.
+
+**Plan deviation DEV-1.** No released reference implementation serves the
+2026-07-28 Tasks extension: Python `mcp` 2.2.0 and 2.3.0 have no tasks support, the
+TypeScript server 2.4.0 only validates `Mcp-Name` on `tasks/*` requests, and
+ext-tasks 0.2.3 is a requester plus a 2025-11-25 receiver for sampling and
+elicitation. The C++ tasks *client* therefore has no cross-implementation peer.
+It is tested only against this SDK's own server
+(`tests/ext_tasks_client_test.cpp`, labelled self-interop), and no lane here
+stands in for a peer. Rows TSK-05, 09, 15, 16, 21 and 24 stay at most locally
+exercised on the client side until a reference server exists.
+
 ### Not wired yet
 
-| Scenario | Mode | Package | Fixture it needs |
-|---|---|---|---|
-| `tasks-lifecycle` | server | TSK | `cpp_conformance_server_fixture` with the tasks extension (`io.modelcontextprotocol/tasks`) enabled and task-capable tools; the scenario descriptions name the tools |
-| `tasks-capability-negotiation` | server | TSK | same |
-| `tasks-wire-fields` | server | TSK | same |
-| `tasks-request-state-removal` | server | TSK | same |
-| `tasks-mrtr-input` | server | TSK | same, plus a task tool that requests input (`tasks/update`) |
-| `tasks-request-headers` | server | TSK | same |
-| `tasks-dispatch-and-envelope` | server | TSK | same |
-| `tasks-status-notifications` | server | TSK | same |
-| `tasks-required-task-error` | server | TSK | same, plus a tool whose task support is `required` |
-| `tasks-mrtr-composition` | server | TSK | same |
+Nothing: every extension scenario of the pin that this plan covers is wired.
 
 ### Skills checks that differ from the vendored Skills spec
 
@@ -196,8 +245,7 @@ None of them changes an outcome for the fixtures here.
   2026-09-10). `sep-2640-client-verify-size` serves a body whose digest differs
   too, so a client that checks only the digest also passes it.
 
-The pin has 10 `tasks-*` scenarios; the plan (section 7) counted 9. Also in the
-pin and outside this plan's scope: `auth/dpop`, `auth/dpop-nonce`,
+Also in the pin and outside this plan's scope: `auth/dpop`, `auth/dpop-nonce`,
 `auth/wif-jwt-bearer` (client extension scenarios) and the pending server
 scenarios `json-schema-2020-12`, `http-header-validation`,
 `http-custom-header-server-validation`.

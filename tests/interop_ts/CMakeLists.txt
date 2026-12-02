@@ -9,7 +9,7 @@ find_program(MCP_SDK_NPM_EXECUTABLE NAMES npm REQUIRED)
 # node_modules because ES module imports resolve from the importing file.
 set(MCP_SDK_TS_INTEROP_NODE_DIR "${CMAKE_CURRENT_BINARY_DIR}/node")
 set(MCP_SDK_TS_INTEROP_RESULTS_DIR "${CMAKE_CURRENT_BINARY_DIR}/results")
-foreach(node_file package.json package-lock.json ts_server.mjs ts_client_list_tools.mjs ts_skills_server.mjs ts_skills_client.mjs)
+foreach(node_file package.json package-lock.json ts_server.mjs ts_client_list_tools.mjs ts_skills_server.mjs ts_skills_client.mjs ts_tasks_client.mjs)
     configure_file(${node_file} "${MCP_SDK_TS_INTEROP_NODE_DIR}/${node_file}" COPYONLY)
 endforeach()
 
@@ -119,3 +119,35 @@ if(MCP_SDK_ENABLE_SKILLS)
             ENVIRONMENT "PYTHONUNBUFFERED=1"
     )
 endif()
+
+# Tasks (TSK, plan section 6.3; registry tests/extensions/registry/tsk_l4.json):
+# the @modelcontextprotocol/ext-tasks V2 requester against the C++ tasks server
+# of the L5 lane, one case per test, each against a fresh server process. The
+# C++ tasks client has no cross-implementation peer (plan deviation DEV-1).
+if(NOT TARGET mcp_sdk_test_conformance_cpp_tasks_server)
+    add_executable(mcp_sdk_test_conformance_cpp_tasks_server "${PROJECT_SOURCE_DIR}/tests/conformance_official/cpp_conformance_tasks_server_fixture.cpp")
+    target_link_libraries(mcp_sdk_test_conformance_cpp_tasks_server PRIVATE mcp::sdk)
+endif()
+
+foreach(tasks_case IN ITEMS lifecycle input cancel failed mcp-name mcp-name-mismatch undeclared unknown-task)
+    string(REPLACE "-" "_" tasks_slug "${tasks_case}")
+    set(test_name "mcp_sdk_interop_ts_tasks_ts_client_to_cpp_server_${tasks_slug}")
+    add_test(
+        NAME ${test_name}
+        COMMAND
+            "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/run_interop.py" tasks-ts-client-to-cpp-server
+            --node "${MCP_SDK_NODE_EXECUTABLE}"
+            --node-dir "${MCP_SDK_TS_INTEROP_NODE_DIR}"
+            --cpp-server "$<TARGET_FILE:mcp_sdk_test_conformance_cpp_tasks_server>"
+            --tasks-case "${tasks_case}"
+            --results-dir "${MCP_SDK_TS_INTEROP_RESULTS_DIR}"
+    )
+    set_tests_properties(
+        ${test_name}
+        PROPERTIES
+            LABELS "interop_ts"
+            TIMEOUT 300
+            FIXTURES_REQUIRED mcp_sdk_interop_ts_npm
+            ENVIRONMENT "PYTHONUNBUFFERED=1"
+    )
+endforeach()
