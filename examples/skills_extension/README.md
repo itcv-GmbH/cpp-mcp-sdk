@@ -7,7 +7,8 @@ Built only when the SDK is configured with `MCP_SDK_ENABLE_SKILLS=ON` (the defau
 This example demonstrates:
 - `SkillCatalog::addDirectory()`: every directory below [`skills/`](skills/) that holds a `SKILL.md` becomes a skill (here `skill://git-workflow/SKILL.md`). Each file is hashed at registration; a skill with invalid frontmatter, a `name` that differs from its directory, or a path that leaves the tree is refused.
 - `SkillsServer::attach()`: advertises the extension and serves `skills/list`, `skills/get`, `resources/read` of the skill files and, with `directoryRead`, `resources/directory/read`.
-- `SkillsClient`: lists the skills, then reads `SKILL.md` and `references/REVIEW.md`. A file is returned only after its size, SHA-256 digest and (for `SKILL.md`) frontmatter match the manifest the server listed; otherwise `SkillVerificationError` is thrown. Nothing is read before the host asks for it.
+- `SkillsClient`: lists the skills, then reads `SKILL.md` and `references/REVIEW.md`. A file is returned only after its size, SHA-256 digest and (for `SKILL.md`) frontmatter match the manifest the server listed; otherwise `SkillVerificationError` is thrown. Nothing is read before the host asks for it. Listing entries the host must not load (invalid, or a URI listed twice) are printed from `SkillListPage::problems`.
+- Message size: each file travels whole in one `resources/read` response and a skill may hold 16 MiB, so both transports and `SkillCatalogOptions::maxMessageSizeBytes` are raised from the 1 MiB default to `kRequiredMaxMessageSizeBytes` (24 MiB).
 
 Approval of skills, origin labelling in the UI and caching policy stay with the host application.
 

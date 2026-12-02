@@ -85,10 +85,14 @@ static auto makeVerifier(const Arguments &arguments) -> std::shared_ptr<mcp::aut
   keys.jwksUri = arguments.values.at("jwks-uri");
   if (arguments.insecureLoopbackJwks)
   {
-    // Only for an authorization server running on this machine during development.
-    keys.securityPolicy.requireHttps = false;
-    keys.securityPolicy.allowPrivateAndLocalAddresses = true;
+    // Plain http, and only to localhost, 127.0.0.0/8 or [::1]: for an authorization server
+    // running on this machine during development.
+    keys.securityPolicy.allowLoopbackHttp = true;
   }
+  // Key retrievals run here, never on the HTTP I/O or verification threads, so a request
+  // whose key is cached never waits for a refresh. Each retrieval, and each wait for one, is
+  // bounded by keys.fetchTimeout (10 s). Use the application's thread pool in production.
+  keys.refreshExecutor = [](std::function<void()> task) -> void { std::thread(std::move(task)).detach(); };
 
   mcp::auth::jwt::AccessTokenVerifierOptions options;
   options.issuer = arguments.values.at("issuer");
@@ -141,8 +145,9 @@ auto main(int argc, char *argv[]) -> int
 
     mcp::auth::OAuthServerAuthorizationOptions authorization;
     authorization.tokenVerifier = makeVerifier(arguments);
-    // Verification and JWKS fetches run here instead of on the HTTP I/O threads. Use the
-    // application's thread pool in production; a thread per request keeps the example short.
+    // Verification runs here instead of on the HTTP I/O threads; the I/O thread that received
+    // the request waits for the result. Use the application's thread pool in production; a
+    // thread per request keeps the example short.
     authorization.tokenVerificationExecutor = [](std::function<void()> task) -> void { std::thread(std::move(task)).detach(); };
     // The token's "aud" must equal this identifier (unless options.audiences is set).
     authorization.protectedResourceMetadata.resource = resource;

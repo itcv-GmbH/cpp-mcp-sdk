@@ -5,7 +5,7 @@ Enterprise-Managed Authorization (`io.modelcontextprotocol/enterprise-managed-au
 Built only when the SDK is configured with `MCP_SDK_ENABLE_TLS=ON` and `MCP_SDK_ENABLE_AUTH=ON`.
 
 This example demonstrates `EnterpriseManagedAuthorizationProvider`. On the MCP server's `401` it:
-1. discovers the server's authorization server (as for client credentials, with an exact issuer match);
+1. discovers the server's authorization server (as for client credentials, with an exact issuer match) and checks that it is the one given with `--issuer`: the client secret is registered there and is never sent to another server;
 2. asks the application for the identity assertion (here: an ID Token read from a file; the SDK performs no SSO itself);
 3. exchanges it at the IdP token endpoint (RFC 8693) for an ID-JAG, with `audience` set to the authorization server's issuer and `resource` set to the MCP endpoint; the answer must have `issued_token_type` ID-JAG and `token_type` `N_A`;
 4. presents the ID-JAG with the jwt-bearer grant (RFC 7523) and `resource` to get the access token.
@@ -30,10 +30,11 @@ MCP_EXAMPLE_IDP_CLIENT_SECRET=<secret at the IdP, optional> \
 ./build/ci/examples/enterprise_managed_authorization/mcp_sdk_example_enterprise_managed_authorization \
   --endpoint https://mcp.example.com/mcp \
   --client-id <client id at the MCP authorization server> \
+  --issuer https://as.example.com \
   --idp-issuer https://idp.example.com \
   --idp-token-endpoint https://idp.example.com/oauth2/token \
   --idp-client-id <client id at the IdP> \
   --id-token-file id_token.txt
 ```
 
-Without `MCP_EXAMPLE_IDP_CLIENT_SECRET` the IdP client authenticates as a public client (`none`). `--allow-loopback-http` accepts plain `http://` for loopback hosts only, for local test setups. On success the example prints the issuer it was authorized by and the server's tools.
+Without `MCP_EXAMPLE_IDP_CLIENT_SECRET` the IdP client authenticates as a public client (`none`). `--allow-loopback-http` accepts plain `http://` for loopback hosts only, and only when `--endpoint` is itself a loopback URL, for local test setups. On success the example prints the issuer it was authorized by and the server's tools.

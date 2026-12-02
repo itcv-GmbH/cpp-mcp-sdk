@@ -15,7 +15,7 @@
 - **Utilities**: Cancellation, Progress, Pagination, JSON Schema 2020-12 validation, and revision-aware compatibility
 - **Authorization**: OAuth 2.1 + PKCE, RFC 9728/8414 discovery, RFC 9207 issuer validation, Client ID Metadata Documents, client authentication (`client_secret_basic`, `client_secret_post`, `private_key_jwt`), and a built-in JWT access-token verifier with a JWKS cache
 - **Extensions** (each off until enabled, see [docs/extensions.md](docs/extensions.md)): Tasks, MCP Apps, Skills, Server Cards, OAuth Client Credentials, Enterprise-Managed Authorization, and a public framework for custom extensions
-- **Security**: Origin validation, SSRF protection, runtime limits, token storage abstraction
+- **Security**: Origin validation, SSRF protection, runtime limits (including bounded live SSE buffers), HTTP client deadlines, token storage abstraction
 
 ### Cross-Platform Support
 
@@ -311,13 +311,19 @@ Skills is on is a configure-time error that names the fix; an explicit option is
 switched back on silently. With Conan, `with_auth=False` or `with_tls=False` therefore
 also needs `-o "&:with_skills=False"`.
 
+Skill files travel whole in one message, and a skill may hold 16 MiB. The SDK's default
+`limits.maxMessageSizeBytes` is 1 MiB, so a Skills host and server set it on their transports, and
+the server also in `SkillCatalogOptions::maxMessageSizeBytes`, to at least
+`mcp::ext::skills::kRequiredMaxMessageSizeBytes` (24 MiB); see
+[docs/extensions.md](docs/extensions.md#skills).
+
 ## Compliance
 
 This SDK implements MCP specification `2026-07-28` while retaining revision-aware interoperability with `2025-11-25`, `2025-06-18`, `2025-03-26`, and `2024-11-05` peers:
 
 - Stateless requests with per-request protocol, client capability, and identity metadata
 - `server/discover`, MRTR, cache hints, header-based HTTP routing, and `subscriptions/listen`
-- OAuth hardening, including exact issuer matching, issuer binding and Client ID Metadata Documents
+- OAuth hardening, including exact issuer matching, issuer binding (a client secret needs a pinned issuer) and Client ID Metadata Documents
 - Legacy initialize/session and optional HTTP+SSE compatibility paths
 - Cross-platform support for Linux, macOS, and Windows
 

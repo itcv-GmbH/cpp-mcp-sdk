@@ -12,7 +12,7 @@
 // Usage:
 //   MCP_EXAMPLE_CLIENT_SECRET=<secret at the MCP authorization server> \
 //   mcp_sdk_example_enterprise_managed_authorization --endpoint https://mcp.example.com/mcp \
-//     --client-id <id at the MCP authorization server> \
+//     --client-id <id at the MCP authorization server> --issuer <issuer of the MCP authorization server> \
 //     --idp-issuer https://idp.example.com --idp-token-endpoint https://idp.example.com/oauth2/token \
 //     --idp-client-id <id at the IdP> --id-token-file <file holding the user's ID Token>
 //   MCP_EXAMPLE_IDP_CLIENT_SECRET is optional; without it the IdP client is public ("none").
@@ -94,7 +94,7 @@ auto main(int argc, char *argv[]) -> int
   try
   {
     const Arguments arguments = parseArguments(std::vector<std::string>(argv + 1, argv + argc));  // NOLINT(cppcoreguidelines-pro-bounds-pointer-arithmetic)
-    for (const char *required : {"endpoint", "client-id", "idp-issuer", "idp-token-endpoint", "idp-client-id", "id-token-file"})
+    for (const char *required : {"endpoint", "client-id", "issuer", "idp-issuer", "idp-token-endpoint", "idp-client-id", "id-token-file"})
     {
       if (arguments.values.count(required) == 0)
       {
@@ -113,11 +113,14 @@ auto main(int argc, char *argv[]) -> int
     mcp::auth::EnterpriseManagedAuthorizationOptions options;
 
     // Resource side: the MCP endpoint and the client's registration at its authorization
-    // server, which authenticates the jwt-bearer request.
+    // server, which authenticates the jwt-bearer request. The secret is bound to that
+    // server's issuer, so the protected resource cannot send it anywhere else.
     mcp::auth::OAuthResourceAuthorizationOptions &resource = options.resourceAuthorization;
     resource.mcpEndpointUrl = arguments.values.at("endpoint");
     resource.client.clientId = arguments.values.at("client-id");
     resource.client.clientSecret = *clientSecret;
+    resource.client.issuer = arguments.values.at("issuer");
+    // Plain http only for loopback hosts, and only when the endpoint itself is a loopback URL.
     resource.discoverySecurityPolicy.allowLoopbackHttp = arguments.allowLoopbackHttp;
     resource.tokenEndpointSecurityPolicy.allowLoopbackHttp = arguments.allowLoopbackHttp;
 

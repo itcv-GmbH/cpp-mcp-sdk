@@ -7,7 +7,7 @@ This example demonstrates:
 - `ServerCardPublisher::attach()`: builds one server with the runner's factory, refuses a card that contradicts it, and adds the `GET /mcp/server-card` route. The route answers before origin checks and authorization, with `application/mcp-server-card+json`, CORS headers, `Cache-Control` and a strong `ETag` (`304` on a matching `If-None-Match`).
 - `ServerCardClient::fetch()`: fetches and validates the card and caches it by `Cache-Control`. A remote's `extensionsInfo` is trusted only when the card came over HTTPS from that remote's origin, so here it is not.
 
-The publisher refuses a card that names loopback, private or internal hosts or carries credentials (`allowPrivateAddresses` lifts the address rule for local development). The client requires HTTPS and public addresses by default; this local demo relaxes both.
+The publisher refuses a card that names loopback, private or internal hosts or carries credentials (`allowPrivateAddresses` lifts the address rule for local development). The client requires HTTPS and public addresses by default; this local demo sets `allowLoopbackHttp`, which admits plain `http` to loopback hosts only.
 
 ## Build
 

@@ -58,7 +58,7 @@ client->declareExtension(std::string(mcp::util::kTasksExtensionId));
 mcp::client::ToolCallOutcome outcome = client->callToolOrTask("tool", arguments);
 if (outcome.isTask())
 {
-  const mcp::util::Task finished = client->waitForTask(*outcome.task);  // polls at pollIntervalMs
+  const mcp::util::Task finished = client->waitForTask(*outcome.task);  // polls at pollIntervalMs, capped by TaskWaitOptions
 }
 ```
 
@@ -70,11 +70,14 @@ Behaviour and limits:
 - Input needed before a task exists uses multi round-trip requests: the handler returns `inputRequired`, and the retried request returns `runAsTask`.
 - `tasks/get` answers `-32602` for an unknown task, another caller's task, or a task whose TTL elapsed (`ToolTaskOptions::ttlMs`, else `ServerConfiguration::defaultTaskTtl`; unset means no expiry).
 - `tasks/cancel` is an idempotent acknowledgement on `2026-07-28`, also for a task that already finished. `2025-11-25` sessions keep `-32602` for a terminal task.
+- `tasks/update` applies only answers to input requests the task still has outstanding. The value of an outstanding key must be a valid `InputResponse`; otherwise the request gets `-32602` and nothing is applied. Keys that are not outstanding, including keys that were never issued, are ignored whatever their value. An update that applied nothing notifies no subscriber.
 - Streamable HTTP: the client sends `Mcp-Name: <taskId>` on `tasks/get`, `tasks/update` and `tasks/cancel`; the server refuses a missing or mismatched header with HTTP 400 and `-32020`.
-- `notifications/tasks` are delivered on `subscriptions/listen` streams (`Client::listenTasks`) whenever the extension is enabled. The acknowledgement lists only the caller's own tasks. A subscription without the declaration is refused with `-32021`. Listen streams have no backpressure: a slow reader makes the server's buffer for that stream grow. A pushed message that fails schema validation makes the client's live receive throw. Subscriptions over stdio are not covered by tests.
+- `notifications/tasks` are delivered on `subscriptions/listen` streams (`Client::listenTasks`) whenever the extension is enabled. The acknowledgement lists only the caller's own tasks. A subscription without the declaration is refused with `-32021`. A subscription belongs to its request stream and its caller: another caller's `notifications/cancelled` does not end it, and on a shared stateless HTTP server neither does one from an anonymous caller (closing the stream does). Subscriptions over stdio are not covered by tests.
+- Live streams are bounded. The server keeps at most `RuntimeLimits::maxSseBufferedBytes` (4 MiB) and `maxSseBufferedMessages` (1024 events) unread per stream; a reader that falls further behind has its stream closed and its subscription ended. A live stream also ends after `maxSseStreamDuration` (30 minutes). The client stops reading while it holds `maxSseBufferedBytes` unread, so TCP flow control slows the server down. A pushed message that fails schema validation makes the client's live receive throw, which ends the subscription.
 - `tasks/list` and `tasks/result` do not exist for `2026-07-28` peers, and `execution` is omitted from their `tools/list`. `2025-11-25` sessions keep `tasks/list`, `tasks/result` and `execution`.
 - Task messages and results are validated against the vendored ext-tasks `schema.json`, which is embedded in the library.
 - `TaskHandle` serializes (`toJson`/`fromJson`) with the input keys already answered, so polling can resume after a restart without answering a key twice.
+- `waitForTask()` sleeps the task's `pollIntervalMs` between polls, at most `TaskWaitOptions::maxPollInterval` (1 minute) and never past `timeout`; the last poll happens at the deadline.
 
 ## MCP Apps
 
@@ -88,6 +91,7 @@ apps::enableApps(configuration.capabilities);           // or apps::enableApps(s
 auto server = mcp::server::Server::create(std::move(configuration));
 apps::registerUiResource(*server, uiResource);          // ui:// URI, exactly one of text or blob
 apps::registerAppTool(*server, tool, apps::ToolUiLink {"ui://weather/dashboard"}, handler);
+// Or apps::linkTool(*server, tool, link) followed by server->registerTool(tool, handler).
 // In the handler: apps::clientSupportsApps(context.requestContext)
 ```
 
@@ -101,10 +105,11 @@ const auto uiUri = mcp::ext::apps::resolveToolUiResourceUri(tool);
 Behaviour and limits:
 
 - Protocol revisions: on `2026-07-28` the declaration travels in every request's `_meta`; on `initialize`-based sessions it travels in `initialize`. The Apps specification does not say which core revisions it applies to; the SDK applies the stable `2026-01-26` revision to both (the newer draft revision is vendored for reference only).
-- Registration refuses a URI without `ui://`, another MIME type, both or neither of `text` and `blob`, and a non-base64 `blob`. Every tool's UI link must be readable when the server starts; with the stdio runner `run()` throws before reading input, while the Streamable HTTP runner creates servers lazily, so `runner.start()` succeeds and the first request fails instead.
-- `tools/list` is the same for every client; branch inside the handler with `clientSupportsApps()`. Clients without Apps support therefore also see app-only tools. A linked tool must return content: an empty result is turned into an error result that says so. Multi round-trip `inputRequired` results pass through.
+- Registration refuses a URI without `ui://`, another MIME type, both or neither of `text` and `blob`, and a non-base64 `blob`.
+- Every tool's UI links must be readable when the server starts: `_meta.ui.resourceUri` and the deprecated flat `ui/resourceUri` key, each when present, must be a `ui://` string that a registered resource or resource template serves. `Server::start()` throws otherwise, so the stdio runner's `run()` throws before reading input and the Streamable HTTP runner's `start()` throws before it accepts connections. The check is installed by `enableApps(SimpleServer&)`, `enableApps(Server&)`, `registerUiResource()`, `linkTool()` and `registerAppTool()`. Two cases stay unchecked: a server that advertises Apps, writes `_meta.ui` itself and calls none of these helpers (call `apps::enableApps(*server)`, which throws `std::invalid_argument` when the server does not advertise Apps), and a definition linked with `linkTool()` on one server but registered on another.
+- `tools/list` is the same for every client; branch inside the handler with `clientSupportsApps()`. Clients without Apps support therefore also see app-only tools. A linked tool must return content: an empty result is turned into an error result that says so. Multi round-trip `inputRequired` results pass through, and so does a `runAsTask` answer: the result its work returns gets the same content rule (an empty one completes the task with an `isError` result).
 - `clientSupportsApps()` is true only when the client's `mimeTypes` contains exactly `text/html;profile=mcp-app`. It reads only the client's declaration and does not require the server to advertise Apps.
-- `linkTool()` writes only `resourceUri` and `visibility` under `_meta.ui` (the stable schema allows no others), so draft additions such as `preload` cannot be emitted. The deprecated flat `_meta["ui/resourceUri"]` key is written only when `ToolUiLink::emitDeprecatedResourceUriKey` is set.
+- `linkTool(server, definition, link)` writes only `resourceUri` and `visibility` under `_meta.ui` (the stable schema allows no others), so draft additions such as `preload` cannot be emitted. The deprecated flat `_meta["ui/resourceUri"]` key is written only when `ToolUiLink::emitDeprecatedResourceUriKey` is set.
 - `resolveToolUiResourceUri()` reads the nested key first and the flat key only when the nested one is absent; an invalid nested value does not fall back.
 - Parsing a peer's `_meta.ui` fails closed: a malformed `visibility` makes the tool visible to no one, a CSP list with a bad item is dropped (the host's restrictive default applies), and a permission counts only when its value is an object.
 - Only static UI resources get the registration checks. HTML generated per read goes through the core `registerResource()` without the MIME and `text`/`blob` checks. HTML validity is never checked.
@@ -121,21 +126,27 @@ Server (`#include <mcp/ext/skills/all.hpp>`):
 
 ```cpp
 namespace skills = mcp::ext::skills;
-skills::SkillCatalog catalog;
+skills::SkillCatalogOptions catalogOptions;
+catalogOptions.maxMessageSizeBytes = skills::kRequiredMaxMessageSizeBytes;  // the transport's limit, see below
+skills::SkillCatalog catalog(std::move(catalogOptions));
 catalog.addDirectory("skills");                          // or addFiles(), addDynamicSkill()
 const skills::SkillsServer skillsServer(std::move(catalog), skills::SkillsServerOptions {});
 skillsServer.attach(simpleServer);                       // Server: skillsServer.declare(capabilities) before create, then attach(*server)
+runnerOptions.transportOptions.http.limits.maxMessageSizeBytes = skills::kRequiredMaxMessageSizeBytes;
 ```
 
 Client:
 
 ```cpp
+httpOptions.limits.maxMessageSizeBytes = skills::kRequiredMaxMessageSizeBytes;  // before client->connectHttp(httpOptions)
 static_cast<void>(client->discover());                   // or initialize() on a legacy session
 const skills::SkillsClient host(client, "my-label");      // the host's own label for this server
-for (const skills::RemoteSkill &skill : host.listAllSkills().skills)
+const skills::SkillListPage listing = host.listAllSkills();
+for (const skills::RemoteSkill &skill : listing.skills)
 {
   const skills::SkillFileContent file = host.readSkillFile(skill, "SKILL.md");  // size, digest and frontmatter verified
 }
+// listing.problems: entries left out (invalid, or a URI listed more than once); tell the user
 ```
 
 Behaviour and limits:
@@ -143,8 +154,12 @@ Behaviour and limits:
 - Protocol revisions: on `2026-07-28` results carry `resultType`, `ttlMs` and `cacheScope`. The specification requires `2026-07-28`; the SDK also serves `initialize`-based sessions, where the extension is advertised in the `initialize` result's `capabilities.extensions` and results have the bare shape of the TypeScript SDK 2.4.0 (`{skills, nextCursor?}`, `{skill}`, `{resources, nextCursor?}`).
 - A client declaration is not required (the specification defines only the server's advertisement). `SkillsClient` calls nothing, and throws `SkillsUnsupportedError`, unless the server advertised the extension; `readDirectory()` also needs `directoryRead: true`.
 - The client never prefetches: listing and getting read no file, and `readSkillFile()` reads only files listed in the held manifest (an unlisted file is refused before any request). It returns content only after size, SHA-256 digest and, for the skill's `SKILL.md`, frontmatter match; otherwise it throws `SkillVerificationError`. Skills are keyed by (host label, URI). The client sends `resources/read` directly, so the client's result cache is never used and every read is verified. For a `"dynamic"` skill only the frontmatter can be checked (`verified` is false).
-- Registration is strict: a skill with any problem throws `std::invalid_argument` and nothing is registered (the TypeScript SDK skips the skill and warns instead). Names starting with `.` are skipped; symlinks and special files inside a skill are refused; the frontmatter `name` must equal the directory name. A skill above 512 files or 16 MiB is registered and reported through `SkillCatalogOptions::onWarning`.
-- Frontmatter is parsed with yaml-cpp using YAML 1.2 core-schema typing, as the TypeScript SDK and the conformance suite do: an integral float becomes an integer (`1.0` becomes `1`), `.inf` and `.nan` are refused, and `yes`, `no`, `on` and `off` stay strings. Anchors, aliases, tags, duplicate or non-string keys, a second document, NUL bytes, invalid UTF-8 and nesting deeper than 32 levels are refused.
+- `listSkills()` and `listAllSkills()` validate every entry. An invalid entry, and every copy of a URI listed more than once (across pages too), is left out of `skills` and reported in `problems` (`SkillEntryProblem`: index, URI, message); the other entries are returned. A host must not load those entries and should tell the user.
+- Message size: every file travels whole in one `resources/read` response, and the SDK's transports refuse a message above their `limits.maxMessageSizeBytes`, by default 1 MiB. Hosts must support skills of up to 16 MiB, which can need 24 MiB on the wire (`kRequiredMaxMessageSizeBytes`: base64 for non-UTF-8 files, JSON escapes for text). Configure the client's transport (`HttpClientOptions::limits`, `StdioClientOptions::limits`), the server's transport (`StreamableHttpServerOptions::http.limits`, `StdioServerOptions::limits`) and `SkillCatalogOptions::maxMessageSizeBytes` to at least that value. With the 1 MiB default a binary file above about 750 KiB cannot be read: over Streamable HTTP the call fails with `-32603`, over stdio the response is dropped and the call ends only at its `RequestOptions::timeout`, so set one.
+- The catalog estimates, while it hashes, the size of each file's `resources/read` response and each skill's `skills/get` response, and reports through `onWarning` every one above its `maxMessageSizeBytes` (the estimate is at most 512 bytes high). `skills/list` and `resources/directory/read` pages end before they would exceed it, so a page can hold fewer than `pageSize` entries (always at least one). Files of dynamic skills are generated per read and not checked.
+- Registration is strict: a skill with any problem throws `std::invalid_argument` and nothing is registered (the TypeScript SDK skips the skill and warns instead). Names starting with `.` are skipped; symlinks (also symlinked directories) and special files inside a skill are refused; the frontmatter `name` must equal the directory name. A skill above 512 files or 16 MiB is registered and reported through `SkillCatalogOptions::onWarning`. `onWarning` (after registration) and the callbacks of a `DynamicSkill` may be called concurrently from request threads and must be thread-safe; without `onWarning` warnings go to standard error.
+- Frontmatter is parsed with yaml-cpp using YAML 1.2 core-schema typing, as the TypeScript SDK and the conformance suite do: an integral float becomes an integer (`1.0` becomes `1`), `.inf` and `.nan` are refused, and `yes`, `no`, `on` and `off` stay strings. Registration (`SkillMarkdown::parse`) refuses anchors, aliases, tags, duplicate or non-string keys, a second document, NUL bytes, invalid UTF-8 and nesting deeper than 32 levels. The client reads a server's `SKILL.md` with `SkillMarkdown::parseRemote`, which also accepts the core-schema tags (`!!str`, `!!int`, `!!float`, `!!bool`, `!!null`, `!!map`, `!!seq`, `!`); other tags, anchors and aliases stay refused.
+- Paths a request passes to a dynamic skill's `readFile` or `listDirectory` are decoded and checked first: valid UTF-8, no empty, `.` or `..` segment, and no `\`, `:` or NUL. Any other path is answered as an unknown resource (`-32602` on `2026-07-28`) without a call. Names `listDirectory` returns that are not safe path segments are left out.
 - Files on disk are re-hashed on every read; a file that changed since registration is answered with `-32603`. A dynamic skill's frontmatter is fixed when it is added.
 - Only skill roots and directories inside a skill are directory resources; a prefix such as `skill://acme` answers `-32602`.
 - Approval of skills, origin labelling and caching policy belong to the host application.
@@ -174,9 +189,10 @@ Behaviour and limits:
 - The card route answers before origin checks and authorization, with `application/mcp-server-card+json`, the CORS headers (`Access-Control-Allow-Origin: *`, methods `GET`, headers `Content-Type, If-None-Match`, exposed `ETag`), `Cache-Control` (default `public, max-age=3600`) and a strong `ETag`; a matching `If-None-Match` gets `304`, and `OPTIONS` gets `204`.
 - The ETag is an FNV-1a 64-bit hash of the body plus its length, not SHA-256 (OpenSSL is present only in TLS or auth builds). It changes whenever the bytes change.
 - `attach()` builds one server with the runner's factory, checks the card against it and throws without adding the route when they contradict each other, so a runner never starts with a contradicting card. A `SimpleServer` used as factory is sealed by that build. The check follows conformance PR #605: the name counts only when the server's own name is reverse-DNS, title and description only when both sides set them. The transport check of that PR is not done.
-- The publisher refuses a card that discloses credentials or internal topology: user information in URLs, credential query parameters, literal secret values or defaults, literal Authorization, Cookie or API-key headers, private or loopback IP addresses, and `localhost`, `.local`, `.internal`, `.home.arpa` and single-label hosts (`allowPrivateAddresses` lifts the address rules for local development). It does not look inside `_meta` or `extensionsInfo`.
-- The AI Catalog is emitted with `specVersion` `"0.9"`; when reading, major version `0` and `"1.0"` from older producers are accepted. Catalog entry URLs must be absolute, and the catalog itself is not cached.
-- The client requires HTTPS and refuses private addresses by default (`DiscoverySecurityPolicy`). It checks DNS answers before the request but does not pin the IP, like the authorization discovery. Cards are cached by `Cache-Control` and revalidated with `If-None-Match`.
+- The publisher refuses a card that discloses credentials or internal topology: user information in URLs, credential query parameters (also in URLs that start with a template or have a templated port), literal secret values or defaults (also of the variables a credential header refers to), literal Authorization, Cookie or API-key headers, private or loopback IP addresses, and `localhost`, `.local`, `.internal`, `.home.arpa` and single-label hosts, with or without a trailing dot (`allowPrivateAddresses` lifts the address rules for local development). It does not look inside `_meta` or `extensionsInfo`.
+- Header names in a card must be RFC 9110 tokens (`fromJson`, `parse` and the builder refuse others). `resolveRemote()` also refuses the hop-by-hop and framing headers Connection, Keep-Alive, Proxy-Connection, TE, Trailer, Transfer-Encoding, Upgrade, Content-Length and Host, in any letter case.
+- The AI Catalog is emitted with `specVersion` `"0.9"`; when reading, major version `0` and `"1.0"` from older producers are accepted. Catalog entry URLs must be absolute, and the catalog itself is not cached. `discoverCatalog()` fetches at most `ServerCardClientOptions::maxCatalogEntryFetches` (16) `url` entries, failed fetches included; later ones come back in `unresolved` without a request (with 0, every `url` entry does), and `fetchCatalogEntry()` fetches one of them under the same policy.
+- The client requires HTTPS and refuses private addresses by default (`DiscoverySecurityPolicy`). `allowLoopbackHttp` admits plain `http` to a loopback host, also on redirects, and exempts those hosts from the private-address block; a redirect from loopback to another host is still refused. The client checks DNS answers before the request but does not pin the IP, like the authorization discovery. Its default fetcher bounds only connecting (the HTTP client's 30 s `connectTimeout`), not the rest of the exchange. Cards are cached by `Cache-Control` and revalidated with `If-None-Match`; the cache holds at most `maxCachedCards` (64) cards and evicts the least recently used (0 turns caching off).
 - A remote's `extensionsInfo` is trusted (`trustedExtensionsInfo()`) only when the card came over HTTPS from the remote's own origin, without a cross-origin redirect, and not from an inline catalog entry. It never means the server supports an extension; runtime values from `server/discover` win over the card (`reconcileWithDiscover()`).
 
 ## OAuth Client Credentials
@@ -200,13 +216,14 @@ Behaviour and limits:
 
 - Streamable HTTP only; the provider works at the HTTP layer, so the protocol revision does not matter. The declaration travels in `_meta` on `2026-07-28` and in `initialize` otherwise.
 - The first MCP request goes out without a token; its `401` starts discovery (the `resource_metadata` challenge or the well-known fallbacks, protected resource metadata, then authorization server metadata with an exact issuer match). Every later `401` repeats discovery. Tokens are cached, refreshed `refreshMargin` (30 s) before expiry and re-acquired once after a `401`.
+- Deadlines: each request of the built-in token executor gives up after `tokenRequestTimeout` (30 s) and stops reading a response at 1 MiB; the built-in discovery fetcher gives up after `discoverySecurityPolicy.requestTimeout` (30 s) per document and throws `AuthorizationDiscoveryError` (`kNetworkFailure`); the MCP transport's connect gives up after `HttpClientOptions::connectTimeout` (30 s). DNS lookups are bounded only by the system resolver.
 - Client authentication is chosen from `token_endpoint_auth_methods_supported`: `private_key_jwt` (RS256 or ES256 assertion, `aud` is the issuer, no `client_id` in the body), `client_secret_basic` or `client_secret_post`. `private_key_jwt` requires the server to list the signer's algorithm in `token_endpoint_auth_signing_alg_values_supported`.
 - Every token request carries `resource`; `scope` comes from the options, else the `401` challenge, else the protected resource metadata.
-- An empty `client.issuer` binds the credentials to the first authorization server discovery selects; a set one pins it. If the resource later names another authorization server, the request fails and the credentials are not sent there.
+- A client secret needs `client.issuer`, the authorization server it is registered with: without it the provider throws `OAuthClientError` (`kInvalidInput`) at construction and sends nothing, unless `bindCredentialsOnFirstDiscovery` is set, which binds the secret to whichever authorization server the protected resource names first. Use that opt-in only with a trusted resource or a test harness that cannot announce the issuer. An assertion-signer (`private_key_jwt`) client may leave `client.issuer` empty and binds to the first server discovery selects. Once bound, a resource that names another authorization server makes the request fail, and the credentials are not sent there.
 - `grant_types_supported` is not checked (as in the Python SDK). A `403 insufficient_scope` is returned to the caller without a step-up attempt.
-- `connectOAuthClientCredentials()` refuses a different `endpointUrl`, a static `bearerToken` or a second provider. When a provider returns no token, `HttpClientRuntime` still sends a configured static `bearerToken`; use one or the other.
-- The client's private result-cache scope is keyed on the static bearer token only and does not change when the provider refreshes or rebinds.
-- Plain `http` endpoints are refused unless `allowLoopbackHttp` is set on `discoverySecurityPolicy` and `tokenEndpointSecurityPolicy`, which admits `localhost`, `127.0.0.0/8` and `[::1]` only.
+- `connectOAuthClientCredentials()` refuses a different `endpointUrl`, a static `bearerToken` or a second provider. When a provider is set, `HttpClientRuntime` never sends a static `bearerToken`.
+- The client scopes its private result cache by the provider's `authorizationContext()`, which changes with every new token (after a `401`, a `rebind()` or when the token is due for renewal) and with the issuer.
+- Plain `http` endpoints are refused unless `allowLoopbackHttp` is set on `discoverySecurityPolicy` and `tokenEndpointSecurityPolicy`, which admits `localhost`, `127.0.0.0/8` and `[::1]` only. Both opt-ins are ignored unless `mcpEndpointUrl` is itself a loopback host, so a remote resource cannot use them to reach local ports or receive credentials over plain HTTP.
 
 ## Enterprise-Managed Authorization
 
@@ -230,7 +247,7 @@ Server: `mcp::auth::advertiseEnterpriseManagedAuthorizationExtension(configurati
 
 Behaviour and limits:
 
-- Streamable HTTP only, any protocol revision. Discovery, issuer binding and the loopback opt-in work as for client credentials.
+- Streamable HTTP only, any protocol revision. Discovery, issuer binding (including the `client.issuer` requirement for a client secret), deadlines and the loopback opt-in work as for client credentials.
 - The SDK performs no single sign-on and no IdP discovery: the application configures the IdP's issuer and token endpoint and supplies the assertion (ID Token, SAML 2.0 assertion or IdP refresh token) through the callback, which is called each time a new ID-JAG is needed. The assertion is sent only to the IdP token endpoint.
 - The token exchange sends `requested_token_type` ID-JAG, `audience` = the authorization server's issuer, `resource` always and `scope` when known. The answer must carry `issued_token_type` ID-JAG and `token_type` `N_A`.
 - The jwt-bearer request sends `assertion` and `resource` but not `scope` (draft-04 §4.4 defines only `assertion`; the ID-JAG carries the scope). No authorization endpoint is ever used. `authorization_grant_profiles_supported` is advisory and never required.
@@ -244,6 +261,7 @@ Behaviour and limits:
 ```cpp
 mcp::auth::jwt::JwksCacheOptions keys;
 keys.jwksUri = "https://as.example.com/jwks";
+keys.refreshExecutor = [pool](std::function<void()> task) { pool->post(std::move(task)); };  // optional
 mcp::auth::jwt::AccessTokenVerifierOptions verifier;
 verifier.issuer = "https://as.example.com";              // compared exactly
 verifier.keys = std::make_shared<const mcp::auth::jwt::JwksCache>(keys);
@@ -260,10 +278,12 @@ Behaviour and limits:
 - `AccessTokenProfile::kJwt` (default) does not check `typ`, so it does not satisfy RFC 9068 §4 and gives no cross-JWT-type protection. `kRfc9068` also requires `typ` `at+jwt` or `application/at+jwt` and the `client_id`, `iat` and `jti` claims.
 - `ScopeClaimRequirement::kNotCarried` treats a token without a `scope` claim as holding the required scopes; a token that carries one is still checked.
 - `RequestContext::authContext` (the task isolation key) is a SHA-256 over issuer and subject. `subjectAuthorizer` can refuse a principal.
-- JWKS: fetched from the configured `jwksUri` (it is not discovered from authorization server metadata) through the discovery fetcher, HTTPS with certificate verification, same-origin redirects only, no private addresses. Refreshed after `refreshInterval` (600 s); a fetch is attempted at most once per `minimumFetchInterval` (30 s), which also bounds refetches for unknown `kid` values; documents above 64 KiB or 64 keys are refused (the size is checked after the body arrived; the transport's own read cap is 8 MiB). Keys that share a `kid` with another key of the same type are dropped.
+- JWKS: fetched from the configured `jwksUri` (it is not discovered from authorization server metadata) through the discovery fetcher, HTTPS with certificate verification, same-origin redirects only, no private addresses. Refreshed after `refreshInterval` (600 s); a fetch is attempted at most once per `minimumFetchInterval` (30 s), which also bounds refetches for unknown `kid` values; documents above 64 KiB or 64 keys are refused, and the size limit applies while the body is read. Keys that share a `kid` with another key of the same type are dropped.
+- Each retrieval is bounded by `fetchTimeout` (10 s): the GET's deadline (a custom fetcher receives it as `DiscoveryHttpRequest::timeout`), and the longest a lookup waits for a retrieval in flight. A retrieval that fails or runs past it, or a clock that throws, keeps the cached set and the outage rule below applies; no failure leaves the cache waiting.
 - JWKS outage rule: while the endpoint is unreachable, tokens signed by a key already in the cache keep verifying until the cached set is `maximumAge` (3600 s) old, measured from its last successful retrieval. A token whose key is not cached is refused, and past `maximumAge` every token is refused until a retrieval succeeds.
-- An `http` `jwks_uri` needs `securityPolicy.requireHttps = false`; `allowLoopbackHttp` alone does not admit it. A loopback host then also needs `allowLoopbackHttp` (or `allowPrivateAndLocalAddresses`) to pass the private-address block. Use this only for an authorization server on the same machine.
-- Without `tokenVerificationExecutor` verification and key fetches run on the HTTP I/O thread that received the request.
+- Plain `http` for `jwksUri` is accepted only for a loopback host (`localhost`, `127.0.0.0/8`, `[::1]`) with `securityPolicy.allowLoopbackHttp`; `securityPolicy.requireHttps = false` does not admit it. Use this only for an authorization server on the same machine.
+- Threads: verification runs on `tokenVerificationExecutor`, or on the HTTP I/O thread that received the request when none is set. With `JwksCacheOptions::refreshExecutor` set, no JWKS retrieval runs on the I/O or verification threads, and a request whose key is cached within `maximumAge` never waits for a refresh (a set past `refreshInterval` is refreshed in the background). Without it, a refresh of a stale set runs inline and delays that request, bounded by `fetchTimeout`. Every retrieval and every wait is bounded by `fetchTimeout`.
+- What is not offloaded: the HTTP I/O worker that received a request waits for the verification result even when `tokenVerificationExecutor` is set. A request that needs a retrieval (empty cache, unknown `kid`, set past `maximumAge`) therefore holds that worker for up to `fetchTimeout`, 10 s by default.
 - Diagnostics (`AccessTokenVerifierOptions::diagnostics`) name the failure and claim, never the token or claim values.
 
 ## Events
@@ -274,8 +294,8 @@ Behaviour and limits:
 
 The framework the official extensions use is public (`#include <mcp/ext/all.hpp>`):
 
-- `ExtensionRegistry` (`Server::extensionRegistry()`, `Client::extensionRegistry()`) binds methods to an extension id with an `ExtensionDescriptor`: known `revision` values, methods, `Mcp-Name` header sources (`McpNameMapping`) and extra `resultType` values (`ResultTypeMapping`). Registering a descriptor does not enable anything; advertising (`ServerCapabilities::setExtension`) or declaring (`Client::declareExtension`) does. A bound method of an extension the server does not advertise answers `-32601`, also when its `Mcp-Name` header is wrong.
+- `ExtensionRegistry` (`Server::extensionRegistry()`, `Client::extensionRegistry()`) binds methods to an extension id with an `ExtensionDescriptor`: known `revision` values, methods, `Mcp-Name` header sources (`McpNameMapping`) and extra `resultType` values (`ResultTypeMapping`). A descriptor cannot bind a core method or notification (`std::invalid_argument`). Registering a descriptor does not enable anything; advertising (`ServerCapabilities::setExtension`) or declaring (`Client::declareExtension`) does. A bound method of an extension the server does not advertise answers `-32601`, also when its `Mcp-Name` header is wrong. `Mcp-Name` is required only when the request carries the mapped `params` member; a header that is sent must match it.
 - In a handler, `ext::clientDeclaresExtension(context, id)` and `ext::clientExtensionSettings(context, id)` give the caller's declaration (current request on `2026-07-28`, `initialize` otherwise), `RequestContext::requestMeta` the raw request `_meta`, and `ext::makeMissingExtensionError(id)` the `-32021` error with `data.requiredCapabilities.extensions[id]`.
 - `Client::serverExtensions()`, `serverSupportsExtension(id)` and `serverExtensionSettings(id)` read the server's advertisement after `server/discover` or `initialize`. An extension `resultType` is accepted only when it is registered for the method, the client declared the extension and the server advertised it. `callTool()` returns such a result raw in `structuredContent`; other typed calls cannot, so use `sendRequest()` plus `validateResultType()`.
 - `StreamableHttpServer::addRoute()` or `StreamableHttpServerRunnerOptions::routes` serve extra `GET` routes next to the MCP endpoint (Server Cards use this); `OPTIONS` on a route answers `204` with `Allow: GET, OPTIONS`.
-- On stateless Streamable HTTP, notifications a handler sends are written with its response (the response switches from JSON to SSE when there are any); they are not streamed while the handler runs. `subscriptions/listen` streams are the exception and deliver live.
+- On stateless Streamable HTTP, notifications a handler sends are written with its response (the response switches from JSON to SSE when there are any); they are not streamed while the handler runs. A `2026-07-28` response stream never carries a server request: `Server::sendRequest()` answers `-32600` for a `2026-07-28` request context, and sampling, elicitation and roots travel as `InputRequiredResult` input requests instead. `subscriptions/listen` streams are the exception to the batching and deliver live.

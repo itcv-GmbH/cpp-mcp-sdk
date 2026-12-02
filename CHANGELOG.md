@@ -26,23 +26,33 @@ protocol revisions and known limits are in [docs/extensions.md](docs/extensions.
   (status message, TTL, poll interval, in-task input with `requestInput()`, cooperative cancellation) and
   `ToolCallError` for the `failed` state; `ServerConfiguration::defaultTaskTtl`; `Mcp-Name: <taskId>` sent and checked
   on `tasks/get`, `tasks/update` and `tasks/cancel`. Client: `callToolOrTask()`, `fetchTask()`, `provideTaskInput()`,
-  `requestTaskCancellation()`, `waitForTask()` (polls at `pollIntervalMs` and answers input requests), `listenTasks()`,
-  a persistable `TaskHandle`, and `MissingRequiredCapabilityError` for `-32021`.
-- **MCP Apps** (`io.modelcontextprotocol/ui`, stable revision `2026-01-26`): `enableApps()`, `registerUiResource()`,
-  `linkTool()`, `registerAppTool()`, start-time check that every linked UI resource is readable, and
-  `clientSupportsApps()` on the server; `declareAppsSupport()`, `serverSupportsApps()` and
-  `resolveToolUiResourceUri()` on the client. `ResourceDefinition::listed` keeps a resource out of `resources/list`.
+  `requestTaskCancellation()`, `waitForTask()` (polls at `pollIntervalMs`, at most `TaskWaitOptions::maxPollInterval`,
+  default 1 minute, and answers input requests), `listenTasks()`, a persistable `TaskHandle`, and
+  `MissingRequiredCapabilityError` for `-32021`.
+- **MCP Apps** (`io.modelcontextprotocol/ui`, stable revision `2026-01-26`): `enableApps()` (for capabilities, a
+  `SimpleServer` or a created `Server`), `registerUiResource()`, `linkTool()`, `registerAppTool()` (also for tools
+  that answer `runAsTask()`), a start-time check that every linked UI resource is readable (`validateToolUiLinks()`,
+  `requireReadableUiLinks()`), and `clientSupportsApps()` on the server; `declareAppsSupport()`,
+  `serverSupportsApps()` and `resolveToolUiResourceUri()` on the client. `ResourceDefinition::listed` keeps a resource
+  out of `resources/list`.
 - **Skills** (`io.modelcontextprotocol/skills`, beta): `SkillCatalog` (from a directory, from memory or generated),
   `SkillsServer` (`skills/list`, `skills/get`, `resources/read`, optional `resources/directory/read`, also on
   `initialize`-based sessions) and `SkillsClient`, which verifies size, SHA-256 digest and frontmatter before it hands
-  out a file and never prefetches. New build option `MCP_SDK_ENABLE_SKILLS` (Conan `with_skills`), on by default.
+  out a file, never prefetches, and reports rejected listing entries in `SkillListPage::problems`
+  (`SkillEntryProblem`). `SkillCatalogOptions::maxMessageSizeBytes` and `kRequiredMaxMessageSizeBytes` (24 MiB) size
+  the transports for skills of up to 16 MiB; `SkillMarkdown::parseRemote()` reads a server's `SKILL.md`. New build
+  option `MCP_SDK_ENABLE_SKILLS` (Conan `with_skills`), on by default.
 - **Server Cards** (`io.modelcontextprotocol/server-card`, beta): `ServerCardBuilder`, `ServerCardPublisher` (card at
   `<endpoint>/server-card` with CORS, `Cache-Control`, strong `ETag` and `304`; optional AI Catalog; refuses cards that
-  contradict `server/discover` or disclose credentials or internal addresses) and `ServerCardClient` (fetch, cache,
-  revalidate, catalog discovery, trusted `extensionsInfo` only from the remote's HTTPS origin).
+  contradict `server/discover` or disclose credentials or internal addresses) and `ServerCardClient` (fetch, cache of
+  at most `maxCachedCards` cards, revalidate, catalog discovery that fetches at most `maxCatalogEntryFetches` entries
+  and returns the rest as `UnresolvedCatalogEntry` for `fetchCatalogEntry()`, trusted `extensionsInfo` only from the
+  remote's HTTPS origin).
 - **OAuth Client Credentials** (`io.modelcontextprotocol/oauth-client-credentials`): `OAuthClientCredentialsProvider`
   with `client_secret_basic`, `client_secret_post` or `private_key_jwt`, `connectOAuthClientCredentials()`, and the
-  declare/advertise helpers.
+  declare/advertise helpers. `OAuthResourceAuthorizationOptions::bindCredentialsOnFirstDiscovery` (default off) lets a
+  client secret without a pinned issuer bind to the first authorization server the resource names;
+  `tokenRequestTimeout` (default 30 s) bounds each request of the built-in token executor.
 - **Enterprise-Managed Authorization** (`io.modelcontextprotocol/enterprise-managed-authorization`):
   `EnterpriseManagedAuthorizationProvider` (RFC 8693 token exchange for an ID-JAG at the IdP, then the jwt-bearer grant
   at the authorization server; the identity assertion comes from an application callback),
@@ -56,7 +66,20 @@ protocol revisions and known limits are in [docs/extensions.md](docs/extensions.
   and the default-off `allowLoopbackHttp` opt-in on `DiscoverySecurityPolicy` and `OAuthHttpSecurityPolicy`.
 - **Built-in JWT access-token verifier** (`mcp::auth::jwt::AccessTokenVerifier`, an `OAuthTokenVerifier`) with a
   `JwksCache` (refresh, fetch throttle, bounded use of cached keys while the JWKS endpoint is unreachable) and an
-  optional RFC 9068 profile. Opt-in; application verifiers keep working unchanged.
+  optional RFC 9068 profile. `JwksCacheOptions::fetchTimeout` (default 10 s) bounds every key retrieval and every wait
+  for one; the optional `JwksCacheOptions::refreshExecutor` runs retrievals off the request path. Opt-in; application
+  verifiers keep working unchanged.
+- **Limits and deadlines**: `RuntimeLimits::maxSseBufferedBytes` (default 4 MiB) caps what one live SSE stream holds
+  for a slow reader, on the server and on the client. `HttpClientOptions::connectTimeout` (default 30 s),
+  `requestTimeout` (default zero, no deadline) and `maxResponseBodyBytes` (zero keeps 8 MiB).
+  `DiscoverySecurityPolicy::requestTimeout` (default 30 s), passed to a custom fetcher as
+  `DiscoveryHttpRequest::timeout` together with `DiscoveryHttpRequest::maxResponseBytes`, and a `maxResponseBytes`
+  parameter on `fetchDiscoveryResource()`. Defaults are listed in [docs/security.md](docs/security.md).
+- `Server::validateStart()` runs a server's start validators without starting it.
+- Lower-level transport and server APIs: `StreamableHttpServer::streamCount()`,
+  `SseStreamChannel(maxBufferedBytes, maxBufferedWrites)` and `bufferedBytes()`, and `SubscriptionScope`, with which
+  `SubscriptionRegistry` keys a subscription by stream and records its owner (optional `stream` arguments,
+  `cancelOwned()`).
 - Build options `MCP_SDK_CONFORMANCE_TESTS` (official conformance suite lane) and `MCP_SDK_TS_INTEROP_TESTS`
   (TypeScript SDK interop lane), both off by default.
 - Examples `tasks_extension`, `apps_extension`, `skills_extension`, `server_card`, `oauth_client_credentials`,
@@ -86,6 +109,67 @@ protocol revisions and known limits are in [docs/extensions.md](docs/extensions.
   `MCP_SDK_ENABLE_AUTH=OFF` or `MCP_SDK_ENABLE_TLS=OFF` now also needs `MCP_SDK_ENABLE_SKILLS=OFF`; with Conan,
   `with_auth=False` (or `with_tls=False`) now also needs `with_skills=False`.
 - README and AGENTS.md state the language level as C++17, which the build has always pinned.
+- `apps::linkTool()` takes the `Server` the definition is registered on (`linkTool(server, definition, link)` instead
+  of `linkTool(definition, link)`) and installs the start-time link check there. A server that writes `_meta.ui`
+  itself calls `apps::enableApps(server)`. The check also covers the deprecated flat `ui/resourceUri` key, and its
+  error messages name the tool and the key.
+- `OAuthClientCredentialsProvider` and `EnterpriseManagedAuthorizationProvider` refuse a client secret without
+  `client.issuer` at construction (`OAuthClientError`, `kInvalidInput`, nothing sent). Set the issuer the secret is
+  registered with, or set `bindCredentialsOnFirstDiscovery`. Clients with an assertion signer still bind to the first
+  authorization server discovery selects.
+- `AccessTokenProvider::authorizationContext()` is a new pure virtual function, so custom provider classes must
+  implement it. The client scopes private cached results by it, so a result fetched with one token is never served for
+  another (the scope used to follow only the static bearer token). While a provider is set, a static `bearerToken` on
+  the same options is no longer sent.
+- HTTP client connects, the MCP transport's included, give up after 30 s (`HttpClientOptions::connectTimeout`; zero
+  waits as before). The built-in discovery fetcher gives up after 30 s and throws `AuthorizationDiscoveryError`
+  (`kNetworkFailure`) instead of raw Boost errors; the providers' built-in token executor gives up after 30 s and stops
+  reading a response at 1 MiB.
+- The loopback-HTTP opt-ins of the authorization providers and of `discoverAuthorizationMetadata()` are ignored unless
+  the MCP endpoint is itself a loopback host. The JWKS cache accepts plain `http` only for a loopback host with
+  `allowLoopbackHttp`; `requireHttps = false` no longer admits it. The JWKS size limit applies while the body is read.
+- `StreamableHttpServerRunner::start()` calls the server factory once and runs that server's start validators before
+  it binds. When one refuses (for example an MCP Apps tool linking an unreadable UI resource), `start()` reports the
+  reason to `transportOptions.http.errorReporter` and throws, and the runner stays stopped; before, the first request
+  failed instead. The validated server serves the first session or the stateless requests, so the number of factory
+  calls is unchanged. `CombinedServerRunner` behaves the same.
+- `tasks/update` refuses an outstanding key whose value is not a valid `InputResponse` (`-32602`, nothing applied) and
+  ignores keys that are not outstanding, whatever their value. Before, any invalid value was refused at parse time with
+  `-32600` (HTTP 400 over Streamable HTTP). An update that applied nothing notifies no subscriber.
+- `SkillsClient::listSkills()` and `listAllSkills()` report invalid entries, and every copy of a URI listed more than
+  once, in `SkillListPage::problems` instead of throwing; the other entries are returned.
+- Skills message size: a skill may hold 16 MiB and each file travels whole in one `resources/read` response, so a
+  Skills host and server need `limits.maxMessageSizeBytes` of at least `kRequiredMaxMessageSizeBytes` (24 MiB) instead
+  of the 1 MiB default. Set it on the client transport (`HttpClientOptions::limits`, `StdioClientOptions::limits`), on
+  the server transport (`StreamableHttpServerOptions::http.limits`, `StdioServerOptions::limits`) and in
+  `SkillCatalogOptions::maxMessageSizeBytes`. The defaults are unchanged; a catalog now warns (through `onWarning`, else
+  on standard error) about each file and skill whose response would exceed its limit, and server pages end before they
+  would, so a page can hold fewer than `pageSize` entries.
+- Skills: paths containing `:`, `\`, NUL or invalid UTF-8 are answered as unknown resources and never reach a dynamic
+  skill's `readFile` or `listDirectory`. `SkillsClient` accepts the YAML core-schema tags (`!!str`, `!!int` and so on)
+  in a server's `SKILL.md`.
+- Server Cards: a catalog discovery fetches at most 16 `url` entries by default (`maxCatalogEntryFetches`); the rest
+  come back in `CatalogDiscoveryResult::unresolved`. The card cache holds at most 64 cards (`maxCachedCards`). Header
+  names must be RFC 9110 tokens and `resolveRemote()` refuses hop-by-hop and framing headers. The publisher also
+  refuses literal values or defaults of the variables a credential header refers to, credential queries in URLs that
+  start with a template or have a templated port, and internal hosts written with a trailing dot. The card client
+  honours `allowLoopbackHttp`.
+- A slow reader of a live `subscriptions/listen` stream is disconnected once the server holds `maxSseBufferedBytes`
+  (default 4 MiB) or `maxSseBufferedMessages` (1024) unread for it, and its subscription ends, instead of growing
+  server memory; a live stream also ends at `maxSseStreamDuration`. The client stops reading while it holds
+  `maxSseBufferedBytes` unread, so TCP flow control slows the server down.
+- Subscriptions are keyed by the request's stream and record their owner: `notifications/cancelled` cancels only the
+  caller's own subscription, and on a shared stateless HTTP server an anonymous caller's cancellation is ignored
+  (closing the stream cancels).
+- On `2026-07-28`, `Server::sendRequest()` answers `-32600` (servers send no requests in that revision; use
+  `InputRequiredResult` input requests), and a response stream carries only notifications while its request is
+  handled.
+- A tasks declaration counts only with a settings object and a known `revision`, as for other extensions (`true` or
+  `{"revision": "9"}` declares nothing). `Mcp-Name` is required only when the request carries the mapped `params`
+  member; a header that is sent must still match. A `2026-07-28` notification no longer falls back to the extensions
+  negotiated by a legacy `initialize`.
+- `waitForTask()` waits at most `TaskWaitOptions::maxPollInterval` (1 minute) between polls, whatever `pollIntervalMs`
+  the server sends, and polls once more at its `timeout`.
 
 ### Fixed
 
@@ -100,3 +184,14 @@ protocol revisions and known limits are in [docs/extensions.md](docs/extensions.
   validated against the vendored ext-tasks schema, which is embedded in the library.
 - Schema refresh: the pinned `2026-07-28` core schema is refreshed to upstream `d1671b88` (three `description`
   strings changed, no validation keyword), and the digest the validator reports matches the embedded bytes.
+- Stateless Streamable HTTP streams are freed once their response is built; they used to accumulate for the life of
+  the server.
+- Tools with a static task policy (`execution.taskSupport`) validate their arguments before a task is created.
+- A completed task's inlined `CallToolResult` carries `resultType: "complete"`, which `2026-07-28` requires; the
+  ext-tasks client rejected such tasks.
+- A `2026-07-28` request that fails schema validation is answered with its own id when the id is readable, instead of
+  `null`. Legacy requests keep `null`.
+- MCP Apps tools that answer `runAsTask()` create a task or run inline instead of returning an error result.
+- JWKS cache: a hung or failing retrieval, a refresh executor that drops its task, or a throwing clock no longer
+  blocks later lookups; the outage rule applies instead.
+- `jose::verifyJwsCompact()` refuses a header with duplicate members, comments or invalid UTF-8.

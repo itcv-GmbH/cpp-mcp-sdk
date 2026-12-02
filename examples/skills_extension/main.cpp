@@ -26,8 +26,12 @@ namespace skills = mcp::ext::skills;
 static auto makeServerBuilder(const std::filesystem::path &skillsDirectory) -> std::shared_ptr<mcp::server::SimpleServer>
 {
   // Hashes every file at registration; a skill that breaks a rule is refused with
-  // std::invalid_argument and nothing is registered.
-  skills::SkillCatalog catalog;
+  // std::invalid_argument and nothing is registered. Every file and skill whose response
+  // would not fit the transport's message limit is reported through onWarning (standard
+  // error when unset).
+  skills::SkillCatalogOptions catalogOptions;
+  catalogOptions.maxMessageSizeBytes = skills::kRequiredMaxMessageSizeBytes;
+  skills::SkillCatalog catalog(std::move(catalogOptions));
   catalog.addDirectory(skillsDirectory);
 
   skills::SkillsServerOptions options;
@@ -76,6 +80,9 @@ auto main(int argc, char *argv[]) -> int
     runnerOptions.transportOptions.http.endpoint.bindAddress = "127.0.0.1";
     runnerOptions.transportOptions.http.endpoint.path = "/mcp";
     runnerOptions.transportOptions.http.endpoint.port = 0;
+    // Each file travels whole in one resources/read response, and a skill may hold 16 MiB:
+    // raise the 1 MiB default on both transports to the limit Skills needs (24 MiB).
+    runnerOptions.transportOptions.http.limits.maxMessageSizeBytes = skills::kRequiredMaxMessageSizeBytes;
     mcp::server::StreamableHttpServerRunner runner([builder]() -> std::shared_ptr<mcp::server::Server> { return builder->build(); }, runnerOptions);
     runner.start();
 
@@ -83,6 +90,7 @@ auto main(int argc, char *argv[]) -> int
     client->setProtocolMode(mcp::client::ClientProtocolMode::kStateless);
     mcp::transport::http::HttpClientOptions http;
     http.endpointUrl = "http://127.0.0.1:" + std::to_string(runner.localPort()) + "/mcp";
+    http.limits.maxMessageSizeBytes = skills::kRequiredMaxMessageSizeBytes;
     client->connectHttp(http);
     client->start();
     // SkillsClient needs the server's advertisement: negotiate first.
@@ -98,7 +106,13 @@ auto main(int argc, char *argv[]) -> int
       return 1;
     }
 
-    for (const skills::RemoteSkill &skill : host.listAllSkills().skills)
+    const skills::SkillListPage listing = host.listAllSkills();
+    // Entries the server listed but the host must not load (invalid, or a URI listed twice).
+    for (const skills::SkillEntryProblem &problem : listing.problems)
+    {
+      std::cerr << "[host] skipped entry " << problem.index << " (" << problem.uri << "): " << problem.message << '\n';
+    }
+    for (const skills::RemoteSkill &skill : listing.skills)
     {
       printSkill(host, skill);
     }

@@ -10,8 +10,8 @@
 //
 // Usage:
 //   MCP_EXAMPLE_CLIENT_SECRET=<secret> mcp_sdk_example_oauth_client_credentials \
-//     --endpoint https://mcp.example.com/mcp --client-id <id> [--issuer <as-issuer>] [--scope <scope>]...
-//   mcp_sdk_example_oauth_client_credentials --endpoint <url> --client-id <id> --private-key <pem-file>
+//     --endpoint https://mcp.example.com/mcp --client-id <id> --issuer <as-issuer> [--scope <scope>]...
+//   mcp_sdk_example_oauth_client_credentials --endpoint <url> --client-id <id> --private-key <pem-file> [--issuer <as-issuer>]
 //   Add --allow-loopback-http to accept http://localhost servers (local test setups only).
 
 #include <cstddef>
@@ -87,15 +87,17 @@ auto main(int argc, char *argv[]) -> int
     {
       std::cerr << "usage: mcp_sdk_example_oauth_client_credentials --endpoint <mcp-url> --client-id <id> [--private-key <pem-file>] [--issuer <url>] [--scope <scope>]... "
                    "[--allow-loopback-http]\n"
-                   "The client secret is read from MCP_EXAMPLE_CLIENT_SECRET unless --private-key is given.\n";
+                   "The client secret is read from MCP_EXAMPLE_CLIENT_SECRET unless --private-key is given; a secret needs --issuer.\n";
       return 2;
     }
 
     mcp::auth::OAuthResourceAuthorizationOptions options;
     options.mcpEndpointUrl = arguments.values.at("endpoint");
     options.client.clientId = arguments.values.at("client-id");
-    // Empty binds the credentials to the first authorization server discovery selects;
-    // set it to pin one. Either way they are never sent to another server.
+    // Pins the authorization server the credentials are registered with. A client secret
+    // requires it: otherwise the resource server would choose who receives the secret. A
+    // private_key_jwt client may leave it empty and binds to the first server discovery
+    // selects. Either way the credentials are never sent to another server.
     if (arguments.values.count("issuer") != 0)
     {
       options.client.issuer = arguments.values.at("issuer");
@@ -114,13 +116,19 @@ auto main(int argc, char *argv[]) -> int
         std::cerr << "Set MCP_EXAMPLE_CLIENT_SECRET or pass --private-key.\n";
         return 2;
       }
+      if (options.client.issuer.empty())
+      {
+        std::cerr << "A client secret needs --issuer, the authorization server it is registered with.\n";
+        return 2;
+      }
       options.client.clientSecret = std::string(secret);
     }
     if (!arguments.scopes.empty())
     {
       options.scopes = mcp::auth::OAuthScopeSet {arguments.scopes};
     }
-    // Plain http only for localhost, 127.0.0.0/8 and [::1]; every other host still needs HTTPS.
+    // Plain http only for localhost, 127.0.0.0/8 and [::1], and only when the endpoint itself is
+    // a loopback URL; every other host still needs HTTPS.
     options.discoverySecurityPolicy.allowLoopbackHttp = arguments.allowLoopbackHttp;
     options.tokenEndpointSecurityPolicy.allowLoopbackHttp = arguments.allowLoopbackHttp;
 

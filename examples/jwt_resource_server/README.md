@@ -5,9 +5,9 @@ A protected MCP server that verifies JWT access tokens with the SDK's built-in v
 Built only when the SDK is configured with `MCP_SDK_ENABLE_TLS=ON` and `MCP_SDK_ENABLE_AUTH=ON`.
 
 This example demonstrates:
-- `JwksCache`: fetches the key set from `--jwks-uri` (HTTPS, no private addresses by default), caches it, refreshes it, and keeps using cached keys for a bounded time while the endpoint is unreachable.
+- `JwksCache`: fetches the key set from `--jwks-uri` (HTTPS, no private addresses by default), caches it, refreshes it, and keeps using cached keys for a bounded time while the endpoint is unreachable. Each retrieval is bounded by `fetchTimeout` (10 s), and a `refreshExecutor` runs retrievals off the request path, so a request whose key is cached never waits for a refresh.
 - `AccessTokenVerifier`: RS256 or ES256 signature, `iss` equal to `--issuer`, `aud` equal to the protected resource identifier, `exp`/`nbf`, `sub`, and the required scopes. `--rfc9068` adds the RFC 9068 rules (`typ` `at+jwt`, `client_id`, `iat`, `jti`).
-- Plugging it into the HTTP server through `OAuthServerAuthorizationOptions::tokenVerifier`, with `tokenVerificationExecutor` so verification and key fetches do not run on the HTTP I/O threads.
+- Plugging it into the HTTP server through `OAuthServerAuthorizationOptions::tokenVerifier`, with `tokenVerificationExecutor` so verification does not run on the HTTP I/O threads. The I/O thread that received a request still waits for the result: a request that needs a key retrieval (first request, unknown `kid`) holds it for up to `fetchTimeout`.
 - The challenges: no token gives `401` with `resource_metadata`; a token that fails verification gives `401` with `error="invalid_token"`; missing scopes give `403` with `error="insufficient_scope"`.
 
 ## Build
@@ -29,7 +29,7 @@ The protected resource identifier must be an `https` URL (default `https://127.0
   --scope mcp:read
 ```
 
-The server listens on `127.0.0.1` until ENTER is pressed. `--insecure-loopback-jwks` allows a plain-http JWKS on a private or loopback address, for an authorization server running on the same machine during development only.
+The server listens on `127.0.0.1` until ENTER is pressed. `--insecure-loopback-jwks` allows a plain-http JWKS on a loopback host (`localhost`, `127.0.0.0/8`, `[::1]`) through `allowLoopbackHttp`, for an authorization server running on the same machine during development only; any other host still needs HTTPS.
 
 The challenges can be seen without an authorization server (a malformed token is refused before any key is fetched):
 

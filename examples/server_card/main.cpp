@@ -70,10 +70,10 @@ auto main() -> int
     std::cout << "[server] MCP endpoint " << endpoint << '\n';
     std::cout << "[server] card at " << cardUrl << " (ETag " << publisher.etag() << ")\n";
 
-    // HTTPS and public addresses are required by default; this local demo relaxes both.
+    // HTTPS and public addresses are required by default. This local demo opts in to plain
+    // http for loopback hosts only (localhost, 127.0.0.0/8, [::1]); other hosts still need HTTPS.
     card::ServerCardClientOptions clientOptions;
-    clientOptions.securityPolicy.requireHttps = false;
-    clientOptions.securityPolicy.allowPrivateAndLocalAddresses = true;
+    clientOptions.securityPolicy.allowLoopbackHttp = true;
     card::ServerCardClient cardClient(clientOptions);
     const card::RetrievedServerCard retrieved = cardClient.fetch(cardUrl);
 
