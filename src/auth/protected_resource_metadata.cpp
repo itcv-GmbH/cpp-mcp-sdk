@@ -1113,6 +1113,12 @@ auto selectScopesForAuthorization(const std::vector<BearerWwwAuthenticateChallen
   return std::nullopt;
 }
 
+auto fetchDiscoveryResource(const std::string &url, const DiscoveryHttpFetcher &fetcher, const DiscoveryDnsResolver &resolver, const DiscoverySecurityPolicy &policy)
+  -> DiscoveryHttpResponse
+{
+  return executeDiscoveryGet(url, resolveHttpFetcher(fetcher), resolveDnsResolver(resolver), policy);
+}
+
 auto discoverAuthorizationMetadata(const AuthorizationDiscoveryRequest &request) -> AuthorizationDiscoveryResult
 {
   if (mcp::detail::trimAsciiWhitespace(request.mcpEndpointUrl).empty())

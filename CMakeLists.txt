@@ -154,6 +154,21 @@ if(MCP_SDK_ENABLE_SKILLS)
 endif()
 target_compile_definitions(mcp_sdk PUBLIC MCP_SDK_ENABLE_SKILLS=$<BOOL:${MCP_SDK_ENABLE_SKILLS}>)
 
+# JWV built-in JWT access-token verifier (plan section 6.8). Compiled out with auth, like
+# the OAuth foundation: the stub fails every entry point.
+if(MCP_SDK_ENABLE_AUTH)
+    list(APPEND MCP_SDK_SOURCES
+        src/auth/jwt_access_token_verifier.cpp
+        src/auth/jwt_jwks_cache.cpp
+        src/auth/jwt_key_set.cpp
+        src/auth/jwt_strict_json.cpp
+    )
+else()
+    list(APPEND MCP_SDK_SOURCES
+        src/auth/jwt_disabled.cpp
+    )
+endif()
+
 target_sources(mcp_sdk PRIVATE ${MCP_SDK_SOURCES})
 
 # Embed the pinned MCP protocol schemas (one per protocol era) as C++ string

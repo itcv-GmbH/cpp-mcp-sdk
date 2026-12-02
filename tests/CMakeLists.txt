@@ -207,6 +207,30 @@ if(MCP_SDK_ENABLE_AUTH)
     mcp_add_test(mcp_sdk_test_auth_oauth_client_enterprise auth_oauth_client_enterprise_test.cpp)
     set_tests_properties(mcp_sdk_test_auth_oauth_client_credentials PROPERTIES LABELS "auth;ext;ext_occ;mode_legacy;mode_stateless" TIMEOUT 120)
     set_tests_properties(mcp_sdk_test_auth_oauth_client_enterprise PROPERTIES LABELS "auth;ext;ext_ema;mode_legacy;mode_stateless" TIMEOUT 120)
+    # JWV built-in JWT access-token verifier (plan section 6.8). Vectors live in tests/data/jwt.
+    mcp_add_test(mcp_sdk_test_auth_oauth_client_jwt_structure auth_oauth_client_jwt_structure_test.cpp)
+    mcp_add_test(mcp_sdk_test_auth_oauth_client_jwt_signature auth_oauth_client_jwt_signature_test.cpp)
+    mcp_add_test(mcp_sdk_test_auth_oauth_client_jwt_claims auth_oauth_client_jwt_claims_test.cpp)
+    mcp_add_test(mcp_sdk_test_auth_oauth_client_jwt_jwks auth_oauth_client_jwt_jwks_test.cpp)
+    mcp_add_test(mcp_sdk_test_auth_oauth_client_jwt_server auth_oauth_client_jwt_server_test.cpp)
+    mcp_add_test(mcp_sdk_test_auth_oauth_client_jwt_ported_pyjwt auth_oauth_client_jwt_ported_pyjwt_test.cpp)
+    mcp_add_test(mcp_sdk_test_auth_oauth_client_jwt_ported_jose auth_oauth_client_jwt_ported_jose_test.cpp)
+    mcp_add_test(mcp_sdk_test_auth_oauth_client_jwt_ported_jwtcpp auth_oauth_client_jwt_ported_jwtcpp_test.cpp)
+    set(MCP_SDK_JWV_TESTS
+        mcp_sdk_test_auth_oauth_client_jwt_structure
+        mcp_sdk_test_auth_oauth_client_jwt_signature
+        mcp_sdk_test_auth_oauth_client_jwt_claims
+        mcp_sdk_test_auth_oauth_client_jwt_jwks
+        mcp_sdk_test_auth_oauth_client_jwt_server
+        mcp_sdk_test_auth_oauth_client_jwt_ported_pyjwt
+        mcp_sdk_test_auth_oauth_client_jwt_ported_jose
+        mcp_sdk_test_auth_oauth_client_jwt_ported_jwtcpp
+    )
+    foreach(jwv_test IN LISTS MCP_SDK_JWV_TESTS)
+        target_compile_definitions(${jwv_test} PRIVATE MCP_TEST_JWT_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data/jwt")
+        set_tests_properties(${jwv_test} PROPERTIES LABELS "auth;ext;ext_jwv;mode_legacy;mode_stateless" TIMEOUT 120)
+    endforeach()
+    target_compile_definitions(mcp_sdk_test_auth_oauth_client_jwt_jwks PRIVATE MCP_TEST_TLS_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
 endif()
 mcp_add_test(mcp_sdk_test_transport_stdio transport_stdio_test.cpp)
 

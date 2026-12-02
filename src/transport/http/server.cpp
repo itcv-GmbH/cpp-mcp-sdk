@@ -88,6 +88,7 @@ static constexpr bool kTerminateStream = true;
 static constexpr bool kKeepStreamOpen = false;
 static constexpr std::string_view kBearerScheme = "Bearer";
 static constexpr std::string_view kWwwAuthenticateErrorInsufficientScope = "insufficient_scope";
+static constexpr std::string_view kWwwAuthenticateErrorInvalidToken = "invalid_token";
 static constexpr std::string_view kWellKnownOAuthProtectedResourcePath = "/.well-known/oauth-protected-resource";
 static constexpr std::string_view kLegacyDefaultPostEndpointPath = "/rpc";
 static constexpr std::string_view kLegacyDefaultSseEndpointPath = "/events";
@@ -101,6 +102,14 @@ enum class BearerTokenParseStatus : std::uint8_t
   kMissing,
   kInvalid,
   kPresent,
+};
+
+/// RFC 6750 section 3.1: a request without credentials gets no error code; a request whose
+/// bearer token failed verification gets "invalid_token".
+enum class UnauthorizedChallengeKind : std::uint8_t
+{
+  kMissingToken,
+  kInvalidToken,
 };
 
 struct BearerTokenParseResult
@@ -522,13 +531,18 @@ static auto metadataOriginForResource(std::string_view resource) -> std::optiona
   return std::string(resource.substr(0, authorityEnd));
 }
 
-static auto makeUnauthorizedChallenge(std::string_view resourceMetadataUrl, const auth::OAuthScopeSet &requiredScopes) -> std::string
+static auto makeUnauthorizedChallenge(std::string_view resourceMetadataUrl, const auth::OAuthScopeSet &requiredScopes, UnauthorizedChallengeKind kind) -> std::string
 {
   std::string challenge = std::string(kBearerScheme) + " resource_metadata=\"" + escapeHttpQuotedString(resourceMetadataUrl) + "\"";
   const std::string scopeValue = joinScopeValues(requiredScopes);
   if (!scopeValue.empty())
   {
     challenge += ", scope=\"" + escapeHttpQuotedString(scopeValue) + "\"";
+  }
+
+  if (kind == UnauthorizedChallengeKind::kInvalidToken)
+  {
+    challenge += ", error=\"" + std::string(kWwwAuthenticateErrorInvalidToken) + "\"";
   }
 
   return challenge;
@@ -831,10 +845,10 @@ struct StreamableHttpServer::Impl
     return sanitizeScopeSet(authorization.defaultRequiredScopes);
   }
 
-  auto unauthorizedResponse(const auth::OAuthScopeSet &requiredScopes) const -> ServerResponse
+  auto unauthorizedResponse(const auth::OAuthScopeSet &requiredScopes, UnauthorizedChallengeKind kind) const -> ServerResponse
   {
     ServerResponse response = statusResponse(kStatusUnauthorized);
-    setHeader(response.headers, kHeaderWwwAuthenticate, makeUnauthorizedChallenge(challengeResourceMetadataUrl, requiredScopes));
+    setHeader(response.headers, kHeaderWwwAuthenticate, makeUnauthorizedChallenge(challengeResourceMetadataUrl, requiredScopes, kind));
     return response;
   }
 
@@ -858,7 +872,7 @@ struct StreamableHttpServer::Impl
     const BearerTokenParseResult bearerToken = parseBearerToken(request.headers);
     if (bearerToken.status != BearerTokenParseStatus::kPresent)
     {
-      return unauthorizedResponse(requiredScopes);
+      return unauthorizedResponse(requiredScopes, UnauthorizedChallengeKind::kMissingToken);
     }
 
     auth::OAuthTokenVerificationRequest verificationRequest;
@@ -893,7 +907,7 @@ struct StreamableHttpServer::Impl
     }
     catch (...)
     {
-      return unauthorizedResponse(requiredScopes);
+      return unauthorizedResponse(requiredScopes, UnauthorizedChallengeKind::kInvalidToken);
     }
 
     verificationResult.authorizationContext.grantedScopes = sanitizeScopeSet(verificationResult.authorizationContext.grantedScopes);
@@ -901,7 +915,7 @@ struct StreamableHttpServer::Impl
     if (verificationResult.status == auth::OAuthTokenVerificationStatus::kInvalidToken || !verificationResult.audienceBound
         || verificationResult.authorizationContext.taskIsolationKey.empty())
     {
-      return unauthorizedResponse(requiredScopes);
+      return unauthorizedResponse(requiredScopes, UnauthorizedChallengeKind::kInvalidToken);
     }
 
     const bool missingRequiredScopes = !hasRequiredScopes(verificationResult.authorizationContext.grantedScopes, requiredScopes);

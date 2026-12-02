@@ -1,0 +1,27 @@
+{
+  "source": "panva/jose v6.2.19 (tag commit 575793c39156f4048ba8279006c6349f083a83cd), MIT; see SOURCES.md",
+  "rsa2040_public": {
+    "kty": "RSA",
+    "n": "4waoB9XUAsGc-bhkfY-v3hKEqmLYF4nS-8nji5R5KoOOeWC2hCkvbMfd2IlKRdMU7EmGXNx2BD2FVIqN9mWyZKJlzR2125lgJ-VxCymGv1A9057LEAFIrXsCUqwjPO07hCzZNv8IAAQzq53pnlAgb3TbfrxW24tamhCtaKHb5upAwo4jhYnfzex2--vD7mPxMoTuikno-eD_hxYmA52Uh1gu3wEWy44KA6aFJBpP7m4G5StuHSCXxiOWDaqMeFsMX1jqrom7SwbGJ7j0sf3ZqWrZR4x1pB3wk5Sixi_lmDfOkXhiizYnvJJ5rzr_f0bVdXeAe2U8vpEJSQeA36T7",
+    "e": "AQAB"
+  },
+  "rsa2048_public": {
+    "kty": "RSA",
+    "n": "3egkthDOqRIif9azx83Q-HKcVNUeDALom8e5L1rjljB82EKYt5zgfKlgLW4NuJQgLDx5jA7Ez_nz-8lIcVTez-C75_M-Thv2wLhk4ZAYAZZPEmZr76zH8-lClnhxcqFnkOABqLmopr2gF1gBG_IkqEnH_h_yH486YkCd0G2ZNJAzjCOCQMR5pzBnIxC4YUAX7r_-9ilQ8Lv3MSJ0MLv6cujJTneyjWnoh_SfOXRsY6f3gkfR9APj9Q5A8PA8gvbYyN8EHr4OYb1KwNjs_0_X0Aq0e1NJx3H5eiZe6UaFleIbEVZYoNtlNJO3kmGESaxepkWTRAqBZVTfj4KnKX_9Ow",
+    "e": "AQAB"
+  },
+  "ec_public": {
+    "kty": "EC",
+    "crv": "P-256",
+    "x": "fqCXPnWs3sSfwztvwYU9SthmRdoT4WCXxS8eD8icF6U",
+    "y": "EC"
+  },
+  "ec_private": {
+    "crv": "P-256",
+    "d": "hRVo5TGE_d_4tQC1KEQIlCdo9rteZmLSmaMPpFOjeDI",
+    "kty": "EC",
+    "x": "Sp3KpzPjwcCF04_W2GvSSf-vGDvp3Iv2kQYqAjnMB-Y",
+    "y": "EC"
+  },
+  "unencoded_payload_token": "eyJhbGciOiJIUzI1NiIsImI2NCI6ZmFsc2UsImNyaXQiOlsiYjY0Il19.foo.VklKdp4tVYD61VNPDBTqxqdEQcUL3JK-D4dGXu9NvWs"
+}
