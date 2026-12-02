@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <exception>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -97,6 +98,8 @@ struct SimpleServer::Impl
   std::vector<ResourceTemplateRegistration> resourceTemplateRegistrations;
   std::vector<PromptRegistration> promptRegistrations;
   std::optional<lifecycle::session::TasksCapability> tasksCapability;
+  lifecycle::session::ServerCapabilities extensionCapabilities;
+  std::vector<std::function<void(Server &)>> configurers;
   bool registrationsSealed = false;
 };
 
@@ -198,6 +201,25 @@ auto SimpleServer::enableTasks(lifecycle::session::TasksCapability capability) -
   return *this;
 }
 
+auto SimpleServer::extension(std::string identifier, jsoncons::json settings) -> SimpleServer &
+{
+  impl_->ensureMutable();
+  impl_->extensionCapabilities.setExtension(std::move(identifier), std::move(settings));
+  return *this;
+}
+
+auto SimpleServer::configure(std::function<void(Server &)> configurer) -> SimpleServer &
+{
+  impl_->ensureMutable();
+  if (!configurer)
+  {
+    throw std::invalid_argument("SimpleServer configure hook must not be null");
+  }
+
+  impl_->configurers.push_back(std::move(configurer));
+  return *this;
+}
+
 auto SimpleServer::build() -> std::shared_ptr<Server>
 {
   // Static registrations: do not advertise list-changed notifications.
@@ -247,8 +269,8 @@ auto SimpleServer::build() -> std::shared_ptr<Server>
   }
 
   ServerConfiguration configuration = impl_->configuration;
-  configuration.capabilities =
-    lifecycle::session::ServerCapabilities(std::nullopt, std::nullopt, promptsCapability, resourcesCapability, toolsCapability, tasksCapability, std::nullopt);
+  configuration.capabilities = lifecycle::session::ServerCapabilities(
+    std::nullopt, std::nullopt, promptsCapability, resourcesCapability, toolsCapability, tasksCapability, std::nullopt, impl_->extensionCapabilities.extensions());
 
   const std::shared_ptr<Server> server = Server::create(std::move(configuration));
   for (const Impl::ToolRegistration &toolRegistration : impl_->toolRegistrations)
@@ -269,6 +291,11 @@ auto SimpleServer::build() -> std::shared_ptr<Server>
   for (const Impl::PromptRegistration &promptRegistration : impl_->promptRegistrations)
   {
     server->registerPrompt(promptRegistration.definition, promptRegistration.handler);
+  }
+
+  for (const std::function<void(Server &)> &configurer : impl_->configurers)
+  {
+    configurer(*server);
   }
 
   impl_->registrationsSealed = true;

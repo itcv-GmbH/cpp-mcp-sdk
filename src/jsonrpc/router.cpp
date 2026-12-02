@@ -9,6 +9,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -35,6 +36,7 @@
 #include "mcp/jsonrpc/success_response.hpp"
 #include "mcp/jsonrpc/types.hpp"
 #include "mcp/sdk/error_reporter.hpp"
+#include "mcp/sdk/version.hpp"
 #include "mcp/util/cancellation.hpp"
 #include "mcp/util/cancellation/cancelled_notification.hpp"
 #include "mcp/util/progress.hpp"
@@ -46,6 +48,9 @@ namespace detail
 {
 
 static constexpr const char *kDefaultSender = "__default_sender__";
+// Session ids are visible ASCII only (0x21-0x7E), so a leading space keeps
+// per-stream sender keys disjoint from session-keyed ones.
+static constexpr std::string_view kStreamSenderPrefix = " stream:";
 static constexpr std::size_t kIntegralRequestIdHashSeed = 0x9e3779b97f4a7c15ULL;
 static constexpr std::size_t kStringRequestIdHashSeed = 0x85ebca6bULL;
 static constexpr std::size_t kInboundCompletionWorkerCount = 4;
@@ -96,7 +101,22 @@ static auto senderKey(const RequestContext &context) -> std::string
     return *context.sessionId;
   }
 
+  // Stateless Streamable HTTP: every request travels on its own
+  // request-scoped response stream, so concurrent clients of one shared
+  // stateless server never share a request-id scope.
+  if (context.streamId.has_value())
+  {
+    return std::string(kStreamSenderPrefix) + *context.streamId;
+  }
+
   return kDefaultSender;
+}
+
+/// True for requests dispatched under a stateless (2026-07-28+) revision.
+/// Revisions are YYYY-MM-DD strings, so the comparison is chronological.
+static auto isStatelessRequestContext(const RequestContext &context) -> bool
+{
+  return context.protocolVersion.size() == sdk::kProtocolVersion20260728.size() && context.protocolVersion >= sdk::kProtocolVersion20260728;
 }
 
 static auto requestIdToString(const RequestId &requestId) -> std::string
@@ -438,11 +458,19 @@ auto Router::dispatchRequest(const RequestContext &context, const Request &reque
   {
     const std::scoped_lock lock(mutex_);
 
-    auto &senderIds = seenRequestIdsBySender_[sender];
-    const bool isNewId = senderIds.insert(request.id).second;
-    if (!isNewId)
+    // Legacy revisions: an id MUST NOT have been used before within the
+    // session, so seen ids are kept for the session's lifetime. 2026-07-28
+    // only forbids ids still awaiting a response (basic/index "Requests");
+    // stateless requests are checked against in-flight ids below and leave
+    // nothing behind once answered.
+    if (!detail::isStatelessRequestContext(context))
     {
-      return detail::makeReadyFuture(Response {makeErrorResponse(makeInvalidRequestError(std::nullopt, "Duplicate request id for sender within session."), request.id)});
+      auto &senderIds = seenRequestIdsBySender_[sender];
+      const bool isNewId = senderIds.insert(request.id).second;
+      if (!isNewId)
+      {
+        return detail::makeReadyFuture(Response {makeErrorResponse(makeInvalidRequestError(std::nullopt, "Duplicate request id for sender within session."), request.id)});
+      }
     }
 
     const auto requestHandlerIt = requestHandlers_.find(request.method);
@@ -465,6 +493,12 @@ auto Router::dispatchRequest(const RequestContext &context, const Request &reque
     if (inboundActivation == InboundRequestActivationResult::kDuplicateProgressToken)
     {
       return detail::makeReadyFuture(Response {makeErrorResponse(makeInvalidRequestError(std::nullopt, "Duplicate progress token for active inbound request."), request.id)});
+    }
+
+    if (inboundActivation == InboundRequestActivationResult::kDuplicateRequestId)
+    {
+      return detail::makeReadyFuture(
+        Response {makeErrorResponse(makeInvalidRequestError(std::nullopt, "Duplicate request id for an in-flight request of this sender."), request.id)});
     }
 
     return detail::makeReadyFuture(
@@ -960,6 +994,11 @@ auto Router::markInboundRequestActive(const RequestContext &context, const Reque
   requestState.progressToken = util::progress::extractProgressToken(request);
 
   auto &senderRequests = inboundState_->inboundRequestsBySender[sender];
+  if (senderRequests.find(request.id) != senderRequests.end())
+  {
+    return InboundRequestActivationResult::kDuplicateRequestId;
+  }
+
   senderRequests[request.id] = requestState;
 
   if (requestState.progressToken.has_value())

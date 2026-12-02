@@ -23,6 +23,7 @@
 #include "mcp/util/task.hpp"
 
 #include "mcp/detail/base64url.hpp"
+#include "mcp/ext/extension_errors.hpp"
 #include "mcp/jsonrpc/error_factories.hpp"
 #include "mcp/jsonrpc/error_response.hpp"
 #include "mcp/jsonrpc/request.hpp"
@@ -672,14 +673,7 @@ auto hasTaskExtensionDeclaration(const jsonrpc::Request &request) -> bool
 
 auto makeMissingTaskExtensionCapabilityError() -> JsonRpcError
 {
-  JsonRpcError error;
-  error.code = static_cast<std::int32_t>(JsonRpcErrorCode::kMissingRequiredClientCapability);
-  error.message = "Missing required client capability";
-  error.data = jsonrpc::JsonValue::object();
-  (*error.data)["requiredCapabilities"] = jsonrpc::JsonValue::object();
-  (*error.data)["requiredCapabilities"]["extensions"] = jsonrpc::JsonValue::object();
-  (*error.data)["requiredCapabilities"]["extensions"][kTasksExtensionId] = jsonrpc::JsonValue::object();
-  return error;
+  return ::mcp::ext::makeMissingExtensionError(kTasksExtensionId);
 }
 
 auto makeTasksExtensionSettings() -> mcp::sdk::ExtensionsMap

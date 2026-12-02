@@ -4,10 +4,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <functional>
 #include <future>
 #include <iomanip>
 #include <ios>
+#include <iterator>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -45,6 +48,7 @@
 #include "mcp/security/crypto_random.hpp"
 #include "mcp/transport/http/header.hpp"
 #include "mcp/transport/http/header_utils.hpp"
+#include "mcp/transport/http/http_route.hpp"
 #include "mcp/transport/http/request_header_validation.hpp"
 #include "mcp/transport/http/request_kind.hpp"
 #include "mcp/transport/http/request_validation_options.hpp"
@@ -89,6 +93,8 @@ static constexpr std::string_view kLegacyDefaultPostEndpointPath = "/rpc";
 static constexpr std::string_view kLegacyDefaultSseEndpointPath = "/events";
 static constexpr std::string_view kJsonContentType = "application/json";
 static constexpr std::uint64_t kDecimalBase = 10U;
+static constexpr std::string_view kHeaderAllow = "Allow";
+static constexpr std::string_view kRouteAllowedMethods = "GET, OPTIONS";
 
 enum class BearerTokenParseStatus : std::uint8_t
 {
@@ -113,6 +119,8 @@ static auto requestMethodToString(ServerRequestMethod method) -> std::string
       return "POST";
     case ServerRequestMethod::kDelete:
       return "DELETE";
+    case ServerRequestMethod::kOptions:
+      return "OPTIONS";
   }
 
   return "POST";
@@ -1391,6 +1399,29 @@ struct StreamableHttpServer::Impl
     return header.has_value() && isModernProtocolVersion(detail::trimAsciiWhitespace(*header));
   }
 
+  /// Origin policy (mirrors the legacy validator's first phase): 403 when
+  /// the configured policy refuses the request's Origin.
+  auto rejectByOriginPolicy(const ServerRequest &request) const -> std::optional<ServerResponse>
+  {
+    if (!options.http.originPolicy.validateOrigin)
+    {
+      return std::nullopt;
+    }
+
+    const auto origin = getHeader(request.headers, kHeaderOrigin);
+    if (!origin.has_value() && !options.http.originPolicy.allowRequestsWithoutOrigin)
+    {
+      return statusResponse(detail::kHttpStatusForbidden);
+    }
+
+    if (origin.has_value() && !security::isOriginAllowed(*origin, options.http.originPolicy))
+    {
+      return statusResponse(detail::kHttpStatusForbidden);
+    }
+
+    return std::nullopt;
+  }
+
   // NOLINTNEXTLINE(readability-function-cognitive-complexity)
   auto handleModernPost(const ServerRequest &request,
                         std::unique_lock<std::mutex> &lock,
@@ -1398,19 +1429,9 @@ struct StreamableHttpServer::Impl
                         const ModernRequestMetadata &metadata,
                         const std::optional<std::string> &headerVersion) -> ServerResponse
   {
-    // --- Origin policy (mirrors the legacy validator's first phase) --------
-    if (options.http.originPolicy.validateOrigin)
+    if (std::optional<ServerResponse> originRejection = rejectByOriginPolicy(request); originRejection.has_value())
     {
-      const auto origin = getHeader(request.headers, kHeaderOrigin);
-      if (!origin.has_value() && !options.http.originPolicy.allowRequestsWithoutOrigin)
-      {
-        return statusResponse(detail::kHttpStatusForbidden);
-      }
-
-      if (origin.has_value() && !security::isOriginAllowed(*origin, options.http.originPolicy))
-      {
-        return statusResponse(detail::kHttpStatusForbidden);
-      }
+      return *originRejection;
     }
 
     // --- Version validation (modern semantics) ------------------------------
@@ -1526,6 +1547,14 @@ struct StreamableHttpServer::Impl
 
     const auto &typedRequest = std::get<jsonrpc::Request>(message);
 
+    // Request-scoped response stream address, assigned before the request is
+    // handled: server messages sent with this context while the handler runs
+    // (progress, log messages, custom notifications) are buffered here and
+    // written to this request's response stream ahead of its response.
+    const std::string requestStreamId = "s" + std::to_string(++nextStreamOrdinal);
+    context.streamId = requestStreamId;
+    pendingRequestStreams.emplace(requestStreamId, std::vector<jsonrpc::Message> {});
+
     StreamableRequestResult requestResult;
     const StreamableRequestHandler requestHandlerCopy = requestHandler;
     if (requestHandlerCopy)
@@ -1538,6 +1567,7 @@ struct StreamableHttpServer::Impl
       catch (...)
       {
         lock.lock();
+        pendingRequestStreams.erase(requestStreamId);
         throw;
       }
 
@@ -1546,6 +1576,15 @@ struct StreamableHttpServer::Impl
     else
     {
       requestResult.response = jsonrpc::Response {jsonrpc::makeErrorResponse(jsonrpc::makeMethodNotFoundError(), typedRequest.id)};
+    }
+
+    const auto pendingStream = pendingRequestStreams.find(requestStreamId);
+    if (pendingStream != pendingRequestStreams.end())
+    {
+      // After any handler-provided pre-response messages (a listen
+      // acknowledgment must stay first), before the response.
+      std::move(pendingStream->second.begin(), pendingStream->second.end(), std::back_inserter(requestResult.preResponseMessages));
+      pendingRequestStreams.erase(pendingStream);
     }
 
     const bool shouldUseSse = requestResult.useSse || !requestResult.preResponseMessages.empty();
@@ -1571,7 +1610,7 @@ struct StreamableHttpServer::Impl
       return jsonResponse(kStatusConflict, makeJsonRpcErrorBody("Requested stream id is already in use"));
     }
 
-    StreamState &stream = createStream(std::nullopt, StreamKind::kPost, /*modern=*/true, requestResult.streamId);
+    StreamState &stream = createStream(std::nullopt, StreamKind::kPost, /*modern=*/true, requestResult.streamId.value_or(requestStreamId));
 
     for (const jsonrpc::Message &preResponse : requestResult.preResponseMessages)
     {
@@ -2057,6 +2096,76 @@ struct StreamableHttpServer::Impl
     return statusResponse(kStatusNoContent);
   }
 
+  /// Request target without its query string (extra routes ignore it).
+  static auto pathWithoutQuery(std::string_view target) -> std::string_view { return target.substr(0, target.find('?')); }
+
+  auto addRoute(HttpRoute route) -> void
+  {
+    if (route.path.empty() || route.path.front() != '/' || route.path.find_first_of("?#") != std::string::npos)
+    {
+      throw std::invalid_argument("HTTP route path must start with '/' and contain no query or fragment");
+    }
+
+    if (!route.handler)
+    {
+      throw std::invalid_argument("HTTP route handler must not be null");
+    }
+
+    const bool collidesWithLegacy = legacyCompatibility.enabled && (route.path == legacyCompatibility.postEndpointPath || route.path == legacyCompatibility.sseEndpointPath);
+    const bool collidesWithMetadata = options.http.authorization.has_value() && (route.path == rootMetadataPath || route.path == pathBasedMetadataPath);
+    if (route.path == options.http.endpoint.path || collidesWithLegacy || collidesWithMetadata)
+    {
+      throw std::invalid_argument("HTTP route path collides with a path served by the transport: " + route.path);
+    }
+
+    std::string path = route.path;
+    if (!routes.emplace(std::move(path), std::move(route)).second)
+    {
+      throw std::invalid_argument("HTTP route path is already registered");
+    }
+  }
+
+  auto handleRoute(const HttpRoute &route, const ServerRequest &request, std::unique_lock<std::mutex> &lock) const -> ServerResponse
+  {
+    if (request.method == ServerRequestMethod::kOptions)
+    {
+      ServerResponse response = statusResponse(kStatusNoContent);
+      setHeader(response.headers, kHeaderAllow, std::string(kRouteAllowedMethods));
+      for (const Header &header : route.optionsResponseHeaders)
+      {
+        setHeader(response.headers, header.name, header.value);
+      }
+      return response;
+    }
+
+    if (request.method != ServerRequestMethod::kGet)
+    {
+      ServerResponse response = statusResponse(kStatusMethodNotAllowed);
+      setHeader(response.headers, kHeaderAllow, std::string(kRouteAllowedMethods));
+      return response;
+    }
+
+    if (!route.servedBeforeAuthorization)
+    {
+      if (std::optional<ServerResponse> originRejection = rejectByOriginPolicy(request); originRejection.has_value())
+      {
+        return *originRejection;
+      }
+
+      RequestValidationResult validation;
+      validation.accepted = true;
+      validation.statusCode = detail::kHttpStatusOk;
+      if (std::optional<ServerResponse> authorizationRejection = authorizeRequest(request, validation); authorizationRejection.has_value())
+      {
+        return *authorizationRejection;
+      }
+    }
+
+    const std::function<ServerResponse(const ServerRequest &)> handler = route.handler;
+    lock.unlock();
+    return handler(request);
+  }
+
   auto handleRequest(const ServerRequest &request) -> ServerResponse
   {
     std::unique_lock<std::mutex> lock(mutex);
@@ -2065,6 +2174,11 @@ struct StreamableHttpServer::Impl
     if (protectedResourceMetadataResponse.has_value())
     {
       return *protectedResourceMetadataResponse;
+    }
+
+    if (const auto route = routes.find(pathWithoutQuery(request.path)); route != routes.end())
+    {
+      return handleRoute(route->second, request, lock);
     }
 
     if (legacyCompatibility.enabled)
@@ -2093,17 +2207,33 @@ struct StreamableHttpServer::Impl
         return handleGet(request);
       case ServerRequestMethod::kDelete:
         return handleDelete(request);
+      case ServerRequestMethod::kOptions:
+        return statusResponse(kStatusMethodNotAllowed);
     }
 
     return statusResponse(kStatusMethodNotAllowed);
   }
 
-  /// Pushes a message to a specific open stream (the stateless
-  /// subscriptions/listen seam). Returns false when the stream is unknown or
-  /// already terminated. Response messages terminate the stream, matching
+  /// Pushes a message to a specific stream. While a stateless request is
+  /// still being handled its stream is pending: messages are buffered and
+  /// written ahead of the response (see handleModernPost). Otherwise this is
+  /// the open-stream seam (subscriptions/listen). Returns false when the
+  /// stream is unknown, terminated, or the message exceeds the configured
+  /// limits. Response messages terminate the stream, matching
   /// enqueueServerMessage semantics.
   auto enqueueServerMessageToStream(const std::string &streamId, const jsonrpc::Message &message) -> bool
   {
+    if (const auto pending = pendingRequestStreams.find(streamId); pending != pendingRequestStreams.end())
+    {
+      if (pending->second.size() >= options.http.limits.maxSseBufferedMessages || jsonrpc::serializeMessage(message).size() > options.http.limits.maxMessageSizeBytes)
+      {
+        return false;
+      }
+
+      pending->second.push_back(message);
+      return true;
+    }
+
     const auto streamIt = streams.find(streamId);
     if (streamIt == streams.end() || streamIt->second.terminated)
     {
@@ -2170,6 +2300,11 @@ struct StreamableHttpServer::Impl
   std::vector<std::string> streamOrder;
   std::unordered_map<std::string, std::vector<jsonrpc::Message>> pendingMessagesBySession;
   std::unordered_map<std::string, LegacySessionEventBuffer> legacyEventsBySession;
+  /// Stateless requests currently being handled: request-scoped stream id ->
+  /// server messages emitted while handling (flushed ahead of the response).
+  std::unordered_map<std::string, std::vector<jsonrpc::Message>> pendingRequestStreams;
+  /// Extra GET routes keyed by exact path (see HttpRoute).
+  std::map<std::string, HttpRoute, std::less<>> routes;
   mutable std::mutex mutex;
 };
 
@@ -2206,6 +2341,12 @@ auto StreamableHttpServer::setStreamOpenedHandler(StreamOpenedHandler handler) -
 {
   const std::scoped_lock lock(impl_->mutex);
   impl_->streamOpenedHandler = std::move(handler);
+}
+
+auto StreamableHttpServer::addRoute(HttpRoute route) -> void
+{
+  const std::scoped_lock lock(impl_->mutex);
+  impl_->addRoute(std::move(route));
 }
 
 auto StreamableHttpServer::upsertSession(std::string sessionId, SessionLookupState state, std::optional<std::string> negotiatedProtocolVersion) -> void

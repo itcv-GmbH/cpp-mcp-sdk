@@ -147,14 +147,18 @@ inline auto requestNameValue(const jsonrpc::Message &message, std::string_view n
   return (**params)[nameField].as<std::string>();
 }
 
-inline auto validateNameHeader(const HeaderList &headers, const jsonrpc::Message &message, std::string_view method) -> std::optional<std::string>
-{
-  const std::optional<std::string_view> nameField = mcpNameBodyField(method);
-  if (!nameField.has_value())
-  {
-    return std::nullopt;
-  }
+}  // namespace detail
 
+/// Validates an `Mcp-Name` header against the body value it mirrors:
+/// present, well-formed, decoded when Base64-sentinel encoded, and equal to
+/// @p bodyValue (empty when the body member is absent or not a string).
+/// Used for the core methods and for extension methods with a registered
+/// mapping (`ext::McpNameMapping`).
+///
+/// @return std::nullopt when consistent; otherwise a violation description
+///         to answer with HTTP 400 and -32020 (HeaderMismatch).
+inline auto validateMcpNameHeader(const HeaderList &headers, std::string_view method, std::string_view bodyValue) -> std::optional<std::string>
+{
   const std::optional<std::string> nameHeader = getHeader(headers, kHeaderMcpName);
   if (!nameHeader.has_value())
   {
@@ -171,12 +175,25 @@ inline auto validateNameHeader(const HeaderList &headers, const jsonrpc::Message
     return "Header mismatch: Mcp-Name header value contains a malformed Base64 sentinel";
   }
 
-  const std::string bodyValue = requestNameValue(message, *nameField);
   if (*decodedName == bodyValue)
   {
     return std::nullopt;
   }
-  return "Header mismatch: Mcp-Name header value '" + *decodedName + "' does not match body value '" + bodyValue + "'";
+  return "Header mismatch: Mcp-Name header value '" + *decodedName + "' does not match body value '" + std::string(bodyValue) + "'";
+}
+
+namespace detail
+{
+
+inline auto validateNameHeader(const HeaderList &headers, const jsonrpc::Message &message, std::string_view method) -> std::optional<std::string>
+{
+  const std::optional<std::string_view> nameField = mcpNameBodyField(method);
+  if (!nameField.has_value())
+  {
+    return std::nullopt;
+  }
+
+  return validateMcpNameHeader(headers, method, requestNameValue(message, *nameField));
 }
 
 inline auto validateParamHeaderSyntax(const HeaderList &headers) -> std::optional<std::string>

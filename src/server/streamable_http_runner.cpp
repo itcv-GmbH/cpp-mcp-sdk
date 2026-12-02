@@ -101,6 +101,11 @@ struct StreamableHttpServerRunner::Impl
     , streamableServer(options.transportOptions)
     , runtime(options.transportOptions.http)
   {
+    for (const transport::http::HttpRoute &route : options.routes)
+    {
+      streamableServer.addRoute(route);
+    }
+
     // Set up shared thread pools for all per-session Routers.
     // When the user provides pools, use those; otherwise create defaults.
     if (options.sharedCompletionPool)
@@ -583,7 +588,7 @@ struct StreamableHttpServerRunner::Impl
         }
 
         const std::shared_ptr<Server> statelessServerInstance = loadStatelessServer();
-        if (const std::optional<std::string> violation = statelessServerInstance->validateToolParameterHeaders(context, request); violation.has_value())
+        if (const std::optional<std::string> violation = statelessServerInstance->validateRequestHeaders(context, request); violation.has_value())
         {
           result.response = jsonrpc::makeErrorResponse(jsonrpc::makeHeaderMismatchError(std::nullopt, *violation), request.id);
           return result;

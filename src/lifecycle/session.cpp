@@ -5,6 +5,7 @@
 #include <mutex>
 #include <optional>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -68,6 +69,64 @@ static constexpr std::string_view kDefaultServerName = "mcp-cpp-sdk";
 static auto isVersionSupported(const std::vector<std::string> &supportedVersions, std::string_view version) -> bool
 {
   return std::any_of(supportedVersions.begin(), supportedVersions.end(), [version](const std::string &supportedVersion) -> bool { return supportedVersion == version; });
+}
+
+static auto setExtensionEntry(std::optional<sdk::ExtensionsMap> &extensions, std::string identifier, jsoncons::json settings) -> void
+{
+  if (!sdk::isValidExtensionIdentifier(identifier))
+  {
+    throw std::invalid_argument("Invalid extension identifier: " + identifier);
+  }
+
+  if (!settings.is_object())
+  {
+    throw std::invalid_argument("Extension settings must be a JSON object");
+  }
+
+  if (!extensions.has_value())
+  {
+    extensions.emplace();
+  }
+
+  extensions->insert_or_assign(std::move(identifier), std::move(settings));
+}
+
+static auto removeExtensionEntry(std::optional<sdk::ExtensionsMap> &extensions, std::string_view identifier) -> bool
+{
+  if (!extensions.has_value())
+  {
+    return false;
+  }
+
+  const auto entry = extensions->find(identifier);
+  if (entry == extensions->end())
+  {
+    return false;
+  }
+
+  extensions->erase(entry);
+  if (extensions->empty())
+  {
+    extensions.reset();
+  }
+
+  return true;
+}
+
+static auto extensionEntry(const std::optional<sdk::ExtensionsMap> &extensions, std::string_view identifier) -> std::optional<jsoncons::json>
+{
+  if (!extensions.has_value())
+  {
+    return std::nullopt;
+  }
+
+  const auto entry = extensions->find(identifier);
+  if (entry == extensions->end())
+  {
+    return std::nullopt;
+  }
+
+  return entry->second;
 }
 
 static auto selectServerProtocolVersion(std::string_view clientProposed, const std::vector<std::string> &serverSupported) -> std::optional<std::string>
@@ -242,6 +301,21 @@ auto ClientCapabilities::hasExtension(std::string_view identifier) const -> bool
   return extensions_.has_value() && extensions_->find(std::string(identifier)) != extensions_->end();
 }
 
+auto ClientCapabilities::setExtension(std::string identifier, jsoncons::json settings) -> void
+{
+  setExtensionEntry(extensions_, std::move(identifier), std::move(settings));
+}
+
+auto ClientCapabilities::removeExtension(std::string_view identifier) -> bool
+{
+  return removeExtensionEntry(extensions_, identifier);
+}
+
+auto ClientCapabilities::extensionSettings(std::string_view identifier) const -> std::optional<jsoncons::json>
+{
+  return extensionEntry(extensions_, identifier);
+}
+
 // ServerCapabilities implementation
 ServerCapabilities::ServerCapabilities(std::optional<LoggingCapability> logging,
                                        std::optional<CompletionsCapability> completions,
@@ -312,6 +386,21 @@ auto ServerCapabilities::hasCapability(std::string_view capability) const -> boo
 auto ServerCapabilities::hasExtension(std::string_view identifier) const -> bool
 {
   return extensions_.has_value() && extensions_->find(std::string(identifier)) != extensions_->end();
+}
+
+auto ServerCapabilities::setExtension(std::string identifier, jsoncons::json settings) -> void
+{
+  setExtensionEntry(extensions_, std::move(identifier), std::move(settings));
+}
+
+auto ServerCapabilities::removeExtension(std::string_view identifier) -> bool
+{
+  return removeExtensionEntry(extensions_, identifier);
+}
+
+auto ServerCapabilities::extensionSettings(std::string_view identifier) const -> std::optional<jsoncons::json>
+{
+  return extensionEntry(extensions_, identifier);
 }
 
 // NegotiatedParameters implementation

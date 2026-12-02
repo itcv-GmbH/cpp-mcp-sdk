@@ -8,6 +8,7 @@
 
 #include <mcp/export.hpp>
 #include <mcp/jsonrpc/all.hpp>
+#include <mcp/transport/http/http_route.hpp>
 #include <mcp/transport/http/request_kind.hpp>
 #include <mcp/transport/http/request_validation_options.hpp>
 #include <mcp/transport/http/server_request.hpp>
@@ -46,6 +47,11 @@ public:
   auto setNotificationHandler(StreamableNotificationHandler handler) -> void;
   auto setResponseHandler(StreamableResponseHandler handler) -> void;
   auto setStreamOpenedHandler(StreamOpenedHandler handler) -> void;
+
+  /// Registers an extra `GET` route next to the MCP endpoint (see HttpRoute).
+  /// Throws std::invalid_argument for an invalid, colliding or duplicate path
+  /// or a null handler.
+  auto addRoute(HttpRoute route) -> void;
 
   auto upsertSession(std::string sessionId,
                      SessionLookupState state = SessionLookupState::kActive,

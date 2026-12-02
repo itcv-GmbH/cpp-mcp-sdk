@@ -13,6 +13,9 @@ enum class ServerRequestMethod : std::uint8_t
   kGet,
   kPost,
   kDelete,
+  /// Passed through for registered extra routes (CORS preflight); the MCP
+  /// endpoint itself answers 405.
+  kOptions,
 };
 
 struct ServerRequest

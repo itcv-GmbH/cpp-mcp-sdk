@@ -45,6 +45,7 @@
 #include <mcp/client/url_elicitation_result.hpp>
 #include <mcp/client/url_elicitation_utils.hpp>
 #include <mcp/export.hpp>
+#include <mcp/ext/extension_registry.hpp>
 #include <mcp/jsonrpc/router.hpp>
 #include <mcp/lifecycle/session.hpp>
 #include <mcp/mrtr/round.hpp>
@@ -343,6 +344,45 @@ public:
 
   auto supportedProtocolVersions() const -> std::vector<std::string>;
 
+  // ---- Extensions (F1) ----------------------------------------------------
+
+  /// This client's extension registry: known revisions (F1-08), extension
+  /// `Mcp-Name` mappings emitted on Streamable HTTP (F1-04) and extension
+  /// `resultType` values (F1-07).
+  [[nodiscard]] auto extensionRegistry() noexcept -> ext::ExtensionRegistry &;
+  [[nodiscard]] auto extensionRegistry() const noexcept -> const ext::ExtensionRegistry &;
+
+  /// F1-02: declares @p extensionId client-wide in the configured client
+  /// capabilities (creating them when absent). Stateless requests carry it
+  /// from the next request on; legacy sessions send it with `initialize`.
+  /// @throws std::invalid_argument for an invalid id or non-object settings.
+  auto declareExtension(std::string extensionId, jsoncons::json settings = jsoncons::json::object()) -> void;
+  /// Withdraws a declaration; false when it was not declared.
+  auto withdrawExtension(std::string_view extensionId) -> bool;
+
+  /// F1-09: extensions the server advertised (`server/discover` in stateless
+  /// mode, `initialize` in legacy mode), validated on receipt: invalid ids,
+  /// non-object settings and unknown revisions are dropped. Empty before
+  /// negotiation.
+  [[nodiscard]] auto serverExtensions() const -> sdk::ExtensionsMap;
+  [[nodiscard]] auto serverExtensionSettings(std::string_view extensionId) const -> std::optional<jsoncons::json>;
+  [[nodiscard]] auto serverSupportsExtension(std::string_view extensionId) const -> bool;
+
+  /**
+   * @brief F1-07: validates the `resultType` of a @p method result and
+   * returns it ("complete" when absent on a legacy peer).
+   *
+   * Accepted: the core values, the tasks extension's "task", and a value an
+   * extension registered for @p method in extensionRegistry() while this
+   * client declares the extension and the server advertises it. Any other
+   * value is invalid. `callTool` surfaces an accepted extension result raw
+   * in `CallToolResult::structuredContent`; for other methods use
+   * sendRequest and this check.
+   * @throws std::runtime_error for an invalid or (stateless mode) missing
+   * resultType.
+   */
+  [[nodiscard]] auto validateResultType(std::string_view method, const jsonrpc::JsonValue &result) const -> std::string;
+
 private:
   auto nextRequestId() -> jsonrpc::RequestId;
   auto applyInitializeDefaults(jsonrpc::Request &request) const -> void;
@@ -368,6 +408,12 @@ private:
   // Builds Mcp-Param-{name} headers for a tools/call message from the
   // recorded input schemas (2026-07-28, SEP-2243).
   auto buildMcpParamHeaders(const jsonrpc::Message &message) const -> transport::http::HeaderList;
+  // Modern Streamable HTTP header provider: extension `Mcp-Name` (F1-04)
+  // plus buildMcpParamHeaders.
+  auto buildModernRequestHeaders(const jsonrpc::Message &message) const -> transport::http::HeaderList;
+  // F1-07: @p resultType is registered for @p method by an extension both
+  // peers negotiated.
+  auto isExtensionResultTypeAccepted(std::string_view method, std::string_view resultType) const -> bool;
   // Drives a modern request through the MRTR round-trip loop (stateless
   // mode): build attempt -> dispatch -> accept, bounded to a few retries.
   // `didRetry` (optional) reports whether the returned response was produced
@@ -420,6 +466,8 @@ private:
   /// Per-request schemas consumed synchronously by the HTTP annotation
   /// provider, keyed by JSON-RPC request id.
   std::unordered_map<std::string, jsonrpc::JsonValue> requestInputSchemas_;
+  /// Extensions this client implements (see extensionRegistry()).
+  ext::ExtensionRegistry extensionRegistry_;
 };
 
 }  // namespace mcp::client

@@ -13,6 +13,7 @@
 #include <boost/asio/post.hpp>
 #include <boost/asio/thread_pool.hpp>
 #include <mcp/export.hpp>
+#include <mcp/ext/extension_registry.hpp>
 #include <mcp/jsonrpc/router.hpp>
 #include <mcp/lifecycle/session.hpp>
 #include <mcp/server/completion_request.hpp>
@@ -77,6 +78,27 @@ public:
   /// request against the registered tool input schema. Other methods and
   /// transports return no violation.
   [[nodiscard]] auto validateToolParameterHeaders(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) const -> std::optional<std::string>;
+
+  /// Validates the modern Streamable HTTP request headers that depend on
+  /// server state: `Mcp-Param-*` (validateToolParameterHeaders) and, for a
+  /// method of an enabled extension with a registered `Mcp-Name` mapping,
+  /// `Mcp-Name` against the mapped `params` member (F1-04). A violation
+  /// must be answered with HTTP 400 and -32020 (HeaderMismatch). Requests
+  /// without transport headers return no violation.
+  [[nodiscard]] auto validateRequestHeaders(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) const -> std::optional<std::string>;
+
+  /// This server's extension registry (F1-03 method bindings, F1-04
+  /// `Mcp-Name` mappings, F1-08 known revisions). Holds the built-in
+  /// io.modelcontextprotocol/tasks binding for tasks/get, tasks/update and
+  /// tasks/cancel.
+  [[nodiscard]] auto extensionRegistry() noexcept -> ext::ExtensionRegistry &;
+  [[nodiscard]] auto extensionRegistry() const noexcept -> const ext::ExtensionRegistry &;
+
+  /// True when this server advertises @p extensionId: a valid entry in
+  /// `configuration().capabilities.extensions()`, or, for
+  /// io.modelcontextprotocol/tasks, the legacy `tasks` capability (bridge).
+  /// Methods bound to a disabled extension answer -32601.
+  [[nodiscard]] auto isExtensionEnabled(std::string_view extensionId) const -> bool;
 
   auto sendRequest(const jsonrpc::RequestContext &context, jsonrpc::Request request, jsonrpc::OutboundRequestOptions options = {}) -> std::future<jsonrpc::Response>;
   auto sendNotification(const jsonrpc::RequestContext &context, jsonrpc::Notification notification) -> void;
@@ -145,6 +167,17 @@ private:
   auto handleCompletionCompleteRequest(const jsonrpc::Request &request) -> jsonrpc::Response;
 
   auto isMethodEnabledByCapability(std::string_view method) const -> bool;
+  /// Capability and extension gating for @p method under the request's
+  /// revision (F1-03): a method bound to an extension is served only while
+  /// the extension is enabled; on modern requests the extension check
+  /// replaces the core capability check for bound methods.
+  auto isMethodServed(const jsonrpc::RequestContext &context, std::string_view method) const -> bool;
+  /// Sets RequestContext::requestMeta and ::clientExtensions (F1-01, F1-05,
+  /// F1-08). @p modernCapabilities is the request's
+  /// `_meta.io.modelcontextprotocol/clientCapabilities` for modern
+  /// requests, std::nullopt for legacy ones (negotiated capabilities apply).
+  auto applyExtensionContext(jsonrpc::RequestContext &context, const std::optional<jsonrpc::JsonValue> &params, const std::optional<jsonrpc::JsonValue> &modernCapabilities) const
+    -> void;
   static auto isCoreRequestMethod(std::string_view method) -> bool;
   static auto isModernRequestContext(const jsonrpc::RequestContext &context) noexcept -> bool;
   static auto cacheControlFor(const jsonrpc::RequestContext &context, const std::optional<CacheControl> &configured) -> std::optional<CacheControl>;
@@ -182,6 +215,9 @@ private:
   /// Modern `subscriptions/listen` bookkeeping (streaming change
   /// notifications for 2026-07-28+ peers).
   std::shared_ptr<SubscriptionRegistry> subscriptionRegistry_;
+
+  /// Extensions this server implements (see extensionRegistry()).
+  ext::ExtensionRegistry extensionRegistry_;
 };
 
 }  // namespace mcp::server

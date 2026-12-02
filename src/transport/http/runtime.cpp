@@ -331,6 +331,8 @@ auto toBeastMethod(http::ServerRequestMethod method) -> beast_http::verb
       return beast_http::verb::post;
     case http::ServerRequestMethod::kDelete:
       return beast_http::verb::delete_;
+    case http::ServerRequestMethod::kOptions:
+      return beast_http::verb::options;
   }
 
   return beast_http::verb::unknown;
@@ -346,6 +348,8 @@ auto toServerRequestMethod(beast_http::verb method) -> std::optional<http::Serve
       return http::ServerRequestMethod::kPost;
     case beast_http::verb::delete_:
       return http::ServerRequestMethod::kDelete;
+    case beast_http::verb::options:
+      return http::ServerRequestMethod::kOptions;
     default:
       return std::nullopt;
   }

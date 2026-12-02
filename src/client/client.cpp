@@ -50,6 +50,7 @@
 #include "mcp/client/url_elicitation_result.hpp"
 #include "mcp/detail/inbound_loop.hpp"
 #include "mcp/detail/initialize_codec.hpp"
+#include "mcp/ext/extension_registry.hpp"
 #include "mcp/jsonrpc/encode_options.hpp"
 #include "mcp/jsonrpc/error_factories.hpp"
 #include "mcp/jsonrpc/handler_types.hpp"
@@ -91,7 +92,10 @@
 #include "mcp/server/resource_template_definition.hpp"
 #include "mcp/server/subscription.hpp"
 #include "mcp/server/tool_definition.hpp"
+#include "mcp/transport/http/header.hpp"
 #include "mcp/transport/http/header_annotations.hpp"
+#include "mcp/transport/http/header_utils.hpp"
+#include "mcp/transport/http/header_value_codec.hpp"
 #include "mcp/transport/http/http_client_options.hpp"
 #include "mcp/transport/http/http_client_runtime.hpp"
 #include "mcp/transport/http/server_request.hpp"
@@ -337,7 +341,12 @@ struct ModernResultFields
   jsoncons::json meta = jsoncons::json::object();
 };
 
-static auto extractModernResultFields(const jsonrpc::JsonValue &result, std::string_view method, bool enforce) -> ModernResultFields
+/// F1-07: decides whether a non-core `resultType` value was registered by an
+/// extension both peers negotiated for the method being parsed.
+using ExtensionResultTypePredicate = std::function<bool(std::string_view)>;
+
+static auto extractModernResultFields(const jsonrpc::JsonValue &result, std::string_view method, bool enforce, const ExtensionResultTypePredicate &isExtensionResultType = {})
+  -> ModernResultFields
 {
   ModernResultFields fields;
 
@@ -375,7 +384,10 @@ static auto extractModernResultFields(const jsonrpc::JsonValue &result, std::str
   }
 
   const std::string_view type = typeValue.as_string_view();
-  if (type != sdk::kResultTypeComplete && type != sdk::kResultTypeInputRequired && type != sdk::kResultTypeTask)
+  const bool coreOrTasks = type == sdk::kResultTypeComplete || type == sdk::kResultTypeInputRequired || type == sdk::kResultTypeTask;
+  // 2026-07-28 basic/index: "A `resultType` of any value unrecognized by the
+  // client MUST be considered invalid."
+  if (!coreOrTasks && !(isExtensionResultType && isExtensionResultType(type)))
   {
     throw std::runtime_error("Invalid '" + std::string(method) + "' response: unrecognized resultType '" + std::string(type) + "'");
   }
@@ -2351,7 +2363,7 @@ auto Client::connectHttp(const transport::http::HttpClientOptions &options) -> v
   streamableOptions.legacyFallbackSsePath = options.legacyFallbackSsePath;
   streamableOptions.enableGetListen = options.enableGetListen;
   streamableOptions.errorReporter = options.errorReporter;
-  streamableOptions.headerAnnotationProvider = [this](const jsonrpc::Message &message) -> transport::http::HeaderList { return buildMcpParamHeaders(message); };
+  streamableOptions.headerAnnotationProvider = [this](const jsonrpc::Message &message) -> transport::http::HeaderList { return buildModernRequestHeaders(message); };
 
   connectHttp(std::move(streamableOptions),
               [runtime = runtime](const transport::http::ServerRequest &request) -> transport::http::ServerResponse { return runtime->execute(request); });
@@ -2366,7 +2378,7 @@ auto Client::connectHttp(transport::http::StreamableHttpClientOptions options, t
     httpHeaderState_ = options.headerState;
   }
 
-  options.headerAnnotationProvider = [this](const jsonrpc::Message &message) -> transport::http::HeaderList { return buildMcpParamHeaders(message); };
+  options.headerAnnotationProvider = [this](const jsonrpc::Message &message) -> transport::http::HeaderList { return buildModernRequestHeaders(message); };
 
   auto transport = transport::makeStreamableHttpClientTransport(std::move(options),
                                                                 std::move(requestExecutor),
@@ -3008,9 +3020,11 @@ auto Client::callTool(const std::string &name, jsonrpc::JsonValue arguments, lif
     modern ? runModernRound(kToolsCallMethod, std::move(params), options) : sendRequest(std::string(kToolsCallMethod), std::move(params), options).get();
   const jsonrpc::JsonValue &result = responseToResultOrThrow(response, kToolsCallMethod);
 
-  const ModernResultFields fields = extractModernResultFields(result, kToolsCallMethod, modern);
+  const ModernResultFields fields =
+    extractModernResultFields(result, kToolsCallMethod, modern, [this](std::string_view type) -> bool { return isExtensionResultTypeAccepted(kToolsCallMethod, type); });
   const bool taskResult = modern && fields.resultType == sdk::kResultTypeTask;
-  if (!taskResult)
+  const bool extensionResult = fields.resultType != sdk::kResultTypeComplete && fields.resultType != sdk::kResultTypeInputRequired && fields.resultType != sdk::kResultTypeTask;
+  if (!taskResult && !extensionResult)
   {
     ensureValidResultSchema(result, "CallToolResult", kToolsCallMethod);
   }
@@ -3019,11 +3033,12 @@ auto Client::callTool(const std::string &name, jsonrpc::JsonValue arguments, lif
   parsedResult.resultType = fields.resultType;
   parsedResult.serverInfo = fields.serverInfo;
 
-  if (taskResult)
+  if (taskResult || extensionResult)
   {
-    // Task-creation handle (io.modelcontextprotocol/tasks extension): the
-    // raw result is surfaced for the extension's parsers
-    // (e.g. util::parseDetailedTask); there is no tool content.
+    // Task-creation handle (io.modelcontextprotocol/tasks extension) or an
+    // accepted extension resultType (F1-07): the raw result is surfaced for
+    // the extension's parsers (e.g. util::parseDetailedTask); there is no
+    // tool content.
     parsedResult.structuredContent = result;
     return parsedResult;
   }
@@ -3994,6 +4009,101 @@ auto Client::negotiatedServerCapabilities() const -> std::optional<lifecycle::se
 auto Client::supportedProtocolVersions() const -> std::vector<std::string>
 {
   return session_->supportedProtocolVersions();
+}
+
+auto Client::extensionRegistry() noexcept -> ext::ExtensionRegistry &
+{
+  return extensionRegistry_;
+}
+
+auto Client::extensionRegistry() const noexcept -> const ext::ExtensionRegistry &
+{
+  return extensionRegistry_;
+}
+
+auto Client::declareExtension(std::string extensionId, jsoncons::json settings) -> void
+{
+  const std::scoped_lock lock(mutex_);
+  lifecycle::session::ClientCapabilities capabilities = initializeConfiguration_.capabilities.value_or(lifecycle::session::ClientCapabilities {});
+  capabilities.setExtension(std::move(extensionId), std::move(settings));
+  initializeConfiguration_.capabilities = std::move(capabilities);
+}
+
+auto Client::withdrawExtension(std::string_view extensionId) -> bool
+{
+  const std::scoped_lock lock(mutex_);
+  return initializeConfiguration_.capabilities.has_value() && initializeConfiguration_.capabilities->removeExtension(extensionId);
+}
+
+auto Client::serverExtensions() const -> sdk::ExtensionsMap
+{
+  const std::optional<lifecycle::session::ServerCapabilities> capabilities = negotiatedServerCapabilities();
+  if (!capabilities.has_value() || !capabilities->extensions().has_value())
+  {
+    return {};
+  }
+
+  return extensionRegistry_.acceptPeerExtensions(*capabilities->extensions());
+}
+
+auto Client::serverExtensionSettings(std::string_view extensionId) const -> std::optional<jsoncons::json>
+{
+  const sdk::ExtensionsMap extensions = serverExtensions();
+  const auto entry = extensions.find(extensionId);
+  if (entry == extensions.end())
+  {
+    return std::nullopt;
+  }
+
+  return entry->second;
+}
+
+auto Client::serverSupportsExtension(std::string_view extensionId) const -> bool
+{
+  return serverExtensionSettings(extensionId).has_value();
+}
+
+auto Client::validateResultType(std::string_view method, const jsonrpc::JsonValue &result) const -> std::string
+{
+  return extractModernResultFields(result, method, isStatelessActive(), [this, method](std::string_view type) -> bool { return isExtensionResultTypeAccepted(method, type); })
+    .resultType;
+}
+
+auto Client::isExtensionResultTypeAccepted(std::string_view method, std::string_view resultType) const -> bool
+{
+  const std::optional<std::string> extensionId = extensionRegistry_.resultTypeExtension(method, resultType);
+  if (!extensionId.has_value())
+  {
+    return false;
+  }
+
+  bool declared = false;
+  {
+    const std::scoped_lock lock(mutex_);
+    declared = initializeConfiguration_.capabilities.has_value() && initializeConfiguration_.capabilities->hasExtension(*extensionId);
+  }
+
+  return declared && serverSupportsExtension(*extensionId);
+}
+
+auto Client::buildModernRequestHeaders(const jsonrpc::Message &message) const -> transport::http::HeaderList
+{
+  transport::http::HeaderList headers = buildMcpParamHeaders(message);
+  if (!std::holds_alternative<jsonrpc::Request>(message))
+  {
+    return headers;
+  }
+
+  // F1-04: extension methods with a registered Mcp-Name mapping.
+  const auto &request = std::get<jsonrpc::Request>(message);
+  const std::optional<std::string> paramsField = extensionRegistry_.mcpNameField(request.method);
+  if (paramsField.has_value() && request.params.has_value() && request.params->is_object() && request.params->contains(*paramsField) && (*request.params)[*paramsField].is_string())
+  {
+    headers.push_back(
+      transport::http::Header {std::string(transport::http::kHeaderMcpName), transport::http::encodeMcpHeaderValue((*request.params)[*paramsField].as<std::string>())});
+  }
+
+  return headers;
 }
 
 auto Client::nextRequestId() -> jsonrpc::RequestId

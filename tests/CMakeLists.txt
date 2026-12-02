@@ -269,6 +269,31 @@ target_compile_definitions(mcp_sdk_test_coverage_transport
 mcp_add_test(mcp_sdk_test_coverage_server coverage_server_test.cpp)
 mcp_add_test(mcp_sdk_test_coverage_server_infra coverage_server_infra_test.cpp)
 mcp_add_test(mcp_sdk_test_coverage_client coverage_client_test.cpp)
+
+# Extension tests. Every test case carries a scenario-id tag recorded in
+# tests/extensions/registry/<package>.json. Test names are written out
+# literally: tools/checks/check_extension_scenarios.py looks them up here.
+function(mcp_add_ext_test TEST_NAME TEST_SOURCE EXT_LABEL)
+    mcp_add_test(${TEST_NAME} ${TEST_SOURCE})
+    set_tests_properties(${TEST_NAME}
+        PROPERTIES
+            LABELS "ext;${EXT_LABEL};mode_legacy;mode_stateless"
+            TIMEOUT 120
+    )
+endfunction()
+
+# F1 extension framework (plan section 6.2).
+mcp_add_ext_test(mcp_sdk_test_ext_framework_defects ext_framework_defects_test.cpp ext_framework)
+mcp_add_ext_test(mcp_sdk_test_ext_framework_server ext_framework_server_test.cpp ext_framework)
+mcp_add_ext_test(mcp_sdk_test_ext_framework_client ext_framework_client_test.cpp ext_framework)
+mcp_add_ext_test(mcp_sdk_test_ext_framework_http ext_framework_http_test.cpp ext_framework)
+
 if(MCP_SDK_INTEGRATION_TESTS)
     add_subdirectory(integration)
+endif()
+if(MCP_SDK_CONFORMANCE_TESTS)
+    add_subdirectory(conformance_official)
+endif()
+if(MCP_SDK_TS_INTEROP_TESTS)
+    add_subdirectory(interop_ts)
 endif()

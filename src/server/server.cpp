@@ -19,6 +19,8 @@
 #include "mcp/server/server.hpp"
 
 #include "mcp/detail/thread_boundary.hpp"
+#include "mcp/ext/extension_descriptor.hpp"
+#include "mcp/ext/extension_registry.hpp"
 #include "mcp/jsonrpc/error_factories.hpp"
 #include "mcp/jsonrpc/handler_types.hpp"
 #include "mcp/jsonrpc/notification.hpp"
@@ -32,6 +34,7 @@
 #include "mcp/jsonrpc/types.hpp"
 #include "mcp/lifecycle/session.hpp"
 #include "mcp/lifecycle/session/implementation.hpp"
+#include "mcp/lifecycle/session/negotiated_parameters.hpp"
 #include "mcp/lifecycle/session/request_options.hpp"
 #include "mcp/lifecycle/session/session_options.hpp"
 #include "mcp/lifecycle/session/session_role.hpp"
@@ -262,6 +265,14 @@ Server::Server(std::shared_ptr<lifecycle::Session> session, ServerConfiguration 
       }
     });
 
+  // TasksExtension: the modern tasks methods are bound to the
+  // io.modelcontextprotocol/tasks extension (F1-03 registry); the legacy
+  // `tasks` capability keeps enabling it (see isExtensionEnabled).
+  ext::ExtensionDescriptor tasksExtension;
+  tasksExtension.id = std::string(mcp::sdk::kExtensionTasksId);
+  tasksExtension.methods = {std::string(util::kTasksGetMethod), std::string(util::kTasksUpdateMethod), std::string(util::kTasksCancelMethod)};
+  extensionRegistry_.registerExtension(std::move(tasksExtension));
+
   configureSessionInitialization();
   registerCoreHandlers();
 }
@@ -312,7 +323,7 @@ auto Server::registerRequestHandler(std::string method, jsonrpc::RequestHandler 
                                    const jsonrpc::RequestContext &context,
                                    const jsonrpc::Request &request) -> std::future<jsonrpc::Response>  // NOLINT(bugprone-exception-escape)
                                  {
-                                   if (!isMethodEnabledByCapability(methodName))
+                                   if (!isMethodServed(context, methodName))
                                    {
                                      return detail::makeReadyResponseFuture(detail::makeMethodNotFoundResponse(request.id, methodName));
                                    }
@@ -376,11 +387,12 @@ auto Server::handleRequest(const jsonrpc::RequestContext &context, const jsonrpc
     return detail::makeReadyResponseFuture(detail::makeLifecycleRejectedResponse(request.id, request.method));
   }
 
-  if (!isMethodEnabledByCapability(request.method))
+  if (!isMethodServed(legacyContext, request.method))
   {
     return detail::makeReadyResponseFuture(detail::makeMethodNotFoundResponse(request.id, request.method));
   }
 
+  applyExtensionContext(legacyContext, request.params, std::nullopt);
   return router_.dispatchRequest(legacyContext, request);
 }
 
@@ -418,25 +430,6 @@ auto Server::handleModernRequest(const jsonrpc::RequestContext &context, const j
     return detail::makeReadyResponseFuture(detail::makeMethodNotFoundResponse(request.id, request.method));
   }
 
-  // TasksExtension: under the 2026-07-28 revision, the modern tasks methods
-  // are gated by the `io.modelcontextprotocol/tasks` extension capability,
-  // not the legacy core `tasks` capability (the generic capability check
-  // below only consults the legacy map). The legacy `tasks` capability is
-  // kept as a bridge: servers that configure it advertise the extension in
-  // `server/discover` and must still serve modern peers.
-  if (request.method == util::kTasksGetMethod || request.method == util::kTasksUpdateMethod || request.method == util::kTasksCancelMethod)
-  {
-    const bool tasksExtensionSupported = configuration_.capabilities.hasExtension(mcp::sdk::kExtensionTasksId) || configuration_.capabilities.tasks().has_value();
-    if (!tasksExtensionSupported)
-    {
-      return detail::makeReadyResponseFuture(detail::makeMethodNotFoundResponse(request.id, request.method));
-    }
-  }
-  else if (!isMethodEnabledByCapability(request.method))
-  {
-    return detail::makeReadyResponseFuture(detail::makeMethodNotFoundResponse(request.id, request.method));
-  }
-
   jsonrpc::RequestContext modernContext = context;
   modernContext.protocolVersion = std::string(mcp::sdk::kProtocolVersion20260728);
   modernContext.sessionId.reset();
@@ -444,6 +437,14 @@ auto Server::handleModernRequest(const jsonrpc::RequestContext &context, const j
   modernContext.clientInfo = meta.clientInfo;
   modernContext.logLevel = meta.logLevel;
 
+  // Under the 2026-07-28 revision extension methods (e.g. tasks/get) are
+  // gated by their extension, not by the legacy core capability map.
+  if (!isMethodServed(modernContext, request.method))
+  {
+    return detail::makeReadyResponseFuture(detail::makeMethodNotFoundResponse(request.id, request.method));
+  }
+
+  applyExtensionContext(modernContext, request.params, meta.clientCapabilities);
   return router_.dispatchRequest(modernContext, request);
 }
 
@@ -532,11 +533,27 @@ auto Server::handleNotification(const jsonrpc::RequestContext &context, const js
     modernContext.clientCapabilities = meta.clientCapabilities;
     modernContext.clientInfo = meta.clientInfo;
     modernContext.logLevel = meta.logLevel;
+    // Notifications cannot be refused: one bound to a disabled extension is
+    // dropped (F1-03).
+    if (!isMethodServed(modernContext, notification.method))
+    {
+      return;
+    }
+
+    applyExtensionContext(modernContext, notification.params, meta.clientCapabilities);
     router_.dispatchNotification(modernContext, notification);
     return;
   }
 
-  router_.dispatchNotification(context, notification);
+  const std::optional<std::string> boundExtension = extensionRegistry_.extensionForMethod(notification.method);
+  if (boundExtension.has_value() && !isExtensionEnabled(*boundExtension))
+  {
+    return;
+  }
+
+  jsonrpc::RequestContext legacyContext = context;
+  applyExtensionContext(legacyContext, notification.params, std::nullopt);
+  router_.dispatchNotification(legacyContext, notification);
 }
 
 auto Server::handleResponse(const jsonrpc::RequestContext &context, const jsonrpc::Response &response) -> bool
@@ -637,6 +654,17 @@ auto Server::unregisterTool(std::string_view name) -> bool
   return removed;
 }
 
+static auto toHeaderList(const jsonrpc::RequestContext &context) -> transport::http::HeaderList
+{
+  transport::http::HeaderList headers;
+  headers.reserve(context.transportHeaders.size());
+  for (const auto &[name, value] : context.transportHeaders)
+  {
+    headers.push_back(transport::http::Header {name, value});
+  }
+  return headers;
+}
+
 auto Server::validateToolParameterHeaders(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) const -> std::optional<std::string>
 {
   if (request.method != "tools/call" || context.transportHeaders.empty() || !request.params.has_value() || !request.params->is_object())
@@ -669,19 +697,123 @@ auto Server::validateToolParameterHeaders(const jsonrpc::RequestContext &context
     arguments = params["arguments"];
   }
 
-  transport::http::HeaderList headers;
-  headers.reserve(context.transportHeaders.size());
-  for (const auto &[name, value] : context.transportHeaders)
-  {
-    headers.push_back(transport::http::Header {name, value});
-  }
-
-  const std::vector<std::string> violations = transport::http::validateMcpParamHeadersAgainstBody(headers, inputSchema, arguments);
+  const std::vector<std::string> violations = transport::http::validateMcpParamHeadersAgainstBody(toHeaderList(context), inputSchema, arguments);
   if (violations.empty())
   {
     return std::nullopt;
   }
   return violations.front();
+}
+
+auto Server::validateRequestHeaders(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) const -> std::optional<std::string>
+{
+  if (context.transportHeaders.empty())
+  {
+    return std::nullopt;
+  }
+
+  if (std::optional<std::string> violation = validateToolParameterHeaders(context, request); violation.has_value())
+  {
+    return violation;
+  }
+
+  // F1-04: extension methods with a registered Mcp-Name mapping. A method of
+  // a disabled extension is left to the -32601 gate.
+  const std::optional<std::string> extensionId = extensionRegistry_.extensionForMethod(request.method);
+  if (!extensionId.has_value() || !isExtensionEnabled(*extensionId))
+  {
+    return std::nullopt;
+  }
+
+  const std::optional<std::string> paramsField = extensionRegistry_.mcpNameField(request.method);
+  if (!paramsField.has_value())
+  {
+    return std::nullopt;
+  }
+
+  std::string bodyValue;
+  if (request.params.has_value() && request.params->is_object() && request.params->contains(*paramsField) && (*request.params)[*paramsField].is_string())
+  {
+    bodyValue = (*request.params)[*paramsField].as<std::string>();
+  }
+
+  return transport::http::validateMcpNameHeader(toHeaderList(context), request.method, bodyValue);
+}
+
+auto Server::extensionRegistry() noexcept -> ext::ExtensionRegistry &
+{
+  return extensionRegistry_;
+}
+
+auto Server::extensionRegistry() const noexcept -> const ext::ExtensionRegistry &
+{
+  return extensionRegistry_;
+}
+
+auto Server::isExtensionEnabled(std::string_view extensionId) const -> bool
+{
+  const std::optional<sdk::ExtensionsMap> &extensions = configuration_.capabilities.extensions();
+  if (extensions.has_value())
+  {
+    const auto entry = extensions->find(extensionId);
+    if (entry != extensions->end() && sdk::isValidExtensionIdentifier(entry->first) && entry->second.is_object())
+    {
+      return true;
+    }
+  }
+
+  // TasksExtension bridge: a server configured with the legacy `tasks`
+  // capability advertises the extension in server/discover and serves it.
+  return extensionId == mcp::sdk::kExtensionTasksId && configuration_.capabilities.tasks().has_value();
+}
+
+auto Server::isMethodServed(const jsonrpc::RequestContext &context, std::string_view method) const -> bool
+{
+  const std::optional<std::string> boundExtension = extensionRegistry_.extensionForMethod(method);
+  if (!boundExtension.has_value())
+  {
+    return isMethodEnabledByCapability(method);
+  }
+
+  if (!isExtensionEnabled(*boundExtension))
+  {
+    return false;
+  }
+
+  return isModernRequestContext(context) || isMethodEnabledByCapability(method);
+}
+
+auto Server::applyExtensionContext(jsonrpc::RequestContext &context,
+                                   const std::optional<jsonrpc::JsonValue> &params,
+                                   const std::optional<jsonrpc::JsonValue> &modernCapabilities) const -> void
+{
+  context.requestMeta.reset();
+  if (params.has_value() && params->is_object() && params->contains("_meta") && (*params)["_meta"].is_object())
+  {
+    context.requestMeta = (*params)["_meta"];
+  }
+
+  if (modernCapabilities.has_value())
+  {
+    // 2026-07-28: client extension support comes from this request only.
+    context.clientExtensions = modernCapabilities->is_object() && modernCapabilities->contains("extensions")
+      ? extensionRegistry_.acceptPeerExtensions((*modernCapabilities)["extensions"])
+      : sdk::ExtensionsMap {};
+    return;
+  }
+
+  context.clientExtensions.clear();
+  const std::optional<lifecycle::session::NegotiatedParameters> &negotiated = session_->negotiatedParameters();
+  if (!negotiated.has_value())
+  {
+    return;
+  }
+
+  const std::optional<sdk::ExtensionsMap> &declared = negotiated->clientCapabilities().extensions();
+  if (declared.has_value())
+  {
+    context.clientExtensions = extensionRegistry_.acceptPeerExtensions(*declared);
+  }
 }
 
 auto Server::notifyToolsListChanged(const jsonrpc::RequestContext &context) -> bool
