@@ -40,10 +40,12 @@
 
 variables:
   CONAN_HOME: "$CI_PROJECT_DIR/.conan"
-  # The autoscaler Hetzner VMs expose more cores than RAM can feed for this
-  # codebase's heaviest TUs (jsoncons/Boost template churn peaks at >1.5 GB
-  # per cc1plus); unrestricted --parallel OOM-kills the compiler. 4 jobs is
-  # the configuration proven on GitHub's 4-core ubuntu-24.04 runners.
+  # The heaviest sources (jsoncons/Boost template churn) peak above 1.5 GB per
+  # cc1plus, so the number of compile jobs is bounded by memory, not by cores.
+  # 4 jobs suit the macOS and Windows runners. The Linux jobs land on either
+  # the 4 GB or the 8 GB autoscaler runner and derive their own value from the
+  # VM's memory (see .linux-base): on 4 GB, four jobs got the coverage build's
+  # compiler OOM-killed (pipeline 31683).
   CMAKE_BUILD_PARALLEL_LEVEL: "4"
 
 stages:
@@ -82,6 +84,11 @@ lint:codebase-checks:
     # Ninja is installed.
     - apt-get install -y -qq --no-install-recommends git ca-certificates g++ make pkg-config cmake ninja-build python3-pip
     - python3 -m pip install -q --break-system-packages conan==2.31.2
+    # One compile job per 1.5 GB of memory, at most four: two on the 4 GB
+    # runner, four on the 8 GB one.
+    - >-
+      export CMAKE_BUILD_PARALLEL_LEVEL="$(awk '/^MemTotal:/ { jobs = int($2 / 1572864); if (jobs < 1) jobs = 1; if (jobs > 4) jobs = 4; print jobs }' /proc/meminfo)"
+    - echo "compile jobs $CMAKE_BUILD_PARALLEL_LEVEL"
 
 .linux-gcc-base:
   extends: .linux-base
@@ -112,7 +119,7 @@ build:linux:gcc-14:
       cmake --fresh -S . -B build/ci
       -DCMAKE_TOOLCHAIN_FILE=build/dev/conan_generators/conan_toolchain.cmake
       -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
-    - cmake --build build/ci --parallel 4
+    - cmake --build build/ci --parallel "$CMAKE_BUILD_PARALLEL_LEVEL"
     - >-
       ctest --test-dir build/ci -C Release --output-on-failure --no-tests=error --parallel 2
       --output-junit "$CI_PROJECT_DIR/build/ci/junit-release.xml"
@@ -146,7 +153,7 @@ build:linux:gcc-14:debug:
       cmake --fresh -S . -B build/ci
       -DCMAKE_TOOLCHAIN_FILE=build/dev/conan_generators/conan_toolchain.cmake
       -DCMAKE_BUILD_TYPE=Debug -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
-    - cmake --build build/ci --parallel 4
+    - cmake --build build/ci --parallel "$CMAKE_BUILD_PARALLEL_LEVEL"
     - ctest --test-dir build/ci -C Debug --output-on-failure --no-tests=error --parallel 2
 
 # Feature-matrix variant (mirrors the GitHub auth-off job): the OAuth client
@@ -165,7 +172,7 @@ build:linux:auth-off:
       cmake --fresh -S . -B build/ci
       -DCMAKE_TOOLCHAIN_FILE=build/dev/conan_generators/conan_toolchain.cmake
       -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
-    - cmake --build build/ci --parallel 4
+    - cmake --build build/ci --parallel "$CMAKE_BUILD_PARALLEL_LEVEL"
     - ctest --test-dir build/ci -C Release -R mcp_sdk_test_auth_oauth_client_disabled --output-on-failure --no-tests=error
     - ctest --test-dir build/ci -C Release --output-on-failure --no-tests=error --parallel 2 -E "authorization|mcp_sdk_test_auth_oauth_client"
 
@@ -195,7 +202,7 @@ coverage:linux:gcc:
       cmake --fresh -S . -B build/ci
       -DCMAKE_TOOLCHAIN_FILE=build/dev/conan_generators/conan_toolchain.cmake
       -DCMAKE_BUILD_TYPE=Debug -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
-    - cmake --build build/ci --parallel 4
+    - cmake --build build/ci --parallel "$CMAKE_BUILD_PARALLEL_LEVEL"
     - cmake --build build/ci --target mcp-sdk-coverage-gate
   artifacts:
     when: always
@@ -209,9 +216,7 @@ coverage:linux:gcc:
 # instrumented. The Hetzner VMs run with vm.mmap_rnd_bits=32, under which
 # ThreadSanitizer cannot map its shadow memory (36 of 40 starts failed in a
 # probe on 2026-12-03), so that lane runs its tests with address-space
-# randomisation switched off. Three compile jobs instead of four: an
-# AddressSanitizer compile of the largest sources needs about 40 % more
-# memory than a plain one (1.17 GB against 0.85 GB for src/client/client.cpp).
+# randomisation switched off.
 # ---------------------------------------------------------------------------
 
 .linux-sanitize:
@@ -229,7 +234,7 @@ coverage:linux:gcc:
       -DCMAKE_TOOLCHAIN_FILE=build/dev/conan_generators/conan_toolchain.cmake
       -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
       -DMCP_SDK_SANITIZER="$SANITIZER"
-    - cmake --build build/ci --parallel 3
+    - cmake --build build/ci --parallel "$CMAKE_BUILD_PARALLEL_LEVEL"
     - >-
       $TEST_WRAPPER ctest --test-dir build/ci -C Release --output-on-failure --no-tests=error --parallel 2
       --output-junit "$CI_PROJECT_DIR/build/ci/junit-sanitize-$SANITIZER.xml"
@@ -286,7 +291,7 @@ interop:linux:python-reference:
       -DCMAKE_TOOLCHAIN_FILE=build/dev/conan_generators/conan_toolchain.cmake
       -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
       -DMCP_SDK_INTEGRATION_TESTS=ON
-    - cmake --build build/ci --parallel 4
+    - cmake --build build/ci --parallel "$CMAKE_BUILD_PARALLEL_LEVEL"
     # Sequential, like the GitHub job: the reference tests order themselves
     # behind the venv setup tests.
     - >-
@@ -338,7 +343,7 @@ interop:linux:typescript:
       -DCMAKE_TOOLCHAIN_FILE=build/dev/conan_generators/conan_toolchain.cmake
       -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
       -DMCP_SDK_TS_INTEROP_TESTS=ON
-    - cmake --build build/ci --parallel 4
+    - cmake --build build/ci --parallel "$CMAKE_BUILD_PARALLEL_LEVEL"
     - >-
       ctest --test-dir build/ci -C Release -L interop_ts --output-on-failure --no-tests=error
       --output-junit "$CI_PROJECT_DIR/build/ci/junit-interop-ts.xml"
@@ -372,7 +377,7 @@ conformance:linux:official:
       -DCMAKE_TOOLCHAIN_FILE=build/dev/conan_generators/conan_toolchain.cmake
       -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
       -DMCP_SDK_CONFORMANCE_TESTS=ON
-    - cmake --build build/ci --parallel 4
+    - cmake --build build/ci --parallel "$CMAKE_BUILD_PARALLEL_LEVEL"
     - >-
       ctest --test-dir build/ci -C Release -L conformance_gap --output-on-failure --no-tests=error
       --output-junit "$CI_PROJECT_DIR/build/ci/junit-conformance-gap.xml"
