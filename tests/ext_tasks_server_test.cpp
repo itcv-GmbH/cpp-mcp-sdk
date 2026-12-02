@@ -648,6 +648,37 @@ auto greetTool() -> mcp::server::ToolHandler
   };
 }
 
+/// Static-policy handler: asks for @p firstKey in its first multi round-trip
+/// round and for @p secondKey in its second, carrying the first answer in
+/// requestState, then greets both names.
+auto sameKeyTwiceTool(std::string firstKey, std::string secondKey) -> mcp::server::ToolHandler
+{
+  return [firstKey, secondKey](const ToolCallContext &call) -> CallToolResult
+  {
+    const auto askFor = [](const std::string &key, std::string state) -> CallToolResult
+    {
+      CallToolResult result;
+      mcp::mrtr::InputRequiredResult required;
+      required.inputRequests = mcp::mrtr::InputRequests {};
+      required.inputRequests->emplace(key, tsk_test::nameElicitation());
+      required.requestState = std::move(state);
+      result.inputRequired = std::move(required);
+      return result;
+    };
+
+    const std::string secondRound = "round-2:";
+    if (!call.inputResponses.has_value())
+    {
+      return askFor(firstKey, "round-1");
+    }
+    if (call.requestState == std::optional<std::string>("round-1"))
+    {
+      return askFor(secondKey, secondRound + call.inputResponses->at(firstKey)["content"]["name"].as<std::string>());
+    }
+    return CallToolResult::text(call.requestState.value().substr(secondRound.size()) + " " + call.inputResponses->at(secondKey)["content"]["name"].as<std::string>());
+  };
+}
+
 }  // namespace
 
 TEST_CASE("TSK-12: task work asks the client for input and receives the answer", "[ext][ext_tasks][TSK-P-120]")
@@ -723,6 +754,30 @@ TEST_CASE("TSK-13: every input round uses keys new to the task", "[ext][ext_task
   REQUIRE(surfaced.size() == 2);
   REQUIRE(surfaced[0].contains("first-name"));
   REQUIRE(surfaced[1].contains("last-name"));
+
+  // Keys the SDK issues itself: a static task tool whose handler asks for
+  // the same key in two multi round-trip rounds. Every round's keys must be
+  // new to the task (a reused key fails the task with -32602), and the
+  // handler still sees its own key.
+  const auto staticStore = std::make_shared<ObservedTaskStore>();
+  const auto staticServer = tsk_test::makeServer(staticStore);
+  tsk_test::registerTool(*staticServer, "same_key_twice", sameKeyTwiceTool("name", "name"), std::string("required"));
+  const std::string staticTaskId = taskIdOf(tsk_test::callTool(*staticServer, 2, "same_key_twice", JsonValue::object(), true, std::nullopt, tsk_test::elicitationCapabilities()));
+  REQUIRE(staticStore->waitForSurfaced(1));
+  const std::string firstKey = staticStore->surfacedInputRequests()[0].object_range().begin()->key();
+  JsonValue firstStaticAnswer = JsonValue::object();
+  firstStaticAnswer[firstKey] = tsk_test::acceptedName("Ada");
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(updateTask(*staticServer, staticTaskId, firstStaticAnswer)));
+
+  REQUIRE(staticStore->waitForSurfaced(2));
+  const std::string secondKey = staticStore->surfacedInputRequests()[1].object_range().begin()->key();
+  REQUIRE(firstKey == "name");
+  REQUIRE(secondKey != firstKey);
+  JsonValue secondStaticAnswer = JsonValue::object();
+  secondStaticAnswer[secondKey] = tsk_test::acceptedName("Lovelace");
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(updateTask(*staticServer, staticTaskId, secondStaticAnswer)));
+  REQUIRE(staticStore->awaitTerminal(staticTaskId).task.status == TaskStatus::kCompleted);
+  REQUIRE(firstText(getTask(*staticServer, staticTaskId)["result"]) == "Ada Lovelace");
 }
 
 TEST_CASE("TSK-13: reusing an input key in the same task is refused", "[ext][ext_tasks][TSK-N-130]")
@@ -1351,4 +1406,172 @@ TEST_CASE("TSK-27: execution is omitted for 2026-07-28 peers and kept for legacy
   legacyList.params = JsonValue::object();
   const JsonValue legacy = tsk_test::successResult(server->handleRequest({}, legacyList).get());
   REQUIRE(legacy["tools"][0]["execution"]["taskSupport"].as<std::string>() == "optional");
+}
+
+// ---------------------------------------------------------------------------
+// Review fixes
+// ---------------------------------------------------------------------------
+
+TEST_CASE("TSK-13: a handler key containing ':' never collides with an SDK round prefix", "[ext][ext_tasks][TSK-N-132]")
+{
+  const auto store = std::make_shared<ObservedTaskStore>();
+  const auto server = tsk_test::makeServer(store);
+  // Round one asks for "1:name"; round two for "name", which the SDK would
+  // naively prefix to "1:name" again.
+  tsk_test::registerTool(*server, "colon_keys", sameKeyTwiceTool("1:name", "name"), std::string("required"));
+  const std::string taskId = taskIdOf(tsk_test::callTool(*server, 1, "colon_keys", JsonValue::object(), true, std::nullopt, tsk_test::elicitationCapabilities()));
+
+  REQUIRE(store->waitForSurfaced(1));
+  JsonValue first = JsonValue::object();
+  first["1:name"] = tsk_test::acceptedName("Ada");
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(updateTask(*server, taskId, first)));
+
+  REQUIRE(store->waitForSurfaced(2));
+  const std::string secondKey = store->surfacedInputRequests()[1].object_range().begin()->key();
+  REQUIRE(secondKey != "1:name");
+  JsonValue second = JsonValue::object();
+  second[secondKey] = tsk_test::acceptedName("Lovelace");
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(updateTask(*server, taskId, second)));
+
+  const mcp::util::TaskTerminalResult terminal = store->awaitTerminal(taskId);
+  REQUIRE(terminal.task.status == TaskStatus::kCompleted);
+  REQUIRE_FALSE(terminal.errorPayload.has_value());
+  REQUIRE(firstText(getTask(*server, taskId)["result"]) == "Ada Lovelace");
+}
+
+TEST_CASE("TSK-06: a static task tool refuses invalid arguments before any task exists", "[ext][ext_tasks][TSK-N-061]")
+{
+  const auto store = std::make_shared<ObservedTaskStore>();
+  const auto server = tsk_test::makeServer(store);
+  const auto runs = std::make_shared<std::atomic<int>>(0);
+  mcp::server::ToolDefinition definition;
+  definition.name = "typed_job";
+  definition.inputSchema = JsonValue::parse(R"({"type":"object","properties":{"count":{"type":"integer"}},"required":["count"]})");
+  definition.execution = JsonValue::parse(R"({"taskSupport":"required"})");
+  server->registerTool(definition,
+                       [runs](const ToolCallContext &) -> CallToolResult
+                       {
+                         ++*runs;
+                         return CallToolResult::text("counted");
+                       });
+
+  const JsonValue refused = tsk_test::successResult(tsk_test::callTool(*server, 1, "typed_job", JsonValue::parse(R"({"count":"many"})")));
+  REQUIRE(refused["isError"].as<bool>());
+  REQUIRE(firstText(refused).find("Tool input validation failed for 'typed_job'") != std::string::npos);
+  REQUIRE_FALSE(refused.contains("taskId"));
+  REQUIRE(store->createdTaskIds().empty());
+  REQUIRE(runs->load() == 0);
+
+  // Control: valid arguments become a task.
+  const std::string taskId = taskIdOf(tsk_test::callTool(*server, 2, "typed_job", JsonValue::parse(R"({"count":3})")));
+  REQUIRE(store->awaitTerminal(taskId).task.status == TaskStatus::kCompleted);
+  REQUIRE(runs->load() == 1);
+}
+
+TEST_CASE("F1-08: tasks treat a non-object or unknown-revision declaration as absent", "[ext][ext_framework][F1-N-082]")
+{
+  const auto store = std::make_shared<ObservedTaskStore>();
+  const auto server = tsk_test::makeServer(store);
+  const auto gate = std::make_shared<tsk_test::Gate>();
+  tsk_test::registerTool(*server, "slow", gatedTaskTool(gate));
+  tsk_test::registerTool(*server, "task_only", [](const ToolCallContext &) -> CallToolResult { return CallToolResult::text("done"); }, std::string("required"));
+  const std::string taskId = taskIdOf(tsk_test::callTool(*server, 1, "slow"));
+
+  std::int64_t id = 10;
+  for (const JsonValue &declaration : {JsonValue(true), JsonValue::parse(R"({"revision":"9"})")})
+  {
+    JsonValue capabilities = JsonValue::object();
+    capabilities["extensions"] = JsonValue::object();
+    capabilities["extensions"][std::string(mcp::util::kTasksExtensionId)] = declaration;
+
+    REQUIRE(tsk_test::errorOf(tsk_test::callTool(*server, ++id, "task_only", JsonValue::object(), false, std::nullopt, capabilities)).code == kMissingCapability);
+
+    JsonValue getParams = JsonValue::object();
+    getParams["taskId"] = taskId;
+    REQUIRE(tsk_test::errorOf(server->handleRequest({}, tsk_test::modernRequest(++id, "tasks/get", getParams, false, capabilities)).get()).code == kMissingCapability);
+
+    JsonValue listenParams = JsonValue::object();
+    listenParams["notifications"] = JsonValue::object();
+    listenParams["notifications"]["taskIds"] = JsonValue::array();
+    listenParams["notifications"]["taskIds"].push_back(taskId);
+    std::vector<mcp::jsonrpc::Message> ack;
+    const std::optional<mcp::jsonrpc::Response> refused = server->openSubscriptionStream({},
+                                                                                         tsk_test::modernRequest(++id, "subscriptions/listen", listenParams, false, capabilities),
+                                                                                         std::make_shared<RecordingSink>(),
+                                                                                         ack,
+                                                                                         [](const std::optional<mcp::jsonrpc::Response> &) -> void {});
+    REQUIRE(refused.has_value());
+    REQUIRE(tsk_test::errorOf(*refused).code == kMissingCapability);
+    REQUIRE(ack.empty());
+  }
+
+  REQUIRE(store->createdTaskIds().size() == 1);
+  REQUIRE(server->subscriptionRegistry()->activeCount() == 0);
+  gate->open();
+  REQUIRE(store->awaitTerminal(taskId).task.status == TaskStatus::kCompleted);
+}
+
+TEST_CASE("TSK-18: a tasks/update that applies nothing notifies no subscriber", "[ext][ext_tasks][TSK-N-183]")
+{
+  const auto store = std::make_shared<ObservedTaskStore>();
+  const auto server = tsk_test::makeServer(store);
+  tsk_test::registerTool(*server, "greet", greetTool());
+  const std::string taskId = taskIdOf(tsk_test::callTool(*server, 1, "greet", JsonValue::object(), true, std::string("alice"), tsk_test::elicitationCapabilities()));
+  REQUIRE(store->waitForStatus(taskId, TaskStatus::kInputRequired));
+  const auto sink = std::make_shared<RecordingSink>();
+  REQUIRE_FALSE(openTaskSubscription(*server, 60, {taskId}, std::string("alice"), sink).first.has_value());
+
+  // Keys that are not outstanding change nothing, so nothing is pushed (the
+  // fan-out of an update runs before its acknowledgment returns).
+  JsonValue ghost = JsonValue::object();
+  ghost["ghost"] = tsk_test::acceptedName("Nobody");
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(updateTask(*server, taskId, ghost, std::string("alice"))));
+  REQUIRE(sink->taskStatuses().empty());
+
+  // Control: an answer that applies is pushed, through to completion.
+  JsonValue answer = JsonValue::object();
+  answer["name"] = tsk_test::acceptedName("Luca");
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(updateTask(*server, taskId, answer, std::string("alice"))));
+  REQUIRE(sink->waitForTaskStatus("completed"));
+
+  // A finished task: a repeated update applies nothing and pushes nothing.
+  const std::size_t before = sink->taskStatuses().size();
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(updateTask(*server, taskId, answer, std::string("alice"))));
+  REQUIRE(sink->taskStatuses().size() == before);
+}
+
+TEST_CASE("TSK-15: tasks/update ignores keys that are not outstanding whatever their value", "[ext][ext_tasks][TSK-P-152]")
+{
+  const auto store = std::make_shared<ObservedTaskStore>();
+  const auto server = tsk_test::makeServer(store);
+  tsk_test::registerTool(*server, "greet", greetTool());
+  const std::string taskId = taskIdOf(tsk_test::callTool(*server, 1, "greet", JsonValue::object(), true, std::nullopt, tsk_test::elicitationCapabilities()));
+  REQUIRE(store->waitForStatus(taskId, TaskStatus::kInputRequired));
+
+  JsonValue mixed = JsonValue::object();
+  mixed["unknown-key"] = JsonValue::parse(R"({"ignored":true})");
+  mixed["name"] = tsk_test::acceptedName("Luca");
+  const JsonValue ack = tsk_test::successResult(updateTask(*server, taskId, mixed));
+  REQUIRE(ack["resultType"].as<std::string>() == "complete");
+  REQUIRE(store->awaitTerminal(taskId).task.status == TaskStatus::kCompleted);
+  REQUIRE(firstText(getTask(*server, taskId)["result"]) == "Hello, Luca!");
+}
+
+TEST_CASE("TSK-15: an outstanding key answered with something that is not an InputResponse is refused and applies nothing", "[ext][ext_tasks][TSK-N-152]")
+{
+  const auto store = std::make_shared<ObservedTaskStore>();
+  const auto server = tsk_test::makeServer(store);
+  tsk_test::registerTool(*server, "greet", greetTool());
+  const std::string taskId = taskIdOf(tsk_test::callTool(*server, 1, "greet", JsonValue::object(), true, std::nullopt, tsk_test::elicitationCapabilities()));
+  REQUIRE(store->waitForStatus(taskId, TaskStatus::kInputRequired));
+
+  JsonValue malformed = JsonValue::object();
+  malformed["name"] = JsonValue::parse(R"({"ignored":true})");
+  REQUIRE(tsk_test::errorOf(updateTask(*server, taskId, malformed)).code == kInvalidParams);
+  const JsonValue unchanged = getTask(*server, taskId);
+  REQUIRE(unchanged["status"].as<std::string>() == "input_required");
+  REQUIRE(unchanged["inputRequests"].contains("name"));
+
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(tsk_test::taskRequest(*server, 3, "tasks/cancel", taskId)));
+  REQUIRE(store->awaitTerminal(taskId).task.status == TaskStatus::kCancelled);
 }

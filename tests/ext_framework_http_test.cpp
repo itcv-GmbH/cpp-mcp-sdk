@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -206,6 +207,109 @@ TEST_CASE("F1-04: a disabled extension's method answers -32601 rather than a hea
   REQUIRE(response.statusCode == 404);
   REQUIRE(jsonRpcErrorCode(response) == static_cast<std::int32_t>(mcp::JsonRpcErrorCode::kMethodNotFound));
   REQUIRE(calls->load() == 0);
+  runner.stop();
+}
+
+TEST_CASE("F1-04: an extension request without the mapped member needs no Mcp-Name and reaches its handler", "[ext][ext_framework][F1-P-042]")
+{
+  const auto calls = std::make_shared<std::atomic<int>>(0);
+  mcp::server::StreamableHttpServerRunner runner(widgetServerFactory(/*enableExtension=*/true, calls), runnerOptions());
+  runner.start();
+  const mcp_http::HttpClientRuntime client = httpClient(runner.localPort());
+
+  // streamable-http.md: a header whose body value is absent is not expected
+  // (the SDK client omits it); the handler judges the params.
+  const mcp_http::ServerResponse absent = client.execute(makePost(modernBody(1, kExtensionMethod, JsonValue::object()), kExtensionMethod, std::nullopt));
+  REQUIRE(absent.statusCode == 200);
+  REQUIRE_FALSE(jsonRpcErrorCode(absent).has_value());
+  REQUIRE(calls->load() == 1);
+
+  JsonValue nonString = JsonValue::object();
+  nonString["widgetId"] = 7;
+  const mcp_http::ServerResponse numeric = client.execute(makePost(modernBody(2, kExtensionMethod, nonString), kExtensionMethod, std::nullopt));
+  REQUIRE(numeric.statusCode == 200);
+  REQUIRE(calls->load() == 2);
+
+  // A header that is sent must still match the (absent) body value.
+  const mcp_http::ServerResponse stray = client.execute(makePost(modernBody(3, kExtensionMethod, JsonValue::object()), kExtensionMethod, std::string("w-1")));
+  REQUIRE(stray.statusCode == 400);
+  REQUIRE(jsonRpcErrorCode(stray) == static_cast<std::int32_t>(mcp::JsonRpcErrorCode::kHeaderMismatch));
+  REQUIRE(calls->load() == 2);
+
+  runner.stop();
+}
+
+// ---------------------------------------------------------------------------
+// Start validators on the Streamable HTTP runner (APP-04 seam)
+// ---------------------------------------------------------------------------
+
+namespace
+{
+
+/// Reasons the runner reported; shared with the reporter.
+struct ReportedErrors
+{
+  std::mutex mutex;
+  std::vector<std::string> messages;
+};
+
+auto validatedServerFactory(bool refuse, const std::shared_ptr<std::atomic<int>> &built) -> mcp::server::ServerFactory
+{
+  return [refuse, built]() -> std::shared_ptr<mcp::server::Server>
+  {
+    ++*built;
+    auto server = mcp::server::Server::create(mcp::server::ServerConfiguration {});
+    server->setStartValidator("ui-links",
+                              [refuse](const mcp::server::Server &) -> void
+                              {
+                                if (refuse)
+                                {
+                                  throw std::runtime_error("tool 'show' links ui://missing, which no resource serves");
+                                }
+                              });
+    return server;
+  };
+}
+
+}  // namespace
+
+TEST_CASE("Runner start: a refusing start validator stops the start and its reason reaches the error reporter", "[ext][ext_framework][F1-N-100]")
+{
+  const auto built = std::make_shared<std::atomic<int>>(0);
+  const auto reported = std::make_shared<ReportedErrors>();
+  mcp::server::StreamableHttpServerRunnerOptions options = runnerOptions();
+  options.transportOptions.http.errorReporter = [reported](const mcp::sdk::ErrorEvent &event) -> void
+  {
+    const std::scoped_lock lock(reported->mutex);
+    reported->messages.emplace_back(event.message());
+  };
+
+  mcp::server::StreamableHttpServerRunner runner(validatedServerFactory(/*refuse=*/true, built), std::move(options));
+  REQUIRE_THROWS_AS(runner.start(), std::runtime_error);
+  REQUIRE_FALSE(runner.isRunning());
+  REQUIRE(runner.localPort() == 0);
+  REQUIRE(built->load() == 1);
+
+  const std::scoped_lock lock(reported->mutex);
+  REQUIRE(reported->messages.size() == 1);
+  REQUIRE(reported->messages.front().find("ui://missing") != std::string::npos);
+}
+
+TEST_CASE("Runner start: a server whose validators pass is started once and serves the first request", "[ext][ext_framework][F1-P-100]")
+{
+  const auto built = std::make_shared<std::atomic<int>>(0);
+  mcp::server::StreamableHttpServerRunner runner(validatedServerFactory(/*refuse=*/false, built), runnerOptions());
+  runner.start();
+  REQUIRE(runner.isRunning());
+  REQUIRE(built->load() == 1);
+
+  const mcp_http::HttpClientRuntime client = httpClient(runner.localPort());
+  const mcp_http::ServerResponse discover = client.execute(makePost(modernBody(1, "server/discover", JsonValue::object()), "server/discover", std::nullopt));
+  REQUIRE(discover.statusCode == 200);
+  REQUIRE_FALSE(jsonRpcErrorCode(discover).has_value());
+  // The validated server is the one that serves: no second factory call.
+  REQUIRE(built->load() == 1);
+
   runner.stop();
 }
 

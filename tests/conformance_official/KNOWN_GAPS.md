@@ -94,34 +94,13 @@ checks are in the same JSON result.
 
 ## Tasks extension
 
-Measured on 2026-12-02 at commit `e7b7551` plus this lane's changes, against
-`cpp_conformance_tasks_server_fixture.cpp`, one fresh fixture per scenario. Eight
-of the nine scenarios the harness runs pass and gate the lane
-(`conformance_official`); `tasks-status-notifications` is not registered (it
-only returns a SKIPPED check at this pin). One fails:
+Measured on 2026-12-02 against `cpp_conformance_tasks_server_fixture.cpp`, one
+fresh fixture per scenario. All nine scenarios the harness runs pass and gate the
+lane (`conformance_official`). `tasks-status-notifications` is not registered: it
+only returns a SKIPPED check at this pin.
 
-### tasks-dispatch-and-envelope
-
-7 of 9 checks pass (8 scenario checks plus `wire-schema-valid`), among them the
-removed `tasks/result` and `tasks/list` (`-32601`), the legacy `task` param,
-strong consistency and `-32602` for an unknown task. Two checks fail, both on one
-request:
-
-| Check | Observed | Required |
-|---|---|---|
-| `tasks-result-type-complete-on-non-task-responses` | The fixture's `confirm_delete` task is `input_required` (key `confirm`). The suite sends `tasks/update` with `inputResponses: {"unknown-key": {"ignored": true}}`, correct `Mcp-Name` and `_meta`. The server answers HTTP 400, `{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid JSON-RPC message: MCP schema validation failed: [... #/$defs/UpdateTaskRequest/allOf]"}}`. | The `{"resultType":"complete"}` ack. tasks.md "Task Update Requests", Response: a server SHOULD ignore `inputResponses` mapped to a key that is not outstanding, "including keys that were never issued". |
-| `wire-schema-valid` | The same error response carries `id: null` although the request has a readable id. | `JSONRPCErrorResponse.id` is the request id (string or integer). |
-
-Cause: `jsonrpc::parseMessage` validates every task message against the vendored
-ext-tasks schema (row TSK-26). There `UpdateTaskRequest.params.inputResponses`
-maps each key to an `InputResponse` (`CreateMessageResult`, `ListRootsResult` or
-`ElicitResult`), so a value such as `{"ignored": true}` under a key that is not
-outstanding makes the whole request invalid before `TaskReceiver::handleTasksUpdateRequest`
-(`src/util/tasks.cpp`), which would ignore the key, ever sees it. The mapping is
-`extensionMethodDefinitionName` in `src/schema/validator.cpp` (line 867); the
-HTTP transport turns the parse failure into the `id: null` error in
-`src/transport/http/server.cpp` (line 1803, `makeJsonRpcErrorBody` without the
-request id; the same path as `sep-2575-http-server-error-jsonrpc-id` above). The
-pinned schema and the spec's SHOULD disagree on such a request; the fix (validate
-only outstanding keys, or validate the envelope and leave the values to the
-handler) changes the TSK-26 validation contract, so it is not made here.
+`tasks-dispatch-and-envelope` failed two checks when the lane was first wired: a
+`tasks/update` whose `inputResponses` held a never-issued key with an arbitrary
+value was rejected at parse time, and the error carried `id: null`. Both were
+fixed in the SDK: only the values of outstanding keys are validated, and a
+2026-07-28 request that fails schema validation is answered with its own id.

@@ -8,6 +8,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -19,6 +20,7 @@
 #include "mcp/server/server.hpp"
 
 #include "mcp/detail/thread_boundary.hpp"
+#include "mcp/ext/client_extensions.hpp"
 #include "mcp/ext/extension_descriptor.hpp"
 #include "mcp/ext/extension_registry.hpp"
 #include "mcp/jsonrpc/error_factories.hpp"
@@ -307,7 +309,7 @@ auto Server::session() const noexcept -> const std::shared_ptr<lifecycle::Sessio
   return session_;
 }
 
-auto Server::start() -> void
+auto Server::validateStart() const -> void
 {
   std::vector<StartValidator> validators;
   {
@@ -323,7 +325,11 @@ auto Server::start() -> void
   {
     validator(*this);
   }
+}
 
+auto Server::start() -> void
+{
+  validateStart();
   session_->setRole(lifecycle::session::SessionRole::kServer);
   session_->start();
 }
@@ -549,7 +555,7 @@ auto Server::handleNotification(const jsonrpc::RequestContext &context, const js
   // ignored (cancel returns false), so legacy peers are unaffected.
   if (notification.method == kCancelledNotificationMethod)
   {
-    handleSubscriptionCancelled(notification);
+    handleSubscriptionCancelled(context, notification);
     return;
   }
 
@@ -575,7 +581,11 @@ auto Server::handleNotification(const jsonrpc::RequestContext &context, const js
       return;
     }
 
-    applyExtensionContext(modernContext, notification.params, meta.clientCapabilities);
+    // 2026-07-28: extension support comes from this notification's `_meta`
+    // only; one without clientCapabilities declares none, whatever a legacy
+    // `initialize` on this server negotiated.
+    const std::optional<jsonrpc::JsonValue> notificationCapabilities = meta.clientCapabilities.value_or(jsonrpc::JsonValue::object());
+    applyExtensionContext(modernContext, notification.params, notificationCapabilities);
     router_.dispatchNotification(modernContext, notification);
     return;
   }
@@ -598,6 +608,16 @@ auto Server::handleResponse(const jsonrpc::RequestContext &context, const jsonrp
 
 auto Server::sendRequest(const jsonrpc::RequestContext &context, jsonrpc::Request request, jsonrpc::OutboundRequestOptions options) -> std::future<jsonrpc::Response>
 {
+  // 2026-07-28: a server never sends JSON-RPC requests (stdio.md "The server
+  // MUST NOT write JSON-RPC requests to stdout"; streamable-http.md "MUST
+  // NOT send independent JSON-RPC requests on this stream"). Sampling,
+  // elicitation and roots travel as InputRequiredResult input requests.
+  if (isModernRequestContext(context))
+  {
+    return detail::makeReadyResponseFuture(jsonrpc::makeErrorResponse(
+      jsonrpc::makeInvalidRequestError(std::nullopt, "Servers do not send requests to 2026-07-28 clients; return InputRequiredResult input requests instead"), request.id));
+  }
+
   const jsonrpc::JsonValue lifecycleParams = request.params.has_value() ? *request.params : jsonrpc::JsonValue::object();
   lifecycle::session::RequestOptions requestOptions;
   requestOptions.timeout = options.timeout;
@@ -766,13 +786,20 @@ auto Server::validateRequestHeaders(const jsonrpc::RequestContext &context, cons
     return std::nullopt;
   }
 
-  std::string bodyValue;
-  if (request.params.has_value() && request.params->is_object() && request.params->contains(*paramsField) && (*request.params)[*paramsField].is_string())
+  // The header mirrors a string member of params. Like an absent
+  // `Mcp-Param-*` value (streamable-http.md "Parameter not in arguments:
+  // Server MUST NOT expect the header"), a request without that member is
+  // not required to carry it: the handler answers the malformed params.
+  // A header that is sent must still match.
+  const bool bodyHasValue = request.params.has_value() && request.params->is_object() && request.params->contains(*paramsField) && (*request.params)[*paramsField].is_string();
+  const transport::http::HeaderList headers = toHeaderList(context);
+  if (!bodyHasValue && !transport::http::getHeader(headers, transport::http::kHeaderMcpName).has_value())
   {
-    bodyValue = (*request.params)[*paramsField].as<std::string>();
+    return std::nullopt;
   }
 
-  return transport::http::validateMcpNameHeader(toHeaderList(context), request.method, bodyValue);
+  const std::string bodyValue = bodyHasValue ? (*request.params)[*paramsField].as<std::string>() : std::string();
+  return transport::http::validateMcpNameHeader(headers, request.method, bodyValue);
 }
 
 auto Server::extensionRegistry() noexcept -> ext::ExtensionRegistry &
@@ -946,6 +973,7 @@ auto Server::registerResource(ResourceDefinition definition, ResourceReadHandler
 auto Server::unregisterResource(std::string_view uri) -> bool
 {
   bool removed = false;
+  bool listed = false;
 
   {
     const std::scoped_lock lock(resourcesMutex_);
@@ -954,6 +982,7 @@ auto Server::unregisterResource(std::string_view uri) -> bool
 
     if (resourceIter != resources_.end())
     {
+      listed = resourceIter->definition.listed;
       resources_.erase(resourceIter);
 
       resourceSubscriptions_.erase(
@@ -963,7 +992,9 @@ auto Server::unregisterResource(std::string_view uri) -> bool
     }
   }
 
-  if (removed)
+  // An unlisted resource never appeared in resources/list, so removing it
+  // does not change the list (registerResource is silent for it too).
+  if (listed)
   {
     static_cast<void>(notifyResourcesListChanged());
   }
@@ -1262,8 +1293,11 @@ auto Server::openSubscriptionStream(const jsonrpc::RequestContext &context,
   }
 
   // Task notifications require the client to declare the
-  // io.modelcontextprotocol/tasks extension capability on this request.
-  if (!requested->taskIds.empty() && !util::hasTaskExtensionDeclaration(request))
+  // io.modelcontextprotocol/tasks extension capability on this request,
+  // read through the framework (valid object settings, known revision).
+  jsonrpc::RequestContext listenContext = context;
+  applyExtensionContext(listenContext, request.params, meta.clientCapabilities);
+  if (!requested->taskIds.empty() && !ext::clientDeclaresExtension(listenContext, mcp::sdk::kExtensionTasksId))
   {
     return jsonrpc::makeErrorResponse(util::makeMissingTaskExtensionCapabilityError(), request.id);
   }
@@ -1291,10 +1325,15 @@ auto Server::openSubscriptionStream(const jsonrpc::RequestContext &context,
     }
   }
 
-  return subscriptionRegistry_->open(request.id, *requested, supported, std::move(sink), ackOut, std::move(completion), std::move(agreedTaskIds));
+  // Keyed by the request's stream and owned by its caller: on a shared
+  // stateless server another caller may use the same request id at once.
+  SubscriptionScope scope;
+  scope.stream = context.streamId.value_or(std::string());
+  scope.owner = util::authContextForRequest(context);
+  return subscriptionRegistry_->open(request.id, *requested, supported, std::move(sink), ackOut, std::move(completion), std::move(agreedTaskIds), std::move(scope));
 }
 
-auto Server::handleSubscriptionCancelled(const jsonrpc::Notification &notification) -> void
+auto Server::handleSubscriptionCancelled(const jsonrpc::RequestContext &context, const jsonrpc::Notification &notification) -> void
 {
   if (!notification.params.has_value() || !notification.params->is_object() || !notification.params->contains("requestId"))
   {
@@ -1316,9 +1355,10 @@ auto Server::handleSubscriptionCancelled(const jsonrpc::Notification &notificati
     return;
   }
 
+  // Only the caller that opened a subscription may cancel it.
   if (subscriptionRegistry_)
   {
-    static_cast<void>(subscriptionRegistry_->cancel(*requestId));
+    static_cast<void>(subscriptionRegistry_->cancelOwned(*requestId, util::authContextForRequest(context)));
   }
 }
 
@@ -1640,12 +1680,14 @@ auto Server::handleToolsListRequest(const jsonrpc::RequestContext &context, cons
 
 /// Runs a tool handler as task work (static `execution.taskSupport` policy).
 /// Multi round-trip input the handler asks for is bridged into the task's
-/// `inputRequests`; keys of later rounds are prefixed with the round number
-/// because a key is never reused within a task.
+/// `inputRequests`. A key is never reused within a task, so keys of later
+/// rounds get a `<round>:` prefix, lengthened by `:` until no prefixed key
+/// equals one issued before (a handler key may itself contain `:`).
 static auto runToolHandlerInTask(const ToolHandler &handler, ToolTaskContext &task) -> CallToolResult
 {
   std::optional<mrtr::InputResponses> inputResponses;
   std::optional<mrtr::RequestState> requestState;
+  std::set<std::string> issuedKeys;
   for (std::size_t round = 0; round < mrtr::kMrtrMaxRoundTrips; ++round)
   {
     ToolCallContext callContext;
@@ -1676,10 +1718,17 @@ static auto runToolHandlerInTask(const ToolHandler &handler, ToolTaskContext &ta
       continue;
     }
 
-    const std::string keyPrefix = round == 0 ? std::string() : std::to_string(round) + ":";
+    std::string keyPrefix = round == 0 ? std::string() : std::to_string(round) + ":";
+    const mrtr::InputRequests &roundRequests = *result.inputRequired->inputRequests;
+    while (std::any_of(roundRequests.begin(), roundRequests.end(), [&issuedKeys, &keyPrefix](const auto &entry) -> bool { return issuedKeys.count(keyPrefix + entry.first) > 0; }))
+    {
+      keyPrefix += ':';
+    }
+
     mrtr::InputRequests taskRequests;
     for (auto &[key, value] : *result.inputRequired->inputRequests)
     {
+      issuedKeys.insert(keyPrefix + key);
       taskRequests.emplace(keyPrefix + key, std::move(value));
     }
 
@@ -1692,7 +1741,10 @@ static auto runToolHandlerInTask(const ToolHandler &handler, ToolTaskContext &ta
     inputResponses.emplace();
     for (auto &[key, value] : *answered)
     {
-      inputResponses->emplace(key.substr(keyPrefix.size()), std::move(value));
+      if (key.compare(0, keyPrefix.size(), keyPrefix) == 0)
+      {
+        inputResponses->emplace(key.substr(keyPrefix.size()), std::move(value));
+      }
     }
   }
 
@@ -1777,7 +1829,7 @@ auto Server::handleToolsCallRequest(const jsonrpc::RequestContext &context, cons
   if (context.protocolVersion == mcp::sdk::kProtocolVersion20260728)
   {
     const bool tasksEnabled = isExtensionEnabled(mcp::sdk::kExtensionTasksId);
-    const bool clientDeclaredExtension = util::hasTaskExtensionDeclaration(request);
+    const bool clientDeclaredExtension = ext::clientDeclaresExtension(context, mcp::sdk::kExtensionTasksId);
     const bool taskCreationAllowed = tasksEnabled && clientDeclaredExtension;
     const detail::ToolTaskSupport taskPolicy = tasksEnabled ? detail::parseToolTaskSupport(*definition) : detail::ToolTaskSupport::kForbidden;
     if (taskPolicy == detail::ToolTaskSupport::kRequired && !clientDeclaredExtension)
@@ -1791,6 +1843,13 @@ auto Server::handleToolsCallRequest(const jsonrpc::RequestContext &context, cons
     const bool retry = retryInputResponses.has_value() || retryRequestState.has_value();
     if (taskCreationAllowed && !retry && (taskPolicy == detail::ToolTaskSupport::kRequired || taskPolicy == detail::ToolTaskSupport::kOptional))
     {
+      // Arguments are validated before the task exists, exactly as on the
+      // synchronous path (tools.md "Validate all tool inputs").
+      if (std::optional<jsonrpc::Response> invalidArguments = detail::validateToolArguments(context, request.id, toolName, *definition, arguments); invalidArguments.has_value())
+      {
+        return std::move(*invalidArguments);
+      }
+
       ToolTaskLaunch launch;
       launch.work = [handler](ToolTaskContext &task) -> CallToolResult { return runToolHandlerInTask(handler, task); };
       launch.options.ttlMs = configuration_.defaultTaskTtl;

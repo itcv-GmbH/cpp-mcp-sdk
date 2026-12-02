@@ -1,7 +1,10 @@
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <iterator>
+#include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -14,6 +17,7 @@
 #include "mcp/jsonrpc/notification.hpp"
 #include "mcp/jsonrpc/response.hpp"
 #include "mcp/jsonrpc/response_factories.hpp"
+#include "mcp/server/request_id_hash.hpp"
 #include "mcp/server/subscription_registry.hpp"
 #include "mcp/util/task_status.hpp"
 
@@ -207,13 +211,19 @@ auto SubscriptionRegistry::requestIdToJson(const jsonrpc::RequestId &requestId) 
   return {std::get<std::string>(requestId)};
 }
 
+auto SubscriptionRegistry::matches(const Key &key, const jsonrpc::RequestId &requestId, std::optional<std::string_view> stream) -> bool
+{
+  return key.second == requestId && (!stream.has_value() || key.first == *stream);
+}
+
 auto SubscriptionRegistry::open(const jsonrpc::RequestId &requestId,
                                 const SubscriptionFilter &requested,
                                 const SubscriptionFilter &supported,
                                 std::shared_ptr<SubscriptionSink> sink,
                                 std::vector<jsonrpc::Message> &ackOut,
                                 Completion completion,
-                                std::optional<std::vector<std::string>> agreedTaskIds) -> std::optional<jsonrpc::Response>
+                                std::optional<std::vector<std::string>> agreedTaskIds,
+                                SubscriptionScope scope) -> std::optional<jsonrpc::Response>
 {
   if (isSubscriptionFilterEmpty(requested))
   {
@@ -232,13 +242,14 @@ auto SubscriptionRegistry::open(const jsonrpc::RequestId &requestId,
   }
   entry.sink = std::move(sink);
   entry.completion = std::move(completion);
-  entry.requestId = requestId;
+  entry.scope = std::move(scope);
   entry.active = false;
   entry.closed = false;
 
   {
     const std::scoped_lock lock(mutex_);
-    if (subscriptions_.find(requestId) != subscriptions_.end())
+    Key key {entry.scope.stream, requestId};
+    if (subscriptions_.find(key) != subscriptions_.end())
     {
       return jsonrpc::makeErrorResponse(jsonrpc::makeInvalidParamsError(std::nullopt, "Duplicate subscription request id"), requestId);
     }
@@ -253,29 +264,33 @@ auto SubscriptionRegistry::open(const jsonrpc::RequestId &requestId,
     ack.params = std::move(ackParams);
     ackOut.emplace_back(std::move(ack));
 
-    subscriptions_.emplace(requestId, std::move(entry));
+    subscriptions_.emplace(std::move(key), std::move(entry));
   }
 
   return std::nullopt;
 }
 
-auto SubscriptionRegistry::activate(const jsonrpc::RequestId &requestId) -> bool
+auto SubscriptionRegistry::activate(const jsonrpc::RequestId &requestId, std::optional<std::string_view> stream) -> bool
 {
   const std::scoped_lock lock(mutex_);
-  const auto it = subscriptions_.find(requestId);
-  if (it == subscriptions_.end() || it->second.closed)
+  bool activated = false;
+  for (auto &[key, entry] : subscriptions_)
   {
-    return false;
+    if (matches(key, requestId, stream) && !entry.closed)
+    {
+      entry.active = true;
+      activated = true;
+    }
   }
-  it->second.active = true;
-  return true;
+  return activated;
 }
 
-auto SubscriptionRegistry::isActive(const jsonrpc::RequestId &requestId) const -> bool
+auto SubscriptionRegistry::isActive(const jsonrpc::RequestId &requestId, std::optional<std::string_view> stream) const -> bool
 {
   const std::scoped_lock lock(mutex_);
-  const auto it = subscriptions_.find(requestId);
-  return it != subscriptions_.end() && it->second.active && !it->second.closed;
+  return std::any_of(subscriptions_.begin(),
+                     subscriptions_.end(),
+                     [&requestId, stream](const auto &item) -> bool { return matches(item.first, requestId, stream) && item.second.active && !item.second.closed; });
 }
 
 auto SubscriptionRegistry::activeCount() const -> std::size_t
@@ -290,11 +305,11 @@ auto SubscriptionRegistry::collectDeliveries(const std::function<bool(const Entr
   {
     const std::scoped_lock lock(mutex_);
     jobs.reserve(subscriptions_.size());
-    for (const auto &[id, entry] : subscriptions_)
+    for (const auto &[key, entry] : subscriptions_)
     {
       if (entry.active && !entry.closed && predicate(entry))
       {
-        jobs.push_back(DeliveryJob {id, entry.honored, entry.sink});
+        jobs.push_back(DeliveryJob {key, entry.honored, entry.sink});
       }
     }
   }
@@ -306,7 +321,7 @@ auto SubscriptionRegistry::writeNotification(const DeliveryJob &job, std::string
   jsonrpc::Notification notification;
   notification.method = std::string(method);
   jsonrpc::JsonValue notificationParams = params.is_object() ? params : jsonrpc::JsonValue::object();
-  stampSubscriptionId(notificationParams, requestIdToJson(job.requestId));
+  stampSubscriptionId(notificationParams, requestIdToJson(job.key.second));
   notification.params = std::move(notificationParams);
 
   if (job.sink)
@@ -314,10 +329,11 @@ auto SubscriptionRegistry::writeNotification(const DeliveryJob &job, std::string
     const bool delivered = job.sink->write(jsonrpc::Message(std::move(notification)));
     if (!delivered)
     {
-      // The underlying stream is gone (client disconnect or transport
-      // termination). Treat it as cancellation so the subscription does not
-      // linger; no response is sent for a cancelled subscription.
-      static_cast<void>(cancel(job.requestId));
+      // The underlying stream is gone (client disconnect, transport
+      // termination, or a reader too slow for the stream's buffer). Treat it
+      // as cancellation so the subscription does not linger; no response is
+      // sent for a cancelled subscription.
+      static_cast<void>(cancel(job.key.second, std::string_view(job.key.first)));
     }
   }
 }
@@ -327,95 +343,122 @@ auto SubscriptionRegistry::writeListChangedNotification(const DeliveryJob &job, 
   writeNotification(job, method, jsonrpc::JsonValue::object());
 }
 
-auto SubscriptionRegistry::cancel(const jsonrpc::RequestId &requestId) -> bool
+auto SubscriptionRegistry::cancelMatching(const std::function<bool(const Key &, const Entry &)> &predicate) -> std::size_t
 {
-  Completion completion;
+  std::vector<Completion> completions;
   {
     const std::scoped_lock lock(mutex_);
-    const auto it = subscriptions_.find(requestId);
-    if (it == subscriptions_.end() || it->second.closed)
+    for (auto it = subscriptions_.begin(); it != subscriptions_.end();)
     {
-      return false;
+      if (it->second.closed || !predicate(it->first, it->second))
+      {
+        ++it;
+        continue;
+      }
+
+      it->second.closed = true;
+      completions.push_back(std::move(it->second.completion));
+      it = subscriptions_.erase(it);
     }
-    it->second.closed = true;
-    completion = std::move(it->second.completion);
-    subscriptions_.erase(it);
   }
 
-  if (completion)
+  for (const Completion &completion : completions)
   {
-    completion(std::nullopt);
+    if (completion)
+    {
+      completion(std::nullopt);
+    }
   }
-  return true;
+  return completions.size();
 }
 
-auto SubscriptionRegistry::close(const jsonrpc::RequestId &requestId) -> bool
+auto SubscriptionRegistry::cancel(const jsonrpc::RequestId &requestId, std::optional<std::string_view> stream) -> bool
 {
-  std::shared_ptr<SubscriptionSink> sink;
-  Completion completion;
-  jsonrpc::RequestId id;
+  return cancelMatching([&requestId, stream](const Key &key, const Entry &) -> bool { return matches(key, requestId, stream); }) > 0;
+}
 
+auto SubscriptionRegistry::cancelOwned(const jsonrpc::RequestId &requestId, const std::optional<std::string> &owner) -> std::size_t
+{
+  return cancelMatching(
+    [&requestId, &owner](const Key &key, const Entry &entry) -> bool
+    {
+      const bool perRequestStream = !entry.scope.stream.empty();
+      return key.second == requestId && entry.scope.owner == owner && (!perRequestStream || owner.has_value());
+    });
+}
+
+auto SubscriptionRegistry::close(const jsonrpc::RequestId &requestId, std::optional<std::string_view> stream) -> bool
+{
+  std::vector<std::pair<std::shared_ptr<SubscriptionSink>, Completion>> closing;
   {
     const std::scoped_lock lock(mutex_);
-    const auto it = subscriptions_.find(requestId);
-    if (it == subscriptions_.end() || it->second.closed)
+    for (auto it = subscriptions_.begin(); it != subscriptions_.end();)
     {
-      return false;
+      if (it->second.closed || !matches(it->first, requestId, stream))
+      {
+        ++it;
+        continue;
+      }
+
+      it->second.closed = true;
+      closing.emplace_back(it->second.sink, std::move(it->second.completion));
+      it = subscriptions_.erase(it);
     }
-    it->second.closed = true;
-    sink = it->second.sink;
-    id = it->second.requestId;
-    completion = std::move(it->second.completion);
-    subscriptions_.erase(it);
   }
 
-  // Server-initiated teardown: cancelled notification, then final response.
-  jsonrpc::Notification cancelled;
-  cancelled.method = std::string(kCancelledNotificationMethod);
-  jsonrpc::JsonValue cancelledParams = jsonrpc::JsonValue::object();
-  cancelledParams[kRequestIdParamKey] = requestIdToJson(id);
-  cancelled.params = std::move(cancelledParams);
-  if (sink)
+  for (const auto &closingEntry : closing)
   {
-    static_cast<void>(sink->write(jsonrpc::Message(std::move(cancelled))));
+    const std::shared_ptr<SubscriptionSink> &sink = closingEntry.first;
+    const Completion &completion = closingEntry.second;
+    // Server-initiated teardown: cancelled notification, then final response.
+    jsonrpc::Notification cancelled;
+    cancelled.method = std::string(kCancelledNotificationMethod);
+    jsonrpc::JsonValue cancelledParams = jsonrpc::JsonValue::object();
+    cancelledParams[kRequestIdParamKey] = requestIdToJson(requestId);
+    cancelled.params = std::move(cancelledParams);
+    if (sink)
+    {
+      static_cast<void>(sink->write(jsonrpc::Message(std::move(cancelled))));
+    }
+
+    jsonrpc::JsonValue result = jsonrpc::JsonValue::object();
+    result["resultType"] = std::string(kResultTypeComplete);
+    jsonrpc::JsonValue meta = jsonrpc::JsonValue::object();
+    meta[kSubscriptionIdMetaKey] = requestIdToJson(requestId);
+    result[kMetaParamKey] = std::move(meta);
+
+    const jsonrpc::Response finalResponse {jsonrpc::makeSuccessResponse(requestId, std::move(result))};
+    if (sink)
+    {
+      std::visit([&sink](const auto &response) -> void { static_cast<void>(sink->write(jsonrpc::Message {response})); }, finalResponse);
+    }
+
+    if (completion)
+    {
+      completion(finalResponse);
+    }
   }
 
-  jsonrpc::JsonValue result = jsonrpc::JsonValue::object();
-  result["resultType"] = std::string(kResultTypeComplete);
-  jsonrpc::JsonValue meta = jsonrpc::JsonValue::object();
-  meta[kSubscriptionIdMetaKey] = requestIdToJson(id);
-  result[kMetaParamKey] = std::move(meta);
-
-  const jsonrpc::Response finalResponse {jsonrpc::makeSuccessResponse(id, std::move(result))};
-  if (sink)
-  {
-    std::visit([&sink](const auto &response) -> void { static_cast<void>(sink->write(jsonrpc::Message {response})); }, finalResponse);
-  }
-
-  if (completion)
-  {
-    completion(finalResponse);
-  }
-  return true;
+  return !closing.empty();
 }
 
 auto SubscriptionRegistry::closeAll() -> std::size_t
 {
-  std::vector<jsonrpc::RequestId> ids;
+  std::vector<Key> keys;
   {
     const std::scoped_lock lock(mutex_);
-    ids.reserve(subscriptions_.size());
-    for (const auto &[id, entry] : subscriptions_)
+    keys.reserve(subscriptions_.size());
+    for (const auto &[key, entry] : subscriptions_)
     {
       static_cast<void>(entry);
-      ids.push_back(id);
+      keys.push_back(key);
     }
   }
 
   std::size_t closed = 0;
-  for (const auto &id : ids)
+  for (const auto &key : keys)
   {
-    if (close(id))
+    if (close(key.second, std::string_view(key.first)))
     {
       ++closed;
     }

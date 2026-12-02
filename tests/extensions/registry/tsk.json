@@ -680,6 +680,136 @@
       "lane": "L1",
       "test": "mcp_sdk_test_ext_tasks_server",
       "case": "TSK-27: execution is omitted for 2026-07-28 peers and kept for legacy peers"
+    },
+    {
+      "id": "TSK-N-061",
+      "polarity": "negative",
+      "rows": [
+        "TSK-06"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_server",
+      "case": "TSK-06: a static task tool refuses invalid arguments before any task exists"
+    },
+    {
+      "id": "TSK-N-132",
+      "polarity": "negative",
+      "rows": [
+        "TSK-13"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_server",
+      "case": "TSK-13: a handler key containing ':' never collides with an SDK round prefix"
+    },
+    {
+      "id": "TSK-P-152",
+      "polarity": "positive",
+      "rows": [
+        "TSK-15"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_server",
+      "case": "TSK-15: tasks/update ignores keys that are not outstanding whatever their value"
+    },
+    {
+      "id": "TSK-N-152",
+      "polarity": "negative",
+      "rows": [
+        "TSK-15"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_server",
+      "case": "TSK-15: an outstanding key answered with something that is not an InputResponse is refused and applies nothing"
+    },
+    {
+      "id": "TSK-P-153",
+      "polarity": "positive",
+      "rows": [
+        "TSK-15"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_wire",
+      "case": "TSK-15: a tasks/update naming a never-issued key with any value is acknowledged over Streamable HTTP"
+    },
+    {
+      "id": "TSK-P-182",
+      "polarity": "positive",
+      "rows": [
+        "TSK-18"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_live_stream",
+      "case": "A paused streamed response resumes when read and delivers every event"
+    },
+    {
+      "id": "TSK-N-182",
+      "polarity": "negative",
+      "rows": [
+        "TSK-18"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_live_stream",
+      "case": "A live stream whose reader falls behind is closed at the configured buffer limits"
+    },
+    {
+      "id": "TSK-N-183",
+      "polarity": "negative",
+      "rows": [
+        "TSK-18"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_server",
+      "case": "TSK-18: a tasks/update that applies nothing notifies no subscriber"
+    },
+    {
+      "id": "TSK-N-184",
+      "polarity": "negative",
+      "rows": [
+        "TSK-18"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_live_stream",
+      "case": "A live stream older than maxSseStreamDuration takes no more messages"
+    },
+    {
+      "id": "TSK-N-185",
+      "polarity": "negative",
+      "rows": [
+        "TSK-18"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_live_stream",
+      "case": "The HTTP runtime ends a live response at maxSseStreamDuration"
+    },
+    {
+      "id": "TSK-N-186",
+      "polarity": "negative",
+      "rows": [
+        "TSK-18"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_live_stream",
+      "case": "A streamed response holds at most about its configured buffer while its reader is idle"
+    },
+    {
+      "id": "TSK-N-241",
+      "polarity": "negative",
+      "rows": [
+        "TSK-24"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_client",
+      "case": "TSK-24: a huge pollIntervalMs is capped and never waits past the deadline"
+    },
+    {
+      "id": "TSK-N-262",
+      "polarity": "negative",
+      "rows": [
+        "TSK-26"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_wire",
+      "case": "2026-07-28: a request refused by schema validation is answered with its own id"
     }
   ]
 }

@@ -2,7 +2,9 @@
 
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <functional>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -23,19 +25,26 @@ namespace mcp::transport::http
 /// bytes are pending or after the stream ended invokes it once immediately,
 /// so a consumer that installs its callback after an empty read cannot miss a
 /// wakeup.
+///
+/// A channel built with limits never holds more than @p maxBufferedBytes
+/// unread bytes or @p maxBufferedWrites unread writes: a write that would
+/// exceed either closes the channel (as close() does) and returns false, so a
+/// reader that does not keep up costs bounded memory.
 class MCP_SDK_EXPORT SseStreamChannel final : public SseStreamSource
 {
 public:
+  /// Unbounded channel.
   SseStreamChannel() = default;
+  SseStreamChannel(std::size_t maxBufferedBytes, std::size_t maxBufferedWrites);
   ~SseStreamChannel() override = default;
-
   SseStreamChannel(const SseStreamChannel &) = delete;
   SseStreamChannel(SseStreamChannel &&) = delete;
   auto operator=(const SseStreamChannel &) -> SseStreamChannel & = delete;
   auto operator=(SseStreamChannel &&) -> SseStreamChannel & = delete;
 
   /// Producer side: appends encoded SSE bytes. Returns false (bytes dropped)
-  /// once the stream ended.
+  /// once the stream ended, or when the bytes would exceed the channel's
+  /// limits; the channel is closed then.
   auto write(std::string_view bytes) -> bool;
 
   /// Producer side: ends the stream. The consumer still reads what is
@@ -49,12 +58,19 @@ public:
   auto close() -> void override;
   [[nodiscard]] auto isClosed() const -> bool override;
 
+  /// Unread bytes currently held.
+  [[nodiscard]] auto bufferedBytes() const -> std::size_t;
+
 private:
   auto notifyLocked() -> void;
+  auto closeLocked() -> void;
 
   mutable std::mutex mutex_;
   std::condition_variable available_;
   std::string buffer_;
+  std::size_t maxBufferedBytes_ = std::numeric_limits<std::size_t>::max();
+  std::size_t maxBufferedWrites_ = std::numeric_limits<std::size_t>::max();
+  std::size_t bufferedWrites_ = 0;
   bool finished_ = false;
   bool closed_ = false;
   std::function<void()> callback_;

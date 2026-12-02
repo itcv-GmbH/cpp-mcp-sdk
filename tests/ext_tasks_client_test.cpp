@@ -179,11 +179,41 @@ public:
     return found;
   }
 
+  [[nodiscard]] auto taskIds() -> std::vector<std::string>
+  {
+    const std::scoped_lock lock(mutex_);
+    std::vector<std::string> ids;
+    for (const auto &task : tasks_)
+    {
+      ids.push_back(task.taskId);
+    }
+    return ids;
+  }
+
 private:
   std::mutex mutex_;
   std::condition_variable condition_;
   std::vector<mcp::util::Task> tasks_;
 };
+
+/// A further stateless SDK client of @p fixture's server (another caller),
+/// declaring the tasks extension and form elicitation.
+auto connectAnotherClient(const HttpFixture &fixture) -> std::shared_ptr<mcp::client::Client>
+{
+  auto client = mcp::client::Client::create();
+  mcp::lifecycle::session::ElicitationCapability elicitation;
+  elicitation.form = true;
+  mcp::client::ClientInitializeConfiguration configuration;
+  configuration.capabilities = mcp::lifecycle::session::ClientCapabilities(std::nullopt, std::nullopt, elicitation, std::nullopt, std::nullopt);
+  client->setInitializeConfiguration(std::move(configuration));
+  client->declareExtension(std::string(mcp::util::kTasksExtensionId));
+  client->setProtocolMode(mcp::client::ClientProtocolMode::kStateless);
+  mcp::transport::http::HttpClientOptions options;
+  options.endpointUrl = "http://127.0.0.1:" + std::to_string(fixture.runner->localPort()) + "/mcp";
+  client->connectHttp(options);
+  client->start();
+  return client;
+}
 
 auto firstText(const JsonValue &toolResult) -> std::string
 {
@@ -552,28 +582,46 @@ TEST_CASE("TSK-24: waitForTask gives up at its timeout, declined input sends not
   const auto gate = std::make_shared<tsk_test::Gate>();
   mcp::server::ToolTaskOptions options;
   options.pollIntervalMs = 250;
+  mcp::server::ToolTaskOptions unevenOptions;
+  unevenOptions.pollIntervalMs = 400;
   const HttpFixture fixture(
-    [gate, options](mcp::server::Server &server) -> void
+    [gate, options, unevenOptions](mcp::server::Server &server) -> void
     {
       tsk_test::registerTool(server, "slow_compute", gatedTool(gate, options));
+      tsk_test::registerTool(server, "uneven_compute", gatedTool(gate, unevenOptions));
       tsk_test::registerTool(server, "ask_name", askingTool({"name"}));
     },
     true);
 
-  // Timeout on a fake clock: no poll after the deadline.
+  // Timeout on a fake clock: polls at 0, 250, 500, 750 and the deadline.
   mcp::client::TaskHandle slow = fixture.client->callToolOrTask("slow_compute").task.value();
-  const auto now = std::make_shared<std::chrono::steady_clock::time_point>(std::chrono::steady_clock::now());
-  const auto sleeps = std::make_shared<int>(0);
+  const auto start = std::chrono::steady_clock::now();
+  const auto now = std::make_shared<std::chrono::steady_clock::time_point>(start);
+  const auto sleeps = std::make_shared<std::vector<std::chrono::milliseconds>>();
+  const auto polls = std::make_shared<int>(0);
   mcp::client::TaskWaitOptions timeoutOptions;
   timeoutOptions.timeout = std::chrono::milliseconds(1000);
   timeoutOptions.clock = [now]() -> std::chrono::steady_clock::time_point { return *now; };
   timeoutOptions.sleep = [now, sleeps](std::chrono::milliseconds interval) -> void
   {
-    ++*sleeps;
+    sleeps->push_back(interval);
     *now += interval;
   };
+  timeoutOptions.onStatus = [polls](const mcp::util::Task &) -> void { ++*polls; };
   REQUIRE_THROWS_AS(fixture.client->waitForTask(slow, timeoutOptions), std::runtime_error);
-  REQUIRE(*sleeps == 4);
+  REQUIRE(sleeps->size() == 4);
+  REQUIRE(*polls == 5);
+
+  // An interval that does not divide the timeout: the last wait is cut to
+  // the deadline and the task is polled once more there, never later.
+  mcp::client::TaskHandle uneven = fixture.client->callToolOrTask("uneven_compute").task.value();
+  *now = start;
+  sleeps->clear();
+  *polls = 0;
+  REQUIRE_THROWS_AS(fixture.client->waitForTask(uneven, timeoutOptions), std::runtime_error);
+  REQUIRE(*sleeps == std::vector<std::chrono::milliseconds> {std::chrono::milliseconds(400), std::chrono::milliseconds(400), std::chrono::milliseconds(200)});
+  REQUIRE(*polls == 4);
+  REQUIRE(*now - start == std::chrono::milliseconds(1000));
   gate->open();
 
   // Declined input: no tasks/update is sent, the key stays outstanding.
@@ -620,29 +668,84 @@ TEST_CASE("TSK-18: notifications/tasks reach the client over Streamable HTTP for
 TEST_CASE("TSK-18: only acknowledged task ids are delivered to the client", "[ext][ext_tasks][TSK-N-180]")
 {
   const auto gate = std::make_shared<tsk_test::Gate>();
-  const auto other = std::make_shared<tsk_test::Gate>();
   const HttpFixture fixture(
-    [gate, other](mcp::server::Server &server) -> void
+    [gate](mcp::server::Server &server) -> void
     {
       tsk_test::registerTool(server, "slow_compute", gatedTool(gate));
-      tsk_test::registerTool(server, "other_job", gatedTool(other));
+      tsk_test::registerTool(server, "ask_name", askingTool({"name"}));
     },
     true);
 
+  // Caller A subscribes to its own task (and an unknown id, left out).
   const std::string taskId = fixture.client->callToolOrTask("slow_compute").task.value().taskId();
-  const std::string otherId = fixture.client->callToolOrTask("other_job").task.value().taskId();
   const auto inbox = std::make_shared<TaskInbox>();
   const auto subscription = fixture.client->listenTasks({taskId, "no-such-task"}, [inbox](const mcp::util::Task &task) -> void { inbox->push(task); });
   REQUIRE(subscription->acknowledgedFilter().value().taskIds == std::vector<std::string> {taskId});
 
-  // The unsubscribed task finishes first; only the subscribed one arrives.
-  other->open();
+  // Caller B changes its own task. A tasks/update fans out before it is
+  // acknowledged, so anything B's change pushed to A's stream is ahead of
+  // A's own completion below: the check does not depend on timing.
+  const auto other = connectAnotherClient(fixture);
+  const std::string otherId = other->callToolOrTask("ask_name").task.value().taskId();
+  REQUIRE(fixture.store->waitForStatus(otherId, TaskStatus::kInputRequired));
+  mcp::mrtr::InputResponses answer;
+  answer.emplace("name", tsk_test::acceptedName("Ada"));
+  other->provideTaskInput(otherId, std::move(answer));
   REQUIRE(fixture.store->awaitTerminal(otherId).task.status == TaskStatus::kCompleted);
+
   gate->open();
   const std::optional<mcp::util::Task> completed = inbox->waitForStatus(TaskStatus::kCompleted);
   REQUIRE(completed.has_value());
   REQUIRE(completed->taskId == taskId);
+  for (const std::string &delivered : inbox->taskIds())
+  {
+    REQUIRE(delivered == taskId);
+  }
   subscription->cancel();
+  other->stop();
+}
+
+TEST_CASE("TSK-24: a huge pollIntervalMs is capped and never waits past the deadline", "[ext][ext_tasks][TSK-N-241]")
+{
+  const auto gate = std::make_shared<tsk_test::Gate>();
+  mcp::server::ToolTaskOptions options;
+  options.pollIntervalMs = std::int64_t {9007199254740991};  // 2^53-1, the schema maximum
+  const HttpFixture fixture([gate, options](mcp::server::Server &server) -> void { tsk_test::registerTool(server, "slow_compute", gatedTool(gate, options)); }, true);
+
+  mcp::client::TaskHandle handle = fixture.client->callToolOrTask("slow_compute").task.value();
+  REQUIRE(handle.task.pollInterval == std::optional<std::int64_t>(std::int64_t {9007199254740991}));
+  const auto start = std::chrono::steady_clock::now();
+  const auto now = std::make_shared<std::chrono::steady_clock::time_point>(start);
+  const auto sleeps = std::make_shared<std::vector<std::chrono::milliseconds>>();
+  mcp::client::TaskWaitOptions withTimeout;
+  withTimeout.timeout = std::chrono::milliseconds(1000);
+  withTimeout.clock = [now]() -> std::chrono::steady_clock::time_point { return *now; };
+  withTimeout.sleep = [now, sleeps](std::chrono::milliseconds interval) -> void
+  {
+    sleeps->push_back(interval);
+    *now += interval;
+  };
+  REQUIRE_THROWS_AS(fixture.client->waitForTask(handle, withTimeout), std::runtime_error);
+  REQUIRE(*sleeps == std::vector<std::chrono::milliseconds> {std::chrono::milliseconds(1000)});
+  REQUIRE(*now - start == std::chrono::milliseconds(1000));
+
+  // Without a timeout every wait is capped by maxPollInterval.
+  sleeps->clear();
+  const auto store = fixture.store;
+  const std::string taskId = handle.taskId();
+  mcp::client::TaskWaitOptions capped;
+  capped.maxPollInterval = std::chrono::milliseconds(50);
+  capped.sleep = [sleeps, gate, store, taskId](std::chrono::milliseconds interval) -> void
+  {
+    sleeps->push_back(interval);
+    if (sleeps->size() == 2)
+    {
+      gate->open();
+      static_cast<void>(store->awaitTerminal(taskId));
+    }
+  };
+  REQUIRE(fixture.client->waitForTask(handle, capped).status == TaskStatus::kCompleted);
+  REQUIRE(*sleeps == std::vector<std::chrono::milliseconds> {std::chrono::milliseconds(50), std::chrono::milliseconds(50)});
 }
 
 TEST_CASE("TSK-19: a declaring client's task subscription is acknowledged", "[ext][ext_tasks][TSK-P-190]")

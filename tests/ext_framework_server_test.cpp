@@ -3,6 +3,11 @@
 // helper (F1-03), raw request _meta in handler contexts (F1-05) and settings
 // validation on receipt (F1-08).
 
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <future>
 #include <memory>
@@ -605,7 +610,8 @@ TEST_CASE("F1-03: tasks gating runs on the registry with unchanged behaviour", "
   REQUIRE(plain->extensionRegistry().extensionForMethod("tasks/cancel") == std::optional<std::string>(std::string(mcp::sdk::kExtensionTasksId)));
 
   // Enabled through the extensions map or the legacy tasks capability bridge:
-  // tasks/get reaches the tasks handler (unknown task -> not -32601).
+  // tasks/get reaches the tasks handler, which refuses the unknown task with
+  // its own -32602 (neither -32601 nor an internal error).
   JsonValue params = JsonValue::object();
   params["taskId"] = "missing";
   for (const bool viaBridge : {false, true})
@@ -628,7 +634,8 @@ TEST_CASE("F1-03: tasks gating runs on the registry with unchanged behaviour", "
         ->handleRequest(mcp::jsonrpc::RequestContext {},
                         makeModernRequest(1, "tasks/get", params, clientCapabilitiesWith(extensionsWith(mcp::sdk::kExtensionTasksId, JsonValue::object()))))
         .get();
-    REQUIRE(errorCode(response) != std::optional<std::int32_t>(static_cast<std::int32_t>(mcp::JsonRpcErrorCode::kMethodNotFound)));
+    REQUIRE(errorCode(response) == std::optional<std::int32_t>(static_cast<std::int32_t>(mcp::JsonRpcErrorCode::kInvalidParams)));
+    REQUIRE(std::get<mcp::jsonrpc::ErrorResponse>(response).error.message == "Failed to retrieve task: Task not found");
   }
 }
 
@@ -739,4 +746,207 @@ TEST_CASE("F1-08: unknown revisions, invalid ids and non-object settings disable
   initializeLegacy(*legacyServer, extensionsWith(kExtensionId, settingsObject("3")));
   REQUIRE(isSuccess(legacyServer->handleRequest(mcp::jsonrpc::RequestContext {}, makeLegacyRequest(5, "tools/call", toolCallParams("observe"))).get()));
   REQUIRE_FALSE(observations->lastSettings().has_value());
+}
+
+TEST_CASE("F1-03: an extension cannot claim core notifications or the legacy core task methods", "[ext][ext_framework][F1-N-033]")
+{
+  auto server = mcp::server::Server::create(mcp::server::ServerConfiguration {});
+  mcp::ext::ExtensionRegistry &registry = server->extensionRegistry();
+  for (const std::string_view method : {"notifications/tools/list_changed",
+                                        "notifications/prompts/list_changed",
+                                        "notifications/resources/list_changed",
+                                        "notifications/resources/updated",
+                                        "notifications/subscriptions/acknowledged",
+                                        "notifications/elicitation/complete",
+                                        "notifications/tasks/status",
+                                        "tasks/list",
+                                        "tasks/result"})
+  {
+    mcp::ext::ExtensionDescriptor descriptor;
+    descriptor.id = std::string(kExtensionId);
+    descriptor.methods = {std::string(method)};
+    REQUIRE_THROWS_AS(registry.registerExtension(descriptor), std::invalid_argument);
+    REQUIRE_FALSE(registry.extensionForMethod(method).has_value());
+  }
+  REQUIRE_FALSE(registry.find(kExtensionId).has_value());
+}
+
+TEST_CASE("F1-01: a 2026-07-28 notification without clientCapabilities sees no extension negotiated at initialize", "[ext][ext_framework][F1-N-013]")
+{
+  struct Seen
+  {
+    std::mutex mutex;
+    std::condition_variable condition;
+    std::vector<std::optional<JsonValue>> settings;
+  };
+  const auto seen = std::make_shared<Seen>();
+
+  auto server = mcp::server::Server::create(mcp::server::ServerConfiguration {});
+  server->registerNotificationHandler("notifications/test/observe",
+                                      [seen](const mcp::jsonrpc::RequestContext &context, const mcp::jsonrpc::Notification &) -> void
+                                      {
+                                        {
+                                          const std::scoped_lock lock(seen->mutex);
+                                          seen->settings.push_back(mcp::ext::clientExtensionSettings(context, kExtensionId));
+                                        }
+                                        seen->condition.notify_all();
+                                      });
+  initializeLegacy(*server, extensionsWith(kExtensionId, JsonValue::object()));
+
+  const auto notify = [&server](std::optional<JsonValue> capabilities) -> void
+  {
+    mcp::jsonrpc::Notification notification;
+    notification.method = "notifications/test/observe";
+    notification.params = JsonValue::object();
+    (*notification.params)["_meta"] = JsonValue::object();
+    (*notification.params)["_meta"][std::string(mcp::sdk::kMetaProtocolVersionKey)] = std::string(kModernVersion);
+    if (capabilities.has_value())
+    {
+      (*notification.params)["_meta"][std::string(mcp::sdk::kMetaClientCapabilitiesKey)] = std::move(*capabilities);
+    }
+    server->handleNotification(mcp::jsonrpc::RequestContext {}, notification);
+  };
+  const auto waitForCount = [&seen](std::size_t count) -> bool
+  {
+    std::unique_lock<std::mutex> lock(seen->mutex);
+    return seen->condition.wait_for(lock, std::chrono::seconds(10), [&seen, count]() -> bool { return seen->settings.size() >= count; });
+  };
+
+  notify(std::nullopt);
+  REQUIRE(waitForCount(1));
+  // Control: the same notification declaring the extension sees it.
+  notify(clientCapabilitiesWith(extensionsWith(kExtensionId, JsonValue::object())));
+  REQUIRE(waitForCount(2));
+
+  const std::scoped_lock lock(seen->mutex);
+  REQUIRE_FALSE(seen->settings[0].has_value());
+  REQUIRE(seen->settings[1].has_value());
+}
+
+namespace
+{
+
+/// Records what a subscription stream carried.
+class CountingSink final : public mcp::server::SubscriptionSink
+{
+public:
+  auto write(const mcp::jsonrpc::Message &message) -> bool override
+  {
+    const std::scoped_lock lock(mutex_);
+    if (std::holds_alternative<mcp::jsonrpc::Notification>(message))
+    {
+      methods_.push_back(std::get<mcp::jsonrpc::Notification>(message).method);
+    }
+    return true;
+  }
+
+  [[nodiscard]] auto count(std::string_view method) const -> std::size_t
+  {
+    const std::scoped_lock lock(mutex_);
+    return static_cast<std::size_t>(std::count(methods_.begin(), methods_.end(), method));
+  }
+
+private:
+  mutable std::mutex mutex_;
+  std::vector<std::string> methods_;
+};
+
+auto listenRequest(std::int64_t id, std::string_view filterKey) -> mcp::jsonrpc::Request
+{
+  JsonValue params = JsonValue::object();
+  params["notifications"] = JsonValue::object();
+  params["notifications"][filterKey] = true;
+  return makeModernRequest(id, "subscriptions/listen", std::move(params), JsonValue::object());
+}
+
+auto listChangedServer() -> std::shared_ptr<mcp::server::Server>
+{
+  mcp::lifecycle::session::ToolsCapability tools;
+  tools.listChanged = true;
+  mcp::lifecycle::session::ResourcesCapability resources;
+  resources.listChanged = true;
+  mcp::server::ServerConfiguration configuration;
+  configuration.capabilities = mcp::lifecycle::session::ServerCapabilities(std::nullopt, std::nullopt, std::nullopt, resources, tools, std::nullopt, std::nullopt);
+  return mcp::server::Server::create(std::move(configuration));
+}
+
+}  // namespace
+
+TEST_CASE("Subscriptions: a caller cannot cancel another caller's subscription that uses the same request id", "[ext][ext_framework][F1-N-006]")
+{
+  auto server = listChangedServer();
+  const auto aliceSink = std::make_shared<CountingSink>();
+  const auto bobSink = std::make_shared<CountingSink>();
+  const auto aliceEnded = std::make_shared<std::atomic<bool>>(false);
+  const auto bobEnded = std::make_shared<std::atomic<bool>>(false);
+
+  // Two stateless HTTP callers, each on its own request stream, both id 1.
+  mcp::jsonrpc::RequestContext alice;
+  alice.streamId = "s-alice";
+  alice.authContext = "alice";
+  mcp::jsonrpc::RequestContext bob;
+  bob.streamId = "s-bob";
+  bob.authContext = "bob";
+  std::vector<mcp::jsonrpc::Message> ack;
+  REQUIRE_FALSE(server
+                  ->openSubscriptionStream(
+                    alice, listenRequest(1, "toolsListChanged"), aliceSink, ack, [aliceEnded](const std::optional<mcp::jsonrpc::Response> &) -> void { aliceEnded->store(true); })
+                  .has_value());
+  REQUIRE_FALSE(server
+                  ->openSubscriptionStream(
+                    bob, listenRequest(1, "toolsListChanged"), bobSink, ack, [bobEnded](const std::optional<mcp::jsonrpc::Response> &) -> void { bobEnded->store(true); })
+                  .has_value());
+  REQUIRE(server->subscriptionRegistry()->activate(mcp::jsonrpc::RequestId {std::int64_t {1}}, std::string_view("s-alice")));
+  REQUIRE(server->subscriptionRegistry()->activate(mcp::jsonrpc::RequestId {std::int64_t {1}}, std::string_view("s-bob")));
+
+  mcp::jsonrpc::Notification cancel;
+  cancel.method = "notifications/cancelled";
+  cancel.params = JsonValue::object();
+  (*cancel.params)["requestId"] = 1;
+
+  // An anonymous caller cannot be told apart from others: it cancels nothing.
+  server->handleNotification(mcp::jsonrpc::RequestContext {}, cancel);
+  // Bob cancels his own subscription only.
+  mcp::jsonrpc::RequestContext bobCancels;
+  bobCancels.authContext = "bob";
+  server->handleNotification(bobCancels, cancel);
+
+  REQUIRE(bobEnded->load());
+  REQUIRE_FALSE(aliceEnded->load());
+  REQUIRE(server->subscriptionRegistry()->isActive(mcp::jsonrpc::RequestId {std::int64_t {1}}, std::string_view("s-alice")));
+  REQUIRE_FALSE(server->subscriptionRegistry()->isActive(mcp::jsonrpc::RequestId {std::int64_t {1}}, std::string_view("s-bob")));
+
+  static_cast<void>(server->notifyToolsListChanged());
+  REQUIRE(aliceSink->count("notifications/tools/list_changed") == 1);
+  REQUIRE(bobSink->count("notifications/tools/list_changed") == 0);
+}
+
+TEST_CASE("Resources: unregistering an unlisted resource sends no list_changed", "[ext][ext_framework][F1-N-101]")
+{
+  auto server = listChangedServer();
+  const auto sink = std::make_shared<CountingSink>();
+  std::vector<mcp::jsonrpc::Message> ack;
+  REQUIRE_FALSE(
+    server
+      ->openSubscriptionStream(mcp::jsonrpc::RequestContext {}, listenRequest(1, "resourcesListChanged"), sink, ack, [](const std::optional<mcp::jsonrpc::Response> &) -> void {})
+      .has_value());
+  REQUIRE(server->subscriptionRegistry()->activate(mcp::jsonrpc::RequestId {std::int64_t {1}}));
+
+  const auto readHandler = [](const mcp::server::ResourceReadContext &context) -> std::vector<mcp::server::ResourceContent>
+  { return {mcp::server::ResourceContent::text(context.uri, "x")}; };
+  mcp::server::ResourceDefinition hidden;
+  hidden.uri = "ui://widget/hidden";
+  hidden.name = "hidden";
+  hidden.listed = false;
+  server->registerResource(hidden, readHandler);
+  REQUIRE(server->unregisterResource("ui://widget/hidden"));
+  REQUIRE(sink->count("notifications/resources/list_changed") == 0);
+
+  // Control: a listed resource changes the list both ways.
+  mcp::server::ResourceDefinition shown;
+  shown.uri = "test://shown";
+  shown.name = "shown";
+  server->registerResource(shown, readHandler);
+  REQUIRE(server->unregisterResource("test://shown"));
+  REQUIRE(sink->count("notifications/resources/list_changed") == 2);
 }

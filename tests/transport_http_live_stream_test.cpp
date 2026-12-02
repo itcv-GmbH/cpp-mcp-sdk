@@ -9,12 +9,14 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <variant>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
+#include <mcp/http/all.hpp>
 #include <mcp/jsonrpc/all.hpp>
 #include <mcp/sdk/errors.hpp>
 #include <mcp/sdk/meta.hpp>
@@ -587,6 +589,230 @@ TEST_CASE("Modern request refused with an HTTP error status returns its JSON-RPC
                                               return response;
                                             });
   REQUIRE_THROWS_WITH(mismatched.send(makeModernRequest(6, "work")), Catch::Matchers::ContainsSubstring("HTTP 400"));
+}
+
+// ---------------------------------------------------------------------------
+// Bounded live streams (TSK-18 transport): buffer limits, stream duration,
+// client flow control. Small configured limits, never large data.
+// ---------------------------------------------------------------------------
+
+namespace
+{
+
+auto openListen(mcp_http::StreamableHttpServer &server) -> std::shared_ptr<mcp_http::SseStreamSource>
+{
+  const mcp_http::ServerResponse response = server.handleRequest(makeRawPost(makeModernRequest(1, "subscriptions/listen"), "subscriptions/listen", /*modern=*/true));
+  REQUIRE(response.statusCode == 200);
+  REQUIRE(response.sse.has_value());
+  REQUIRE(response.sse->live != nullptr);
+  return response.sse->live;
+}
+
+/// A notification whose encoded SSE event is a little over @p payloadBytes.
+auto paddedNotification(std::size_t payloadBytes) -> mcp::jsonrpc::Message
+{
+  mcp::jsonrpc::Notification notification;
+  notification.method = std::string(kPushedNotificationMethod);
+  notification.params = mcp::jsonrpc::JsonValue::object();
+  (*notification.params)["_meta"] = mcp::jsonrpc::JsonValue::object();
+  (*notification.params)["_meta"]["com.example/padding"] = std::string(payloadBytes, 'x');
+  return mcp::jsonrpc::Message {notification};
+}
+
+}  // namespace
+
+TEST_CASE("A live stream whose reader falls behind is closed at the configured buffer limits", "[transport][http][live][TSK-N-182]")
+{
+  const std::string listenId(kListenStreamId);
+
+  // Event limit: four unread events fit, the fifth closes the stream.
+  mcp_http::StreamableHttpServerOptions eventLimited;
+  eventLimited.http.limits.maxSseBufferedMessages = 4;
+  mcp_http::StreamableHttpServer byEvents(eventLimited);
+  installRequestHandler(byEvents);
+  const std::shared_ptr<mcp_http::SseStreamSource> eventsTail = openListen(byEvents);
+  for (int pushed = 0; pushed < 4; ++pushed)
+  {
+    REQUIRE(byEvents.enqueueServerMessageToStream(listenId, makeNotification(kPushedNotificationMethod)));
+  }
+  REQUIRE_FALSE(byEvents.enqueueServerMessageToStream(listenId, makeNotification(kPushedNotificationMethod)));
+  REQUIRE(byEvents.streamCount() == 0);
+  REQUIRE_FALSE(eventsTail->read(std::chrono::milliseconds {0}).has_value());
+  REQUIRE_FALSE(byEvents.enqueueServerMessageToStream(listenId, makeNotification(kPushedNotificationMethod)));
+
+  // Byte limit: 64 KiB holds three events of 20 KiB, not a fourth.
+  mcp_http::StreamableHttpServerOptions byteLimited;
+  byteLimited.http.limits.maxSseBufferedBytes = 64U * 1024U;
+  mcp_http::StreamableHttpServer byBytes(byteLimited);
+  installRequestHandler(byBytes);
+  const std::shared_ptr<mcp_http::SseStreamSource> bytesTail = openListen(byBytes);
+  for (int pushed = 0; pushed < 3; ++pushed)
+  {
+    REQUIRE(byBytes.enqueueServerMessageToStream(listenId, paddedNotification(20U * 1024U)));
+  }
+  REQUIRE_FALSE(byBytes.enqueueServerMessageToStream(listenId, paddedNotification(20U * 1024U)));
+  REQUIRE(byBytes.streamCount() == 0);
+  REQUIRE_FALSE(bytesTail->read(std::chrono::milliseconds {0}).has_value());
+}
+
+TEST_CASE("A live stream older than maxSseStreamDuration takes no more messages", "[transport][http][live][TSK-N-184]")
+{
+  mcp_http::StreamableHttpServerOptions options;
+  options.http.limits.maxSseStreamDuration = std::chrono::milliseconds {20};
+  mcp_http::StreamableHttpServer server(options);
+  installRequestHandler(server);
+  const std::shared_ptr<mcp_http::SseStreamSource> tail = openListen(server);
+
+  std::this_thread::sleep_for(std::chrono::milliseconds {60});
+  REQUIRE_FALSE(server.enqueueServerMessageToStream(std::string(kListenStreamId), makeNotification(kPushedNotificationMethod)));
+  REQUIRE(server.streamCount() == 0);
+  // The reader sees the end of the stream, with nothing pushed.
+  REQUIRE_FALSE(tail->read(std::chrono::milliseconds {0}).has_value());
+}
+
+TEST_CASE("The HTTP runtime ends a live response at maxSseStreamDuration", "[transport][http][live][TSK-N-185]")
+{
+  mcp_http::StreamableHttpServerOptions transportOptions;
+  transportOptions.http.limits.maxSseStreamDuration = std::chrono::milliseconds {300};
+  mcp_http::StreamableHttpServer server(transportOptions);
+  installRequestHandler(server);
+  mcp_http::HttpServerOptions runtimeOptions = makeRuntimeOptions();
+  runtimeOptions.limits.maxSseStreamDuration = std::chrono::milliseconds {300};
+  mcp_http::HttpServerRuntime runtime(runtimeOptions);
+  runtime.setRequestHandler([&server](const mcp_http::ServerRequest &request) -> mcp_http::ServerResponse { return server.handleRequest(request); });
+  runtime.start();
+  const ScopeExit stopRuntime([&runtime]() -> void { runtime.stop(); });
+
+  mcp_http::HttpClientOptions clientOptions;
+  clientOptions.endpointUrl = "http://127.0.0.1:" + std::to_string(runtime.localPort()) + "/mcp";
+  const mcp_http::HttpClientRuntime client(clientOptions);
+  mcp_http::ServerRequest listen = makeRawPost(makeModernRequest(1, "subscriptions/listen"), "subscriptions/listen", /*modern=*/true);
+  listen.streamResponse = true;
+  const auto started = std::chrono::steady_clock::now();
+  const mcp_http::ServerResponse response = client.execute(listen);
+  REQUIRE(response.sse.has_value());
+  REQUIRE(response.sse->live != nullptr);
+
+  // Nothing is pushed: the response still ends, at the limit.
+  bool ended = false;
+  while (!ended && std::chrono::steady_clock::now() - started < std::chrono::seconds {3})
+  {
+    ended = !response.sse->live->read(std::chrono::milliseconds {50}).has_value();
+  }
+  REQUIRE(ended);
+  REQUIRE(std::chrono::steady_clock::now() - started >= std::chrono::milliseconds {250});
+  // The server's stream is gone with it.
+  REQUIRE_FALSE(server.enqueueServerMessageToStream(std::string(kListenStreamId), makeNotification(kPushedNotificationMethod)));
+}
+
+namespace
+{
+
+constexpr std::size_t kFlowEvents = 64;
+constexpr std::size_t kFlowEventPayload = 16U * 1024U;
+constexpr std::size_t kClientHighWater = 64U * 1024U;
+
+/// A runtime whose one response is a live SSE stream fed by @p channel, and
+/// a client that stops reading above kClientHighWater unread bytes.
+class FlowFixture
+{
+public:
+  FlowFixture()
+    : runtime(makeRuntimeOptions())
+  {
+    runtime.setRequestHandler(
+      [channel = channel](const mcp_http::ServerRequest &) -> mcp_http::ServerResponse
+      {
+        mcp_http::ServerResponse response;
+        response.statusCode = 200;
+        mcp_http::setHeader(response.headers, mcp_http::kHeaderContentType, "text/event-stream");
+        mcp_http::SseStreamResponse sse;
+        sse.live = channel;
+        response.sse = std::move(sse);
+        return response;
+      });
+    runtime.start();
+    mcp_http::HttpClientOptions options;
+    options.endpointUrl = "http://127.0.0.1:" + std::to_string(runtime.localPort()) + "/mcp";
+    options.limits.maxSseBufferedBytes = kClientHighWater;
+    client = std::make_unique<mcp_http::HttpClientRuntime>(std::move(options));
+  }
+
+  ~FlowFixture()
+  {
+    channel->finish();
+    runtime.stop();
+  }
+
+  FlowFixture(const FlowFixture &) = delete;
+  FlowFixture(FlowFixture &&) = delete;
+  auto operator=(const FlowFixture &) -> FlowFixture & = delete;
+  auto operator=(FlowFixture &&) -> FlowFixture & = delete;
+
+  /// Opens the stream and queues kFlowEvents events (1 MiB) at once.
+  auto openAndFlood() -> std::shared_ptr<mcp_http::SseStreamSource>
+  {
+    mcp_http::ServerRequest request = makeRawPost(makeModernRequest(1, "stream"), "stream", /*modern=*/true);
+    request.streamResponse = true;
+    const mcp_http::ServerResponse response = client->execute(request);
+    REQUIRE(response.sse.has_value());
+    REQUIRE(response.sse->live != nullptr);
+    const std::string event = "data: " + std::string(kFlowEventPayload, 'x') + "\n\n";
+    for (std::size_t index = 0; index < kFlowEvents; ++index)
+    {
+      REQUIRE(channel->write(event));
+    }
+    channel->finish();
+    return response.sse->live;
+  }
+
+  std::shared_ptr<mcp_http::SseStreamChannel> channel = std::make_shared<mcp_http::SseStreamChannel>();
+  mcp_http::HttpServerRuntime runtime;
+  std::unique_ptr<mcp_http::HttpClientRuntime> client;
+};
+
+}  // namespace
+
+TEST_CASE("A streamed response holds at most about its configured buffer while its reader is idle", "[transport][http][live][TSK-N-186]")
+{
+  FlowFixture fixture;
+  const std::shared_ptr<mcp_http::SseStreamSource> live = fixture.openAndFlood();
+
+  // The server writes 1 MiB at once; an idle reader keeps the client from
+  // pulling more than its high-water mark (plus one read) off the socket.
+  std::this_thread::sleep_for(std::chrono::milliseconds {300});
+  const std::optional<std::string> held = live->read(std::chrono::milliseconds {0});
+  REQUIRE(held.has_value());
+  REQUIRE_FALSE(held->empty());
+  REQUIRE(held->size() <= kClientHighWater + 128U * 1024U);
+  live->close();
+}
+
+TEST_CASE("A paused streamed response resumes when read and delivers every event", "[transport][http][live][TSK-P-182]")
+{
+  FlowFixture fixture;
+  const std::shared_ptr<mcp_http::SseStreamSource> live = fixture.openAndFlood();
+  std::this_thread::sleep_for(std::chrono::milliseconds {100});
+
+  std::string received;
+  const auto deadline = std::chrono::steady_clock::now() + kWaitLimit;
+  bool ended = false;
+  while (!ended && std::chrono::steady_clock::now() < deadline)
+  {
+    const std::optional<std::string> bytes = live->read(std::chrono::milliseconds {50});
+    ended = !bytes.has_value();
+    if (bytes.has_value())
+    {
+      received += *bytes;
+    }
+  }
+  REQUIRE(ended);
+  const std::vector<mcp::http::sse::Event> events = mcp::http::sse::parseEvents(received);
+  REQUIRE(events.size() == kFlowEvents);
+  for (const mcp::http::sse::Event &event : events)
+  {
+    REQUIRE(event.data.size() == kFlowEventPayload);
+  }
 }
 
 // NOLINTEND(llvm-prefer-static-over-anonymous-namespace, readability-function-cognitive-complexity, cppcoreguidelines-avoid-magic-numbers,

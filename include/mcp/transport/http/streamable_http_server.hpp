@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -78,6 +79,11 @@ public:
   /// Remove a session and all associated streams, pending messages,
   /// and legacy event buffers from the transport layer.
   auto removeSession(std::string_view sessionId) -> void;
+
+  /// Number of stream records the transport holds: open streams, plus legacy
+  /// streams kept for `Last-Event-ID` resumption. A stateless stream is freed
+  /// once its response is built, or when its live tail ends.
+  [[nodiscard]] auto streamCount() const -> std::size_t;
 
 private:
   struct Impl;

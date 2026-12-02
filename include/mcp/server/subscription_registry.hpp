@@ -2,20 +2,21 @@
 
 #include <cstddef>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
-#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <mcp/export.hpp>
 #include <mcp/jsonrpc/message.hpp>
 #include <mcp/jsonrpc/response.hpp>
 #include <mcp/jsonrpc/types.hpp>
-#include <mcp/server/request_id_hash.hpp>
 #include <mcp/server/subscription.hpp>
+#include <mcp/server/subscription_scope.hpp>
 #include <mcp/server/subscription_sink.hpp>
 
 namespace mcp::server
@@ -24,7 +25,9 @@ namespace mcp::server
 /**
  * @brief Active `subscriptions/listen` bookkeeping and per-type fan-out.
  *
- * Tracks the set of open subscriptions keyed by their JSON-RPC request ID.
+ * Tracks the set of open subscriptions keyed by their stream and JSON-RPC
+ * request ID (SubscriptionScope::stream): on a shared stateless server two
+ * callers may hold subscriptions with the same request ID at once.
  * A subscription is opened in two phases so transport-facing callers can
  * order the acknowledgment ahead of any notification:
  *
@@ -72,8 +75,10 @@ public:
    *        acknowledges instead of the requested ones (the server keeps only
    *        tasks the caller may access); the requested filter still decides
    *        whether the request opted in to anything.
+   * @param scope The stream carrying the subscription and its owner.
    * @return Error response when the request is invalid (bad id type, missing
-   *         sink, duplicate subscription); std::nullopt on success.
+   *         sink, duplicate request id on the same stream); std::nullopt on
+   *         success.
    */
   auto open(const jsonrpc::RequestId &requestId,
             const SubscriptionFilter &requested,
@@ -81,24 +86,38 @@ public:
             std::shared_ptr<SubscriptionSink> sink,
             std::vector<jsonrpc::Message> &ackOut,
             Completion completion,
-            std::optional<std::vector<std::string>> agreedTaskIds = std::nullopt) -> std::optional<jsonrpc::Response>;
+            std::optional<std::vector<std::string>> agreedTaskIds = std::nullopt,
+            SubscriptionScope scope = {}) -> std::optional<jsonrpc::Response>;
+
+  // The calls below select subscriptions by request id and, when @p stream
+  // is given, by the stream they were opened on (SubscriptionScope::stream).
+  // Without @p stream every subscription with that request id matches, which
+  // is exact only where one peer owns the registry (stdio, in-process).
 
   /// Make a pending subscription deliverable. Idempotent.
-  auto activate(const jsonrpc::RequestId &requestId) -> bool;
+  auto activate(const jsonrpc::RequestId &requestId, std::optional<std::string_view> stream = std::nullopt) -> bool;
 
-  /// True when the subscription is registered and activated.
-  auto isActive(const jsonrpc::RequestId &requestId) const -> bool;
+  /// True when a matching subscription is registered and activated.
+  auto isActive(const jsonrpc::RequestId &requestId, std::optional<std::string_view> stream = std::nullopt) const -> bool;
 
   /// Number of registered (pending + activated) subscriptions.
   auto activeCount() const -> std::size_t;
 
   /// Client-initiated cancellation or transport abort: no messages are sent.
   /// Unknown ids are ignored (returns false).
-  auto cancel(const jsonrpc::RequestId &requestId) -> bool;
+  auto cancel(const jsonrpc::RequestId &requestId, std::optional<std::string_view> stream = std::nullopt) -> bool;
+
+  /// Cancellation requested by a caller (`notifications/cancelled`): cancels
+  /// the subscriptions with @p requestId that @p owner opened. A subscription
+  /// on a per-request stream (non-empty SubscriptionScope::stream) is only
+  /// cancelled for an authenticated owner: anonymous callers of a shared
+  /// server cannot be told apart, and on Streamable HTTP closing the stream
+  /// is the cancellation. Returns the number cancelled.
+  auto cancelOwned(const jsonrpc::RequestId &requestId, const std::optional<std::string> &owner) -> std::size_t;
 
   /// Server-initiated graceful teardown of one subscription. Unknown ids are
   /// ignored (returns false).
-  auto close(const jsonrpc::RequestId &requestId) -> bool;
+  auto close(const jsonrpc::RequestId &requestId, std::optional<std::string_view> stream = std::nullopt) -> bool;
 
   /// Server-initiated graceful teardown of every subscription (shutdown).
   /// Returns the number of subscriptions closed.
@@ -117,12 +136,14 @@ public:
   auto notifyTaskUpdated(std::string_view taskId, const jsonrpc::JsonValue &taskState) -> std::size_t;
 
 private:
+  using Key = std::pair<std::string, jsonrpc::RequestId>;
+
   struct Entry
   {
     SubscriptionFilter honored;
     std::shared_ptr<SubscriptionSink> sink;
     Completion completion;
-    jsonrpc::RequestId requestId;
+    SubscriptionScope scope;
     bool active = false;
     bool closed = false;
   };
@@ -130,18 +151,21 @@ private:
   /// Snapshot of one subscription for delivery outside the registry lock.
   struct DeliveryJob
   {
-    jsonrpc::RequestId requestId;
+    Key key;
     SubscriptionFilter honored;
     std::shared_ptr<SubscriptionSink> sink;
   };
 
   static auto requestIdToJson(const jsonrpc::RequestId &requestId) -> jsonrpc::JsonValue;
+  static auto matches(const Key &key, const jsonrpc::RequestId &requestId, std::optional<std::string_view> stream) -> bool;
   auto collectDeliveries(const std::function<bool(const Entry &)> &predicate) -> std::vector<DeliveryJob>;
   auto writeNotification(const DeliveryJob &job, std::string_view method, const jsonrpc::JsonValue &params) -> void;
   auto writeListChangedNotification(const DeliveryJob &job, std::string_view method) -> void;
+  /// Removes and completes the entries selected under the lock (no messages).
+  auto cancelMatching(const std::function<bool(const Key &, const Entry &)> &predicate) -> std::size_t;
 
   mutable std::mutex mutex_;
-  std::unordered_map<jsonrpc::RequestId, Entry, RequestIdHash> subscriptions_;
+  std::map<Key, Entry> subscriptions_;
 };
 
 }  // namespace mcp::server

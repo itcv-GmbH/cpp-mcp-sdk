@@ -453,6 +453,116 @@
       "lane": "L1",
       "test": "mcp_sdk_test_ext_framework_client",
       "case": "F1-09: the client reads the server's advertised extensions in stateless and legacy mode"
+    },
+    {
+      "id": "F1-N-005",
+      "polarity": "negative",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_framework_defects",
+      "case": "D1: a finished stateless SSE stream is freed once its response is built"
+    },
+    {
+      "id": "F1-N-006",
+      "polarity": "negative",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_framework_server",
+      "case": "Subscriptions: a caller cannot cancel another caller's subscription that uses the same request id"
+    },
+    {
+      "id": "F1-N-007",
+      "polarity": "negative",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_framework_defects",
+      "case": "2026-07-28: no JSON-RPC request travels from server to client on a response stream"
+    },
+    {
+      "id": "F1-P-007",
+      "polarity": "positive",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_framework_defects",
+      "case": "Subscriptions: two stateless callers hold subscriptions/listen with the same request id at once"
+    },
+    {
+      "id": "F1-N-013",
+      "polarity": "negative",
+      "rows": [
+        "F1-01"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_framework_server",
+      "case": "F1-01: a 2026-07-28 notification without clientCapabilities sees no extension negotiated at initialize"
+    },
+    {
+      "id": "F1-N-033",
+      "polarity": "negative",
+      "rows": [
+        "F1-03"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_framework_server",
+      "case": "F1-03: an extension cannot claim core notifications or the legacy core task methods"
+    },
+    {
+      "id": "F1-P-042",
+      "polarity": "positive",
+      "rows": [
+        "F1-04"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_framework_http",
+      "case": "F1-04: an extension request without the mapped member needs no Mcp-Name and reaches its handler"
+    },
+    {
+      "id": "F1-N-082",
+      "polarity": "negative",
+      "rows": [
+        "F1-08"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_server",
+      "case": "F1-08: tasks treat a non-object or unknown-revision declaration as absent"
+    },
+    {
+      "id": "F1-N-100",
+      "polarity": "negative",
+      "rows": [
+        "APP-04"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_framework_http",
+      "case": "Runner start: a refusing start validator stops the start and its reason reaches the error reporter"
+    },
+    {
+      "id": "F1-P-100",
+      "polarity": "positive",
+      "rows": [
+        "APP-04"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_framework_http",
+      "case": "Runner start: a server whose validators pass is started once and serves the first request"
+    },
+    {
+      "id": "F1-N-101",
+      "polarity": "negative",
+      "rows": [
+        "APP-04"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_framework_server",
+      "case": "Resources: unregistering an unlisted resource sends no list_changed"
     }
   ]
 }

@@ -59,8 +59,15 @@ public:
 
   auto session() const noexcept -> const std::shared_ptr<Session> &;
 
+  /// Runs the start validators (validateStart), then starts the session.
   auto start() -> void;
   auto stop() -> void;
+
+  /// Runs every start validator (setStartValidator) in name order without
+  /// starting anything; the first exception propagates. Runners call it
+  /// before they accept connections, so a server that would refuse to start
+  /// stops the runner's start instead of failing each request.
+  auto validateStart() const -> void;
 
   auto registerRequestHandler(std::string method, jsonrpc::RequestHandler handler) -> void;
   auto registerNotificationHandler(std::string method, jsonrpc::NotificationHandler handler) -> void;
@@ -106,9 +113,10 @@ public:
   using StartValidator = std::function<void(const Server &)>;
 
   /// Installs @p validator under @p name, replacing a validator of the same
-  /// name, so a helper may install its check on every call. start() runs
-  /// the validators in name order before it starts the session; the first
-  /// exception propagates from start() and the server stays unstarted.
+  /// name, so a helper may install its check on every call. start() and
+  /// validateStart() run the validators in name order before the session
+  /// starts; the first exception propagates from start() and the server stays
+  /// unstarted.
   auto setStartValidator(std::string name, StartValidator validator) -> void;
 
   /// Snapshot of the registered tool definitions, in registration order.
@@ -148,6 +156,9 @@ public:
   // the subscription ends: with the final empty result on graceful
   // (server-initiated) teardown, or std::nullopt when the client
   // cancelled/aborted. Returns an error response for invalid requests.
+  // The subscription is registered under `context.streamId` (empty when
+  // unset) and the request id, owned by `context.authContext`
+  // (SubscriptionScope); activate it with that stream.
   auto openSubscriptionStream(const jsonrpc::RequestContext &context,
                               const jsonrpc::Request &request,
                               std::shared_ptr<SubscriptionSink> sink,
@@ -216,8 +227,9 @@ private:
   /// from its declared capabilities (tools.listChanged, prompts.listChanged,
   /// resources.listChanged, resources.subscribe).
   auto supportedSubscriptionFilter() const -> SubscriptionFilter;
-  /// Handles a modern `notifications/cancelled` referencing a listen request.
-  auto handleSubscriptionCancelled(const jsonrpc::Notification &notification) -> void;
+  /// Handles a modern `notifications/cancelled` referencing a listen request:
+  /// cancels only subscriptions the notifying caller opened.
+  auto handleSubscriptionCancelled(const jsonrpc::RequestContext &context, const jsonrpc::Notification &notification) -> void;
 
   std::shared_ptr<Session> session_;
   ServerConfiguration configuration_;

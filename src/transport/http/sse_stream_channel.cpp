@@ -1,4 +1,5 @@
 #include <chrono>
+#include <cstddef>
 #include <functional>
 #include <mutex>
 #include <optional>
@@ -10,6 +11,12 @@
 
 namespace mcp::transport::http
 {
+
+SseStreamChannel::SseStreamChannel(std::size_t maxBufferedBytes, std::size_t maxBufferedWrites)
+  : maxBufferedBytes_(maxBufferedBytes)
+  , maxBufferedWrites_(maxBufferedWrites)
+{
+}
 
 auto SseStreamChannel::write(std::string_view bytes) -> bool
 {
@@ -24,7 +31,15 @@ auto SseStreamChannel::write(std::string_view bytes) -> bool
     return true;
   }
 
+  if (bufferedWrites_ >= maxBufferedWrites_ || bytes.size() > maxBufferedBytes_ - buffer_.size())
+  {
+    // The reader does not keep up: end the stream instead of growing.
+    closeLocked();
+    return false;
+  }
+
   buffer_.append(bytes);
+  ++bufferedWrites_;
   notifyLocked();
   return true;
 }
@@ -52,6 +67,7 @@ auto SseStreamChannel::read(std::chrono::milliseconds maxWait) -> std::optional<
 
   if (!buffer_.empty())
   {
+    bufferedWrites_ = 0;
     return std::exchange(buffer_, std::string());
   }
 
@@ -81,6 +97,11 @@ auto SseStreamChannel::setAvailabilityCallback(std::function<void()> callback) -
 auto SseStreamChannel::close() -> void
 {
   const std::scoped_lock lock(mutex_);
+  closeLocked();
+}
+
+auto SseStreamChannel::closeLocked() -> void
+{
   if (closed_)
   {
     return;
@@ -89,6 +110,7 @@ auto SseStreamChannel::close() -> void
   closed_ = true;
   buffer_.clear();
   buffer_.shrink_to_fit();
+  bufferedWrites_ = 0;
   notifyLocked();
 }
 
@@ -96,6 +118,12 @@ auto SseStreamChannel::isClosed() const -> bool
 {
   const std::scoped_lock lock(mutex_);
   return closed_ || finished_;
+}
+
+auto SseStreamChannel::bufferedBytes() const -> std::size_t
+{
+  const std::scoped_lock lock(mutex_);
+  return buffer_.size();
 }
 
 auto SseStreamChannel::notifyLocked() -> void

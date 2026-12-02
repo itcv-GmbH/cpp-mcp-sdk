@@ -23,6 +23,11 @@ public:
   StreamableHttpServerRunner(StreamableHttpServerRunner &&other) noexcept;
   auto operator=(StreamableHttpServerRunner &&other) noexcept -> StreamableHttpServerRunner &;
 
+  /// Builds one server from the factory and runs its start validators
+  /// (Server::validateStart) before accepting connections: a refusal is
+  /// reported to `transportOptions.http.errorReporter` and rethrown, and the
+  /// runner stays stopped. The validated server serves the first session or
+  /// the stateless requests.
   auto start() -> void;
   auto stop() noexcept -> void;
   [[nodiscard]] auto isRunning() const noexcept -> bool;

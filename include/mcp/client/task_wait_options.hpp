@@ -19,8 +19,12 @@ struct TaskWaitOptions
 {
   /// Interval between polls when the task carries no `pollIntervalMs`.
   std::chrono::milliseconds defaultPollInterval {util::kDefaultTaskPollIntervalMs};
+  /// Longest wait between polls, whatever `pollIntervalMs` the server asks
+  /// for (the schema allows values up to 2^53-1 ms).
+  std::chrono::milliseconds maxPollInterval {std::chrono::minutes(1)};
   /// Gives up (std::runtime_error) once this much time passed; unset waits
-  /// until the task is terminal.
+  /// until the task is terminal. The last poll happens at the deadline: a
+  /// wait never extends past it.
   std::optional<std::chrono::milliseconds> timeout;
   /// Answer `input_required` tasks: outstanding `inputRequests` not answered
   /// before are passed to `inputFetcher` and the responses sent with

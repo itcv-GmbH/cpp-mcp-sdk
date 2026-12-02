@@ -1083,6 +1083,18 @@ auto Validator::validateMcpMethodMessage(const JsonValue &messageJson) const -> 
   const std::string_view extensionDefinitionName = extensionMethodDefinitionName(methodName, modernSchema);
   if (!extensionDefinitionName.empty())
   {
+    // tasks.md "Task Update Requests": keys that are not outstanding,
+    // "including keys that were never issued", are ignored, so the shape of
+    // their values cannot refuse the request. The envelope is validated
+    // here; TaskReceiver validates the values of outstanding keys.
+    if (methodName == "tasks/update" && messageJson.contains("params") && messageJson.at("params").is_object() && messageJson.at("params").contains("inputResponses")
+        && messageJson.at("params").at("inputResponses").is_object() && !messageJson.at("params").at("inputResponses").empty())
+    {
+      JsonValue envelope = messageJson;
+      envelope["params"]["inputResponses"] = JsonValue::object();
+      return validateAgainstExtensionDefinition(envelope, extensionDefinitionName);
+    }
+
     return validateAgainstExtensionDefinition(messageJson, extensionDefinitionName);
   }
 

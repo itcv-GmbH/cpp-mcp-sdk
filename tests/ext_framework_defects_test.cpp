@@ -351,31 +351,70 @@ TEST_CASE("D2: a legacy session still rejects any previously used request id", "
 namespace
 {
 
-auto makeNotifyingServerFactory() -> mcp::server::ServerFactory
+constexpr std::string_view kNotifyBlockMethod = "test/notify-block";
+
+auto sendStep(const std::weak_ptr<mcp::server::Server> &weakServer, const mcp::jsonrpc::RequestContext &context, int step) -> void
 {
-  return []() -> std::shared_ptr<mcp::server::Server>
+  if (const auto strongServer = weakServer.lock())
+  {
+    mcp::jsonrpc::Notification notification;
+    notification.method = std::string(kNotificationMethod);
+    notification.params = JsonValue::object();
+    (*notification.params)["step"] = step;
+    strongServer->sendNotification(context, std::move(notification));
+  }
+}
+
+/// `test/notify` sends step 1 and answers; `test/notify-block` sends step 2,
+/// then answers only once @p gate opens (when given).
+auto makeNotifyingServerFactory(const std::shared_ptr<Gate> &gate = nullptr) -> mcp::server::ServerFactory
+{
+  return [gate]() -> std::shared_ptr<mcp::server::Server>
   {
     auto server = mcp::server::Server::create();
     const std::weak_ptr<mcp::server::Server> weakServer = server;
     server->registerRequestHandler(std::string(kNotifyMethod),
                                    [weakServer](const mcp::jsonrpc::RequestContext &context, const mcp::jsonrpc::Request &request) -> std::future<mcp::jsonrpc::Response>
                                    {
-                                     if (const auto strongServer = weakServer.lock())
-                                     {
-                                       mcp::jsonrpc::Notification notification;
-                                       notification.method = std::string(kNotificationMethod);
-                                       notification.params = JsonValue::object();
-                                       (*notification.params)["step"] = 1;
-                                       strongServer->sendNotification(context, std::move(notification));
-                                     }
-
+                                     sendStep(weakServer, context, 1);
                                      JsonValue result = JsonValue::object();
                                      result["done"] = true;
                                      return readyResponse(makeSuccess(request.id, std::move(result)));
                                    });
+    if (gate)
+    {
+      server->registerRequestHandler(std::string(kNotifyBlockMethod),
+                                     [weakServer, gate](const mcp::jsonrpc::RequestContext &context, const mcp::jsonrpc::Request &request) -> std::future<mcp::jsonrpc::Response>
+                                     {
+                                       sendStep(weakServer, context, 2);
+                                       gate->markEntered();
+                                       const mcp::jsonrpc::RequestId requestId = request.id;
+                                       return std::async(std::launch::async,
+                                                         [gate, requestId]() -> mcp::jsonrpc::Response
+                                                         {
+                                                           static_cast<void>(gate->releaseFuture.wait_for(kGateTimeout));
+                                                           JsonValue result = JsonValue::object();
+                                                           result["done"] = true;
+                                                           return makeSuccess(requestId, std::move(result));
+                                                         });
+                                     });
+    }
     registerEchoHandler(*server);
     return server;
   };
+}
+
+auto notificationSteps(const std::vector<mcp::jsonrpc::Message> &messages) -> std::vector<int>
+{
+  std::vector<int> steps;
+  for (const auto &message : messages)
+  {
+    if (isNotification(message, kNotificationMethod))
+    {
+      steps.push_back(std::get<mcp::jsonrpc::Notification>(message).params.value()["step"].as<int>());
+    }
+  }
+  return steps;
 }
 
 }  // namespace
@@ -405,15 +444,27 @@ TEST_CASE("D3: a notification emitted during a stateless HTTP request reaches th
 
 TEST_CASE("D3: a request that emits nothing keeps a plain JSON response and receives no other request's notification", "[ext][ext_framework][F1-N-003]")
 {
-  mcp::server::StreamableHttpServerRunner runner(makeNotifyingServerFactory(), makeRunnerOptions());
+  const auto gate = std::make_shared<Gate>();
+  mcp::server::StreamableHttpServerRunner runner(makeNotifyingServerFactory(gate), makeRunnerOptions());
   runner.start();
-  const mcp_http::HttpClientRuntime client = makeHttpClient(runner.localPort());
+  const std::uint16_t port = runner.localPort();
 
-  const mcp_http::ServerResponse notifying = client.execute(makeHttpRequest(modernBody(21, kNotifyMethod), kNotifyMethod));
-  REQUIRE(notifying.statusCode == 200);
-  REQUIRE(countNotifications(responseMessages(notifying), kNotificationMethod) == 1);
+  // Request A emits step 2 and stays in flight while B and C run.
+  auto inFlight = std::async(std::launch::async,
+                             [port]() -> mcp_http::ServerResponse
+                             {
+                               const mcp_http::HttpClientRuntime client = makeHttpClient(port);
+                               return client.execute(makeHttpRequest(modernBody(21, kNotifyBlockMethod), kNotifyBlockMethod));
+                             });
+  REQUIRE(gate->enteredFuture.wait_for(kGateTimeout) == std::future_status::ready);
 
+  const mcp_http::HttpClientRuntime client = makeHttpClient(port);
   const mcp_http::ServerResponse plain = client.execute(makeHttpRequest(modernBody(22, kEchoMethod), kEchoMethod));
+  const mcp_http::ServerResponse notifying = client.execute(makeHttpRequest(modernBody(23, kNotifyMethod), kNotifyMethod));
+  gate->open();
+  const mcp_http::ServerResponse blocked = inFlight.get();
+
+  // B emitted nothing: plain JSON, and A's step 2 did not leak into it.
   REQUIRE(plain.statusCode == 200);
   const std::optional<std::string> contentType = mcp_http::getHeader(plain.headers, mcp_http::kHeaderContentType);
   REQUIRE(contentType.has_value());
@@ -422,6 +473,11 @@ TEST_CASE("D3: a request that emits nothing keeps a plain JSON response and rece
   REQUIRE(messages.size() == 1);
   REQUIRE(countNotifications(messages, kNotificationMethod) == 0);
   REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(messages.front()));
+
+  // C carries only its own step 1; A only its own step 2.
+  REQUIRE(notificationSteps(responseMessages(notifying)) == std::vector<int> {1});
+  REQUIRE(blocked.statusCode == 200);
+  REQUIRE(notificationSteps(responseMessages(blocked)) == std::vector<int> {2});
 
   runner.stop();
 }
@@ -485,6 +541,239 @@ TEST_CASE("D3: a stateless C++ client receives the notification its own tool cal
   REQUIRE(stepFuture.get() == 7);
 
   client->stop();
+  runner.stop();
+}
+
+// ---------------------------------------------------------------------------
+// Review fixes: stream lifetime, message kinds, listen ids
+// ---------------------------------------------------------------------------
+
+namespace
+{
+
+auto stepNotification(int step) -> mcp::jsonrpc::Notification
+{
+  mcp::jsonrpc::Notification notification;
+  notification.method = std::string(kNotificationMethod);
+  notification.params = JsonValue::object();
+  (*notification.params)["step"] = step;
+  return notification;
+}
+
+/// Reads a live response tail into @p bytes (which may start with the
+/// response body) until @p predicate holds for the complete events read so
+/// far, the stream ends, or a bounded wait passes; returns their messages.
+auto readLiveUntil(mcp_http::SseStreamSource &live, std::string &bytes, const std::function<bool(const std::vector<mcp::jsonrpc::Message> &)> &predicate)
+  -> std::vector<mcp::jsonrpc::Message>
+{
+  const auto parseComplete = [&bytes]() -> std::vector<mcp::jsonrpc::Message>
+  {
+    std::vector<mcp::jsonrpc::Message> messages;
+    const std::size_t end = bytes.rfind("\n\n");
+    if (end == std::string::npos)
+    {
+      return messages;
+    }
+    for (const mcp::http::sse::Event &event : mcp::http::sse::parseEvents(bytes.substr(0, end + 2)))
+    {
+      if (!event.data.empty())
+      {
+        messages.push_back(mcp::jsonrpc::parseMessage(event.data));
+      }
+    }
+    return messages;
+  };
+
+  std::vector<mcp::jsonrpc::Message> messages = parseComplete();
+  const auto deadline = std::chrono::steady_clock::now() + kGateTimeout;
+  while (!predicate(messages) && std::chrono::steady_clock::now() < deadline)
+  {
+    const std::optional<std::string> chunk = live.read(std::chrono::milliseconds(50));
+    if (!chunk.has_value())
+    {
+      break;
+    }
+    bytes += *chunk;
+    messages = parseComplete();
+  }
+  return messages;
+}
+
+}  // namespace
+
+TEST_CASE("D1: a finished stateless SSE stream is freed once its response is built", "[ext][ext_framework][F1-N-005]")
+{
+  mcp_http::StreamableHttpServerOptions options;
+  options.http.limits.maxMessageSizeBytes = 4096;
+  mcp_http::StreamableHttpServer transport(options);
+  mcp_http::StreamableHttpServer *const transportPtr = &transport;
+  transport.setRequestHandler(
+    [transportPtr](const mcp::jsonrpc::RequestContext &context, const mcp::jsonrpc::Request &request) -> mcp_http::StreamableRequestResult
+    {
+      static_cast<void>(transportPtr->enqueueServerMessageToStream(context.streamId.value_or(std::string()), mcp::jsonrpc::Message {stepNotification(1)}));
+      JsonValue result = JsonValue::object();
+      result["payload"] = request.method == "test/oversized" ? std::string(5000, 'x') : std::string("done");
+      mcp_http::StreamableRequestResult handled;
+      handled.response = makeSuccess(request.id, std::move(result));
+      return handled;
+    });
+
+  for (std::int64_t id = 1; id <= 5; ++id)
+  {
+    const mcp_http::ServerResponse response = transport.handleRequest(makeHttpRequest(modernBody(id, kNotifyMethod), kNotifyMethod));
+    REQUIRE(response.statusCode == 200);
+    REQUIRE(countNotifications(responseMessages(response), kNotificationMethod) == 1);
+  }
+  REQUIRE(transport.streamCount() == 0);
+
+  // A response too large for the stream is refused; its stream is freed too.
+  const mcp_http::ServerResponse oversized = transport.handleRequest(makeHttpRequest(modernBody(6, "test/oversized"), "test/oversized"));
+  REQUIRE(oversized.statusCode == 400);
+  REQUIRE(transport.streamCount() == 0);
+}
+
+TEST_CASE("2026-07-28: no JSON-RPC request travels from server to client on a response stream", "[ext][ext_framework][F1-N-007]")
+{
+  // Server API: a stateless context never sends a request.
+  auto server = mcp::server::Server::create();
+  const auto sent = std::make_shared<std::atomic<int>>(0);
+  server->setOutboundMessageSender([sent](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Message &) -> void { ++*sent; });
+  mcp::jsonrpc::RequestContext modern;
+  modern.protocolVersion = std::string(kModernVersion);
+  modern.streamId = "s1";
+  mcp::jsonrpc::Request ping;
+  ping.id = std::int64_t {99};
+  ping.method = "ping";
+  std::future<mcp::jsonrpc::Response> answer = server->sendRequest(modern, ping);
+  REQUIRE(answer.wait_for(kGateTimeout) == std::future_status::ready);
+  REQUIRE(errorCodeOf(answer.get()) == static_cast<std::int32_t>(mcp::JsonRpcErrorCode::kInvalidRequest));
+  REQUIRE(sent->load() == 0);
+
+  // Transport: a pending response stream takes notifications only, a live
+  // one never takes a request.
+  mcp_http::StreamableHttpServer transport;
+  mcp_http::StreamableHttpServer *const transportPtr = &transport;
+  const auto refused = std::make_shared<std::vector<bool>>();
+  transport.setRequestHandler(
+    [transportPtr, refused](const mcp::jsonrpc::RequestContext &context, const mcp::jsonrpc::Request &request) -> mcp_http::StreamableRequestResult
+    {
+      mcp_http::StreamableRequestResult handled;
+      if (request.method == "test/listen")
+      {
+        handled.useSse = true;
+        handled.terminateSseAfterResponse = false;
+        handled.streamId = "listen-1";
+        handled.preResponseMessages.emplace_back(stepNotification(0));
+        return handled;
+      }
+
+      mcp::jsonrpc::Request serverRequest;
+      serverRequest.id = std::int64_t {500};
+      serverRequest.method = "sampling/createMessage";
+      serverRequest.params = JsonValue::object();
+      const std::string streamId = context.streamId.value_or(std::string());
+      refused->push_back(!transportPtr->enqueueServerMessageToStream(streamId, mcp::jsonrpc::Message {serverRequest}));
+      const mcp::jsonrpc::SuccessResponse strayResponse = std::get<mcp::jsonrpc::SuccessResponse>(makeSuccess(std::int64_t {500}, JsonValue::object()));
+      refused->push_back(!transportPtr->enqueueServerMessageToStream(streamId, mcp::jsonrpc::Message {strayResponse}));
+      refused->push_back(!transportPtr->enqueueServerMessageToStream(streamId, mcp::jsonrpc::Message {stepNotification(1)}));
+      handled.response = makeSuccess(request.id, JsonValue::object());
+      return handled;
+    });
+
+  const mcp_http::ServerResponse response = transport.handleRequest(makeHttpRequest(modernBody(1, kNotifyMethod), kNotifyMethod));
+  REQUIRE(*refused == std::vector<bool> {true, true, false});
+  const std::vector<mcp::jsonrpc::Message> messages = responseMessages(response);
+  REQUIRE(messages.size() == 2);
+  REQUIRE(isNotification(messages[0], kNotificationMethod));
+  REQUIRE(std::get<mcp::jsonrpc::SuccessResponse>(messages[1]).id == mcp::jsonrpc::RequestId {std::int64_t {1}});
+
+  const mcp_http::ServerResponse listen = transport.handleRequest(makeHttpRequest(modernBody(2, "test/listen"), "test/listen"));
+  REQUIRE(listen.sse.has_value());
+  REQUIRE(listen.sse->live != nullptr);
+  mcp::jsonrpc::Request pushed;
+  pushed.id = std::int64_t {501};
+  pushed.method = "roots/list";
+  REQUIRE_FALSE(transport.enqueueServerMessageToStream("listen-1", mcp::jsonrpc::Message {pushed}));
+  REQUIRE(transport.enqueueServerMessageToStream("listen-1", mcp::jsonrpc::Message {stepNotification(2)}));
+  REQUIRE(transport.terminateStream("listen-1"));
+  std::string tailBytes;
+  const std::vector<mcp::jsonrpc::Message> tail = readLiveUntil(*listen.sse->live, tailBytes, [](const std::vector<mcp::jsonrpc::Message> &) -> bool { return false; });
+  REQUIRE(tail.size() == 1);
+  REQUIRE(isNotification(tail.front(), kNotificationMethod));
+}
+
+TEST_CASE("Subscriptions: two stateless callers hold subscriptions/listen with the same request id at once", "[ext][ext_framework][F1-P-007]")
+{
+  struct Captured
+  {
+    std::mutex mutex;
+    std::shared_ptr<mcp::server::Server> server;
+  };
+  const auto captured = std::make_shared<Captured>();
+  mcp::server::StreamableHttpServerRunner runner(
+    [captured]() -> std::shared_ptr<mcp::server::Server>
+    {
+      mcp::lifecycle::session::ToolsCapability tools;
+      tools.listChanged = true;
+      mcp::server::ServerConfiguration configuration;
+      configuration.capabilities = mcp::lifecycle::session::ServerCapabilities(std::nullopt, std::nullopt, std::nullopt, std::nullopt, tools, std::nullopt, std::nullopt);
+      auto server = mcp::server::Server::create(std::move(configuration));
+      const std::scoped_lock lock(captured->mutex);
+      captured->server = server;
+      return server;
+    },
+    makeRunnerOptions());
+  runner.start();
+
+  mcp::jsonrpc::Request listen = makeModernRequest(1, "subscriptions/listen");
+  (*listen.params)["notifications"] = JsonValue::object();
+  (*listen.params)["notifications"]["toolsListChanged"] = true;
+  const std::string body = mcp::jsonrpc::serializeMessage(mcp::jsonrpc::Message {listen});
+
+  const auto hasNotification = [](std::string_view method)
+  { return [method](const std::vector<mcp::jsonrpc::Message> &messages) -> bool { return countNotifications(messages, method) > 0; }; };
+  std::vector<mcp_http::ServerResponse> streams;
+  std::vector<std::string> streamBytes;
+  for (int caller = 0; caller < 2; ++caller)
+  {
+    const mcp_http::HttpClientRuntime client = makeHttpClient(runner.localPort());
+    mcp_http::ServerRequest request = makeHttpRequest(body, "subscriptions/listen");
+    request.streamResponse = true;
+    streams.push_back(client.execute(request));
+    REQUIRE(streams.back().statusCode == 200);
+    REQUIRE(streams.back().sse.has_value());
+    REQUIRE(streams.back().sse->live != nullptr);
+    // The acknowledgment is in the body or arrives on the live tail.
+    streamBytes.push_back(streams.back().body);
+    const std::vector<mcp::jsonrpc::Message> opened = readLiveUntil(*streams.back().sse->live, streamBytes.back(), hasNotification("notifications/subscriptions/acknowledged"));
+    REQUIRE(countNotifications(opened, "notifications/subscriptions/acknowledged") == 1);
+  }
+
+  std::shared_ptr<mcp::server::Server> server;
+  {
+    const std::scoped_lock lock(captured->mutex);
+    server = captured->server;
+  }
+  REQUIRE(server != nullptr);
+  // Activation follows stream creation on a worker: fan out until both
+  // subscriptions are reached (bounded).
+  const auto deadline = std::chrono::steady_clock::now() + kGateTimeout;
+  while (server->subscriptionRegistry()->notifyToolsListChanged() < 2 && std::chrono::steady_clock::now() < deadline)
+  {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+
+  for (std::size_t index = 0; index < streams.size(); ++index)
+  {
+    const std::vector<mcp::jsonrpc::Message> received = readLiveUntil(*streams[index].sse->live, streamBytes[index], hasNotification("notifications/tools/list_changed"));
+    REQUIRE(countNotifications(received, "notifications/tools/list_changed") > 0);
+    for (const mcp::jsonrpc::Message &message : received)
+    {
+      REQUIRE(std::get<mcp::jsonrpc::Notification>(message).params.value()["_meta"][std::string(mcp::sdk::kMetaSubscriptionIdKey)].as<std::int64_t>() == 1);
+    }
+    streams[index].sse->live->close();
+  }
+
   runner.stop();
 }
 

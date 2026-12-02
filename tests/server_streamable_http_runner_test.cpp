@@ -557,15 +557,16 @@ TEST_CASE("StreamableHttpServerRunner initializes on first request when requireS
   clientOptions.endpointUrl = baseUrl;
   mcp_transport::http::HttpClientRuntime client(std::move(clientOptions));
 
-  // Verify factory not yet called (server not created yet)
-  REQUIRE(factoryCount == 0);
+  // start() builds and validates one server (Server::validateStart) before
+  // it accepts connections; that server is the one the first initialize uses.
+  REQUIRE(factoryCount == 1);
 
   // Send initialize request
   mcp_http::ServerResponse initResponse = client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeInitializeRequestJson()));
 
   REQUIRE(initResponse.statusCode == 200);
 
-  // Verify factory was called once (server created on first initialize)
+  // No further server was created for the first initialize.
   REQUIRE(factoryCount == 1);
 
   // Send notifications/initialized

@@ -501,6 +501,9 @@ private:
   /// Fingerprint of the transport credentials (never the raw token);
   /// nullopt when the transport carries no explicit authorization identity.
   std::optional<std::string> dynamicAuthContext_;
+  /// Token provider of the HTTP transport connectHttp attached; private cache entries are
+  /// scoped by its authorization context (one per access token).
+  std::shared_ptr<auth::AccessTokenProvider> transportTokenProvider_;
   detail::ClientResultCache resultCache_;
   /// Shared HTTP header state retained from connectHttp so stateless
   /// version selection can drive the MCP-Protocol-Version header.

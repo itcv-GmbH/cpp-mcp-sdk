@@ -9,6 +9,7 @@
 #include <exception>
 #include <functional>
 #include <future>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -2348,6 +2349,7 @@ auto Client::attachTransport(std::shared_ptr<transport::Transport> transport) ->
     toolInputSchemas_.clear();
     requestInputSchemas_.clear();
     dynamicAuthContext_.reset();
+    transportTokenProvider_.reset();
     discoveredServerCapabilities_.reset();
     transport_ = std::move(transport);
   }
@@ -2415,7 +2417,9 @@ auto Client::connectHttp(const transport::http::HttpClientOptions &options) -> v
 
 auto Client::connectHttp(transport::http::StreamableHttpClientOptions options, transport::http::StreamableHttpClient::RequestExecutor requestExecutor) -> void
 {
-  updateTransportAuthContext(options.bearerToken);
+  // With a token provider the static bearer token is never sent (see the transport options).
+  updateTransportAuthContext(options.accessTokenProvider ? std::nullopt : options.bearerToken);
+  std::shared_ptr<auth::AccessTokenProvider> tokenProvider = options.accessTokenProvider;
 
   {
     const std::scoped_lock lock(mutex_);
@@ -2439,12 +2443,30 @@ auto Client::connectHttp(transport::http::StreamableHttpClientOptions options, t
                                                                 });
 
   attachTransport(std::move(transport));
+  {
+    const std::scoped_lock lock(mutex_);
+    transportTokenProvider_ = std::move(tokenProvider);
+  }
 }
 
 auto Client::effectiveAuthContext(const lifecycle::session::RequestOptions &options) const -> std::string
 {
-  const std::scoped_lock lock(mutex_);
-  return options.authContext.value_or(dynamicAuthContext_.value_or(std::string()));
+  std::shared_ptr<auth::AccessTokenProvider> tokenProvider;
+  {
+    const std::scoped_lock lock(mutex_);
+    if (options.authContext.has_value() || !transportTokenProvider_)
+    {
+      return options.authContext.value_or(dynamicAuthContext_.value_or(std::string()));
+    }
+
+    tokenProvider = transportTokenProvider_;
+  }
+
+  // Caching: "a different access token requires a different cache". The provider names the
+  // context of the token the next request carries (never the token), asked at every lookup
+  // so a refreshed or rebound token is never served results cached under its predecessor.
+  const std::optional<std::string> context = tokenProvider->authorizationContext();
+  return makeAuthContextFingerprint("provider:" + context.value_or(std::string()));
 }
 
 auto Client::updateTransportAuthContext(const std::optional<std::string> &bearerToken) -> void
@@ -3805,8 +3827,16 @@ auto Client::waitForTask(TaskHandle &handle, TaskWaitOptions options) -> util::T
     std::this_thread::sleep_for(interval);
   };
 
-  const std::optional<std::chrono::steady_clock::time_point> deadline =
-    options.timeout.has_value() ? std::optional<std::chrono::steady_clock::time_point>(now() + *options.timeout) : std::nullopt;
+  // A timeout too large for the clock means no deadline (no overflow).
+  std::optional<std::chrono::steady_clock::time_point> deadline;
+  if (options.timeout.has_value())
+  {
+    const std::chrono::steady_clock::time_point start = now();
+    if (*options.timeout < std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::time_point::max() - start))
+    {
+      deadline = start + *options.timeout;
+    }
+  }
   const mrtr::MrtrRoundTrip::InputFetcher inputFetcher = options.inputFetcher ? options.inputFetcher : defaultMrtrInputFetcher();
 
   while (true)
@@ -3865,12 +3895,20 @@ auto Client::waitForTask(TaskHandle &handle, TaskWaitOptions options) -> util::T
       }
     }
 
-    // Respect the server's suggested interval; it MAY change per poll.
-    const std::chrono::milliseconds interval =
-      task.pollInterval.has_value() && *task.pollInterval > 0 ? std::chrono::milliseconds(*task.pollInterval) : options.defaultPollInterval;
-    if (deadline.has_value() && now() + interval > *deadline)
+    // Respect the server's suggested interval (it MAY change per poll), up to
+    // maxPollInterval, and never past the deadline: the last poll happens
+    // at the deadline itself.
+    const std::int64_t cap = options.maxPollInterval.count() > 0 ? options.maxPollInterval.count() : std::numeric_limits<std::int64_t>::max();
+    std::chrono::milliseconds interval = task.pollInterval.has_value() && *task.pollInterval > 0 ? std::chrono::milliseconds(std::min(*task.pollInterval, cap))
+                                                                                                 : std::min(options.defaultPollInterval, std::chrono::milliseconds(cap));
+    if (deadline.has_value())
     {
-      throw std::runtime_error("Timed out waiting for task '" + handle.taskId() + "' to finish");
+      const std::chrono::steady_clock::time_point current = now();
+      if (current >= *deadline)
+      {
+        throw std::runtime_error("Timed out waiting for task '" + handle.taskId() + "' to finish");
+      }
+      interval = std::min(interval, std::chrono::ceil<std::chrono::milliseconds>(*deadline - current));
     }
     sleep(interval);
   }

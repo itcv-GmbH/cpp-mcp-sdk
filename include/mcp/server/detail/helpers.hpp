@@ -74,6 +74,14 @@ MCP_SDK_EXPORT auto parseToolTaskSupport(const ToolDefinition &definition) -> To
 MCP_SDK_EXPORT auto makeResourceNotFoundResponse(const jsonrpc::RequestContext &context, const jsonrpc::RequestId &requestId, const std::string &uri) -> jsonrpc::Response;
 MCP_SDK_EXPORT auto sessionKeyForContext(const jsonrpc::RequestContext &context) -> std::string;
 MCP_SDK_EXPORT auto encodeStandardBase64(std::string_view bytes) -> std::string;
+/// Validates `tools/call` arguments against the tool's input schema. Returns
+/// the `isError` tool result response for invalid arguments, std::nullopt
+/// when they are valid.
+MCP_SDK_EXPORT auto validateToolArguments(const jsonrpc::RequestContext &context,
+                                          const jsonrpc::RequestId &requestId,
+                                          const std::string &toolName,
+                                          const ToolDefinition &definition,
+                                          const jsonrpc::JsonValue &arguments) -> std::optional<jsonrpc::Response>;
 /// Runs a tool handler for one `tools/call` and builds its response. When
 /// @p taskLaunch is set the request may be answered with a task: a handler
 /// returning CallToolResult::runAsTask moves its launch into *@p taskLaunch

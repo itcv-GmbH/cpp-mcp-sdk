@@ -421,6 +421,33 @@ auto invokeToolTaskWork(const ToolTaskWork &work, ToolTaskContext &taskContext) 
   }
 }
 
+auto validateToolArguments(const jsonrpc::RequestContext &context,
+                           const jsonrpc::RequestId &requestId,
+                           const std::string &toolName,
+                           const ToolDefinition &definition,
+                           const jsonrpc::JsonValue &arguments) -> std::optional<jsonrpc::Response>
+{
+  const schema::ToolSchemaMode schemaMode = schema::toolSchemaModeForProtocolVersion(context.protocolVersion);
+  const detail::SchemaValidationResult inputValidation = detail::validateJsonInstanceAgainstSchema(definition.inputSchema, arguments, schemaMode);
+  if (inputValidation.valid)
+  {
+    return std::nullopt;
+  }
+
+  const CallToolResult validationError = detail::makeSchemaValidationErrorResult("Tool input validation failed for '" + toolName + "'", inputValidation.diagnostics);
+
+  jsonrpc::SuccessResponse response;
+  response.id = requestId;
+  response.result = jsonrpc::JsonValue::object();
+  response.result["content"] = validationError.content;
+  if (validationError.metadata.has_value())
+  {
+    response.result["_meta"] = *validationError.metadata;
+  }
+  response.result["isError"] = true;
+  return jsonrpc::Response {std::move(response)};
+}
+
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 auto executeToolCall(const jsonrpc::RequestContext &context,
                      const jsonrpc::RequestId &requestId,
@@ -432,23 +459,9 @@ auto executeToolCall(const jsonrpc::RequestContext &context,
                      std::optional<mcp::mrtr::RequestState> requestState,
                      std::optional<ToolTaskLaunch> *taskLaunch) -> jsonrpc::Response
 {
-  const schema::ToolSchemaMode schemaMode = schema::toolSchemaModeForProtocolVersion(context.protocolVersion);
-
-  const detail::SchemaValidationResult inputValidation = detail::validateJsonInstanceAgainstSchema(definition.inputSchema, arguments, schemaMode);
-  if (!inputValidation.valid)
+  if (std::optional<jsonrpc::Response> invalidArguments = validateToolArguments(context, requestId, toolName, definition, arguments); invalidArguments.has_value())
   {
-    const CallToolResult validationError = detail::makeSchemaValidationErrorResult("Tool input validation failed for '" + toolName + "'", inputValidation.diagnostics);
-
-    jsonrpc::SuccessResponse response;
-    response.id = requestId;
-    response.result = jsonrpc::JsonValue::object();
-    response.result["content"] = validationError.content;
-    if (validationError.metadata.has_value())
-    {
-      response.result["_meta"] = *validationError.metadata;
-    }
-    response.result["isError"] = true;
-    return response;
+    return std::move(*invalidArguments);
   }
 
   CallToolResult result;

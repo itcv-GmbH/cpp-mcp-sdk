@@ -224,11 +224,10 @@ set(MCP_SDK_CONFORMANCE_TASKS_SCENARIOS
     tasks-request-headers
     tasks-required-task-error
     tasks-mrtr-composition
-)
-# Failing today; the defect is described in KNOWN_GAPS.md ("Tasks extension").
-set(MCP_SDK_CONFORMANCE_TASKS_KNOWN_GAPS
     tasks-dispatch-and-envelope
 )
+# Scenarios that fail are listed here and described in KNOWN_GAPS.md ("Tasks extension").
+set(MCP_SDK_CONFORMANCE_TASKS_KNOWN_GAPS)
 foreach(scenario IN LISTS MCP_SDK_CONFORMANCE_TASKS_SCENARIOS MCP_SDK_CONFORMANCE_TASKS_KNOWN_GAPS)
     if(scenario IN_LIST MCP_SDK_CONFORMANCE_TASKS_KNOWN_GAPS)
         set(label "conformance_gap")

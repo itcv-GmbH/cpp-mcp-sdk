@@ -428,6 +428,54 @@ static auto requestIdFor(const jsonrpc::Message &message) -> std::optional<jsonr
   return std::nullopt;
 }
 
+/// For a body that failed JSON-RPC/schema validation: the request id when
+/// the body is a JSON object whose `id` is a string or integer, and whether
+/// its `_meta` declares a stateless revision. Bodies that are not JSON yield
+/// neither.
+struct UnparsedRequestFacts
+{
+  std::optional<jsonrpc::RequestId> id;
+  bool modernMeta = false;
+};
+
+static auto readUnparsedRequestFacts(const std::string &body) -> UnparsedRequestFacts
+{
+  UnparsedRequestFacts facts;
+  jsoncons::json document;
+  try
+  {
+    document = jsoncons::json::parse(body);
+  }
+  catch (const std::exception &)
+  {
+    return facts;
+  }
+
+  if (!document.is_object() || !document.contains("method") || !document.contains("id"))
+  {
+    return facts;
+  }
+
+  const jsoncons::json &id = document.at("id");
+  if (id.is_int64())
+  {
+    facts.id = jsonrpc::RequestId {id.as<std::int64_t>()};
+  }
+  else if (id.is_string())
+  {
+    facts.id = jsonrpc::RequestId {id.as<std::string>()};
+  }
+
+  const jsoncons::json *params = document.contains("params") ? &document.at("params") : nullptr;
+  if (params != nullptr && params->is_object() && params->contains("_meta") && params->at("_meta").is_object())
+  {
+    const std::optional<std::string> version = sdk::getMetaProtocolVersion(params->at("_meta"));
+    facts.modernMeta = version.has_value() && http::isModernProtocolVersion(*version);
+  }
+
+  return facts;
+}
+
 /// Maps a modern JSON-RPC error code to its HTTP status — the single source
 /// of truth for the 2026-07-28 Streamable HTTP mapping: MethodNotFound
 /// (-32601) -> 404 (the body distinguishes it from a legacy 404);
@@ -1124,11 +1172,19 @@ struct StreamableHttpServer::Impl
   }
 
   /// Writes a message to a stream's live tail. A stream whose reader closed
-  /// the tail is removed (false); a response message ends and removes the
-  /// stream once its event is written. Live tails exist only on stateless
-  /// streams, so no event id is emitted.
+  /// the tail, whose tail overflowed (the reader fell behind by more than the
+  /// configured SSE buffer) or that outlived maxSseStreamDuration is removed
+  /// (false); a response message ends and removes the stream once its event
+  /// is written. Live tails exist only on stateless streams, so no event id
+  /// is emitted.
   auto deliverToLiveTail(std::unordered_map<std::string, StreamState>::iterator streamIt, const jsonrpc::Message &message) -> bool
   {
+    if (isStreamExpired(streamIt->second))
+    {
+      eraseStream(streamIt);
+      return false;
+    }
+
     mcp::http::sse::Event event;
     event.data = jsonrpc::serializeMessage(message);
     if (event.data.size() > options.http.limits.maxMessageSizeBytes)
@@ -1299,8 +1355,7 @@ struct StreamableHttpServer::Impl
 
     // NOLINTNEXTLINE(misc-const-correctness)
     StreamState *postFallback = nullptr;
-    std::vector<std::string> terminatedStreams;
-    terminatedStreams.reserve(streamOrder.size());
+    std::unordered_set<std::string> terminatedStreams;
     for (const std::string &streamId : streamOrder)
     {
       const auto streamIt = streams.find(streamId);
@@ -1317,7 +1372,7 @@ struct StreamableHttpServer::Impl
 
       if (stream.terminated)
       {
-        terminatedStreams.push_back(streamId);
+        terminatedStreams.insert(streamId);
         continue;
       }
 
@@ -1354,11 +1409,8 @@ struct StreamableHttpServer::Impl
     {
       streams.erase(id);
     }
-    streamOrder.erase(
-      std::remove_if(streamOrder.begin(),
-                     streamOrder.end(),
-                     [&terminatedStreams](const std::string &id) -> bool { return std::find(terminatedStreams.begin(), terminatedStreams.end(), id) != terminatedStreams.end(); }),
-      streamOrder.end());
+    streamOrder.erase(std::remove_if(streamOrder.begin(), streamOrder.end(), [&terminatedStreams](const std::string &id) -> bool { return terminatedStreams.count(id) > 0; }),
+                      streamOrder.end());
 
     if (!routeToPostStream)
     {
@@ -1717,12 +1769,13 @@ struct StreamableHttpServer::Impl
     }
 
     StreamState &stream = createStream(std::nullopt, StreamKind::kPost, /*modern=*/true, requestResult.streamId.value_or(requestStreamId));
+    const std::string streamId = stream.streamId;
 
     for (const jsonrpc::Message &preResponse : requestResult.preResponseMessages)
     {
       if (!appendMessageEvent(stream, preResponse))
       {
-        stream.terminated = true;
+        eraseStream(streams.find(streamId));
         return jsonResponse(kStatusBadRequest, makeJsonRpcErrorBody("SSE message exceeds configured max message size."));
       }
     }
@@ -1745,7 +1798,7 @@ struct StreamableHttpServer::Impl
       const jsonrpc::Message responseMessage = std::visit([](const auto &typedResponse) -> jsonrpc::Message { return jsonrpc::Message {typedResponse}; }, *requestResult.response);
       if (!appendMessageEvent(stream, responseMessage))
       {
-        stream.terminated = true;
+        eraseStream(streams.find(streamId));
         return jsonResponse(kStatusBadRequest, makeJsonRpcErrorBody("SSE response exceeds configured max message size."));
       }
       if (requestResult.terminateSseAfterResponse)
@@ -1761,16 +1814,27 @@ struct StreamableHttpServer::Impl
 
     // A stream that stays open awaiting its response (the subscriptions/listen
     // seam) is delivered live: the body carries what is queued now, later
-    // events go to the live tail, which ends with the response.
+    // events go to the live tail, which ends with the response. The tail
+    // holds at most the configured SSE buffer for a reader that falls behind.
     if (!stream.terminated && !requestResult.response.has_value())
     {
-      stream.live = std::make_shared<SseStreamChannel>();
+      stream.live = std::make_shared<SseStreamChannel>(options.http.limits.maxSseBufferedBytes, options.http.limits.maxSseBufferedMessages);
     }
 
     // Stateless streams are not resumable: no event ids were emitted and no
     // retry guidance is sent.
     std::vector<mcp::http::sse::Event> outboundEvents = replayFromCursor(stream, 0);
-    return sseResponse(stream, std::move(outboundEvents), stream.terminated ? kTerminateStream : kKeepStreamOpen, stream.live);
+    ServerResponse response = sseResponse(stream, std::move(outboundEvents), stream.terminated ? kTerminateStream : kKeepStreamOpen, stream.live);
+
+    // Everything a stream without a live tail will ever carry is in this
+    // response, and a stateless stream cannot be resumed (streamable-http.md
+    // "Resumable SSE streams via Last-Event-ID are not supported"): free it.
+    if (!stream.live)
+    {
+      eraseStream(streams.find(streamId));
+    }
+
+    return response;
   }
 
   // NOLINTNEXTLINE(readability-function-cognitive-complexity)
@@ -1800,7 +1864,18 @@ struct StreamableHttpServer::Impl
     }
     catch (const std::exception &error)
     {
-      return jsonResponse(kStatusBadRequest, makeJsonRpcErrorBody(std::string("Invalid JSON-RPC message: ") + error.what()));
+      // 2026-07-28: an invalid request whose id is readable is answered with
+      // that id (JSON-RPC 2.0 sets it to null only when it cannot be
+      // detected). Legacy revisions keep their null-id answer.
+      std::string reason = std::string("Invalid JSON-RPC message: ") + error.what();
+      const std::optional<std::string> declaredVersion = modernRequestHeaderVersion(request);
+      const UnparsedRequestFacts facts = readUnparsedRequestFacts(request.body);
+      if (facts.id.has_value() && ((declaredVersion.has_value() && http::isModernProtocolVersion(*declaredVersion)) || facts.modernMeta))
+      {
+        return modernJsonRpcErrorResponse(jsonrpc::makeInvalidRequestError(std::nullopt, std::move(reason)), facts.id);
+      }
+
+      return jsonResponse(kStatusBadRequest, makeJsonRpcErrorBody(std::move(reason)));
     }
 
     // Dispatch by the revision the request carries. A modern-shaped request
@@ -2329,18 +2404,22 @@ struct StreamableHttpServer::Impl
   }
 
   /// Pushes a message to a specific stream. While a stateless request is
-  /// still being handled its stream is pending: messages are buffered and
-  /// written ahead of the response (see handleModernPost). Otherwise this is
-  /// the open-stream seam (subscriptions/listen), delivered through the
+  /// still being handled its stream is pending: notifications are buffered
+  /// and written ahead of the response (see handleModernPost). Otherwise this
+  /// is the open-stream seam (subscriptions/listen), delivered through the
   /// stream's live tail when it has one. Returns false when the stream is
   /// unknown, terminated, closed by its live reader, or the message exceeds
   /// the configured limits. Response messages terminate the stream, matching
-  /// enqueueServerMessage semantics.
+  /// enqueueServerMessage semantics. A stateless response stream never
+  /// carries a JSON-RPC request (streamable-http.md: "The server MUST NOT
+  /// send independent JSON-RPC requests on this stream"), and its pending
+  /// part carries notifications only: the handler returns the response.
   auto enqueueServerMessageToStream(const std::string &streamId, const jsonrpc::Message &message) -> bool
   {
     if (const auto pending = pendingRequestStreams.find(streamId); pending != pendingRequestStreams.end())
     {
-      if (pending->second.size() >= options.http.limits.maxSseBufferedMessages || jsonrpc::serializeMessage(message).size() > options.http.limits.maxMessageSizeBytes)
+      if (!std::holds_alternative<jsonrpc::Notification>(message) || pending->second.size() >= options.http.limits.maxSseBufferedMessages
+          || jsonrpc::serializeMessage(message).size() > options.http.limits.maxMessageSizeBytes)
       {
         return false;
       }
@@ -2351,6 +2430,11 @@ struct StreamableHttpServer::Impl
 
     const auto streamIt = streams.find(streamId);
     if (streamIt == streams.end() || streamIt->second.terminated)
+    {
+      return false;
+    }
+
+    if (streamIt->second.modern && std::holds_alternative<jsonrpc::Request>(message))
     {
       return false;
     }
@@ -2539,6 +2623,12 @@ auto StreamableHttpServer::removeSession(std::string_view sessionId) -> void
   impl_->legacyEventsBySession.erase(sessionIdStr);
   impl_->eraseStreamsForSession(sessionIdStr);
   impl_->sessions.erase(sessionIdStr);
+}
+
+auto StreamableHttpServer::streamCount() const -> std::size_t
+{
+  const std::scoped_lock lock(impl_->mutex);
+  return impl_->streams.size();
 }
 
 }  // namespace mcp::transport::http

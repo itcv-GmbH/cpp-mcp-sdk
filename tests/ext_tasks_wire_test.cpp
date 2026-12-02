@@ -185,13 +185,14 @@ TEST_CASE("TSK-26: task messages that violate the vendored ext-tasks schema are 
   numericId["taskId"] = 7;
   REQUIRE_THROWS_AS(mcp::jsonrpc::parseMessage(modernRequestText(2, "tasks/cancel", numericId)), mcp::jsonrpc::MessageValidationError);
 
-  // tasks/update whose response is none of ElicitResult, CreateMessageResult
-  // or ListRootsResult (the hand-written subset accepted any object here).
+  // tasks/update whose inputResponses is not an object. (The values of
+  // individual keys are judged by the handler, for outstanding keys only:
+  // tasks.md ignores keys that were never issued, whatever they carry.)
   JsonValue updateParams = taskIdParams("task-1");
-  updateParams["inputResponses"] = JsonValue::object();
-  updateParams["inputResponses"]["name"] = JsonValue::object();
-  updateParams["inputResponses"]["name"]["action"] = "maybe";
+  updateParams["inputResponses"] = JsonValue::array();
   REQUIRE_THROWS_AS(mcp::jsonrpc::parseMessage(modernRequestText(3, "tasks/update", updateParams)), mcp::jsonrpc::MessageValidationError);
+  JsonValue missingResponses = taskIdParams("task-1");
+  REQUIRE_THROWS_AS(mcp::jsonrpc::parseMessage(modernRequestText(4, "tasks/update", missingResponses)), mcp::jsonrpc::MessageValidationError);
 
   // notifications/tasks for a failed task without the error member.
   JsonValue notification = JsonValue::object();
@@ -285,5 +286,63 @@ TEST_CASE("TSK-21: task requests with a missing or mismatched Mcp-Name are refus
   const std::optional<JsonValue> polled = successResult(client.execute(makePost(modernRequestText(id, "tasks/get", taskIdParams(taskId)), "tasks/get", taskId)));
   REQUIRE(polled.has_value());
   REQUIRE((*polled)["status"].as<std::string>() != "cancelled");
+  runner.stop();
+}
+
+TEST_CASE("TSK-15: a tasks/update naming a never-issued key with any value is acknowledged over Streamable HTTP", "[ext][ext_tasks][TSK-P-153]")
+{
+  mcp::server::StreamableHttpServerRunner runner(taskServerFactory(), runnerOptions());
+  runner.start();
+  const mcp_http::HttpClientRuntime client = httpClient(runner.localPort());
+
+  JsonValue callParams = JsonValue::object();
+  callParams["name"] = "slow_compute";
+  callParams["arguments"] = JsonValue::object();
+  const std::optional<JsonValue> created = successResult(client.execute(makePost(modernRequestText(1, "tools/call", callParams), "tools/call", std::string("slow_compute"))));
+  REQUIRE(created.has_value());
+  const std::string taskId = (*created)["taskId"].as<std::string>();
+
+  // tasks-dispatch-and-envelope: an unknown key whose value is no
+  // InputResponse is ignored, and the update is acknowledged.
+  JsonValue updateParams = taskIdParams(taskId);
+  updateParams["inputResponses"] = JsonValue::object();
+  updateParams["inputResponses"]["unknown-key"] = JsonValue::parse(R"({"ignored":true})");
+  const mcp_http::ServerResponse updated = client.execute(makePost(modernRequestText(2, "tasks/update", updateParams), "tasks/update", taskId));
+  REQUIRE(updated.statusCode == 200);
+  const std::optional<JsonValue> ack = successResult(updated);
+  REQUIRE(ack.has_value());
+  REQUIRE((*ack)["resultType"].as<std::string>() == "complete");
+
+  runner.stop();
+}
+
+TEST_CASE("2026-07-28: a request refused by schema validation is answered with its own id", "[ext][ext_tasks][TSK-N-262]")
+{
+  mcp::server::StreamableHttpServerRunner runner(taskServerFactory(), runnerOptions());
+  runner.start();
+  const mcp_http::HttpClientRuntime client = httpClient(runner.localPort());
+
+  // tasks/get without taskId fails the schema before any handler runs.
+  const mcp_http::ServerResponse refused = client.execute(makePost(modernRequestText(77, "tasks/get", JsonValue::object()), "tasks/get", std::nullopt));
+  REQUIRE(refused.statusCode == 400);
+  const mcp::jsonrpc::Message message = mcp::jsonrpc::parseMessage(refused.body);
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::ErrorResponse>(message));
+  const auto &error = std::get<mcp::jsonrpc::ErrorResponse>(message);
+  REQUIRE(error.error.code == static_cast<std::int32_t>(mcp::JsonRpcErrorCode::kInvalidRequest));
+  REQUIRE(error.id == std::optional<mcp::jsonrpc::RequestId>(mcp::jsonrpc::RequestId {std::int64_t {77}}));
+
+  // Legacy revisions keep their answer without an id.
+  mcp_http::ServerRequest legacy;
+  legacy.method = mcp_http::ServerRequestMethod::kPost;
+  legacy.path = "/mcp";
+  legacy.body = R"({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":7}})";
+  mcp_http::setHeader(legacy.headers, mcp_http::kHeaderContentType, "application/json");
+  mcp_http::setHeader(legacy.headers, mcp_http::kHeaderAccept, "application/json, text/event-stream");
+  const mcp_http::ServerResponse legacyRefused = client.execute(legacy);
+  REQUIRE(legacyRefused.statusCode == 400);
+  const mcp::jsonrpc::Message legacyMessage = mcp::jsonrpc::parseMessage(legacyRefused.body);
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::ErrorResponse>(legacyMessage));
+  REQUIRE_FALSE(std::get<mcp::jsonrpc::ErrorResponse>(legacyMessage).id.has_value());
+
   runner.stop();
 }

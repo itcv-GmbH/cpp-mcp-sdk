@@ -550,10 +550,12 @@ TEST_CASE("Modern tasks/update ignores unknown keys and accepts partial response
   REQUIRE_FALSE(stillAwaiting.task.inputRequests->contains("name"));
   REQUIRE(stillAwaiting.task.inputRequests->contains("second"));
 
-  // Completing the remaining key satisfies the task.
+  // Completing the remaining key satisfies the task. The value of an
+  // outstanding key must be an InputResponse (here an ElicitResult).
   mcp::jsonrpc::Request finishUpdate = makeModernTaskRequest("tasks/update", 2, createdTask.task.taskId);
   (*finishUpdate.params)["inputResponses"] = mcp::jsonrpc::JsonValue::object();
   (*finishUpdate.params)["inputResponses"]["second"] = mcp::jsonrpc::JsonValue::object();
+  (*finishUpdate.params)["inputResponses"]["second"]["action"] = "decline";
   static_cast<void>(receiver.handleTasksUpdateRequest(context, finishUpdate));
 
   const mcp::util::TaskRecordResult satisfied = store->getTask(createdTask.task.taskId, std::nullopt);

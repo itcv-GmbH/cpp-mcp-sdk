@@ -34,6 +34,7 @@
 #include <mcp/server/streamable_http_server_runner_options.hpp>
 #include <mcp/server/subscription.hpp>
 #include <mcp/server/subscription_registry.hpp>
+#include <mcp/server/subscription_scope.hpp>
 #include <mcp/server/subscription_sink.hpp>
 #include <mcp/server/tool_call_context.hpp>
 #include <mcp/server/tool_call_error.hpp>

@@ -19,9 +19,13 @@
 namespace mcp::ext
 {
 
-/// Core methods (every revision) an extension cannot claim: binding them
-/// would gate core behaviour behind an extension.
-static constexpr std::array<std::string_view, 23> kCoreMethods = {
+/// Core methods and notifications of every revision (2025-11-25 and
+/// 2026-07-28 schemas) an extension cannot claim: binding them would gate
+/// core behaviour behind an extension. The legacy core `tasks/get` and
+/// `tasks/cancel` are left out on purpose: the io.modelcontextprotocol/tasks
+/// extension owns them from 2026-07-28 on (legacy sessions keep them through
+/// the `tasks` capability bridge).
+static constexpr std::array<std::string_view, 32> kCoreMethods = {
   "initialize",
   "ping",
   "server/discover",
@@ -40,11 +44,20 @@ static constexpr std::array<std::string_view, 23> kCoreMethods = {
   "sampling/createMessage",
   "elicitation/create",
   "roots/list",
+  "tasks/list",
+  "tasks/result",
   "notifications/initialized",
   "notifications/cancelled",
   "notifications/progress",
   "notifications/message",
   "notifications/roots/list_changed",
+  "notifications/tools/list_changed",
+  "notifications/prompts/list_changed",
+  "notifications/resources/list_changed",
+  "notifications/resources/updated",
+  "notifications/subscriptions/acknowledged",
+  "notifications/elicitation/complete",
+  "notifications/tasks/status",
 };
 
 static constexpr std::array<std::string_view, 2> kCoreResultTypes = {

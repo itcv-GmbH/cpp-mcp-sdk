@@ -25,6 +25,7 @@
 
 #include "mcp/detail/base64url.hpp"
 #include "mcp/ext/extension_errors.hpp"
+#include "mcp/ext/extension_settings.hpp"
 #include "mcp/jsonrpc/error_factories.hpp"
 #include "mcp/jsonrpc/error_response.hpp"
 #include "mcp/jsonrpc/request.hpp"
@@ -33,7 +34,9 @@
 #include "mcp/jsonrpc/response_factories.hpp"
 #include "mcp/jsonrpc/success_response.hpp"
 #include "mcp/jsonrpc/types.hpp"
+#include "mcp/schema/validator.hpp"
 #include "mcp/sdk/errors.hpp"
+#include "mcp/sdk/meta.hpp"
 #include "mcp/security/crypto_random.hpp"
 #include "mcp/util/create_task_result.hpp"
 #include "mcp/util/in_memory_task_store.hpp"
@@ -687,13 +690,17 @@ auto hasTaskExtensionDeclaration(const jsonrpc::Request &request) -> bool
   }
 
   const jsonrpc::JsonValue &clientCapabilities = meta[kClientCapabilitiesMetaKey];
-  if (!clientCapabilities.contains("extensions") || !clientCapabilities["extensions"].is_object())
+  if (!clientCapabilities.contains("extensions"))
   {
     return false;
   }
 
-  const jsonrpc::JsonValue &extensions = clientCapabilities["extensions"];
-  return extensions.contains(kTasksExtensionId);
+  // The framework's rules (F1-08): a valid identifier with object settings,
+  // and a known `revision`. The tasks extension defines none beyond the
+  // initial one, which an absent `revision` denotes (SEP-3392).
+  const mcp::sdk::ExtensionsMap declared = ::mcp::ext::sanitizeExtensions(clientCapabilities["extensions"]);
+  const auto entry = declared.find(kTasksExtensionId);
+  return entry != declared.end() && ::mcp::ext::isRevisionKnown(entry->second, {});
 }
 
 auto makeMissingTaskExtensionCapabilityError() -> JsonRpcError
@@ -1906,15 +1913,47 @@ auto TaskReceiver::handleTasksUpdateRequest(const jsonrpc::RequestContext &conte
     return detail::makeInvalidParamsResponse(request.id, "tasks/update requires params.inputResponses to be an object");
   }
 
-  const TaskInputUpdateResult updateResult = store_->applyTaskInputResponses(*taskId, (*request.params)["inputResponses"], authContextForRequest(context));
+  const TaskRecordResult current = store_->getTask(*taskId, authContextForRequest(context));
+  if (current.error != TaskStoreError::kNone)
+  {
+    return detail::makeInvalidParamsResponse(request.id, "Failed to update task: Task not found");
+  }
+
+  // tasks.md "Task Update Requests": keys that are not outstanding,
+  // "including keys that were never issued", are ignored whatever their
+  // value; the value of an outstanding key must be an InputResponse.
+  static const schema::Validator inputResponseValidator = schema::Validator::loadTasksExtensionSchema();
+  const jsonrpc::JsonValue &received = (*request.params)["inputResponses"];
+  const std::optional<jsonrpc::JsonValue> &outstanding = current.task.inputRequests;
+  jsonrpc::JsonValue accepted = jsonrpc::JsonValue::object();
+  for (const auto &entry : received.object_range())
+  {
+    if (!outstanding.has_value() || !outstanding->is_object() || !outstanding->contains(entry.key()))
+    {
+      continue;
+    }
+
+    if (!inputResponseValidator.validateInstance(entry.value(), "InputResponse").valid)
+    {
+      return detail::makeInvalidParamsResponse(request.id, "tasks/update: the response to input request '" + std::string(entry.key()) + "' is not a valid InputResponse");
+    }
+    accepted[entry.key()] = entry.value();
+  }
+
+  const TaskInputUpdateResult updateResult = store_->applyTaskInputResponses(*taskId, accepted, authContextForRequest(context));
   if (updateResult.error != TaskStoreError::kNone)
   {
     return detail::makeInvalidParamsResponse(request.id, "Failed to update task: Task not found");
   }
 
-  TaskRecordResult observerResult;
-  observerResult.task = updateResult.task;
-  notifyStatusObserver(context, observerResult);
+  // Subscribers hear about a change only: an update that applied no
+  // response leaves the task as it was.
+  if (updateResult.ignoredKeys.size() < accepted.size())
+  {
+    TaskRecordResult observerResult;
+    observerResult.task = updateResult.task;
+    notifyStatusObserver(context, observerResult);
+  }
 
   return makeTaskUpdateCancellationAckResponse(request.id);
 }

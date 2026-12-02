@@ -8,6 +8,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -28,6 +29,7 @@
 #include "mcp/jsonrpc/request_context.hpp"
 #include "mcp/jsonrpc/response.hpp"
 #include "mcp/jsonrpc/response_factories.hpp"
+#include "mcp/sdk/error_reporter.hpp"
 #include "mcp/server/server.hpp"
 #include "mcp/server/server_factory.hpp"
 #include "mcp/server/streamable_http_server_runner_options.hpp"
@@ -60,38 +62,61 @@ inline auto suppressException() noexcept -> void {}  // NOLINT(llvm-prefer-stati
 namespace mcp::server
 {
 
+/// The runner's transport as seen by callbacks that may outlive the runner:
+/// subscription sinks and completions held by a subscription registry, and
+/// outbound senders of servers that detached work (task threads) keeps
+/// alive. close() waits for calls in progress; later calls do nothing.
+class TransportHandle
+{
+public:
+  explicit TransportHandle(transport::http::StreamableHttpServer &server)
+    : server_(&server)
+  {
+  }
+
+  /// Calls @p function with the transport; false once closed.
+  template<typename Function>
+  auto use(Function &&function) -> bool
+  {
+    const std::shared_lock lock(mutex_);
+    return server_ != nullptr && std::forward<Function>(function)(*server_);
+  }
+
+  auto close() -> void
+  {
+    const std::unique_lock lock(mutex_);
+    server_ = nullptr;
+  }
+
+private:
+  std::shared_mutex mutex_;
+  transport::http::StreamableHttpServer *server_;
+};
+
 /// Subscriptions: pushes subscription-stream messages through the transport's
 /// request-scoped SSE stream. The transport writes the acknowledgment (from
 /// preResponseMessages) under its own lock when creating the stream, so any
 /// push that follows is ordered after the ack; a failed push means the stream
-/// is gone (client disconnect or termination), which the registry treats as
-/// cancellation.
+/// is gone (client disconnect, termination, or a reader too slow for the
+/// stream's buffer), which the registry treats as cancellation.
 class StreamBackedSubscriptionSink final : public SubscriptionSink
 {
 public:
-  StreamBackedSubscriptionSink(transport::http::StreamableHttpServer &server, std::string streamId)
-    : server_(&server)
+  StreamBackedSubscriptionSink(std::shared_ptr<TransportHandle> transport, std::string streamId)
+    : transport_(std::move(transport))
     , streamId_(std::move(streamId))
   {
   }
 
-  auto write(const jsonrpc::Message &message) -> bool override { return server_->enqueueServerMessageToStream(streamId_, message); }
+  auto write(const jsonrpc::Message &message) -> bool override
+  {
+    return transport_->use([this, &message](transport::http::StreamableHttpServer &server) -> bool { return server.enqueueServerMessageToStream(streamId_, message); });
+  }
 
 private:
-  transport::http::StreamableHttpServer *server_;
+  std::shared_ptr<TransportHandle> transport_;
   std::string streamId_;
 };
-
-/// Encodes a JSON-RPC request id into an addressable stream id (the transport
-/// keys streams by string). Integer and string ids stay disjoint.
-inline auto subscriptionStreamId(const jsonrpc::RequestId &requestId) -> std::string
-{
-  if (std::holds_alternative<std::int64_t>(requestId))
-  {
-    return "sub:i:" + std::to_string(std::get<std::int64_t>(requestId));
-  }
-  return "sub:s:" + std::get<std::string>(requestId);
-}
 
 struct StreamableHttpServerRunner::Impl
 {
@@ -129,6 +154,16 @@ struct StreamableHttpServerRunner::Impl
     }
   }
 
+  // Callbacks that servers or registries keep (sinks, outbound senders) may
+  // run after the runner is gone; they reach the transport through the
+  // handle, which is closed before the transport is destroyed.
+  ~Impl() { transportHandle->close(); }
+
+  Impl(const Impl &) = delete;
+  Impl(Impl &&) = delete;
+  auto operator=(const Impl &) -> Impl & = delete;
+  auto operator=(Impl &&) -> Impl & = delete;
+
   struct SessionEntry
   {
     std::shared_ptr<Server> server;
@@ -139,7 +174,14 @@ struct StreamableHttpServerRunner::Impl
   StreamableHttpServerRunnerOptions options;
   transport::http::StreamableHttpServer streamableServer;
   transport::http::HttpServerRuntime runtime;
+  std::shared_ptr<TransportHandle> transportHandle = std::make_shared<TransportHandle>(streamableServer);
   std::atomic<bool> running {false};
+
+  // The server start() built to run the start validators before binding.
+  // The first server a request needs is this one, so a runner creates no
+  // more servers than before (guarded by spareMutex).
+  std::mutex spareMutex;
+  std::shared_ptr<Server> spareServer;
 
   // Per-session server instances (used when requireSessionId == true)
   std::map<std::string, SessionEntry> sessionServers;
@@ -231,6 +273,11 @@ struct StreamableHttpServerRunner::Impl
       // Collect stateless server
       statelessServerToStop = statelessServer;
       statelessServer.reset();
+    }
+
+    {
+      const std::scoped_lock lock(spareMutex);
+      spareServer.reset();
     }
 
     // Stop all per-session servers outside lock
@@ -450,22 +497,20 @@ struct StreamableHttpServerRunner::Impl
 
     auto candidate = createServerWithSharedPools();
     candidate->setOutboundMessageSender(
-      [this](const jsonrpc::RequestContext &msgContext, const jsonrpc::Message &message) -> void
+      [handle = transportHandle](const jsonrpc::RequestContext &msgContext, const jsonrpc::Message &message) -> void
       {
-        if (msgContext.streamId.has_value())
-        {
-          if (!streamableServer.enqueueServerMessageToStream(*msgContext.streamId, message))
+        // Server-initiated messages are best-effort: a stream that is gone
+        // (terminated, expired, overflowed) or a closed runner drops them.
+        static_cast<void>(handle->use(
+          [&msgContext, &message](transport::http::StreamableHttpServer &server) -> bool
           {
-            // Stream gone (terminated/expired): server-initiated messages are best-effort.
-          }
+            if (msgContext.streamId.has_value())
+            {
+              return server.enqueueServerMessageToStream(*msgContext.streamId, message);
+            }
 
-          return;
-        }
-
-        if (!streamableServer.enqueueServerMessage(message, msgContext.sessionId))
-        {
-          // Server-initiated messages are best-effort
-        }
+            return server.enqueueServerMessage(message, msgContext.sessionId);
+          }));
       });
 
     // Start BEFORE publishing so concurrent handlers never observe an unstarted server.
@@ -474,7 +519,22 @@ struct StreamableHttpServerRunner::Impl
     return statelessServer;
   }
 
-  auto createServerWithSharedPools() const -> std::shared_ptr<Server>
+  /// The server for the next session, single or stateless instance: the one
+  /// start() validated if it is still unused, otherwise a new one.
+  auto createServerWithSharedPools() -> std::shared_ptr<Server>
+  {
+    {
+      const std::scoped_lock lock(spareMutex);
+      if (spareServer)
+      {
+        return std::exchange(spareServer, nullptr);
+      }
+    }
+
+    return buildServer();
+  }
+
+  auto buildServer() const -> std::shared_ptr<Server>
   {
     auto server = serverFactory();
     // Prefer construction-time injection via applySharedThreadPools before start().
@@ -501,20 +561,28 @@ struct StreamableHttpServerRunner::Impl
       return result;
     }
 
-    const std::string streamId = subscriptionStreamId(request.id);
+    // Each listen POST has its own transport stream (context.streamId): two
+    // callers may use the same request id at once, and the registry keys
+    // the subscription by this stream.
+    if (!context.streamId.has_value())
+    {
+      result.response = jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "Subscription stream unavailable"), request.id);
+      return result;
+    }
+
+    const std::string streamId = *context.streamId;
     std::vector<jsonrpc::Message> ackOut;
-    auto sink = std::make_shared<StreamBackedSubscriptionSink>(streamableServer, streamId);
+    auto sink = std::make_shared<StreamBackedSubscriptionSink>(transportHandle, streamId);
 
     // Graceful teardown writes the final response through the sink (which
     // terminates the transport stream). Client cancellation writes nothing,
     // so the stream is ended here: its live reader sees the end instead of
-    // an idle stream. The transport outlives every subscription (as for the
-    // sink: the runner stops its servers before the transport goes away).
-    auto completion = [transportServer = &streamableServer, streamId](const std::optional<jsonrpc::Response> &finalResponse) -> void
+    // an idle stream.
+    auto completion = [handle = transportHandle, streamId](const std::optional<jsonrpc::Response> &finalResponse) -> void
     {
       if (!finalResponse.has_value())
       {
-        static_cast<void>(transportServer->terminateStream(streamId));
+        static_cast<void>(handle->use([&streamId](transport::http::StreamableHttpServer &server) -> bool { return server.terminateStream(streamId); }));
       }
     };
 
@@ -564,12 +632,12 @@ struct StreamableHttpServerRunner::Impl
     }
 
     boost::asio::post(*completionPool,
-                      [weakServer = std::move(weakServer), requestId = std::move(requestId)]() -> void
+                      [weakServer = std::move(weakServer), requestId = std::move(requestId), streamId]() -> void
                       {
                         const std::shared_ptr<Server> server = weakServer.lock();
                         if (server && server->subscriptionRegistry())
                         {
-                          static_cast<void>(server->subscriptionRegistry()->activate(requestId));
+                          static_cast<void>(server->subscriptionRegistry()->activate(requestId, std::string_view(streamId)));
                         }
                       });
   }
@@ -665,14 +733,13 @@ struct StreamableHttpServerRunner::Impl
         server = createServerWithSharedPools();
 
         server->setOutboundMessageSender(
-          [this, sessionId = *routingSessionId](const jsonrpc::RequestContext &msgContext, const jsonrpc::Message &message) -> void
+          [handle = transportHandle, sessionId = *routingSessionId](const jsonrpc::RequestContext &msgContext, const jsonrpc::Message &message) -> void
           {
             // NOLINTNEXTLINE(misc-const-correctness)
             std::optional<std::string> targetSessionId = msgContext.sessionId.has_value() ? msgContext.sessionId : sessionId;
-            if (!streamableServer.enqueueServerMessage(message, targetSessionId))
-            {
-              // Server-initiated messages are best-effort
-            }
+            // Server-initiated messages are best-effort.
+            static_cast<void>(
+              handle->use([&message, &targetSessionId](transport::http::StreamableHttpServer &server) -> bool { return server.enqueueServerMessage(message, targetSessionId); }));
           });
 
         server->start();
@@ -753,12 +820,10 @@ struct StreamableHttpServerRunner::Impl
 
         const auto candidate = createServerWithSharedPools();
         candidate->setOutboundMessageSender(
-          [this](const jsonrpc::RequestContext & /*msgContext*/, const jsonrpc::Message &message) -> void
+          [handle = transportHandle](const jsonrpc::RequestContext & /*msgContext*/, const jsonrpc::Message &message) -> void
           {
-            if (!streamableServer.enqueueServerMessage(message, std::nullopt))
-            {
-              // Server-initiated messages are best-effort
-            }
+            // Server-initiated messages are best-effort.
+            static_cast<void>(handle->use([&message](transport::http::StreamableHttpServer &server) -> bool { return server.enqueueServerMessage(message, std::nullopt); }));
           });
 
         // Start BEFORE publishing so concurrent handlers never observe an unstarted server.
@@ -793,8 +858,11 @@ struct StreamableHttpServerRunner::Impl
 
       result.response = server->handleRequest(context, request).get();
     }
-    catch (const std::exception & /*error*/)
+    catch (const std::exception &error)
     {
+      // The reason (for example a start validator refusing a server) goes to
+      // the operator, not to the peer.
+      sdk::reportError(options.transportOptions.http.errorReporter, kName, error.what());
       result.response = jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "Internal error"), request.id);
     }
 
@@ -928,6 +996,27 @@ auto StreamableHttpServerRunner::start() -> void
   if (impl_->running.load())
   {
     return;
+  }
+
+  // A server that would refuse to start (Server::validateStart) stops the
+  // runner's start before it accepts connections; the reason reaches the
+  // error reporter and propagates. The validated server serves the first
+  // session (or the stateless requests) instead of a second factory call.
+  {
+    std::shared_ptr<Server> probe;
+    try
+    {
+      probe = impl_->buildServer();
+      probe->validateStart();
+    }
+    catch (const std::exception &error)
+    {
+      sdk::reportError(impl_->options.transportOptions.http.errorReporter, std::string(kName) + "::start", error.what());
+      throw;
+    }
+
+    const std::scoped_lock lock(impl_->spareMutex);
+    impl_->spareServer = std::move(probe);
   }
 
   // Set up handlers on the streamable server
