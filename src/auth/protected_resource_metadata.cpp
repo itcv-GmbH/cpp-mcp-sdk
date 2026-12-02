@@ -27,6 +27,7 @@
 #include "mcp/auth/oauth_scope_set.hpp"
 #include "mcp/auth/protected_resource_metadata_data.hpp"
 #include "mcp/detail/ascii.hpp"
+#include "mcp/detail/blocked_address.hpp"
 #include "mcp/detail/url.hpp"
 #include "mcp/jsonrpc/types.hpp"
 #include "mcp/transport/http/header.hpp"
@@ -52,11 +53,6 @@ constexpr std::uint16_t kHttpStatusSeeOther = 303;
 constexpr std::uint16_t kHttpStatusTemporaryRedirect = 307;
 constexpr std::uint16_t kHttpStatusPermanentRedirect = 308;
 constexpr std::uint16_t kHttpStatusNotFound = 404;
-constexpr std::uint32_t kIpv4FirstOctetMask = 0xFF000000U;
-constexpr std::uint32_t kIpv4SecondOctetMask = 0x00FF0000U;
-constexpr std::uint32_t kIpv4ThirdOctetMask = 0x0000FF00U;
-constexpr std::uint32_t kIpv4SecondOctetShift = 16U;
-constexpr std::uint32_t kIpv4ThirdOctetShift = 8U;
 
 struct ParsedUrl
 {
@@ -560,93 +556,7 @@ auto resolveRedirectUrl(const ParsedUrl &currentUrl, std::string_view locationHe
   return origin + basePath + std::string(trimmedLocation);
 }
 
-auto isBlockedIpv4(std::uint32_t value) -> bool
-{
-  const auto octet0 = static_cast<std::uint32_t>((value & kIpv4FirstOctetMask) >> 24U);
-  const auto octet1 = static_cast<std::uint32_t>((value & kIpv4SecondOctetMask) >> kIpv4SecondOctetShift);
-  const auto octet2 = static_cast<std::uint32_t>((value & kIpv4ThirdOctetMask) >> kIpv4ThirdOctetShift);
-
-  if (octet0 == 0U || octet0 == 10U || octet0 == 127U)
-  {
-    return true;
-  }
-
-  if (octet0 == 100U && octet1 >= 64U && octet1 <= 127U)
-  {
-    return true;
-  }
-
-  if (octet0 == 169U && octet1 == 254U)
-  {
-    return true;
-  }
-
-  if (octet0 == 172U && octet1 >= 16U && octet1 <= 31U)
-  {
-    return true;
-  }
-
-  if (octet0 == 192U && octet1 == 168U)
-  {
-    return true;
-  }
-
-  if (octet0 == 192U && octet1 == 0U && (octet2 == 0U || octet2 == 2U))
-  {
-    return true;
-  }
-
-  if (octet0 == 198U && (octet1 == 18U || octet1 == 19U || (octet1 == 51U && octet2 == 100U)))
-  {
-    return true;
-  }
-
-  if (octet0 == 203U && octet1 == 0U && octet2 == 113U)
-  {
-    return true;
-  }
-
-  return octet0 >= 224U;
-}
-
-auto isBlockedIpv6(const boost::asio::ip::address_v6 &address) -> bool
-{
-  if (address.is_loopback() || address.is_unspecified() || address.is_multicast())
-  {
-    return true;
-  }
-
-  if (address.is_v4_mapped())
-  {
-    const auto bytes = address.to_bytes();
-    const std::uint32_t mappedAddress = (static_cast<std::uint32_t>(bytes[12]) << 24U) | (static_cast<std::uint32_t>(bytes[13]) << 16U)
-      | (static_cast<std::uint32_t>(bytes[14]) << 8U) | static_cast<std::uint32_t>(bytes[15]);
-    return isBlockedIpv4(mappedAddress);
-  }
-
-  const auto bytes = address.to_bytes();
-  if ((bytes[0] & 0xFEU) == 0xFCU)
-  {
-    return true;
-  }
-
-  if (bytes[0] == 0xFEU && (bytes[1] & 0xC0U) == 0x80U)
-  {
-    return true;
-  }
-
-  return bytes[0] == 0x20U && bytes[1] == 0x01U && bytes[2] == 0x0DU && bytes[3] == 0xB8U;
-}
-
-auto isBlockedAddress(const boost::asio::ip::address &address) -> bool
-{
-  if (address.is_v4())
-  {
-    return isBlockedIpv4(address.to_v4().to_uint());
-  }
-
-  return isBlockedIpv6(address.to_v6());
-}
+using mcp::detail::isBlockedAddress;
 
 auto resolveHostWithSystemDns(std::string_view host) -> std::vector<std::string>
 {

@@ -103,6 +103,14 @@ set(MCP_SDK_SOURCES
     src/transport/streamable_http_client_transport.cpp
     src/util/tasks.cpp
     src/sdk/version.cpp
+    # APP: MCP Apps extension (plan section 6.4).
+    src/ext/apps/apps_client.cpp
+    src/ext/apps/apps_server.cpp
+    src/ext/apps/ui_meta.cpp
+    # CRD Server Cards (plan section 6.10).
+    src/ext/server_card/server_card.cpp
+    src/ext/server_card/server_card_client.cpp
+    src/ext/server_card/server_card_publisher.cpp
 )
 
 if(MCP_SDK_ENABLE_AUTH)

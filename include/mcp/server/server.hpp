@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <functional>
 #include <future>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -99,6 +100,23 @@ public:
   /// io.modelcontextprotocol/tasks, the legacy `tasks` capability (bridge).
   /// Methods bound to a disabled extension answer -32601.
   [[nodiscard]] auto isExtensionEnabled(std::string_view extensionId) const -> bool;
+
+  /// Start-time check: receives the server, throws to refuse the start.
+  using StartValidator = std::function<void(const Server &)>;
+
+  /// Installs @p validator under @p name, replacing a validator of the same
+  /// name, so a helper may install its check on every call. start() runs
+  /// the validators in name order before it starts the session; the first
+  /// exception propagates from start() and the server stays unstarted.
+  auto setStartValidator(std::string name, StartValidator validator) -> void;
+
+  /// Snapshot of the registered tool definitions, in registration order.
+  [[nodiscard]] auto toolDefinitions() const -> std::vector<ToolDefinition>;
+
+  /// True when `resources/read` for @p uri resolves to a registered
+  /// resource (listed or not) or a matching resource template. The read
+  /// handler is not called.
+  [[nodiscard]] auto canReadResource(std::string_view uri) const -> bool;
 
   auto sendRequest(const jsonrpc::RequestContext &context, jsonrpc::Request request, jsonrpc::OutboundRequestOptions options = {}) -> std::future<jsonrpc::Response>;
   auto sendNotification(const jsonrpc::RequestContext &context, jsonrpc::Notification notification) -> void;
@@ -218,6 +236,9 @@ private:
 
   /// Extensions this server implements (see extensionRegistry()).
   ext::ExtensionRegistry extensionRegistry_;
+
+  /// Start-time checks by name (setStartValidator); guarded by utilityMutex_.
+  std::map<std::string, StartValidator, std::less<>> startValidators_;
 };
 
 }  // namespace mcp::server

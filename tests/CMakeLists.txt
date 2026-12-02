@@ -304,6 +304,28 @@ mcp_add_ext_test(mcp_sdk_test_ext_framework_server ext_framework_server_test.cpp
 mcp_add_ext_test(mcp_sdk_test_ext_framework_client ext_framework_client_test.cpp ext_framework)
 mcp_add_ext_test(mcp_sdk_test_ext_framework_http ext_framework_http_test.cpp ext_framework)
 
+# APP MCP Apps (plan section 6.4). The server suite validates emitted
+# `_meta.ui` against the vendored ext-apps stable schema.
+mcp_add_ext_test(mcp_sdk_test_ext_apps_server ext_apps_server_test.cpp ext_apps)
+mcp_add_ext_test(mcp_sdk_test_ext_apps_client ext_apps_client_test.cpp ext_apps)
+set(MCP_TEST_EXT_APPS_SCHEMA "${PROJECT_SOURCE_DIR}/.docs/requirements/ext-specs/ext-apps/stable-298e884e/src/generated/schema.json")
+target_compile_definitions(mcp_sdk_test_ext_apps_server PRIVATE MCP_TEST_EXT_APPS_SCHEMA_PATH="${MCP_TEST_EXT_APPS_SCHEMA}")
+target_compile_definitions(mcp_sdk_test_ext_apps_client PRIVATE MCP_TEST_EXT_APPS_SCHEMA_PATH="${MCP_TEST_EXT_APPS_SCHEMA}")
+
+# CRD Server Cards (plan section 6.10). The model and client suites read the
+# upstream ext-server-card fixtures from the vendored spec directory.
+mcp_add_ext_test(mcp_sdk_test_ext_server_card_model ext_server_card_model_test.cpp ext_server_card)
+mcp_add_ext_test(mcp_sdk_test_ext_server_card_server ext_server_card_server_test.cpp ext_server_card)
+mcp_add_ext_test(mcp_sdk_test_ext_server_card_client ext_server_card_client_test.cpp ext_server_card)
+foreach(_crd_suite IN ITEMS mcp_sdk_test_ext_server_card_model mcp_sdk_test_ext_server_card_client)
+    target_compile_definitions(${_crd_suite}
+        PRIVATE
+            MCP_TEST_SERVER_CARD_FIXTURE_DIR="${PROJECT_SOURCE_DIR}/.docs/requirements/ext-specs/ext-server-card/examples/ServerCard"
+    )
+endforeach()
+# Private/local address classification shared by the discovery fetchers.
+mcp_add_test(mcp_sdk_test_detail_blocked_address detail_blocked_address_test.cpp)
+
 if(MCP_SDK_INTEGRATION_TESTS)
     add_subdirectory(integration)
 endif()

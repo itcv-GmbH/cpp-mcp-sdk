@@ -1,0 +1,368 @@
+{
+  "package": "CRD",
+  "scenarios": [
+    {
+      "id": "CRD-N-010",
+      "polarity": "negative",
+      "rows": [
+        "CRD-01"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_model",
+      "case": "CRD-01: the upstream invalid Server Card fixtures are rejected at construction"
+    },
+    {
+      "id": "CRD-P-010",
+      "polarity": "positive",
+      "rows": [
+        "CRD-01"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_model",
+      "case": "CRD-01: the upstream valid Server Card fixtures validate and parse into the typed model"
+    },
+    {
+      "id": "CRD-N-011",
+      "polarity": "negative",
+      "rows": [
+        "CRD-01"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_model",
+      "case": "CRD-01: cards outside the schema's lengths, patterns and types are rejected"
+    },
+    {
+      "id": "CRD-P-011",
+      "polarity": "positive",
+      "rows": [
+        "CRD-01"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_model",
+      "case": "CRD-01: the builder turns the server identity into a valid card"
+    },
+    {
+      "id": "CRD-N-012",
+      "polarity": "negative",
+      "rows": [
+        "CRD-01"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_model",
+      "case": "CRD-01: the builder refuses an identity or option that makes the card invalid"
+    },
+    {
+      "id": "CRD-P-012",
+      "polarity": "positive",
+      "rows": [
+        "CRD-01"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_model",
+      "case": "CRD-01: boundary lengths, patterns and schema.ts JSON values are accepted"
+    },
+    {
+      "id": "CRD-N-020",
+      "polarity": "negative",
+      "rows": [
+        "CRD-02"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_server",
+      "case": "CRD-02: nothing but GET on the card path is served without a token"
+    },
+    {
+      "id": "CRD-P-020",
+      "polarity": "positive",
+      "rows": [
+        "CRD-02"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_server",
+      "case": "CRD-02: the card is served at <endpoint>/server-card with its media type and without a token"
+    },
+    {
+      "id": "CRD-N-021",
+      "polarity": "negative",
+      "rows": [
+        "CRD-02"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_server",
+      "case": "CRD-02: a card carrying credentials or internal addresses is never published"
+    },
+    {
+      "id": "CRD-P-021",
+      "polarity": "positive",
+      "rows": [
+        "CRD-02"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_server",
+      "case": "CRD-02: a loopback remote is published only when local development is opted in"
+    },
+    {
+      "id": "CRD-N-030",
+      "polarity": "negative",
+      "rows": [
+        "CRD-03"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_server",
+      "case": "CRD-03: the preflight carries no card, and the MCP endpoint gains no CORS headers"
+    },
+    {
+      "id": "CRD-P-030",
+      "polarity": "positive",
+      "rows": [
+        "CRD-03"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_server",
+      "case": "CRD-03: the card response and its OPTIONS preflight carry every CORS header"
+    },
+    {
+      "id": "CRD-N-040",
+      "polarity": "negative",
+      "rows": [
+        "CRD-04"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_server",
+      "case": "CRD-04: a stale or foreign If-None-Match gets the full card, never 304"
+    },
+    {
+      "id": "CRD-P-040",
+      "polarity": "positive",
+      "rows": [
+        "CRD-04"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_server",
+      "case": "CRD-04: responses carry Cache-Control and a strong ETag, and a matching If-None-Match gets 304"
+    },
+    {
+      "id": "CRD-N-050",
+      "polarity": "negative",
+      "rows": [
+        "CRD-05"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_server",
+      "case": "CRD-05: a card that contradicts server/discover is rejected at server start"
+    },
+    {
+      "id": "CRD-P-050",
+      "polarity": "positive",
+      "rows": [
+        "CRD-05"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_server",
+      "case": "CRD-05: a card consistent with server/discover is attached and served by the runner"
+    },
+    {
+      "id": "CRD-N-060",
+      "polarity": "negative",
+      "rows": [
+        "CRD-06"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_server",
+      "case": "CRD-06: no AI Catalog is served unless enabled, and incomplete catalog options are refused"
+    },
+    {
+      "id": "CRD-P-060",
+      "polarity": "positive",
+      "rows": [
+        "CRD-06"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_server",
+      "case": "CRD-06: the AI Catalog at /.well-known/ai-catalog.json lists the card with specVersion 0.9"
+    },
+    {
+      "id": "CRD-N-070",
+      "polarity": "negative",
+      "rows": [
+        "CRD-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_client",
+      "case": "CRD-07: an invalid card, an error status or an oversized body yields no card and nothing is cached"
+    },
+    {
+      "id": "CRD-P-070",
+      "polarity": "positive",
+      "rows": [
+        "CRD-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_client",
+      "case": "CRD-07: fetch asks for the card media type and returns the validated card with its provenance"
+    },
+    {
+      "id": "CRD-N-071",
+      "polarity": "negative",
+      "rows": [
+        "CRD-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_client",
+      "case": "CRD-07: unresolvable or unsafe inputs are refused without echoing their values"
+    },
+    {
+      "id": "CRD-P-071",
+      "polarity": "positive",
+      "rows": [
+        "CRD-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_client",
+      "case": "CRD-07: remote URL templates, variables and headers resolve from defaults, pre-set values and supplied inputs"
+    },
+    {
+      "id": "CRD-N-072",
+      "polarity": "negative",
+      "rows": [
+        "CRD-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_client",
+      "case": "CRD-07: no-store is never cached, no-cache always revalidates, and a card without validators is refetched"
+    },
+    {
+      "id": "CRD-P-072",
+      "polarity": "positive",
+      "rows": [
+        "CRD-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_client",
+      "case": "CRD-07: a fresh card is reused without a request and a stale one is revalidated with If-None-Match"
+    },
+    {
+      "id": "CRD-N-073",
+      "polarity": "negative",
+      "rows": [
+        "CRD-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_client",
+      "case": "CRD-07: the security policy refuses plain HTTP, private addresses and unsafe redirects before requesting them"
+    },
+    {
+      "id": "CRD-P-073",
+      "polarity": "positive",
+      "rows": [
+        "CRD-07",
+        "CRD-02",
+        "CRD-04"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_client",
+      "case": "CRD-07: the SDK card client fetches, caches and revalidates a card served by the SDK runner over real HTTP"
+    },
+    {
+      "id": "CRD-N-074",
+      "polarity": "negative",
+      "rows": [
+        "CRD-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_client",
+      "case": "CRD-07: an unusable AI Catalog or entry yields no card"
+    },
+    {
+      "id": "CRD-P-074",
+      "polarity": "positive",
+      "rows": [
+        "CRD-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_client",
+      "case": "CRD-07: an AI Catalog yields its url and inline Server Card entries and ignores other artifact types"
+    },
+    {
+      "id": "CRD-P-075",
+      "polarity": "positive",
+      "rows": [
+        "CRD-06",
+        "CRD-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_client",
+      "case": "CRD-06: the SDK card client discovers the card through the AI Catalog the SDK runner serves"
+    },
+    {
+      "id": "CRD-N-080",
+      "polarity": "negative",
+      "rows": [
+        "CRD-08"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_client",
+      "case": "CRD-08: extensionsInfo from a card embedded in a catalog entry is never trusted"
+    },
+    {
+      "id": "CRD-P-080",
+      "polarity": "positive",
+      "rows": [
+        "CRD-08"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_client",
+      "case": "CRD-08: extensionsInfo is trusted for an HTTPS card from the remote's origin, same-origin redirects included"
+    },
+    {
+      "id": "CRD-N-081",
+      "polarity": "negative",
+      "rows": [
+        "CRD-08"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_client",
+      "case": "CRD-08: extensionsInfo from a card fetched over plain HTTP is never trusted"
+    },
+    {
+      "id": "CRD-N-082",
+      "polarity": "negative",
+      "rows": [
+        "CRD-08"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_client",
+      "case": "CRD-08: extensionsInfo is not trusted after a redirect through another origin"
+    },
+    {
+      "id": "CRD-N-083",
+      "polarity": "negative",
+      "rows": [
+        "CRD-08"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_client",
+      "case": "CRD-08: extensionsInfo is not trusted when the card is served from another origin than the remote"
+    },
+    {
+      "id": "CRD-N-090",
+      "polarity": "negative",
+      "rows": [
+        "CRD-09"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_client",
+      "case": "CRD-09: card values never override or extend what server/discover reports"
+    },
+    {
+      "id": "CRD-P-090",
+      "polarity": "positive",
+      "rows": [
+        "CRD-09"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_client",
+      "case": "CRD-09: server/discover values replace the card's and the contradictions are reported"
+    }
+  ]
+}

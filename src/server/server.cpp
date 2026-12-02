@@ -289,6 +289,21 @@ auto Server::session() const noexcept -> const std::shared_ptr<lifecycle::Sessio
 
 auto Server::start() -> void
 {
+  std::vector<StartValidator> validators;
+  {
+    const std::scoped_lock lock(utilityMutex_);
+    validators.reserve(startValidators_.size());
+    for (const auto &entry : startValidators_)
+    {
+      validators.push_back(entry.second);
+    }
+  }
+
+  for (const StartValidator &validator : validators)
+  {
+    validator(*this);
+  }
+
   session_->setRole(lifecycle::session::SessionRole::kServer);
   session_->start();
 }
@@ -767,6 +782,41 @@ auto Server::isExtensionEnabled(std::string_view extensionId) const -> bool
   return extensionId == mcp::sdk::kExtensionTasksId && configuration_.capabilities.tasks().has_value();
 }
 
+auto Server::setStartValidator(std::string name, StartValidator validator) -> void
+{
+  if (validator == nullptr)
+  {
+    throw std::invalid_argument("Start validator must not be null");
+  }
+
+  const std::scoped_lock lock(utilityMutex_);
+  startValidators_[std::move(name)] = std::move(validator);
+}
+
+auto Server::toolDefinitions() const -> std::vector<ToolDefinition>
+{
+  const std::scoped_lock lock(toolsMutex_);
+  std::vector<ToolDefinition> definitions;
+  definitions.reserve(tools_.size());
+  for (const auto &registeredTool : tools_)
+  {
+    definitions.push_back(registeredTool.definition);
+  }
+  return definitions;
+}
+
+auto Server::canReadResource(std::string_view uri) const -> bool
+{
+  const std::scoped_lock lock(resourcesMutex_);
+  const bool exact =
+    std::any_of(resources_.begin(), resources_.end(), [uri](const RegisteredResource &registeredResource) -> bool { return registeredResource.definition.uri == uri; });
+  return exact
+    || std::any_of(resourceTemplates_.begin(),
+                   resourceTemplates_.end(),
+                   [uri](const RegisteredResourceTemplate &registeredTemplate) -> bool
+                   { return detail::matchUriTemplate(registeredTemplate.definition.uriTemplate, uri).matched; });
+}
+
 auto Server::isMethodServed(const jsonrpc::RequestContext &context, std::string_view method) const -> bool
 {
   const std::optional<std::string> boundExtension = extensionRegistry_.extensionForMethod(method);
@@ -859,6 +909,7 @@ auto Server::registerResource(ResourceDefinition definition, ResourceReadHandler
     throw std::invalid_argument("Resource name must not be empty");
   }
 
+  const bool listed = definition.listed;
   {
     const std::scoped_lock lock(resourcesMutex_);
     detail::throwIfDuplicateExists(
@@ -866,7 +917,10 @@ auto Server::registerResource(ResourceDefinition definition, ResourceReadHandler
     resources_.push_back(RegisteredResource {std::move(definition), std::move(handler)});
   }
 
-  static_cast<void>(notifyResourcesListChanged());
+  if (listed)
+  {
+    static_cast<void>(notifyResourcesListChanged());
+  }
 }
 
 auto Server::unregisterResource(std::string_view uri) -> bool
@@ -1827,7 +1881,10 @@ auto Server::handleResourcesListRequest(const jsonrpc::RequestContext &context, 
     definitions.reserve(resources_.size());
     for (const auto &registeredResource : resources_)
     {
-      definitions.push_back(registeredResource.definition);
+      if (registeredResource.definition.listed)
+      {
+        definitions.push_back(registeredResource.definition);
+      }
     }
   }
 
