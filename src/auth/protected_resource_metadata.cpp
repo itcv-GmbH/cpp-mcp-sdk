@@ -264,18 +264,6 @@ auto canonicalResourceIdentifier(const ParsedUrl &url) -> std::string
   return canonical;
 }
 
-auto canonicalIssuerIdentifier(const ParsedUrl &url) -> std::string
-{
-  std::string canonical = originForUrl(url);
-  const std::string normalizedPath = normalizeEndpointPath(url.path);
-  if (normalizedPath != "/")
-  {
-    canonical += normalizedPath;
-  }
-
-  return canonical;
-}
-
 auto serializeUrl(const ParsedUrl &url) -> std::string
 {
   std::string serialized = originForUrl(url);
@@ -852,13 +840,15 @@ auto selectAuthorizationServer(const ProtectedResourceMetadata &metadata) -> std
   {
     try
     {
-      ParsedUrl issuer = parseAbsoluteUrl(candidate, false);
+      const ParsedUrl issuer = parseAbsoluteUrl(candidate, false);
       if (issuer.scheme != "https")
       {
         continue;
       }
 
-      return canonicalIssuerIdentifier(issuer);
+      // The issuer identifier is kept verbatim: RFC 8414 section 3.3 compares the
+      // document's issuer with it for identity, without normalization.
+      return std::string(mcp::detail::trimAsciiWhitespace(candidate));
     }
     catch (const AuthorizationDiscoveryError &)
     {
@@ -941,6 +931,16 @@ auto parseOptionalString(const jsonrpc::JsonValue &value, std::string_view field
   }
 
   return std::string(trimmed);
+}
+
+auto parseOptionalStringArray(const jsonrpc::JsonValue &value, std::string_view fieldName) -> std::optional<std::vector<std::string>>
+{
+  if (!value.contains(std::string(fieldName)))
+  {
+    return std::nullopt;
+  }
+
+  return parseStringArray(value[std::string(fieldName)], fieldName);
 }
 
 auto resolveDnsResolver(const DiscoveryDnsResolver &resolver) -> DiscoveryDnsResolver
@@ -1083,10 +1083,17 @@ auto parseAuthorizationServerMetadata(std::string_view jsonDocument) -> Authoriz
     throw AuthorizationDiscoveryError(AuthorizationDiscoveryErrorCode::kMetadataValidation, "Authorization server metadata.issuer must be a string");
   }
 
-  const std::string issuerValue = std::string(mcp::detail::trimAsciiWhitespace(parsedMetadata["issuer"].as<std::string>()));
-  if (issuerValue.empty())
+  // RFC 8414 section 3.3: the issuer is compared for identity with the issuer the
+  // well-known URL was built from, so it is kept exactly as published.
+  const std::string issuerValue = parsedMetadata["issuer"].as<std::string>();
+  if (mcp::detail::trimAsciiWhitespace(issuerValue).empty())
   {
     throw AuthorizationDiscoveryError(AuthorizationDiscoveryErrorCode::kMetadataValidation, "Authorization server metadata.issuer must not be empty");
+  }
+
+  if (mcp::detail::trimAsciiWhitespace(issuerValue).size() != issuerValue.size())
+  {
+    throw AuthorizationDiscoveryError(AuthorizationDiscoveryErrorCode::kMetadataValidation, "Authorization server metadata.issuer must not contain surrounding whitespace");
   }
 
   ParsedUrl issuerUrl = parseAbsoluteUrl(issuerValue, false);
@@ -1096,10 +1103,15 @@ auto parseAuthorizationServerMetadata(std::string_view jsonDocument) -> Authoriz
   }
 
   AuthorizationServerMetadata metadata;
-  metadata.issuer = canonicalIssuerIdentifier(issuerUrl);
+  metadata.issuer = issuerValue;
   metadata.authorizationEndpoint = parseOptionalString(parsedMetadata, "authorization_endpoint");
   metadata.tokenEndpoint = parseOptionalString(parsedMetadata, "token_endpoint");
   metadata.registrationEndpoint = parseOptionalString(parsedMetadata, "registration_endpoint");
+  metadata.jwksUri = parseOptionalString(parsedMetadata, "jwks_uri");
+  metadata.tokenEndpointAuthMethodsSupported = parseOptionalStringArray(parsedMetadata, "token_endpoint_auth_methods_supported");
+  metadata.tokenEndpointAuthSigningAlgValuesSupported = parseOptionalStringArray(parsedMetadata, "token_endpoint_auth_signing_alg_values_supported");
+  metadata.grantTypesSupported = parseOptionalStringArray(parsedMetadata, "grant_types_supported");
+  metadata.authorizationGrantProfilesSupported = parseOptionalStringArray(parsedMetadata, "authorization_grant_profiles_supported");
 
   if (parsedMetadata.contains("code_challenge_methods_supported"))
   {

@@ -1,0 +1,749 @@
+{
+  "package": "AU0",
+  "scenarios": [
+    {
+      "id": "AU0-P-001",
+      "polarity": "positive",
+      "rows": [
+        "AU0-03"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_jose",
+      "case": "RFC 7515 A.2 RS256 example verifies with its public key"
+    },
+    {
+      "id": "AU0-P-002",
+      "polarity": "positive",
+      "rows": [
+        "AU0-03"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_jose",
+      "case": "RFC 7515 A.3 ES256 example verifies with its public key"
+    },
+    {
+      "id": "AU0-P-003",
+      "polarity": "positive",
+      "rows": [
+        "AU0-03"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_jose",
+      "case": "RFC 7515 A.2 private key reproduces the RS256 signature exactly"
+    },
+    {
+      "id": "AU0-P-004",
+      "polarity": "positive",
+      "rows": [
+        "AU0-03"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_jose",
+      "case": "RFC 7517 A.1 example public keys import"
+    },
+    {
+      "id": "AU0-P-005",
+      "polarity": "positive",
+      "rows": [
+        "AU0-03"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_jose",
+      "case": "ES256 signer produces a 64-octet signature that verifies with the imported public key"
+    },
+    {
+      "id": "AU0-P-006",
+      "polarity": "positive",
+      "rows": [
+        "AU0-03"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_jose",
+      "case": "RS256 signer round trip through signJwsCompact and the derived public key"
+    },
+    {
+      "id": "AU0-P-007",
+      "polarity": "positive",
+      "rows": [
+        "AU0-03"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_jose",
+      "case": "Strict base64url encodes without padding and decodes canonical input"
+    },
+    {
+      "id": "AU0-P-008",
+      "polarity": "positive",
+      "rows": [
+        "AU0-03"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_jose",
+      "case": "ES256 raw signatures convert to DER and back keeping leading zeros"
+    },
+    {
+      "id": "AU0-P-009",
+      "polarity": "positive",
+      "rows": [
+        "AU0-03"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_jose",
+      "case": "RSA modulus with a leading zero octet is measured in bits and accepted"
+    },
+    {
+      "id": "AU0-P-010",
+      "polarity": "positive",
+      "rows": [
+        "AU0-03"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_jose",
+      "case": "PEM SubjectPublicKeyInfo import verifies a signature from the matching private key"
+    },
+    {
+      "id": "AU0-P-020",
+      "polarity": "positive",
+      "rows": [
+        "AU0-01"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_token_endpoint",
+      "case": "Token endpoint success response is parsed into a typed result with expires_in"
+    },
+    {
+      "id": "AU0-P-021",
+      "polarity": "positive",
+      "rows": [
+        "AU0-01"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_token_endpoint",
+      "case": "Token endpoint error responses are parsed into typed errors"
+    },
+    {
+      "id": "AU0-P-022",
+      "polarity": "positive",
+      "rows": [
+        "AU0-01"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_token_endpoint",
+      "case": "requestToken sends one form-encoded POST and returns the parsed token"
+    },
+    {
+      "id": "AU0-P-023",
+      "polarity": "positive",
+      "rows": [
+        "AU0-02"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_token_endpoint",
+      "case": "client_secret_basic produces the exact RFC 6749 request bytes"
+    },
+    {
+      "id": "AU0-P-024",
+      "polarity": "positive",
+      "rows": [
+        "AU0-02"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_token_endpoint",
+      "case": "client_secret_basic form-encodes the client id and secret before Base64"
+    },
+    {
+      "id": "AU0-P-025",
+      "polarity": "positive",
+      "rows": [
+        "AU0-02"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_token_endpoint",
+      "case": "client_secret_post produces the exact request bytes"
+    },
+    {
+      "id": "AU0-P-026",
+      "polarity": "positive",
+      "rows": [
+        "AU0-02",
+        "AU0-04"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_token_endpoint",
+      "case": "private_key_jwt sends one client assertion and no client_id"
+    },
+    {
+      "id": "AU0-P-027",
+      "polarity": "positive",
+      "rows": [
+        "AU0-02"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_token_endpoint",
+      "case": "Client authentication method is chosen from metadata with client_secret_basic as the default"
+    },
+    {
+      "id": "AU0-P-028",
+      "polarity": "positive",
+      "rows": [
+        "AU0-04"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_token_endpoint",
+      "case": "Client assertion carries the RFC 7523 and RFC 10070 header and claims"
+    },
+    {
+      "id": "AU0-P-029",
+      "polarity": "positive",
+      "rows": [
+        "AU0-04"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_token_endpoint",
+      "case": "Client assertion alg follows the signer and the advertised algorithms"
+    },
+    {
+      "id": "AU0-P-030",
+      "polarity": "positive",
+      "rows": [
+        "AU0-01"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_token_endpoint",
+      "case": "Grant parameters of jwt-bearer and token-exchange grants are sent in order"
+    },
+    {
+      "id": "AU0-P-031",
+      "polarity": "positive",
+      "rows": [
+        "AU0-08"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_token_endpoint",
+      "case": "resource is sent on every token request and credentials stay out of the URL"
+    },
+    {
+      "id": "AU0-P-032",
+      "polarity": "positive",
+      "rows": [
+        "AU0-09"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_token_endpoint",
+      "case": "Credentials bound to the metadata issuer are presented to that issuer"
+    },
+    {
+      "id": "AU0-P-040",
+      "polarity": "positive",
+      "rows": [
+        "AU0-05"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_metadata",
+      "case": "Authorization server metadata parses client authentication, grant and key fields"
+    },
+    {
+      "id": "AU0-P-041",
+      "polarity": "positive",
+      "rows": [
+        "AU0-05"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_metadata",
+      "case": "Metadata without authorization_endpoint is usable for a token endpoint grant"
+    },
+    {
+      "id": "AU0-P-042",
+      "polarity": "positive",
+      "rows": [
+        "AU0-06"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_metadata",
+      "case": "Discovery uses metadata whose issuer is identical to the issuer the URL was built from"
+    },
+    {
+      "id": "AU0-P-060",
+      "polarity": "positive",
+      "rows": [
+        "AU0-07",
+        "AU0-08"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_token_provider",
+      "case": "The transport attaches the provider token as a Bearer Authorization header"
+    },
+    {
+      "id": "AU0-P-061",
+      "polarity": "positive",
+      "rows": [
+        "AU0-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_token_provider",
+      "case": "A token is re-acquired before expiry on the injected clock"
+    },
+    {
+      "id": "AU0-P-062",
+      "polarity": "positive",
+      "rows": [
+        "AU0-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_token_provider",
+      "case": "A 401 triggers exactly one re-acquisition and one retry"
+    },
+    {
+      "id": "AU0-P-063",
+      "polarity": "positive",
+      "rows": [
+        "AU0-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_token_provider",
+      "case": "Static bearer tokens keep working without a provider"
+    },
+    {
+      "id": "AU0-P-064",
+      "polarity": "positive",
+      "rows": [
+        "AU0-09"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_token_provider",
+      "case": "After rebinding, only tokens minted by the new issuer are sent"
+    },
+    {
+      "id": "AU0-P-065",
+      "polarity": "positive",
+      "rows": [
+        "AU0-01",
+        "AU0-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_token_provider",
+      "case": "The provider acquires through the token endpoint client and the transport sends that token"
+    },
+    {
+      "id": "AU0-N-001",
+      "polarity": "negative",
+      "rows": [
+        "AU0-03"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_jose",
+      "case": "A 63-octet ES256 signature is refused"
+    },
+    {
+      "id": "AU0-N-002",
+      "polarity": "negative",
+      "rows": [
+        "AU0-03"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_jose",
+      "case": "A 65-octet ES256 signature is refused"
+    },
+    {
+      "id": "AU0-N-003",
+      "polarity": "negative",
+      "rows": [
+        "AU0-03"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_jose",
+      "case": "A P-384 key is refused for ES256"
+    },
+    {
+      "id": "AU0-N-004",
+      "polarity": "negative",
+      "rows": [
+        "AU0-03"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_jose",
+      "case": "A 1024-bit RSA key is refused"
+    },
+    {
+      "id": "AU0-N-005",
+      "polarity": "negative",
+      "rows": [
+        "AU0-03"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_jose",
+      "case": "A tampered payload fails verification"
+    },
+    {
+      "id": "AU0-N-006",
+      "polarity": "negative",
+      "rows": [
+        "AU0-03"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_jose",
+      "case": "A key of the wrong type for the algorithm is refused"
+    },
+    {
+      "id": "AU0-N-007",
+      "polarity": "negative",
+      "rows": [
+        "AU0-03"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_jose",
+      "case": "Padded base64url is refused"
+    },
+    {
+      "id": "AU0-N-008",
+      "polarity": "negative",
+      "rows": [
+        "AU0-03"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_jose",
+      "case": "Percent-encoded base64url is refused"
+    },
+    {
+      "id": "AU0-N-009",
+      "polarity": "negative",
+      "rows": [
+        "AU0-03"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_jose",
+      "case": "alg none is refused"
+    },
+    {
+      "id": "AU0-N-010",
+      "polarity": "negative",
+      "rows": [
+        "AU0-03"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_jose",
+      "case": "HMAC algorithms are refused"
+    },
+    {
+      "id": "AU0-N-011",
+      "polarity": "negative",
+      "rows": [
+        "AU0-03"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_jose",
+      "case": "Whitespace inside a JWS segment is refused"
+    },
+    {
+      "id": "AU0-N-012",
+      "polarity": "negative",
+      "rows": [
+        "AU0-03"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_jose",
+      "case": "Impossible lengths and non-canonical trailing bits are refused"
+    },
+    {
+      "id": "AU0-N-013",
+      "polarity": "negative",
+      "rows": [
+        "AU0-03"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_jose",
+      "case": "A crit header parameter is refused"
+    },
+    {
+      "id": "AU0-N-014",
+      "polarity": "negative",
+      "rows": [
+        "AU0-03"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_jose",
+      "case": "Compact serializations without exactly three segments are refused"
+    },
+    {
+      "id": "AU0-N-015",
+      "polarity": "negative",
+      "rows": [
+        "AU0-03"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_jose",
+      "case": "A 2047-bit RSA modulus encoded in 256 octets is refused"
+    },
+    {
+      "id": "AU0-N-016",
+      "polarity": "negative",
+      "rows": [
+        "AU0-03"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_jose",
+      "case": "EC JWKs with a non-exact curve name or coordinate size are refused"
+    },
+    {
+      "id": "AU0-N-017",
+      "polarity": "negative",
+      "rows": [
+        "AU0-03"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_jose",
+      "case": "Unsupported or unreadable private keys are refused by the PEM signer"
+    },
+    {
+      "id": "AU0-N-018",
+      "polarity": "negative",
+      "rows": [
+        "AU0-03"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_jose",
+      "case": "An EC point that is not on P-256 is refused"
+    },
+    {
+      "id": "AU0-N-019",
+      "polarity": "negative",
+      "rows": [
+        "AU0-03"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_jose",
+      "case": "An algorithm outside the caller allowlist is refused"
+    },
+    {
+      "id": "AU0-N-020",
+      "polarity": "negative",
+      "rows": [
+        "AU0-03"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_jose",
+      "case": "Signature verification against a different key fails and errors carry no token material"
+    },
+    {
+      "id": "AU0-N-021",
+      "polarity": "negative",
+      "rows": [
+        "AU0-01"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_token_endpoint",
+      "case": "Malformed successful token responses are refused without echoing the body"
+    },
+    {
+      "id": "AU0-N-022",
+      "polarity": "negative",
+      "rows": [
+        "AU0-01"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_token_endpoint",
+      "case": "Error responses without an RFC 6749 error code are refused"
+    },
+    {
+      "id": "AU0-N-023",
+      "polarity": "negative",
+      "rows": [
+        "AU0-08"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_token_endpoint",
+      "case": "A plain-HTTP token endpoint is refused before any request is sent"
+    },
+    {
+      "id": "AU0-N-024",
+      "polarity": "negative",
+      "rows": [
+        "AU0-08"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_token_endpoint",
+      "case": "A missing or fragment-bearing resource is refused before any request is sent"
+    },
+    {
+      "id": "AU0-N-025",
+      "polarity": "negative",
+      "rows": [
+        "AU0-09"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_token_endpoint",
+      "case": "Credentials bound to another issuer are never sent"
+    },
+    {
+      "id": "AU0-N-026",
+      "polarity": "negative",
+      "rows": [
+        "AU0-02"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_token_endpoint",
+      "case": "No request is sent when no advertised client authentication method fits"
+    },
+    {
+      "id": "AU0-N-027",
+      "polarity": "negative",
+      "rows": [
+        "AU0-04"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_token_endpoint",
+      "case": "No assertion is built when the signer algorithm is not advertised"
+    },
+    {
+      "id": "AU0-N-028",
+      "polarity": "negative",
+      "rows": [
+        "AU0-04"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_token_endpoint",
+      "case": "Client assertion audience is never the token endpoint or an array"
+    },
+    {
+      "id": "AU0-N-029",
+      "polarity": "negative",
+      "rows": [
+        "AU0-01"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_token_endpoint",
+      "case": "Grant parameters that collide with SDK-owned names are refused"
+    },
+    {
+      "id": "AU0-N-040",
+      "polarity": "negative",
+      "rows": [
+        "AU0-05"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_metadata",
+      "case": "The authorization-code flow still refuses metadata without authorization_endpoint"
+    },
+    {
+      "id": "AU0-N-041",
+      "polarity": "negative",
+      "rows": [
+        "AU0-06"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_metadata",
+      "case": "Metadata whose issuer differs only by a trailing slash is not used"
+    },
+    {
+      "id": "AU0-N-042",
+      "polarity": "negative",
+      "rows": [
+        "AU0-06"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_metadata",
+      "case": "Metadata naming another issuer is not used"
+    },
+    {
+      "id": "AU0-N-043",
+      "polarity": "negative",
+      "rows": [
+        "AU0-06"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_metadata",
+      "case": "Metadata whose issuer differs only in letter case is not used"
+    },
+    {
+      "id": "AU0-N-044",
+      "polarity": "negative",
+      "rows": [
+        "AU0-05"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_metadata",
+      "case": "Malformed client authentication and grant metadata fields are refused"
+    },
+    {
+      "id": "AU0-N-060",
+      "polarity": "negative",
+      "rows": [
+        "AU0-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_token_provider",
+      "case": "A second 401 is returned without another retry"
+    },
+    {
+      "id": "AU0-N-061",
+      "polarity": "negative",
+      "rows": [
+        "AU0-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_token_provider",
+      "case": "A static bearer token is not retried after a 401"
+    },
+    {
+      "id": "AU0-N-062",
+      "polarity": "negative",
+      "rows": [
+        "AU0-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_token_provider",
+      "case": "A token is not re-acquired while it is still fresh"
+    },
+    {
+      "id": "AU0-N-063",
+      "polarity": "negative",
+      "rows": [
+        "AU0-09"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_token_provider",
+      "case": "A token from AS A is never sent after switching to AS B"
+    },
+    {
+      "id": "AU0-N-064",
+      "polarity": "negative",
+      "rows": [
+        "AU0-09"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_token_provider",
+      "case": "A token minted by another issuer is refused and never sent"
+    },
+    {
+      "id": "AU0-N-065",
+      "polarity": "negative",
+      "rows": [
+        "AU0-08"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_token_provider",
+      "case": "The token never travels in the request URL or body"
+    },
+    {
+      "id": "AU0-N-066",
+      "polarity": "negative",
+      "rows": [
+        "AU0-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_token_provider",
+      "case": "Non-Bearer token types are refused and nothing is sent"
+    },
+    {
+      "id": "AU0-N-067",
+      "polarity": "negative",
+      "rows": [
+        "AU0-01",
+        "AU0-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_token_provider",
+      "case": "Token endpoint errors surface as typed errors and nothing is sent"
+    }
+  ]
+}

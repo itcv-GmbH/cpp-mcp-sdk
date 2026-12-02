@@ -106,9 +106,17 @@ set(MCP_SDK_SOURCES
 )
 
 if(MCP_SDK_ENABLE_AUTH)
-    list(APPEND MCP_SDK_SOURCES src/auth/oauth_client.cpp)
+    list(APPEND MCP_SDK_SOURCES
+        src/auth/oauth_client.cpp
+        src/auth/oauth_token_endpoint.cpp
+        src/auth/jose/jose.cpp
+    )
 else()
-    list(APPEND MCP_SDK_SOURCES src/auth/oauth_client_disabled.cpp)
+    list(APPEND MCP_SDK_SOURCES
+        src/auth/oauth_client_disabled.cpp
+        src/auth/oauth_token_endpoint_disabled.cpp
+        src/auth/jose/jose_disabled.cpp
+    )
 endif()
 
 target_sources(mcp_sdk PRIVATE ${MCP_SDK_SOURCES})

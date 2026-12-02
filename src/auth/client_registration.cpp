@@ -132,23 +132,6 @@ static auto requireTrimmedValue(std::string_view value, std::string_view fieldNa
   return std::string(trimmed);
 }
 
-static auto toTokenEndpointAuthMethod(ClientAuthenticationMethod method) -> std::string_view
-{
-  switch (method)
-  {
-    case ClientAuthenticationMethod::kNone:
-      return "none";
-    case ClientAuthenticationMethod::kClientSecretBasic:
-      return "client_secret_basic";
-    case ClientAuthenticationMethod::kClientSecretPost:
-      return "client_secret_post";
-    case ClientAuthenticationMethod::kPrivateKeyJwt:
-      return "private_key_jwt";
-  }
-
-  return "none";
-}
-
 static auto parseTokenEndpointAuthMethod(std::string_view methodText, ClientRegistrationErrorCode errorCode) -> ClientAuthenticationMethod
 {
   const std::string normalized = mcp::detail::toLowerAscii(mcp::detail::trimAsciiWhitespace(methodText));
@@ -408,7 +391,7 @@ static auto buildDynamicClientRegistrationPayload(const DynamicClientRegistratio
   payload["response_types"] = jsonrpc::JsonValue::array();
   payload["response_types"].push_back("code");
 
-  payload["token_endpoint_auth_method"] = toTokenEndpointAuthMethod(configuration.authenticationMethod);
+  payload["token_endpoint_auth_method"] = clientAuthenticationMethodName(configuration.authenticationMethod);
 
   // Required by the 2026-07-28 revision: MCP clients MUST specify an appropriate
   // OIDC application_type during Dynamic Client Registration. Defaults to "web",
@@ -552,6 +535,23 @@ static auto resolveDynamic(const ResolveClientRegistrationRequest &request) -> C
 
 }  // namespace
 
+auto clientAuthenticationMethodName(ClientAuthenticationMethod method) noexcept -> std::string_view
+{
+  switch (method)
+  {
+    case ClientAuthenticationMethod::kNone:
+      return "none";
+    case ClientAuthenticationMethod::kClientSecretBasic:
+      return "client_secret_basic";
+    case ClientAuthenticationMethod::kClientSecretPost:
+      return "client_secret_post";
+    case ClientAuthenticationMethod::kPrivateKeyJwt:
+      return "private_key_jwt";
+  }
+
+  return "none";
+}
+
 ClientRegistrationError::ClientRegistrationError(ClientRegistrationErrorCode code, const std::string &message)
   : std::runtime_error(message)
   , code_(code)
@@ -656,7 +656,7 @@ auto buildClientIdMetadataDocumentPayload(const ClientIdMetadataDocumentConfigur
   payload["response_types"] = jsonrpc::JsonValue::array();
   payload["response_types"].push_back("code");
 
-  payload["token_endpoint_auth_method"] = toTokenEndpointAuthMethod(configuration.authenticationMethod);
+  payload["token_endpoint_auth_method"] = clientAuthenticationMethodName(configuration.authenticationMethod);
 
   if (configuration.clientUri.has_value())
   {

@@ -13,6 +13,8 @@
 #include <variant>
 #include <vector>
 
+#include "mcp/auth/access_token_provider.hpp"
+#include "mcp/auth/access_token_rejection.hpp"
 #include "mcp/detail/parsed_absolute_url.hpp"
 #include "mcp/detail/url.hpp"
 #include "mcp/http/sse/encoding.hpp"
@@ -46,6 +48,7 @@ constexpr std::uint16_t kStatusOk = 200;
 constexpr std::uint16_t kStatusMultipleChoices = 300;
 constexpr std::uint16_t kStatusAccepted = 202;
 constexpr std::uint16_t kStatusBadRequest = 400;
+constexpr std::uint16_t kStatusUnauthorized = 401;
 constexpr std::uint16_t kStatusNotFound = 404;
 constexpr std::uint16_t kStatusMethodNotAllowed = 405;
 constexpr std::uint32_t kDefaultRetryMilliseconds = 1000;
@@ -420,7 +423,9 @@ struct StreamableHttpClient::Impl
 
   auto applyAuthorizationHeader(HeaderList &headers) const -> void
   {
-    if (options.bearerToken.has_value() && !options.bearerToken->empty())
+    // With an access token provider the token is attached per execution instead
+    // (executeRequestSerialized), so the static token is not used.
+    if (!options.accessTokenProvider && options.bearerToken.has_value() && !options.bearerToken->empty())
     {
       setHeader(headers, kHeaderAuthorization, "Bearer " + *options.bearerToken);
     }
@@ -591,12 +596,83 @@ struct StreamableHttpClient::Impl
 
   auto executeRequestSerialized(const ServerRequest &request) const -> ServerResponse
   {
+    if (options.accessTokenProvider)
+    {
+      return executeWithAccessTokenProvider(request);
+    }
+
+    return executeRequestOnce(request);
+  }
+
+  auto executeRequestOnce(const ServerRequest &request) const -> ServerResponse
+  {
     if (options.serializeExecutorCalls)
     {
       const std::scoped_lock lock(requestExecutorMutex);
       return requestExecutor(request);
     }
     return requestExecutor(request);
+  }
+
+  // Bearer attachment through an AccessTokenProvider: the token is fetched per execution,
+  // outside the executor lock, and travels only in the Authorization header. An HTTP 401
+  // is reported to the provider and the request is retried exactly once with the token it
+  // returns next; a second 401 is returned to the caller.
+  auto executeWithAccessTokenProvider(const ServerRequest &request) const -> ServerResponse
+  {
+    ServerRequest authorized = request;
+    std::optional<std::string> token = options.accessTokenProvider->accessToken();
+    attachProviderToken(authorized.headers, token);
+    ServerResponse response = executeRequestOnce(authorized);
+    if (response.statusCode != kStatusUnauthorized)
+    {
+      return response;
+    }
+
+    auth::AccessTokenRejection rejection;
+    rejection.rejectedToken = std::move(token);
+    for (const Header &header : response.headers)
+    {
+      if (detail::equalsIgnoreCaseAscii(header.name, kHeaderWwwAuthenticate))
+      {
+        rejection.wwwAuthenticate.push_back(header.value);
+      }
+    }
+
+    options.accessTokenProvider->handleUnauthorized(rejection);
+    const std::optional<std::string> renewed = options.accessTokenProvider->accessToken();
+    if (!renewed.has_value())
+    {
+      return response;
+    }
+
+    attachProviderToken(authorized.headers, renewed);
+    return executeRequestOnce(authorized);
+  }
+
+  static auto attachProviderToken(HeaderList &headers, const std::optional<std::string> &token) -> void
+  {
+    headers.erase(std::remove_if(headers.begin(), headers.end(), [](const Header &header) -> bool { return detail::equalsIgnoreCaseAscii(header.name, kHeaderAuthorization); }),
+                  headers.end());
+    if (!token.has_value())
+    {
+      return;
+    }
+
+    const bool sendable = !token->empty()
+      && std::all_of(token->begin(),
+                     token->end(),
+                     [](char character) -> bool
+                     {
+                       const auto octet = static_cast<unsigned char>(character);
+                       return octet >= detail::kVisibleAsciiFirst && octet <= detail::kVisibleAsciiLast;
+                     });
+    if (!sendable)
+    {
+      throw std::runtime_error("AccessTokenProvider returned a token that cannot be sent as a bearer credential.");
+    }
+
+    headers.push_back(Header {std::string(kHeaderAuthorization), "Bearer " + *token});
   }
 
   auto waitForReconnect(std::uint32_t retryMilliseconds) const -> void

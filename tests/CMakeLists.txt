@@ -187,6 +187,22 @@ mcp_add_test(mcp_sdk_test_runtime_limits runtime_limits_test.cpp)
 mcp_add_test(mcp_sdk_test_auth_protected_resource_metadata auth_protected_resource_metadata_test.cpp)
 mcp_add_test(mcp_sdk_test_auth_client_registration auth_client_registration_test.cpp)
 mcp_add_test(mcp_sdk_test_auth_oauth_client auth_oauth_client_test.cpp)
+# AU0 OAuth foundation (JOSE, token endpoint client, AS metadata, token provider).
+# Built only with MCP_SDK_ENABLE_AUTH, and named under mcp_sdk_test_auth_oauth_client so the
+# auth-off CI job's exclusion pattern also covers them.
+if(MCP_SDK_ENABLE_AUTH)
+    mcp_add_test(mcp_sdk_test_auth_oauth_client_jose auth_oauth_client_jose_test.cpp)
+    mcp_add_test(mcp_sdk_test_auth_oauth_client_token_endpoint auth_oauth_client_token_endpoint_test.cpp)
+    mcp_add_test(mcp_sdk_test_auth_oauth_client_metadata auth_oauth_client_metadata_test.cpp)
+    mcp_add_test(mcp_sdk_test_auth_oauth_client_token_provider auth_oauth_client_token_provider_test.cpp)
+    set_tests_properties(
+        mcp_sdk_test_auth_oauth_client_jose
+        mcp_sdk_test_auth_oauth_client_token_endpoint
+        mcp_sdk_test_auth_oauth_client_metadata
+        mcp_sdk_test_auth_oauth_client_token_provider
+        PROPERTIES LABELS "auth;ext;ext_au0;mode_legacy;mode_stateless"
+    )
+endif()
 mcp_add_test(mcp_sdk_test_transport_stdio transport_stdio_test.cpp)
 
 mcp_add_test_no_catch2(mcp_sdk_test_stdio_subprocess_server transport_stdio_subprocess_server.cpp)

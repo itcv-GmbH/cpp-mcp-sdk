@@ -2355,6 +2355,7 @@ auto Client::connectHttp(const transport::http::HttpClientOptions &options) -> v
   transport::http::StreamableHttpClientOptions streamableOptions;
   streamableOptions.endpointUrl = options.endpointUrl;
   streamableOptions.bearerToken = options.bearerToken;
+  streamableOptions.accessTokenProvider = options.accessTokenProvider;
   streamableOptions.tls = options.tls;
   streamableOptions.limits = options.limits;
   streamableOptions.headerState = std::move(sharedHeaderState);

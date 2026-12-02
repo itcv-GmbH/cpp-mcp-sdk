@@ -1,0 +1,44 @@
+#pragma once
+
+#include <chrono>
+#include <functional>
+#include <mutex>
+#include <optional>
+#include <string>
+
+#include <mcp/auth/access_token_provider.hpp>
+#include <mcp/auth/access_token_rejection.hpp>
+#include <mcp/auth/caching_access_token_provider_options.hpp>
+#include <mcp/auth/oauth_token_result.hpp>
+#include <mcp/export.hpp>
+
+namespace mcp::auth
+{
+
+/// AccessTokenProvider that caches one bearer token from one authorization server. It
+/// re-acquires before expiry (refreshMargin, injectable clock) and after a 401 for the cached
+/// token, refuses tokens minted by any issuer other than the bound one, refuses non-Bearer
+/// token types, and throws OAuthTokenEndpointError for RFC 6749 error responses.
+class MCP_SDK_EXPORT CachingAccessTokenProvider final : public AccessTokenProvider
+{
+public:
+  /// Throws OAuthClientError(kInvalidInput) when issuer or acquireToken is missing.
+  explicit CachingAccessTokenProvider(CachingAccessTokenProviderOptions options);
+
+  [[nodiscard]] auto accessToken() -> std::optional<std::string> override;
+  auto handleUnauthorized(const AccessTokenRejection &rejection) -> void override;
+
+  /// Switches to another authorization server: the cached token is discarded so it can never
+  /// be sent again, and later tokens must come from `issuer`.
+  auto rebind(std::string issuer, std::function<OAuthTokenResult()> acquireToken) -> void;
+
+  [[nodiscard]] auto issuer() const -> std::string;
+
+private:
+  mutable std::mutex mutex_;
+  CachingAccessTokenProviderOptions options_;
+  std::optional<std::string> token_;
+  std::optional<std::chrono::system_clock::time_point> refreshAt_;
+};
+
+}  // namespace mcp::auth

@@ -6,6 +6,7 @@
 #include <optional>
 #include <string>
 
+#include <mcp/auth/access_token_provider.hpp>
 #include <mcp/jsonrpc/message.hpp>
 #include <mcp/sdk/error_reporter.hpp>
 #include <mcp/security/limits.hpp>
@@ -20,6 +21,9 @@ struct StreamableHttpClientOptions
 {
   std::string endpointUrl;
   std::optional<std::string> bearerToken;
+  /// Source of bearer tokens, consulted before every request; when set, `bearerToken` is not
+  /// used. After an HTTP 401 the provider is told and the request is retried exactly once.
+  std::shared_ptr<auth::AccessTokenProvider> accessTokenProvider;
   ClientTlsConfiguration tls;
   security::RuntimeLimits limits;
   std::shared_ptr<SharedHeaderState> headerState = std::make_shared<SharedHeaderState>();

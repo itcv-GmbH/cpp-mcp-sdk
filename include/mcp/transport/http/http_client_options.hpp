@@ -6,6 +6,7 @@
 #include <optional>
 #include <string>
 
+#include <mcp/auth/access_token_provider.hpp>
 #include <mcp/sdk/error_reporter.hpp>
 #include <mcp/security/limits.hpp>
 #include <mcp/transport/http/client_tls_configuration.hpp>
@@ -18,6 +19,9 @@ struct HttpClientOptions
 {
   std::string endpointUrl;
   std::optional<std::string> bearerToken;
+  /// See StreamableHttpClientOptions::accessTokenProvider. Use instead of `bearerToken`, not
+  /// together with it.
+  std::shared_ptr<auth::AccessTokenProvider> accessTokenProvider;
   http::ClientTlsConfiguration tls;
   security::RuntimeLimits limits;
   std::shared_ptr<http::SharedHeaderState> headerState = std::make_shared<http::SharedHeaderState>();
