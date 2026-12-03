@@ -1,6 +1,6 @@
 # Plan: official MCP extensions in cpp-mcp-sdk
 
-Status: implemented on branch `feat/extensions`, locally verified, not pushed. No requirement row is acceptance-verified yet: that needs evidence records from GitLab CI (section 15). Owner decisions of 2026-12-02 are recorded in section 13. Research snapshot: 2026-12-02. SDK baseline: `main` at `17e06b1`, `VERSION` 0.2.5.
+Status: implemented on branch `feat/extensions`, pushed to GitLab and to the GitHub mirror; an external review was resolved on 2026-12-03 (section 16). GitLab CI produces the evidence records since pipeline 31694. Not merged, not tagged; `VERSION` is still 0.2.5. Owner decisions of 2026-12-02 are recorded in section 13. Research snapshot: 2026-12-02. SDK baseline: `main` at `17e06b1`.
 
 This file is committed on the branch `feat/extensions` (owner decision, replacing an earlier "do not commit"). The research reports stay uncommitted. `main` is mirrored to a public repository.
 
@@ -570,11 +570,11 @@ The work is done when, for one named commit on `feat/extensions`: every requirem
 
 ## 15. Implementation record (2026-12-02)
 
-Work happened on `feat/extensions` (22 commits on top of `17e06b1`), nothing pushed. Each package was implemented by a separate agent in its own worktree, merged and re-verified by the coordinator, then spot-checked by reviewer agents that had not seen the implementation; their findings were fixed in three rounds and the fixes of the first round were re-checked. The last round of fixes (subscription cancel over HTTP, shared SSE buffer caps, extension start validators, card-client deadlines, JWKS retrieval budget) passed its tests and the full verification below but was not reviewed again.
+State on 2026-12-02 (superseded in parts by section 16): work happened on `feat/extensions` (22 commits on top of `17e06b1`). Each package was implemented by a separate agent in its own worktree, merged and re-verified by the coordinator, then spot-checked by reviewer agents that had not seen the implementation; their findings were fixed in three rounds and the fixes of the first round were re-checked. The last round of fixes (subscription cancel over HTTP, shared SSE buffer caps, extension start validators, card-client deadlines, JWKS retrieval budget) passed its tests and the full verification below but was not reviewed again.
 
 ### 15.1 State per package
 
-Every row is **locally exercised** at most. None is acceptance-verified: no evidence record from GitLab CI exists, because the branch has not been pushed.
+On 2026-12-02 every row was **locally exercised** at most, because no evidence record from GitLab CI existed. Section 16 records the first pipeline that produces them. The scenario counts below are those of 2026-12-02.
 
 | Package | Rows | Unit scenarios (L1) | Python (L3) | TypeScript (L4) | Conformance (L5) | Rows without any cross-implementation scenario |
 |---|---|---|---|---|---|---|
@@ -604,7 +604,7 @@ Every row is **locally exercised** at most. None is acceptance-verified: no evid
 | `run_checks.py` including the scenario gate | passes |
 | clang-format | no finding in new code; 124 findings remain in six files, all present at the baseline (local clang-format version differs from the one the code was formatted with) |
 
-Not run: GCC 14 and MSVC builds, Linux, Node 24, and every GitLab job. The new GitLab jobs pass `glab ci lint` only.
+Not run on 2026-12-02: GCC 14 and MSVC builds, Linux, Node 24, and every GitLab job. All of them have run since (section 16).
 
 ### 15.3 Deviations recorded during implementation
 
@@ -620,7 +620,7 @@ Not run: GCC 14 and MSVC builds, Linux, Node 24, and every GitLab job. The new G
 | DEV-9 | `tasks-status-notifications` (conformance) is not wired | the pinned suite only returns a skipped check for it | a suite release that implements it |
 | DEV-10 | APP-04 holds for every server that advertises Apps through `enableApps()`; a server that writes the capability by hand and never calls an Apps helper is not checked | core has no dependency on `ext/apps`; the check is installed by the helper | documented; none planned |
 | DEV-11 | Version files were not changed to 0.3.0 | version bump is an owner action (section 12) | owner |
-| DEV-12 | GitHub Actions lanes were not mirrored and `.github/workflows/ci.yml` was not touched | owner-only file | owner: at minimum the auth-off job there needs `-o "&:with_skills=False"` or it fails in Conan `validate()` |
+| DEV-12 | Closed on 2026-12-03: the GitHub workflow builds again (macos-15, bounded compile jobs, `compiler.cppstd=17` on Windows, auth-off with Skills off) and mirrors the TypeScript interop, conformance and sanitizer lanes as advisory jobs | the owner asked for it | none |
 
 ### 15.4 Findings outside the plan's scope
 
@@ -629,6 +629,47 @@ The official conformance suite, run for the first time, shows five core 2026-07-
 ### 15.5 Behaviour changes for existing users
 
 Listed in `CHANGELOG.md` under "Unreleased". The ones most likely to be noticed: yaml-cpp is a default dependency and `with_auth=False` also needs `with_skills=False`; discovery compares issuers exactly; a rejected bearer token gets `error="invalid_token"`; a client secret without a pinned issuer is refused; HTTP client connects time out after 30 s; `Client::start()` can throw on an authorization failure; `subscriptions/listen` responses stream live and are cancelled by closing the stream; cancelling a finished task on 2026-07-28 returns an ack.
+
+## 16. Review resolution record (2026-12-03)
+
+An external review of `17e06b1..e3af66a` (`REVIEW_FEAT_EXTENSIONS.md`, not committed) reported 7 blocking and 8 important findings and two groups of nits. All were confirmed except one sub-claim (tools registered in a later `SimpleServer::configure()` call were already covered by the start check).
+
+### 16.1 How it was resolved
+
+| Step | What | Result |
+|---|---|---|
+| Round 1 | twelve agents, one per file area, each with a failing test first | every finding fixed |
+| Re-check 1 | fourteen independent reviewers, plus a completeness pass over every sub-claim | new defects in the fixes: client teardown, authorization-server fallback sending credentials to a second issuer, Server Card templates refusing valid `{baseUrl}` forms, SSE keep-alive comments, callback deadlock in `SseStreamChannel`, form validation refusing multi-select enums |
+| Round 2 | eight agents | fixed |
+| Re-check 2 | four reviewers on the riskiest areas | client teardown again, a use-after-free in request cancellation, session queue leak, `rebind()` race |
+| Round 3 | four agents | fixed |
+| Re-check 3 | two reviewers (client, HTTP client) | probe race with `start()`, timeouts disabled after a stop, SSE size limit refusing valid events |
+| Round 4 | two agents | fixed; not reviewed again |
+
+Linux GCC 14 sanitizer runs in a local container found three more problems on the way (two test-side reference cycles under LeakSanitizer, a shared exception object flagged by ThreadSanitizer, a task recorded as completed instead of cancelled during `Server::stop()`); all fixed.
+
+### 16.2 Verification of the final tree
+
+| Check | Result |
+|---|---|
+| GitLab pipeline 31694 (`b839f95`) | 13 of 13 jobs pass, including Windows MSVC, both sanitizer lanes, coverage, the three interop and conformance lanes, and `evidence:collect` (10 evidence records written and verified) |
+| GitHub Actions run 47138054094 (`b839f95`, advisory) | all jobs pass except Windows Debug (one racy test, fixed in `f0208e8`) and one macOS job GitHub never started (runner capacity) |
+| Local macOS, all lanes | 221 of 221 gating tests; 168 repeated runs of the lifecycle suites without a failure |
+| Local Linux GCC 14, AddressSanitizer + UBSan and ThreadSanitizer | 105 of 105 each |
+| Local coverage gate | legacy 84.30 %, stateless 85.74 % |
+| Auth-off build, package contract (`conan create`) | pass |
+
+1134 scenarios are registered (253 added by the review rounds); the gate still enforces a positive and a negative scenario for each of the 103 rows.
+
+### 16.3 Open after the review
+
+| ID | What | Decision needed |
+|---|---|---|
+| REV-1 | The round-4 client and HTTP-client changes were verified by tests and sanitizers but not reviewed again. Client teardown produced new findings in every re-check | owner: accept, or commission one more review of `src/client/client.cpp` |
+| REV-2 | A request sent from an inbound handler on the stdio reader thread does not wait for the era probe (documented in `client.hpp`) | none planned |
+| REV-3 | `Router`'s inbound completion pool is not joined by `Client::stop()`, so an error reporter can still be called after `stop()` returns when an asynchronous request handler throws late; predates the branch | none planned |
+| REV-4 | The Windows branch of the Skills file reader is compiled and its unit tests pass on MSVC, but its link and reparse-point cases have no Windows-specific test | a Windows test with junctions |
+| REV-5 | Behaviour changes for existing users grew: `CHANGELOG.md`, section Changed | owner reads it before the version decision (DEV-11) |
 
 ## Appendix A: Events (deferred)
 
