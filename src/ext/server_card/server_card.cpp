@@ -136,7 +136,7 @@ auto isVersionRange(std::string_view version) -> bool
   std::size_t start = 0;
   while (start <= core.size())
   {
-    const std::size_t end = std::min(core.find('.', start), core.size());
+    const std::size_t end = (std::min)(core.find('.', start), core.size());
     const std::string_view component = core.substr(start, end - start);
     if (component == "x" || component == "X")
     {
@@ -296,7 +296,7 @@ auto isCleanRelativePath(std::string_view path) -> bool
   std::size_t start = 0;
   while (start <= path.size())
   {
-    const std::size_t end = std::min(path.find('/', start), path.size());
+    const std::size_t end = (std::min)(path.find('/', start), path.size());
     const std::string_view segment = path.substr(start, end - start);
     if (segment.empty() || segment == "." || segment == "..")
     {

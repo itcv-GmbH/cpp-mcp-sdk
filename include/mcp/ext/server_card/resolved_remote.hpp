@@ -42,8 +42,9 @@ struct ResolvedRemote
  * header value, else its `default`.
  * Throws ServerCardError (kUnresolvedInput) when a required input or a
  * referenced variable has no value, a value is not one of `choices` or does
- * not match `format`, a value contains control characters, or the resulting
- * URL is not an absolute `http(s)` URL without user information; and
+ * not match `format`, a value contains control characters, or the template
+ * expands to an unsafe or non-`http(s)` URL (including non-HTTPS leading base
+ * variables unless `allowLoopbackHttp` opts in for loopback hosts); and
  * ServerCardError (kInvalidDocument) when a header name is not an RFC 9110
  * token or names a hop-by-hop or message-framing field (Connection,
  * Keep-Alive, Proxy-Connection, TE, Trailer, Transfer-Encoding, Upgrade,
