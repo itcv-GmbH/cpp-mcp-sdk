@@ -923,5 +923,64 @@ TEST_CASE("validateRoutingHeaders and validateMcpParamHeadersAgainstBody accept 
   REQUIRE(mcp_http::validateMcpParamHeadersAgainstBody(paramHeaders, schema, arguments).empty());
 }
 
+TEST_CASE("validateServerRequest rejects duplicate and comma-joined MCP-Protocol-Version headers", "[transport][http][headers][validation][F1-N-752]")
+{
+  mcp_http::RequestValidationOptions options;
+  options.supportedProtocolVersions = {"2025-06-18", "2025-11-25", "2026-07-28"};
+
+  SECTION("differing duplicate MCP-Protocol-Version headers")
+  {
+    mcp_http::HeaderList headers;
+    headers.push_back(mcp_http::Header {"MCP-Protocol-Version", "2025-11-25"});
+    headers.push_back(mcp_http::Header {"mcp-protocol-version", "2025-06-18"});
+
+    const mcp_http::RequestValidationResult result = mcp_http::validateServerRequest(headers, options);
+    REQUIRE_FALSE(result.accepted);
+    REQUIRE(result.statusCode == 400);
+    REQUIRE(result.effectiveProtocolVersion.empty());
+  }
+
+  SECTION("identical duplicate MCP-Protocol-Version headers")
+  {
+    mcp_http::HeaderList headers;
+    headers.push_back(mcp_http::Header {"MCP-Protocol-Version", "2025-11-25"});
+    headers.push_back(mcp_http::Header {"MCP-Protocol-Version", "2025-11-25"});
+
+    const mcp_http::RequestValidationResult result = mcp_http::validateServerRequest(headers, options);
+    REQUIRE_FALSE(result.accepted);
+    REQUIRE(result.statusCode == 400);
+    REQUIRE(result.effectiveProtocolVersion.empty());
+  }
+
+  SECTION("comma-joined MCP-Protocol-Version in one header line")
+  {
+    mcp_http::HeaderList headers;
+    headers.push_back(mcp_http::Header {"MCP-Protocol-Version", "2025-11-25, 2025-06-18"});
+
+    const mcp_http::RequestValidationResult result = mcp_http::validateServerRequest(headers, options);
+    REQUIRE_FALSE(result.accepted);
+    REQUIRE(result.statusCode == 400);
+    REQUIRE(result.effectiveProtocolVersion.empty());
+  }
+
+  SECTION("duplicate MCP-Protocol-Version is rejected even with an active session")
+  {
+    mcp_http::RequestValidationOptions sessionOptions = options;
+    sessionOptions.sessionRequired = true;
+    sessionOptions.sessionResolver = [](std::string_view) -> mcp_http::SessionResolution
+    { return mcp_http::SessionResolution {mcp_http::SessionLookupState::kActive, std::string("2025-11-25")}; };
+
+    mcp_http::HeaderList headers;
+    headers.push_back(mcp_http::Header {"MCP-Session-Id", "session-123"});
+    headers.push_back(mcp_http::Header {"MCP-Protocol-Version", "2025-11-25"});
+    headers.push_back(mcp_http::Header {"mcp-protocol-version", "2026-07-28"});
+
+    const mcp_http::RequestValidationResult result = mcp_http::validateServerRequest(headers, sessionOptions);
+    REQUIRE_FALSE(result.accepted);
+    REQUIRE(result.statusCode == 400);
+    REQUIRE(result.effectiveProtocolVersion.empty());
+  }
+}
+
 // NOLINTEND(llvm-prefer-static-over-anonymous-namespace, readability-function-cognitive-complexity, cppcoreguidelines-avoid-magic-numbers,
 // readability-magic-numbers, misc-const-correctness)

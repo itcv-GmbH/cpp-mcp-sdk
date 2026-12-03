@@ -1,0 +1,36 @@
+{
+  "package": "F1",
+  "scenarios": [
+    {
+      "id": "F1-P-750",
+      "polarity": "positive",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_live_stream",
+      "case": "SseStreamChannel serializes concurrent writer callbacks, coalesces wakeups, handles re-entry without deadlock, and drops callbacks on close"
+    },
+    {
+      "id": "F1-N-751",
+      "polarity": "negative",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_live_stream",
+      "case": "SseStreamChannel callback replacement never overlaps old and new callbacks, never invokes replaced callback, and closed channel retains no callback"
+    },
+    {
+      "id": "F1-N-752",
+      "polarity": "negative",
+      "rows": [
+        "F1-04",
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_headers",
+      "case": "validateServerRequest rejects duplicate and comma-joined MCP-Protocol-Version headers"
+    }
+  ]
+}

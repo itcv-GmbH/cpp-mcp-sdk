@@ -1643,11 +1643,6 @@ struct StreamableHttpServer::Impl
 
   auto validate(const ServerRequest &request, RequestKind requestKind, bool sessionRequiredOverride) const -> RequestValidationResult
   {
-    if (countHeaders(request.headers, kHeaderMcpProtocolVersion) > 1U)
-    {
-      return rejectRequest(detail::kHttpStatusBadRequest, "Duplicate MCP-Protocol-Version");
-    }
-
     RequestValidationOptions validationOptions;
     validationOptions.requestKind = requestKind;
     validationOptions.sessionRequired = sessionRequiredOverride;

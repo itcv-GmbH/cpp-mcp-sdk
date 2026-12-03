@@ -25,6 +25,7 @@
 #include <boost/asio/ip/address_v4.hpp>
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/post.hpp>
+#include <boost/asio/steady_timer.hpp>
 #include <boost/asio/write.hpp>
 #include <boost/system/error_code.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -1853,7 +1854,7 @@ TEST_CASE("Live SSE write times out at connectionIoTimeout even when peer bytes 
   serverOptions.endpoint.bindLocalhostOnly = true;
   serverOptions.endpoint.path = "/mcp";
   serverOptions.endpoint.port = 0;
-  serverOptions.connectionIoTimeout = std::chrono::milliseconds {250};
+  serverOptions.connectionIoTimeout = std::chrono::milliseconds {500};
   serverOptions.limits.maxSseStreamDuration = std::chrono::seconds {30};
 
   const auto channel = std::make_shared<mcp_http::SseStreamChannel>();
@@ -1882,7 +1883,7 @@ TEST_CASE("Live SSE write times out at connectionIoTimeout even when peer bytes 
   boost::system::error_code optEc;
   clientSocket.set_option(asio::socket_base::receive_buffer_size(4096), optEc);
   clientSocket.connect({asio::ip::address_v4::loopback(), runtime.localPort()});
-  const ScopeExit closeSocket(
+  const ScopeExit closeSocketAfterJoin(
     [&clientSocket]() -> void
     {
       boost::system::error_code ignored;
@@ -1893,253 +1894,299 @@ TEST_CASE("Live SSE write times out at connectionIoTimeout even when peer bytes 
   asio::write(clientSocket, asio::buffer(request));
   REQUIRE(handlerStarted->waitFor());
 
-  // Write a 2 MiB payload while the client caps SO_RCVBUF and reads at most
-  // 256 KiB total, guaranteeing > 1.5 MiB remains unwritten so the server's
-  // composed asio::async_write spans multiple async_write_some steps and then
-  // stalls on TCP flow control.
-  const std::string largeSseChunk = "data: " + std::string(2U * 1024U * 1024U, 'a') + "\n\n";
-  REQUIRE(channel->write(largeSseChunk));
+  // Run client trickle-reading (capped at 64 KiB) and periodic peer-byte poking
+  // asynchronously on ioContext so shutdown closes the socket on the poker
+  // thread (no TSan race) and never hangs waiting on a blocked read_some.
+  struct AsyncPoker
+  {
+    asio::ip::tcp::socket *socket;
+    asio::steady_timer timer;
+    std::string burst = std::string(64U, 'x');
+    std::array<char, 8192> trickle {};
+    std::size_t bytesRead = 0U;
+    bool stopped = false;
 
-  // Read at most 256 KiB in 8 KiB steps while writing peer bytes between reads
-  // to wake watchForDisconnect() across async_write_some boundaries, then stop
-  // reading while continuing to send peer bytes.
-  std::atomic<bool> stopPoking {false};
-  std::thread poker(
-    [&clientSocket, &stopPoking]() -> void
+    AsyncPoker(asio::io_context &ctx, asio::ip::tcp::socket *sock)
+      : socket(sock)
+      , timer(ctx)
     {
-      const std::string burst(64U, 'x');
-      std::array<char, 8192> trickle {};
-      constexpr std::size_t kMaxTrickleBytes = 256U * 1024U;
-      std::size_t bytesRead = 0U;
-      while (!stopPoking.load() && bytesRead < kMaxTrickleBytes)
+    }
+
+    auto startRead() -> void
+    {
+      constexpr std::size_t kMaxTrickleBytes = 64U * 1024U;
+      if (stopped || bytesRead >= kMaxTrickleBytes)
       {
-        boost::system::error_code ec;
-        asio::write(clientSocket, asio::buffer(burst), ec);
-        if (ec)
-        {
-          return;
-        }
-        const std::size_t received = clientSocket.read_some(asio::buffer(trickle), ec);
-        if (ec || received == 0U)
-        {
-          return;
-        }
-        bytesRead += received;
-        asio::write(clientSocket, asio::buffer(burst), ec);
-        if (ec)
-        {
-          return;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds {2});
+        return;
       }
-      // Stop reading completely while still sending periodic peer bytes.
-      for (int count = 0; count < 60 && !stopPoking.load(); ++count)
+      socket->async_read_some(asio::buffer(trickle),
+                              [this](const boost::system::error_code &ec, std::size_t received) -> void
+                              {
+                                if (stopped || ec || received == 0U)
+                                {
+                                  return;
+                                }
+                                bytesRead += received;
+                                startRead();
+                              });
+    }
+
+    auto sendPoke() -> void
+    {
+      if (stopped)
       {
-        boost::system::error_code writeEc;
-        asio::write(clientSocket, asio::buffer(burst), writeEc);
-        if (writeEc)
-        {
-          return;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds {40});
+        return;
       }
-    });
+      asio::async_write(*socket,
+                        asio::buffer(burst),
+                        [this](const boost::system::error_code &ec, std::size_t) -> void
+                        {
+                          if (stopped || ec)
+                          {
+                            return;
+                          }
+                          timer.expires_after(std::chrono::milliseconds {20});
+                          timer.async_wait(
+                            [this](const boost::system::error_code &timerEc) -> void
+                            {
+                              if (stopped || timerEc)
+                              {
+                                return;
+                              }
+                              sendPoke();
+                            });
+                        });
+    }
+
+    auto stop() -> void
+    {
+      stopped = true;
+      timer.cancel();
+      boost::system::error_code ignored;
+      socket->shutdown(asio::ip::tcp::socket::shutdown_both, ignored);
+      socket->close(ignored);
+    }
+  };
+
+  AsyncPoker asyncPoker {ioContext, &clientSocket};
+  asyncPoker.startRead();
+  asyncPoker.sendPoke();
+
+  std::thread poker([&ioContext]() -> void { ioContext.run(); });
   const ScopeExit joinPoker(
-    [&stopPoking, &poker]() -> void
+    [&ioContext, &asyncPoker, &poker]() -> void
     {
-      stopPoking.store(true);
+      asio::post(ioContext, [&asyncPoker]() -> void { asyncPoker.stop(); });
       if (poker.joinable())
       {
         poker.join();
       }
     });
 
-  // Must close promptly at connectionIoTimeout (250 ms), far sooner than
+  // Feed bounded chunks without depending on the OS/peer socket buffer size:
+  // keep at most one unread chunk queued in the channel (~256 KiB memory)
+  // while keeping an active async_write in flight until TCP backpressure
+  // stalls it and connectionIoTimeout (500 ms) fires.
+  const std::string chunk = "data: " + std::string(256U * 1024U, 'a') + "\n\n";
+  constexpr std::size_t kMaxFedBytes = 32U * 1024U * 1024U;
+  std::size_t fedBytes = 0U;
+  const auto deadline = std::chrono::steady_clock::now() + kWaitLimit;
+  bool closed = false;
+  while (std::chrono::steady_clock::now() < deadline)
+  {
+    if (channel->bufferedBytes() == 0U && fedBytes < kMaxFedBytes)
+    {
+      if (!channel->write(chunk))
+      {
+        closed = closedByServer->waitFor(kWaitLimit);
+        break;
+      }
+      fedBytes += chunk.size();
+    }
+    if (closedByServer->waitFor(std::chrono::milliseconds {10}))
+    {
+      closed = true;
+      break;
+    }
+  }
+
+  // Must close promptly at connectionIoTimeout (500 ms), far sooner than
   // maxSseStreamDuration (30 s).
-  REQUIRE(closedByServer->waitFor(std::chrono::seconds {3}));
+  REQUIRE(closed);
 }
 
 TEST_CASE("SseStreamChannel invokes availability callbacks outside its mutex and allows re-entrant close, read, and callback replacement", "[transport][http][live][F1-P-439]")
 {
   SECTION("re-entrant close() from write() callback")
   {
-    const std::optional<std::exception_ptr> outcome = runWithin(
-      []() -> void
+    const auto channel = std::make_shared<mcp_http::SseStreamChannel>();
+    const std::weak_ptr<mcp_http::SseStreamChannel> weakChannel = channel;
+    std::atomic<int> calls {0};
+    channel->setAvailabilityCallback(
+      [weakChannel, &calls]() -> void
       {
-        const auto channel = std::make_shared<mcp_http::SseStreamChannel>();
-        std::atomic<int> calls {0};
-        channel->setAvailabilityCallback(
-          [channel, &calls]() -> void
-          {
-            calls.fetch_add(1);
-            channel->close();
-          });
-        REQUIRE(channel->write("data: hello\n\n"));
-        REQUIRE(calls.load() >= 1);
-        REQUIRE(channel->isClosed());
-        REQUIRE_FALSE(channel->write("data: after\n\n"));
-        REQUIRE_FALSE(channel->read(std::chrono::milliseconds {0}).has_value());
-      },
-      std::chrono::seconds {5});
-    REQUIRE(outcome.has_value());
-    REQUIRE(*outcome == nullptr);
+        calls.fetch_add(1);
+        if (const std::shared_ptr<mcp_http::SseStreamChannel> locked = weakChannel.lock())
+        {
+          locked->close();
+        }
+      });
+    REQUIRE(channel->write("data: hello\n\n"));
+    REQUIRE(calls.load() == 1);
+    REQUIRE(channel->isClosed());
+    REQUIRE_FALSE(channel->write("data: after\n\n"));
+    REQUIRE_FALSE(channel->read(std::chrono::milliseconds {0}).has_value());
   }
 
   SECTION("re-entrant read() from write() callback")
   {
-    const std::optional<std::exception_ptr> outcome = runWithin(
-      []() -> void
+    const auto channel = std::make_shared<mcp_http::SseStreamChannel>();
+    const ScopeExit clearCallback([channel]() -> void { channel->setAvailabilityCallback({}); });
+    const std::weak_ptr<mcp_http::SseStreamChannel> weakChannel = channel;
+    std::string observed;
+    channel->setAvailabilityCallback(
+      [weakChannel, &observed]() -> void
       {
-        const auto channel = std::make_shared<mcp_http::SseStreamChannel>();
-        std::string observed;
-        channel->setAvailabilityCallback(
-          [channel, &observed]() -> void
+        if (const std::shared_ptr<mcp_http::SseStreamChannel> locked = weakChannel.lock())
+        {
+          if (const std::optional<std::string> chunk = locked->read(std::chrono::milliseconds {0}); chunk.has_value())
           {
-            if (const std::optional<std::string> chunk = channel->read(std::chrono::milliseconds {0}); chunk.has_value())
-            {
-              observed += *chunk;
-            }
-          });
-        REQUIRE(channel->write("data: one\n\n"));
-        REQUIRE(observed == "data: one\n\n");
-      },
-      std::chrono::seconds {5});
-    REQUIRE(outcome.has_value());
-    REQUIRE(*outcome == nullptr);
+            observed += *chunk;
+          }
+        }
+      });
+    REQUIRE(channel->write("data: one\n\n"));
+    REQUIRE(observed == "data: one\n\n");
   }
 
   SECTION("re-entrant close() from finish() callback")
   {
-    const std::optional<std::exception_ptr> outcome = runWithin(
-      []() -> void
+    const auto channel = std::make_shared<mcp_http::SseStreamChannel>();
+    const std::weak_ptr<mcp_http::SseStreamChannel> weakChannel = channel;
+    std::atomic<int> calls {0};
+    channel->setAvailabilityCallback(
+      [weakChannel, &calls]() -> void
       {
-        const auto channel = std::make_shared<mcp_http::SseStreamChannel>();
-        std::atomic<int> calls {0};
-        channel->setAvailabilityCallback(
-          [channel, &calls]() -> void
-          {
-            calls.fetch_add(1);
-            channel->close();
-          });
-        channel->finish();
-        REQUIRE(calls.load() >= 1);
-        REQUIRE(channel->isClosed());
-      },
-      std::chrono::seconds {5});
-    REQUIRE(outcome.has_value());
-    REQUIRE(*outcome == nullptr);
+        calls.fetch_add(1);
+        if (const std::shared_ptr<mcp_http::SseStreamChannel> locked = weakChannel.lock())
+        {
+          locked->close();
+        }
+      });
+    channel->finish();
+    REQUIRE(calls.load() == 1);
+    REQUIRE(channel->isClosed());
   }
 
   SECTION("re-entrant close() from write() overflow callback")
   {
-    const std::optional<std::exception_ptr> outcome = runWithin(
-      []() -> void
+    const auto channel = std::make_shared<mcp_http::SseStreamChannel>(8U, 4U);
+    const std::weak_ptr<mcp_http::SseStreamChannel> weakChannel = channel;
+    std::atomic<int> calls {0};
+    channel->setAvailabilityCallback(
+      [weakChannel, &calls]() -> void
       {
-        const auto channel = std::make_shared<mcp_http::SseStreamChannel>(8U, 4U);
-        std::atomic<int> calls {0};
-        channel->setAvailabilityCallback(
-          [channel, &calls]() -> void
-          {
-            calls.fetch_add(1);
-            channel->close();
-          });
-        REQUIRE_FALSE(channel->write("0123456789"));
-        REQUIRE(calls.load() >= 1);
-        REQUIRE(channel->isClosed());
-      },
-      std::chrono::seconds {5});
-    REQUIRE(outcome.has_value());
-    REQUIRE(*outcome == nullptr);
+        calls.fetch_add(1);
+        if (const std::shared_ptr<mcp_http::SseStreamChannel> locked = weakChannel.lock())
+        {
+          locked->close();
+        }
+      });
+    REQUIRE_FALSE(channel->write("0123456789"));
+    REQUIRE(calls.load() == 1);
+    REQUIRE(channel->isClosed());
   }
 
   SECTION("re-entrant close() from immediate setAvailabilityCallback() wakeup")
   {
-    const std::optional<std::exception_ptr> outcome = runWithin(
-      []() -> void
+    const auto channel = std::make_shared<mcp_http::SseStreamChannel>();
+    const std::weak_ptr<mcp_http::SseStreamChannel> weakChannel = channel;
+    REQUIRE(channel->write("data: buffered\n\n"));
+    std::atomic<int> calls {0};
+    channel->setAvailabilityCallback(
+      [weakChannel, &calls]() -> void
       {
-        const auto channel = std::make_shared<mcp_http::SseStreamChannel>();
-        REQUIRE(channel->write("data: buffered\n\n"));
-        std::atomic<int> calls {0};
-        channel->setAvailabilityCallback(
-          [channel, &calls]() -> void
-          {
-            calls.fetch_add(1);
-            channel->close();
-          });
-        REQUIRE(calls.load() >= 1);
-        REQUIRE(channel->isClosed());
-      },
-      std::chrono::seconds {5});
-    REQUIRE(outcome.has_value());
-    REQUIRE(*outcome == nullptr);
+        calls.fetch_add(1);
+        if (const std::shared_ptr<mcp_http::SseStreamChannel> locked = weakChannel.lock())
+        {
+          locked->close();
+        }
+      });
+    REQUIRE(calls.load() == 1);
+    REQUIRE(channel->isClosed());
   }
 
   SECTION("re-entrant setAvailabilityCallback({}) clears itself without deadlocking")
   {
-    const std::optional<std::exception_ptr> outcome = runWithin(
-      []() -> void
+    const auto channel = std::make_shared<mcp_http::SseStreamChannel>();
+    const std::weak_ptr<mcp_http::SseStreamChannel> weakChannel = channel;
+    std::atomic<int> calls {0};
+    channel->setAvailabilityCallback(
+      [weakChannel, &calls]() -> void
       {
-        const auto channel = std::make_shared<mcp_http::SseStreamChannel>();
-        std::atomic<int> calls {0};
-        channel->setAvailabilityCallback(
-          [channel, &calls]() -> void
-          {
-            calls.fetch_add(1);
-            channel->setAvailabilityCallback({});
-            channel->close();
-          });
-        REQUIRE(channel->write("data: once\n\n"));
-        REQUIRE(calls.load() == 1);
-        REQUIRE(channel->isClosed());
-      },
-      std::chrono::seconds {5});
-    REQUIRE(outcome.has_value());
-    REQUIRE(*outcome == nullptr);
+        calls.fetch_add(1);
+        if (const std::shared_ptr<mcp_http::SseStreamChannel> locked = weakChannel.lock())
+        {
+          locked->setAvailabilityCallback({});
+          locked->close();
+        }
+      });
+    REQUIRE(channel->write("data: once\n\n"));
+    REQUIRE(calls.load() == 1);
+    REQUIRE(channel->isClosed());
   }
 
   SECTION("cross-thread setAvailabilityCallback({}) waits for an in-flight callback to finish")
   {
-    const std::optional<std::exception_ptr> outcome = runWithin(
-      []() -> void
+    const auto channel = std::make_shared<mcp_http::SseStreamChannel>();
+    const auto entered = std::make_shared<Signal>();
+    const auto release = std::make_shared<Signal>();
+    const auto callbackFinished = std::make_shared<std::atomic<bool>>(false);
+
+    channel->setAvailabilityCallback(
+      [entered, release, callbackFinished]() -> void
       {
-        const auto channel = std::make_shared<mcp_http::SseStreamChannel>();
-        const auto entered = std::make_shared<Signal>();
-        const auto release = std::make_shared<Signal>();
-        const auto callbackFinished = std::make_shared<std::atomic<bool>>(false);
+        entered->set();
+        static_cast<void>(release->waitFor(kWaitLimit));
+        callbackFinished->store(true);
+      });
 
-        channel->setAvailabilityCallback(
-          [entered, release, callbackFinished]() -> void
-          {
-            entered->set();
-            static_cast<void>(release->waitFor(std::chrono::seconds {5}));
-            callbackFinished->store(true);
-          });
-
-        std::thread writer([channel]() -> void { static_cast<void>(channel->write("data: trigger\n\n")); });
-        REQUIRE(entered->waitFor(std::chrono::seconds {5}));
-
-        const auto cleared = std::make_shared<Signal>();
-        std::thread clearer(
-          [channel, cleared]() -> void
-          {
-            channel->setAvailabilityCallback({});
-            cleared->set();
-          });
-
-        // Clearing must not complete before the in-flight callback finishes.
-        REQUIRE_FALSE(cleared->waitFor(std::chrono::milliseconds {100}));
-        REQUIRE_FALSE(callbackFinished->load());
-
+    std::thread writer([channel]() -> void { static_cast<void>(channel->write("data: trigger\n\n")); });
+    const ScopeExit joinWriter(
+      [release, &writer]() -> void
+      {
         release->set();
-        REQUIRE(cleared->waitFor(std::chrono::seconds {5}));
-        REQUIRE(callbackFinished->load());
+        if (writer.joinable())
+        {
+          writer.join();
+        }
+      });
+    REQUIRE(entered->waitFor(kWaitLimit));
 
-        clearer.join();
-        writer.join();
-      },
-      std::chrono::seconds {5});
-    REQUIRE(outcome.has_value());
-    REQUIRE(*outcome == nullptr);
+    const auto cleared = std::make_shared<Signal>();
+    std::thread clearer(
+      [channel, cleared]() -> void
+      {
+        channel->setAvailabilityCallback({});
+        cleared->set();
+      });
+    const ScopeExit joinClearer(
+      [release, &clearer]() -> void
+      {
+        release->set();
+        if (clearer.joinable())
+        {
+          clearer.join();
+        }
+      });
+
+    // Clearing must not complete before the in-flight callback finishes.
+    REQUIRE_FALSE(cleared->waitFor(std::chrono::milliseconds {100}));
+    REQUIRE_FALSE(callbackFinished->load());
+
+    release->set();
+    REQUIRE(cleared->waitFor(kWaitLimit));
+    REQUIRE(callbackFinished->load());
   }
 }
 
@@ -2150,7 +2197,7 @@ TEST_CASE("Live SSE stream stays open past connectionIoTimeout while idle even a
   serverOptions.endpoint.bindLocalhostOnly = true;
   serverOptions.endpoint.path = "/mcp";
   serverOptions.endpoint.port = 0;
-  serverOptions.connectionIoTimeout = std::chrono::milliseconds {200};
+  serverOptions.connectionIoTimeout = std::chrono::milliseconds {600};
   serverOptions.limits.maxSseStreamDuration = std::chrono::seconds {30};
 
   const auto channel = std::make_shared<mcp_http::SseStreamChannel>();
@@ -2203,8 +2250,8 @@ TEST_CASE("Live SSE stream stays open past connectionIoTimeout while idle even a
     received.append(readBuf.data(), n);
   }
 
-  // Stay idle beyond connectionIoTimeout (200 ms): the stream must stay open.
-  REQUIRE_FALSE(closedByServer->waitFor(std::chrono::milliseconds {350}));
+  // Stay idle beyond connectionIoTimeout (600 ms): the stream must stay open.
+  REQUIRE_FALSE(closedByServer->waitFor(std::chrono::milliseconds {900}));
 
   // Deliver a second event and finish cleanly.
   REQUIRE(channel->write("data: second\n\n"));
@@ -2217,7 +2264,446 @@ TEST_CASE("Live SSE stream stays open past connectionIoTimeout while idle even a
     received.append(readBuf.data(), n);
   }
 
-  REQUIRE(closedByServer->waitFor(std::chrono::seconds {3}));
+  REQUIRE(closedByServer->waitFor(kWaitLimit));
+}
+
+TEST_CASE("SseStreamChannel serializes concurrent writer callbacks, coalesces wakeups, handles re-entry without deadlock, and drops callbacks on close",
+          "[transport][http][live][F1-P-750]")
+{
+  SECTION("two concurrent writers serialize callbacks and coalesce wakeups into one extra run")
+  {
+    const auto channel = std::make_shared<mcp_http::SseStreamChannel>();
+    const ScopeExit clearCallback([channel]() -> void { channel->setAvailabilityCallback({}); });
+    const std::weak_ptr<mcp_http::SseStreamChannel> weakChannel = channel;
+
+    const auto firstEntered = std::make_shared<Signal>();
+    const auto releaseFirst = std::make_shared<Signal>();
+    const auto w2Finished = std::make_shared<Signal>();
+    const auto active = std::make_shared<std::atomic<int>>(0);
+    const auto maxActive = std::make_shared<std::atomic<int>>(0);
+    const auto calls = std::make_shared<std::atomic<int>>(0);
+    const auto collectedMutex = std::make_shared<std::mutex>();
+    const auto collected = std::make_shared<std::string>();
+
+    channel->setAvailabilityCallback(
+      [weakChannel, firstEntered, releaseFirst, active, maxActive, calls, collectedMutex, collected]() -> void
+      {
+        const int nowActive = active->fetch_add(1) + 1;
+        int prevMax = maxActive->load();
+        while (nowActive > prevMax && !maxActive->compare_exchange_weak(prevMax, nowActive))
+        {
+        }
+
+        const int invocation = calls->fetch_add(1) + 1;
+        if (invocation == 1)
+        {
+          if (const std::shared_ptr<mcp_http::SseStreamChannel> locked = weakChannel.lock())
+          {
+            if (const std::optional<std::string> chunk = locked->read(std::chrono::milliseconds {0}); chunk.has_value())
+            {
+              const std::scoped_lock lock(*collectedMutex);
+              *collected += *chunk;
+            }
+          }
+          firstEntered->set();
+          static_cast<void>(releaseFirst->waitFor(kWaitLimit));
+        }
+        else if (const std::shared_ptr<mcp_http::SseStreamChannel> locked = weakChannel.lock())
+        {
+          if (const std::optional<std::string> chunk = locked->read(std::chrono::milliseconds {0}); chunk.has_value())
+          {
+            const std::scoped_lock lock(*collectedMutex);
+            *collected += *chunk;
+          }
+        }
+
+        active->fetch_sub(1);
+      });
+
+    std::thread writer1([channel]() -> void { static_cast<void>(channel->write("data: 1\n\n")); });
+    const ScopeExit joinWriter1(
+      [releaseFirst, &writer1]() -> void
+      {
+        releaseFirst->set();
+        if (writer1.joinable())
+        {
+          writer1.join();
+        }
+      });
+
+    REQUIRE(firstEntered->waitFor(kWaitLimit));
+
+    std::thread writer2(
+      [channel, w2Finished]() -> void
+      {
+        static_cast<void>(channel->write("data: 2\n\n"));
+        static_cast<void>(channel->write("data: 3\n\n"));
+        static_cast<void>(channel->write("data: 4\n\n"));
+        w2Finished->set();
+      });
+    const ScopeExit joinWriter2(
+      [releaseFirst, &writer2]() -> void
+      {
+        releaseFirst->set();
+        if (writer2.joinable())
+        {
+          writer2.join();
+        }
+      });
+
+    // Writer 2 must return promptly (coalescing its wakeups) without entering
+    // the callback concurrently with Writer 1.
+    REQUIRE(w2Finished->waitFor(kWaitLimit));
+    REQUIRE(maxActive->load() == 1);
+
+    releaseFirst->set();
+    writer1.join();
+    writer2.join();
+
+    REQUIRE(maxActive->load() == 1);
+    REQUIRE(calls->load() == 2);
+    const std::scoped_lock lock(*collectedMutex);
+    REQUIRE(*collected == "data: 1\n\ndata: 2\n\ndata: 3\n\ndata: 4\n\n");
+  }
+
+  SECTION("two concurrent writers with re-entrant read, setAvailabilityCallback({}), and close do not deadlock")
+  {
+    const auto channel = std::make_shared<mcp_http::SseStreamChannel>();
+    const std::weak_ptr<mcp_http::SseStreamChannel> weakChannel = channel;
+
+    const auto firstEntered = std::make_shared<Signal>();
+    const auto releaseFirst = std::make_shared<Signal>();
+    const auto w2Finished = std::make_shared<Signal>();
+    const auto active = std::make_shared<std::atomic<int>>(0);
+    const auto maxActive = std::make_shared<std::atomic<int>>(0);
+    const auto calls = std::make_shared<std::atomic<int>>(0);
+    const auto observedMutex = std::make_shared<std::mutex>();
+    const auto observed = std::make_shared<std::string>();
+
+    channel->setAvailabilityCallback(
+      [weakChannel, firstEntered, releaseFirst, active, maxActive, calls, observedMutex, observed]() -> void
+      {
+        const int nowActive = active->fetch_add(1) + 1;
+        int prevMax = maxActive->load();
+        while (nowActive > prevMax && !maxActive->compare_exchange_weak(prevMax, nowActive))
+        {
+        }
+        const int invocation = calls->fetch_add(1) + 1;
+        if (invocation == 1)
+        {
+          firstEntered->set();
+          static_cast<void>(releaseFirst->waitFor(kWaitLimit));
+        }
+
+        if (const std::shared_ptr<mcp_http::SseStreamChannel> locked = weakChannel.lock())
+        {
+          if (const std::optional<std::string> chunk = locked->read(std::chrono::milliseconds {0}); chunk.has_value())
+          {
+            const std::scoped_lock lock(*observedMutex);
+            *observed += *chunk;
+          }
+          locked->setAvailabilityCallback({});
+          locked->close();
+        }
+        active->fetch_sub(1);
+      });
+
+    std::thread writer1([channel]() -> void { static_cast<void>(channel->write("data: one\n\n")); });
+    const ScopeExit joinWriter1(
+      [releaseFirst, &writer1]() -> void
+      {
+        releaseFirst->set();
+        if (writer1.joinable())
+        {
+          writer1.join();
+        }
+      });
+
+    REQUIRE(firstEntered->waitFor(kWaitLimit));
+
+    std::thread writer2(
+      [channel, w2Finished]() -> void
+      {
+        static_cast<void>(channel->write("data: two\n\n"));
+        w2Finished->set();
+      });
+    const ScopeExit joinWriter2(
+      [releaseFirst, &writer2]() -> void
+      {
+        releaseFirst->set();
+        if (writer2.joinable())
+        {
+          writer2.join();
+        }
+      });
+
+    REQUIRE(w2Finished->waitFor(kWaitLimit));
+    releaseFirst->set();
+    writer1.join();
+    writer2.join();
+
+    REQUIRE(maxActive->load() == 1);
+    REQUIRE(calls->load() == 1);
+    REQUIRE(channel->isClosed());
+    const std::scoped_lock lock(*observedMutex);
+    REQUIRE(*observed == "data: one\n\ndata: two\n\n");
+  }
+
+  SECTION("re-entrant setAvailabilityCallback installs replacement that runs after current callback exits")
+  {
+    const auto channel = std::make_shared<mcp_http::SseStreamChannel>();
+    const ScopeExit clearCallback([channel]() -> void { channel->setAvailabilityCallback({}); });
+    const std::weak_ptr<mcp_http::SseStreamChannel> weakChannel = channel;
+
+    const auto firstFinished = std::make_shared<std::atomic<bool>>(false);
+    const auto secondSawFirstFinished = std::make_shared<std::atomic<bool>>(false);
+    const auto secondCalls = std::make_shared<std::atomic<int>>(0);
+    const auto observed = std::make_shared<std::string>();
+
+    channel->setAvailabilityCallback(
+      [weakChannel, firstFinished, secondSawFirstFinished, secondCalls, observed]() -> void
+      {
+        if (const std::shared_ptr<mcp_http::SseStreamChannel> locked = weakChannel.lock())
+        {
+          locked->setAvailabilityCallback(
+            [weakChannel, firstFinished, secondSawFirstFinished, secondCalls, observed]() -> void
+            {
+              secondSawFirstFinished->store(firstFinished->load());
+              secondCalls->fetch_add(1);
+              if (const std::shared_ptr<mcp_http::SseStreamChannel> inner = weakChannel.lock())
+              {
+                if (const std::optional<std::string> chunk = inner->read(std::chrono::milliseconds {0}); chunk.has_value())
+                {
+                  *observed += *chunk;
+                }
+              }
+            });
+        }
+        firstFinished->store(true);
+      });
+
+    REQUIRE(channel->write("data: handoff\n\n"));
+    REQUIRE(firstFinished->load());
+    REQUIRE(secondCalls->load() == 1);
+    REQUIRE(secondSawFirstFinished->load());
+    REQUIRE(*observed == "data: handoff\n\n");
+  }
+
+  SECTION("closing, overflowing, or finishing a channel drops its stored callback and breaks self-reference cycles")
+  {
+    // Re-entrant close() from write() callback.
+    std::weak_ptr<mcp_http::SseStreamChannel> weakClosed;
+    {
+      const auto channel = std::make_shared<mcp_http::SseStreamChannel>();
+      weakClosed = channel;
+      channel->setAvailabilityCallback([channel]() -> void { channel->close(); });
+      REQUIRE(channel->write("data: close\n\n"));
+      REQUIRE(channel->isClosed());
+    }
+    REQUIRE(weakClosed.expired());
+
+    // Overflow write() closes channel and drops callback.
+    std::weak_ptr<mcp_http::SseStreamChannel> weakOverflow;
+    std::atomic<int> overflowCalls {0};
+    {
+      const auto channel = std::make_shared<mcp_http::SseStreamChannel>(8U, 4U);
+      weakOverflow = channel;
+      channel->setAvailabilityCallback([channel, &overflowCalls]() -> void { overflowCalls.fetch_add(1); });
+      REQUIRE_FALSE(channel->write("0123456789"));
+      REQUIRE(channel->isClosed());
+    }
+    REQUIRE(overflowCalls.load() == 1);
+    REQUIRE(weakOverflow.expired());
+
+    // finish() delivers wakeup and drops callback even if close() is not called.
+    std::weak_ptr<mcp_http::SseStreamChannel> weakFinished;
+    std::atomic<int> finishCalls {0};
+    {
+      const auto channel = std::make_shared<mcp_http::SseStreamChannel>();
+      weakFinished = channel;
+      channel->setAvailabilityCallback([channel, &finishCalls]() -> void { finishCalls.fetch_add(1); });
+      channel->finish();
+      REQUIRE(channel->isClosed());
+    }
+    REQUIRE(finishCalls.load() == 1);
+    REQUIRE(weakFinished.expired());
+
+    // Concurrent close() while another thread is inside the callback coalesces
+    // one final run and drops the callback afterwards.
+    std::weak_ptr<int> weakSentinel;
+    const auto entered = std::make_shared<Signal>();
+    const auto release = std::make_shared<Signal>();
+    const auto concurrentCloseCalls = std::make_shared<std::atomic<int>>(0);
+    {
+      const auto channel = std::make_shared<mcp_http::SseStreamChannel>();
+      auto sentinel = std::make_shared<int>(42);
+      weakSentinel = sentinel;
+      channel->setAvailabilityCallback(
+        [sentinel = std::move(sentinel), entered, release, concurrentCloseCalls]() -> void
+        {
+          const int callIndex = concurrentCloseCalls->fetch_add(1) + 1;
+          if (callIndex == 1)
+          {
+            entered->set();
+            static_cast<void>(release->waitFor(kWaitLimit));
+          }
+        });
+
+      std::thread writer([channel]() -> void { static_cast<void>(channel->write("data: live\n\n")); });
+      const ScopeExit joinWriter(
+        [release, &writer]() -> void
+        {
+          release->set();
+          if (writer.joinable())
+          {
+            writer.join();
+          }
+        });
+      REQUIRE(entered->waitFor(kWaitLimit));
+
+      channel->close();
+      release->set();
+      writer.join();
+      REQUIRE(concurrentCloseCalls->load() == 2);
+      REQUIRE(weakSentinel.expired());
+    }
+  }
+}
+
+TEST_CASE("SseStreamChannel callback replacement never overlaps old and new callbacks, never invokes replaced callback, and closed channel retains no callback",
+          "[transport][http][live][F1-N-751]")
+{
+  SECTION("cross-thread setAvailabilityCallback never overlaps old and new callbacks and never invokes replaced callback afterwards")
+  {
+    const auto channel = std::make_shared<mcp_http::SseStreamChannel>();
+    const ScopeExit clearCallback([channel]() -> void { channel->setAvailabilityCallback({}); });
+
+    const auto oldEntered = std::make_shared<Signal>();
+    const auto releaseOld = std::make_shared<Signal>();
+    const auto oldRunning = std::make_shared<std::atomic<bool>>(false);
+    const auto oldFinished = std::make_shared<std::atomic<bool>>(false);
+    const auto oldCalls = std::make_shared<std::atomic<int>>(0);
+    const auto newCalls = std::make_shared<std::atomic<int>>(0);
+    const auto overlapped = std::make_shared<std::atomic<bool>>(false);
+
+    channel->setAvailabilityCallback(
+      [oldEntered, releaseOld, oldRunning, oldFinished, oldCalls]() -> void
+      {
+        oldRunning->store(true);
+        oldCalls->fetch_add(1);
+        oldEntered->set();
+        static_cast<void>(releaseOld->waitFor(kWaitLimit));
+        oldRunning->store(false);
+        oldFinished->store(true);
+      });
+
+    std::thread writer1([channel]() -> void { static_cast<void>(channel->write("data: first\n\n")); });
+    const ScopeExit joinWriter1(
+      [releaseOld, &writer1]() -> void
+      {
+        releaseOld->set();
+        if (writer1.joinable())
+        {
+          writer1.join();
+        }
+      });
+
+    REQUIRE(oldEntered->waitFor(kWaitLimit));
+
+    const auto replacerStarted = std::make_shared<Signal>();
+    const auto replaced = std::make_shared<Signal>();
+    std::thread replacer(
+      [channel, replacerStarted, replaced, oldRunning, newCalls, overlapped]() -> void
+      {
+        replacerStarted->set();
+        channel->setAvailabilityCallback(
+          [oldRunning, newCalls, overlapped]() -> void
+          {
+            if (oldRunning->load())
+            {
+              overlapped->store(true);
+            }
+            newCalls->fetch_add(1);
+          });
+        replaced->set();
+      });
+    const ScopeExit joinReplacer(
+      [releaseOld, &replacer]() -> void
+      {
+        releaseOld->set();
+        if (replacer.joinable())
+        {
+          replacer.join();
+        }
+      });
+
+    REQUIRE(replacerStarted->waitFor(kWaitLimit));
+
+    // Replacement must wait while the previous callback is still running.
+    REQUIRE_FALSE(replaced->waitFor(std::chrono::milliseconds {100}));
+
+    // A concurrent write during replacement must invoke neither the old nor the
+    // new callback while the old callback is still running.
+    const auto writer2Done = std::make_shared<Signal>();
+    std::thread writer2(
+      [channel, writer2Done]() -> void
+      {
+        static_cast<void>(channel->write("data: mid-replace\n\n"));
+        writer2Done->set();
+      });
+    const ScopeExit joinWriter2(
+      [releaseOld, &writer2]() -> void
+      {
+        releaseOld->set();
+        if (writer2.joinable())
+        {
+          writer2.join();
+        }
+      });
+
+    REQUIRE(writer2Done->waitFor(kWaitLimit));
+    REQUIRE(newCalls->load() == 0);
+    REQUIRE_FALSE(overlapped->load());
+
+    releaseOld->set();
+    REQUIRE(replaced->waitFor(kWaitLimit));
+    writer1.join();
+    writer2.join();
+    replacer.join();
+
+    REQUIRE(oldFinished->load());
+    REQUIRE_FALSE(overlapped->load());
+    REQUIRE(oldCalls->load() >= 1);
+    const int oldCallsAfterReplace = oldCalls->load();
+
+    // Subsequent writes must never invoke the replaced callback.
+    REQUIRE(channel->write("data: post-replace\n\n"));
+    REQUIRE(oldCalls->load() == oldCallsAfterReplace);
+    REQUIRE(newCalls->load() >= 1);
+  }
+
+  SECTION("setting a callback on an already-closed channel retains no callback afterwards")
+  {
+    std::weak_ptr<mcp_http::SseStreamChannel> weakChannel;
+    std::weak_ptr<int> weakSentinel;
+    std::atomic<int> calls {0};
+    {
+      const auto channel = std::make_shared<mcp_http::SseStreamChannel>();
+      weakChannel = channel;
+      channel->close();
+
+      auto sentinel = std::make_shared<int>(99);
+      weakSentinel = sentinel;
+      channel->setAvailabilityCallback([channel, sentinel = std::move(sentinel), &calls]() -> void { calls.fetch_add(1); });
+
+      // The closed channel must already have dropped the callback before
+      // setAvailabilityCallback returned, and further close() must not fire it.
+      REQUIRE(weakSentinel.expired());
+      channel->close();
+      REQUIRE(calls.load() == 1);
+    }
+    REQUIRE(weakChannel.expired());
+  }
 }
 
 // NOLINTEND(llvm-prefer-static-over-anonymous-namespace, readability-function-cognitive-complexity, cppcoreguidelines-avoid-magic-numbers,

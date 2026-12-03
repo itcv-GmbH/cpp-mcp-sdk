@@ -1215,6 +1215,7 @@ public:
       asio::dispatch(strand_,
                      [self = shared_from_this()]() noexcept -> void
                      {
+                       self->cancelled_ = true;
                        self->cancelLiveResponse();
                        beast::error_code ec;
                        self->stream_.socket().cancel(ec);
@@ -1304,7 +1305,7 @@ public:
       return;
     }
 
-    if (drainBeforeClose_)
+    if (drainBeforeClose_ && !cancelled_)
     {
       beast::error_code shutdownEc;
       stream_.socket().shutdown(tcp::socket::shutdown_send, shutdownEc);
@@ -1405,6 +1406,7 @@ private:
   std::optional<beast_http::request_parser<beast_http::string_body>> parser_;
   beast_http::response<beast_http::string_body> response_;
   bool drainBeforeClose_ = false;
+  bool cancelled_ = false;
   std::size_t drainedBytes_ = 0U;
   std::array<char, 4096> drainBuffer_ {};
   HttpServerOptions options_;
@@ -1452,6 +1454,7 @@ public:
       asio::dispatch(strand_,
                      [self = shared_from_this()]() noexcept -> void
                      {
+                       self->cancelled_ = true;
                        self->cancelLiveResponse();
                        // Cancel on the underlying TCP stream: aborts a pending
                        // handshake, read, or write; the corresponding handler
@@ -1557,6 +1560,13 @@ public:
     }
     else if (drainBeforeClose_)
     {
+      if (cancelled_)
+      {
+        beast::error_code shutdownEc;
+        beast::get_lowest_layer(stream_).socket().shutdown(tcp::socket::shutdown_both, shutdownEc);
+        finish();
+        return;
+      }
       beast::get_lowest_layer(stream_).expires_after(errorDrainTimeout(options_.connectionIoTimeout));
       stream_.async_shutdown(asio::bind_executor(strand_, beast::bind_front_handler(&TlsSession::onDrainTlsShutdown, shared_from_this())));
       return;
@@ -1574,8 +1584,16 @@ public:
     finish();
   }
 
-  auto onDrainTlsShutdown(beast::error_code) -> void
+  auto onDrainTlsShutdown(beast::error_code ec) -> void
   {
+    if (cancelled_ || ec == asio::error::operation_aborted || ec == beast::error::timeout)
+    {
+      beast::error_code shutdownEc;
+      beast::get_lowest_layer(stream_).socket().shutdown(tcp::socket::shutdown_both, shutdownEc);
+      finish();
+      return;
+    }
+
     beast::error_code shutdownEc;
     beast::get_lowest_layer(stream_).socket().shutdown(tcp::socket::shutdown_send, shutdownEc);
     beast::get_lowest_layer(stream_).expires_after(errorDrainTimeout(options_.connectionIoTimeout));
@@ -1671,6 +1689,7 @@ private:
   std::optional<beast_http::request_parser<beast_http::string_body>> parser_;
   beast_http::response<beast_http::string_body> response_;
   bool drainBeforeClose_ = false;
+  bool cancelled_ = false;
   std::size_t drainedBytes_ = 0U;
   std::array<char, 4096> drainBuffer_ {};
   HttpServerOptions options_;

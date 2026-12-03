@@ -11,8 +11,6 @@
 #include <string>
 #include <string_view>
 #include <thread>
-#include <utility>
-#include <vector>
 
 #include <mcp/export.hpp>
 #include <mcp/transport/http/sse_stream_source.hpp>
@@ -25,13 +23,16 @@ namespace mcp::transport::http
 /// live tail of open request-scoped streams, and usable by custom request
 /// executors that bridge a stream in process.
 ///
-/// Availability callbacks run outside the channel lock, so a callback may
-/// safely re-enter the channel (for example, close(), read(), or
-/// setAvailabilityCallback()). Setting a callback while bytes are pending or
+/// Availability callbacks run outside the channel lock, serialized to at most
+/// one invocation at a time (concurrent wake-ups coalesce into one more run),
+/// so a callback may safely re-enter the channel (for example, close(), read(),
+/// or setAvailabilityCallback()). Setting a callback while bytes are pending or
 /// after the stream ended invokes it once immediately, so a consumer that
 /// installs its callback after an empty read cannot miss a wakeup. Clearing or
 /// replacing the callback waits for any in-flight invocation of the previous
-/// callback on other threads to complete before returning.
+/// callback on other threads to complete before returning; the replaced
+/// callback is never invoked afterwards. Once the channel is closed or finished
+/// and its final wakeup has been delivered, it drops its stored callback.
 ///
 /// A channel built with limits never holds more than @p maxBufferedBytes
 /// unread bytes or @p maxBufferedWrites unread writes: a write that would
@@ -71,10 +72,9 @@ public:
 private:
   using PendingCallback = std::function<void()>;
 
-  auto takeCallbackLocked() -> PendingCallback;
-  auto closeLocked() -> PendingCallback;
-  auto invokeCallback(PendingCallback callback) -> void;
-  auto finishActiveCallbackLocked(std::thread::id threadId) noexcept -> void;
+  auto scheduleCallbackLocked() -> PendingCallback;
+  auto closeLocked(PendingCallback &dropped) -> PendingCallback;
+  auto runCallbackLoop(PendingCallback current) -> void;
 
   mutable std::mutex mutex_;
   std::condition_variable available_;
@@ -87,7 +87,9 @@ private:
   bool closed_ = false;
   std::function<void()> callback_;
   std::uint64_t callbackGeneration_ = 0;
-  std::vector<std::pair<std::thread::id, std::uint64_t>> activeCallbacks_;
+  std::optional<std::thread::id> activeRunner_;
+  std::uint64_t activeGeneration_ = 0;
+  bool notifyPending_ = false;
 };
 
 }  // namespace mcp::transport::http
