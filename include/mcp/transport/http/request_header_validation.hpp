@@ -98,10 +98,20 @@ inline auto mcpNameBodyField(std::string_view method) noexcept -> std::optional<
 
 inline auto validateProtocolVersionHeader(const HeaderList &headers, const jsonrpc::Message &message) -> std::optional<std::string>
 {
-  const std::optional<std::string> headerProtocolVersion = getHeader(headers, kHeaderMcpProtocolVersion);
-  if (!headerProtocolVersion.has_value())
+  const std::vector<std::string_view> headerProtocolVersions = getHeaders(headers, kHeaderMcpProtocolVersion);
+  if (headerProtocolVersions.empty())
   {
     return std::nullopt;
+  }
+  if (headerProtocolVersions.size() > 1U)
+  {
+    return "Header mismatch: duplicate MCP-Protocol-Version header";
+  }
+
+  const std::string_view trimmedVersion = trimAsciiWhitespace(headerProtocolVersions.front());
+  if (!isValidProtocolVersion(trimmedVersion))
+  {
+    return "Header mismatch: invalid MCP-Protocol-Version header value '" + std::string(headerProtocolVersions.front()) + "'";
   }
 
   const std::optional<const jsonrpc::JsonValue *> params = requestParamsOf(message);
@@ -112,29 +122,38 @@ inline auto validateProtocolVersionHeader(const HeaderList &headers, const jsonr
   }
 
   const std::string bodyVersion = (**params)["_meta"][mcp::sdk::kMetaProtocolVersionKey].as<std::string>();
-  if (bodyVersion == trimAsciiWhitespace(*headerProtocolVersion))
+  if (bodyVersion == trimmedVersion)
   {
     return std::nullopt;
   }
-  return "Header mismatch: MCP-Protocol-Version header value '" + *headerProtocolVersion + "' does not match body _meta value '" + bodyVersion + "'";
+  return "Header mismatch: MCP-Protocol-Version header value '" + std::string(headerProtocolVersions.front()) + "' does not match body _meta value '" + bodyVersion + "'";
 }
 
 inline auto validateMethodHeader(const HeaderList &headers, std::string_view method) -> std::optional<std::string>
 {
-  const std::optional<std::string> methodHeader = getHeader(headers, kHeaderMcpMethod);
-  if (!methodHeader.has_value())
+  const std::vector<std::string_view> methodHeaders = getHeaders(headers, kHeaderMcpMethod);
+  if (methodHeaders.empty())
   {
     return "Header mismatch: missing required Mcp-Method header";
   }
-  if (!isValidMcpHeaderValue(*methodHeader))
+  if (methodHeaders.size() > 1U)
+  {
+    return "Header mismatch: duplicate Mcp-Method header";
+  }
+  const std::string_view methodHeader = methodHeaders.front();
+  if (!isValidMcpHeaderValue(methodHeader))
   {
     return "Header mismatch: Mcp-Method header value contains invalid characters";
   }
-  if (*methodHeader == method)
+  if (methodHeader.find(',') != std::string_view::npos)
+  {
+    return "Header mismatch: Mcp-Method header must not contain multiple comma-separated values";
+  }
+  if (methodHeader == method)
   {
     return std::nullopt;
   }
-  return "Header mismatch: Mcp-Method header value '" + *methodHeader + "' does not match body method '" + std::string(method) + "'";
+  return "Header mismatch: Mcp-Method header value '" + std::string(methodHeader) + "' does not match body method '" + std::string(method) + "'";
 }
 
 inline auto requestNameValue(const jsonrpc::Message &message, std::string_view nameField) -> std::string
@@ -159,17 +178,22 @@ inline auto requestNameValue(const jsonrpc::Message &message, std::string_view n
 ///         to answer with HTTP 400 and -32020 (HeaderMismatch).
 inline auto validateMcpNameHeader(const HeaderList &headers, std::string_view method, std::string_view bodyValue) -> std::optional<std::string>
 {
-  const std::optional<std::string> nameHeader = getHeader(headers, kHeaderMcpName);
-  if (!nameHeader.has_value())
+  const std::vector<std::string_view> nameHeaders = getHeaders(headers, kHeaderMcpName);
+  if (nameHeaders.empty())
   {
     return "Header mismatch: missing required Mcp-Name header for method '" + std::string(method) + "'";
   }
-  if (!isValidMcpHeaderValue(*nameHeader))
+  if (nameHeaders.size() > 1U)
+  {
+    return "Header mismatch: duplicate Mcp-Name header";
+  }
+  const std::string_view nameHeader = nameHeaders.front();
+  if (!isValidMcpHeaderValue(nameHeader))
   {
     return "Header mismatch: Mcp-Name header value contains invalid characters";
   }
 
-  const std::optional<std::string> decodedName = decodeMcpHeaderValue(*nameHeader);
+  const std::optional<std::string> decodedName = decodeMcpHeaderValue(nameHeader);
   if (!decodedName.has_value())
   {
     return "Header mismatch: Mcp-Name header value contains a malformed Base64 sentinel";
@@ -187,6 +211,11 @@ namespace detail
 
 inline auto validateNameHeader(const HeaderList &headers, const jsonrpc::Message &message, std::string_view method) -> std::optional<std::string>
 {
+  if (countHeaders(headers, kHeaderMcpName) > 1U)
+  {
+    return "Header mismatch: duplicate Mcp-Name header";
+  }
+
   const std::optional<std::string_view> nameField = mcpNameBodyField(method);
   if (!nameField.has_value())
   {
@@ -198,6 +227,7 @@ inline auto validateNameHeader(const HeaderList &headers, const jsonrpc::Message
 
 inline auto validateParamHeaderSyntax(const HeaderList &headers) -> std::optional<std::string>
 {
+  std::vector<std::string> seenLowerSuffixes;
   for (const Header &header : headers)
   {
     const std::optional<std::string_view> suffix = extractMcpParamHeaderSuffix(header.name);
@@ -213,6 +243,12 @@ inline auto validateParamHeaderSyntax(const HeaderList &headers) -> std::optiona
     {
       return "Header mismatch: Mcp-Param-" + std::string(*suffix) + " header value contains invalid characters";
     }
+    const std::string lowerSuffix = toLowerAscii(*suffix);
+    if (std::find(seenLowerSuffixes.begin(), seenLowerSuffixes.end(), lowerSuffix) != seenLowerSuffixes.end())
+    {
+      return "Header mismatch: duplicate Mcp-Param-" + std::string(*suffix) + " header";
+    }
+    seenLowerSuffixes.push_back(lowerSuffix);
   }
   return std::nullopt;
 }
@@ -407,20 +443,27 @@ inline auto expectedParamHeaders(const std::vector<XMcpHeaderAnnotation> &annota
 
 inline auto appendExpectedParamViolation(const HeaderList &headers, const std::tuple<std::string, std::string, bool> &entry, std::vector<std::string> &violations) -> void
 {
-  const auto matching = std::find_if(headers.begin(),
-                                     headers.end(),
-                                     [&entry](const Header &header) -> bool
-                                     {
-                                       const std::optional<std::string_view> suffix = extractMcpParamHeaderSuffix(header.name);
-                                       return suffix.has_value() && toLowerAscii(*suffix) == std::get<0>(entry);
-                                     });
-  if (matching == headers.end())
+  std::vector<std::string_view> matches;
+  for (const Header &header : headers)
+  {
+    const std::optional<std::string_view> suffix = extractMcpParamHeaderSuffix(header.name);
+    if (suffix.has_value() && toLowerAscii(*suffix) == std::get<0>(entry))
+    {
+      matches.push_back(header.value);
+    }
+  }
+  if (matches.empty())
   {
     violations.push_back("Header mismatch: missing required Mcp-Param-" + std::get<0>(entry) + " header for parameter value present in the request body");
     return;
   }
+  if (matches.size() > 1U)
+  {
+    violations.push_back("Header mismatch: duplicate Mcp-Param-" + std::get<0>(entry) + " header");
+    return;
+  }
 
-  const std::optional<std::string> actualValue = decodeMcpHeaderValue(matching->value);
+  const std::optional<std::string> actualValue = decodeMcpHeaderValue(matches.front());
   if (!actualValue.has_value())
   {
     violations.push_back("Header mismatch: Mcp-Param-" + std::get<0>(entry) + " header value is not decodable");

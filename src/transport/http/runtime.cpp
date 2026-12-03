@@ -376,9 +376,9 @@ auto toHeaderList(const HeaderFields &fields) -> http::HeaderList
   return headers;
 }
 
-auto toBeastResponse(const beast_http::request<beast_http::string_body> &request, const http::ServerResponse &response) -> beast_http::response<beast_http::string_body>
+auto toBeastResponse(unsigned httpVersion, http::ServerResponse response) -> beast_http::response<beast_http::string_body>
 {
-  beast_http::response<beast_http::string_body> outbound {static_cast<beast_http::status>(response.statusCode), request.version()};
+  beast_http::response<beast_http::string_body> outbound {static_cast<beast_http::status>(response.statusCode), httpVersion != 0U ? httpVersion : 11U};
   outbound.keep_alive(false);
 
   for (const http::Header &header : response.headers)
@@ -386,7 +386,7 @@ auto toBeastResponse(const beast_http::request<beast_http::string_body> &request
     outbound.set(header.name, header.value);
   }
 
-  outbound.body() = response.body;
+  outbound.body() = std::move(response.body);
   outbound.prepare_payload();
   return outbound;
 }
@@ -796,6 +796,36 @@ auto applyConnectionTimeout(TlsServerStream &stream, std::chrono::milliseconds t
 // Async session classes
 // ---------------------------------------------------------------------------
 
+/// Maximum serialized HTTP request header size (start line + header fields).
+/// Kept independent of RuntimeLimits::maxMessageSizeBytes so raising the body
+/// limit (e.g. 24 MiB for Skills) does not uncap header buffering and lowering
+/// the body limit (e.g. 32 bytes) still admits valid HTTP headers.
+constexpr std::uint32_t kMaxHttpRequestHeaderBytes = 64U * 1024U;
+/// Bounded discard cap when tearing down a rejected oversized request cleanly
+/// (RFC 9112 section 9.6) so clients can read the 413/431 response without a
+/// TCP reset while preventing unbounded reads from a hostile peer.
+constexpr std::size_t kMaxErrorDrainBytes = 2U * 1024U * 1024U;
+constexpr std::chrono::milliseconds kMaxErrorDrainTimeout {500};
+
+auto makeLimitErrorResponse(unsigned httpVersion, beast_http::status status, std::string_view message) -> beast_http::response<beast_http::string_body>
+{
+  beast_http::response<beast_http::string_body> response {status, httpVersion != 0U ? httpVersion : 11U};
+  response.keep_alive(false);
+  response.set(beast_http::field::content_type, "text/plain");
+  response.body() = std::string(message);
+  response.prepare_payload();
+  return response;
+}
+
+auto errorDrainTimeout(std::chrono::milliseconds connectionIoTimeout) -> std::chrono::milliseconds
+{
+  if (connectionIoTimeout.count() > 0 && connectionIoTimeout < kMaxErrorDrainTimeout)
+  {
+    return connectionIoTimeout;
+  }
+  return kMaxErrorDrainTimeout;
+}
+
 /// Writes an open SSE response whose later events arrive through
 /// SseStreamResponse::live: `Transfer-Encoding: chunked`, status, headers and
 /// the initial body at once, then one chunk per batch of bytes the source
@@ -828,12 +858,13 @@ protected:
     return response.sse.has_value() && response.sse->live != nullptr && !response.sse->terminateStream;
   }
 
-  auto startLiveResponse(unsigned httpVersion, const http::ServerResponse &response) -> void
+  auto startLiveResponse(unsigned httpVersion, http::ServerResponse response) -> void
   {
     Derived &session = derived();
-    liveSource_ = response.sse->live;
-    livePendingChunk_ = response.body;
+    liveSource_ = std::move(response.sse->live);
+    livePendingChunk_ = std::move(response.body);
     liveIdleTimer_.emplace(session.strand_);
+    liveWriteTimer_.emplace(session.strand_);
     liveDeadline_ = liveDeadlineAfter(session.options_.limits.maxSseStreamDuration);
     if (liveCancelled_)
     {
@@ -841,7 +872,7 @@ protected:
       return;
     }
 
-    liveHeader_ = beast_http::response<beast_http::empty_body> {static_cast<beast_http::status>(response.statusCode), httpVersion};
+    liveHeader_ = beast_http::response<beast_http::empty_body> {static_cast<beast_http::status>(response.statusCode), httpVersion != 0U ? httpVersion : 11U};
     liveHeader_.keep_alive(false);
     for (const http::Header &header : response.headers)
     {
@@ -854,17 +885,23 @@ protected:
     liveSource_->setAvailabilityCallback(
       [weakSession]() -> void
       {
-        // Runs under the source's lock: only post onto the strand.
+        // Post onto the strand so live writes stay serialized on the session strand.
         if (const std::shared_ptr<Derived> self = weakSession.lock())
         {
           asio::post(self->strand_, [self]() -> void { self->onLiveDataAvailable(); });
         }
       });
 
+    // Disable tcp_stream's built-in deadlines once before starting live I/O:
+    // watchForDisconnect() carries no deadline and live writes are bounded by
+    // the dedicated liveWriteTimer_, so peer bytes arriving mid-write can never
+    // clear an active write deadline and write timeouts can never leak onto the
+    // idle watch read.
+    beast::get_lowest_layer(session.stream_).expires_never();
     watchForDisconnect();
 
-    applyConnectionTimeout(session.stream_, session.options_.connectionIoTimeout);
     liveWriting_ = true;
+    armLiveWriteTimeout();
     beast_http::async_write_header(
       session.stream_,
       *liveHeaderSerializer_,
@@ -875,6 +912,7 @@ protected:
   auto cancelLiveResponse() noexcept -> void
   {
     liveCancelled_ = true;
+    cancelLiveWriteTimeout();
     if (liveIdleTimer_.has_value())
     {
       try
@@ -894,14 +932,11 @@ private:
   auto watchForDisconnect() -> void
   {
     Derived &session = derived();
-    // The watch read carries no deadline; each write sets its own.
-    beast::get_lowest_layer(session.stream_).expires_never();
     liveWatching_ = true;
     session.stream_.async_read_some(
       asio::buffer(liveWatchBuffer_),
       asio::bind_executor(session.strand_, [self = session.shared_from_this()](beast::error_code ec, std::size_t) -> void { self->onWatchRead(ec); }));
   }
-
   auto onWatchRead(beast::error_code ec) -> void
   {
     liveWatching_ = false;
@@ -925,12 +960,12 @@ private:
   auto onLiveWritten(beast::error_code ec) -> void
   {
     liveWriting_ = false;
+    cancelLiveWriteTimeout();
     if (liveEnded_)
     {
       completeLiveResponse();
       return;
     }
-
     if (ec || liveLastChunkWritten_)
     {
       endLiveResponse();
@@ -978,8 +1013,8 @@ private:
 
     Derived &session = derived();
     liveChunk_ = std::exchange(livePendingChunk_, std::string());
-    applyConnectionTimeout(session.stream_, session.options_.connectionIoTimeout);
     liveWriting_ = true;
+    armLiveWriteTimeout();
     asio::async_write(session.stream_,
                       beast_http::make_chunk(asio::buffer(liveChunk_)),
                       asio::bind_executor(session.strand_, [self = session.shared_from_this()](beast::error_code ec, std::size_t) -> void { self->onLiveWritten(ec); }));
@@ -989,8 +1024,8 @@ private:
   {
     Derived &session = derived();
     liveLastChunkWritten_ = true;
-    applyConnectionTimeout(session.stream_, session.options_.connectionIoTimeout);
     liveWriting_ = true;
+    armLiveWriteTimeout();
     asio::async_write(session.stream_,
                       beast_http::make_chunk_last(),
                       asio::bind_executor(session.strand_, [self = session.shared_from_this()](beast::error_code ec, std::size_t) -> void { self->onLiveWritten(ec); }));
@@ -999,12 +1034,10 @@ private:
   auto waitForLiveData() -> void
   {
     Derived &session = derived();
-    beast::get_lowest_layer(session.stream_).expires_never();
     liveWaiting_ = true;
     liveIdleTimer_->expires_at(liveDeadline_);
     liveIdleTimer_->async_wait(asio::bind_executor(session.strand_, [self = session.shared_from_this()](beast::error_code) -> void { self->onLiveWake(); }));
   }
-
   auto onLiveWake() -> void
   {
     liveWaiting_ = false;
@@ -1037,6 +1070,7 @@ private:
     liveEnded_ = true;
     liveSource_->setAvailabilityCallback({});
     liveSource_->close();
+    cancelLiveWriteTimeout();
     if (liveIdleTimer_.has_value())
     {
       liveIdleTimer_->cancel();
@@ -1049,11 +1083,67 @@ private:
     completeLiveResponse();
   }
 
+  auto armLiveWriteTimeout() -> void
+  {
+    Derived &session = derived();
+    if (!liveWriteTimer_.has_value())
+    {
+      return;
+    }
+
+    const asio::steady_timer::time_point deadline = liveDeadlineAfter(session.options_.connectionIoTimeout);
+    if (deadline == asio::steady_timer::time_point::max())
+    {
+      return;
+    }
+
+    const std::uint64_t generation = ++liveWriteGeneration_;
+    ++liveWriteTimersPending_;
+    liveWriteTimer_->expires_at(deadline);
+    liveWriteTimer_->async_wait(
+      asio::bind_executor(session.strand_, [self = session.shared_from_this(), generation](beast::error_code ec) -> void { self->onLiveWriteTimeout(ec, generation); }));
+  }
+
+  auto cancelLiveWriteTimeout() noexcept -> void
+  {
+    ++liveWriteGeneration_;
+    if (liveWriteTimer_.has_value())
+    {
+      try
+      {
+        liveWriteTimer_->cancel();
+      }
+      catch (...)
+      {
+        // Socket cancellation in endLiveResponse/cancel also aborts the write.
+      }
+    }
+  }
+
+  auto onLiveWriteTimeout(beast::error_code ec, std::uint64_t generation) -> void
+  {
+    if (liveWriteTimersPending_ > 0U)
+    {
+      --liveWriteTimersPending_;
+    }
+    if (liveEnded_)
+    {
+      completeLiveResponse();
+      return;
+    }
+    if (ec || !liveWriting_ || generation != liveWriteGeneration_)
+    {
+      return;
+    }
+
+    endLiveResponse();
+  }
+
   /// Finishes the session after the stream ended and its last pending
   /// operation completed.
   auto completeLiveResponse() -> void
   {
-    if (!liveEnded_ || liveCompleted_ || liveWriting_ || liveWatching_ || liveWaiting_)
+    if (!liveEnded_ || liveCompleted_ || liveWriting_ || liveWatching_ || liveWaiting_ || liveWriteTimersPending_ > 0U)
     {
       return;
     }
@@ -1061,7 +1151,6 @@ private:
     liveCompleted_ = true;
     derived().finish();
   }
-
   /// Deadline of a live response opened now; time_point::max() without a
   /// positive limit or when the limit does not fit the clock.
   static auto liveDeadlineAfter(std::chrono::milliseconds limit) -> asio::steady_timer::time_point
@@ -1077,7 +1166,10 @@ private:
 
   std::shared_ptr<http::SseStreamSource> liveSource_;
   std::optional<asio::steady_timer> liveIdleTimer_;
+  std::optional<asio::steady_timer> liveWriteTimer_;
   asio::steady_timer::time_point liveDeadline_ = asio::steady_timer::time_point::max();
+  std::uint64_t liveWriteGeneration_ = 0U;
+  std::size_t liveWriteTimersPending_ = 0U;
   beast_http::response<beast_http::empty_body> liveHeader_;
   std::optional<beast_http::response_serializer<beast_http::empty_body>> liveHeaderSerializer_;
   std::string livePendingChunk_;
@@ -1147,26 +1239,51 @@ public:
 
   auto doRead() -> void
   {
+    parser_.emplace();
+    parser_->header_limit(kMaxHttpRequestHeaderBytes);
+    parser_->body_limit(static_cast<std::uint64_t>(options_.limits.maxMessageSizeBytes));
     applyConnectionTimeout(stream_, options_.connectionIoTimeout);
-    beast_http::async_read(stream_, buffer_, request_, asio::bind_executor(strand_, beast::bind_front_handler(&PlainSession::onRead, shared_from_this())));
+    beast_http::async_read(stream_, buffer_, *parser_, asio::bind_executor(strand_, beast::bind_front_handler(&PlainSession::onRead, shared_from_this())));
   }
 
   auto onRead(beast::error_code ec, std::size_t) -> void
   {
+    if (ec == beast_http::error::body_limit)
+    {
+      const unsigned httpVersion = parser_.has_value() ? parser_->get().version() : 11U;
+      buffer_.clear();
+      drainBeforeClose_ = true;
+      response_ = makeLimitErrorResponse(httpVersion, beast_http::status::payload_too_large, "Request body exceeds configured max message size.");
+      doWrite();
+      return;
+    }
+
+    if (ec == beast_http::error::header_limit)
+    {
+      const unsigned httpVersion = parser_.has_value() ? parser_->get().version() : 11U;
+      buffer_.clear();
+      drainBeforeClose_ = true;
+      response_ = makeLimitErrorResponse(httpVersion, beast_http::status::request_header_fields_too_large, "Request headers exceed maximum allowed size.");
+      doWrite();
+      return;
+    }
+
     if (ec)
     {
       finish();
       return;
     }
 
-    const http::ServerResponse serverResponse = dispatchRequest(request_);
+    beast_http::request<beast_http::string_body> request = parser_->release();
+    const unsigned httpVersion = request.version();
+    http::ServerResponse serverResponse = dispatchRequest(std::move(request));
     if (isLiveResponse(serverResponse))
     {
-      startLiveResponse(request_.version(), serverResponse);
+      startLiveResponse(httpVersion, std::move(serverResponse));
       return;
     }
 
-    response_ = toBeastResponse(request_, serverResponse);
+    response_ = toBeastResponse(httpVersion, std::move(serverResponse));
     doWrite();
   }
 
@@ -1181,12 +1298,44 @@ public:
     if (ec)
     {
       reportError(options_.errorReporter, "HttpServerRuntime", std::string("PlainSession write error: ") + ec.message());
+      beast::error_code shutdownEc;
+      stream_.socket().shutdown(tcp::socket::shutdown_both, shutdownEc);
+      finish();
+      return;
     }
+
+    if (drainBeforeClose_)
+    {
+      beast::error_code shutdownEc;
+      stream_.socket().shutdown(tcp::socket::shutdown_send, shutdownEc);
+      stream_.expires_after(errorDrainTimeout(options_.connectionIoTimeout));
+      doDrainRead();
+      return;
+    }
+
     beast::error_code shutdownEc;
     stream_.socket().shutdown(tcp::socket::shutdown_both, shutdownEc);
     finish();
   }
 
+  auto doDrainRead() -> void
+  {
+    stream_.async_read_some(asio::buffer(drainBuffer_), asio::bind_executor(strand_, beast::bind_front_handler(&PlainSession::onDrainRead, shared_from_this())));
+  }
+
+  auto onDrainRead(beast::error_code ec, std::size_t bytesTransferred) -> void
+  {
+    drainedBytes_ += bytesTransferred;
+    if (ec || bytesTransferred == 0U || drainedBytes_ >= kMaxErrorDrainBytes)
+    {
+      beast::error_code shutdownEc;
+      stream_.socket().shutdown(tcp::socket::shutdown_receive, shutdownEc);
+      finish();
+      return;
+    }
+
+    doDrainRead();
+  }
   auto finish() noexcept -> void
   {
     // Unregister first: the registry keeps this control block alive until
@@ -1202,7 +1351,7 @@ public:
   }
 
 private:
-  auto dispatchRequest(const beast_http::request<beast_http::string_body> &request) -> http::ServerResponse
+  auto dispatchRequest(beast_http::request<beast_http::string_body> request) -> http::ServerResponse
   {
     const std::optional<http::ServerRequestMethod> method = toServerRequestMethod(request.method());
     if (!method.has_value())
@@ -1216,8 +1365,7 @@ private:
     translated.method = *method;
     translated.path = std::string(request.target());
     translated.headers = toHeaderList(request.base());
-    translated.body = request.body();
-
+    translated.body = std::move(request.body());
     if (!requestHandler_)
     {
       http::ServerResponse unavailable;
@@ -1254,8 +1402,11 @@ private:
   beast::tcp_stream stream_;
   asio::strand<asio::any_io_executor> strand_;
   beast::flat_buffer buffer_;
-  beast_http::request<beast_http::string_body> request_;
+  std::optional<beast_http::request_parser<beast_http::string_body>> parser_;
   beast_http::response<beast_http::string_body> response_;
+  bool drainBeforeClose_ = false;
+  std::size_t drainedBytes_ = 0U;
+  std::array<char, 4096> drainBuffer_ {};
   HttpServerOptions options_;
   SessionRegistry &registry_;
   std::optional<SessionRegistry::Position> position_;
@@ -1344,26 +1495,51 @@ public:
 
   auto doRead() -> void
   {
+    parser_.emplace();
+    parser_->header_limit(kMaxHttpRequestHeaderBytes);
+    parser_->body_limit(static_cast<std::uint64_t>(options_.limits.maxMessageSizeBytes));
     applyConnectionTimeout(stream_, options_.connectionIoTimeout);
-    beast_http::async_read(stream_, buffer_, request_, asio::bind_executor(strand_, beast::bind_front_handler(&TlsSession::onRead, shared_from_this())));
+    beast_http::async_read(stream_, buffer_, *parser_, asio::bind_executor(strand_, beast::bind_front_handler(&TlsSession::onRead, shared_from_this())));
   }
 
   auto onRead(beast::error_code ec, std::size_t) -> void
   {
+    if (ec == beast_http::error::body_limit)
+    {
+      const unsigned httpVersion = parser_.has_value() ? parser_->get().version() : 11U;
+      buffer_.clear();
+      drainBeforeClose_ = true;
+      response_ = makeLimitErrorResponse(httpVersion, beast_http::status::payload_too_large, "Request body exceeds configured max message size.");
+      doWrite();
+      return;
+    }
+
+    if (ec == beast_http::error::header_limit)
+    {
+      const unsigned httpVersion = parser_.has_value() ? parser_->get().version() : 11U;
+      buffer_.clear();
+      drainBeforeClose_ = true;
+      response_ = makeLimitErrorResponse(httpVersion, beast_http::status::request_header_fields_too_large, "Request headers exceed maximum allowed size.");
+      doWrite();
+      return;
+    }
+
     if (ec)
     {
       finish();
       return;
     }
 
-    const http::ServerResponse serverResponse = dispatchRequest(request_);
+    beast_http::request<beast_http::string_body> request = parser_->release();
+    const unsigned httpVersion = request.version();
+    http::ServerResponse serverResponse = dispatchRequest(std::move(request));
     if (isLiveResponse(serverResponse))
     {
-      startLiveResponse(request_.version(), serverResponse);
+      startLiveResponse(httpVersion, std::move(serverResponse));
       return;
     }
 
-    response_ = toBeastResponse(request_, serverResponse);
+    response_ = toBeastResponse(httpVersion, std::move(serverResponse));
     doWrite();
   }
 
@@ -1379,6 +1555,13 @@ public:
     {
       reportError(options_.errorReporter, "HttpServerRuntime", std::string("TlsSession write error: ") + ec.message());
     }
+    else if (drainBeforeClose_)
+    {
+      beast::get_lowest_layer(stream_).expires_after(errorDrainTimeout(options_.connectionIoTimeout));
+      stream_.async_shutdown(asio::bind_executor(strand_, beast::bind_front_handler(&TlsSession::onDrainTlsShutdown, shared_from_this())));
+      return;
+    }
+
     {
       beast::error_code shutdownEc;
       stream_.shutdown(shutdownEc);
@@ -1391,6 +1574,33 @@ public:
     finish();
   }
 
+  auto onDrainTlsShutdown(beast::error_code) -> void
+  {
+    beast::error_code shutdownEc;
+    beast::get_lowest_layer(stream_).socket().shutdown(tcp::socket::shutdown_send, shutdownEc);
+    beast::get_lowest_layer(stream_).expires_after(errorDrainTimeout(options_.connectionIoTimeout));
+    doDrainRead();
+  }
+
+  auto doDrainRead() -> void
+  {
+    beast::get_lowest_layer(stream_).async_read_some(asio::buffer(drainBuffer_),
+                                                     asio::bind_executor(strand_, beast::bind_front_handler(&TlsSession::onDrainRead, shared_from_this())));
+  }
+
+  auto onDrainRead(beast::error_code ec, std::size_t bytesTransferred) -> void
+  {
+    drainedBytes_ += bytesTransferred;
+    if (ec || bytesTransferred == 0U || drainedBytes_ >= kMaxErrorDrainBytes)
+    {
+      beast::error_code shutdownEc;
+      beast::get_lowest_layer(stream_).socket().shutdown(tcp::socket::shutdown_receive, shutdownEc);
+      finish();
+      return;
+    }
+
+    doDrainRead();
+  }
   auto finish() noexcept -> void
   {
     // Unregister first: the registry keeps this control block alive until
@@ -1406,7 +1616,7 @@ public:
   }
 
 private:
-  auto dispatchRequest(const beast_http::request<beast_http::string_body> &request) -> http::ServerResponse
+  auto dispatchRequest(beast_http::request<beast_http::string_body> request) -> http::ServerResponse
   {
     const std::optional<http::ServerRequestMethod> method = toServerRequestMethod(request.method());
     if (!method.has_value())
@@ -1420,8 +1630,7 @@ private:
     translated.method = *method;
     translated.path = std::string(request.target());
     translated.headers = toHeaderList(request.base());
-    translated.body = request.body();
-
+    translated.body = std::move(request.body());
     if (!requestHandler_)
     {
       http::ServerResponse unavailable;
@@ -1459,8 +1668,11 @@ private:
   asio::strand<asio::any_io_executor> strand_;
   std::shared_ptr<ssl::context> tlsContext_;
   beast::flat_buffer buffer_;
-  beast_http::request<beast_http::string_body> request_;
+  std::optional<beast_http::request_parser<beast_http::string_body>> parser_;
   beast_http::response<beast_http::string_body> response_;
+  bool drainBeforeClose_ = false;
+  std::size_t drainedBytes_ = 0U;
+  std::array<char, 4096> drainBuffer_ {};
   HttpServerOptions options_;
   SessionRegistry &registry_;
   std::optional<SessionRegistry::Position> position_;

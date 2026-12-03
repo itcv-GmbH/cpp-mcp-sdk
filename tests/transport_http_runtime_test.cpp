@@ -1,7 +1,9 @@
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -828,5 +830,308 @@ TEST_CASE("CRD-07: HttpClientRuntime connects via dnsResolver filtered by addres
   REQUIRE(*observedHost == "localhost:" + std::to_string(server.localPort()));
 }
 #endif
+
+TEST_CASE("HttpServerRuntime accepts request bodies above 1 MiB when limits.maxMessageSizeBytes permits them", "[transport][http][runtime][F1-P-430]")
+{
+  constexpr std::size_t kConfiguredLimit = 2U * 1024U * 1024U;
+  constexpr std::size_t kBodySize = 1536U * 1024U;
+  std::string largeBody(kBodySize, 'A');
+  largeBody.front() = '{';
+  largeBody.back() = '}';
+
+  SECTION("plain HTTP")
+  {
+    mcp_http::HttpServerOptions options = makeServerOptions();
+    options.limits.maxMessageSizeBytes = kConfiguredLimit;
+    options.connectionIoTimeout = std::chrono::seconds {10};
+    mcp_transport::http::HttpServerRuntime server(options);
+
+    const auto receivedSize = std::make_shared<std::atomic<std::size_t>>(0U);
+    const auto edgesMatched = std::make_shared<std::atomic<bool>>(false);
+    server.setRequestHandler(
+      [receivedSize, edgesMatched](const mcp_http::ServerRequest &request) -> mcp_http::ServerResponse
+      {
+        receivedSize->store(request.body.size());
+        edgesMatched->store(!request.body.empty() && request.body.front() == '{' && request.body.back() == '}');
+        mcp_http::ServerResponse response;
+        response.statusCode = 200;
+        response.body = "ok";
+        return response;
+      });
+    server.start();
+
+    mcp_http::HttpClientOptions clientOptions = makeClientOptions("http://127.0.0.1:" + std::to_string(server.localPort()) + "/mcp");
+    clientOptions.requestTimeout = std::chrono::seconds {10};
+    const mcp_http::HttpClientRuntime client(clientOptions);
+
+    mcp_http::ServerRequest req;
+    req.method = mcp_http::ServerRequestMethod::kPost;
+    req.path = "/mcp";
+    req.body = largeBody;
+    const mcp_http::ServerResponse response = client.execute(req);
+    server.stop();
+
+    REQUIRE(response.statusCode == 200);
+    REQUIRE(receivedSize->load() == kBodySize);
+    REQUIRE(edgesMatched->load());
+  }
+
+#if MCP_SDK_ENABLE_TLS
+  SECTION("TLS")
+  {
+    constexpr const char *kTlsDir = MCP_TEST_TLS_FIXTURE_DIR;
+    mcp_http::HttpServerOptions options = makeServerOptions();
+    options.limits.maxMessageSizeBytes = kConfiguredLimit;
+    options.connectionIoTimeout = std::chrono::seconds {10};
+    mcp_http::ServerTlsConfiguration tlsConfig;
+    tlsConfig.certificateChainFile = std::string(kTlsDir) + "/tls-localhost-cert.pem";
+    tlsConfig.privateKeyFile = std::string(kTlsDir) + "/tls-localhost-key.pem";
+    options.tls = std::move(tlsConfig);
+
+    mcp_transport::http::HttpServerRuntime server(options);
+    const auto receivedSize = std::make_shared<std::atomic<std::size_t>>(0U);
+    server.setRequestHandler(
+      [receivedSize](const mcp_http::ServerRequest &request) -> mcp_http::ServerResponse
+      {
+        receivedSize->store(request.body.size());
+        mcp_http::ServerResponse response;
+        response.statusCode = 200;
+        response.body = "ok";
+        return response;
+      });
+    server.start();
+
+    mcp_http::HttpClientOptions clientOptions;
+    clientOptions.endpointUrl = "https://localhost:" + std::to_string(server.localPort()) + "/mcp";
+    clientOptions.tls.caCertificateFile = std::string(kTlsDir) + "/tls-ca-cert.pem";
+    clientOptions.requestTimeout = std::chrono::seconds {10};
+    const mcp_http::HttpClientRuntime client(clientOptions);
+
+    mcp_http::ServerRequest req;
+    req.method = mcp_http::ServerRequestMethod::kPost;
+    req.path = "/mcp";
+    req.body = largeBody;
+    const mcp_http::ServerResponse response = client.execute(req);
+    server.stop();
+
+    REQUIRE(response.statusCode == 200);
+    REQUIRE(receivedSize->load() == kBodySize);
+  }
+#endif
+}
+
+TEST_CASE("HttpServerRuntime refuses request bodies exceeding limits.maxMessageSizeBytes with 413 without invoking handler", "[transport][http][runtime][F1-N-431]")
+{
+  constexpr std::size_t kSmallLimit = 1024U;
+  constexpr std::size_t kOversizedBody = 2048U;
+
+  SECTION("Content-Length body above configured limit and below 1 MiB")
+  {
+    mcp_http::HttpServerOptions options = makeServerOptions();
+    options.limits.maxMessageSizeBytes = kSmallLimit;
+    options.connectionIoTimeout = std::chrono::seconds {5};
+    mcp_transport::http::HttpServerRuntime server(options);
+
+    const auto handlerCalls = std::make_shared<std::atomic<std::size_t>>(0U);
+    server.setRequestHandler(
+      [handlerCalls](const mcp_http::ServerRequest &) -> mcp_http::ServerResponse
+      {
+        handlerCalls->fetch_add(1U);
+        mcp_http::ServerResponse response;
+        response.statusCode = 200;
+        response.body = "ok";
+        return response;
+      });
+    server.start();
+
+    asio::io_context ioContext {1};
+    beast::tcp_stream stream {ioContext};
+    stream.expires_after(std::chrono::seconds {5});
+    stream.connect({asio::ip::address_v4::loopback(), server.localPort()});
+
+    beast_http::request<beast_http::string_body> req {beast_http::verb::post, "/mcp", 11};
+    req.set(beast_http::field::host, "127.0.0.1");
+    req.set(beast_http::field::content_type, "application/json");
+    req.body() = std::string(kOversizedBody, 'x');
+    req.prepare_payload();
+    beast_http::write(stream, req);
+
+    beast::flat_buffer buffer;
+    beast_http::response<beast_http::string_body> resp;
+    beast_http::read(stream, buffer, resp);
+    beast::error_code closeEc;
+    stream.socket().shutdown(tcp::socket::shutdown_both, closeEc);
+
+    REQUIRE(resp.result() == beast_http::status::payload_too_large);
+    REQUIRE_FALSE(resp.keep_alive());
+    REQUIRE(handlerCalls->load() == 0U);
+
+    // Subsequent valid request on a fresh connection still succeeds.
+    const beast_http::response<beast_http::string_body> okResp = sendRawPost(server.localPort(), std::chrono::seconds {5});
+    server.stop();
+    REQUIRE(okResp.result() == beast_http::status::ok);
+    REQUIRE(handlerCalls->load() == 1U);
+  }
+
+  SECTION("chunked body above configured limit")
+  {
+    mcp_http::HttpServerOptions options = makeServerOptions();
+    options.limits.maxMessageSizeBytes = kSmallLimit;
+    options.connectionIoTimeout = std::chrono::seconds {5};
+    mcp_transport::http::HttpServerRuntime server(options);
+
+    const auto handlerCalls = std::make_shared<std::atomic<std::size_t>>(0U);
+    server.setRequestHandler(
+      [handlerCalls](const mcp_http::ServerRequest &) -> mcp_http::ServerResponse
+      {
+        handlerCalls->fetch_add(1U);
+        mcp_http::ServerResponse response;
+        response.statusCode = 200;
+        response.body = "ok";
+        return response;
+      });
+    server.start();
+
+    asio::io_context ioContext {1};
+    beast::tcp_stream stream {ioContext};
+    stream.expires_after(std::chrono::seconds {5});
+    stream.connect({asio::ip::address_v4::loopback(), server.localPort()});
+
+    const std::string chunk(600U, 'c');
+    const std::string rawChunked = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n"
+      "258\r\n" + chunk + "\r\n"
+      "258\r\n" + chunk + "\r\n"
+      "0\r\n\r\n";
+    asio::write(stream, asio::buffer(rawChunked));
+
+    beast::flat_buffer buffer;
+    beast_http::response<beast_http::string_body> resp;
+    beast_http::read(stream, buffer, resp);
+    beast::error_code closeEc;
+    stream.socket().shutdown(tcp::socket::shutdown_both, closeEc);
+    server.stop();
+
+    REQUIRE(resp.result() == beast_http::status::payload_too_large);
+    REQUIRE_FALSE(resp.keep_alive());
+    REQUIRE(handlerCalls->load() == 0U);
+  }
+
+#if MCP_SDK_ENABLE_TLS
+  SECTION("TLS body above configured limit")
+  {
+    constexpr const char *kTlsDir = MCP_TEST_TLS_FIXTURE_DIR;
+    mcp_http::HttpServerOptions options = makeServerOptions();
+    options.limits.maxMessageSizeBytes = kSmallLimit;
+    options.connectionIoTimeout = std::chrono::seconds {5};
+    mcp_http::ServerTlsConfiguration tlsConfig;
+    tlsConfig.certificateChainFile = std::string(kTlsDir) + "/tls-localhost-cert.pem";
+    tlsConfig.privateKeyFile = std::string(kTlsDir) + "/tls-localhost-key.pem";
+    options.tls = std::move(tlsConfig);
+
+    mcp_transport::http::HttpServerRuntime server(options);
+    const auto handlerCalls = std::make_shared<std::atomic<std::size_t>>(0U);
+    server.setRequestHandler(
+      [handlerCalls](const mcp_http::ServerRequest &) -> mcp_http::ServerResponse
+      {
+        handlerCalls->fetch_add(1U);
+        mcp_http::ServerResponse response;
+        response.statusCode = 200;
+        response.body = "ok";
+        return response;
+      });
+    server.start();
+
+    mcp_http::HttpClientOptions clientOptions;
+    clientOptions.endpointUrl = "https://localhost:" + std::to_string(server.localPort()) + "/mcp";
+    clientOptions.tls.caCertificateFile = std::string(kTlsDir) + "/tls-ca-cert.pem";
+    clientOptions.requestTimeout = std::chrono::seconds {5};
+    const mcp_http::HttpClientRuntime client(clientOptions);
+
+    mcp_http::ServerRequest req;
+    req.method = mcp_http::ServerRequestMethod::kPost;
+    req.path = "/mcp";
+    req.body = std::string(kOversizedBody, 'x');
+    const mcp_http::ServerResponse response = client.execute(req);
+    server.stop();
+
+    REQUIRE(response.statusCode == 413);
+    REQUIRE(handlerCalls->load() == 0U);
+  }
+#endif
+
+  SECTION("body above default 1 MiB limit returns 413 cleanly")
+  {
+    mcp_http::HttpServerOptions options = makeServerOptions();
+    options.connectionIoTimeout = std::chrono::seconds {5};
+    mcp_transport::http::HttpServerRuntime server(options);
+
+    const auto handlerCalls = std::make_shared<std::atomic<std::size_t>>(0U);
+    server.setRequestHandler(
+      [handlerCalls](const mcp_http::ServerRequest &) -> mcp_http::ServerResponse
+      {
+        handlerCalls->fetch_add(1U);
+        mcp_http::ServerResponse response;
+        response.statusCode = 200;
+        response.body = "ok";
+        return response;
+      });
+    server.start();
+
+    mcp_http::HttpClientOptions clientOptions = makeClientOptions("http://127.0.0.1:" + std::to_string(server.localPort()) + "/mcp");
+    clientOptions.requestTimeout = std::chrono::seconds {5};
+    const mcp_http::HttpClientRuntime client(clientOptions);
+
+    mcp_http::ServerRequest req;
+    req.method = mcp_http::ServerRequestMethod::kPost;
+    req.path = "/mcp";
+    req.body = std::string(mcp::security::kDefaultMaxMessageSizeBytes + 4096U, 'z');
+    const mcp_http::ServerResponse response = client.execute(req);
+    server.stop();
+
+    REQUIRE(response.statusCode == 413);
+    REQUIRE(handlerCalls->load() == 0U);
+  }
+}
+
+TEST_CASE("HttpServerRuntime refuses oversized request headers with 431 without invoking handler", "[transport][http][runtime][F1-N-432]")
+{
+  mcp_http::HttpServerOptions options = makeServerOptions();
+  // Raising the body limit must not uncap header parsing.
+  options.limits.maxMessageSizeBytes = 2U * 1024U * 1024U;
+  options.connectionIoTimeout = std::chrono::seconds {5};
+  mcp_transport::http::HttpServerRuntime server(options);
+
+  const auto handlerCalls = std::make_shared<std::atomic<std::size_t>>(0U);
+  server.setRequestHandler(
+    [handlerCalls](const mcp_http::ServerRequest &) -> mcp_http::ServerResponse
+    {
+      handlerCalls->fetch_add(1U);
+      mcp_http::ServerResponse response;
+      response.statusCode = 200;
+      response.body = "ok";
+      return response;
+    });
+  server.start();
+
+  asio::io_context ioContext {1};
+  beast::tcp_stream stream {ioContext};
+  stream.expires_after(std::chrono::seconds {5});
+  stream.connect({asio::ip::address_v4::loopback(), server.localPort()});
+
+  const std::string rawOversizedHeaders = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Padding: " + std::string(70U * 1024U, 'h') + "\r\nContent-Length: 2\r\n\r\n{}";
+  beast::error_code writeEc;
+  asio::write(stream, asio::buffer(rawOversizedHeaders), writeEc);
+
+  beast::flat_buffer buffer;
+  beast_http::response<beast_http::string_body> resp;
+  beast_http::read(stream, buffer, resp);
+  beast::error_code closeEc;
+  stream.socket().shutdown(tcp::socket::shutdown_both, closeEc);
+  server.stop();
+
+  REQUIRE(resp.result() == beast_http::status::request_header_fields_too_large);
+  REQUIRE_FALSE(resp.keep_alive());
+  REQUIRE(handlerCalls->load() == 0U);
+}
 
 // NOLINTEND(llvm-prefer-static-over-anonymous-namespace, cppcoreguidelines-avoid-magic-numbers, readability-magic-numbers)

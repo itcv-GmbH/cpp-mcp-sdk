@@ -3,12 +3,16 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <limits>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <utility>
+#include <vector>
 
 #include <mcp/export.hpp>
 #include <mcp/transport/http/sse_stream_source.hpp>
@@ -21,10 +25,13 @@ namespace mcp::transport::http
 /// live tail of open request-scoped streams, and usable by custom request
 /// executors that bridge a stream in process.
 ///
-/// Availability callbacks run under the channel lock. Setting a callback while
-/// bytes are pending or after the stream ended invokes it once immediately,
-/// so a consumer that installs its callback after an empty read cannot miss a
-/// wakeup.
+/// Availability callbacks run outside the channel lock, so a callback may
+/// safely re-enter the channel (for example, close(), read(), or
+/// setAvailabilityCallback()). Setting a callback while bytes are pending or
+/// after the stream ended invokes it once immediately, so a consumer that
+/// installs its callback after an empty read cannot miss a wakeup. Clearing or
+/// replacing the callback waits for any in-flight invocation of the previous
+/// callback on other threads to complete before returning.
 ///
 /// A channel built with limits never holds more than @p maxBufferedBytes
 /// unread bytes or @p maxBufferedWrites unread writes: a write that would
@@ -62,11 +69,16 @@ public:
   [[nodiscard]] auto bufferedBytes() const -> std::size_t;
 
 private:
-  auto notifyLocked() -> void;
-  auto closeLocked() -> void;
+  using PendingCallback = std::function<void()>;
+
+  auto takeCallbackLocked() -> PendingCallback;
+  auto closeLocked() -> PendingCallback;
+  auto invokeCallback(PendingCallback callback) -> void;
+  auto finishActiveCallbackLocked(std::thread::id threadId) noexcept -> void;
 
   mutable std::mutex mutex_;
   std::condition_variable available_;
+  std::condition_variable callbackDone_;
   std::string buffer_;
   std::size_t maxBufferedBytes_ = std::numeric_limits<std::size_t>::max();
   std::size_t maxBufferedWrites_ = std::numeric_limits<std::size_t>::max();
@@ -74,6 +86,8 @@ private:
   bool finished_ = false;
   bool closed_ = false;
   std::function<void()> callback_;
+  std::uint64_t callbackGeneration_ = 0;
+  std::vector<std::pair<std::thread::id, std::uint64_t>> activeCallbacks_;
 };
 
 }  // namespace mcp::transport::http

@@ -777,5 +777,151 @@ TEST_CASE("Legacy client POST omits routing headers", "[transport][http][headers
   }
 }
 
+TEST_CASE("validateRoutingHeaders rejects duplicate MCP-Protocol-Version, Mcp-Method, Mcp-Name, and Mcp-Param headers", "[transport][http][headers][validation][F1-N-433]")
+{
+  mcp::jsonrpc::JsonValue params = mcp::jsonrpc::JsonValue::object();
+  params["name"] = "get_weather";
+  mcp::jsonrpc::JsonValue meta = mcp::jsonrpc::JsonValue::object();
+  meta["io.modelcontextprotocol/protocolVersion"] = "2026-07-28";
+  params["_meta"] = std::move(meta);
+  const mcp::jsonrpc::Message toolCall = makeRequest(1, "tools/call", std::move(params));
+
+  SECTION("duplicate MCP-Protocol-Version headers with differing or identical values")
+  {
+    mcp_http::HeaderList differing;
+    differing.push_back(mcp_http::Header {"MCP-Protocol-Version", "2026-07-28"});
+    differing.push_back(mcp_http::Header {"mcp-protocol-version", "2025-11-25"});
+    differing.push_back(mcp_http::Header {"Mcp-Method", "tools/call"});
+    differing.push_back(mcp_http::Header {"Mcp-Name", "get_weather"});
+    const std::optional<std::string> violation = mcp_http::validateRoutingHeaders(differing, toolCall);
+    REQUIRE(violation.has_value());
+    REQUIRE(violation->find("MCP-Protocol-Version") != std::string::npos);
+
+    mcp_http::HeaderList identical;
+    identical.push_back(mcp_http::Header {"MCP-Protocol-Version", "2026-07-28"});
+    identical.push_back(mcp_http::Header {"MCP-Protocol-Version", "2026-07-28"});
+    identical.push_back(mcp_http::Header {"Mcp-Method", "tools/call"});
+    identical.push_back(mcp_http::Header {"Mcp-Name", "get_weather"});
+    REQUIRE(mcp_http::validateRoutingHeaders(identical, toolCall).has_value());
+  }
+
+  SECTION("comma-joined MCP-Protocol-Version in one field line")
+  {
+    const mcp::jsonrpc::Message noMeta = makeRequest(2, "ping");
+    mcp_http::HeaderList folded;
+    folded.push_back(mcp_http::Header {"MCP-Protocol-Version", "2026-07-28, 2025-11-25"});
+    folded.push_back(mcp_http::Header {"Mcp-Method", "ping"});
+    REQUIRE(mcp_http::validateRoutingHeaders(folded, noMeta).has_value());
+
+    mcp_http::HeaderList foldedSame;
+    foldedSame.push_back(mcp_http::Header {"MCP-Protocol-Version", "2026-07-28, 2026-07-28"});
+    foldedSame.push_back(mcp_http::Header {"Mcp-Method", "ping"});
+    REQUIRE(mcp_http::validateRoutingHeaders(foldedSame, noMeta).has_value());
+  }
+
+  SECTION("duplicate or comma-joined Mcp-Method header")
+  {
+    mcp_http::HeaderList differing;
+    differing.push_back(mcp_http::Header {"MCP-Protocol-Version", "2026-07-28"});
+    differing.push_back(mcp_http::Header {"Mcp-Method", "tools/call"});
+    differing.push_back(mcp_http::Header {"mcp-method", "resources/read"});
+    differing.push_back(mcp_http::Header {"Mcp-Name", "get_weather"});
+    REQUIRE(mcp_http::validateRoutingHeaders(differing, toolCall).has_value());
+
+    mcp_http::HeaderList identical;
+    identical.push_back(mcp_http::Header {"MCP-Protocol-Version", "2026-07-28"});
+    identical.push_back(mcp_http::Header {"Mcp-Method", "tools/call"});
+    identical.push_back(mcp_http::Header {"Mcp-Method", "tools/call"});
+    identical.push_back(mcp_http::Header {"Mcp-Name", "get_weather"});
+    REQUIRE(mcp_http::validateRoutingHeaders(identical, toolCall).has_value());
+
+    const mcp::jsonrpc::Message commaMethod = makeRequest(3, "tools/call, resources/read");
+    mcp_http::HeaderList foldedMethod;
+    foldedMethod.push_back(mcp_http::Header {"Mcp-Method", "tools/call, resources/read"});
+    REQUIRE(mcp_http::validateRoutingHeaders(foldedMethod, commaMethod).has_value());
+  }
+
+  SECTION("duplicate Mcp-Name header on named, non-named, and direct validation")
+  {
+    mcp_http::HeaderList namedDup;
+    namedDup.push_back(mcp_http::Header {"MCP-Protocol-Version", "2026-07-28"});
+    namedDup.push_back(mcp_http::Header {"Mcp-Method", "tools/call"});
+    namedDup.push_back(mcp_http::Header {"Mcp-Name", "get_weather"});
+    namedDup.push_back(mcp_http::Header {"mcp-name", "evil_tool"});
+    REQUIRE(mcp_http::validateRoutingHeaders(namedDup, toolCall).has_value());
+    REQUIRE(mcp_http::validateMcpNameHeader(namedDup, "tools/call", "get_weather").has_value());
+
+    mcp_http::HeaderList identicalName;
+    identicalName.push_back(mcp_http::Header {"MCP-Protocol-Version", "2026-07-28"});
+    identicalName.push_back(mcp_http::Header {"Mcp-Method", "tools/call"});
+    identicalName.push_back(mcp_http::Header {"Mcp-Name", "get_weather"});
+    identicalName.push_back(mcp_http::Header {"Mcp-Name", "get_weather"});
+    REQUIRE(mcp_http::validateRoutingHeaders(identicalName, toolCall).has_value());
+
+    const mcp::jsonrpc::Message listTools = makeRequest(4, "tools/list");
+    mcp_http::HeaderList nonNamedDup;
+    nonNamedDup.push_back(mcp_http::Header {"Mcp-Method", "tools/list"});
+    nonNamedDup.push_back(mcp_http::Header {"Mcp-Name", "a"});
+    nonNamedDup.push_back(mcp_http::Header {"Mcp-Name", "b"});
+    REQUIRE(mcp_http::validateRoutingHeaders(nonNamedDup, listTools).has_value());
+
+    mcp_http::HeaderList commaJoinedName;
+    commaJoinedName.push_back(mcp_http::Header {"Mcp-Method", "tools/call"});
+    commaJoinedName.push_back(mcp_http::Header {"Mcp-Name", "get_weather, evil_tool"});
+    REQUIRE(mcp_http::validateRoutingHeaders(commaJoinedName, toolCall).has_value());
+  }
+
+  SECTION("duplicate Mcp-Param-* header in syntax and body validation")
+  {
+    const mcp::jsonrpc::JsonValue schema = validSchema();
+    mcp::jsonrpc::JsonValue arguments = mcp::jsonrpc::JsonValue::object();
+    arguments["region"] = "us-west1";
+    arguments["count"] = 42;
+    arguments["enabled"] = true;
+
+    mcp_http::HeaderList dupParam;
+    dupParam.push_back(mcp_http::Header {"MCP-Protocol-Version", "2026-07-28"});
+    dupParam.push_back(mcp_http::Header {"Mcp-Method", "tools/call"});
+    dupParam.push_back(mcp_http::Header {"Mcp-Name", "get_weather"});
+    dupParam.push_back(mcp_http::Header {"Mcp-Param-Region", "us-west1"});
+    dupParam.push_back(mcp_http::Header {"mcp-param-region", "eu-central1"});
+    dupParam.push_back(mcp_http::Header {"Mcp-Param-Count", "42"});
+    dupParam.push_back(mcp_http::Header {"Mcp-Param-Enabled", "true"});
+
+    REQUIRE(mcp_http::validateRoutingHeaders(dupParam, toolCall).has_value());
+    REQUIRE_FALSE(mcp_http::validateMcpParamHeadersAgainstBody(dupParam, schema, arguments).empty());
+
+    mcp_http::HeaderList commaJoinedParam;
+    commaJoinedParam.push_back(mcp_http::Header {"Mcp-Param-Region", "us-west1, eu-central1"});
+    commaJoinedParam.push_back(mcp_http::Header {"Mcp-Param-Count", "42"});
+    commaJoinedParam.push_back(mcp_http::Header {"Mcp-Param-Enabled", "true"});
+    REQUIRE_FALSE(mcp_http::validateMcpParamHeadersAgainstBody(commaJoinedParam, schema, arguments).empty());
+  }
+}
+
+TEST_CASE("validateRoutingHeaders and validateMcpParamHeadersAgainstBody accept single values containing literal commas", "[transport][http][headers][validation][F1-P-434]")
+{
+  mcp::jsonrpc::JsonValue readParams = mcp::jsonrpc::JsonValue::object();
+  readParams["uri"] = "file:///projects/a,b.csv";
+  const mcp::jsonrpc::Message readMessage = makeRequest(1, "resources/read", std::move(readParams));
+  mcp_http::HeaderList readHeaders;
+  mcp_http::setHeader(readHeaders, mcp_http::kHeaderMcpProtocolVersion, "2026-07-28");
+  mcp_http::setHeader(readHeaders, mcp_http::kHeaderMcpMethod, "resources/read");
+  mcp_http::setHeader(readHeaders, mcp_http::kHeaderMcpName, "file:///projects/a,b.csv");
+  REQUIRE_FALSE(mcp_http::validateRoutingHeaders(readHeaders, readMessage).has_value());
+
+  const mcp::jsonrpc::JsonValue schema = validSchema();
+  mcp::jsonrpc::JsonValue arguments = mcp::jsonrpc::JsonValue::object();
+  arguments["region"] = "Seattle, WA";
+  arguments["count"] = 42;
+  arguments["enabled"] = true;
+
+  mcp_http::HeaderList paramHeaders;
+  mcp_http::setHeader(paramHeaders, "Mcp-Param-Region", "Seattle, WA");
+  mcp_http::setHeader(paramHeaders, "Mcp-Param-Count", "42");
+  mcp_http::setHeader(paramHeaders, "Mcp-Param-Enabled", "true");
+  REQUIRE(mcp_http::validateMcpParamHeadersAgainstBody(paramHeaders, schema, arguments).empty());
+}
+
 // NOLINTEND(llvm-prefer-static-over-anonymous-namespace, readability-function-cognitive-complexity, cppcoreguidelines-avoid-magic-numbers,
 // readability-magic-numbers, misc-const-correctness)

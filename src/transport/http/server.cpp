@@ -377,12 +377,42 @@ static auto extractModernRequestMetadata(const jsonrpc::Message &message) -> Mod
   return metadata;
 }
 
-/// A request is modern-shaped when either the `MCP-Protocol-Version` header or
-/// the body `_meta` declares a stateless revision (2026-07-28 or later).
-static auto isModernEraRequest(const std::optional<std::string> &headerVersion, const ModernRequestMetadata &metadata) -> bool
+/// True when any `MCP-Protocol-Version` header line — or any comma-separated
+/// element within one — declares a stateless revision (2026-07-28 or later).
+static auto headerMentionsModernProtocolVersion(const HeaderList &headers) -> bool
 {
-  return (headerVersion.has_value() && http::isModernProtocolVersion(*headerVersion))
-    || (metadata.protocolVersion.has_value() && http::isModernProtocolVersion(*metadata.protocolVersion));
+  for (const Header &header : headers)
+  {
+    if (!detail::equalsIgnoreCaseAscii(header.name, kHeaderMcpProtocolVersion))
+    {
+      continue;
+    }
+
+    std::string_view remaining = header.value;
+    while (true)
+    {
+      const std::size_t comma = remaining.find(',');
+      const std::string_view part = comma == std::string_view::npos ? remaining : remaining.substr(0U, comma);
+      if (http::isModernProtocolVersion(detail::trimAsciiWhitespace(part)))
+      {
+        return true;
+      }
+      if (comma == std::string_view::npos)
+      {
+        break;
+      }
+      remaining.remove_prefix(comma + 1U);
+    }
+  }
+
+  return false;
+}
+
+/// A request is modern-shaped when either any `MCP-Protocol-Version` header or
+/// the body `_meta` declares a stateless revision (2026-07-28 or later).
+static auto isModernEraRequest(const HeaderList &headers, const ModernRequestMetadata &metadata) -> bool
+{
+  return headerMentionsModernProtocolVersion(headers) || (metadata.protocolVersion.has_value() && http::isModernProtocolVersion(*metadata.protocolVersion));
 }
 
 static auto toSupportedStringViews(const std::vector<std::string> &versions) -> std::vector<std::string_view>
@@ -1613,6 +1643,11 @@ struct StreamableHttpServer::Impl
 
   auto validate(const ServerRequest &request, RequestKind requestKind, bool sessionRequiredOverride) const -> RequestValidationResult
   {
+    if (countHeaders(request.headers, kHeaderMcpProtocolVersion) > 1U)
+    {
+      return rejectRequest(detail::kHttpStatusBadRequest, "Duplicate MCP-Protocol-Version");
+    }
+
     RequestValidationOptions validationOptions;
     validationOptions.requestKind = requestKind;
     validationOptions.sessionRequired = sessionRequiredOverride;
@@ -1715,11 +1750,7 @@ struct StreamableHttpServer::Impl
   /// GET/DELETE traffic: the modern revision has no GET stream and no sessions
   /// to delete, while the legacy GET/resume/DELETE semantics stay intact for
   /// pre-2026-07-28 peers.
-  static auto requestDeclaresModernVersion(const ServerRequest &request) -> bool
-  {
-    const auto header = getHeader(request.headers, kHeaderMcpProtocolVersion);
-    return header.has_value() && isModernProtocolVersion(detail::trimAsciiWhitespace(*header));
-  }
+  static auto requestDeclaresModernVersion(const ServerRequest &request) -> bool { return headerMentionsModernProtocolVersion(request.headers); }
 
   /// Origin policy (mirrors the legacy validator's first phase): 403 when
   /// the configured policy refuses the request's Origin.
@@ -1757,9 +1788,15 @@ struct StreamableHttpServer::Impl
     }
 
     // --- Version validation (modern semantics) ------------------------------
-    // The MCP-Protocol-Version header is REQUIRED on every modern POST and
-    // MUST match the `_meta` protocolVersion; failures use HeaderMismatch
-    // (-32020). Unsupported versions use UnsupportedProtocolVersion (-32022).
+    // The MCP-Protocol-Version header is REQUIRED on every modern POST, must
+    // appear at most once, and MUST match the `_meta` protocolVersion;
+    // failures use HeaderMismatch (-32020). Unsupported versions use
+    // UnsupportedProtocolVersion (-32022).
+    if (countHeaders(request.headers, kHeaderMcpProtocolVersion) > 1U)
+    {
+      return modernJsonRpcErrorResponse(jsonrpc::makeHeaderMismatchError(std::nullopt, "Duplicate MCP-Protocol-Version header"), requestIdFor(message));
+    }
+
     if (!headerVersion.has_value())
     {
       return modernJsonRpcErrorResponse(jsonrpc::makeHeaderMismatchError(std::nullopt, "Missing required MCP-Protocol-Version header"), requestIdFor(message));
@@ -2047,9 +2084,8 @@ struct StreamableHttpServer::Impl
       // that id (JSON-RPC 2.0 sets it to null only when it cannot be
       // detected). Legacy revisions keep their null-id answer.
       std::string reason = std::string("Invalid JSON-RPC message: ") + error.what();
-      const std::optional<std::string> declaredVersion = modernRequestHeaderVersion(request);
       const UnparsedRequestFacts facts = readUnparsedRequestFacts(request.body);
-      if (facts.id.has_value() && ((declaredVersion.has_value() && http::isModernProtocolVersion(*declaredVersion)) || facts.modernMeta))
+      if (facts.id.has_value() && (headerMentionsModernProtocolVersion(request.headers) || facts.modernMeta))
       {
         return modernJsonRpcErrorResponse(jsonrpc::makeInvalidRequestError(std::nullopt, std::move(reason)), facts.id);
       }
@@ -2063,7 +2099,7 @@ struct StreamableHttpServer::Impl
     // issuance/capture/replay, no GET/Last-Event-ID semantics.
     const ModernRequestMetadata modernMetadata = extractModernRequestMetadata(message);
     const std::optional<std::string> headerVersion = modernRequestHeaderVersion(request);
-    if (isModernEraRequest(headerVersion, modernMetadata))
+    if (isModernEraRequest(request.headers, modernMetadata))
     {
       return handleModernPost(request, lock, message, modernMetadata, headerVersion);
     }

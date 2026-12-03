@@ -882,12 +882,14 @@ TEST_CASE("coverage http runtime: malformed framing boundaries drop the session"
   server.setRequestHandler(okHandler());
   server.start();
 
-  SECTION("absurd Content-Length never answered")
+  SECTION("absurd Content-Length returns 413 without invoking handler")
   {
-    // Beast rejects the header before any body arrives: the session must
-    // close without ever invoking the handler.
+    // Beast rejects the header before any body arrives: the session answers 413
+    // Payload Too Large and closes without ever invoking the handler.
     const std::string raw = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 18446744073709551615\r\n\r\n";
-    REQUIRE(sendRawAndReadRaw(server.localPort(), raw, std::chrono::milliseconds {1200}).empty());
+    const RawResponse response = parseRawResponse(sendRawAndReadRaw(server.localPort(), raw, std::chrono::milliseconds {1200}));
+    REQUIRE(response.statusCode == 413);
+    REQUIRE(response.body != "ok");
   }
 
   SECTION("Content-Length with Transfer-Encoding conflict never answered")
@@ -897,10 +899,12 @@ TEST_CASE("coverage http runtime: malformed framing boundaries drop the session"
     REQUIRE(sendRawAndReadRaw(server.localPort(), raw, std::chrono::milliseconds {1200}).empty());
   }
 
-  SECTION("Expect 100-continue with absurd length never answered")
+  SECTION("Expect 100-continue with absurd length returns 413 without invoking handler")
   {
     const std::string raw = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nExpect: 100-continue\r\nContent-Length: 18446744073709551615\r\n\r\n";
-    REQUIRE(sendRawAndReadRaw(server.localPort(), raw, std::chrono::milliseconds {1200}).empty());
+    const RawResponse response = parseRawResponse(sendRawAndReadRaw(server.localPort(), raw, std::chrono::milliseconds {1200}));
+    REQUIRE(response.statusCode == 413);
+    REQUIRE(response.body != "ok");
   }
 
   SECTION("garbage request line never answered")
