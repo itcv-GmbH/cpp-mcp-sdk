@@ -2913,6 +2913,7 @@ auto Client::setInitializeConfiguration(ClientInitializeConfiguration configurat
         if (nextMode == ClientProtocolMode::kStateless)
         {
           probeAttempted_ = false;
+          activeProtocolVersion_ = std::string(kStatelessProtocolVersion);
         }
       }
     }
@@ -2944,7 +2945,10 @@ auto Client::setProtocolMode(ClientProtocolMode mode) -> void
     {
       // Allow a fresh probe: an earlier fallback may have classified the
       // peer as legacy, and the caller is now opting into stateless again.
+      // It starts from the stateless revision, not from a version an earlier
+      // -32022 retry selected.
       probeAttempted_ = false;
+      activeProtocolVersion_ = std::string(kStatelessProtocolVersion);
     }
   }
 
@@ -3049,14 +3053,45 @@ auto Client::discover(lifecycle::session::RequestOptions options) -> DiscoverRes
   }
 }
 
-auto Client::discoverPeer(lifecycle::session::RequestOptions options) -> DiscoverResult  // NOLINT(misc-no-recursion, performance-unnecessary-value-param)
+[[noreturn]] static auto throwDiscoverFailure(const std::string &requestedVersion, const jsonrpc::Response &response) -> void
 {
-  // The probe itself must be a well-formed modern HTTP request: push the
-  // requested version into the shared header state up front so
-  // MCP-Protocol-Version and the Mcp-Method routing headers are emitted.
-  // Without this a strict modern server rejects the probe at the header
-  // layer and the peer is misclassified as legacy.
-  syncHttpProtocolVersionHeader();
+  const auto &errorResponse = std::get<jsonrpc::ErrorResponse>(response);
+  if (errorResponse.error.code == kUnsupportedProtocolVersionErrorCode)
+  {
+    // Confirmed modern server (recognized modern error) with no mutually
+    // supported version: soft unsupported-version outcome. The typed
+    // exception distinguishes this from a non-modern probe failure so the
+    // caller never falls back to initialize against a modern peer.
+    throw UnsupportedProtocolVersionError(requestedVersion, errorSupportedVersions(response));
+  }
+
+  std::string failure = "server/discover failed with code " + std::to_string(errorResponse.error.code) + ": " + errorResponse.error.message;
+  if (errorResponse.error.data.has_value())
+  {
+    failure += " (" + quoteErrorData(*errorResponse.error.data) + ")";
+  }
+
+  throw std::runtime_error(failure + " (legacy server; fall back to the initialize handshake)");
+}
+
+auto Client::sendDiscoverRequest(const lifecycle::session::RequestOptions &options, const std::shared_ptr<transport::http::SharedHeaderState> &headerState)
+  -> std::pair<std::string, jsonrpc::Response>
+{
+  std::string requestedVersion;
+  {
+    const std::scoped_lock lock(mutex_);
+    requestedVersion = activeProtocolVersion_;
+  }
+
+  // The probe itself must be a well-formed modern HTTP request, whatever mode
+  // the client is in: push the requested version into the shared header state
+  // up front so MCP-Protocol-Version and the Mcp-Method routing headers are
+  // emitted. Without this a strict modern server rejects the probe at the
+  // header layer and the peer is misclassified as legacy.
+  if (headerState)
+  {
+    headerState->setProtocolVersion(requestedVersion);
+  }
 
   jsonrpc::Request request;
   request.id = nextRequestId();
@@ -3074,62 +3109,19 @@ auto Client::discoverPeer(lifecycle::session::RequestOptions options) -> Discove
     throw AuthorizationFailure(std::move(failure));
   }
 
-  const jsonrpc::Response response = responseFuture.get();
-  if (std::holds_alternative<jsonrpc::ErrorResponse>(response))
-  {
-    const auto &errorResponse = std::get<jsonrpc::ErrorResponse>(response);
-    if (errorResponse.error.code == kUnsupportedProtocolVersionErrorCode)
-    {
-      // Modern server, incompatible requested version: retry with a mutually
-      // supported version (soft outcome — no lifecycle state is corrupted).
-      const auto retryVersion = Client::extractRetryVersion(response);
-      if (retryVersion.has_value())
-      {
-        std::string currentVersion;
-        {
-          const std::scoped_lock lock(mutex_);
-          currentVersion = activeProtocolVersion_;
-        }
+  return {std::move(requestedVersion), responseFuture.get()};
+}
 
-        if (*retryVersion != currentVersion)
-        {
-          {
-            const std::scoped_lock lock(mutex_);
-            activeProtocolVersion_ = *retryVersion;
-          }
-          syncHttpProtocolVersionHeader();
-          return discoverPeer(options);
-        }
-      }
-
-      // Confirmed modern server (recognized modern error) with no mutually
-      // supported version: soft unsupported-version outcome. The typed
-      // exception distinguishes this from a non-modern probe failure so the
-      // caller never falls back to initialize against a modern peer.
-      {
-        const std::scoped_lock lock(mutex_);
-        throw UnsupportedProtocolVersionError(activeProtocolVersion_, errorSupportedVersions(response));
-      }
-    }
-
-    std::string failure = "server/discover failed with code " + std::to_string(errorResponse.error.code) + ": " + errorResponse.error.message;
-    if (errorResponse.error.data.has_value())
-    {
-      failure += " (" + quoteErrorData(*errorResponse.error.data) + ")";
-    }
-
-    throw std::runtime_error(failure + " (legacy server; fall back to the initialize handshake)");
-  }
-
-  const jsonrpc::JsonValue &result = std::get<jsonrpc::SuccessResponse>(response).result;
+auto Client::adoptDiscoverResult(const jsonrpc::JsonValue &result) -> DiscoverResult
+{
   DiscoverResult parsed = parseDiscoverResult(result);
 
   {
     const std::scoped_lock lock(mutex_);
     activeMode_ = ClientProtocolMode::kStateless;
     probeAttempted_ = true;
-    const auto requestedVersion = std::find(parsed.supportedVersions.begin(), parsed.supportedVersions.end(), activeProtocolVersion_);
-    if (requestedVersion == parsed.supportedVersions.end())
+    const auto listedVersion = std::find(parsed.supportedVersions.begin(), parsed.supportedVersions.end(), activeProtocolVersion_);
+    if (listedVersion == parsed.supportedVersions.end())
     {
       const auto mutual = selectMutualProtocolVersion(parsed.supportedVersions, clientSupportedProtocolVersions());
       if (mutual.has_value())
@@ -3143,6 +3135,61 @@ auto Client::discoverPeer(lifecycle::session::RequestOptions options) -> Discove
   syncHttpProtocolVersionHeader();
   session_->setStatelessMode(/*enabled=*/true);
   return parsed;
+}
+
+auto Client::discoverPeer(lifecycle::session::RequestOptions options) -> DiscoverResult  // NOLINT(performance-unnecessary-value-param)
+{
+  std::shared_ptr<transport::http::SharedHeaderState> headerState;
+  std::string initialVersion;
+  {
+    const std::scoped_lock lock(mutex_);
+    headerState = httpHeaderState_;
+    initialVersion = activeProtocolVersion_;
+  }
+  const std::optional<std::string> previousHeaderVersion = headerState ? headerState->negotiatedProtocolVersion() : std::nullopt;
+
+  try
+  {
+    std::pair<std::string, jsonrpc::Response> exchange = sendDiscoverRequest(options, headerState);
+
+    // Modern server, incompatible requested version (-32022): retry with a
+    // mutually supported version (soft outcome — no lifecycle state is
+    // corrupted). One retry only: a peer that names another version on every
+    // answer must not keep the client probing.
+    const std::optional<std::string> retryVersion = Client::extractRetryVersion(exchange.second);
+    if (retryVersion.has_value() && *retryVersion != exchange.first)
+    {
+      {
+        const std::scoped_lock lock(mutex_);
+        activeProtocolVersion_ = *retryVersion;
+      }
+      exchange = sendDiscoverRequest(options, headerState);
+    }
+
+    if (std::holds_alternative<jsonrpc::ErrorResponse>(exchange.second))
+    {
+      throwDiscoverFailure(exchange.first, exchange.second);
+    }
+
+    return adoptDiscoverResult(std::get<jsonrpc::SuccessResponse>(exchange.second).result);
+  }
+  catch (...)
+  {
+    // A probe that failed established nothing: a version its retry tried is
+    // not kept. A client that is (still) in legacy mode also gets its legacy
+    // header state back, so the pushed version does not label later requests.
+    bool legacyActive = false;
+    {
+      const std::scoped_lock lock(mutex_);
+      legacyActive = activeMode_ == ClientProtocolMode::kLegacy;
+      activeProtocolVersion_ = initialVersion;
+    }
+    if (headerState)
+    {
+      headerState->setProtocolVersion(legacyActive ? previousHeaderVersion.value_or(std::string()) : initialVersion);
+    }
+    throw;
+  }
 }
 
 auto Client::claimProbeSlot(std::shared_ptr<transport::Transport> &transport, std::shared_ptr<std::promise<void>> &ownProbePromise) -> std::optional<ProbeGateOutcome>
@@ -3338,6 +3385,7 @@ auto Client::resolveProtocolModeBeforeSend() -> ProbeGateOutcome
     {
       const std::scoped_lock lock(mutex_);
       activeMode_ = ClientProtocolMode::kLegacy;
+      activeProtocolVersion_ = std::string(kStatelessProtocolVersion);
       discoveredServerCapabilities_.reset();
       headerState = httpHeaderState_;
     }

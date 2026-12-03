@@ -449,6 +449,112 @@ TEST_CASE("stateless client: -32022 on discover retries with a mutual version wi
   REQUIRE(foundToolsList);
 }
 
+TEST_CASE("stateless client: a peer that names another version on every -32022 gets one retry only", "[client][stateless]")
+{
+  auto client = Client::create();
+  auto transport = std::make_shared<ScriptedTransport>(client);
+  client->setProtocolMode(ClientProtocolMode::kStateless);
+  std::atomic<int> discoverCalls {0};
+  transport->setResponder(
+    [&discoverCalls](const mcp::jsonrpc::Request &request) -> std::optional<mcp::jsonrpc::Response>
+    {
+      if (request.method != "server/discover")
+      {
+        return std::nullopt;
+      }
+
+      // Always names the version the client did not just request.
+      ++discoverCalls;
+      const std::string requested = (*request.params)["_meta"][mcp::sdk::kMetaProtocolVersionKey].as<std::string>();
+      mcp::jsonrpc::JsonValue data = mcp::jsonrpc::JsonValue::object();
+      mcp::jsonrpc::JsonValue supported = mcp::jsonrpc::JsonValue::array();
+      supported.push_back(requested == mcp::sdk::kProtocolVersion20260728 ? mcp::sdk::kProtocolVersion20251125 : mcp::sdk::kProtocolVersion20260728);
+      data["supported"] = std::move(supported);
+      return makeErrorResponse(request.id, mcp::client::kUnsupportedProtocolVersionErrorCode, "Unsupported protocol version", std::move(data));
+    });
+
+  client->attachTransport(transport);
+  client->start();
+
+  const int callsBefore = discoverCalls.load();
+  REQUIRE_THROWS_AS(client->discover(), mcp::client::UnsupportedProtocolVersionError);
+  REQUIRE(discoverCalls.load() - callsBefore == 2);
+  // The version the retry tried in vain is not kept.
+  REQUIRE(client->activeProtocolMode() == ClientProtocolMode::kStateless);
+  REQUIRE(*client->selectedProtocolVersion() == mcp::sdk::kProtocolVersion20260728);
+  client->stop();
+}
+
+TEST_CASE("stateless client: a failed probe does not leave its retry version behind", "[client][stateless]")
+{
+  auto client = Client::create();
+  auto transport = std::make_shared<ScriptedTransport>(client);
+  client->setProtocolMode(ClientProtocolMode::kStateless);
+  std::atomic<bool> peerIsModern {false};
+  transport->setResponder(
+    [&peerIsModern](const mcp::jsonrpc::Request &request) -> std::optional<mcp::jsonrpc::Response>
+    {
+      if (request.method != "server/discover")
+      {
+        return std::nullopt;
+      }
+
+      const mcp::jsonrpc::JsonValue meta = (*request.params)["_meta"];
+      if (peerIsModern.load())
+      {
+        return makeSuccessResponse(request.id, makeDiscoverResult(meta));
+      }
+
+      if (meta[mcp::sdk::kMetaProtocolVersionKey].as<std::string>() == mcp::sdk::kProtocolVersion20260728)
+      {
+        mcp::jsonrpc::JsonValue data = mcp::jsonrpc::JsonValue::object();
+        mcp::jsonrpc::JsonValue supported = mcp::jsonrpc::JsonValue::array();
+        supported.push_back(mcp::sdk::kProtocolVersion20251125);
+        data["supported"] = std::move(supported);
+        return makeErrorResponse(request.id, mcp::client::kUnsupportedProtocolVersionErrorCode, "Unsupported protocol version", std::move(data));
+      }
+
+      // The retry with the older version meets a peer without server/discover.
+      constexpr std::int32_t kMethodNotFound = -32601;
+      return makeErrorResponse(request.id, kMethodNotFound, "Method not found");
+    });
+
+  const auto discoverVersions = [&transport]() -> std::vector<std::string>
+  {
+    std::vector<std::string> versions;
+    for (const auto &message : transport->messages())
+    {
+      const auto method = requestMethod(message);
+      const auto *params = requestParams(message);
+      if (method.has_value() && *method == "server/discover" && params != nullptr)
+      {
+        versions.push_back((*params)["_meta"][mcp::sdk::kMetaProtocolVersionKey].as<std::string>());
+      }
+    }
+    return versions;
+  };
+
+  client->attachTransport(transport);
+  client->start();
+
+  REQUIRE_THROWS_AS(client->discover(), std::runtime_error);
+  const std::vector<std::string> failedVersions = discoverVersions();
+  REQUIRE(failedVersions.size() >= 2);
+  REQUIRE(failedVersions.back() == mcp::sdk::kProtocolVersion20251125);
+
+  // Opting into stateless again starts from the stateless revision.
+  peerIsModern.store(true);
+  client->setProtocolMode(ClientProtocolMode::kLegacy);
+  client->setProtocolMode(ClientProtocolMode::kStateless);
+  static_cast<void>(client->discover());
+
+  const std::vector<std::string> allVersions = discoverVersions();
+  REQUIRE(allVersions.size() == failedVersions.size() + 1);
+  REQUIRE(allVersions.back() == mcp::sdk::kProtocolVersion20260728);
+  REQUIRE(*client->selectedProtocolVersion() == mcp::sdk::kProtocolVersion20260728);
+  client->stop();
+}
+
 TEST_CASE("stateless client: legacy peer falls back to initialize semantics without corrupting lifecycle", "[client][stateless]")
 {
   auto client = Client::create();
@@ -1289,6 +1395,52 @@ TEST_CASE("stateless client: a 404 on the probe still selects legacy mode and th
   // (error.data of the send failure) in its message.
   REQUIRE_THROWS_WITH(client->discover(), Catch::Matchers::ContainsSubstring("HTTP status 404"));
   client->stop();
+}
+
+TEST_CASE("legacy-mode client: an explicit discover() is sent as a 2026-07-28 HTTP request", "[client][stateless]")
+{
+  const auto connectLegacy = [](const ScriptedHttpEndpoint &endpoint, const std::shared_ptr<http::SharedHeaderState> &headerState) -> std::shared_ptr<Client>
+  {
+    auto client = Client::create();
+    http::StreamableHttpClientOptions options;
+    options.endpointUrl = "https://mcp.example.com/mcp";
+    options.enableGetListen = false;
+    options.headerState = headerState;
+    client->connectHttp(std::move(options), endpoint.executor());
+    client->start();
+    return client;
+  };
+
+  SECTION("the probe carries the modern version header and switches the client to stateless")
+  {
+    const ScriptedHttpEndpoint endpoint([](const std::string &, std::size_t) -> std::uint16_t { return kStatusOk; });
+    const auto headerState = std::make_shared<http::SharedHeaderState>();
+    const auto client = connectLegacy(endpoint, headerState);
+    REQUIRE(client->activeProtocolMode() == ClientProtocolMode::kLegacy);
+
+    static_cast<void>(client->discover());
+    const std::vector<ReceivedPost> posts = endpoint.posts();
+    REQUIRE(posts.size() == 1);
+    REQUIRE(posts.front().method == "server/discover");
+    REQUIRE(posts.front().protocolVersionHeader == std::optional<std::string>(mcp::sdk::kProtocolVersion20260728));
+    REQUIRE(client->activeProtocolMode() == ClientProtocolMode::kStateless);
+    client->stop();
+  }
+
+  SECTION("a refused probe leaves the legacy header state as it was")
+  {
+    const ScriptedHttpEndpoint endpoint([](const std::string &, std::size_t) -> std::uint16_t { return kStatusNotFound; });
+    const auto headerState = std::make_shared<http::SharedHeaderState>();
+    const auto client = connectLegacy(endpoint, headerState);
+
+    REQUIRE_THROWS(client->discover());
+    const std::vector<ReceivedPost> posts = endpoint.posts();
+    REQUIRE(posts.size() == 1);
+    REQUIRE(posts.front().protocolVersionHeader == std::optional<std::string>(mcp::sdk::kProtocolVersion20260728));
+    REQUIRE(client->activeProtocolMode() == ClientProtocolMode::kLegacy);
+    REQUIRE_FALSE(headerState->negotiatedProtocolVersion().has_value());
+    client->stop();
+  }
 }
 // ---------------------------------------------------------------------------
 // Important 4(d): cache key reflects post-request authorization context

@@ -541,6 +541,13 @@ private:
   // discover() without unwrapping: an authorization failure is thrown wrapped
   // (client.cpp), so the probe can tell it apart from a legacy answer.
   auto discoverPeer(lifecycle::session::RequestOptions options) -> DiscoverResult;
+  // One server/discover exchange with the active protocol version, sent as a
+  // 2026-07-28 HTTP request whatever mode the client is in. Returns the
+  // version it requested and the response.
+  auto sendDiscoverRequest(const lifecycle::session::RequestOptions &options, const std::shared_ptr<transport::http::SharedHeaderState> &headerState)
+    -> std::pair<std::string, jsonrpc::Response>;
+  // Switches the client to stateless mode with what a DiscoverResult says.
+  auto adoptDiscoverResult(const jsonrpc::JsonValue &result) -> DiscoverResult;
   // The authorization failure (HTTP 401/403 or token provider exception)
   // recorded while sending request @p id, if any; removes the record. Every
   // router_.sendRequest() call is followed by this call.
