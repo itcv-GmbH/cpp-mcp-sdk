@@ -334,17 +334,21 @@ TEST_CASE("HttpServerRuntime isRunning() is thread-safe", "[transport][threading
 
   std::atomic<int> runningCount {0};
   std::atomic<int> notRunningCount {0};
+  std::atomic<bool> started {false};
 
   std::vector<std::thread> threads;
 
-  // Create threads that check isRunning() concurrently
+  // Threads check isRunning() while the server starts. Each one keeps checking
+  // until start() has returned and then checks once more, so the outcome does
+  // not depend on how long start() takes.
   for (size_t i = 0; i < 20; ++i)
   {
     threads.emplace_back(
-      [&runtime, &runningCount, &notRunningCount]()
+      [&runtime, &runningCount, &notRunningCount, &started]()
       {
-        for (int j = 0; j < 100; ++j)
+        while (true)
         {
+          const bool startReturned = started.load();
           if (runtime.isRunning())
           {
             runningCount++;
@@ -353,6 +357,10 @@ TEST_CASE("HttpServerRuntime isRunning() is thread-safe", "[transport][threading
           {
             notRunningCount++;
           }
+          if (startReturned)
+          {
+            break;
+          }
           std::this_thread::yield();
         }
       });
@@ -360,6 +368,7 @@ TEST_CASE("HttpServerRuntime isRunning() is thread-safe", "[transport][threading
 
   // Start the server while threads are checking
   runtime.start();
+  started.store(true);
 
   for (auto &t : threads)
   {
@@ -368,8 +377,8 @@ TEST_CASE("HttpServerRuntime isRunning() is thread-safe", "[transport][threading
 
   runtime.stop();
 
-  // At least some checks should have seen running=true after start
-  REQUIRE(runningCount.load() > 0);
+  // Every thread's last check came after start() returned and before stop().
+  REQUIRE(runningCount.load() >= static_cast<int>(threads.size()));
 }
 
 TEST_CASE("Concurrent initialize in single-server mode creates exactly one server", "[runner][threading]")
