@@ -976,4 +976,63 @@ TEST_CASE("Router::stopTimeoutWorker does not disable timeouts for subsequent re
     REQUIRE(std::get<mcp::jsonrpc::ErrorResponse>(secondResponse).error.message == "Request timed out.");
   }
 }
+
+TEST_CASE("Router destruction waits for a timeout handler that runs on a shared timeout pool", "[jsonrpc][router]")
+{
+  static constexpr std::chrono::milliseconds kShortTimeout {50};
+  static constexpr std::chrono::milliseconds kStillBlocked {200};
+  static constexpr std::chrono::seconds kBoundWait {5};
+
+  struct SenderState
+  {
+    std::promise<void> entered;
+    std::promise<void> release;
+    std::shared_future<void> released = release.get_future().share();
+    std::atomic<bool> finished {false};
+  };
+  const auto state = std::make_shared<SenderState>();
+
+  const auto sharedPool = std::make_shared<boost::asio::thread_pool>(1);
+  mcp::jsonrpc::RouterOptions routerOptions;
+  routerOptions.timeoutPool = sharedPool;
+  auto router = std::make_unique<mcp::jsonrpc::Router>(routerOptions);
+
+  // The cancellation that follows a timeout is sent from the timeout handler.
+  router->setOutboundMessageSender(
+    [state](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Message &message) -> void
+    {
+      if (!std::holds_alternative<mcp::jsonrpc::Notification>(message))
+      {
+        return;
+      }
+      state->entered.set_value();
+      state->released.wait();
+      state->finished.store(true);
+    });
+
+  mcp::jsonrpc::OutboundRequestOptions options;
+  options.timeout = kShortTimeout;
+
+  mcp::jsonrpc::Request request;
+  request.id = kTimeoutRequestId;
+  request.method = "ping";
+  request.params = mcp::jsonrpc::JsonValue::object();
+
+  std::future<mcp::jsonrpc::Response> response = router->sendRequest(mcp::jsonrpc::RequestContext {}, request, options);
+  REQUIRE(state->entered.get_future().wait_for(kBoundWait) == std::future_status::ready);
+
+  std::future<void> destroyed = std::async(std::launch::async, [&router]() -> void { router.reset(); });
+  const bool returnedWhileHandlerRan = destroyed.wait_for(kStillBlocked) == std::future_status::ready;
+
+  state->release.set_value();
+  REQUIRE(destroyed.wait_for(kBoundWait) == std::future_status::ready);
+  destroyed.get();
+
+  CHECK_FALSE(returnedWhileHandlerRan);
+  CHECK(state->finished.load());
+  REQUIRE(response.wait_for(kBoundWait) == std::future_status::ready);
+
+  sharedPool->stop();
+  sharedPool->join();
+}
 // NOLINTEND(readability-function-cognitive-complexity)

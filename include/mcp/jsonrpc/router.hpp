@@ -275,6 +275,12 @@ private:
 
   std::shared_ptr<boost::asio::thread_pool> timeoutPool_;
   std::vector<std::shared_ptr<boost::asio::thread_pool>> retiredTimeoutPools_;
+
+  /// Counts the timeout handlers that are running. The destructor closes it and
+  /// waits for them: a shared timeout pool is not joined, so its handlers could
+  /// otherwise still be using the router.
+  struct TimeoutHandlerGate;
+  std::shared_ptr<TimeoutHandlerGate> timeoutHandlerGate_;
 };
 
 }  // namespace mcp::jsonrpc

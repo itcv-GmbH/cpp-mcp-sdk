@@ -343,6 +343,11 @@ protocol revisions and known limits are in [docs/extensions.md](docs/extensions.
 
 ### Fixed
 
+- A `Router` that uses a shared timeout pool (`RouterOptions::timeoutPool`, `applySharedPools()`, and therefore every
+  session of a `StreamableHttpServerRunner`) could be destroyed while one of its timeout handlers was still running
+  on that pool, for example while it sent the cancellation that follows a timeout. The destructor now waits for
+  those handlers, as it already did with a dedicated timeout worker, and a timer that fires later no longer touches
+  the router.
 - Stateless request ids: a `2026-07-28` request that reused the JSON-RPC id of an earlier, finished request was
   refused with `-32600` (HTTP 400), because the router remembered every id and counted all stateless requests as
   one sender. An id is now refused only while an earlier request with that id is still in flight, and each stateless

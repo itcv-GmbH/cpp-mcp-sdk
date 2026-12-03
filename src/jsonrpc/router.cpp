@@ -1,4 +1,5 @@
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -265,6 +266,43 @@ private:
 
 }  // namespace detail
 
+struct Router::TimeoutHandlerGate
+{
+  /// False once the router is being destroyed: the handler must not touch it.
+  [[nodiscard]] auto enter() -> bool
+  {
+    const std::scoped_lock lock(mutex);
+    if (closed)
+    {
+      return false;
+    }
+    ++active;
+    return true;
+  }
+
+  auto leave() -> void
+  {
+    {
+      const std::scoped_lock lock(mutex);
+      --active;
+    }
+    condition.notify_all();
+  }
+
+  /// Refuses further handlers and waits until at most @p remaining still run.
+  auto close(std::size_t remaining) -> void
+  {
+    std::unique_lock<std::mutex> lock(mutex);
+    closed = true;
+    condition.wait(lock, [this, remaining]() -> bool { return active <= remaining; });
+  }
+
+  std::mutex mutex;
+  std::condition_variable condition;
+  std::size_t active = 0;
+  bool closed = false;
+};
+
 auto Router::RequestIdHash::operator()(const RequestId &requestId) const noexcept -> std::size_t
 {
   if (std::holds_alternative<std::int64_t>(requestId))
@@ -283,6 +321,7 @@ auto Router::RequestIdEqual::operator()(const RequestId &left, const RequestId &
 Router::Router(RouterOptions options)
   : inboundState_(std::make_shared<Router::InboundState>())
   , options_(std::move(options))
+  , timeoutHandlerGate_(std::make_shared<Router::TimeoutHandlerGate>())
 {
   // Prefer externally-provided shared pools. Dedicated pools are allocated lazily
   // on first use so applySharedPools() can inject shared pools after construction
@@ -369,8 +408,11 @@ Router::~Router() noexcept
       inboundState_->completionPool = nullptr;
     }
 
-    // Stop and join dedicated timeoutPool_ (if owned) so no timeout handler can
-    // touch Router state after destruction begins.
+    // Stop and join dedicated timeoutPool_ (if owned), and wait for the handlers
+    // that run on a shared one, so no timeout handler can touch Router state
+    // after destruction begins. A handler that destroys its own router is the
+    // one handler that cannot be waited for.
+    timeoutHandlerGate_->close(isCurrentThreadTimeoutWorker() ? 1U : 0U);
     stopTimeoutWorker();
     {
       const std::scoped_lock lock(mutex_);
@@ -801,22 +843,31 @@ auto Router::armRequestTimeout(const std::shared_ptr<InFlightRequestState> &inFl
   inFlightIt->second->timeoutTimer = timeoutTimer;
 
   timeoutTimer->async_wait(
-    [this, requestId = inFlightRequest->request.id, errorReporter = options_.errorReporter](const auto &errorCode) -> void
+    [this, gate = timeoutHandlerGate_, requestId = inFlightRequest->request.id, errorReporter = options_.errorReporter](const auto &errorCode) -> void
     {
-      const detail::RouterTimeoutThreadGuard timeoutGuard(*this);
-      try
+      // A wait that the destructor cancelled can be delivered after the router
+      // is gone; the gate, not `this`, says whether it still exists.
+      if (!gate->enter())
       {
-        if (errorCode)
-        {
-          return;
-        }
+        return;
+      }
 
-        handleRequestTimeout(requestId);
-      }
-      catch (...)
       {
-        reportCurrentException(errorReporter, "Router::timeout callback");
+        const detail::RouterTimeoutThreadGuard timeoutGuard(*this);
+        try
+        {
+          if (!errorCode)
+          {
+            handleRequestTimeout(requestId);
+          }
+        }
+        catch (...)
+        {
+          reportCurrentException(errorReporter, "Router::timeout callback");
+        }
       }
+
+      gate->leave();
     });
 }
 
