@@ -779,7 +779,12 @@ auto parseClientCapabilityKinds(const jsonrpc::JsonValue &clientCapabilities, Cl
     }
     if (clientCapabilities.contains(kSamplingCapability))
     {
-      parsed.sampling = isDeclared(clientCapabilities.at(kSamplingCapability));
+      const auto &sampling = clientCapabilities.at(kSamplingCapability);
+      parsed.sampling = isDeclared(sampling);
+      if (sampling.is_object() && sampling.contains("tools"))
+      {
+        parsed.samplingTools = isDeclared(sampling.at("tools"));
+      }
     }
     if (clientCapabilities.contains(kRootsCapability))
     {

@@ -85,6 +85,7 @@ set(MCP_SDK_SOURCES
     src/ext/extension_registry.cpp
     src/lifecycle/session.cpp
     src/detail/initialize_codec.cpp
+    src/detail/input_request_validation.cpp
     src/mrtr/codec.cpp
     src/mrtr/input_fetcher.cpp
     src/mrtr/round.cpp

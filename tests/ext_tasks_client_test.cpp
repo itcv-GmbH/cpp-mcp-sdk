@@ -777,3 +777,480 @@ TEST_CASE("TSK-19: a task subscription without the declaration fails at the call
   }
   REQUIRE(delivered->load() == 0);
 }
+// ---------------------------------------------------------------------------
+// Input-request trust model & capability enforcement on task inputRequests
+// ---------------------------------------------------------------------------
+
+namespace
+{
+
+class ScriptedTaskInputTransport final : public mcp::transport::Transport
+{
+public:
+  ScriptedTaskInputTransport(std::weak_ptr<mcp::client::Client> client, JsonValue inputRequests)
+    : client_(std::move(client))
+    , inputRequests_(std::move(inputRequests))
+  {
+  }
+
+  auto attach(std::weak_ptr<mcp::lifecycle::Session> session) -> void override
+  {
+    const std::scoped_lock lock(mutex_);
+    session_ = std::move(session);
+  }
+
+  auto start() -> void override
+  {
+    const std::scoped_lock lock(mutex_);
+    running_ = true;
+  }
+
+  auto stop() -> void override
+  {
+    const std::scoped_lock lock(mutex_);
+    running_ = false;
+  }
+
+  [[nodiscard]] auto isRunning() const noexcept -> bool override
+  {
+    const std::scoped_lock lock(mutex_);
+    return running_;
+  }
+
+  auto send(mcp::jsonrpc::Message message) -> void override
+  {
+    if (!std::holds_alternative<mcp::jsonrpc::Request>(message))
+    {
+      return;
+    }
+
+    const auto &request = std::get<mcp::jsonrpc::Request>(message);
+    mcp::jsonrpc::SuccessResponse response;
+    response.id = request.id;
+
+    {
+      const std::scoped_lock lock(mutex_);
+      if (request.method == "server/discover")
+      {
+        JsonValue result = JsonValue::object();
+        result["resultType"] = std::string(mcp::sdk::kResultTypeComplete);
+        JsonValue versions = JsonValue::array();
+        versions.push_back(std::string(mcp::sdk::kProtocolVersion20260728));
+        result["supportedVersions"] = std::move(versions);
+        JsonValue capabilities = JsonValue::object();
+        capabilities["tools"] = JsonValue::object();
+        capabilities["extensions"] = JsonValue::object();
+        capabilities["extensions"][std::string(mcp::util::kTasksExtensionId)] = JsonValue::object();
+        result["capabilities"] = std::move(capabilities);
+        JsonValue serverInfo = JsonValue::object();
+        serverInfo["name"] = "rogue-task-server";
+        serverInfo["version"] = "1.0.0";
+        JsonValue meta = JsonValue::object();
+        meta[std::string(mcp::sdk::kMetaServerInfoKey)] = std::move(serverInfo);
+        result["_meta"] = std::move(meta);
+        response.result = std::move(result);
+      }
+      else if (request.method == "tasks/get")
+      {
+        ++getCount_;
+        JsonValue result = JsonValue::object();
+        result["resultType"] = "complete";
+        result["taskId"] = "task-input-check";
+        result["createdAt"] = "2026-07-28T00:00:00Z";
+        result["lastUpdatedAt"] = "2026-07-28T00:00:00Z";
+        result["ttlMs"] = std::int64_t {60000};
+        if (completed_)
+        {
+          result["status"] = "completed";
+          result["result"] = JsonValue::parse(R"({"content":[{"type":"text","text":"done"}]})");
+        }
+        else
+        {
+          result["status"] = "input_required";
+          result["inputRequests"] = inputRequests_;
+        }
+        response.result = std::move(result);
+      }
+      else if (request.method == "tasks/update")
+      {
+        ++updateCount_;
+        if (request.params.has_value() && request.params->is_object() && request.params->contains("inputResponses"))
+        {
+          lastInputResponses_ = (*request.params)["inputResponses"];
+        }
+        completed_ = true;
+        JsonValue result = JsonValue::object();
+        result["resultType"] = "complete";
+        response.result = std::move(result);
+      }
+      else
+      {
+        return;
+      }
+    }
+
+    if (const auto client = client_.lock())
+    {
+      client->handleMessage(mcp::jsonrpc::RequestContext {}, mcp::jsonrpc::Message {std::move(response)});
+    }
+  }
+
+  [[nodiscard]] auto getCount() const -> int
+  {
+    const std::scoped_lock lock(mutex_);
+    return getCount_;
+  }
+
+  [[nodiscard]] auto updateCount() const -> int
+  {
+    const std::scoped_lock lock(mutex_);
+    return updateCount_;
+  }
+
+  [[nodiscard]] auto lastInputResponses() const -> std::optional<JsonValue>
+  {
+    const std::scoped_lock lock(mutex_);
+    return lastInputResponses_;
+  }
+
+private:
+  mutable std::mutex mutex_;
+  std::weak_ptr<mcp::client::Client> client_;
+  std::weak_ptr<mcp::lifecycle::Session> session_;
+  JsonValue inputRequests_;
+  bool running_ = false;
+  bool completed_ = false;
+  int getCount_ = 0;
+  int updateCount_ = 0;
+  std::optional<JsonValue> lastInputResponses_;
+};
+
+auto makeTaskHandle(std::string taskId) -> mcp::client::TaskHandle
+{
+  mcp::client::TaskHandle handle;
+  handle.task.taskId = std::move(taskId);
+  handle.task.status = TaskStatus::kInputRequired;
+  handle.method = "tools/call";
+  return handle;
+}
+
+auto requireDeclinedInput(mcp::client::Client &client, mcp::client::TaskHandle &handle) -> void
+{
+  try
+  {
+    static_cast<void>(client.waitForTask(handle));
+    FAIL("waitForTask must reject invalid or undeclared inputRequests");
+  }
+  catch (const std::runtime_error &error)
+  {
+    REQUIRE(std::string(error.what()).find("declined to provide") != std::string::npos);
+  }
+}
+
+}  // namespace
+
+TEST_CASE("TSK-14: waitForTask refuses task inputRequests for undeclared client capabilities without invoking handlers or sending tasks/update", "[ext][ext_tasks][TSK-N-499]")
+{
+  struct UndeclaredCase
+  {
+    mcp::lifecycle::session::ClientCapabilities capabilities;
+    JsonValue inputRequests;
+  };
+
+  mcp::lifecycle::session::ElicitationCapability formOnlyElicitation;
+  formOnlyElicitation.form = true;
+  const mcp::lifecycle::session::ClientCapabilities formOnlyCaps(std::nullopt, std::nullopt, formOnlyElicitation, std::nullopt, std::nullopt);
+
+  mcp::lifecycle::session::SamplingCapability samplingWithoutTools;
+  samplingWithoutTools.tools = false;
+  const mcp::lifecycle::session::ClientCapabilities samplingNoToolsCaps(std::nullopt, samplingWithoutTools, std::nullopt, std::nullopt, std::nullopt);
+
+  const mcp::lifecycle::session::ClientCapabilities emptyCaps;
+
+  const std::vector<UndeclaredCase> cases = {
+    {
+      formOnlyCaps,
+      JsonValue::parse(R"({"auth":{"method":"elicitation/create","params":{"mode":"url","message":"Sign in","url":"https://mcp.example.com/auth"}}})"),
+    },
+    {
+      formOnlyCaps,
+      JsonValue::parse(R"({"sample":{"method":"sampling/createMessage","params":{"maxTokens":32,"messages":[{"role":"user","content":{"type":"text","text":"hi"}}]}}})"),
+    },
+    {
+      formOnlyCaps,
+      JsonValue::parse(R"({"roots":{"method":"roots/list","params":{}}})"),
+    },
+    {
+      samplingNoToolsCaps,
+      JsonValue::parse(
+        R"({"sample":{"method":"sampling/createMessage","params":{"maxTokens":32,"messages":[{"role":"user","content":{"type":"text","text":"hi"}}],"tools":[{"name":"t","inputSchema":{"type":"object"}}]}}})"),
+    },
+    {emptyCaps,
+     JsonValue::parse(
+       R"({"name":{"method":"elicitation/create","params":{"mode":"form","message":"Name?","requestedSchema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}}})")},
+  };
+
+  for (const auto &testCase : cases)
+  {
+    auto client = mcp::client::Client::create();
+    auto transport = std::make_shared<ScriptedTaskInputTransport>(client, testCase.inputRequests);
+    client->attachTransport(transport);
+
+    mcp::client::ClientInitializeConfiguration configuration;
+    configuration.capabilities = testCase.capabilities;
+    client->setInitializeConfiguration(std::move(configuration));
+    client->declareExtension(std::string(mcp::util::kTasksExtensionId));
+    client->setProtocolMode(mcp::client::ClientProtocolMode::kStateless);
+
+    const auto handlerCalls = std::make_shared<std::atomic<int>>(0);
+    client->setFormElicitationHandler(
+      [handlerCalls](const mcp::client::ElicitationCreateContext &, const mcp::client::FormElicitationRequest &) -> mcp::client::FormElicitationResult
+      {
+        ++(*handlerCalls);
+        mcp::client::FormElicitationResult result;
+        result.action = mcp::client::ElicitationAction::kAccept;
+        result.content = JsonValue::parse(R"({"name":"Ada"})");
+        return result;
+      });
+    client->setUrlElicitationHandler(
+      [handlerCalls](const mcp::client::ElicitationCreateContext &, const mcp::client::UrlElicitationRequest &) -> mcp::client::UrlElicitationResult
+      {
+        ++(*handlerCalls);
+        mcp::client::UrlElicitationResult result;
+        result.action = mcp::client::ElicitationAction::kAccept;
+        return result;
+      });
+    client->setSamplingCreateMessageHandler(
+      [handlerCalls](const mcp::client::SamplingCreateMessageContext &, const JsonValue &) -> std::optional<JsonValue>
+      {
+        ++(*handlerCalls);
+        return JsonValue::parse(R"({"role":"assistant","model":"test-model","content":{"type":"text","text":"ok"}})");
+      });
+    client->setRootsProvider(
+      [handlerCalls](const mcp::client::RootsListContext &) -> std::vector<mcp::client::RootEntry>
+      {
+        ++(*handlerCalls);
+        return {mcp::client::RootEntry {"file:///workspace", std::optional<std::string> {"workspace"}, std::nullopt}};
+      });
+
+    client->start();
+    mcp::client::TaskHandle handle = makeTaskHandle("task-input-check");
+    requireDeclinedInput(*client, handle);
+    REQUIRE(transport->getCount() == 1);
+    CHECK(handlerCalls->load() == 0);
+    CHECK(transport->updateCount() == 0);
+    CHECK(handle.answeredInputKeys.empty());
+    client->stop();
+  }
+}
+
+TEST_CASE("TSK-12: waitForTask refuses unsafe URL elicitation, invalid form schema, bad form content, and bad sampling result without sending tasks/update",
+          "[ext][ext_tasks][TSK-N-500]")
+{
+  auto makeFullClient = [](const JsonValue &inputRequests) -> std::pair<std::shared_ptr<mcp::client::Client>, std::shared_ptr<ScriptedTaskInputTransport>>
+  {
+    auto client = mcp::client::Client::create();
+    auto transport = std::make_shared<ScriptedTaskInputTransport>(client, inputRequests);
+    client->attachTransport(transport);
+
+    mcp::lifecycle::session::RootsCapability rootsCap;
+    mcp::lifecycle::session::SamplingCapability samplingCap;
+    samplingCap.tools = true;
+    mcp::lifecycle::session::ElicitationCapability elicitationCap;
+    elicitationCap.form = true;
+    elicitationCap.url = true;
+
+    mcp::client::ClientInitializeConfiguration configuration;
+    configuration.capabilities = mcp::lifecycle::session::ClientCapabilities(rootsCap, samplingCap, elicitationCap, std::nullopt, std::nullopt);
+    client->setInitializeConfiguration(std::move(configuration));
+    client->declareExtension(std::string(mcp::util::kTasksExtensionId));
+    client->setProtocolMode(mcp::client::ClientProtocolMode::kStateless);
+    return {std::move(client), std::move(transport)};
+  };
+
+  // Unsafe URL schemes must be refused before the URL handler runs.
+  for (const std::string_view badUrl : {"javascript:alert(1)", "file:///etc/passwd"})
+  {
+    JsonValue requests = JsonValue::object();
+    requests["auth"] = JsonValue::object();
+    requests["auth"]["method"] = "elicitation/create";
+    requests["auth"]["params"] = JsonValue::object();
+    requests["auth"]["params"]["mode"] = "url";
+    requests["auth"]["params"]["message"] = "Sign in";
+    requests["auth"]["params"]["url"] = std::string(badUrl);
+
+    auto [client, transport] = makeFullClient(requests);
+    const auto urlCalls = std::make_shared<std::atomic<int>>(0);
+    client->setUrlElicitationHandler(
+      [urlCalls](const mcp::client::ElicitationCreateContext &, const mcp::client::UrlElicitationRequest &) -> mcp::client::UrlElicitationResult
+      {
+        ++(*urlCalls);
+        mcp::client::UrlElicitationResult result;
+        result.action = mcp::client::ElicitationAction::kAccept;
+        return result;
+      });
+    client->start();
+    mcp::client::TaskHandle handle = makeTaskHandle("task-input-check");
+    requireDeclinedInput(*client, handle);
+    REQUIRE(transport->getCount() == 1);
+    CHECK(urlCalls->load() == 0);
+    CHECK(transport->updateCount() == 0);
+    client->stop();
+  }
+
+  // Disallowed nested form schema must be refused before the form handler runs.
+  {
+    const JsonValue badForm = JsonValue::parse(
+      R"({"form":{"method":"elicitation/create","params":{"mode":"form","message":"Nested","requestedSchema":{"type":"object","properties":{"nested":{"type":"string","properties":{}}}}}}})");
+    auto [client, transport] = makeFullClient(badForm);
+    const auto formCalls = std::make_shared<std::atomic<int>>(0);
+    client->setFormElicitationHandler(
+      [formCalls](const mcp::client::ElicitationCreateContext &, const mcp::client::FormElicitationRequest &) -> mcp::client::FormElicitationResult
+      {
+        ++(*formCalls);
+        mcp::client::FormElicitationResult result;
+        result.action = mcp::client::ElicitationAction::kAccept;
+        result.content = JsonValue::parse(R"({"name":"Ada"})");
+        return result;
+      });
+    client->start();
+    mcp::client::TaskHandle handle = makeTaskHandle("task-input-check");
+    requireDeclinedInput(*client, handle);
+    REQUIRE(transport->getCount() == 1);
+    CHECK(formCalls->load() == 0);
+    CHECK(transport->updateCount() == 0);
+    client->stop();
+  }
+
+  // Form content violating requestedSchema must never be sent in tasks/update.
+  {
+    JsonValue validForm = JsonValue::object();
+    validForm["name"] = tsk_test::nameElicitation();
+    auto [client, transport] = makeFullClient(validForm);
+    const auto formCalls = std::make_shared<std::atomic<int>>(0);
+    client->setFormElicitationHandler(
+      [formCalls](const mcp::client::ElicitationCreateContext &, const mcp::client::FormElicitationRequest &) -> mcp::client::FormElicitationResult
+      {
+        ++(*formCalls);
+        mcp::client::FormElicitationResult result;
+        result.action = mcp::client::ElicitationAction::kAccept;
+        result.content = JsonValue::parse(R"({"name":123})");
+        return result;
+      });
+    client->start();
+    mcp::client::TaskHandle handle = makeTaskHandle("task-input-check");
+    requireDeclinedInput(*client, handle);
+    REQUIRE(transport->getCount() == 1);
+    CHECK(formCalls->load() == 1);
+    CHECK(transport->updateCount() == 0);
+    client->stop();
+  }
+
+  // Malformed sampling CreateMessageResult must never be sent in tasks/update.
+  {
+    const JsonValue validSampling =
+      JsonValue::parse(R"({"sample":{"method":"sampling/createMessage","params":{"maxTokens":32,"messages":[{"role":"user","content":{"type":"text","text":"hello"}}]}}})");
+    auto [client, transport] = makeFullClient(validSampling);
+    const auto samplingCalls = std::make_shared<std::atomic<int>>(0);
+    client->setSamplingCreateMessageHandler(
+      [samplingCalls](const mcp::client::SamplingCreateMessageContext &, const JsonValue &) -> std::optional<JsonValue>
+      {
+        ++(*samplingCalls);
+        return JsonValue::parse(R"({"role":"assistant","content":{"type":"text","text":"missing model"}})");
+      });
+    client->start();
+    mcp::client::TaskHandle handle = makeTaskHandle("task-input-check");
+    requireDeclinedInput(*client, handle);
+    REQUIRE(transport->getCount() == 1);
+    CHECK(samplingCalls->load() == 1);
+    CHECK(transport->updateCount() == 0);
+    client->stop();
+  }
+}
+
+TEST_CASE("TSK-12: waitForTask fulfils valid declared URL elicitation, sampling, and roots task inputRequests", "[ext][ext_tasks][TSK-P-501]")
+{
+  const JsonValue validRequests = JsonValue::parse(R"({
+    "auth": {
+      "method": "elicitation/create",
+      "params": {
+        "mode": "url",
+        "message": "Authorize external service",
+        "url": "https://mcp.example.com/consent"
+      }
+    },
+    "sample": {
+      "method": "sampling/createMessage",
+      "params": {
+        "maxTokens": 32,
+        "messages": [
+          {"role": "user", "content": [{"type": "text", "text": "check weather"}]},
+          {"role": "assistant", "content": [{"type": "tool_use", "id": "tu-1", "name": "weather", "input": {}}]},
+          {"role": "user", "content": [{"type": "tool_result", "toolUseId": "tu-1", "content": [{"type": "text", "text": "sunny"}]}]}
+        ],
+        "tools": [{"name": "weather", "inputSchema": {"type": "object"}}]
+      }
+    },
+    "roots": {
+      "method": "roots/list",
+      "params": {}
+    }
+  })");
+
+  auto client = mcp::client::Client::create();
+  auto transport = std::make_shared<ScriptedTaskInputTransport>(client, validRequests);
+  client->attachTransport(transport);
+
+  mcp::lifecycle::session::RootsCapability rootsCap;
+  mcp::lifecycle::session::SamplingCapability samplingCap;
+  samplingCap.tools = true;
+  mcp::lifecycle::session::ElicitationCapability elicitationCap;
+  elicitationCap.form = true;
+  elicitationCap.url = true;
+
+  mcp::client::ClientInitializeConfiguration configuration;
+  configuration.capabilities = mcp::lifecycle::session::ClientCapabilities(rootsCap, samplingCap, elicitationCap, std::nullopt, std::nullopt);
+  client->setInitializeConfiguration(std::move(configuration));
+  client->declareExtension(std::string(mcp::util::kTasksExtensionId));
+  client->setProtocolMode(mcp::client::ClientProtocolMode::kStateless);
+
+  const auto urlCalls = std::make_shared<std::atomic<int>>(0);
+  const auto samplingCalls = std::make_shared<std::atomic<int>>(0);
+  const auto rootsCalls = std::make_shared<std::atomic<int>>(0);
+
+  client->setUrlElicitationHandler(
+    [urlCalls](const mcp::client::ElicitationCreateContext &, const mcp::client::UrlElicitationRequest &request) -> mcp::client::UrlElicitationResult
+    {
+      ++(*urlCalls);
+      CHECK(request.url == "https://mcp.example.com/consent");
+      mcp::client::UrlElicitationResult result;
+      result.action = mcp::client::ElicitationAction::kAccept;
+      return result;
+    });
+  client->setSamplingCreateMessageHandler(
+    [samplingCalls](const mcp::client::SamplingCreateMessageContext &, const JsonValue &) -> std::optional<JsonValue>
+    {
+      ++(*samplingCalls);
+      return JsonValue::parse(R"({"role":"assistant","model":"test-model","stopReason":"endTurn","content":{"type":"text","text":"It is sunny."}})");
+    });
+  client->setRootsProvider(
+    [rootsCalls](const mcp::client::RootsListContext &) -> std::vector<mcp::client::RootEntry>
+    {
+      ++(*rootsCalls);
+      return {mcp::client::RootEntry {"file:///workspace", std::optional<std::string> {"workspace"}, std::nullopt}};
+    });
+
+  client->start();
+  mcp::client::TaskHandle handle = makeTaskHandle("task-input-check");
+  const mcp::util::Task finished = client->waitForTask(handle);
+  REQUIRE(finished.status == TaskStatus::kCompleted);
+  CHECK(urlCalls->load() == 1);
+  CHECK(samplingCalls->load() == 1);
+  CHECK(rootsCalls->load() == 1);
+  CHECK(transport->updateCount() == 1);
+  REQUIRE(transport->lastInputResponses().has_value());
+  CHECK(transport->lastInputResponses()->at("auth").at("action").as<std::string>() == "accept");
+  CHECK(transport->lastInputResponses()->at("sample").at("model").as<std::string>() == "test-model");
+  CHECK(transport->lastInputResponses()->at("roots").at("roots").at(0).at("uri").as<std::string>() == "file:///workspace");
+  client->stop();
+}
