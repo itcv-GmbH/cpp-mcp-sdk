@@ -2826,8 +2826,8 @@ TEST_CASE("CRD-07: ServerCardClient built-in fetcher blocks DNS rebinding to loo
   card::ServerCardClientOptions clientOptions;
   clientOptions.dnsResolver = [resolverCalls](std::string_view) -> std::vector<std::string>
   {
-    const int call = resolverCalls->fetch_add(1);
-    return call == 0 ? std::vector<std::string> {"93.184.216.34"} : std::vector<std::string> {"127.0.0.1"};
+    resolverCalls->fetch_add(1);
+    return std::vector<std::string> {"127.0.0.1"};
   };
   card::ServerCardClient client(std::move(clientOptions));
 
@@ -2835,6 +2835,67 @@ TEST_CASE("CRD-07: ServerCardClient built-in fetcher blocks DNS rebinding to loo
   const std::optional<card::ServerCardError> error = errorOf([&client, &url]() -> void { (void)client.fetch(url); });
   REQUIRE(error.has_value());
   REQUIRE(error->code() == card::ServerCardErrorCode::kSecurityPolicy);
-  REQUIRE(resolverCalls->load() == 2);
+  REQUIRE(resolverCalls->load() == 1);
   REQUIRE(listener.acceptedConnections->load() == 0);
+}
+
+TEST_CASE("CRD-07: ServerCardClient built-in fetcher connects to an allowed address of a dual-homed host in one DNS lookup while custom fetchers keep strict preflight",
+          "[ext][ext_server_card][CRD-P-680]")
+{
+  // Part 1: built-in fetcher resolves DNS once and connects to the allowed address when a
+  // dual-homed host also advertises blocked private/link-local addresses.
+  {
+    const std::string body = cardBody(std::string(kRemoteUrl));
+    mcp::transport::http::HttpServerOptions serverOptions;
+    serverOptions.endpoint.bindAddress = "127.0.0.1";
+    serverOptions.endpoint.port = 0;
+    mcp::transport::http::HttpServerRuntime server(serverOptions);
+    const auto requests = std::make_shared<std::atomic<int>>(0);
+    server.setRequestHandler(
+      [requests, body](const mcp::transport::http::ServerRequest &) -> mcp::transport::http::ServerResponse
+      {
+        requests->fetch_add(1);
+        mcp::transport::http::ServerResponse response;
+        response.statusCode = 200;
+        response.headers.push_back(mcp::transport::http::Header {"Content-Type", "application/json"});
+        response.body = body;
+        return response;
+      });
+    server.start();
+    struct StopGuard
+    {
+      mcp::transport::http::HttpServerRuntime *target;
+      ~StopGuard() noexcept { target->stop(); }
+    };
+    const StopGuard stopGuard {&server};
+
+    const auto resolverCalls = std::make_shared<std::atomic<int>>(0);
+    card::ServerCardClientOptions clientOptions;
+    clientOptions.securityPolicy.allowLoopbackHttp = true;
+    clientOptions.dnsResolver = [resolverCalls](std::string_view) -> std::vector<std::string>
+    {
+      resolverCalls->fetch_add(1);
+      return {"10.255.255.1", "169.254.169.254", "127.0.0.1"};
+    };
+    card::ServerCardClient client(std::move(clientOptions));
+
+    const std::string url = "http://localhost:" + std::to_string(server.localPort()) + "/mcp/server-card";
+    const card::RetrievedServerCard retrieved = client.fetch(url);
+    REQUIRE(retrieved.card().name() == "com.example/weather");
+    REQUIRE(resolverCalls->load() == 1);
+    REQUIRE(requests->load() == 1);
+  }
+
+  // Part 2: custom fetcher keeps strict preflight and rejects dual-homed hosts containing a blocked IP.
+  {
+    const auto web = std::make_shared<FakeWeb>();
+    card::ServerCardClientOptions clientOptions = options(web);
+    clientOptions.dnsResolver = [](std::string_view) -> std::vector<std::string> { return {"10.0.0.1", "93.184.216.34"}; };
+    card::ServerCardClient client(std::move(clientOptions));
+
+    const std::optional<card::ServerCardError> error = errorOf([&client]() -> void { (void)client.fetch("https://dual.example/mcp/server-card"); });
+    REQUIRE(error.has_value());
+    REQUIRE(error->code() == card::ServerCardErrorCode::kSecurityPolicy);
+    REQUIRE(web->requests.empty());
+  }
 }

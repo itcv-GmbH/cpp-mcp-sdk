@@ -1,0 +1,15 @@
+{
+  "package": "CRD",
+  "scenarios": [
+    {
+      "id": "CRD-P-680",
+      "polarity": "positive",
+      "rows": [
+        "CRD-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_client",
+      "case": "CRD-07: ServerCardClient built-in fetcher connects to an allowed address of a dual-homed host in one DNS lookup while custom fetchers keep strict preflight"
+    }
+  ]
+}

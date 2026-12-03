@@ -1,0 +1,36 @@
+{
+  "package": "EMA",
+  "scenarios": [
+    {
+      "id": "EMA-N-672",
+      "polarity": "negative",
+      "rows": [
+        "EMA-02",
+        "EMA-03"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_enterprise",
+      "case": "EMA-02: pre-registered resource credentials never fall back to a second authorization server"
+    },
+    {
+      "id": "EMA-P-673",
+      "polarity": "positive",
+      "rows": [
+        "EMA-02"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_enterprise",
+      "case": "EMA-02: a portable CIMD client without issuer-bound credentials falls back to the next listed authorization server"
+    },
+    {
+      "id": "EMA-N-674",
+      "polarity": "negative",
+      "rows": [
+        "EMA-03"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_enterprise",
+      "case": "EMA-03: blocked resource token_endpoint host or IP is refused before identityAssertion or IdP token exchange"
+    }
+  ]
+}

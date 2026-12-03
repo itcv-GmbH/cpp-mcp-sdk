@@ -2,6 +2,7 @@
 
 #include "mcp/auth/oauth_client.hpp"
 
+#include "mcp/auth/detail/token_endpoint_policy.hpp"
 namespace mcp::auth
 {
 namespace
@@ -55,11 +56,29 @@ auto buildTokenExchangeHttpRequest(const OAuthTokenExchangeRequest &) -> OAuthTo
   throw OAuthClientError(OAuthClientErrorCode::kSecurityPolicyViolation, authDisabledMessage());
 }
 
-auto executeTokenRequestWithPolicy(const OAuthTokenRequestExecutionRequest &) -> OAuthHttpResponse
+namespace detail
+{
+
+auto validateTokenEndpointHostWithoutDns(std::string_view /*host*/, const OAuthHttpSecurityPolicy & /*policy*/) -> bool
 {
   throw OAuthClientError(OAuthClientErrorCode::kSecurityPolicyViolation, authDisabledMessage());
 }
 
+auto validateTokenEndpointHost(std::string_view /*host*/, const OAuthHttpSecurityPolicy & /*policy*/, TokenEndpointHostCheckMode /*mode*/) -> void
+{
+  throw OAuthClientError(OAuthClientErrorCode::kSecurityPolicyViolation, authDisabledMessage());
+}
+
+auto executeTokenRequestWithPolicy(const OAuthTokenRequestExecutionRequest & /*request*/, TokenEndpointHostCheckMode /*hostCheckMode*/) -> OAuthHttpResponse
+{
+  throw OAuthClientError(OAuthClientErrorCode::kSecurityPolicyViolation, authDisabledMessage());
+}
+}  // namespace detail
+
+auto executeTokenRequestWithPolicy(const OAuthTokenRequestExecutionRequest &) -> OAuthHttpResponse
+{
+  throw OAuthClientError(OAuthClientErrorCode::kSecurityPolicyViolation, authDisabledMessage());
+}
 auto executeProtectedResourceRequestWithStepUp(const OAuthStepUpExecutionRequest &) -> OAuthHttpResponse
 {
   throw OAuthClientError(OAuthClientErrorCode::kSecurityPolicyViolation, authDisabledMessage());

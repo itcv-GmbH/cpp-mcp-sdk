@@ -46,6 +46,7 @@ public:
 
   /// Throws EnterpriseAuthorizationError for failures of the exchange or the jwt-bearer grant.
   [[nodiscard]] auto accessToken() -> std::optional<std::string> override;
+  [[nodiscard]] auto accessTokenWithContext() -> std::optional<TokenWithContext> override;
   auto handleUnauthorized(const AccessTokenRejection &rejection) -> void override;
   /// Context of the cached access token (issuer and token generation); std::nullopt before the
   /// first challenge.

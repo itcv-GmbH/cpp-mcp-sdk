@@ -584,11 +584,11 @@ auto resolveHostWithSystemDns(std::string_view host) -> std::vector<std::string>
   return addresses;
 }
 
-auto validateHostAddressability(const ParsedUrl &url, const DiscoveryDnsResolver &resolver, const DiscoverySecurityPolicy &policy) -> void
+auto validateHostAddressabilityWithoutDns(const ParsedUrl &url, const DiscoverySecurityPolicy &policy) -> bool
 {
   if (policy.allowPrivateAndLocalAddresses || (policy.allowLoopbackHttp && mcp::detail::isLoopbackHost(url.host)))
   {
-    return;
+    return false;
   }
 
   if (mcp::detail::isLocalhostHostName(url.host))
@@ -605,6 +605,16 @@ auto validateHostAddressability(const ParsedUrl &url, const DiscoveryDnsResolver
       throw AuthorizationDiscoveryError(AuthorizationDiscoveryErrorCode::kSecurityPolicyViolation, "Discovery URL resolves to a blocked private or local address");
     }
 
+    return false;
+  }
+
+  return true;
+}
+
+auto validateHostAddressability(const ParsedUrl &url, const DiscoveryDnsResolver &resolver, const DiscoverySecurityPolicy &policy) -> void
+{
+  if (!validateHostAddressabilityWithoutDns(url, policy))
+  {
     return;
   }
 
@@ -629,7 +639,6 @@ auto validateHostAddressability(const ParsedUrl &url, const DiscoveryDnsResolver
     }
   }
 }
-
 auto defaultHttpFetcher(const DiscoveryHttpRequest &request, std::string_view host, const DiscoveryDnsResolver &dnsResolver, const DiscoverySecurityPolicy &policy)
   -> DiscoveryHttpResponse
 {
@@ -716,8 +725,17 @@ auto executeDiscoveryGet(std::string initialUrl,
       throw AuthorizationDiscoveryError(AuthorizationDiscoveryErrorCode::kSecurityPolicyViolation, "Discovery URLs must use HTTPS");
     }
 
-    validateHostAddressability(currentUrl, preflightResolver, policy);
-
+    if (fetcher)
+    {
+      validateHostAddressability(currentUrl, preflightResolver, policy);
+    }
+    else
+    {
+      // Built-in fetcher resolves DNS once at connect time in HttpClientRuntime and applies
+      // isAllowedOutboundAddressText; skip pre-flight DNS so dual-homed hosts work and each
+      // hop resolves only once.
+      static_cast<void>(validateHostAddressabilityWithoutDns(currentUrl, policy));
+    }
     DiscoveryHttpRequest request;
     request.method = "GET";
     request.url = serializeUrl(currentUrl);
@@ -796,7 +814,8 @@ auto firstResourceMetadataChallenge(const std::vector<BearerWwwAuthenticateChall
   return std::nullopt;
 }
 
-auto selectAuthorizationServerCandidates(const ProtectedResourceMetadata &metadata, std::string_view requiredIssuer, bool allowLoopbackHttp) -> std::vector<std::string>
+auto selectAuthorizationServerCandidates(const ProtectedResourceMetadata &metadata, std::string_view requiredIssuer, bool allowLoopbackHttp, bool allowFallback)
+  -> std::vector<std::string>
 {
   if (!requiredIssuer.empty())
   {
@@ -828,6 +847,10 @@ auto selectAuthorizationServerCandidates(const ProtectedResourceMetadata &metada
       // The issuer identifier is kept verbatim: RFC 8414 section 3.3 compares the
       // document's issuer with it for identity, without normalization.
       candidates.emplace_back(mcp::detail::trimAsciiWhitespace(candidate));
+      if (!allowFallback)
+      {
+        break;
+      }
     }
     catch (const AuthorizationDiscoveryError &)
     {
@@ -1241,8 +1264,7 @@ auto discoverAuthorizationMetadata(const AuthorizationDiscoveryRequest &request)
   }
 
   const std::vector<std::string> authorizationServerCandidates =
-    selectAuthorizationServerCandidates(result.protectedResourceMetadata, request.authorizationServerIssuer, policy.allowLoopbackHttp);
-
+    selectAuthorizationServerCandidates(result.protectedResourceMetadata, request.authorizationServerIssuer, policy.allowLoopbackHttp, request.allowAuthorizationServerFallback);
   bool authorizationMetadataResolved = false;
   std::optional<AuthorizationDiscoveryError> lastNetworkFailure;
   for (const std::string &candidateIssuer : authorizationServerCandidates)

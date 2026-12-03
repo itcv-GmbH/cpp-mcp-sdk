@@ -985,5 +985,248 @@ TEST_CASE("CachingAccessTokenProvider clamps huge and negative expiresIn values 
   }
 }
 
+TEST_CASE("CachingAccessTokenProvider::accessToken stays un-wedged if copying acquireToken throws during pending setup", "[auth][oauth][token_provider][AU0-P-676]")
+{
+  struct ThrowOnSecondCopy
+  {
+    std::shared_ptr<std::atomic<int>> copies = std::make_shared<std::atomic<int>>(0);
+    std::shared_ptr<std::atomic<int>> failAtCopy = std::make_shared<std::atomic<int>>(0);
+
+    ThrowOnSecondCopy() = default;
+    ThrowOnSecondCopy(const ThrowOnSecondCopy &other)
+      : copies(other.copies)
+      , failAtCopy(other.failAtCopy)
+    {
+      const int current = copies->fetch_add(1) + 1;
+      if (failAtCopy->load() > 0 && current == failAtCopy->load())
+      {
+        throw std::bad_alloc();
+      }
+    }
+    ThrowOnSecondCopy(ThrowOnSecondCopy &&) noexcept = default;
+    auto operator=(const ThrowOnSecondCopy &) -> ThrowOnSecondCopy & = default;
+    auto operator=(ThrowOnSecondCopy &&) noexcept -> ThrowOnSecondCopy & = default;
+    ~ThrowOnSecondCopy() = default;
+
+    auto operator()() const -> auth::OAuthTokenResult
+    {
+      auth::OAuthTokenSuccess success;
+      success.accessToken = "recovered-tok";
+      success.tokenType = "Bearer";
+      success.expiresIn = std::chrono::seconds(3600);
+      success.issuer = std::string(kIssuerA);
+      return success;
+    }
+  };
+
+  ThrowOnSecondCopy callable;
+  const auto copies = callable.copies;
+  const auto failAtCopy = callable.failAtCopy;
+
+  auth::CachingAccessTokenProviderOptions options;
+  options.issuer = std::string(kIssuerA);
+  options.clock = []() -> std::chrono::system_clock::time_point { return std::chrono::system_clock::time_point(std::chrono::seconds(1800000000)); };
+  options.acquireToken = std::move(callable);
+
+  const auto provider = std::make_shared<auth::CachingAccessTokenProvider>(std::move(options));
+  // Arm failure for the exact next copy of options_.acquireToken inside accessToken().
+  failAtCopy->store(copies->load() + 1);
+
+  REQUIRE_THROWS_AS(static_cast<void>(provider->accessToken()), std::bad_alloc);
+
+  // Subsequent caller must NOT hang on a wedged inFlight_ pointer.
+  failAtCopy->store(0);
+  std::future<std::optional<std::string>> recovery = std::async(std::launch::async, [provider]() -> std::optional<std::string> { return provider->accessToken(); });
+  REQUIRE(recovery.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+  REQUIRE(recovery.get() == std::optional<std::string>("recovered-tok"));
+}
+
+TEST_CASE("CachingAccessTokenProvider::rebind immediately wakes parked waiters without blocking on the superseded leader", "[auth][oauth][token_provider][AU0-P-677]")
+{
+  struct Gate
+  {
+    std::mutex mutex;
+    std::condition_variable cv;
+    int acquisitions = 0;
+    int clockCalls = 0;
+    bool releaseOldLeader = false;
+
+    auto open() -> void
+    {
+      {
+        const std::scoped_lock lock(mutex);
+        releaseOldLeader = true;
+      }
+      cv.notify_all();
+    }
+  };
+
+  const auto gate = std::make_shared<Gate>();
+  auth::CachingAccessTokenProviderOptions options;
+  options.issuer = std::string(kIssuerA);
+  options.clock = [gate]() -> std::chrono::system_clock::time_point
+  {
+    {
+      const std::scoped_lock lock(gate->mutex);
+      ++gate->clockCalls;
+    }
+    gate->cv.notify_all();
+    return std::chrono::system_clock::time_point(std::chrono::seconds(1800000000));
+  };
+  options.acquireToken = [gate]() -> auth::OAuthTokenResult
+  {
+    std::unique_lock lock(gate->mutex);
+    ++gate->acquisitions;
+    gate->cv.notify_all();
+    gate->cv.wait_for(lock, std::chrono::seconds(10), [gate]() -> bool { return gate->releaseOldLeader; });
+    auth::OAuthTokenSuccess success;
+    success.accessToken = "stale-old-leader-tok";
+    success.tokenType = "Bearer";
+    success.expiresIn = std::chrono::seconds(3600);
+    success.issuer = std::string(kIssuerA);
+    return success;
+  };
+
+  const auto provider = std::make_shared<auth::CachingAccessTokenProvider>(std::move(options));
+  std::future<std::optional<std::string>> oldLeader = std::async(std::launch::async, [provider]() -> std::optional<std::string> { return provider->accessToken(); });
+  {
+    std::unique_lock lock(gate->mutex);
+    REQUIRE(gate->cv.wait_for(lock, std::chrono::seconds(5), [gate]() -> bool { return gate->acquisitions >= 1; }));
+  }
+
+  // Park a waiter behind the old leader.
+  std::future<std::optional<std::string>> waiter = std::async(std::launch::async, [provider]() -> std::optional<std::string> { return provider->accessToken(); });
+  {
+    std::unique_lock lock(gate->mutex);
+    REQUIRE(gate->cv.wait_for(lock, std::chrono::seconds(5), [gate]() -> bool { return gate->clockCalls >= 2; }));
+  }
+  // Ensure waiter is actually parked while oldLeader is still blocked.
+  REQUIRE(waiter.wait_for(std::chrono::milliseconds(30)) == std::future_status::timeout);
+
+  // Rebind while oldLeader is STILL blocked!
+  provider->rebind(std::string(kIssuerB),
+                   []() -> auth::OAuthTokenResult
+                   {
+                     auth::OAuthTokenSuccess success;
+                     success.accessToken = "new-issuer-b-tok";
+                     success.tokenType = "Bearer";
+                     success.expiresIn = std::chrono::seconds(3600);
+                     success.issuer = std::string(kIssuerB);
+                     return success;
+                   });
+
+  // Waiter MUST wake immediately and return issuer B's token BEFORE oldLeader is released.
+  const bool waiterDoneBeforeRelease = waiter.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+  gate->open();
+
+  REQUIRE(waiterDoneBeforeRelease);
+  REQUIRE(waiter.get() == std::optional<std::string>("new-issuer-b-tok"));
+  REQUIRE(oldLeader.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+  REQUIRE(oldLeader.get() == std::optional<std::string>("new-issuer-b-tok"));
+}
+
+TEST_CASE("Concurrent failed CachingAccessTokenProvider::accessToken callers each receive an independent exception instance", "[auth][oauth][token_provider][AU0-N-682]")
+{
+  struct SyncState
+  {
+    std::mutex mutex;
+    std::condition_variable cv;
+    int acquisitions = 0;
+    int clockCalls = 0;
+    int insideCatch = 0;
+    bool releaseAcquire = false;
+    bool releaseCatch = false;
+  };
+
+  const auto state = std::make_shared<SyncState>();
+  auth::CachingAccessTokenProviderOptions options;
+  options.issuer = std::string(kIssuerA);
+  options.clock = [state]() -> std::chrono::system_clock::time_point
+  {
+    {
+      const std::scoped_lock lock(state->mutex);
+      ++state->clockCalls;
+    }
+    state->cv.notify_all();
+    return std::chrono::system_clock::time_point(std::chrono::seconds(1800000000));
+  };
+  options.acquireToken = [state]() -> auth::OAuthTokenResult
+  {
+    std::unique_lock lock(state->mutex);
+    ++state->acquisitions;
+    state->cv.notify_all();
+    state->cv.wait_for(lock, std::chrono::seconds(5), [state]() -> bool { return state->releaseAcquire; });
+    auth::OAuthTokenErrorResponse error;
+    error.statusCode = 401;
+    error.error = "invalid_client";
+    return error;
+  };
+
+  const auto provider = std::make_shared<auth::CachingAccessTokenProvider>(std::move(options));
+
+  struct CatchObservation
+  {
+    std::string errorCode;
+    std::uintptr_t address = 0;
+  };
+
+  auto callOnce = [provider, state]() -> CatchObservation
+  {
+    try
+    {
+      static_cast<void>(provider->accessToken());
+    }
+    catch (const auth::OAuthTokenEndpointError &error)
+    {
+      CatchObservation observed;
+      observed.errorCode = error.response().error;
+      observed.address = reinterpret_cast<std::uintptr_t>(&error);
+      std::unique_lock lock(state->mutex);
+      ++state->insideCatch;
+      if (state->insideCatch >= 3)
+      {
+        state->releaseCatch = true;
+        state->cv.notify_all();
+      }
+      else
+      {
+        state->cv.wait_for(lock, std::chrono::seconds(5), [state]() -> bool { return state->releaseCatch; });
+      }
+      return observed;
+    }
+    return {};
+  };
+
+  std::future<CatchObservation> leader = std::async(std::launch::async, callOnce);
+  {
+    std::unique_lock lock(state->mutex);
+    REQUIRE(state->cv.wait_for(lock, std::chrono::seconds(5), [state]() -> bool { return state->acquisitions >= 1; }));
+  }
+  std::future<CatchObservation> waiter1 = std::async(std::launch::async, callOnce);
+  std::future<CatchObservation> waiter2 = std::async(std::launch::async, callOnce);
+  {
+    std::unique_lock lock(state->mutex);
+    REQUIRE(state->cv.wait_for(lock, std::chrono::seconds(5), [state]() -> bool { return state->clockCalls >= 3; }));
+  }
+
+  {
+    const std::scoped_lock lock(state->mutex);
+    state->releaseAcquire = true;
+  }
+  state->cv.notify_all();
+
+  const CatchObservation o0 = leader.get();
+  const CatchObservation o1 = waiter1.get();
+  const CatchObservation o2 = waiter2.get();
+
+  REQUIRE(o0.errorCode == "invalid_client");
+  REQUIRE(o1.errorCode == "invalid_client");
+  REQUIRE(o2.errorCode == "invalid_client");
+  REQUIRE(o0.address != 0U);
+  REQUIRE(o0.address != o1.address);
+  REQUIRE(o0.address != o2.address);
+  REQUIRE(o1.address != o2.address);
+}
+
 // NOLINTEND(llvm-prefer-static-over-anonymous-namespace, readability-function-cognitive-complexity, cppcoreguidelines-avoid-magic-numbers,
 // readability-magic-numbers)

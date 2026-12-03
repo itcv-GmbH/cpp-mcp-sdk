@@ -371,5 +371,42 @@ TEST_CASE("Pinned authorization discovery never falls back to another authorizat
   }
 }
 
+TEST_CASE("Discovery with allowAuthorizationServerFallback false probes only the first usable authorization server", "[auth][oauth][metadata][AU0-N-675]")
+{
+  SECTION("does not fall back to second listed issuer on 503, 404, or issuer mismatch")
+  {
+    CannedTransport transport;
+    transport.responses.emplace(std::string(kPrmUrl),
+                                jsonResponse(R"({"resource":"https://mcp.example.com/mcp","authorization_servers":["https://first.example.com","https://second.example.com"]})"));
+    transport.responses.emplace("https://first.example.com/.well-known/oauth-authorization-server", asMetadataFor("https://wrong.example.com"));
+    transport.responses.emplace("https://second.example.com/.well-known/oauth-authorization-server",
+                                jsonResponse(R"({"issuer":"https://second.example.com","token_endpoint":"https://second.example.com/token"})"));
+
+    auth::AuthorizationDiscoveryRequest request;
+    request.mcpEndpointUrl = std::string(kEndpoint);
+    request.wwwAuthenticateHeaderValues = {"Bearer resource_metadata=\"" + std::string(kPrmUrl) + "\""};
+    request.httpFetcher = transport.fetcher();
+    request.dnsResolver = [](std::string_view) -> std::vector<std::string> { return {"93.184.216.34"}; };
+    request.allowAuthorizationServerFallback = false;
+
+    try
+    {
+      static_cast<void>(auth::discoverAuthorizationMetadata(request));
+      FAIL("Expected discovery to fail without probing second issuer when allowAuthorizationServerFallback is false");
+    }
+    catch (const auth::AuthorizationDiscoveryError &error)
+    {
+      REQUIRE(error.code() == auth::AuthorizationDiscoveryErrorCode::kNotFound);
+    }
+
+    REQUIRE(*transport.requestedUrls
+            == std::vector<std::string> {
+              std::string(kPrmUrl),
+              "https://first.example.com/.well-known/oauth-authorization-server",
+              "https://first.example.com/.well-known/openid-configuration",
+            });
+  }
+}
+
 // NOLINTEND(llvm-prefer-static-over-anonymous-namespace, readability-function-cognitive-complexity, cppcoreguidelines-avoid-magic-numbers,
 // readability-magic-numbers)

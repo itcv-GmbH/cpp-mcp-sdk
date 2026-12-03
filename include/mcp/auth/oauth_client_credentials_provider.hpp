@@ -43,6 +43,7 @@ public:
   ~OAuthClientCredentialsProvider() override;
 
   [[nodiscard]] auto accessToken() -> std::optional<std::string> override;
+  [[nodiscard]] auto accessTokenWithContext() -> std::optional<TokenWithContext> override;
   /// Runs discovery for the challenge; throws AuthorizationDiscoveryError when it fails or
   /// names an authorization server other than the one the credentials belong to.
   auto handleUnauthorized(const AccessTokenRejection &rejection) -> void override;

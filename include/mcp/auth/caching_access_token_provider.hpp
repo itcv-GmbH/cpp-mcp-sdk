@@ -3,7 +3,6 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
-#include <exception>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -13,6 +12,7 @@
 #include <mcp/auth/access_token_provider.hpp>
 #include <mcp/auth/access_token_rejection.hpp>
 #include <mcp/auth/caching_access_token_provider_options.hpp>
+#include <mcp/auth/detail/captured_exception.hpp>
 #include <mcp/auth/oauth_token_result.hpp>
 #include <mcp/export.hpp>
 
@@ -30,6 +30,7 @@ public:
   explicit CachingAccessTokenProvider(CachingAccessTokenProviderOptions options);
 
   [[nodiscard]] auto accessToken() -> std::optional<std::string> override;
+  [[nodiscard]] auto accessTokenWithContext() -> std::optional<TokenWithContext> override;
   auto handleUnauthorized(const AccessTokenRejection &rejection) -> void override;
   /// "<provider>:<token generation>:<issuer>". The generation advances whenever the cached
   /// token is dropped (401, rebind) or due for renewal, so each token has its own key.
@@ -48,12 +49,13 @@ private:
     std::condition_variable cv;
     bool done = false;
     bool superseded = false;
-    std::optional<std::string> token;
-    std::exception_ptr error;
+    std::shared_ptr<const std::string> token;
+    std::shared_ptr<const std::string> authorizationContext;
+    detail::CapturedException failure;
   };
 
   /// Forgets the cached token; the caller holds mutex_.
-  auto dropToken() -> void;
+  auto dropToken() noexcept -> void;
 
   mutable std::mutex mutex_;
   CachingAccessTokenProviderOptions options_;

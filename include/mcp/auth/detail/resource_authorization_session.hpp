@@ -1,7 +1,7 @@
 #pragma once
 
 #include <condition_variable>
-#include <exception>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -10,9 +10,12 @@
 #include <string_view>
 #include <vector>
 
+#include <mcp/auth/access_token_provider.hpp>
 #include <mcp/auth/access_token_rejection.hpp>
 #include <mcp/auth/authorization_server_metadata.hpp>
 #include <mcp/auth/caching_access_token_provider.hpp>
+#include <mcp/auth/detail/captured_exception.hpp>
+#include <mcp/auth/detail/token_endpoint_policy.hpp>
 #include <mcp/auth/oauth_client_authentication.hpp>
 #include <mcp/auth/oauth_resource_authorization_options.hpp>
 #include <mcp/auth/oauth_scope_set.hpp>
@@ -32,6 +35,19 @@ namespace mcp::auth::detail
 class ResourceAuthorizationSession
 {
 public:
+  /// Whether first discovery may fall back to later entries in protected resource metadata
+  /// `authorization_servers` when the first usable entry fails metadata discovery.
+  enum class AuthorizationServerFallbackPolicy : std::uint8_t
+  {
+    /// Never fall back: credentials belong to a single authorization server (OCC, or any
+    /// client with pre-registered credentials).
+    kDisabled,
+    /// Allow fallback on first discovery only when the client carries a portable Client ID
+    /// Metadata Document URL without a client secret, without a pinned issuer, and without
+    /// bindCredentialsOnFirstDiscovery.
+    kPortableClientOnly,
+  };
+
   /// Everything one token request for the protected resource needs.
   struct GrantTarget
   {
@@ -42,6 +58,9 @@ public:
     std::optional<OAuthScopeSet> scopes;
     /// The configured credentials, with `issuer` bound to authorizationServer.issuer.
     OAuthClientAuthentication client;
+    /// Whether the session's tokenHttpExecutor is the SDK's built-in connect-time-filtered
+    /// executor or a custom executor requiring strict pre-flight DNS checks.
+    TokenEndpointHostCheckMode tokenEndpointHostCheckMode = TokenEndpointHostCheckMode::kStrictPreflight;
   };
 
   /// Performs one token acquisition. `options` has its defaults resolved.
@@ -51,11 +70,16 @@ public:
   /// client secret unless bindCredentialsOnFirstDiscovery is set), turns the loopback-HTTP
   /// opt-ins off unless the endpoint is a loopback host, and resolves the default token
   /// executor. `flowName` starts every error message. Throws OAuthClientError.
-  ResourceAuthorizationSession(OAuthResourceAuthorizationOptions options, std::string flowName, Grant grant);
+  ResourceAuthorizationSession(OAuthResourceAuthorizationOptions options,
+                               std::string flowName,
+                               Grant grant,
+                               AuthorizationServerFallbackPolicy fallbackPolicy = AuthorizationServerFallbackPolicy::kDisabled);
 
   /// std::nullopt until the first challenge was handled; then the cached token, acquiring a
   /// new one when needed (may throw).
   [[nodiscard]] auto accessToken() -> std::optional<std::string>;
+  /// Atomic (token, authorizationContext) pair; empty pair before the first challenge.
+  [[nodiscard]] auto accessTokenWithContext() -> std::optional<AccessTokenProvider::TokenWithContext>;
   /// Runs discovery for the challenge and binds, rebinds or invalidates the token cache.
   /// Throws AuthorizationDiscoveryError when discovery fails, including when the resource
   /// names another authorization server than the one the credentials belong to.
@@ -77,7 +101,7 @@ private:
     std::mutex mutex;
     std::condition_variable cv;
     bool done = false;
-    std::exception_ptr error;
+    CapturedException failure;
   };
 
   auto waitForDiscovery(const std::shared_ptr<PendingDiscovery> &pending, bool coalesced, const AccessTokenRejection &rejection) -> bool;
@@ -86,6 +110,8 @@ private:
   OAuthResourceAuthorizationOptions options_;
   std::string flowName_;
   Grant grant_;
+  AuthorizationServerFallbackPolicy fallbackPolicy_ = AuthorizationServerFallbackPolicy::kDisabled;
+  TokenEndpointHostCheckMode tokenEndpointHostCheckMode_ = TokenEndpointHostCheckMode::kStrictPreflight;
   mutable std::mutex mutex_;
   std::optional<GrantTarget> target_;
   std::shared_ptr<CachingAccessTokenProvider> tokens_;

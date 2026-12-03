@@ -36,6 +36,18 @@ public:
   /// different access token requires a different cache"). Called before requests are sent, so
   /// it must not perform network I/O. std::nullopt: no token is held yet.
   [[nodiscard]] virtual auto authorizationContext() const -> std::optional<std::string> = 0;
+
+  /// Atomically pairs the bearer token returned for a request with the authorization context
+  /// that token belongs to, so a concurrent renewal or rebind cannot mismatch them.
+  struct TokenWithContext
+  {
+    std::optional<std::string> token;
+    std::optional<std::string> authorizationContext;
+  };
+
+  /// Returns an atomic (token, authorizationContext) pair when supported by the provider, or
+  /// std::nullopt when the provider only implements accessToken() and authorizationContext().
+  [[nodiscard]] virtual auto accessTokenWithContext() -> std::optional<TokenWithContext> { return std::nullopt; }
 };
 
 }  // namespace mcp::auth

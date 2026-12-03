@@ -7,8 +7,8 @@
 #include <exception>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <mutex>
-#include <string>
 #include <string_view>
 #include <unordered_set>
 #include <utility>
@@ -19,11 +19,14 @@
 
 #include <openssl/evp.h>
 
+#include "mcp/auth/access_token_provider.hpp"
 #include "mcp/auth/access_token_rejection.hpp"
 #include "mcp/auth/authorization_server_metadata.hpp"
 #include "mcp/auth/caching_access_token_provider.hpp"
 #include "mcp/auth/caching_access_token_provider_options.hpp"
 #include "mcp/auth/client_authentication_method.hpp"
+#include "mcp/auth/detail/captured_exception.hpp"
+#include "mcp/auth/detail/token_endpoint_policy.hpp"
 #include "mcp/auth/jose/base64url.hpp"
 #include "mcp/auth/jose/jose_error.hpp"
 #include "mcp/auth/jose/jws.hpp"
@@ -827,14 +830,24 @@ auto parseTokenEndpointResponse(const OAuthHttpResponse &response, std::string_v
   return error;
 }
 
-auto requestToken(const OAuthTokenRequest &request, const OAuthHttpRequestExecutor &executor) -> OAuthTokenResult
+namespace detail
+{
+
+auto requestToken(const OAuthTokenRequest &request, const OAuthHttpRequestExecutor &executor, TokenEndpointHostCheckMode hostCheckMode) -> OAuthTokenResult
 {
   OAuthTokenRequestExecutionRequest execution;
   execution.tokenRequest = buildTokenEndpointHttpRequest(request);
   execution.requestExecutor = executor;
   execution.securityPolicy = request.securityPolicy;
-  const OAuthHttpResponse response = executeTokenRequestWithPolicy(execution);
+  const OAuthHttpResponse response = detail::executeTokenRequestWithPolicy(execution, hostCheckMode);
   return parseTokenEndpointResponse(response, request.authorizationServerMetadata.issuer);
+}
+
+}  // namespace detail
+
+auto requestToken(const OAuthTokenRequest &request, const OAuthHttpRequestExecutor &executor) -> OAuthTokenResult
+{
+  return detail::requestToken(request, executor, detail::TokenEndpointHostCheckMode::kStrictPreflight);
 }
 
 CachingAccessTokenProvider::CachingAccessTokenProvider(CachingAccessTokenProviderOptions options)
@@ -854,6 +867,17 @@ CachingAccessTokenProvider::CachingAccessTokenProvider(CachingAccessTokenProvide
 
 auto CachingAccessTokenProvider::accessToken() -> std::optional<std::string>
 {
+  const std::optional<TokenWithContext> pair = accessTokenWithContext();
+  if (!pair.has_value())
+  {
+    return std::nullopt;
+  }
+
+  return pair->token;
+}
+
+auto CachingAccessTokenProvider::accessTokenWithContext() -> std::optional<TokenWithContext>
+{
   for (;;)
   {
     const std::chrono::system_clock::time_point now = currentTime(options_.clock);
@@ -862,12 +886,16 @@ auto CachingAccessTokenProvider::accessToken() -> std::optional<std::string>
     std::string expectedIssuer;
     std::function<OAuthTokenResult()> acquireToken;
     std::uint64_t expectedBindingVersion = 0;
+    std::uint64_t expectedEpoch = 0;
 
     {
       const std::scoped_lock lock(mutex_);
       if (token_.has_value() && (!refreshAt_.has_value() || now < *refreshAt_))
       {
-        return token_;
+        TokenWithContext result;
+        result.token = token_;
+        result.authorizationContext = std::to_string(instance_) + ":" + std::to_string(epoch_) + ":" + options_.issuer;
+        return result;
       }
 
       if (inFlight_ != nullptr)
@@ -876,27 +904,36 @@ auto CachingAccessTokenProvider::accessToken() -> std::optional<std::string>
       }
       else
       {
+        // Allocate and copy everything that may throw before mutating any shared state so a
+        // failed allocation or callable copy never leaves inFlight_ wedged.
+        auto nextPending = std::make_shared<PendingAcquisition>();
+        std::string nextIssuer = options_.issuer;
+        std::function<OAuthTokenResult()> nextAcquireToken = options_.acquireToken;
+
         dropToken();
-        pending = std::make_shared<PendingAcquisition>();
-        inFlight_ = pending;
-        isLeader = true;
-        expectedIssuer = options_.issuer;
-        acquireToken = options_.acquireToken;
+        expectedIssuer.swap(nextIssuer);
+        acquireToken.swap(nextAcquireToken);
         expectedBindingVersion = bindingVersion_;
+        expectedEpoch = epoch_;
+        inFlight_ = nextPending;
+        pending = std::move(nextPending);
+        isLeader = true;
       }
     }
 
     if (!isLeader)
     {
       bool superseded = false;
-      std::exception_ptr error;
-      std::optional<std::string> token;
+      detail::CapturedException failure;
+      std::shared_ptr<const std::string> token;
+      std::shared_ptr<const std::string> context;
       {
         std::unique_lock pendingLock(pending->mutex);
         pending->cv.wait(pendingLock, [&pending]() -> bool { return pending->done; });
         superseded = pending->superseded;
-        error = pending->error;
+        failure = pending->failure;
         token = pending->token;
+        context = pending->authorizationContext;
       }
 
       if (superseded)
@@ -904,26 +941,92 @@ auto CachingAccessTokenProvider::accessToken() -> std::optional<std::string>
         continue;
       }
 
-      if (error != nullptr)
+      if (failure.hasError())
       {
-        std::rethrow_exception(error);
+        failure.rethrow();
       }
 
-      return token;
+      TokenWithContext result;
+      if (token != nullptr)
+      {
+        result.token = *token;
+      }
+      if (context != nullptr)
+      {
+        result.authorizationContext = *context;
+      }
+      return result;
     }
 
+    // Guarantees waiters are woken and inFlight_ is cleared even if an unexpected failure exits
+    // before the explicit commit below.
+    struct PendingGuard
+    {
+      CachingAccessTokenProvider *self;
+      std::shared_ptr<PendingAcquisition> pending;
+      bool committed = false;
+
+      ~PendingGuard() noexcept
+      {
+        if (committed || pending == nullptr)
+        {
+          return;
+        }
+        try
+        {
+          {
+            const std::scoped_lock lock(self->mutex_);
+            if (self->inFlight_ == pending)
+            {
+              self->inFlight_.reset();
+            }
+          }
+          bool shouldNotify = false;
+          {
+            const std::scoped_lock pendingLock(pending->mutex);
+            if (!pending->done)
+            {
+              pending->superseded = true;
+              pending->done = true;
+              shouldNotify = true;
+            }
+          }
+          if (shouldNotify)
+          {
+            pending->cv.notify_all();
+          }
+        }
+        catch (...)
+        {
+        }
+      }
+    };
+
+    PendingGuard guard {this, pending, false};
+
     std::optional<std::string> acquiredToken;
+    std::optional<std::string> cachedTokenCopy;
+    std::optional<std::string> contextString;
+    std::shared_ptr<const std::string> sharedToken;
+    std::shared_ptr<const std::string> sharedContext;
     std::optional<std::chrono::system_clock::time_point> computedRefreshAt;
-    std::exception_ptr caughtError;
+    detail::CapturedException failure;
     try
     {
       ValidatedToken validated = acquireAndValidateBearerToken(acquireToken, expectedIssuer, now, options_.refreshMargin);
+      // Pre-allocate every copy needed by the commit path inside try so commit uses only
+      // noexcept moves and can never throw while waiters are parked.
+      std::string builtContext = std::to_string(instance_) + ":" + std::to_string(expectedEpoch) + ":" + expectedIssuer;
+      sharedToken = std::make_shared<const std::string>(validated.accessToken);
+      sharedContext = std::make_shared<const std::string>(builtContext);
+      cachedTokenCopy = validated.accessToken;
       acquiredToken = std::move(validated.accessToken);
+      contextString = std::move(builtContext);
       computedRefreshAt = validated.refreshAt;
     }
     catch (...)
     {
-      caughtError = std::current_exception();
+      failure = detail::CapturedException::captureCurrent();
     }
 
     bool superseded = false;
@@ -935,42 +1038,55 @@ auto CachingAccessTokenProvider::accessToken() -> std::optional<std::string>
       }
 
       superseded = bindingVersion_ != expectedBindingVersion;
-      if (!superseded && caughtError == nullptr)
+      if (!superseded && !failure.hasError())
       {
-        token_ = acquiredToken;
+        token_ = std::move(cachedTokenCopy);
         refreshAt_ = computedRefreshAt;
       }
     }
 
+    bool shouldNotify = false;
     {
       const std::scoped_lock pendingLock(pending->mutex);
-      pending->superseded = superseded;
-      if (!superseded)
+      if (!pending->done)
       {
-        if (caughtError != nullptr)
+        pending->superseded = superseded;
+        if (!superseded)
         {
-          pending->error = caughtError;
+          if (failure.hasError())
+          {
+            pending->failure = failure;
+          }
+          else
+          {
+            pending->token = std::move(sharedToken);
+            pending->authorizationContext = std::move(sharedContext);
+          }
         }
-        else
-        {
-          pending->token = acquiredToken;
-        }
+        pending->done = true;
+        shouldNotify = true;
       }
-      pending->done = true;
     }
-    pending->cv.notify_all();
+    guard.committed = true;
+    if (shouldNotify)
+    {
+      pending->cv.notify_all();
+    }
 
     if (superseded)
     {
       continue;
     }
 
-    if (caughtError != nullptr)
+    if (failure.hasError())
     {
-      std::rethrow_exception(caughtError);
+      failure.rethrow();
     }
 
-    return acquiredToken;
+    TokenWithContext result;
+    result.token = std::move(acquiredToken);
+    result.authorizationContext = std::move(contextString);
+    return result;
   }
 }
 
@@ -1001,17 +1117,40 @@ auto CachingAccessTokenProvider::rebind(std::string issuer, std::function<OAuthT
     throw OAuthClientError(OAuthClientErrorCode::kInvalidInput, "CachingAccessTokenProvider::rebind requires an issuer and an acquireToken function");
   }
 
-  const std::scoped_lock lock(mutex_);
-  options_.issuer = std::move(issuer);
-  options_.acquireToken = std::move(acquireToken);
-  token_.reset();
-  refreshAt_.reset();
-  inFlight_.reset();
-  ++epoch_;
-  ++bindingVersion_;
+  std::shared_ptr<PendingAcquisition> supersededPending;
+  std::function<OAuthTokenResult()> droppedAcquireToken;
+  {
+    const std::scoped_lock lock(mutex_);
+    options_.issuer = std::move(issuer);
+    droppedAcquireToken.swap(options_.acquireToken);
+    options_.acquireToken.swap(acquireToken);
+    token_.reset();
+    refreshAt_.reset();
+    supersededPending = std::move(inFlight_);
+    ++epoch_;
+    ++bindingVersion_;
+  }
+
+  if (supersededPending != nullptr)
+  {
+    bool shouldNotify = false;
+    {
+      const std::scoped_lock pendingLock(supersededPending->mutex);
+      if (!supersededPending->done)
+      {
+        supersededPending->superseded = true;
+        supersededPending->done = true;
+        shouldNotify = true;
+      }
+    }
+    if (shouldNotify)
+    {
+      supersededPending->cv.notify_all();
+    }
+  }
 }
 
-auto CachingAccessTokenProvider::dropToken() -> void
+auto CachingAccessTokenProvider::dropToken() noexcept -> void
 {
   if (token_.has_value())
   {
@@ -1022,7 +1161,6 @@ auto CachingAccessTokenProvider::dropToken() -> void
   token_.reset();
   refreshAt_.reset();
 }
-
 auto CachingAccessTokenProvider::issuer() const -> std::string
 {
   const std::scoped_lock lock(mutex_);

@@ -7,12 +7,13 @@
 
 #include "mcp/auth/oauth_token_endpoint.hpp"
 
+#include "mcp/auth/access_token_provider.hpp"
 #include "mcp/auth/access_token_rejection.hpp"
 #include "mcp/auth/authorization_server_metadata.hpp"
 #include "mcp/auth/caching_access_token_provider.hpp"
 #include "mcp/auth/caching_access_token_provider_options.hpp"
 #include "mcp/auth/client_authentication_method.hpp"
-#include "mcp/auth/oauth_client_authentication.hpp"
+#include "mcp/auth/detail/token_endpoint_policy.hpp"
 #include "mcp/auth/oauth_client_error.hpp"
 #include "mcp/auth/oauth_client_error_code.hpp"
 #include "mcp/auth/oauth_http_request_executor.hpp"
@@ -72,6 +73,16 @@ auto parseTokenEndpointResponse(const OAuthHttpResponse & /*response*/, std::str
   throwAuthDisabled();
 }
 
+namespace detail
+{
+
+auto requestToken(const OAuthTokenRequest & /*request*/, const OAuthHttpRequestExecutor & /*executor*/, TokenEndpointHostCheckMode /*hostCheckMode*/) -> OAuthTokenResult
+{
+  throwAuthDisabled();
+}
+
+}  // namespace detail
+
 auto requestToken(const OAuthTokenRequest & /*request*/, const OAuthHttpRequestExecutor & /*executor*/) -> OAuthTokenResult
 {
   throwAuthDisabled();
@@ -83,6 +94,11 @@ CachingAccessTokenProvider::CachingAccessTokenProvider(CachingAccessTokenProvide
 }
 
 auto CachingAccessTokenProvider::accessToken() -> std::optional<std::string>
+{
+  throwAuthDisabled();
+}
+
+auto CachingAccessTokenProvider::accessTokenWithContext() -> std::optional<TokenWithContext>
 {
   throwAuthDisabled();
 }

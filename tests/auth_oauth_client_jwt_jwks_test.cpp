@@ -952,12 +952,11 @@ TEST_CASE("JWV never waits on a second background retrieval started after its ow
     std::promise<void> secondAttemptInFlight;
     std::promise<void> releaseSecondAttempt;
     std::shared_future<void> releaseSecondFuture {releaseSecondAttempt.get_future().share()};
-    std::shared_ptr<const jwt::JwksCache> cache;
+    std::weak_ptr<const jwt::JwksCache> cache;
     std::mutex threadsMutex;
     std::vector<std::thread> workers;
     std::optional<jwt::KeyResolution> secondCallerResult;
   };
-
   const auto state = std::make_shared<RaceState>();
 
   class Cleanup
@@ -1004,8 +1003,6 @@ TEST_CASE("JWV never waits on a second background retrieval started after its ow
     bool released_ = false;
   };
 
-  Cleanup cleanup(state);
-
   FakeClocks clocks;
   jwt::JwksCacheOptions options;
   options.jwksUri = std::string(kJwksUri);
@@ -1044,11 +1041,18 @@ TEST_CASE("JWV never waits on a second background retrieval started after its ow
       std::future<void> secondStarted = state->secondAttemptInFlight.get_future();
       {
         const std::scoped_lock lock(state->threadsMutex);
-        state->workers.emplace_back([state]() -> void { state->secondCallerResult = state->cache->resolve(jose::JwsAlgorithm::kRs256, std::string(kRsaKeyId), 3U); });
+        state->workers.emplace_back(
+          [state]() -> void
+          {
+            if (const std::shared_ptr<const jwt::JwksCache> cacheRef = state->cache.lock(); cacheRef != nullptr)
+            {
+              state->secondCallerResult = cacheRef->resolve(jose::JwsAlgorithm::kRs256, std::string(kRsaKeyId), 3U);
+            }
+          });
       }
 
       // Wait deterministically until attempt 2 is in flight, then return to caller 1.
-      secondStarted.wait();
+      static_cast<void>(secondStarted.wait_for(seconds(10)));
       return;
     }
 
@@ -1058,7 +1062,7 @@ TEST_CASE("JWV never waits on a second background retrieval started after its ow
       state->workers.emplace_back(
         [state, work = std::move(task)]() -> void
         {
-          state->releaseSecondFuture.wait();
+          static_cast<void>(state->releaseSecondFuture.wait_for(seconds(10)));
           work();
           state->secondFetchCompleted.store(true);
         });
@@ -1066,40 +1070,35 @@ TEST_CASE("JWV never waits on a second background retrieval started after its ow
     state->secondAttemptInFlight.set_value();
   };
 
-  state->cache = std::make_shared<const jwt::JwksCache>(std::move(options));
-
-  auto firstDone = std::make_shared<std::promise<jwt::KeyResolution>>();
-  std::future<jwt::KeyResolution> firstFuture = firstDone->get_future();
-  std::thread firstCaller([state, firstDone]() -> void { firstDone->set_value(state->cache->resolve(jose::JwsAlgorithm::kRs256, std::string(kRsaKeyId), 3U)); });
-
-  // Caller 1 must return immediately with its own failed retrieval's outcome while attempt 2 is
-  // still held in flight; waiting on attempt 2 blocks until cleanup releases the gate.
-  const std::future_status firstStatus = firstFuture.wait_for(seconds(2));
-  const bool completedBeforeSecondReleased = (firstStatus == std::future_status::ready) && !state->secondFetchCompleted.load();
-
-  cleanup.release();
-  firstCaller.join();
-  const jwt::KeyResolution firstOutcome = firstFuture.get();
-
-  REQUIRE(completedBeforeSecondReleased);
-  REQUIRE(firstOutcome.status == jwt::KeyResolutionStatus::kUnavailable);
-
-  // Join caller 2 and verify attempt 2 populated the cache for caller 2.
+  std::weak_ptr<const jwt::JwksCache> cacheLifetimeObserver;
   {
-    std::vector<std::thread> toJoin;
+    const auto cache = std::make_shared<const jwt::JwksCache>(std::move(options));
+    cacheLifetimeObserver = cache;
+    state->cache = cache;
+    Cleanup cleanup(state);
+
+    auto firstDone = std::make_shared<std::promise<jwt::KeyResolution>>();
+    std::future<jwt::KeyResolution> firstFuture = firstDone->get_future();
     {
       const std::scoped_lock lock(state->threadsMutex);
-      toJoin.swap(state->workers);
+      state->workers.emplace_back([cache, firstDone]() -> void { firstDone->set_value(cache->resolve(jose::JwsAlgorithm::kRs256, std::string(kRsaKeyId), 3U)); });
     }
-    for (std::thread &worker : toJoin)
-    {
-      if (worker.joinable())
-      {
-        worker.join();
-      }
-    }
+
+    // Caller 1 must return immediately with its own failed retrieval's outcome while attempt 2 is
+    // still held in flight; waiting on attempt 2 blocks until cleanup releases the gate.
+    const std::future_status firstStatus = firstFuture.wait_for(seconds(5));
+    const bool completedBeforeSecondReleased = (firstStatus == std::future_status::ready) && !state->secondFetchCompleted.load();
+
+    cleanup.release();
+    REQUIRE(firstFuture.wait_for(seconds(5)) == std::future_status::ready);
+    const jwt::KeyResolution firstOutcome = firstFuture.get();
+
+    REQUIRE(completedBeforeSecondReleased);
+    REQUIRE(firstOutcome.status == jwt::KeyResolutionStatus::kUnavailable);
   }
 
+  // Every worker has joined and no shared_ptr cycle keeps JwksCache or its Impl alive.
+  REQUIRE(cacheLifetimeObserver.expired());
   REQUIRE(state->fetchCalls.load() == 2);
   REQUIRE(state->secondCallerResult.has_value());
   REQUIRE(state->secondCallerResult->status == jwt::KeyResolutionStatus::kFound);
@@ -1319,8 +1318,8 @@ TEST_CASE("JWV blocks DNS rebinding on the built-in JWKS fetcher before connecti
   fixture.cacheOptions.httpFetcher = {};
   fixture.cacheOptions.dnsResolver = [resolverCalls](std::string_view) -> std::vector<std::string>
   {
-    const int call = resolverCalls->fetch_add(1);
-    return call == 0 ? std::vector<std::string> {"93.184.216.34"} : std::vector<std::string> {"127.0.0.1"};
+    resolverCalls->fetch_add(1);
+    return std::vector<std::string> {"127.0.0.1"};
   };
 
   requireRefused(fixture.verify(rsaToken()), VerificationFailure::kKeySetUnavailable);
@@ -1330,8 +1329,35 @@ TEST_CASE("JWV blocks DNS rebinding on the built-in JWKS fetcher before connecti
   ioContext.stop();
   acceptThread.join();
 
-  REQUIRE(resolverCalls->load() == 2);
+  REQUIRE(resolverCalls->load() == 1);
   REQUIRE(acceptedConnections->load() == 0);
+}
+
+TEST_CASE("JWV ignores allowLoopbackHttp on redirects from a non-loopback jwks_uri", "[jwv][JWV-N-730][JWV-09]")
+{
+  const auto loopbackRequests = std::make_shared<std::atomic<int>>(0);
+  VerifierFixture fixture;
+  fixture.cacheOptions.jwksUri = std::string(kJwksUri);
+  fixture.cacheOptions.securityPolicy.allowLoopbackHttp = true;
+  fixture.cacheOptions.securityPolicy.requireSameOriginRedirects = false;
+  fixture.cacheOptions.httpFetcher = [loopbackRequests](const mcp::auth::DiscoveryHttpRequest &request) -> mcp::auth::DiscoveryHttpResponse
+  {
+    mcp::auth::DiscoveryHttpResponse response;
+    if (request.url == kJwksUri)
+    {
+      response.statusCode = 302;
+      response.headers.push_back(mcp::auth::DiscoveryHeader {"Location", "http://127.0.0.1:8080/jwks"});
+      return response;
+    }
+
+    loopbackRequests->fetch_add(1);
+    response.statusCode = 200;
+    response.body = defaultJwks();
+    return response;
+  };
+
+  requireRefused(fixture.verify(rsaToken()), VerificationFailure::kKeySetUnavailable);
+  REQUIRE(loopbackRequests->load() == 0);
 }
 
 #endif

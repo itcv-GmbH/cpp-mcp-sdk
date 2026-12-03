@@ -1655,5 +1655,242 @@ TEST_CASE("EMA-01: cross-origin 307 redirect on IdP token exchange never leaks s
   REQUIRE(peers->asRequests.empty());
 }
 
+TEST_CASE("EMA-02: pre-registered resource credentials never fall back to a second authorization server", "[auth][oauth][ema][EMA-N-672]")
+{
+  SECTION("client_secret with bindCredentialsOnFirstDiscovery does not fall back on 503, network error, or issuer mismatch")
+  {
+    enum class FirstServerFailure : std::uint8_t
+    {
+      kServiceUnavailable,
+      kNetworkError,
+      kIssuerMismatch,
+    };
+
+    for (const FirstServerFailure failureMode : {FirstServerFailure::kServiceUnavailable, FirstServerFailure::kNetworkError, FirstServerFailure::kIssuerMismatch})
+    {
+      const auto peers = makePeers();
+      peers->documents[std::string(kPrmPathUrl)] = R"({"resource":"https://mcp.example.com/mcp","authorization_servers":["https://as-a.example.com","https://as-b.example.com"]})";
+      peers->documents.erase(std::string(kAsMetadataUrl));
+      peers->documents["https://as-b.example.com/.well-known/oauth-authorization-server"] = authorizationServerMetadata("https://as-b.example.com");
+
+      const auto firstHealthy = std::make_shared<bool>(false);
+      const AssertionSource assertions;
+      auth::EnterpriseManagedAuthorizationOptions options = makeOptions(peers, assertions);
+      options.resourceAuthorization.bindCredentialsOnFirstDiscovery = true;
+      options.resourceAuthorization.discoveryHttpFetcher = [peers, firstHealthy, failureMode](const auth::DiscoveryHttpRequest &request) -> auth::DiscoveryHttpResponse
+      {
+        peers->log.push_back("GET " + request.url);
+        if (request.url.rfind("https://as-a.example.com/", 0) == 0 && !*firstHealthy)
+        {
+          if (failureMode == FirstServerFailure::kNetworkError)
+          {
+            throw auth::AuthorizationDiscoveryError(auth::AuthorizationDiscoveryErrorCode::kNetworkFailure, "as-a down");
+          }
+          auth::DiscoveryHttpResponse response;
+          if (failureMode == FirstServerFailure::kServiceUnavailable)
+          {
+            response.statusCode = 503;
+            return response;
+          }
+          response.statusCode = 200;
+          response.headers.push_back(auth::DiscoveryHeader {"Content-Type", "application/json"});
+          response.body = authorizationServerMetadata("https://other.example.com");
+          return response;
+        }
+        auth::DiscoveryHttpResponse response;
+        const auto found = peers->documents.find(request.url);
+        if (found == peers->documents.end())
+        {
+          response.statusCode = 404;
+          return response;
+        }
+        response.statusCode = 200;
+        response.headers.push_back(auth::DiscoveryHeader {"Content-Type", "application/json"});
+        response.body = found->second;
+        return response;
+      };
+
+      const auto provider = std::make_shared<auth::EnterpriseManagedAuthorizationProvider>(std::move(options));
+      const auto transport = makeTransport(provider, mcpExecutor(peers));
+
+      try
+      {
+        static_cast<void>(transport->send(ping()));
+        FAIL("Expected discovery failure without fallback");
+      }
+      catch (const auth::AuthorizationDiscoveryError &error)
+      {
+        const auth::AuthorizationDiscoveryErrorCode expected =
+          failureMode == FirstServerFailure::kNetworkError ? auth::AuthorizationDiscoveryErrorCode::kNetworkFailure : auth::AuthorizationDiscoveryErrorCode::kNotFound;
+        REQUIRE(error.code() == expected);
+      }
+      REQUIRE(*assertions.calls == 0);
+      REQUIRE(peers->idpRequests.empty());
+      REQUIRE(peers->asRequests.empty());
+      REQUIRE(provider->authorizationServerIssuer().empty());
+      for (const std::string &entry : peers->log)
+      {
+        REQUIRE(entry.find("https://as-b.example.com") == std::string::npos);
+      }
+
+      peers->documents["https://as-a.example.com/.well-known/oauth-authorization-server"] = authorizationServerMetadata("https://as-a.example.com");
+      *firstHealthy = true;
+      REQUIRE(transport->send(ping()).statusCode == 200);
+      REQUIRE(provider->authorizationServerIssuer() == "https://as-a.example.com");
+      REQUIRE(peers->asRequests.size() == 1U);
+      REQUIRE(peers->asRequests.front().url == "https://as-a.example.com/token");
+    }
+  }
+
+  SECTION("pre-registered non-CIMD private_key_jwt client does not fall back to a second authorization server")
+  {
+    const auto peers = makePeers();
+    peers->documents[std::string(kPrmPathUrl)] = R"({"resource":"https://mcp.example.com/mcp","authorization_servers":["https://as-a.example.com","https://as-b.example.com"]})";
+    peers->documents.erase(std::string(kAsMetadataUrl));
+    peers->documents["https://as-b.example.com/.well-known/oauth-authorization-server"] =
+      authorizationServerMetadata("https://as-b.example.com", R"(["private_key_jwt"])", R"(,"token_endpoint_auth_signing_alg_values_supported":["ES256"])");
+
+    const AssertionSource assertions;
+    auth::EnterpriseManagedAuthorizationOptions options = makeOptions(peers, assertions);
+    options.resourceAuthorization.bindCredentialsOnFirstDiscovery = false;
+    options.resourceAuthorization.client.clientSecret.reset();
+    options.resourceAuthorization.client.assertionSigner = std::make_shared<jose::PemJwsSigner>(kEcPrivateKeyPem);
+
+    const auto provider = std::make_shared<auth::EnterpriseManagedAuthorizationProvider>(std::move(options));
+    const auto transport = makeTransport(provider, mcpExecutor(peers));
+
+    REQUIRE_THROWS_AS(static_cast<void>(transport->send(ping())), auth::AuthorizationDiscoveryError);
+    REQUIRE(*assertions.calls == 0);
+    REQUIRE(peers->idpRequests.empty());
+    REQUIRE(peers->asRequests.empty());
+    REQUIRE(provider->authorizationServerIssuer().empty());
+    for (const std::string &entry : peers->log)
+    {
+      REQUIRE(entry.find("https://as-b.example.com") == std::string::npos);
+    }
+  }
+}
+
+TEST_CASE("EMA-02: a portable CIMD client without issuer-bound credentials falls back to the next listed authorization server", "[auth][oauth][ema][EMA-P-673]")
+{
+  const auto peers = makePeers();
+  peers->documents[std::string(kPrmPathUrl)] =
+    R"({"resource":"https://mcp.example.com/mcp","authorization_servers":["https://down-as.example.com","https://backup-as.example.com"]})";
+  peers->documents.erase(std::string(kAsMetadataUrl));
+  peers->documents["https://backup-as.example.com/.well-known/oauth-authorization-server"] = authorizationServerMetadata("https://backup-as.example.com", R"(["none"])");
+
+  const AssertionSource assertions;
+  auth::EnterpriseManagedAuthorizationOptions options = makeOptions(peers, assertions);
+  options.resourceAuthorization.bindCredentialsOnFirstDiscovery = false;
+  options.resourceAuthorization.client.clientId = "https://client.example.com/oauth/client-metadata.json";
+  options.resourceAuthorization.client.clientSecret.reset();
+  options.resourceAuthorization.client.assertionSigner.reset();
+
+  const auto provider = std::make_shared<auth::EnterpriseManagedAuthorizationProvider>(std::move(options));
+  const auto transport = makeTransport(provider, mcpExecutor(peers));
+
+  REQUIRE(transport->send(ping()).statusCode == 200);
+  REQUIRE(provider->authorizationServerIssuer() == "https://backup-as.example.com");
+  REQUIRE(peers->asRequests.size() == 1U);
+  REQUIRE(peers->asRequests.front().url == "https://backup-as.example.com/token");
+}
+
+TEST_CASE("EMA-03: blocked resource token_endpoint host or IP is refused before identityAssertion or IdP token exchange", "[auth][oauth][ema][EMA-N-674]")
+{
+  SECTION("loopback, metadata IP, localhost., and private-resolving resource token_endpoint fail before identityAssertion")
+  {
+    for (const std::string &blockedEndpoint : std::vector<std::string> {
+           "https://127.0.0.1/token",
+           "https://169.254.169.254/token",
+           "https://localhost./token",
+           "https://private-as.example/token",
+         })
+    {
+      INFO(blockedEndpoint);
+      const auto peers = makePeers();
+      peers->documents[std::string(kAsMetadataUrl)] =
+        R"({"issuer":"https://auth.example.com","token_endpoint":")" + blockedEndpoint + R"(","token_endpoint_auth_methods_supported":["client_secret_basic"]})";
+      const AssertionSource assertions;
+      auth::EnterpriseManagedAuthorizationOptions options = makeOptions(peers, assertions);
+      options.resourceAuthorization.discoveryDnsResolver = [](std::string_view host) -> std::vector<std::string>
+      {
+        if (host == "private-as.example")
+        {
+          return {"10.0.0.5"};
+        }
+        return {"93.184.216.34"};
+      };
+      const auto transport = makeTransport(peers, std::move(options));
+
+      const auto [code, message] = captureOAuthError([&transport]() -> void { static_cast<void>(transport->send(ping())); });
+      REQUIRE(code == auth::OAuthClientErrorCode::kSecurityPolicyViolation);
+      requireNoSecrets(message, *peers);
+      REQUIRE(*assertions.calls == 0);
+      REQUIRE(peers->idpRequests.empty());
+      REQUIRE(peers->asRequests.empty());
+    }
+  }
+
+  SECTION("dual-homed resource token_endpoint is refused with a custom executor but passes preflight with the built-in executor")
+  {
+    // Custom executor: no connect-time filter available, so strict preflight refuses before identityAssertion().
+    {
+      const auto peers = makePeers();
+      peers->documents[std::string(kAsMetadataUrl)] =
+        R"({"issuer":"https://auth.example.com","token_endpoint":"https://dual-as.example/token","token_endpoint_auth_methods_supported":["client_secret_basic"]})";
+      const AssertionSource assertions;
+      auth::EnterpriseManagedAuthorizationOptions options = makeOptions(peers, assertions);
+      options.resourceAuthorization.discoveryDnsResolver = [](std::string_view host) -> std::vector<std::string>
+      {
+        if (host == "dual-as.example")
+        {
+          return {"10.0.0.1", "93.184.216.34"};
+        }
+        return {"93.184.216.34"};
+      };
+      const auto transport = makeTransport(peers, std::move(options));
+
+      const auto [code, message] = captureOAuthError([&transport]() -> void { static_cast<void>(transport->send(ping())); });
+      REQUIRE(code == auth::OAuthClientErrorCode::kSecurityPolicyViolation);
+      REQUIRE(*assertions.calls == 0);
+      REQUIRE(peers->idpRequests.empty());
+    }
+
+    // Built-in executor: connect-time filter selects allowed IPs, so preflight allows dual-homed host and proceeds to identityAssertion().
+    {
+      const auto peers = makePeers();
+      peers->documents[std::string(kAsMetadataUrl)] =
+        R"({"issuer":"https://auth.example.com","token_endpoint":"https://dual-as.example/token","token_endpoint_auth_methods_supported":["client_secret_basic"]})";
+      const auto assertionCalls = std::make_shared<int>(0);
+      auth::EnterpriseManagedAuthorizationOptions options = makeOptions(peers);
+      options.resourceAuthorization.tokenHttpExecutor = {};
+      options.resourceAuthorization.discoveryDnsResolver = [](std::string_view host) -> std::vector<std::string>
+      {
+        if (host == "dual-as.example")
+        {
+          return {"10.0.0.1", "93.184.216.34"};
+        }
+        return {"93.184.216.34"};
+      };
+      options.identityAssertion = [assertionCalls]() -> auth::EnterpriseIdentityAssertion
+      {
+        ++*assertionCalls;
+        return auth::EnterpriseIdentityAssertion {"", auth::EnterpriseSubjectTokenType::kIdToken};
+      };
+      const auto transport = makeTransport(peers, std::move(options));
+      try
+      {
+        static_cast<void>(transport->send(ping()));
+        FAIL("Expected kIdentityAssertionUnavailable after dual-homed preflight passed");
+      }
+      catch (const auth::EnterpriseAuthorizationError &error)
+      {
+        REQUIRE(error.reason() == auth::EnterpriseAuthorizationErrorCode::kIdentityAssertionUnavailable);
+      }
+      REQUIRE(*assertionCalls == 1);
+    }
+  }
+}
+
 // NOLINTEND(llvm-prefer-static-over-anonymous-namespace, readability-function-cognitive-complexity, cppcoreguidelines-avoid-magic-numbers,
 // readability-magic-numbers)

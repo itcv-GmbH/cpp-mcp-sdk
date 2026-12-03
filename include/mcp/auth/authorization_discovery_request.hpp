@@ -21,10 +21,16 @@ struct AuthorizationDiscoveryRequest
   /// When non-empty, the authorization server to use: the protected resource metadata must
   /// list exactly this issuer, otherwise discovery fails with kMetadataValidation, and no
   /// fallback to other listed servers occurs. Clients with pre-registered credentials pass
-  /// the issuer they are registered with (MCP "Authorization Server Binding"). When empty,
-  /// usable HTTPS issuers listed in protected resource metadata are tried in order on
-  /// discovery failure.
+  /// the issuer they are registered with (MCP "Authorization Server Binding"). When empty
+  /// and allowAuthorizationServerFallback is true, usable HTTPS issuers listed in protected
+  /// resource metadata are tried in order on discovery failure.
   std::string authorizationServerIssuer;
+  /// Controls whether unpinned discovery (empty authorizationServerIssuer) falls back to
+  /// subsequent entries in protected resource metadata `authorization_servers` when the
+  /// first usable entry fails metadata discovery. Set to false when credentials belong to a
+  /// single authorization server (or bind to whichever server the resource names first) so
+  /// discovery never falls back to another independent authorization server.
+  bool allowAuthorizationServerFallback = true;
 };
 
 }  // namespace mcp::auth

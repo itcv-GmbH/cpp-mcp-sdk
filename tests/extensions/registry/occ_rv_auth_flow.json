@@ -51,16 +51,6 @@
       "lane": "L1",
       "test": "mcp_sdk_test_auth_oauth_client_credentials",
       "case": "OCC-02: a pre-registered secret bound to an issuer never falls back to another listed authorization server"
-    },
-    {
-      "id": "OCC-P-355",
-      "polarity": "positive",
-      "rows": [
-        "OCC-02"
-      ],
-      "lane": "L1",
-      "test": "mcp_sdk_test_auth_oauth_client_credentials",
-      "case": "OCC-02: an unpinned assertion-signer client falls back to the next listed authorization server on first discovery and binds to it"
     }
   ]
 }

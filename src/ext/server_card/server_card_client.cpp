@@ -1741,8 +1741,17 @@ struct ServerCardClient::Impl
       {
         fail(ServerCardErrorCode::kSecurityPolicy, "HTTPS is required: " + exchange.urlChain.back());
       }
-      checkHost(*current, policy);
-
+      if (options.httpFetcher)
+      {
+        checkHost(*current, policy);
+      }
+      else
+      {
+        // Built-in fetcher resolves DNS once at connect time in HttpClientRuntime and applies
+        // isAllowedOutboundAddressText; skip pre-flight DNS so dual-homed hosts work and each
+        // hop resolves only once.
+        static_cast<void>(checkHostWithoutDns(*current, policy));
+      }
       auth::DiscoveryHttpRequest request;
       request.method = "GET";
       request.url = exchange.urlChain.back();

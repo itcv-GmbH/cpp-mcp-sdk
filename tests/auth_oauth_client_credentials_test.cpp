@@ -1602,8 +1602,8 @@ TEST_CASE("OCC-01: built-in token executor blocks DNS rebinding and private toke
     {
       if (host == "rebind-token.example")
       {
-        const int call = tokenHostCalls->fetch_add(1);
-        return call == 0 ? std::vector<std::string> {"93.184.216.34"} : std::vector<std::string> {"127.0.0.1"};
+        tokenHostCalls->fetch_add(1);
+        return std::vector<std::string> {"127.0.0.1"};
       }
       return {"93.184.216.34"};
     };
@@ -1611,7 +1611,7 @@ TEST_CASE("OCC-01: built-in token executor blocks DNS rebinding and private toke
 
     const auto [rebindCode, rebindMessage] = captureOAuthError([&transport]() -> void { static_cast<void>(transport->send(ping())); });
     CHECK(rebindCode == auth::OAuthClientErrorCode::kSecurityPolicyViolation);
-    CHECK(tokenHostCalls->load() == 2);
+    CHECK(tokenHostCalls->load() == 1);
   }
   catch (...)
   {
@@ -2095,25 +2095,344 @@ TEST_CASE("OCC-02: a pre-registered secret bound to an issuer never falls back t
   }
 }
 
-TEST_CASE("OCC-02: an unpinned assertion-signer client falls back to the next listed authorization server on first discovery and binds to it", "[auth][oauth][occ][OCC-P-355]")
+TEST_CASE("OCC-02: a pre-registered client secret with bindCredentialsOnFirstDiscovery never falls back to a second authorization server", "[auth][oauth][occ][OCC-N-670]")
 {
-  const auto peers = std::make_shared<Peers>();
-  peers->documents[std::string(kPrmPathUrl)] =
-    R"({"resource":"https://mcp.example.com/mcp","authorization_servers":["https://down-as.example.com","https://backup-as.example.com"]})";
-  peers->documents["https://backup-as.example.com/.well-known/oauth-authorization-server"] =
-    authorizationServerMetadata("https://backup-as.example.com", R"(["private_key_jwt"])", R"(,"token_endpoint_auth_signing_alg_values_supported":["ES256"])");
-  peers->tokenEndpoint = issueBearerToken;
+  enum class FirstServerFailure : std::uint8_t
+  {
+    kServiceUnavailable,
+    kNetworkError,
+    kIssuerMismatch,
+  };
 
-  const auto signer = std::make_shared<jose::PemJwsSigner>(kEcPrivateKeyPem);
-  auth::OAuthResourceAuthorizationOptions options = makeOptions(peers, jwtClient(signer));
-  options.bindCredentialsOnFirstDiscovery = false;
+  for (const FirstServerFailure failureMode : {FirstServerFailure::kServiceUnavailable, FirstServerFailure::kNetworkError, FirstServerFailure::kIssuerMismatch})
+  {
+    const auto peers = std::make_shared<Peers>();
+    peers->documents[std::string(kPrmPathUrl)] = R"({"resource":"https://mcp.example.com/mcp","authorization_servers":["https://as-a.example.com","https://as-b.example.com"]})";
+    peers->documents["https://as-b.example.com/.well-known/oauth-authorization-server"] = authorizationServerMetadata("https://as-b.example.com", R"(["client_secret_basic"])");
+    peers->tokenEndpoint = issueBearerToken;
+
+    const auto firstServerHealthy = std::make_shared<bool>(false);
+    auth::OAuthResourceAuthorizationOptions options = makeOptions(peers, secretClient());
+    options.bindCredentialsOnFirstDiscovery = true;
+    options.discoveryHttpFetcher = [peers, firstServerHealthy, failureMode](const auth::DiscoveryHttpRequest &request) -> auth::DiscoveryHttpResponse
+    {
+      peers->log.push_back("GET " + request.url);
+      if (request.url.rfind("https://as-a.example.com/", 0) == 0 && !*firstServerHealthy)
+      {
+        if (failureMode == FirstServerFailure::kNetworkError)
+        {
+          throw auth::AuthorizationDiscoveryError(auth::AuthorizationDiscoveryErrorCode::kNetworkFailure, "as-a unreachable");
+        }
+        auth::DiscoveryHttpResponse response;
+        if (failureMode == FirstServerFailure::kServiceUnavailable)
+        {
+          response.statusCode = 503;
+          return response;
+        }
+        response.statusCode = 200;
+        response.headers.push_back(auth::DiscoveryHeader {"Content-Type", "application/json"});
+        response.body = authorizationServerMetadata("https://wrong-issuer.example.com", R"(["client_secret_basic"])");
+        return response;
+      }
+
+      auth::DiscoveryHttpResponse response;
+      const auto found = peers->documents.find(request.url);
+      if (found == peers->documents.end())
+      {
+        response.statusCode = 404;
+        return response;
+      }
+      response.statusCode = 200;
+      response.headers.push_back(auth::DiscoveryHeader {"Content-Type", "application/json"});
+      response.body = found->second;
+      return response;
+    };
+
+    const auto provider = std::make_shared<auth::OAuthClientCredentialsProvider>(std::move(options));
+    const auto transport = makeTransport(provider, mcpExecutor(peers));
+
+    const auto [code, message] = captureDiscoveryError([&transport]() -> void { static_cast<void>(transport->send(ping())); });
+    const auth::AuthorizationDiscoveryErrorCode expectedCode =
+      failureMode == FirstServerFailure::kNetworkError ? auth::AuthorizationDiscoveryErrorCode::kNetworkFailure : auth::AuthorizationDiscoveryErrorCode::kNotFound;
+    REQUIRE(code == expectedCode);
+    REQUIRE_FALSE(contains(message, kClientSecret));
+    REQUIRE(countPrefix(peers->log, "GET https://as-b.example.com") == 0U);
+    REQUIRE(countPrefix(peers->log, "POST https://as-b.example.com") == 0U);
+    REQUIRE(peers->tokenRequests.empty());
+    REQUIRE(provider->authorizationServerIssuer().empty());
+
+    // Once the first authorization server recovers, a later attempt succeeds against it and binds to it.
+    peers->documents["https://as-a.example.com/.well-known/oauth-authorization-server"] = authorizationServerMetadata("https://as-a.example.com", R"(["client_secret_basic"])");
+    *firstServerHealthy = true;
+    REQUIRE(transport->send(ping()).statusCode == 200);
+    REQUIRE(provider->authorizationServerIssuer() == "https://as-a.example.com");
+    REQUIRE(peers->tokenRequests.size() == 1U);
+    REQUIRE(peers->tokenRequests.front().url == "https://as-a.example.com/token");
+    REQUIRE(countPrefix(peers->log, "POST https://as-b.example.com") == 0U);
+  }
+}
+
+TEST_CASE("OCC-02: an unpinned assertion-signer client never falls back to a second listed authorization server", "[auth][oauth][occ][OCC-N-671]")
+{
+  enum class FirstServerFailure : std::uint8_t
+  {
+    kServiceUnavailable,
+    kNetworkError,
+    kIssuerMismatch,
+  };
+
+  for (const FirstServerFailure failureMode : {FirstServerFailure::kServiceUnavailable, FirstServerFailure::kNetworkError, FirstServerFailure::kIssuerMismatch})
+  {
+    const auto peers = std::make_shared<Peers>();
+    peers->documents[std::string(kPrmPathUrl)] =
+      R"({"resource":"https://mcp.example.com/mcp","authorization_servers":["https://down-as.example.com","https://backup-as.example.com"]})";
+    peers->documents["https://backup-as.example.com/.well-known/oauth-authorization-server"] =
+      authorizationServerMetadata("https://backup-as.example.com", R"(["private_key_jwt"])", R"(,"token_endpoint_auth_signing_alg_values_supported":["ES256"])");
+    peers->tokenEndpoint = issueBearerToken;
+
+    const auto firstServerHealthy = std::make_shared<bool>(false);
+    const auto signer = std::make_shared<jose::PemJwsSigner>(kEcPrivateKeyPem);
+    auth::OAuthResourceAuthorizationOptions options = makeOptions(peers, jwtClient(signer));
+    options.bindCredentialsOnFirstDiscovery = false;
+    options.discoveryHttpFetcher = [peers, firstServerHealthy, failureMode](const auth::DiscoveryHttpRequest &request) -> auth::DiscoveryHttpResponse
+    {
+      peers->log.push_back("GET " + request.url);
+      if (request.url.rfind("https://down-as.example.com/", 0) == 0 && !*firstServerHealthy)
+      {
+        if (failureMode == FirstServerFailure::kNetworkError)
+        {
+          throw auth::AuthorizationDiscoveryError(auth::AuthorizationDiscoveryErrorCode::kNetworkFailure, "down-as unreachable");
+        }
+        auth::DiscoveryHttpResponse response;
+        if (failureMode == FirstServerFailure::kServiceUnavailable)
+        {
+          response.statusCode = 503;
+          return response;
+        }
+        response.statusCode = 200;
+        response.headers.push_back(auth::DiscoveryHeader {"Content-Type", "application/json"});
+        response.body =
+          authorizationServerMetadata("https://wrong-issuer.example.com", R"(["private_key_jwt"])", R"(,"token_endpoint_auth_signing_alg_values_supported":["ES256"])");
+        return response;
+      }
+
+      auth::DiscoveryHttpResponse response;
+      const auto found = peers->documents.find(request.url);
+      if (found == peers->documents.end())
+      {
+        response.statusCode = 404;
+        return response;
+      }
+      response.statusCode = 200;
+      response.headers.push_back(auth::DiscoveryHeader {"Content-Type", "application/json"});
+      response.body = found->second;
+      return response;
+    };
+
+    const auto provider = std::make_shared<auth::OAuthClientCredentialsProvider>(std::move(options));
+    const auto transport = makeTransport(provider, mcpExecutor(peers));
+
+    const auto [code, message] = captureDiscoveryError([&transport]() -> void { static_cast<void>(transport->send(ping())); });
+    const auth::AuthorizationDiscoveryErrorCode expectedCode =
+      failureMode == FirstServerFailure::kNetworkError ? auth::AuthorizationDiscoveryErrorCode::kNetworkFailure : auth::AuthorizationDiscoveryErrorCode::kNotFound;
+    REQUIRE(code == expectedCode);
+    REQUIRE(countPrefix(peers->log, "GET https://backup-as.example.com") == 0U);
+    REQUIRE(countPrefix(peers->log, "POST https://backup-as.example.com") == 0U);
+    REQUIRE(peers->tokenRequests.empty());
+    REQUIRE(provider->authorizationServerIssuer().empty());
+
+    peers->documents["https://down-as.example.com/.well-known/oauth-authorization-server"] =
+      authorizationServerMetadata("https://down-as.example.com", R"(["private_key_jwt"])", R"(,"token_endpoint_auth_signing_alg_values_supported":["ES256"])");
+    *firstServerHealthy = true;
+    REQUIRE(transport->send(ping()).statusCode == 200);
+    REQUIRE(provider->authorizationServerIssuer() == "https://down-as.example.com");
+    REQUIRE(peers->tokenRequests.size() == 1U);
+    REQUIRE(peers->tokenRequests.front().url == "https://down-as.example.com/token");
+    REQUIRE(countPrefix(peers->log, "POST https://backup-as.example.com") == 0U);
+  }
+}
+
+TEST_CASE("OCC-02: concurrent failed discovery waiters each receive an independent AuthorizationDiscoveryError instance", "[auth][oauth][occ][OCC-N-683]")
+{
+  struct SyncState
+  {
+    std::mutex mutex;
+    std::condition_variable cv;
+    int discoveryCalls = 0;
+    int waitersStarted = 0;
+    int insideCatch = 0;
+    bool releaseDiscovery = false;
+    bool releaseCatch = false;
+
+    auto waitForDiscovery() -> bool
+    {
+      std::unique_lock lock(mutex);
+      return cv.wait_for(lock, std::chrono::seconds(5), [this]() -> bool { return discoveryCalls >= 1; });
+    }
+
+    auto waitForWaiters() -> bool
+    {
+      std::unique_lock lock(mutex);
+      return cv.wait_for(lock, std::chrono::seconds(5), [this]() -> bool { return waitersStarted >= 2; });
+    }
+  };
+
+  const auto state = std::make_shared<SyncState>();
+  auth::OAuthResourceAuthorizationOptions options;
+  options.mcpEndpointUrl = std::string(kEndpoint);
+  options.client = secretClient();
+  options.client.issuer = std::string(kIssuer);
+  options.discoveryDnsResolver = publicResolver();
+  options.discoveryHttpFetcher = [state](const auth::DiscoveryHttpRequest &) -> auth::DiscoveryHttpResponse
+  {
+    std::unique_lock lock(state->mutex);
+    ++state->discoveryCalls;
+    state->cv.notify_all();
+    state->cv.wait_for(lock, std::chrono::seconds(5), [state]() -> bool { return state->releaseDiscovery; });
+    auth::DiscoveryHttpResponse notFound;
+    notFound.statusCode = 404;
+    return notFound;
+  };
+  options.tokenHttpExecutor = [](const auth::OAuthTokenHttpRequest &) -> auth::OAuthHttpResponse { return jsonResponse(500, R"({"error":"server_error"})"); };
+
   const auto provider = std::make_shared<auth::OAuthClientCredentialsProvider>(std::move(options));
-  const auto transport = makeTransport(provider, mcpExecutor(peers));
+  auth::AccessTokenRejection rejection;
+  rejection.wwwAuthenticate = {std::string(kChallenge)};
+
+  struct CatchObservation
+  {
+    auth::AuthorizationDiscoveryErrorCode code = auth::AuthorizationDiscoveryErrorCode::kInvalidInput;
+    std::uintptr_t address = 0;
+  };
+
+  auto runOnce = [provider, rejection, state](bool isWaiter) -> CatchObservation
+  {
+    if (isWaiter)
+    {
+      {
+        const std::scoped_lock lock(state->mutex);
+        ++state->waitersStarted;
+      }
+      state->cv.notify_all();
+    }
+
+    try
+    {
+      provider->handleUnauthorized(rejection);
+    }
+    catch (const auth::AuthorizationDiscoveryError &error)
+    {
+      CatchObservation observed;
+      observed.code = error.code();
+      observed.address = reinterpret_cast<std::uintptr_t>(&error);
+      std::unique_lock lock(state->mutex);
+      ++state->insideCatch;
+      if (state->insideCatch >= 3)
+      {
+        state->releaseCatch = true;
+        state->cv.notify_all();
+      }
+      else
+      {
+        state->cv.wait_for(lock, std::chrono::seconds(5), [state]() -> bool { return state->releaseCatch; });
+      }
+      return observed;
+    }
+
+    return {};
+  };
+
+  std::future<CatchObservation> leader = std::async(std::launch::async, runOnce, false);
+  REQUIRE(state->waitForDiscovery());
+  std::future<CatchObservation> waiter1 = std::async(std::launch::async, runOnce, true);
+  std::future<CatchObservation> waiter2 = std::async(std::launch::async, runOnce, true);
+  REQUIRE(state->waitForWaiters());
+
+  {
+    const std::scoped_lock lock(state->mutex);
+    state->releaseDiscovery = true;
+  }
+  state->cv.notify_all();
+
+  const CatchObservation o0 = leader.get();
+  const CatchObservation o1 = waiter1.get();
+  const CatchObservation o2 = waiter2.get();
+
+  REQUIRE(o0.code == auth::AuthorizationDiscoveryErrorCode::kNotFound);
+  REQUIRE(o1.code == auth::AuthorizationDiscoveryErrorCode::kNotFound);
+  REQUIRE(o2.code == auth::AuthorizationDiscoveryErrorCode::kNotFound);
+  REQUIRE(o0.address != 0U);
+  REQUIRE(o0.address != o1.address);
+  REQUIRE(o0.address != o2.address);
+  REQUIRE(o1.address != o2.address);
+}
+
+TEST_CASE("OCC-01: built-in token executor connects to an allowed address of a dual-homed host in one DNS lookup", "[auth][oauth][occ][OCC-P-681]")
+{
+  http::HttpServerOptions serverOptions;
+  serverOptions.endpoint.bindAddress = "127.0.0.1";
+  serverOptions.endpoint.port = 0;
+  http::HttpServerRuntime server(serverOptions);
+  const auto tokenHits = std::make_shared<std::atomic<int>>(0);
+  server.setRequestHandler(
+    [tokenHits](const http::ServerRequest &request) -> http::ServerResponse
+    {
+      http::ServerResponse response;
+      http::setHeader(response.headers, http::kHeaderContentType, "application/json");
+      if (request.path == "/token")
+      {
+        tokenHits->fetch_add(1);
+        response.statusCode = 200;
+        response.body = R"({"access_token":"dual-homed-token","token_type":"Bearer","expires_in":3600})";
+        return response;
+      }
+      response.statusCode = 404;
+      return response;
+    });
+  server.start();
+  struct StopGuard
+  {
+    http::HttpServerRuntime *target;
+    ~StopGuard() noexcept { target->stop(); }
+  };
+  const StopGuard stopGuard {&server};
+
+  const std::string origin = "http://localhost:" + std::to_string(server.localPort());
+  const std::string endpointUrl = origin + "/mcp";
+  const std::string prmUrl = origin + "/.well-known/oauth-protected-resource/mcp";
+  const std::string asMetadataUrl = origin + "/.well-known/oauth-authorization-server";
+  const std::string tokenUrl = origin + "/token";
+
+  const auto peers = std::make_shared<Peers>();
+  peers->challenge = {R"(Bearer resource_metadata=")" + prmUrl + R"(")"};
+  peers->documents[prmUrl] = protectedResourceMetadata(endpointUrl, origin);
+  peers->documents[asMetadataUrl] = authorizationServerMetadata(origin, R"(["client_secret_basic"])");
+  peers->acceptedTokens.push_back("dual-homed-token");
+
+  const auto tokenDnsCalls = std::make_shared<std::atomic<int>>(0);
+  auth::OAuthResourceAuthorizationOptions options;
+  options.mcpEndpointUrl = endpointUrl;
+  options.client = secretClient();
+  options.client.issuer = origin;
+  options.discoveryHttpFetcher = discoveryFetcher(peers);
+  options.discoverySecurityPolicy.allowLoopbackHttp = true;
+  options.tokenEndpointSecurityPolicy.allowLoopbackHttp = true;
+  options.tokenEndpointSecurityPolicy.dnsResolver = [tokenDnsCalls](std::string_view) -> std::vector<std::string>
+  {
+    tokenDnsCalls->fetch_add(1);
+    return {"10.255.255.1", "169.254.169.254", "127.0.0.1"};
+  };
+  options.clock = []() -> std::chrono::system_clock::time_point { return kNow; };
+
+  http::StreamableHttpClientOptions transportOptions;
+  transportOptions.endpointUrl = endpointUrl;
+  transportOptions.accessTokenProvider = std::make_shared<auth::OAuthClientCredentialsProvider>(std::move(options));
+  transportOptions.enableGetListen = false;
+  const auto transport = std::make_unique<http::StreamableHttpClient>(std::move(transportOptions), mcpExecutor(peers));
 
   REQUIRE(transport->send(ping()).statusCode == 200);
-  REQUIRE(provider->authorizationServerIssuer() == "https://backup-as.example.com");
-  REQUIRE(peers->tokenRequests.size() == 1U);
-  REQUIRE(peers->tokenRequests.front().url == "https://backup-as.example.com/token");
+  REQUIRE(tokenHits->load() == 1);
+  REQUIRE(tokenDnsCalls->load() == 1);
 }
 
 // NOLINTEND(llvm-prefer-static-over-anonymous-namespace, readability-function-cognitive-complexity, cppcoreguidelines-avoid-magic-numbers,

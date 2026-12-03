@@ -23,6 +23,7 @@
 #include <openssl/evp.h>
 #include <openssl/sha.h>
 
+#include "mcp/auth/detail/token_endpoint_policy.hpp"
 #include "mcp/detail/ascii.hpp"
 #include "mcp/detail/base64url.hpp"
 #include "mcp/detail/blocked_address.hpp"
@@ -867,20 +868,25 @@ auto resolveTokenHostWithSystemDns(std::string_view host) -> std::vector<std::st
   return addresses;
 }
 
-auto validateTokenEndpointHost(const ParsedUrl &url, const OAuthHttpSecurityPolicy &policy) -> void
+}  // namespace
+
+namespace detail
 {
-  if (policy.allowPrivateAndLocalAddresses || (policy.allowLoopbackHttp && mcp::detail::isLoopbackHost(url.host)))
+
+auto validateTokenEndpointHostWithoutDns(std::string_view host, const OAuthHttpSecurityPolicy &policy) -> bool
+{
+  if (policy.allowPrivateAndLocalAddresses || (policy.allowLoopbackHttp && mcp::detail::isLoopbackHost(host)))
   {
-    return;
+    return false;
   }
 
-  if (mcp::detail::isLocalhostHostName(url.host))
+  if (mcp::detail::isLocalhostHostName(host))
   {
     throw OAuthClientError(OAuthClientErrorCode::kSecurityPolicyViolation, "Token endpoint host resolves to localhost");
   }
 
   boost::system::error_code addressError;
-  const boost::asio::ip::address parsedAddress = boost::asio::ip::make_address(url.host, addressError);
+  const boost::asio::ip::address parsedAddress = boost::asio::ip::make_address(std::string(host), addressError);
   if (!addressError)
   {
     if (mcp::detail::isBlockedAddress(parsedAddress))
@@ -888,15 +894,26 @@ auto validateTokenEndpointHost(const ParsedUrl &url, const OAuthHttpSecurityPoli
       throw OAuthClientError(OAuthClientErrorCode::kSecurityPolicyViolation, "Token endpoint URL resolves to a blocked private or local address");
     }
 
+    return false;
+  }
+
+  return true;
+}
+
+auto validateTokenEndpointHost(std::string_view host, const OAuthHttpSecurityPolicy &policy, TokenEndpointHostCheckMode mode) -> void
+{
+  if (!validateTokenEndpointHostWithoutDns(host, policy))
+  {
     return;
   }
 
-  const std::vector<std::string> resolvedAddresses = policy.dnsResolver ? policy.dnsResolver(url.host) : resolveTokenHostWithSystemDns(url.host);
+  const std::vector<std::string> resolvedAddresses = policy.dnsResolver ? policy.dnsResolver(host) : resolveTokenHostWithSystemDns(host);
   if (resolvedAddresses.empty())
   {
     throw OAuthClientError(OAuthClientErrorCode::kNetworkFailure, "Token endpoint DNS resolution produced no addresses");
   }
 
+  bool hasAllowedAddress = false;
   for (const std::string &resolvedAddressText : resolvedAddresses)
   {
     boost::system::error_code resolvedAddressError;
@@ -906,16 +923,24 @@ auto validateTokenEndpointHost(const ParsedUrl &url, const OAuthHttpSecurityPoli
       throw OAuthClientError(OAuthClientErrorCode::kNetworkFailure, "Token endpoint DNS resolver returned an invalid address value");
     }
 
-    if (mcp::detail::isBlockedAddress(resolvedAddress))
+    const bool allowed = mcp::detail::isAllowedOutboundAddress(resolvedAddress, host, policy.allowPrivateAndLocalAddresses, policy.allowLoopbackHttp);
+    if (allowed)
+    {
+      hasAllowedAddress = true;
+    }
+    else if (mode == TokenEndpointHostCheckMode::kStrictPreflight)
     {
       throw OAuthClientError(OAuthClientErrorCode::kSecurityPolicyViolation, "Token endpoint DNS resolver returned a blocked private or local address");
     }
   }
+
+  if (!hasAllowedAddress)
+  {
+    throw OAuthClientError(OAuthClientErrorCode::kSecurityPolicyViolation, "Token endpoint DNS resolver returned a blocked private or local address");
+  }
 }
 
-}  // namespace
-
-auto executeTokenRequestWithPolicy(const OAuthTokenRequestExecutionRequest &request) -> OAuthHttpResponse
+auto executeTokenRequestWithPolicy(const OAuthTokenRequestExecutionRequest &request, TokenEndpointHostCheckMode hostCheckMode) -> OAuthHttpResponse
 {
   if (!request.requestExecutor)
   {
@@ -934,7 +959,14 @@ auto executeTokenRequestWithPolicy(const OAuthTokenRequestExecutionRequest &requ
   std::size_t redirects = 0;
   while (true)
   {
-    validateTokenEndpointHost(currentUrl, request.securityPolicy);
+    if (hostCheckMode == TokenEndpointHostCheckMode::kBuiltInConnectFilter)
+    {
+      static_cast<void>(validateTokenEndpointHostWithoutDns(currentUrl.host, request.securityPolicy));
+    }
+    else
+    {
+      validateTokenEndpointHost(currentUrl.host, request.securityPolicy, TokenEndpointHostCheckMode::kStrictPreflight);
+    }
 
     const OAuthHttpResponse response = request.requestExecutor(currentRequest);
     if (!isRedirectStatusCode(response.statusCode))
@@ -979,6 +1011,12 @@ auto executeTokenRequestWithPolicy(const OAuthTokenRequestExecutionRequest &requ
   }
 }
 
+}  // namespace detail
+
+auto executeTokenRequestWithPolicy(const OAuthTokenRequestExecutionRequest &request) -> OAuthHttpResponse
+{
+  return detail::executeTokenRequestWithPolicy(request, detail::TokenEndpointHostCheckMode::kStrictPreflight);
+}
 auto executeProtectedResourceRequestWithStepUp(const OAuthStepUpExecutionRequest &request) -> OAuthHttpResponse
 {
   if (!request.requestExecutor)

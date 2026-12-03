@@ -23,9 +23,10 @@ template<typename Duration>
   {
     return Duration::zero();
   }
-
-  constexpr auto kMaxTicks = static_cast<double>(std::numeric_limits<Rep>::max());
-  constexpr auto kMinTicks = static_cast<double>(std::numeric_limits<Rep>::min());
+  // Parenthesized to prevent Windows <windows.h> min/max macro expansion without NOMINMAX.
+  // NOLINTBEGIN(readability-redundant-parentheses)
+  constexpr auto kMaxTicks = static_cast<double>((std::numeric_limits<Rep>::max)());
+  constexpr auto kMinTicks = static_cast<double>((std::numeric_limits<Rep>::min)());
   constexpr auto kNum = static_cast<double>(Period::num);
   constexpr auto kDen = static_cast<double>(Period::den);
   constexpr double kCoarseRangeMultiplier = 2.0;
@@ -34,25 +35,25 @@ template<typename Duration>
 
   if (seconds >= kMaxSecondsCoarse)
   {
-    return Duration::max();
+    return (Duration::max)();
   }
 
   if (seconds <= kMinSecondsCoarse)
   {
-    return Duration::min();
+    return (Duration::min)();
   }
 
   const double ticks = (seconds * kDen) / kNum;
   if (ticks >= kMaxTicks)
   {
-    return Duration::max();
+    return (Duration::max)();
   }
 
   if (ticks <= kMinTicks)
   {
-    return Duration::min();
+    return (Duration::min)();
   }
-
+  // NOLINTEND(readability-redundant-parentheses)
   return Duration(static_cast<Rep>(ticks));
 }
 

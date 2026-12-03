@@ -11,10 +11,12 @@
 
 #include "mcp/auth/enterprise_managed_authorization_provider.hpp"
 
+#include "mcp/auth/access_token_provider.hpp"
 #include "mcp/auth/access_token_rejection.hpp"
 #include "mcp/auth/authorization_server_metadata.hpp"
 #include "mcp/auth/client_authentication_method.hpp"
 #include "mcp/auth/detail/resource_authorization_session.hpp"
+#include "mcp/auth/detail/token_endpoint_policy.hpp"
 #include "mcp/auth/enterprise_authorization_error.hpp"
 #include "mcp/auth/enterprise_identity_assertion.hpp"
 #include "mcp/auth/enterprise_managed_authorization_options.hpp"
@@ -122,7 +124,7 @@ auto computeReuseUntil(std::chrono::system_clock::time_point now, std::chrono::s
   return saturatingAddNonNegativeSeconds(now, effectiveLifetime);
 }
 
-auto validateTokenEndpoint(const AuthorizationServerMetadata &metadata, const OAuthHttpSecurityPolicy &policy) -> void
+auto validateTokenEndpoint(const AuthorizationServerMetadata &metadata, const OAuthHttpSecurityPolicy &policy, detail::TokenEndpointHostCheckMode hostCheckMode) -> void
 {
   if (!metadata.tokenEndpoint.has_value())
   {
@@ -152,11 +154,13 @@ auto validateTokenEndpoint(const AuthorizationServerMetadata &metadata, const OA
   {
     throw OAuthClientError(OAuthClientErrorCode::kSecurityPolicyViolation, "token_endpoint must use HTTPS");
   }
+
+  detail::validateTokenEndpointHost(parsed->host, policy, hostCheckMode);
 }
 
 auto validateResourceGrantTarget(const GrantTarget &target, const OAuthResourceAuthorizationOptions &options) -> void
 {
-  validateTokenEndpoint(target.authorizationServer, options.tokenEndpointSecurityPolicy);
+  validateTokenEndpoint(target.authorizationServer, options.tokenEndpointSecurityPolicy, target.tokenEndpointHostCheckMode);
   const ClientAuthenticationMethod method = selectClientAuthenticationMethod(target.authorizationServer, target.client);
   if (method == ClientAuthenticationMethod::kPrivateKeyJwt && target.client.assertionLifetime <= std::chrono::seconds::zero())
   {
@@ -329,9 +333,11 @@ struct EnterpriseManagedAuthorizationProvider::Impl
 {
   explicit Impl(EnterpriseManagedAuthorizationOptions options)
     : identity(requireOptions(std::move(options)))
-    , session(std::move(identity.resourceAuthorization),
-              std::string(kFlowName),
-              [this](const GrantTarget &target, const OAuthResourceAuthorizationOptions &resourceOptions) -> OAuthTokenResult { return acquire(target, resourceOptions); })
+    , session(
+        std::move(identity.resourceAuthorization),
+        std::string(kFlowName),
+        [this](const GrantTarget &target, const OAuthResourceAuthorizationOptions &resourceOptions) -> OAuthTokenResult { return acquire(target, resourceOptions); },
+        detail::ResourceAuthorizationSession::AuthorizationServerFallbackPolicy::kPortableClientOnly)
   {
   }
 
@@ -413,8 +419,7 @@ struct EnterpriseManagedAuthorizationProvider::Impl
   /// RFC 8693 token exchange at the IdP for an ID-JAG (ID-JAG draft-04 section 4.3).
   auto exchangeIdentityAssertion(const GrantTarget &target, const OAuthResourceAuthorizationOptions &options, std::chrono::system_clock::time_point now) const -> IdentityGrant
   {
-    validateTokenEndpoint(identity.identityProvider, options.tokenEndpointSecurityPolicy);
-
+    validateTokenEndpoint(identity.identityProvider, options.tokenEndpointSecurityPolicy, target.tokenEndpointHostCheckMode);
     EnterpriseIdentityAssertion assertion = identity.identityAssertion();
     if (assertion.subjectToken.empty())
     {
@@ -438,7 +443,7 @@ struct EnterpriseManagedAuthorizationProvider::Impl
     request.securityPolicy = options.tokenEndpointSecurityPolicy;
     request.clock = options.clock;
 
-    OAuthTokenResult result = requestToken(request, options.tokenHttpExecutor);
+    OAuthTokenResult result = detail::requestToken(request, options.tokenHttpExecutor, target.tokenEndpointHostCheckMode);
     if (const auto *error = std::get_if<OAuthTokenErrorResponse>(&result); error != nullptr)
     {
       throw EnterpriseAuthorizationError(exchangeErrorReason(error->error), *error);
@@ -475,7 +480,7 @@ struct EnterpriseManagedAuthorizationProvider::Impl
     request.client = target.client;
     request.securityPolicy = options.tokenEndpointSecurityPolicy;
     request.clock = options.clock;
-    return requestToken(request, options.tokenHttpExecutor);
+    return detail::requestToken(request, options.tokenHttpExecutor, target.tokenEndpointHostCheckMode);
   }
 
   EnterpriseManagedAuthorizationOptions identity;
@@ -496,6 +501,10 @@ auto EnterpriseManagedAuthorizationProvider::accessToken() -> std::optional<std:
   return impl_->session.accessToken();
 }
 
+auto EnterpriseManagedAuthorizationProvider::accessTokenWithContext() -> std::optional<TokenWithContext>
+{
+  return impl_->session.accessTokenWithContext();
+}
 auto EnterpriseManagedAuthorizationProvider::handleUnauthorized(const AccessTokenRejection &rejection) -> void
 {
   impl_->session.handleUnauthorized(rejection);

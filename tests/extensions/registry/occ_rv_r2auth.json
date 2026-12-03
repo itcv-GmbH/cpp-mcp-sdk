@@ -1,0 +1,45 @@
+{
+  "package": "OCC",
+  "scenarios": [
+    {
+      "id": "OCC-N-670",
+      "polarity": "negative",
+      "rows": [
+        "OCC-02"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_credentials",
+      "case": "OCC-02: a pre-registered client secret with bindCredentialsOnFirstDiscovery never falls back to a second authorization server"
+    },
+    {
+      "id": "OCC-N-671",
+      "polarity": "negative",
+      "rows": [
+        "OCC-02"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_credentials",
+      "case": "OCC-02: an unpinned assertion-signer client never falls back to a second listed authorization server"
+    },
+    {
+      "id": "OCC-P-681",
+      "polarity": "positive",
+      "rows": [
+        "OCC-01"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_credentials",
+      "case": "OCC-01: built-in token executor connects to an allowed address of a dual-homed host in one DNS lookup"
+    },
+    {
+      "id": "OCC-N-683",
+      "polarity": "negative",
+      "rows": [
+        "OCC-02"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_credentials",
+      "case": "OCC-02: concurrent failed discovery waiters each receive an independent AuthorizationDiscoveryError instance"
+    }
+  ]
+}

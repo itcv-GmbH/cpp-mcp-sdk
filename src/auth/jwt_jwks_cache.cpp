@@ -88,6 +88,8 @@ auto retrievalPolicy(const JwksCacheOptions &options) -> DiscoverySecurityPolicy
 {
   DiscoverySecurityPolicy policy = options.securityPolicy;
   policy.requireHttps = true;
+  const std::optional<mcp::detail::ParsedAbsoluteUrl> parsed = mcp::detail::parseAbsoluteUrl(options.jwksUri);
+  policy.allowLoopbackHttp = policy.allowLoopbackHttp && parsed.has_value() && mcp::detail::isLoopbackHost(parsed->host);
   policy.requestTimeout = options.fetchTimeout;
   return policy;
 }

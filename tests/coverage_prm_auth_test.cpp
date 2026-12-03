@@ -823,6 +823,7 @@ TEST_CASE("Coverage: dynamic registration exercises method mapping and executor 
     request.authorizationServerMetadata.registrationEndpoint = std::move(registrationEndpoint);
     request.strategyConfiguration.dynamic.enabled = true;
     request.strategyConfiguration.dynamic.redirectUris = {"http://127.0.0.1:1/callback"};
+    request.securityPolicy.dnsResolver = [](std::string_view) -> std::vector<std::string> { return {"93.184.216.34"}; };
     return request;
   };
 
@@ -910,6 +911,7 @@ TEST_CASE("Coverage: dynamic registration exercises method mapping and executor 
     const auto store = std::make_shared<mcp::auth::InMemoryClientCredentialsStore>();
     mcp::auth::ResolveClientRegistrationRequest request = makeRequest("https://127.0.0.1:1/register");
     request.credentialsStore = store;
+    request.securityPolicy.allowPrivateAndLocalAddresses = true;
 
     // No httpExecutor: resolveDynamic must use defaultHttpExecutor, which parses the
     // request method ("POST") and attempts a real connection that the OS refuses.

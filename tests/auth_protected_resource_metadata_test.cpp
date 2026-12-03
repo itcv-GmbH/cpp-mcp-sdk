@@ -15,7 +15,7 @@
 #include <boost/asio/ip/tcp.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <mcp/auth/all.hpp>
-
+#include <mcp/transport/all.hpp>
 // NOLINTBEGIN(llvm-prefer-static-over-anonymous-namespace, readability-function-cognitive-complexity, cppcoreguidelines-avoid-magic-numbers,
 // readability-magic-numbers, misc-const-correctness)
 
@@ -617,8 +617,8 @@ TEST_CASE("AU0-08: discovery built-in fetcher blocks DNS rebinding to loopback b
   const auto resolverCalls = std::make_shared<std::atomic<int>>(0);
   const mcp::auth::DiscoveryDnsResolver rebindingResolver = [resolverCalls](std::string_view) -> std::vector<std::string>
   {
-    const int call = resolverCalls->fetch_add(1);
-    return call == 0 ? std::vector<std::string> {"93.184.216.34"} : std::vector<std::string> {"127.0.0.1"};
+    resolverCalls->fetch_add(1);
+    return std::vector<std::string> {"127.0.0.1"};
   };
 
   const std::string url = "https://rebind.example:" + std::to_string(listener.port()) + "/.well-known/oauth-authorization-server";
@@ -633,9 +633,80 @@ TEST_CASE("AU0-08: discovery built-in fetcher blocks DNS rebinding to loopback b
     REQUIRE(error.code() == mcp::auth::AuthorizationDiscoveryErrorCode::kSecurityPolicyViolation);
   }
 
-  REQUIRE(resolverCalls->load() == 2);
+  REQUIRE(resolverCalls->load() == 1);
   REQUIRE(listener.acceptedConnections->load() == 0);
 }
 
+TEST_CASE("AU0-08: discovery built-in fetcher connects to an allowed address of a dual-homed host in one DNS lookup while custom fetchers keep strict preflight",
+          "[auth][discovery][security][AU0-P-679]")
+{
+  // Part 1: built-in fetcher with a dual-homed host (blocked private/link-local IPs + one
+  // allowed address) resolves DNS once and connects only to the allowed address.
+  {
+    mcp::transport::http::HttpServerOptions serverOptions;
+    serverOptions.endpoint.bindAddress = "127.0.0.1";
+    serverOptions.endpoint.port = 0;
+    mcp::transport::http::HttpServerRuntime server(serverOptions);
+    const auto requests = std::make_shared<std::atomic<int>>(0);
+    server.setRequestHandler(
+      [requests](const mcp::transport::http::ServerRequest &) -> mcp::transport::http::ServerResponse
+      {
+        requests->fetch_add(1);
+        mcp::transport::http::ServerResponse response;
+        response.statusCode = 200;
+        response.body = R"({"issuer":"https://dual.example"})";
+        return response;
+      });
+    server.start();
+    struct StopGuard
+    {
+      mcp::transport::http::HttpServerRuntime *target;
+      ~StopGuard() noexcept { target->stop(); }
+    };
+    const StopGuard stopGuard {&server};
+
+    const auto resolverCalls = std::make_shared<std::atomic<int>>(0);
+    const mcp::auth::DiscoveryDnsResolver dualHomedResolver = [resolverCalls](std::string_view) -> std::vector<std::string>
+    {
+      resolverCalls->fetch_add(1);
+      return {"10.255.255.1", "169.254.169.254", "127.0.0.1"};
+    };
+
+    mcp::auth::DiscoverySecurityPolicy policy;
+    policy.allowLoopbackHttp = true;
+    const std::string url = "http://localhost:" + std::to_string(server.localPort()) + "/.well-known/oauth-authorization-server";
+    const mcp::auth::DiscoveryHttpResponse response = mcp::auth::fetchDiscoveryResource(url, {}, dualHomedResolver, policy);
+
+    REQUIRE(response.statusCode == 200);
+    REQUIRE(response.body == R"({"issuer":"https://dual.example"})");
+    REQUIRE(resolverCalls->load() == 1);
+    REQUIRE(requests->load() == 1);
+  }
+
+  // Part 2: custom fetcher has no connect-time filter, so strict pre-flight still rejects a
+  // dual-homed host that includes any blocked IP.
+  {
+    const auto fetchCalls = std::make_shared<std::atomic<int>>(0);
+    const mcp::auth::DiscoverySecurityPolicy policy;
+    try
+    {
+      static_cast<void>(mcp::auth::fetchDiscoveryResource(
+        "https://dual-custom.example/.well-known/oauth-authorization-server",
+        [fetchCalls](const mcp::auth::DiscoveryHttpRequest &) -> mcp::auth::DiscoveryHttpResponse
+        {
+          fetchCalls->fetch_add(1);
+          return {200, {}, "{}"};
+        },
+        [](std::string_view) -> std::vector<std::string> { return {"10.0.0.1", "93.184.216.34"}; },
+        policy));
+      FAIL("Expected custom discovery fetcher to refuse dual-homed host with blocked IP");
+    }
+    catch (const mcp::auth::AuthorizationDiscoveryError &error)
+    {
+      REQUIRE(error.code() == mcp::auth::AuthorizationDiscoveryErrorCode::kSecurityPolicyViolation);
+    }
+    REQUIRE(fetchCalls->load() == 0);
+  }
+}
 // NOLINTEND(llvm-prefer-static-over-anonymous-namespace, readability-function-cognitive-complexity, cppcoreguidelines-avoid-magic-numbers,
 // readability-magic-numbers, misc-const-correctness)

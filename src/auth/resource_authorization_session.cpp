@@ -9,12 +9,15 @@
 
 #include "mcp/auth/detail/resource_authorization_session.hpp"
 
+#include "mcp/auth/access_token_provider.hpp"
 #include "mcp/auth/access_token_rejection.hpp"
 #include "mcp/auth/authorization_discovery_request.hpp"
 #include "mcp/auth/authorization_discovery_result.hpp"
 #include "mcp/auth/authorization_server_metadata.hpp"
 #include "mcp/auth/caching_access_token_provider.hpp"
 #include "mcp/auth/caching_access_token_provider_options.hpp"
+#include "mcp/auth/detail/captured_exception.hpp"
+#include "mcp/auth/detail/token_endpoint_policy.hpp"
 #include "mcp/auth/oauth_client_error.hpp"
 #include "mcp/auth/oauth_client_error_code.hpp"
 #include "mcp/auth/oauth_http_header.hpp"
@@ -24,6 +27,7 @@
 #include "mcp/auth/oauth_scope_set.hpp"
 #include "mcp/auth/oauth_token_http_request.hpp"
 #include "mcp/auth/oauth_token_result.hpp"
+#include "mcp/detail/ascii.hpp"
 #include "mcp/detail/blocked_address.hpp"
 #include "mcp/detail/url.hpp"
 #include "mcp/transport/http/header.hpp"
@@ -32,7 +36,6 @@
 #include "mcp/transport/http/http_client_runtime.hpp"
 #include "mcp/transport/http/server_request.hpp"
 #include "mcp/transport/http/server_response.hpp"
-
 // NOLINTBEGIN(llvm-prefer-static-over-anonymous-namespace)
 
 namespace mcp::auth::detail
@@ -124,12 +127,30 @@ auto sameGrantTarget(const ResourceAuthorizationSession::GrantTarget &left, cons
     && sameScopes(left.scopes, right.scopes);
 }
 
+/// True when @p clientId is a portable HTTPS Client ID Metadata Document URL (with a non-root
+/// path component and no fragment/control characters), as defined by MCP Client Registration.
+auto isPortableClientIdMetadataDocumentUrl(std::string_view clientId) -> bool
+{
+  const std::string_view trimmed = mcp::detail::trimAsciiWhitespace(clientId);
+  if (trimmed.empty() || trimmed.size() != clientId.size() || mcp::detail::containsAsciiWhitespaceOrControl(trimmed) || trimmed.find('#') != std::string_view::npos)
+  {
+    return false;
+  }
+
+  const std::optional<mcp::detail::ParsedAbsoluteUrl> parsed = mcp::detail::parseAbsoluteUrl(trimmed);
+  return parsed.has_value() && parsed->scheme == "https" && parsed->path.size() > 1U;
+}
+
 }  // namespace
 
-ResourceAuthorizationSession::ResourceAuthorizationSession(OAuthResourceAuthorizationOptions options, std::string flowName, Grant grant)
+ResourceAuthorizationSession::ResourceAuthorizationSession(OAuthResourceAuthorizationOptions options,
+                                                           std::string flowName,
+                                                           Grant grant,
+                                                           AuthorizationServerFallbackPolicy fallbackPolicy)
   : options_(std::move(options))
   , flowName_(std::move(flowName))
   , grant_(std::move(grant))
+  , fallbackPolicy_(fallbackPolicy)
 {
   const std::optional<mcp::detail::ParsedAbsoluteUrl> endpoint = mcp::detail::parseAbsoluteUrl(options_.mcpEndpointUrl);
   if (!endpoint.has_value() || (endpoint->scheme != "http" && endpoint->scheme != "https"))
@@ -187,8 +208,13 @@ ResourceAuthorizationSession::ResourceAuthorizationSession(OAuthResourceAuthoriz
 
   if (!options_.tokenHttpExecutor)
   {
+    tokenEndpointHostCheckMode_ = TokenEndpointHostCheckMode::kBuiltInConnectFilter;
     options_.tokenHttpExecutor = [timeout = options_.tokenRequestTimeout, policy = options_.tokenEndpointSecurityPolicy](const OAuthTokenHttpRequest &request) -> OAuthHttpResponse
     { return executeTokenHttpRequest(request, timeout, policy); };
+  }
+  else
+  {
+    tokenEndpointHostCheckMode_ = TokenEndpointHostCheckMode::kStrictPreflight;
   }
 }
 
@@ -209,13 +235,29 @@ auto ResourceAuthorizationSession::accessToken() -> std::optional<std::string>
   return tokens->accessToken();
 }
 
+auto ResourceAuthorizationSession::accessTokenWithContext() -> std::optional<AccessTokenProvider::TokenWithContext>
+{
+  std::shared_ptr<CachingAccessTokenProvider> tokens;
+  {
+    const std::scoped_lock lock(mutex_);
+    tokens = tokens_;
+  }
+
+  if (!tokens)
+  {
+    return AccessTokenProvider::TokenWithContext {std::nullopt, std::nullopt};
+  }
+
+  return tokens->accessTokenWithContext();
+}
+
 auto ResourceAuthorizationSession::waitForDiscovery(const std::shared_ptr<PendingDiscovery> &pending, bool coalesced, const AccessTokenRejection &rejection) -> bool
 {
-  std::exception_ptr error;
+  CapturedException failure;
   {
     std::unique_lock pendingLock(pending->mutex);
     pending->cv.wait(pendingLock, [&pending]() -> bool { return pending->done; });
-    error = pending->error;
+    failure = pending->failure;
   }
 
   if (!coalesced)
@@ -223,9 +265,9 @@ auto ResourceAuthorizationSession::waitForDiscovery(const std::shared_ptr<Pendin
     return false;
   }
 
-  if (error != nullptr)
+  if (failure.hasError())
   {
-    std::rethrow_exception(error);
+    failure.rethrow();
   }
 
   if (rejection.rejectedToken.has_value() && rejection.rejectedToken != pending->rejectedToken)
@@ -254,8 +296,12 @@ auto ResourceAuthorizationSession::runDiscovery(const AccessTokenRejection &reje
   discovery.dnsResolver = options_.discoveryDnsResolver;
   discovery.securityPolicy = options_.discoverySecurityPolicy;
   // Pre-registered credentials stay with the server they belong to: the pinned issuer, or the
-  // one the first discovery bound them to (MCP "Authorization Server Binding").
+  // first server the resource names (MCP "Authorization Server Binding"). Multi-issuer fallback
+  // is permitted only for portable CIMD clients without issuer-bound credentials.
   discovery.authorizationServerIssuer = requiredIssuer;
+  const bool hasSecret = options_.client.clientSecret.has_value() && !options_.client.clientSecret->empty();
+  discovery.allowAuthorizationServerFallback = (fallbackPolicy_ == AuthorizationServerFallbackPolicy::kPortableClientOnly) && requiredIssuer.empty() && !hasSecret
+    && !options_.bindCredentialsOnFirstDiscovery && isPortableClientIdMetadataDocumentUrl(options_.client.clientId);
   AuthorizationDiscoveryResult discovered = discoverAuthorizationMetadata(discovery);
 
   GrantTarget target;
@@ -264,7 +310,7 @@ auto ResourceAuthorizationSession::runDiscovery(const AccessTokenRejection &reje
   target.scopes = options_.scopes.has_value() ? options_.scopes : discovered.selectedScopes;
   target.client = options_.client;
   target.client.issuer = target.authorizationServer.issuer;
-
+  target.tokenEndpointHostCheckMode = tokenEndpointHostCheckMode_;
   auto acquire = [this, target]() -> OAuthTokenResult { return grant_(target, options_); };
 
   std::shared_ptr<CachingAccessTokenProvider> existingTokens;
@@ -310,8 +356,12 @@ auto ResourceAuthorizationSession::runDiscovery(const AccessTokenRejection &reje
     existingTokens->handleUnauthorized(rejection);
   }
 
-  const std::scoped_lock lock(mutex_);
-  target_ = std::move(target);
+  std::optional<GrantTarget> previousTarget;
+  {
+    const std::scoped_lock lock(mutex_);
+    previousTarget = std::move(target_);
+    target_ = std::move(target);
+  }
 }
 
 auto ResourceAuthorizationSession::handleUnauthorized(const AccessTokenRejection &rejection) -> void
@@ -352,14 +402,14 @@ auto ResourceAuthorizationSession::handleUnauthorized(const AccessTokenRejection
       continue;
     }
 
-    std::exception_ptr caughtError;
+    CapturedException failure;
     try
     {
       runDiscovery(rejection, requiredIssuer);
     }
     catch (...)
     {
-      caughtError = std::current_exception();
+      failure = CapturedException::captureCurrent();
     }
 
     {
@@ -372,14 +422,14 @@ auto ResourceAuthorizationSession::handleUnauthorized(const AccessTokenRejection
 
     {
       const std::scoped_lock pendingLock(pending->mutex);
-      pending->error = caughtError;
+      pending->failure = failure;
       pending->done = true;
     }
     pending->cv.notify_all();
 
-    if (caughtError != nullptr)
+    if (failure.hasError())
     {
-      std::rethrow_exception(caughtError);
+      failure.rethrow();
     }
 
     return;

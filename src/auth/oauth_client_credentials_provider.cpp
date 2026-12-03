@@ -6,16 +6,17 @@
 
 #include "mcp/auth/oauth_client_credentials_provider.hpp"
 
+#include "mcp/auth/access_token_provider.hpp"
 #include "mcp/auth/access_token_rejection.hpp"
 #include "mcp/auth/client_authentication_method.hpp"
 #include "mcp/auth/detail/resource_authorization_session.hpp"
+#include "mcp/auth/detail/token_endpoint_policy.hpp"
 #include "mcp/auth/oauth_client_error.hpp"
 #include "mcp/auth/oauth_client_error_code.hpp"
 #include "mcp/auth/oauth_resource_authorization_options.hpp"
 #include "mcp/auth/oauth_token_endpoint.hpp"
 #include "mcp/auth/oauth_token_request.hpp"
 #include "mcp/auth/oauth_token_result.hpp"
-
 // NOLINTBEGIN(llvm-prefer-static-over-anonymous-namespace)
 
 namespace mcp::auth
@@ -35,9 +36,8 @@ auto requestClientCredentialsToken(const detail::ResourceAuthorizationSession::G
   request.client = target.client;
   request.securityPolicy = options.tokenEndpointSecurityPolicy;
   request.clock = options.clock;
-  return requestToken(request, options.tokenHttpExecutor);
+  return detail::requestToken(request, options.tokenHttpExecutor, target.tokenEndpointHostCheckMode);
 }
-
 auto requireCredentials(OAuthResourceAuthorizationOptions options) -> OAuthResourceAuthorizationOptions
 {
   if (options.client.method == ClientAuthenticationMethod::kNone)
@@ -61,10 +61,12 @@ auto requireCredentials(OAuthResourceAuthorizationOptions options) -> OAuthResou
 struct OAuthClientCredentialsProvider::Impl
 {
   explicit Impl(OAuthResourceAuthorizationOptions options)
-    : session(requireCredentials(std::move(options)), std::string(kFlowName), requestClientCredentialsToken)
+    : session(requireCredentials(std::move(options)),
+              std::string(kFlowName),
+              requestClientCredentialsToken,
+              detail::ResourceAuthorizationSession::AuthorizationServerFallbackPolicy::kDisabled)
   {
   }
-
   detail::ResourceAuthorizationSession session;
 };
 
@@ -80,6 +82,10 @@ auto OAuthClientCredentialsProvider::accessToken() -> std::optional<std::string>
   return impl_->session.accessToken();
 }
 
+auto OAuthClientCredentialsProvider::accessTokenWithContext() -> std::optional<TokenWithContext>
+{
+  return impl_->session.accessTokenWithContext();
+}
 auto OAuthClientCredentialsProvider::handleUnauthorized(const AccessTokenRejection &rejection) -> void
 {
   impl_->session.handleUnauthorized(rejection);
