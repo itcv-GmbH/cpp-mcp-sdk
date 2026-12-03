@@ -29,6 +29,8 @@ struct ResolveClientRegistrationRequest
   ClientRegistrationHttpExecutor httpExecutor;
   /// Security policy applied to the untrusted `registration_endpoint` advertised by
   /// authorization server metadata (HTTPS, loopback/private IP blocking, optional DNS resolver).
+  /// `allowLoopbackHttp` is honoured only when `authorizationServerMetadata.issuer` is itself a
+  /// loopback HTTP/HTTPS host.
   OAuthHttpSecurityPolicy securityPolicy;
   /// Deadline of the built-in HTTP executor request, from connecting to the last response byte.
   /// Ignored when httpExecutor is set. Must be positive.

@@ -34,18 +34,36 @@ public:
 
   [[nodiscard]] static auto captureCurrent() noexcept -> CapturedException
   {
+    return captureCurrentWith(
+      [](const auto &value) -> auto
+      {
+        using Value = std::decay_t<decltype(value)>;
+        if constexpr (std::is_same_v<Value, const char *>)
+        {
+          return std::string(value);
+        }
+        else
+        {
+          return Value(value);
+        }
+      });
+  }
+
+  template<typename Cloner>
+  [[nodiscard]] static auto captureCurrentWith(const Cloner &cloner) noexcept -> CapturedException
+  {
     const std::exception_ptr original = std::current_exception();
     if (original == nullptr)
     {
       return {};
     }
 
-    if (CapturedException captured = captureSdkException(original); captured.hasError())
+    if (CapturedException captured = captureSdkException(original, cloner); captured.hasError())
     {
       return captured;
     }
 
-    if (CapturedException captured = captureStandardException(original); captured.hasError())
+    if (CapturedException captured = captureStandardException(original, cloner); captured.hasError())
     {
       return captured;
     }
@@ -54,6 +72,7 @@ public:
   }
 
   [[nodiscard]] auto hasError() const noexcept -> bool { return !std::holds_alternative<std::monostate>(storage_); }
+  [[nodiscard]] auto usesExceptionPtrFallback() const noexcept -> bool { return std::holds_alternative<std::exception_ptr>(storage_); }
 
   [[noreturn]] auto rethrow() const -> void
   {
@@ -194,104 +213,120 @@ private:
 
   using Storage = std::variant<std::monostate, std::shared_ptr<const Snapshot>, BadAllocTag, std::exception_ptr>;
 
-  [[nodiscard]] static auto captureSdkException(const std::exception_ptr &original) noexcept -> CapturedException
+  template<typename Cloner>
+  [[nodiscard]] static auto captureSdkException(const std::exception_ptr &original, const Cloner &cloner) noexcept -> CapturedException
   {
     try
     {
-      std::rethrow_exception(original);
-    }
-    catch (const EnterpriseAuthorizationError &error)
-    {
-      if (typeid(error) == typeid(EnterpriseAuthorizationError))
+      try
       {
-        return makeSnapshot(EnterpriseErrorCopy {error.reason(), error.response()}, original);
+        std::rethrow_exception(original);
       }
-    }
-    catch (const OAuthTokenEndpointError &error)
-    {
-      if (typeid(error) == typeid(OAuthTokenEndpointError))
+      catch (const EnterpriseAuthorizationError &error)
       {
-        return makeSnapshot(TokenEndpointErrorCopy {error.response()}, original);
+        if (typeid(error) == typeid(EnterpriseAuthorizationError))
+        {
+          return makeSnapshot(EnterpriseErrorCopy {error.reason(), cloner(error.response())}, original);
+        }
       }
-    }
-    catch (const OAuthClientError &error)
-    {
-      if (typeid(error) == typeid(OAuthClientError))
+      catch (const OAuthTokenEndpointError &error)
       {
-        return makeSnapshot(OAuthClientErrorCopy {error.code(), error.what()}, original);
+        if (typeid(error) == typeid(OAuthTokenEndpointError))
+        {
+          return makeSnapshot(TokenEndpointErrorCopy {cloner(error.response())}, original);
+        }
       }
-    }
-    catch (const AuthorizationDiscoveryError &error)
-    {
-      if (typeid(error) == typeid(AuthorizationDiscoveryError))
+      catch (const OAuthClientError &error)
       {
-        return makeSnapshot(DiscoveryErrorCopy {error.code(), error.what()}, original);
+        if (typeid(error) == typeid(OAuthClientError))
+        {
+          return makeSnapshot(OAuthClientErrorCopy {error.code(), cloner(error.what())}, original);
+        }
       }
-    }
-    catch (const ClientRegistrationError &error)
-    {
-      if (typeid(error) == typeid(ClientRegistrationError))
+      catch (const AuthorizationDiscoveryError &error)
       {
-        return makeSnapshot(ClientRegistrationErrorCopy {error.code(), error.what()}, original);
+        if (typeid(error) == typeid(AuthorizationDiscoveryError))
+        {
+          return makeSnapshot(DiscoveryErrorCopy {error.code(), cloner(error.what())}, original);
+        }
       }
-    }
-    catch (const jose::JoseError &error)
-    {
-      if (typeid(error) == typeid(jose::JoseError))
+      catch (const ClientRegistrationError &error)
       {
-        return makeSnapshot(JoseErrorCopy {error.code(), error.what()}, original);
+        if (typeid(error) == typeid(ClientRegistrationError))
+        {
+          return makeSnapshot(ClientRegistrationErrorCopy {error.code(), cloner(error.what())}, original);
+        }
       }
-    }
-    catch (const transport::http::HttpClientAddressBlockedError &error)
-    {
-      if (typeid(error) == typeid(transport::http::HttpClientAddressBlockedError))
+      catch (const jose::JoseError &error)
       {
-        return makeSnapshot(AddressBlockedErrorCopy {error.blockedAddress(), error.what()}, original);
+        if (typeid(error) == typeid(jose::JoseError))
+        {
+          return makeSnapshot(JoseErrorCopy {error.code(), cloner(error.what())}, original);
+        }
+      }
+      catch (const transport::http::HttpClientAddressBlockedError &error)
+      {
+        if (typeid(error) == typeid(transport::http::HttpClientAddressBlockedError))
+        {
+          return makeSnapshot(AddressBlockedErrorCopy {cloner(error.blockedAddress()), cloner(error.what())}, original);
+        }
+      }
+      catch (...)
+      {
       }
     }
     catch (...)
     {
+      return CapturedException(Storage(original));
     }
 
     return {};
   }
 
-  [[nodiscard]] static auto captureStandardException(const std::exception_ptr &original) noexcept -> CapturedException
+  template<typename Cloner>
+  [[nodiscard]] static auto captureStandardException(const std::exception_ptr &original, const Cloner &cloner) noexcept -> CapturedException
   {
     try
     {
-      std::rethrow_exception(original);
-    }
-    catch (const std::invalid_argument &error)
-    {
-      if (typeid(error) == typeid(std::invalid_argument))
+      try
       {
-        return makeSnapshot(InvalidArgumentCopy {error.what()}, original);
+        std::rethrow_exception(original);
       }
-    }
-    catch (const std::logic_error &error)
-    {
-      if (typeid(error) == typeid(std::logic_error))
+      catch (const std::invalid_argument &error)
       {
-        return makeSnapshot(LogicErrorCopy {error.what()}, original);
+        if (typeid(error) == typeid(std::invalid_argument))
+        {
+          return makeSnapshot(InvalidArgumentCopy {cloner(error.what())}, original);
+        }
       }
-    }
-    catch (const std::runtime_error &error)
-    {
-      if (typeid(error) == typeid(std::runtime_error))
+      catch (const std::logic_error &error)
       {
-        return makeSnapshot(RuntimeErrorCopy {error.what()}, original);
+        if (typeid(error) == typeid(std::logic_error))
+        {
+          return makeSnapshot(LogicErrorCopy {cloner(error.what())}, original);
+        }
       }
-    }
-    catch (const std::bad_alloc &error)
-    {
-      if (typeid(error) == typeid(std::bad_alloc))
+      catch (const std::runtime_error &error)
       {
-        return CapturedException(Storage(BadAllocTag {}));
+        if (typeid(error) == typeid(std::runtime_error))
+        {
+          return makeSnapshot(RuntimeErrorCopy {cloner(error.what())}, original);
+        }
+      }
+      catch (const std::bad_alloc &error)
+      {
+        if (typeid(error) == typeid(std::bad_alloc))
+        {
+          return CapturedException(Storage(BadAllocTag {}));
+        }
+      }
+      catch (...)
+      {
       }
     }
     catch (...)
     {
+      return CapturedException(Storage(original));
     }
 
     return {};

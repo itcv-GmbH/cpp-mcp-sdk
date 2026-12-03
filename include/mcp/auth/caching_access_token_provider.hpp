@@ -37,12 +37,15 @@ public:
   [[nodiscard]] auto authorizationContext() const -> std::optional<std::string> override;
 
   /// Switches to another authorization server: the cached token is discarded so it can never
-  /// be sent again, and later tokens must come from `issuer`.
+  /// be sent again, parked waiters are woken to retry against the new binding, and later tokens
+  /// must come from `issuer`.
   auto rebind(std::string issuer, std::function<OAuthTokenResult()> acquireToken) -> void;
 
   [[nodiscard]] auto issuer() const -> std::string;
 
 private:
+  /// Lock order: acquire mutex_ before PendingAcquisition::mutex; notify cv and destroy user
+  /// callables or last shared_ptr references outside both locks.
   struct PendingAcquisition
   {
     std::mutex mutex;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <string_view>
 
 #include <mcp/auth/oauth_http_request_executor.hpp>
@@ -9,6 +10,7 @@
 #include <mcp/auth/oauth_token_request.hpp>
 #include <mcp/auth/oauth_token_request_execution_request.hpp>
 #include <mcp/auth/oauth_token_result.hpp>
+#include <mcp/export.hpp>
 
 namespace mcp::auth::detail
 {
@@ -41,5 +43,18 @@ auto validateTokenEndpointHost(std::string_view host, const OAuthHttpSecurityPol
 
 /// Builds, sends, and parses a token request with explicit host-check mode.
 [[nodiscard]] auto requestToken(const OAuthTokenRequest &request, const OAuthHttpRequestExecutor &executor, TokenEndpointHostCheckMode hostCheckMode) -> OAuthTokenResult;
+
+/// Deterministic synchronization points inside CachingAccessTokenProvider::accessTokenWithContext(),
+/// invoked outside all provider and pending locks when a test hook is installed.
+enum class CachingTokenProviderSyncPoint : std::uint8_t
+{
+  kWaiterAfterAttach,
+  kWaiterAfterWake,
+  kLeaderAfterCommitBeforeNotify,
+};
+
+/// Installs or clears (empty callable) the process-wide test synchronization hook for
+/// CachingAccessTokenProvider. Safe to call concurrently; never invoked or destroyed under locks.
+MCP_SDK_EXPORT auto setCachingTokenProviderSyncHook(std::function<void(CachingTokenProviderSyncPoint)> hook) -> void;
 
 }  // namespace mcp::auth::detail

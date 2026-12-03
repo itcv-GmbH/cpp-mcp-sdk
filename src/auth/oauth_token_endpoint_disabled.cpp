@@ -81,6 +81,8 @@ auto requestToken(const OAuthTokenRequest & /*request*/, const OAuthHttpRequestE
   throwAuthDisabled();
 }
 
+auto setCachingTokenProviderSyncHook(std::function<void(CachingTokenProviderSyncPoint)> /*hook*/) -> void {}
+
 }  // namespace detail
 
 auto requestToken(const OAuthTokenRequest & /*request*/, const OAuthHttpRequestExecutor & /*executor*/) -> OAuthTokenResult

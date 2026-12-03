@@ -20,6 +20,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 #include <mcp/auth/all.hpp>
+#include <mcp/auth/detail/captured_exception.hpp>
+#include <mcp/auth/detail/token_endpoint_policy.hpp>
 #include <mcp/client/client.hpp>
 #include <mcp/client/client_protocol_mode.hpp>
 #include <mcp/jsonrpc/all.hpp>
@@ -1226,6 +1228,563 @@ TEST_CASE("Concurrent failed CachingAccessTokenProvider::accessToken callers eac
   REQUIRE(o0.address != o1.address);
   REQUIRE(o0.address != o2.address);
   REQUIRE(o1.address != o2.address);
+}
+
+TEST_CASE("CapturedException falls back to the original exception_ptr without terminating when cloning throws", "[auth][oauth][token_provider][AU0-P-940]")
+{
+  static_assert(noexcept(auth::detail::CapturedException::captureCurrent()));
+  static_assert(std::is_nothrow_move_constructible_v<auth::detail::CapturedException>);
+
+  const auto throwingCloner = [](const auto &value) -> std::conditional_t<std::is_same_v<std::decay_t<decltype(value)>, const char *>, std::string, std::decay_t<decltype(value)>>
+  {
+    static_cast<void>(value);
+    throw std::bad_alloc();
+  };
+  // SDK exception path (captureSdkException): OAuthClientError
+  {
+    auth::detail::CapturedException captured;
+    try
+    {
+      throw auth::OAuthClientError(auth::OAuthClientErrorCode::kNetworkFailure, "sdk clone allocation failure");
+    }
+    catch (const auth::OAuthClientError &)
+    {
+      captured = auth::detail::CapturedException::captureCurrentWith(throwingCloner);
+    }
+
+    REQUIRE(captured.hasError());
+    REQUIRE(captured.usesExceptionPtrFallback());
+    try
+    {
+      captured.rethrow();
+      FAIL("Expected CapturedException::rethrow() to throw OAuthClientError");
+    }
+    catch (const auth::OAuthClientError &rethrown)
+    {
+      REQUIRE(rethrown.code() == auth::OAuthClientErrorCode::kNetworkFailure);
+      REQUIRE(std::string(rethrown.what()) == "sdk clone allocation failure");
+    }
+  }
+
+  // SDK exception path (captureSdkException): OAuthTokenEndpointError (copies OAuthTokenErrorResponse)
+  {
+    auth::detail::CapturedException captured;
+    try
+    {
+      auth::OAuthTokenErrorResponse response;
+      response.statusCode = 400;
+      response.error = "invalid_grant";
+      response.errorDescription = "expired grant payload";
+      throw auth::OAuthTokenEndpointError(response);
+    }
+    catch (const auth::OAuthTokenEndpointError &)
+    {
+      captured = auth::detail::CapturedException::captureCurrentWith(throwingCloner);
+    }
+
+    REQUIRE(captured.hasError());
+    REQUIRE(captured.usesExceptionPtrFallback());
+    try
+    {
+      captured.rethrow();
+      FAIL("Expected CapturedException::rethrow() to throw OAuthTokenEndpointError");
+    }
+    catch (const auth::OAuthTokenEndpointError &rethrown)
+    {
+      REQUIRE(rethrown.response().statusCode == 400);
+      REQUIRE(rethrown.response().error == "invalid_grant");
+      REQUIRE(rethrown.response().errorDescription == std::optional<std::string>("expired grant payload"));
+    }
+  }
+
+  // Standard exception path (captureStandardException): std::runtime_error
+  {
+    auth::detail::CapturedException captured;
+    try
+    {
+      throw std::runtime_error("standard clone allocation failure");
+    }
+    catch (const std::runtime_error &)
+    {
+      captured = auth::detail::CapturedException::captureCurrentWith(throwingCloner);
+    }
+
+    REQUIRE(captured.hasError());
+    REQUIRE(captured.usesExceptionPtrFallback());
+    try
+    {
+      captured.rethrow();
+      FAIL("Expected CapturedException::rethrow() to throw std::runtime_error");
+    }
+    catch (const std::runtime_error &rethrown)
+    {
+      REQUIRE(std::string(rethrown.what()) == "standard clone allocation failure");
+    }
+  }
+
+  // Baseline: normal captureCurrent() clones into an independent simultaneously-live exception object.
+  {
+    try
+    {
+      throw std::runtime_error("cloned normally");
+    }
+    catch (const std::runtime_error &original)
+    {
+      const auth::detail::CapturedException captured = auth::detail::CapturedException::captureCurrent();
+      REQUIRE(captured.hasError());
+      REQUIRE_FALSE(captured.usesExceptionPtrFallback());
+      try
+      {
+        captured.rethrow();
+        FAIL("Expected CapturedException::rethrow() to throw cloned std::runtime_error");
+      }
+      catch (const std::runtime_error &rethrown)
+      {
+        REQUIRE(std::string(rethrown.what()) == "cloned normally");
+        REQUIRE(reinterpret_cast<std::uintptr_t>(&rethrown) != reinterpret_cast<std::uintptr_t>(&original));
+      }
+    }
+  }
+}
+
+TEST_CASE("CachingAccessTokenProvider::rebind racing leader commit never leaves a waiter parked or returns an old-binding token", "[auth][oauth][token_provider][AU0-N-941]")
+{
+  struct ScopedSyncHook
+  {
+    explicit ScopedSyncHook(std::function<void(auth::detail::CachingTokenProviderSyncPoint)> hook) { auth::detail::setCachingTokenProviderSyncHook(std::move(hook)); }
+    ~ScopedSyncHook() noexcept
+    {
+      try
+      {
+        auth::detail::setCachingTokenProviderSyncHook({});
+      }
+      catch (...)
+      {
+      }
+    }
+    ScopedSyncHook(const ScopedSyncHook &) = delete;
+    ScopedSyncHook(ScopedSyncHook &&) = delete;
+    auto operator=(const ScopedSyncHook &) -> ScopedSyncHook & = delete;
+    auto operator=(ScopedSyncHook &&) -> ScopedSyncHook & = delete;
+  };
+
+  struct Gate
+  {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool leaderInAcquire = false;
+    bool releaseLeaderAcquire = false;
+    bool waiterAttached = false;
+    bool leaderAtPostCommit = false;
+    bool releaseLeaderPostCommit = false;
+    bool rebindCompleted = false;
+    bool pausePostCommitOnce = true;
+
+    auto releaseAll() noexcept -> void
+    {
+      {
+        const std::scoped_lock lock(mutex);
+        releaseLeaderAcquire = true;
+        releaseLeaderPostCommit = true;
+        rebindCompleted = true;
+      }
+      cv.notify_all();
+    }
+  };
+
+  const auto gate = std::make_shared<Gate>();
+  const auto acquisitionsB = std::make_shared<std::atomic<int>>(0);
+
+  const ScopedSyncHook syncHook(
+    [gate](auth::detail::CachingTokenProviderSyncPoint point) -> void
+    {
+      if (point == auth::detail::CachingTokenProviderSyncPoint::kWaiterAfterAttach)
+      {
+        {
+          const std::scoped_lock lock(gate->mutex);
+          gate->waiterAttached = true;
+        }
+        gate->cv.notify_all();
+        return;
+      }
+
+      if (point == auth::detail::CachingTokenProviderSyncPoint::kWaiterAfterWake)
+      {
+        // Ensure the waiter cannot race ahead of rebind(B) if it observes pending->done
+        // (e.g. via spurious wake or late arrival) before rebind(B) runs.
+        std::unique_lock lock(gate->mutex);
+        gate->cv.wait_for(lock, std::chrono::seconds(10), [gate]() -> bool { return gate->rebindCompleted; });
+        return;
+      }
+
+      if (point == auth::detail::CachingTokenProviderSyncPoint::kLeaderAfterCommitBeforeNotify)
+      {
+        std::unique_lock lock(gate->mutex);
+        if (!gate->pausePostCommitOnce)
+        {
+          return;
+        }
+        gate->pausePostCommitOnce = false;
+        gate->leaderAtPostCommit = true;
+        gate->cv.notify_all();
+        gate->cv.wait_for(lock, std::chrono::seconds(10), [gate]() -> bool { return gate->releaseLeaderPostCommit; });
+      }
+    });
+
+  auth::CachingAccessTokenProviderOptions options;
+  options.issuer = std::string(kIssuerA);
+  options.clock = []() -> std::chrono::system_clock::time_point { return std::chrono::system_clock::time_point(std::chrono::seconds(1800000000)); };
+  options.acquireToken = [gate]() -> auth::OAuthTokenResult
+  {
+    std::unique_lock lock(gate->mutex);
+    gate->leaderInAcquire = true;
+    gate->cv.notify_all();
+    gate->cv.wait_for(lock, std::chrono::seconds(10), [gate]() -> bool { return gate->releaseLeaderAcquire; });
+    auth::OAuthTokenSuccess success;
+    success.accessToken = "stale-as-a-tok";
+    success.tokenType = "Bearer";
+    success.expiresIn = std::chrono::seconds(3600);
+    success.issuer = std::string(kIssuerA);
+    return success;
+  };
+
+  const auto provider = std::make_shared<auth::CachingAccessTokenProvider>(std::move(options));
+
+  std::optional<std::string> leaderToken;
+  std::optional<std::string> waiterToken;
+  std::exception_ptr leaderError;
+  std::exception_ptr waiterError;
+  std::atomic<bool> waiterFinished {false};
+  std::thread leaderThread;
+  std::thread waiterThread;
+
+  struct ThreadGuard
+  {
+    std::shared_ptr<Gate> gate;
+    std::thread *leader;
+    std::thread *waiter;
+    ~ThreadGuard() noexcept
+    {
+      gate->releaseAll();
+      if (waiter->joinable())
+      {
+        waiter->join();
+      }
+      if (leader->joinable())
+      {
+        leader->join();
+      }
+    }
+  };
+  const ThreadGuard guard {gate, &leaderThread, &waiterThread};
+
+  leaderThread = std::thread(
+    [provider, &leaderToken, &leaderError]() -> void
+    {
+      try
+      {
+        leaderToken = provider->accessToken();
+      }
+      catch (...)
+      {
+        leaderError = std::current_exception();
+      }
+    });
+
+  {
+    std::unique_lock lock(gate->mutex);
+    REQUIRE(gate->cv.wait_for(lock, std::chrono::seconds(10), [gate]() -> bool { return gate->leaderInAcquire; }));
+  }
+
+  waiterThread = std::thread(
+    [provider, &waiterToken, &waiterError, &waiterFinished]() -> void
+    {
+      try
+      {
+        waiterToken = provider->accessToken();
+      }
+      catch (...)
+      {
+        waiterError = std::current_exception();
+      }
+      waiterFinished.store(true, std::memory_order_release);
+    });
+
+  {
+    std::unique_lock lock(gate->mutex);
+    REQUIRE(gate->cv.wait_for(lock, std::chrono::seconds(10), [gate]() -> bool { return gate->waiterAttached; }));
+    gate->releaseLeaderAcquire = true;
+  }
+  gate->cv.notify_all();
+
+  // Pause leader right after releasing mutex_ in commit, before waking waiters.
+  {
+    std::unique_lock lock(gate->mutex);
+    REQUIRE(gate->cv.wait_for(lock, std::chrono::seconds(10), [gate]() -> bool { return gate->leaderAtPostCommit; }));
+  }
+
+  // Complete rebind(B) while leader is paused before waking waiters.
+  provider->rebind(std::string(kIssuerB),
+                   [acquisitionsB]() -> auth::OAuthTokenResult
+                   {
+                     acquisitionsB->fetch_add(1);
+                     auth::OAuthTokenSuccess success;
+                     success.accessToken = "fresh-as-b-tok";
+                     success.tokenType = "Bearer";
+                     success.expiresIn = std::chrono::seconds(3600);
+                     success.issuer = std::string(kIssuerB);
+                     return success;
+                   });
+
+  // Release leader to wake waiters and allow waiter to proceed past post-rebind gate.
+  {
+    const std::scoped_lock lock(gate->mutex);
+    gate->rebindCompleted = true;
+    gate->releaseLeaderPostCommit = true;
+  }
+  gate->cv.notify_all();
+  leaderThread.join();
+  waiterThread.join();
+
+  REQUIRE(leaderError == nullptr);
+  REQUIRE(waiterError == nullptr);
+  REQUIRE(waiterFinished.load(std::memory_order_acquire));
+  // Waiter woke after rebind(B) completed: it must never return issuer A's token.
+  REQUIRE(waiterToken != std::optional<std::string>("stale-as-a-tok"));
+  REQUIRE(waiterToken == std::optional<std::string>("fresh-as-b-tok"));
+  REQUIRE(acquisitionsB->load() >= 1);
+}
+
+TEST_CASE("CachingAccessTokenProvider waiter resuming after leader completion and rebind starts over against the new binding", "[auth][oauth][token_provider][AU0-N-942]")
+{
+  struct ScopedSyncHook
+  {
+    explicit ScopedSyncHook(std::function<void(auth::detail::CachingTokenProviderSyncPoint)> hook) { auth::detail::setCachingTokenProviderSyncHook(std::move(hook)); }
+    ~ScopedSyncHook() noexcept
+    {
+      try
+      {
+        auth::detail::setCachingTokenProviderSyncHook({});
+      }
+      catch (...)
+      {
+      }
+    }
+    ScopedSyncHook(const ScopedSyncHook &) = delete;
+    ScopedSyncHook(ScopedSyncHook &&) = delete;
+    auto operator=(const ScopedSyncHook &) -> ScopedSyncHook & = delete;
+    auto operator=(ScopedSyncHook &&) -> ScopedSyncHook & = delete;
+  };
+
+  struct Gate
+  {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool leaderInAcquire = false;
+    bool releaseLeaderAcquire = false;
+    bool waiterAttached = false;
+    bool waiterPaused = false;
+    bool releaseWaiter = false;
+    bool pauseWaiterOnce = true;
+
+    auto releaseAll() noexcept -> void
+    {
+      {
+        const std::scoped_lock lock(mutex);
+        releaseLeaderAcquire = true;
+        releaseWaiter = true;
+      }
+      cv.notify_all();
+    }
+  };
+
+  auto runWaiterInterleaving = [](auth::detail::CachingTokenProviderSyncPoint pausePoint, bool leaderFails) -> void
+  {
+    const auto gate = std::make_shared<Gate>();
+    const auto acquisitionsB = std::make_shared<std::atomic<int>>(0);
+
+    const ScopedSyncHook syncHook(
+      [gate, pausePoint](auth::detail::CachingTokenProviderSyncPoint point) -> void
+      {
+        if (point == auth::detail::CachingTokenProviderSyncPoint::kWaiterAfterAttach)
+        {
+          {
+            const std::scoped_lock lock(gate->mutex);
+            gate->waiterAttached = true;
+          }
+          gate->cv.notify_all();
+        }
+        if (point != pausePoint)
+        {
+          return;
+        }
+        std::unique_lock lock(gate->mutex);
+        if (!gate->pauseWaiterOnce)
+        {
+          return;
+        }
+        gate->pauseWaiterOnce = false;
+        gate->waiterPaused = true;
+        gate->cv.notify_all();
+        gate->cv.wait_for(lock, std::chrono::seconds(10), [gate]() -> bool { return gate->releaseWaiter; });
+      });
+    auth::CachingAccessTokenProviderOptions options;
+    options.issuer = std::string(kIssuerA);
+    options.clock = []() -> std::chrono::system_clock::time_point { return std::chrono::system_clock::time_point(std::chrono::seconds(1800000000)); };
+    options.acquireToken = [gate, leaderFails]() -> auth::OAuthTokenResult
+    {
+      std::unique_lock lock(gate->mutex);
+      gate->leaderInAcquire = true;
+      gate->cv.notify_all();
+      gate->cv.wait_for(lock, std::chrono::seconds(10), [gate]() -> bool { return gate->releaseLeaderAcquire; });
+      if (leaderFails)
+      {
+        throw auth::OAuthClientError(auth::OAuthClientErrorCode::kNetworkFailure, "stale issuer A failure");
+      }
+      auth::OAuthTokenSuccess success;
+      success.accessToken = "stale-as-a-tok";
+      success.tokenType = "Bearer";
+      success.expiresIn = std::chrono::seconds(3600);
+      success.issuer = std::string(kIssuerA);
+      return success;
+    };
+
+    const auto provider = std::make_shared<auth::CachingAccessTokenProvider>(std::move(options));
+
+    std::optional<std::string> leaderToken;
+    std::optional<std::string> waiterToken;
+    std::exception_ptr leaderError;
+    std::exception_ptr waiterError;
+    std::thread leaderThread;
+    std::thread waiterThread;
+
+    struct ThreadGuard
+    {
+      std::shared_ptr<Gate> gate;
+      std::thread *leader;
+      std::thread *waiter;
+      ~ThreadGuard() noexcept
+      {
+        gate->releaseAll();
+        if (waiter->joinable())
+        {
+          waiter->join();
+        }
+        if (leader->joinable())
+        {
+          leader->join();
+        }
+      }
+    };
+    const ThreadGuard guard {gate, &leaderThread, &waiterThread};
+
+    leaderThread = std::thread(
+      [provider, &leaderToken, &leaderError]() -> void
+      {
+        try
+        {
+          leaderToken = provider->accessToken();
+        }
+        catch (...)
+        {
+          leaderError = std::current_exception();
+        }
+      });
+
+    {
+      std::unique_lock lock(gate->mutex);
+      REQUIRE(gate->cv.wait_for(lock, std::chrono::seconds(10), [gate]() -> bool { return gate->leaderInAcquire; }));
+    }
+
+    waiterThread = std::thread(
+      [provider, &waiterToken, &waiterError]() -> void
+      {
+        try
+        {
+          waiterToken = provider->accessToken();
+        }
+        catch (...)
+        {
+          waiterError = std::current_exception();
+        }
+      });
+
+    if (pausePoint == auth::detail::CachingTokenProviderSyncPoint::kWaiterAfterAttach)
+    {
+      // Wait for waiter to copy pending = inFlight_ and pause before waiting.
+      {
+        std::unique_lock lock(gate->mutex);
+        REQUIRE(gate->cv.wait_for(lock, std::chrono::seconds(10), [gate]() -> bool { return gate->waiterPaused; }));
+        gate->releaseLeaderAcquire = true;
+      }
+      gate->cv.notify_all();
+      leaderThread.join();
+    }
+    else
+    {
+      // Wait for waiter to attach to inFlight_, then release leader so waiter wakes and pauses
+      // at kWaiterAfterWake before returning.
+      {
+        std::unique_lock lock(gate->mutex);
+        REQUIRE(gate->cv.wait_for(lock, std::chrono::seconds(10), [gate]() -> bool { return gate->waiterAttached; }));
+        gate->releaseLeaderAcquire = true;
+      }
+      gate->cv.notify_all();
+      leaderThread.join();
+      std::unique_lock lock(gate->mutex);
+      REQUIRE(gate->cv.wait_for(lock, std::chrono::seconds(10), [gate]() -> bool { return gate->waiterPaused; }));
+    }
+    if (leaderFails)
+    {
+      REQUIRE(leaderError != nullptr);
+    }
+    else
+    {
+      REQUIRE(leaderError == nullptr);
+      REQUIRE(leaderToken == std::optional<std::string>("stale-as-a-tok"));
+    }
+
+    // Rebind to issuer B and complete rebind() BEFORE waiter resumes.
+    provider->rebind(std::string(kIssuerB),
+                     [acquisitionsB]() -> auth::OAuthTokenResult
+                     {
+                       acquisitionsB->fetch_add(1);
+                       auth::OAuthTokenSuccess success;
+                       success.accessToken = "fresh-as-b-tok";
+                       success.tokenType = "Bearer";
+                       success.expiresIn = std::chrono::seconds(3600);
+                       success.issuer = std::string(kIssuerB);
+                       return success;
+                     });
+
+    // Resume waiter: it must NOT return issuer A's token or rethrow issuer A's failure.
+    {
+      const std::scoped_lock lock(gate->mutex);
+      gate->releaseWaiter = true;
+    }
+    gate->cv.notify_all();
+    waiterThread.join();
+
+    REQUIRE(waiterError == nullptr);
+    REQUIRE(waiterToken != std::optional<std::string>("stale-as-a-tok"));
+    REQUIRE(waiterToken == std::optional<std::string>("fresh-as-b-tok"));
+    REQUIRE(acquisitionsB->load() == 1);
+  };
+
+  SECTION("waiter pauses after attaching to inFlight_ while leader commits A and rebind(B) completes")
+  {
+    runWaiterInterleaving(auth::detail::CachingTokenProviderSyncPoint::kWaiterAfterAttach, /*leaderFails=*/false);
+  }
+
+  SECTION("waiter pauses after waking from cv.wait while rebind(B) completes")
+  {
+    runWaiterInterleaving(auth::detail::CachingTokenProviderSyncPoint::kWaiterAfterWake, /*leaderFails=*/false);
+  }
+
+  SECTION("waiter pauses after attaching while leader fails on A and rebind(B) completes")
+  {
+    runWaiterInterleaving(auth::detail::CachingTokenProviderSyncPoint::kWaiterAfterAttach, /*leaderFails=*/true);
+  }
 }
 
 // NOLINTEND(llvm-prefer-static-over-anonymous-namespace, readability-function-cognitive-complexity, cppcoreguidelines-avoid-magic-numbers,

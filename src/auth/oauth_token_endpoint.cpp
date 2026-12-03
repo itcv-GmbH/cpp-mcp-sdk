@@ -61,6 +61,45 @@ namespace
 
 constexpr std::uint16_t kHttpStatusOk = 200;
 constexpr std::size_t kJtiEntropyBytes = 16U;
+
+struct SyncHookRegistry
+{
+  std::atomic<bool> installed {false};
+  std::mutex mutex;
+  std::function<void(detail::CachingTokenProviderSyncPoint)> hook;
+};
+
+auto syncHookRegistry() -> SyncHookRegistry &
+{
+  static SyncHookRegistry registry;
+  return registry;
+}
+
+auto invokeSyncHook(detail::CachingTokenProviderSyncPoint point) noexcept -> void
+{
+  SyncHookRegistry &registry = syncHookRegistry();
+  if (!registry.installed.load(std::memory_order_acquire))
+  {
+    return;
+  }
+
+  try
+  {
+    std::function<void(detail::CachingTokenProviderSyncPoint)> hook;
+    {
+      const std::scoped_lock lock(registry.mutex);
+      hook = registry.hook;
+    }
+
+    if (hook)
+    {
+      hook(point);
+    }
+  }
+  catch (...)
+  {
+  }
+}
 constexpr std::size_t kMaximumTokenResponseBytes = 1048576U;
 constexpr std::int64_t kMaximumExpiresInSeconds = 4294967295LL;
 constexpr std::string_view kFormUrlEncodedContentType = "application/x-www-form-urlencoded";
@@ -843,6 +882,18 @@ auto requestToken(const OAuthTokenRequest &request, const OAuthHttpRequestExecut
   return parseTokenEndpointResponse(response, request.authorizationServerMetadata.issuer);
 }
 
+auto setCachingTokenProviderSyncHook(std::function<void(CachingTokenProviderSyncPoint)> hook) -> void
+{
+  SyncHookRegistry &registry = syncHookRegistry();
+  std::function<void(CachingTokenProviderSyncPoint)> previous;
+  {
+    const std::scoped_lock lock(registry.mutex);
+    previous.swap(registry.hook);
+    registry.hook.swap(hook);
+    registry.installed.store(static_cast<bool>(registry.hook), std::memory_order_release);
+  }
+}
+
 }  // namespace detail
 
 auto requestToken(const OAuthTokenRequest &request, const OAuthHttpRequestExecutor &executor) -> OAuthTokenResult
@@ -901,6 +952,7 @@ auto CachingAccessTokenProvider::accessTokenWithContext() -> std::optional<Token
       if (inFlight_ != nullptr)
       {
         pending = inFlight_;
+        expectedBindingVersion = bindingVersion_;
       }
       else
       {
@@ -923,6 +975,7 @@ auto CachingAccessTokenProvider::accessTokenWithContext() -> std::optional<Token
 
     if (!isLeader)
     {
+      invokeSyncHook(detail::CachingTokenProviderSyncPoint::kWaiterAfterAttach);
       bool superseded = false;
       detail::CapturedException failure;
       std::shared_ptr<const std::string> token;
@@ -935,17 +988,25 @@ auto CachingAccessTokenProvider::accessTokenWithContext() -> std::optional<Token
         token = pending->token;
         context = pending->authorizationContext;
       }
+      invokeSyncHook(detail::CachingTokenProviderSyncPoint::kWaiterAfterWake);
 
       if (superseded)
       {
         continue;
       }
 
+      {
+        const std::scoped_lock lock(mutex_);
+        if (bindingVersion_ != expectedBindingVersion)
+        {
+          continue;
+        }
+      }
+
       if (failure.hasError())
       {
         failure.rethrow();
       }
-
       TokenWithContext result;
       if (token != nullptr)
       {
@@ -974,15 +1035,14 @@ auto CachingAccessTokenProvider::accessTokenWithContext() -> std::optional<Token
         }
         try
         {
+          bool shouldNotify = false;
           {
+            // Lock order: mutex_ before pending->mutex (matches leader commit and rebind()).
             const std::scoped_lock lock(self->mutex_);
             if (self->inFlight_ == pending)
             {
               self->inFlight_.reset();
             }
-          }
-          bool shouldNotify = false;
-          {
             const std::scoped_lock pendingLock(pending->mutex);
             if (!pending->done)
             {
@@ -1030,7 +1090,10 @@ auto CachingAccessTokenProvider::accessTokenWithContext() -> std::optional<Token
     }
 
     bool superseded = false;
+    bool shouldNotify = false;
     {
+      // Lock order: mutex_ before pending->mutex (matches rebind() and PendingGuard) so
+      // clearing inFlight_ and marking pending->done are atomic with respect to rebind().
       const std::scoped_lock lock(mutex_);
       if (inFlight_ == pending)
       {
@@ -1043,10 +1106,7 @@ auto CachingAccessTokenProvider::accessTokenWithContext() -> std::optional<Token
         token_ = std::move(cachedTokenCopy);
         refreshAt_ = computedRefreshAt;
       }
-    }
 
-    bool shouldNotify = false;
-    {
       const std::scoped_lock pendingLock(pending->mutex);
       if (!pending->done)
       {
@@ -1068,6 +1128,7 @@ auto CachingAccessTokenProvider::accessTokenWithContext() -> std::optional<Token
       }
     }
     guard.committed = true;
+    invokeSyncHook(detail::CachingTokenProviderSyncPoint::kLeaderAfterCommitBeforeNotify);
     if (shouldNotify)
     {
       pending->cv.notify_all();
@@ -1119,7 +1180,11 @@ auto CachingAccessTokenProvider::rebind(std::string issuer, std::function<OAuthT
 
   std::shared_ptr<PendingAcquisition> supersededPending;
   std::function<OAuthTokenResult()> droppedAcquireToken;
+  bool shouldNotify = false;
   {
+    // Lock order: mutex_ before supersededPending->mutex (matches leader commit and PendingGuard).
+    // Both supersededPending and droppedAcquireToken outlive the lock scope so neither a user
+    // callable nor the last shared_ptr reference is destroyed under a mutex.
     const std::scoped_lock lock(mutex_);
     options_.issuer = std::move(issuer);
     droppedAcquireToken.swap(options_.acquireToken);
@@ -1129,11 +1194,7 @@ auto CachingAccessTokenProvider::rebind(std::string issuer, std::function<OAuthT
     supersededPending = std::move(inFlight_);
     ++epoch_;
     ++bindingVersion_;
-  }
-
-  if (supersededPending != nullptr)
-  {
-    bool shouldNotify = false;
+    if (supersededPending != nullptr)
     {
       const std::scoped_lock pendingLock(supersededPending->mutex);
       if (!supersededPending->done)
@@ -1143,10 +1204,11 @@ auto CachingAccessTokenProvider::rebind(std::string issuer, std::function<OAuthT
         shouldNotify = true;
       }
     }
-    if (shouldNotify)
-    {
-      supersededPending->cv.notify_all();
-    }
+  }
+
+  if (shouldNotify)
+  {
+    supersededPending->cv.notify_all();
   }
 }
 

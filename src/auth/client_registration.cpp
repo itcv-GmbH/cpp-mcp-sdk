@@ -592,14 +592,17 @@ static auto resolveDynamic(const ResolveClientRegistrationRequest &request) -> C
   }
 
   const ParsedUrl parsedRegistrationEndpoint = validateAbsoluteUrl(*registrationEndpoint, "registration_endpoint", ClientRegistrationErrorCode::kMetadataValidation);
-  const bool loopbackHttp = request.securityPolicy.allowLoopbackHttp && parsedRegistrationEndpoint.scheme == "http" && mcp::detail::isLoopbackHost(parsedRegistrationEndpoint.host);
-  const bool allowedScheme =
-    parsedRegistrationEndpoint.scheme == "https" || (parsedRegistrationEndpoint.scheme == "http" && (!request.securityPolicy.requireHttps || loopbackHttp));
+  OAuthHttpSecurityPolicy effectivePolicy = request.securityPolicy;
+  const std::optional<mcp::detail::ParsedAbsoluteUrl> parsedIssuer = mcp::detail::parseAbsoluteUrl(mcp::detail::trimAsciiWhitespace(request.authorizationServerMetadata.issuer));
+  const bool loopbackIssuer = parsedIssuer.has_value() && (parsedIssuer->scheme == "http" || parsedIssuer->scheme == "https") && mcp::detail::isLoopbackHost(parsedIssuer->host);
+  effectivePolicy.allowLoopbackHttp = effectivePolicy.allowLoopbackHttp && loopbackIssuer;
+
+  const bool loopbackHttp = effectivePolicy.allowLoopbackHttp && parsedRegistrationEndpoint.scheme == "http" && mcp::detail::isLoopbackHost(parsedRegistrationEndpoint.host);
+  const bool allowedScheme = parsedRegistrationEndpoint.scheme == "https" || (parsedRegistrationEndpoint.scheme == "http" && (!effectivePolicy.requireHttps || loopbackHttp));
   if (!allowedScheme)
   {
     throw ClientRegistrationError(ClientRegistrationErrorCode::kMetadataValidation, "registration_endpoint must use HTTPS for dynamic client registration");
   }
-
   if (request.requestTimeout <= std::chrono::milliseconds::zero())
   {
     throw ClientRegistrationError(ClientRegistrationErrorCode::kInvalidInput, "Dynamic client registration requires a positive requestTimeout");
@@ -631,15 +634,14 @@ static auto resolveDynamic(const ResolveClientRegistrationRequest &request) -> C
   ClientRegistrationHttpResponse httpResponse;
   if (request.httpExecutor)
   {
-    validateRegistrationEndpointHostStrict(parsedRegistrationEndpoint.host, request.securityPolicy);
+    validateRegistrationEndpointHostStrict(parsedRegistrationEndpoint.host, effectivePolicy);
     httpResponse = request.httpExecutor(httpRequest);
   }
   else
   {
-    static_cast<void>(validateRegistrationEndpointHostWithoutDns(parsedRegistrationEndpoint.host, request.securityPolicy));
-    httpResponse = defaultHttpExecutor(httpRequest, parsedRegistrationEndpoint.host, request.securityPolicy, request.requestTimeout);
+    static_cast<void>(validateRegistrationEndpointHostWithoutDns(parsedRegistrationEndpoint.host, effectivePolicy));
+    httpResponse = defaultHttpExecutor(httpRequest, parsedRegistrationEndpoint.host, effectivePolicy, request.requestTimeout);
   }
-
   const ResolvedClientIdentity dynamicIdentity = parseDynamicClientRegistrationResponse(httpResponse, request.strategyConfiguration.dynamic);
   credentialsStore->save(issuer, dynamicIdentity);
 
