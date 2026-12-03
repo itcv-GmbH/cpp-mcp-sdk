@@ -1127,5 +1127,48 @@ TEST_CASE("HTTP client backward compatible with serializeExecutorCalls=true", "[
   REQUIRE(executorCallCount.load() == 2);
 }
 
+TEST_CASE("Non-live complete SSE response still flushes a final unterminated event", "[transport][http][client][F1-P-409]")
+{
+  SECTION("single unterminated final response")
+  {
+    mcp_http::StreamableHttpClient client(makeClientOptions(),
+                                          [](const mcp_http::ServerRequest &) -> mcp_http::ServerResponse
+                                          {
+                                            mcp_http::ServerResponse response;
+                                            response.statusCode = 200;
+                                            mcp_http::setHeader(response.headers, mcp_http::kHeaderContentType, "text/event-stream");
+                                            response.body = "data: " + mcp::jsonrpc::serializeMessage(makeSuccessResponse(77));
+                                            return response;
+                                          });
+
+    const mcp_http::StreamableHttpSendResult result = client.send(makeRequest(77, "tools/list"));
+    REQUIRE(result.response.has_value());
+    REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(*result.response));
+    REQUIRE(std::get<mcp::jsonrpc::SuccessResponse>(*result.response).id == mcp::jsonrpc::RequestId {std::int64_t {77}});
+    REQUIRE(result.messages.empty());
+  }
+
+  SECTION("complete notification followed by unterminated final response")
+  {
+    mcp_http::StreamableHttpClient client(makeClientOptions(),
+                                          [](const mcp_http::ServerRequest &) -> mcp_http::ServerResponse
+                                          {
+                                            mcp_http::ServerResponse response;
+                                            response.statusCode = 200;
+                                            mcp_http::setHeader(response.headers, mcp_http::kHeaderContentType, "text/event-stream");
+                                            response.body = "data: " + mcp::jsonrpc::serializeMessage(makeNotification("notifications/tools/list_changed")) + "\n\n"
+                                              + "data: " + mcp::jsonrpc::serializeMessage(makeSuccessResponse(78)) + "\n";
+                                            return response;
+                                          });
+
+    const mcp_http::StreamableHttpSendResult result = client.send(makeRequest(78, "tools/list"));
+    REQUIRE(result.response.has_value());
+    REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(*result.response));
+    REQUIRE(std::get<mcp::jsonrpc::SuccessResponse>(*result.response).id == mcp::jsonrpc::RequestId {std::int64_t {78}});
+    REQUIRE(result.messages.size() == 1);
+    REQUIRE(isNotificationMethod(result.messages.front(), "notifications/tools/list_changed"));
+  }
+}
+
 // NOLINTEND(llvm-prefer-static-over-anonymous-namespace, readability-function-cognitive-complexity, cppcoreguidelines-avoid-magic-numbers,
 // readability-magic-numbers, misc-const-correctness)

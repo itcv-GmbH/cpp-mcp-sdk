@@ -2,8 +2,8 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
-#include <memory>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -65,6 +65,9 @@ constexpr std::string_view kSubscriptionsListenMethod = "subscriptions/listen";
 /// Upper bound of one blocking read on a live response stream; close() and
 /// arriving bytes wake the read earlier.
 constexpr std::chrono::milliseconds kLiveStreamReadWait {1000};
+/// Upper bound on pre-registration request ids remembered by closeRequestStream().
+constexpr std::size_t kMaxPendingClosedRequestIds = 1024U;
+constexpr std::string_view kSseStreamTerminatedError = "SSE stream terminated before delivering the JSON-RPC response.";
 
 enum class ResponseContentType : std::uint8_t
 {
@@ -373,15 +376,6 @@ public:
     std::vector<mcp::http::sse::Event> events = mcp::http::sse::parseEvents(std::string_view(pending_).substr(0, completeEnd));
     pending_.erase(0, completeEnd);
     scanOffset_ -= completeEnd;
-    return events;
-  }
-
-  /// The unterminated last event, once the stream ended.
-  auto takeRemainingEvents() -> std::vector<mcp::http::sse::Event>
-  {
-    std::vector<mcp::http::sse::Event> events = mcp::http::sse::parseEvents(pending_);
-    pending_.clear();
-    scanOffset_ = 0;
     return events;
   }
 
@@ -1200,8 +1194,21 @@ struct StreamableHttpClient::Impl
         source_->close();
       }
     }
-
     [[nodiscard]] auto source() const noexcept -> const std::shared_ptr<SseStreamSource> & { return source_; }
+
+    [[nodiscard]] auto isCloseRequested() const -> bool
+    {
+      const std::scoped_lock lock(impl_->liveStreamsMutex);
+      for (const LiveStreamEntry &entry : impl_->liveStreams)
+      {
+        if (entry.key == key_)
+        {
+          return entry.closeRequested;
+        }
+      }
+
+      return false;
+    }
 
   private:
     Impl *impl_;
@@ -1209,12 +1216,25 @@ struct StreamableHttpClient::Impl
     std::shared_ptr<SseStreamSource> source_;
   };
 
-  /// Adds a send() call's entry (LiveStreamLease) and returns its key.
+  /// Adds a send() call's entry (LiveStreamLease) and returns its key. If
+  /// closeRequestStream() already arrived for @p requestId before registration,
+  /// consumes that remembered id and marks the new entry closed at once.
   auto registerLiveStream(std::optional<jsonrpc::RequestId> requestId) -> std::uint64_t
   {
     const std::scoped_lock lock(liveStreamsMutex);
+    bool closeRequested = false;
+    if (requestId.has_value() && !pendingClosedRequestIds.empty())
+    {
+      const auto pending = std::find(pendingClosedRequestIds.begin(), pendingClosedRequestIds.end(), *requestId);
+      if (pending != pendingClosedRequestIds.end())
+      {
+        pendingClosedRequestIds.erase(pending);
+        closeRequested = true;
+      }
+    }
+
     const std::uint64_t key = ++nextLiveStreamKey;
-    liveStreams.push_back(LiveStreamEntry {key, std::move(requestId), nullptr, false});
+    liveStreams.push_back(LiveStreamEntry {key, std::move(requestId), nullptr, closeRequested});
     return key;
   }
 
@@ -1276,8 +1296,58 @@ struct StreamableHttpClient::Impl
       return false;
     }
 
-    closeLiveStreamsWhere([&requestId](const LiveStreamEntry &entry) -> bool { return entry.requestId == requestId; });
-    return true;
+    std::vector<std::shared_ptr<SseStreamSource>> sources;
+    bool matched = false;
+    bool recorded = false;
+    try
+    {
+      const std::scoped_lock lock(liveStreamsMutex);
+      for (LiveStreamEntry &entry : liveStreams)
+      {
+        if (entry.requestId == requestId)
+        {
+          matched = true;
+          entry.closeRequested = true;
+          if (entry.source)
+          {
+            sources.push_back(entry.source);
+          }
+        }
+      }
+
+      if (!matched)
+      {
+        const auto existing = std::find(pendingClosedRequestIds.begin(), pendingClosedRequestIds.end(), requestId);
+        if (existing == pendingClosedRequestIds.end())
+        {
+          pendingClosedRequestIds.push_back(requestId);
+          if (pendingClosedRequestIds.size() > kMaxPendingClosedRequestIds)
+          {
+            pendingClosedRequestIds.pop_front();
+          }
+        }
+        recorded = true;
+      }
+    }
+    catch (...)
+    {
+      // Out of memory: any sources already collected still close below;
+      // report false if an unregistered id could not be recorded.
+    }
+
+    for (const std::shared_ptr<SseStreamSource> &source : sources)
+    {
+      try
+      {
+        source->close();
+      }
+      catch (...)
+      {
+        // Keep closing the remaining streams.
+      }
+    }
+
+    return matched || recorded;
   }
 
   /// Modern `subscriptions/listen` answers with a stream that stays open for
@@ -1298,69 +1368,85 @@ struct StreamableHttpClient::Impl
     result.messages.push_back(std::move(message));
   }
 
-  /// Reads an open response stream live until the response to `requestId`
-  /// arrives (stored in `result.response`). Every other message goes to the
-  /// live message handler as soon as it is parsed (into `result.messages`
-  /// without one), starting with `initialMessages` from the response body.
-  /// Throws when the stream ends without the response.
-  auto readLiveResponseStream(SseStreamSource &live, const jsonrpc::RequestId &requestId, std::vector<jsonrpc::Message> initialMessages, StreamableHttpSendResult &result) const
-    -> void
+  /// Dispatches parsed live SSE events in order. Returns true once the
+  /// matching JSON-RPC response for @p requestId is captured in @p result.
+  auto dispatchLiveEvents(const std::vector<mcp::http::sse::Event> &events, const jsonrpc::RequestId &requestId, StreamableHttpSendResult &result) const -> bool
   {
-    for (jsonrpc::Message &message : initialMessages)
+    for (const mcp::http::sse::Event &event : events)
     {
+      if (event.data.empty())
+      {
+        continue;
+      }
+
+      if (event.data.size() > options.limits.maxMessageSizeBytes)
+      {
+        throw std::runtime_error("SSE message exceeds configured max message size.");
+      }
+
+      jsonrpc::Message message = jsonrpc::parseMessage(event.data);
+      const std::optional<jsonrpc::Response> candidate = asResponse(message);
+      if (candidate.has_value() && responseMatchesRequestId(*candidate, requestId))
+      {
+        result.response = candidate;
+        return true;
+      }
+
       deliverLiveMessage(std::move(message), result);
     }
 
+    return false;
+  }
+
+  /// Reads an open response stream live until the response to `requestId`
+  /// arrives (stored in `result.response`). Any body bytes already read with
+  /// the HTTP response headers (`initialBytes`) are fed through the same
+  /// incremental parser as the live tail, so an SSE event spanning the header
+  /// read and subsequent reads is reassembled without premature EOF flushing.
+  /// Pending bytes without a terminating blank line at stream EOF are
+  /// discarded per the WHATWG Server-Sent Events specification.
+  /// Throws when the stream ends without the response.
+  auto readLiveResponseStream(SseStreamSource &live, const jsonrpc::RequestId &requestId, std::string_view initialBytes, StreamableHttpSendResult &result) const -> void
+  {
     IncrementalSseParser parser;
+    const auto feedBytes = [this, &parser, &requestId, &result](std::string_view chunk) -> bool
+    {
+      if (chunk.empty())
+      {
+        return false;
+      }
+
+      parser.append(chunk);
+      const std::vector<mcp::http::sse::Event> events = parser.takeCompleteEvents();
+      if (dispatchLiveEvents(events, requestId, result))
+      {
+        return true;
+      }
+
+      if (parser.pendingSize() > options.limits.maxMessageSizeBytes)
+      {
+        throw std::runtime_error("SSE message exceeds configured max message size.");
+      }
+
+      return false;
+    };
+
+    if (feedBytes(initialBytes))
+    {
+      return;
+    }
+
     while (true)
     {
       const std::optional<std::string> bytes = live.read(kLiveStreamReadWait);
-      std::vector<mcp::http::sse::Event> events;
-      if (bytes.has_value())
-      {
-        if (bytes->empty())
-        {
-          continue;
-        }
-
-        parser.append(*bytes);
-        events = parser.takeCompleteEvents();
-        if (parser.pendingSize() > options.limits.maxMessageSizeBytes)
-        {
-          throw std::runtime_error("SSE message exceeds configured max message size.");
-        }
-      }
-      else
-      {
-        events = parser.takeRemainingEvents();
-      }
-
-      for (const mcp::http::sse::Event &event : events)
-      {
-        if (event.data.empty())
-        {
-          continue;
-        }
-
-        if (event.data.size() > options.limits.maxMessageSizeBytes)
-        {
-          throw std::runtime_error("SSE message exceeds configured max message size.");
-        }
-
-        jsonrpc::Message message = jsonrpc::parseMessage(event.data);
-        const std::optional<jsonrpc::Response> candidate = asResponse(message);
-        if (candidate.has_value() && responseMatchesRequestId(*candidate, requestId))
-        {
-          result.response = candidate;
-          return;
-        }
-
-        deliverLiveMessage(std::move(message), result);
-      }
-
       if (!bytes.has_value())
       {
-        throw std::runtime_error("SSE stream terminated before delivering the JSON-RPC response.");
+        throw std::runtime_error(std::string(kSseStreamTerminatedError));
+      }
+
+      if (feedBytes(*bytes))
+      {
+        return;
       }
     }
   }
@@ -1422,8 +1508,13 @@ struct StreamableHttpClient::Impl
 
     // Registered before the request is issued, so closeLiveStreams() and
     // closeRequestStream() reach the stream the response may open; every way
-    // out of send() closes it.
+    // out of send() closes it. If closeRequestStream() already ran for this id
+    // before registration, abort without issuing the HTTP request.
     LiveStreamLease liveLease(*this, std::holds_alternative<jsonrpc::Request>(message) ? std::optional<jsonrpc::RequestId>(std::get<jsonrpc::Request>(message).id) : std::nullopt);
+    if (liveLease.isCloseRequested())
+    {
+      throw std::runtime_error(std::string(kSseStreamTerminatedError));
+    }
     const ServerResponse response = executeRequestSerialized(request);
     liveLease.attach(response.sse.has_value() ? response.sse->live : nullptr);
 
@@ -1510,26 +1601,32 @@ struct StreamableHttpClient::Impl
       throw std::runtime_error("HTTP response content type was neither application/json nor text/event-stream.");
     }
 
+    const auto requestId = std::get<jsonrpc::Request>(message).id;
+    lock.unlock();
+
+    if (liveLease.source() != nullptr)
+    {
+      if (liveLease.isCloseRequested())
+      {
+        throw std::runtime_error(std::string(kSseStreamTerminatedError));
+      }
+
+      // An open stream read live (2026-07-28 streams are never resumed): each
+      // message is delivered as it arrives and send() returns the matching
+      // response. Initial body bytes read alongside HTTP headers go through the
+      // same incremental parser as the live tail.
+      readLiveResponseStream(*liveLease.source(), requestId, response.body, result);
+      lock.lock();
+      return result;
+    }
+
     // POST SSE is request-scoped and must not clobber the separate GET listenState.
     // In-call resumption uses resumeSseStreamUntilResponse; external resumption uses
     // resumeResponseStream() with StreamableHttpSendResult::lastEventId.
     SseState streamState;
     streamState.retryMilliseconds = options.defaultRetryMilliseconds;
 
-    const auto requestId = std::get<jsonrpc::Request>(message).id;
-    lock.unlock();
-
     ParsedSsePayload parsed = parseSseResponse(response, requestId, streamState);
-    if (!parsed.matchingResponse.has_value() && liveLease.source() != nullptr)
-    {
-      // An open stream read live (2026-07-28 streams are never resumed): each
-      // message is delivered as it arrives and send() returns the matching
-      // response.
-      readLiveResponseStream(*liveLease.source(), requestId, std::move(parsed.messages), result);
-      lock.lock();
-      return result;
-    }
-
     result.messages = parsed.messages;
     if (parsed.matchingResponse.has_value())
     {
@@ -1763,9 +1860,11 @@ struct StreamableHttpClient::Impl
   /// Incremented whenever the GET listen stream is opened, replaced, or closed.
   /// In-flight poll/open operations capture the epoch and discard stale commits.
   std::uint64_t listenEpoch {0};
-  /// One entry per send() in progress (see LiveStreamLease).
+  /// One entry per send() in progress (see LiveStreamLease), plus a bounded
+  /// FIFO of request ids cancelled before their send() registered.
   mutable std::mutex liveStreamsMutex;
   std::vector<LiveStreamEntry> liveStreams;
+  std::deque<jsonrpc::RequestId> pendingClosedRequestIds;
   std::uint64_t nextLiveStreamKey {0};
 };
 

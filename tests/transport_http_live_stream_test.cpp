@@ -1,4 +1,6 @@
 #include <array>
+#include <atomic>
+#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -9,6 +11,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -17,9 +20,11 @@
 #include <vector>
 
 #include <boost/asio/buffer.hpp>
+#include <boost/asio/executor_work_guard.hpp>
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/address_v4.hpp>
 #include <boost/asio/ip/tcp.hpp>
+#include <boost/asio/post.hpp>
 #include <boost/asio/write.hpp>
 #include <boost/system/error_code.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -1121,6 +1126,724 @@ TEST_CASE("Timeouts too large for the clock mean no deadline instead of one alre
   const mcp_http::ServerResponse read = client.execute(streamed);
   REQUIRE(read.statusCode == 200);
   REQUIRE(read.body.find("\"id\":3") != std::string::npos);
+}
+
+// ---------------------------------------------------------------------------
+// Blocking 3: live SSE framing split across HTTP header read and live tail.
+// ---------------------------------------------------------------------------
+
+namespace
+{
+
+auto asciiLower(std::string_view input) -> std::string
+{
+  std::string out(input);
+  for (char &ch : out)
+  {
+    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  }
+  return out;
+}
+
+auto makeHttpChunk(std::string_view payload) -> std::string
+{
+  if (payload.empty())
+  {
+    return {};
+  }
+
+  std::ostringstream out;
+  out << std::hex << payload.size() << "\r\n";
+  std::string chunk = out.str();
+  chunk.append(payload.data(), payload.size());
+  chunk.append("\r\n");
+  return chunk;
+}
+
+/// Raw TCP server on 127.0.0.1 that writes an HTTP/1.1 chunked
+/// text/event-stream response head plus `firstHalf` in one TCP write, then
+/// waits until releaseSecondHalf() is invoked (gated on an observable client
+/// event, never a sleep) before sending `secondHalf` and the terminating zero
+/// chunk.
+class SplitSseRawTcpServer
+{
+public:
+  SplitSseRawTcpServer(std::string firstHalf, std::string secondHalf)
+    : part1_("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n" + makeHttpChunk(firstHalf))
+    , part2_(makeHttpChunk(secondHalf) + "0\r\n\r\n")
+    , acceptor_(io_, asio::ip::tcp::endpoint(asio::ip::address_v4::loopback(), 0))
+    , socket_(io_)
+    , port_(acceptor_.local_endpoint().port())
+  {
+    work_.emplace(io_.get_executor());
+    acceptor_.async_accept(socket_, [this](const boost::system::error_code &error) -> void { onAccept(error); });
+    worker_ = std::thread(
+      [this]() -> void
+      {
+        io_.run_for(kWaitLimit);
+        boost::system::error_code ignored;
+        socket_.close(ignored);
+        acceptor_.close(ignored);
+      });
+  }
+
+  ~SplitSseRawTcpServer()
+  {
+    asio::post(io_,
+               [this]() -> void
+               {
+                 boost::system::error_code ignored;
+                 acceptor_.close(ignored);
+                 socket_.close(ignored);
+                 work_.reset();
+               });
+    if (worker_.joinable())
+    {
+      worker_.join();
+    }
+  }
+
+  SplitSseRawTcpServer(const SplitSseRawTcpServer &) = delete;
+  SplitSseRawTcpServer(SplitSseRawTcpServer &&) = delete;
+  auto operator=(const SplitSseRawTcpServer &) -> SplitSseRawTcpServer & = delete;
+  auto operator=(SplitSseRawTcpServer &&) -> SplitSseRawTcpServer & = delete;
+
+  [[nodiscard]] auto endpointUrl() const -> std::string { return "http://127.0.0.1:" + std::to_string(port_) + "/mcp"; }
+
+  auto releaseSecondHalf() -> void
+  {
+    asio::post(io_,
+               [this]() -> void
+               {
+                 released_ = true;
+                 if (part1Written_ && !part2Started_)
+                 {
+                   writePart2();
+                 }
+               });
+  }
+
+private:
+  auto onAccept(const boost::system::error_code &error) -> void
+  {
+    if (error)
+    {
+      work_.reset();
+      return;
+    }
+
+    boost::system::error_code ignored;
+    socket_.set_option(asio::ip::tcp::no_delay(true), ignored);
+    readNextRequestChunk();
+  }
+
+  auto readNextRequestChunk() -> void
+  {
+    socket_.async_read_some(asio::buffer(readScratch_),
+                            [this](const boost::system::error_code &error, std::size_t bytesRead) -> void
+                            {
+                              if (bytesRead > 0)
+                              {
+                                requestBuffer_.append(readScratch_.data(), bytesRead);
+                              }
+
+                              if (requestHeaderEnd_ == std::string::npos)
+                              {
+                                const std::size_t separator = requestBuffer_.find("\r\n\r\n");
+                                if (separator != std::string::npos)
+                                {
+                                  requestHeaderEnd_ = separator + 4;
+                                  const std::string lower = asciiLower(std::string_view(requestBuffer_.data(), separator));
+                                  const std::size_t pos = lower.find("content-length:");
+                                  if (pos != std::string::npos)
+                                  {
+                                    std::size_t start = pos + std::string_view("content-length:").size();
+                                    while (start < lower.size() && (lower[start] == ' ' || lower[start] == '\t'))
+                                    {
+                                      ++start;
+                                    }
+                                    std::size_t end = start;
+                                    while (end < lower.size() && std::isdigit(static_cast<unsigned char>(lower[end])) != 0)
+                                    {
+                                      ++end;
+                                    }
+                                    if (end > start)
+                                    {
+                                      expectedBodyLength_ = static_cast<std::size_t>(std::stoull(lower.substr(start, end - start)));
+                                    }
+                                  }
+                                }
+                              }
+
+                              if (requestHeaderEnd_ != std::string::npos && requestBuffer_.size() >= requestHeaderEnd_ + expectedBodyLength_)
+                              {
+                                asio::async_write(socket_,
+                                                  asio::buffer(part1_),
+                                                  [this](const boost::system::error_code &writeError, std::size_t) -> void
+                                                  {
+                                                    if (writeError)
+                                                    {
+                                                      work_.reset();
+                                                      return;
+                                                    }
+                                                    part1Written_ = true;
+                                                    if (released_ && !part2Started_)
+                                                    {
+                                                      writePart2();
+                                                    }
+                                                  });
+                                return;
+                              }
+
+                              if (error)
+                              {
+                                work_.reset();
+                                return;
+                              }
+
+                              readNextRequestChunk();
+                            });
+  }
+
+  auto writePart2() -> void
+  {
+    part2Started_ = true;
+    asio::async_write(socket_,
+                      asio::buffer(part2_),
+                      [this](const boost::system::error_code &, std::size_t) -> void
+                      {
+                        boost::system::error_code ignored;
+                        socket_.shutdown(asio::ip::tcp::socket::shutdown_send, ignored);
+                        work_.reset();
+                      });
+  }
+
+  std::string part1_;
+  std::string part2_;
+  asio::io_context io_;
+  std::optional<asio::executor_work_guard<asio::io_context::executor_type>> work_;
+  asio::ip::tcp::acceptor acceptor_;
+  asio::ip::tcp::socket socket_;
+  std::uint16_t port_ = 0;
+  std::array<char, 4096> readScratch_ {};
+  std::string requestBuffer_;
+  std::size_t requestHeaderEnd_ = std::string::npos;
+  std::size_t expectedBodyLength_ = 0;
+  bool part1Written_ = false;
+  bool released_ = false;
+  bool part2Started_ = false;
+  std::thread worker_;
+};
+
+auto encodeSseJsonMessage(const mcp::jsonrpc::Message &message, std::string_view eol = "\n") -> std::string
+{
+  return "data: " + mcp::jsonrpc::serializeMessage(message) + std::string(eol) + std::string(eol);
+}
+
+auto makeProgressNotification(std::string token, std::int64_t progress, std::optional<std::string> text = std::nullopt) -> mcp::jsonrpc::Message
+{
+  mcp::jsonrpc::Notification notification;
+  notification.method = "notifications/progress";
+  mcp::jsonrpc::JsonValue params = mcp::jsonrpc::JsonValue::object();
+  params["progressToken"] = std::move(token);
+  params["progress"] = progress;
+  if (text.has_value())
+  {
+    params["message"] = *text;
+  }
+  notification.params = std::move(params);
+  return mcp::jsonrpc::Message {std::move(notification)};
+}
+
+struct SplitSseRunResult
+{
+  mcp_http::StreamableHttpSendResult sendResult;
+  std::vector<mcp::jsonrpc::Message> liveMessages;
+  std::string observedInitialBody;
+};
+
+/// Executes a modern `subscriptions/listen` against a raw TCP server that sends
+/// `firstHalf` in the same TCP write as the HTTP headers and releases
+/// `secondHalf` only after `HttpClientRuntime::execute()` has returned the
+/// response head (and optionally after `requiredInitialNotifications` have been
+/// delivered live).
+auto runSplitSseScenario(std::int64_t requestId, std::string firstHalf, std::string secondHalf, std::size_t requiredInitialNotifications = 0) -> SplitSseRunResult
+{
+  SplitSseRawTcpServer server(firstHalf, std::move(secondHalf));
+  mcp_http::HttpClientOptions httpOptions;
+  httpOptions.endpointUrl = server.endpointUrl();
+  mcp_http::HttpClientRuntime httpClient(std::move(httpOptions));
+
+  const auto log = std::make_shared<MessageLog>();
+  const auto observedBody = std::make_shared<std::string>();
+  const auto headReturned = std::make_shared<Signal>();
+
+  mcp_http::StreamableHttpClient client(
+    makeClientOptions(server.endpointUrl(), log),
+    [&httpClient, &server, observedBody, headReturned, requiredInitialNotifications](const mcp_http::ServerRequest &request) -> mcp_http::ServerResponse
+    {
+      mcp_http::ServerResponse response = httpClient.execute(request);
+      *observedBody = response.body;
+      headReturned->set();
+      if (requiredInitialNotifications == 0)
+      {
+        server.releaseSecondHalf();
+      }
+      return response;
+    });
+
+  std::future<mcp_http::StreamableHttpSendResult> sent = startListen(client, requestId);
+  const ScopeExit unblock(
+    [&client, &server]() -> void
+    {
+      server.releaseSecondHalf();
+      client.closeLiveStreams();
+    });
+
+  REQUIRE(headReturned->waitFor());
+  if (requiredInitialNotifications > 0)
+  {
+    REQUIRE(log->waitForCount(requiredInitialNotifications));
+    server.releaseSecondHalf();
+  }
+
+  REQUIRE(sent.wait_for(kWaitLimit) == std::future_status::ready);
+  SplitSseRunResult outcome;
+  outcome.sendResult = sent.get();
+  outcome.liveMessages = log->snapshot();
+  outcome.observedInitialBody = *observedBody;
+  return outcome;
+}
+
+}  // namespace
+
+TEST_CASE("Live SSE event split inside data across header read and live tail arrives once", "[transport][http][live][F1-P-400]")
+{
+  const std::string event1 = encodeSseJsonMessage(makeNotification(kPushedNotificationMethod));
+  const std::size_t splitAt = event1.find("list_changed");
+  REQUIRE(splitAt != std::string::npos);
+
+  const std::string firstHalf = event1.substr(0, splitAt);
+  const std::string secondHalf = event1.substr(splitAt) + encodeSseJsonMessage(makeSuccess(101));
+
+  const SplitSseRunResult run = runSplitSseScenario(101, firstHalf, secondHalf);
+  REQUIRE(run.observedInitialBody == firstHalf);
+  REQUIRE(isSuccessFor(run.sendResult.response, 101));
+  REQUIRE(run.sendResult.messages.empty());
+  REQUIRE(run.liveMessages.size() == 1);
+  REQUIRE(isNotification(run.liveMessages.at(0), kPushedNotificationMethod));
+}
+
+TEST_CASE("Live SSE multi-line data event split between data lines across header read and live tail", "[transport][http][live][F1-P-401]")
+{
+  const std::string firstHalf = "data: {\ndata: \"jsonrpc\":\"2.0\",\n";
+  const std::string secondHalf =
+    "data: \"method\":\"notifications/progress\",\n"
+    "data: \"params\":{\"progressToken\":\"multi-1\",\"progress\":42}\n"
+    "data: }\n\n"
+    + encodeSseJsonMessage(makeSuccess(102));
+
+  const SplitSseRunResult run = runSplitSseScenario(102, firstHalf, secondHalf);
+  REQUIRE(run.observedInitialBody == firstHalf);
+  REQUIRE(isSuccessFor(run.sendResult.response, 102));
+  REQUIRE(run.sendResult.messages.empty());
+  REQUIRE(run.liveMessages.size() == 1);
+  REQUIRE(isNotification(run.liveMessages.at(0), "notifications/progress"));
+  const auto &notification = std::get<mcp::jsonrpc::Notification>(run.liveMessages.at(0));
+  REQUIRE(notification.params.has_value());
+  REQUIRE((*notification.params)["progressToken"].as<std::string>() == "multi-1");
+  REQUIRE((*notification.params)["progress"].as<std::int64_t>() == 42);
+}
+
+TEST_CASE("Live SSE event split inside a UTF-8 sequence across header read and live tail", "[transport][http][live][F1-P-402]")
+{
+  const std::string utf8Text = "euro \xE2\x82\xAC rocket \xF0\x9F\x9A\x80";
+  const std::string event1 = encodeSseJsonMessage(makeProgressNotification("utf8-1", 7, utf8Text));
+  const std::size_t euroStart = event1.find("\xE2\x82\xAC");
+  REQUIRE(euroStart != std::string::npos);
+
+  // Split directly inside the 3-byte UTF-8 encoding of U+20AC (after 2 of 3 bytes).
+  const std::size_t splitAt = euroStart + 2;
+  const std::string firstHalf = event1.substr(0, splitAt);
+  const std::string secondHalf = event1.substr(splitAt) + encodeSseJsonMessage(makeSuccess(103));
+
+  const SplitSseRunResult run = runSplitSseScenario(103, firstHalf, secondHalf);
+  REQUIRE(run.observedInitialBody == firstHalf);
+  REQUIRE(isSuccessFor(run.sendResult.response, 103));
+  REQUIRE(run.sendResult.messages.empty());
+  REQUIRE(run.liveMessages.size() == 1);
+  REQUIRE(isNotification(run.liveMessages.at(0), "notifications/progress"));
+  const auto &notification = std::get<mcp::jsonrpc::Notification>(run.liveMessages.at(0));
+  REQUIRE(notification.params.has_value());
+  REQUIRE((*notification.params)["message"].as<std::string>() == utf8Text);
+}
+
+TEST_CASE("Live SSE event split between CR and LF across header read and live tail", "[transport][http][live][F1-P-403]")
+{
+  const std::string notifJson = mcp::jsonrpc::serializeMessage(makeNotification(kPushedNotificationMethod));
+  const std::string respEvent = encodeSseJsonMessage(makeSuccess(104), "\r\n");
+
+  SECTION("split between CR and LF at end of data line")
+  {
+    const std::string firstHalf = "data: " + notifJson + "\r";
+    const std::string secondHalf = "\n\r\n" + respEvent;
+
+    const SplitSseRunResult run = runSplitSseScenario(104, firstHalf, secondHalf);
+    REQUIRE(run.observedInitialBody == firstHalf);
+    REQUIRE(isSuccessFor(run.sendResult.response, 104));
+    REQUIRE(run.sendResult.messages.empty());
+    REQUIRE(run.liveMessages.size() == 1);
+    REQUIRE(isNotification(run.liveMessages.at(0), kPushedNotificationMethod));
+  }
+
+  SECTION("split between CR and LF of blank terminating line")
+  {
+    const std::string firstHalf = "data: " + notifJson + "\r\n\r";
+    const std::string secondHalf = "\n" + respEvent;
+
+    const SplitSseRunResult run = runSplitSseScenario(104, firstHalf, secondHalf);
+    REQUIRE(run.observedInitialBody == firstHalf);
+    REQUIRE(isSuccessFor(run.sendResult.response, 104));
+    REQUIRE(run.sendResult.messages.empty());
+    REQUIRE(run.liveMessages.size() == 1);
+    REQUIRE(isNotification(run.liveMessages.at(0), kPushedNotificationMethod));
+  }
+
+  SECTION("split between CR and LF between data lines of a multi-line event")
+  {
+    const std::string firstHalf = "data: {\"jsonrpc\":\"2.0\",\r";
+    const std::string secondHalf = "\ndata: \"method\":\"notifications/tools/list_changed\"}\r\n\r\n" + respEvent;
+
+    const SplitSseRunResult run = runSplitSseScenario(104, firstHalf, secondHalf);
+    REQUIRE(run.observedInitialBody == firstHalf);
+    REQUIRE(isSuccessFor(run.sendResult.response, 104));
+    REQUIRE(run.sendResult.messages.empty());
+    REQUIRE(run.liveMessages.size() == 1);
+    REQUIRE(isNotification(run.liveMessages.at(0), kPushedNotificationMethod));
+  }
+}
+
+TEST_CASE("Live SSE header read with a complete event plus half of a second delivers both in order", "[transport][http][live][F1-P-404]")
+{
+  const std::string event1 = encodeSseJsonMessage(makeNotification(kAcknowledgedMethod));
+  const std::string event2 = encodeSseJsonMessage(makeProgressNotification("seq-2", 2));
+  const std::string event3 = encodeSseJsonMessage(makeProgressNotification("seq-3", 3));
+  const std::size_t splitEvent2 = event2.find("seq-2");
+  REQUIRE(splitEvent2 != std::string::npos);
+
+  const std::string firstHalf = event1 + event2.substr(0, splitEvent2 + 2);
+  const std::string secondHalf = event2.substr(splitEvent2 + 2) + event3 + encodeSseJsonMessage(makeSuccess(105));
+
+  // Gate sending secondHalf on the client observably delivering event1 first.
+  const SplitSseRunResult run = runSplitSseScenario(105, firstHalf, secondHalf, /*requiredInitialNotifications=*/1);
+  REQUIRE(run.observedInitialBody == firstHalf);
+  REQUIRE(isSuccessFor(run.sendResult.response, 105));
+  REQUIRE(run.sendResult.messages.empty());
+  REQUIRE(run.liveMessages.size() == 3);
+  REQUIRE(isNotification(run.liveMessages.at(0), kAcknowledgedMethod));
+  REQUIRE(isNotification(run.liveMessages.at(1), "notifications/progress"));
+  REQUIRE(isNotification(run.liveMessages.at(2), "notifications/progress"));
+  REQUIRE((*std::get<mcp::jsonrpc::Notification>(run.liveMessages.at(1)).params)["progressToken"].as<std::string>() == "seq-2");
+  REQUIRE((*std::get<mcp::jsonrpc::Notification>(run.liveMessages.at(2)).params)["progressToken"].as<std::string>() == "seq-3");
+}
+
+TEST_CASE("Live SSE stream reaching EOF with an unterminated trailing event discards it", "[transport][http][live][F1-N-405]")
+{
+  SECTION("unterminated complete JSON event at EOF is not dispatched")
+  {
+    const std::string firstHalf = "data: " + mcp::jsonrpc::serializeMessage(makeNotification(kPushedNotificationMethod)) + "\n";
+    SplitSseRawTcpServer server(firstHalf, "");
+    mcp_http::HttpClientOptions httpOptions;
+    httpOptions.endpointUrl = server.endpointUrl();
+    mcp_http::HttpClientRuntime httpClient(std::move(httpOptions));
+
+    const auto log = std::make_shared<MessageLog>();
+    const auto observedBody = std::make_shared<std::string>();
+    mcp_http::StreamableHttpClient client(makeClientOptions(server.endpointUrl(), log),
+                                          [&httpClient, &server, observedBody](const mcp_http::ServerRequest &request) -> mcp_http::ServerResponse
+                                          {
+                                            mcp_http::ServerResponse response = httpClient.execute(request);
+                                            *observedBody = response.body;
+                                            server.releaseSecondHalf();
+                                            return response;
+                                          });
+
+    std::future<mcp_http::StreamableHttpSendResult> sent = startListen(client, 106);
+    const ScopeExit unblock(
+      [&client, &server]() -> void
+      {
+        server.releaseSecondHalf();
+        client.closeLiveStreams();
+      });
+
+    REQUIRE(sent.wait_for(kWaitLimit) == std::future_status::ready);
+    REQUIRE_THROWS_WITH(sent.get(), Catch::Matchers::Equals(std::string(kTerminationError)));
+    REQUIRE(*observedBody == firstHalf);
+    REQUIRE(log->snapshot().empty());
+  }
+
+  SECTION("complete event plus truncated half-JSON event at EOF discards only the incomplete tail")
+  {
+    const std::string event1 = encodeSseJsonMessage(makeNotification(kAcknowledgedMethod));
+    const std::string firstHalf = event1 + "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/trun";
+    SplitSseRawTcpServer server(firstHalf, "");
+    mcp_http::HttpClientOptions httpOptions;
+    httpOptions.endpointUrl = server.endpointUrl();
+    mcp_http::HttpClientRuntime httpClient(std::move(httpOptions));
+
+    const auto log = std::make_shared<MessageLog>();
+    const auto observedBody = std::make_shared<std::string>();
+    const auto headReturned = std::make_shared<Signal>();
+    mcp_http::StreamableHttpClient client(makeClientOptions(server.endpointUrl(), log),
+                                          [&httpClient, observedBody, headReturned](const mcp_http::ServerRequest &request) -> mcp_http::ServerResponse
+                                          {
+                                            mcp_http::ServerResponse response = httpClient.execute(request);
+                                            *observedBody = response.body;
+                                            headReturned->set();
+                                            return response;
+                                          });
+
+    std::future<mcp_http::StreamableHttpSendResult> sent = startListen(client, 107);
+    const ScopeExit unblock(
+      [&client, &server]() -> void
+      {
+        server.releaseSecondHalf();
+        client.closeLiveStreams();
+      });
+
+    REQUIRE(headReturned->waitFor());
+    REQUIRE(log->waitForCount(1));
+    server.releaseSecondHalf();
+
+    REQUIRE(sent.wait_for(kWaitLimit) == std::future_status::ready);
+    REQUIRE_THROWS_WITH(sent.get(), Catch::Matchers::Equals(std::string(kTerminationError)));
+    REQUIRE(*observedBody == firstHalf);
+    REQUIRE(log->snapshot().size() == 1);
+    REQUIRE(isNotification(log->snapshot().at(0), kAcknowledgedMethod));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Blocking 2.3: closeRequestStream() before live stream registration/attach.
+// ---------------------------------------------------------------------------
+
+TEST_CASE("closeRequestStream before send registers remembers the id and opens no stream", "[transport][http][live][F1-N-406]")
+{
+  SECTION("over HTTP against a live server")
+  {
+    NetworkFixture fixture;
+    const auto log = std::make_shared<MessageLog>();
+    const auto executorCalls = std::make_shared<std::atomic<std::size_t>>(0);
+    const auto baseExecutor = fixture.executor();
+    mcp_http::StreamableHttpClient client(makeClientOptions(fixture.endpointUrl, log),
+                                          [baseExecutor, executorCalls](const mcp_http::ServerRequest &request) -> mcp_http::ServerResponse
+                                          {
+                                            executorCalls->fetch_add(1);
+                                            return baseExecutor(request);
+                                          });
+
+    // Cancel before the worker has entered send() or registered a LiveStreamEntry.
+    REQUIRE(client.closeRequestStream(mcp::jsonrpc::RequestId {std::int64_t {41}}));
+
+    std::future<mcp_http::StreamableHttpSendResult> sent = startListen(client, 41);
+    const ScopeExit unblock([&client]() -> void { client.closeLiveStreams(); });
+
+    REQUIRE(sent.wait_for(kWaitLimit) == std::future_status::ready);
+    REQUIRE_THROWS_WITH(sent.get(), Catch::Matchers::Equals(std::string(kTerminationError)));
+    REQUIRE(executorCalls->load() == 0);
+    REQUIRE(fixture.server.streamCount() == 0);
+    REQUIRE(log->snapshot().empty());
+
+    // The remembered id was cleared when the cancelled request ended: a fresh
+    // request with the same id opens and closes normally.
+    std::future<mcp_http::StreamableHttpSendResult> fresh = startListen(client, 41);
+    REQUIRE(log->waitForCount(1));
+    REQUIRE(executorCalls->load() == 1);
+    REQUIRE(fixture.server.streamCount() == 1);
+    REQUIRE(client.closeRequestStream(mcp::jsonrpc::RequestId {std::int64_t {41}}));
+    REQUIRE(fresh.wait_for(kWaitLimit) == std::future_status::ready);
+    REQUIRE_THROWS_WITH(fresh.get(), Catch::Matchers::Equals(std::string(kTerminationError)));
+    REQUIRE(fixture.liveClosedByServer->waitFor());
+    REQUIRE(fixture.server.streamCount() == 0);
+  }
+
+  SECTION("pre-cancelled worker does not block on a stalled peer")
+  {
+    const SilentLoopbackPort silent;
+    mcp_http::HttpClientOptions httpOptions;
+    httpOptions.endpointUrl = silent.endpointUrl();
+    httpOptions.requestTimeout = std::chrono::seconds {30};
+    mcp_http::HttpClientRuntime httpClient(std::move(httpOptions));
+
+    const auto log = std::make_shared<MessageLog>();
+    mcp_http::StreamableHttpClient client(makeClientOptions(silent.endpointUrl(), log),
+                                          [&httpClient](const mcp_http::ServerRequest &request) -> mcp_http::ServerResponse { return httpClient.execute(request); });
+
+    REQUIRE(client.closeRequestStream(mcp::jsonrpc::RequestId {std::int64_t {42}}));
+
+    std::future<mcp_http::StreamableHttpSendResult> sent = startListen(client, 42);
+    const ScopeExit unblock([&client]() -> void { client.closeLiveStreams(); });
+    REQUIRE(sent.wait_for(kWaitLimit) == std::future_status::ready);
+    REQUIRE_THROWS_WITH(sent.get(), Catch::Matchers::Equals(std::string(kTerminationError)));
+    REQUIRE(log->snapshot().empty());
+  }
+}
+
+TEST_CASE("closeRequestStream before live stream attaches closes the server stream and leaves no live entry", "[transport][http][live][F1-P-407]")
+{
+  SECTION("over HTTP with live server stream")
+  {
+    NetworkFixture fixture;
+    const auto log = std::make_shared<MessageLog>();
+    const auto responseReady = std::make_shared<Signal>();
+    const auto releaseToAttach = std::make_shared<Signal>();
+    const auto weakSource = std::make_shared<std::weak_ptr<mcp_http::SseStreamSource>>();
+    const auto baseExecutor = fixture.executor();
+
+    mcp_http::StreamableHttpClient client(makeClientOptions(fixture.endpointUrl, log),
+                                          [baseExecutor, responseReady, releaseToAttach, weakSource](const mcp_http::ServerRequest &request) -> mcp_http::ServerResponse
+                                          {
+                                            mcp_http::ServerResponse response = baseExecutor(request);
+                                            if (response.sse.has_value())
+                                            {
+                                              *weakSource = response.sse->live;
+                                            }
+                                            responseReady->set();
+                                            static_cast<void>(releaseToAttach->waitFor());
+                                            return response;
+                                          });
+
+    std::future<mcp_http::StreamableHttpSendResult> sent = startListen(client, 51);
+    const ScopeExit unblock(
+      [&client, releaseToAttach]() -> void
+      {
+        releaseToAttach->set();
+        client.closeLiveStreams();
+      });
+
+    // The server opened the live stream, while send() has not yet called attach().
+    REQUIRE(responseReady->waitFor());
+    REQUIRE(fixture.server.streamCount() == 1);
+    REQUIRE_FALSE(weakSource->expired());
+
+    // Cancel before attach(), then let the worker attach the live stream.
+    REQUIRE(client.closeRequestStream(mcp::jsonrpc::RequestId {std::int64_t {51}}));
+    releaseToAttach->set();
+
+    REQUIRE(sent.wait_for(kWaitLimit) == std::future_status::ready);
+    REQUIRE_THROWS_WITH(sent.get(), Catch::Matchers::Equals(std::string(kTerminationError)));
+
+    // Server saw the stream closed, no notifications leaked, and the client holds no live entry.
+    REQUIRE(fixture.liveClosedByServer->waitFor());
+    REQUIRE(fixture.server.streamCount() == 0);
+    REQUIRE_FALSE(fixture.server.enqueueServerMessageToStream(std::string(kListenStreamId), makeNotification(kPushedNotificationMethod)));
+    REQUIRE(log->snapshot().empty());
+    REQUIRE(weakSource->expired());
+  }
+
+  SECTION("initial body notification is not delivered when cancelled before attach")
+  {
+    const auto log = std::make_shared<MessageLog>();
+    const auto responseReady = std::make_shared<Signal>();
+    const auto releaseToAttach = std::make_shared<Signal>();
+    const auto channel = std::make_shared<mcp_http::SseStreamChannel>();
+
+    mcp_http::StreamableHttpClient client(makeClientOptions("http://localhost/mcp", log),
+                                          [channel, responseReady, releaseToAttach](const mcp_http::ServerRequest &) -> mcp_http::ServerResponse
+                                          {
+                                            mcp_http::ServerResponse response;
+                                            response.statusCode = 200;
+                                            mcp_http::setHeader(response.headers, mcp_http::kHeaderContentType, "text/event-stream");
+                                            response.body = encodeSseJsonMessage(makeNotification(kAcknowledgedMethod));
+                                            mcp_http::SseStreamResponse sse;
+                                            sse.live = channel;
+                                            response.sse = std::move(sse);
+                                            responseReady->set();
+                                            static_cast<void>(releaseToAttach->waitFor());
+                                            return response;
+                                          });
+
+    std::future<mcp_http::StreamableHttpSendResult> sent = startListen(client, 52);
+    const ScopeExit unblock(
+      [&client, releaseToAttach]() -> void
+      {
+        releaseToAttach->set();
+        client.closeLiveStreams();
+      });
+
+    REQUIRE(responseReady->waitFor());
+    REQUIRE(client.closeRequestStream(mcp::jsonrpc::RequestId {std::int64_t {52}}));
+    releaseToAttach->set();
+
+    REQUIRE(sent.wait_for(kWaitLimit) == std::future_status::ready);
+    REQUIRE_THROWS_WITH(sent.get(), Catch::Matchers::Equals(std::string(kTerminationError)));
+    REQUIRE(channel->isClosed());
+    REQUIRE(log->snapshot().empty());
+  }
+}
+
+TEST_CASE("closeRequestStream on legacy protocol returns false and remembers nothing", "[transport][http][live][F1-N-408]")
+{
+  mcp_http::StreamableHttpClientOptions options;
+  options.endpointUrl = "http://localhost/mcp";
+  options.enableLegacyHttpSseFallback = false;
+  options.headerState->setProtocolVersion(mcp::sdk::kProtocolVersion20251125);
+
+  const auto executorCalls = std::make_shared<std::atomic<std::size_t>>(0);
+  mcp_http::StreamableHttpClient client(std::move(options),
+                                        [executorCalls](const mcp_http::ServerRequest &) -> mcp_http::ServerResponse
+                                        {
+                                          executorCalls->fetch_add(1);
+                                          mcp_http::ServerResponse response;
+                                          response.statusCode = 200;
+                                          mcp_http::setHeader(response.headers, mcp_http::kHeaderContentType, "application/json");
+                                          response.body = mcp::jsonrpc::serializeMessage(makeSuccess(61));
+                                          return response;
+                                        });
+
+  REQUIRE_FALSE(client.closeRequestStream(mcp::jsonrpc::RequestId {std::int64_t {61}}));
+
+  const mcp_http::StreamableHttpSendResult result = client.send(makeLegacyRequest(61, "work"));
+  REQUIRE(executorCalls->load() == 1);
+  REQUIRE(isSuccessFor(result.response, 61));
+}
+
+TEST_CASE("closeRequestStream pending id set is bounded and evicts the oldest unused ids", "[transport][http][live][F1-P-410]")
+{
+  const auto log = std::make_shared<MessageLog>();
+  const auto executorCalls = std::make_shared<std::atomic<std::size_t>>(0);
+  mcp_http::StreamableHttpClient client(makeClientOptions("http://localhost/mcp", log),
+                                        [executorCalls](const mcp_http::ServerRequest &request) -> mcp_http::ServerResponse
+                                        {
+                                          executorCalls->fetch_add(1);
+                                          const mcp::jsonrpc::Message parsed = mcp::jsonrpc::parseMessage(request.body);
+                                          const auto id = std::get<std::int64_t>(std::get<mcp::jsonrpc::Request>(parsed).id);
+                                          mcp_http::ServerResponse response;
+                                          response.statusCode = 200;
+                                          mcp_http::setHeader(response.headers, mcp_http::kHeaderContentType, "application/json");
+                                          response.body = mcp::jsonrpc::serializeMessage(makeSuccess(id));
+                                          return response;
+                                        });
+
+  // Record more unused ids than the bounded capacity (1024); duplicates must not
+  // evict earlier ids prematurely.
+  for (std::int64_t id = 1; id <= 1060; ++id)
+  {
+    REQUIRE(client.closeRequestStream(mcp::jsonrpc::RequestId {id}));
+  }
+  for (int repeat = 0; repeat < 32; ++repeat)
+  {
+    REQUIRE(client.closeRequestStream(mcp::jsonrpc::RequestId {std::int64_t {1060}}));
+  }
+
+  // The oldest id (1) was evicted, so its request executes normally.
+  const mcp_http::StreamableHttpSendResult oldest = client.send(makeModernRequest(1, "work"));
+  REQUIRE(isSuccessFor(oldest.response, 1));
+  REQUIRE(executorCalls->load() == 1);
+
+  // The newest id (1060) is still remembered, so its request is cancelled before execution.
+  REQUIRE_THROWS_WITH(client.send(makeModernRequest(1060, "subscriptions/listen")), Catch::Matchers::Equals(std::string(kTerminationError)));
+  REQUIRE(executorCalls->load() == 1);
 }
 
 // NOLINTEND(llvm-prefer-static-over-anonymous-namespace, readability-function-cognitive-complexity, cppcoreguidelines-avoid-magic-numbers,
