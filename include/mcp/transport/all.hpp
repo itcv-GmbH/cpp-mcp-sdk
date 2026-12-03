@@ -15,6 +15,7 @@
 #include <mcp/transport/http/request_cancellation.hpp>
 #include <mcp/transport/http/request_header_validation.hpp>
 #include <mcp/transport/http/request_kind.hpp>
+#include <mcp/transport/http/request_validation_options.hpp>
 #include <mcp/transport/http/request_validation_result.hpp>
 #include <mcp/transport/http/request_validator.hpp>
 #include <mcp/transport/http/server_request.hpp>

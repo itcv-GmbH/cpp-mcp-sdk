@@ -2124,6 +2124,587 @@ TEST_CASE("Modern 2026-07-28 live SSE send never issues GET resume on EOF even a
   REQUIRE_THROWS_WITH(client.send(makeModernRequestWithId(std::int64_t {823}, "subscriptions/listen")), Catch::Matchers::Equals(std::string(kR2TerminationError)));
   REQUIRE(getRequests->load() == 0);
 }
+TEST_CASE("StreamableHttpClient::closeRequestStream cancels a reused request id blocked before executor dispatch", "[transport][http][client][F1-P-872]")
+{
+  const auto executorCalls = std::make_shared<std::atomic<std::size_t>>(0);
+  const auto blockProvider = std::make_shared<std::atomic<bool>>(false);
+  const auto providerEntered = std::make_shared<R2Signal>();
+  const auto releaseProvider = std::make_shared<R2Signal>();
+
+  mcp_http::StreamableHttpClientOptions options = makeModernClientOptions("http://localhost/mcp");
+  options.headerAnnotationProvider = [blockProvider, providerEntered, releaseProvider](const mcp::jsonrpc::Message &) -> mcp_http::HeaderList
+  {
+    if (blockProvider->load(std::memory_order_acquire))
+    {
+      providerEntered->set();
+      static_cast<void>(releaseProvider->waitFor(kR2WaitBound));
+    }
+    return {};
+  };
+
+  mcp_http::StreamableHttpClient client(std::move(options),
+                                        [executorCalls](const mcp_http::ServerRequest &request) -> mcp_http::ServerResponse
+                                        {
+                                          executorCalls->fetch_add(1, std::memory_order_relaxed);
+                                          const mcp::jsonrpc::Message parsed = mcp::jsonrpc::parseMessage(request.body);
+                                          const mcp::jsonrpc::RequestId id = std::get<mcp::jsonrpc::Request>(parsed).id;
+                                          mcp::jsonrpc::SuccessResponse success;
+                                          success.id = id;
+                                          success.result = mcp::jsonrpc::JsonValue::object();
+                                          mcp_http::ServerResponse response;
+                                          response.statusCode = 200;
+                                          mcp_http::setHeader(response.headers, mcp_http::kHeaderContentType, "application/json");
+                                          response.body = mcp::jsonrpc::serializeMessage(mcp::jsonrpc::Message {std::move(success)});
+                                          return response;
+                                        });
+
+  const mcp::jsonrpc::RequestId id {std::int64_t {872}};
+  const mcp_http::StreamableHttpSendResult first = client.send(makeModernRequestWithId(id, "tools/list"));
+  REQUIRE(first.response.has_value());
+  REQUIRE(executorCalls->load(std::memory_order_relaxed) == 1U);
+
+  SECTION("closeRequestStream cancels the second request reusing the completed id while blocked in headerAnnotationProvider")
+  {
+    blockProvider->store(true, std::memory_order_release);
+    const auto done = std::make_shared<R2Signal>();
+    const auto capturedError = std::make_shared<std::exception_ptr>();
+    std::thread sender(
+      [&client, id, done, capturedError]() -> void
+      {
+        try
+        {
+          static_cast<void>(client.send(makeModernRequestWithId(id, "tools/list")));
+        }
+        catch (...)
+        {
+          *capturedError = std::current_exception();
+        }
+        done->set();
+      });
+    const R2ScopeExit joinSender(
+      [&sender, releaseProvider, &client]() -> void
+      {
+        releaseProvider->set();
+        client.closeLiveStreams();
+        if (sender.joinable())
+        {
+          sender.join();
+        }
+      });
+
+    REQUIRE(providerEntered->waitFor(kR2WaitBound));
+    REQUIRE(client.closeRequestStream(id));
+    releaseProvider->set();
+
+    REQUIRE(done->waitFor(kR2WaitBound));
+    sender.join();
+
+    REQUIRE(*capturedError != nullptr);
+    REQUIRE(executorCalls->load(std::memory_order_relaxed) == 1U);
+    try
+    {
+      std::rethrow_exception(*capturedError);
+    }
+    catch (const std::runtime_error &error)
+    {
+      REQUIRE(std::string_view(error.what()) == kR2TerminationError);
+    }
+  }
+
+  SECTION("closeLiveStreams cancels the second request reusing the completed id while blocked in headerAnnotationProvider")
+  {
+    blockProvider->store(true, std::memory_order_release);
+    const auto done = std::make_shared<R2Signal>();
+    const auto capturedError = std::make_shared<std::exception_ptr>();
+    std::thread sender(
+      [&client, id, done, capturedError]() -> void
+      {
+        try
+        {
+          static_cast<void>(client.send(makeModernRequestWithId(id, "tools/list")));
+        }
+        catch (...)
+        {
+          *capturedError = std::current_exception();
+        }
+        done->set();
+      });
+    const R2ScopeExit joinSender(
+      [&sender, releaseProvider, &client]() -> void
+      {
+        releaseProvider->set();
+        client.closeLiveStreams();
+        if (sender.joinable())
+        {
+          sender.join();
+        }
+      });
+
+    REQUIRE(providerEntered->waitFor(kR2WaitBound));
+    client.closeLiveStreams();
+    releaseProvider->set();
+
+    REQUIRE(done->waitFor(kR2WaitBound));
+    sender.join();
+
+    REQUIRE(*capturedError != nullptr);
+    REQUIRE(executorCalls->load(std::memory_order_relaxed) == 1U);
+    try
+    {
+      std::rethrow_exception(*capturedError);
+    }
+    catch (const std::runtime_error &error)
+    {
+      REQUIRE(std::string_view(error.what()) == kR2TerminationError);
+    }
+  }
+}
+
+TEST_CASE("Empty SSE id resets Last-Event-ID so client never emits empty Last-Event-ID header and ignores data-less endpoint block", "[transport][http][client][F1-N-874]")
+{
+  SECTION("legacy fallback ignores data-less endpoint block and latches following endpoint event")
+  {
+    mcp_http::StreamableHttpClientOptions options = makeClientOptions();
+    options.endpointUrl = "http://localhost/mcp";
+    options.enableLegacyHttpSseFallback = true;
+    options.legacyFallbackPostPath = "/fallback-rpc";
+    options.legacyFallbackSsePath = "/events";
+
+    std::vector<mcp_http::ServerRequest> observed;
+    mcp_http::StreamableHttpClient client(std::move(options),
+                                          [&observed](const mcp_http::ServerRequest &request) -> mcp_http::ServerResponse
+                                          {
+                                            observed.push_back(request);
+                                            if (observed.size() == 1U)
+                                            {
+                                              mcp_http::ServerResponse notFound;
+                                              notFound.statusCode = 404;
+                                              return notFound;
+                                            }
+                                            if (observed.size() == 2U)
+                                            {
+                                              mcp_http::ServerResponse events;
+                                              events.statusCode = 200;
+                                              mcp_http::setHeader(events.headers, mcp_http::kHeaderContentType, "text/event-stream");
+                                              events.body = "event: endpoint\n\nevent: endpoint\ndata: /custom-rpc\n\n";
+                                              return events;
+                                            }
+                                            mcp_http::ServerResponse ok;
+                                            ok.statusCode = 200;
+                                            mcp_http::setHeader(ok.headers, mcp_http::kHeaderContentType, "application/json");
+                                            ok.body = mcp::jsonrpc::serializeMessage(makeSuccessResponse(874));
+                                            return ok;
+                                          });
+
+    const mcp_http::StreamableHttpSendResult result = client.send(makeRequest(874, "initialize"));
+    REQUIRE(result.response.has_value());
+    REQUIRE(observed.size() == 3U);
+    REQUIRE(observed[2].method == mcp_http::ServerRequestMethod::kPost);
+    REQUIRE(observed[2].path == "/custom-rpc");
+  }
+
+  SECTION("GET listen stream poll after empty id omits Last-Event-ID header")
+  {
+    mcp_http::StreamableHttpClientOptions options = makeClientOptions();
+    options.endpointUrl = "http://localhost/mcp";
+    options.waitBeforeReconnect = [](std::uint32_t) -> void {};
+
+    std::vector<std::optional<std::string>> seenLastEventIds;
+    std::size_t calls = 0U;
+    mcp_http::StreamableHttpClient client(std::move(options),
+                                          [&seenLastEventIds, &calls](const mcp_http::ServerRequest &request) -> mcp_http::ServerResponse
+                                          {
+                                            ++calls;
+                                            seenLastEventIds.push_back(mcp_http::getHeader(request.headers, mcp_http::kHeaderLastEventId));
+                                            mcp_http::ServerResponse response;
+                                            response.statusCode = 200;
+                                            mcp_http::setHeader(response.headers, mcp_http::kHeaderContentType, "text/event-stream");
+                                            if (calls == 1U)
+                                            {
+                                              response.body = "id: listen-1\ndata:\n\n";
+                                            }
+                                            else if (calls == 2U)
+                                            {
+                                              response.body = "id\n\n";
+                                            }
+                                            else
+                                            {
+                                              response.body = "data:\n\n";
+                                            }
+                                            return response;
+                                          });
+
+    const auto opened = client.openListenStream();
+    REQUIRE(opened.streamOpen);
+    const auto firstPoll = client.pollListenStream();
+    REQUIRE(firstPoll.streamOpen);
+    const auto secondPoll = client.pollListenStream();
+    REQUIRE(secondPoll.streamOpen);
+
+    REQUIRE(seenLastEventIds.size() == 3U);
+    REQUIRE_FALSE(seenLastEventIds[0].has_value());
+    REQUIRE(seenLastEventIds[1] == std::optional<std::string> {"listen-1"});
+    REQUIRE_FALSE(seenLastEventIds[2].has_value());
+  }
+
+  SECTION("whole-body POST SSE empty id resets result.lastEventId and prevents empty Last-Event-ID resume GET")
+  {
+    mcp_http::StreamableHttpClientOptions options = makeClientOptions();
+    options.endpointUrl = "http://localhost/mcp";
+    options.waitBeforeReconnect = [](std::uint32_t) -> void {};
+
+    const auto getRequests = std::make_shared<std::atomic<std::size_t>>(0);
+    const auto includeResponse = std::make_shared<std::atomic<bool>>(true);
+    mcp_http::StreamableHttpClient client(std::move(options),
+                                          [getRequests, includeResponse](const mcp_http::ServerRequest &request) -> mcp_http::ServerResponse
+                                          {
+                                            if (request.method == mcp_http::ServerRequestMethod::kGet)
+                                            {
+                                              getRequests->fetch_add(1, std::memory_order_relaxed);
+                                            }
+                                            mcp_http::ServerResponse response;
+                                            response.statusCode = 200;
+                                            mcp_http::setHeader(response.headers, mcp_http::kHeaderContentType, "text/event-stream");
+                                            if (includeResponse->load(std::memory_order_acquire))
+                                            {
+                                              response.body = "id: post-1\ndata: " + mcp::jsonrpc::serializeMessage(makeSuccessResponse(8741)) + "\n\nid\n\n";
+                                            }
+                                            else
+                                            {
+                                              response.body = "id: post-2\ndata:\n\nid\n\n";
+                                            }
+                                            return response;
+                                          });
+
+    const mcp_http::StreamableHttpSendResult completed = client.send(makeRequest(8741, "tools/call"));
+    REQUIRE(completed.response.has_value());
+    REQUIRE_FALSE(completed.lastEventId.has_value());
+    REQUIRE(getRequests->load(std::memory_order_relaxed) == 0U);
+
+    includeResponse->store(false, std::memory_order_release);
+    REQUIRE_THROWS_WITH(client.send(makeRequest(8742, "tools/call")), Catch::Matchers::ContainsSubstring("without Last-Event-ID"));
+    REQUIRE(getRequests->load(std::memory_order_relaxed) == 0U);
+  }
+
+  SECTION("live pre-2026-07-28 POST SSE empty id clears lastEventId and issues no GET resume on EOF")
+  {
+    const auto channel = std::make_shared<mcp_http::SseStreamChannel>();
+    const auto getRequests = std::make_shared<std::atomic<std::size_t>>(0);
+    channel->finish();
+
+    mcp_http::StreamableHttpClientOptions options = makeClientOptions();
+    options.endpointUrl = "http://localhost/mcp";
+    options.enableLegacyHttpSseFallback = false;
+    options.waitBeforeReconnect = [](std::uint32_t) -> void {};
+    options.headerState->setProtocolVersion(mcp::sdk::kProtocolVersion20251125);
+
+    mcp_http::StreamableHttpClient client(std::move(options),
+                                          [channel, getRequests](const mcp_http::ServerRequest &request) -> mcp_http::ServerResponse
+                                          {
+                                            if (request.method == mcp_http::ServerRequestMethod::kGet)
+                                            {
+                                              getRequests->fetch_add(1, std::memory_order_relaxed);
+                                            }
+                                            mcp_http::ServerResponse response;
+                                            response.statusCode = 200;
+                                            mcp_http::setHeader(response.headers, mcp_http::kHeaderContentType, "text/event-stream");
+                                            response.body = "id: live-1\ndata:\n\nid\n\n";
+                                            mcp_http::SseStreamResponse sse;
+                                            sse.live = channel;
+                                            sse.terminateStream = false;
+                                            response.sse = std::move(sse);
+                                            return response;
+                                          });
+
+    REQUIRE_THROWS_WITH(client.send(makeRequest(8743, "tools/call")), Catch::Matchers::Equals(std::string(kR2TerminationError)));
+    REQUIRE(getRequests->load(std::memory_order_relaxed) == 0U);
+  }
+}
+
+TEST_CASE("closeLiveStreams and transport stop interrupt pollListenStream and SSE resume reconnect backoff immediately", "[transport][http][client][F1-P-875]")
+{
+  constexpr std::uint32_t kLongBackoffMs = 15000U;
+
+  SECTION("closeLiveStreams interrupts pollListenStream during default reconnect backoff without issuing poll GET")
+  {
+    mcp_http::StreamableHttpClientOptions options;
+    options.endpointUrl = "http://localhost/mcp";
+    options.enableLegacyHttpSseFallback = false;
+    options.defaultRetryMilliseconds = kLongBackoffMs;
+    options.limits.maxRetryDelayMilliseconds = kLongBackoffMs;
+
+    const auto getCalls = std::make_shared<std::atomic<std::size_t>>(0);
+    mcp_http::StreamableHttpClient client(std::move(options),
+                                          [getCalls](const mcp_http::ServerRequest &) -> mcp_http::ServerResponse
+                                          {
+                                            getCalls->fetch_add(1, std::memory_order_relaxed);
+                                            mcp_http::ServerResponse response;
+                                            response.statusCode = 200;
+                                            mcp_http::setHeader(response.headers, mcp_http::kHeaderContentType, "text/event-stream");
+                                            response.body = "retry: 15000\ndata:\n\n";
+                                            return response;
+                                          });
+
+    const auto opened = client.openListenStream();
+    REQUIRE(opened.streamOpen);
+    REQUIRE(getCalls->load(std::memory_order_relaxed) == 1U);
+
+    const auto started = std::make_shared<R2Signal>();
+    const auto done = std::make_shared<R2Signal>();
+    const auto capturedError = std::make_shared<std::exception_ptr>();
+    std::thread poller(
+      [&client, started, done, capturedError]() -> void
+      {
+        started->set();
+        try
+        {
+          static_cast<void>(client.pollListenStream());
+        }
+        catch (...)
+        {
+          *capturedError = std::current_exception();
+        }
+        done->set();
+      });
+    const R2ScopeExit joinPoller(
+      [&poller, &client]() -> void
+      {
+        client.closeLiveStreams();
+        if (poller.joinable())
+        {
+          poller.join();
+        }
+      });
+
+    REQUIRE(started->waitFor(kR2WaitBound));
+    std::this_thread::yield();
+    client.closeLiveStreams();
+
+    REQUIRE(done->waitFor(kR2WaitBound));
+    poller.join();
+    REQUIRE(*capturedError != nullptr);
+    REQUIRE(getCalls->load(std::memory_order_relaxed) == 1U);
+  }
+
+  SECTION("StreamableHttpClientTransport::stop interrupts listen loop reconnect backoff without issuing poll GET")
+  {
+    mcp_http::StreamableHttpClientOptions options;
+    options.endpointUrl = "http://localhost/mcp";
+    options.enableLegacyHttpSseFallback = false;
+    options.enableGetListen = true;
+    options.defaultRetryMilliseconds = kLongBackoffMs;
+    options.limits.maxRetryDelayMilliseconds = kLongBackoffMs;
+
+    const auto getCalls = std::make_shared<std::atomic<std::size_t>>(0);
+    const auto openReturned = std::make_shared<R2Signal>();
+    auto transport = mcp::transport::makeStreamableHttpClientTransport(
+      std::move(options),
+      [getCalls, openReturned](const mcp_http::ServerRequest &request) -> mcp_http::ServerResponse
+      {
+        if (request.method == mcp_http::ServerRequestMethod::kPost)
+        {
+          mcp_http::ServerResponse accepted;
+          accepted.statusCode = 202;
+          return accepted;
+        }
+        getCalls->fetch_add(1, std::memory_order_relaxed);
+        mcp_http::ServerResponse response;
+        response.statusCode = 200;
+        mcp_http::setHeader(response.headers, mcp_http::kHeaderContentType, "text/event-stream");
+        response.body = "retry: 15000\ndata:\n\n";
+        openReturned->set();
+        return response;
+      },
+      [](const mcp::jsonrpc::Message &) -> void {});
+
+    transport->start();
+    transport->send(makeNotification("notifications/initialized"));
+    REQUIRE(openReturned->waitFor(kR2WaitBound));
+
+    const auto stopDone = std::make_shared<R2Signal>();
+    std::thread stopper(
+      [transport, stopDone]() -> void
+      {
+        transport->stop();
+        stopDone->set();
+      });
+    const R2ScopeExit joinStopper(
+      [&stopper]() -> void
+      {
+        if (stopper.joinable())
+        {
+          stopper.join();
+        }
+      });
+
+    REQUIRE(stopDone->waitFor(kR2WaitBound));
+    stopper.join();
+    REQUIRE(getCalls->load(std::memory_order_relaxed) == 1U);
+  }
+
+  SECTION("closeRequestStream interrupts resumeSseStreamUntilResponse backoff without issuing resume GET")
+  {
+    mcp_http::StreamableHttpClientOptions options = makeModernClientOptions("http://localhost/mcp");
+    options.defaultRetryMilliseconds = kLongBackoffMs;
+    options.limits.maxRetryDelayMilliseconds = kLongBackoffMs;
+
+    const auto getCalls = std::make_shared<std::atomic<std::size_t>>(0);
+    const auto postHandled = std::make_shared<R2Signal>();
+    mcp_http::StreamableHttpClient client(std::move(options),
+                                          [getCalls, postHandled](const mcp_http::ServerRequest &request) -> mcp_http::ServerResponse
+                                          {
+                                            if (request.method == mcp_http::ServerRequestMethod::kGet)
+                                            {
+                                              getCalls->fetch_add(1, std::memory_order_relaxed);
+                                            }
+                                            mcp_http::ServerResponse response;
+                                            response.statusCode = 200;
+                                            mcp_http::setHeader(response.headers, mcp_http::kHeaderContentType, "text/event-stream");
+                                            response.body = "id: resume-backoff:1\nretry: 15000\ndata:\n\n";
+                                            postHandled->set();
+                                            return response;
+                                          });
+
+    const mcp::jsonrpc::RequestId id {std::int64_t {875}};
+    const auto done = std::make_shared<R2Signal>();
+    const auto capturedError = std::make_shared<std::exception_ptr>();
+    std::thread sender(
+      [&client, id, done, capturedError]() -> void
+      {
+        try
+        {
+          static_cast<void>(client.send(makeModernRequestWithId(id, "tools/list")));
+        }
+        catch (...)
+        {
+          *capturedError = std::current_exception();
+        }
+        done->set();
+      });
+    const R2ScopeExit joinSender(
+      [&sender, &client]() -> void
+      {
+        client.closeLiveStreams();
+        if (sender.joinable())
+        {
+          sender.join();
+        }
+      });
+
+    REQUIRE(postHandled->waitFor(kR2WaitBound));
+    REQUIRE(client.closeRequestStream(id));
+
+    REQUIRE(done->waitFor(kR2WaitBound));
+    sender.join();
+
+    REQUIRE(*capturedError != nullptr);
+    REQUIRE(getCalls->load(std::memory_order_relaxed) == 0U);
+    try
+    {
+      std::rethrow_exception(*capturedError);
+    }
+    catch (const std::runtime_error &error)
+    {
+      REQUIRE(std::string_view(error.what()) == kR2TerminationError);
+    }
+  }
+}
+
+TEST_CASE("Live and whole-body SSE reject oversized id, event, combined fields, and oversized lines against maxMessageSizeBytes", "[transport][http][client][F1-N-876]")
+{
+  constexpr std::size_t kLimit = 256U;
+
+  auto runLiveChunks = [kLimit](std::vector<std::string> chunks, std::size_t &deliveredCount) -> void
+  {
+    const auto channel = std::make_shared<mcp_http::SseStreamChannel>();
+    const auto liveCount = std::make_shared<std::atomic<std::size_t>>(0);
+
+    mcp_http::StreamableHttpClientOptions options = makeModernClientOptions("http://localhost/mcp");
+    options.limits.maxMessageSizeBytes = kLimit;
+    options.liveMessageHandler = [liveCount](const mcp::jsonrpc::Message &) -> void { liveCount->fetch_add(1, std::memory_order_relaxed); };
+
+    mcp_http::StreamableHttpClient client(std::move(options),
+                                          [channel](const mcp_http::ServerRequest &) -> mcp_http::ServerResponse
+                                          {
+                                            mcp_http::ServerResponse response;
+                                            response.statusCode = 200;
+                                            mcp_http::setHeader(response.headers, mcp_http::kHeaderContentType, "text/event-stream");
+                                            mcp_http::SseStreamResponse sse;
+                                            sse.live = channel;
+                                            response.sse = std::move(sse);
+                                            return response;
+                                          });
+
+    std::thread feeder(
+      [channel, chunks = std::move(chunks)]() -> void
+      {
+        for (const std::string &chunk : chunks)
+        {
+          if (!channel->write(chunk))
+          {
+            return;
+          }
+        }
+        static_cast<void>(channel->write("data: " + mcp::jsonrpc::serializeMessage(makeSuccessResponse(876)) + "\n\n"));
+        channel->finish();
+      });
+    const R2ScopeExit joinFeeder(
+      [&feeder, channel]() -> void
+      {
+        channel->close();
+        if (feeder.joinable())
+        {
+          feeder.join();
+        }
+      });
+
+    REQUIRE_THROWS_WITH(client.send(makeModernRequestWithId(std::int64_t {876}, "subscriptions/listen")), Catch::Matchers::ContainsSubstring("max message size"));
+    channel->close();
+    feeder.join();
+    deliveredCount = liveCount->load(std::memory_order_relaxed);
+  };
+
+  SECTION("single-chunk oversized id field is rejected")
+  {
+    std::size_t delivered = 99U;
+    runLiveChunks({"id: " + std::string(300U, 'a') + "\n\n"}, delivered);
+    REQUIRE(delivered == 0U);
+  }
+
+  SECTION("single-chunk oversized event field with or without data is rejected")
+  {
+    std::size_t delivered = 99U;
+    runLiveChunks({"event: " + std::string(300U, 'e') + "\ndata: {}\n\n"}, delivered);
+    REQUIRE(delivered == 0U);
+
+    delivered = 99U;
+    runLiveChunks({"event: " + std::string(300U, 'e') + "\n\n"}, delivered);
+    REQUIRE(delivered == 0U);
+  }
+
+  SECTION("combined id plus event plus data exceeding maxMessageSizeBytes is rejected")
+  {
+    std::size_t delivered = 99U;
+    const std::string payload = mcp::jsonrpc::serializeMessage(makeNotification("notifications/tools/list_changed"));
+    runLiveChunks({"id: " + std::string(100U, 'i') + "\nevent: " + std::string(100U, 'e') + "\ndata: " + payload + "\n\n"}, delivered);
+    REQUIRE(delivered == 0U);
+  }
+
+  SECTION("oversized single comment line in one chunk, split across chunks, or unterminated is rejected")
+  {
+    std::size_t delivered = 99U;
+    runLiveChunks({": " + std::string(300U, 'c') + "\n"}, delivered);
+    REQUIRE(delivered == 0U);
+
+    delivered = 99U;
+    runLiveChunks({": " + std::string(150U, 'c'), std::string(150U, 'c') + "\n"}, delivered);
+    REQUIRE(delivered == 0U);
+
+    delivered = 99U;
+    runLiveChunks({": " + std::string(300U, 'c')}, delivered);
+    REQUIRE(delivered == 0U);
+  }
+}
 
 // NOLINTEND(llvm-prefer-static-over-anonymous-namespace, readability-function-cognitive-complexity, cppcoreguidelines-avoid-magic-numbers,
 // readability-magic-numbers, misc-const-correctness)

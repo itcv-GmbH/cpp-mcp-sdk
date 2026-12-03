@@ -1462,5 +1462,263 @@ TEST_CASE("HttpClientRuntime aborts in-flight exchanges before response headers 
   }
 #endif
 }
+TEST_CASE("HttpClientRuntime completes non-streaming and non-SSE exchanges safely under concurrent cancellation", "[transport][http][runtime][F1-P-870]")
+{
+  mcp_http::HttpServerRuntime server(makeServerOptions());
+  server.setRequestHandler(
+    [](const mcp_http::ServerRequest &) -> mcp_http::ServerResponse
+    {
+      mcp_http::ServerResponse response;
+      response.statusCode = 200;
+      mcp_http::setHeader(response.headers, mcp_http::kHeaderContentType, "application/json");
+      response.body = "{}";
+      return response;
+    });
+  server.start();
+
+  mcp_http::HttpClientOptions options = makeClientOptions("http://127.0.0.1:" + std::to_string(server.localPort()) + "/mcp");
+  options.requestTimeout = std::chrono::seconds {10};
+  const mcp_http::HttpClientRuntime runtime(std::move(options));
+
+  struct CancelDriverState
+  {
+    std::mutex mutex;
+    std::shared_ptr<mcp_http::RequestCancellation> current;
+    std::atomic<bool> stop {false};
+    std::atomic<std::size_t> cancelCalls {0};
+  };
+
+  const auto driverState = std::make_shared<CancelDriverState>();
+  std::thread canceller(
+    [&runtime, driverState]() -> void
+    {
+      while (!driverState->stop.load(std::memory_order_acquire))
+      {
+        std::shared_ptr<mcp_http::RequestCancellation> target;
+        {
+          const std::scoped_lock lock(driverState->mutex);
+          target = driverState->current;
+        }
+        if (target)
+        {
+          target->cancel();
+        }
+        runtime.cancelInFlight();
+        driverState->cancelCalls.fetch_add(1, std::memory_order_relaxed);
+        std::this_thread::yield();
+      }
+    });
+  const R2ThreadGuard guard(canceller,
+                            [driverState, &server]() -> void
+                            {
+                              driverState->stop.store(true, std::memory_order_release);
+                              server.stop();
+                            });
+
+  constexpr std::size_t kIterations = 40U;
+  std::size_t completed = 0U;
+  std::size_t aborted = 0U;
+  for (std::size_t i = 0U; i < kIterations; ++i)
+  {
+    auto cancellation = std::make_shared<mcp_http::RequestCancellation>();
+    {
+      const std::scoped_lock lock(driverState->mutex);
+      driverState->current = cancellation;
+    }
+
+    mcp_http::ServerRequest request;
+    request.method = mcp_http::ServerRequestMethod::kPost;
+    request.path = "/mcp";
+    request.body = "{}";
+    // Alternate non-streaming (!streamResponse) and streaming non-SSE (application/json).
+    request.streamResponse = (i % 2U) == 1U;
+    request.cancellation = cancellation;
+
+    try
+    {
+      const mcp_http::ServerResponse response = runtime.execute(request);
+      REQUIRE(response.statusCode == 200);
+      REQUIRE(response.body == "{}");
+      ++completed;
+    }
+    catch (const std::exception &)
+    {
+      ++aborted;
+    }
+
+    {
+      const std::scoped_lock lock(driverState->mutex);
+      driverState->current.reset();
+    }
+  }
+
+  driverState->stop.store(true, std::memory_order_release);
+  canceller.join();
+
+  REQUIRE(completed + aborted == kIterations);
+  REQUIRE(driverState->cancelCalls.load(std::memory_order_relaxed) > 0U);
+
+  // Subsequent uncancelled exchanges on both paths succeed cleanly.
+  for (const bool streamMode : {false, true})
+  {
+    mcp_http::ServerRequest okRequest;
+    okRequest.method = mcp_http::ServerRequestMethod::kPost;
+    okRequest.path = "/mcp";
+    okRequest.body = "{}";
+    okRequest.streamResponse = streamMode;
+    const mcp_http::ServerResponse okResponse = runtime.execute(okRequest);
+    REQUIRE(okResponse.statusCode == 200);
+    REQUIRE(okResponse.body == "{}");
+  }
+
+  server.stop();
+}
+
+TEST_CASE("RequestCancellation handles reentrant clearHook, destroys hook before releasing clearHook, and runs hook once", "[transport][http][runtime][F1-P-871]")
+{
+  constexpr std::chrono::seconds kWaitBound {5};
+
+  SECTION("reentrant clearHook from inside cancel hook does not deadlock")
+  {
+    auto cancellation = std::make_shared<mcp_http::RequestCancellation>();
+    mcp_http::RequestCancellation *const rawCancellation = cancellation.get();
+    std::atomic<std::size_t> calls {0};
+    cancellation->setHook(
+      [rawCancellation, &calls]() -> void
+      {
+        calls.fetch_add(1, std::memory_order_relaxed);
+        rawCancellation->clearHook();
+      });
+
+    cancellation->cancel();
+    REQUIRE(calls.load(std::memory_order_relaxed) == 1U);
+    REQUIRE(cancellation->isCancelled());
+  }
+
+  SECTION("cancel consumes stored hook so a second cancel does not re-run it and releases captures immediately")
+  {
+    auto cancellation = std::make_shared<mcp_http::RequestCancellation>();
+    auto token = std::make_shared<int>(42);
+    const std::weak_ptr<int> weakToken = token;
+    std::atomic<std::size_t> calls {0};
+
+    cancellation->setHook(
+      [token = std::move(token), &calls]() -> void
+      {
+        static_cast<void>(token);
+        calls.fetch_add(1, std::memory_order_relaxed);
+      });
+    REQUIRE_FALSE(weakToken.expired());
+
+    cancellation->cancel();
+    REQUIRE(calls.load(std::memory_order_relaxed) == 1U);
+    REQUIRE(weakToken.expired());
+
+    cancellation->cancel();
+    REQUIRE(calls.load(std::memory_order_relaxed) == 1U);
+  }
+
+  SECTION("clearHook on another thread does not return until cancel hook and its captures are destroyed")
+  {
+    struct TrackedCopy
+    {
+      std::shared_ptr<std::atomic<std::size_t>> liveCopies;
+      explicit TrackedCopy(std::shared_ptr<std::atomic<std::size_t>> counter)
+        : liveCopies(std::move(counter))
+      {
+        liveCopies->fetch_add(1, std::memory_order_acq_rel);
+      }
+      TrackedCopy(const TrackedCopy &other)
+        : liveCopies(other.liveCopies)
+      {
+        liveCopies->fetch_add(1, std::memory_order_acq_rel);
+      }
+      TrackedCopy(TrackedCopy &&other) noexcept
+        : liveCopies(std::move(other.liveCopies))
+      {
+      }
+      auto operator=(const TrackedCopy &) -> TrackedCopy & = delete;
+      auto operator=(TrackedCopy &&) -> TrackedCopy & = delete;
+      ~TrackedCopy()
+      {
+        if (liveCopies)
+        {
+          for (int spin = 0; spin < 256; ++spin)
+          {
+            std::this_thread::yield();
+          }
+          liveCopies->fetch_sub(1, std::memory_order_acq_rel);
+        }
+      }
+    };
+
+    for (int iteration = 0; iteration < 30; ++iteration)
+    {
+      auto cancellation = std::make_shared<mcp_http::RequestCancellation>();
+      const auto entered = std::make_shared<mcp_http::SseStreamChannel>();
+      const auto proceed = std::make_shared<mcp_http::SseStreamChannel>();
+      const auto liveCopies = std::make_shared<std::atomic<std::size_t>>(0);
+
+      {
+        TrackedCopy capture(liveCopies);
+        cancellation->setHook(
+          [entered, proceed, capture = std::move(capture)]() -> void
+          {
+            static_cast<void>(capture);
+            static_cast<void>(entered->write("1"));
+            static_cast<void>(proceed->read(std::chrono::seconds {5}));
+          });
+      }
+
+      std::thread cancellingThread([cancellation]() -> void { cancellation->cancel(); });
+      const R2ThreadGuard cancelGuard(cancellingThread, [proceed]() -> void { static_cast<void>(proceed->write("1")); });
+
+      const std::optional<std::string> enteredToken = entered->read(kWaitBound);
+      REQUIRE(enteredToken.has_value());
+      REQUIRE_FALSE(enteredToken->empty());
+
+      std::thread releaser(
+        [proceed]() -> void
+        {
+          std::this_thread::yield();
+          static_cast<void>(proceed->write("1"));
+        });
+      const R2ThreadGuard releaseGuard(releaser, []() -> void {});
+
+      cancellation->clearHook();
+      REQUIRE(liveCopies->load(std::memory_order_acquire) == 0U);
+
+      releaser.join();
+      cancellingThread.join();
+    }
+  }
+
+  SECTION("waitFor wakes immediately when cancel is called from another thread")
+  {
+    auto cancellation = std::make_shared<mcp_http::RequestCancellation>();
+    const auto started = std::make_shared<mcp_http::SseStreamChannel>();
+    const auto done = std::make_shared<mcp_http::SseStreamChannel>();
+    const auto waitResult = std::make_shared<std::atomic<bool>>(false);
+
+    std::thread waiter(
+      [cancellation, started, done, waitResult]() -> void
+      {
+        static_cast<void>(started->write("1"));
+        waitResult->store(cancellation->waitFor(std::chrono::seconds {30}), std::memory_order_release);
+        static_cast<void>(done->write("1"));
+      });
+    const R2ThreadGuard waitGuard(waiter, [cancellation]() -> void { cancellation->cancel(); });
+
+    const std::optional<std::string> startedToken = started->read(kWaitBound);
+    REQUIRE(startedToken.has_value());
+    cancellation->cancel();
+
+    const std::optional<std::string> doneToken = done->read(kWaitBound);
+    REQUIRE(doneToken.has_value());
+    waiter.join();
+    REQUIRE(waitResult->load(std::memory_order_acquire));
+    REQUIRE(cancellation->waitFor(std::chrono::milliseconds {0}));
+  }
+}
 
 // NOLINTEND(llvm-prefer-static-over-anonymous-namespace, cppcoreguidelines-avoid-magic-numbers, readability-magic-numbers)

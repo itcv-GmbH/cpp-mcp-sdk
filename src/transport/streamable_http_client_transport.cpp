@@ -270,10 +270,13 @@ private:
             return;
           }
         }
+        if (!listenLoopRunning_.load())
+        {
+          return;
+        }
 
         // Poll the listen stream for new messages
         const auto pollResult = client_.pollListenStream();
-
         // Handle HTTP 404 - session terminated by server, stop the loop
         if (pollResult.statusCode == http::detail::kHttpStatusNotFound)
         {
@@ -291,6 +294,10 @@ private:
       }
       catch (...)
       {
+        if (!listenLoopRunning_.load())
+        {
+          break;
+        }
         // Error containment: listen loop failures should not crash the process
         // Keep POST send operational even if listen loop fails
         // Report the exception through the error reporter if configured

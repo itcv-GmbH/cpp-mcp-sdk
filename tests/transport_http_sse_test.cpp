@@ -254,6 +254,136 @@ TEST_CASE("WHATWG SSE parser ignores id with NUL, non-numeric retry, and standal
     REQUIRE(parser.pendingBytes() == 0U);
   }
 }
+TEST_CASE("WHATWG SSE parser dispatches no event for data-less event blocks and clears stale event type", "[transport][http][sse][F1-N-873]")
+{
+  SECTION("data-less event block emits nothing and does not poison following endpoint event")
+  {
+    const std::string onlyEvent = "event: endpoint\n\n";
+    REQUIRE(sse::parseEvents(onlyEvent).empty());
+    REQUIRE(parseByteByByte(onlyEvent).empty());
+    for (std::size_t split = 0; split <= onlyEvent.size(); ++split)
+    {
+      REQUIRE(parseTwoChunkSplit(onlyEvent, split).empty());
+    }
+
+    const std::string input = "event: endpoint\n\nevent: endpoint\ndata: /msg\n\n";
+    const std::vector<sse::Event> expected = {makeEvent("/msg", std::nullopt, std::nullopt, "endpoint")};
+    const std::vector<sse::Event> whole = sse::parseEvents(input);
+    REQUIRE(eventsEqual(whole, expected));
+    REQUIRE(eventsEqual(parseByteByByte(input), expected));
+    for (std::size_t split = 0; split <= input.size(); ++split)
+    {
+      REQUIRE(eventsEqual(parseTwoChunkSplit(input, split), expected));
+    }
+  }
+
+  SECTION("data-less event block clears event type buffer before subsequent default event")
+  {
+    const std::string input = "event: stale\n\ndata: payload\n\n";
+    const std::vector<sse::Event> expected = {makeEvent("payload")};
+    REQUIRE(eventsEqual(sse::parseEvents(input), expected));
+    REQUIRE(eventsEqual(parseByteByByte(input), expected));
+    for (std::size_t split = 0; split <= input.size(); ++split)
+    {
+      REQUIRE(eventsEqual(parseTwoChunkSplit(input, split), expected));
+    }
+  }
+
+  SECTION("data-less event block with id clears event type and emits metadata-only id update")
+  {
+    const std::string input = "event: endpoint\nid: e1\n\nevent: endpoint\ndata: /msg\n\n";
+    const std::vector<sse::Event> expected = {
+      makeEvent("", "e1"),
+      makeEvent("/msg", std::nullopt, std::nullopt, "endpoint"),
+    };
+    REQUIRE(eventsEqual(sse::parseEvents(input), expected));
+    REQUIRE(eventsEqual(parseByteByByte(input), expected));
+    for (std::size_t split = 0; split <= input.size(); ++split)
+    {
+      REQUIRE(eventsEqual(parseTwoChunkSplit(input, split), expected));
+    }
+  }
+
+  SECTION("empty event field resets event type to default while explicit empty data still dispatches")
+  {
+    const std::string resetEvent = "event: custom\nevent:\ndata: hello\n\n";
+    const std::vector<sse::Event> expectedReset = {makeEvent("hello")};
+    REQUIRE(eventsEqual(sse::parseEvents(resetEvent), expectedReset));
+    REQUIRE(eventsEqual(parseByteByByte(resetEvent), expectedReset));
+
+    const std::string explicitEmptyData = "event: endpoint\ndata:\n\n";
+    const std::vector<sse::Event> expectedEmptyData = {makeEvent("", std::nullopt, std::nullopt, "endpoint")};
+    REQUIRE(eventsEqual(sse::parseEvents(explicitEmptyData), expectedEmptyData));
+    REQUIRE(eventsEqual(parseByteByByte(explicitEmptyData), expectedEmptyData));
+  }
+}
+
+TEST_CASE("Bounded EventStreamParser rejects oversized single lines and oversized combined id, event, and data", "[transport][http][sse][F1-N-877]")
+{
+  constexpr std::size_t kLimit = 64U;
+
+  SECTION("single-chunk oversized id or event field throws and emits nothing")
+  {
+    {
+      sse::EventStreamParser parser(kLimit);
+      REQUIRE_THROWS(parser.feed("id: " + std::string(80U, 'a') + "\n\n"));
+      REQUIRE(parser.takeEvents().empty());
+    }
+
+    {
+      sse::EventStreamParser parser(kLimit);
+      REQUIRE_THROWS(parser.feed("event: " + std::string(80U, 'e') + "\n\n"));
+      REQUIRE(parser.takeEvents().empty());
+    }
+  }
+
+  SECTION("combined id plus event plus data exceeding limit throws and emits nothing")
+  {
+    sse::EventStreamParser parser(kLimit);
+    const std::string input = "id: " + std::string(25U, 'i') + "\nevent: " + std::string(25U, 'e') + "\ndata: " + std::string(20U, 'd') + "\n\n";
+    REQUIRE_THROWS(parser.feed(input));
+    REQUIRE(parser.takeEvents().empty());
+  }
+
+  SECTION("oversized single comment line in one chunk, split across chunks, or unterminated throws")
+  {
+    {
+      sse::EventStreamParser parser(kLimit);
+      REQUIRE_THROWS(parser.feed(": " + std::string(80U, 'c') + "\n"));
+      REQUIRE(parser.takeEvents().empty());
+    }
+
+    {
+      sse::EventStreamParser parser(kLimit);
+      parser.feed(": " + std::string(40U, 'c'));
+      REQUIRE_THROWS(parser.feed(std::string(40U, 'c') + "\n"));
+      REQUIRE(parser.takeEvents().empty());
+    }
+
+    {
+      sse::EventStreamParser parser(kLimit);
+      REQUIRE_THROWS(parser.feed(": " + std::string(80U, 'c')));
+      REQUIRE(parser.takeEvents().empty());
+    }
+  }
+
+  SECTION("many short keep-alive comments and multiple small events in one chunk above limit succeed")
+  {
+    sse::EventStreamParser parser(kLimit);
+    std::string combined;
+    for (int i = 0; i < 20; ++i)
+    {
+      combined += ": keep-alive\r\n";
+    }
+    combined += "id: e1\ndata: one\n\nid: e2\ndata: two\n\n";
+    REQUIRE(combined.size() > kLimit);
+
+    parser.feed(combined);
+    const std::vector<sse::Event> events = parser.takeEvents();
+    REQUIRE(eventsEqual(events, {makeEvent("one", "e1"), makeEvent("two", "e2")}));
+    REQUIRE(parser.pendingBytes() == 0U);
+  }
+}
 
 // NOLINTEND(llvm-prefer-static-over-anonymous-namespace, readability-function-cognitive-complexity, cppcoreguidelines-avoid-magic-numbers,
 // readability-magic-numbers, misc-const-correctness)

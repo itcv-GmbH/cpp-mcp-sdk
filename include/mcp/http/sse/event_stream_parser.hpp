@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -30,6 +31,16 @@ namespace mcp::http::sse
 class EventStreamParser
 {
 public:
+  EventStreamParser() = default;
+
+  /// Constructs a parser enforcing a maximum byte limit on each single line
+  /// and on the combined `id` + `event` + `data` size of any single event.
+  /// Zero disables the limit.
+  explicit EventStreamParser(std::size_t maxMessageSizeBytes) noexcept
+    : maxMessageSizeBytes_(maxMessageSizeBytes)
+  {
+  }
+
   auto feed(std::string_view chunk) -> void
   {
     if (chunk.empty())
@@ -84,7 +95,7 @@ public:
     skipNextLf_ = false;
     lineBuffer_.clear();
     current_ = Event {};
-    hasCurrentFields_ = false;
+    hasData_ = false;
   }
 
   /// Ends a complete whole-body SSE payload: processes any trailing line
@@ -107,9 +118,8 @@ public:
       processLine(lineBuffer_);
       lineBuffer_.clear();
     }
-
-    detail::flushParsedEvent(readyEvents_, current_, hasCurrentFields_);
-    hasCurrentFields_ = false;
+    detail::flushParsedEvent(readyEvents_, current_, hasData_);
+    hasData_ = false;
   }
 
   [[nodiscard]] auto takeEvents() -> std::vector<Event>
@@ -128,6 +138,30 @@ public:
 private:
   static constexpr std::array<unsigned char, 3> kUtf8Bom {0xEFU, 0xBBU, 0xBFU};
 
+  auto ensureLineWithinLimit(std::size_t segmentLength) const -> void
+  {
+    if (maxMessageSizeBytes_ > 0U && segmentLength > maxMessageSizeBytes_ - lineBuffer_.size())
+    {
+      throw std::runtime_error("SSE message exceeds configured max message size.");
+    }
+  }
+
+  auto advancePastLineBreak(std::string_view bytes, std::size_t lineBreak) noexcept -> std::size_t
+  {
+    if (bytes[lineBreak] != '\r')
+    {
+      return lineBreak + 1;
+    }
+
+    if (lineBreak + 1 < bytes.size())
+    {
+      return bytes[lineBreak + 1] == '\n' ? lineBreak + 2 : lineBreak + 1;
+    }
+
+    skipNextLf_ = true;
+    return bytes.size();
+  }
+
   auto feedBytes(std::string_view bytes) -> void
   {
     std::size_t index = 0;
@@ -145,36 +179,25 @@ private:
       const std::size_t lineBreak = bytes.find_first_of("\r\n", index);
       if (lineBreak == std::string_view::npos)
       {
+        ensureLineWithinLimit(bytes.size() - index);
         lineBuffer_.append(bytes.substr(index));
         break;
       }
 
+      const std::size_t segmentLength = lineBreak - index;
+      ensureLineWithinLimit(segmentLength);
+
       if (lineBuffer_.empty())
       {
-        processLine(bytes.substr(index, lineBreak - index));
+        processLine(bytes.substr(index, segmentLength));
       }
       else
       {
-        lineBuffer_.append(bytes.substr(index, lineBreak - index));
+        lineBuffer_.append(bytes.substr(index, segmentLength));
         processLine(lineBuffer_);
         lineBuffer_.clear();
       }
-      if (bytes[lineBreak] == '\r')
-      {
-        if (lineBreak + 1 < bytes.size())
-        {
-          index = bytes[lineBreak + 1] == '\n' ? lineBreak + 2 : lineBreak + 1;
-        }
-        else
-        {
-          skipNextLf_ = true;
-          index = bytes.size();
-        }
-      }
-      else
-      {
-        index = lineBreak + 1;
-      }
+      index = advancePastLineBreak(bytes, lineBreak);
     }
   }
 
@@ -182,8 +205,8 @@ private:
   {
     if (line.empty())
     {
-      detail::flushParsedEvent(readyEvents_, current_, hasCurrentFields_);
-      hasCurrentFields_ = false;
+      detail::flushParsedEvent(readyEvents_, current_, hasData_);
+      hasData_ = false;
       return;
     }
 
@@ -207,15 +230,22 @@ private:
 
     if (field == "event")
     {
-      current_.event = std::string(value);
-      hasCurrentFields_ = true;
+      if (value.empty())
+      {
+        current_.event.reset();
+      }
+      else
+      {
+        current_.event = std::string(value);
+      }
+      checkCurrentEventSize();
     }
     else if (field == "id")
     {
       if (value.find('\0') == std::string_view::npos)
       {
         current_.id = std::string(value);
-        hasCurrentFields_ = true;
+        checkCurrentEventSize();
       }
     }
     else if (field == "retry")
@@ -223,23 +253,41 @@ private:
       if (const std::optional<std::uint32_t> parsed = detail::parseRetryField(value); parsed.has_value())
       {
         current_.retryMilliseconds = *parsed;
-        hasCurrentFields_ = true;
       }
     }
     else if (field == "data")
     {
       current_.data.append(value.data(), value.size());
       current_.data.push_back('\n');
-      hasCurrentFields_ = true;
+      hasData_ = true;
+      checkCurrentEventSize();
     }
   }
 
+  auto checkCurrentEventSize() const -> void
+  {
+    if (maxMessageSizeBytes_ == 0U)
+    {
+      return;
+    }
+
+    const std::size_t idBytes = current_.id.has_value() ? current_.id->size() : 0U;
+    const std::size_t eventBytes = current_.event.has_value() ? current_.event->size() : 0U;
+    const std::size_t dataBytes = !current_.data.empty() && current_.data.back() == '\n' ? current_.data.size() - 1U : current_.data.size();
+
+    if (idBytes > maxMessageSizeBytes_ || eventBytes > maxMessageSizeBytes_ - idBytes || dataBytes > maxMessageSizeBytes_ - idBytes - eventBytes)
+    {
+      throw std::runtime_error("SSE message exceeds configured max message size.");
+    }
+  }
+
+  std::size_t maxMessageSizeBytes_ = 0U;
   bool bomResolved_ = false;
   std::string bomPrefix_;
   bool skipNextLf_ = false;
   std::string lineBuffer_;
   Event current_;
-  bool hasCurrentFields_ = false;
+  bool hasData_ = false;
   std::vector<Event> readyEvents_;
 };
 

@@ -816,7 +816,7 @@ private:
 /// without a deadline. Every other response is read whole. The write, the
 /// header and a body read whole run within the connection's deadline.
 template<typename Stream, typename OnBeforeLiveHandoff>
-auto exchangeOverConnection(std::unique_ptr<ClientConnection<Stream>> connection,
+auto exchangeOverConnection(std::unique_ptr<ClientConnection<Stream>> &connection,
                             const beast_http::request<beast_http::string_body> &outbound,
                             bool streamResponse,
                             std::size_t maxStreamedBufferBytes,
@@ -2328,14 +2328,19 @@ struct HttpClientRuntime::Impl
     {
       connection.cancelState = state_;
       state_->attach(&connection.ioContext, [&connection]() -> void { cancelClientConnectionOnIoThread(connection); });
+      std::function<void()> cancelHook;
+      if (requestCancellation_)
+      {
+        std::shared_ptr<InFlightCancelState> cancelTarget = state_;
+        cancelHook = [cancelTarget = std::move(cancelTarget)]() -> void { cancelTarget->cancel(); };
+      }
       {
         const std::scoped_lock lock(impl_->activeExchangesMutex_);
         impl_->activeExchanges_.push_back(state_);
       }
       if (requestCancellation_)
       {
-        std::shared_ptr<InFlightCancelState> cancelTarget = state_;
-        requestCancellation_->setHook([cancelTarget = std::move(cancelTarget)]() -> void { cancelTarget->cancel(); });
+        requestCancellation_->setHook(std::move(cancelHook));
       }
     }
 
@@ -2540,8 +2545,8 @@ struct HttpClientRuntime::Impl
       *connection, [&socket, &endpoints, &connection](auto handler) -> void { asio::async_connect(socket, endpoints, makeConnectCondition(*connection), std::move(handler)); }));
 
     connection->deadline = deadlines.request;
-    return exchangeOverConnection(
-      std::move(connection), buildRequest(request), request.streamResponse, options_.limits.maxSseBufferedBytes, [&cancelGuard]() -> void { cancelGuard.release(); });
+    const beast_http::request<beast_http::string_body> outbound = buildRequest(request);
+    return exchangeOverConnection(connection, outbound, request.streamResponse, options_.limits.maxSseBufferedBytes, [&cancelGuard]() -> void { cancelGuard.release(); });
   }
 
 #if MCP_SDK_ENABLE_TLS
@@ -2583,8 +2588,8 @@ struct HttpClientRuntime::Impl
     throwIfFailed(runClientOperation(*connection, [&stream](auto handler) -> void { stream.async_handshake(ssl::stream_base::client, std::move(handler)); }));
 
     connection->deadline = deadlines.request;
-    return exchangeOverConnection(
-      std::move(connection), buildRequest(request), request.streamResponse, options_.limits.maxSseBufferedBytes, [&cancelGuard]() -> void { cancelGuard.release(); });
+    const beast_http::request<beast_http::string_body> outbound = buildRequest(request);
+    return exchangeOverConnection(connection, outbound, request.streamResponse, options_.limits.maxSseBufferedBytes, [&cancelGuard]() -> void { cancelGuard.release(); });
   }
 #endif
 
