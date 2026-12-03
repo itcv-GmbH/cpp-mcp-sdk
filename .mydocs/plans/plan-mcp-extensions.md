@@ -665,11 +665,26 @@ Linux GCC 14 sanitizer runs in a local container found three more problems on th
 
 | ID | What | Decision needed |
 |---|---|---|
-| REV-1 | The round-4 client and HTTP-client changes were verified by tests and sanitizers but not reviewed again. Client teardown produced new findings in every re-check | owner: accept, or commission one more review of `src/client/client.cpp` |
+| REV-1 | Closed by the second review (section 16.4), which re-read the round-4 changes and the router fix `db2dc92` | none |
 | REV-2 | A request sent from an inbound handler on the stdio reader thread does not wait for the era probe (documented in `client.hpp`) | none planned |
 | REV-3 | `Router`'s inbound completion pool is not joined by `Client::stop()`, so an error reporter can still be called after `stop()` returns when an asynchronous request handler throws late; predates the branch | none planned |
 | REV-4 | The Windows branch of the Skills file reader is compiled and its unit tests pass on MSVC, but its link and reparse-point cases have no Windows-specific test | a Windows test with junctions |
 | REV-5 | Behaviour changes for existing users grew: `CHANGELOG.md`, section Changed | owner reads it before the version decision (DEV-11) |
+
+### 16.4 Second external review (2026-12-04)
+
+A second review of `e3af66a..db2dc92` confirmed the first review's blocking findings, all but one important finding and both nits as resolved, and named three important defects and four nits. They were fixed by the coordinator directly (no agent pool), with regression tests.
+
+| Finding | Result |
+|---|---|
+| Important 1: a `Router` destroyed from its own dedicated timeout worker destroyed that worker's thread pool on the worker (use-after-free on POSIX, hang on Windows) | fixed: the pools go to a helper thread. Without the fix the new test fails under Linux AddressSanitizer (heap-use-after-free, then a hang) |
+| Important 2: `Client::discover()` on a legacy-mode client was sent without the 2026-07-28 HTTP headers | fixed: the probe pushes the version in either mode and a failed probe restores the legacy header state |
+| Important 3: unbounded `-32022` retry in `discoverPeer()`, and a retry version that stayed after a fallback | fixed: one retry; a failed probe keeps no retry version; `setProtocolMode(kStateless)`, the stateless configuration and the legacy fallback reset the version |
+| Important 3, proposed restriction of the retry to versions from 2026-07-28 on | not done: `versioning.md` says the client "retries with a supported version", and two tests on `main` pin the retry with `2025-11-25`. Owner decision if wanted |
+| Nit 1: a sampling entry of `inputRequests` was not checked against `CreateMessageRequest` | fixed |
+| Nit 2: a zero size limit meant "unlimited" to the SSE parser and "the 8 MiB default" to the Server Card fetcher | fixed at the two callers: zero accepts no payload |
+| Nit 3: the enterprise-managed flow resolves the token endpoint host before the identity assertion and again at connect | kept on purpose: the first resolution refuses a blocked target before the identity provider is contacted |
+| Nit 4: directory budget multiplication, `#ifdef _WIN32`, extra `notifications/tasks` | budget saturates; a `tasks/update` that answers the last outstanding request no longer notifies; `#ifdef _WIN32` stays, because the repository's clang-tidy configuration (`readability-use-concise-preprocessor-directives`) rejects `#if defined(_WIN32)` there |
 
 ## Appendix A: Events (deferred)
 

@@ -185,7 +185,8 @@ protocol revisions and known limits are in [docs/extensions.md](docs/extensions.
   calls is unchanged. `CombinedServerRunner` behaves the same.
 - `tasks/update` refuses an outstanding key whose value is not a valid `InputResponse` (`-32602`, nothing applied) and
   ignores keys that are not outstanding, whatever their value. Before, any invalid value was refused at parse time with
-  `-32600` (HTTP 400 over Streamable HTTP). An update that applied nothing notifies no subscriber.
+  `-32600` (HTTP 400 over Streamable HTTP). An update that applied nothing notifies no subscriber, and neither does one
+  that answered the last outstanding request: the status change that follows is what subscribers see.
 - `SkillsClient::listSkills()` and `listAllSkills()` report invalid entries, and every copy of a URI listed more than
   once, in `SkillListPage::problems` instead of throwing; the other entries are returned.
 - Skills message size: a skill may hold 16 MiB and each file travels whole in one `resources/read` response, so a
@@ -348,6 +349,16 @@ protocol revisions and known limits are in [docs/extensions.md](docs/extensions.
   on that pool, for example while it sent the cancellation that follows a timeout. The destructor now waits for
   those handlers, as it already did with a dedicated timeout worker, and a timer that fires later no longer touches
   the router.
+- A `Router` with its own timeout worker that was destroyed from inside its timeout handling (for example by the
+  outbound sender, while it sent the cancellation that follows a timeout) destroyed the worker's thread pool on that
+  worker: a use-after-free on POSIX, a hang on Windows. The pool is now destroyed on a helper thread once the worker
+  has left the handler. (`Client` was not affected; it already defers its own destruction.)
+- `Client::discover()` on a client in legacy mode sent `server/discover` without the `MCP-Protocol-Version` and
+  `Mcp-Method` headers, so a Streamable HTTP server refused it (HTTP 400, `-32020`). The probe is now sent as a
+  `2026-07-28` request in either mode; when it fails, a legacy client gets its previous header state back.
+- `server/discover` retried without limit when a peer answered every attempt with `-32022` and another supported
+  version. It now retries once. A version that a failed probe tried is no longer kept, and
+  `setProtocolMode(ClientProtocolMode::kStateless)` starts again from the `2026-07-28` revision.
 - Stateless request ids: a `2026-07-28` request that reused the JSON-RPC id of an earlier, finished request was
   refused with `-32600` (HTTP 400), because the router remembered every id and counted all stateless requests as
   one sender. An id is now refused only while an earlier request with that id is still in flight, and each stateless
