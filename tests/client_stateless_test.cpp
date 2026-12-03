@@ -1668,7 +1668,7 @@ TEST_CASE("stateless client: a private response obtained after a 401 rotation is
 
 TEST_CASE("stateless client: concurrent first requests coalesce on one server/discover probe and observe its negotiated version", "[client][stateless][F1-P-375]")
 {
-  constexpr std::size_t kConcurrentCallers = 4U;
+  static constexpr std::size_t kConcurrentCallers = 4U;
 
   struct ProbeGate
   {
@@ -1834,7 +1834,7 @@ TEST_CASE("stateless client: concurrent first requests coalesce on one server/di
 
 TEST_CASE("stateless client: concurrent first requests against a legacy peer wait for probe fallback and send no modern requests", "[client][stateless][F1-N-375]")
 {
-  constexpr std::size_t kConcurrentCallers = 4U;
+  static constexpr std::size_t kConcurrentCallers = 4U;
 
   struct ProbeGate
   {

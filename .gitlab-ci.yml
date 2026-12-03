@@ -622,7 +622,12 @@ build:windows:msvc:
     - $env:PATH = "$($conanExe.DirectoryName);$env:PATH"
   script:
     - conan profile detect --force
-    - Remove-Item -Recurse -Force -ErrorAction SilentlyContinue build/ci/catch2-junit-windows, build/ci/evidence-meta
+    # Remove-Item on a missing path leaves $? false even with SilentlyContinue,
+    # and the runner fails the job on that: only remove what exists.
+    - >-
+      foreach ($stale in 'build/ci/catch2-junit-windows', 'build/ci/evidence-meta') {
+        if (Test-Path $stale) { Remove-Item -Recurse -Force $stale }
+      }
     # compiler.cppstd=17 is load-bearing: MSVC's implicit default is C++14,
     # and Catch2 built under a cppstd-14 config omits the
     # StringMaker<std::string_view> specialization (its declaration is gated

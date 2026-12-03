@@ -321,7 +321,7 @@ TEST_CASE("WHATWG SSE parser dispatches no event for data-less event blocks and 
 
 TEST_CASE("Bounded EventStreamParser rejects oversized single lines and oversized combined id, event, and data", "[transport][http][sse][F1-N-877]")
 {
-  constexpr std::size_t kLimit = 64U;
+  static constexpr std::size_t kLimit = 64U;
 
   SECTION("single-chunk oversized id or event field throws and emits nothing")
   {
@@ -389,7 +389,7 @@ TEST_CASE("Bounded EventStreamParser rejects oversized single lines and oversize
 TEST_CASE("Bounded EventStreamParser accepts events at limit - 1 and limit for single-line and multi-line data across LF, CRLF, and every chunk split",
           "[transport][http][sse][F1-P-960]")
 {
-  constexpr std::size_t kLimit = 32U;
+  static constexpr std::size_t kLimit = 32U;
 
   auto parseBoundedWholeBody = [](std::string_view input, std::size_t limit) -> std::vector<sse::Event>
   {
@@ -527,7 +527,7 @@ TEST_CASE("Bounded EventStreamParser accepts events at limit - 1 and limit for s
 TEST_CASE("Bounded EventStreamParser rejects events at limit + 1 and endless lines across single-line, multi-line, LF, CRLF, and every chunk split",
           "[transport][http][sse][F1-N-961]")
 {
-  constexpr std::size_t kLimit = 32U;
+  static constexpr std::size_t kLimit = 32U;
 
   auto verifyRejectedAllFramings = [](std::string_view input) -> void
   {

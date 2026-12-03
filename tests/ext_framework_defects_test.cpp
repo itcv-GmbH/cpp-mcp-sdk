@@ -1517,7 +1517,7 @@ TEST_CASE("Subscriptions: stop() and ~Client() return promptly with an open list
 
 TEST_CASE("Subscriptions: 8 concurrent open Streamable HTTP listen streams do not starve listTools or callTool", "[ext][ext_framework][F1-P-372]")
 {
-  constexpr std::size_t kStreamCount = 8U;
+  static constexpr std::size_t kStreamCount = 8U;
 
   const auto captured = std::make_shared<CapturedServer>();
   mcp::server::StreamableHttpServerRunner runner(listChangedAndEchoFactory(captured), makeRunnerOptions());
@@ -1603,7 +1603,7 @@ TEST_CASE("Subscriptions: 8 concurrent open Streamable HTTP listen streams do no
 
 TEST_CASE("Subscriptions: 8 concurrent open subprocess stdio listen streams do not starve listTools or callTool", "[ext][ext_framework][F1-P-373]")
 {
-  constexpr std::size_t kStreamCount = 8U;
+  static constexpr std::size_t kStreamCount = 8U;
 
   mcp::transport::StdioClientOptions stdioOptions;
   stdioOptions.executablePath = std::string(MCP_TEST_MATRIX_STDIO_SERVER_PATH);

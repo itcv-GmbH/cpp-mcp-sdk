@@ -2902,7 +2902,7 @@ auto requireResponsePayload(const mcp_http::StreamableHttpSendResult &result, st
 TEST_CASE("Live and whole-body SSE accept events at limit - 1 and limit for single-line and multi-line data across LF, CRLF, and every chunk split",
           "[transport][http][client][F1-P-962]")
 {
-  constexpr std::int64_t kRequestId = 962;
+  static constexpr std::int64_t kRequestId = 962;
   constexpr std::size_t kSmallLimit = 64U;
 
   auto verifyAcceptedEverywhere = [](std::size_t limit, const ExactSizedSseCase &testCase) -> void
@@ -3018,7 +3018,7 @@ TEST_CASE("Live and whole-body SSE accept events at limit - 1 and limit for sing
 TEST_CASE("Live and whole-body SSE reject events at limit + 1 and endless lines identically across single-line, multi-line, LF, CRLF, and every chunk split",
           "[transport][http][client][F1-N-963]")
 {
-  constexpr std::int64_t kRequestId = 963;
+  static constexpr std::int64_t kRequestId = 963;
   constexpr std::size_t kSmallLimit = 64U;
 
   auto verifyRejectedEverywhere = [](std::size_t limit, const std::string &framed) -> void
