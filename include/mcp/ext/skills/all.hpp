@@ -26,4 +26,5 @@
 #include <mcp/ext/skills/skills_client.hpp>
 #include <mcp/ext/skills/skills_client_options.hpp>
 #include <mcp/ext/skills/skills_server.hpp>
+#include <mcp/ext/skills/skills_server_options.hpp>
 #include <mcp/ext/skills/skills_unsupported_error.hpp>

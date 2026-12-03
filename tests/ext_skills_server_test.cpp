@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -24,7 +25,9 @@
 #include <vector>
 
 #if !defined(_WIN32)
+#  include <fcntl.h>
 #  include <sys/stat.h>
+#  include <unistd.h>
 #endif
 #include <catch2/catch_test_macros.hpp>
 #include <jsoncons/json.hpp>
@@ -268,6 +271,85 @@ public:
 private:
   fs::path path_;
 };
+/// Restores the process working directory on scope exit.
+class WorkingDirectoryGuard
+{
+public:
+  WorkingDirectoryGuard()
+    : saved_(fs::current_path())
+  {
+  }
+
+  ~WorkingDirectoryGuard() noexcept
+  {
+    std::error_code error;
+    fs::current_path(saved_, error);
+  }
+
+  WorkingDirectoryGuard(const WorkingDirectoryGuard &) = delete;
+  auto operator=(const WorkingDirectoryGuard &) -> WorkingDirectoryGuard & = delete;
+  WorkingDirectoryGuard(WorkingDirectoryGuard &&) = delete;
+  auto operator=(WorkingDirectoryGuard &&) -> WorkingDirectoryGuard & = delete;
+
+private:
+  fs::path saved_;
+};
+
+#if !defined(_WIN32)
+/// Joins a FIFO reader worker on every exit path, waking it if still blocked.
+class FifoWorkerGuard
+{
+public:
+  FifoWorkerGuard(std::thread worker, fs::path fifo) noexcept
+    : worker_(std::move(worker))
+    , fifo_(std::move(fifo))
+  {
+  }
+
+  ~FifoWorkerGuard() noexcept
+  {
+    try
+    {
+      wakeAndJoin();
+    }
+    catch (...)
+    {
+    }
+  }
+
+  FifoWorkerGuard(const FifoWorkerGuard &) = delete;
+  auto operator=(const FifoWorkerGuard &) -> FifoWorkerGuard & = delete;
+  FifoWorkerGuard(FifoWorkerGuard &&) = delete;
+  auto operator=(FifoWorkerGuard &&) -> FifoWorkerGuard & = delete;
+
+  auto join() -> void
+  {
+    if (worker_.joinable())
+    {
+      worker_.join();
+    }
+  }
+
+  auto wakeAndJoin() -> void
+  {
+    if (!worker_.joinable())
+    {
+      return;
+    }
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg, hicpp-vararg)
+    const int wakeFd = ::open(fifo_.c_str(), O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+    if (wakeFd >= 0)
+    {
+      static_cast<void>(::close(wakeFd));
+    }
+    worker_.join();
+  }
+
+private:
+  std::thread worker_;
+  fs::path fifo_;
+};
+#endif
 
 /// Warnings captured from a catalog (shared with the callback).
 struct WarningLog
@@ -1370,15 +1452,30 @@ TEST_CASE("SKL-07: disk-backed reads refuse a symlinked intermediate directory, 
   REQUIRE(::mkfifo(fifoPath.c_str(), 0600) == 0);
   auto fifoPromise = std::make_shared<std::promise<std::optional<std::int32_t>>>();
   std::future<std::optional<std::int32_t>> fifoFuture = fifoPromise->get_future();
-  std::thread fifoWorker(
-    [server, fifoPromise]() -> void
-    {
-      const mcp::jsonrpc::Response response = call(*server, modernRequest(3, "resources/read", uriParams("skill://fifo-skill/data.txt")));
-      fifoPromise->set_value(errorCodeOf(response));
-    });
+  FifoWorkerGuard fifoWorker(std::thread(
+                               [server, fifoPromise]() -> void
+                               {
+                                 try
+                                 {
+                                   const mcp::jsonrpc::Response response = call(*server, modernRequest(3, "resources/read", uriParams("skill://fifo-skill/data.txt")));
+                                   fifoPromise->set_value(errorCodeOf(response));
+                                 }
+                                 catch (...)
+                                 {
+                                   fifoPromise->set_exception(std::current_exception());
+                                 }
+                               }),
+                             fifoPath);
   const std::future_status fifoStatus = fifoFuture.wait_for(std::chrono::seconds(5));
+  if (fifoStatus == std::future_status::ready)
+  {
+    fifoWorker.join();
+  }
+  else
+  {
+    fifoWorker.wakeAndJoin();
+  }
   REQUIRE(fifoStatus == std::future_status::ready);
-  fifoWorker.join();
   REQUIRE(fifoFuture.get() == kInternalError);
 #endif
 
@@ -1562,4 +1659,107 @@ TEST_CASE("SKL-07: addDirectory accepts a tree at exactly maxDirectoryFiles and 
   catalog.addDirectory(directory.path());
   REQUIRE(catalog.findSkill("skill://exact-cap/SKILL.md").has_value());
   REQUIRE(catalog.readFile("skill://exact-cap/data.txt").has_value());
+}
+TEST_CASE("SKL-07: disk-backed catalog registered via a relative path serves nested and multi-chunk files after CWD changes", "[ext][ext_skills][SKL-P-810]")
+{
+  const TemporaryDirectory rootParent;
+  const TemporaryDirectory otherDir;
+
+  const std::string reviewContent = "# Review\n\nTwo approvals.\n";
+  constexpr std::size_t kLargeFileBytes = 102400U;
+  constexpr std::size_t kAlphabetSize = 26U;
+  std::string largeContent;
+  largeContent.reserve(kLargeFileBytes);
+  for (std::size_t index = 0; index < kLargeFileBytes; ++index)
+  {
+    largeContent.push_back(static_cast<char>('a' + (index % kAlphabetSize)));
+  }
+
+  rootParent.write("skills/git-workflow/SKILL.md", kGitSkillMarkdown);
+  rootParent.write("skills/git-workflow/references/REVIEW.md", reviewContent);
+  rootParent.write("skills/git-workflow/assets/large.txt", largeContent);
+
+  const auto warnings = std::make_shared<WarningLog>();
+  skills::SkillCatalogOptions options;
+  options.onWarning = [warnings](const skills::SkillWarning &warning) -> void
+  {
+    const std::scoped_lock lock(warnings->mutex);
+    warnings->warnings.push_back(warning);
+  };
+
+  {
+    const WorkingDirectoryGuard cwdGuard;
+    fs::current_path(rootParent.path());
+
+    skills::SkillCatalog catalog(std::move(options));
+    catalog.addDirectory(fs::path("skills"));
+    const auto server = makeServer(skills::SkillsServer(std::move(catalog)));
+
+    // Move to an unrelated working directory before serving disk-backed files.
+    fs::current_path(otherDir.path());
+
+    REQUIRE(servedBytes(resultOf(call(*server, modernRequest(1, "resources/read", uriParams("skill://git-workflow/SKILL.md"))))) == kGitSkillMarkdown);
+    REQUIRE(servedBytes(resultOf(call(*server, modernRequest(2, "resources/read", uriParams("skill://git-workflow/references/REVIEW.md"))))) == reviewContent);
+    REQUIRE(servedBytes(resultOf(call(*server, modernRequest(3, "resources/read", uriParams("skill://git-workflow/assets/large.txt"))))) == largeContent);
+  }
+
+  REQUIRE(warnings->count() == 0);
+}
+
+TEST_CASE("SKL-07: disk-backed reads refuse a hidden-directory symlink swap or non-directory intermediate inside the same root", "[ext][ext_skills][SKL-N-811]")
+{
+  const TemporaryDirectory directory;
+
+  const std::string reviewContent = "# Review\n\nTwo approvals.\n";
+  const std::string notesContent = "# Notes\n\nOriginal notes.\n";
+
+  directory.write("git-workflow/SKILL.md", kGitSkillMarkdown);
+  directory.write("git-workflow/references/REVIEW.md", reviewContent);
+  directory.write("pdf-processing/SKILL.md", kPdfSkillMarkdown);
+  directory.write("pdf-processing/docs/notes.md", notesContent);
+  directory.write(".git/REVIEW.md", reviewContent);
+
+  const auto warnings = std::make_shared<WarningLog>();
+  skills::SkillCatalogOptions options;
+  options.onWarning = [warnings](const skills::SkillWarning &warning) -> void
+  {
+    const std::scoped_lock lock(warnings->mutex);
+    warnings->warnings.push_back(warning);
+  };
+  skills::SkillCatalog catalog(std::move(options));
+  catalog.addDirectory(directory.path());
+  const auto server = makeServer(skills::SkillsServer(std::move(catalog)));
+
+  // Hidden directories are never registered or directly readable.
+  const mcp::jsonrpc::Response hiddenRead = call(*server, modernRequest(1, "resources/read", uriParams("skill://.git/REVIEW.md")));
+  REQUIRE(errorCodeOf(hiddenRead) == kInvalidParams);
+
+  // Replacing an intermediate directory with a regular file fails closed.
+  fs::remove_all(directory.path() / "pdf-processing" / "docs");
+  directory.write("pdf-processing/docs", "not a directory\n");
+  const mcp::jsonrpc::Response fileAsDir = call(*server, modernRequest(2, "resources/read", uriParams("skill://pdf-processing/docs/notes.md")));
+  REQUIRE(errorCodeOf(fileAsDir) == kInternalError);
+  std::size_t expectedWarnings = 1;
+
+  // Replacing an intermediate directory with a symlink to a hidden directory inside the same root (same bytes & digest) fails closed.
+  fs::remove_all(directory.path() / "git-workflow" / "references");
+#if !defined(_WIN32)
+  fs::create_directory_symlink(directory.path() / ".git", directory.path() / "git-workflow" / "references");
+  const mcp::jsonrpc::Response hiddenSwap = call(*server, modernRequest(3, "resources/read", uriParams("skill://git-workflow/references/REVIEW.md")));
+  REQUIRE(errorCodeOf(hiddenSwap) == kInternalError);
+  ++expectedWarnings;
+#else
+  std::error_code symlinkError;
+  fs::create_directory_symlink(directory.path() / ".git", directory.path() / "git-workflow" / "references", symlinkError);
+  if (!symlinkError)
+  {
+    const mcp::jsonrpc::Response hiddenSwap = call(*server, modernRequest(3, "resources/read", uriParams("skill://git-workflow/references/REVIEW.md")));
+    REQUIRE(errorCodeOf(hiddenSwap) == kInternalError);
+    ++expectedWarnings;
+  }
+#endif
+
+  // Unmodified sibling file still reads cleanly.
+  REQUIRE(servedBytes(resultOf(call(*server, modernRequest(4, "resources/read", uriParams("skill://git-workflow/SKILL.md"))))) == kGitSkillMarkdown);
+  REQUIRE(warnings->count() == expectedWarnings);
 }

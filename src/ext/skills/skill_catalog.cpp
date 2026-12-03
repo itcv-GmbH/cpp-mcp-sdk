@@ -423,24 +423,34 @@ static auto finalPathOf(HANDLE handle) -> std::wstring
   return buffer;
 }
 
-static auto isPathStrictlyInside(const std::wstring &rootFinal, const std::wstring &fileFinal) noexcept -> bool
+static auto appendFinalPathSegment(const std::wstring &parentFinal, const std::wstring &segment) -> std::wstring
 {
-  if (rootFinal.empty() || fileFinal.size() <= rootFinal.size() || fileFinal.compare(0U, rootFinal.size(), rootFinal) != 0)
+  std::wstring expected = parentFinal;
+  if (!expected.empty() && expected.back() != L'\\')
+  {
+    expected.push_back(L'\\');
+  }
+  expected.append(segment);
+  return expected;
+}
+
+static auto isSameFinalPath(const std::wstring &actual, const std::wstring &expected) noexcept -> bool
+{
+  if (actual.empty() || actual.size() != expected.size() || actual.size() > static_cast<std::size_t>((std::numeric_limits<int>::max)()))
   {
     return false;
   }
-  if (rootFinal.back() == L'\\')
-  {
-    return true;
-  }
-  return fileFinal.size() > rootFinal.size() + 1U && fileFinal[rootFinal.size()] == L'\\';
+  const auto length = static_cast<int>(actual.size());
+  return ::CompareStringOrdinal(actual.data(), length, expected.data(), length, TRUE) == CSTR_EQUAL;
 }
 
 static auto verifyNonReparseDirectory(const fs::path &directory) -> UniqueHandle
 {
+  // Request FILE_LIST_DIRECTORY (a data-access right) without FILE_SHARE_DELETE so MS-FSA
+  // enforces share-mode locking and blocks rename/delete of this directory while held open.
   UniqueHandle handle(::CreateFileW(directory.c_str(),
-                                    FILE_READ_ATTRIBUTES,
-                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                    FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE,
                                     nullptr,
                                     OPEN_EXISTING,
                                     FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
@@ -464,9 +474,51 @@ struct DiskRoot
   std::wstring rootFinalPath;
 };
 
+struct PinnedDirectory
+{
+  fs::path path;
+  std::wstring finalPath;
+  std::vector<UniqueHandle> handles;
+};
+
+static auto pinDirectoryChain(const DiskRoot &root, const std::vector<std::string> &segments, std::size_t count) -> PinnedDirectory
+{
+  PinnedDirectory pinned;
+  pinned.path = root.rootPath;
+  pinned.finalPath = root.rootFinalPath;
+  pinned.handles.reserve(count + 1U);
+
+  UniqueHandle rootHandle = verifyNonReparseDirectory(pinned.path);
+  if (!isSameFinalPath(finalPathOf(rootHandle.get()), pinned.finalPath))
+  {
+    throw std::runtime_error("escaped the skill root");
+  }
+  pinned.handles.push_back(std::move(rootHandle));
+
+  for (std::size_t index = 0; index < count; ++index)
+  {
+    const fs::path segmentPath = fs::u8path(segments[index]);
+    pinned.path /= segmentPath;
+    pinned.finalPath = appendFinalPathSegment(pinned.finalPath, segmentPath.native());
+    UniqueHandle dirHandle = verifyNonReparseDirectory(pinned.path);
+    if (!isSameFinalPath(finalPathOf(dirHandle.get()), pinned.finalPath))
+    {
+      throw std::runtime_error("escaped the skill root");
+    }
+    pinned.handles.push_back(std::move(dirHandle));
+  }
+  return pinned;
+}
+
 static auto openDiskRoot(const fs::path &root) -> std::shared_ptr<const DiskRoot>
 {
-  const fs::path cleaned = cleanDirectoryPath(root);
+  std::error_code absError;
+  const fs::path absoluteRoot = fs::absolute(cleanDirectoryPath(root), absError);
+  if (absError || absoluteRoot.empty())
+  {
+    throw std::runtime_error("skills directory " + root.string() + " is not a readable directory");
+  }
+  const fs::path cleaned = cleanDirectoryPath(absoluteRoot);
   try
   {
     const UniqueHandle handle = verifyNonReparseDirectory(cleaned);
@@ -499,15 +551,11 @@ static auto openDiskRegularFile(const DiskLocation &location) -> OpenedDiskFile
     throw std::runtime_error("empty relative path");
   }
 
-  static_cast<void>(verifyNonReparseDirectory(location.root->rootPath));
-  fs::path current = location.root->rootPath;
-  for (std::size_t index = 0; index + 1U < segments.size(); ++index)
-  {
-    current /= fs::u8path(segments[index]);
-    static_cast<void>(verifyNonReparseDirectory(current));
-  }
+  const PinnedDirectory parentDir = pinDirectoryChain(*location.root, segments, segments.size() - 1U);
+  const fs::path leafSegment = fs::u8path(segments.back());
+  const fs::path leaf = parentDir.path / leafSegment;
+  const std::wstring expectedLeafFinal = appendFinalPathSegment(parentDir.finalPath, leafSegment.native());
 
-  const fs::path leaf = current / fs::u8path(segments.back());
   UniqueHandle handle(
     ::CreateFileW(leaf.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
   if (!handle.valid())
@@ -524,7 +572,7 @@ static auto openDiskRegularFile(const DiskLocation &location) -> OpenedDiskFile
   {
     throw std::runtime_error("is a reparse point or directory");
   }
-  if (!isPathStrictlyInside(location.root->rootFinalPath, finalPathOf(handle.get())))
+  if (!isSameFinalPath(finalPathOf(handle.get()), expectedLeafFinal))
   {
     throw std::runtime_error("escaped the skill root");
   }
@@ -713,6 +761,23 @@ static auto openDiskRegularFile(const DiskLocation &location) -> OpenedDiskFile
   if (::fstat(fileFd.get(), &info) != 0 || !S_ISREG(info.st_mode) || info.st_size < 0)
   {
     throw std::runtime_error("is not a regular file");
+  }
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg, hicpp-vararg)
+  const int fileFlags = ::fcntl(fileFd.get(), F_GETFL);
+  if (fileFlags < 0)
+  {
+    throw std::runtime_error("cannot query file status flags");
+  }
+  const auto nonBlockingBit = static_cast<unsigned>(O_NONBLOCK);
+  const auto unsignedFlags = static_cast<unsigned>(fileFlags);
+  if ((unsignedFlags & nonBlockingBit) != 0U)
+  {
+    const auto blockingFlags = static_cast<int>(unsignedFlags & ~nonBlockingBit);
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg, hicpp-vararg)
+    if (::fcntl(fileFd.get(), F_SETFL, blockingFlags) != 0)
+    {
+      throw std::runtime_error("cannot clear non-blocking flag");
+    }
   }
   return OpenedDiskFile {std::move(fileFd), static_cast<std::uint64_t>(info.st_size)};
 }
@@ -956,13 +1021,12 @@ static auto u8Name(const fs::path &path) -> std::string
   return {name.begin(), name.end()};
 }
 
-/// The entries of @p directory sorted by name.
-static auto sortedChildren(const fs::path &directory, const std::string &relative) -> std::vector<fs::directory_entry>
+/// The entries of @p pinned sorted by name, listed while @p pinned's ancestor handles stay open.
+static auto sortedChildren(const PinnedDirectory &pinned, const std::string &relative) -> std::vector<fs::directory_entry>
 {
-  static_cast<void>(verifyNonReparseDirectory(directory));
   std::error_code error;
   std::vector<fs::directory_entry> children;
-  fs::directory_iterator iterator(directory, error);
+  fs::directory_iterator iterator(pinned.path, error);
   const fs::directory_iterator end;
   while (!error && iterator != end)
   {
@@ -981,6 +1045,7 @@ static auto sortedChildren(const fs::path &directory, const std::string &relativ
 }
 
 static auto classifyWindowsChild(const fs::path &childPath,
+                                 const std::wstring &expectedFinalPath,
                                  const std::string &path,
                                  const std::shared_ptr<const DiskRoot> &diskRoot,
                                  DirectoryWalkBudget &budget,
@@ -1004,7 +1069,23 @@ static auto classifyWindowsChild(const fs::path &childPath,
   {
     return entry;
   }
-  if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0U)
+  const bool isDirectory = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0U;
+  if (!isDirectory && ::GetFileType(handle.get()) != FILE_TYPE_DISK)
+  {
+    return entry;
+  }
+  try
+  {
+    if (!isSameFinalPath(finalPathOf(handle.get()), expectedFinalPath))
+    {
+      return entry;
+    }
+  }
+  catch (const std::runtime_error &)
+  {
+    return entry;
+  }
+  if (isDirectory)
   {
     if (!budget.recordDirectory(problems))
     {
@@ -1014,54 +1095,64 @@ static auto classifyWindowsChild(const fs::path &childPath,
     entry.kind = TreeEntryKind::kDirectory;
     return entry;
   }
-  if (::GetFileType(handle.get()) == FILE_TYPE_DISK)
+  const std::uint64_t fileSize = (static_cast<std::uint64_t>(info.nFileSizeHigh) << kDwordBits) | static_cast<std::uint64_t>(info.nFileSizeLow);
+  if (!budget.recordFile(fileSize, problems))
   {
-    const std::uint64_t fileSize = (static_cast<std::uint64_t>(info.nFileSizeHigh) << kDwordBits) | static_cast<std::uint64_t>(info.nFileSizeLow);
-    if (!budget.recordFile(fileSize, problems))
-    {
-      capExceeded = true;
-      return entry;
-    }
-    entry.kind = TreeEntryKind::kFile;
+    capExceeded = true;
+    return entry;
   }
+  entry.kind = TreeEntryKind::kFile;
   return entry;
 }
+
 /// Every non-hidden entry below @p root, each directory's entries sorted by name.
 static auto walkDirectory(const fs::path &root, const SkillCatalogOptions &options, std::vector<std::string> &problems, bool &capExceeded) -> std::vector<TreeEntry>
 {
   const std::shared_ptr<const DiskRoot> diskRoot = openDiskRoot(root);
   DirectoryWalkBudget budget = DirectoryWalkBudget::forOptions(options);
 
+  struct PendingDirectory
+  {
+    std::vector<std::string> segments;
+    std::string relative;
+  };
+
   std::vector<TreeEntry> tree;
-  std::vector<std::pair<fs::path, std::string>> pending {{diskRoot->rootPath, std::string()}};
+  std::vector<PendingDirectory> pending {{{}, std::string()}};
   while (!pending.empty())
   {
-    const auto [directory, relative] = std::move(pending.back());
+    const PendingDirectory current = std::move(pending.back());
     pending.pop_back();
 
-    std::vector<std::pair<fs::path, std::string>> subdirectories;
-    for (const fs::directory_entry &child : sortedChildren(directory, relative))
+    const PinnedDirectory pinnedDir = pinDirectoryChain(*diskRoot, current.segments, current.segments.size());
+    std::vector<PendingDirectory> subdirectories;
+    for (const fs::directory_entry &child : sortedChildren(pinnedDir, current.relative))
     {
       const std::string name = u8Name(child.path());
       if (name.empty() || name.front() == '.')
       {
         continue;
       }
-      const std::string path = joinPath(relative, name);
+      const std::string path = joinPath(current.relative, name);
       if (!detail::isSafePathSegment(name))
       {
         problems.push_back(path + ": the name is not a safe UTF-8 path segment");
         continue;
       }
 
-      TreeEntry entry = classifyWindowsChild(child.path(), path, diskRoot, budget, problems, capExceeded);
+      const fs::path childSegment = fs::u8path(name);
+      const fs::path childPath = pinnedDir.path / childSegment;
+      const std::wstring expectedChildFinal = appendFinalPathSegment(pinnedDir.finalPath, childSegment.native());
+      TreeEntry entry = classifyWindowsChild(childPath, expectedChildFinal, path, diskRoot, budget, problems, capExceeded);
       if (capExceeded)
       {
         return tree;
       }
       if (entry.kind == TreeEntryKind::kDirectory)
       {
-        subdirectories.emplace_back(child.path(), entry.path);
+        std::vector<std::string> nextSegments = current.segments;
+        nextSegments.push_back(name);
+        subdirectories.push_back(PendingDirectory {std::move(nextSegments), entry.path});
       }
       tree.push_back(std::move(entry));
     }
