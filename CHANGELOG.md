@@ -261,8 +261,9 @@ protocol revisions and known limits are in [docs/extensions.md](docs/extensions.
   or router thread calls into the client after `stop()` returns. Calling `Client::stop()` from inbound
   request/notification handlers, `listen()` handlers, task-augmented async workers, or router timeout callbacks now
   throws `std::logic_error` without modifying client or transport state (move `stop()` to an application thread; calling
-  `Client::stop()` from a `sendRequestAsync` response callback remains allowed and completes shutdown while deferring
-  only the callback-pool join to the next external `stop()` or `~Client()`). Dropping the last
+  `Client::stop()` from a `sendRequestAsync` response callback remains allowed: it completes shutdown and defers only
+  the callback-pool join to the next external `stop()` or `~Client()`, or returns at once when another thread is
+  already stopping the client). Dropping the last
   `std::shared_ptr<Client>` on any client- or router-owned thread defers destruction to an on-demand reaper thread
   (shared by each `Client` deleter so static-storage clients tear down cleanly at exit); call
   `Client::waitForDeferredDeletions()` from an external thread to join deferred destructions deterministically before
@@ -327,8 +328,8 @@ protocol revisions and known limits are in [docs/extensions.md](docs/extensions.
   Events specification instead of failing with a JSON parse error (`sse::parseEvents()` keeps EOF flush for whole-body
   compatibility). `EventStreamParser` and `StreamableHttpClient` also discard data-less `event:` blocks per WHATWG SSE
   (retaining only `id`/`retry` metadata), clear `Last-Event-ID` on an empty `id:` field so no empty `Last-Event-ID`
-  header is sent, and enforce `maxMessageSizeBytes` across each single SSE line and across the combined `id` + `event` +
-  `data` size of each event.
+  header is sent, and apply `maxMessageSizeBytes` to the combined `id` + `event` + `data` size of each event, however
+  the event is framed or split across reads; a single line that grows past the limit is refused as well.
 - Cancelling a Streamable HTTP request (`closeRequestStream()`) or stopping `StreamableHttpClientTransport` /
   `HttpClientRuntime` now aborts in-flight exchanges immediately even before response headers arrive and interrupts SSE
   reconnect and listen-poll backoff waits at once (`RequestCancellation::waitFor()`). `closeRequestStream()` remembers a
