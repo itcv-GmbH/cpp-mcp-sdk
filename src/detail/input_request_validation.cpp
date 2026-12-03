@@ -860,6 +860,17 @@ auto validateModernCreateMessageResultSchema(const jsonrpc::JsonValue &result) -
   return std::nullopt;
 }
 
+auto validateModernCreateMessageRequestSchema(const jsonrpc::JsonValue &request) -> std::optional<std::string>
+{
+  const schema::ValidationResult validationResult = modernMcpSchemaValidator().validateInstance(request, "CreateMessageRequest");
+  if (!validationResult.valid)
+  {
+    return schema::formatDiagnostics(validationResult);
+  }
+
+  return std::nullopt;
+}
+
 auto isFileUri(std::string_view uri) noexcept -> bool
 {
   static constexpr std::string_view kFileUriPrefix = "file://";

@@ -1757,7 +1757,9 @@ struct ServerCardClient::Impl
       request.url = exchange.urlChain.back();
       request.headers = headers;
       request.timeout = timeLeft(deadline, policy.requestTimeout);
-      request.maxResponseBytes = options.maxDocumentBytes;
+      // A zero limit accepts no body. The fetcher takes zero for "its own
+      // default", so it is asked to stop after the first byte instead.
+      request.maxResponseBytes = std::max<std::size_t>(options.maxDocumentBytes, 1U);
       exchange.response = send(request, current->host, policy);
 
       if (exchange.response.body.size() > options.maxDocumentBytes)

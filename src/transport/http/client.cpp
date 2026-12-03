@@ -294,6 +294,14 @@ struct ParsedLegacySsePayload
   bool firstEventWasEndpoint = false;
 };
 
+/// `limits.maxMessageSizeBytes` as the parser understands it. To the parser
+/// zero means "no limit"; to the client it means that no event payload is
+/// accepted (sseEventExceedsLimit), so the parser still has to bound its lines.
+static auto sseParserLimit(std::size_t maxMessageSizeBytes) noexcept -> std::size_t
+{
+  return maxMessageSizeBytes == 0U ? 1U : maxMessageSizeBytes;
+}
+
 static auto sseEventExceedsLimit(const mcp::http::sse::Event &event, std::size_t maxMessageSizeBytes) noexcept -> bool
 {
   const std::size_t idBytes = event.id.has_value() ? event.id->size() : 0U;
@@ -330,7 +338,7 @@ static auto applyLastEventId(std::optional<std::string> &target, const std::opti
 
 static auto parseBoundedSseEvents(std::string_view payload, std::size_t maxMessageSizeBytes) -> std::vector<mcp::http::sse::Event>
 {
-  mcp::http::sse::EventStreamParser parser(maxMessageSizeBytes);
+  mcp::http::sse::EventStreamParser parser(sseParserLimit(maxMessageSizeBytes));
   parser.feed(payload);
   parser.finishAndFlush();
   return parser.takeEvents();
@@ -1586,7 +1594,7 @@ struct StreamableHttpClient::Impl
   auto readLiveResponseStream(
     SseStreamSource &live, const jsonrpc::RequestId &requestId, std::string_view initialBytes, SseState &streamState, StreamableHttpSendResult &result) const -> bool
   {
-    mcp::http::sse::EventStreamParser parser(options.limits.maxMessageSizeBytes);
+    mcp::http::sse::EventStreamParser parser(sseParserLimit(options.limits.maxMessageSizeBytes));
     const auto feedBytes = [this, &parser, &requestId, &streamState, &result](std::string_view chunk) -> bool
     {
       if (chunk.empty())

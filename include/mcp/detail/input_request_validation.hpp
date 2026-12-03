@@ -51,6 +51,11 @@ namespace mcp::detail
 /// pinned MCP schema. Returns `std::nullopt` when valid, or diagnostics.
 [[nodiscard]] MCP_SDK_EXPORT auto validateModernCreateMessageResultSchema(const jsonrpc::JsonValue &result) -> std::optional<std::string>;
 
+/// Validates a `sampling/createMessage` entry of `inputRequests` (`method`
+/// plus `params`) against the pinned modern (2026-07-28)
+/// `CreateMessageRequest`. Returns `std::nullopt` when valid, or diagnostics.
+[[nodiscard]] MCP_SDK_EXPORT auto validateModernCreateMessageRequestSchema(const jsonrpc::JsonValue &request) -> std::optional<std::string>;
+
 /// Returns `true` when `uri` starts with `file://`.
 [[nodiscard]] MCP_SDK_EXPORT auto isFileUri(std::string_view uri) noexcept -> bool;
 

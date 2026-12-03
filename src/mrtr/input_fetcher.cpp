@@ -145,7 +145,9 @@ static auto validateSingleInputRequest(
       {
         return false;
       }
-      if (!value.contains("params") || !value.at("params").is_object())
+      // The same shape check a top-level sampling/createMessage request gets
+      // when it is parsed off the wire.
+      if (::mcp::detail::validateModernCreateMessageRequestSchema(value).has_value())
       {
         return false;
       }

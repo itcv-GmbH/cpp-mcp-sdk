@@ -1035,6 +1035,10 @@ TEST_CASE("TSK-12: makeInputFetcher rejects invalid sampling request semantics w
     ]})",
     R"({"maxTokens":16,"messages":[{"role":"user","content":{"type":"text","text":"hi"}}],"tools":[{"name":"t","inputSchema":{"type":"object"}}]})",
     R"({"maxTokens":16,"messages":[{"role":"user","content":{"type":"text","text":"hi"}}],"toolChoice":{"mode":"auto"}})",
+    // Shape errors that the CreateMessageRequest schema catches.
+    R"({"messages":[{"role":"user","content":{"type":"text","text":"hi"}}]})",
+    R"({"maxTokens":"many","messages":[{"role":"user","content":{"type":"text","text":"hi"}}]})",
+    R"({"maxTokens":16,"messages":[{"role":"user","content":{"type":"text"}}]})",
   };
 
   for (const std::string_view paramsJson : badSamplingParams)

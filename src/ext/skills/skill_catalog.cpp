@@ -974,10 +974,12 @@ struct DirectoryWalkBudget
   {
     constexpr std::size_t kMinDirectoryCapBase = 64U;
     constexpr std::size_t kDirectoryCapMultiplier = 4U;
+    const std::size_t directoryCapBase = std::max<std::size_t>(options.maxDirectoryFiles, kMinDirectoryCapBase);
+    const std::size_t maxSize = std::numeric_limits<std::size_t>::max();
     return DirectoryWalkBudget {
       options.maxDirectoryFiles,
       options.maxDirectoryBytes,
-      std::max<std::size_t>(options.maxDirectoryFiles, kMinDirectoryCapBase) * kDirectoryCapMultiplier,
+      directoryCapBase > maxSize / kDirectoryCapMultiplier ? maxSize : directoryCapBase * kDirectoryCapMultiplier,
       0U,
       0U,
       0U,

@@ -2132,8 +2132,11 @@ auto TaskReceiver::handleTasksUpdateRequest(const jsonrpc::RequestContext &conte
   }
 
   // Subscribers hear about a change only: an update that applied no
-  // response leaves the task as it was.
-  if (updateResult.ignoredKeys.size() < accepted.size())
+  // response leaves the task as it was. An update that answered the last
+  // outstanding request is not reported either: it would show
+  // `input_required` with nothing to answer, and the status change that
+  // follows once the task continues is reported anyway.
+  if (updateResult.ignoredKeys.size() < accepted.size() && !updateResult.allOutstandingSatisfied)
   {
     TaskRecordResult observerResult;
     observerResult.task = updateResult.task;
