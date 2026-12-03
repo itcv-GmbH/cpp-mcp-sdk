@@ -178,14 +178,6 @@ TEST_CASE("parseAbsoluteUrl parses IPv6 literal with port", "[detail][url]")
   REQUIRE(result->hasExplicitPort);
 }
 
-TEST_CASE("parseAbsoluteUrl parses IPv6 literal with zone ID", "[detail][url]")
-{
-  const auto result = parseAbsoluteUrl("http://[fe80::1%25eth0]/path");
-  REQUIRE(result.has_value());
-  REQUIRE(result->host == "fe80::1%25eth0");
-  REQUIRE(result->ipv6Literal);
-}
-
 TEST_CASE("parseAbsoluteUrl parses various IPv6 formats", "[detail][url]")
 {
   // Full IPv6 address
@@ -429,6 +421,47 @@ TEST_CASE("parseAbsoluteUrl preserves query string edge cases", "[detail][url]")
   REQUIRE(result.has_value());
   REQUIRE(result->query.has_value());
   REQUIRE(*result->query == "a=1&b=2&c=3");
+}
+TEST_CASE("AU0-08: parseAbsoluteUrl stops path and query at # so fragment text after ? never becomes query", "[detail][url][AU0-N-310]")
+{
+  const auto fragmentWithQuery = parseAbsoluteUrl("https://example.com/a#frag?x=1");
+  REQUIRE(fragmentWithQuery.has_value());
+  CHECK(fragmentWithQuery->path == "/a");
+  CHECK_FALSE(fragmentWithQuery->query.has_value());
+  CHECK_FALSE(fragmentWithQuery->hasQuery);
+
+  const auto doubleFragment = parseAbsoluteUrl("https://example.com/a#frag?x=1#y=2");
+  REQUIRE(doubleFragment.has_value());
+  CHECK(doubleFragment->path == "/a");
+  CHECK_FALSE(doubleFragment->query.has_value());
+  CHECK_FALSE(doubleFragment->hasQuery);
+
+  const auto rootFragmentWithQuery = parseAbsoluteUrl("https://example.com/#?secret=1");
+  REQUIRE(rootFragmentWithQuery.has_value());
+  CHECK(rootFragmentWithQuery->path == "/");
+  CHECK_FALSE(rootFragmentWithQuery->query.has_value());
+  CHECK_FALSE(rootFragmentWithQuery->hasQuery);
+
+  const auto queryThenFragmentWithQuestion = parseAbsoluteUrl("https://example.com/a/b?k=v#frag?evil=1");
+  REQUIRE(queryThenFragmentWithQuestion.has_value());
+  CHECK(queryThenFragmentWithQuestion->path == "/a/b");
+  REQUIRE(queryThenFragmentWithQuestion->query.has_value());
+  CHECK(*queryThenFragmentWithQuestion->query == "k=v");
+  CHECK(queryThenFragmentWithQuestion->hasQuery);
+}
+
+TEST_CASE("AU0-08: parseAbsoluteUrl rejects IPv6 zone identifiers in URL literals", "[detail][url][AU0-N-311]")
+{
+  for (const std::string_view url : {
+         "http://[fe80::1%25eth0]/path",
+         "https://[fe80::1%eth0]/path",
+         "http://[::1%25lo0]:8080/path",
+         "https://[2606:4700::1%251]/path",
+       })
+  {
+    INFO(url);
+    CHECK_FALSE(parseAbsoluteUrl(url).has_value());
+  }
 }
 
 // NOLINTEND(readability-function-cognitive-complexity)

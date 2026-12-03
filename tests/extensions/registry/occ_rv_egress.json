@@ -1,0 +1,21 @@
+{
+  "package": "OCC",
+  "scenarios": [
+    {
+      "id": "OCC-N-310",
+      "polarity": "negative",
+      "rows": ["OCC-01"],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_credentials",
+      "case": "OCC-01: built-in token executor blocks DNS rebinding and private token_endpoint SSRF before connecting"
+    },
+    {
+      "id": "OCC-P-310",
+      "polarity": "positive",
+      "rows": ["OCC-01"],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_credentials",
+      "case": "OCC-01: client credentials reaches a private-network token endpoint when allowPrivateAndLocalAddresses is opted in"
+    }
+  ]
+}

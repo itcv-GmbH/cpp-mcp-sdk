@@ -46,6 +46,7 @@
 #include "mcp/lifecycle/session/implementation.hpp"
 #include "mcp/transport/http/header.hpp"
 #include "mcp/transport/http/header_value_codec.hpp"
+#include "mcp/transport/http/http_client_address_blocked_error.hpp"
 #include "mcp/transport/http/http_client_options.hpp"
 #include "mcp/transport/http/http_client_runtime.hpp"
 #include "mcp/transport/http/server_request.hpp"
@@ -337,13 +338,20 @@ auto timeLeft(const std::optional<Clock::time_point> &deadline, std::chrono::mil
   return left;
 }
 
-auto defaultHttpFetcher(const auth::DiscoveryHttpRequest &request) -> auth::DiscoveryHttpResponse
+auto defaultHttpFetcher(const auth::DiscoveryHttpRequest &request,
+                        std::string_view host,
+                        const auth::DiscoveryDnsResolver &dnsResolver,
+                        const auth::DiscoverySecurityPolicy &policy) -> auth::DiscoveryHttpResponse
 {
   transport::http::HttpClientOptions options;
   options.endpointUrl = request.url;
   options.tls.verifyPeer = true;
   options.requestTimeout = request.timeout;
   options.maxResponseBodyBytes = request.maxResponseBytes;
+  options.dnsResolver = dnsResolver;
+  const std::string requestHost(host);
+  options.addressFilter = [requestHost, allowPrivate = policy.allowPrivateAndLocalAddresses, allowLoopback = policy.allowLoopbackHttp](std::string_view address) -> bool
+  { return mcp::detail::isAllowedOutboundAddressText(address, requestHost, allowPrivate, allowLoopback); };
   const transport::http::HttpClientRuntime runtime(std::move(options));
 
   transport::http::ServerRequest runtimeRequest;
@@ -1271,8 +1279,7 @@ struct ServerCardClient::Impl
       return false;
     }
 
-    if (url.host == "localhost"
-        || (url.host.size() > std::string_view(".localhost").size() && url.host.substr(url.host.size() - std::string_view(".localhost").size()) == ".localhost"))
+    if (mcp::detail::isLocalhostHostName(url.host))
     {
       fail(ServerCardErrorCode::kSecurityPolicy, "host resolves to localhost");
     }
@@ -1318,15 +1325,19 @@ struct ServerCardClient::Impl
     }
   }
 
-  auto send(const auth::DiscoveryHttpRequest &request) const -> auth::DiscoveryHttpResponse
+  auto send(const auth::DiscoveryHttpRequest &request, std::string_view host, const auth::DiscoverySecurityPolicy &policy) const -> auth::DiscoveryHttpResponse
   {
     try
     {
-      return options.httpFetcher ? options.httpFetcher(request) : defaultHttpFetcher(request);
+      return options.httpFetcher ? options.httpFetcher(request) : defaultHttpFetcher(request, host, options.dnsResolver, policy);
     }
     catch (const ServerCardError &)
     {
       throw;
+    }
+    catch (const transport::http::HttpClientAddressBlockedError &error)
+    {
+      fail(ServerCardErrorCode::kSecurityPolicy, error.what());
     }
     catch (const std::exception &)
     {
@@ -1363,7 +1374,7 @@ struct ServerCardClient::Impl
       request.headers = headers;
       request.timeout = timeLeft(deadline, policy.requestTimeout);
       request.maxResponseBytes = options.maxDocumentBytes;
-      exchange.response = send(request);
+      exchange.response = send(request, current->host, policy);
 
       if (exchange.response.body.size() > options.maxDocumentBytes)
       {

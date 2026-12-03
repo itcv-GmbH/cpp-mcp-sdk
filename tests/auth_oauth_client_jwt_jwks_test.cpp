@@ -1294,6 +1294,45 @@ TEST_CASE("JWV refuses a JWKS endpoint whose certificate the SDK fetcher does no
   // The TLS handshake failed: no HTTP request reached the server.
   REQUIRE(server.requests->load() == 0);
 }
+TEST_CASE("JWV blocks DNS rebinding on the built-in JWKS fetcher before connecting", "[jwv][JWV-N-325][JWV-09]")
+{
+  boost::asio::io_context ioContext;
+  boost::asio::ip::tcp::acceptor acceptor(ioContext, boost::asio::ip::tcp::endpoint(boost::asio::ip::address_v4::loopback(), 0));
+  const std::uint16_t port = acceptor.local_endpoint().port();
+  const auto acceptedConnections = std::make_shared<std::atomic<int>>(0);
+  auto socket = std::make_shared<boost::asio::ip::tcp::socket>(ioContext);
+  acceptor.async_accept(*socket,
+                        [socket, acceptedConnections](const boost::system::error_code &error) -> void
+                        {
+                          if (!error)
+                          {
+                            acceptedConnections->fetch_add(1);
+                            boost::system::error_code closeError;
+                            socket->close(closeError);
+                          }
+                        });
+  std::thread acceptThread([&ioContext]() -> void { ioContext.run(); });
+
+  const auto resolverCalls = std::make_shared<std::atomic<int>>(0);
+  VerifierFixture fixture;
+  fixture.cacheOptions.jwksUri = "https://rebind.example:" + std::to_string(port) + "/jwks";
+  fixture.cacheOptions.httpFetcher = {};
+  fixture.cacheOptions.dnsResolver = [resolverCalls](std::string_view) -> std::vector<std::string>
+  {
+    const int call = resolverCalls->fetch_add(1);
+    return call == 0 ? std::vector<std::string> {"93.184.216.34"} : std::vector<std::string> {"127.0.0.1"};
+  };
+
+  requireRefused(fixture.verify(rsaToken()), VerificationFailure::kKeySetUnavailable);
+
+  boost::system::error_code ignored;
+  acceptor.close(ignored);
+  ioContext.stop();
+  acceptThread.join();
+
+  REQUIRE(resolverCalls->load() == 2);
+  REQUIRE(acceptedConnections->load() == 0);
+}
 
 #endif
 

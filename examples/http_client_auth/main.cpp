@@ -362,8 +362,8 @@ auto main() -> int
     tokenExecutionRequest.tokenRequest = tokenHttpRequest;
     tokenExecutionRequest.requestExecutor = executeTokenHttpRequest;
     tokenExecutionRequest.securityPolicy.requireHttps = false;
+    tokenExecutionRequest.securityPolicy.allowPrivateAndLocalAddresses = true;
     tokenExecutionRequest.securityPolicy.requireSameOriginRedirects = false;
-
     const mcp::auth::OAuthHttpResponse tokenResponse = mcp::auth::executeTokenRequestWithPolicy(tokenExecutionRequest);
 
     std::cout << "authorization code received: " << callbackCode.code << '\n';

@@ -108,6 +108,7 @@ auto makeTokenRequest(auth::OAuthClientAuthentication client) -> auth::OAuthToke
   request.grantType = std::string(auth::kGrantTypeClientCredentials);
   request.resource = std::string(kResource);
   request.client = std::move(client);
+  request.securityPolicy.dnsResolver = [](std::string_view) -> std::vector<std::string> { return {"93.184.216.34"}; };
   request.clock = []() -> std::chrono::system_clock::time_point { return kFixedNow; };
   return request;
 }

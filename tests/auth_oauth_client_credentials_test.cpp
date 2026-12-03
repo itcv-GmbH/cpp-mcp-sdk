@@ -1534,6 +1534,108 @@ TEST_CASE("OCC-05: non-HTTP endpoints such as stdio are refused before any netwo
           == auth::OAuthClientErrorCode::kInvalidInput);
   REQUIRE(peers->log.empty());
 }
+TEST_CASE("OCC-01: built-in token executor blocks DNS rebinding and private token_endpoint SSRF before connecting", "[auth][oauth][occ][OCC-N-310]")
+{
+  boost::asio::io_context ioContext;
+  boost::asio::ip::tcp::acceptor acceptor(ioContext, boost::asio::ip::tcp::endpoint(boost::asio::ip::address_v4::loopback(), 0));
+  const std::uint16_t port = acceptor.local_endpoint().port();
+  const auto acceptedConnections = std::make_shared<std::atomic<int>>(0);
+  std::function<void()> startAccept;
+  startAccept = [&]() -> void
+  {
+    auto socket = std::make_shared<boost::asio::ip::tcp::socket>(ioContext);
+    acceptor.async_accept(*socket,
+                          [socket, acceptedConnections, &startAccept](const boost::system::error_code &error) -> void
+                          {
+                            if (!error)
+                            {
+                              acceptedConnections->fetch_add(1);
+                              boost::system::error_code closeError;
+                              socket->close(closeError);
+                              startAccept();
+                            }
+                          });
+  };
+  startAccept();
+  std::thread acceptThread([&ioContext]() -> void { ioContext.run(); });
+
+  const auto stopListener = [&]() -> void
+  {
+    boost::system::error_code ignored;
+    acceptor.close(ignored);
+    ioContext.stop();
+    if (acceptThread.joinable())
+    {
+      acceptThread.join();
+    }
+  };
+
+  try
+  {
+    // Part 1: untrusted AS metadata points token_endpoint directly at loopback / metadata IP.
+    for (const std::string &ssrfEndpoint : std::vector<std::string> {
+           "https://127.0.0.1:" + std::to_string(port) + "/token",
+           "https://169.254.169.254/token",
+         })
+    {
+      const auto peers = makePeers();
+      peers->documents[std::string(kAsMetadataUrl)] =
+        R"({"issuer":"https://auth.example.com","token_endpoint":")" + ssrfEndpoint + R"(","token_endpoint_auth_methods_supported":["client_secret_basic"]})";
+      auth::OAuthResourceAuthorizationOptions options = makeOptions(peers, secretClient());
+      options.tokenHttpExecutor = {};
+      options.tokenRequestTimeout = std::chrono::milliseconds(500);
+      const auto transport = makeTransport(std::make_shared<auth::OAuthClientCredentialsProvider>(std::move(options)), mcpExecutor(peers));
+
+      const auto [code, message] = captureOAuthError([&transport]() -> void { static_cast<void>(transport->send(ping())); });
+      CHECK(code == auth::OAuthClientErrorCode::kSecurityPolicyViolation);
+    }
+
+    // Part 2: DNS rebinding on token_endpoint (pre-flight gets public IP, connect gets 127.0.0.1).
+    const auto tokenHostCalls = std::make_shared<std::atomic<int>>(0);
+    const auto peers = makePeers();
+    peers->documents[std::string(kAsMetadataUrl)] = R"({"issuer":"https://auth.example.com","token_endpoint":"https://rebind-token.example:)" + std::to_string(port)
+      + R"(/token","token_endpoint_auth_methods_supported":["client_secret_basic"]})";
+    auth::OAuthResourceAuthorizationOptions options = makeOptions(peers, secretClient());
+    options.tokenRequestTimeout = std::chrono::milliseconds(500);
+    options.tokenHttpExecutor = {};
+    options.discoveryDnsResolver = [tokenHostCalls](std::string_view host) -> std::vector<std::string>
+    {
+      if (host == "rebind-token.example")
+      {
+        const int call = tokenHostCalls->fetch_add(1);
+        return call == 0 ? std::vector<std::string> {"93.184.216.34"} : std::vector<std::string> {"127.0.0.1"};
+      }
+      return {"93.184.216.34"};
+    };
+    const auto transport = makeTransport(std::make_shared<auth::OAuthClientCredentialsProvider>(std::move(options)), mcpExecutor(peers));
+
+    const auto [rebindCode, rebindMessage] = captureOAuthError([&transport]() -> void { static_cast<void>(transport->send(ping())); });
+    CHECK(rebindCode == auth::OAuthClientErrorCode::kSecurityPolicyViolation);
+    CHECK(tokenHostCalls->load() == 2);
+  }
+  catch (...)
+  {
+    stopListener();
+    throw;
+  }
+
+  stopListener();
+  REQUIRE(acceptedConnections->load() == 0);
+}
+
+TEST_CASE("OCC-01: client credentials reaches a private-network token endpoint when allowPrivateAndLocalAddresses is opted in", "[auth][oauth][occ][OCC-P-310]")
+{
+  const auto peers = makePeers();
+  peers->documents[std::string(kAsMetadataUrl)] =
+    R"({"issuer":"https://auth.example.com","token_endpoint":"https://10.0.1.5/token","token_endpoint_auth_methods_supported":["client_secret_basic"]})";
+  auth::OAuthResourceAuthorizationOptions options = makeOptions(peers, secretClient());
+  options.tokenEndpointSecurityPolicy.allowPrivateAndLocalAddresses = true;
+  const auto transport = makeTransport(std::make_shared<auth::OAuthClientCredentialsProvider>(std::move(options)), mcpExecutor(peers));
+
+  REQUIRE(transport->send(ping()).statusCode == 200);
+  REQUIRE(peers->tokenRequests.size() == 1U);
+  REQUIRE(peers->tokenRequests.front().url == "https://10.0.1.5/token");
+}
 
 TEST_CASE("OCC-02: concurrent 401 challenges coalesce into one discovery and one token request while session queries do not block", "[auth][oauth][occ][OCC-P-350]")
 {

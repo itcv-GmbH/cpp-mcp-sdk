@@ -6,6 +6,8 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <vector>
 
 #include <mcp/auth/access_token_provider.hpp>
 #include <mcp/sdk/error_reporter.hpp>
@@ -17,6 +19,14 @@ namespace mcp::transport::http
 {
 
 inline constexpr std::chrono::milliseconds kDefaultHttpClientConnectTimeout {30000};
+
+/// Resolves a hostname to numeric IP literals (IPv4 or IPv6) for HttpClientRuntime::execute().
+/// When unset, the runtime uses the system resolver.
+using HttpClientDnsResolver = std::function<std::vector<std::string>(std::string_view host)>;
+
+/// Decides whether HttpClientRuntime::execute() may open a TCP connection to a resolved
+/// numeric IP address. Return true to permit the candidate endpoint, false to reject it.
+using HttpClientAddressFilter = std::function<bool(std::string_view address)>;
 
 struct HttpClientOptions
 {
@@ -60,6 +70,16 @@ struct HttpClientOptions
   /// Error reporter callback for background execution context failures.
   /// If not set, errors are silently suppressed.
   ErrorReporter errorReporter;
+
+  /// Optional host resolver override used by HttpClientRuntime::execute() instead of the
+  /// system resolver. Every returned string must be a numeric IP literal; the original
+  /// endpoint hostname is kept for the HTTP Host header and TLS SNI / hostname verification.
+  HttpClientDnsResolver dnsResolver;
+
+  /// Optional connect-time address policy checked against every resolved candidate IP
+  /// before opening a TCP socket. Candidates rejected by this filter are never connected to;
+  /// if every candidate is rejected, execute() throws HttpClientAddressBlockedError.
+  HttpClientAddressFilter addressFilter;
 };
 
 }  // namespace mcp::transport::http

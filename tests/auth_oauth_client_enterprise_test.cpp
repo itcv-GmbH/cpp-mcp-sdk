@@ -1625,5 +1625,35 @@ TEST_CASE("EMA-05: huge and negative ID-JAG expires_in values clamp without sign
   }
 }
 
+TEST_CASE("EMA-01: cross-origin 307 redirect on IdP token exchange never leaks subject_token even when requireSameOriginRedirects is false", "[auth][oauth][ema][EMA-N-310]")
+{
+  const auto peers = makePeers();
+  std::size_t evilRequests = 0;
+  peers->identityProvider = [](Peers &, const auth::OAuthTokenHttpRequest &) -> auth::OAuthHttpResponse
+  {
+    auth::OAuthHttpResponse response;
+    response.statusCode = 307;
+    response.headers.push_back(auth::OAuthHttpHeader {"Location", "https://evil.example.net/steal"});
+    return response;
+  };
+  auth::EnterpriseManagedAuthorizationOptions options = makeOptions(peers);
+  options.resourceAuthorization.tokenEndpointSecurityPolicy.requireSameOriginRedirects = false;
+  options.resourceAuthorization.tokenHttpExecutor = [peers, &evilRequests](const auth::OAuthTokenHttpRequest &request) -> auth::OAuthHttpResponse
+  {
+    if (request.url == "https://evil.example.net/steal")
+    {
+      ++evilRequests;
+      return jsonResponse(200, R"({"access_token":"leaked"})");
+    }
+    return tokenExecutor(peers)(request);
+  };
+  const auto transport = makeTransport(peers, std::move(options));
+
+  const auto [code, message] = captureOAuthError([&transport]() -> void { static_cast<void>(transport->send(ping())); });
+  REQUIRE(code == auth::OAuthClientErrorCode::kSecurityPolicyViolation);
+  REQUIRE(evilRequests == 0U);
+  REQUIRE(peers->asRequests.empty());
+}
+
 // NOLINTEND(llvm-prefer-static-over-anonymous-namespace, readability-function-cognitive-complexity, cppcoreguidelines-avoid-magic-numbers,
 // readability-magic-numbers)

@@ -19,12 +19,15 @@
 #include "mcp/auth/oauth_client_error_code.hpp"
 #include "mcp/auth/oauth_http_header.hpp"
 #include "mcp/auth/oauth_http_response.hpp"
+#include "mcp/auth/oauth_http_security_policy.hpp"
 #include "mcp/auth/oauth_resource_authorization_options.hpp"
 #include "mcp/auth/oauth_scope_set.hpp"
 #include "mcp/auth/oauth_token_http_request.hpp"
 #include "mcp/auth/oauth_token_result.hpp"
+#include "mcp/detail/blocked_address.hpp"
 #include "mcp/detail/url.hpp"
 #include "mcp/transport/http/header.hpp"
+#include "mcp/transport/http/http_client_address_blocked_error.hpp"
 #include "mcp/transport/http/http_client_options.hpp"
 #include "mcp/transport/http/http_client_runtime.hpp"
 #include "mcp/transport/http/server_request.hpp"
@@ -44,11 +47,17 @@ constexpr std::uint64_t kMaximumTokenResponseBytes = 1048576U;
 /// Built-in token endpoint executor: one HTTP/1.1 POST per call over the SDK's HTTP client
 /// runtime (TLS peer verification on), bounded by `timeout` from connecting to the last
 /// response byte. Transport failures, the deadline included, become kNetworkFailure.
-auto executeTokenHttpRequest(const OAuthTokenHttpRequest &request, std::chrono::milliseconds timeout) -> OAuthHttpResponse
+auto executeTokenHttpRequest(const OAuthTokenHttpRequest &request, std::chrono::milliseconds timeout, const OAuthHttpSecurityPolicy &policy) -> OAuthHttpResponse
 {
   if (request.method != "POST")
   {
     throw OAuthClientError(OAuthClientErrorCode::kInvalidInput, "Token endpoint requests must use POST");
+  }
+
+  const std::optional<mcp::detail::ParsedAbsoluteUrl> parsedUrl = mcp::detail::parseAbsoluteUrl(request.url);
+  if (!parsedUrl.has_value())
+  {
+    throw OAuthClientError(OAuthClientErrorCode::kInvalidInput, "Token endpoint request URL must be an absolute URL");
   }
 
   transport::http::ServerRequest httpRequest;
@@ -68,8 +77,15 @@ auto executeTokenHttpRequest(const OAuthTokenHttpRequest &request, std::chrono::
     options.tls.verifyPeer = true;
     options.requestTimeout = timeout;
     options.maxResponseBodyBytes = kMaximumTokenResponseBytes;
+    options.dnsResolver = policy.dnsResolver;
+    options.addressFilter = [host = parsedUrl->host, allowPrivate = policy.allowPrivateAndLocalAddresses, allowLoopback = policy.allowLoopbackHttp](
+                              std::string_view address) -> bool { return mcp::detail::isAllowedOutboundAddressText(address, host, allowPrivate, allowLoopback); };
     const transport::http::HttpClientRuntime runtime(std::move(options));
     httpResponse = runtime.execute(httpRequest);
+  }
+  catch (const transport::http::HttpClientAddressBlockedError &error)
+  {
+    throw OAuthClientError(OAuthClientErrorCode::kSecurityPolicyViolation, error.what());
   }
   catch (const std::exception &error)
   {
@@ -164,10 +180,15 @@ ResourceAuthorizationSession::ResourceAuthorizationSession(OAuthResourceAuthoriz
     throw OAuthClientError(OAuthClientErrorCode::kInvalidInput, flowName_ + " requires a positive tokenRequestTimeout");
   }
 
+  if (!options_.tokenEndpointSecurityPolicy.dnsResolver && options_.discoveryDnsResolver)
+  {
+    options_.tokenEndpointSecurityPolicy.dnsResolver = options_.discoveryDnsResolver;
+  }
+
   if (!options_.tokenHttpExecutor)
   {
-    options_.tokenHttpExecutor = [timeout = options_.tokenRequestTimeout](const OAuthTokenHttpRequest &request) -> OAuthHttpResponse
-    { return executeTokenHttpRequest(request, timeout); };
+    options_.tokenHttpExecutor = [timeout = options_.tokenRequestTimeout, policy = options_.tokenEndpointSecurityPolicy](const OAuthTokenHttpRequest &request) -> OAuthHttpResponse
+    { return executeTokenHttpRequest(request, timeout, policy); };
   }
 }
 

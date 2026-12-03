@@ -233,7 +233,7 @@ TEST_CASE("OAuth token request execution enforces redirect hardening", "[auth][o
       return response;
     };
     request.securityPolicy.requireSameOriginRedirects = true;
-
+    request.securityPolicy.dnsResolver = [](std::string_view) -> std::vector<std::string> { return {"93.184.216.34"}; };
     try
     {
       static_cast<void>(mcp::auth::executeTokenRequestWithPolicy(request));
@@ -269,6 +269,7 @@ TEST_CASE("OAuth token request execution enforces redirect hardening", "[auth][o
       response.body = R"({"access_token":"token"})";
       return response;
     };
+    request.securityPolicy.dnsResolver = [](std::string_view) -> std::vector<std::string> { return {"93.184.216.34"}; };
 
     try
     {
@@ -283,13 +284,14 @@ TEST_CASE("OAuth token request execution enforces redirect hardening", "[auth][o
     REQUIRE(redirectedEndpointCalls == 0);
   }
 
-  SECTION("allows redirects to different origins when explicitly configured")
+  SECTION("refuses cross-origin token redirects even when requireSameOriginRedirects is false")
   {
     std::size_t redirectedEndpointCalls = 0;
 
     mcp::auth::OAuthTokenRequestExecutionRequest request;
     request.tokenRequest.method = "POST";
     request.tokenRequest.url = "https://auth.example.com/token";
+    request.tokenRequest.body = "grant_type=client_credentials&client_secret=top-secret";
     request.requestExecutor = [&redirectedEndpointCalls](const mcp::auth::OAuthTokenHttpRequest &tokenRequest) -> mcp::auth::OAuthHttpResponse
     {
       mcp::auth::OAuthHttpResponse response;
@@ -306,10 +308,18 @@ TEST_CASE("OAuth token request execution enforces redirect hardening", "[auth][o
       return response;
     };
     request.securityPolicy.requireSameOriginRedirects = false;
+    request.securityPolicy.dnsResolver = [](std::string_view) -> std::vector<std::string> { return {"93.184.216.34"}; };
 
-    const mcp::auth::OAuthHttpResponse response = mcp::auth::executeTokenRequestWithPolicy(request);
-    REQUIRE(response.statusCode == 200);
-    REQUIRE(redirectedEndpointCalls == 1);
+    try
+    {
+      static_cast<void>(mcp::auth::executeTokenRequestWithPolicy(request));
+      FAIL("Expected cross-origin token redirect refusal");
+    }
+    catch (const mcp::auth::OAuthClientError &error)
+    {
+      REQUIRE(error.code() == mcp::auth::OAuthClientErrorCode::kSecurityPolicyViolation);
+    }
+    REQUIRE(redirectedEndpointCalls == 0);
   }
 }
 
@@ -826,5 +836,257 @@ TEST_CASE("Loopback receiver surfaces OAuth error callbacks and validates their 
     {
       REQUIRE(error.code() == mcp::auth::LoopbackReceiverErrorCode::kProtocolViolation);
     }
+  }
+}
+TEST_CASE("AU0-09: token endpoint refuses cross-origin 307 and 308 redirects even when requireSameOriginRedirects is false", "[auth][oauth][token_policy][AU0-N-314]")
+{
+  for (const std::uint16_t statusCode : {static_cast<std::uint16_t>(307), static_cast<std::uint16_t>(308)})
+  {
+    for (const std::string body : {
+           "grant_type=client_credentials&client_id=c&client_secret=super-secret",
+           "grant_type=client_credentials&client_assertion=jwt-assertion",
+           "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange&subject_token=id-token-secret",
+           "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion=id-jag-secret",
+         })
+    {
+      INFO("status=" << statusCode << " body=" << body);
+      std::size_t redirectedCalls = 0;
+
+      mcp::auth::OAuthTokenRequestExecutionRequest request;
+      request.tokenRequest.method = "POST";
+      request.tokenRequest.url = "https://93.184.216.34/token";
+      request.tokenRequest.body = body;
+      request.tokenRequest.headers.push_back({"Authorization", "Basic YzpzZWNyZXQ="});
+      request.securityPolicy.requireSameOriginRedirects = false;
+      request.requestExecutor = [&redirectedCalls, statusCode](const mcp::auth::OAuthTokenHttpRequest &tokenRequest) -> mcp::auth::OAuthHttpResponse
+      {
+        mcp::auth::OAuthHttpResponse response;
+        if (tokenRequest.url == "https://93.184.216.34/token")
+        {
+          response.statusCode = statusCode;
+          response.headers.push_back({"Location", "https://93.184.216.35/steal"});
+          return response;
+        }
+
+        ++redirectedCalls;
+        response.statusCode = 200;
+        response.body = R"({"access_token":"leaked"})";
+        return response;
+      };
+
+      try
+      {
+        static_cast<void>(mcp::auth::executeTokenRequestWithPolicy(request));
+        FAIL("Expected cross-origin token redirect refusal even with requireSameOriginRedirects=false");
+      }
+      catch (const mcp::auth::OAuthClientError &error)
+      {
+        CHECK(error.code() == mcp::auth::OAuthClientErrorCode::kSecurityPolicyViolation);
+      }
+
+      CHECK(redirectedCalls == 0);
+    }
+  }
+}
+
+TEST_CASE("AU0-09: token endpoint still follows same-origin 307 and 308 redirects", "[auth][oauth][token_policy][AU0-P-314]")
+{
+  for (const std::uint16_t statusCode : {static_cast<std::uint16_t>(307), static_cast<std::uint16_t>(308)})
+  {
+    std::vector<std::string> visited;
+    std::string secondBody;
+    mcp::auth::OAuthTokenRequestExecutionRequest request;
+    request.tokenRequest.method = "POST";
+    request.tokenRequest.url = "https://93.184.216.34/token";
+    request.tokenRequest.body = "grant_type=client_credentials";
+    request.requestExecutor = [&visited, &secondBody, statusCode](const mcp::auth::OAuthTokenHttpRequest &tokenRequest) -> mcp::auth::OAuthHttpResponse
+    {
+      visited.push_back(tokenRequest.url);
+      mcp::auth::OAuthHttpResponse response;
+      if (visited.size() == 1U)
+      {
+        response.statusCode = statusCode;
+        response.headers.push_back({"Location", "https://93.184.216.34/v2/token"});
+        return response;
+      }
+
+      secondBody = tokenRequest.body;
+      response.statusCode = 200;
+      response.body = R"({"access_token":"ok"})";
+      return response;
+    };
+
+    const mcp::auth::OAuthHttpResponse response = mcp::auth::executeTokenRequestWithPolicy(request);
+    CHECK(response.statusCode == 200);
+    CHECK(visited == std::vector<std::string> {"https://93.184.216.34/token", "https://93.184.216.34/v2/token"});
+    CHECK(secondBody == "grant_type=client_credentials");
+  }
+}
+
+TEST_CASE("AU0-08: token endpoint rejects private, loopback, link-local, trailing-dot localhost, and IPv6 transition targets by default", "[auth][oauth][token_policy][AU0-N-315]")
+{
+  for (const std::string url : {
+         "https://127.0.0.1:8443/token",
+         "https://[::1]:8443/token",
+         "https://169.254.169.254/token",
+         "https://10.0.0.5/token",
+         "https://localhost/token",
+         "https://localhost./token",
+         "https://sub.localhost./token",
+         "https://[64:ff9b::127.0.0.1]/token",
+         "https://[2002:7f00:0001::]/token",
+       })
+  {
+    INFO(url);
+    std::size_t executorCalls = 0;
+    mcp::auth::OAuthTokenRequestExecutionRequest request;
+    request.tokenRequest.method = "POST";
+    request.tokenRequest.url = url;
+    request.tokenRequest.body = "grant_type=client_credentials";
+    request.requestExecutor = [&executorCalls](const mcp::auth::OAuthTokenHttpRequest &) -> mcp::auth::OAuthHttpResponse
+    {
+      ++executorCalls;
+      return {200, {}, R"({"access_token":"ssrf"})"};
+    };
+
+    try
+    {
+      static_cast<void>(mcp::auth::executeTokenRequestWithPolicy(request));
+      FAIL("Expected token endpoint SSRF target to be rejected: " + url);
+    }
+    catch (const mcp::auth::OAuthClientError &error)
+    {
+      CHECK(error.code() == mcp::auth::OAuthClientErrorCode::kSecurityPolicyViolation);
+    }
+
+    CHECK(executorCalls == 0);
+  }
+
+  // DNS resolving a hostname to a private/link-local address is rejected before the executor runs.
+  {
+    std::size_t executorCalls = 0;
+    mcp::auth::OAuthTokenRequestExecutionRequest request;
+    request.tokenRequest.method = "POST";
+    request.tokenRequest.url = "https://rebind.example/token";
+    request.tokenRequest.body = "grant_type=client_credentials";
+    request.securityPolicy.dnsResolver = [](std::string_view) -> std::vector<std::string> { return {"169.254.169.254"}; };
+    request.requestExecutor = [&executorCalls](const mcp::auth::OAuthTokenHttpRequest &) -> mcp::auth::OAuthHttpResponse
+    {
+      ++executorCalls;
+      return {200, {}, R"({"access_token":"ssrf"})"};
+    };
+
+    try
+    {
+      static_cast<void>(mcp::auth::executeTokenRequestWithPolicy(request));
+      FAIL("Expected DNS-resolved private token endpoint to be rejected");
+    }
+    catch (const mcp::auth::OAuthClientError &error)
+    {
+      CHECK(error.code() == mcp::auth::OAuthClientErrorCode::kSecurityPolicyViolation);
+    }
+    CHECK(executorCalls == 0);
+  }
+
+  // Same-origin redirect hop whose DNS rebinds to loopback is rejected before hop 2 executes.
+  {
+    std::size_t executorCalls = 0;
+    std::size_t dnsCalls = 0;
+    mcp::auth::OAuthTokenRequestExecutionRequest request;
+    request.tokenRequest.method = "POST";
+    request.tokenRequest.url = "https://auth.example.com/token";
+    request.tokenRequest.body = "grant_type=client_credentials";
+    request.securityPolicy.dnsResolver = [&dnsCalls](std::string_view) -> std::vector<std::string>
+    { return (++dnsCalls == 1U) ? std::vector<std::string> {"93.184.216.34"} : std::vector<std::string> {"127.0.0.1"}; };
+    request.requestExecutor = [&executorCalls](const mcp::auth::OAuthTokenHttpRequest &) -> mcp::auth::OAuthHttpResponse
+    {
+      ++executorCalls;
+      mcp::auth::OAuthHttpResponse response;
+      response.statusCode = 307;
+      response.headers.push_back({"Location", "https://auth.example.com/token-hop2"});
+      return response;
+    };
+
+    try
+    {
+      static_cast<void>(mcp::auth::executeTokenRequestWithPolicy(request));
+      FAIL("Expected redirect hop rebinding to loopback to be rejected");
+    }
+    catch (const mcp::auth::OAuthClientError &error)
+    {
+      CHECK(error.code() == mcp::auth::OAuthClientErrorCode::kSecurityPolicyViolation);
+    }
+    CHECK(executorCalls == 1);
+  }
+}
+
+TEST_CASE("AU0-08: token endpoint allows private-network authorization servers with allowPrivateAndLocalAddresses and loopback with allowLoopbackHttp",
+          "[auth][oauth][token_policy][AU0-P-315]")
+{
+  // Private-network authorization server succeeds with explicit allowPrivateAndLocalAddresses.
+  for (const std::string url : {"https://10.0.1.5/token", "https://idp.corp.internal/token"})
+  {
+    std::size_t calls = 0;
+    mcp::auth::OAuthTokenRequestExecutionRequest request;
+    request.tokenRequest.method = "POST";
+    request.tokenRequest.url = url;
+    request.tokenRequest.body = "grant_type=client_credentials";
+    request.securityPolicy.allowPrivateAndLocalAddresses = true;
+    request.securityPolicy.dnsResolver = [](std::string_view) -> std::vector<std::string> { return {"10.0.1.5"}; };
+    request.requestExecutor = [&calls](const mcp::auth::OAuthTokenHttpRequest &) -> mcp::auth::OAuthHttpResponse
+    {
+      ++calls;
+      return {200, {}, R"({"access_token":"private-ok"})"};
+    };
+
+    const mcp::auth::OAuthHttpResponse response = mcp::auth::executeTokenRequestWithPolicy(request);
+    CHECK(response.statusCode == 200);
+    CHECK(calls == 1U);
+  }
+
+  // Loopback opt-in allows loopback hosts (plain HTTP or HTTPS) without admitting non-loopback private IPs.
+  for (const std::string url : {"http://127.0.0.1:8080/token", "https://[::1]:8443/token"})
+  {
+    std::size_t calls = 0;
+    mcp::auth::OAuthTokenRequestExecutionRequest request;
+    request.tokenRequest.method = "POST";
+    request.tokenRequest.url = url;
+    request.tokenRequest.body = "grant_type=client_credentials";
+    request.securityPolicy.allowLoopbackHttp = true;
+    request.requestExecutor = [&calls](const mcp::auth::OAuthTokenHttpRequest &) -> mcp::auth::OAuthHttpResponse
+    {
+      ++calls;
+      return {200, {}, R"({"access_token":"loopback-ok"})"};
+    };
+
+    const mcp::auth::OAuthHttpResponse response = mcp::auth::executeTokenRequestWithPolicy(request);
+    CHECK(response.statusCode == 200);
+    CHECK(calls == 1U);
+  }
+
+  for (const std::string url : {"https://169.254.169.254/token", "https://10.0.1.5/token"})
+  {
+    std::size_t calls = 0;
+    mcp::auth::OAuthTokenRequestExecutionRequest request;
+    request.tokenRequest.method = "POST";
+    request.tokenRequest.url = url;
+    request.tokenRequest.body = "grant_type=client_credentials";
+    request.securityPolicy.allowLoopbackHttp = true;
+    request.requestExecutor = [&calls](const mcp::auth::OAuthTokenHttpRequest &) -> mcp::auth::OAuthHttpResponse
+    {
+      ++calls;
+      return {200, {}, R"({"access_token":"should-not-run"})"};
+    };
+
+    try
+    {
+      static_cast<void>(mcp::auth::executeTokenRequestWithPolicy(request));
+      FAIL("Expected allowLoopbackHttp not to open non-loopback private IP: " + url);
+    }
+    catch (const mcp::auth::OAuthClientError &error)
+    {
+      CHECK(error.code() == mcp::auth::OAuthClientErrorCode::kSecurityPolicyViolation);
+    }
+    CHECK(calls == 0U);
   }
 }

@@ -412,7 +412,7 @@ TEST_CASE("The provider acquires through the token endpoint client and the trans
   tokenRequest.client.clientId = "client";
   tokenRequest.client.issuer = std::string(kIssuerA);
   tokenRequest.client.clientSecret = std::string("secret");
-
+  tokenRequest.securityPolicy.dnsResolver = [](std::string_view) -> std::vector<std::string> { return {"93.184.216.34"}; };
   const auto tokenRequests = std::make_shared<int>(0);
   const auth::OAuthHttpRequestExecutor tokenEndpoint = [tokenRequests](const auth::OAuthTokenHttpRequest &) -> auth::OAuthHttpResponse
   {

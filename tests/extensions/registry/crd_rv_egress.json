@@ -1,0 +1,53 @@
+{
+  "package": "CRD",
+  "scenarios": [
+    {
+      "id": "CRD-N-310",
+      "polarity": "negative",
+      "rows": ["CRD-07"],
+      "lane": "L1",
+      "test": "mcp_sdk_test_detail_blocked_address",
+      "case": "CRD-07: isBlockedAddress blocks IPv6 transition, special-purpose, site-local, scoped and 6to4-relay addresses"
+    },
+    {
+      "id": "CRD-P-310",
+      "polarity": "positive",
+      "rows": ["CRD-07"],
+      "lane": "L1",
+      "test": "mcp_sdk_test_detail_blocked_address",
+      "case": "CRD-07: isBlockedAddress allows public IPv6 and IPv4 neighbours outside the blocked prefixes"
+    },
+    {
+      "id": "CRD-N-311",
+      "polarity": "negative",
+      "rows": ["CRD-07"],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_client",
+      "case": "CRD-07: ServerCardClient blocks trailing-dot localhost names and IPv6 transition literals before DNS"
+    },
+    {
+      "id": "CRD-P-311",
+      "polarity": "positive",
+      "rows": ["CRD-07"],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_runtime",
+      "case": "CRD-07: HttpClientRuntime connects via dnsResolver filtered by addressFilter preserving Host and TLS SNI"
+    },
+    {
+      "id": "CRD-N-312",
+      "polarity": "negative",
+      "rows": ["CRD-07"],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_runtime",
+      "case": "CRD-07: HttpClientRuntime refuses connection before opening socket when addressFilter rejects all resolved addresses"
+    },
+    {
+      "id": "CRD-N-313",
+      "polarity": "negative",
+      "rows": ["CRD-07"],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_client",
+      "case": "CRD-07: ServerCardClient built-in fetcher blocks DNS rebinding to loopback before connecting"
+    }
+  ]
+}

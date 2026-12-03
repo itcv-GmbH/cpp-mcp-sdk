@@ -1143,6 +1143,7 @@ TEST_CASE("Coverage: token endpoint redirect policy and resource-key normalizati
     execution.tokenRequest.url = std::move(url);
     execution.tokenRequest.body = "grant_type=authorization_code";
     execution.tokenRequest.headers.push_back({"Authorization", "Bearer secret-token"});
+    execution.securityPolicy.dnsResolver = [](std::string_view) -> std::vector<std::string> { return {"93.184.216.34"}; };
     return execution;
   };
 
@@ -1302,6 +1303,7 @@ TEST_CASE("Coverage: token endpoint redirect policy and resource-key normalizati
     std::string redirectedUrl;
     std::size_t calls = 0;
     mcp::auth::OAuthTokenRequestExecutionRequest execution = makeTokenExecution("https://[::1]:9443/token");
+    execution.securityPolicy.allowLoopbackHttp = true;
     execution.requestExecutor = [&redirectedUrl, &calls](const mcp::auth::OAuthTokenHttpRequest &request) -> mcp::auth::OAuthHttpResponse
     {
       mcp::auth::OAuthHttpResponse response;

@@ -32,6 +32,7 @@
 #include "mcp/detail/url.hpp"
 #include "mcp/jsonrpc/types.hpp"
 #include "mcp/transport/http/header.hpp"
+#include "mcp/transport/http/http_client_address_blocked_error.hpp"
 #include "mcp/transport/http/http_client_options.hpp"
 #include "mcp/transport/http/http_client_runtime.hpp"
 #include "mcp/transport/http/server_request.hpp"
@@ -69,11 +70,6 @@ struct ParsedUrl
 auto startsWithIgnoreCase(std::string_view value, std::string_view prefix) -> bool
 {
   return value.size() >= prefix.size() && mcp::detail::equalsIgnoreCaseAscii(value.substr(0, prefix.size()), prefix);
-}
-
-auto endsWithIgnoreCase(std::string_view value, std::string_view suffix) -> bool
-{
-  return value.size() >= suffix.size() && mcp::detail::equalsIgnoreCaseAscii(value.substr(value.size() - suffix.size()), suffix);
 }
 
 auto isTokenCharacter(char character) -> bool
@@ -595,7 +591,7 @@ auto validateHostAddressability(const ParsedUrl &url, const DiscoveryDnsResolver
     return;
   }
 
-  if (url.host == "localhost" || endsWithIgnoreCase(url.host, ".localhost"))
+  if (mcp::detail::isLocalhostHostName(url.host))
   {
     throw AuthorizationDiscoveryError(AuthorizationDiscoveryErrorCode::kSecurityPolicyViolation, "Discovery host resolves to localhost");
   }
@@ -634,7 +630,8 @@ auto validateHostAddressability(const ParsedUrl &url, const DiscoveryDnsResolver
   }
 }
 
-auto defaultHttpFetcher(const DiscoveryHttpRequest &request) -> DiscoveryHttpResponse
+auto defaultHttpFetcher(const DiscoveryHttpRequest &request, std::string_view host, const DiscoveryDnsResolver &dnsResolver, const DiscoverySecurityPolicy &policy)
+  -> DiscoveryHttpResponse
 {
   if (!mcp::detail::equalsIgnoreCaseAscii(mcp::detail::trimAsciiWhitespace(request.method), "GET"))
   {
@@ -646,6 +643,10 @@ auto defaultHttpFetcher(const DiscoveryHttpRequest &request) -> DiscoveryHttpRes
   options.tls.verifyPeer = true;
   options.requestTimeout = request.timeout;
   options.maxResponseBodyBytes = request.maxResponseBytes;
+  options.dnsResolver = dnsResolver;
+  const std::string requestHost(host);
+  options.addressFilter = [requestHost, allowPrivate = policy.allowPrivateAndLocalAddresses, allowLoopback = policy.allowLoopbackHttp](std::string_view address) -> bool
+  { return mcp::detail::isAllowedOutboundAddressText(address, requestHost, allowPrivate, allowLoopback); };
 
   transport::http::ServerRequest runtimeRequest;
   runtimeRequest.method = ServerRequestMethod::kGet;
@@ -660,6 +661,10 @@ auto defaultHttpFetcher(const DiscoveryHttpRequest &request) -> DiscoveryHttpRes
   {
     const transport::http::HttpClientRuntime runtime(std::move(options));
     runtimeResponse = runtime.execute(runtimeRequest);
+  }
+  catch (const transport::http::HttpClientAddressBlockedError &error)
+  {
+    throw AuthorizationDiscoveryError(AuthorizationDiscoveryErrorCode::kSecurityPolicyViolation, std::string("Discovery request blocked: ") + error.what());
   }
   catch (const std::exception &error)
   {
@@ -698,6 +703,8 @@ auto executeDiscoveryGet(std::string initialUrl,
                          const DiscoverySecurityPolicy &policy,
                          std::size_t maxResponseBytes = 0) -> DiscoveryHttpResponse
 {
+  const DiscoveryDnsResolver preflightResolver =
+    resolver ? resolver : DiscoveryDnsResolver([](std::string_view host) -> std::vector<std::string> { return resolveHostWithSystemDns(host); });
   const std::optional<std::chrono::steady_clock::time_point> deadline = retrievalDeadline(policy.requestTimeout);
   std::size_t redirects = 0;
   ParsedUrl currentUrl = parseAbsoluteUrl(initialUrl, true);
@@ -709,7 +716,7 @@ auto executeDiscoveryGet(std::string initialUrl,
       throw AuthorizationDiscoveryError(AuthorizationDiscoveryErrorCode::kSecurityPolicyViolation, "Discovery URLs must use HTTPS");
     }
 
-    validateHostAddressability(currentUrl, resolver, policy);
+    validateHostAddressability(currentUrl, preflightResolver, policy);
 
     DiscoveryHttpRequest request;
     request.method = "GET";
@@ -725,7 +732,7 @@ auto executeDiscoveryGet(std::string initialUrl,
       }
     }
     request.maxResponseBytes = maxResponseBytes;
-    const DiscoveryHttpResponse response = fetcher(request);
+    const DiscoveryHttpResponse response = fetcher ? fetcher(request) : defaultHttpFetcher(request, currentUrl.host, resolver, policy);
 
     if (!isRedirectStatusCode(response.statusCode))
     {
@@ -919,26 +926,6 @@ auto parseOptionalStringArray(const jsonrpc::JsonValue &value, std::string_view 
   }
 
   return parseStringArray(value[std::string(fieldName)], fieldName);
-}
-
-auto resolveDnsResolver(const DiscoveryDnsResolver &resolver) -> DiscoveryDnsResolver
-{
-  if (resolver)
-  {
-    return resolver;
-  }
-
-  return [](std::string_view host) -> std::vector<std::string> { return resolveHostWithSystemDns(host); };
-}
-
-auto resolveHttpFetcher(const DiscoveryHttpFetcher &fetcher) -> DiscoveryHttpFetcher
-{
-  if (fetcher)
-  {
-    return fetcher;
-  }
-
-  return defaultHttpFetcher;
 }
 
 auto parseProtectedResourceMetadataDocument(std::string_view jsonDocument, bool allowLoopbackHttp) -> ProtectedResourceMetadata
@@ -1165,7 +1152,7 @@ auto fetchDiscoveryResource(const std::string &url,
                             const DiscoverySecurityPolicy &policy,
                             std::size_t maxResponseBytes) -> DiscoveryHttpResponse
 {
-  return executeDiscoveryGet(url, resolveHttpFetcher(fetcher), resolveDnsResolver(resolver), policy, maxResponseBytes);
+  return executeDiscoveryGet(url, fetcher, resolver, policy, maxResponseBytes);
 }
 
 auto discoverAuthorizationMetadata(const AuthorizationDiscoveryRequest &request) -> AuthorizationDiscoveryResult
@@ -1175,8 +1162,8 @@ auto discoverAuthorizationMetadata(const AuthorizationDiscoveryRequest &request)
     throw AuthorizationDiscoveryError(AuthorizationDiscoveryErrorCode::kInvalidInput, "Authorization discovery requires a non-empty MCP endpoint URL");
   }
 
-  const DiscoveryDnsResolver dnsResolver = resolveDnsResolver(request.dnsResolver);
-  const DiscoveryHttpFetcher httpFetcher = resolveHttpFetcher(request.httpFetcher);
+  const DiscoveryDnsResolver &dnsResolver = request.dnsResolver;
+  const DiscoveryHttpFetcher &httpFetcher = request.httpFetcher;
 
   const ParsedUrl endpointUrl = parseAbsoluteUrl(request.mcpEndpointUrl, true);
   DiscoverySecurityPolicy policy = request.securityPolicy;

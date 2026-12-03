@@ -15,7 +15,9 @@
 #include <boost/beast/core.hpp>
 #include <boost/beast/http.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <mcp/detail/blocked_address.hpp>
 #include <mcp/transport/all.hpp>
+#include <mcp/transport/http/http_client_address_blocked_error.hpp>
 
 // NOLINTBEGIN(llvm-prefer-static-over-anonymous-namespace, cppcoreguidelines-avoid-magic-numbers, readability-magic-numbers)
 
@@ -704,6 +706,126 @@ TEST_CASE("HttpServerRuntime TLS request handling", "[transport][http][runtime][
   REQUIRE(response.statusCode == 200);
   REQUIRE(response.body == "ok");
   server.stop();
+}
+#endif
+
+TEST_CASE("CRD-07: HttpClientRuntime refuses connection before opening socket when addressFilter rejects all resolved addresses", "[transport][http][runtime][CRD-N-312]")
+{
+  asio::io_context listenerIo;
+  tcp::acceptor acceptor(listenerIo, tcp::endpoint(asio::ip::address_v4::loopback(), 0));
+  const std::uint16_t port = acceptor.local_endpoint().port();
+  const auto acceptedConnections = std::make_shared<std::atomic<int>>(0);
+  auto socket = std::make_shared<tcp::socket>(listenerIo);
+  acceptor.async_accept(*socket,
+                        [socket, acceptedConnections](const boost::system::error_code &error) -> void
+                        {
+                          if (!error)
+                          {
+                            acceptedConnections->fetch_add(1);
+                            boost::system::error_code closeError;
+                            socket->close(closeError);
+                          }
+                        });
+  std::thread acceptThread([&listenerIo]() -> void { listenerIo.run(); });
+
+  const auto resolverCalls = std::make_shared<std::atomic<int>>(0);
+  mcp_transport::http::HttpClientOptions clientOptions;
+  clientOptions.endpointUrl = "http://rebind.example:" + std::to_string(port) + "/mcp";
+  clientOptions.dnsResolver = [resolverCalls](std::string_view) -> std::vector<std::string>
+  {
+    resolverCalls->fetch_add(1);
+    return {"127.0.0.1"};
+  };
+  clientOptions.addressFilter = [](std::string_view address) -> bool { return mcp::detail::isAllowedOutboundAddressText(address, "rebind.example", false, false); };
+  const mcp_transport::http::HttpClientRuntime client(std::move(clientOptions));
+
+  mcp_http::ServerRequest request;
+  request.method = mcp_http::ServerRequestMethod::kGet;
+  request.path = "/mcp";
+
+  bool blockedThrown = false;
+  try
+  {
+    static_cast<void>(client.execute(request));
+  }
+  catch (const mcp_http::HttpClientAddressBlockedError &error)
+  {
+    blockedThrown = (error.blockedAddress() == "127.0.0.1");
+  }
+
+  boost::system::error_code ignored;
+  acceptor.close(ignored);
+  listenerIo.stop();
+  acceptThread.join();
+
+  REQUIRE(blockedThrown);
+  REQUIRE(resolverCalls->load() == 1);
+  REQUIRE(acceptedConnections->load() == 0);
+}
+
+#if MCP_SDK_ENABLE_TLS
+TEST_CASE("CRD-07: HttpClientRuntime connects via dnsResolver filtered by addressFilter preserving Host and TLS SNI", "[transport][http][runtime][tls][CRD-P-311]")
+{
+  constexpr const char *kTlsDir = MCP_TEST_TLS_FIXTURE_DIR;
+
+  mcp_http::HttpServerOptions serverOptions = makeServerOptions();
+  mcp_http::ServerTlsConfiguration tlsConfig;
+  tlsConfig.certificateChainFile = std::string(kTlsDir) + "/tls-localhost-cert.pem";
+  tlsConfig.privateKeyFile = std::string(kTlsDir) + "/tls-localhost-key.pem";
+  serverOptions.tls = std::move(tlsConfig);
+
+  const auto observedHost = std::make_shared<std::string>();
+  const auto hostMutex = std::make_shared<std::mutex>();
+  mcp_transport::http::HttpServerRuntime server(serverOptions);
+  server.setRequestHandler(
+    [observedHost, hostMutex](const mcp_http::ServerRequest &request) -> mcp_http::ServerResponse
+    {
+      {
+        const std::scoped_lock lock(*hostMutex);
+        if (const auto host = mcp_http::getHeader(request.headers, "Host"); host.has_value())
+        {
+          *observedHost = *host;
+        }
+      }
+      mcp_http::ServerResponse response;
+      response.statusCode = 200;
+      response.body = "filtered-ok";
+      return response;
+    });
+  server.start();
+
+  const auto resolverCalls = std::make_shared<std::atomic<int>>(0);
+  const auto filterSeen = std::make_shared<std::vector<std::string>>();
+  mcp_transport::http::HttpClientOptions clientOptions;
+  clientOptions.endpointUrl = "https://localhost:" + std::to_string(server.localPort()) + "/mcp";
+  clientOptions.tls.caCertificateFile = std::string(kTlsDir) + "/tls-ca-cert.pem";
+  clientOptions.tls.verifyPeer = true;
+  clientOptions.dnsResolver = [resolverCalls](std::string_view) -> std::vector<std::string>
+  {
+    resolverCalls->fetch_add(1);
+    return {"10.0.0.1", "127.0.0.1"};
+  };
+  clientOptions.addressFilter = [filterSeen](std::string_view address) -> bool
+  {
+    filterSeen->emplace_back(address);
+    return address == "127.0.0.1";
+  };
+  const mcp_transport::http::HttpClientRuntime client(std::move(clientOptions));
+
+  mcp_http::ServerRequest req;
+  req.method = mcp_http::ServerRequestMethod::kPost;
+  req.path = "/mcp";
+  req.body = "{}";
+  const mcp_http::ServerResponse response = client.execute(req);
+
+  server.stop();
+
+  REQUIRE(response.statusCode == 200);
+  REQUIRE(response.body == "filtered-ok");
+  REQUIRE(resolverCalls->load() == 1);
+  REQUIRE(*filterSeen == std::vector<std::string> {"10.0.0.1", "127.0.0.1"});
+  const std::scoped_lock lock(*hostMutex);
+  REQUIRE(*observedHost == "localhost:" + std::to_string(server.localPort()));
 }
 #endif
 

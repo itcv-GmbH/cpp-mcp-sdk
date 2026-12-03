@@ -1940,3 +1940,108 @@ TEST_CASE("CRD-07: discoverDomain refuses ports, schemes, userinfo, paths, queri
     CHECK(web->requests.empty());
   }
 }
+
+namespace
+{
+
+struct RebindListener
+{
+  RebindListener()
+    : acceptor(ioContext, boost::asio::ip::tcp::endpoint(boost::asio::ip::address_v4::loopback(), 0))
+    , acceptedConnections(std::make_shared<std::atomic<int>>(0))
+  {
+    startAccept();
+    worker = std::thread([this]() -> void { ioContext.run(); });
+  }
+
+  ~RebindListener()
+  {
+    boost::system::error_code ignored;
+    acceptor.close(ignored);
+    ioContext.stop();
+    if (worker.joinable())
+    {
+      worker.join();
+    }
+  }
+
+  RebindListener(const RebindListener &) = delete;
+  RebindListener(RebindListener &&) = delete;
+  auto operator=(const RebindListener &) -> RebindListener & = delete;
+  auto operator=(RebindListener &&) -> RebindListener & = delete;
+
+  [[nodiscard]] auto port() const -> std::uint16_t { return acceptor.local_endpoint().port(); }
+
+  auto startAccept() -> void
+  {
+    auto socket = std::make_shared<boost::asio::ip::tcp::socket>(ioContext);
+    acceptor.async_accept(*socket,
+                          [this, socket, counter = acceptedConnections](const boost::system::error_code &error) -> void
+                          {
+                            if (!error)
+                            {
+                              counter->fetch_add(1);
+                              boost::system::error_code closeError;
+                              socket->close(closeError);
+                              startAccept();
+                            }
+                          });
+  }
+
+  boost::asio::io_context ioContext;
+  boost::asio::ip::tcp::acceptor acceptor;
+  std::shared_ptr<std::atomic<int>> acceptedConnections;
+  std::thread worker;
+};
+
+}  // namespace
+
+TEST_CASE("CRD-07: ServerCardClient blocks trailing-dot localhost names and IPv6 transition literals before DNS", "[ext][ext_server_card][CRD-N-311]")
+{
+  for (const std::string url : {
+         "https://localhost./mcp/server-card",
+         "https://sub.localhost./mcp/server-card",
+         "https://[64:ff9b::127.0.0.1]/mcp/server-card",
+         "https://[2002:7f00:0001::]/mcp/server-card",
+         "https://[fe80::1%25eth0]/mcp/server-card",
+       })
+  {
+    INFO(url);
+    const auto web = std::make_shared<FakeWeb>();
+    int dnsCalls = 0;
+    card::ServerCardClientOptions clientOptions = options(web);
+    clientOptions.dnsResolver = [&dnsCalls](std::string_view) -> std::vector<std::string>
+    {
+      ++dnsCalls;
+      return {"93.184.216.34"};
+    };
+    card::ServerCardClient client(std::move(clientOptions));
+
+    const std::optional<card::ServerCardError> error = errorOf([&client, &url]() -> void { (void)client.fetch(url); });
+    REQUIRE(error.has_value());
+    const bool expectedCode = error->code() == card::ServerCardErrorCode::kSecurityPolicy || error->code() == card::ServerCardErrorCode::kInvalidArgument;
+    CHECK(expectedCode);
+    CHECK(dnsCalls == 0);
+    CHECK(web->requests.empty());
+  }
+}
+
+TEST_CASE("CRD-07: ServerCardClient built-in fetcher blocks DNS rebinding to loopback before connecting", "[ext][ext_server_card][CRD-N-313]")
+{
+  const RebindListener listener;
+  const auto resolverCalls = std::make_shared<std::atomic<int>>(0);
+  card::ServerCardClientOptions clientOptions;
+  clientOptions.dnsResolver = [resolverCalls](std::string_view) -> std::vector<std::string>
+  {
+    const int call = resolverCalls->fetch_add(1);
+    return call == 0 ? std::vector<std::string> {"93.184.216.34"} : std::vector<std::string> {"127.0.0.1"};
+  };
+  card::ServerCardClient client(std::move(clientOptions));
+
+  const std::string url = "https://rebind.example:" + std::to_string(listener.port()) + "/mcp/server-card";
+  const std::optional<card::ServerCardError> error = errorOf([&client, &url]() -> void { (void)client.fetch(url); });
+  REQUIRE(error.has_value());
+  REQUIRE(error->code() == card::ServerCardErrorCode::kSecurityPolicy);
+  REQUIRE(resolverCalls->load() == 2);
+  REQUIRE(listener.acceptedConnections->load() == 0);
+}

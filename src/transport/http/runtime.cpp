@@ -35,6 +35,7 @@
 #include "mcp/detail/url.hpp"
 #include "mcp/sdk/error_reporter.hpp"
 #include "mcp/transport/http/header_utils.hpp"
+#include "mcp/transport/http/http_client_address_blocked_error.hpp"
 #include "mcp/transport/http/http_client_runtime.hpp"
 #include "mcp/transport/http/http_server_runtime.hpp"
 #include "mcp/transport/http/sse_stream_channel.hpp"
@@ -1987,12 +1988,86 @@ struct HttpClientRuntime::Impl
     }
   }
 
+  [[nodiscard]] auto resolveEndpoints(asio::io_context &ioContext) const -> std::vector<tcp::endpoint>
+  {
+    const auto parsedPort = std::stoul(endpoint_.port);
+    const auto portNumber = static_cast<std::uint16_t>(parsedPort);
+
+    std::vector<tcp::endpoint> candidates;
+    boost::system::error_code literalError;
+    const asio::ip::address literalAddress = asio::ip::make_address(endpoint_.host, literalError);
+    if (!literalError)
+    {
+      candidates.emplace_back(literalAddress, portNumber);
+    }
+    else if (options_.dnsResolver)
+    {
+      const std::vector<std::string> resolved = options_.dnsResolver(endpoint_.host);
+      if (resolved.empty())
+      {
+        throw std::runtime_error("DNS resolution returned no addresses for host '" + endpoint_.host + "'.");
+      }
+
+      candidates.reserve(resolved.size());
+      for (const std::string &addressText : resolved)
+      {
+        boost::system::error_code parseError;
+        const asio::ip::address parsedAddress = asio::ip::make_address(addressText, parseError);
+        if (parseError)
+        {
+          throw std::runtime_error("DNS resolver returned an invalid IP address for host '" + endpoint_.host + "'.");
+        }
+        candidates.emplace_back(parsedAddress, portNumber);
+      }
+    }
+    else
+    {
+      tcp::resolver resolver {ioContext};
+      const auto results = resolver.resolve(endpoint_.host, endpoint_.port);
+      for (const auto &entry : results)
+      {
+        candidates.push_back(entry.endpoint());
+      }
+      if (candidates.empty())
+      {
+        throw std::runtime_error("DNS resolution returned no addresses for host '" + endpoint_.host + "'.");
+      }
+    }
+
+    if (!options_.addressFilter)
+    {
+      return candidates;
+    }
+
+    std::vector<tcp::endpoint> accepted;
+    accepted.reserve(candidates.size());
+    std::string firstRejected;
+    for (const tcp::endpoint &candidate : candidates)
+    {
+      const std::string addressText = candidate.address().to_string();
+      if (options_.addressFilter(addressText))
+      {
+        accepted.push_back(candidate);
+      }
+      else if (firstRejected.empty())
+      {
+        firstRejected = addressText;
+      }
+    }
+
+    if (accepted.empty())
+    {
+      throw HttpClientAddressBlockedError(firstRejected, "Connection refused by address policy for host '" + endpoint_.host + "': resolved address is blocked.");
+    }
+
+    return accepted;
+  }
+
   [[nodiscard]] auto executePlain(const http::ServerRequest &request, const Deadlines &deadlines) const -> http::ServerResponse
   {
     auto connection = std::make_unique<ClientConnection<tcp::socket>>();
     limitResponseBody(*connection);
-    tcp::resolver resolver {connection->ioContext};
-    const auto endpoints = resolver.resolve(endpoint_.host, endpoint_.port);
+    const std::vector<tcp::endpoint> endpoints = resolveEndpoints(connection->ioContext);
 
     tcp::socket &socket = connection->stream.emplace(connection->ioContext);
     connection->deadline = deadlines.connect;
@@ -2007,8 +2082,7 @@ struct HttpClientRuntime::Impl
   {
     auto connection = std::make_unique<ClientConnection<ssl::stream<tcp::socket>>>();
     limitResponseBody(*connection);
-    tcp::resolver resolver {connection->ioContext};
-    const auto endpoints = resolver.resolve(endpoint_.host, endpoint_.port);
+    const std::vector<tcp::endpoint> endpoints = resolveEndpoints(connection->ioContext);
 
     connection->tlsContext = std::make_unique<ssl::context>(ssl::context::tls_client);
     configureClientTlsContext(*connection->tlsContext, options_.tls);

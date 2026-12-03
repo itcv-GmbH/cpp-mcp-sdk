@@ -1,0 +1,69 @@
+{
+  "package": "AU0",
+  "scenarios": [
+    {
+      "id": "AU0-N-310",
+      "polarity": "negative",
+      "rows": ["AU0-08"],
+      "lane": "L1",
+      "test": "mcp_sdk_test_detail_url",
+      "case": "AU0-08: parseAbsoluteUrl stops path and query at # so fragment text after ? never becomes query"
+    },
+    {
+      "id": "AU0-N-311",
+      "polarity": "negative",
+      "rows": ["AU0-08"],
+      "lane": "L1",
+      "test": "mcp_sdk_test_detail_url",
+      "case": "AU0-08: parseAbsoluteUrl rejects IPv6 zone identifiers in URL literals"
+    },
+    {
+      "id": "AU0-N-312",
+      "polarity": "negative",
+      "rows": ["AU0-08"],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_protected_resource_metadata",
+      "case": "AU0-08: discovery blocks trailing-dot localhost names and IPv6 transition literals before DNS"
+    },
+    {
+      "id": "AU0-N-313",
+      "polarity": "negative",
+      "rows": ["AU0-08"],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_protected_resource_metadata",
+      "case": "AU0-08: discovery built-in fetcher blocks DNS rebinding to loopback before connecting"
+    },
+    {
+      "id": "AU0-N-314",
+      "polarity": "negative",
+      "rows": ["AU0-09"],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client",
+      "case": "AU0-09: token endpoint refuses cross-origin 307 and 308 redirects even when requireSameOriginRedirects is false"
+    },
+    {
+      "id": "AU0-P-314",
+      "polarity": "positive",
+      "rows": ["AU0-09"],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client",
+      "case": "AU0-09: token endpoint still follows same-origin 307 and 308 redirects"
+    },
+    {
+      "id": "AU0-N-315",
+      "polarity": "negative",
+      "rows": ["AU0-08"],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client",
+      "case": "AU0-08: token endpoint rejects private, loopback, link-local, trailing-dot localhost, and IPv6 transition targets by default"
+    },
+    {
+      "id": "AU0-P-315",
+      "polarity": "positive",
+      "rows": ["AU0-08"],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client",
+      "case": "AU0-08: token endpoint allows private-network authorization servers with allowPrivateAndLocalAddresses and loopback with allowLoopbackHttp"
+    }
+  ]
+}

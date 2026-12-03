@@ -607,6 +607,7 @@ TEST_CASE("Authorization flow enforces SSRF and redirect hardening", "[conforman
     mcp::auth::OAuthTokenRequestExecutionRequest request;
     request.tokenRequest.method = "POST";
     request.tokenRequest.url = "https://auth.example.com/token";
+    request.securityPolicy.dnsResolver = [](std::string_view) -> std::vector<std::string> { return {"93.184.216.34"}; };
     request.requestExecutor = [&redirectedEndpointCalls](const mcp::auth::OAuthTokenHttpRequest &tokenRequest) -> mcp::auth::OAuthHttpResponse
     {
       mcp::auth::OAuthHttpResponse response;
