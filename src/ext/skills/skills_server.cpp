@@ -225,9 +225,14 @@ static auto handleList(const SkillCatalog &catalog, const HandlerScope &scope, c
   skills.erase(std::remove_if(skills.begin(),
                               skills.end(),
                               [&options](const Skill &skill) -> bool
-                              { return std::find(options.unlistedSkills.begin(), options.unlistedSkills.end(), skill.uri) != options.unlistedSkills.end(); }),
+                              {
+                                const std::string canonicalSkill = detail::canonicalizeUri(skill.uri).value_or(skill.uri);
+                                return std::any_of(options.unlistedSkills.begin(),
+                                                   options.unlistedSkills.end(),
+                                                   [&canonicalSkill](const std::string &unlisted) -> bool
+                                                   { return detail::canonicalizeUri(unlisted).value_or(unlisted) == canonicalSkill; });
+                              }),
                skills.end());
-
   jsonrpc::JsonValue result = jsonrpc::JsonValue::object();
   result["skills"] = jsonrpc::JsonValue::array();
   applyCacheFields(result, context, options.cacheControl);

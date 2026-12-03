@@ -30,6 +30,19 @@ struct SkillCatalogOptions
   std::uint64_t warnTotalBytes = kMaxSkillBytes;
 
   /**
+   * @brief Hard caps on one SkillCatalog::addDirectory() walk.
+   *
+   * Unlike `warnFileCount` and `warnTotalBytes` (per-skill advisory
+   * warnings), exceeding `maxDirectoryFiles` (regular files visited) or
+   * `maxDirectoryBytes` (cumulative bytes across visited regular files)
+   * stops the walk immediately and fails addDirectory() with
+   * std::invalid_argument without registering any skill. Zero allows zero
+   * files/bytes (it does not mean unlimited).
+   */
+  std::size_t maxDirectoryFiles = kDefaultMaxDirectoryFiles;
+  std::uint64_t maxDirectoryBytes = kDefaultMaxDirectoryBytes;
+
+  /**
    * @brief The `limits.maxMessageSizeBytes` of the transports that serve
    * this catalog (and of the hosts reading it).
    *

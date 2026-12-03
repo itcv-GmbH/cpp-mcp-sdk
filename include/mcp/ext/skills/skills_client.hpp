@@ -13,8 +13,8 @@
 #include <mcp/ext/skills/skill_get_result.hpp>
 #include <mcp/ext/skills/skill_key.hpp>
 #include <mcp/ext/skills/skill_list_page.hpp>
+#include <mcp/ext/skills/skills_client_options.hpp>
 #include <mcp/lifecycle/session/request_options.hpp>
-
 namespace mcp::ext::skills
 {
 
@@ -48,11 +48,16 @@ public:
   /// @p serverLabel is the host's own label for the server (never the
   /// server's self-reported name). @throws std::invalid_argument when
   /// @p client is null or @p serverLabel is empty.
-  SkillsClient(std::shared_ptr<client::Client> client, std::string serverLabel);
+  SkillsClient(std::shared_ptr<client::Client> client, std::string serverLabel, SkillsClientOptions options = {});
+  ~SkillsClient();
+  SkillsClient(const SkillsClient &other);
+  auto operator=(const SkillsClient &other) -> SkillsClient &;
+  SkillsClient(SkillsClient &&other) noexcept;
+  auto operator=(SkillsClient &&other) noexcept -> SkillsClient &;
 
   [[nodiscard]] auto serverLabel() const noexcept -> const std::string &;
+  [[nodiscard]] auto options() const noexcept -> const SkillsClientOptions &;
 
-  /// The server advertised the extension (false before negotiation).
   [[nodiscard]] auto supported() const -> bool;
 
   /// The server advertised `directoryRead: true`.
@@ -90,25 +95,33 @@ public:
    * or an absolute URI; a fragment is ignored. The file must be listed in
    * the held entry (checked before any request, whatever percent-encoding
    * either side uses) and is requested by the entry's URI. For a "dynamic"
-   * skill any file inside the skill directory may be read; size and digest
-   * cannot be checked (`verified` is false) but SKILL.md frontmatter is.
-   * @throws SkillVerificationError (kUnlisted before any request; kSize,
-   * kDigest, kFrontmatter, kInvalidContent after it), SkillsUnsupportedError,
+   * skill any safe file path inside the skill directory may be read, bounded
+   * by SkillsClientOptions::maxDynamicSkillFiles and maxDynamicSkillBytes;
+   * size and digest cannot be checked (`verified` is false) but SKILL.md
+   * frontmatter is.
+   * @throws SkillVerificationError (kUnlisted before any request; kSize for
+   * manifest size mismatch or dynamic skill cap hit; kDigest, kFrontmatter,
+   * kInvalidContent after read), SkillsUnsupportedError,
    * std::invalid_argument when @p skill was obtained from another server or
    * is not a valid entry.
    */
   [[nodiscard]] auto readSkillFile(const RemoteSkill &skill, std::string_view reference = "SKILL.md", const lifecycle::session::RequestOptions &options = {}) const
     -> SkillFileContent;
 
-  /// The direct children of directory @p uri, every page walked.
+  /// The direct children of directory @p uri, every page walked. Refuses
+  /// entries with unsafe URIs/names or outside @p uri.
   /// @throws SkillsUnsupportedError when `directoryRead` is not advertised.
   [[nodiscard]] auto readDirectory(const std::string &uri, const lifecycle::session::RequestOptions &options = {}) const -> SkillDirectoryListing;
 
 private:
+  struct DynamicBudgetState;
+
   auto requireSupported(std::string_view method) const -> void;
 
   std::shared_ptr<client::Client> client_;
   std::string serverLabel_;
+  SkillsClientOptions options_;
+  std::shared_ptr<DynamicBudgetState> dynamicState_;
 };
 
 }  // namespace mcp::ext::skills

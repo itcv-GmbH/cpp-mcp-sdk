@@ -147,6 +147,11 @@ static auto checkManifest(const Skill &skill, const std::string &rootUri, std::v
       problems.push_back("resource \"" + resource.uri + "\" must not have a query or fragment");
       continue;
     }
+    if (!detail::isWithinRoot(rootUri, resource.uri))
+    {
+      problems.push_back("resource \"" + resource.uri + "\" is outside the skill directory " + rootUri + " or contains an unsafe path segment");
+      continue;
+    }
 
     const std::string key = detail::fileKey(rootUri, resource.uri);
     if (!seen.insert(key).second)
@@ -157,10 +162,6 @@ static auto checkManifest(const Skill &skill, const std::string &rootUri, std::v
     if (key == selfKey)
     {
       hasSelf = true;
-    }
-    else if (!detail::isWithinRoot(rootUri, resource.uri))
-    {
-      problems.push_back("resource \"" + resource.uri + "\" is outside the skill directory " + rootUri);
     }
   }
 
@@ -374,6 +375,14 @@ auto SkillDirectoryEntry::fromJson(const jsoncons::json &value) -> SkillDirector
   SkillDirectoryEntry entry;
   entry.uri = value["uri"].as<std::string>();
   entry.name = value["name"].as<std::string>();
+  if (!detail::canonicalizeUri(entry.uri).has_value())
+  {
+    throw std::invalid_argument("directory entry uri \"" + entry.uri + "\" is invalid or contains an unsafe path segment");
+  }
+  if (!detail::isSafePathSegment(entry.name))
+  {
+    throw std::invalid_argument("directory entry name \"" + entry.name + "\" is not a safe path segment");
+  }
   if (value.contains("mimeType"))
   {
     if (!value["mimeType"].is_string())

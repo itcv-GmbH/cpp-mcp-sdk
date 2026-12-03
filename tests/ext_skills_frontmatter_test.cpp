@@ -332,3 +332,115 @@ TEST_CASE("SKL-11: a peer's SKILL.md is refused for tags outside the core schema
     REQUIRE_THROWS_AS(parseYaml(yaml), skills::FrontmatterError);
   }
 }
+TEST_CASE("SKL-05: skill entries with traversal, unsafe separators, or Windows device names in skill or file paths are refused", "[ext][ext_skills][SKL-N-551]")
+{
+  const auto refusesSkill = [](const std::function<void(json &)> &mutate) -> void
+  {
+    json entry = validEntry();
+    mutate(entry);
+    CAPTURE(entry.to_string());
+    REQUIRE_THROWS_AS(skills::Skill::fromJson(entry), std::invalid_argument);
+  };
+
+  // Unsafe <skill-path> segments (raw and percent-encoded).
+  const std::vector<std::string> badSkillUris = {
+    "skill://org/../pdf-processing/SKILL.md",
+    "skill://org/%2e%2e/pdf-processing/SKILL.md",
+    "skill://org/./pdf-processing/SKILL.md",
+    "skill://org/%2e/pdf-processing/SKILL.md",
+    "skill://org//pdf-processing/SKILL.md",
+    "skill:///pdf-processing/SKILL.md",
+    "skill://org\\sub/pdf-processing/SKILL.md",
+    "skill://org%5Csub/pdf-processing/SKILL.md",
+    "skill://org%2Fsub/pdf-processing/SKILL.md",
+    "skill://c:drive/pdf-processing/SKILL.md",
+    "skill://c%3Adrive/pdf-processing/SKILL.md",
+    "skill://CON/pdf-processing/SKILL.md",
+    "skill://nul.txt/pdf-processing/SKILL.md",
+    "skill://COM1/pdf-processing/SKILL.md",
+    "skill://%43ON/pdf-processing/SKILL.md",
+    "skill://org./pdf-processing/SKILL.md",
+    "skill://org%20/pdf-processing/SKILL.md",
+  };
+  for (const std::string &badUri : badSkillUris)
+  {
+    refusesSkill(
+      [&badUri](json &entry) -> void
+      {
+        entry["uri"] = badUri;
+        entry["resources"] = "dynamic";
+      });
+  }
+
+  // Unsafe <file-path> segments inside resources.
+  const std::vector<std::string> badFileUris = {
+    "skill://pdf-processing/%2e%2e/escape.md",
+    "skill://pdf-processing/./invoice.md",
+    "skill://pdf-processing//invoice.md",
+    "skill://pdf-processing/a\\b.md",
+    "skill://pdf-processing/a%5Cb.md",
+    "skill://pdf-processing/a%2Fb.md",
+    "skill://pdf-processing/C:evil.md",
+    "skill://pdf-processing/file%3Astream.md",
+    "skill://pdf-processing/CON",
+    "skill://pdf-processing/nul.md",
+    "skill://pdf-processing/COM1.txt",
+    "skill://pdf-processing/LPT1",
+    "skill://pdf-processing/%4eul.txt",
+    "skill://pdf-processing/trailing.",
+    "skill://pdf-processing/space%20",
+    "skill://pdf-processing/%FF.md",
+  };
+  for (const std::string &badUri : badFileUris)
+  {
+    refusesSkill([&badUri](json &entry) -> void { entry["resources"][1]["uri"] = badUri; });
+  }
+
+  // Directory entries: unsafe URIs and unsafe names.
+  const std::vector<std::string> badDirUris = {
+    "not-a-uri",
+    "skill://pdf-processing/../secret.md",
+    "skill://pdf-processing/%2e%2e/secret.md",
+    "skill://pdf-processing/./invoice.md",
+    "skill://pdf-processing//invoice.md",
+    "skill://pdf-processing/a\\b.md",
+    "skill://pdf-processing/a%5Cb.md",
+    "skill://pdf-processing/a%2Fb.md",
+    "skill://pdf-processing/C:evil.md",
+    "skill://pdf-processing/CON.txt",
+    "skill://pdf-processing/NUL",
+    "skill://pdf-processing/COM1",
+    "skill://pdf-processing/invoice.md?q=1",
+    "skill://pdf-processing/invoice.md#frag",
+  };
+  for (const std::string &badUri : badDirUris)
+  {
+    json item = json::object();
+    item["uri"] = badUri;
+    item["name"] = "invoice.md";
+    CAPTURE(badUri);
+    REQUIRE_THROWS_AS(skills::SkillDirectoryEntry::fromJson(item), std::invalid_argument);
+  }
+
+  const std::vector<std::string> badDirNames = {
+    "",
+    ".",
+    "..",
+    "a/b",
+    "a\\b",
+    "C:evil",
+    "CON",
+    "nul.md",
+    "COM1.txt",
+    "trailing.",
+    "space ",
+  };
+  for (const std::string &badName : badDirNames)
+  {
+    json item = json::object();
+    item["uri"] = "skill://pdf-processing/templates/invoice.md";
+    item["name"] = badName;
+    CAPTURE(badName);
+    REQUIRE_THROWS_AS(skills::SkillDirectoryEntry::fromJson(item), std::invalid_argument);
+  }
+}

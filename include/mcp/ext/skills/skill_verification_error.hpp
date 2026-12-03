@@ -17,7 +17,8 @@ enum class SkillVerificationFailure : std::uint8_t
   kInvalidEntry,
   /// The file is not in the held manifest, or not inside the skill (nothing was requested).
   kUnlisted,
-  /// The bytes read differ in length from the manifest `size`.
+  /// The bytes read differ in length from the manifest `size`, or a dynamic
+  /// skill exceeded SkillsClientOptions::maxDynamicSkillFiles / maxDynamicSkillBytes.
   kSize,
   /// The bytes read have another SHA-256 digest than the manifest.
   kDigest,

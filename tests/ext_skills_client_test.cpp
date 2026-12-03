@@ -268,7 +268,7 @@ enum class Mode : std::uint8_t
 class Harness
 {
 public:
-  Harness(Mode mode, std::shared_ptr<mcp::server::Server> server, std::string label = "docs-server")
+  Harness(Mode mode, std::shared_ptr<mcp::server::Server> server, std::string label = "docs-server", skills::SkillsClientOptions clientOptions = {})
     : client_(mcp::client::Client::create())
   {
     if (mode == Mode::kModern)
@@ -286,9 +286,8 @@ public:
     {
       static_cast<void>(client_->discover());
     }
-    skills_ = std::make_unique<skills::SkillsClient>(client_, std::move(label));
+    skills_ = std::make_unique<skills::SkillsClient>(client_, std::move(label), clientOptions);
   }
-
   ~Harness()
   {
     CHECK(transport_->schemaFailures().empty());
@@ -1067,4 +1066,206 @@ TEST_CASE("SKL-11: a SKILL.md written with YAML core-schema tags verifies agains
   REQUIRE((*file.frontmatter)["description"].is_string());
   REQUIRE((*file.frontmatter)["count"].as<std::int64_t>() == 7);
   REQUIRE(file.body == std::optional<std::string>("\n# Tagged\n"));
+}
+TEST_CASE("SKL-09: client rejects directory entries with unsafe paths or outside the requested directory", "[ext][ext_skills][SKL-N-554]")
+{
+  skills::SkillsServerOptions options;
+  options.directoryRead = true;
+
+  const std::vector<std::pair<std::string, std::string>> badEntries = {
+    {"skill://pdf-processing/templates/../SKILL.md", "SKILL.md"},
+    {"skill://pdf-processing/templates/%2e%2e/SKILL.md", "SKILL.md"},
+    {"skill://pdf-processing/templates/./invoice.md", "invoice.md"},
+    {"skill://pdf-processing/templates//invoice.md", "invoice.md"},
+    {"skill://pdf-processing/templates/a%2Fb.md", "b.md"},
+    {"skill://pdf-processing/templates/a%5Cb.md", "b.md"},
+    {"skill://pdf-processing/templates/C:evil.md", "evil.md"},
+    {"skill://pdf-processing/templates/CON.txt", "CON.txt"},
+    {"skill://pdf-processing/templates/NUL", "NUL"},
+    {"skill://pdf-processing/templates/COM1.md", "COM1.md"},
+    {"skill://other-skill/templates/invoice.md", "invoice.md"},
+    {"skill://pdf-processing/templates/sub/grandchild.md", "grandchild.md"},
+    {"skill://pdf-processing/templates/invoice.md", "../evil.md"},
+    {"skill://pdf-processing/templates/invoice.md", "CON"},
+    {"skill://pdf-processing/templates/invoice.md", "C:evil"},
+    {"skill://pdf-processing/templates/invoice.md", "a\\b"},
+    {"skill://pdf-processing/templates/invoice.md", "trailing."},
+    {"skill://pdf-processing/templates/invoice.md", "space "},
+  };
+
+  for (const std::pair<std::string, std::string> &badEntry : badEntries)
+  {
+    const std::string &badUri = badEntry.first;
+    const std::string &badName = badEntry.second;
+    CAPTURE(badUri, badName);
+    const Harness harness(Mode::kModern, fixtureServer(options));
+    harness.transport().setMutator(
+      [badUri, badName](const mcp::jsonrpc::Request &request, mcp::jsonrpc::Response &response) -> void
+      {
+        if (request.method != "resources/directory/read")
+        {
+          return;
+        }
+        JsonValue item = JsonValue::object();
+        item["uri"] = badUri;
+        item["name"] = badName;
+        item["mimeType"] = "text/markdown";
+        successResult(response)["resources"].push_back(std::move(item));
+      });
+    std::optional<skills::SkillDirectoryListing> listing;
+    REQUIRE_THROWS_AS(listing = harness.skills().readDirectory("skill://pdf-processing/templates"), std::runtime_error);
+    REQUIRE_FALSE(listing.has_value());
+  }
+
+  // Dynamic skill readSkillFile refuses unsafe references before sending any request.
+  const auto counted = std::make_shared<CountedDynamicSkill>();
+  skills::SkillCatalog catalog;
+  catalog.addDynamicSkill(countedSkill(counted));
+  const Harness dynamicHarness(Mode::kModern, makeSkillsServer(std::move(catalog)));
+  const skills::RemoteSkill daily = dynamicHarness.skill("skill://reports/daily/SKILL.md");
+
+  const std::vector<std::string> badRefs = {
+    "data/%2e%2e/secret.md",
+    "data/a%2Fb.md",
+    "data/a%5Cb.md",
+    "data/foo:bar.md",
+    "data/CON",
+    "data/nul.md",
+    "data/COM1.txt",
+    "data/trailing.",
+    "data/space ",
+    "skill://reports/daily/CON.md",
+    "skill://reports/daily/a%5Cb.md",
+    "skill://reports/daily/C:evil.md",
+  };
+  for (const std::string &ref : badRefs)
+  {
+    CAPTURE(ref);
+    REQUIRE(failureOf([&]() -> void { static_cast<void>(dynamicHarness.skills().readSkillFile(daily, ref)); }) == skills::SkillVerificationFailure::kUnlisted);
+  }
+  REQUIRE(dynamicHarness.transport().count("resources/read") == 0);
+}
+
+TEST_CASE("SKL-10: client enforces maxDynamicSkillFiles and maxDynamicSkillBytes caps on dynamic skills", "[ext][ext_skills][SKL-N-555]")
+{
+  REQUIRE(skills::SkillsClientOptions {}.maxDynamicSkillFiles == skills::kMaxSkillFiles);
+  REQUIRE(skills::SkillsClientOptions {}.maxDynamicSkillBytes == skills::kMaxSkillBytes);
+
+  const std::string skillMarkdown = "---\nname: daily\ndescription: Assemble today's report\n---\n\n# Daily\n";
+  auto makeDynamicServer = [&skillMarkdown]() -> std::shared_ptr<mcp::server::Server>
+  {
+    skills::DynamicSkill daily;
+    daily.skillPath = "reports/daily";
+    daily.readFile = [skillMarkdown](std::string_view path) -> std::optional<std::string>
+    {
+      if (path == "SKILL.md")
+      {
+        return skillMarkdown;
+      }
+      if (path == "data/a.md")
+      {
+        return std::string(60, 'a');
+      }
+      if (path == "data/b.md")
+      {
+        return std::string(40, 'b');
+      }
+      if (path == "data/big.md")
+      {
+        return std::string(200, 'x');
+      }
+      return std::nullopt;
+    };
+    skills::SkillCatalog catalog;
+    catalog.addDynamicSkill(std::move(daily));
+    return makeSkillsServer(std::move(catalog));
+  };
+
+  // File-count hard cap: 2 files accepted, 3rd refused BEFORE sending a request.
+  skills::SkillsClientOptions fileCap;
+  fileCap.maxDynamicSkillFiles = 2;
+  const Harness fileHarness(Mode::kModern, makeDynamicServer(), "dyn-files", fileCap);
+  const skills::RemoteSkill dailyForFiles = fileHarness.skill("skill://reports/daily/SKILL.md");
+  REQUIRE(fileHarness.skills().readSkillFile(dailyForFiles, "%53KILL.md").frontmatter.has_value());
+  REQUIRE(fileHarness.skills().readSkillFile(dailyForFiles, "data/a.md").bytes.size() == 60);
+  REQUIRE(fileHarness.transport().count("resources/read") == 2);
+  std::optional<skills::SkillFileContent> third;
+  REQUIRE(failureOf([&]() -> void { third = fileHarness.skills().readSkillFile(dailyForFiles, "data/b.md"); }) == skills::SkillVerificationFailure::kSize);
+  REQUIRE_FALSE(third.has_value());
+  REQUIRE(fileHarness.transport().count("resources/read") == 2);
+
+  // Cumulative-byte hard cap: SKILL.md + data/a.md fit, data/b.md pushes over cap and is refused.
+  skills::SkillsClientOptions byteCap;
+  byteCap.maxDynamicSkillBytes = static_cast<std::uint64_t>(skillMarkdown.size() + 80);
+  const Harness byteHarness(Mode::kModern, makeDynamicServer(), "dyn-bytes", byteCap);
+  const skills::RemoteSkill dailyForBytes = byteHarness.skill("skill://reports/daily/SKILL.md");
+  REQUIRE(byteHarness.skills().readSkillFile(dailyForBytes, "SKILL.md").bytes == skillMarkdown);
+  REQUIRE(byteHarness.skills().readSkillFile(dailyForBytes, "data/a.md").bytes.size() == 60);
+  std::optional<skills::SkillFileContent> overCumulative;
+  REQUIRE(failureOf([&]() -> void { overCumulative = byteHarness.skills().readSkillFile(dailyForBytes, "data/b.md"); }) == skills::SkillVerificationFailure::kSize);
+  REQUIRE_FALSE(overCumulative.has_value());
+
+  // Single file exceeding maxDynamicSkillBytes is refused.
+  skills::SkillsClientOptions smallCap;
+  smallCap.maxDynamicSkillBytes = 100;
+  const Harness singleHarness(Mode::kModern, makeDynamicServer(), "dyn-single", smallCap);
+  const skills::RemoteSkill dailySingle = singleHarness.skill("skill://reports/daily/SKILL.md");
+  std::optional<skills::SkillFileContent> oversized;
+  REQUIRE(failureOf([&]() -> void { oversized = singleHarness.skills().readSkillFile(dailySingle, "data/big.md"); }) == skills::SkillVerificationFailure::kSize);
+  REQUIRE_FALSE(oversized.has_value());
+}
+
+TEST_CASE("SKL-10: client accepts dynamic skill reads up to exact file-count and byte caps and tracks skills separately", "[ext][ext_skills][SKL-P-555]")
+{
+  const std::string alphaMd = "---\nname: alpha\ndescription: First dynamic skill\n---\n";
+  const std::string betaMd = "---\nname: beta\ndescription: Second dynamic skill\n---\n";
+  const std::string payload(50, 'p');
+
+  skills::DynamicSkill alpha;
+  alpha.skillPath = "team/alpha";
+  alpha.readFile = [alphaMd, payload](std::string_view path) -> std::optional<std::string>
+  {
+    if (path == "SKILL.md")
+    {
+      return alphaMd;
+    }
+    if (path == "data/exact.md")
+    {
+      return payload;
+    }
+    return std::nullopt;
+  };
+
+  skills::DynamicSkill beta;
+  beta.skillPath = "team/beta";
+  beta.readFile = [betaMd, payload](std::string_view path) -> std::optional<std::string>
+  {
+    if (path == "SKILL.md")
+    {
+      return betaMd;
+    }
+    if (path == "data/exact.md")
+    {
+      return payload;
+    }
+    return std::nullopt;
+  };
+
+  skills::SkillCatalog catalog;
+  catalog.addDynamicSkill(std::move(alpha));
+  catalog.addDynamicSkill(std::move(beta));
+
+  skills::SkillsClientOptions exactCap;
+  exactCap.maxDynamicSkillFiles = 2;
+  exactCap.maxDynamicSkillBytes = static_cast<std::uint64_t>(std::max(alphaMd.size(), betaMd.size()) + payload.size());
+
+  const Harness harness(Mode::kModern, makeSkillsServer(std::move(catalog)), "dyn-exact", exactCap);
+  const skills::RemoteSkill alphaSkill = harness.skill("skill://team/alpha/SKILL.md");
+  const skills::RemoteSkill betaSkill = harness.skill("skill://team/beta/SKILL.md");
+
+  REQUIRE(harness.skills().readSkillFile(alphaSkill, "SKILL.md").bytes == alphaMd);
+  REQUIRE(harness.skills().readSkillFile(alphaSkill, "data/exact.md").bytes == payload);
+  // Second dynamic skill has its own independent budget.
+  REQUIRE(harness.skills().readSkillFile(betaSkill, "SKILL.md").bytes == betaMd);
+  REQUIRE(harness.skills().readSkillFile(betaSkill, "data/exact.md").bytes == payload);
 }

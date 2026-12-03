@@ -32,10 +32,13 @@ namespace mcp::ext::skills
  * Every add is all or nothing and throws std::invalid_argument naming each
  * problem: malformed or missing frontmatter, a `name` that breaks the Agent
  * Skills rules or differs from the directory name, a path that leaves its
- * tree (`..`, an absolute path, a symlink or special file on disk), a
- * `SKILL.md` at the tree root, or a URI another skill already uses.
- * Disk-backed files are hashed at registration and re-checked on every read;
- * a file that changed since is not served.
+ * tree (`..`, an absolute path, backslash, `:`, Windows reserved device
+ * names, trailing `.`/space, or a symlink or special file on disk), a
+ * `SKILL.md` at the tree root, a URI another skill already uses, or a
+ * directory exceeding SkillCatalogOptions::maxDirectoryFiles or
+ * SkillCatalogOptions::maxDirectoryBytes. Disk-backed files are hashed at
+ * registration and re-checked on every read through a bounded, no-follow
+ * descriptor/handle reader; a file that changed since is not served.
  *
  * Not thread-safe while being built; a SkillsServer holds it read-only and
  * reads it from concurrent request threads, so the SkillCatalogOptions and

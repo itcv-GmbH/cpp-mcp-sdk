@@ -3,10 +3,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
-#include <fstream>
 #include <functional>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -18,19 +18,34 @@
 #include <utility>
 #include <vector>
 
-#include "mcp/ext/skills/skill_catalog.hpp"
+#ifdef _WIN32
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
+#else
+#  include <cerrno>
+
+#  include <dirent.h>
+#  include <fcntl.h>
+#  include <sys/stat.h>
+#  include <unistd.h>
+#endif
 
 #include <jsoncons/json.hpp>
 #include <openssl/evp.h>
 #include <openssl/sha.h>
 
-#include "mcp/detail/ascii.hpp"
 #include "mcp/ext/skills/constants.hpp"
 #include "mcp/ext/skills/detail/skill_uri.hpp"
 #include "mcp/ext/skills/digest.hpp"
 #include "mcp/ext/skills/dynamic_skill.hpp"
 #include "mcp/ext/skills/frontmatter_error.hpp"
 #include "mcp/ext/skills/skill.hpp"
+#include "mcp/ext/skills/skill_catalog.hpp"
 #include "mcp/ext/skills/skill_catalog_options.hpp"
 #include "mcp/ext/skills/skill_directory_entry.hpp"
 #include "mcp/ext/skills/skill_file.hpp"
@@ -64,12 +79,21 @@ enum class TreeEntryKind : std::uint8_t
   kUnsupported,
 };
 
+struct DiskRoot;
+
+/// Location of a disk-backed file relative to its registered skill tree root.
+struct DiskLocation
+{
+  std::shared_ptr<const DiskRoot> root;
+  std::string relativePath;
+};
+
 /// One entry of a skill tree, disk-backed or in memory.
 struct TreeEntry
 {
   std::string path;
   TreeEntryKind kind = TreeEntryKind::kFile;
-  std::optional<fs::path> diskPath;
+  std::optional<DiskLocation> diskLocation;
   std::shared_ptr<const std::string> bytes;
 };
 
@@ -82,10 +106,9 @@ struct CatalogFile
   std::string mimeType;
   std::uint64_t size = 0;
   std::string digest;
-  std::optional<fs::path> diskPath;
+  std::optional<DiskLocation> diskLocation;
   std::shared_ptr<const std::string> bytes;
 };
-
 struct DynamicEntry
 {
   std::string rootUri;
@@ -152,56 +175,29 @@ static auto isHiddenPath(std::string_view path) -> bool
   return std::any_of(segments.begin(), segments.end(), [](const std::string &segment) -> bool { return !segment.empty() && segment.front() == '.'; });
 }
 
-/// A `/`-separated relative path that stays inside its tree.
-static auto isSafeRelativePath(std::string_view path) -> bool
+static auto joinSegments(const std::vector<std::string> &segments) -> std::string
 {
-  if (path.empty() || path.find('\\') != std::string_view::npos || path.find('\0') != std::string_view::npos || !detail::isValidUtf8(path))
+  std::string joined;
+  for (const std::string &segment : segments)
   {
-    return false;
+    if (!joined.empty())
+    {
+      joined.push_back('/');
+    }
+    joined += segment;
   }
-  const std::vector<std::string> segments = detail::splitPath(path);
-  return std::all_of(segments.begin(), segments.end(), [](const std::string &segment) -> bool { return !segment.empty() && segment != "." && segment != ".."; });
+  return joined;
 }
 
-/// Reserved DOS device names, lowercase (Win32 "Naming Files, Paths, and
-/// Namespaces"; Windows also takes the superscript digits one to three,
-/// UTF-8 C2 B9, C2 B2 and C2 B3, in COM and LPT names), and the console
-/// names CreateFile opens.
-constexpr std::array<std::string_view, 30> kDosDeviceNames = {
-  "con",         "prn",  "aux",  "nul",  "com1", "com2", "com3", "com4", "com5", "com6", "com7",        "com8",        "com9",        "com\xC2\xB9", "com\xC2\xB2",
-  "com\xC2\xB3", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9", "lpt\xC2\xB9", "lpt\xC2\xB2", "lpt\xC2\xB3", "conin$",      "conout$",
-};
-
-/// A segment Windows would not open as the file it names: a reserved device
-/// name in any case and with any extension (`CON`, `nul.md`, `NUL .txt`), or
-/// a name ending in `.` or a space, which Windows trims.
-static auto isWindowsSpecialSegment(std::string_view segment) -> bool
+static auto cleanDirectoryPath(const fs::path &root) -> fs::path
 {
-  if (segment.empty() || segment.back() == '.' || segment.back() == ' ')
+  fs::path cleaned = root;
+  while (!cleaned.relative_path().empty() && !cleaned.has_filename())
   {
-    return true;
+    cleaned = cleaned.parent_path();
   }
-  std::string_view base = segment.substr(0, segment.find('.'));
-  while (!base.empty() && base.back() == ' ')
-  {
-    base.remove_suffix(1);
-  }
-  return std::find(kDosDeviceNames.begin(), kDosDeviceNames.end(), mcp::detail::toLowerAscii(base)) != kDosDeviceNames.end();
+  return cleaned;
 }
-
-/// A path a DynamicSkill callback may be given: a safe relative path without
-/// `:`, so it never names a Windows drive (`C:`) or a stream, and without a
-/// segment that Windows opens as a device or trims (isWindowsSpecialSegment).
-static auto isSafeDynamicPath(std::string_view path) -> bool
-{
-  if (!isSafeRelativePath(path) || path.find(':') != std::string_view::npos)
-  {
-    return false;
-  }
-  const std::vector<std::string> segments = detail::splitPath(path);
-  return std::none_of(segments.begin(), segments.end(), [](const std::string &segment) -> bool { return isWindowsSpecialSegment(segment); });
-}
-
 static auto uriOfPath(std::string_view path) -> std::string
 {
   return detail::skillUriFor(detail::splitPath(path));
@@ -356,15 +352,435 @@ static auto hexDigest(const Sha256Bytes &digest) -> std::string
   return out;
 }
 
-/// Streams a disk file through SHA-256 without holding it in memory.
-static auto hashDiskFile(const fs::path &path) -> HashedFile
+// ---------------------------------------------------------------------------
+// Bounded, no-follow disk I/O
+// ---------------------------------------------------------------------------
+
+#ifdef _WIN32
+
+static constexpr unsigned kDwordBits = 32U;
+
+class UniqueHandle
 {
-  std::ifstream stream(path, std::ios::binary);
-  if (!stream)
+public:
+  UniqueHandle() noexcept = default;
+
+  explicit UniqueHandle(HANDLE handle) noexcept
+    : handle_(handle)
+  {
+  }
+
+  ~UniqueHandle() noexcept { reset(); }
+
+  UniqueHandle(const UniqueHandle &) = delete;
+  auto operator=(const UniqueHandle &) -> UniqueHandle & = delete;
+
+  UniqueHandle(UniqueHandle &&other) noexcept
+    : handle_(std::exchange(other.handle_, INVALID_HANDLE_VALUE))
+  {
+  }
+
+  auto operator=(UniqueHandle &&other) noexcept -> UniqueHandle &
+  {
+    if (this != &other)
+    {
+      reset();
+      handle_ = std::exchange(other.handle_, INVALID_HANDLE_VALUE);
+    }
+    return *this;
+  }
+
+  [[nodiscard]] auto valid() const noexcept -> bool { return handle_ != INVALID_HANDLE_VALUE && handle_ != nullptr; }
+  [[nodiscard]] auto get() const noexcept -> HANDLE { return handle_; }
+
+private:
+  auto reset() noexcept -> void
+  {
+    if (valid())
+    {
+      static_cast<void>(::CloseHandle(handle_));
+      handle_ = INVALID_HANDLE_VALUE;
+    }
+  }
+
+  HANDLE handle_ = INVALID_HANDLE_VALUE;
+};
+
+static auto finalPathOf(HANDLE handle) -> std::wstring
+{
+  const DWORD required = ::GetFinalPathNameByHandleW(handle, nullptr, 0U, FILE_NAME_NORMALIZED | VOLUME_NAME_NT);
+  if (required == 0U)
+  {
+    throw std::runtime_error("cannot resolve file path");
+  }
+  std::wstring buffer(static_cast<std::size_t>(required), L'\0');
+  const DWORD written = ::GetFinalPathNameByHandleW(handle, buffer.data(), required, FILE_NAME_NORMALIZED | VOLUME_NAME_NT);
+  if (written == 0U || written >= required)
+  {
+    throw std::runtime_error("cannot resolve file path");
+  }
+  buffer.resize(static_cast<std::size_t>(written));
+  return buffer;
+}
+
+static auto isPathStrictlyInside(const std::wstring &rootFinal, const std::wstring &fileFinal) noexcept -> bool
+{
+  if (rootFinal.empty() || fileFinal.size() <= rootFinal.size() || fileFinal.compare(0U, rootFinal.size(), rootFinal) != 0)
+  {
+    return false;
+  }
+  if (rootFinal.back() == L'\\')
+  {
+    return true;
+  }
+  return fileFinal.size() > rootFinal.size() + 1U && fileFinal[rootFinal.size()] == L'\\';
+}
+
+static auto verifyNonReparseDirectory(const fs::path &directory) -> UniqueHandle
+{
+  UniqueHandle handle(::CreateFileW(directory.c_str(),
+                                    FILE_READ_ATTRIBUTES,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                    nullptr,
+                                    OPEN_EXISTING,
+                                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                                    nullptr));
+  if (!handle.valid())
+  {
+    throw std::runtime_error("cannot open directory");
+  }
+  BY_HANDLE_FILE_INFORMATION info {};
+  if (::GetFileInformationByHandle(handle.get(), &info) == 0 || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0U
+      || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0U)
+  {
+    throw std::runtime_error("directory is a reparse point or not a directory");
+  }
+  return handle;
+}
+
+struct DiskRoot
+{
+  fs::path rootPath;
+  std::wstring rootFinalPath;
+};
+
+static auto openDiskRoot(const fs::path &root) -> std::shared_ptr<const DiskRoot>
+{
+  const fs::path cleaned = cleanDirectoryPath(root);
+  try
+  {
+    const UniqueHandle handle = verifyNonReparseDirectory(cleaned);
+    auto opened = std::make_shared<DiskRoot>();
+    opened->rootPath = cleaned;
+    opened->rootFinalPath = finalPathOf(handle.get());
+    return opened;
+  }
+  catch (const std::runtime_error &)
+  {
+    throw std::runtime_error("skills directory " + root.string() + " is not a readable directory");
+  }
+}
+
+struct OpenedDiskFile
+{
+  UniqueHandle handle;
+  std::uint64_t reportedSize = 0;
+};
+
+static auto openDiskRegularFile(const DiskLocation &location) -> OpenedDiskFile
+{
+  if (!location.root)
+  {
+    throw std::runtime_error("has no disk root");
+  }
+  const std::vector<std::string> segments = detail::splitPath(location.relativePath);
+  if (segments.empty())
+  {
+    throw std::runtime_error("empty relative path");
+  }
+
+  static_cast<void>(verifyNonReparseDirectory(location.root->rootPath));
+  fs::path current = location.root->rootPath;
+  for (std::size_t index = 0; index + 1U < segments.size(); ++index)
+  {
+    current /= fs::u8path(segments[index]);
+    static_cast<void>(verifyNonReparseDirectory(current));
+  }
+
+  const fs::path leaf = current / fs::u8path(segments.back());
+  UniqueHandle handle(
+    ::CreateFileW(leaf.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+  if (!handle.valid())
+  {
+    throw std::runtime_error("cannot be opened");
+  }
+  if (::GetFileType(handle.get()) != FILE_TYPE_DISK)
+  {
+    throw std::runtime_error("is not a regular disk file");
+  }
+  BY_HANDLE_FILE_INFORMATION info {};
+  if (::GetFileInformationByHandle(handle.get(), &info) == 0 || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0U
+      || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0U)
+  {
+    throw std::runtime_error("is a reparse point or directory");
+  }
+  if (!isPathStrictlyInside(location.root->rootFinalPath, finalPathOf(handle.get())))
+  {
+    throw std::runtime_error("escaped the skill root");
+  }
+  const std::uint64_t size = (static_cast<std::uint64_t>(info.nFileSizeHigh) << kDwordBits) | static_cast<std::uint64_t>(info.nFileSizeLow);
+  return OpenedDiskFile {std::move(handle), size};
+}
+
+static auto readChunk(const OpenedDiskFile &opened, char *buffer, std::size_t count) -> std::size_t
+{
+  DWORD bytesRead = 0;
+  if (::ReadFile(opened.handle.get(), buffer, static_cast<DWORD>(count), &bytesRead, nullptr) == 0)
   {
     throw std::runtime_error("cannot be read");
   }
+  return static_cast<std::size_t>(bytesRead);
+}
 
+#else
+
+class UniqueFd
+{
+public:
+  UniqueFd() noexcept = default;
+
+  explicit UniqueFd(int fd) noexcept
+    : fd_(fd)
+  {
+  }
+
+  ~UniqueFd() noexcept { reset(); }
+
+  UniqueFd(const UniqueFd &) = delete;
+  auto operator=(const UniqueFd &) -> UniqueFd & = delete;
+
+  UniqueFd(UniqueFd &&other) noexcept
+    : fd_(std::exchange(other.fd_, -1))
+  {
+  }
+
+  auto operator=(UniqueFd &&other) noexcept -> UniqueFd &
+  {
+    if (this != &other)
+    {
+      reset();
+      fd_ = std::exchange(other.fd_, -1);
+    }
+    return *this;
+  }
+
+  [[nodiscard]] auto valid() const noexcept -> bool { return fd_ >= 0; }
+  [[nodiscard]] auto get() const noexcept -> int { return fd_; }
+
+  auto release() noexcept -> int { return std::exchange(fd_, -1); }
+
+private:
+  auto reset() noexcept -> void
+  {
+    if (fd_ >= 0)
+    {
+      static_cast<void>(::close(fd_));
+      fd_ = -1;
+    }
+  }
+
+  int fd_ = -1;
+};
+
+static auto openPathNoFollow(const char *path, int flags) noexcept -> UniqueFd
+{
+  while (true)
+  {
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg, hicpp-vararg)
+    const int fd = ::open(path, flags);
+    if (fd < 0 && errno == EINTR)
+    {
+      continue;
+    }
+    return UniqueFd(fd);
+  }
+}
+
+static auto openAtNoFollow(int dirFd, const char *name, int flags) noexcept -> UniqueFd
+{
+  while (true)
+  {
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg, hicpp-vararg)
+    const int fd = ::openat(dirFd, name, flags);
+    if (fd < 0 && errno == EINTR)
+    {
+      continue;
+    }
+    return UniqueFd(fd);
+  }
+}
+
+static auto dupCloexec(int fd) -> UniqueFd
+{
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg, hicpp-vararg)
+  const int duplicated = ::fcntl(fd, F_DUPFD_CLOEXEC, 0);
+  if (duplicated < 0)
+  {
+    throw std::runtime_error("cannot duplicate directory descriptor");
+  }
+  return UniqueFd(duplicated);
+}
+
+static auto walkDirectories(int rootFd, const std::vector<std::string> &segments, std::size_t count) -> UniqueFd
+{
+  UniqueFd current;
+  int parentFd = rootFd;
+  for (std::size_t index = 0; index < count; ++index)
+  {
+    UniqueFd next = openAtNoFollow(parentFd, segments[index].c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (!next.valid())
+    {
+      throw std::runtime_error("cannot open directory component");
+    }
+    struct stat info {};
+    if (::fstat(next.get(), &info) != 0 || !S_ISDIR(info.st_mode))
+    {
+      throw std::runtime_error("directory component is not a directory");
+    }
+    current = std::move(next);
+    parentFd = current.get();
+  }
+  if (!current.valid())
+  {
+    return dupCloexec(rootFd);
+  }
+  return current;
+}
+
+struct DiskRoot
+{
+  fs::path rootPath;
+  UniqueFd rootFd;
+};
+
+static auto openDiskRoot(const fs::path &root) -> std::shared_ptr<const DiskRoot>
+{
+  const fs::path cleaned = cleanDirectoryPath(root);
+  UniqueFd rootFd = openPathNoFollow(cleaned.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+  struct stat info {};
+  if (!rootFd.valid() || ::fstat(rootFd.get(), &info) != 0 || !S_ISDIR(info.st_mode))
+  {
+    throw std::runtime_error("skills directory " + root.string() + " is not a readable directory");
+  }
+  auto opened = std::make_shared<DiskRoot>();
+  opened->rootPath = cleaned;
+  opened->rootFd = std::move(rootFd);
+  return opened;
+}
+
+struct OpenedDiskFile
+{
+  UniqueFd fd;
+  std::uint64_t reportedSize = 0;
+};
+
+static auto openDiskRegularFile(const DiskLocation &location) -> OpenedDiskFile
+{
+  if (!location.root || !location.root->rootFd.valid())
+  {
+    throw std::runtime_error("has no disk root");
+  }
+  const std::vector<std::string> segments = detail::splitPath(location.relativePath);
+  if (segments.empty())
+  {
+    throw std::runtime_error("empty relative path");
+  }
+
+  UniqueFd parentDir;
+  int parentFd = location.root->rootFd.get();
+  if (segments.size() > 1U)
+  {
+    parentDir = walkDirectories(location.root->rootFd.get(), segments, segments.size() - 1U);
+    parentFd = parentDir.get();
+  }
+
+  UniqueFd fileFd = openAtNoFollow(parentFd, segments.back().c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+  if (!fileFd.valid())
+  {
+    throw std::runtime_error("is not a regular file inside the skill root");
+  }
+  struct stat info {};
+  if (::fstat(fileFd.get(), &info) != 0 || !S_ISREG(info.st_mode) || info.st_size < 0)
+  {
+    throw std::runtime_error("is not a regular file");
+  }
+  return OpenedDiskFile {std::move(fileFd), static_cast<std::uint64_t>(info.st_size)};
+}
+
+static auto readChunk(const OpenedDiskFile &opened, char *buffer, std::size_t count) -> std::size_t
+{
+  while (true)
+  {
+    const ssize_t result = ::read(opened.fd.get(), buffer, count);
+    if (result < 0)
+    {
+      if (errno == EINTR)
+      {
+        continue;
+      }
+      throw std::runtime_error("cannot be read");
+    }
+    return static_cast<std::size_t>(result);
+  }
+}
+
+#endif
+
+/// Streams a regular disk file strictly inside its registered root, reading at
+/// most @p maxBytes + 1 bytes total, optionally collecting the bytes into
+/// @p collected (bounded to at most @p maxBytes) and invoking @p onChunk for
+/// each chunk within @p maxBytes.
+template<typename OnChunk>
+static auto streamDiskFile(const DiskLocation &location, std::uint64_t maxBytes, std::string *collected, const OnChunk &onChunk) -> void
+{
+  const OpenedDiskFile opened = openDiskRegularFile(location);
+  if (opened.reportedSize > maxBytes)
+  {
+    throw std::runtime_error("is larger than " + std::to_string(maxBytes) + " bytes");
+  }
+  if (collected != nullptr)
+  {
+    collected->reserve(static_cast<std::size_t>(opened.reportedSize));
+  }
+
+  const std::uint64_t cappedBuffer = maxBytes < static_cast<std::uint64_t>(kHashChunkBytes) ? maxBytes + 1U : static_cast<std::uint64_t>(kHashChunkBytes);
+  std::vector<char> buffer(static_cast<std::size_t>(cappedBuffer));
+  std::uint64_t totalRead = 0;
+  while (true)
+  {
+    const std::uint64_t remaining = maxBytes - totalRead;
+    const std::uint64_t want = remaining < static_cast<std::uint64_t>(buffer.size()) ? remaining + 1U : static_cast<std::uint64_t>(buffer.size());
+    const std::size_t count = readChunk(opened, buffer.data(), static_cast<std::size_t>(want));
+    if (count == 0U)
+    {
+      break;
+    }
+    if (static_cast<std::uint64_t>(count) > remaining)
+    {
+      throw std::runtime_error("is larger than " + std::to_string(maxBytes) + " bytes");
+    }
+    totalRead += static_cast<std::uint64_t>(count);
+    const std::string_view chunk(buffer.data(), count);
+    if (collected != nullptr)
+    {
+      collected->append(chunk.data(), chunk.size());
+    }
+    onChunk(chunk);
+  }
+}
+/// Streams a disk file through SHA-256 without holding it in memory, bounded by @p maxBytes.
+static auto hashDiskFile(const DiskLocation &location, std::uint64_t maxBytes) -> HashedFile
+{
   const std::unique_ptr<EVP_MD_CTX, DigestContextDeleter> context(EVP_MD_CTX_new());
   if (!context || EVP_DigestInit_ex(context.get(), EVP_sha256(), nullptr) != 1)
   {
@@ -373,26 +789,18 @@ static auto hashDiskFile(const fs::path &path) -> HashedFile
 
   HashedFile hashed;
   ServedLength served;
-  std::vector<char> buffer(kHashChunkBytes);
-  while (stream)
-  {
-    stream.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
-    const std::streamsize count = stream.gcount();
-    if (count > 0)
-    {
-      if (EVP_DigestUpdate(context.get(), buffer.data(), static_cast<std::size_t>(count)) != 1)
-      {
-        throw std::runtime_error("SHA-256 digest computation failed");
-      }
-      hashed.size += static_cast<std::uint64_t>(count);
-      served.update(std::string_view(buffer.data(), static_cast<std::size_t>(count)));
-    }
-  }
-  if (stream.bad())
-  {
-    throw std::runtime_error("cannot be read");
-  }
-
+  streamDiskFile(location,
+                 maxBytes,
+                 nullptr,
+                 [&context, &hashed, &served](std::string_view chunk) -> void
+                 {
+                   if (EVP_DigestUpdate(context.get(), chunk.data(), chunk.size()) != 1)
+                   {
+                     throw std::runtime_error("SHA-256 digest computation failed");
+                   }
+                   hashed.size += static_cast<std::uint64_t>(chunk.size());
+                   served.update(chunk);
+                 });
   std::array<unsigned char, SHA256_DIGEST_LENGTH> digest {};
   unsigned int length = 0;
   if (EVP_DigestFinal_ex(context.get(), digest.data(), &length) != 1 || length != digest.size())
@@ -404,61 +812,143 @@ static auto hashDiskFile(const fs::path &path) -> HashedFile
   return hashed;
 }
 
-static auto readDiskFile(const fs::path &path, std::uint64_t maxBytes) -> std::string
+struct ReadAndHashedBytes
 {
-  std::error_code error;
-  const std::uintmax_t size = fs::file_size(path, error);
-  if (error)
+  std::string bytes;
+  std::string digest;
+};
+
+/// Reads and hashes a disk file in one bounded no-follow streaming pass.
+static auto readAndHashDiskFile(const DiskLocation &location, std::uint64_t maxBytes) -> ReadAndHashedBytes
+{
+  const std::unique_ptr<EVP_MD_CTX, DigestContextDeleter> context(EVP_MD_CTX_new());
+  if (!context || EVP_DigestInit_ex(context.get(), EVP_sha256(), nullptr) != 1)
   {
-    throw std::runtime_error("cannot be read: " + error.message());
-  }
-  if (size > maxBytes)
-  {
-    throw std::runtime_error("is larger than " + std::to_string(maxBytes) + " bytes");
+    throw std::runtime_error("SHA-256 digest computation failed");
   }
 
-  std::ifstream stream(path, std::ios::binary);
-  if (!stream)
+  ReadAndHashedBytes result;
+  streamDiskFile(location,
+                 maxBytes,
+                 &result.bytes,
+                 [&context](std::string_view chunk) -> void
+                 {
+                   if (EVP_DigestUpdate(context.get(), chunk.data(), chunk.size()) != 1)
+                   {
+                     throw std::runtime_error("SHA-256 digest computation failed");
+                   }
+                 });
+
+  std::array<unsigned char, SHA256_DIGEST_LENGTH> digest {};
+  unsigned int length = 0;
+  if (EVP_DigestFinal_ex(context.get(), digest.data(), &length) != 1 || length != digest.size())
   {
-    throw std::runtime_error("cannot be read");
+    throw std::runtime_error("SHA-256 digest computation failed");
   }
-  std::string bytes((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
-  if (stream.bad())
-  {
-    throw std::runtime_error("cannot be read");
-  }
-  return bytes;
+  result.digest = hexDigest(digest);
+  return result;
 }
 
+static auto readDiskFile(const DiskLocation &location, std::uint64_t maxBytes) -> std::string
+{
+  std::string bytes;
+  streamDiskFile(location, maxBytes, &bytes, [](std::string_view) -> void {});
+  return bytes;
+}
 static auto entryBytes(const TreeEntry &entry, std::uint64_t maxBytes) -> std::string
 {
   if (entry.bytes)
   {
     return *entry.bytes;
   }
-  if (!entry.diskPath.has_value())
+  if (!entry.diskLocation.has_value())
   {
     throw std::runtime_error("has no content");
   }
-  return readDiskFile(*entry.diskPath, maxBytes);
+  return readDiskFile(*entry.diskLocation, maxBytes);
 }
 
-static auto hashEntry(const TreeEntry &entry) -> HashedFile
+static auto hashEntry(const TreeEntry &entry, std::uint64_t maxBytes) -> HashedFile
 {
   if (entry.bytes)
   {
     return HashedFile {static_cast<std::uint64_t>(entry.bytes->size()), computeSkillDigest(*entry.bytes), ServedLength::of(*entry.bytes)};
   }
-  if (!entry.diskPath.has_value())
+  if (!entry.diskLocation.has_value())
   {
     throw std::runtime_error("has no content");
   }
-  return hashDiskFile(*entry.diskPath);
+  return hashDiskFile(*entry.diskLocation, maxBytes);
 }
 
 // ---------------------------------------------------------------------------
 // Trees
 // ---------------------------------------------------------------------------
+
+static auto joinPath(const std::string &relative, const std::string &name) -> std::string
+{
+  if (relative.empty())
+  {
+    return name;
+  }
+  std::string path = relative;
+  path.push_back('/');
+  path += name;
+  return path;
+}
+struct DirectoryWalkBudget
+{
+  std::size_t maxFiles = 0;
+  std::uint64_t maxBytes = 0;
+  std::size_t maxDirectories = 0;
+  std::size_t files = 0;
+  std::size_t directories = 0;
+  std::uint64_t bytes = 0;
+
+  static auto forOptions(const SkillCatalogOptions &options) noexcept -> DirectoryWalkBudget
+  {
+    constexpr std::size_t kMinDirectoryCapBase = 64U;
+    constexpr std::size_t kDirectoryCapMultiplier = 4U;
+    return DirectoryWalkBudget {
+      options.maxDirectoryFiles,
+      options.maxDirectoryBytes,
+      std::max<std::size_t>(options.maxDirectoryFiles, kMinDirectoryCapBase) * kDirectoryCapMultiplier,
+      0U,
+      0U,
+      0U,
+    };
+  }
+
+  auto recordDirectory(std::vector<std::string> &problems) -> bool
+  {
+    ++directories;
+    if (directories > maxDirectories)
+    {
+      problems.push_back("directory exceeds maximum directory count of " + std::to_string(maxDirectories));
+      return false;
+    }
+    return true;
+  }
+
+  auto recordFile(std::uint64_t fileSize, std::vector<std::string> &problems) -> bool
+  {
+    ++files;
+    if (files > maxFiles)
+    {
+      problems.push_back("directory exceeds maxDirectoryFiles limit of " + std::to_string(maxFiles) + " files");
+      return false;
+    }
+    if (fileSize > maxBytes || bytes > maxBytes - fileSize)
+    {
+      problems.push_back("directory exceeds maxDirectoryBytes limit of " + std::to_string(maxBytes) + " bytes");
+      return false;
+    }
+    bytes += fileSize;
+    return true;
+  }
+};
+
+#ifdef _WIN32
 
 static auto u8Name(const fs::path &path) -> std::string
 {
@@ -469,6 +959,7 @@ static auto u8Name(const fs::path &path) -> std::string
 /// The entries of @p directory sorted by name.
 static auto sortedChildren(const fs::path &directory, const std::string &relative) -> std::vector<fs::directory_entry>
 {
+  static_cast<void>(verifyNonReparseDirectory(directory));
   std::error_code error;
   std::vector<fs::directory_entry> children;
   fs::directory_iterator iterator(directory, error);
@@ -489,50 +980,60 @@ static auto sortedChildren(const fs::path &directory, const std::string &relativ
   return children;
 }
 
-/// A tree entry for @p child; symlinks and special files are never followed.
-static auto classify(const fs::directory_entry &child, std::string path) -> TreeEntry
+static auto classifyWindowsChild(const fs::path &childPath,
+                                 const std::string &path,
+                                 const std::shared_ptr<const DiskRoot> &diskRoot,
+                                 DirectoryWalkBudget &budget,
+                                 std::vector<std::string> &problems,
+                                 bool &capExceeded) -> TreeEntry
 {
-  std::error_code error;
-  const fs::file_status status = child.symlink_status(error);
-  TreeEntry entry {std::move(path), TreeEntryKind::kUnsupported, child.path(), nullptr};
-  if (error)
+  TreeEntry entry {path, TreeEntryKind::kUnsupported, DiskLocation {diskRoot, path}, nullptr};
+  const UniqueHandle handle(::CreateFileW(childPath.c_str(),
+                                          FILE_READ_ATTRIBUTES,
+                                          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                          nullptr,
+                                          OPEN_EXISTING,
+                                          FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                                          nullptr));
+  if (!handle.valid())
   {
     return entry;
   }
-  if (fs::is_directory(status))
+  BY_HANDLE_FILE_INFORMATION info {};
+  if (::GetFileInformationByHandle(handle.get(), &info) == 0 || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0U)
   {
-    entry.kind = TreeEntryKind::kDirectory;
+    return entry;
   }
-  else if (fs::is_regular_file(status))
+  if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0U)
   {
+    if (!budget.recordDirectory(problems))
+    {
+      capExceeded = true;
+      return entry;
+    }
+    entry.kind = TreeEntryKind::kDirectory;
+    return entry;
+  }
+  if (::GetFileType(handle.get()) == FILE_TYPE_DISK)
+  {
+    const std::uint64_t fileSize = (static_cast<std::uint64_t>(info.nFileSizeHigh) << kDwordBits) | static_cast<std::uint64_t>(info.nFileSizeLow);
+    if (!budget.recordFile(fileSize, problems))
+    {
+      capExceeded = true;
+      return entry;
+    }
     entry.kind = TreeEntryKind::kFile;
   }
   return entry;
 }
-
-static auto joinPath(const std::string &relative, const std::string &name) -> std::string
-{
-  if (relative.empty())
-  {
-    return name;
-  }
-  std::string path = relative;
-  path.push_back('/');
-  path += name;
-  return path;
-}
-
 /// Every non-hidden entry below @p root, each directory's entries sorted by name.
-static auto walkDirectory(const fs::path &root, std::vector<std::string> &problems) -> std::vector<TreeEntry>
+static auto walkDirectory(const fs::path &root, const SkillCatalogOptions &options, std::vector<std::string> &problems, bool &capExceeded) -> std::vector<TreeEntry>
 {
-  std::error_code error;
-  if (!fs::is_directory(fs::symlink_status(root, error)) || error)
-  {
-    throw std::runtime_error("skills directory " + root.string() + " is not a readable directory");
-  }
+  const std::shared_ptr<const DiskRoot> diskRoot = openDiskRoot(root);
+  DirectoryWalkBudget budget = DirectoryWalkBudget::forOptions(options);
 
   std::vector<TreeEntry> tree;
-  std::vector<std::pair<fs::path, std::string>> pending {{root, std::string()}};
+  std::vector<std::pair<fs::path, std::string>> pending {{diskRoot->rootPath, std::string()}};
   while (!pending.empty())
   {
     const auto [directory, relative] = std::move(pending.back());
@@ -547,16 +1048,158 @@ static auto walkDirectory(const fs::path &root, std::vector<std::string> &proble
         continue;
       }
       const std::string path = joinPath(relative, name);
-      if (!detail::isValidUtf8(name))
+      if (!detail::isSafePathSegment(name))
       {
-        problems.push_back(path + ": the name is not valid UTF-8");
+        problems.push_back(path + ": the name is not a safe UTF-8 path segment");
         continue;
       }
 
-      TreeEntry entry = classify(child, path);
+      TreeEntry entry = classifyWindowsChild(child.path(), path, diskRoot, budget, problems, capExceeded);
+      if (capExceeded)
+      {
+        return tree;
+      }
       if (entry.kind == TreeEntryKind::kDirectory)
       {
         subdirectories.emplace_back(child.path(), entry.path);
+      }
+      tree.push_back(std::move(entry));
+    }
+    pending.insert(pending.end(), std::make_move_iterator(subdirectories.rbegin()), std::make_move_iterator(subdirectories.rend()));
+  }
+  return tree;
+}
+
+#else
+
+struct DirDeleter
+{
+  auto operator()(DIR *directory) const noexcept -> void
+  {
+    if (directory != nullptr)
+    {
+      static_cast<void>(::closedir(directory));
+    }
+  }
+};
+
+static auto sortedChildNames(int dirFd, const std::string &relative) -> std::vector<std::string>
+{
+  UniqueFd iterFd = dupCloexec(dirFd);
+  const std::unique_ptr<DIR, DirDeleter> directory(::fdopendir(iterFd.get()));
+  if (!directory)
+  {
+    std::string message = relative.empty() ? std::string(".") : relative;
+    message += " cannot be listed";
+    throw std::runtime_error(message);
+  }
+  static_cast<void>(iterFd.release());
+
+  std::vector<std::string> names;
+  while (true)
+  {
+    errno = 0;
+    // NOLINTNEXTLINE(concurrency-mt-unsafe): distinct DIR* per call; readdir_r is deprecated.
+    const struct dirent *entry = ::readdir(directory.get());
+    if (entry == nullptr)
+    {
+      if (errno != 0)
+      {
+        std::string message = relative.empty() ? std::string(".") : relative;
+        message += " cannot be listed";
+        throw std::runtime_error(message);
+      }
+      break;
+    }
+    const std::string_view name(static_cast<const char *>(entry->d_name));
+    if (name.empty() || name.front() == '.')
+    {
+      continue;
+    }
+    names.emplace_back(name);
+  }
+  std::sort(names.begin(), names.end());
+  return names;
+}
+
+static auto classifyPosixChild(int dirFd,
+                               const std::string &name,
+                               const std::string &path,
+                               const std::shared_ptr<const DiskRoot> &diskRoot,
+                               DirectoryWalkBudget &budget,
+                               std::vector<std::string> &problems,
+                               bool &capExceeded) -> TreeEntry
+{
+  struct stat info {};
+  TreeEntry entry {path, TreeEntryKind::kUnsupported, DiskLocation {diskRoot, path}, nullptr};
+  if (::fstatat(dirFd, name.c_str(), &info, AT_SYMLINK_NOFOLLOW) != 0)
+  {
+    return entry;
+  }
+  if (S_ISDIR(info.st_mode))
+  {
+    if (!budget.recordDirectory(problems))
+    {
+      capExceeded = true;
+      return entry;
+    }
+    entry.kind = TreeEntryKind::kDirectory;
+    return entry;
+  }
+  if (S_ISREG(info.st_mode))
+  {
+    const std::uint64_t fileSize = info.st_size >= 0 ? static_cast<std::uint64_t>(info.st_size) : 0U;
+    if (!budget.recordFile(fileSize, problems))
+    {
+      capExceeded = true;
+      return entry;
+    }
+    entry.kind = TreeEntryKind::kFile;
+  }
+  return entry;
+}
+
+/// Every non-hidden entry below @p root, walked from the open root descriptor
+/// without following symlinks and bounded by maxDirectoryFiles / maxDirectoryBytes.
+static auto walkDirectory(const fs::path &root, const SkillCatalogOptions &options, std::vector<std::string> &problems, bool &capExceeded) -> std::vector<TreeEntry>
+{
+  const std::shared_ptr<const DiskRoot> diskRoot = openDiskRoot(root);
+  DirectoryWalkBudget budget = DirectoryWalkBudget::forOptions(options);
+
+  struct PendingDirectory
+  {
+    std::vector<std::string> segments;
+    std::string relative;
+  };
+
+  std::vector<TreeEntry> tree;
+  std::vector<PendingDirectory> pending {{{}, std::string()}};
+  while (!pending.empty())
+  {
+    const PendingDirectory current = std::move(pending.back());
+    pending.pop_back();
+
+    const UniqueFd dirFd = walkDirectories(diskRoot->rootFd.get(), current.segments, current.segments.size());
+    std::vector<PendingDirectory> subdirectories;
+    for (const std::string &name : sortedChildNames(dirFd.get(), current.relative))
+    {
+      const std::string path = joinPath(current.relative, name);
+      if (!detail::isSafePathSegment(name))
+      {
+        problems.push_back(path + ": the name is not a safe UTF-8 path segment");
+        continue;
+      }
+
+      TreeEntry entry = classifyPosixChild(dirFd.get(), name, path, diskRoot, budget, problems, capExceeded);
+      if (capExceeded)
+      {
+        return tree;
+      }
+      if (entry.kind == TreeEntryKind::kDirectory)
+      {
+        std::vector<std::string> nextSegments = current.segments;
+        nextSegments.push_back(name);
+        subdirectories.push_back(PendingDirectory {std::move(nextSegments), entry.path});
       }
       tree.push_back(std::move(entry));
     }
@@ -566,15 +1209,17 @@ static auto walkDirectory(const fs::path &root, std::vector<std::string> &proble
   return tree;
 }
 
+#endif
+
 static auto memoryTree(const std::vector<SkillFile> &files, std::vector<std::string> &problems) -> std::vector<TreeEntry>
 {
   std::map<std::string, TreeEntry> entries;
   std::set<std::string> directories;
   for (const SkillFile &file : files)
   {
-    if (!isSafeRelativePath(file.path))
+    if (!detail::isSafeRelativePath(file.path))
     {
-      problems.push_back(file.path + ": paths must be relative and /-separated, without empty, '.' or '..' segments");
+      problems.push_back(file.path + ": paths must be relative and /-separated with safe UTF-8 segments");
       continue;
     }
     if (isHiddenPath(file.path))
@@ -617,13 +1262,13 @@ static auto memoryTree(const std::vector<SkillFile> &files, std::vector<std::str
 class TreeBuilder
 {
 public:
-  TreeBuilder(const std::vector<TreeEntry> &tree, const CatalogState &catalog, std::vector<std::string> &problems)
+  TreeBuilder(const std::vector<TreeEntry> &tree, const CatalogState &catalog, std::vector<std::string> &problems, std::uint64_t diskBytesBudget)
     : tree_(tree)
     , catalog_(catalog)
     , problems_(problems)
+    , diskBytesBudget_(diskBytesBudget)
   {
   }
-
   auto build() -> CatalogPart
   {
     collectSkillDirectories();
@@ -683,7 +1328,12 @@ private:
     {
       return cached->second;
     }
-    HashedFile file = hashEntry(entry);
+    const std::uint64_t remaining = diskBytesBudget_ >= diskBytesRead_ ? diskBytesBudget_ - diskBytesRead_ : 0U;
+    HashedFile file = hashEntry(entry, remaining);
+    if (entry.diskLocation.has_value())
+    {
+      diskBytesRead_ += file.size;
+    }
     hashes_.emplace(entry.path, file);
     return file;
   }
@@ -699,8 +1349,25 @@ private:
     }
     try
     {
-      const std::string bytes = entryBytes(*manifest, kMaxSkillMarkdownBytes);
-      hashes_.emplace(manifest->path, HashedFile {static_cast<std::uint64_t>(bytes.size()), computeSkillDigest(bytes), ServedLength::of(bytes)});
+      const auto existing = hashes_.find(manifest->path);
+      std::uint64_t remaining = 0U;
+      if (existing != hashes_.end())
+      {
+        remaining = existing->second.size;
+      }
+      else if (diskBytesBudget_ >= diskBytesRead_)
+      {
+        remaining = diskBytesBudget_ - diskBytesRead_;
+      }
+      const std::string bytes = entryBytes(*manifest, std::min(kMaxSkillMarkdownBytes, remaining));
+      if (existing == hashes_.end())
+      {
+        if (manifest->diskLocation.has_value())
+        {
+          diskBytesRead_ += static_cast<std::uint64_t>(bytes.size());
+        }
+        hashes_.emplace(manifest->path, HashedFile {static_cast<std::uint64_t>(bytes.size()), computeSkillDigest(bytes), ServedLength::of(bytes)});
+      }
       return SkillMarkdown::parse(bytes).frontmatter;
     }
     catch (const FrontmatterError &error)
@@ -713,7 +1380,6 @@ private:
     }
     return std::nullopt;
   }
-
   auto addFile(const TreeEntry &entry, Skill &skill, std::uint64_t &totalBytes) -> bool
   {
     HashedFile file;
@@ -737,7 +1403,7 @@ private:
     }
     skill.resources.push_back(SkillResource {uri, file.digest, file.size});
     totalBytes += file.size;
-    part_.files.emplace(uri, CatalogFile {uri, std::string(basenameOf(entry.path)), std::move(mimeType), file.size, file.digest, entry.diskPath, entry.bytes});
+    part_.files.emplace(uri, CatalogFile {uri, std::string(basenameOf(entry.path)), std::move(mimeType), file.size, file.digest, entry.diskLocation, entry.bytes});
     return true;
   }
 
@@ -861,12 +1527,13 @@ private:
   const std::vector<TreeEntry> &tree_;  // NOLINT(cppcoreguidelines-avoid-const-or-ref-data-members)
   const CatalogState &catalog_;  // NOLINT(cppcoreguidelines-avoid-const-or-ref-data-members)
   std::vector<std::string> &problems_;  // NOLINT(cppcoreguidelines-avoid-const-or-ref-data-members)
+  std::uint64_t diskBytesBudget_ = 0;
+  std::uint64_t diskBytesRead_ = 0;
   std::set<std::string> skillDirectories_;
   std::map<std::string, HashedFile> hashes_;
   std::set<std::string> measured_;
   CatalogPart part_;
 };
-
 static auto throwProblems(std::string_view what, const std::vector<std::string> &problems) -> void
 {
   if (problems.empty())
@@ -965,8 +1632,13 @@ auto SkillCatalog::operator=(SkillCatalog &&other) noexcept -> SkillCatalog & = 
 auto SkillCatalog::addDirectory(const fs::path &root) -> void
 {
   std::vector<std::string> problems;
-  const std::vector<TreeEntry> tree = walkDirectory(root, problems);
-  CatalogPart part = TreeBuilder(tree, *impl_, problems).build();
+  bool capExceeded = false;
+  const std::vector<TreeEntry> tree = walkDirectory(root, impl_->options, problems, capExceeded);
+  if (capExceeded)
+  {
+    throwProblems("skills from " + root.string(), problems);
+  }
+  CatalogPart part = TreeBuilder(tree, *impl_, problems, impl_->options.maxDirectoryBytes).build();
   throwProblems("skills from " + root.string(), problems);
   if (part.skills.empty())
   {
@@ -979,7 +1651,7 @@ auto SkillCatalog::addFiles(const std::vector<SkillFile> &files) -> void
 {
   std::vector<std::string> problems;
   const std::vector<TreeEntry> tree = memoryTree(files, problems);
-  CatalogPart part = TreeBuilder(tree, *impl_, problems).build();
+  CatalogPart part = TreeBuilder(tree, *impl_, problems, std::numeric_limits<std::uint64_t>::max()).build();
   throwProblems("in-memory skills", problems);
   if (part.skills.empty())
   {
@@ -991,16 +1663,15 @@ auto SkillCatalog::addFiles(const std::vector<SkillFile> &files) -> void
 auto SkillCatalog::addDynamicSkill(DynamicSkill skill) -> void
 {
   std::vector<std::string> problems;
-  if (!isSafeRelativePath(skill.skillPath) || isHiddenPath(skill.skillPath))
+  if (!detail::isSafeRelativePath(skill.skillPath) || isHiddenPath(skill.skillPath))
   {
-    problems.push_back(skill.skillPath + ": a skill path must be relative and /-separated, without empty, hidden, '.' or '..' segments");
+    problems.push_back(skill.skillPath + ": a skill path must be relative and /-separated with safe non-hidden UTF-8 segments");
   }
   if (!skill.readFile)
   {
     problems.push_back(skill.skillPath + ": readFile is required");
   }
   throwProblems("dynamic skill", problems);
-
   Skill entry;
   entry.uri = uriOfPath(skill.skillPath + "/" + std::string(kSkillManifestFileName));
   entry.dynamic = true;
@@ -1050,14 +1721,18 @@ auto SkillCatalog::options() const noexcept -> const SkillCatalogOptions &
 
 auto SkillCatalog::findSkill(std::string_view uri) const -> std::optional<Skill>
 {
-  const auto match = impl_->skills.find(std::string(uri));
+  const std::optional<std::string> canonical = detail::canonicalizeUri(uri);
+  if (!canonical.has_value())
+  {
+    return std::nullopt;
+  }
+  const auto match = impl_->skills.find(*canonical);
   if (match == impl_->skills.end())
   {
     return std::nullopt;
   }
   return match->second;
 }
-
 static auto contentFor(std::string uri, std::string bytes, std::string mimeType) -> server::ResourceContent
 {
   // Text whenever the bytes are valid UTF-8, whatever the MIME type; a blob otherwise.
@@ -1073,21 +1748,20 @@ static auto contentFor(std::string uri, std::string bytes, std::string mimeType)
   throw server::ResourceReadError(jsonrpc::makeInternalError(std::nullopt, message));
 }
 
-/// The current bytes of a disk-backed file, only while it is still a regular
-/// file (a later symlink swap is never followed).
-static auto currentDiskBytes(const CatalogState &impl, const CatalogFile &file) -> std::string
+/// The current bytes and SHA-256 digest of a disk-backed file, read through
+/// the bounded no-follow descriptor/handle reader (symlinks, reparse points,
+/// FIFOs and growth past file.size are all rejected).
+static auto currentDiskBytes(const CatalogState &impl, const CatalogFile &file) -> ReadAndHashedBytes
 {
-  std::error_code error;
-  const bool regular = file.diskPath.has_value() && fs::is_regular_file(fs::symlink_status(*file.diskPath, error)) && !error;
-  if (!regular || !file.diskPath.has_value())
+  if (!file.diskLocation.has_value())
   {
-    impl.warn(SkillWarning {file.uri, "is no longer a regular file"});
+    impl.warn(SkillWarning {file.uri, "has no disk location"});
     throwInternal(file.uri + " could not be read");
   }
 
   try
   {
-    return readDiskFile(*file.diskPath, file.size);
+    return readAndHashDiskFile(*file.diskLocation, file.size);
   }
   catch (const std::runtime_error &readError)
   {
@@ -1103,33 +1777,24 @@ static auto readCatalogFile(const CatalogState &impl, const CatalogFile &file) -
     return contentFor(file.uri, *file.bytes, file.mimeType);
   }
 
-  std::string bytes = currentDiskBytes(impl, file);
-  if (static_cast<std::uint64_t>(bytes.size()) != file.size || computeSkillDigest(bytes) != file.digest)
+  ReadAndHashedBytes current = currentDiskBytes(impl, file);
+  if (static_cast<std::uint64_t>(current.bytes.size()) != file.size || current.digest != file.digest)
   {
     impl.warn(SkillWarning {file.uri, "changed since the skills catalog was built; rebuild it"});
     throwInternal(file.uri + " changed since the skills catalog was built");
   }
-  return contentFor(file.uri, std::move(bytes), file.mimeType);
-}
-
-/// The decoded `/`-separated path of @p uri below @p rootUri.
-static auto relativePathBelow(std::string_view rootUri, std::string_view uri) -> std::string
-{
-  std::string relative;
-  for (const std::string &segment : detail::splitPath(uri.substr(rootUri.size() + 1)))
-  {
-    if (!relative.empty())
-    {
-      relative.push_back('/');
-    }
-    relative += detail::percentDecode(segment);
-  }
-  return relative;
+  return contentFor(file.uri, std::move(current.bytes), file.mimeType);
 }
 
 auto SkillCatalog::readFile(std::string_view uri) const -> std::optional<server::ResourceContent>
 {
-  const auto file = impl_->files.find(std::string(uri));
+  const std::optional<std::string> canonical = detail::canonicalizeUri(uri);
+  if (!canonical.has_value())
+  {
+    return std::nullopt;
+  }
+
+  const auto file = impl_->files.find(*canonical);
   if (file != impl_->files.end())
   {
     return readCatalogFile(*impl_, file->second);
@@ -1137,18 +1802,12 @@ auto SkillCatalog::readFile(std::string_view uri) const -> std::optional<server:
 
   for (const DynamicEntry &entry : impl_->dynamicSkills)
   {
-    if (uri != entry.markdownUri && !detail::isWithinRoot(entry.rootUri, uri))
+    const std::optional<std::vector<std::string>> segments = detail::relativeSegmentsBelow(entry.rootUri, *canonical);
+    if (!segments.has_value())
     {
       continue;
     }
-    // The decoded request path reaches user code: the static-path rule, plus
-    // no `:` (`C:%5Cx` decodes to `C:\x`) and no Windows device or trimmed
-    // segment, before any callback runs.
-    const std::string relative = relativePathBelow(entry.rootUri, uri);
-    if (!isSafeDynamicPath(relative))
-    {
-      return std::nullopt;
-    }
+    const std::string relative = joinSegments(*segments);
     std::optional<std::string> bytes = entry.source.readFile(relative);
     if (!bytes.has_value())
     {
@@ -1159,13 +1818,8 @@ auto SkillCatalog::readFile(std::string_view uri) const -> std::optional<server:
   return std::nullopt;
 }
 
-static auto dynamicChildren(const DynamicEntry &entry, std::string_view uri) -> std::optional<std::vector<SkillDirectoryEntry>>
+static auto dynamicChildren(const DynamicEntry &entry, std::string_view relative, std::string_view parentCanonicalUri) -> std::optional<std::vector<SkillDirectoryEntry>>
 {
-  const std::string relative = uri == entry.rootUri ? std::string() : relativePathBelow(entry.rootUri, uri);
-  if (!relative.empty() && !isSafeDynamicPath(relative))
-  {
-    return std::nullopt;
-  }
   const std::optional<std::vector<std::string>> names = entry.source.listDirectory(relative);
   if (!names.has_value())
   {
@@ -1176,19 +1830,21 @@ static auto dynamicChildren(const DynamicEntry &entry, std::string_view uri) -> 
   for (const std::string &listed : *names)
   {
     const bool directory = !listed.empty() && listed.back() == '/';
-    const std::string name = directory ? listed.substr(0, listed.size() - 1) : listed;
-    if (!isSafeDynamicPath(name) || name.find('/') != std::string::npos)
+    const std::string name = directory ? listed.substr(0, listed.size() - 1U) : listed;
+    if (!detail::isSafePathSegment(name) || (relative.empty() && directory && name == kSkillManifestFileName))
     {
       continue;
     }
-    const std::string childUri = std::string(uri) + "/" + detail::percentEncodePathSegment(name);
+    std::string childUri(parentCanonicalUri);
+    childUri.push_back('/');
+    childUri += detail::percentEncodePathSegment(name);
     if (directory)
     {
-      children.push_back(SkillDirectoryEntry {childUri, name, std::string(kDirectoryMimeType), std::nullopt});
+      children.push_back(SkillDirectoryEntry {std::move(childUri), name, std::string(kDirectoryMimeType), std::nullopt});
     }
     else
     {
-      children.push_back(SkillDirectoryEntry {childUri, name, detail::mimeTypeFor(name), std::nullopt});
+      children.push_back(SkillDirectoryEntry {std::move(childUri), name, detail::mimeTypeFor(name), std::nullopt});
     }
   }
   std::sort(children.begin(), children.end(), [](const SkillDirectoryEntry &lhs, const SkillDirectoryEntry &rhs) -> bool { return lhs.uri < rhs.uri; });
@@ -1197,7 +1853,13 @@ static auto dynamicChildren(const DynamicEntry &entry, std::string_view uri) -> 
 
 auto SkillCatalog::readDirectory(std::string_view uri) const -> std::optional<std::vector<SkillDirectoryEntry>>
 {
-  const auto directory = impl_->directories.find(std::string(uri));
+  const std::optional<std::string> canonical = detail::canonicalizeUri(uri);
+  if (!canonical.has_value())
+  {
+    return std::nullopt;
+  }
+
+  const auto directory = impl_->directories.find(*canonical);
   if (directory != impl_->directories.end())
   {
     return directory->second;
@@ -1205,12 +1867,25 @@ auto SkillCatalog::readDirectory(std::string_view uri) const -> std::optional<st
 
   for (const DynamicEntry &entry : impl_->dynamicSkills)
   {
-    if (entry.source.listDirectory && (uri == entry.rootUri || (detail::isWithinRoot(entry.rootUri, uri) && uri != entry.markdownUri)))
+    if (!entry.source.listDirectory)
     {
-      return dynamicChildren(entry, uri);
+      continue;
+    }
+    if (*canonical == entry.rootUri)
+    {
+      return dynamicChildren(entry, std::string_view(), entry.rootUri);
+    }
+    // Canonical SKILL.md guard: rejects SKILL.md, %53KILL.md, SKILL%2Emd, etc.
+    if (*canonical == entry.markdownUri)
+    {
+      return std::nullopt;
+    }
+    const std::optional<std::vector<std::string>> segments = detail::relativeSegmentsBelow(entry.rootUri, *canonical);
+    if (segments.has_value())
+    {
+      return dynamicChildren(entry, joinSegments(*segments), *canonical);
     }
   }
   return std::nullopt;
 }
-
 }  // namespace mcp::ext::skills

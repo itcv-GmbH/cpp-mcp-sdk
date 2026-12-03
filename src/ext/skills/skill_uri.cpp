@@ -11,9 +11,9 @@
 
 #include "mcp/ext/skills/detail/skill_uri.hpp"
 
+#include "mcp/detail/ascii.hpp"
 #include "mcp/detail/base64url.hpp"
 #include "mcp/ext/skills/constants.hpp"
-
 namespace mcp::ext::skills::detail
 {
 
@@ -46,8 +46,15 @@ static constexpr int kHexLetterOffset = 10;
 static constexpr std::size_t kEscapeLength = 3;
 static constexpr std::string_view kUpperHexDigits = "0123456789ABCDEF";
 static constexpr std::string_view kCursorPrefix = "after:";
-static constexpr std::string_view kSkillMarkdownSuffix = "/SKILL.md";
 
+/// Reserved DOS device names, lowercase (Win32 "Naming Files, Paths, and
+/// Namespaces"; Windows also takes the superscript digits one to three,
+/// UTF-8 C2 B9, C2 B2 and C2 B3, in COM and LPT names), and the console
+/// names CreateFile opens.
+static constexpr std::array<std::string_view, 30> kDosDeviceNames = {
+  "con",         "prn",  "aux",  "nul",  "com1", "com2", "com3", "com4", "com5", "com6", "com7",        "com8",        "com9",        "com\xC2\xB9", "com\xC2\xB2",
+  "com\xC2\xB3", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9", "lpt\xC2\xB9", "lpt\xC2\xB2", "lpt\xC2\xB3", "conin$",      "conout$",
+};
 struct Utf8Lead
 {
   std::size_t width = 0;
@@ -253,6 +260,44 @@ auto splitPath(std::string_view path) -> std::vector<std::string>
   }
 }
 
+static auto isWindowsSpecialSegment(std::string_view segment) -> bool
+{
+  if (segment.empty() || segment.back() == '.' || segment.back() == ' ')
+  {
+    return true;
+  }
+  std::string_view base = segment.substr(0, segment.find('.'));
+  while (!base.empty() && base.back() == ' ')
+  {
+    base.remove_suffix(1);
+  }
+  return std::find(kDosDeviceNames.begin(), kDosDeviceNames.end(), mcp::detail::toLowerAscii(base)) != kDosDeviceNames.end();
+}
+
+auto isSafePathSegment(std::string_view segment) -> bool
+{
+  if (segment.empty() || segment == "." || segment == ".." || !isValidUtf8(segment))
+  {
+    return false;
+  }
+  if (segment.find('/') != std::string_view::npos || segment.find('\\') != std::string_view::npos || segment.find(':') != std::string_view::npos
+      || segment.find('\0') != std::string_view::npos)
+  {
+    return false;
+  }
+  return !isWindowsSpecialSegment(segment);
+}
+
+auto isSafeRelativePath(std::string_view path) -> bool
+{
+  if (path.empty())
+  {
+    return false;
+  }
+  const std::vector<std::string> segments = splitPath(path);
+  return std::all_of(segments.begin(), segments.end(), [](const std::string &segment) -> bool { return isSafePathSegment(segment); });
+}
+
 static auto hasScheme(std::string_view uri) -> bool
 {
   const std::size_t colon = uri.find(':');
@@ -266,19 +311,118 @@ static auto hasScheme(std::string_view uri) -> bool
                      [](char character) -> bool { return std::isalnum(static_cast<unsigned char>(character)) != 0 || character == '+' || character == '.' || character == '-'; });
 }
 
-auto skillRootUri(std::string_view skillMarkdownUri) -> std::optional<std::string>
+struct ParsedSkillUri
 {
-  if (!hasScheme(skillMarkdownUri) || skillMarkdownUri.find_first_of("?#") != std::string_view::npos || skillMarkdownUri.size() <= kSkillMarkdownSuffix.size())
+  std::string scheme;
+  bool hasAuthority = false;
+  std::vector<std::string> segments;
+};
+
+static auto parseSkillUri(std::string_view uri) -> std::optional<ParsedSkillUri>
+{
+  if (!hasScheme(uri) || uri.find_first_of("?#") != std::string_view::npos)
   {
     return std::nullopt;
   }
 
-  const std::string_view root = skillMarkdownUri.substr(0, skillMarkdownUri.size() - kSkillMarkdownSuffix.size());
-  if (skillMarkdownUri.substr(root.size()) != kSkillMarkdownSuffix || root.empty() || root.back() == '/' || root.back() == ':')
+  const std::size_t colon = uri.find(':');
+  ParsedSkillUri parsed;
+  parsed.scheme = mcp::detail::toLowerAscii(uri.substr(0, colon));
+  std::string_view rest = uri.substr(colon + 1);
+  if (rest.size() >= 2 && rest[0] == '/' && rest[1] == '/')
+  {
+    parsed.hasAuthority = true;
+    rest.remove_prefix(2);
+  }
+  else if (rest.empty() || rest.front() == '/')
   {
     return std::nullopt;
   }
-  return std::string(root);
+  if (rest.empty())
+  {
+    return std::nullopt;
+  }
+
+  const std::vector<std::string> rawSegments = splitPath(rest);
+  parsed.segments.reserve(rawSegments.size());
+  for (const std::string &rawSegment : rawSegments)
+  {
+    // Percent-encoding is decoded exactly once before every validation/comparison.
+    std::string decoded = percentDecode(rawSegment);
+    if (!isSafePathSegment(decoded))
+    {
+      return std::nullopt;
+    }
+    parsed.segments.push_back(std::move(decoded));
+  }
+  return parsed;
+}
+
+static auto formatCanonicalUri(const ParsedSkillUri &parsed) -> std::string
+{
+  std::string out = parsed.scheme;
+  out.push_back(':');
+  if (parsed.hasAuthority)
+  {
+    out += "//";
+  }
+  for (std::size_t index = 0; index < parsed.segments.size(); ++index)
+  {
+    if (index == 0)
+    {
+      out += parsed.hasAuthority ? percentEncodeComponent(parsed.segments[index]) : percentEncodePathSegment(parsed.segments[index]);
+      continue;
+    }
+    out.push_back('/');
+    out += percentEncodePathSegment(parsed.segments[index]);
+  }
+  return out;
+}
+
+auto canonicalizeUri(std::string_view uri) -> std::optional<std::string>
+{
+  const std::optional<ParsedSkillUri> parsed = parseSkillUri(uri);
+  if (!parsed.has_value())
+  {
+    return std::nullopt;
+  }
+  return formatCanonicalUri(*parsed);
+}
+
+auto relativeSegmentsBelow(std::string_view rootUri, std::string_view uri) -> std::optional<std::vector<std::string>>
+{
+  const std::optional<ParsedSkillUri> root = parseSkillUri(rootUri);
+  const std::optional<ParsedSkillUri> target = parseSkillUri(uri);
+  if (!root.has_value() || !target.has_value() || root->scheme != target->scheme || root->hasAuthority != target->hasAuthority || target->segments.size() <= root->segments.size())
+  {
+    return std::nullopt;
+  }
+  if (!std::equal(root->segments.begin(), root->segments.end(), target->segments.begin()))
+  {
+    return std::nullopt;
+  }
+  return std::vector<std::string>(target->segments.begin() + static_cast<std::ptrdiff_t>(root->segments.size()), target->segments.end());
+}
+
+auto isDirectChildOf(std::string_view directoryUri, std::string_view childUri) -> bool
+{
+  const std::optional<std::vector<std::string>> relative = relativeSegmentsBelow(directoryUri, childUri);
+  return relative.has_value() && relative->size() == 1;
+}
+
+auto skillRootUri(std::string_view skillMarkdownUri) -> std::optional<std::string>
+{
+  const std::optional<ParsedSkillUri> parsed = parseSkillUri(skillMarkdownUri);
+  if (!parsed.has_value() || parsed->segments.size() < 2 || parsed->segments.back() != kSkillManifestFileName)
+  {
+    return std::nullopt;
+  }
+  const std::size_t lastSlash = skillMarkdownUri.rfind('/');
+  if (lastSlash == std::string_view::npos)
+  {
+    return std::nullopt;
+  }
+  return std::string(skillMarkdownUri.substr(0, lastSlash));
 }
 
 auto lastSegmentOf(std::string_view rootUri) -> std::string
@@ -290,39 +434,17 @@ auto lastSegmentOf(std::string_view rootUri) -> std::string
 
 auto isWithinRoot(std::string_view rootUri, std::string_view uri) -> bool
 {
-  if (uri.size() <= rootUri.size() + 1 || uri.substr(0, rootUri.size()) != rootUri || uri[rootUri.size()] != '/' || uri.find_first_of("?#") != std::string_view::npos)
-  {
-    return false;
-  }
-
-  const std::vector<std::string> segments = splitPath(uri.substr(rootUri.size() + 1));
-  return std::all_of(segments.begin(),
-                     segments.end(),
-                     [](const std::string &segment) -> bool
-                     {
-                       const std::string decoded = percentDecode(segment);
-                       return !decoded.empty() && decoded != "." && decoded != ".." && decoded.find('/') == std::string::npos && decoded.find('\0') == std::string::npos;
-                     });
+  return relativeSegmentsBelow(rootUri, uri).has_value();
 }
 
 auto fileKey(std::string_view rootUri, std::string_view uri) -> std::string
 {
   const std::string_view withoutFragment = uri.substr(0, uri.find('#'));
-  if (withoutFragment.size() <= rootUri.size() + 1 || withoutFragment.substr(0, rootUri.size()) != rootUri || withoutFragment[rootUri.size()] != '/'
-      || withoutFragment.find('?') != std::string_view::npos)
+  if (const std::optional<ParsedSkillUri> parsed = parseSkillUri(withoutFragment); parsed.has_value() && relativeSegmentsBelow(rootUri, withoutFragment).has_value())
   {
-    return std::string(withoutFragment);
+    return formatCanonicalUri(*parsed);
   }
-
-  std::string key(rootUri);
-  for (const std::string &segment : splitPath(withoutFragment.substr(rootUri.size() + 1)))
-  {
-    const std::string decoded = percentDecode(segment);
-    key.push_back('/');
-    // A segment whose escapes do not decode to UTF-8 is kept literally (its `%` escaped).
-    key += percentEncodePathSegment(isValidUtf8(decoded) ? decoded : segment);
-  }
-  return key;
+  return std::string(withoutFragment);
 }
 
 static constexpr std::string_view kBase64Alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";

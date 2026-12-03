@@ -4,10 +4,12 @@
 // 2026-07-28 result is validated against the vendored ext-skills schema.
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -16,10 +18,14 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <variant>
 #include <vector>
 
+#if !defined(_WIN32)
+#  include <sys/stat.h>
+#endif
 #include <catch2/catch_test_macros.hpp>
 #include <jsoncons/json.hpp>
 #include <mcp/ext/skills/all.hpp>
@@ -1310,4 +1316,250 @@ TEST_CASE("SKL-08: one server answers a modern and a legacy client", "[ext][ext_
   REQUIRE(legacy["skills"] == modern["skills"]);
   REQUIRE(modern.contains("ttlMs"));
   REQUIRE_FALSE(legacy.contains("ttlMs"));
+}
+TEST_CASE("SKL-07: disk-backed reads refuse a symlinked intermediate directory, a leaf symlink swap, a FIFO, and a grown file", "[ext][ext_skills][SKL-N-550]")
+{
+  const TemporaryDirectory outside;
+  const TemporaryDirectory directory;
+
+  const std::string reviewContent = "# Review\n\nTwo approvals.\n";
+  const std::string notesContent = "# Notes\n\nOriginal notes.\n";
+  const std::string fifoSkillMarkdown = "---\nname: fifo-skill\ndescription: Skill for FIFO replacement test\n---\n";
+  const std::string grownSkillMarkdown = "---\nname: grown-skill\ndescription: Skill for post-registration growth test\n---\n";
+  const std::string smallContent(64, 'a');
+
+  directory.write("git-workflow/SKILL.md", kGitSkillMarkdown);
+  directory.write("git-workflow/references/REVIEW.md", reviewContent);
+  directory.write("pdf-processing/SKILL.md", kPdfSkillMarkdown);
+  directory.write("pdf-processing/notes.md", notesContent);
+  directory.write("fifo-skill/SKILL.md", fifoSkillMarkdown);
+  directory.write("fifo-skill/data.txt", "initial\n");
+  directory.write("grown-skill/SKILL.md", grownSkillMarkdown);
+  directory.write("grown-skill/data.txt", smallContent);
+
+  outside.write("references/REVIEW.md", reviewContent);
+  outside.write("notes.md", notesContent);
+
+  const auto warnings = std::make_shared<WarningLog>();
+  skills::SkillCatalogOptions options;
+  options.onWarning = [warnings](const skills::SkillWarning &warning) -> void
+  {
+    const std::scoped_lock lock(warnings->mutex);
+    warnings->warnings.push_back(warning);
+  };
+  skills::SkillCatalog catalog(std::move(options));
+  catalog.addDirectory(directory.path());
+  const auto server = makeServer(skills::SkillsServer(std::move(catalog)));
+
+#if !defined(_WIN32)
+  // 1. Intermediate directory swapped to a symlink pointing outside root (same bytes & digest).
+  fs::remove_all(directory.path() / "git-workflow" / "references");
+  fs::create_directory_symlink(outside.path() / "references", directory.path() / "git-workflow" / "references");
+  const mcp::jsonrpc::Response swappedDir = call(*server, modernRequest(1, "resources/read", uriParams("skill://git-workflow/references/REVIEW.md")));
+  REQUIRE(errorCodeOf(swappedDir) == kInternalError);
+
+  // 2. Leaf file swapped to a symlink pointing outside root (same bytes & digest).
+  fs::remove(directory.path() / "pdf-processing" / "notes.md");
+  fs::create_symlink(outside.path() / "notes.md", directory.path() / "pdf-processing" / "notes.md");
+  const mcp::jsonrpc::Response swappedLeaf = call(*server, modernRequest(2, "resources/read", uriParams("skill://pdf-processing/notes.md")));
+  REQUIRE(errorCodeOf(swappedLeaf) == kInternalError);
+
+  // 3. Leaf file replaced with a FIFO: must fail fast and never hang.
+  const fs::path fifoPath = directory.path() / "fifo-skill" / "data.txt";
+  fs::remove(fifoPath);
+  REQUIRE(::mkfifo(fifoPath.c_str(), 0600) == 0);
+  auto fifoPromise = std::make_shared<std::promise<std::optional<std::int32_t>>>();
+  std::future<std::optional<std::int32_t>> fifoFuture = fifoPromise->get_future();
+  std::thread fifoWorker(
+    [server, fifoPromise]() -> void
+    {
+      const mcp::jsonrpc::Response response = call(*server, modernRequest(3, "resources/read", uriParams("skill://fifo-skill/data.txt")));
+      fifoPromise->set_value(errorCodeOf(response));
+    });
+  const std::future_status fifoStatus = fifoFuture.wait_for(std::chrono::seconds(5));
+  REQUIRE(fifoStatus == std::future_status::ready);
+  fifoWorker.join();
+  REQUIRE(fifoFuture.get() == kInternalError);
+#endif
+
+  // 4. File grew well past its registered size after registration: must stop at the registered limit.
+  directory.write("grown-skill/data.txt", std::string(131072, 'x'));
+  const mcp::jsonrpc::Response grown = call(*server, modernRequest(4, "resources/read", uriParams("skill://grown-skill/data.txt")));
+  REQUIRE(errorCodeOf(grown) == kInternalError);
+
+  // Unmodified sibling file still reads cleanly.
+  REQUIRE(servedBytes(resultOf(call(*server, modernRequest(5, "resources/read", uriParams("skill://grown-skill/SKILL.md"))))) == grownSkillMarkdown);
+
+#if !defined(_WIN32)
+  REQUIRE(warnings->count() == 4);
+#else
+  REQUIRE(warnings->count() == 1);
+#endif
+  const std::vector<std::string> warningMessages = warnings->messages();
+  const bool stoppedAtLimit =
+    std::any_of(warningMessages.begin(), warningMessages.end(), [](const std::string &message) -> bool { return message.find("is larger than 64 bytes") != std::string::npos; });
+  REQUIRE(stoppedAtLimit);
+}
+TEST_CASE("SKL-06: percent-encoded SKILL.md and unsafe URIs never bypass dynamic skill directory or file guards", "[ext][ext_skills][SKL-N-552]")
+{
+  const auto log = std::make_shared<CallbackLog>();
+  skills::DynamicSkill daily;
+  daily.skillPath = "reports/daily";
+  daily.readFile = [log](std::string_view path) -> std::optional<std::string>
+  {
+    log->record(path);
+    if (path == "SKILL.md")
+    {
+      return std::string("---\nname: daily\ndescription: Assemble today's operational report\n---\n");
+    }
+    return std::string("generated:") + std::string(path);
+  };
+  daily.listDirectory = [log](std::string_view path) -> std::optional<std::vector<std::string>>
+  {
+    log->record(std::string("dir:") + std::string(path));
+    return std::vector<std::string> {"today.md"};
+  };
+
+  skills::SkillCatalog catalog;
+  catalog.addDynamicSkill(daily);
+  skills::SkillsServerOptions options;
+  options.directoryRead = true;
+  const auto server = makeServer(skills::SkillsServer(std::move(catalog), options));
+
+  std::int64_t id = 1;
+  // Percent-encoded SKILL.md must not bypass the SKILL.md guard on resources/directory/read.
+  const std::vector<std::string> badDirectoryUris = {
+    "skill://reports/daily/SKILL.md",
+    "skill://reports/daily/%53KILL.md",
+    "skill://reports/daily/SKILL%2Emd",
+    "skill://reports/%64aily/%53KILL.md",
+    "skill://reports/daily/%2e%2e/other",
+    "skill://reports/daily/./sub",
+    "skill://reports/daily//sub",
+    "skill://reports/daily/a%2Fb",
+    "skill://reports/daily/a%5Cb",
+    "skill://reports/daily/C:foo",
+    "skill://reports/daily/CON",
+    "skill://reports/daily/%43ON.txt",
+    "skill://reports/daily/nul.md",
+    "skill://reports/daily/COM1",
+  };
+  for (const std::string &uri : badDirectoryUris)
+  {
+    CAPTURE(uri);
+    CHECK(errorCodeOf(call(*server, modernRequest(id++, "resources/directory/read", uriParams(uri)))) == kInvalidParams);
+  }
+
+  // Unsafe URIs on resources/read never reach dynamic callbacks.
+  const std::vector<std::string> badFileUris = {
+    "skill://reports/daily/%2e%2e/secret.md",
+    "skill://reports/daily/./today.md",
+    "skill://reports/daily//today.md",
+    "skill://reports/daily/a%2Fb.md",
+    "skill://reports/daily/a%5Cb.md",
+    "skill://reports/daily/C:foo.md",
+    "skill://reports/daily/CON",
+    "skill://reports/daily/%43ON.txt",
+    "skill://reports/daily/nul.md",
+    "skill://reports/daily/COM1.txt",
+  };
+  for (const std::string &uri : badFileUris)
+  {
+    CAPTURE(uri);
+    CHECK(errorCodeOf(call(*server, modernRequest(id++, "resources/read", uriParams(uri)))) == kInvalidParams);
+  }
+
+  // Only the registration read of SKILL.md reached any callback.
+  REQUIRE(log->snapshot() == std::vector<std::string> {"SKILL.md"});
+
+  // Single-pass decoding: %252e%252e decodes once to literal "%2e%2e", not "..".
+  const JsonValue doubleEncoded = resultOf(call(*server, modernRequest(id++, "resources/read", uriParams("skill://reports/daily/%252e%252e"))));
+  REQUIRE(servedBytes(doubleEncoded) == "generated:%2e%2e");
+
+  // Registration refuses skill paths and file paths with `:` or Windows device names.
+  const std::vector<std::vector<skills::SkillFile>> badTrees = {
+    {{"CON/daily/SKILL.md", "---\nname: daily\ndescription: Bad prefix\n---\n"}},
+    {{"c:/daily/SKILL.md", "---\nname: daily\ndescription: Bad drive prefix\n---\n"}},
+    {{"daily/SKILL.md", "---\nname: daily\ndescription: Bad file\n---\n"}, {"daily/CON.md", "x"}},
+    {{"daily/SKILL.md", "---\nname: daily\ndescription: Bad file\n---\n"}, {"daily/nul", "x"}},
+    {{"daily/SKILL.md", "---\nname: daily\ndescription: Bad file\n---\n"}, {"daily/COM1.txt", "x"}},
+    {{"daily/SKILL.md", "---\nname: daily\ndescription: Bad file\n---\n"}, {"daily/foo:bar.md", "x"}},
+  };
+  for (const std::vector<skills::SkillFile> &tree : badTrees)
+  {
+    CAPTURE(tree.back().path);
+    skills::SkillCatalog rejected;
+    REQUIRE_THROWS_AS(rejected.addFiles(tree), std::invalid_argument);
+    REQUIRE(rejected.skills().empty());
+  }
+
+  for (const std::string &badSkillPath : {"CON/daily", "c:/daily", "nul.txt/daily", "COM1/daily"})
+  {
+    CAPTURE(badSkillPath);
+    skills::DynamicSkill badDynamic;
+    badDynamic.skillPath = badSkillPath;
+    badDynamic.readFile = [](std::string_view) -> std::optional<std::string> { return std::string("---\nname: daily\ndescription: Bad\n---\n"); };
+    skills::SkillCatalog rejected;
+    REQUIRE_THROWS_AS(rejected.addDynamicSkill(std::move(badDynamic)), std::invalid_argument);
+    REQUIRE(rejected.skills().empty());
+  }
+}
+
+TEST_CASE("SKL-07: addDirectory refuses a tree that exceeds maxDirectoryFiles or maxDirectoryBytes", "[ext][ext_skills][SKL-N-553]")
+{
+  REQUIRE(skills::SkillCatalogOptions {}.maxDirectoryFiles == skills::kDefaultMaxDirectoryFiles);
+  REQUIRE(skills::SkillCatalogOptions {}.maxDirectoryBytes == skills::kDefaultMaxDirectoryBytes);
+  REQUIRE(skills::kDefaultMaxDirectoryFiles >= skills::kMaxSkillFiles);
+  REQUIRE(skills::kDefaultMaxDirectoryBytes >= skills::kMaxSkillBytes);
+
+  // File-count hard cap: 5 files on disk with a cap of 4 must throw and register nothing.
+  const TemporaryDirectory manyFilesDir;
+  manyFilesDir.write("capped-files/SKILL.md", "---\nname: capped-files\ndescription: Exceeds file cap\n---\n");
+  for (int index = 0; index < 4; ++index)
+  {
+    manyFilesDir.write("capped-files/part-" + std::to_string(index) + ".md", "x");
+  }
+  skills::SkillCatalogOptions fileCapOptions;
+  fileCapOptions.maxDirectoryFiles = 4;
+  skills::SkillCatalog fileCapCatalog(fileCapOptions);
+  REQUIRE_THROWS_AS(fileCapCatalog.addDirectory(manyFilesDir.path()), std::invalid_argument);
+  REQUIRE(fileCapCatalog.skills().empty());
+
+  // Cumulative-byte hard cap across multiple files.
+  const TemporaryDirectory multiByteDir;
+  multiByteDir.write("capped-bytes/SKILL.md", "---\nname: capped-bytes\ndescription: Exceeds byte cap\n---\n");
+  multiByteDir.write("capped-bytes/a.txt", std::string(1200, 'a'));
+  multiByteDir.write("capped-bytes/b.txt", std::string(1200, 'b'));
+  skills::SkillCatalogOptions byteCapOptions;
+  byteCapOptions.maxDirectoryBytes = 2000;
+  skills::SkillCatalog byteCapCatalog(byteCapOptions);
+  REQUIRE_THROWS_AS(byteCapCatalog.addDirectory(multiByteDir.path()), std::invalid_argument);
+  REQUIRE(byteCapCatalog.skills().empty());
+
+  // Single file larger than maxDirectoryBytes.
+  const TemporaryDirectory singleBigDir;
+  singleBigDir.write("big-file/SKILL.md", "---\nname: big-file\ndescription: One large file\n---\n");
+  singleBigDir.write("big-file/blob.bin", std::string(100000, 'z'));
+  skills::SkillCatalogOptions bigCapOptions;
+  bigCapOptions.maxDirectoryBytes = 4096;
+  skills::SkillCatalog bigCapCatalog(bigCapOptions);
+  REQUIRE_THROWS_AS(bigCapCatalog.addDirectory(singleBigDir.path()), std::invalid_argument);
+  REQUIRE(bigCapCatalog.skills().empty());
+}
+
+TEST_CASE("SKL-07: addDirectory accepts a tree at exactly maxDirectoryFiles and maxDirectoryBytes", "[ext][ext_skills][SKL-P-553]")
+{
+  const std::string markdown = "---\nname: exact-cap\ndescription: Fits exact directory caps\n---\n";
+  const std::string data(250, 'q');
+  const TemporaryDirectory directory;
+  directory.write("exact-cap/SKILL.md", markdown);
+  directory.write("exact-cap/data.txt", data);
+
+  skills::SkillCatalogOptions options;
+  options.maxDirectoryFiles = 2;
+  options.maxDirectoryBytes = static_cast<std::uint64_t>(markdown.size() + data.size());
+  skills::SkillCatalog catalog(options);
+  catalog.addDirectory(directory.path());
+  REQUIRE(catalog.findSkill("skill://exact-cap/SKILL.md").has_value());
+  REQUIRE(catalog.readFile("skill://exact-cap/data.txt").has_value());
 }

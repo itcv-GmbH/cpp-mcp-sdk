@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
@@ -35,11 +36,11 @@
 #include "mcp/ext/skills/skill_markdown.hpp"
 #include "mcp/ext/skills/skill_resource.hpp"
 #include "mcp/ext/skills/skill_verification_error.hpp"
+#include "mcp/ext/skills/skills_client_options.hpp"
 #include "mcp/ext/skills/skills_unsupported_error.hpp"
 #include "mcp/jsonrpc/error_response.hpp"
 #include "mcp/jsonrpc/response.hpp"
 #include "mcp/jsonrpc/success_response.hpp"
-#include "mcp/lifecycle/session/request_options.hpp"
 #include "mcp/sdk/meta.hpp"
 #include "mcp/server/cache_control.hpp"
 
@@ -55,10 +56,23 @@ struct ReadTarget
   std::optional<SkillResource> listed;
   bool manifest = false;
 };
+struct DynamicUsage
+{
+  std::size_t files = 0;
+  std::uint64_t bytes = 0;
+};
 
-SkillsClient::SkillsClient(std::shared_ptr<client::Client> client, std::string serverLabel)
+struct SkillsClient::DynamicBudgetState
+{
+  std::mutex mutex;
+  std::map<std::string, DynamicUsage> usageBySkill;
+};
+
+SkillsClient::SkillsClient(std::shared_ptr<client::Client> client, std::string serverLabel, SkillsClientOptions options)
   : client_(std::move(client))
   , serverLabel_(std::move(serverLabel))
+  , options_(options)
+  , dynamicState_(std::make_shared<DynamicBudgetState>())
 {
   if (!client_)
   {
@@ -70,11 +84,21 @@ SkillsClient::SkillsClient(std::shared_ptr<client::Client> client, std::string s
   }
 }
 
+SkillsClient::~SkillsClient() = default;
+SkillsClient::SkillsClient(const SkillsClient &other) = default;
+auto SkillsClient::operator=(const SkillsClient &other) -> SkillsClient & = default;
+SkillsClient::SkillsClient(SkillsClient &&other) noexcept = default;
+auto SkillsClient::operator=(SkillsClient &&other) noexcept -> SkillsClient & = default;
+
 auto SkillsClient::serverLabel() const noexcept -> const std::string &
 {
   return serverLabel_;
 }
 
+auto SkillsClient::options() const noexcept -> const SkillsClientOptions &
+{
+  return options_;
+}
 auto SkillsClient::supported() const -> bool
 {
   return client_->serverSupportsExtension(kSkillsExtensionId);
@@ -192,7 +216,7 @@ static auto parseEntries(const jsoncons::json &values, const SkillsClient &owner
     try
     {
       Skill entry = Skill::fromJson(value);
-      ++copies[entry.uri];
+      ++copies[detail::canonicalizeUri(entry.uri).value_or(entry.uri)];
       parsed.emplace_back(index, std::move(entry));
     }
     catch (const std::invalid_argument &error)
@@ -206,7 +230,7 @@ static auto parseEntries(const jsoncons::json &values, const SkillsClient &owner
   skills.reserve(parsed.size());
   for (auto &[position, entry] : parsed)
   {
-    if (copies[entry.uri] > 1)
+    if (copies[detail::canonicalizeUri(entry.uri).value_or(entry.uri)] > 1)
     {
       problems.push_back(SkillEntryProblem {position, entry.uri, "the same uri is listed more than once"});
       continue;
@@ -352,7 +376,12 @@ static auto readDirectoryPage(client::Client &client, const std::string &uri, co
   {
     try
     {
-      page.resources.push_back(SkillDirectoryEntry::fromJson(value));
+      SkillDirectoryEntry entry = SkillDirectoryEntry::fromJson(value);
+      if (!detail::isDirectChildOf(uri, entry.uri))
+      {
+        throw std::invalid_argument("directory entry \"" + entry.uri + "\" is not a direct child of " + uri);
+      }
+      page.resources.push_back(std::move(entry));
     }
     catch (const std::invalid_argument &error)
     {
@@ -369,6 +398,10 @@ auto SkillsClient::readDirectory(const std::string &uri, const lifecycle::sessio
   {
     throw SkillsUnsupportedError("the server does not advertise directoryRead for " + std::string(kSkillsExtensionId) + " (required for "
                                  + std::string(kResourcesDirectoryReadMethod) + ")");
+  }
+  if (!detail::canonicalizeUri(uri).has_value())
+  {
+    throw std::invalid_argument("directory URI \"" + uri + "\" is invalid or contains an unsafe path segment");
   }
 
   SkillDirectoryListing listing;
@@ -394,50 +427,50 @@ auto SkillsClient::readDirectory(const std::string &uri, const lifecycle::sessio
 static auto resolveReference(const std::string &root, std::string_view reference) -> std::optional<std::string>
 {
   const std::string_view withoutFragment = reference.substr(0, reference.find('#'));
-  const std::size_t colon = withoutFragment.find(':');
-  const std::size_t slash = withoutFragment.find('/');
-  if (colon != std::string_view::npos && (slash == std::string_view::npos || colon < slash))
-  {
-    return std::string(withoutFragment);
-  }
-  if (withoutFragment.empty() || withoutFragment.front() == '/')
+  if (withoutFragment.empty() || withoutFragment.find('?') != std::string_view::npos)
   {
     return std::nullopt;
   }
 
-  std::vector<std::string> segments;
+  const std::size_t colon = withoutFragment.find(':');
+  const std::size_t slash = withoutFragment.find('/');
+  if (colon != std::string_view::npos && (slash == std::string_view::npos || colon < slash))
+  {
+    if (!detail::isWithinRoot(root, withoutFragment))
+    {
+      return std::nullopt;
+    }
+    return std::string(withoutFragment);
+  }
+  if (withoutFragment.front() == '/')
+  {
+    return std::nullopt;
+  }
+
+  std::vector<std::string> decodedSegments;
   for (const std::string &segment : detail::splitPath(withoutFragment))
   {
     if (segment == ".")
     {
       continue;
     }
-    if (segment == "..")
-    {
-      if (segments.empty())
-      {
-        return std::nullopt;
-      }
-      segments.pop_back();
-      continue;
-    }
-    if (segment.empty())
+    const std::string decoded = detail::percentDecode(segment);
+    if (!detail::isSafePathSegment(decoded))
     {
       return std::nullopt;
     }
-    segments.push_back(segment);
+    decodedSegments.push_back(decoded);
   }
-  if (segments.empty())
+  if (decodedSegments.empty())
   {
     return std::nullopt;
   }
 
   std::string uri = root;
-  for (const std::string &segment : segments)
+  for (const std::string &decoded : decodedSegments)
   {
     uri.push_back('/');
-    const std::string decoded = detail::percentDecode(segment);
-    uri += detail::percentEncodePathSegment(detail::isValidUtf8(decoded) ? decoded : segment);
+    uri += detail::percentEncodePathSegment(decoded);
   }
   return uri;
 }
@@ -522,6 +555,48 @@ static auto fetchContent(client::Client &client, const std::string &root, const 
   throw SkillVerificationError(SkillVerificationFailure::kInvalidContent, uri, "resources/read returned no contents for " + uri);
 }
 
+static auto checkDynamicBudget(const SkillsClientOptions &options, const DynamicUsage &usage, std::uint64_t addBytes, const std::string &skillUri, const std::string &targetUri)
+  -> void
+{
+  if (usage.files >= options.maxDynamicSkillFiles)
+  {
+    throw SkillVerificationError(
+      SkillVerificationFailure::kSize, targetUri, "dynamic skill " + skillUri + " reached the client limit of " + std::to_string(options.maxDynamicSkillFiles) + " files");
+  }
+  if (addBytes > options.maxDynamicSkillBytes || usage.bytes > options.maxDynamicSkillBytes - addBytes)
+  {
+    throw SkillVerificationError(
+      SkillVerificationFailure::kSize, targetUri, "dynamic skill " + skillUri + " exceeded the client limit of " + std::to_string(options.maxDynamicSkillBytes) + " bytes");
+  }
+}
+
+static auto verifyManifestFrontmatter(const Skill &entry, const std::string &targetUri, SkillFileContent &file) -> void
+{
+  SkillMarkdown markdown;
+  try
+  {
+    markdown = SkillMarkdown::parseRemote(file.bytes);
+  }
+  catch (const FrontmatterError &error)
+  {
+    throw SkillVerificationError(SkillVerificationFailure::kFrontmatter, targetUri, "the frontmatter of " + targetUri + " cannot be read: " + error.what());
+  }
+
+  const std::vector<std::string> differences = frontmatterDifferences(entry.frontmatter, markdown.frontmatter);
+  if (!differences.empty())
+  {
+    std::string message = "the frontmatter of " + targetUri + " differs from the skill entry:";
+    for (const std::string &difference : differences)
+    {
+      message += " " + difference + ";";
+    }
+    throw SkillVerificationError(SkillVerificationFailure::kFrontmatter, targetUri, message);
+  }
+
+  file.frontmatter = std::move(markdown.frontmatter);
+  file.body = std::move(markdown.body);
+}
+
 auto SkillsClient::readSkillFile(const RemoteSkill &skill, std::string_view reference, const lifecycle::session::RequestOptions &options) const -> SkillFileContent
 {
   requireSupported(kResourcesReadMethod);
@@ -542,6 +617,13 @@ auto SkillsClient::readSkillFile(const RemoteSkill &skill, std::string_view refe
   }
 
   const ReadTarget target = resolveTarget(skill.entry, reference);
+  const std::string budgetKey = skill.entry.dynamic ? detail::canonicalizeUri(skill.entry.uri).value_or(skill.entry.uri) : std::string();
+  if (skill.entry.dynamic)
+  {
+    const std::scoped_lock lock(dynamicState_->mutex);
+    checkDynamicBudget(options_, dynamicState_->usageBySkill[budgetKey], 0U, skill.entry.uri, target.uri);
+  }
+
   FetchedContent fetched = fetchContent(*client_, skill.entry.rootUri(), target.uri, options);
 
   if (target.listed.has_value())
@@ -558,40 +640,32 @@ auto SkillsClient::readSkillFile(const RemoteSkill &skill, std::string_view refe
       throw SkillVerificationError(SkillVerificationFailure::kDigest, target.uri, target.uri + " has digest " + digest + "; the skill entry lists " + target.listed->digest);
     }
   }
+  else if (skill.entry.dynamic)
+  {
+    const std::scoped_lock lock(dynamicState_->mutex);
+    checkDynamicBudget(options_, dynamicState_->usageBySkill[budgetKey], static_cast<std::uint64_t>(fetched.bytes.size()), skill.entry.uri, target.uri);
+  }
 
   SkillFileContent file;
   file.uri = target.uri;
   file.mimeType = std::move(fetched.mimeType);
   file.verified = target.listed.has_value();
   file.bytes = std::move(fetched.bytes);
-  if (!target.manifest)
+  if (target.manifest)
   {
-    return file;
+    verifyManifestFrontmatter(skill.entry, target.uri, file);
   }
 
-  SkillMarkdown markdown;
-  try
+  if (skill.entry.dynamic)
   {
-    markdown = SkillMarkdown::parseRemote(file.bytes);
-  }
-  catch (const FrontmatterError &error)
-  {
-    throw SkillVerificationError(SkillVerificationFailure::kFrontmatter, target.uri, "the frontmatter of " + target.uri + " cannot be read: " + error.what());
-  }
-
-  const std::vector<std::string> differences = frontmatterDifferences(skill.entry.frontmatter, markdown.frontmatter);
-  if (!differences.empty())
-  {
-    std::string message = "the frontmatter of " + target.uri + " differs from the skill entry:";
-    for (const std::string &difference : differences)
-    {
-      message += " " + difference + ";";
-    }
-    throw SkillVerificationError(SkillVerificationFailure::kFrontmatter, target.uri, message);
+    const auto acceptedBytes = static_cast<std::uint64_t>(file.bytes.size());
+    const std::scoped_lock lock(dynamicState_->mutex);
+    DynamicUsage &usage = dynamicState_->usageBySkill[budgetKey];
+    checkDynamicBudget(options_, usage, acceptedBytes, skill.entry.uri, target.uri);
+    ++usage.files;
+    usage.bytes += acceptedBytes;
   }
 
-  file.frontmatter = std::move(markdown.frontmatter);
-  file.body = std::move(markdown.body);
   return file;
 }
 

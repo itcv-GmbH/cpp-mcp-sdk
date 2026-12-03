@@ -30,6 +30,11 @@ inline constexpr std::string_view kDigestPrefix = "sha256:";
 inline constexpr std::size_t kMaxSkillFiles = 512;
 inline constexpr std::uint64_t kMaxSkillBytes = 16ULL * 1024ULL * 1024ULL;
 
+/// Default hard caps enforced by SkillCatalog::addDirectory() when walking
+/// a directory tree (16 maximum-size skills).
+inline constexpr std::size_t kDefaultMaxDirectoryFiles = static_cast<std::size_t>(16U) * kMaxSkillFiles;
+inline constexpr std::uint64_t kDefaultMaxDirectoryBytes = 16ULL * kMaxSkillBytes;
+
 /**
  * @brief The `limits.maxMessageSizeBytes` both peers need for every skill
  * within those limits: 24 MiB.
