@@ -23,6 +23,12 @@ option(MCP_SDK_ENABLE_SKILLS "Enable the Skills extension (needs yaml-cpp, TLS a
 # satisfy, e.g. Homebrew clang-tidy with no checks enabled).
 option(MCP_SDK_ENABLE_CLANG_TIDY "Run clang-tidy during build" ON)
 
+# Optional directory for per-executable Catch2 JUnit XML files (empty disables).
+# Sets BAZEL_TEST=1 and XML_OUTPUT_FILE=<dir>/<test>.xml on each Catch2 test in
+# tests/CMakeLists.txt without requiring CMake >= 3.29 (CMAKE_TEST_LAUNCHER) or
+# a Python interpreter on the test runner.
+set(MCP_SDK_CATCH2_JUNIT_DIR "" CACHE PATH "Directory for per-executable Catch2 JUnit XML files (empty disables)")
+
 if(NOT MCP_SDK_ENABLE_AUTH AND NOT MCP_SDK_ENABLE_TLS)
     message(STATUS "Both MCP_SDK_ENABLE_AUTH and MCP_SDK_ENABLE_TLS are OFF")
 endif()

@@ -27,6 +27,13 @@ add_custom_command(
 
 add_custom_target(generate_test_certs ALL DEPENDS ${TEST_CERTS_GENERATED})
 
+set(_mcp_catch2_junit_dir "")
+if(MCP_SDK_CATCH2_JUNIT_DIR)
+    file(TO_CMAKE_PATH "${MCP_SDK_CATCH2_JUNIT_DIR}" _mcp_catch2_junit_dir_raw)
+    get_filename_component(_mcp_catch2_junit_dir "${_mcp_catch2_junit_dir_raw}" ABSOLUTE BASE_DIR "${CMAKE_BINARY_DIR}")
+    file(MAKE_DIRECTORY "${_mcp_catch2_junit_dir}")
+endif()
+
 # Helper function to define a test executable
 function(mcp_add_test TEST_NAME SOURCE_FILE)
     add_executable(${TEST_NAME} ${SOURCE_FILE})
@@ -54,6 +61,12 @@ function(mcp_add_test TEST_NAME SOURCE_FILE)
     # genuinely pin behavior to one era override LABELS afterwards, e.g.:
     #   set_tests_properties(<name> PROPERTIES LABELS "<tags>;mode_legacy")
     set_tests_properties(${TEST_NAME} PROPERTIES LABELS "mode_legacy;mode_stateless")
+    if(_mcp_catch2_junit_dir)
+        set_property(TEST ${TEST_NAME} APPEND PROPERTY ENVIRONMENT
+            "BAZEL_TEST=1"
+            "XML_OUTPUT_FILE=${_mcp_catch2_junit_dir}/${TEST_NAME}.xml"
+        )
+    endif()
 endfunction()
 
 # Helper function for tests without Catch2 (e.g., smoke tests)
