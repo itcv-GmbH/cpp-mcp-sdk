@@ -3,6 +3,7 @@
 #include <mcp/transport/http/header_annotations.hpp>
 #include <mcp/transport/http/header_utils.hpp>
 #include <mcp/transport/http/header_value_codec.hpp>
+#include <mcp/transport/http/http_client_address_blocked_error.hpp>
 #include <mcp/transport/http/http_client_options.hpp>
 #include <mcp/transport/http/http_client_runtime.hpp>
 #include <mcp/transport/http/http_endpoint_config.hpp>
