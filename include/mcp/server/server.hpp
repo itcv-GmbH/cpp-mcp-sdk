@@ -184,6 +184,7 @@ public:
   static auto paginateList(ListEndpoint endpoint, const std::optional<std::string> &cursor, std::size_t totalItems, std::size_t pageSize) -> PaginationWindow;
 
 private:
+  friend class SimpleServer;
   struct TaskStatusObserverState;
 
   auto configureSessionInitialization() -> void;

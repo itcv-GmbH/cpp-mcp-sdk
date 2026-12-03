@@ -1,6 +1,7 @@
 // APP: MCP Apps server helpers (plan section 6.4, rows APP-01 to APP-07),
 // against the vendored stable revision (ext-apps 298e884e, 2026-01-26).
 
+#include <algorithm>
 #include <cstdint>
 #include <fstream>
 #include <functional>
@@ -18,6 +19,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 #include <jsoncons/json.hpp>
+#include <mcp/ext/all.hpp>
 #include <mcp/ext/apps/all.hpp>
 #include <mcp/jsonrpc/all.hpp>
 #include <mcp/lifecycle/session/server_capabilities.hpp>
@@ -1227,4 +1229,400 @@ TEST_CASE("APP-07: a server that did not enable Apps advertises nothing for it",
   auto built = simple.build();
   CHECK_FALSE(apps::appsEnabled(*built));
   CHECK_FALSE(advertisedUi(discoverCapabilities(*built)).has_value());
+}
+
+// ---------------------------------------------------------------------------
+// Review regressions (APP-520..524)
+// ---------------------------------------------------------------------------
+
+TEST_CASE("APP-04: SimpleServer checks UI links after every configure hook in either order when all links are readable", "[ext][ext_apps][APP-P-520]")
+{
+  const auto verifyOrder = [](bool enableFirst) -> void
+  {
+    auto simple = mcp::server::SimpleServer::create("apps-order", "1.0.0");
+    if (enableFirst)
+    {
+      apps::enableApps(simple);
+    }
+    simple.configure([](mcp::server::Server &server) -> void { apps::registerAppTool(server, weatherTool(), widgetLink(), fallbackHandler()); });
+    if (!enableFirst)
+    {
+      apps::enableApps(simple);
+    }
+    simple.configure([](mcp::server::Server &server) -> void { apps::registerUiResource(server, widgetResource()); });
+
+    const std::shared_ptr<mcp::server::Server> built = simple.build();
+    built->start();
+    const JsonValue listed = resultOf(modern(*built, 2, "tools/list", JsonValue::object()));
+    REQUIRE(listed["tools"].size() == 1);
+    CHECK(listed["tools"][0]["name"].as<std::string>() == "show_weather");
+    const JsonValue read = resultOf(modern(*built, 3, "resources/read", uriParams(kWidgetUri)));
+    REQUIRE(read["contents"].size() == 1);
+    CHECK(read["contents"][0]["text"].as<std::string>() == kWidgetHtml);
+    built->stop();
+  };
+
+  verifyOrder(/*enableFirst=*/true);
+  verifyOrder(/*enableFirst=*/false);
+}
+
+TEST_CASE("APP-04: SimpleServer refuses to start for dangling links registered in any configure hook and installs the extension validator", "[ext][ext_apps][APP-N-520]")
+{
+  const auto verifyDanglingOrder = [](bool enableFirst) -> void
+  {
+    auto simple = std::make_shared<mcp::server::SimpleServer>(mcp::server::SimpleServer::create("apps-dangling", "1.0.0"));
+    if (enableFirst)
+    {
+      apps::enableApps(*simple);
+    }
+    simple->configure(
+      [](mcp::server::Server &server) -> void
+      {
+        mcp::server::ToolDefinition tool = weatherTool("dangling_in_configure");
+        tool.metadata = parseJson(R"({"ui": {"resourceUri": "ui://weather/missing"}})");
+        server.registerTool(std::move(tool), fallbackHandler());
+      });
+    if (!enableFirst)
+    {
+      apps::enableApps(*simple);
+    }
+
+    const std::shared_ptr<mcp::server::Server> built = simple->build();
+    CHECK_THROWS_WITH(built->start(), Catch::Matchers::ContainsSubstring("dangling_in_configure") && Catch::Matchers::ContainsSubstring("ui://weather/missing"));
+
+    mcp::server::StdioServerRunner runner([simple]() -> std::shared_ptr<mcp::server::Server> { return simple->build(); });
+    std::istringstream input(stdioLine(makeModernRequest(7, "tools/list", JsonValue::object(), JsonValue::object())));
+    std::ostringstream output;
+    std::ostringstream errors;
+    REQUIRE_THROWS_WITH(runner.run(input, output, errors), Catch::Matchers::ContainsSubstring("dangling_in_configure"));
+    CHECK(output.str().empty());
+  };
+
+  verifyDanglingOrder(/*enableFirst=*/true);
+  verifyDanglingOrder(/*enableFirst=*/false);
+
+  // enableApps(SimpleServer&) must also register the process-wide extension start
+  // validator, matching enableApps(ServerCapabilities&).
+  struct ValidatorRestoreGuard
+  {
+    ~ValidatorRestoreGuard() { mcp::server::Server::setExtensionStartValidator(std::string(apps::kExtensionId), &apps::validateToolUiLinks); }
+  };
+  const ValidatorRestoreGuard restoreGuard;
+  mcp::server::Server::setExtensionStartValidator(std::string(apps::kExtensionId), nullptr);
+
+  auto simple = mcp::server::SimpleServer::create("apps-validator-parity", "1.0.0");
+  apps::enableApps(simple);
+
+  mcp::server::ServerConfiguration handConfig;
+  handConfig.capabilities = serverCapabilities(/*enableApps=*/false);
+  handConfig.capabilities.setExtension(std::string(apps::kExtensionId), JsonValue::object());
+  auto handServer = mcp::server::Server::create(std::move(handConfig));
+  mcp::server::ToolDefinition dangling = weatherTool("hand_written");
+  dangling.metadata = parseJson(R"({"ui": {"resourceUri": "ui://weather/missing"}})");
+  handServer->registerTool(std::move(dangling), fallbackHandler());
+  CHECK_THROWS_WITH(handServer->start(), Catch::Matchers::ContainsSubstring("hand_written") && Catch::Matchers::ContainsSubstring("ui://weather/missing"));
+}
+
+TEST_CASE("APP-07: SimpleServer with Apps tools and resources registered only in configure advertises tools and resources in legacy initialize", "[ext][ext_apps][APP-P-521]")
+{
+  auto simple = mcp::server::SimpleServer::create("apps-legacy-simple", "1.0.0");
+  apps::enableApps(simple);
+  simple.configure(
+    [](mcp::server::Server &server) -> void
+    {
+      apps::registerUiResource(server, widgetResource());
+      apps::registerAppTool(server, weatherTool(), widgetLink(), fallbackHandler());
+    });
+
+  const std::shared_ptr<mcp::server::Server> legacyServer = simple.build();
+  legacyServer->start();
+  const JsonValue initializeResult = initializeLegacy(*legacyServer, appsDeclaration(apps::appsClientSettings()));
+  const JsonValue &capabilities = initializeResult["capabilities"];
+
+  REQUIRE(capabilities.contains("tools"));
+  CHECK(capabilities["tools"].is_object());
+  CHECK_FALSE(capabilities["tools"].contains("listChanged"));
+  REQUIRE(capabilities.contains("resources"));
+  CHECK(capabilities["resources"].is_object());
+  CHECK_FALSE(capabilities["resources"].contains("listChanged"));
+  CHECK_FALSE(capabilities["resources"].contains("subscribe"));
+  CHECK_FALSE(capabilities.contains("prompts"));
+  CHECK(advertisedUi(capabilities) == std::optional<JsonValue>(JsonValue::object()));
+
+  const JsonValue listedTools = resultOf(legacy(*legacyServer, 2, "tools/list", JsonValue::object()));
+  REQUIRE(listedTools["tools"].size() == 1);
+  CHECK(listedTools["tools"][0]["name"].as<std::string>() == "show_weather");
+
+  const JsonValue called = resultOf(legacy(*legacyServer, 3, "tools/call", toolCallParams("show_weather")));
+  REQUIRE(called["content"].size() == 1);
+  CHECK(called["content"][0]["text"].as<std::string>() == kFallbackText);
+  CHECK(called.contains("structuredContent"));
+
+  const JsonValue read = resultOf(legacy(*legacyServer, 4, "resources/read", uriParams(kWidgetUri)));
+  REQUIRE(read["contents"].size() == 1);
+  CHECK(read["contents"][0]["text"].as<std::string>() == kWidgetHtml);
+  legacyServer->stop();
+
+  const std::shared_ptr<mcp::server::Server> modernServer = simple.build();
+  const JsonValue discovered = discoverCapabilities(*modernServer);
+  CHECK(discovered.contains("tools"));
+  CHECK(discovered.contains("resources"));
+  CHECK_FALSE(discovered.contains("prompts"));
+  CHECK(advertisedUi(discovered) == std::optional<JsonValue>(JsonValue::object()));
+}
+
+TEST_CASE("APP-07: SimpleServer with enableApps and no tools or resources does not advertise tools, resources or prompts", "[ext][ext_apps][APP-N-521]")
+{
+  auto simple = mcp::server::SimpleServer::create("apps-empty-simple", "1.0.0");
+  apps::enableApps(simple);
+
+  const std::shared_ptr<mcp::server::Server> built = simple.build();
+  built->start();
+  const JsonValue initializeResult = initializeLegacy(*built, std::nullopt);
+  const JsonValue &capabilities = initializeResult["capabilities"];
+  CHECK_FALSE(capabilities.contains("tools"));
+  CHECK_FALSE(capabilities.contains("resources"));
+  CHECK_FALSE(capabilities.contains("prompts"));
+  CHECK(advertisedUi(capabilities) == std::optional<JsonValue>(JsonValue::object()));
+  CHECK_FALSE(isSuccess(legacy(*built, 2, "tools/list", JsonValue::object())));
+  CHECK_FALSE(isSuccess(legacy(*built, 3, "resources/read", uriParams(kWidgetUri))));
+  built->stop();
+}
+
+TEST_CASE("APP-05: a client Apps declaration with the known stable revision is kept in modern and legacy modes", "[ext][ext_apps][APP-P-522]")
+{
+  const auto descriptor = makeServer()->extensionRegistry().find(apps::kExtensionId);
+  REQUIRE(descriptor.has_value());
+  CHECK(std::find(descriptor->knownRevisions.begin(), descriptor->knownRevisions.end(), "2026-01-26") != descriptor->knownRevisions.end());
+
+  JsonValue settingsWithRevision = mimeTypesSettings(exactMimeTypes());
+  settingsWithRevision["revision"] = "2026-01-26";
+
+  std::optional<JsonValue> seenSettings;
+  bool seenSupport = false;
+  const auto registerObserver = [&seenSettings, &seenSupport](mcp::server::Server &server) -> void
+  {
+    server.registerTool(weatherTool("observe_revision"),
+                        [&seenSettings, &seenSupport](const mcp::server::ToolCallContext &context) -> mcp::server::CallToolResult
+                        {
+                          seenSettings = mcp::ext::clientExtensionSettings(context.requestContext, apps::kExtensionId);
+                          seenSupport = apps::clientSupportsApps(context.requestContext);
+                          return mcp::server::CallToolResult::text("ok");
+                        });
+  };
+
+  auto modernServer = makeServer();
+  registerObserver(*modernServer);
+  REQUIRE(isSuccess(modern(*modernServer, 2, "tools/call", toolCallParams("observe_revision"), capabilitiesWith(appsDeclaration(settingsWithRevision)))));
+  CHECK(seenSupport);
+  REQUIRE(seenSettings.has_value());
+  CHECK(*seenSettings == settingsWithRevision);
+
+  seenSettings.reset();
+  seenSupport = false;
+  auto legacyServer = makeServer();
+  registerObserver(*legacyServer);
+  static_cast<void>(initializeLegacy(*legacyServer, appsDeclaration(settingsWithRevision)));
+  REQUIRE(isSuccess(legacy(*legacyServer, 2, "tools/call", toolCallParams("observe_revision"))));
+  CHECK(seenSupport);
+  REQUIRE(seenSettings.has_value());
+  CHECK(*seenSettings == settingsWithRevision);
+}
+
+TEST_CASE("APP-05: a client Apps declaration with an unknown or non-string revision is dropped", "[ext][ext_apps][APP-N-522]")
+{
+  const auto log = std::make_shared<SupportLog>();
+  std::optional<JsonValue> seenSettings;
+
+  auto modernServer = makeServer();
+  modernServer->registerTool(weatherTool("probe"),
+                             [log, &seenSettings](const mcp::server::ToolCallContext &context) -> mcp::server::CallToolResult
+                             {
+                               seenSettings = mcp::ext::clientExtensionSettings(context.requestContext, apps::kExtensionId);
+                               log->record(apps::clientSupportsApps(context.requestContext));
+                               return mcp::server::CallToolResult::text("probed");
+                             });
+
+  JsonValue unknownRevision = mimeTypesSettings(exactMimeTypes());
+  unknownRevision["revision"] = "2099-01-01";
+  CHECK_FALSE(modernProbe(*modernServer, log, 2, capabilitiesWith(appsDeclaration(unknownRevision))));
+  CHECK_FALSE(seenSettings.has_value());
+
+  JsonValue numericRevision = mimeTypesSettings(exactMimeTypes());
+  numericRevision["revision"] = 20260126;
+  CHECK_FALSE(modernProbe(*modernServer, log, 3, capabilitiesWith(appsDeclaration(numericRevision))));
+  CHECK_FALSE(seenSettings.has_value());
+
+  auto legacyServer = makeServer();
+  registerProbe(*legacyServer, log);
+  static_cast<void>(initializeLegacy(*legacyServer, appsDeclaration(unknownRevision)));
+  REQUIRE(isSuccess(legacy(*legacyServer, 2, "tools/call", toolCallParams("probe"))));
+  CHECK(log->last() == std::optional<bool>(false));
+}
+
+TEST_CASE("APP-01: valid ui:// URIs with authority-only, paths, queries and dots inside filenames are accepted", "[ext][ext_apps][APP-P-523]")
+{
+  const std::vector<std::string> validUris = {
+    "ui://weather-dashboard",
+    "ui://weather-server/dashboard-template",
+    "ui://weather/v1..2/view.html?city=berlin#top",
+    "ui://weather/item/foo%2Fbar",
+    "ui://weather-server/",
+  };
+
+  auto server = makeServer();
+  std::size_t index = 0;
+  for (const std::string &uri : validUris)
+  {
+    INFO(uri);
+    CHECK(apps::isUiResourceUri(uri));
+    apps::registerUiResource(*server, widgetResource(uri));
+    apps::registerAppTool(*server, weatherTool("tool_" + std::to_string(index++)), widgetLink(uri), fallbackHandler());
+  }
+
+  server->start();
+  for (const std::string &uri : validUris)
+  {
+    const JsonValue read = resultOf(modern(*server, 10 + static_cast<std::int64_t>(index++), "resources/read", uriParams(uri)));
+    REQUIRE(read["contents"].size() == 1);
+    CHECK(read["contents"][0]["uri"].as<std::string>() == uri);
+  }
+  server->stop();
+}
+
+TEST_CASE("APP-01: malformed ui:// URIs with empty authority, whitespace, control characters, backslashes or dot-dot segments are refused", "[ext][ext_apps][APP-N-523]")
+{
+  const std::vector<std::string> invalidUris = {
+    "ui:///",
+    "ui:///x",
+    "ui://?q=1",
+    "ui://#frag",
+    "ui://.",
+    "ui://..",
+    "ui://../secret",
+    "ui://%2e%2e/secret",
+    "ui://weather/..",
+    "ui://weather/../secret",
+    "ui://weather/a/../b",
+    "ui://weather/%2e%2e/secret",
+    "ui://weather/.%2E/secret",
+    "ui://weather/..%2fsecret",
+    "ui://weather/dash board",
+    "ui://weather/dashboard\n",
+    "ui://weather/dashboard\r\n",
+    "ui://weather/\tdash",
+    std::string("ui://weather/dash\0board", 23),
+    "ui://weather/\x7f",
+    "ui://weather\\dashboard",
+    "ui://weather/%ZZ",
+  };
+
+  auto server = makeServer();
+  for (const std::string &uri : invalidUris)
+  {
+    INFO("uri=" << uri);
+    CHECK_FALSE(apps::isUiResourceUri(uri));
+    CHECK_THROWS_AS(apps::registerUiResource(*server, widgetResource(uri)), std::invalid_argument);
+    mcp::server::ToolDefinition tool = weatherTool("bad_uri");
+    CHECK_THROWS_AS(apps::linkTool(*server, tool, widgetLink(uri)), std::invalid_argument);
+    CHECK_FALSE(tool.metadata.has_value());
+  }
+
+  const JsonValue listed = resultOf(modern(*server, 2, "resources/list", JsonValue::object()));
+  CHECK(listed["resources"].empty());
+
+  // Hand-written metadata with malformed ui:// URIs also stops server start.
+  for (const std::string_view badUri : {"ui:///", "ui:///x", "ui://weather/../secret", "ui://weather/view\n"})
+  {
+    auto handServer = makeServer();
+    mcp::server::ToolDefinition tool = weatherTool("hand_bad_uri");
+    JsonValue meta = JsonValue::object();
+    meta["ui"] = JsonValue::object();
+    meta["ui"]["resourceUri"] = std::string(badUri);
+    tool.metadata = std::move(meta);
+    handServer->registerTool(std::move(tool), fallbackHandler());
+    CHECK_THROWS_AS(handServer->start(), std::runtime_error);
+  }
+}
+
+TEST_CASE("APP-02: valid CSP origin tokens including wildcard subdomains, ports and wss schemes are emitted and parsed", "[ext][ext_apps][APP-P-524]")
+{
+  apps::UiResourceCsp csp;
+  csp.connectDomains = std::vector<std::string> {"https://api.weather.com", "wss://realtime.service.com:8443"};
+  csp.resourceDomains = std::vector<std::string> {"https://*.cdn.example", "https://cdn.example/assets"};
+  csp.frameDomains = std::vector<std::string> {"https://player.example"};
+  csp.baseUriDomains = std::vector<std::string> {"https://base.example"};
+
+  apps::UiResource resource = widgetResource();
+  resource.ui.csp = csp;
+
+  const JsonValue emitted = resource.ui.toJson();
+  CHECK(validateAppsSchema("McpUiResourceMeta", emitted).valid);
+
+  auto server = makeServer();
+  apps::registerUiResource(*server, resource);
+  const JsonValue read = resultOf(modern(*server, 2, "resources/read", uriParams(kWidgetUri)));
+  REQUIRE(read["contents"].size() == 1);
+  const std::optional<apps::UiResourceMeta> parsed = apps::UiResourceMeta::fromMeta(read["contents"][0]["_meta"]);
+  REQUIRE(parsed.has_value());
+  REQUIRE(parsed->csp.has_value());
+  CHECK(parsed->csp->connectDomains == csp.connectDomains);
+  CHECK(parsed->csp->resourceDomains == csp.resourceDomains);
+  CHECK(parsed->csp->frameDomains == csp.frameDomains);
+  CHECK(parsed->csp->baseUriDomains == csp.baseUriDomains);
+}
+
+TEST_CASE("APP-02: server builder API refuses CSP domain strings with directive-injection characters and registers nothing", "[ext][ext_apps][APP-N-524]")
+{
+  const std::vector<std::string> badTokens = {
+    "https://a.example; script-src *",
+    "https://a.example;default-src *",
+    "https://a.example,default-src *",
+    "https://a.example https://evil.example",
+    "https://a.example\thttps://evil.example",
+    "https://a.example\r\nX-Injected: 1",
+    "'unsafe-eval'",
+    "\"https://a.example\"",
+    "",
+    std::string("https://a.example\0evil", 22),
+  };
+
+  auto server = makeServer();
+  for (const std::string &badToken : badTokens)
+  {
+    const std::vector<std::string> domains = {"https://good.example", badToken};
+    for (int field = 0; field < 4; ++field)
+    {
+      INFO("field=" << field << " token=" << badToken);
+      apps::UiResourceCsp csp;
+      if (field == 0)
+      {
+        csp.connectDomains = domains;
+      }
+      else if (field == 1)
+      {
+        csp.resourceDomains = domains;
+      }
+      else if (field == 2)
+      {
+        csp.frameDomains = domains;
+      }
+      else
+      {
+        csp.baseUriDomains = domains;
+      }
+
+      apps::UiResourceMeta meta;
+      meta.csp = csp;
+      CHECK_THROWS_AS(static_cast<void>(meta.toJson()), std::invalid_argument);
+
+      apps::UiResource resource = widgetResource("ui://weather/refused-csp");
+      resource.ui = meta;
+      CHECK_THROWS_AS(apps::registerUiResource(*server, resource), std::invalid_argument);
+    }
+  }
+
+  const JsonValue listed = resultOf(modern(*server, 2, "resources/list", JsonValue::object()));
+  CHECK(listed["resources"].empty());
+  CHECK_FALSE(server->canReadResource("ui://weather/refused-csp"));
 }

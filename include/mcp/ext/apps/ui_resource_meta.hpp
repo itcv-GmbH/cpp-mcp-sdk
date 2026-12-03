@@ -28,17 +28,19 @@ struct UiResourceMeta
   [[nodiscard]] MCP_SDK_EXPORT auto empty() const noexcept -> bool;
 
   /// The `_meta.ui` object: the set fields only, requested permissions as `{}`.
+  /// @throws std::invalid_argument if any CSP domain list contains an invalid
+  /// origin token (empty, `;`, `,`, whitespace, control characters or quotes).
   [[nodiscard]] MCP_SDK_EXPORT auto toJson() const -> jsoncons::json;
 
   /**
    * @brief Tolerant typed parse of a `_meta.ui` object from a peer.
    *
    * Unknown keys are ignored at every level. A known field of the wrong
-   * type is treated as absent: a CSP list that is not an array of strings,
-   * a `domain` that is not a string, a `prefersBorder` that is not a
-   * boolean. A permission is granted only when its value is an object, so a
-   * malformed request never widens what the view asks for. A non-object
-   * @p uiJson yields an empty value.
+   * type is treated as absent: a CSP list that is not an array of valid
+   * origin tokens (isValidCspDomain), a `domain` that is not a string, a
+   * `prefersBorder` that is not a boolean. A permission is granted only when
+   * its value is an object, so a malformed request never widens what the
+   * view asks for. A non-object @p uiJson yields an empty value.
    */
   [[nodiscard]] MCP_SDK_EXPORT static auto fromJson(const jsoncons::json &uiJson) -> UiResourceMeta;
 

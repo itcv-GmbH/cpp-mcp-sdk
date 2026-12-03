@@ -12,6 +12,7 @@
 
 #include "mcp/ext/extension_registry.hpp"
 
+#include "mcp/ext/apps/constants.hpp"
 #include "mcp/ext/extension_descriptor.hpp"
 #include "mcp/ext/extension_settings.hpp"
 #include "mcp/sdk/meta.hpp"
@@ -172,6 +173,18 @@ auto isRevisionKnown(const jsoncons::json &settings, const std::vector<std::stri
 
   const std::string_view value = revision.as_string_view();
   return std::find(knownRevisions.begin(), knownRevisions.end(), value) != knownRevisions.end();
+}
+
+ExtensionRegistry::ExtensionRegistry()
+{
+  // MCP Apps (io.modelcontextprotocol/ui, stable revision 2026-01-26):
+  // registering the descriptor keeps peer declarations that carry the known
+  // `revision` instead of dropping them under SEP-3392. Registering a
+  // descriptor never enables the extension.
+  ExtensionDescriptor appsExtension;
+  appsExtension.id = std::string(sdk::kExtensionUiId);
+  appsExtension.knownRevisions = {std::string(apps::kStableRevision)};
+  registerExtension(std::move(appsExtension));
 }
 
 auto ExtensionRegistry::registerExtension(ExtensionDescriptor descriptor) -> void

@@ -163,6 +163,7 @@ auto enableApps(lifecycle::session::ServerCapabilities &capabilities) -> void
 auto enableApps(server::SimpleServer &server) -> void
 {
   server.extension(std::string(kExtensionId), jsoncons::json::object());
+  server::Server::setExtensionStartValidator(std::string(kStartValidatorName), &validateToolUiLinks);
   server.configure([](server::Server &built) -> void { requireReadableUiLinks(built); });
 }
 
@@ -172,6 +173,7 @@ auto enableApps(server::Server &server) -> void
   {
     throw std::invalid_argument("Server does not advertise " + std::string(kExtensionId) + "; call enableApps() on its ServerCapabilities before creating it");
   }
+  server::Server::setExtensionStartValidator(std::string(kStartValidatorName), &validateToolUiLinks);
   requireReadableUiLinks(server);
 }
 

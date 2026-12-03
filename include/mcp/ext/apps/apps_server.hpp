@@ -30,8 +30,9 @@ namespace mcp::ext::apps
  */
 MCP_SDK_EXPORT auto enableApps(lifecycle::session::ServerCapabilities &capabilities) -> void;
 
-/// APP-07 for SimpleServer: advertises the extension and installs the
-/// start-time link check (requireReadableUiLinks) on every built Server.
+/// APP-07/APP-04 for SimpleServer: advertises the extension, registers the
+/// process-wide extension start validator (Server::setExtensionStartValidator)
+/// and installs requireReadableUiLinks on every built Server.
 MCP_SDK_EXPORT auto enableApps(server::SimpleServer &server) -> void;
 
 /**

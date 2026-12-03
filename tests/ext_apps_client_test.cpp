@@ -3,6 +3,7 @@
 // Streamable HTTP runner on 127.0.0.1; the client's HTTP executor records
 // every request body it sends.
 
+#include <algorithm>
 #include <cstdint>
 #include <fstream>
 #include <memory>
@@ -669,4 +670,101 @@ TEST_CASE("APP-11: malformed _meta.ui fields are dropped and never widen permiss
   CHECK(notArray->visibility == std::optional<std::vector<std::string>>(std::vector<std::string> {}));
   CHECK_FALSE(notArray->visibleToModel());
   CHECK_FALSE(notArray->callableByApp());
+}
+
+// ---------------------------------------------------------------------------
+// Review regressions (APP-525..527)
+// ---------------------------------------------------------------------------
+
+TEST_CASE("APP-08: client extension registry keeps a server Apps advertisement carrying the known stable revision", "[ext][ext_apps][APP-P-525]")
+{
+  auto client = mcp::client::Client::create();
+  const auto descriptor = client->extensionRegistry().find(apps::kExtensionId);
+  REQUIRE(descriptor.has_value());
+  CHECK(std::find(descriptor->knownRevisions.begin(), descriptor->knownRevisions.end(), "2026-01-26") != descriptor->knownRevisions.end());
+
+  const JsonValue advertised = parseJson(R"({"io.modelcontextprotocol/ui": {"revision": "2026-01-26"}})");
+  const mcp::sdk::ExtensionsMap accepted = client->extensionRegistry().acceptPeerExtensions(advertised);
+  REQUIRE(accepted.count(std::string(apps::kExtensionId)) == 1);
+  CHECK(accepted.at(std::string(apps::kExtensionId))["revision"].as<std::string>() == "2026-01-26");
+}
+
+TEST_CASE("APP-08: client extension registry drops a server Apps advertisement carrying an unknown or non-string revision", "[ext][ext_apps][APP-N-525]")
+{
+  auto client = mcp::client::Client::create();
+  const JsonValue unknownRevision = parseJson(R"({"io.modelcontextprotocol/ui": {"revision": "2099-01-01"}})");
+  CHECK(client->extensionRegistry().acceptPeerExtensions(unknownRevision).empty());
+
+  const JsonValue nonStringRevision = parseJson(R"({"io.modelcontextprotocol/ui": {"revision": 20260126}})");
+  CHECK(client->extensionRegistry().acceptPeerExtensions(nonStringRevision).empty());
+}
+
+TEST_CASE("APP-10: malformed ui:// URIs with empty authority, whitespace, control characters or dot-dot segments resolve to nothing", "[ext][ext_apps][APP-N-526]")
+{
+  const std::vector<std::string> badUris = {
+    "ui:///",
+    "ui:///x",
+    "ui://weather/../secret",
+    "ui://weather/%2e%2e/secret",
+    "ui://weather/..%2fsecret",
+    "ui://weather/view\n",
+    "ui://weather/has space",
+    "ui://weather\\back",
+    "ui://..",
+  };
+
+  for (const std::string &badUri : badUris)
+  {
+    INFO(badUri);
+    JsonValue nestedOnly = JsonValue::object();
+    nestedOnly["ui"] = JsonValue::object();
+    nestedOnly["ui"]["resourceUri"] = badUri;
+    CHECK_FALSE(apps::resolveToolUiResourceUri(nestedOnly).has_value());
+
+    // A present but malformed nested URI must not fall back to a valid flat key.
+    nestedOnly["ui/resourceUri"] = "ui://weather/dashboard";
+    CHECK_FALSE(apps::resolveToolUiResourceUri(nestedOnly).has_value());
+
+    JsonValue flatOnly = JsonValue::object();
+    flatOnly["ui/resourceUri"] = badUri;
+    CHECK_FALSE(apps::resolveToolUiResourceUri(flatOnly).has_value());
+  }
+}
+
+TEST_CASE("APP-11: peer CSP domain lists with directive-injection tokens are dropped so the host default applies", "[ext][ext_apps][APP-N-527]")
+{
+  const std::optional<apps::UiResourceMeta> injected = apps::UiResourceMeta::fromMeta(parseJson(R"({
+    "ui": {
+      "csp": {
+        "connectDomains": ["https://good.example", "https://bad.example; script-src *"],
+        "resourceDomains": ["https://good.example https://evil.example"],
+        "frameDomains": ["'unsafe-inline'"],
+        "baseUriDomains": ["https://a.example,https://b.example"]
+      }
+    }
+  })"));
+  REQUIRE(injected.has_value());
+  REQUIRE(injected->csp.has_value());
+  CHECK_FALSE(injected->csp->connectDomains.has_value());
+  CHECK_FALSE(injected->csp->resourceDomains.has_value());
+  CHECK_FALSE(injected->csp->frameDomains.has_value());
+  CHECK_FALSE(injected->csp->baseUriDomains.has_value());
+
+  // Dropping one poisoned list leaves valid sibling lists intact.
+  const std::optional<apps::UiResourceMeta> mixed = apps::UiResourceMeta::fromMeta(parseJson(R"({
+    "ui": {
+      "csp": {
+        "connectDomains": ["https://bad.example\r\nX-Injected: 1"],
+        "resourceDomains": ["\"https://quoted.example\""],
+        "frameDomains": ["https://player.example"],
+        "baseUriDomains": [""]
+      }
+    }
+  })"));
+  REQUIRE(mixed.has_value());
+  REQUIRE(mixed->csp.has_value());
+  CHECK_FALSE(mixed->csp->connectDomains.has_value());
+  CHECK_FALSE(mixed->csp->resourceDomains.has_value());
+  CHECK(mixed->csp->frameDomains == std::optional<std::vector<std::string>>(std::vector<std::string> {"https://player.example"}));
+  CHECK_FALSE(mixed->csp->baseUriDomains.has_value());
 }

@@ -1,5 +1,7 @@
 #include <algorithm>
+#include <cstddef>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -31,6 +33,217 @@ static constexpr std::string_view kClipboardWriteKey = "clipboardWrite";
 static constexpr std::string_view kResourceUriKey = "resourceUri";
 static constexpr std::string_view kVisibilityKey = "visibility";
 
+static constexpr unsigned char kAsciiSpace = 0x20U;
+static constexpr unsigned char kAsciiDel = 0x7FU;
+static constexpr int kHexLetterOffset = 10;
+static constexpr unsigned kHexShift = 4U;
+static constexpr std::size_t kPercentEscapeTail = 2;
+
+static auto hexDigitValue(char character) noexcept -> int
+{
+  if (character >= '0' && character <= '9')
+  {
+    return character - '0';
+  }
+  if (character >= 'a' && character <= 'f')
+  {
+    return kHexLetterOffset + (character - 'a');
+  }
+  if (character >= 'A' && character <= 'F')
+  {
+    return kHexLetterOffset + (character - 'A');
+  }
+  return -1;
+}
+
+static auto isRfc3986UriCharacter(unsigned char byte) noexcept -> bool
+{
+  if (byte <= kAsciiSpace || byte >= kAsciiDel)
+  {
+    return false;
+  }
+  switch (static_cast<char>(byte))
+  {
+    case '"':
+    case '<':
+    case '>':
+    case '\\':
+    case '^':
+    case '`':
+    case '{':
+    case '|':
+    case '}':
+      return false;
+    default:
+      return true;
+  }
+}
+
+static auto decodeUriByte(std::string_view text, std::size_t &index) noexcept -> unsigned char
+{
+  if (text[index] == '%')
+  {
+    const int high = hexDigitValue(text[index + 1]);
+    const int low = hexDigitValue(text[index + 2]);
+    index += kPercentEscapeTail + 1;
+    return static_cast<unsigned char>((static_cast<unsigned>(high) << kHexShift) | static_cast<unsigned>(low));
+  }
+  return static_cast<unsigned char>(text[index++]);
+}
+
+static auto hasValidUriCharacters(std::string_view rest) noexcept -> bool
+{
+  bool seenFragment = false;
+  for (std::size_t index = 0; index < rest.size(); ++index)
+  {
+    const auto byte = static_cast<unsigned char>(rest[index]);
+    if (!isRfc3986UriCharacter(byte))
+    {
+      return false;
+    }
+    if (rest[index] == '#')
+    {
+      if (seenFragment)
+      {
+        return false;
+      }
+      seenFragment = true;
+    }
+    else if (rest[index] == '%')
+    {
+      if (index + kPercentEscapeTail >= rest.size() || hexDigitValue(rest[index + 1]) < 0 || hexDigitValue(rest[index + 2]) < 0)
+      {
+        return false;
+      }
+      index += kPercentEscapeTail;
+    }
+  }
+  return true;
+}
+
+static auto isSafeAuthority(std::string_view authority) noexcept -> bool
+{
+  if (authority.empty())
+  {
+    return false;
+  }
+
+  std::size_t decodedLength = 0;
+  std::size_t dotCount = 0;
+  for (std::size_t index = 0; index < authority.size();)
+  {
+    const unsigned char decoded = decodeUriByte(authority, index);
+    if (decoded < kAsciiSpace || decoded == kAsciiDel || decoded == '/' || decoded == '\\')
+    {
+      return false;
+    }
+    ++decodedLength;
+    if (decoded == '.')
+    {
+      ++dotCount;
+    }
+  }
+  return decodedLength != dotCount || (decodedLength != 1 && decodedLength != 2);
+}
+
+static auto isSafePathSegment(std::string_view segment) noexcept -> bool
+{
+  std::size_t subLength = 0;
+  std::size_t dotCount = 0;
+  for (std::size_t index = 0; index < segment.size();)
+  {
+    const unsigned char decoded = decodeUriByte(segment, index);
+    if (decoded < kAsciiSpace || decoded == kAsciiDel)
+    {
+      return false;
+    }
+    if (decoded == '/' || decoded == '\\')
+    {
+      if (subLength == 2 && dotCount == 2)
+      {
+        return false;
+      }
+      subLength = 0;
+      dotCount = 0;
+      continue;
+    }
+    ++subLength;
+    if (decoded == '.')
+    {
+      ++dotCount;
+    }
+  }
+  return subLength != 2 || dotCount != 2;
+}
+
+static auto hasSafePath(std::string_view path) noexcept -> bool
+{
+  std::size_t start = 1;
+  while (start <= path.size())
+  {
+    const std::size_t slash = path.find('/', start);
+    const std::string_view segment = slash == std::string_view::npos ? path.substr(start) : path.substr(start, slash - start);
+    if (!isSafePathSegment(segment))
+    {
+      return false;
+    }
+    if (slash == std::string_view::npos)
+    {
+      break;
+    }
+    start = slash + 1;
+  }
+  return true;
+}
+
+auto isUiResourceUri(std::string_view uri) noexcept -> bool
+{
+  if (uri.size() <= kUriPrefix.size() || uri.compare(0, kUriPrefix.size(), kUriPrefix) != 0)
+  {
+    return false;
+  }
+
+  const std::string_view rest = uri.substr(kUriPrefix.size());
+  if (!hasValidUriCharacters(rest))
+  {
+    return false;
+  }
+
+  const std::size_t authorityEnd = rest.find_first_of("/?#");
+  const std::string_view authority = authorityEnd == std::string_view::npos ? rest : rest.substr(0, authorityEnd);
+  if (!isSafeAuthority(authority))
+  {
+    return false;
+  }
+
+  if (authorityEnd != std::string_view::npos && rest[authorityEnd] == '/')
+  {
+    const std::size_t pathEnd = rest.find_first_of("?#", authorityEnd);
+    const std::string_view path = pathEnd == std::string_view::npos ? rest.substr(authorityEnd) : rest.substr(authorityEnd, pathEnd - authorityEnd);
+    if (!hasSafePath(path))
+    {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+auto isValidCspDomain(std::string_view value) noexcept -> bool
+{
+  if (value.empty())
+  {
+    return false;
+  }
+  return std::all_of(value.begin(),
+                     value.end(),
+                     [](char character) noexcept -> bool
+                     {
+                       const auto byte = static_cast<unsigned char>(character);
+                       return byte > kAsciiSpace && byte < kAsciiDel && character != ';' && character != ',' && character != '\'' && character != '"';
+                     });
+}
+
 static auto stringArray(const std::vector<std::string> &values) -> jsoncons::json
 {
   jsoncons::json array = jsoncons::json::array();
@@ -42,10 +255,25 @@ static auto stringArray(const std::vector<std::string> &values) -> jsoncons::jso
   return array;
 }
 
-/// An array of strings, or std::nullopt for anything else. One bad item
-/// discards the list: a partly malformed origin list is not trusted, and an
-/// absent list means the host's restrictive default.
-static auto parseStringArray(const jsoncons::json &object, std::string_view key) -> std::optional<std::vector<std::string>>
+static auto validatedCspDomainArray(std::string_view key, const std::vector<std::string> &values) -> jsoncons::json
+{
+  jsoncons::json array = jsoncons::json::array();
+  array.reserve(values.size());
+  for (const std::string &value : values)
+  {
+    if (!isValidCspDomain(value))
+    {
+      throw std::invalid_argument("UI resource CSP " + std::string(key) + " contains an invalid origin token: " + value);
+    }
+    array.push_back(value);
+  }
+  return array;
+}
+
+/// An array of valid CSP origin tokens, or std::nullopt for anything else.
+/// One bad item discards the list: a partly malformed origin list is not
+/// trusted, and an absent list means the host's restrictive default.
+static auto parseCspDomainList(const jsoncons::json &object, std::string_view key) -> std::optional<std::vector<std::string>>
 {
   if (!object.contains(key) || !object.at(key).is_array())
   {
@@ -55,7 +283,7 @@ static auto parseStringArray(const jsoncons::json &object, std::string_view key)
   std::vector<std::string> values;
   for (const jsoncons::json &item : object.at(key).array_range())
   {
-    if (!item.is_string())
+    if (!item.is_string() || !isValidCspDomain(item.as_string_view()))
     {
       return std::nullopt;
     }
@@ -123,7 +351,7 @@ auto UiResourceMeta::toJson() const -> jsoncons::json
     {
       if (values.has_value())
       {
-        cspJson[key] = stringArray(*values);
+        cspJson[key] = validatedCspDomainArray(key, *values);
       }
     };
     emitList(kConnectDomainsKey, csp->connectDomains);
@@ -175,10 +403,10 @@ auto UiResourceMeta::fromJson(const jsoncons::json &uiJson) -> UiResourceMeta
   {
     const jsoncons::json &cspJson = uiJson.at(kCspKey);
     UiResourceCsp cspValue;
-    cspValue.connectDomains = parseStringArray(cspJson, kConnectDomainsKey);
-    cspValue.resourceDomains = parseStringArray(cspJson, kResourceDomainsKey);
-    cspValue.frameDomains = parseStringArray(cspJson, kFrameDomainsKey);
-    cspValue.baseUriDomains = parseStringArray(cspJson, kBaseUriDomainsKey);
+    cspValue.connectDomains = parseCspDomainList(cspJson, kConnectDomainsKey);
+    cspValue.resourceDomains = parseCspDomainList(cspJson, kResourceDomainsKey);
+    cspValue.frameDomains = parseCspDomainList(cspJson, kFrameDomainsKey);
+    cspValue.baseUriDomains = parseCspDomainList(cspJson, kBaseUriDomainsKey);
     parsed.csp = std::move(cspValue);
   }
 

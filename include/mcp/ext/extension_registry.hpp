@@ -25,15 +25,17 @@ namespace mcp::ext
  * - F1-07: which extra `resultType` values a method may return;
  * - F1-08: whether a peer's settings object is acceptable (revision rule).
  *
- * The server registers `io.modelcontextprotocol/tasks` with methods
- * `tasks/get`, `tasks/update` and `tasks/cancel` at construction.
+ * The registry starts with `io.modelcontextprotocol/ui` (stable revision
+ * `2026-01-26`); the server and client also register
+ * `io.modelcontextprotocol/tasks` with methods `tasks/get`, `tasks/update`
+ * and `tasks/cancel` at construction.
  *
  * @par Thread safety: all members may be called concurrently.
  */
 class MCP_SDK_EXPORT ExtensionRegistry
 {
 public:
-  ExtensionRegistry() = default;
+  ExtensionRegistry();
   ~ExtensionRegistry() = default;
   ExtensionRegistry(const ExtensionRegistry &) = delete;
   ExtensionRegistry(ExtensionRegistry &&) = delete;

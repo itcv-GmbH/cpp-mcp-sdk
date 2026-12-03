@@ -1,0 +1,150 @@
+{
+  "package": "APP",
+  "scenarios": [
+    {
+      "id": "APP-P-520",
+      "polarity": "positive",
+      "rows": [
+        "APP-04"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_apps_server",
+      "case": "APP-04: SimpleServer checks UI links after every configure hook in either order when all links are readable"
+    },
+    {
+      "id": "APP-N-520",
+      "polarity": "negative",
+      "rows": [
+        "APP-04"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_apps_server",
+      "case": "APP-04: SimpleServer refuses to start for dangling links registered in any configure hook and installs the extension validator"
+    },
+    {
+      "id": "APP-P-521",
+      "polarity": "positive",
+      "rows": [
+        "APP-07",
+        "APP-01",
+        "APP-03"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_apps_server",
+      "case": "APP-07: SimpleServer with Apps tools and resources registered only in configure advertises tools and resources in legacy initialize"
+    },
+    {
+      "id": "APP-N-521",
+      "polarity": "negative",
+      "rows": [
+        "APP-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_apps_server",
+      "case": "APP-07: SimpleServer with enableApps and no tools or resources does not advertise tools, resources or prompts"
+    },
+    {
+      "id": "APP-P-522",
+      "polarity": "positive",
+      "rows": [
+        "APP-05"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_apps_server",
+      "case": "APP-05: a client Apps declaration with the known stable revision is kept in modern and legacy modes"
+    },
+    {
+      "id": "APP-N-522",
+      "polarity": "negative",
+      "rows": [
+        "APP-05"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_apps_server",
+      "case": "APP-05: a client Apps declaration with an unknown or non-string revision is dropped"
+    },
+    {
+      "id": "APP-P-523",
+      "polarity": "positive",
+      "rows": [
+        "APP-01",
+        "APP-03"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_apps_server",
+      "case": "APP-01: valid ui:// URIs with authority-only, paths, queries and dots inside filenames are accepted"
+    },
+    {
+      "id": "APP-N-523",
+      "polarity": "negative",
+      "rows": [
+        "APP-01",
+        "APP-03",
+        "APP-04"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_apps_server",
+      "case": "APP-01: malformed ui:// URIs with empty authority, whitespace, control characters, backslashes or dot-dot segments are refused"
+    },
+    {
+      "id": "APP-P-524",
+      "polarity": "positive",
+      "rows": [
+        "APP-02"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_apps_server",
+      "case": "APP-02: valid CSP origin tokens including wildcard subdomains, ports and wss schemes are emitted and parsed"
+    },
+    {
+      "id": "APP-N-524",
+      "polarity": "negative",
+      "rows": [
+        "APP-02"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_apps_server",
+      "case": "APP-02: server builder API refuses CSP domain strings with directive-injection characters and registers nothing"
+    },
+    {
+      "id": "APP-P-525",
+      "polarity": "positive",
+      "rows": [
+        "APP-08"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_apps_client",
+      "case": "APP-08: client extension registry keeps a server Apps advertisement carrying the known stable revision"
+    },
+    {
+      "id": "APP-N-525",
+      "polarity": "negative",
+      "rows": [
+        "APP-08"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_apps_client",
+      "case": "APP-08: client extension registry drops a server Apps advertisement carrying an unknown or non-string revision"
+    },
+    {
+      "id": "APP-N-526",
+      "polarity": "negative",
+      "rows": [
+        "APP-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_apps_client",
+      "case": "APP-10: malformed ui:// URIs with empty authority, whitespace, control characters or dot-dot segments resolve to nothing"
+    },
+    {
+      "id": "APP-N-527",
+      "polarity": "negative",
+      "rows": [
+        "APP-11"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_apps_client",
+      "case": "APP-11: peer CSP domain lists with directive-injection tokens are dropped so the host default applies"
+    }
+  ]
+}
