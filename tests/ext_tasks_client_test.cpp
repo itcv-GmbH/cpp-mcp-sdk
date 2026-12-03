@@ -1508,3 +1508,355 @@ TEST_CASE("TSK-12: waitForTask refuses task form inputRequests with uncompilable
     client->stop();
   }
 }
+
+TEST_CASE("TSK-18: callToolOrTask and listenTasks wait for the single server/discover probe after initial 403", "[ext][ext_tasks][TSK-P-610]")
+{
+  struct ProbeGate
+  {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool failFirstDiscoverWith403 = true;
+    bool probeInFlight = false;
+    bool releaseProbe = false;
+    bool probeDone = false;
+    int discoverPostStartCount = 0;
+    int callsBeforeProbeDone = 0;
+    int callersEntered = 0;
+  };
+  const auto gate = std::make_shared<ProbeGate>();
+
+  auto client = mcp::client::Client::create();
+  client->declareExtension(std::string(mcp::util::kTasksExtensionId));
+  client->setProtocolMode(mcp::client::ClientProtocolMode::kStateless);
+
+  mcp::transport::http::StreamableHttpClientOptions httpOptions;
+  httpOptions.endpointUrl = "https://mcp.example.com/mcp";
+  httpOptions.enableGetListen = false;
+  httpOptions.serializeExecutorCalls = false;
+  client->connectHttp(std::move(httpOptions),
+                      [gate](const mcp::transport::http::ServerRequest &request) -> mcp::transport::http::ServerResponse
+                      {
+                        const JsonValue body = JsonValue::parse(request.body);
+                        const std::string method = body["method"].as<std::string>();
+
+                        if (method == "server/discover")
+                        {
+                          {
+                            std::unique_lock<std::mutex> lock(gate->mutex);
+                            if (gate->failFirstDiscoverWith403)
+                            {
+                              gate->failFirstDiscoverWith403 = false;
+                              mcp::transport::http::ServerResponse forbidden;
+                              forbidden.statusCode = 403;
+                              mcp::transport::http::setHeader(forbidden.headers, mcp::transport::http::kHeaderWwwAuthenticate, R"(Bearer error="insufficient_scope")");
+                              return forbidden;
+                            }
+                            ++gate->discoverPostStartCount;
+                            gate->probeInFlight = true;
+                            gate->cv.notify_all();
+                            static_cast<void>(gate->cv.wait_for(lock, std::chrono::seconds(10), [&gate]() -> bool { return gate->releaseProbe; }));
+                            gate->probeDone = true;
+                          }
+
+                          JsonValue envelope = JsonValue::object();
+                          envelope["jsonrpc"] = "2.0";
+                          envelope["id"] = body["id"];
+                          envelope["result"] = JsonValue::object();
+                          envelope["result"]["resultType"] = std::string(mcp::sdk::kResultTypeComplete);
+                          envelope["result"]["supportedVersions"] = JsonValue::array({std::string(mcp::sdk::kProtocolVersion20260728)});
+                          JsonValue caps = JsonValue::object();
+                          caps["tools"] = JsonValue::object();
+                          caps["extensions"] = JsonValue::object();
+                          caps["extensions"][std::string(mcp::util::kTasksExtensionId)] = JsonValue::object();
+                          envelope["result"]["capabilities"] = std::move(caps);
+                          mcp::transport::http::ServerResponse response;
+                          response.statusCode = 200;
+                          mcp::transport::http::setHeader(response.headers, mcp::transport::http::kHeaderContentType, "application/json");
+                          response.body = envelope.to_string();
+                          return response;
+                        }
+
+                        {
+                          const std::scoped_lock lock(gate->mutex);
+                          if (!gate->probeDone)
+                          {
+                            ++gate->callsBeforeProbeDone;
+                          }
+                        }
+
+                        if (method == "tools/call")
+                        {
+                          JsonValue envelope = JsonValue::object();
+                          envelope["jsonrpc"] = "2.0";
+                          envelope["id"] = body["id"];
+                          envelope["result"] = JsonValue::object();
+                          envelope["result"]["resultType"] = std::string(mcp::sdk::kResultTypeTask);
+                          envelope["result"]["taskId"] = "task-probe-1";
+                          envelope["result"]["status"] = "working";
+                          envelope["result"]["createdAt"] = "2026-07-28T00:00:00Z";
+                          envelope["result"]["lastUpdatedAt"] = "2026-07-28T00:00:00Z";
+                          envelope["result"]["ttlMs"] = std::int64_t {60000};
+                          mcp::transport::http::ServerResponse response;
+                          response.statusCode = 200;
+                          mcp::transport::http::setHeader(response.headers, mcp::transport::http::kHeaderContentType, "application/json");
+                          response.body = envelope.to_string();
+                          return response;
+                        }
+
+                        if (method == "subscriptions/listen")
+                        {
+                          JsonValue ack = JsonValue::object();
+                          ack["jsonrpc"] = "2.0";
+                          ack["method"] = std::string(mcp::server::kSubscriptionsAcknowledgedNotificationMethod);
+                          ack["params"] = JsonValue::object();
+                          ack["params"]["_meta"] = JsonValue::object();
+                          ack["params"]["_meta"][std::string(mcp::sdk::kMetaSubscriptionIdKey)] = body["id"];
+                          ack["params"]["notifications"] = JsonValue::object();
+                          ack["params"]["notifications"]["taskIds"] = JsonValue::array({"task-probe-1"});
+
+                          JsonValue finalRes = JsonValue::object();
+                          finalRes["jsonrpc"] = "2.0";
+                          finalRes["id"] = body["id"];
+                          finalRes["result"] = JsonValue::object();
+                          finalRes["result"]["resultType"] = std::string(mcp::sdk::kResultTypeComplete);
+
+                          mcp::transport::http::ServerResponse sse;
+                          sse.statusCode = 200;
+                          mcp::transport::http::setHeader(sse.headers, mcp::transport::http::kHeaderContentType, "text/event-stream");
+                          sse.body = "data: " + ack.to_string() + "\n\ndata: " + finalRes.to_string() + "\n\n";
+                          return sse;
+                        }
+
+                        mcp::transport::http::ServerResponse response;
+                        response.statusCode = 500;
+                        return response;
+                      });
+
+  REQUIRE_THROWS_AS(client->start(), mcp::transport::http::HttpStatusError);
+
+  std::atomic<bool> callSucceeded {false};
+  std::atomic<bool> listenSucceeded {false};
+
+  std::thread callThread(
+    [&client, &callSucceeded]() -> void
+    {
+      try
+      {
+        const auto outcome = client->callToolOrTask("slow_compute");
+        callSucceeded.store(outcome.task.has_value() && outcome.task->taskId() == "task-probe-1");
+      }
+      catch (...)
+      {
+      }
+    });
+
+  std::thread listenThread;
+  struct JoinBoth
+  {
+    std::thread &a;
+    std::thread &b;
+    ~JoinBoth() noexcept
+    {
+      if (a.joinable())
+      {
+        a.join();
+      }
+      if (b.joinable())
+      {
+        b.join();
+      }
+    }
+  } joinBoth {callThread, listenThread};
+
+  {
+    std::unique_lock<std::mutex> lock(gate->mutex);
+    REQUIRE(gate->cv.wait_for(lock, std::chrono::seconds(5), [&gate]() -> bool { return gate->probeInFlight; }));
+  }
+
+  listenThread = std::thread(
+    [&client, &gate, &listenSucceeded]() -> void
+    {
+      {
+        const std::scoped_lock lock(gate->mutex);
+        ++gate->callersEntered;
+      }
+      gate->cv.notify_all();
+      try
+      {
+        const auto sub = client->listenTasks({"task-probe-1"}, [](const mcp::util::Task &) -> void {});
+        listenSucceeded.store(sub != nullptr);
+      }
+      catch (...)
+      {
+      }
+    });
+
+  {
+    std::unique_lock<std::mutex> lock(gate->mutex);
+    REQUIRE(gate->cv.wait_for(lock, std::chrono::seconds(5), [&gate]() -> bool { return gate->callersEntered == 1; }));
+    static_cast<void>(gate->cv.wait_for(lock, std::chrono::milliseconds(150), [&gate]() -> bool { return gate->callsBeforeProbeDone > 0; }));
+    gate->releaseProbe = true;
+  }
+  gate->cv.notify_all();
+
+  callThread.join();
+  listenThread.join();
+
+  {
+    const std::scoped_lock lock(gate->mutex);
+    REQUIRE(gate->discoverPostStartCount == 1);
+    REQUIRE(gate->callsBeforeProbeDone == 0);
+  }
+  REQUIRE(callSucceeded.load());
+  REQUIRE(listenSucceeded.load());
+  client->stop();
+}
+
+TEST_CASE("TSK-18: callToolOrTask and listenTasks wait for legacy probe fallback and send no modern task requests", "[ext][tasks][client][TSK-N-610]")
+{
+  struct ProbeGate
+  {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool failFirstDiscoverWith403 = true;
+    bool probeInFlight = false;
+    bool releaseProbe = false;
+    int discoverPostStartCount = 0;
+    int nonDiscoverRequestsSent = 0;
+    int callersEntered = 0;
+  };
+  const auto gate = std::make_shared<ProbeGate>();
+
+  auto client = mcp::client::Client::create();
+  client->declareExtension(std::string(mcp::util::kTasksExtensionId));
+  client->setProtocolMode(mcp::client::ClientProtocolMode::kStateless);
+
+  mcp::transport::http::StreamableHttpClientOptions httpOptions;
+  httpOptions.endpointUrl = "https://mcp.example.com/mcp";
+  httpOptions.enableGetListen = false;
+  httpOptions.serializeExecutorCalls = false;
+  client->connectHttp(std::move(httpOptions),
+                      [gate](const mcp::transport::http::ServerRequest &request) -> mcp::transport::http::ServerResponse
+                      {
+                        const JsonValue body = JsonValue::parse(request.body);
+                        const std::string method = body["method"].as<std::string>();
+
+                        if (method == "server/discover")
+                        {
+                          {
+                            std::unique_lock<std::mutex> lock(gate->mutex);
+                            if (gate->failFirstDiscoverWith403)
+                            {
+                              gate->failFirstDiscoverWith403 = false;
+                              mcp::transport::http::ServerResponse forbidden;
+                              forbidden.statusCode = 403;
+                              mcp::transport::http::setHeader(forbidden.headers, mcp::transport::http::kHeaderWwwAuthenticate, R"(Bearer error="insufficient_scope")");
+                              return forbidden;
+                            }
+                            ++gate->discoverPostStartCount;
+                            gate->probeInFlight = true;
+                            gate->cv.notify_all();
+                            static_cast<void>(gate->cv.wait_for(lock, std::chrono::seconds(10), [&gate]() -> bool { return gate->releaseProbe; }));
+                          }
+
+                          JsonValue err = JsonValue::object();
+                          err["jsonrpc"] = "2.0";
+                          err["id"] = body["id"];
+                          err["error"] = JsonValue::object();
+                          err["error"]["code"] = -32601;
+                          err["error"]["message"] = "Method not found";
+                          mcp::transport::http::ServerResponse response;
+                          response.statusCode = 200;
+                          mcp::transport::http::setHeader(response.headers, mcp::transport::http::kHeaderContentType, "application/json");
+                          response.body = err.to_string();
+                          return response;
+                        }
+
+                        {
+                          const std::scoped_lock lock(gate->mutex);
+                          ++gate->nonDiscoverRequestsSent;
+                        }
+                        mcp::transport::http::ServerResponse response;
+                        response.statusCode = 500;
+                        return response;
+                      });
+
+  REQUIRE_THROWS_AS(client->start(), mcp::transport::http::HttpStatusError);
+
+  std::atomic<bool> callFailed {false};
+  std::atomic<bool> listenFailed {false};
+
+  std::thread callThread(
+    [&client, &callFailed]() -> void
+    {
+      try
+      {
+        static_cast<void>(client->callToolOrTask("slow_compute"));
+      }
+      catch (const std::exception &)
+      {
+        callFailed.store(true);
+      }
+    });
+
+  std::thread listenThread;
+  struct JoinBoth
+  {
+    std::thread &a;
+    std::thread &b;
+    ~JoinBoth() noexcept
+    {
+      if (a.joinable())
+      {
+        a.join();
+      }
+      if (b.joinable())
+      {
+        b.join();
+      }
+    }
+  } joinBoth {callThread, listenThread};
+
+  {
+    std::unique_lock<std::mutex> lock(gate->mutex);
+    REQUIRE(gate->cv.wait_for(lock, std::chrono::seconds(5), [&gate]() -> bool { return gate->probeInFlight; }));
+  }
+
+  listenThread = std::thread(
+    [&client, &gate, &listenFailed]() -> void
+    {
+      {
+        const std::scoped_lock lock(gate->mutex);
+        ++gate->callersEntered;
+      }
+      gate->cv.notify_all();
+      try
+      {
+        static_cast<void>(client->listenTasks({"task-probe-1"}, [](const mcp::util::Task &) -> void {}));
+      }
+      catch (const std::exception &)
+      {
+        listenFailed.store(true);
+      }
+    });
+
+  {
+    std::unique_lock<std::mutex> lock(gate->mutex);
+    REQUIRE(gate->cv.wait_for(lock, std::chrono::seconds(5), [&gate]() -> bool { return gate->callersEntered == 1; }));
+    gate->releaseProbe = true;
+  }
+  gate->cv.notify_all();
+
+  callThread.join();
+  listenThread.join();
+
+  REQUIRE(client->activeProtocolMode() == mcp::client::ClientProtocolMode::kLegacy);
+  {
+    const std::scoped_lock lock(gate->mutex);
+    REQUIRE(gate->discoverPostStartCount == 1);
+    REQUIRE(gate->nonDiscoverRequestsSent == 0);
+  }
+  REQUIRE(callFailed.load());
+  REQUIRE(listenFailed.load());
+  client->stop();
+}

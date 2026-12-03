@@ -2232,3 +2232,733 @@ TEST_CASE("stateless client: a fresh first-page tools/list drops schemas of tool
   }
   client->stop();
 }
+
+namespace
+{
+
+class ScopedStatelessThreadJoin
+{
+public:
+  explicit ScopedStatelessThreadJoin(std::vector<std::thread> &workers) noexcept
+    : workers_(workers)
+  {
+  }
+
+  ~ScopedStatelessThreadJoin() noexcept
+  {
+    for (std::thread &worker : workers_)
+    {
+      if (worker.joinable())
+      {
+        worker.join();
+      }
+    }
+  }
+
+  ScopedStatelessThreadJoin(const ScopedStatelessThreadJoin &) = delete;
+  auto operator=(const ScopedStatelessThreadJoin &) -> ScopedStatelessThreadJoin & = delete;
+  ScopedStatelessThreadJoin(ScopedStatelessThreadJoin &&) = delete;
+  auto operator=(ScopedStatelessThreadJoin &&) -> ScopedStatelessThreadJoin & = delete;
+
+private:
+  std::vector<std::thread> &workers_;
+};
+
+}  // namespace
+
+TEST_CASE("stateless client: callTool, getPrompt, listTools, readResource, and listen all wait for the single era probe", "[client][stateless][F1-P-618]")
+{
+  struct ProbeGate
+  {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool failFirstDiscoverWith403 = true;
+    bool probeInFlight = false;
+    bool releaseProbe = false;
+    bool probeDone = false;
+    int discoverPostStartCount = 0;
+    int methodCallsBeforeProbeDone = 0;
+    int callersEntered = 0;
+    int callersFinishedBeforeRelease = 0;
+  };
+  const auto gate = std::make_shared<ProbeGate>();
+
+  auto client = Client::create();
+  client->setProtocolMode(ClientProtocolMode::kStateless);
+  http::StreamableHttpClientOptions options;
+  options.endpointUrl = "https://mcp.example.com/mcp";
+  options.enableGetListen = false;
+  options.serializeExecutorCalls = false;
+  client->connectHttp(std::move(options),
+                      [gate](const http::ServerRequest &request) -> http::ServerResponse
+                      {
+                        const mcp::jsonrpc::JsonValue body = mcp::jsonrpc::JsonValue::parse(request.body);
+                        const std::string method = body["method"].as<std::string>();
+
+                        if (method == "server/discover")
+                        {
+                          {
+                            std::unique_lock<std::mutex> lock(gate->mutex);
+                            if (gate->failFirstDiscoverWith403)
+                            {
+                              gate->failFirstDiscoverWith403 = false;
+                              http::ServerResponse forbidden;
+                              forbidden.statusCode = kStatusForbidden;
+                              http::setHeader(forbidden.headers, http::kHeaderWwwAuthenticate, R"(Bearer error="insufficient_scope")");
+                              return forbidden;
+                            }
+                            ++gate->discoverPostStartCount;
+                            gate->probeInFlight = true;
+                            gate->cv.notify_all();
+                            static_cast<void>(gate->cv.wait_for(lock, std::chrono::seconds(10), [&gate]() -> bool { return gate->releaseProbe; }));
+                            gate->probeDone = true;
+                          }
+                          mcp::jsonrpc::JsonValue result = makeFullCapabilitiesDiscoverResult();
+                          result["capabilities"]["tools"]["listChanged"] = true;
+                          return makeJsonHttpResponse(body["id"], std::move(result));
+                        }
+
+                        {
+                          const std::scoped_lock lock(gate->mutex);
+                          if (!gate->probeDone)
+                          {
+                            ++gate->methodCallsBeforeProbeDone;
+                          }
+                        }
+
+                        if (method == "tools/call")
+                        {
+                          mcp::jsonrpc::JsonValue res = mcp::jsonrpc::JsonValue::object();
+                          res["resultType"] = mcp::sdk::kResultTypeComplete;
+                          mcp::jsonrpc::JsonValue block = mcp::jsonrpc::JsonValue::object();
+                          block["type"] = "text";
+                          block["text"] = "called";
+                          res["content"] = mcp::jsonrpc::JsonValue::array({std::move(block)});
+                          return makeJsonHttpResponse(body["id"], std::move(res));
+                        }
+                        if (method == "prompts/get")
+                        {
+                          mcp::jsonrpc::JsonValue res = mcp::jsonrpc::JsonValue::object();
+                          res["resultType"] = mcp::sdk::kResultTypeComplete;
+                          res["messages"] = mcp::jsonrpc::JsonValue::array();
+                          return makeJsonHttpResponse(body["id"], std::move(res));
+                        }
+                        if (method == "tools/list" || method == "resources/read")
+                        {
+                          return makeJsonHttpResponse(body["id"], makePrivateCachedPayload(method, "ok"));
+                        }
+                        if (method == "subscriptions/listen")
+                        {
+                          mcp::jsonrpc::JsonValue ack = mcp::jsonrpc::JsonValue::object();
+                          ack["jsonrpc"] = "2.0";
+                          ack["method"] = std::string(mcp::server::kSubscriptionsAcknowledgedNotificationMethod);
+                          ack["params"] = mcp::jsonrpc::JsonValue::object();
+                          ack["params"]["_meta"] = mcp::jsonrpc::JsonValue::object();
+                          ack["params"]["_meta"][std::string(mcp::sdk::kMetaSubscriptionIdKey)] = body["id"];
+                          ack["params"]["notifications"] = mcp::jsonrpc::JsonValue::object();
+                          ack["params"]["notifications"]["toolsListChanged"] = true;
+
+                          mcp::jsonrpc::JsonValue finalRes = mcp::jsonrpc::JsonValue::object();
+                          finalRes["jsonrpc"] = "2.0";
+                          finalRes["id"] = body["id"];
+                          finalRes["result"] = mcp::jsonrpc::JsonValue::object();
+                          finalRes["result"]["resultType"] = mcp::sdk::kResultTypeComplete;
+
+                          http::ServerResponse sse;
+                          sse.statusCode = kStatusOk;
+                          http::setHeader(sse.headers, http::kHeaderContentType, "text/event-stream");
+                          sse.body = "data: " + ack.to_string() + "\n\ndata: " + finalRes.to_string() + "\n\n";
+                          return sse;
+                        }
+                        return make401HttpResponse();
+                      });
+
+  REQUIRE_THROWS_AS(client->start(), http::HttpStatusError);
+
+  std::atomic<int> successes {0};
+  std::vector<std::thread> threads;
+  ScopedStatelessThreadJoin joinGuard(threads);
+
+  // Thread 0 starts the single probe via listTools().
+  threads.emplace_back(
+    [&client, &gate, &successes]() -> void
+    {
+      try
+      {
+        const auto listed = client->listTools();
+        if (!listed.tools.empty())
+        {
+          ++successes;
+        }
+      }
+      catch (...)
+      {
+      }
+      {
+        const std::scoped_lock lock(gate->mutex);
+        if (!gate->releaseProbe)
+        {
+          ++gate->callersFinishedBeforeRelease;
+        }
+      }
+      gate->cv.notify_all();
+    });
+
+  {
+    std::unique_lock<std::mutex> lock(gate->mutex);
+    REQUIRE(gate->cv.wait_for(lock, std::chrono::seconds(5), [&gate]() -> bool { return gate->probeInFlight; }));
+  }
+
+  auto launchCaller = [&threads, &gate](std::function<void()> fn) -> void
+  {
+    threads.emplace_back(
+      [&gate, fn = std::move(fn)]() -> void
+      {
+        {
+          const std::scoped_lock lock(gate->mutex);
+          ++gate->callersEntered;
+        }
+        gate->cv.notify_all();
+        fn();
+        {
+          const std::scoped_lock lock(gate->mutex);
+          if (!gate->releaseProbe)
+          {
+            ++gate->callersFinishedBeforeRelease;
+          }
+        }
+        gate->cv.notify_all();
+      });
+  };
+
+  launchCaller(
+    [&client, &successes]() -> void
+    {
+      try
+      {
+        const auto called = client->callTool("echo");
+        if (!called.content.empty())
+        {
+          ++successes;
+        }
+      }
+      catch (...)
+      {
+      }
+    });
+  launchCaller(
+    [&client, &successes]() -> void
+    {
+      try
+      {
+        static_cast<void>(client->getPrompt("hello"));
+        ++successes;
+      }
+      catch (...)
+      {
+      }
+    });
+  launchCaller(
+    [&client, &successes]() -> void
+    {
+      try
+      {
+        const auto read = client->readResource("test://doc");
+        if (!read.contents.empty())
+        {
+          ++successes;
+        }
+      }
+      catch (...)
+      {
+      }
+    });
+  launchCaller(
+    [&client, &successes]() -> void
+    {
+      try
+      {
+        mcp::server::SubscriptionFilter filter;
+        filter.toolsListChanged = true;
+        const auto sub = client->listen(filter, [](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Notification &) -> void {});
+        if (sub != nullptr)
+        {
+          ++successes;
+        }
+      }
+      catch (...)
+      {
+      }
+    });
+
+  {
+    std::unique_lock<std::mutex> lock(gate->mutex);
+    REQUIRE(gate->cv.wait_for(lock, std::chrono::seconds(5), [&gate]() -> bool { return gate->callersEntered == 4; }));
+    static_cast<void>(gate->cv.wait_for(lock, std::chrono::milliseconds(150), [&gate]() -> bool { return gate->callersFinishedBeforeRelease > 0; }));
+    gate->releaseProbe = true;
+  }
+  gate->cv.notify_all();
+
+  for (std::thread &worker : threads)
+  {
+    worker.join();
+  }
+
+  {
+    const std::scoped_lock lock(gate->mutex);
+    REQUIRE(gate->discoverPostStartCount == 1);
+    REQUIRE(gate->methodCallsBeforeProbeDone == 0);
+    REQUIRE(gate->callersFinishedBeforeRelease == 0);
+  }
+  REQUIRE(successes.load() == 5);
+  client->stop();
+}
+
+TEST_CASE("stateless client: callTool, getPrompt, readResource, and listen send no modern requests when probe falls back to legacy", "[client][stateless][F1-N-619]")
+{
+  struct LegacyProbeGate
+  {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool failFirstDiscoverWith403 = true;
+    bool probeInFlight = false;
+    bool releaseProbe = false;
+    int discoverPostStartCount = 0;
+    int nonDiscoverRequestsSent = 0;
+    int callersEntered = 0;
+  };
+  const auto gate = std::make_shared<LegacyProbeGate>();
+
+  auto client = Client::create();
+  client->setProtocolMode(ClientProtocolMode::kStateless);
+  http::StreamableHttpClientOptions options;
+  options.endpointUrl = "https://mcp.example.com/mcp";
+  options.enableGetListen = false;
+  options.serializeExecutorCalls = false;
+  client->connectHttp(std::move(options),
+                      [gate](const http::ServerRequest &request) -> http::ServerResponse
+                      {
+                        const mcp::jsonrpc::JsonValue body = mcp::jsonrpc::JsonValue::parse(request.body);
+                        const std::string method = body["method"].as<std::string>();
+
+                        if (method == "server/discover")
+                        {
+                          {
+                            std::unique_lock<std::mutex> lock(gate->mutex);
+                            if (gate->failFirstDiscoverWith403)
+                            {
+                              gate->failFirstDiscoverWith403 = false;
+                              http::ServerResponse forbidden;
+                              forbidden.statusCode = kStatusForbidden;
+                              http::setHeader(forbidden.headers, http::kHeaderWwwAuthenticate, R"(Bearer error="insufficient_scope")");
+                              return forbidden;
+                            }
+                            ++gate->discoverPostStartCount;
+                            gate->probeInFlight = true;
+                            gate->cv.notify_all();
+                            static_cast<void>(gate->cv.wait_for(lock, std::chrono::seconds(10), [&gate]() -> bool { return gate->releaseProbe; }));
+                          }
+                          mcp::jsonrpc::JsonValue err = mcp::jsonrpc::JsonValue::object();
+                          err["jsonrpc"] = "2.0";
+                          err["id"] = body["id"];
+                          err["error"] = mcp::jsonrpc::JsonValue::object();
+                          err["error"]["code"] = -32601;
+                          err["error"]["message"] = "Method not found";
+                          http::ServerResponse response;
+                          response.statusCode = kStatusOk;
+                          http::setHeader(response.headers, http::kHeaderContentType, "application/json");
+                          response.body = err.to_string();
+                          return response;
+                        }
+
+                        {
+                          const std::scoped_lock lock(gate->mutex);
+                          ++gate->nonDiscoverRequestsSent;
+                        }
+                        return make401HttpResponse();
+                      });
+
+  REQUIRE_THROWS_AS(client->start(), http::HttpStatusError);
+
+  std::atomic<int> failures {0};
+  std::vector<std::thread> threads;
+  ScopedStatelessThreadJoin joinGuard(threads);
+
+  // Thread 0 starts the single probe via callTool().
+  threads.emplace_back(
+    [&client, &failures]() -> void
+    {
+      try
+      {
+        static_cast<void>(client->callTool("echo"));
+      }
+      catch (const std::exception &)
+      {
+        ++failures;
+      }
+    });
+
+  {
+    std::unique_lock<std::mutex> lock(gate->mutex);
+    REQUIRE(gate->cv.wait_for(lock, std::chrono::seconds(5), [&gate]() -> bool { return gate->probeInFlight; }));
+  }
+
+  auto launchCaller = [&threads, &gate, &failures](std::function<void()> fn) -> void
+  {
+    threads.emplace_back(
+      [&gate, &failures, fn = std::move(fn)]() -> void
+      {
+        {
+          const std::scoped_lock lock(gate->mutex);
+          ++gate->callersEntered;
+        }
+        gate->cv.notify_all();
+        try
+        {
+          fn();
+        }
+        catch (const std::exception &)
+        {
+          ++failures;
+        }
+      });
+  };
+
+  launchCaller([&client]() -> void { static_cast<void>(client->getPrompt("hello")); });
+  launchCaller([&client]() -> void { static_cast<void>(client->readResource("test://doc")); });
+  launchCaller(
+    [&client]() -> void
+    {
+      mcp::server::SubscriptionFilter filter;
+      filter.toolsListChanged = true;
+      static_cast<void>(client->listen(filter, [](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Notification &) -> void {}));
+    });
+
+  {
+    std::unique_lock<std::mutex> lock(gate->mutex);
+    REQUIRE(gate->cv.wait_for(lock, std::chrono::seconds(5), [&gate]() -> bool { return gate->callersEntered == 3; }));
+    gate->releaseProbe = true;
+  }
+  gate->cv.notify_all();
+
+  for (std::thread &worker : threads)
+  {
+    worker.join();
+  }
+
+  REQUIRE(client->activeProtocolMode() == ClientProtocolMode::kLegacy);
+  {
+    const std::scoped_lock lock(gate->mutex);
+    REQUIRE(gate->discoverPostStartCount == 1);
+    REQUIRE(gate->nonDiscoverRequestsSent == 0);
+  }
+  REQUIRE(failures.load() == 4);
+  client->stop();
+}
+
+TEST_CASE("stateless client: concurrent 401 rotation never pairs an old token with the post-rotation context key", "[client][stateless][caching][F1-N-621]")
+{
+  // Simulates a concurrent 401 rotation happening between provider->accessToken()
+  // returning tok-A on Thread A and provider->authorizationContext() being queried.
+  struct TornRotationProvider final : public mcp::auth::AccessTokenProvider
+  {
+    mutable std::mutex mutex;
+    std::condition_variable cv;
+    std::string token = "tok-A";
+    std::string context = "ctx-A";
+    bool armRaceOnNextAccessToken = false;
+    bool threadAGotToken = false;
+    bool rotated = false;
+
+    [[nodiscard]] auto accessToken() -> std::optional<std::string> override
+    {
+      std::unique_lock<std::mutex> lock(mutex);
+      std::string current = token;
+      if (armRaceOnNextAccessToken)
+      {
+        armRaceOnNextAccessToken = false;
+        threadAGotToken = true;
+        cv.notify_all();
+        // Pause BEFORE returning from accessToken() — wait until Thread B's
+        // handleUnauthorized() rotates the provider to tok-B / ctx-B!
+        static_cast<void>(cv.wait_for(lock, std::chrono::seconds(10), [this]() -> bool { return rotated; }));
+      }
+      return current;
+    }
+
+    auto handleUnauthorized(const mcp::auth::AccessTokenRejection &) -> void override
+    {
+      {
+        const std::scoped_lock lock(mutex);
+        token = "tok-B";
+        context = "ctx-B";
+        rotated = true;
+      }
+      cv.notify_all();
+    }
+
+    [[nodiscard]] auto authorizationContext() const -> std::optional<std::string> override
+    {
+      const std::scoped_lock lock(mutex);
+      return context;
+    }
+  };
+
+  auto provider = std::make_shared<TornRotationProvider>();
+  struct ServerState
+  {
+    std::mutex mutex;
+    int toolsHitsForA = 0;
+    int toolsHitsForB = 0;
+  };
+  const auto state = std::make_shared<ServerState>();
+
+  auto client = Client::create();
+  client->setProtocolMode(ClientProtocolMode::kStateless);
+  http::StreamableHttpClientOptions options;
+  options.endpointUrl = "https://mcp.example.com/mcp";
+  options.enableGetListen = false;
+  options.serializeExecutorCalls = false;
+  options.accessTokenProvider = provider;
+  client->connectHttp(std::move(options),
+                      [state](const http::ServerRequest &request) -> http::ServerResponse
+                      {
+                        const mcp::jsonrpc::JsonValue body = mcp::jsonrpc::JsonValue::parse(request.body);
+                        const std::string method = body["method"].as<std::string>();
+                        const std::optional<std::string> auth = http::getHeader(request.headers, http::kHeaderAuthorization);
+                        if (method == "server/discover")
+                        {
+                          return makeJsonHttpResponse(body["id"], makeFullCapabilitiesDiscoverResult());
+                        }
+                        if (method == "resources/list")
+                        {
+                          // Trigger 401 on tok-A so Thread B calls handleUnauthorized() and rotates to tok-B.
+                          if (!auth.has_value() || *auth == "Bearer tok-A")
+                          {
+                            return make401HttpResponse();
+                          }
+                          return makeJsonHttpResponse(body["id"], makePrivateCachedPayload(method, "B"));
+                        }
+                        if (method == "tools/list")
+                        {
+                          const std::scoped_lock lock(state->mutex);
+                          if (auth.has_value() && *auth == "Bearer tok-A")
+                          {
+                            ++state->toolsHitsForA;
+                            return makeJsonHttpResponse(body["id"], makePrivateCachedPayload(method, "A"));
+                          }
+                          if (auth.has_value() && *auth == "Bearer tok-B")
+                          {
+                            ++state->toolsHitsForB;
+                            return makeJsonHttpResponse(body["id"], makePrivateCachedPayload(method, "B"));
+                          }
+                        }
+                        return make401HttpResponse();
+                      });
+  client->start();
+
+  {
+    const std::scoped_lock lock(provider->mutex);
+    provider->armRaceOnNextAccessToken = true;
+  }
+
+  std::string threadATool;
+  std::vector<std::thread> workers;
+  ScopedStatelessThreadJoin joinGuard(workers);
+  workers.emplace_back(
+    [&client, &threadATool]() -> void
+    {
+      const auto listed = client->listTools();
+      if (!listed.tools.empty())
+      {
+        threadATool = listed.tools.front().name;
+      }
+    });
+
+  {
+    std::unique_lock<std::mutex> lock(provider->mutex);
+    REQUIRE(provider->cv.wait_for(lock, std::chrono::seconds(5), [&provider]() -> bool { return provider->threadAGotToken; }));
+  }
+
+  // Thread B gets 401 on resources/list and rotates provider to tok-B / ctx-B
+  // while Thread A holds tok-A and has not yet queried authorizationContext().
+  const auto resourcesB = client->listResources();
+  REQUIRE(resourcesB.resources.front().name == "res-B");
+
+  for (std::thread &worker : workers)
+  {
+    worker.join();
+  }
+  REQUIRE(threadATool == "tool-A");
+
+  // Now authenticated as tok-B / ctx-B: listTools() MUST NOT serve tool-A from ctx-B's cache!
+  const auto toolsB = client->listTools();
+  REQUIRE(toolsB.tools.front().name == "tool-B");
+  {
+    const std::scoped_lock lock(state->mutex);
+    REQUIRE(state->toolsHitsForA == 1);
+    REQUIRE(state->toolsHitsForB == 1);
+  }
+  client->stop();
+}
+
+TEST_CASE("stateless client: accessTokenWithContext pairs token and context atomically across concurrent 401 rotation", "[client][stateless][caching][F1-P-620]")
+{
+  struct AtomicRotationProvider final : public mcp::auth::AccessTokenProvider
+  {
+    mutable std::mutex mutex;
+    std::string token = "tok-A";
+    std::string context = "ctx-A";
+    int atomicReads = 0;
+
+    [[nodiscard]] auto accessToken() -> std::optional<std::string> override
+    {
+      const std::scoped_lock lock(mutex);
+      return token;
+    }
+
+    [[nodiscard]] auto accessTokenWithContext() -> std::optional<TokenWithContext> override
+    {
+      const std::scoped_lock lock(mutex);
+      ++atomicReads;
+      return TokenWithContext {token, context};
+    }
+
+    auto handleUnauthorized(const mcp::auth::AccessTokenRejection &) -> void override
+    {
+      const std::scoped_lock lock(mutex);
+      token = "tok-B";
+      context = "ctx-B";
+    }
+
+    [[nodiscard]] auto authorizationContext() const -> std::optional<std::string> override
+    {
+      const std::scoped_lock lock(mutex);
+      return context;
+    }
+
+    auto setCredentials(std::string newToken, std::string newContext) -> void
+    {
+      const std::scoped_lock lock(mutex);
+      token = std::move(newToken);
+      context = std::move(newContext);
+    }
+  };
+
+  struct ServerState
+  {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool gateToolsA = true;
+    bool toolsAInFlight = false;
+    bool releaseToolsA = false;
+    int toolsHitsForA = 0;
+    int toolsHitsForB = 0;
+  };
+  const auto provider = std::make_shared<AtomicRotationProvider>();
+  const auto state = std::make_shared<ServerState>();
+
+  auto client = Client::create();
+  client->setProtocolMode(ClientProtocolMode::kStateless);
+  http::StreamableHttpClientOptions options;
+  options.endpointUrl = "https://mcp.example.com/mcp";
+  options.enableGetListen = false;
+  options.serializeExecutorCalls = false;
+  options.accessTokenProvider = provider;
+  client->connectHttp(std::move(options),
+                      [state](const http::ServerRequest &request) -> http::ServerResponse
+                      {
+                        const mcp::jsonrpc::JsonValue body = mcp::jsonrpc::JsonValue::parse(request.body);
+                        const std::string method = body["method"].as<std::string>();
+                        const std::optional<std::string> auth = http::getHeader(request.headers, http::kHeaderAuthorization);
+                        if (method == "server/discover")
+                        {
+                          return makeJsonHttpResponse(body["id"], makeFullCapabilitiesDiscoverResult());
+                        }
+                        if (method == "resources/list")
+                        {
+                          if (!auth.has_value() || *auth == "Bearer tok-A")
+                          {
+                            return make401HttpResponse();
+                          }
+                          return makeJsonHttpResponse(body["id"], makePrivateCachedPayload(method, "B"));
+                        }
+                        if (method == "tools/list")
+                        {
+                          if (auth.has_value() && *auth == "Bearer tok-A")
+                          {
+                            std::unique_lock<std::mutex> lock(state->mutex);
+                            ++state->toolsHitsForA;
+                            if (state->gateToolsA)
+                            {
+                              state->gateToolsA = false;
+                              state->toolsAInFlight = true;
+                              state->cv.notify_all();
+                              static_cast<void>(state->cv.wait_for(lock, std::chrono::seconds(10), [&state]() -> bool { return state->releaseToolsA; }));
+                            }
+                            return makeJsonHttpResponse(body["id"], makePrivateCachedPayload(method, "A"));
+                          }
+                          if (auth.has_value() && *auth == "Bearer tok-B")
+                          {
+                            const std::scoped_lock lock(state->mutex);
+                            ++state->toolsHitsForB;
+                            return makeJsonHttpResponse(body["id"], makePrivateCachedPayload(method, "B"));
+                          }
+                        }
+                        return make401HttpResponse();
+                      });
+  client->start();
+
+  std::string threadATool;
+  std::vector<std::thread> workers;
+  ScopedStatelessThreadJoin joinGuard(workers);
+  workers.emplace_back(
+    [&client, &threadATool]() -> void
+    {
+      const auto listed = client->listTools();
+      if (!listed.tools.empty())
+      {
+        threadATool = listed.tools.front().name;
+      }
+    });
+
+  {
+    std::unique_lock<std::mutex> lock(state->mutex);
+    REQUIRE(state->cv.wait_for(lock, std::chrono::seconds(5), [&state]() -> bool { return state->toolsAInFlight; }));
+  }
+
+  // Rotate to tok-B / ctx-B via a concurrent 401 while Request A is in flight at the server.
+  const auto resourcesB = client->listResources();
+  REQUIRE(resourcesB.resources.front().name == "res-B");
+
+  {
+    const std::scoped_lock lock(state->mutex);
+    state->releaseToolsA = true;
+  }
+  state->cv.notify_all();
+
+  for (std::thread &worker : workers)
+  {
+    worker.join();
+  }
+  REQUIRE(threadATool == "tool-A");
+
+  // Under ctx-B: must fetch fresh tool-B (never served tool-A).
+  const auto toolsB = client->listTools();
+  REQUIRE(toolsB.tools.front().name == "tool-B");
+
+  // Switch back to tok-A / ctx-A: Request A's atomic capture cached tool-A under ctx-A (cache hit!).
+  provider->setCredentials("tok-A", "ctx-A");
+  const auto cachedToolsA = client->listTools();
+  REQUIRE(cachedToolsA.tools.front().name == "tool-A");
+  {
+    const std::scoped_lock lock(state->mutex);
+    REQUIRE(state->toolsHitsForA == 1);
+    REQUIRE(state->toolsHitsForB == 1);
+  }
+  {
+    const std::scoped_lock lock(provider->mutex);
+    REQUIRE(provider->atomicReads >= 3);
+  }
+  client->stop();
+}

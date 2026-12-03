@@ -4,8 +4,10 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <exception>
 #include <functional>
 #include <future>
@@ -166,18 +168,260 @@ static constexpr std::size_t kMaxQuotedErrorDataBytes = 512U;
 
 inline auto suppressException() noexcept -> void {}
 
-static auto clientDeletionPool() -> boost::asio::thread_pool &
+enum class ClientThreadRole : std::uint8_t
 {
-  static boost::asio::thread_pool pool {1};
-  return pool;
+  kAsyncWorker,
+  kCallbackWorker,
+  kSubscriptionWorker,
+  kStdioReader,
+  kTransportInbound,
+};
+
+struct OwnedClientFrame
+{
+  const Client *client = nullptr;
+  ClientThreadRole role = ClientThreadRole::kAsyncWorker;
+  OwnedClientFrame *previous = nullptr;
+};
+
+auto currentOwnedClientFrame() noexcept -> OwnedClientFrame *&
+{
+  thread_local OwnedClientFrame *head = nullptr;
+  return head;
 }
 
-static auto deferClientDeletion(const Client *client) -> void
+class ClientOwnedThreadGuard
 {
-  // NOLINTNEXTLINE(cppcoreguidelines-owning-memory) - Intentional ownership transfer to async worker
-  boost::asio::post(clientDeletionPool(), [client]() noexcept -> void { delete client; });
+public:
+  ClientOwnedThreadGuard(const Client &client, ClientThreadRole role) noexcept
+    : frame_ {&client, role, currentOwnedClientFrame()}
+  {
+    currentOwnedClientFrame() = &frame_;
+  }
+
+  ~ClientOwnedThreadGuard() noexcept { currentOwnedClientFrame() = frame_.previous; }
+
+  ClientOwnedThreadGuard(const ClientOwnedThreadGuard &) = delete;
+  auto operator=(const ClientOwnedThreadGuard &) -> ClientOwnedThreadGuard & = delete;
+  ClientOwnedThreadGuard(ClientOwnedThreadGuard &&) = delete;
+  auto operator=(ClientOwnedThreadGuard &&) -> ClientOwnedThreadGuard & = delete;
+
+private:
+  OwnedClientFrame frame_;
+};
+
+auto hasThreadRoleFor(const Client *client, ClientThreadRole role) noexcept -> bool
+{
+  for (const OwnedClientFrame *frame = currentOwnedClientFrame(); frame != nullptr; frame = frame->previous)
+  {
+    if (frame->client == client && frame->role == role)
+    {
+      return true;
+    }
+  }
+  return false;
 }
 
+auto isCurrentThreadOwnedBy(const Client *client) noexcept -> bool
+{
+  for (const OwnedClientFrame *frame = currentOwnedClientFrame(); frame != nullptr; frame = frame->previous)
+  {
+    if (frame->client == client)
+    {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Deterministic deferred-destruction facility for the rare case where user code
+// drops the last shared_ptr<Client> from inside a client-owned thread (which
+// cannot join itself). Unlike a static boost::asio::thread_pool, the worker
+// exits as soon as the queue drains (no idle background thread) and never
+// abandons queued clients at teardown. Callers may also invoke
+// Client::waitForDeferredDeletions() to join all deferred destructions before
+// main() exits.
+class DeferredClientReaper
+{
+public:
+  static auto instance() -> DeferredClientReaper &
+  {
+    static DeferredClientReaper reaper;
+    return reaper;
+  }
+
+  auto enqueue(const Client *client) noexcept -> void
+  {
+    std::thread previousWorker;
+    {
+      const std::scoped_lock lock(mutex_);
+      queue_.push_back(client);
+      ++pendingCount_;
+      if (!workerActive_)
+      {
+        previousWorker = std::move(worker_);
+        workerActive_ = true;
+        try
+        {
+          worker_ = std::thread([this]() noexcept -> void { run(); });
+        }
+        catch (...)
+        {
+          workerActive_ = false;
+          suppressException();
+        }
+      }
+    }
+
+    if (previousWorker.joinable())
+    {
+      try
+      {
+        previousWorker.join();
+      }
+      catch (...)
+      {
+        suppressException();
+      }
+    }
+  }
+
+  auto drain() -> void
+  {
+    if (isCurrentReaperWorker())
+    {
+      return;
+    }
+
+    const std::scoped_lock drainLock(drainMutex_);
+    for (;;)
+    {
+      std::thread finishedWorker;
+      const Client *fallbackClient = nullptr;
+      {
+        std::unique_lock<std::mutex> lock(mutex_);
+        idleCv_.wait(lock, [this]() -> bool { return !workerActive_; });
+        finishedWorker = std::move(worker_);
+        if (!queue_.empty())
+        {
+          // Thread spawn previously failed under resource exhaustion: drain
+          // the remaining entry on the calling (non-worker) thread.
+          fallbackClient = queue_.front();
+          queue_.pop_front();
+          --pendingCount_;
+        }
+      }
+
+      if (finishedWorker.joinable())
+      {
+        finishedWorker.join();
+      }
+
+      if (fallbackClient != nullptr)
+      {
+        // NOLINTNEXTLINE(cppcoreguidelines-owning-memory) - Fallback cleanup when worker spawn failed
+        delete fallbackClient;
+        continue;
+      }
+
+      return;
+    }
+  }
+
+  ~DeferredClientReaper() noexcept
+  {
+    try
+    {
+      drain();
+    }
+    catch (...)
+    {
+      suppressException();
+    }
+  }
+
+  DeferredClientReaper(const DeferredClientReaper &) = delete;
+  auto operator=(const DeferredClientReaper &) -> DeferredClientReaper & = delete;
+  DeferredClientReaper(DeferredClientReaper &&) = delete;
+  auto operator=(DeferredClientReaper &&) -> DeferredClientReaper & = delete;
+
+private:
+  DeferredClientReaper() = default;
+
+  static auto isCurrentReaperWorker() noexcept -> bool &
+  {
+    thread_local bool inReaperWorker = false;
+    return inReaperWorker;
+  }
+
+  class ReaperWorkerScope
+  {
+  public:
+    ReaperWorkerScope() noexcept
+      : previous_(isCurrentReaperWorker())
+    {
+      isCurrentReaperWorker() = true;
+    }
+
+    ~ReaperWorkerScope() noexcept { isCurrentReaperWorker() = previous_; }
+
+    ReaperWorkerScope(const ReaperWorkerScope &) = delete;
+    auto operator=(const ReaperWorkerScope &) -> ReaperWorkerScope & = delete;
+    ReaperWorkerScope(ReaperWorkerScope &&) = delete;
+    auto operator=(ReaperWorkerScope &&) -> ReaperWorkerScope & = delete;
+
+  private:
+    bool previous_ = false;
+  };
+
+  auto run() noexcept -> void
+  {
+    const ReaperWorkerScope workerScope;
+    for (;;)
+    {
+      const Client *client = nullptr;
+      {
+        const std::scoped_lock lock(mutex_);
+        if (queue_.empty())
+        {
+          workerActive_ = false;
+          idleCv_.notify_all();
+          return;
+        }
+        client = queue_.front();
+        queue_.pop_front();
+      }
+
+      try
+      {
+        // NOLINTNEXTLINE(cppcoreguidelines-owning-memory) - Intentional deferred destruction off worker thread
+        delete client;
+      }
+      catch (...)
+      {
+        suppressException();
+      }
+
+      {
+        const std::scoped_lock lock(mutex_);
+        --pendingCount_;
+      }
+    }
+  }
+
+  std::mutex drainMutex_;
+  std::mutex mutex_;
+  std::condition_variable idleCv_;
+  std::deque<const Client *> queue_;
+  std::size_t pendingCount_ = 0;
+  bool workerActive_ = false;
+  std::thread worker_;
+};
+
+static auto deferClientDeletion(const Client *client) noexcept -> void
+{
+  DeferredClientReaper::instance().enqueue(client);
+}
 static auto makeReadyResponseFuture(jsonrpc::Response response) -> std::future<jsonrpc::Response>
 {
   std::promise<jsonrpc::Response> promise;
@@ -263,19 +507,42 @@ struct Client::SendAuthContextCapture
     }
   }
 
+  static auto markActiveUncacheable() -> void
+  {
+    if (SendAuthContextCapture *capture = currentSlot(); capture != nullptr)
+    {
+      capture->markUncacheable();
+    }
+  }
+
   mutable std::mutex mutex;
   std::optional<std::string> authContext;
+  bool uncacheable = false;
 
   auto record(std::string value) -> void
   {
     const std::scoped_lock lock(mutex);
     authContext = std::move(value);
+    uncacheable = false;
+  }
+
+  auto markUncacheable() -> void
+  {
+    const std::scoped_lock lock(mutex);
+    authContext.reset();
+    uncacheable = true;
   }
 
   [[nodiscard]] auto value() const -> std::optional<std::string>
   {
     const std::scoped_lock lock(mutex);
     return authContext;
+  }
+
+  [[nodiscard]] auto isUncacheable() const -> bool
+  {
+    const std::scoped_lock lock(mutex);
+    return uncacheable;
   }
 
 private:
@@ -293,6 +560,9 @@ struct Client::ActiveSubscription
   SubscriptionStreamEnd onStreamEnd;
   std::shared_ptr<boost::asio::steady_timer> timeoutTimer;
   bool cancelOnTimeout = true;
+  bool sendStarted = false;
+  bool sendCompleted = false;
+  bool cancelSentViaNotification = false;
   std::atomic<bool> cancelled {false};
   std::atomic<bool> reported {false};
 
@@ -338,6 +608,11 @@ struct Client::SubscriptionWorker
   std::atomic<bool> done {false};
 };
 
+struct Client::DrainedSubscriptions
+{
+  std::vector<std::shared_ptr<ActiveSubscription>> active;
+  std::unordered_map<std::string, jsonrpc::NotificationHandler> handlers;
+};
 namespace
 {
 
@@ -370,28 +645,120 @@ private:
   std::exception_ptr cause_;
 };
 
+class ActiveListenCancelScope
+{
+public:
+  explicit ActiveListenCancelScope(const std::atomic<bool> *cancelledFlag) noexcept
+    : previous_(currentSlot())
+  {
+    currentSlot() = cancelledFlag;
+  }
+
+  ~ActiveListenCancelScope() noexcept { currentSlot() = previous_; }
+
+  ActiveListenCancelScope(const ActiveListenCancelScope &) = delete;
+  auto operator=(const ActiveListenCancelScope &) -> ActiveListenCancelScope & = delete;
+  ActiveListenCancelScope(ActiveListenCancelScope &&) = delete;
+  auto operator=(ActiveListenCancelScope &&) -> ActiveListenCancelScope & = delete;
+
+  [[nodiscard]] static auto isCurrentCancelled() noexcept -> bool
+  {
+    const std::atomic<bool> *flag = currentSlot();
+    return flag != nullptr && flag->load(std::memory_order_acquire);
+  }
+
+private:
+  static auto currentSlot() noexcept -> const std::atomic<bool> *&
+  {
+    thread_local const std::atomic<bool> *slot = nullptr;
+    return slot;
+  }
+
+  const std::atomic<bool> *previous_ = nullptr;
+};
+
 /// The application's token provider as the HTTP transport sees it: every
 /// exception it throws leaves as an AuthorizationFailure, so a failed send can
 /// be told apart from a legacy server's answer (Client::dispatchOutboundMessage).
 class AuthorizationMarkingTokenProvider final : public auth::AccessTokenProvider
 {
 public:
-  explicit AuthorizationMarkingTokenProvider(std::shared_ptr<auth::AccessTokenProvider> provider, std::function<void(const std::optional<std::string> &)> onTokenAcquired = {})
+  explicit AuthorizationMarkingTokenProvider(std::shared_ptr<auth::AccessTokenProvider> provider,
+                                             std::function<void(const std::optional<std::string> &)> onTokenAcquired = {},
+                                             std::function<void()> onTokenTorn = {})
     : provider_(std::move(provider))
     , onTokenAcquired_(std::move(onTokenAcquired))
+    , onTokenTorn_(std::move(onTokenTorn))
   {
   }
 
   [[nodiscard]] auto accessToken() -> std::optional<std::string> override
   {
+    if (ActiveListenCancelScope::isCurrentCancelled())
+    {
+      throw std::runtime_error("subscriptions/listen was cancelled");
+    }
+
+    std::optional<std::string> token;
     try
     {
-      std::optional<std::string> token = provider_->accessToken();
-      if (onTokenAcquired_)
+      // Prefer an atomic (token, authorizationContext) snapshot when the
+      // underlying provider implements it so concurrent rotations cannot pair
+      // an old token with a new context key.
+      if (std::optional<TokenWithContext> snapshot = provider_->accessTokenWithContext(); snapshot.has_value())
       {
-        onTokenAcquired_(provider_->authorizationContext());
+        if (onTokenAcquired_)
+        {
+          onTokenAcquired_(snapshot->authorizationContext);
+        }
+        token = std::move(snapshot->token);
       }
-      return token;
+      else
+      {
+        // Fallback for custom AccessTokenProvider subclasses that do not override
+        // accessTokenWithContext(): detect any overlapping handleUnauthorized()
+        // call without holding locks across I/O, and fail closed (do not cache)
+        // if a concurrent rotation may have torn the (token, context) pair.
+        const std::uint64_t activeBefore = activeUnauthorizedCalls_.load(std::memory_order_acquire);
+        const std::uint64_t completedBefore = completedUnauthorizedCalls_.load(std::memory_order_acquire);
+        token = provider_->accessToken();
+        const std::optional<std::string> context = provider_->authorizationContext();
+        const std::uint64_t activeAfter = activeUnauthorizedCalls_.load(std::memory_order_acquire);
+        const std::uint64_t completedAfter = completedUnauthorizedCalls_.load(std::memory_order_acquire);
+        if (activeBefore != 0U || activeAfter != 0U || completedBefore != completedAfter)
+        {
+          if (onTokenTorn_)
+          {
+            onTokenTorn_();
+          }
+        }
+        else if (onTokenAcquired_)
+        {
+          onTokenAcquired_(context);
+        }
+      }
+    }
+    catch (...)
+    {
+      if (ActiveListenCancelScope::isCurrentCancelled())
+      {
+        throw std::runtime_error("subscriptions/listen was cancelled");
+      }
+      throw AuthorizationFailure(std::current_exception());
+    }
+
+    if (ActiveListenCancelScope::isCurrentCancelled())
+    {
+      throw std::runtime_error("subscriptions/listen was cancelled");
+    }
+    return token;
+  }
+
+  [[nodiscard]] auto accessTokenWithContext() -> std::optional<TokenWithContext> override
+  {
+    try
+    {
+      return provider_->accessTokenWithContext();
     }
     catch (...)
     {
@@ -401,6 +768,31 @@ public:
 
   auto handleUnauthorized(const auth::AccessTokenRejection &rejection) -> void override
   {
+    struct UnauthorizedScope
+    {
+      std::atomic<std::uint64_t> &active;
+      std::atomic<std::uint64_t> &completed;
+
+      UnauthorizedScope(std::atomic<std::uint64_t> &activeRef, std::atomic<std::uint64_t> &completedRef) noexcept
+        : active(activeRef)
+        , completed(completedRef)
+      {
+        active.fetch_add(1U, std::memory_order_acq_rel);
+      }
+
+      ~UnauthorizedScope() noexcept
+      {
+        completed.fetch_add(1U, std::memory_order_release);
+        active.fetch_sub(1U, std::memory_order_acq_rel);
+      }
+
+      UnauthorizedScope(const UnauthorizedScope &) = delete;
+      auto operator=(const UnauthorizedScope &) -> UnauthorizedScope & = delete;
+      UnauthorizedScope(UnauthorizedScope &&) = delete;
+      auto operator=(UnauthorizedScope &&) -> UnauthorizedScope & = delete;
+    };
+
+    const UnauthorizedScope scope(activeUnauthorizedCalls_, completedUnauthorizedCalls_);
     try
     {
       provider_->handleUnauthorized(rejection);
@@ -416,8 +808,10 @@ public:
 private:
   std::shared_ptr<auth::AccessTokenProvider> provider_;
   std::function<void(const std::optional<std::string> &)> onTokenAcquired_;
+  std::function<void()> onTokenTorn_;
+  std::atomic<std::uint64_t> activeUnauthorizedCalls_ {0};
+  std::atomic<std::uint64_t> completedUnauthorizedCalls_ {0};
 };
-
 }  // namespace
 // Highest version usable in a legacy initialize handshake. The stateless
 // revision (2026-07-28) is excluded: it defines no initialize/initialized
@@ -1237,11 +1631,13 @@ public:
   SubprocessStdioClientTransport(transport::StdioClientOptions options,
                                  std::function<void(const jsonrpc::Message &)> inboundMessageHandler,
                                  ErrorReporter errorReporter = {},
-                                 std::function<void()> onDisconnected = {})
+                                 std::function<void()> onDisconnected = {},
+                                 const Client *ownerClient = nullptr)
     : options_(std::move(options))
     , inboundMessageHandler_(std::move(inboundMessageHandler))
     , errorReporter_(std::move(errorReporter))
     , onDisconnected_(std::move(onDisconnected))
+    , ownerClient_(ownerClient)
   {
     if (options_.executablePath.empty())
     {
@@ -1281,6 +1677,7 @@ public:
       // Already running - idempotent start()
       return;
     }
+    disconnectedNotified_.store(false);
 
     transport::StdioSubprocessSpawnOptions spawnOptions;
     spawnOptions.argv.push_back(options_.executablePath);
@@ -1313,23 +1710,48 @@ public:
 
   auto stop() noexcept -> void override
   {
-    // Idempotent: only stop if currently running
-    const bool wasRunning = running_.exchange(false);
-    if (!wasRunning)
+    running_.store(false);
+
+    // Never self-join or lock stopMutex_ from inside our own reader thread:
+    // close stdin so the subprocess unwinds; the non-reader stop() / destructor
+    // (or DeferredClientReaper) performs shutdown() and readerLoop_->join().
+    if (isCurrentReaderThread(this))
     {
+      try
+      {
+        const std::scoped_lock writeLock(writeMutex_);
+        if (subprocess_.valid())
+        {
+          subprocess_.closeStdin();
+        }
+      }
+      catch (...)
+      {
+        suppressException();
+      }
       return;
+    }
+
+    // Serialize teardown so concurrent stop() calls and unexpected-disconnect
+    // races ALWAYS wait until subprocess_.shutdown() and readerLoop_->join()
+    // have completely finished before returning.
+    const std::scoped_lock stopLock(stopMutex_);
+
+    std::unique_ptr<::mcp::detail::InboundLoop> readerLoop;
+    {
+      const std::scoped_lock lock(mutex_);
+      readerLoop = std::move(readerLoop_);
     }
 
     try
     {
-      if (readerLoop_)
+      if (readerLoop)
       {
-        readerLoop_->stop();
+        readerLoop->stop();
       }
     }
     catch (...)
     {
-      // Suppress exceptions - stop() is noexcept
       suppressException();
     }
 
@@ -1355,20 +1777,18 @@ public:
     }
     catch (...)
     {
-      // Suppress exceptions - stop() is noexcept
       suppressException();
     }
 
     try
     {
-      if (readerLoop_)
+      if (readerLoop)
       {
-        readerLoop_->join();
+        readerLoop->join();
       }
     }
     catch (...)
     {
-      // Suppress exceptions - stop() is noexcept
       suppressException();
     }
   }
@@ -1389,10 +1809,54 @@ public:
   }
 
 private:
+  struct ReaderThreadFrame
+  {
+    const SubprocessStdioClientTransport *transport = nullptr;
+    ReaderThreadFrame *previous = nullptr;
+  };
+
+  static auto currentReaderFrame() noexcept -> ReaderThreadFrame *&
+  {
+    thread_local ReaderThreadFrame *head = nullptr;
+    return head;
+  }
+
+  static auto isCurrentReaderThread(const SubprocessStdioClientTransport *transport) noexcept -> bool
+  {
+    for (const ReaderThreadFrame *frame = currentReaderFrame(); frame != nullptr; frame = frame->previous)
+    {
+      if (frame->transport == transport)
+      {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  class ReaderThreadGuard
+  {
+  public:
+    explicit ReaderThreadGuard(const SubprocessStdioClientTransport *transport) noexcept
+      : frame_ {transport, currentReaderFrame()}
+    {
+      currentReaderFrame() = &frame_;
+    }
+
+    ~ReaderThreadGuard() noexcept { currentReaderFrame() = frame_.previous; }
+
+    ReaderThreadGuard(const ReaderThreadGuard &) = delete;
+    auto operator=(const ReaderThreadGuard &) -> ReaderThreadGuard & = delete;
+    ReaderThreadGuard(ReaderThreadGuard &&) = delete;
+    auto operator=(ReaderThreadGuard &&) -> ReaderThreadGuard & = delete;
+
+  private:
+    ReaderThreadFrame frame_;
+  };
+
   auto notifyUnexpectedDisconnect() noexcept -> void
   {
     const bool wasRunning = running_.exchange(false);
-    if (!wasRunning || !onDisconnected_)
+    if (!wasRunning || disconnectedNotified_.exchange(true) || !onDisconnected_)
     {
       return;
     }
@@ -1409,6 +1873,12 @@ private:
 
   auto readerLoop() -> void
   {
+    std::optional<ClientOwnedThreadGuard> clientThreadGuard;
+    if (ownerClient_ != nullptr)
+    {
+      clientThreadGuard.emplace(*ownerClient_, ClientThreadRole::kStdioReader);
+    }
+    const ReaderThreadGuard readerThreadGuard(this);
     while (true)
     {
       std::string line;
@@ -1461,8 +1931,10 @@ private:
   }
 
   mutable std::mutex mutex_;
+  mutable std::mutex stopMutex_;
   mutable std::mutex writeMutex_;
   std::atomic<bool> running_ {false};
+  std::atomic<bool> disconnectedNotified_ {false};
   transport::StdioClientOptions options_;
   std::weak_ptr<lifecycle::Session> attachedSession_;
   transport::StdioSubprocess subprocess_;
@@ -1470,10 +1942,20 @@ private:
   std::function<void(const jsonrpc::Message &)> inboundMessageHandler_;
   ErrorReporter errorReporter_;
   std::function<void()> onDisconnected_;
+  const Client *ownerClient_ = nullptr;
 };
+
+auto Client::waitForDeferredDeletions() -> void
+{
+  DeferredClientReaper::instance().drain();
+}
 
 auto Client::create(lifecycle::session::SessionOptions options) -> std::shared_ptr<Client>
 {
+  // Ensure DeferredClientReaper is constructed before any static Client owner
+  // finishes constructing so static teardown destroys it after those owners.
+  static_cast<void>(DeferredClientReaper::instance());
+
   // Extract error reporter before moving options
   sdk::ErrorReporter errorReporter = std::move(options.errorReporter);
 
@@ -1486,27 +1968,13 @@ auto Client::create(lifecycle::session::SessionOptions options) -> std::shared_p
                                      return;
                                    }
 
-                                   const bool calledFromManagedWorker = [&]() -> bool
+                                   // Check thread ownership via thread_local without locking
+                                   // client->mutex_ (zero deadlock risk even if called while
+                                   // tearing down callbacks, and covers every client-owned
+                                   // thread including the stdio reader and router timer).
+                                   if (isCurrentThreadOwnedBy(client) || client->router_.isCurrentThreadTimeoutWorker())
                                    {
-                                     const std::scoped_lock lock(client->mutex_);
-                                     const bool calledFromAsyncWorker = client->asyncWorkPool_ && client->asyncWorkPool_->get_executor().running_in_this_thread();
-                                     const bool calledFromCallbackWorker = client->callbackDispatchPool_ && client->callbackDispatchPool_->get_executor().running_in_this_thread();
-                                     const bool calledFromSubscriptionWorker = client->isSubscriptionWorkerThreadLocked();
-                                     return calledFromAsyncWorker || calledFromCallbackWorker || calledFromSubscriptionWorker;
-                                   }();
-
-                                   if (calledFromManagedWorker)
-                                   {
-                                     try
-                                     {
-                                       deferClientDeletion(client);
-                                     }
-                                     catch (...)
-                                     {
-                                       // NOLINTNEXTLINE(cppcoreguidelines-owning-memory) - Fallback cleanup when async scheduling fails
-                                       delete client;
-                                     }
-
+                                     deferClientDeletion(client);
                                      return;
                                    }
 
@@ -1518,8 +1986,6 @@ auto Client::create(lifecycle::session::SessionOptions options) -> std::shared_p
 // NOLINTNEXTLINE(readability-function-cognitive-complexity) - Complex initialization required by MCP protocol
 Client::Client(std::shared_ptr<lifecycle::Session> session, sdk::ErrorReporter errorReporter)
   : session_(std::move(session))
-  , asyncWorkPool_(std::make_unique<boost::asio::thread_pool>(kClientAsyncWorkerCount))
-  , callbackDispatchPool_(std::make_unique<boost::asio::thread_pool>(kClientCallbackWorkerCount))
   , errorReporter_(std::move(errorReporter))
   , router_(
       [errorReporter = errorReporter_]() -> jsonrpc::RouterOptions
@@ -1528,6 +1994,8 @@ Client::Client(std::shared_ptr<lifecycle::Session> session, sdk::ErrorReporter e
         opts.errorReporter = errorReporter;
         return opts;
       }())
+  , asyncWorkPool_(std::make_unique<boost::asio::thread_pool>(kClientAsyncWorkerCount))
+  , callbackDispatchPool_(std::make_unique<boost::asio::thread_pool>(kClientCallbackWorkerCount))
 {
   if (!session_)
   {
@@ -2137,9 +2605,9 @@ Client::~Client() noexcept
   {
     stop();
   }
-  catch (const std::exception &error)
+  catch (...)
   {
-    static_cast<void>(error);
+    suppressException();
   }
 }
 
@@ -2155,6 +2623,8 @@ auto Client::attachTransport(std::shared_ptr<transport::Transport> transport) ->
     throw std::invalid_argument("Client transport must not be null");
   }
 
+  std::shared_ptr<transport::Transport> previousTransport;
+  std::shared_ptr<auth::AccessTokenProvider> previousTokenProvider;
   {
     const std::scoped_lock lock(mutex_);
     // A new transport is a new peer: cached results, tool schemas, and any
@@ -2164,10 +2634,12 @@ auto Client::attachTransport(std::shared_ptr<transport::Transport> transport) ->
     toolInputSchemas_.clear();
     requestInputSchemas_.clear();
     requestAuthCaptures_.clear();
+    authorizationFailures_.clear();
     dynamicAuthContext_.reset();
-    transportTokenProvider_.reset();
+    previousTokenProvider = std::move(transportTokenProvider_);
     discoveredServerCapabilities_.reset();
     probeAttempted_ = false;
+    previousTransport = std::move(transport_);
     transport_ = std::move(transport);
   }
 
@@ -2198,7 +2670,8 @@ auto Client::connectStdio(const transport::StdioClientOptions &options) -> void
       }
     },
     errorReporter_,
-    [this]() -> void { handleTransportDisconnected("Stdio subprocess transport closed"); });
+    [this]() -> void { handleTransportDisconnected("Stdio subprocess transport closed"); },
+    this);
 
   attachTransport(std::move(transport));
 }
@@ -2242,7 +2715,8 @@ auto Client::connectHttp(transport::http::StreamableHttpClientOptions options, t
   {
     options.accessTokenProvider = std::make_shared<AuthorizationMarkingTokenProvider>(
       tokenProvider,
-      [](const std::optional<std::string> &context) -> void { SendAuthContextCapture::recordActive(makeAuthContextFingerprint("provider:" + context.value_or(std::string()))); });
+      [](const std::optional<std::string> &context) -> void { SendAuthContextCapture::recordActive(makeAuthContextFingerprint("provider:" + context.value_or(std::string()))); },
+      []() -> void { SendAuthContextCapture::markActiveUncacheable(); });
   }
 
   {
@@ -2256,6 +2730,7 @@ auto Client::connectHttp(transport::http::StreamableHttpClientOptions options, t
                                                                 std::move(requestExecutor),
                                                                 [this](const jsonrpc::Message &inboundMessage) -> void
                                                                 {
+                                                                  const ClientOwnedThreadGuard ownedGuard(*this, ClientThreadRole::kTransportInbound);
                                                                   try
                                                                   {
                                                                     handleMessage(jsonrpc::RequestContext(), inboundMessage);
@@ -2267,8 +2742,10 @@ auto Client::connectHttp(transport::http::StreamableHttpClientOptions options, t
                                                                 });
 
   attachTransport(std::move(transport));
+  std::shared_ptr<auth::AccessTokenProvider> previousTokenProvider;
   {
     const std::scoped_lock lock(mutex_);
+    previousTokenProvider = std::move(transportTokenProvider_);
     transportTokenProvider_ = std::move(tokenProvider);
   }
 }
@@ -2306,6 +2783,10 @@ auto Client::resolveStoreAuthContext(const lifecycle::session::RequestOptions &o
   return effectiveAuthContext(options);
 }
 
+auto Client::canStoreResponseInCache(const lifecycle::session::RequestOptions &options, const std::shared_ptr<SendAuthContextCapture> &capture) -> bool
+{
+  return options.authContext.has_value() || !capture || !capture->isUncacheable();
+}
 auto Client::updateTransportAuthContext(const std::optional<std::string> &bearerToken) -> void
 {
   std::optional<std::string> fingerprint = std::nullopt;
@@ -2425,10 +2906,13 @@ auto Client::selectedProtocolVersion() const noexcept -> std::optional<std::stri
 
 auto Client::setMrtrInputFetcher(mrtr::MrtrRoundTrip::InputFetcher fetcher) -> void
 {
-  const std::scoped_lock lock(mutex_);
-  mrtrInputFetcher_ = std::move(fetcher);
+  mrtr::MrtrRoundTrip::InputFetcher previous;
+  {
+    const std::scoped_lock lock(mutex_);
+    previous = std::move(mrtrInputFetcher_);
+    mrtrInputFetcher_ = std::move(fetcher);
+  }
 }
-
 auto Client::applyModernMeta(jsonrpc::Request &request, const lifecycle::session::RequestOptions &options) const -> void
 {
   jsonrpc::JsonValue params = request.params.has_value() ? *request.params : jsonrpc::JsonValue::object();
@@ -2519,10 +3003,6 @@ auto Client::discoverPeer(lifecycle::session::RequestOptions options) -> Discove
   }
 
   const jsonrpc::Response response = responseFuture.get();
-  {
-    const std::scoped_lock lock(mutex_);
-    inFlightRequestIds_.erase(requestSchemaKey(requestId));
-  }
   if (std::holds_alternative<jsonrpc::ErrorResponse>(response))
   {
     const auto &errorResponse = std::get<jsonrpc::ErrorResponse>(response);
@@ -2599,11 +3079,10 @@ auto Client::resolveProtocolModeBeforeSend() -> void
   std::shared_future<void> waitFuture;
   {
     const std::scoped_lock lock(mutex_);
-    if (activeMode_ != ClientProtocolMode::kStateless)
+    if (protocolMode_ != ClientProtocolMode::kStateless || activeMode_ != ClientProtocolMode::kStateless)
     {
       return;
     }
-
     if (inFlightProbe_.valid())
     {
       if (inFlightProbeThread_.has_value() && *inFlightProbeThread_ == std::this_thread::get_id())
@@ -2915,12 +3394,28 @@ auto Client::registerRequestSendState(const std::string &requestKey,
   }
 }
 
+auto Client::clearRequestSendState(const std::string &requestKey) noexcept -> void
+{
+  try
+  {
+    const std::scoped_lock lock(mutex_);
+    requestInputSchemas_.erase(requestKey);
+    requestAuthCaptures_.erase(requestKey);
+  }
+  catch (...)
+  {
+    suppressException();
+  }
+}
+
 auto Client::runModernRound(std::string_view method,
                             jsonrpc::JsonValue params,
                             lifecycle::session::RequestOptions options,  // NOLINT(performance-unnecessary-value-param)
                             bool *didRetry,
                             const std::shared_ptr<SendAuthContextCapture> &authCapture) -> jsonrpc::Response
 {
+  resolveProtocolModeBeforeSend();
+
   const jsonrpc::RequestId initialId = nextRequestId();
   mrtr::MrtrRoundTrip round(std::string(method), std::move(params), initialId, initialId, defaultMrtrInputFetcher(), [this]() -> jsonrpc::RequestId { return nextRequestId(); });
 
@@ -2954,11 +3449,37 @@ auto Client::runModernRound(std::string_view method,
 auto Client::dispatchModernRequest(jsonrpc::Request request, lifecycle::session::RequestOptions options, std::shared_ptr<SendAuthContextCapture> authCapture)
   -> std::future<jsonrpc::Response>
 {
+  class SendStateCleanupGuard
+  {
+  public:
+    SendStateCleanupGuard(Client *client, std::string key) noexcept
+      : client_(client)
+      , key_(std::move(key))
+    {
+    }
+
+    ~SendStateCleanupGuard() noexcept { client_->clearRequestSendState(key_); }
+
+    SendStateCleanupGuard(const SendStateCleanupGuard &) = delete;
+    auto operator=(const SendStateCleanupGuard &) -> SendStateCleanupGuard & = delete;
+    SendStateCleanupGuard(SendStateCleanupGuard &&) = delete;
+    auto operator=(SendStateCleanupGuard &&) -> SendStateCleanupGuard & = delete;
+
+  private:
+    Client *client_;
+    std::string key_;
+  };
+
   jsonrpc::OutboundRequestOptions outboundOptions;
   outboundOptions.timeout = options.timeout;
   outboundOptions.cancelOnTimeout = options.cancelOnTimeout;
-  registerRequestSendState(requestSchemaKey(request.id), options.inputSchema, authCapture);
-  auto firstFuture = router_.sendRequest(jsonrpc::RequestContext(), request, std::move(outboundOptions));
+  const std::string initialKey = requestSchemaKey(request.id);
+  registerRequestSendState(initialKey, options.inputSchema, authCapture);
+  std::future<jsonrpc::Response> firstFuture;
+  {
+    const SendStateCleanupGuard sendStateGuard(this, initialKey);
+    firstFuture = router_.sendRequest(jsonrpc::RequestContext(), request, std::move(outboundOptions));
+  }
   if (std::exception_ptr failure = takeAuthorizationFailure(request.id); failure != nullptr)
   {
     return makeFailedResponseFuture(std::move(failure));
@@ -2975,10 +3496,6 @@ auto Client::dispatchModernRequest(jsonrpc::Request request, lifecycle::session:
       try
       {
         jsonrpc::Response response = firstFuturePtr->get();
-        {
-          const std::scoped_lock lock(mutex_);
-          inFlightRequestIds_.erase(requestSchemaKey(requestPtr->id));
-        }
 
         // Transparent single retry on UnsupportedProtocolVersionError: pick a
         // mutually supported version, re-emit _meta, and resend with a fresh
@@ -3010,7 +3527,11 @@ auto Client::dispatchModernRequest(jsonrpc::Request request, lifecycle::session:
             retryOutbound.timeout = optionsPtr->timeout;
             retryOutbound.cancelOnTimeout = optionsPtr->cancelOnTimeout;
             const jsonrpc::RequestId retryId = retryRequest.id;
-            auto retryFuture = router_.sendRequest(jsonrpc::RequestContext(), std::move(retryRequest), std::move(retryOutbound));
+            std::future<jsonrpc::Response> retryFuture;
+            {
+              const SendStateCleanupGuard retrySendStateGuard(this, retryKey);
+              retryFuture = router_.sendRequest(jsonrpc::RequestContext(), std::move(retryRequest), std::move(retryOutbound));
+            }
             if (std::exception_ptr failure = takeAuthorizationFailure(retryId); failure != nullptr)
             {
               resultPromise->set_exception(std::move(failure));
@@ -3018,10 +3539,6 @@ auto Client::dispatchModernRequest(jsonrpc::Request request, lifecycle::session:
             }
 
             jsonrpc::Response retryResponse = retryFuture.get();
-            {
-              const std::scoped_lock lock(mutex_);
-              inFlightRequestIds_.erase(retryKey);
-            }
             resultPromise->set_value(std::move(retryResponse));
             return;
           }
@@ -3056,6 +3573,7 @@ auto Client::initialize(lifecycle::session::RequestOptions options) -> std::futu
 
 auto Client::listTools(std::optional<std::string> cursor, lifecycle::session::RequestOptions options) -> ListToolsResult  // NOLINT(performance-unnecessary-value-param)
 {
+  resolveProtocolModeBeforeSend();
   ensureServerCapabilityAvailable(*this, "tools", kToolsListMethod);
 
   const bool modern = isStatelessActive();
@@ -3095,7 +3613,7 @@ auto Client::listTools(std::optional<std::string> cursor, lifecycle::session::Re
   applyResultMetadata(parsedResult, result, kToolsListMethod, modern);
   filterToolsWithInvalidHeaderAnnotations(parsedResult, modern);
   recordToolSchemas(parsedResult, schemaUpdateMode);
-  if (!carriesMrtrState && !detail::isInputRequiredResult(result))
+  if (!carriesMrtrState && !detail::isInputRequiredResult(result) && canStoreResponseInCache(options, authCapture))
   {
     resultCache_.store(kToolsListMethod, paramsKey, resolveStoreAuthContext(options, authCapture), parsedResult.cacheControl, result);
   }
@@ -3105,6 +3623,7 @@ auto Client::listTools(std::optional<std::string> cursor, lifecycle::session::Re
 
 auto Client::callTool(const std::string &name, jsonrpc::JsonValue arguments, lifecycle::session::RequestOptions options) -> server::CallToolResult
 {
+  resolveProtocolModeBeforeSend();
   ensureServerCapabilityAvailable(*this, "tools", kToolsCallMethod);
 
   jsonrpc::JsonValue params = jsonrpc::JsonValue::object();
@@ -3226,6 +3745,7 @@ auto Client::parseToolCallResponse(const jsonrpc::Response &response, bool moder
 
 auto Client::callToolOrTask(const std::string &name, jsonrpc::JsonValue arguments, lifecycle::session::RequestOptions options) -> ToolCallOutcome
 {
+  resolveProtocolModeBeforeSend();
   ensureServerCapabilityAvailable(*this, "tools", kToolsCallMethod);
 
   jsonrpc::JsonValue params = jsonrpc::JsonValue::object();
@@ -3249,6 +3769,7 @@ auto Client::callToolOrTask(const std::string &name, jsonrpc::JsonValue argument
 
 auto Client::listResources(std::optional<std::string> cursor, lifecycle::session::RequestOptions options) -> ListResourcesResult  // NOLINT(performance-unnecessary-value-param)
 {
+  resolveProtocolModeBeforeSend();
   ensureServerCapabilityAvailable(*this, "resources", kResourcesListMethod);
 
   const bool modern = isStatelessActive();
@@ -3283,7 +3804,7 @@ auto Client::listResources(std::optional<std::string> cursor, lifecycle::session
 
   ListResourcesResult parsedResult = parseListResourcesPage(result, kResourcesListMethod, modern);
   applyResultMetadata(parsedResult, result, kResourcesListMethod, modern);
-  if (!carriesMrtrState && !detail::isInputRequiredResult(result))
+  if (!carriesMrtrState && !detail::isInputRequiredResult(result) && canStoreResponseInCache(options, authCapture))
   {
     resultCache_.store(kResourcesListMethod, paramsKey, resolveStoreAuthContext(options, authCapture), parsedResult.cacheControl, result);
   }
@@ -3293,6 +3814,7 @@ auto Client::listResources(std::optional<std::string> cursor, lifecycle::session
 
 auto Client::readResource(const std::string &uri, lifecycle::session::RequestOptions options) -> ReadResourceResult  // NOLINT(performance-unnecessary-value-param)
 {
+  resolveProtocolModeBeforeSend();
   ensureServerCapabilityAvailable(*this, "resources", kResourcesReadMethod);
 
   const bool modern = isStatelessActive();
@@ -3320,7 +3842,7 @@ auto Client::readResource(const std::string &uri, lifecycle::session::RequestOpt
   applyResultMetadata(parsedResult, result, kResourcesReadMethod, modern);
   // Results produced by an MRTR retry (attempts > 1, i.e. the wire request
   // carried inputResponses/requestState) MUST NOT be cached.
-  if (!retried && !carriesMrtrState && !detail::isInputRequiredResult(result))
+  if (!retried && !carriesMrtrState && !detail::isInputRequiredResult(result) && canStoreResponseInCache(options, authCapture))
   {
     resultCache_.store(kResourcesReadMethod, uri, resolveStoreAuthContext(options, authCapture), parsedResult.cacheControl, result);
   }
@@ -3332,8 +3854,8 @@ auto Client::listResourceTemplates(std::optional<std::string> cursor,
                                    lifecycle::session::RequestOptions options)  // NOLINT(performance-unnecessary-value-param)
   -> ListResourceTemplatesResult  // NOLINT(performance-unnecessary-value-param)
 {
+  resolveProtocolModeBeforeSend();
   ensureServerCapabilityAvailable(*this, "resources", kResourcesTemplatesListMethod);
-
   const bool modern = isStatelessActive();
 
   const std::string authContext = effectiveAuthContext(options);
@@ -3366,7 +3888,7 @@ auto Client::listResourceTemplates(std::optional<std::string> cursor,
 
   ListResourceTemplatesResult parsedResult = parseListResourceTemplatesPage(result, kResourcesTemplatesListMethod, modern);
   applyResultMetadata(parsedResult, result, kResourcesTemplatesListMethod, modern);
-  if (!carriesMrtrState && !detail::isInputRequiredResult(result))
+  if (!carriesMrtrState && !detail::isInputRequiredResult(result) && canStoreResponseInCache(options, authCapture))
   {
     resultCache_.store(kResourcesTemplatesListMethod, paramsKey, resolveStoreAuthContext(options, authCapture), parsedResult.cacheControl, result);
   }
@@ -3376,6 +3898,7 @@ auto Client::listResourceTemplates(std::optional<std::string> cursor,
 
 auto Client::listPrompts(std::optional<std::string> cursor, lifecycle::session::RequestOptions options) -> ListPromptsResult  // NOLINT(performance-unnecessary-value-param)
 {
+  resolveProtocolModeBeforeSend();
   ensureServerCapabilityAvailable(*this, "prompts", kPromptsListMethod);
 
   const bool modern = isStatelessActive();
@@ -3410,7 +3933,7 @@ auto Client::listPrompts(std::optional<std::string> cursor, lifecycle::session::
 
   ListPromptsResult parsedResult = parseListPromptsPage(result, kPromptsListMethod, modern);
   applyResultMetadata(parsedResult, result, kPromptsListMethod, modern);
-  if (!carriesMrtrState && !detail::isInputRequiredResult(result))
+  if (!carriesMrtrState && !detail::isInputRequiredResult(result) && canStoreResponseInCache(options, authCapture))
   {
     resultCache_.store(kPromptsListMethod, paramsKey, resolveStoreAuthContext(options, authCapture), parsedResult.cacheControl, result);
   }
@@ -3423,6 +3946,7 @@ auto Client::getPrompt(const std::string &name,
                        lifecycle::session::RequestOptions options)  // NOLINT(performance-unnecessary-value-param)
   -> server::PromptGetResult  // NOLINT(performance-unnecessary-value-param)
 {
+  resolveProtocolModeBeforeSend();
   ensureServerCapabilityAvailable(*this, "prompts", kPromptsGetMethod);
 
   jsonrpc::JsonValue params = jsonrpc::JsonValue::object();
@@ -3464,14 +3988,22 @@ auto Client::getPrompt(const std::string &name,
 
 auto Client::setRootsProvider(RootsProvider provider) -> void
 {
-  const std::scoped_lock lock(mutex_);
-  rootsProvider_ = std::move(provider);
+  std::optional<RootsProvider> previous;
+  {
+    const std::scoped_lock lock(mutex_);
+    previous = std::move(rootsProvider_);
+    rootsProvider_ = std::move(provider);
+  }
 }
 
 auto Client::clearRootsProvider() -> void
 {
-  const std::scoped_lock lock(mutex_);
-  rootsProvider_.reset();
+  std::optional<RootsProvider> previous;
+  {
+    const std::scoped_lock lock(mutex_);
+    previous = std::move(rootsProvider_);
+    rootsProvider_.reset();
+  }
 }
 
 auto Client::notifyRootsListChanged() -> bool
@@ -3493,50 +4025,82 @@ auto Client::notifyRootsListChanged() -> bool
 
 auto Client::setSamplingCreateMessageHandler(SamplingCreateMessageHandler handler) -> void
 {
-  const std::scoped_lock lock(mutex_);
-  samplingCreateMessageHandler_ = std::move(handler);
+  std::optional<SamplingCreateMessageHandler> previous;
+  {
+    const std::scoped_lock lock(mutex_);
+    previous = std::move(samplingCreateMessageHandler_);
+    samplingCreateMessageHandler_ = std::move(handler);
+  }
 }
 
 auto Client::clearSamplingCreateMessageHandler() -> void
 {
-  const std::scoped_lock lock(mutex_);
-  samplingCreateMessageHandler_.reset();
+  std::optional<SamplingCreateMessageHandler> previous;
+  {
+    const std::scoped_lock lock(mutex_);
+    previous = std::move(samplingCreateMessageHandler_);
+    samplingCreateMessageHandler_.reset();
+  }
 }
 
 auto Client::setFormElicitationHandler(FormElicitationHandler handler) -> void
 {
-  const std::scoped_lock lock(mutex_);
-  formElicitationHandler_ = std::move(handler);
+  std::optional<FormElicitationHandler> previous;
+  {
+    const std::scoped_lock lock(mutex_);
+    previous = std::move(formElicitationHandler_);
+    formElicitationHandler_ = std::move(handler);
+  }
 }
 
 auto Client::clearFormElicitationHandler() -> void
 {
-  const std::scoped_lock lock(mutex_);
-  formElicitationHandler_.reset();
+  std::optional<FormElicitationHandler> previous;
+  {
+    const std::scoped_lock lock(mutex_);
+    previous = std::move(formElicitationHandler_);
+    formElicitationHandler_.reset();
+  }
 }
 
 auto Client::setUrlElicitationHandler(UrlElicitationHandler handler) -> void
 {
-  const std::scoped_lock lock(mutex_);
-  urlElicitationHandler_ = std::move(handler);
+  std::optional<UrlElicitationHandler> previous;
+  {
+    const std::scoped_lock lock(mutex_);
+    previous = std::move(urlElicitationHandler_);
+    urlElicitationHandler_ = std::move(handler);
+  }
 }
 
 auto Client::clearUrlElicitationHandler() -> void
 {
-  const std::scoped_lock lock(mutex_);
-  urlElicitationHandler_.reset();
+  std::optional<UrlElicitationHandler> previous;
+  {
+    const std::scoped_lock lock(mutex_);
+    previous = std::move(urlElicitationHandler_);
+    urlElicitationHandler_.reset();
+  }
 }
 
 auto Client::setUrlElicitationCompletionHandler(UrlElicitationCompletionHandler handler) -> void
 {
-  const std::scoped_lock lock(mutex_);
-  urlElicitationCompletionHandler_ = std::move(handler);
+  std::optional<UrlElicitationCompletionHandler> previous;
+  {
+    const std::scoped_lock lock(mutex_);
+    previous = std::move(urlElicitationCompletionHandler_);
+    urlElicitationCompletionHandler_ = std::move(handler);
+  }
 }
 
 auto Client::clearUrlElicitationCompletionHandler() -> void
 {
-  const std::scoped_lock lock(mutex_);
-  urlElicitationCompletionHandler_.reset();
+  std::optional<UrlElicitationCompletionHandler> previous;
+  {
+    const std::scoped_lock lock(mutex_);
+    previous = std::move(urlElicitationCompletionHandler_);
+    urlElicitationCompletionHandler_.reset();
+  }
 }
 
 auto Client::start() -> void
@@ -3560,22 +4124,13 @@ auto Client::start() -> void
   // version header are settled before the first ordinary request. A legacy
   // peer keeps the initialize handshake requirement (explicit initialize()
   // by the caller, exactly as before).
-  ClientProtocolMode requestedMode = ClientProtocolMode::kLegacy;
-  {
-    const std::scoped_lock lock(mutex_);
-    requestedMode = protocolMode_;
-  }
-
-  if (requestedMode == ClientProtocolMode::kStateless)
-  {
-    resolveProtocolModeBeforeSend();
-  }
+  resolveProtocolModeBeforeSend();
 }
 
-auto Client::drainActiveSubscriptionsLocked() -> std::vector<std::shared_ptr<ActiveSubscription>>
+auto Client::drainActiveSubscriptionsLocked() -> DrainedSubscriptions
 {
-  std::vector<std::shared_ptr<ActiveSubscription>> drained;
-  drained.reserve(activeSubscriptions_.size());
+  DrainedSubscriptions drained;
+  drained.active.reserve(activeSubscriptions_.size());
   for (auto &entry : activeSubscriptions_)
   {
     if (!entry.second)
@@ -3588,10 +4143,10 @@ auto Client::drainActiveSubscriptionsLocked() -> std::vector<std::shared_ptr<Act
       entry.second->timeoutTimer->cancel();
       entry.second->timeoutTimer.reset();
     }
-    drained.push_back(std::move(entry.second));
+    drained.active.push_back(std::move(entry.second));
   }
   activeSubscriptions_.clear();
-  subscriptionHandlers_.clear();
+  drained.handlers.swap(subscriptionHandlers_);
   return drained;
 }
 
@@ -3600,9 +4155,22 @@ auto Client::cancelSubscriptionsForStop(const std::shared_ptr<transport::Transpo
   const bool transportRunning = transport && transport->isRunning();
   for (const std::shared_ptr<ActiveSubscription> &subscription : activeSubscriptions)
   {
+    bool sendStarted = false;
+    {
+      const std::scoped_lock lock(mutex_);
+      sendStarted = subscription && subscription->sendStarted;
+    }
+    if (!sendStarted)
+    {
+      continue;
+    }
     if (transport && transport->closeRequestStream(subscription->id))
     {
       continue;
+    }
+    {
+      const std::scoped_lock lock(mutex_);
+      subscription->cancelSentViaNotification = true;
     }
     if (!transportRunning)
     {
@@ -3611,7 +4179,7 @@ auto Client::cancelSubscriptionsForStop(const std::shared_ptr<transport::Transpo
     try
     {
       jsonrpc::Notification cancelNotification = util::cancellation::makeCancelledNotification(subscription->id, "Client stopped");
-      sendNotification(std::string(util::cancellation::kCancelledNotificationMethod), std::move(cancelNotification.params));
+      sendNotificationWithoutProbe(std::string(util::cancellation::kCancelledNotificationMethod), std::move(cancelNotification.params));
     }
     catch (...)
     {
@@ -3622,45 +4190,66 @@ auto Client::cancelSubscriptionsForStop(const std::shared_ptr<transport::Transpo
 
 auto Client::stop() -> void
 {
+  if (hasThreadRoleFor(this, ClientThreadRole::kAsyncWorker))
+  {
+    throw std::logic_error("Client::stop() cannot be called from an internal async worker thread");
+  }
+  if (hasThreadRoleFor(this, ClientThreadRole::kSubscriptionWorker))
+  {
+    throw std::logic_error("Client::stop() cannot be called from an internal subscription worker thread");
+  }
+
+  const bool calledFromCallbackWorker = hasThreadRoleFor(this, ClientThreadRole::kCallbackWorker);
+  const bool calledFromStdioReader = hasThreadRoleFor(this, ClientThreadRole::kStdioReader);
+  const bool calledFromTransportInbound = hasThreadRoleFor(this, ClientThreadRole::kTransportInbound);
+  const bool calledFromRouterTimeout = router_.isCurrentThreadTimeoutWorker();
+
+  // Serialize external stop() / ~Client() callers so none returns while another
+  // stop() is still joining workers or shutting down the transport. Callback,
+  // stdio-reader, transport-inbound, and router-timeout threads skip stopMutex_
+  // so they cannot deadlock against an external stop() waiting to join them.
+  std::unique_lock<std::mutex> stopLock;
+  if (!calledFromCallbackWorker && !calledFromStdioReader && !calledFromTransportInbound && !calledFromRouterTimeout)
+  {
+    stopLock = std::unique_lock<std::mutex>(stopMutex_);
+  }
   std::unique_ptr<boost::asio::thread_pool> asyncWorkPool;
   std::unique_ptr<boost::asio::thread_pool> callbackDispatchPool;
   std::shared_ptr<transport::Transport> transport;
-  std::vector<std::shared_ptr<ActiveSubscription>> activeSubscriptions;
+  DrainedSubscriptions drained;
   std::vector<std::shared_ptr<SubscriptionWorker>> subscriptionWorkers;
-  bool calledFromCallbackWorker = false;
   {
     const std::scoped_lock lock(mutex_);
-    if (asyncWorkPool_ && asyncWorkPool_->get_executor().running_in_this_thread())
-    {
-      throw std::logic_error("Client::stop() cannot be called from an internal async worker thread");
-    }
-
-    if (isSubscriptionWorkerThreadLocked())
-    {
-      throw std::logic_error("Client::stop() cannot be called from an internal subscription worker thread");
-    }
-
-    calledFromCallbackWorker = callbackDispatchPool_ && callbackDispatchPool_->get_executor().running_in_this_thread();
-
     asyncWorkEnabled_.store(false);
     callbackDispatchEnabled_.store(false);
     subscriptionsEnabled_.store(false);
     asyncWorkPool = std::move(asyncWorkPool_);
-    callbackDispatchPool = std::move(callbackDispatchPool_);
+    if (calledFromCallbackWorker)
+    {
+      if (callbackDispatchPool_)
+      {
+        callbackDispatchPool_->stop();
+      }
+    }
+    else
+    {
+      callbackDispatchPool = std::move(callbackDispatchPool_);
+    }
     transport = transport_;
-    activeSubscriptions = drainActiveSubscriptionsLocked();
+    drained = drainActiveSubscriptionsLocked();
     subscriptionWorkers = std::move(subscriptionWorkers_);
     subscriptionWorkers_.clear();
   }
 
-  cancelSubscriptionsForStop(transport, activeSubscriptions);
+  cancelSubscriptionsForStop(transport, drained.active);
 
-  // End long-lived HTTP response streams and stop the transport BEFORE joining
-  // workers so blocked stream sends and stdio reader loops unwind promptly.
+  // End long-lived HTTP response streams and stop the transport unconditionally
+  // BEFORE joining workers so blocked stream sends and stdio reader loops
+  // (including an unexpected disconnect race) finish before stop() returns.
   if (transport)
   {
     transport->closeStreams();
-    if (transport->isRunning())
+    if (!calledFromTransportInbound)
     {
       transport->stop();
     }
@@ -3670,7 +4259,7 @@ auto Client::stop() -> void
   // futures (dispatchModernRequest, sendRequestAsync, etc.) wake at once.
   abortAllInFlightRequests("Client stopped before response was received.");
   const std::exception_ptr stopFailure = std::make_exception_ptr(std::runtime_error("subscriptions/listen stopped because the client is stopping"));
-  for (const std::shared_ptr<ActiveSubscription> &subscription : activeSubscriptions)
+  for (const std::shared_ptr<ActiveSubscription> &subscription : drained.active)
   {
     abortRouterRequest(subscription->id, "Client stopped before response was received.");
     subscription->reportEnd(std::nullopt, stopFailure);
@@ -3693,22 +4282,11 @@ auto Client::stop() -> void
   if (callbackDispatchPool)
   {
     callbackDispatchPool->stop();
-
-    if (calledFromCallbackWorker)
-    {
-      const std::scoped_lock lock(mutex_);
-      if (!callbackDispatchPool_)
-      {
-        callbackDispatchPool_ = std::move(callbackDispatchPool);
-      }
-    }
-    else
-    {
-      callbackDispatchPool->join();
-    }
+    callbackDispatchPool->join();
   }
 
   session_->stop();
+  // drained.handlers and drained.active are destroyed here, outside mutex_.
 }
 
 auto Client::sendRequest(std::string method, jsonrpc::JsonValue params, lifecycle::session::RequestOptions options) -> std::future<jsonrpc::Response>
@@ -3721,16 +4299,7 @@ auto Client::sendRequestWithAuthCapture(std::string method,
                                         lifecycle::session::RequestOptions options,
                                         std::shared_ptr<SendAuthContextCapture> authCapture) -> std::future<jsonrpc::Response>
 {
-  ClientProtocolMode requestedMode = ClientProtocolMode::kLegacy;
-  {
-    const std::scoped_lock lock(mutex_);
-    requestedMode = protocolMode_;
-  }
-
-  if (requestedMode == ClientProtocolMode::kStateless)
-  {
-    resolveProtocolModeBeforeSend();
-  }
+  resolveProtocolModeBeforeSend();
 
   jsonrpc::Request request;
   request.id = nextRequestId();
@@ -3759,6 +4328,7 @@ auto Client::sendRequestWithAuthCapture(std::string method,
   const jsonrpc::JsonValue lifecycleParams = request.params.has_value() ? *request.params : jsonrpc::JsonValue::object();
   session_->enforceOutboundRequestLifecycle(request.method, lifecycleParams, options);
 
+  const std::string requestKey = requestSchemaKey(request.id);
   {
     const std::scoped_lock lock(mutex_);
     if (isInitializeRequest)
@@ -3767,16 +4337,40 @@ auto Client::sendRequestWithAuthCapture(std::string method,
     }
     if (authCapture)
     {
-      requestAuthCaptures_[requestSchemaKey(request.id)] = std::move(authCapture);
+      requestAuthCaptures_[requestKey] = std::move(authCapture);
     }
   }
+
+  class LegacySendStateCleanupGuard
+  {
+  public:
+    LegacySendStateCleanupGuard(Client *client, std::string key) noexcept
+      : client_(client)
+      , key_(std::move(key))
+    {
+    }
+
+    ~LegacySendStateCleanupGuard() noexcept { client_->clearRequestSendState(key_); }
+
+    LegacySendStateCleanupGuard(const LegacySendStateCleanupGuard &) = delete;
+    auto operator=(const LegacySendStateCleanupGuard &) -> LegacySendStateCleanupGuard & = delete;
+    LegacySendStateCleanupGuard(LegacySendStateCleanupGuard &&) = delete;
+    auto operator=(LegacySendStateCleanupGuard &&) -> LegacySendStateCleanupGuard & = delete;
+
+  private:
+    Client *client_;
+    std::string key_;
+  };
 
   jsonrpc::OutboundRequestOptions outboundOptions;
   outboundOptions.timeout = options.timeout;
   outboundOptions.cancelOnTimeout = options.cancelOnTimeout;
   const jsonrpc::RequestId requestId = request.id;
-  auto responseFuture = router_.sendRequest(jsonrpc::RequestContext(), std::move(request), std::move(outboundOptions));
-  // Legacy mode keeps the -32603 error response for a failed send; its data
+  std::future<jsonrpc::Response> responseFuture;
+  {
+    const LegacySendStateCleanupGuard cleanupGuard(this, requestKey);
+    responseFuture = router_.sendRequest(jsonrpc::RequestContext(), std::move(request), std::move(outboundOptions));
+  }
   // names the cause (HTTP status or the provider's message).
   static_cast<void>(takeAuthorizationFailure(requestId));
 
@@ -3870,6 +4464,12 @@ auto Client::sendRequestAsync(std::string method, jsonrpc::JsonValue params, con
 
 auto Client::sendNotification(std::string method, std::optional<jsonrpc::JsonValue> params) -> void
 {
+  resolveProtocolModeBeforeSend();
+  sendNotificationWithoutProbe(std::move(method), std::move(params));
+}
+
+auto Client::sendNotificationWithoutProbe(std::string method, std::optional<jsonrpc::JsonValue> params) -> void
+{
   if (!isStatelessActive())
   {
     session_->sendNotification(std::move(method), std::move(params));
@@ -3882,7 +4482,6 @@ auto Client::sendNotification(std::string method, std::optional<jsonrpc::JsonVal
   applyModernMeta(metadataCarrier, {});
   session_->sendNotification(std::move(method), std::move(metadataCarrier.params));
 }
-
 auto Client::getTask(const std::string &taskId, lifecycle::session::RequestOptions options) -> jsonrpc::Response
 {
   jsonrpc::JsonValue params = jsonrpc::JsonValue::object();
@@ -3953,6 +4552,7 @@ auto Client::requestTaskCancellation(const std::string &taskId, lifecycle::sessi
 // NOLINTNEXTLINE(readability-function-cognitive-complexity) - One polling loop with input fulfilment.
 auto Client::waitForTask(TaskHandle &handle, TaskWaitOptions options) -> util::Task
 {
+  resolveProtocolModeBeforeSend();
   const auto now = [&options]() -> std::chrono::steady_clock::time_point { return options.clock ? options.clock() : std::chrono::steady_clock::now(); };
   const auto sleep = [&options](std::chrono::milliseconds interval) -> void
   {
@@ -3963,7 +4563,6 @@ auto Client::waitForTask(TaskHandle &handle, TaskWaitOptions options) -> util::T
     }
     std::this_thread::sleep_for(interval);
   };
-
   // A timeout too large for the clock means no deadline (no overflow).
   std::optional<std::chrono::steady_clock::time_point> deadline;
   if (options.timeout.has_value())
@@ -4096,12 +4695,21 @@ struct ListenStartState  // NOLINT(llvm-prefer-static-over-anonymous-namespace)
 
 }  // namespace
 
-auto Client::isSubscriptionWorkerThreadLocked() const noexcept -> bool
+auto Client::setMaxConcurrentSubscriptions(std::size_t limit) -> void
 {
-  const std::thread::id currentId = std::this_thread::get_id();
-  return std::any_of(subscriptionWorkers_.begin(),
-                     subscriptionWorkers_.end(),
-                     [currentId](const std::shared_ptr<SubscriptionWorker> &worker) -> bool { return worker && worker->thread.get_id() == currentId; });
+  if (limit == 0U)
+  {
+    throw std::invalid_argument("Client maximum concurrent subscriptions limit must be positive");
+  }
+
+  const std::scoped_lock lock(mutex_);
+  maxConcurrentSubscriptions_ = limit;
+}
+
+auto Client::maxConcurrentSubscriptions() const noexcept -> std::size_t
+{
+  const std::scoped_lock lock(mutex_);
+  return maxConcurrentSubscriptions_;
 }
 
 auto Client::reapFinishedSubscriptionWorkers() -> void
@@ -4136,6 +4744,7 @@ auto Client::reapFinishedSubscriptionWorkers() -> void
 auto Client::finishSubscription(const std::string &idKey, std::optional<jsonrpc::Response> response, const std::exception_ptr &failure) -> void
 {
   std::shared_ptr<ActiveSubscription> active;
+  jsonrpc::NotificationHandler removedHandler;
   {
     const std::scoped_lock lock(mutex_);
     const auto it = activeSubscriptions_.find(idKey);
@@ -4150,6 +4759,12 @@ auto Client::finishSubscription(const std::string &idKey, std::optional<jsonrpc:
       active->timeoutTimer->cancel();
       active->timeoutTimer.reset();
     }
+    const auto handlerIt = subscriptionHandlers_.find(idKey);
+    if (handlerIt != subscriptionHandlers_.end())
+    {
+      removedHandler = std::move(handlerIt->second);
+      subscriptionHandlers_.erase(handlerIt);
+    }
   }
 
   if (active)
@@ -4160,62 +4775,30 @@ auto Client::finishSubscription(const std::string &idKey, std::optional<jsonrpc:
 
 auto Client::abortRouterRequest(const jsonrpc::RequestId &requestId, std::string_view reason) -> void
 {
-  {
-    const std::scoped_lock lock(mutex_);
-    inFlightRequestIds_.erase(requestSchemaKey(requestId));
-  }
-
-  static_cast<void>(router_.dispatchResponse(jsonrpc::RequestContext(), jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, std::string(reason)), requestId)));
+  static_cast<void>(router_.abortInFlightRequest(requestId, reason));
 }
 
 auto Client::abortAllInFlightRequests(std::string_view reason) -> void
 {
-  std::vector<jsonrpc::RequestId> requestIds;
-  {
-    const std::scoped_lock lock(mutex_);
-    requestIds.reserve(inFlightRequestIds_.size());
-    for (const auto &entry : inFlightRequestIds_)
-    {
-      requestIds.push_back(entry.second);
-    }
-    inFlightRequestIds_.clear();
-  }
-
-  for (const jsonrpc::RequestId &requestId : requestIds)
-  {
-    static_cast<void>(router_.dispatchResponse(jsonrpc::RequestContext(), jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, std::string(reason)), requestId)));
-  }
+  static_cast<void>(router_.abortAllInFlightRequests(reason));
 }
 
 auto Client::handleTransportDisconnected(std::string_view reason) -> void
 {
-  std::vector<std::shared_ptr<ActiveSubscription>> activeSubscriptions;
+  DrainedSubscriptions drained;
   {
     const std::scoped_lock lock(mutex_);
-    activeSubscriptions.reserve(activeSubscriptions_.size());
-    for (auto &entry : activeSubscriptions_)
-    {
-      if (entry.second)
-      {
-        if (entry.second->timeoutTimer)
-        {
-          entry.second->timeoutTimer->cancel();
-          entry.second->timeoutTimer.reset();
-        }
-        activeSubscriptions.push_back(std::move(entry.second));
-      }
-    }
-    activeSubscriptions_.clear();
-    subscriptionHandlers_.clear();
+    drained = drainActiveSubscriptionsLocked();
   }
 
   abortAllInFlightRequests(reason);
   const std::exception_ptr disconnectError = std::make_exception_ptr(std::runtime_error(std::string(reason)));
-  for (const std::shared_ptr<ActiveSubscription> &subscription : activeSubscriptions)
+  for (const std::shared_ptr<ActiveSubscription> &subscription : drained.active)
   {
     abortRouterRequest(subscription->id, reason);
     subscription->reportEnd(std::nullopt, disconnectError);
   }
+  // drained.handlers and drained.active are destroyed here, outside mutex_.
 }
 
 auto Client::dispatchSubscriptionListen(jsonrpc::JsonValue params,
@@ -4246,6 +4829,8 @@ auto Client::startSubscriptionListen(jsonrpc::JsonValue params,
                                      jsonrpc::NotificationHandler handler,
                                      SubscriptionStreamEnd onStreamEnd) -> jsonrpc::RequestId
 {
+  resolveProtocolModeBeforeSend();
+
   if (!isStatelessActive())
   {
     throw std::runtime_error("subscriptions/listen requires stateless protocol mode (2026-07-28 and later)");
@@ -4264,36 +4849,141 @@ auto Client::startSubscriptionListen(jsonrpc::JsonValue params,
   const auto active = std::make_shared<ActiveSubscription>(requestId, idKey, std::move(onStreamEnd), options.cancelOnTimeout);
   const auto requestPtr = std::make_shared<jsonrpc::Request>(std::move(request));
   const auto worker = std::make_shared<SubscriptionWorker>();
+  SubscriptionWorker *rawWorker = worker.get();
 
   // Dispatch on a managed (joined) thread outside asyncWorkPool_ so long-lived
   // blocking transports (Streamable HTTP live SSE) never starve ordinary
   // request workers. For non-blocking transports (stdio, in-process), send()
   // returns immediately and the thread exits at once; stream end is driven by
   // handleResponse(), cancelSubscription(), disconnect, timer, or stop().
-  std::shared_ptr<boost::asio::steady_timer> timeoutTimer;
+  jsonrpc::NotificationHandler cleanupHandler;
   bool started = false;
   {
     const std::scoped_lock lock(mutex_);
     if (subscriptionsEnabled_.load() && asyncWorkEnabled_.load())
     {
+      std::size_t liveWorkerCount = 0U;
+      for (const std::shared_ptr<SubscriptionWorker> &existing : subscriptionWorkers_)
+      {
+        if (existing && !existing->done.load(std::memory_order_acquire))
+        {
+          ++liveWorkerCount;
+        }
+      }
+
+      if (activeSubscriptions_.size() >= maxConcurrentSubscriptions_ || liveWorkerCount >= maxConcurrentSubscriptions_)
+      {
+        // Suppress ~ActiveSubscription() end-report on synchronous rejection.
+        active->reported.store(true);
+        throw std::runtime_error("Maximum concurrent subscriptions limit (" + std::to_string(maxConcurrentSubscriptions_) + ") reached");
+      }
+
+      // Reserve before spawning the thread so push_back cannot throw after
+      // worker->thread starts.
+      subscriptionWorkers_.reserve(subscriptionWorkers_.size() + 1U);
+
       if (handler)
       {
         subscriptionHandlers_[idKey] = std::move(handler);
       }
       activeSubscriptions_[idKey] = active;
 
-      if (options.timeout.count() > 0 && asyncWorkPool_)
-      {
-        timeoutTimer = std::make_shared<boost::asio::steady_timer>(asyncWorkPool_->get_executor());
-        timeoutTimer->expires_after(options.timeout);
-        active->timeoutTimer = timeoutTimer;
-      }
-
       try
       {
+        // Create and arm timeoutTimer entirely while holding mutex_ so
+        // Client::stop() cannot destroy asyncWorkPool_ before async_wait()
+        // binds and completes registration, and no timer handle survives
+        // outside active->timeoutTimer.
+        if (options.timeout.count() > 0 && asyncWorkPool_)
+        {
+          active->timeoutTimer = std::make_shared<boost::asio::steady_timer>(asyncWorkPool_->get_executor());
+          active->timeoutTimer->expires_after(options.timeout);
+          active->timeoutTimer->async_wait(
+            [this, idKey, requestId, cancelOnTimeout = options.cancelOnTimeout](const boost::system::error_code &errorCode) noexcept -> void
+            {
+              const ClientOwnedThreadGuard threadGuard(*this, ClientThreadRole::kAsyncWorker);
+              std::shared_ptr<ActiveSubscription> timedOut;
+              jsonrpc::NotificationHandler removedHandler;
+              try
+              {
+                if (errorCode)
+                {
+                  return;
+                }
+
+                std::shared_ptr<transport::Transport> transport;
+                bool wasSendStarted = false;
+                {
+                  const std::scoped_lock timerLock(mutex_);
+                  const auto it = activeSubscriptions_.find(idKey);
+                  if (it == activeSubscriptions_.end())
+                  {
+                    return;
+                  }
+                  timedOut = std::move(it->second);
+                  activeSubscriptions_.erase(it);
+                  if (timedOut)
+                  {
+                    // Mark cancelled BEFORE unlocking so any pending worker
+                    // cannot send subscriptions/listen after timeout.
+                    timedOut->cancelled.store(true);
+                    wasSendStarted = timedOut->sendStarted;
+                    if (timedOut->timeoutTimer)
+                    {
+                      timedOut->timeoutTimer->cancel();
+                      timedOut->timeoutTimer.reset();
+                    }
+                  }
+                  const auto handlerIt = subscriptionHandlers_.find(idKey);
+                  if (handlerIt != subscriptionHandlers_.end())
+                  {
+                    removedHandler = std::move(handlerIt->second);
+                    subscriptionHandlers_.erase(handlerIt);
+                  }
+                  transport = transport_;
+                }
+
+                if (cancelOnTimeout && wasSendStarted)
+                {
+                  if (!transport || !transport->closeRequestStream(requestId))
+                  {
+                    if (timedOut)
+                    {
+                      const std::scoped_lock timerLock(mutex_);
+                      timedOut->cancelSentViaNotification = true;
+                    }
+                    if (transport && transport->isRunning())
+                    {
+                      jsonrpc::Notification cancelNotification = util::cancellation::makeCancelledNotification(requestId, "Request timed out.");
+                      sendNotificationWithoutProbe(std::string(util::cancellation::kCancelledNotificationMethod), std::move(cancelNotification.params));
+                    }
+                  }
+                }
+
+                if (wasSendStarted)
+                {
+                  abortRouterRequest(requestId, "Request timed out.");
+                }
+                if (timedOut)
+                {
+                  timedOut->reportEnd(jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "Request timed out."), requestId), nullptr);
+                }
+              }
+              catch (...)
+              {
+                suppressException();
+              }
+              // Destroy removedHandler and timedOut (and any user callbacks)
+              // while ClientOwnedThreadGuard is still active.
+              removedHandler = nullptr;
+              timedOut.reset();
+            });
+        }
+
         worker->thread = std::thread(
-          [this, requestPtr = requestPtr, active = active, worker = worker]() mutable noexcept -> void
+          [this, requestPtr = requestPtr, active = active, rawWorker]() mutable noexcept -> void
           {
+            const ClientOwnedThreadGuard threadGuard(*this, ClientThreadRole::kSubscriptionWorker);
             try
             {
               if (active->cancelled.load() || !subscriptionsEnabled_.load())
@@ -4328,14 +5018,31 @@ auto Client::startSubscriptionListen(jsonrpc::JsonValue params,
               finishSubscription(active->idKey, std::nullopt, std::current_exception());
             }
 
-            worker->done.store(true, std::memory_order_release);
+            // Release captures while ClientOwnedThreadGuard is still active
+            // and before marking done so any last shared_ptr<Client> owned by
+            // callbacks defers cleanly off this thread.
+            active.reset();
+            requestPtr.reset();
+            rawWorker->done.store(true, std::memory_order_release);
             static_cast<void>(postManagedTask([this]() -> void { reapFinishedSubscriptionWorkers(); }));
           });
       }
       catch (...)
       {
+        active->cancelled.store(true);
+        active->reported.store(true);
+        if (active->timeoutTimer)
+        {
+          active->timeoutTimer->cancel();
+          active->timeoutTimer.reset();
+        }
         activeSubscriptions_.erase(idKey);
-        subscriptionHandlers_.erase(idKey);
+        const auto handlerIt = subscriptionHandlers_.find(idKey);
+        if (handlerIt != subscriptionHandlers_.end())
+        {
+          cleanupHandler = std::move(handlerIt->second);
+          subscriptionHandlers_.erase(handlerIt);
+        }
         throw;
       }
 
@@ -4350,44 +5057,6 @@ auto Client::startSubscriptionListen(jsonrpc::JsonValue params,
     return requestId;
   }
 
-  if (timeoutTimer)
-  {
-    timeoutTimer->async_wait(
-      [this, idKey, requestId, cancelOnTimeout = options.cancelOnTimeout](const boost::system::error_code &errorCode) -> void
-      {
-        if (errorCode)
-        {
-          return;
-        }
-
-        std::shared_ptr<ActiveSubscription> timedOut;
-        {
-          const std::scoped_lock lock(mutex_);
-          const auto it = activeSubscriptions_.find(idKey);
-          if (it == activeSubscriptions_.end())
-          {
-            return;
-          }
-          timedOut = std::move(it->second);
-          activeSubscriptions_.erase(it);
-          if (timedOut)
-          {
-            timedOut->timeoutTimer.reset();
-          }
-        }
-
-        if (cancelOnTimeout)
-        {
-          cancelSubscription(requestId);
-        }
-        abortRouterRequest(requestId, "Request timed out.");
-        if (timedOut)
-        {
-          timedOut->reportEnd(jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "Request timed out."), requestId), nullptr);
-        }
-      });
-  }
-
   return requestId;
 }
 
@@ -4399,14 +5068,53 @@ auto Client::cancelSubscription(const jsonrpc::RequestId &subscriptionId) -> voi
   // client-cancelled subscription).
   const std::string idKey = subscriptionIdKey(subscriptionId);
   std::shared_ptr<transport::Transport> transport;
+  std::shared_ptr<ActiveSubscription> active;
+  jsonrpc::NotificationHandler removedHandler;
+  bool wasSendStarted = false;
   {
     const std::scoped_lock lock(mutex_);
-    transport = transport_;
     const auto it = activeSubscriptions_.find(idKey);
-    if (it != activeSubscriptions_.end() && it->second)
+    if (it == activeSubscriptions_.end() || !it->second)
     {
-      it->second->cancelled.store(true);
+      // Inactive or already-ended subscription: do not record a stale id in
+      // StreamableHttpClient::pendingClosedRequestIds or emit a cancel.
+      return;
     }
+    if (it->second->cancelled.exchange(true))
+    {
+      return;
+    }
+    wasSendStarted = it->second->sendStarted;
+    transport = transport_;
+    if (!wasSendStarted)
+    {
+      active = std::move(it->second);
+      activeSubscriptions_.erase(it);
+      if (active->timeoutTimer)
+      {
+        active->timeoutTimer->cancel();
+        active->timeoutTimer.reset();
+      }
+      const auto handlerIt = subscriptionHandlers_.find(idKey);
+      if (handlerIt != subscriptionHandlers_.end())
+      {
+        removedHandler = std::move(handlerIt->second);
+        subscriptionHandlers_.erase(handlerIt);
+      }
+    }
+    else
+    {
+      active = it->second;
+    }
+  }
+
+  if (!wasSendStarted)
+  {
+    // Worker has not started sending yet and will see the subscription absent
+    // in dispatchOutboundMessage() before transport->send(); report cancel now
+    // without calling closeRequestStream() or sending notifications/cancelled.
+    active->reportEnd(std::nullopt, std::make_exception_ptr(std::runtime_error("Subscription cancelled")));
+    return;
   }
 
   if (transport && transport->closeRequestStream(subscriptionId))
@@ -4414,31 +5122,52 @@ auto Client::cancelSubscription(const jsonrpc::RequestId &subscriptionId) -> voi
     return;
   }
 
+  {
+    const std::scoped_lock lock(mutex_);
+    active->cancelSentViaNotification = true;
+  }
+
   if (transport && transport->isRunning())
   {
     jsonrpc::Notification cancelNotification = util::cancellation::makeCancelledNotification(subscriptionId, "Subscription cancelled");
-    sendNotification(std::string(util::cancellation::kCancelledNotificationMethod), std::move(cancelNotification.params));
+    sendNotificationWithoutProbe(std::string(util::cancellation::kCancelledNotificationMethod), std::move(cancelNotification.params));
   }
 
   abortRouterRequest(subscriptionId, "Subscription cancelled");
   finishSubscription(idKey, std::nullopt, std::make_exception_ptr(std::runtime_error("Subscription cancelled")));
 }
+
 auto Client::registerSubscriptionHandler(std::string subscriptionId, jsonrpc::NotificationHandler handler) -> void
 {
-  const std::scoped_lock lock(mutex_);
-  subscriptionHandlers_[std::move(subscriptionId)] = std::move(handler);
+  jsonrpc::NotificationHandler previous;
+  {
+    const std::scoped_lock lock(mutex_);
+    auto &slot = subscriptionHandlers_[std::move(subscriptionId)];
+    previous = std::move(slot);
+    slot = std::move(handler);
+  }
 }
 
 auto Client::unregisterSubscriptionHandler(const std::string &subscriptionId) -> void
 {
-  const std::scoped_lock lock(mutex_);
-  static_cast<void>(subscriptionHandlers_.erase(subscriptionId));
+  jsonrpc::NotificationHandler removed;
+  {
+    const std::scoped_lock lock(mutex_);
+    const auto it = subscriptionHandlers_.find(subscriptionId);
+    if (it != subscriptionHandlers_.end())
+    {
+      removed = std::move(it->second);
+      subscriptionHandlers_.erase(it);
+    }
+  }
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity) - Dispatch, acknowledgment wait and error mapping of one request.
 auto Client::listen(const server::SubscriptionFilter &filter, jsonrpc::NotificationHandler handler, lifecycle::session::RequestOptions options)
   -> std::shared_ptr<ClientSubscription>
 {
+  resolveProtocolModeBeforeSend();
+
   if (!isStatelessActive())
   {
     throw std::runtime_error("Client::listen requires stateless protocol mode (2026-07-28 and later)");
@@ -4446,8 +5175,6 @@ auto Client::listen(const server::SubscriptionFilter &filter, jsonrpc::Notificat
 
   jsonrpc::JsonValue params = jsonrpc::JsonValue::object();
   params["notifications"] = server::subscriptionFilterToJson(filter);
-
-  // The acknowledgment is the first message of the stream; it carries the
   // filter the server agreed to honor (2026-07-28 subscriptions).
   const auto start = std::make_shared<ListenStartState>();
   // NOLINTNEXTLINE(clang-analyzer-cplusplus.NewDeleteLeaks) - std::function owns the lambda; the analyzer loses track through the move.
@@ -4713,12 +5440,6 @@ auto Client::handleNotification(const jsonrpc::RequestContext &context, const js
 auto Client::handleResponse(const jsonrpc::RequestContext &context, const jsonrpc::Response &response) -> bool
 {
   const std::optional<jsonrpc::RequestId> responseId = extractResponseId(response);
-  if (responseId.has_value())
-  {
-    const std::scoped_lock lock(mutex_);
-    inFlightRequestIds_.erase(requestSchemaKey(*responseId));
-  }
-
   const bool initializeResponse = isPendingInitializeResponse(response);
   if (initializeResponse)
   {
@@ -5015,84 +5736,131 @@ auto Client::requestSchemaKey(const jsonrpc::RequestId &id) -> std::string
   return "s:" + std::get<std::string>(id);
 }
 
+static auto maybeSendFollowUpListenCancel(bool sendFollowUpCancel,
+                                          bool transportRunning,
+                                          const std::optional<jsonrpc::RequestId> &listenRequestId,
+                                          const std::function<void(std::string, std::optional<jsonrpc::JsonValue>)> &sender) noexcept -> std::exception_ptr
+{
+  if (!sendFollowUpCancel)
+  {
+    return nullptr;
+  }
+
+  if (transportRunning && listenRequestId.has_value())
+  {
+    try
+    {
+      jsonrpc::Notification cancelNotification = util::cancellation::makeCancelledNotification(*listenRequestId, "Subscription cancelled");
+      sender(std::string(util::cancellation::kCancelledNotificationMethod), std::move(cancelNotification.params));
+    }
+    catch (...)
+    {
+      suppressException();
+    }
+  }
+
+  return std::make_exception_ptr(std::runtime_error("subscriptions/listen was cancelled"));
+}
+
+static auto performTransportSend(const std::shared_ptr<transport::Transport> &transport, jsonrpc::Message message, bool &authorizationFailure) noexcept -> std::exception_ptr
+{
+  try
+  {
+    transport->send(std::move(message));
+    return nullptr;
+  }
+  catch (const AuthorizationFailure &marked)
+  {
+    authorizationFailure = true;
+    return marked.cause();
+  }
+  catch (const transport::http::HttpStatusError &error)
+  {
+    authorizationFailure = error.isAuthorizationFailure();
+    return std::current_exception();
+  }
+  catch (...)
+  {
+    return std::current_exception();
+  }
+}
+
 auto Client::dispatchOutboundMessage(jsonrpc::Message message) -> void
 {
   std::shared_ptr<transport::Transport> transport;
   std::optional<std::string> requestKey;
+  std::optional<jsonrpc::RequestId> listenRequestId;
+  std::shared_ptr<ActiveSubscription> listenSubscription;
   std::shared_ptr<SendAuthContextCapture> authCapture;
   {
     const std::scoped_lock lock(mutex_);
     transport = transport_;
     if (std::holds_alternative<jsonrpc::Request>(message))
     {
-      const jsonrpc::RequestId &requestId = std::get<jsonrpc::Request>(message).id;
+      const auto &request = std::get<jsonrpc::Request>(message);
+      const jsonrpc::RequestId &requestId = request.id;
       requestKey = requestSchemaKey(requestId);
-      inFlightRequestIds_[*requestKey] = requestId;
       const auto captureIt = requestAuthCaptures_.find(*requestKey);
       if (captureIt != requestAuthCaptures_.end())
       {
         authCapture = std::move(captureIt->second);
         requestAuthCaptures_.erase(captureIt);
       }
+
+      if (request.method == kSubscriptionsListenMethod)
+      {
+        const std::string idKey = subscriptionIdKey(requestId);
+        const auto subIt = activeSubscriptions_.find(idKey);
+        if (subIt == activeSubscriptions_.end() || !subIt->second || subIt->second->cancelled.load() || !subscriptionsEnabled_.load())
+        {
+          requestInputSchemas_.erase(*requestKey);
+          throw std::runtime_error("subscriptions/listen was cancelled");
+        }
+        subIt->second->sendStarted = true;
+        listenRequestId = requestId;
+        listenSubscription = subIt->second;
+      }
     }
   }
 
-  if (!transport)
+  if (!transport || !transport->isRunning())
   {
     if (requestKey.has_value())
     {
-      const std::scoped_lock lock(mutex_);
-      requestInputSchemas_.erase(*requestKey);
-      inFlightRequestIds_.erase(*requestKey);
+      clearRequestSendState(*requestKey);
     }
-    throw std::runtime_error("Client transport is not attached");
-  }
-
-  if (!transport->isRunning())
-  {
-    if (requestKey.has_value())
-    {
-      const std::scoped_lock lock(mutex_);
-      requestInputSchemas_.erase(*requestKey);
-      inFlightRequestIds_.erase(*requestKey);
-    }
-    throw std::runtime_error("Client transport must be running before sending messages");
+    throw std::runtime_error(!transport ? "Client transport is not attached" : "Client transport must be running before sending messages");
   }
 
   // An authorization failure (HTTP 401/403, or an exception of the token
   // provider) is recorded for the request, so the caller of
   // router_.sendRequest() can report it as is; the router itself gets the
   // original exception, as for any other failed send.
-  std::exception_ptr failure;
   bool authorizationFailure = false;
-  try
+  std::exception_ptr failure;
   {
     const SendAuthContextCapture::Scope authCaptureScope(authCapture.get());
-    transport->send(std::move(message));
+    const ActiveListenCancelScope listenCancelScope(listenSubscription ? &listenSubscription->cancelled : nullptr);
+    failure = performTransportSend(transport, std::move(message), authorizationFailure);
   }
-  catch (const AuthorizationFailure &marked)
+  if (listenSubscription != nullptr && failure == nullptr)
   {
-    failure = marked.cause();
-    authorizationFailure = true;
+    bool sendFollowUpCancel = false;
+    {
+      const std::scoped_lock lock(mutex_);
+      listenSubscription->sendCompleted = true;
+      sendFollowUpCancel = listenSubscription->cancelled.load() && listenSubscription->cancelSentViaNotification;
+    }
+    failure = maybeSendFollowUpListenCancel(sendFollowUpCancel,
+                                            transport->isRunning(),
+                                            listenRequestId,
+                                            [this](std::string method, std::optional<jsonrpc::JsonValue> params) -> void
+                                            { sendNotificationWithoutProbe(std::move(method), std::move(params)); });
   }
-  catch (const transport::http::HttpStatusError &error)
-  {
-    failure = std::current_exception();
-    authorizationFailure = error.isAuthorizationFailure();
-  }
-  catch (...)
-  {
-    failure = std::current_exception();
-  }
-
   if (requestKey.has_value())
   {
     const std::scoped_lock lock(mutex_);
     requestInputSchemas_.erase(*requestKey);
-    if (failure != nullptr)
-    {
-      inFlightRequestIds_.erase(*requestKey);
-    }
     if (authorizationFailure)
     {
       authorizationFailures_[*requestKey] = failure;
@@ -5143,11 +5911,15 @@ auto Client::postManagedTask(std::function<void()> task) -> bool
   try
   {
     boost::asio::post(*asyncWorkPool_,
-                      [task = std::move(task), reporter = std::move(reporter)]() mutable noexcept -> void
+                      [this, task = std::move(task), reporter = std::move(reporter)]() mutable noexcept -> void
                       {
+                        const ClientOwnedThreadGuard threadGuard(*this, ClientThreadRole::kAsyncWorker);
                         try
                         {
-                          task();
+                          if (task)
+                          {
+                            task();
+                          }
                         }
                         catch (const std::exception &error)
                         {
@@ -5156,6 +5928,15 @@ auto Client::postManagedTask(std::function<void()> task) -> bool
                         catch (...)
                         {
                           reportError(reporter, "Client::asyncWorkPool", "Unknown exception");
+                        }
+                        // Destroy user task captures while ClientOwnedThreadGuard is active.
+                        try
+                        {
+                          task = nullptr;
+                        }
+                        catch (...)
+                        {
+                          suppressException();
                         }
                       });
   }
@@ -5185,11 +5966,15 @@ auto Client::postCallbackTask(std::function<void()> task) -> bool
   try
   {
     boost::asio::post(*callbackDispatchPool_,
-                      [task = std::move(task), reporter = std::move(reporter)]() mutable noexcept -> void
+                      [this, task = std::move(task), reporter = std::move(reporter)]() mutable noexcept -> void
                       {
+                        const ClientOwnedThreadGuard threadGuard(*this, ClientThreadRole::kCallbackWorker);
                         try
                         {
-                          task();
+                          if (task)
+                          {
+                            task();
+                          }
                         }
                         catch (const std::exception &error)
                         {
@@ -5198,6 +5983,15 @@ auto Client::postCallbackTask(std::function<void()> task) -> bool
                         catch (...)
                         {
                           reportError(reporter, "Client::callbackDispatchPool", "Unknown exception");
+                        }
+                        // Destroy user callback captures while ClientOwnedThreadGuard is active.
+                        try
+                        {
+                          task = nullptr;
+                        }
+                        catch (...)
+                        {
+                          suppressException();
                         }
                       });
   }
@@ -5214,7 +6008,6 @@ auto Client::postCallbackTask(std::function<void()> task) -> bool
 
   return true;
 }
-
 }  // namespace mcp::client
 
 // NOLINTEND(cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)

@@ -231,6 +231,38 @@ static auto invokeNotificationHandler(const NotificationHandler &methodHandler, 
   }
 }
 
+struct RouterTimeoutThreadFrame
+{
+  const Router *router = nullptr;
+  RouterTimeoutThreadFrame *previous = nullptr;
+};
+
+static auto currentTimeoutThreadFrame() noexcept -> RouterTimeoutThreadFrame *&
+{
+  thread_local RouterTimeoutThreadFrame *head = nullptr;
+  return head;
+}
+
+class RouterTimeoutThreadGuard
+{
+public:
+  explicit RouterTimeoutThreadGuard(const Router &router) noexcept
+    : frame_ {&router, currentTimeoutThreadFrame()}
+  {
+    currentTimeoutThreadFrame() = &frame_;
+  }
+
+  ~RouterTimeoutThreadGuard() noexcept { currentTimeoutThreadFrame() = frame_.previous; }
+
+  RouterTimeoutThreadGuard(const RouterTimeoutThreadGuard &) = delete;
+  auto operator=(const RouterTimeoutThreadGuard &) -> RouterTimeoutThreadGuard & = delete;
+  RouterTimeoutThreadGuard(RouterTimeoutThreadGuard &&) = delete;
+  auto operator=(RouterTimeoutThreadGuard &&) -> RouterTimeoutThreadGuard & = delete;
+
+private:
+  RouterTimeoutThreadFrame frame_;
+};
+
 }  // namespace detail
 
 auto Router::RequestIdHash::operator()(const RequestId &requestId) const noexcept -> std::size_t
@@ -428,22 +460,47 @@ auto Router::ensureCompletionPool() -> void
 
 auto Router::registerRequestHandler(std::string method, RequestHandler handler) -> void
 {
-  const std::scoped_lock lock(mutex_);
-  requestHandlers_[std::move(method)] = std::move(handler);
+  RequestHandler previous;
+  {
+    const std::scoped_lock lock(mutex_);
+    auto &slot = requestHandlers_[std::move(method)];
+    previous = std::move(slot);
+    slot = std::move(handler);
+  }
 }
 
 auto Router::registerNotificationHandler(std::string method, NotificationHandler handler) -> void
 {
-  const std::scoped_lock lock(mutex_);
-  notificationHandlers_[std::move(method)] = std::move(handler);
+  NotificationHandler previous;
+  {
+    const std::scoped_lock lock(mutex_);
+    auto &slot = notificationHandlers_[std::move(method)];
+    previous = std::move(slot);
+    slot = std::move(handler);
+  }
 }
 
 auto Router::unregisterHandler(const std::string &method) -> bool
 {
-  const std::scoped_lock lock(mutex_);
-
-  const bool removedRequestHandler = requestHandlers_.erase(method) > 0;
-  const bool removedNotificationHandler = notificationHandlers_.erase(method) > 0;
+  RequestHandler removedRequest;
+  NotificationHandler removedNotification;
+  bool removedRequestHandler = false;
+  bool removedNotificationHandler = false;
+  {
+    const std::scoped_lock lock(mutex_);
+    if (const auto requestIt = requestHandlers_.find(method); requestIt != requestHandlers_.end())
+    {
+      removedRequest = std::move(requestIt->second);
+      requestHandlers_.erase(requestIt);
+      removedRequestHandler = true;
+    }
+    if (const auto notificationIt = notificationHandlers_.find(method); notificationIt != notificationHandlers_.end())
+    {
+      removedNotification = std::move(notificationIt->second);
+      notificationHandlers_.erase(notificationIt);
+      removedNotificationHandler = true;
+    }
+  }
 
   return removedRequestHandler || removedNotificationHandler;
 }
@@ -745,6 +802,7 @@ auto Router::armRequestTimeout(const std::shared_ptr<InFlightRequestState> &inFl
   timeoutTimer->async_wait(
     [this, requestId = inFlightRequest->request.id, errorReporter = options_.errorReporter](const auto &errorCode) -> void
     {
+      const detail::RouterTimeoutThreadGuard timeoutGuard(*this);
       try
       {
         if (errorCode)
@@ -940,6 +998,64 @@ auto Router::dispatchResponse(const RequestContext &context, const Response &res
 
   detail::setPromiseValueNoThrow(inFlightRequest->promise, response);
   return true;
+}
+
+auto Router::abortInFlightRequest(const RequestId &requestId, std::string_view reason) -> bool
+{
+  const std::shared_ptr<InFlightRequestState> inFlightRequest = popInFlightRequest(requestId, MarkIgnoredResponseId::kNo);
+  if (inFlightRequest == nullptr)
+  {
+    return false;
+  }
+
+  if (inFlightRequest->timeoutTimer)
+  {
+    inFlightRequest->timeoutTimer->cancel();
+    inFlightRequest->timeoutTimer.reset();
+  }
+
+  detail::setPromiseValueNoThrow(inFlightRequest->promise, detail::makeInternalErrorResponse(requestId, std::string(reason), std::nullopt));
+  return true;
+}
+
+auto Router::abortAllInFlightRequests(std::string_view reason) -> std::size_t
+{
+  std::vector<std::shared_ptr<InFlightRequestState>> aborted;
+  {
+    const std::scoped_lock lock(mutex_);
+    aborted.reserve(inFlightRequests_.size());
+    for (auto &entry : inFlightRequests_)
+    {
+      aborted.push_back(std::move(entry.second));
+    }
+    inFlightRequests_.clear();
+    requestIdsByProgressToken_.clear();
+  }
+
+  for (const auto &requestState : aborted)
+  {
+    if (requestState->timeoutTimer)
+    {
+      requestState->timeoutTimer->cancel();
+      requestState->timeoutTimer.reset();
+    }
+
+    detail::setPromiseValueNoThrow(requestState->promise, detail::makeInternalErrorResponse(requestState->request.id, std::string(reason), std::nullopt));
+  }
+
+  return aborted.size();
+}
+
+auto Router::isCurrentThreadTimeoutWorker() const noexcept -> bool
+{
+  for (const detail::RouterTimeoutThreadFrame *frame = detail::currentTimeoutThreadFrame(); frame != nullptr; frame = frame->previous)
+  {
+    if (frame->router == this)
+    {
+      return true;
+    }
+  }
+  return false;
 }
 
 auto Router::emitProgress(const RequestContext &context, const Request &request, double progress, std::optional<double> total, std::optional<std::string> message) -> bool

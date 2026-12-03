@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <functional>
@@ -173,8 +174,16 @@ namespace mcp::client
 class MCP_SDK_EXPORT Client : public std::enable_shared_from_this<Client>
 {
 public:
+  /// Default limit on concurrent active subscriptions/listen streams per Client
+  /// (bounds OS threads on Streamable HTTP and active subscription state).
+  static constexpr std::size_t kDefaultMaxConcurrentSubscriptions = 64U;
+
   static auto create(lifecycle::session::SessionOptions options = {}) -> std::shared_ptr<Client>;
 
+  /// Waits until any Client whose last shared_ptr was released on a
+  /// client-owned thread has finished destruction and joins the deferred
+  /// deletion worker.
+  static auto waitForDeferredDeletions() -> void;
   explicit Client(std::shared_ptr<Session> session, sdk::ErrorReporter errorReporter = {});
   ~Client() noexcept;
 
@@ -315,6 +324,10 @@ public:
   auto listen(const server::SubscriptionFilter &filter, jsonrpc::NotificationHandler handler, lifecycle::session::RequestOptions options = {})
     -> std::shared_ptr<ClientSubscription>;
 
+  /// Sets the maximum number of concurrent active subscriptions/listen streams.
+  /// Throws std::invalid_argument if @p limit is zero.
+  auto setMaxConcurrentSubscriptions(std::size_t limit) -> void;
+  [[nodiscard]] auto maxConcurrentSubscriptions() const noexcept -> std::size_t;
   auto listTools(std::optional<std::string> cursor = std::nullopt, lifecycle::session::RequestOptions options = {}) -> ListToolsResult;
   auto callTool(const std::string &name, jsonrpc::JsonValue arguments = jsonrpc::JsonValue::object(), lifecycle::session::RequestOptions options = {}) -> server::CallToolResult;
   auto listResources(std::optional<std::string> cursor = std::nullopt, lifecycle::session::RequestOptions options = {}) -> ListResourcesResult;
@@ -463,6 +476,7 @@ private:
   struct SendAuthContextCapture;
   struct ActiveSubscription;
   struct SubscriptionWorker;
+  struct DrainedSubscriptions;
 
   enum class ToolSchemaUpdateMode : std::uint8_t
   {
@@ -478,9 +492,9 @@ private:
   auto isPendingInitializeResponse(const jsonrpc::Response &response) const -> bool;
   auto postManagedTask(std::function<void()> task) -> bool;
   auto postCallbackTask(std::function<void()> task) -> bool;
-  auto isSubscriptionWorkerThreadLocked() const noexcept -> bool;
-  auto drainActiveSubscriptionsLocked() -> std::vector<std::shared_ptr<ActiveSubscription>>;
+  auto drainActiveSubscriptionsLocked() -> DrainedSubscriptions;
   auto cancelSubscriptionsForStop(const std::shared_ptr<transport::Transport> &transport, const std::vector<std::shared_ptr<ActiveSubscription>> &activeSubscriptions) -> void;
+  auto sendNotificationWithoutProbe(std::string method, std::optional<jsonrpc::JsonValue> params) -> void;
   auto reapFinishedSubscriptionWorkers() -> void;
   auto finishSubscription(const std::string &idKey, std::optional<jsonrpc::Response> response, const std::exception_ptr &failure) -> void;
   auto abortRouterRequest(const jsonrpc::RequestId &requestId, std::string_view reason) -> void;
@@ -488,6 +502,7 @@ private:
   auto handleTransportDisconnected(std::string_view reason) -> void;
   auto registerRequestSendState(const std::string &requestKey, const std::optional<jsonrpc::JsonValue> &inputSchema, const std::shared_ptr<SendAuthContextCapture> &authCapture)
     -> void;
+  auto clearRequestSendState(const std::string &requestKey) noexcept -> void;
   // Sends one subscriptions/listen request on a managed subscription worker
   // (see dispatchSubscriptionListen) and reports how its stream ended: the
   // final response, or the exception that ended it. @p onStreamEnd runs
@@ -499,6 +514,7 @@ private:
                                SubscriptionStreamEnd onStreamEnd) -> jsonrpc::RequestId;
   auto effectiveAuthContext(const lifecycle::session::RequestOptions &options) const -> std::string;
   auto resolveStoreAuthContext(const lifecycle::session::RequestOptions &options, const std::shared_ptr<SendAuthContextCapture> &capture) const -> std::string;
+  static auto canStoreResponseInCache(const lifecycle::session::RequestOptions &options, const std::shared_ptr<SendAuthContextCapture> &capture) -> bool;
   auto updateTransportAuthContext(const std::optional<std::string> &bearerToken) -> void;
   // Stateless-mode helpers: coalesced server/discover probe with legacy
   // fallback, and transparent single retry on UnsupportedProtocolVersionError
@@ -547,9 +563,9 @@ private:
   auto isStatelessActive() const -> bool;
   auto defaultMrtrInputFetcher() const -> mrtr::MrtrRoundTrip::InputFetcher;
 
+  mutable std::mutex stopMutex_;
   mutable std::mutex mutex_;
   std::shared_ptr<Session> session_;
-  std::shared_ptr<transport::Transport> transport_;
   ClientInitializeConfiguration initializeConfiguration_;
   ClientProtocolMode protocolMode_ = ClientProtocolMode::kLegacy;
   ClientProtocolMode activeMode_ = ClientProtocolMode::kLegacy;
@@ -567,11 +583,10 @@ private:
   std::optional<UrlElicitationCompletionHandler> urlElicitationCompletionHandler_;
   std::unordered_set<std::string> pendingUrlElicitationIds_;
   std::shared_ptr<util::TaskReceiver> taskReceiver_;
-  std::unique_ptr<boost::asio::thread_pool> asyncWorkPool_;
   std::atomic<bool> asyncWorkEnabled_ {true};
-  std::unique_ptr<boost::asio::thread_pool> callbackDispatchPool_;
   std::atomic<bool> callbackDispatchEnabled_ {true};
   std::atomic<bool> subscriptionsEnabled_ {true};
+  std::size_t maxConcurrentSubscriptions_ = kDefaultMaxConcurrentSubscriptions;
   std::optional<jsonrpc::RequestId> pendingInitializeRequestId_;
   std::int64_t nextRequestId_ = 1;
   sdk::ErrorReporter errorReporter_;
@@ -593,12 +608,6 @@ private:
   std::unordered_map<std::string, jsonrpc::NotificationHandler> subscriptionHandlers_;
   /// Open subscriptions/listen streams, keyed like subscriptionHandlers_.
   std::unordered_map<std::string, std::shared_ptr<ActiveSubscription>> activeSubscriptions_;
-  /// Managed (joined) subscription send threads; never detached and reaped on
-  /// completion or stop().
-  std::vector<std::shared_ptr<SubscriptionWorker>> subscriptionWorkers_;
-  /// Outbound requests currently registered in router_, keyed by
-  /// requestSchemaKey(id), so stop() and disconnect abort them promptly.
-  std::unordered_map<std::string, jsonrpc::RequestId> inFlightRequestIds_;
   /// Last-known tool input schemas by tool name, for Mcp-Param-* emission.
   std::unordered_map<std::string, jsonrpc::JsonValue> toolInputSchemas_;
   /// Per-request schemas consumed synchronously by the HTTP annotation
@@ -616,6 +625,14 @@ private:
   sdk::ExtensionsMap declaredExtensions_;
   /// Extensions this client implements (see extensionRegistry()).
   ext::ExtensionRegistry extensionRegistry_;
+  // Workers and transport are declared last so member destruction tears them
+  // down before router_, maps, session_, and mutex_ even as defense-in-depth.
+  std::unique_ptr<boost::asio::thread_pool> asyncWorkPool_;
+  std::unique_ptr<boost::asio::thread_pool> callbackDispatchPool_;
+  /// Managed (joined) subscription send threads; never detached and reaped on
+  /// completion or stop().
+  std::vector<std::shared_ptr<SubscriptionWorker>> subscriptionWorkers_;
+  std::shared_ptr<transport::Transport> transport_;
 };
 
 }  // namespace mcp::client

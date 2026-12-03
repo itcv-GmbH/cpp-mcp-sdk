@@ -28,6 +28,7 @@
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
+#include <mcp/auth/access_token_provider.hpp>
 #include <mcp/client/client.hpp>
 #include <mcp/client/client_protocol_mode.hpp>
 #include <mcp/http/all.hpp>
@@ -1636,4 +1637,1516 @@ TEST_CASE("Subscriptions: 8 concurrent open subprocess stdio listen streams do n
   {
     REQUIRE_FALSE(subscription->isActive());
   }
+}
+
+namespace
+{
+
+class ScopedThreadJoin
+{
+public:
+  explicit ScopedThreadJoin(std::thread &worker) noexcept
+    : worker_(worker)
+  {
+  }
+
+  ~ScopedThreadJoin() noexcept
+  {
+    if (worker_.joinable())
+    {
+      worker_.join();
+    }
+  }
+
+  ScopedThreadJoin(const ScopedThreadJoin &) = delete;
+  auto operator=(const ScopedThreadJoin &) -> ScopedThreadJoin & = delete;
+  ScopedThreadJoin(ScopedThreadJoin &&) = delete;
+  auto operator=(ScopedThreadJoin &&) -> ScopedThreadJoin & = delete;
+
+private:
+  std::thread &worker_;
+};
+
+class GatedListenTransport final : public mcp::transport::Transport
+{
+public:
+  struct GateState
+  {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool gateListenSend = false;
+    bool listenSendEntered = false;
+    bool releaseListenSend = false;
+    bool supportStreamClose = false;
+    std::size_t closeRequestStreamCalls = 0;
+    std::size_t listenRequestsSent = 0;
+    std::size_t cancelledNotificationsSent = 0;
+    std::vector<std::string> wireEvents;
+    std::optional<mcp::jsonrpc::RequestId> lastListenId;
+  };
+
+  GatedListenTransport(std::weak_ptr<mcp::client::Client> client, std::shared_ptr<GateState> state)
+    : client_(std::move(client))
+    , state_(std::move(state))
+  {
+  }
+
+  auto attach(std::weak_ptr<mcp::Session>) -> void override {}
+  auto start() -> void override { running_.store(true); }
+  auto stop() noexcept -> void override
+  {
+    running_.store(false);
+    {
+      const std::scoped_lock lock(state_->mutex);
+      state_->releaseListenSend = true;
+    }
+    state_->cv.notify_all();
+  }
+  auto isRunning() const noexcept -> bool override { return running_.load(); }
+
+  auto closeRequestStream(const mcp::jsonrpc::RequestId &requestId) noexcept -> bool override
+  {
+    static_cast<void>(requestId);
+    const std::scoped_lock lock(state_->mutex);
+    ++state_->closeRequestStreamCalls;
+    return state_->supportStreamClose;
+  }
+
+  auto send(mcp::jsonrpc::Message message) -> void override
+  {
+    if (!running_.load())
+    {
+      throw std::runtime_error("GatedListenTransport is stopped");
+    }
+
+    if (std::holds_alternative<mcp::jsonrpc::Notification>(message))
+    {
+      const auto &notif = std::get<mcp::jsonrpc::Notification>(message);
+      if (notif.method == mcp::util::cancellation::kCancelledNotificationMethod)
+      {
+        {
+          const std::scoped_lock lock(state_->mutex);
+          ++state_->cancelledNotificationsSent;
+          state_->wireEvents.emplace_back("cancelled");
+        }
+        state_->cv.notify_all();
+      }
+      return;
+    }
+
+    if (!std::holds_alternative<mcp::jsonrpc::Request>(message))
+    {
+      return;
+    }
+
+    const auto &request = std::get<mcp::jsonrpc::Request>(message);
+    const std::shared_ptr<mcp::client::Client> client = client_.lock();
+    if (!client)
+    {
+      return;
+    }
+
+    if (request.method == "server/discover")
+    {
+      JsonValue result = JsonValue::object();
+      result["resultType"] = std::string(mcp::sdk::kResultTypeComplete);
+      result["supportedVersions"] = JsonValue::array({std::string(kModernVersion)});
+      JsonValue capabilities = JsonValue::object();
+      capabilities["tools"] = JsonValue::object();
+      capabilities["tools"]["listChanged"] = true;
+      result["capabilities"] = std::move(capabilities);
+      static_cast<void>(client->handleResponse(mcp::jsonrpc::RequestContext {}, makeSuccess(request.id, std::move(result))));
+      return;
+    }
+
+    if (request.method == "subscriptions/listen")
+    {
+      {
+        std::unique_lock<std::mutex> lock(state_->mutex);
+        state_->lastListenId = request.id;
+        if (state_->gateListenSend)
+        {
+          state_->listenSendEntered = true;
+          state_->cv.notify_all();
+          static_cast<void>(state_->cv.wait_for(lock, kGateTimeout, [this]() -> bool { return state_->releaseListenSend; }));
+        }
+        ++state_->listenRequestsSent;
+        state_->wireEvents.emplace_back("listen");
+      }
+      state_->cv.notify_all();
+
+      if (!state_->gateListenSend)
+      {
+        mcp::jsonrpc::Notification ack;
+        ack.method = std::string(mcp::server::kSubscriptionsAcknowledgedNotificationMethod);
+        JsonValue ackParams = JsonValue::object();
+        JsonValue meta = JsonValue::object();
+        if (std::holds_alternative<std::int64_t>(request.id))
+        {
+          meta[std::string(mcp::sdk::kMetaSubscriptionIdKey)] = std::get<std::int64_t>(request.id);
+        }
+        else
+        {
+          meta[std::string(mcp::sdk::kMetaSubscriptionIdKey)] = std::get<std::string>(request.id);
+        }
+        ackParams["_meta"] = std::move(meta);
+        ackParams["notifications"] = JsonValue::object();
+        ackParams["notifications"]["toolsListChanged"] = true;
+        ack.params = std::move(ackParams);
+        client->handleMessage(mcp::jsonrpc::RequestContext {}, mcp::jsonrpc::Message {std::move(ack)});
+      }
+      return;
+    }
+  }
+
+private:
+  std::weak_ptr<mcp::client::Client> client_;
+  std::shared_ptr<GateState> state_;
+  std::atomic<bool> running_ {false};
+};
+
+}  // namespace
+
+TEST_CASE("Lifecycle: stop() and ~Client() wait for stdio readerLoop_ during unexpected subprocess disconnect", "[ext][ext_framework][F1-P-610]")
+{
+  struct DisconnectRaceState
+  {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool readerInDisconnect = false;
+    bool releaseReader = false;
+    std::atomic<bool> stopFinished {false};
+    std::atomic<bool> clientDestroyFinished {false};
+    std::atomic<bool> readerFinishedBeforeStop {false};
+  };
+  const auto state = std::make_shared<DisconnectRaceState>();
+
+  struct BlockingHandlerDtor
+  {
+    std::shared_ptr<DisconnectRaceState> state;
+    std::atomic<bool> armed {false};
+
+    ~BlockingHandlerDtor() noexcept
+    {
+      if (!armed.load())
+      {
+        return;
+      }
+      std::unique_lock<std::mutex> lock(state->mutex);
+      state->readerInDisconnect = true;
+      state->cv.notify_all();
+      static_cast<void>(state->cv.wait_for(lock, kGateTimeout, [this]() -> bool { return state->releaseReader; }));
+      state->readerFinishedBeforeStop.store(!state->stopFinished.load());
+    }
+  };
+
+  mcp::transport::StdioClientOptions stdioOptions;
+  stdioOptions.executablePath = std::string(MCP_TEST_MATRIX_STDIO_SERVER_PATH);
+  stdioOptions.arguments = {"--server-revision", std::string(kModernVersion), "--enable-exit-notification"};
+
+  auto client = mcp::client::Client::create();
+  client->setProtocolMode(mcp::client::ClientProtocolMode::kStateless);
+  client->connectStdio(stdioOptions);
+  client->start();
+
+  mcp::server::SubscriptionFilter filter;
+  filter.toolsListChanged = true;
+  const auto subscription = client->listen(filter, [](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Notification &) -> void {});
+  REQUIRE(subscription->isActive());
+
+  auto disconnectGuard = std::make_shared<BlockingHandlerDtor>();
+  disconnectGuard->state = state;
+  disconnectGuard->armed.store(true);
+  client->registerSubscriptionHandler("disconnect-probe-handler",
+                                      [disconnectGuard = std::move(disconnectGuard)](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Notification &) -> void
+                                      { static_cast<void>(disconnectGuard); });
+
+  // Trigger unexpected subprocess exit so readerLoop_ calls notifyUnexpectedDisconnect().
+  client->sendNotification("test/exit_now", JsonValue::object());
+
+  {
+    std::unique_lock<std::mutex> lock(state->mutex);
+    REQUIRE(state->cv.wait_for(lock, kGateTimeout, [&state]() -> bool { return state->readerInDisconnect; }));
+  }
+
+  std::thread destroyThread(
+    [client = std::move(client), state]() mutable -> void
+    {
+      client->stop();
+      {
+        const std::scoped_lock lock(state->mutex);
+        state->stopFinished.store(true);
+      }
+      state->cv.notify_all();
+      client.reset();
+      {
+        const std::scoped_lock lock(state->mutex);
+        state->clientDestroyFinished.store(true);
+      }
+      state->cv.notify_all();
+    });
+  ScopedThreadJoin destroyJoin(destroyThread);
+
+  // While readerLoop_ is still inside handleTransportDisconnected(), stop()
+  // itself MUST remain blocked waiting for SubprocessStdioClientTransport::stop()
+  // to join readerLoop_.
+  bool stoppedWhileReaderRunning = false;
+  {
+    std::unique_lock<std::mutex> lock(state->mutex);
+    stoppedWhileReaderRunning = state->cv.wait_for(lock, std::chrono::milliseconds(200), [&state]() -> bool { return state->stopFinished.load(); });
+    state->releaseReader = true;
+  }
+  state->cv.notify_all();
+
+  {
+    std::unique_lock<std::mutex> lock(state->mutex);
+    REQUIRE(state->cv.wait_for(lock, kGateTimeout, [&state]() -> bool { return state->clientDestroyFinished.load(); }));
+  }
+
+  REQUIRE_FALSE(stoppedWhileReaderRunning);
+  REQUIRE(state->readerFinishedBeforeStop.load());
+}
+
+TEST_CASE("Lifecycle: user callbacks are never destroyed while Client::mutex_ is held", "[ext][ext_framework][F1-P-612]")
+{
+  struct MutexProbeState
+  {
+    std::mutex mutex;
+    std::condition_variable cv;
+    mcp::client::Client *target = nullptr;
+    bool stopHelper = false;
+    bool probeDone = false;
+    int probesPassed = 0;
+    int probesAttempted = 0;
+  };
+  const auto probeState = std::make_shared<MutexProbeState>();
+
+  std::thread helper(
+    [probeState]() -> void
+    {
+      std::unique_lock<std::mutex> lock(probeState->mutex);
+      while (!probeState->stopHelper)
+      {
+        probeState->cv.wait(lock, [&probeState]() -> bool { return probeState->stopHelper || probeState->target != nullptr; });
+        if (probeState->stopHelper)
+        {
+          break;
+        }
+        mcp::client::Client *client = probeState->target;
+        probeState->target = nullptr;
+        lock.unlock();
+        // Locks both Client::mutex_ and Router::mutex_; blocks if the destroying thread still holds either.
+        static_cast<void>(client->activeProtocolMode());
+        client->registerNotificationHandler("probe/helper-noop", [](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Notification &) -> void {});
+        lock.lock();
+        probeState->probeDone = true;
+        ++probeState->probesPassed;
+        probeState->cv.notify_all();
+      }
+    });
+  ScopedThreadJoin helperJoin(helper);
+
+  struct StopHelperGuard
+  {
+    std::shared_ptr<MutexProbeState> state;
+    ~StopHelperGuard() noexcept
+    {
+      {
+        const std::scoped_lock lock(state->mutex);
+        state->stopHelper = true;
+      }
+      state->cv.notify_all();
+    }
+  } stopHelperGuard {probeState};
+
+  struct MutexFreeDestructor
+  {
+    std::shared_ptr<MutexProbeState> state;
+    mcp::client::Client *client = nullptr;
+
+    ~MutexFreeDestructor() noexcept
+    {
+      if (client == nullptr || state == nullptr)
+      {
+        return;
+      }
+      std::unique_lock<std::mutex> lock(state->mutex);
+      ++state->probesAttempted;
+      state->probeDone = false;
+      state->target = client;
+      state->cv.notify_all();
+      static_cast<void>(state->cv.wait_for(lock, std::chrono::seconds(5), [this]() -> bool { return state->probeDone; }));
+    }
+  };
+
+  auto makeProbeHandler = [&probeState](mcp::client::Client *rawClient) -> mcp::jsonrpc::NotificationHandler
+  {
+    auto probe = std::make_shared<MutexFreeDestructor>();
+    probe->state = probeState;
+    probe->client = rawClient;
+    return [probe = std::move(probe)](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Notification &) -> void { static_cast<void>(probe); };
+  };
+
+  auto client = mcp::client::Client::create();
+  client->setProtocolMode(mcp::client::ClientProtocolMode::kStateless);
+  auto transport = std::make_shared<InProcessListenTransport>(client);
+  client->attachTransport(transport);
+  client->start();
+
+  // 1. Overwriting an existing subscription handler in registerSubscriptionHandler().
+  client->registerSubscriptionHandler("h1", makeProbeHandler(client.get()));
+  client->registerSubscriptionHandler("h1", [](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Notification &) -> void {});
+
+  // 2. Removing a subscription handler in unregisterSubscriptionHandler().
+  client->registerSubscriptionHandler("h2", makeProbeHandler(client.get()));
+  client->unregisterSubscriptionHandler("h2");
+
+  // 3. Replacing and clearing RootsProvider, Sampling, Form/URL Elicitation, MRTR, and Router NotificationHandler.
+  auto makeProbe = [&probeState](mcp::client::Client *rawClient) -> std::shared_ptr<MutexFreeDestructor>
+  {
+    auto probe = std::make_shared<MutexFreeDestructor>();
+    probe->state = probeState;
+    probe->client = rawClient;
+    return probe;
+  };
+
+  client->setRootsProvider(
+    [probe = makeProbe(client.get())](const mcp::client::RootsListContext &) -> std::vector<mcp::client::RootEntry>
+    {
+      static_cast<void>(probe);
+      return {};
+    });
+  client->clearRootsProvider();
+
+  client->setSamplingCreateMessageHandler(
+    [probe = makeProbe(client.get())](const mcp::client::SamplingCreateMessageContext &, const JsonValue &) -> std::optional<JsonValue>
+    {
+      static_cast<void>(probe);
+      return std::nullopt;
+    });
+  client->clearSamplingCreateMessageHandler();
+
+  client->setFormElicitationHandler(
+    [probe = makeProbe(client.get())](const mcp::client::ElicitationCreateContext &, const mcp::client::FormElicitationRequest &) -> mcp::client::FormElicitationResult
+    {
+      static_cast<void>(probe);
+      return mcp::client::FormElicitationResult {mcp::client::ElicitationAction::kCancel, std::nullopt};
+    });
+  client->clearFormElicitationHandler();
+
+  client->setUrlElicitationHandler(
+    [probe = makeProbe(client.get())](const mcp::client::ElicitationCreateContext &, const mcp::client::UrlElicitationRequest &) -> mcp::client::UrlElicitationResult
+    {
+      static_cast<void>(probe);
+      return mcp::client::UrlElicitationResult {mcp::client::ElicitationAction::kCancel};
+    });
+  client->clearUrlElicitationHandler();
+
+  client->setUrlElicitationCompletionHandler([probe = makeProbe(client.get())](const mcp::client::ElicitationCreateContext &, std::string_view) -> void
+                                             { static_cast<void>(probe); });
+  client->clearUrlElicitationCompletionHandler();
+
+  client->setMrtrInputFetcher(
+    [probe = makeProbe(client.get())](const mcp::mrtr::InputRequiredResult &) -> std::optional<mcp::mrtr::InputResponses>
+    {
+      static_cast<void>(probe);
+      return std::nullopt;
+    });
+  client->setMrtrInputFetcher({});
+
+  client->registerNotificationHandler("probe/replaced", makeProbeHandler(client.get()));
+  client->registerNotificationHandler("probe/replaced", [](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Notification &) -> void {});
+
+  // 4. Draining subscription handlers in Client::stop().
+  client->registerSubscriptionHandler("h3", makeProbeHandler(client.get()));
+  client->stop();
+
+  {
+    const std::scoped_lock lock(probeState->mutex);
+    REQUIRE(probeState->probesAttempted == 10);
+    REQUIRE(probeState->probesPassed == 10);
+  }
+}
+
+TEST_CASE("Subscriptions: cancelSubscription does not call closeRequestStream or send cancel for inactive ids", "[ext][ext_framework][F1-N-614]")
+{
+  const auto state = std::make_shared<GatedListenTransport::GateState>();
+  state->supportStreamClose = true;
+
+  auto client = mcp::client::Client::create();
+  client->setProtocolMode(mcp::client::ClientProtocolMode::kStateless);
+  auto transport = std::make_shared<GatedListenTransport>(client, state);
+  client->attachTransport(transport);
+  client->start();
+
+  // Never-opened subscription id must NOT reach transport->closeRequestStream().
+  client->cancelSubscription(mcp::jsonrpc::RequestId {std::int64_t {99999}});
+
+  // Open a subscription, end it gracefully via server response, then cancel it.
+  mcp::server::SubscriptionFilter filter;
+  filter.toolsListChanged = true;
+  const auto subscription = client->listen(filter, [](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Notification &) -> void {});
+  REQUIRE(subscription->isActive());
+
+  const mcp::jsonrpc::RequestId listenId = subscription->subscriptionId();
+  JsonValue closeResult = JsonValue::object();
+  closeResult["resultType"] = std::string(mcp::sdk::kResultTypeComplete);
+  REQUIRE(client->handleResponse(mcp::jsonrpc::RequestContext {}, makeSuccess(listenId, std::move(closeResult))));
+  REQUIRE_FALSE(subscription->isActive());
+
+  client->cancelSubscription(listenId);
+
+  {
+    const std::scoped_lock lock(state->mutex);
+    REQUIRE(state->closeRequestStreamCalls == 0U);
+    REQUIRE(state->cancelledNotificationsSent == 0U);
+  }
+
+  client->stop();
+}
+
+TEST_CASE("Subscriptions: cancelSubscription racing SubscriptionWorker send still cancels stream on non-HTTP transport", "[ext][ext_framework][F1-P-615]")
+{
+  const auto state = std::make_shared<GatedListenTransport::GateState>();
+  state->gateListenSend = true;
+  state->supportStreamClose = false;
+
+  auto client = mcp::client::Client::create();
+  client->setProtocolMode(mcp::client::ClientProtocolMode::kStateless);
+  auto transport = std::make_shared<GatedListenTransport>(client, state);
+  client->attachTransport(transport);
+  client->start();
+
+  JsonValue params = JsonValue::object();
+  params["notifications"] = JsonValue::object();
+  params["notifications"]["toolsListChanged"] = true;
+  auto [listenId, listenFuture] = client->dispatchSubscriptionListen(std::move(params));
+
+  {
+    std::unique_lock<std::mutex> lock(state->mutex);
+    REQUIRE(state->cv.wait_for(lock, kGateTimeout, [&state]() -> bool { return state->listenSendEntered; }));
+  }
+
+  // Cancel while SubscriptionWorker is inside send() before subscriptions/listen finishes.
+  client->cancelSubscription(listenId);
+  REQUIRE(listenFuture.wait_for(kGateTimeout) == std::future_status::ready);
+
+  // Now release the blocked send(): a follow-up notifications/cancelled MUST
+  // follow subscriptions/listen so the server cannot keep an orphaned stream.
+  {
+    const std::scoped_lock lock(state->mutex);
+    state->releaseListenSend = true;
+  }
+  state->cv.notify_all();
+
+  {
+    std::unique_lock<std::mutex> lock(state->mutex);
+    REQUIRE(state->cv.wait_for(lock,
+                               kGateTimeout,
+                               [&state]() -> bool
+                               {
+                                 auto listenIt = std::find(state->wireEvents.begin(), state->wireEvents.end(), "listen");
+                                 if (listenIt == state->wireEvents.end())
+                                 {
+                                   return false;
+                                 }
+                                 return std::find(listenIt + 1, state->wireEvents.end(), "cancelled") != state->wireEvents.end();
+                               }));
+  }
+
+  client->stop();
+}
+
+TEST_CASE("Subscriptions: timed-out listen never leaves an uncancelled stream or touches destroyed asyncWorkPool", "[ext][ext_framework][F1-N-613]")
+{
+  // Part 1: pre-send timeout with gated non-HTTP send must emit cancel after listen.
+  {
+    const auto state = std::make_shared<GatedListenTransport::GateState>();
+    state->gateListenSend = true;
+    state->supportStreamClose = false;
+
+    auto client = mcp::client::Client::create();
+    client->setProtocolMode(mcp::client::ClientProtocolMode::kStateless);
+    auto transport = std::make_shared<GatedListenTransport>(client, state);
+    client->attachTransport(transport);
+    client->start();
+
+    JsonValue params = JsonValue::object();
+    params["notifications"] = JsonValue::object();
+    params["notifications"]["toolsListChanged"] = true;
+    mcp::lifecycle::session::RequestOptions listenOptions;
+    listenOptions.timeout = std::chrono::milliseconds(50);
+    listenOptions.cancelOnTimeout = true;
+    auto [listenId, listenFuture] = client->dispatchSubscriptionListen(std::move(params), listenOptions);
+    static_cast<void>(listenId);
+
+    {
+      std::unique_lock<std::mutex> lock(state->mutex);
+      REQUIRE(state->cv.wait_for(lock, kGateTimeout, [&state]() -> bool { return state->listenSendEntered; }));
+    }
+
+    REQUIRE(listenFuture.wait_for(kGateTimeout) == std::future_status::ready);
+    const auto timedOutResponse = listenFuture.get();
+    REQUIRE(std::holds_alternative<mcp::jsonrpc::ErrorResponse>(timedOutResponse));
+
+    {
+      const std::scoped_lock lock(state->mutex);
+      state->releaseListenSend = true;
+    }
+    state->cv.notify_all();
+
+    {
+      std::unique_lock<std::mutex> lock(state->mutex);
+      REQUIRE(state->cv.wait_for(lock,
+                                 kGateTimeout,
+                                 [&state]() -> bool
+                                 {
+                                   auto listenIt = std::find(state->wireEvents.begin(), state->wireEvents.end(), "listen");
+                                   if (listenIt == state->wireEvents.end())
+                                   {
+                                     return false;
+                                   }
+                                   return std::find(listenIt + 1, state->wireEvents.end(), "cancelled") != state->wireEvents.end();
+                                 }));
+    }
+    client->stop();
+  }
+
+  // Part 2: HTTP pre-send timeout with gated AccessTokenProvider sends zero HTTP listen requests.
+  {
+    struct GatedTokenProvider final : public mcp::auth::AccessTokenProvider
+    {
+      std::mutex mutex;
+      std::condition_variable cv;
+      bool gateNext = false;
+      bool entered = false;
+      bool release = false;
+
+      [[nodiscard]] auto accessToken() -> std::optional<std::string> override
+      {
+        std::unique_lock<std::mutex> lock(mutex);
+        if (gateNext)
+        {
+          gateNext = false;
+          entered = true;
+          cv.notify_all();
+          static_cast<void>(cv.wait_for(lock, kGateTimeout, [this]() -> bool { return release; }));
+        }
+        return std::string("tok-gated");
+      }
+      auto handleUnauthorized(const mcp::auth::AccessTokenRejection &) -> void override {}
+      [[nodiscard]] auto authorizationContext() const -> std::optional<std::string> override { return std::string("ctx-gated"); }
+    };
+
+    auto provider = std::make_shared<GatedTokenProvider>();
+    const auto listenHttpCalls = std::make_shared<std::atomic<int>>(0);
+
+    auto client = mcp::client::Client::create();
+    client->setProtocolMode(mcp::client::ClientProtocolMode::kStateless);
+    mcp_http::StreamableHttpClientOptions httpOptions;
+    httpOptions.endpointUrl = "https://mcp.example.com/mcp";
+    httpOptions.enableGetListen = false;
+    httpOptions.accessTokenProvider = provider;
+    client->connectHttp(std::move(httpOptions),
+                        [listenHttpCalls](const mcp_http::ServerRequest &request) -> mcp_http::ServerResponse
+                        {
+                          const JsonValue body = JsonValue::parse(request.body);
+                          const std::string method = body["method"].as<std::string>();
+                          if (method == "server/discover")
+                          {
+                            JsonValue res = JsonValue::object();
+                            res["jsonrpc"] = "2.0";
+                            res["id"] = body["id"];
+                            res["result"] = JsonValue::object();
+                            res["result"]["resultType"] = std::string(mcp::sdk::kResultTypeComplete);
+                            res["result"]["supportedVersions"] = JsonValue::array({std::string(kModernVersion)});
+                            res["result"]["capabilities"] = JsonValue::object();
+                            mcp_http::ServerResponse response;
+                            response.statusCode = 200;
+                            mcp_http::setHeader(response.headers, mcp_http::kHeaderContentType, "application/json");
+                            response.body = res.to_string();
+                            return response;
+                          }
+                          if (method == "subscriptions/listen")
+                          {
+                            ++(*listenHttpCalls);
+                          }
+                          mcp_http::ServerResponse response;
+                          response.statusCode = 500;
+                          return response;
+                        });
+    client->start();
+
+    {
+      const std::scoped_lock lock(provider->mutex);
+      provider->gateNext = true;
+    }
+
+    JsonValue params = JsonValue::object();
+    params["notifications"] = JsonValue::object();
+    params["notifications"]["toolsListChanged"] = true;
+    mcp::lifecycle::session::RequestOptions listenOptions;
+    listenOptions.timeout = std::chrono::milliseconds(50);
+    listenOptions.cancelOnTimeout = true;
+    auto [listenId, listenFuture] = client->dispatchSubscriptionListen(std::move(params), listenOptions);
+    static_cast<void>(listenId);
+
+    {
+      std::unique_lock<std::mutex> lock(provider->mutex);
+      REQUIRE(provider->cv.wait_for(lock, kGateTimeout, [&provider]() -> bool { return provider->entered; }));
+    }
+
+    REQUIRE(listenFuture.wait_for(kGateTimeout) == std::future_status::ready);
+    const auto timedOutResponse = listenFuture.get();
+    REQUIRE(std::holds_alternative<mcp::jsonrpc::ErrorResponse>(timedOutResponse));
+
+    {
+      const std::scoped_lock lock(provider->mutex);
+      provider->release = true;
+    }
+    provider->cv.notify_all();
+
+    client->stop();
+    REQUIRE(listenHttpCalls->load() == 0);
+  }
+}
+
+TEST_CASE("Subscriptions: concurrent listen streams are capped and reject excess without sending", "[ext][ext_framework][F1-N-616]")
+{
+  constexpr std::size_t kDefaultCap = mcp::client::Client::kDefaultMaxConcurrentSubscriptions;
+  auto client = mcp::client::Client::create();
+  REQUIRE(client->maxConcurrentSubscriptions() == kDefaultCap);
+  REQUIRE_THROWS_AS(client->setMaxConcurrentSubscriptions(0U), std::invalid_argument);
+  client->setProtocolMode(mcp::client::ClientProtocolMode::kStateless);
+  auto transport = std::make_shared<InProcessListenTransport>(client);
+  client->attachTransport(transport);
+  client->start();
+
+  mcp::server::SubscriptionFilter filter;
+  filter.toolsListChanged = true;
+  std::vector<std::shared_ptr<mcp::client::ClientSubscription>> subscriptions;
+  subscriptions.reserve(kDefaultCap);
+  for (std::size_t index = 0; index < kDefaultCap; ++index)
+  {
+    subscriptions.push_back(client->listen(filter, [](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Notification &) -> void {}));
+    REQUIRE(subscriptions.back()->isActive());
+  }
+  REQUIRE(transport->countSentRequests("subscriptions/listen") == kDefaultCap);
+
+  // One past the cap must fail with a clear error without sending another request.
+  REQUIRE_THROWS_AS(client->listen(filter, [](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Notification &) -> void {}), std::runtime_error);
+  REQUIRE(transport->countSentRequests("subscriptions/listen") == kDefaultCap);
+
+  // Cancelling one frees a slot for a new subscription.
+  subscriptions.back()->cancel();
+  subscriptions.pop_back();
+  const auto replacement = client->listen(filter, [](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Notification &) -> void {});
+  REQUIRE(replacement->isActive());
+  REQUIRE(transport->countSentRequests("subscriptions/listen") == kDefaultCap + 1U);
+
+  client->stop();
+}
+
+TEST_CASE("Subscriptions: setMaxConcurrentSubscriptions enforces custom cap and releases slots on cancel", "[ext][ext_framework][F1-P-616]")
+{
+  auto client = mcp::client::Client::create();
+  client->setMaxConcurrentSubscriptions(3U);
+  REQUIRE(client->maxConcurrentSubscriptions() == 3U);
+  client->setProtocolMode(mcp::client::ClientProtocolMode::kStateless);
+  auto transport = std::make_shared<InProcessListenTransport>(client);
+  client->attachTransport(transport);
+  client->start();
+
+  mcp::server::SubscriptionFilter filter;
+  filter.toolsListChanged = true;
+  std::vector<std::shared_ptr<mcp::client::ClientSubscription>> subscriptions;
+  for (std::size_t index = 0; index < 3U; ++index)
+  {
+    subscriptions.push_back(client->listen(filter, [](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Notification &) -> void {}));
+    REQUIRE(subscriptions.back()->isActive());
+  }
+  REQUIRE_THROWS_AS(client->listen(filter, [](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Notification &) -> void {}), std::runtime_error);
+  REQUIRE(transport->countSentRequests("subscriptions/listen") == 3U);
+
+  subscriptions.front()->cancel();
+  subscriptions.erase(subscriptions.begin());
+  const auto fourth = client->listen(filter, [](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Notification &) -> void {});
+  REQUIRE(fourth->isActive());
+  REQUIRE(transport->countSentRequests("subscriptions/listen") == 4U);
+
+  client->stop();
+}
+
+TEST_CASE("Subscriptions: racing short listen timeouts with Client::stop() and destruction never touches destroyed asyncWorkPool", "[ext][ext_framework][F1-P-613]")
+{
+  for (int iteration = 0; iteration < 25; ++iteration)
+  {
+    auto client = mcp::client::Client::create();
+    client->setProtocolMode(mcp::client::ClientProtocolMode::kStateless);
+    auto transport = std::make_shared<InProcessListenTransport>(client);
+    client->attachTransport(transport);
+    client->start();
+
+    std::vector<std::future<mcp::jsonrpc::Response>> futures;
+    futures.reserve(4U);
+    for (int subIndex = 0; subIndex < 4; ++subIndex)
+    {
+      JsonValue params = JsonValue::object();
+      params["notifications"] = JsonValue::object();
+      params["notifications"]["toolsListChanged"] = true;
+      mcp::lifecycle::session::RequestOptions listenOptions;
+      listenOptions.timeout = std::chrono::milliseconds(1 + (subIndex * 4));
+      listenOptions.cancelOnTimeout = true;
+      auto [listenId, listenFuture] = client->dispatchSubscriptionListen(std::move(params), listenOptions);
+      static_cast<void>(listenId);
+      futures.push_back(std::move(listenFuture));
+    }
+
+    std::this_thread::sleep_for(std::chrono::milliseconds((iteration % 5) * 2));
+    client->stop();
+    client.reset();
+
+    for (auto &future : futures)
+    {
+      REQUIRE(future.wait_for(kGateTimeout) == std::future_status::ready);
+    }
+  }
+}
+
+TEST_CASE("Lifecycle: dropping last shared_ptr<Client> on any client-owned thread finishes deterministically via waitForDeferredDeletions", "[ext][ext_framework][F1-P-611]")
+{
+  const std::thread::id mainThreadId = std::this_thread::get_id();
+
+  struct SentinelState
+  {
+    std::mutex mutex;
+    std::atomic<bool> destroyed {false};
+    std::thread::id destroyThreadId;
+  };
+
+  class DestroySentinel
+  {
+  public:
+    DestroySentinel(std::shared_ptr<SentinelState> state, bool reenterWait)
+      : state_(std::move(state))
+      , reenterWait_(reenterWait)
+    {
+    }
+
+    ~DestroySentinel() noexcept
+    {
+      if (reenterWait_)
+      {
+        try
+        {
+          mcp::client::Client::waitForDeferredDeletions();
+        }
+        catch (...)
+        {
+        }
+      }
+      {
+        const std::scoped_lock lock(state_->mutex);
+        state_->destroyThreadId = std::this_thread::get_id();
+      }
+      state_->destroyed.store(true);
+    }
+
+    DestroySentinel(const DestroySentinel &) = delete;
+    auto operator=(const DestroySentinel &) -> DestroySentinel & = delete;
+    DestroySentinel(DestroySentinel &&) = delete;
+    auto operator=(DestroySentinel &&) -> DestroySentinel & = delete;
+
+  private:
+    std::shared_ptr<SentinelState> state_;
+    bool reenterWait_ = false;
+  };
+
+  auto attachSentinel = [](const std::shared_ptr<mcp::client::Client> &client, bool reenterWait = false) -> std::shared_ptr<SentinelState>
+  {
+    auto state = std::make_shared<SentinelState>();
+    auto sentinel = std::make_shared<DestroySentinel>(state, reenterWait);
+    client->registerNotificationHandler("lifecycle/destroy-sentinel",
+                                        [sentinel = std::move(sentinel)](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Notification &) -> void
+                                        { static_cast<void>(sentinel); });
+    return state;
+  };
+
+  struct DropGate
+  {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool mainDropped = false;
+    bool workerDropped = false;
+    std::thread::id dropThreadId;
+  };
+
+  class DropOnDtor
+  {
+  public:
+    DropOnDtor(std::shared_ptr<std::shared_ptr<mcp::client::Client>> slot, std::shared_ptr<DropGate> gate)
+      : slot_(std::move(slot))
+      , gate_(std::move(gate))
+    {
+    }
+
+    ~DropOnDtor() noexcept
+    {
+      {
+        std::unique_lock<std::mutex> lock(gate_->mutex);
+        static_cast<void>(gate_->cv.wait_for(lock, kGateTimeout, [this]() -> bool { return gate_->mainDropped; }));
+      }
+      const std::thread::id dropperThread = std::this_thread::get_id();
+      slot_->reset();
+      {
+        const std::scoped_lock lock(gate_->mutex);
+        gate_->dropThreadId = dropperThread;
+        gate_->workerDropped = true;
+      }
+      gate_->cv.notify_all();
+    }
+
+    DropOnDtor(const DropOnDtor &) = delete;
+    auto operator=(const DropOnDtor &) -> DropOnDtor & = delete;
+    DropOnDtor(DropOnDtor &&) = delete;
+    auto operator=(DropOnDtor &&) -> DropOnDtor & = delete;
+
+  private:
+    std::shared_ptr<std::shared_ptr<mcp::client::Client>> slot_;
+    std::shared_ptr<DropGate> gate_;
+  };
+
+  SECTION("1. callbackDispatchPool_ (sendRequestAsync callback) + re-entrant waitForDeferredDeletions")
+  {
+    auto client = mcp::client::Client::create();
+    client->setProtocolMode(mcp::client::ClientProtocolMode::kStateless);
+    auto transport = std::make_shared<InProcessListenTransport>(client);
+    client->attachTransport(transport);
+    client->start();
+    const auto sentinel = attachSentinel(client, true);
+
+    const auto gate = std::make_shared<DropGate>();
+    const auto clientSlot = std::make_shared<std::shared_ptr<mcp::client::Client>>(client);
+
+    client->sendRequestAsync("tools/list",
+                             JsonValue::object(),
+                             [clientSlot, gate](const mcp::jsonrpc::Response &) -> void
+                             {
+                               {
+                                 std::unique_lock<std::mutex> lock(gate->mutex);
+                                 static_cast<void>(gate->cv.wait_for(lock, kGateTimeout, [&gate]() -> bool { return gate->mainDropped; }));
+                               }
+                               const std::thread::id dropperThread = std::this_thread::get_id();
+                               clientSlot->reset();
+                               {
+                                 const std::scoped_lock lock(gate->mutex);
+                                 gate->dropThreadId = dropperThread;
+                                 gate->workerDropped = true;
+                               }
+                               gate->cv.notify_all();
+                             });
+
+    client.reset();
+    REQUIRE_FALSE(sentinel->destroyed.load());
+    {
+      const std::scoped_lock lock(gate->mutex);
+      gate->mainDropped = true;
+    }
+    gate->cv.notify_all();
+
+    {
+      std::unique_lock<std::mutex> lock(gate->mutex);
+      REQUIRE(gate->cv.wait_for(lock, kGateTimeout, [&gate]() -> bool { return gate->workerDropped; }));
+      REQUIRE(gate->dropThreadId != mainThreadId);
+    }
+    mcp::client::Client::waitForDeferredDeletions();
+    REQUIRE(sentinel->destroyed.load());
+    {
+      const std::scoped_lock lock(sentinel->mutex);
+      REQUIRE(sentinel->destroyThreadId != mainThreadId);
+    }
+  }
+
+  SECTION("2. asyncWorkPool_ (listen timeout callback)")
+  {
+    auto client = mcp::client::Client::create();
+    client->setProtocolMode(mcp::client::ClientProtocolMode::kStateless);
+    auto transport = std::make_shared<InProcessListenTransport>(client);
+    client->attachTransport(transport);
+    client->start();
+    const auto sentinel = attachSentinel(client);
+
+    const auto gate = std::make_shared<DropGate>();
+    const auto clientSlot = std::make_shared<std::shared_ptr<mcp::client::Client>>(client);
+    auto dropper = std::make_shared<DropOnDtor>(clientSlot, gate);
+
+    JsonValue params = JsonValue::object();
+    params["notifications"] = JsonValue::object();
+    params["notifications"]["toolsListChanged"] = true;
+    mcp::lifecycle::session::RequestOptions listenOptions;
+    listenOptions.timeout = std::chrono::milliseconds(40);
+    listenOptions.cancelOnTimeout = true;
+    auto [listenId, listenFuture] = client->dispatchSubscriptionListen(
+      std::move(params),
+      listenOptions,
+      [dropper = std::move(dropper)](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Notification &) -> void { static_cast<void>(dropper); });
+    static_cast<void>(listenId);
+
+    client.reset();
+    REQUIRE_FALSE(sentinel->destroyed.load());
+    {
+      const std::scoped_lock lock(gate->mutex);
+      gate->mainDropped = true;
+    }
+    gate->cv.notify_all();
+
+    REQUIRE(listenFuture.wait_for(kGateTimeout) == std::future_status::ready);
+    {
+      std::unique_lock<std::mutex> lock(gate->mutex);
+      REQUIRE(gate->cv.wait_for(lock, kGateTimeout, [&gate]() -> bool { return gate->workerDropped; }));
+      REQUIRE(gate->dropThreadId != mainThreadId);
+    }
+    mcp::client::Client::waitForDeferredDeletions();
+    REQUIRE(sentinel->destroyed.load());
+    {
+      const std::scoped_lock lock(sentinel->mutex);
+      REQUIRE(sentinel->destroyThreadId != mainThreadId);
+    }
+  }
+
+  SECTION("3. SubscriptionWorker thread")
+  {
+    const auto gate = std::make_shared<DropGate>();
+    const auto workerEntered = std::make_shared<std::atomic<bool>>(false);
+
+    class SubWorkerDropTransport final : public mcp::transport::Transport
+    {
+    public:
+      SubWorkerDropTransport(std::weak_ptr<mcp::client::Client> client, std::shared_ptr<DropGate> gate, std::shared_ptr<std::atomic<bool>> workerEntered)
+        : client_(std::move(client))
+        , gate_(std::move(gate))
+        , workerEntered_(std::move(workerEntered))
+      {
+      }
+
+      auto attach(std::weak_ptr<mcp::Session>) -> void override {}
+      auto start() -> void override { running_.store(true); }
+      auto stop() noexcept -> void override
+      {
+        running_.store(false);
+        {
+          const std::scoped_lock lock(gate_->mutex);
+          gate_->mainDropped = true;
+        }
+        gate_->cv.notify_all();
+      }
+      auto isRunning() const noexcept -> bool override { return running_.load(); }
+      auto send(mcp::jsonrpc::Message message) -> void override
+      {
+        if (!std::holds_alternative<mcp::jsonrpc::Request>(message))
+        {
+          return;
+        }
+        const auto &request = std::get<mcp::jsonrpc::Request>(message);
+        if (request.method == "server/discover")
+        {
+          if (const auto client = client_.lock())
+          {
+            JsonValue res = JsonValue::object();
+            res["resultType"] = std::string(mcp::sdk::kResultTypeComplete);
+            res["supportedVersions"] = JsonValue::array({std::string(kModernVersion)});
+            res["capabilities"] = JsonValue::object();
+            res["capabilities"]["tools"] = JsonValue::object();
+            res["capabilities"]["tools"]["listChanged"] = true;
+            static_cast<void>(client->handleResponse(mcp::jsonrpc::RequestContext {}, makeSuccess(request.id, std::move(res))));
+          }
+          return;
+        }
+        if (request.method == "subscriptions/listen")
+        {
+          auto makeSubMeta = [&request]() -> JsonValue
+          {
+            JsonValue meta = JsonValue::object();
+            if (std::holds_alternative<std::int64_t>(request.id))
+            {
+              meta[std::string(mcp::sdk::kMetaSubscriptionIdKey)] = std::get<std::int64_t>(request.id);
+            }
+            else
+            {
+              meta[std::string(mcp::sdk::kMetaSubscriptionIdKey)] = std::get<std::string>(request.id);
+            }
+            return meta;
+          };
+          {
+            const std::scoped_lock lock(gate_->mutex);
+            workerEntered_->store(true);
+          }
+          gate_->cv.notify_all();
+
+          {
+            std::unique_lock<std::mutex> lock(gate_->mutex);
+            static_cast<void>(gate_->cv.wait_for(lock, kGateTimeout, [this]() -> bool { return gate_->mainDropped; }));
+          }
+          {
+            if (const auto client = client_.lock())
+            {
+              mcp::jsonrpc::Notification event;
+              event.method = "notifications/tools/list_changed";
+              event.params = JsonValue::object();
+              (*event.params)["_meta"] = makeSubMeta();
+              client->handleMessage(mcp::jsonrpc::RequestContext {}, mcp::jsonrpc::Message {std::move(event)});
+            }
+          }
+          // Local `client` shared_ptr has now dropped on SubscriptionWorker,
+          // enqueueing deferred deletion before we notify main.
+          {
+            const std::scoped_lock lock(gate_->mutex);
+            gate_->dropThreadId = std::this_thread::get_id();
+            gate_->workerDropped = true;
+          }
+          gate_->cv.notify_all();
+        }
+      }
+
+    private:
+      std::weak_ptr<mcp::client::Client> client_;
+      std::shared_ptr<DropGate> gate_;
+      std::shared_ptr<std::atomic<bool>> workerEntered_;
+      std::atomic<bool> running_ {false};
+    };
+
+    auto client = mcp::client::Client::create();
+    client->setProtocolMode(mcp::client::ClientProtocolMode::kStateless);
+    auto transport = std::make_shared<SubWorkerDropTransport>(client, gate, workerEntered);
+    client->attachTransport(transport);
+    client->start();
+    const auto sentinel = attachSentinel(client);
+
+    const auto clientSlot = std::make_shared<std::shared_ptr<mcp::client::Client>>(client);
+    JsonValue params = JsonValue::object();
+    params["notifications"] = JsonValue::object();
+    params["notifications"]["toolsListChanged"] = true;
+    auto [listenId, listenFuture] = client->dispatchSubscriptionListen(
+      std::move(params), {}, [clientSlot](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Notification &) -> void { clientSlot->reset(); });
+    static_cast<void>(listenId);
+    static_cast<void>(listenFuture);
+
+    {
+      std::unique_lock<std::mutex> lock(gate->mutex);
+      REQUIRE(gate->cv.wait_for(lock, kGateTimeout, [&workerEntered]() -> bool { return workerEntered->load(); }));
+    }
+
+    transport.reset();
+    client.reset();
+    REQUIRE_FALSE(sentinel->destroyed.load());
+    {
+      const std::scoped_lock lock(gate->mutex);
+      gate->mainDropped = true;
+    }
+    gate->cv.notify_all();
+
+    {
+      std::unique_lock<std::mutex> lock(gate->mutex);
+      REQUIRE(gate->cv.wait_for(lock, kGateTimeout, [&gate]() -> bool { return gate->workerDropped; }));
+      REQUIRE(gate->dropThreadId != mainThreadId);
+    }
+    mcp::client::Client::waitForDeferredDeletions();
+    REQUIRE(sentinel->destroyed.load());
+    {
+      const std::scoped_lock lock(sentinel->mutex);
+      REQUIRE(sentinel->destroyThreadId != mainThreadId);
+    }
+  }
+
+  SECTION("4. Subprocess stdio readerLoop_")
+  {
+    const auto gate = std::make_shared<DropGate>();
+
+    mcp::transport::StdioClientOptions stdioOptions;
+    stdioOptions.executablePath = std::string(MCP_TEST_MATRIX_STDIO_SERVER_PATH);
+    stdioOptions.arguments = {"--server-revision", std::string(kModernVersion), "--enable-exit-notification"};
+
+    auto client = mcp::client::Client::create();
+    client->setProtocolMode(mcp::client::ClientProtocolMode::kStateless);
+    client->connectStdio(stdioOptions);
+    client->start();
+    const auto sentinel = attachSentinel(client);
+
+    const auto clientSlot = std::make_shared<std::shared_ptr<mcp::client::Client>>(client);
+    auto dropper = std::make_shared<DropOnDtor>(clientSlot, gate);
+    client->registerSubscriptionHandler(
+      "reader-drop-handler", [dropper = std::move(dropper)](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Notification &) -> void { static_cast<void>(dropper); });
+
+    client->sendNotification("test/exit_now", JsonValue::object());
+    client.reset();
+    REQUIRE_FALSE(sentinel->destroyed.load());
+    {
+      const std::scoped_lock lock(gate->mutex);
+      gate->mainDropped = true;
+    }
+    gate->cv.notify_all();
+
+    {
+      std::unique_lock<std::mutex> lock(gate->mutex);
+      REQUIRE(gate->cv.wait_for(lock, kGateTimeout, [&gate]() -> bool { return gate->workerDropped; }));
+      REQUIRE(gate->dropThreadId != mainThreadId);
+    }
+    mcp::client::Client::waitForDeferredDeletions();
+    REQUIRE(sentinel->destroyed.load());
+    {
+      const std::scoped_lock lock(sentinel->mutex);
+      REQUIRE(sentinel->destroyThreadId != mainThreadId);
+    }
+  }
+
+  SECTION("5. Router::timeoutPool_")
+  {
+    const auto gate = std::make_shared<DropGate>();
+
+    class TimeoutDropTransport final : public mcp::transport::Transport
+    {
+    public:
+      TimeoutDropTransport(std::weak_ptr<mcp::client::Client> client, std::shared_ptr<std::shared_ptr<mcp::client::Client>> slot, std::shared_ptr<DropGate> gate)
+        : client_(std::move(client))
+        , slot_(std::move(slot))
+        , gate_(std::move(gate))
+      {
+      }
+
+      auto attach(std::weak_ptr<mcp::Session>) -> void override {}
+      auto start() -> void override { running_.store(true); }
+      auto stop() noexcept -> void override { running_.store(false); }
+      auto isRunning() const noexcept -> bool override { return running_.load(); }
+      auto send(mcp::jsonrpc::Message message) -> void override
+      {
+        if (std::holds_alternative<mcp::jsonrpc::Request>(message))
+        {
+          const auto &request = std::get<mcp::jsonrpc::Request>(message);
+          if (request.method == "initialize")
+          {
+            if (const auto client = client_.lock())
+            {
+              JsonValue res = JsonValue::object();
+              res["protocolVersion"] = std::string(mcp::sdk::kProtocolVersion20251125);
+              res["capabilities"] = JsonValue::object();
+              res["serverInfo"] = JsonValue::object();
+              res["serverInfo"]["name"] = "timeout-drop-test";
+              res["serverInfo"]["version"] = "1.0.0";
+              static_cast<void>(client->handleResponse(mcp::jsonrpc::RequestContext {}, makeSuccess(request.id, std::move(res))));
+            }
+          }
+          return;
+        }
+        if (std::holds_alternative<mcp::jsonrpc::Notification>(message))
+        {
+          const auto &notif = std::get<mcp::jsonrpc::Notification>(message);
+          if (notif.method == mcp::util::cancellation::kCancelledNotificationMethod)
+          {
+            {
+              std::unique_lock<std::mutex> lock(gate_->mutex);
+              static_cast<void>(gate_->cv.wait_for(lock, kGateTimeout, [this]() -> bool { return gate_->mainDropped; }));
+            }
+            const std::thread::id dropperThread = std::this_thread::get_id();
+            slot_->reset();
+            {
+              const std::scoped_lock lock(gate_->mutex);
+              gate_->dropThreadId = dropperThread;
+              gate_->workerDropped = true;
+            }
+            gate_->cv.notify_all();
+          }
+        }
+      }
+
+    private:
+      std::weak_ptr<mcp::client::Client> client_;
+      std::shared_ptr<std::shared_ptr<mcp::client::Client>> slot_;
+      std::shared_ptr<DropGate> gate_;
+      std::atomic<bool> running_ {false};
+    };
+
+    auto client = mcp::client::Client::create();
+    client->setProtocolMode(mcp::client::ClientProtocolMode::kLegacy);
+    const auto clientSlot = std::make_shared<std::shared_ptr<mcp::client::Client>>(client);
+    auto transport = std::make_shared<TimeoutDropTransport>(client, clientSlot, gate);
+    client->attachTransport(transport);
+    client->start();
+    const auto sentinel = attachSentinel(client);
+
+    const auto initResponse = client->initialize().get();
+    REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(initResponse));
+
+    mcp::lifecycle::session::RequestOptions pingOptions;
+    pingOptions.timeout = std::chrono::milliseconds(40);
+    pingOptions.cancelOnTimeout = true;
+    auto pingFuture = client->sendRequest("ping", JsonValue::object(), pingOptions);
+
+    transport.reset();
+    client.reset();
+    REQUIRE_FALSE(sentinel->destroyed.load());
+    {
+      const std::scoped_lock lock(gate->mutex);
+      gate->mainDropped = true;
+    }
+    gate->cv.notify_all();
+
+    REQUIRE(pingFuture.wait_for(kGateTimeout) == std::future_status::ready);
+    {
+      std::unique_lock<std::mutex> lock(gate->mutex);
+      REQUIRE(gate->cv.wait_for(lock, kGateTimeout, [&gate]() -> bool { return gate->workerDropped; }));
+      REQUIRE(gate->dropThreadId != mainThreadId);
+    }
+    mcp::client::Client::waitForDeferredDeletions();
+    REQUIRE(sentinel->destroyed.load());
+    {
+      const std::scoped_lock lock(sentinel->mutex);
+      REQUIRE(sentinel->destroyThreadId != mainThreadId);
+    }
+  }
+
+  SECTION("6. StreamableHttpClientTransport GET listen inboundLoop_")
+  {
+    const auto gate = std::make_shared<DropGate>();
+    const auto getCount = std::make_shared<std::atomic<int>>(0);
+
+    auto client = mcp::client::Client::create();
+    client->setProtocolMode(mcp::client::ClientProtocolMode::kLegacy);
+    const auto sentinel = attachSentinel(client);
+    const auto clientSlot = std::make_shared<std::shared_ptr<mcp::client::Client>>(client);
+
+    client->registerNotificationHandler("notifications/test/http_drop",
+                                        [clientSlot, gate](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Notification &) -> void
+                                        {
+                                          const std::thread::id dropperThread = std::this_thread::get_id();
+                                          clientSlot->reset();
+                                          {
+                                            const std::scoped_lock lock(gate->mutex);
+                                            gate->dropThreadId = dropperThread;
+                                            gate->workerDropped = true;
+                                          }
+                                          gate->cv.notify_all();
+                                        });
+
+    mcp_http::StreamableHttpClientOptions httpOptions;
+    httpOptions.endpointUrl = "https://mcp.example.com/mcp";
+    httpOptions.enableGetListen = true;
+    httpOptions.defaultRetryMilliseconds = 0U;
+    httpOptions.serializeExecutorCalls = false;
+    client->connectHttp(std::move(httpOptions),
+                        [gate, getCount](const mcp_http::ServerRequest &request) -> mcp_http::ServerResponse
+                        {
+                          if (request.method == mcp_http::ServerRequestMethod::kDelete)
+                          {
+                            mcp_http::ServerResponse deleted;
+                            deleted.statusCode = 200;
+                            return deleted;
+                          }
+                          if (request.method == mcp_http::ServerRequestMethod::kGet)
+                          {
+                            if (getCount->fetch_add(1) > 0)
+                            {
+                              mcp_http::ServerResponse notFound;
+                              notFound.statusCode = 404;
+                              return notFound;
+                            }
+                            {
+                              std::unique_lock<std::mutex> lock(gate->mutex);
+                              static_cast<void>(gate->cv.wait_for(lock, kGateTimeout, [&gate]() -> bool { return gate->mainDropped; }));
+                            }
+                            JsonValue notif = JsonValue::object();
+                            notif["jsonrpc"] = "2.0";
+                            notif["method"] = "notifications/test/http_drop";
+                            notif["params"] = JsonValue::object();
+                            mcp_http::ServerResponse sse;
+                            sse.statusCode = 200;
+                            mcp_http::setHeader(sse.headers, mcp_http::kHeaderContentType, "text/event-stream");
+                            sse.body = "retry: 1\ndata: " + notif.to_string() + "\n\n";
+                            return sse;
+                          }
+                          const JsonValue body = JsonValue::parse(request.body);
+                          const std::string method = body["method"].as<std::string>();
+                          if (method == "initialize")
+                          {
+                            JsonValue env = JsonValue::object();
+                            env["jsonrpc"] = "2.0";
+                            env["id"] = body["id"];
+                            env["result"] = JsonValue::object();
+                            env["result"]["protocolVersion"] = std::string(mcp::sdk::kProtocolVersion20251125);
+                            env["result"]["capabilities"] = JsonValue::object();
+                            env["result"]["serverInfo"] = JsonValue::object();
+                            env["result"]["serverInfo"]["name"] = "http-inbound-drop";
+                            env["result"]["serverInfo"]["version"] = "1.0.0";
+                            mcp_http::ServerResponse response;
+                            response.statusCode = 200;
+                            mcp_http::setHeader(response.headers, mcp_http::kHeaderContentType, "application/json");
+                            mcp_http::setHeader(response.headers, mcp_http::kHeaderMcpSessionId, "sess-drop-1");
+                            response.body = env.to_string();
+                            return response;
+                          }
+                          mcp_http::ServerResponse accepted;
+                          accepted.statusCode = 202;
+                          return accepted;
+                        });
+    client->start();
+
+    const auto initResponse = client->initialize().get();
+    REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(initResponse));
+
+    client.reset();
+    REQUIRE_FALSE(sentinel->destroyed.load());
+    {
+      const std::scoped_lock lock(gate->mutex);
+      gate->mainDropped = true;
+    }
+    gate->cv.notify_all();
+
+    {
+      std::unique_lock<std::mutex> lock(gate->mutex);
+      REQUIRE(gate->cv.wait_for(lock, kGateTimeout, [&gate]() -> bool { return gate->workerDropped; }));
+      REQUIRE(gate->dropThreadId != mainThreadId);
+    }
+    mcp::client::Client::waitForDeferredDeletions();
+    REQUIRE(sentinel->destroyed.load());
+    {
+      const std::scoped_lock lock(sentinel->mutex);
+      REQUIRE(sentinel->destroyThreadId != mainThreadId);
+    }
+  }
+}
+
+TEST_CASE("Lifecycle: Router::abortInFlightRequest and abortAllInFlightRequests resolve pending futures cleanly", "[ext][ext_framework][F1-P-617]")
+{
+  mcp::jsonrpc::Router router;
+  router.setOutboundMessageSender([](const mcp::jsonrpc::RequestContext &, mcp::jsonrpc::Message) -> void {});
+
+  mcp::jsonrpc::Request req1;
+  req1.id = std::int64_t {101};
+  req1.method = "ping";
+  auto fut1 = router.sendRequest(mcp::jsonrpc::RequestContext {}, req1);
+
+  mcp::jsonrpc::Request req2;
+  req2.id = std::int64_t {102};
+  req2.method = "ping";
+  auto fut2 = router.sendRequest(mcp::jsonrpc::RequestContext {}, req2);
+
+  mcp::jsonrpc::Request req3;
+  req3.id = std::int64_t {103};
+  req3.method = "ping";
+  auto fut3 = router.sendRequest(mcp::jsonrpc::RequestContext {}, req3);
+
+  REQUIRE(router.abortInFlightRequest(req1.id, "single-abort"));
+  REQUIRE_FALSE(router.abortInFlightRequest(req1.id, "already-aborted"));
+  REQUIRE(fut1.wait_for(kGateTimeout) == std::future_status::ready);
+  const auto resp1 = fut1.get();
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::ErrorResponse>(resp1));
+  REQUIRE(std::get<mcp::jsonrpc::ErrorResponse>(resp1).error.message == "single-abort");
+
+  REQUIRE(router.abortAllInFlightRequests("bulk-abort") == 2U);
+  REQUIRE(router.abortAllInFlightRequests("none-left") == 0U);
+  REQUIRE(fut2.wait_for(kGateTimeout) == std::future_status::ready);
+  REQUIRE(fut3.wait_for(kGateTimeout) == std::future_status::ready);
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::ErrorResponse>(fut2.get()));
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::ErrorResponse>(fut3.get()));
+}
+
+TEST_CASE("Lifecycle: legacy-mode timeout, early send rejection, and stop() clean up per-request state without leaking or hanging", "[ext][ext_framework][F1-N-617]")
+{
+  class LegacyFaultTransport final : public mcp::transport::Transport
+  {
+  public:
+    explicit LegacyFaultTransport(std::weak_ptr<mcp::client::Client> client)
+      : client_(std::move(client))
+    {
+    }
+
+    auto attach(std::weak_ptr<mcp::Session>) -> void override {}
+    auto start() -> void override { running_.store(true); }
+    auto stop() noexcept -> void override { running_.store(false); }
+    auto isRunning() const noexcept -> bool override { return running_.load(); }
+    auto setFailNextSend(bool fail) -> void { failNextSend_.store(fail); }
+
+    auto send(mcp::jsonrpc::Message message) -> void override
+    {
+      if (!std::holds_alternative<mcp::jsonrpc::Request>(message))
+      {
+        return;
+      }
+      const auto &request = std::get<mcp::jsonrpc::Request>(message);
+      const auto client = client_.lock();
+      if (!client)
+      {
+        return;
+      }
+      if (request.method == "initialize")
+      {
+        JsonValue res = JsonValue::object();
+        res["protocolVersion"] = std::string(mcp::sdk::kProtocolVersion20251125);
+        res["capabilities"] = JsonValue::object();
+        res["serverInfo"] = JsonValue::object();
+        res["serverInfo"]["name"] = "legacy-fault-test";
+        res["serverInfo"]["version"] = "1.0.0";
+        static_cast<void>(client->handleResponse(mcp::jsonrpc::RequestContext {}, makeSuccess(request.id, std::move(res))));
+        return;
+      }
+      if (failNextSend_.exchange(false))
+      {
+        throw std::runtime_error("simulated early transport rejection");
+      }
+      if (request.method == "tools/list")
+      {
+        JsonValue res = JsonValue::object();
+        res["tools"] = JsonValue::array();
+        static_cast<void>(client->handleResponse(mcp::jsonrpc::RequestContext {}, makeSuccess(request.id, std::move(res))));
+      }
+      // Other methods (e.g. "ping") intentionally never answer to exercise timeout & stop() abort.
+    }
+
+  private:
+    std::weak_ptr<mcp::client::Client> client_;
+    std::atomic<bool> running_ {false};
+    std::atomic<bool> failNextSend_ {false};
+  };
+
+  auto client = mcp::client::Client::create();
+  client->setProtocolMode(mcp::client::ClientProtocolMode::kLegacy);
+  auto transport = std::make_shared<LegacyFaultTransport>(client);
+  client->attachTransport(transport);
+  client->start();
+
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(client->initialize().get()));
+
+  // 1. Repeated early send rejections in legacy mode must clean up per-request state.
+  for (int i = 0; i < 8; ++i)
+  {
+    transport->setFailNextSend(true);
+    const auto failed = client->sendRequest("tools/list", JsonValue::object()).get();
+    REQUIRE(std::holds_alternative<mcp::jsonrpc::ErrorResponse>(failed));
+  }
+
+  // 2. Repeated legacy timeouts must settle cleanly and not block subsequent requests.
+  for (int i = 0; i < 4; ++i)
+  {
+    mcp::lifecycle::session::RequestOptions opts;
+    opts.timeout = std::chrono::milliseconds(25);
+    opts.cancelOnTimeout = false;
+    const auto timedOut = client->sendRequest("ping", JsonValue::object(), opts).get();
+    REQUIRE(std::holds_alternative<mcp::jsonrpc::ErrorResponse>(timedOut));
+  }
+
+  // Subsequent request still succeeds cleanly.
+  const auto ok = client->sendRequest("tools/list", JsonValue::object()).get();
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(ok));
+
+  // 3. Long-timeout pending legacy requests are aborted immediately by Client::stop().
+  mcp::lifecycle::session::RequestOptions longOpts;
+  longOpts.timeout = std::chrono::seconds(60);
+  longOpts.cancelOnTimeout = false;
+  auto pending = client->sendRequest("ping", JsonValue::object(), longOpts);
+
+  const auto stopStart = std::chrono::steady_clock::now();
+  client->stop();
+  REQUIRE(pending.wait_for(kGateTimeout) == std::future_status::ready);
+  const auto elapsed = std::chrono::steady_clock::now() - stopStart;
+  REQUIRE(elapsed < std::chrono::seconds(5));
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::ErrorResponse>(pending.get()));
 }

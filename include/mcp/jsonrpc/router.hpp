@@ -148,6 +148,18 @@ public:
   /// error. Safe to call during owner shutdown before joining worker threads.
   auto stopOutboundRequests(std::string_view reason = "Router stopped before response was received.") -> void;
 
+  /// Aborts one in-flight outbound request immediately, cancelling its timeout
+  /// timer and completing its future with an internal error response.
+  auto abortInFlightRequest(const RequestId &requestId, std::string_view reason) -> bool;
+
+  /// Aborts every currently in-flight outbound request immediately, cancelling
+  /// all timeout timers and completing their futures with an internal error.
+  auto abortAllInFlightRequests(std::string_view reason) -> std::size_t;
+
+  /// True when called on this Router's outbound request-timeout timer thread.
+  /// Lock-free (reads thread-local state), safe from custom deleters.
+  [[nodiscard]] auto isCurrentThreadTimeoutWorker() const noexcept -> bool;
+
   auto emitProgress(
     const RequestContext &context, const Request &request, double progress, std::optional<double> total = std::nullopt, std::optional<std::string> message = std::nullopt) -> bool;
 
