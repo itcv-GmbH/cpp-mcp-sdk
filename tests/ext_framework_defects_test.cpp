@@ -1438,9 +1438,12 @@ TEST_CASE("Subscriptions: stop() and ~Client() return promptly with an open list
     REQUIRE(subscription->isActive());
 
     const mcp::jsonrpc::RequestId listenId = subscription->subscriptionId();
+    // A client-owned worker that is still inside the transport's send() can hold
+    // the last reference for a moment; the client is then destroyed by the
+    // reaper, shortly after reset() returns.
     client.reset();
-    REQUIRE_FALSE(subscription->isActive());
-    REQUIRE(transport->sawCancelledFor(listenId));
+    REQUIRE(eventually([&subscription]() -> bool { return !subscription->isActive(); }));
+    REQUIRE(eventually([&transport, &listenId]() -> bool { return transport->sawCancelledFor(listenId); }));
   }
 }
 
@@ -1511,7 +1514,7 @@ TEST_CASE("Subscriptions: stop() and ~Client() return promptly with an open list
     REQUIRE(subscription->isActive());
 
     client.reset();
-    REQUIRE_FALSE(subscription->isActive());
+    REQUIRE(eventually([&subscription]() -> bool { return !subscription->isActive(); }));
   }
 }
 
