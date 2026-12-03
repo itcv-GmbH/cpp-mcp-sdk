@@ -1,7 +1,13 @@
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <future>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
+#include <vector>
 
 #include <catch2/catch_test_macros.hpp>
 #include <mcp/jsonrpc/all.hpp>
@@ -293,7 +299,7 @@ TEST_CASE("TaskReceiver enforces auth-context binding", "[tasks][auth]")
   REQUIRE(std::get<mcp::jsonrpc::SuccessResponse>(listForB).result["tasks"].size() == 0);
 }
 
-TEST_CASE("TaskReceiver allows access to unbound tasks across auth contexts", "[tasks][auth]")
+TEST_CASE("TaskReceiver isolates unbound tasks from authenticated callers while allowing anonymous access", "[tasks][auth]")
 {
   auto store = std::make_shared<mcp::util::InMemoryTaskStore>();
   mcp::util::TaskReceiver receiver(store);
@@ -306,13 +312,22 @@ TEST_CASE("TaskReceiver allows access to unbound tasks across auth contexts", "[
 
   mcp::util::TaskAugmentationRequest augmentation;
   augmentation.requested = true;
-  const mcp::util::CreateTaskResult createdTask = receiver.createTask(noAuth, augmentation);
+  const mcp::util::CreateTaskResult unboundTask = receiver.createTask(noAuth, augmentation);
 
-  const mcp::jsonrpc::Response getFromAuthA = receiver.handleTasksGetRequest(authA, makeTaskRequest("tasks/get", 24, createdTask.task.taskId));
-  REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(getFromAuthA));
+  // Anonymous caller (e.g. stdio) can access its own unbound task.
+  const mcp::jsonrpc::Response getFromNoAuth = receiver.handleTasksGetRequest(noAuth, makeTaskRequest("tasks/get", 24, unboundTask.task.taskId));
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(getFromNoAuth));
 
-  const mcp::jsonrpc::Response getFromAuthB = receiver.handleTasksGetRequest(authB, makeTaskRequest("tasks/get", 25, createdTask.task.taskId));
-  REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(getFromAuthB));
+  // Authenticated principals must NOT read, wait on, list, or cancel an unbound task.
+  assertInvalidParams(receiver.handleTasksGetRequest(authA, makeTaskRequest("tasks/get", 25, unboundTask.task.taskId)));
+  assertInvalidParams(receiver.handleTasksResultRequest(authA, makeTaskRequest("tasks/result", 26, unboundTask.task.taskId)));
+  assertInvalidParams(receiver.handleTasksCancelRequest(authA, makeTaskRequest("tasks/cancel", 27, unboundTask.task.taskId)));
+  assertInvalidParams(receiver.handleTasksGetRequest(authB, makeTaskRequest("tasks/get", 28, unboundTask.task.taskId)));
+
+  // Anonymous caller must NOT reach an authenticated principal's task.
+  const mcp::util::CreateTaskResult authATask = receiver.createTask(authA, augmentation);
+  assertInvalidParams(receiver.handleTasksGetRequest(noAuth, makeTaskRequest("tasks/get", 29, authATask.task.taskId)));
+  assertInvalidParams(receiver.handleTasksCancelRequest(noAuth, makeTaskRequest("tasks/cancel", 30, authATask.task.taskId)));
 }
 
 TEST_CASE("TaskReceiver supports ttl:null and store enforces ttl upper bound", "[tasks][ttl]")
@@ -649,4 +664,134 @@ TEST_CASE("makeTasksExtensionSettings declares the tasks extension with no setti
   REQUIRE(settings.count(std::string(mcp::util::kTasksExtensionId)) == 1);
   REQUIRE(settings.at(std::string(mcp::util::kTasksExtensionId)).is_object());
   REQUIRE(settings.at(std::string(mcp::util::kTasksExtensionId)).empty());
+}
+
+TEST_CASE("TaskReceiver never delivers an older task state after a newer mutation has been notified", "[tasks][notifications][TSK-N-464]")
+{
+  // Gated store wrapper pauses updateTaskStatus AFTER the store mutation so a
+  // concurrent completion (and subsequent TTL expiry) notifies first; when the
+  // delayed status update then enters notifyStatusObserver, the older
+  // input_required state must NOT be delivered after completed.
+  struct StaleRaceStore final : public mcp::util::TaskStore
+  {
+    explicit StaleRaceStore(std::shared_ptr<mcp::util::InMemoryTaskStore> innerIn)
+      : inner(std::move(innerIn))
+    {
+    }
+
+    auto createTask(mcp::util::TaskCreateOptions options) -> mcp::util::TaskRecordResult override { return inner->createTask(std::move(options)); }
+    auto getTask(std::string_view taskId, const std::optional<std::string> &authContext) -> mcp::util::TaskRecordResult override { return inner->getTask(taskId, authContext); }
+    auto listTasks(const std::optional<std::string> &authContext) -> std::vector<mcp::util::Task> override { return inner->listTasks(authContext); }
+    auto updateTaskStatus(std::string_view taskId, mcp::util::TaskStatus status, std::optional<std::string> statusMessage, const std::optional<std::string> &authContext)
+      -> mcp::util::TaskRecordResult override
+    {
+      mcp::util::TaskRecordResult res = inner->updateTaskStatus(taskId, status, std::move(statusMessage), authContext);
+      if (pauseStatusUpdate && status == mcp::util::TaskStatus::kInputRequired)
+      {
+        statusMutated.set_value();
+        static_cast<void>(releaseStatusFuture.wait_for(std::chrono::seconds {10}));
+      }
+      return res;
+    }
+    auto setTaskResult(std::string_view taskId,
+                       mcp::util::TaskStatus terminalStatus,
+                       std::optional<std::string> statusMessage,
+                       mcp::jsonrpc::JsonValue result,
+                       const std::optional<std::string> &authContext) -> mcp::util::TaskRecordResult override
+    {
+      return inner->setTaskResult(taskId, terminalStatus, std::move(statusMessage), std::move(result), authContext);
+    }
+    auto setTaskError(std::string_view taskId,
+                      mcp::util::TaskStatus terminalStatus,
+                      std::optional<std::string> statusMessage,
+                      mcp::JsonRpcError error,
+                      const std::optional<std::string> &authContext) -> mcp::util::TaskRecordResult override
+    {
+      return inner->setTaskError(taskId, terminalStatus, std::move(statusMessage), std::move(error), authContext);
+    }
+    auto cancelTask(std::string_view taskId, std::optional<std::string> statusMessage, mcp::JsonRpcError cancellationError, const std::optional<std::string> &authContext)
+      -> mcp::util::TaskRecordResult override
+    {
+      return inner->cancelTask(taskId, std::move(statusMessage), std::move(cancellationError), authContext);
+    }
+    auto waitForTaskTerminal(std::string_view taskId, const std::optional<std::string> &authContext) -> mcp::util::TaskTerminalResult override
+    {
+      return inner->waitForTaskTerminal(taskId, authContext);
+    }
+
+    auto release() -> void
+    {
+      std::call_once(releaseOnce, [this]() -> void { releaseStatus.set_value(); });
+    }
+
+    std::shared_ptr<mcp::util::InMemoryTaskStore> inner;
+    bool pauseStatusUpdate = true;
+    std::promise<void> statusMutated;
+    std::promise<void> releaseStatus;
+    std::shared_future<void> releaseStatusFuture = releaseStatus.get_future().share();
+    std::once_flag releaseOnce;
+  };
+
+  std::mutex clockMutex;
+  auto currentTime = std::chrono::system_clock::time_point {std::chrono::seconds {1785232800}};
+  mcp::util::InMemoryTaskStoreOptions storeOptions;
+  storeOptions.clock = [&clockMutex, &currentTime]() -> std::chrono::system_clock::time_point
+  {
+    const std::scoped_lock lock(clockMutex);
+    return currentTime;
+  };
+
+  auto innerStore = std::make_shared<mcp::util::InMemoryTaskStore>(std::move(storeOptions));
+  auto store = std::make_shared<StaleRaceStore>(innerStore);
+  struct ReleaseGuard
+  {
+    std::shared_ptr<StaleRaceStore> store;
+    ~ReleaseGuard() { store->release(); }
+  } guard {store};
+
+  mcp::util::TaskReceiver receiver(store);
+
+  std::mutex observedMutex;
+  std::vector<mcp::util::TaskStatus> observedStatuses;
+  receiver.setStatusObserver(
+    [&observedMutex, &observedStatuses](const mcp::jsonrpc::RequestContext &, const mcp::util::Task &task) -> void
+    {
+      const std::scoped_lock lock(observedMutex);
+      observedStatuses.push_back(task.status);
+    });
+
+  mcp::jsonrpc::RequestContext context;
+  mcp::util::TaskCreateOptions createOptions;
+  createOptions.ttl = 500;
+  const mcp::util::CreateTaskResult created = receiver.createTask(context, std::move(createOptions));
+  const std::string taskId = created.task.taskId;
+
+  // Thread A mutates to input_required, then pauses before notifyStatusObserver.
+  std::future<mcp::util::TaskRecordResult> staleUpdateFuture =
+    std::async(std::launch::async,
+               [&receiver, context, taskId]() -> mcp::util::TaskRecordResult
+               { return receiver.updateTaskStatus(context, taskId, mcp::util::TaskStatus::kInputRequired, std::string("need input")); });
+
+  REQUIRE(store->statusMutated.get_future().wait_for(std::chrono::seconds {10}) == std::future_status::ready);
+
+  // Thread B completes the task and notifies completed within the same clock second.
+  mcp::jsonrpc::SuccessResponse doneResponse;
+  doneResponse.id = std::int64_t {1};
+  doneResponse.result = mcp::jsonrpc::JsonValue::object();
+  const mcp::util::TaskRecordResult completed = receiver.completeTaskWithResponse(context, taskId, mcp::jsonrpc::Response {doneResponse});
+  REQUIRE(completed.error == mcp::util::TaskStoreError::kNone);
+
+  // Expire the completed task so getTask in the delayed notifyStatusObserver returns kNotFound
+  // and must rely on the revision rather than falling back blindly to the stale result.
+  {
+    const std::scoped_lock lock(clockMutex);
+    currentTime += std::chrono::seconds {2};
+  }
+
+  store->release();
+  REQUIRE(staleUpdateFuture.wait_for(std::chrono::seconds {10}) == std::future_status::ready);
+  static_cast<void>(staleUpdateFuture.get());
+
+  const std::scoped_lock lock(observedMutex);
+  REQUIRE(observedStatuses == std::vector<mcp::util::TaskStatus> {mcp::util::TaskStatus::kCompleted});
 }

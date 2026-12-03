@@ -1,6 +1,8 @@
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -12,6 +14,8 @@
 #include <variant>
 #include <vector>
 
+#include <boost/asio/post.hpp>
+#include <boost/asio/thread_pool.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <mcp/http/all.hpp>
 #include <mcp/jsonrpc/all.hpp>
@@ -20,6 +24,8 @@
 #include <mcp/server.hpp>
 #include <mcp/server/all.hpp>
 #include <mcp/server/streamable_http_runner.hpp>
+#include <mcp/server/subscription.hpp>
+#include <mcp/server/subscription_registry.hpp>
 #include <mcp/transport/all.hpp>
 
 namespace
@@ -1382,4 +1388,328 @@ TEST_CASE("StreamableHttpServerRunner validates Mcp-Param headers against tool s
   REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(acceptedMessage));
 
   runner.stop();
+}
+
+namespace
+{
+
+auto readLiveMessagesUntil(mcp_http::SseStreamSource &live, std::string &bytes, const std::function<bool(const std::vector<mcp::jsonrpc::Message> &)> &predicate)
+  -> std::vector<mcp::jsonrpc::Message>
+{
+  const auto parseComplete = [&bytes]() -> std::vector<mcp::jsonrpc::Message>
+  {
+    std::vector<mcp::jsonrpc::Message> messages;
+    const std::size_t end = bytes.rfind("\n\n");
+    if (end == std::string::npos)
+    {
+      return messages;
+    }
+    for (const mcp::http::sse::Event &event : mcp::http::sse::parseEvents(bytes.substr(0, end + 2)))
+    {
+      if (!event.data.empty())
+      {
+        messages.push_back(mcp::jsonrpc::parseMessage(event.data));
+      }
+    }
+    return messages;
+  };
+
+  std::vector<mcp::jsonrpc::Message> messages = parseComplete();
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds {10};
+  while (!predicate(messages) && std::chrono::steady_clock::now() < deadline)
+  {
+    const std::optional<std::string> chunk = live.read(std::chrono::milliseconds {50});
+    if (!chunk.has_value())
+    {
+      break;
+    }
+    bytes += *chunk;
+    messages = parseComplete();
+  }
+  return messages;
+}
+
+auto extractUpdatedResourceUris(const std::vector<mcp::jsonrpc::Message> &messages) -> std::vector<std::string>
+{
+  std::vector<std::string> uris;
+  for (const auto &message : messages)
+  {
+    if (std::holds_alternative<mcp::jsonrpc::Notification>(message))
+    {
+      const auto &notif = std::get<mcp::jsonrpc::Notification>(message);
+      if (notif.method == "notifications/resources/updated" && notif.params.has_value() && notif.params->contains("uri"))
+      {
+        uris.push_back((*notif.params)["uri"].as<std::string>());
+      }
+    }
+  }
+  return uris;
+}
+
+class GatedSubscriptionSink final : public mcp::server::SubscriptionSink
+{
+public:
+  auto write(const mcp::jsonrpc::Message &message) -> bool override
+  {
+    bool pauseNow = false;
+    {
+      const std::scoped_lock lock(mutex_);
+      if (pauseOnFirstWrite_ && !firstWriteEntered_)
+      {
+        firstWriteEntered_ = true;
+        pauseNow = true;
+      }
+      messages_.push_back(message);
+    }
+    cv_.notify_all();
+
+    if (pauseNow)
+    {
+      std::unique_lock lock(mutex_);
+      cv_.wait_for(lock, std::chrono::seconds {10}, [this]() -> bool { return releaseFirstWrite_; });
+    }
+    return true;
+  }
+
+  auto enableFirstWriteGate() -> void
+  {
+    const std::scoped_lock lock(mutex_);
+    pauseOnFirstWrite_ = true;
+  }
+
+  auto waitForFirstWriteEntered() -> bool
+  {
+    std::unique_lock lock(mutex_);
+    return cv_.wait_for(lock, std::chrono::seconds {10}, [this]() -> bool { return firstWriteEntered_; });
+  }
+
+  auto releaseFirstWrite() -> void
+  {
+    {
+      const std::scoped_lock lock(mutex_);
+      releaseFirstWrite_ = true;
+    }
+    cv_.notify_all();
+  }
+
+  [[nodiscard]] auto messages() const -> std::vector<mcp::jsonrpc::Message>
+  {
+    const std::scoped_lock lock(mutex_);
+    return messages_;
+  }
+
+private:
+  mutable std::mutex mutex_;
+  std::condition_variable cv_;
+  bool pauseOnFirstWrite_ = false;
+  bool firstWriteEntered_ = false;
+  bool releaseFirstWrite_ = false;
+  std::vector<mcp::jsonrpc::Message> messages_;
+};
+
+}  // namespace
+
+TEST_CASE("StreamableHttpServerRunner delivers notifications emitted between ack queuing and activate in order", "[server][streamable_http_runner][subscriptions][F1-P-462]")
+{
+  // Block the runner's single-thread completionPool behind a gate so that any
+  // async post of activate() is deterministically stalled after the transport
+  // queues the acknowledgment.
+  auto completionPool = std::make_shared<boost::asio::thread_pool>(1);
+  struct PoolGate
+  {
+    std::promise<void> entered;
+    std::promise<void> release;
+    std::shared_future<void> releaseFuture = release.get_future().share();
+    std::once_flag releaseOnce;
+    auto open() -> void
+    {
+      std::call_once(releaseOnce, [this]() -> void { release.set_value(); });
+    }
+  };
+  const auto poolGate = std::make_shared<PoolGate>();
+  struct GateGuard
+  {
+    std::shared_ptr<PoolGate> gate;
+    ~GateGuard() { gate->open(); }
+  } gateGuard {poolGate};
+
+  boost::asio::post(*completionPool,
+                    [poolGate]() -> void
+                    {
+                      poolGate->entered.set_value();
+                      static_cast<void>(poolGate->releaseFuture.wait_for(std::chrono::seconds {10}));
+                    });
+  REQUIRE(poolGate->entered.get_future().wait_for(std::chrono::seconds {10}) == std::future_status::ready);
+
+  std::shared_ptr<mcp::server::Server> capturedServer;
+  std::mutex serverMutex;
+  auto factory = [&capturedServer, &serverMutex]() -> std::shared_ptr<mcp::server::Server>
+  {
+    mcp::lifecycle::session::ResourcesCapability resourcesCapability;
+    resourcesCapability.subscribe = true;
+    resourcesCapability.listChanged = true;
+    mcp::server::ServerConfiguration config;
+    config.capabilities = mcp::lifecycle::session::ServerCapabilities(std::nullopt, std::nullopt, std::nullopt, resourcesCapability, std::nullopt, std::nullopt, std::nullopt);
+    auto server = mcp::server::Server::create(std::move(config));
+    const std::scoped_lock lock(serverMutex);
+    capturedServer = server;
+    return server;
+  };
+
+  mcp::server::StreamableHttpServerRunnerOptions options;
+  options.transportOptions.http.endpoint.bindAddress = "127.0.0.1";
+  options.transportOptions.http.endpoint.path = "/mcp";
+  options.sharedCompletionPool = completionPool;
+
+  mcp::server::StreamableHttpServerRunner runner(std::move(factory), std::move(options));
+  runner.start();
+
+  mcp_transport::http::HttpClientOptions clientOptions;
+  clientOptions.endpointUrl = "http://127.0.0.1:" + std::to_string(runner.localPort()) + "/mcp";
+  mcp_transport::http::HttpClientRuntime client(std::move(clientOptions));
+
+  mcp::jsonrpc::JsonValue params = mcp::jsonrpc::JsonValue::object();
+  mcp::jsonrpc::JsonValue meta = mcp::jsonrpc::JsonValue::object();
+  meta[std::string(mcp::sdk::kMetaProtocolVersionKey)] = std::string(mcp::sdk::kProtocolVersion20260728);
+  meta[std::string(mcp::sdk::kMetaClientCapabilitiesKey)] = mcp::jsonrpc::JsonValue::object();
+  params["_meta"] = std::move(meta);
+  params["notifications"] = mcp::jsonrpc::JsonValue::object();
+  params["notifications"]["resourceSubscriptions"] = mcp::jsonrpc::JsonValue::array();
+  params["notifications"]["resourceSubscriptions"].push_back("file:///window-1");
+  params["notifications"]["resourceSubscriptions"].push_back("file:///window-2");
+  params["notifications"]["resourceSubscriptions"].push_back("file:///after-3");
+
+  mcp::jsonrpc::Request listen;
+  listen.id = std::int64_t {462};
+  listen.method = "subscriptions/listen";
+  listen.params = std::move(params);
+
+  mcp_http::ServerRequest listenReq = makeRequest(mcp_http::ServerRequestMethod::kPost,
+                                                  "/mcp",
+                                                  mcp::jsonrpc::serializeMessage(mcp::jsonrpc::Message {listen}),
+                                                  std::nullopt,
+                                                  std::nullopt,
+                                                  std::nullopt,
+                                                  std::string_view(mcp::sdk::kProtocolVersion20260728));
+  mcp_http::setHeader(listenReq.headers, mcp_http::kHeaderMcpMethod, "subscriptions/listen");
+  listenReq.streamResponse = true;
+
+  mcp_http::ServerResponse response = client.execute(listenReq);
+  REQUIRE(response.statusCode == 200);
+  REQUIRE(response.sse.has_value());
+  REQUIRE(response.sse->live != nullptr);
+
+  std::string streamBytes = response.body;
+  const auto ackMessages = readLiveMessagesUntil(
+    *response.sse->live,
+    streamBytes,
+    [](const std::vector<mcp::jsonrpc::Message> &messages) -> bool
+    {
+      for (const auto &msg : messages)
+      {
+        if (std::holds_alternative<mcp::jsonrpc::Notification>(msg) && std::get<mcp::jsonrpc::Notification>(msg).method == "notifications/subscriptions/acknowledged")
+        {
+          return true;
+        }
+      }
+      return false;
+    });
+  REQUIRE_FALSE(ackMessages.empty());
+
+  std::shared_ptr<mcp::server::Server> server;
+  {
+    const std::scoped_lock lock(serverMutex);
+    server = capturedServer;
+  }
+  REQUIRE(server != nullptr);
+
+  // Emit while completionPool is STILL blocked behind poolGate.
+  static_cast<void>(server->subscriptionRegistry()->notifyResourceUpdated("file:///window-1"));
+  static_cast<void>(server->subscriptionRegistry()->notifyResourceUpdated("file:///window-2"));
+
+  // Release poolGate and wait on a completionPool barrier so any queued work drains.
+  poolGate->open();
+  std::promise<void> poolDrained;
+  boost::asio::post(*completionPool, [&poolDrained]() -> void { poolDrained.set_value(); });
+  REQUIRE(poolDrained.get_future().wait_for(std::chrono::seconds {10}) == std::future_status::ready);
+
+  static_cast<void>(server->subscriptionRegistry()->notifyResourceUpdated("file:///after-3"));
+
+  const auto finalMessages = readLiveMessagesUntil(*response.sse->live,
+                                                   streamBytes,
+                                                   [](const std::vector<mcp::jsonrpc::Message> &messages) -> bool
+                                                   {
+                                                     const auto uris = extractUpdatedResourceUris(messages);
+                                                     return !uris.empty() && uris.back() == "file:///after-3";
+                                                   });
+  response.sse->live->close();
+  runner.stop();
+
+  const std::vector<std::string> expected {"file:///window-1", "file:///window-2", "file:///after-3"};
+  REQUIRE(extractUpdatedResourceUris(finalMessages) == expected);
+}
+
+TEST_CASE("SubscriptionRegistry delivers notifications buffered across pending and activating phases in order", "[server][subscriptions][F1-P-463]")
+{
+  mcp::server::SubscriptionRegistry registry;
+  auto sink = std::make_shared<GatedSubscriptionSink>();
+  sink->enableFirstWriteGate();
+  std::vector<mcp::jsonrpc::Message> ackOut;
+
+  mcp::server::SubscriptionFilter requested;
+  requested.resourceSubscriptions = {"file:///pending-1", "file:///pending-2", "file:///during-activate-3", "file:///after-activate-4"};
+  mcp::server::SubscriptionFilter supported;
+  supported.resourceSubscriptions = {"marker"};
+
+  const mcp::jsonrpc::RequestId id {std::int64_t {463}};
+  REQUIRE_FALSE(registry.open(id, requested, supported, sink, ackOut, {}).has_value());
+  REQUIRE(ackOut.size() == 1);
+
+  // Emitted while pending (before activate): buffered, nothing written to sink yet.
+  static_cast<void>(registry.notifyResourceUpdated("file:///pending-1"));
+  static_cast<void>(registry.notifyResourceUpdated("file:///pending-2"));
+  REQUIRE(sink->messages().empty());
+
+  // Activate on another thread; sink pauses on pending-1 while entry is activating.
+  std::future<bool> activateFuture = std::async(std::launch::async, [&registry, id]() -> bool { return registry.activate(id); });
+  struct SinkReleaseGuard
+  {
+    std::shared_ptr<GatedSubscriptionSink> sink;
+    ~SinkReleaseGuard() { sink->releaseFirstWrite(); }
+  } releaseGuard {sink};
+
+  REQUIRE(sink->waitForFirstWriteEntered());
+
+  // Emitted while activating: must NOT overtake pending-2.
+  static_cast<void>(registry.notifyResourceUpdated("file:///during-activate-3"));
+
+  sink->releaseFirstWrite();
+  REQUIRE(activateFuture.wait_for(std::chrono::seconds {10}) == std::future_status::ready);
+  REQUIRE(activateFuture.get());
+
+  // Emitted after activate: delivered after all buffered messages.
+  static_cast<void>(registry.notifyResourceUpdated("file:///after-activate-4"));
+
+  const std::vector<std::string> expected {"file:///pending-1", "file:///pending-2", "file:///during-activate-3", "file:///after-activate-4"};
+  REQUIRE(extractUpdatedResourceUris(sink->messages()) == expected);
+}
+
+TEST_CASE("SubscriptionRegistry discards buffered notifications when cancelled before activate", "[server][subscriptions][F1-N-463]")
+{
+  mcp::server::SubscriptionRegistry registry;
+  auto sink = std::make_shared<GatedSubscriptionSink>();
+  std::vector<mcp::jsonrpc::Message> ackOut;
+
+  mcp::server::SubscriptionFilter requested;
+  requested.resourceSubscriptions = {"file:///never-delivered"};
+  mcp::server::SubscriptionFilter supported;
+  supported.resourceSubscriptions = {"marker"};
+
+  const mcp::jsonrpc::RequestId id {std::int64_t {464}};
+  REQUIRE_FALSE(registry.open(id, requested, supported, sink, ackOut, {}).has_value());
+
+  static_cast<void>(registry.notifyResourceUpdated("file:///never-delivered"));
+  REQUIRE(registry.cancel(id));
+  REQUIRE_FALSE(registry.activate(id));
+  REQUIRE(sink->messages().empty());
 }

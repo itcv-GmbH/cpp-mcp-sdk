@@ -1,8 +1,8 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <functional>
-#include <future>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -54,6 +54,11 @@ public:
 
   explicit Server(std::shared_ptr<Session> session);
   Server(std::shared_ptr<Session> session, ServerConfiguration configuration);
+  ~Server() noexcept;
+  Server(const Server &) = delete;
+  auto operator=(const Server &) -> Server & = delete;
+  Server(Server &&) = delete;
+  auto operator=(Server &&) -> Server & = delete;
 
   auto configuration() const noexcept -> const ServerConfiguration &;
 
@@ -245,6 +250,15 @@ private:
   /// cancels only subscriptions the notifying caller opened.
   auto handleSubscriptionCancelled(const jsonrpc::RequestContext &context, const jsonrpc::Notification &notification) -> void;
 
+  enum class TaskStopAction : std::uint8_t
+  {
+    kJoinOnly,
+    kCancelThenJoin,
+  };
+  struct TaskWorkerState;
+  auto cancelTaskWorkerTargets(const std::vector<std::pair<jsonrpc::RequestContext, std::string>> &targets) -> void;
+  auto joinTaskWorkersOnStop() -> void;
+
   std::shared_ptr<Session> session_;
   ServerConfiguration configuration_;
   jsonrpc::Router router_;
@@ -275,6 +289,9 @@ private:
 
   /// Start-time checks by name (setStartValidator); guarded by utilityMutex_.
   std::map<std::string, StartValidator, std::less<>> startValidators_;
+
+  /// Managed task worker threads (joined on stop() / ~Server()).
+  std::shared_ptr<TaskWorkerState> taskWorkers_;
 };
 
 }  // namespace mcp::server

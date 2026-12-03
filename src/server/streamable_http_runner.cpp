@@ -190,13 +190,13 @@ struct StreamableHttpServerRunner::Impl
   std::shared_ptr<Server> singleServer;
 
   // Subscriptions: listen streams whose transport stream has not been created
-  // yet (streamId -> owning stateless server + listen request id). The
+  // yet (streamId -> owning subscription registry + listen request id). The
   // transport invokes the stream-opened handler once the stream exists and
-  // the acknowledgment is queued; the registry entry is activated there so a
-  // concurrent fan-out can never observe a live-but-uncreated stream.
+  // the acknowledgment is queued; idle entries activate immediately under the
+  // transport lock (no sink I/O), and entries with pre-buffered notifications
+  // drain asynchronously on completionPool.
   mutable std::mutex pendingActivationMutex;
-  std::unordered_map<std::string, std::pair<std::weak_ptr<Server>, jsonrpc::RequestId>> pendingActivations;
-
+  std::unordered_map<std::string, std::pair<std::weak_ptr<SubscriptionRegistry>, jsonrpc::RequestId>> pendingActivations;
   // Single shared server instance for stateless ("modern", 2026-07-28+)
   // requests. Modern requests are dispatched per request by their carried
   // revision and never create sessions; one instance serves all modern
@@ -601,9 +601,8 @@ struct StreamableHttpServerRunner::Impl
     // be treated as a client disconnect.
     {
       const std::scoped_lock lock(pendingActivationMutex);
-      pendingActivations.emplace(streamId, std::make_pair(std::weak_ptr<Server>(statelessServerInstance), request.id));
+      pendingActivations.emplace(streamId, std::make_pair(std::weak_ptr<SubscriptionRegistry>(statelessServerInstance->subscriptionRegistry()), request.id));
     }
-
     result.useSse = true;
     result.terminateSseAfterResponse = false;
     result.streamId = streamId;
@@ -613,11 +612,13 @@ struct StreamableHttpServerRunner::Impl
 
   /// Subscriptions: transport seam invoked (under the transport lock) once a
   /// modern request-scoped stream exists and its acknowledgment is queued.
-  /// Activation is posted so the transport lock is never nested with the
-  /// subscription registry lock.
+  /// Idle entries activate synchronously without touching the transport; any
+  /// entry that already buffered pre-activation notifications transitions to
+  /// activating here and posts its drain to `completionPool` so sink writes
+  /// never re-enter the transport lock.
   auto onStreamOpened(const std::string &streamId) -> void
   {
-    std::weak_ptr<Server> weakServer;
+    std::weak_ptr<SubscriptionRegistry> weakRegistry;
     jsonrpc::RequestId requestId;
     {
       const std::scoped_lock lock(pendingActivationMutex);
@@ -626,22 +627,29 @@ struct StreamableHttpServerRunner::Impl
       {
         return;
       }
-      weakServer = it->second.first;
+      weakRegistry = it->second.first;
       requestId = it->second.second;
       pendingActivations.erase(it);
     }
 
-    boost::asio::post(*completionPool,
-                      [weakServer = std::move(weakServer), requestId = std::move(requestId), streamId]() -> void
-                      {
-                        const std::shared_ptr<Server> server = weakServer.lock();
-                        if (server && server->subscriptionRegistry())
-                        {
-                          static_cast<void>(server->subscriptionRegistry()->activate(requestId, std::string_view(streamId)));
-                        }
-                      });
-  }
+    const std::shared_ptr<SubscriptionRegistry> registry = weakRegistry.lock();
+    if (!registry)
+    {
+      return;
+    }
 
+    if (!registry->activateIfIdle(requestId, std::string_view(streamId)))
+    {
+      boost::asio::post(*completionPool,
+                        [weakRegistry = std::move(weakRegistry), requestId = std::move(requestId), streamId]() -> void
+                        {
+                          if (const std::shared_ptr<SubscriptionRegistry> targetRegistry = weakRegistry.lock())
+                          {
+                            static_cast<void>(targetRegistry->activate(requestId, std::string_view(streamId)));
+                          }
+                        });
+    }
+  }
   /// Subscriptions: transport seam invoked (outside the transport lock) when
   /// a listen stream's reader went away, which on Streamable HTTP cancels
   /// the request (the client disconnected or closed the stream, or the

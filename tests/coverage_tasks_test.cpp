@@ -1314,22 +1314,24 @@ TEST_CASE("listTasks filters and orders by auth context", "[coverage][tasks][acc
   const std::string unbound = createWorkingTask(store, std::nullopt);
   const std::string secondA = createWorkingTask(store, "a");
 
-  // Unbound tasks are visible to every auth context.
+  // Unbound tasks are visible only to anonymous callers, never to authenticated principals.
   const std::vector<Task> forA = store.listTasks("a");
-  REQUIRE(forA.size() == 3);
+  REQUIRE(forA.size() == 2);
   REQUIRE(forA[0].taskId == firstA);
-  REQUIRE(forA[1].taskId == unbound);
-  REQUIRE(forA[2].taskId == secondA);
+  REQUIRE(forA[1].taskId == secondA);
 
   const std::vector<Task> forB = store.listTasks("b");
-  REQUIRE(forB.size() == 1);
-  REQUIRE(forB[0].taskId == unbound);
+  REQUIRE(forB.empty());
+
+  const std::vector<Task> forAnonymous = store.listTasks(std::nullopt);
+  REQUIRE(forAnonymous.size() == 1);
+  REQUIRE(forAnonymous[0].taskId == unbound);
 
   // Terminal tasks still appear in the listing until they expire.
   JsonValue payload = JsonValue::object();
   payload["ok"] = true;
   static_cast<void>(store.setTaskResult(firstA, TaskStatus::kCompleted, std::nullopt, std::move(payload), "a"));
-  REQUIRE(store.listTasks("a").size() == 3);
+  REQUIRE(store.listTasks("a").size() == 2);
 }
 
 TEST_CASE("createTask applies ttl and pollInterval to the stored record", "[coverage][tasks][store]")

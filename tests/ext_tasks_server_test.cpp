@@ -1593,3 +1593,304 @@ TEST_CASE("TSK-15: an outstanding key answered with something that is not an Inp
   REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(tsk_test::taskRequest(*server, 3, "tasks/cancel", taskId)));
   REQUIRE(store->awaitTerminal(taskId).task.status == TaskStatus::kCancelled);
 }
+
+TEST_CASE("Server::stop cancels and joins blocking modern task workers before returning", "[ext][ext_tasks][teardown][TSK-P-461]")
+{
+  struct WorkerStates
+  {
+    std::promise<void> cancelWaiterEntered;
+    std::promise<void> inputWaiterEntered;
+    std::atomic<bool> cancelWaiterObservedCancel {false};
+    std::atomic<bool> cancelWaiterExited {false};
+    std::atomic<bool> inputWaiterReturnedNullopt {false};
+    std::atomic<bool> inputWaiterExited {false};
+  };
+  const auto states = std::make_shared<WorkerStates>();
+
+  const auto store = std::make_shared<ObservedTaskStore>();
+  const auto server = tsk_test::makeServer(store);
+
+  tsk_test::registerTool(*server,
+                         "long-wait",
+                         [states](const ToolCallContext &) -> CallToolResult
+                         {
+                           return CallToolResult::runAsTask(
+                             [states](ToolTaskContext &task) -> CallToolResult
+                             {
+                               states->cancelWaiterEntered.set_value();
+                               const bool cancelled = task.waitForCancellation(std::chrono::seconds {10});
+                               states->cancelWaiterObservedCancel.store(cancelled && task.isCancelled());
+                               states->cancelWaiterExited.store(true);
+                               return CallToolResult::text(cancelled ? "cancelled" : "timeout");
+                             });
+                         });
+  tsk_test::registerTool(*server,
+                         "input-wait",
+                         [states](const ToolCallContext &) -> CallToolResult
+                         {
+                           return CallToolResult::runAsTask(
+                             [states](ToolTaskContext &task) -> CallToolResult
+                             {
+                               states->inputWaiterEntered.set_value();
+                               mcp::mrtr::InputRequests requests;
+                               requests.emplace("name", tsk_test::nameElicitation());
+                               const auto answers = task.requestInput(std::move(requests));
+                               states->inputWaiterReturnedNullopt.store(!answers.has_value());
+                               states->inputWaiterExited.store(true);
+                               return CallToolResult::text(answers.has_value() ? "answered" : "cancelled");
+                             });
+                         });
+
+  const std::string cancelTaskId = taskIdOf(tsk_test::callTool(*server, 1, "long-wait"));
+  const std::string inputTaskId = taskIdOf(tsk_test::callTool(*server, 2, "input-wait", JsonValue::object(), true, std::nullopt, tsk_test::elicitationCapabilities()));
+
+  struct CleanupGuard
+  {
+    std::shared_ptr<mcp::server::Server> server;
+    std::string cancelTaskId;
+    std::string inputTaskId;
+    ~CleanupGuard()
+    {
+      static_cast<void>(tsk_test::taskRequest(*server, 9901, "tasks/cancel", cancelTaskId));
+      static_cast<void>(tsk_test::taskRequest(*server, 9902, "tasks/cancel", inputTaskId));
+    }
+  } cleanup {server, cancelTaskId, inputTaskId};
+
+  REQUIRE(states->cancelWaiterEntered.get_future().wait_for(tsk_test::kBoundedWait) == std::future_status::ready);
+  REQUIRE(states->inputWaiterEntered.get_future().wait_for(tsk_test::kBoundedWait) == std::future_status::ready);
+  REQUIRE(store->waitForStatus(inputTaskId, TaskStatus::kInputRequired));
+
+  // stop() must cancel both tasks and join both workers before returning.
+  server->stop();
+
+  REQUIRE(states->cancelWaiterExited.load());
+  REQUIRE(states->cancelWaiterObservedCancel.load());
+  REQUIRE(states->inputWaiterExited.load());
+  REQUIRE(states->inputWaiterReturnedNullopt.load());
+}
+
+TEST_CASE("TSK-20: sub-second metadata and input updates within the same lastUpdatedAt second are all delivered", "[ext][ext_tasks][TSK-P-464]")
+{
+  // Fixed clock guarantees every mutation occurs within the exact same
+  // 1-second ISO-8601 lastUpdatedAt timestamp.
+  const auto fixedNow = std::chrono::system_clock::time_point {std::chrono::seconds {1785232800}};
+  mcp::util::InMemoryTaskStoreOptions storeOptions;
+  storeOptions.clock = [fixedNow]() -> std::chrono::system_clock::time_point { return fixedNow; };
+
+  SECTION("InMemoryTaskStore delivers sub-second statusMessage, ttl, pollInterval, repeated value, and inputRequests updates")
+  {
+    auto store = std::make_shared<mcp::util::InMemoryTaskStore>(storeOptions);
+    mcp::util::TaskReceiver receiver(store);
+
+    std::vector<mcp::util::Task> observed;
+    receiver.setStatusObserver([&observed](const mcp::jsonrpc::RequestContext &, const mcp::util::Task &task) -> void { observed.push_back(task); });
+
+    mcp::jsonrpc::RequestContext context;
+    const mcp::util::CreateTaskResult created = receiver.createTask(context, mcp::util::TaskCreateOptions {});
+    const std::string taskId = created.task.taskId;
+
+    mcp::util::TaskMetadataUpdate msg1;
+    msg1.statusMessage = std::optional<std::string> {"step 1"};
+    REQUIRE(receiver.updateTaskMetadata(context, taskId, msg1).error == mcp::util::TaskStoreError::kNone);
+
+    mcp::util::TaskMetadataUpdate ttlUpdate;
+    ttlUpdate.ttl = std::optional<std::int64_t> {30000};
+    REQUIRE(receiver.updateTaskMetadata(context, taskId, ttlUpdate).error == mcp::util::TaskStoreError::kNone);
+
+    mcp::util::TaskMetadataUpdate pollUpdate;
+    pollUpdate.pollInterval = std::optional<std::int64_t> {250};
+    REQUIRE(receiver.updateTaskMetadata(context, taskId, pollUpdate).error == mcp::util::TaskStoreError::kNone);
+
+    mcp::util::TaskMetadataUpdate msg2;
+    msg2.statusMessage = std::optional<std::string> {"step 2"};
+    REQUIRE(receiver.updateTaskMetadata(context, taskId, msg2).error == mcp::util::TaskStoreError::kNone);
+
+    JsonValue requests = JsonValue::object();
+    requests["name"] = tsk_test::nameElicitation();
+    REQUIRE(receiver.requestTaskInput(context, taskId, std::move(requests), std::nullopt, std::string("waiting")).error == mcp::util::TaskStoreError::kNone);
+
+    REQUIRE(observed.size() == 5);
+    REQUIRE(observed[0].statusMessage == std::optional<std::string> {"step 1"});
+    REQUIRE(observed[1].ttl == std::optional<std::int64_t> {30000});
+    REQUIRE(observed[2].pollInterval == std::optional<std::int64_t> {250});
+    REQUIRE(observed[3].statusMessage == std::optional<std::string> {"step 2"});
+    REQUIRE(observed[4].status == TaskStatus::kInputRequired);
+    REQUIRE(observed[4].inputRequests.has_value());
+    REQUIRE(observed[4].inputRequests->contains("name"));
+    // All five happened in the exact same lastUpdatedAt second.
+    for (std::size_t index = 1; index < observed.size(); ++index)
+    {
+      REQUIRE(observed[index].lastUpdatedAt == observed[0].lastUpdatedAt);
+    }
+  }
+
+  SECTION("Custom TaskStore leaving revision at default zero still delivers sub-second ttl and pollInterval updates")
+  {
+    class ZeroRevisionStore final : public mcp::util::TaskStore
+    {
+    public:
+      explicit ZeroRevisionStore(mcp::util::InMemoryTaskStoreOptions opts)
+        : inner_(std::move(opts))
+      {
+      }
+
+      auto createTask(mcp::util::TaskCreateOptions options) -> mcp::util::TaskRecordResult override { return strip(inner_.createTask(std::move(options))); }
+      auto getTask(std::string_view taskId, const std::optional<std::string> &authContext) -> mcp::util::TaskRecordResult override
+      {
+        return strip(inner_.getTask(taskId, authContext));
+      }
+      auto listTasks(const std::optional<std::string> &authContext) -> std::vector<mcp::util::Task> override { return inner_.listTasks(authContext); }
+      auto updateTaskStatus(std::string_view taskId, TaskStatus status, std::optional<std::string> statusMessage, const std::optional<std::string> &authContext)
+        -> mcp::util::TaskRecordResult override
+      {
+        return strip(inner_.updateTaskStatus(taskId, status, std::move(statusMessage), authContext));
+      }
+      auto setTaskResult(std::string_view taskId,
+                         TaskStatus terminalStatus,
+                         std::optional<std::string> statusMessage,
+                         JsonValue result,
+                         const std::optional<std::string> &authContext) -> mcp::util::TaskRecordResult override
+      {
+        return strip(inner_.setTaskResult(taskId, terminalStatus, std::move(statusMessage), std::move(result), authContext));
+      }
+      auto setTaskError(std::string_view taskId,
+                        TaskStatus terminalStatus,
+                        std::optional<std::string> statusMessage,
+                        mcp::JsonRpcError error,
+                        const std::optional<std::string> &authContext) -> mcp::util::TaskRecordResult override
+      {
+        return strip(inner_.setTaskError(taskId, terminalStatus, std::move(statusMessage), std::move(error), authContext));
+      }
+      auto cancelTask(std::string_view taskId, std::optional<std::string> statusMessage, mcp::JsonRpcError cancellationError, const std::optional<std::string> &authContext)
+        -> mcp::util::TaskRecordResult override
+      {
+        return strip(inner_.cancelTask(taskId, std::move(statusMessage), std::move(cancellationError), authContext));
+      }
+      auto waitForTaskTerminal(std::string_view taskId, const std::optional<std::string> &authContext) -> mcp::util::TaskTerminalResult override
+      {
+        return inner_.waitForTaskTerminal(taskId, authContext);
+      }
+      auto updateTaskMetadata(std::string_view taskId, const mcp::util::TaskMetadataUpdate &update, const std::optional<std::string> &authContext)
+        -> mcp::util::TaskRecordResult override
+      {
+        return strip(inner_.updateTaskMetadata(taskId, update, authContext));
+      }
+
+    private:
+      static auto strip(mcp::util::TaskRecordResult res) -> mcp::util::TaskRecordResult
+      {
+        mcp::util::TaskRecordResult plain;
+        plain.error = res.error;
+        plain.errorMessage = std::move(res.errorMessage);
+        plain.task = std::move(res.task);
+        return plain;
+      }
+
+      mcp::util::InMemoryTaskStore inner_;
+    };
+
+    auto store = std::make_shared<ZeroRevisionStore>(storeOptions);
+    mcp::util::TaskReceiver receiver(store);
+
+    std::vector<mcp::util::Task> observed;
+    receiver.setStatusObserver([&observed](const mcp::jsonrpc::RequestContext &, const mcp::util::Task &task) -> void { observed.push_back(task); });
+
+    mcp::jsonrpc::RequestContext context;
+    const std::string taskId = receiver.createTask(context, mcp::util::TaskCreateOptions {}).task.taskId;
+
+    mcp::util::TaskMetadataUpdate ttlUpdate;
+    ttlUpdate.ttl = std::optional<std::int64_t> {45000};
+    REQUIRE(receiver.updateTaskMetadata(context, taskId, ttlUpdate).error == mcp::util::TaskStoreError::kNone);
+
+    mcp::util::TaskMetadataUpdate pollUpdate;
+    pollUpdate.pollInterval = std::optional<std::int64_t> {750};
+    REQUIRE(receiver.updateTaskMetadata(context, taskId, pollUpdate).error == mcp::util::TaskStoreError::kNone);
+
+    REQUIRE(observed.size() == 2);
+    REQUIRE(observed[0].ttl == std::optional<std::int64_t> {45000});
+    REQUIRE(observed[1].pollInterval == std::optional<std::int64_t> {750});
+  }
+}
+
+TEST_CASE("TSK-23: authenticated principals cannot reach anonymous tasks and anonymous callers cannot reach authenticated tasks", "[ext][ext_tasks][TSK-N-465]")
+{
+  const auto store = std::make_shared<ObservedTaskStore>();
+  const auto server = tsk_test::makeServer(store);
+  tsk_test::registerTool(*server, "greet", greetTool());
+
+  // 1. Task created without an auth context (anonymous).
+  const std::string anonTaskId = taskIdOf(tsk_test::callTool(*server, 1, "greet", JsonValue::object(), true, std::nullopt, tsk_test::elicitationCapabilities()));
+  REQUIRE(store->waitForStatus(anonTaskId, TaskStatus::kInputRequired));
+
+  // Authenticated principal "alice" must NOT read, list, update, subscribe to, or cancel it.
+  JsonValue answer = JsonValue::object();
+  answer["name"] = tsk_test::acceptedName("Alice");
+  REQUIRE(tsk_test::errorOf(tsk_test::taskRequest(*server, 2, "tasks/get", anonTaskId, std::string("alice"))).code == kInvalidParams);
+  REQUIRE(tsk_test::errorOf(updateTask(*server, anonTaskId, answer, std::string("alice"))).code == kInvalidParams);
+  REQUIRE(tsk_test::errorOf(tsk_test::taskRequest(*server, 3, "tasks/cancel", anonTaskId, std::string("alice"))).code == kInvalidParams);
+  REQUIRE(store->listTasks(std::string("alice")).empty());
+
+  const auto aliceSink = std::make_shared<RecordingSink>();
+  const auto aliceSub = openTaskSubscription(*server, 4, {anonTaskId}, std::string("alice"), aliceSink);
+  REQUIRE_FALSE(aliceSub.first.has_value());
+  REQUIRE(acknowledgedTaskIds(aliceSub.second).empty());
+
+  // 2. Task created by authenticated principal "alice".
+  const std::string aliceTaskId = taskIdOf(tsk_test::callTool(*server, 5, "greet", JsonValue::object(), true, std::string("alice"), tsk_test::elicitationCapabilities()));
+  REQUIRE(store->waitForStatus(aliceTaskId, TaskStatus::kInputRequired));
+
+  // Anonymous caller (no auth context) must NOT read, list, update, subscribe to, or cancel it.
+  REQUIRE(tsk_test::errorOf(tsk_test::taskRequest(*server, 6, "tasks/get", aliceTaskId, std::nullopt)).code == kInvalidParams);
+  REQUIRE(tsk_test::errorOf(updateTask(*server, aliceTaskId, answer, std::nullopt)).code == kInvalidParams);
+  REQUIRE(tsk_test::errorOf(tsk_test::taskRequest(*server, 7, "tasks/cancel", aliceTaskId, std::nullopt)).code == kInvalidParams);
+  const auto anonListed = store->listTasks(std::nullopt);
+  REQUIRE(anonListed.size() == 1);
+  REQUIRE(anonListed.front().taskId == anonTaskId);
+
+  const auto anonSink = std::make_shared<RecordingSink>();
+  const auto anonSub = openTaskSubscription(*server, 8, {aliceTaskId}, std::nullopt, anonSink);
+  REQUIRE_FALSE(anonSub.first.has_value());
+  REQUIRE(acknowledgedTaskIds(anonSub.second).empty());
+
+  // Both tasks remained completely untouched; owners can still cancel them.
+  REQUIRE(getTask(*server, anonTaskId, std::nullopt)["status"].as<std::string>() == "input_required");
+  REQUIRE(getTask(*server, aliceTaskId, std::string("alice"))["status"].as<std::string>() == "input_required");
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(tsk_test::taskRequest(*server, 9, "tasks/cancel", anonTaskId, std::nullopt)));
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(tsk_test::taskRequest(*server, 10, "tasks/cancel", aliceTaskId, std::string("alice"))));
+  REQUIRE(store->awaitTerminal(anonTaskId, std::nullopt).task.status == TaskStatus::kCancelled);
+  REQUIRE(store->awaitTerminal(aliceTaskId, std::string("alice")).task.status == TaskStatus::kCancelled);
+  REQUIRE(aliceSink->taskStatuses().empty());
+  REQUIRE(anonSink->taskStatuses().empty());
+}
+
+TEST_CASE("TSK-23: anonymous callers can read, update, subscribe to, and cancel their own anonymous tasks", "[ext][ext_tasks][TSK-P-465]")
+{
+  const auto store = std::make_shared<ObservedTaskStore>();
+  const auto server = tsk_test::makeServer(store);
+  tsk_test::registerTool(*server, "greet", greetTool());
+
+  // Anonymous create, get, list, subscribe, and update (stdio parity: no authContext on either side).
+  const std::string taskId = taskIdOf(tsk_test::callTool(*server, 1, "greet", JsonValue::object(), true, std::nullopt, tsk_test::elicitationCapabilities()));
+  REQUIRE(store->waitForStatus(taskId, TaskStatus::kInputRequired));
+  REQUIRE(getTask(*server, taskId, std::nullopt)["status"].as<std::string>() == "input_required");
+  const auto listed = store->listTasks(std::nullopt);
+  REQUIRE(listed.size() == 1);
+  REQUIRE(listed.front().taskId == taskId);
+
+  const auto sink = std::make_shared<RecordingSink>();
+  const auto sub = openTaskSubscription(*server, 2, {taskId}, std::nullopt, sink);
+  REQUIRE_FALSE(sub.first.has_value());
+  REQUIRE(acknowledgedTaskIds(sub.second) == std::vector<std::string> {taskId});
+
+  JsonValue answer = JsonValue::object();
+  answer["name"] = tsk_test::acceptedName("StdioUser");
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(updateTask(*server, taskId, answer, std::nullopt)));
+  REQUIRE(store->awaitTerminal(taskId, std::nullopt).task.status == TaskStatus::kCompleted);
+  REQUIRE(sink->waitForTaskStatus("completed"));
+
+  // Anonymous cancel also works on an anonymous task.
+  const std::string cancelId = taskIdOf(tsk_test::callTool(*server, 3, "greet", JsonValue::object(), true, std::nullopt, tsk_test::elicitationCapabilities()));
+  REQUIRE(store->waitForStatus(cancelId, TaskStatus::kInputRequired));
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(tsk_test::taskRequest(*server, 4, "tasks/cancel", cancelId, std::nullopt)));
+  REQUIRE(store->awaitTerminal(cancelId, std::nullopt).task.status == TaskStatus::kCancelled);
+}

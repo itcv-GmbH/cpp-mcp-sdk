@@ -1,7 +1,9 @@
 #pragma once
 
+#include <condition_variable>
 #include <cstddef>
-#include <functional>
+#include <cstdint>
+#include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -33,10 +35,10 @@ namespace mcp::server
  *
  *   1. `open` validates the filter against the server's supported set,
  *      stores the entry (pending), and returns the acknowledgment message
- *      that must be delivered first.
- *   2. `activate` marks the entry deliverable; until then fan-out skips it.
- *
- * Fan-out (`notify*`) delivers only the notification types each subscription
+ *      that must be delivered first. Notifications emitted before `activate`
+ *      are buffered in FIFO order without touching the sink.
+ *   2. `activate` drains buffered notifications in order (without overtaking
+ *      by concurrent notifications) and marks the entry deliverable.
  * explicitly opted in to, always carrying
  * `io.modelcontextprotocol/subscriptionId` in `params._meta`.
  *
@@ -94,12 +96,20 @@ public:
   // Without @p stream every subscription with that request id matches, which
   // is exact only where one peer owns the registry (stdio, in-process).
 
-  /// Make a pending subscription deliverable. Idempotent.
+  /// Make a pending subscription deliverable, draining any buffered
+  /// notifications in FIFO order before enabling direct delivery. Idempotent.
   auto activate(const jsonrpc::RequestId &requestId, std::optional<std::string_view> stream = std::nullopt) -> bool;
 
-  /// True when a matching subscription is registered and activated.
-  auto isActive(const jsonrpc::RequestId &requestId, std::optional<std::string_view> stream = std::nullopt) const -> bool;
+  /// Transitions matching pending subscriptions to active without performing
+  /// sink I/O (safe to call under a transport lock) when no notifications are
+  /// buffered. Returns true when every matching subscription is immediately
+  /// active; returns false when at least one matching subscription has
+  /// buffered notifications that must be drained via `activate(...)` outside
+  /// the transport lock.
+  auto activateIfIdle(const jsonrpc::RequestId &requestId, std::optional<std::string_view> stream = std::nullopt) -> bool;
 
+  /// True when a matching subscription is registered and activated (or draining).
+  auto isActive(const jsonrpc::RequestId &requestId, std::optional<std::string_view> stream = std::nullopt) const -> bool;
   /// Number of registered (pending + activated) subscriptions.
   auto activeCount() const -> std::size_t;
 
@@ -144,33 +154,42 @@ public:
 private:
   using Key = std::pair<std::string, jsonrpc::RequestId>;
 
+  enum class EntryState : std::uint8_t
+  {
+    kPending,
+    kActivating,
+    kActive,
+  };
+
   struct Entry
   {
     SubscriptionFilter honored;
     std::shared_ptr<SubscriptionSink> sink;
     Completion completion;
     SubscriptionScope scope;
-    bool active = false;
+    EntryState state = EntryState::kPending;
+    bool draining = false;
     bool closed = false;
+    std::deque<jsonrpc::Message> pendingMessages;
   };
 
-  /// Snapshot of one subscription for delivery outside the registry lock.
-  struct DeliveryJob
+  /// Snapshot of one subscription notification for delivery outside the lock.
+  struct DirectDelivery
   {
     Key key;
-    SubscriptionFilter honored;
     std::shared_ptr<SubscriptionSink> sink;
+    jsonrpc::Message message;
   };
 
   static auto requestIdToJson(const jsonrpc::RequestId &requestId) -> jsonrpc::JsonValue;
   static auto matches(const Key &key, const jsonrpc::RequestId &requestId, std::optional<std::string_view> stream) -> bool;
-  auto collectDeliveries(const std::function<bool(const Entry &)> &predicate) -> std::vector<DeliveryJob>;
-  auto writeNotification(const DeliveryJob &job, std::string_view method, const jsonrpc::JsonValue &params) -> void;
-  auto writeListChangedNotification(const DeliveryJob &job, std::string_view method) -> void;
+  static auto buildNotificationMessage(const jsonrpc::RequestId &requestId, std::string_view method, const jsonrpc::JsonValue &params) -> jsonrpc::Message;
+  auto drainPendingKey(const Key &key) -> void;
+  auto dispatchNotification(const std::function<bool(const Entry &)> &predicate, std::string_view method, const jsonrpc::JsonValue &params) -> std::size_t;
   /// Removes and completes the entries selected under the lock (no messages).
   auto cancelMatching(const std::function<bool(const Key &, const Entry &)> &predicate) -> std::size_t;
-
   mutable std::mutex mutex_;
+  std::condition_variable drainCv_;
   std::map<Key, Entry> subscriptions_;
 };
 

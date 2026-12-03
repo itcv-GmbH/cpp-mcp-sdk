@@ -1,10 +1,14 @@
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <future>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -846,10 +850,12 @@ TEST_CASE("Server teardown is safe with in-flight task-augmented tools worker", 
 
   REQUIRE(handlerEnteredFuture.wait_for(std::chrono::seconds(1)) == std::future_status::ready);
 
-  server.reset();
+  std::future<void> destroyFuture = std::async(std::launch::async, [server = std::move(server)]() mutable -> void { server.reset(); });
 
   releaseHandlerPromise.set_value();
   REQUIRE(handlerFinishedFuture.wait_for(std::chrono::seconds(1)) == std::future_status::ready);
+  REQUIRE(destroyFuture.wait_for(std::chrono::seconds(1)) == std::future_status::ready);
+  destroyFuture.get();
 
   const mcp::util::TaskTerminalResult terminalResult = taskStore->waitForTaskTerminal(taskId, std::nullopt);
   REQUIRE(terminalResult.error == mcp::util::TaskStoreError::kNone);
@@ -2196,5 +2202,172 @@ TEST_CASE("Server tools/list ordering override applies in both modes", "[server]
     REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(response));
     const auto &result = std::get<mcp::jsonrpc::SuccessResponse>(response).result;
     REQUIRE(toolNamesFromResult(result) == std::vector<std::string> {"alpha", "zeta"});
+  }
+}
+
+TEST_CASE("Server::stop guarantees no task worker touches callbacks after stop returns and handles self-stop without deadlock", "[server][tasks][teardown][TSK-N-461]")
+{
+  SECTION("No worker runs or reports errors after stop returns, and a stopped server spawns no new worker")
+  {
+    struct SharedState
+    {
+      std::promise<void> workerEntered;
+      std::promise<void> fallbackRelease;
+      std::shared_future<void> fallbackReleaseFuture = fallbackRelease.get_future().share();
+      std::once_flag releaseOnce;
+      std::atomic<bool> stopReturned {false};
+      std::atomic<bool> workerExited {false};
+      std::atomic<int> postStopTouches {0};
+      std::atomic<int> postStopWorkStarts {0};
+
+      auto release() -> void
+      {
+        std::call_once(releaseOnce, [this]() -> void { fallbackRelease.set_value(); });
+      }
+    };
+    const auto state = std::make_shared<SharedState>();
+    struct ReleaseGuard
+    {
+      std::shared_ptr<SharedState> state;
+      ~ReleaseGuard() { state->release(); }
+    } guard {state};
+
+    mcp::lifecycle::session::ToolsCapability toolsCapability;
+    mcp::lifecycle::session::TasksCapability tasksCapability;
+    tasksCapability.cancel = true;
+
+    mcp::server::ServerConfiguration configuration;
+    configuration.capabilities =
+      mcp::lifecycle::session::ServerCapabilities(std::nullopt, std::nullopt, std::nullopt, std::nullopt, toolsCapability, tasksCapability, std::nullopt);
+    configuration.sessionOptions.errorReporter = [state](const mcp::sdk::ErrorEvent &) -> void
+    {
+      if (state->stopReturned.load())
+      {
+        state->postStopTouches.fetch_add(1);
+      }
+    };
+
+    auto server = mcp::server::Server::create(std::move(configuration));
+    server->registerTool(makeToolDefinition("blocking-worker"),
+                         [state](const mcp::server::ToolCallContext &) -> mcp::server::CallToolResult
+                         {
+                           return mcp::server::CallToolResult::runAsTask(
+                             [state](mcp::server::ToolTaskContext &task) -> mcp::server::CallToolResult
+                             {
+                               state->workerEntered.set_value();
+                               task.onCancel([state]() -> void { state->release(); });
+                               static_cast<void>(state->fallbackReleaseFuture.wait_for(std::chrono::seconds {10}));
+                               if (state->stopReturned.load())
+                               {
+                                 state->postStopTouches.fetch_add(1);
+                               }
+                               state->workerExited.store(true);
+                               return mcp::server::CallToolResult::text("done");
+                             });
+                         });
+    server->registerTool(makeToolDefinition("post-stop-worker"),
+                         [state](const mcp::server::ToolCallContext &) -> mcp::server::CallToolResult
+                         {
+                           return mcp::server::CallToolResult::runAsTask(
+                             [state](mcp::server::ToolTaskContext &) -> mcp::server::CallToolResult
+                             {
+                               state->postStopWorkStarts.fetch_add(1);
+                               return mcp::server::CallToolResult::text("never");
+                             });
+                         });
+
+    mcp::jsonrpc::Request call = makeModernEnvelope("tools/call", 9101);
+    (*call.params)["_meta"]["io.modelcontextprotocol/clientCapabilities"]["extensions"] = mcp::jsonrpc::JsonValue::object();
+    (*call.params)["_meta"]["io.modelcontextprotocol/clientCapabilities"]["extensions"]["io.modelcontextprotocol/tasks"] = mcp::jsonrpc::JsonValue::object();
+    (*call.params)["name"] = "blocking-worker";
+    (*call.params)["arguments"] = mcp::jsonrpc::JsonValue::object();
+    (*call.params)["arguments"]["value"] = "x";
+
+    const mcp::jsonrpc::Response createResponse = dispatchRequest(*server, call);
+    REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(createResponse));
+    REQUIRE(state->workerEntered.get_future().wait_for(std::chrono::seconds {10}) == std::future_status::ready);
+
+    server->stop();
+    state->stopReturned.store(true);
+
+    REQUIRE(state->workerExited.load());
+    REQUIRE(state->postStopTouches.load() == 0);
+
+    // Calling a task tool on a stopped server must not start a worker.
+    mcp::jsonrpc::Request postStopCall = makeModernEnvelope("tools/call", 9102);
+    (*postStopCall.params)["_meta"]["io.modelcontextprotocol/clientCapabilities"]["extensions"] = mcp::jsonrpc::JsonValue::object();
+    (*postStopCall.params)["_meta"]["io.modelcontextprotocol/clientCapabilities"]["extensions"]["io.modelcontextprotocol/tasks"] = mcp::jsonrpc::JsonValue::object();
+    (*postStopCall.params)["name"] = "post-stop-worker";
+    (*postStopCall.params)["arguments"] = mcp::jsonrpc::JsonValue::object();
+    (*postStopCall.params)["arguments"]["value"] = "x";
+    static_cast<void>(dispatchRequest(*server, postStopCall));
+    REQUIRE(state->postStopWorkStarts.load() == 0);
+  }
+
+  SECTION("Calling Server::stop from inside a task worker does not deadlock and a subsequent external stop joins")
+  {
+    struct SelfStopState
+    {
+      std::promise<void> selfStopReturned;
+      std::promise<void> releaseWorker;
+      std::shared_future<void> releaseWorkerFuture = releaseWorker.get_future().share();
+      std::once_flag releaseOnce;
+      std::atomic<bool> workerDone {false};
+
+      auto release() -> void
+      {
+        std::call_once(releaseOnce, [this]() -> void { releaseWorker.set_value(); });
+      }
+    };
+    const auto state = std::make_shared<SelfStopState>();
+    struct ReleaseGuard
+    {
+      std::shared_ptr<SelfStopState> state;
+      ~ReleaseGuard() { state->release(); }
+    } guard {state};
+
+    mcp::lifecycle::session::ToolsCapability toolsCapability;
+    mcp::lifecycle::session::TasksCapability tasksCapability;
+    tasksCapability.cancel = true;
+
+    mcp::server::ServerConfiguration configuration;
+    configuration.capabilities =
+      mcp::lifecycle::session::ServerCapabilities(std::nullopt, std::nullopt, std::nullopt, std::nullopt, toolsCapability, tasksCapability, std::nullopt);
+    auto server = mcp::server::Server::create(std::move(configuration));
+    std::weak_ptr<mcp::server::Server> weakServer = server;
+
+    server->registerTool(makeToolDefinition("self-stop-tool"),
+                         [state, weakServer](const mcp::server::ToolCallContext &) -> mcp::server::CallToolResult
+                         {
+                           return mcp::server::CallToolResult::runAsTask(
+                             [state, weakServer](mcp::server::ToolTaskContext &) -> mcp::server::CallToolResult
+                             {
+                               if (const auto owner = weakServer.lock())
+                               {
+                                 owner->stop();
+                               }
+                               state->selfStopReturned.set_value();
+                               static_cast<void>(state->releaseWorkerFuture.wait_for(std::chrono::seconds {10}));
+                               state->workerDone.store(true);
+                               return mcp::server::CallToolResult::text("stopped");
+                             });
+                         });
+
+    mcp::jsonrpc::Request call = makeModernEnvelope("tools/call", 9103);
+    (*call.params)["_meta"]["io.modelcontextprotocol/clientCapabilities"]["extensions"] = mcp::jsonrpc::JsonValue::object();
+    (*call.params)["_meta"]["io.modelcontextprotocol/clientCapabilities"]["extensions"]["io.modelcontextprotocol/tasks"] = mcp::jsonrpc::JsonValue::object();
+    (*call.params)["name"] = "self-stop-tool";
+    (*call.params)["arguments"] = mcp::jsonrpc::JsonValue::object();
+    (*call.params)["arguments"]["value"] = "x";
+
+    const mcp::jsonrpc::Response createResponse = dispatchRequest(*server, call);
+    REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(createResponse));
+    REQUIRE(state->selfStopReturned.get_future().wait_for(std::chrono::seconds {10}) == std::future_status::ready);
+
+    std::future<void> externalStop = std::async(std::launch::async, [&server]() -> void { server->stop(); });
+    state->release();
+    REQUIRE(externalStop.wait_for(std::chrono::seconds {10}) == std::future_status::ready);
+    externalStop.get();
+    REQUIRE(state->workerDone.load());
   }
 }

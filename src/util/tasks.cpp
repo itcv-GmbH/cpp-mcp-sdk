@@ -63,8 +63,6 @@ constexpr std::string_view kTaskResultMethod = "tasks/result";
 constexpr std::string_view kTaskListMethod = "tasks/list";
 constexpr std::string_view kTaskCancelMethod = "tasks/cancel";
 constexpr std::string_view kTaskUpdateMethod = "tasks/update";
-constexpr std::string_view kUnboundAuthContextKey = "__mcp_unbound_auth_context__";
-
 constexpr std::size_t kTaskIdRandomBytes = 24U;
 
 struct PaginationWindow
@@ -73,6 +71,86 @@ struct PaginationWindow
   std::size_t endIndex = 0;
   std::optional<std::string> nextCursor;
 };
+
+auto appendLengthPrefixed(std::string &out, std::string_view value) -> void
+{
+  out += std::to_string(value.size());
+  out += ':';
+  out += value;
+  out += ';';
+}
+
+auto buildTaskNotificationFingerprint(const Task &task) -> std::string
+{
+  std::string out;
+  appendLengthPrefixed(out, toString(task.status));
+  if (task.statusMessage.has_value())
+  {
+    out += '1';
+    appendLengthPrefixed(out, *task.statusMessage);
+  }
+  else
+  {
+    out += "0;";
+  }
+  appendLengthPrefixed(out, task.lastUpdatedAt);
+  if (task.ttl.has_value())
+  {
+    out += '1';
+    appendLengthPrefixed(out, std::to_string(*task.ttl));
+  }
+  else
+  {
+    out += "0;";
+  }
+  if (task.pollInterval.has_value())
+  {
+    out += '1';
+    appendLengthPrefixed(out, std::to_string(*task.pollInterval));
+  }
+  else
+  {
+    out += "0;";
+  }
+  if (task.inputRequests.has_value())
+  {
+    out += '1';
+    appendLengthPrefixed(out, task.inputRequests->to_string());
+  }
+  else
+  {
+    out += "0;";
+  }
+  if (task.result.has_value())
+  {
+    out += '1';
+    appendLengthPrefixed(out, task.result->to_string());
+  }
+  else
+  {
+    out += "0;";
+  }
+  if (task.error.has_value())
+  {
+    out += '1';
+    appendLengthPrefixed(out, std::to_string(task.error->code));
+    appendLengthPrefixed(out, task.error->message);
+    if (task.error->data.has_value())
+    {
+      out += '1';
+      appendLengthPrefixed(out, task.error->data->to_string());
+    }
+    else
+    {
+      out += "0;";
+    }
+  }
+  else
+  {
+    out += "0;";
+  }
+  return out;
+}
 
 auto makeInvalidParamsResponse(const jsonrpc::RequestId &requestId, std::string message) -> jsonrpc::Response
 {
@@ -748,6 +826,7 @@ struct InMemoryTaskStore::Impl
     // reused for another request (tasks.md "Task Update Requests").
     std::set<std::string> issuedInputKeys;
     std::uint64_t sequence = 0;
+    std::uint64_t revision = 1;
   };
 
   auto nowSystem() const -> std::chrono::system_clock::time_point { return options.clock ? options.clock() : std::chrono::system_clock::now(); }
@@ -766,17 +845,7 @@ struct InMemoryTaskStore::Impl
     condition.wait(lock);
   }
 
-  static auto normalizedAuthContextKey(const std::optional<std::string> &authContext) -> std::string { return authContext.value_or(std::string(detail::kUnboundAuthContextKey)); }
-
-  static auto checkAccess(const StoredTask &storedTask, const std::optional<std::string> &authContext) -> bool
-  {
-    if (!storedTask.authContext.has_value())
-    {
-      return true;
-    }
-
-    return authContext.has_value() && *storedTask.authContext == *authContext;
-  }
+  static auto checkAccess(const StoredTask &storedTask, const std::optional<std::string> &authContext) -> bool { return storedTask.authContext == authContext; }
 
   // Projects the stored status-specific payloads (inputRequests, result,
   // errorPayload) into the public Task so modern detailed serializers and
@@ -815,11 +884,10 @@ struct InMemoryTaskStore::Impl
 
   auto countActiveTasksForAuthContext(const std::optional<std::string> &authContext) const -> std::size_t
   {
-    const std::string authContextKey = Impl::normalizedAuthContextKey(authContext);
     std::size_t activeCount = 0;
     for (const auto &entry : tasks)
     {
-      if (Impl::normalizedAuthContextKey(entry.second.authContext) != authContextKey)
+      if (entry.second.authContext != authContext)
       {
         continue;
       }
@@ -927,6 +995,7 @@ auto InMemoryTaskStore::createTask(TaskCreateOptions options) -> TaskRecordResul
 
   TaskRecordResult result;
   result.task = storedTask.task;
+  result.revision = storedTask.revision;
   impl_->tasks.emplace(taskId, std::move(storedTask));
   return result;
 }
@@ -954,6 +1023,7 @@ auto InMemoryTaskStore::getTask(std::string_view taskId, const std::optional<std
   TaskRecordResult result;
   result.error = TaskStoreError::kNone;
   result.task = Impl::toPublicTask(taskIter->second);
+  result.revision = taskIter->second.revision;
   return result;
 }
 
@@ -1033,9 +1103,11 @@ auto InMemoryTaskStore::updateTaskStatus(std::string_view taskId, TaskStatus sta
     taskIter->second.requestState.reset();
   }
 
+  ++taskIter->second.revision;
   TaskRecordResult result;
   result.error = TaskStoreError::kNone;
   result.task = Impl::toPublicTask(taskIter->second);
+  result.revision = taskIter->second.revision;
   impl_->condition.notify_all();
   return result;
 }
@@ -1089,9 +1161,11 @@ auto InMemoryTaskStore::setTaskResult(std::string_view taskId,
   taskIter->second.collectedResponses.reset();
   taskIter->second.requestState.reset();
 
+  ++taskIter->second.revision;
   TaskRecordResult mutationResult;
   mutationResult.error = TaskStoreError::kNone;
   mutationResult.task = Impl::toPublicTask(taskIter->second);
+  mutationResult.revision = taskIter->second.revision;
   impl_->condition.notify_all();
   return mutationResult;
 }
@@ -1145,9 +1219,11 @@ auto InMemoryTaskStore::setTaskError(std::string_view taskId,
   taskIter->second.collectedResponses.reset();
   taskIter->second.requestState.reset();
 
+  ++taskIter->second.revision;
   TaskRecordResult mutationResult;
   mutationResult.error = TaskStoreError::kNone;
   mutationResult.task = Impl::toPublicTask(taskIter->second);
+  mutationResult.revision = taskIter->second.revision;
   impl_->condition.notify_all();
   return mutationResult;
 }
@@ -1231,9 +1307,11 @@ auto InMemoryTaskStore::setTaskInputRequired(std::string_view taskId,
   taskIter->second.collectedResponses = jsonrpc::JsonValue::object();
   taskIter->second.requestState = std::move(requestState);
 
+  ++taskIter->second.revision;
   TaskRecordResult result;
   result.error = TaskStoreError::kNone;
   result.task = Impl::toPublicTask(taskIter->second);
+  result.revision = taskIter->second.revision;
   impl_->condition.notify_all();
   return result;
 }
@@ -1274,6 +1352,7 @@ auto InMemoryTaskStore::applyTaskInputResponses(std::string_view taskId, const j
     }
     updateResult.allOutstandingSatisfied = true;
     updateResult.task = Impl::toPublicTask(taskIter->second);
+    updateResult.revision = taskIter->second.revision;
     return updateResult;
   }
 
@@ -1307,6 +1386,7 @@ auto InMemoryTaskStore::applyTaskInputResponses(std::string_view taskId, const j
 
   if (appliedAny)
   {
+    ++taskIter->second.revision;
     taskIter->second.task.lastUpdatedAt = detail::toIso8601Utc(impl_->nowSystem());
     if (outstanding.empty())
     {
@@ -1316,6 +1396,7 @@ auto InMemoryTaskStore::applyTaskInputResponses(std::string_view taskId, const j
   }
 
   updateResult.task = Impl::toPublicTask(taskIter->second);
+  updateResult.revision = taskIter->second.revision;
   return updateResult;
 }
 
@@ -1461,9 +1542,11 @@ auto InMemoryTaskStore::updateTaskMetadata(std::string_view taskId, const TaskMe
 
   stored.task.lastUpdatedAt = detail::toIso8601Utc(impl_->nowSystem());
 
+  ++stored.revision;
   TaskRecordResult result;
   result.error = TaskStoreError::kNone;
   result.task = Impl::toPublicTask(stored);
+  result.revision = stored.revision;
   impl_->condition.notify_all();
   return result;
 }
@@ -1855,40 +1938,61 @@ auto TaskReceiver::notifyStatusObserver(const jsonrpc::RequestContext &context, 
   // because an observer may change a task itself.
   const std::scoped_lock lock(statusNotifyMutex_);
   const TaskRecordResult current = store_->getTask(result.task.taskId, authContextForRequest(context));
-  const Task &task = current.error == TaskStoreError::kNone ? current.task : result.task;
+  const bool haveCurrent = current.error == TaskStoreError::kNone;
+  const Task &task = haveCurrent ? current.task : result.task;
+  const std::uint64_t revision = haveCurrent ? current.revision : result.revision;
 
-  std::string state(toString(task.status));
-  state += '\n';
-  state += task.statusMessage.value_or(std::string {});
-  state += '\n';
-  state += task.lastUpdatedAt;
-  state += '\n';
-  if (task.inputRequests.has_value())
-  {
-    state += task.inputRequests->to_string();
-  }
-
-  // The state just read may already have been reported by the notification of a later
-  // mutation; reporting it twice would add nothing.
+  // Track per-task notification progress. Stores that populate a monotonic
+  // revision let us detect every sub-second mutation while still dropping stale
+  // or already-reported states (even if the task expired before getTask).
+  // Custom stores that leave revision == 0 fall back to a full state
+  // fingerprint covering status, statusMessage, lastUpdatedAt, ttl,
+  // pollInterval, inputRequests, result and error.
   constexpr std::size_t kRememberedTasks = 4096;
   const auto known = notifiedTaskStates_.find(task.taskId);
-  if (known != notifiedTaskStates_.end())
+  if (revision > 0)
   {
-    if (known->second == state)
+    if (known != notifiedTaskStates_.end())
     {
-      return;
+      if (revision <= known->second.revision)
+      {
+        return;
+      }
+      known->second.revision = revision;
+      known->second.fingerprint.clear();
     }
-    known->second = std::move(state);
+    else
+    {
+      if (notifiedTaskOrder_.size() >= kRememberedTasks)
+      {
+        notifiedTaskStates_.erase(notifiedTaskOrder_.front());
+        notifiedTaskOrder_.pop_front();
+      }
+      notifiedTaskOrder_.push_back(task.taskId);
+      notifiedTaskStates_.emplace(task.taskId, NotifiedTaskState {revision, {}});
+    }
   }
   else
   {
-    if (notifiedTaskOrder_.size() >= kRememberedTasks)
+    std::string fingerprint = detail::buildTaskNotificationFingerprint(task);
+    if (known != notifiedTaskStates_.end())
     {
-      notifiedTaskStates_.erase(notifiedTaskOrder_.front());
-      notifiedTaskOrder_.pop_front();
+      if (known->second.revision > 0 || known->second.fingerprint == fingerprint)
+      {
+        return;
+      }
+      known->second.fingerprint = std::move(fingerprint);
     }
-    notifiedTaskOrder_.push_back(task.taskId);
-    notifiedTaskStates_.emplace(task.taskId, std::move(state));
+    else
+    {
+      if (notifiedTaskOrder_.size() >= kRememberedTasks)
+      {
+        notifiedTaskStates_.erase(notifiedTaskOrder_.front());
+        notifiedTaskOrder_.pop_front();
+      }
+      notifiedTaskOrder_.push_back(task.taskId);
+      notifiedTaskStates_.emplace(task.taskId, NotifiedTaskState {0, std::move(fingerprint)});
+    }
   }
 
   statusObserver_(context, task);
@@ -1995,6 +2099,7 @@ auto TaskReceiver::handleTasksUpdateRequest(const jsonrpc::RequestContext &conte
   {
     TaskRecordResult observerResult;
     observerResult.task = updateResult.task;
+    observerResult.revision = updateResult.revision;
     notifyStatusObserver(context, observerResult);
   }
 

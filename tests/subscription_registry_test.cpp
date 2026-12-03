@@ -165,21 +165,23 @@ TEST_CASE("Open publishes acknowledgment as first message with subscriptionId", 
   REQUIRE(params["notifications"].contains("toolsListChanged"));
   REQUIRE_FALSE(params["notifications"].contains("promptsListChanged"));
 
-  // Pending: no deliveries before activation, completion not called, and —
-  // critically — fan-out in the pre-creation window must NOT cancel the
-  // subscription (a transport that has not yet created the stream would
-  // otherwise be misread as a client disconnect).
+  // Pending: no sink writes before activation, completion not called, and —
+  // critically — fan-out in the pre-creation window buffers rather than
+  // writing or cancelling (a transport that has not yet created the stream
+  // would otherwise be misread as a client disconnect).
   REQUIRE(registry.activeCount() == 1);
   REQUIRE_FALSE(registry.isActive(id));
   REQUIRE(static_cast<std::size_t>(registry.notifyToolsListChanged()) == 0);
+  REQUIRE(sink->messages.empty());
   REQUIRE(registry.activeCount() == 1);
   REQUIRE_FALSE(registry.isActive(id));
   REQUIRE(!completionCalled.has_value());
 
-  // Activation then enables delivery.
+  // Activation drains the buffered notification in order, then enables direct delivery.
   REQUIRE(registry.activate(id));
-  REQUIRE(static_cast<std::size_t>(registry.notifyToolsListChanged()) == 1);
   REQUIRE(sink->messages.size() == 1);
+  REQUIRE(static_cast<std::size_t>(registry.notifyToolsListChanged()) == 1);
+  REQUIRE(sink->messages.size() == 2);
 }
 
 TEST_CASE("Activation enables per-type deliveries with stamped subscriptionId", "[subscriptions][registry]")

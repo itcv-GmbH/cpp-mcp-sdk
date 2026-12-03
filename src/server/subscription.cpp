@@ -36,7 +36,7 @@ constexpr std::string_view kMetaParamKey {"_meta", sizeof("_meta") - 1};
 constexpr std::string_view kResourceSubscriptionsKey {"resourceSubscriptions", sizeof("resourceSubscriptions") - 1};
 constexpr std::string_view kTaskIdsKey {"taskIds", sizeof("taskIds") - 1};
 constexpr std::string_view kResultTypeComplete {"complete", sizeof("complete") - 1};
-
+constexpr std::size_t kMaxPendingNotificationsPerSubscription = 4096;
 /// Stamp `io.modelcontextprotocol/subscriptionId` into a notification's
 /// `params._meta`, creating `_meta` when absent and preserving other keys
 /// (e.g. OTel trace context) by mutating the existing object in place.
@@ -243,7 +243,8 @@ auto SubscriptionRegistry::open(const jsonrpc::RequestId &requestId,
   entry.sink = std::move(sink);
   entry.completion = std::move(completion);
   entry.scope = std::move(scope);
-  entry.active = false;
+  entry.state = EntryState::kPending;
+  entry.draining = false;
   entry.closed = false;
 
   {
@@ -270,19 +271,134 @@ auto SubscriptionRegistry::open(const jsonrpc::RequestId &requestId,
   return std::nullopt;
 }
 
-auto SubscriptionRegistry::activate(const jsonrpc::RequestId &requestId, std::optional<std::string_view> stream) -> bool
+auto SubscriptionRegistry::activateIfIdle(const jsonrpc::RequestId &requestId, std::optional<std::string_view> stream) -> bool
 {
   const std::scoped_lock lock(mutex_);
-  bool activated = false;
+  bool needsDrain = false;
   for (auto &[key, entry] : subscriptions_)
   {
-    if (matches(key, requestId, stream) && !entry.closed)
+    if (!matches(key, requestId, stream) || entry.closed)
     {
-      entry.active = true;
-      activated = true;
+      continue;
+    }
+
+    if (entry.state == EntryState::kPending)
+    {
+      if (entry.pendingMessages.empty())
+      {
+        entry.state = EntryState::kActive;
+      }
+      else
+      {
+        entry.state = EntryState::kActivating;
+        needsDrain = true;
+      }
+    }
+    else if (entry.state == EntryState::kActivating)
+    {
+      needsDrain = true;
     }
   }
-  return activated;
+  return !needsDrain;
+}
+
+auto SubscriptionRegistry::drainPendingKey(const Key &key) -> void
+{
+  while (true)
+  {
+    std::shared_ptr<SubscriptionSink> sink;
+    std::deque<jsonrpc::Message> batch;
+    {
+      const std::scoped_lock lock(mutex_);
+      const auto it = subscriptions_.find(key);
+      if (it == subscriptions_.end() || it->second.closed)
+      {
+        drainCv_.notify_all();
+        return;
+      }
+      if (it->second.pendingMessages.empty())
+      {
+        it->second.draining = false;
+        it->second.state = EntryState::kActive;
+        drainCv_.notify_all();
+        return;
+      }
+      sink = it->second.sink;
+      batch.swap(it->second.pendingMessages);
+    }
+
+    for (const jsonrpc::Message &msg : batch)
+    {
+      if (!sink || !sink->write(msg))
+      {
+        static_cast<void>(cancel(key.second, std::string_view(key.first)));
+        const std::scoped_lock lock(mutex_);
+        drainCv_.notify_all();
+        return;
+      }
+    }
+  }
+}
+
+auto SubscriptionRegistry::activate(const jsonrpc::RequestId &requestId, std::optional<std::string_view> stream) -> bool
+{
+  std::vector<Key> keysToDrain;
+  std::vector<Key> keysToWait;
+  bool matched = false;
+  {
+    const std::scoped_lock lock(mutex_);
+    for (auto &[key, entry] : subscriptions_)
+    {
+      if (!matches(key, requestId, stream) || entry.closed)
+      {
+        continue;
+      }
+
+      matched = true;
+      if (entry.state == EntryState::kActive)
+      {
+        continue;
+      }
+
+      if (entry.state == EntryState::kPending && entry.pendingMessages.empty())
+      {
+        entry.state = EntryState::kActive;
+        continue;
+      }
+
+      entry.state = EntryState::kActivating;
+      if (!entry.draining)
+      {
+        entry.draining = true;
+        keysToDrain.push_back(key);
+      }
+      else
+      {
+        keysToWait.push_back(key);
+      }
+    }
+  }
+
+  for (const Key &key : keysToDrain)
+  {
+    drainPendingKey(key);
+  }
+
+  if (!keysToWait.empty())
+  {
+    std::unique_lock<std::mutex> lock(mutex_);
+    for (const Key &key : keysToWait)
+    {
+      drainCv_.wait(lock,
+                    [this, &key]() -> bool
+                    {
+                      const auto it = subscriptions_.find(key);
+                      return it == subscriptions_.end() || it->second.closed || !it->second.draining;
+                    });
+    }
+  }
+
+  return matched;
 }
 
 auto SubscriptionRegistry::isActive(const jsonrpc::RequestId &requestId, std::optional<std::string_view> stream) const -> bool
@@ -290,7 +406,8 @@ auto SubscriptionRegistry::isActive(const jsonrpc::RequestId &requestId, std::op
   const std::scoped_lock lock(mutex_);
   return std::any_of(subscriptions_.begin(),
                      subscriptions_.end(),
-                     [&requestId, stream](const auto &item) -> bool { return matches(item.first, requestId, stream) && item.second.active && !item.second.closed; });
+                     [&requestId, stream](const auto &item) -> bool
+                     { return matches(item.first, requestId, stream) && item.second.state != EntryState::kPending && !item.second.closed; });
 }
 
 auto SubscriptionRegistry::activeCount() const -> std::size_t
@@ -299,50 +416,75 @@ auto SubscriptionRegistry::activeCount() const -> std::size_t
   return subscriptions_.size();
 }
 
-auto SubscriptionRegistry::collectDeliveries(const std::function<bool(const Entry &)> &predicate) -> std::vector<DeliveryJob>
-{
-  std::vector<DeliveryJob> jobs;
-  {
-    const std::scoped_lock lock(mutex_);
-    jobs.reserve(subscriptions_.size());
-    for (const auto &[key, entry] : subscriptions_)
-    {
-      if (entry.active && !entry.closed && predicate(entry))
-      {
-        jobs.push_back(DeliveryJob {key, entry.honored, entry.sink});
-      }
-    }
-  }
-  return jobs;
-}
-
-auto SubscriptionRegistry::writeNotification(const DeliveryJob &job, std::string_view method, const jsonrpc::JsonValue &params) -> void
+auto SubscriptionRegistry::buildNotificationMessage(const jsonrpc::RequestId &requestId, std::string_view method, const jsonrpc::JsonValue &params) -> jsonrpc::Message
 {
   jsonrpc::Notification notification;
   notification.method = std::string(method);
   jsonrpc::JsonValue notificationParams = params.is_object() ? params : jsonrpc::JsonValue::object();
-  stampSubscriptionId(notificationParams, requestIdToJson(job.key.second));
+  stampSubscriptionId(notificationParams, requestIdToJson(requestId));
   notification.params = std::move(notificationParams);
-
-  if (job.sink)
+  return {std::move(notification)};
+}
+auto SubscriptionRegistry::dispatchNotification(const std::function<bool(const Entry &)> &predicate, std::string_view method, const jsonrpc::JsonValue &params) -> std::size_t
+{
+  std::vector<DirectDelivery> directJobs;
+  std::vector<Key> overflowKeys;
+  std::size_t activeDeliveries = 0;
   {
-    const bool delivered = job.sink->write(jsonrpc::Message(std::move(notification)));
-    if (!delivered)
+    const std::scoped_lock lock(mutex_);
+    directJobs.reserve(subscriptions_.size());
+    for (auto &[key, entry] : subscriptions_)
     {
-      // The underlying stream is gone (client disconnect, transport
-      // termination, or a reader too slow for the stream's buffer). Treat it
-      // as cancellation so the subscription does not linger; no response is
-      // sent for a cancelled subscription.
-      static_cast<void>(cancel(job.key.second, std::string_view(job.key.first)));
+      if (entry.closed || !predicate(entry))
+      {
+        continue;
+      }
+
+      jsonrpc::Message message = buildNotificationMessage(key.second, method, params);
+      if (entry.state == EntryState::kActive)
+      {
+        directJobs.push_back(DirectDelivery {key, entry.sink, std::move(message)});
+        ++activeDeliveries;
+      }
+      else
+      {
+        if (entry.pendingMessages.size() >= kMaxPendingNotificationsPerSubscription)
+        {
+          overflowKeys.push_back(key);
+          continue;
+        }
+        entry.pendingMessages.push_back(std::move(message));
+        if (entry.state == EntryState::kActivating)
+        {
+          ++activeDeliveries;
+        }
+      }
     }
   }
-}
 
-auto SubscriptionRegistry::writeListChangedNotification(const DeliveryJob &job, std::string_view method) -> void
-{
-  writeNotification(job, method, jsonrpc::JsonValue::object());
-}
+  for (const Key &overflowKey : overflowKeys)
+  {
+    static_cast<void>(cancel(overflowKey.second, std::string_view(overflowKey.first)));
+  }
 
+  for (const DirectDelivery &job : directJobs)
+  {
+    if (job.sink)
+    {
+      const bool delivered = job.sink->write(job.message);
+      if (!delivered)
+      {
+        // The underlying stream is gone (client disconnect, transport
+        // termination, or a reader too slow for the stream's buffer). Treat it
+        // as cancellation so the subscription does not linger; no response is
+        // sent for a cancelled subscription.
+        static_cast<void>(cancel(job.key.second, std::string_view(job.key.first)));
+      }
+    }
+  }
+
+  return activeDeliveries;
+}
 auto SubscriptionRegistry::cancelMatching(const std::function<bool(const Key &, const Entry &)> &predicate) -> std::size_t
 {
   std::vector<Completion> completions;
@@ -355,13 +497,12 @@ auto SubscriptionRegistry::cancelMatching(const std::function<bool(const Key &, 
         ++it;
         continue;
       }
-
       it->second.closed = true;
       completions.push_back(std::move(it->second.completion));
       it = subscriptions_.erase(it);
     }
+    drainCv_.notify_all();
   }
-
   for (const Completion &completion : completions)
   {
     if (completion)
@@ -409,8 +550,8 @@ auto SubscriptionRegistry::close(const jsonrpc::RequestId &requestId, std::optio
       closing.emplace_back(it->second.sink, std::move(it->second.completion));
       it = subscriptions_.erase(it);
     }
+    drainCv_.notify_all();
   }
-
   for (const auto &closingEntry : closing)
   {
     const std::shared_ptr<SubscriptionSink> &sink = closingEntry.first;
@@ -473,68 +614,45 @@ auto SubscriptionRegistry::closeAll() -> std::size_t
 
 auto SubscriptionRegistry::notifyToolsListChanged() -> std::size_t
 {
-  const auto jobs = collectDeliveries([](const Entry &entry) -> bool { return entry.honored.toolsListChanged; });
-  for (const auto &job : jobs)
-  {
-    writeListChangedNotification(job, kToolsListChangedNotificationMethod);
-  }
-  return jobs.size();
+  return dispatchNotification([](const Entry &entry) -> bool { return entry.honored.toolsListChanged; }, kToolsListChangedNotificationMethod, jsonrpc::JsonValue::object());
 }
 
 auto SubscriptionRegistry::notifyPromptsListChanged() -> std::size_t
 {
-  const auto jobs = collectDeliveries([](const Entry &entry) -> bool { return entry.honored.promptsListChanged; });
-  for (const auto &job : jobs)
-  {
-    writeListChangedNotification(job, kPromptsListChangedNotificationMethod);
-  }
-  return jobs.size();
+  return dispatchNotification([](const Entry &entry) -> bool { return entry.honored.promptsListChanged; }, kPromptsListChangedNotificationMethod, jsonrpc::JsonValue::object());
 }
 
 auto SubscriptionRegistry::notifyResourcesListChanged() -> std::size_t
 {
-  const auto jobs = collectDeliveries([](const Entry &entry) -> bool { return entry.honored.resourcesListChanged; });
-  for (const auto &job : jobs)
-  {
-    writeListChangedNotification(job, kResourcesListChangedNotificationMethod);
-  }
-  return jobs.size();
+  return dispatchNotification([](const Entry &entry) -> bool { return entry.honored.resourcesListChanged; }, kResourcesListChangedNotificationMethod, jsonrpc::JsonValue::object());
 }
 
 auto SubscriptionRegistry::notifyResourceUpdated(std::string_view uri) -> std::size_t
 {
   const std::string uriString(uri);
-  const auto jobs = collectDeliveries(
+  jsonrpc::JsonValue params = jsonrpc::JsonValue::object();
+  params[kUriParamKey] = uriString;
+  return dispatchNotification(
     [&uriString](const Entry &entry) -> bool
     {
       const auto &watched = entry.honored.resourceSubscriptions;
       return std::find(watched.begin(), watched.end(), uriString) != watched.end();
-    });
-
-  for (const auto &job : jobs)
-  {
-    jsonrpc::JsonValue params = jsonrpc::JsonValue::object();
-    params[kUriParamKey] = uriString;
-    writeNotification(job, kResourcesUpdatedNotificationMethod, params);
-  }
-  return jobs.size();
+    },
+    kResourcesUpdatedNotificationMethod,
+    params);
 }
 
 auto SubscriptionRegistry::notifyTaskUpdated(std::string_view taskId, const jsonrpc::JsonValue &taskState) -> std::size_t
 {
   const std::string taskIdString(taskId);
-  const auto jobs = collectDeliveries(
+  return dispatchNotification(
     [&taskIdString](const Entry &entry) -> bool
     {
       const auto &watched = entry.honored.taskIds;
       return std::find(watched.begin(), watched.end(), taskIdString) != watched.end();
-    });
-
-  for (const auto &job : jobs)
-  {
-    writeNotification(job, util::kModernTasksStatusNotificationMethod, taskState);
-  }
-  return jobs.size();
+    },
+    util::kModernTasksStatusNotificationMethod,
+    taskState);
 }
 
 }  // namespace mcp::server
