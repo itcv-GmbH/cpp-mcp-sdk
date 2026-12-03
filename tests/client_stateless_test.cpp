@@ -2962,3 +2962,141 @@ TEST_CASE("stateless client: accessTokenWithContext pairs token and context atom
   }
   client->stop();
 }
+
+TEST_CASE("stateless client: gated calls before start or after stop fail without latching legacy mode", "[client][stateless][F1-N-894]")
+{
+  SECTION("1. Gated calls before start() fail with transport error, send no HTTP requests, and allow start() to probe stateless")
+  {
+    const auto discoverCalls = std::make_shared<std::atomic<int>>(0);
+    const auto totalCalls = std::make_shared<std::atomic<int>>(0);
+
+    auto client = Client::create();
+    client->setProtocolMode(ClientProtocolMode::kStateless);
+    http::StreamableHttpClientOptions options;
+    options.endpointUrl = "https://mcp.example.com/mcp";
+    options.enableGetListen = false;
+    client->connectHttp(std::move(options),
+                        [discoverCalls, totalCalls](const http::ServerRequest &request) -> http::ServerResponse
+                        {
+                          totalCalls->fetch_add(1);
+                          const mcp::jsonrpc::JsonValue body = mcp::jsonrpc::JsonValue::parse(request.body);
+                          const std::string method = body["method"].as<std::string>();
+                          if (method == "server/discover")
+                          {
+                            discoverCalls->fetch_add(1);
+                            return makeJsonHttpResponse(body["id"], makeFullCapabilitiesDiscoverResult());
+                          }
+                          if (method == "tools/list")
+                          {
+                            mcp::jsonrpc::JsonValue result = mcp::jsonrpc::JsonValue::object();
+                            result["resultType"] = mcp::sdk::kResultTypeComplete;
+                            result["tools"] = mcp::jsonrpc::JsonValue::array();
+                            result["ttlMs"] = std::int64_t {0};
+                            result["cacheScope"] = "private";
+                            return makeJsonHttpResponse(body["id"], std::move(result));
+                          }
+                          return make401HttpResponse();
+                        });
+
+    // Not started yet: gated calls must fail with transport error (not
+    // LifecycleError and not "requires stateless protocol mode"), send nothing,
+    // and NOT latch activeProtocolMode() to kLegacy.
+    auto requireNotRunningRuntimeError = [](const std::function<void()> &fn) -> void
+    {
+      bool threwRuntime = false;
+      bool threwLifecycle = false;
+      std::string message;
+      try
+      {
+        fn();
+      }
+      catch (const mcp::lifecycle::session::LifecycleError &err)
+      {
+        threwLifecycle = true;
+        message = err.what();
+      }
+      catch (const std::runtime_error &err)
+      {
+        threwRuntime = true;
+        message = err.what();
+      }
+      REQUIRE_FALSE(threwLifecycle);
+      REQUIRE(threwRuntime);
+      REQUIRE(message.find("requires stateless protocol mode") == std::string::npos);
+    };
+
+    requireNotRunningRuntimeError([&client]() -> void { static_cast<void>(client->listTools()); });
+    REQUIRE(client->activeProtocolMode() == ClientProtocolMode::kStateless);
+
+    requireNotRunningRuntimeError([&client]() -> void { static_cast<void>(client->callTool("echo")); });
+    REQUIRE(client->activeProtocolMode() == ClientProtocolMode::kStateless);
+
+    requireNotRunningRuntimeError([&client]() -> void { client->sendNotification("notifications/ping", mcp::jsonrpc::JsonValue::object()); });
+    REQUIRE(client->activeProtocolMode() == ClientProtocolMode::kStateless);
+
+    requireNotRunningRuntimeError(
+      [&client]() -> void
+      {
+        mcp::server::SubscriptionFilter filter;
+        filter.toolsListChanged = true;
+        static_cast<void>(client->listen(filter, [](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Notification &) -> void {}));
+      });
+    REQUIRE(client->activeProtocolMode() == ClientProtocolMode::kStateless);
+    REQUIRE(totalCalls->load() == 0);
+
+    // Now start() must still probe and succeed in stateless mode!
+    client->start();
+    REQUIRE(discoverCalls->load() == 1);
+    REQUIRE(client->activeProtocolMode() == ClientProtocolMode::kStateless);
+    const auto listed = client->listTools();
+    REQUIRE(listed.tools.empty());
+    client->stop();
+  }
+
+  SECTION("2. Gated calls after stop() (with unresolved probe) fail with pre-round-2 errors without latching legacy")
+  {
+    auto client = Client::create();
+    client->setProtocolMode(ClientProtocolMode::kStateless);
+    http::StreamableHttpClientOptions options;
+    options.endpointUrl = "https://mcp.example.com/mcp";
+    options.enableGetListen = false;
+    client->connectHttp(std::move(options),
+                        [](const http::ServerRequest &) -> http::ServerResponse
+                        {
+                          http::ServerResponse forbidden;
+                          forbidden.statusCode = kStatusForbidden;
+                          http::setHeader(forbidden.headers, http::kHeaderWwwAuthenticate, R"(Bearer error="insufficient_scope")");
+                          return forbidden;
+                        });
+
+    // 403 leaves the era probe unresolved (probeAttempted_ == false, activeMode_ == kStateless).
+    REQUIRE_THROWS_AS(client->start(), http::HttpStatusError);
+    client->stop();
+
+    const auto sendResp = client->sendRequest("tools/list", mcp::jsonrpc::JsonValue::object()).get();
+    REQUIRE(std::holds_alternative<mcp::jsonrpc::ErrorResponse>(sendResp));
+    REQUIRE_THAT(std::get<mcp::jsonrpc::ErrorResponse>(sendResp).error.message, Catch::Matchers::ContainsSubstring("Failed to send outbound request"));
+    REQUIRE(client->activeProtocolMode() == ClientProtocolMode::kStateless);
+
+    bool threwLifecycle = false;
+    bool threwRuntime = false;
+    try
+    {
+      static_cast<void>(client->callTool("echo"));
+    }
+    catch (const mcp::lifecycle::session::LifecycleError &)
+    {
+      threwLifecycle = true;
+    }
+    catch (const std::runtime_error &)
+    {
+      threwRuntime = true;
+    }
+    REQUIRE_FALSE(threwLifecycle);
+    REQUIRE(threwRuntime);
+    REQUIRE(client->activeProtocolMode() == ClientProtocolMode::kStateless);
+
+    REQUIRE_THROWS_AS(client->sendNotification("notifications/ping", mcp::jsonrpc::JsonValue::object()), std::runtime_error);
+    REQUIRE(client->activeProtocolMode() == ClientProtocolMode::kStateless);
+  }
+}

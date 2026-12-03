@@ -368,16 +368,13 @@ Router::~Router() noexcept
       inboundState_->completionPool = nullptr;
     }
 
-    // Handle timeoutPool - stop it but don't wait/join (unsafe with references).
-    // When using a shared pool (options_.timeoutPool was provided externally),
-    // the owner manages the pool lifetime — only stop when we own the pool.
-    if (timeoutPool_ && !options_.timeoutPool)
+    // Stop and join dedicated timeoutPool_ (if owned) so no timeout handler can
+    // touch Router state after destruction begins.
+    stopTimeoutWorker();
     {
-      timeoutPool_->stop();
+      const std::scoped_lock lock(mutex_);
+      timeoutPool_.reset();
     }
-    timeoutPool_.reset();
-
-    // Don't wait for completion pool - handlers may be blocked indefinitely.
     // The pool is kept alive by inboundState_ which handlers capture,
     // and will be cleaned up when handlers eventually complete.
     // This means the pool may be leaked if handlers never complete,
@@ -409,10 +406,13 @@ auto Router::applySharedPools(std::shared_ptr<boost::asio::thread_pool> completi
     return;
   }
 
-  // Mark both as externally owned so ~Router does not stop() them.
-  options_.timeoutPool = timeoutPool;
-  options_.completionPool = completionPool;
-  timeoutPool_ = std::move(timeoutPool);
+  {
+    const std::scoped_lock lock(mutex_);
+    // Mark both as externally owned so ~Router / stopTimeoutWorker do not stop() them.
+    options_.timeoutPool = timeoutPool;
+    options_.completionPool = completionPool;
+    timeoutPool_ = std::move(timeoutPool);
+  }
 
   {
     const std::scoped_lock lock(inboundState_->mutex);
@@ -420,7 +420,7 @@ auto Router::applySharedPools(std::shared_ptr<boost::asio::thread_pool> completi
   }
 }
 
-auto Router::ensureTimeoutPool() -> void
+auto Router::ensureTimeoutPoolLocked() -> void
 {
   if (timeoutPool_)
   {
@@ -430,7 +430,6 @@ auto Router::ensureTimeoutPool() -> void
   // Dedicated 1-thread timeout pool (created only when no shared pool was injected).
   timeoutPool_ = std::make_shared<boost::asio::thread_pool>(1);
 }
-
 auto Router::ensureCompletionPool() -> void
 {
   {
@@ -779,25 +778,27 @@ auto Router::armRequestTimeout(const std::shared_ptr<InFlightRequestState> &inFl
     return;
   }
 
-  ensureTimeoutPool();
+  const std::scoped_lock lock(mutex_);
+  if (timeoutPoolStopped_ || outboundStopped_)
+  {
+    return;
+  }
+
+  ensureTimeoutPoolLocked();
   if (timeoutPool_ == nullptr)
+  {
+    return;
+  }
+
+  const auto inFlightIt = inFlightRequests_.find(inFlightRequest->request.id);
+  if (inFlightIt == inFlightRequests_.end())
   {
     return;
   }
 
   const auto timeoutTimer = std::make_shared<boost::asio::steady_timer>(timeoutPool_->get_executor());
   timeoutTimer->expires_after(timeout);
-
-  {
-    const std::scoped_lock lock(mutex_);
-    const auto inFlightIt = inFlightRequests_.find(inFlightRequest->request.id);
-    if (inFlightIt == inFlightRequests_.end())
-    {
-      return;
-    }
-
-    inFlightIt->second->timeoutTimer = timeoutTimer;
-  }
+  inFlightIt->second->timeoutTimer = timeoutTimer;
 
   timeoutTimer->async_wait(
     [this, requestId = inFlightRequest->request.id, errorReporter = options_.errorReporter](const auto &errorCode) -> void
@@ -1046,6 +1047,51 @@ auto Router::abortAllInFlightRequests(std::string_view reason) -> std::size_t
   return aborted.size();
 }
 
+auto Router::stopTimeoutWorker() noexcept -> void
+{
+  if (isCurrentThreadTimeoutWorker())
+  {
+    try
+    {
+      const std::scoped_lock lock(mutex_);
+      timeoutPoolStopped_ = true;
+      if (timeoutPool_ && !options_.timeoutPool)
+      {
+        timeoutPool_->stop();
+      }
+    }
+    catch (...)
+    {
+      // noexcept guarantee
+    }
+    return;
+  }
+
+  try
+  {
+    const std::scoped_lock stopLock(timeoutStopMutex_);
+    std::shared_ptr<boost::asio::thread_pool> poolToStop;
+    {
+      const std::scoped_lock lock(mutex_);
+      timeoutPoolStopped_ = true;
+      if (timeoutPool_ && !options_.timeoutPool)
+      {
+        poolToStop = std::move(timeoutPool_);
+      }
+    }
+
+    if (poolToStop != nullptr)
+    {
+      poolToStop->stop();
+      poolToStop->join();
+    }
+  }
+  catch (...)
+  {
+    // noexcept guarantee
+  }
+}
+
 auto Router::isCurrentThreadTimeoutWorker() const noexcept -> bool
 {
   for (const detail::RouterTimeoutThreadFrame *frame = detail::currentTimeoutThreadFrame(); frame != nullptr; frame = frame->previous)
@@ -1058,6 +1104,10 @@ auto Router::isCurrentThreadTimeoutWorker() const noexcept -> bool
   return false;
 }
 
+auto Router::isCurrentThreadAnyTimeoutWorker() noexcept -> bool
+{
+  return detail::currentTimeoutThreadFrame() != nullptr;
+}
 auto Router::emitProgress(const RequestContext &context, const Request &request, double progress, std::optional<double> total, std::optional<std::string> message) -> bool
 {
   const std::optional<RequestId> progressToken = util::progress::extractProgressToken(request);

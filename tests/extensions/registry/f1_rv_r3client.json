@@ -1,0 +1,85 @@
+{
+  "package": "F1",
+  "scenarios": [
+    {
+      "id": "F1-N-890",
+      "polarity": "negative",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_framework_defects",
+      "case": "Lifecycle: waitForDeferredDeletions throws logic_error on every client- and router-owned thread"
+    },
+    {
+      "id": "F1-P-891",
+      "polarity": "positive",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_framework_defects",
+      "case": "Lifecycle: Client::stop joins Router timeout worker so no timeout handler runs after stop returns"
+    },
+    {
+      "id": "F1-P-892",
+      "polarity": "positive",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_framework_defects",
+      "case": "Lifecycle: Client::stop releases stopMutex_ before destroying user functors and completes shutdown from callback worker"
+    },
+    {
+      "id": "F1-N-892",
+      "polarity": "negative",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_framework_defects",
+      "case": "Lifecycle: Client::stop throws logic_error without half-stopping transport from non-callback owned threads"
+    },
+    {
+      "id": "F1-P-893",
+      "polarity": "positive",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_framework_defects",
+      "case": "Lifecycle: pre-main static Client holder survives static destruction after reaper exit guard"
+    },
+    {
+      "id": "F1-P-894",
+      "polarity": "positive",
+      "rows": [
+        "F1-09"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_framework_defects",
+      "case": "stateless client: stdio notification handler calling sendNotification during start probe does not stall or fall back to legacy"
+    },
+    {
+      "id": "F1-N-894",
+      "polarity": "negative",
+      "rows": [
+        "F1-09"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_client_stateless",
+      "case": "stateless client: gated calls before start or after stop fail without latching legacy mode"
+    },
+    {
+      "id": "F1-P-895",
+      "polarity": "positive",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_framework_defects",
+      "case": "Subscriptions: HTTP and gated-worker cancel immediately free cap slot for replacement listen"
+    }
+  ]
+}

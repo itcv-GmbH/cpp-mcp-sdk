@@ -241,13 +241,63 @@ auto isCurrentThreadOwnedBy(const Client *client) noexcept -> bool
 // abandons queued clients at teardown. Callers may also invoke
 // Client::waitForDeferredDeletions() to join all deferred destructions before
 // main() exits.
-class DeferredClientReaper
+class DeferredClientReaper : public std::enable_shared_from_this<DeferredClientReaper>
 {
 public:
-  static auto instance() -> DeferredClientReaper &
+  static auto createStandalone() -> std::shared_ptr<DeferredClientReaper>
   {
-    static DeferredClientReaper reaper;
-    return reaper;
+    // NOLINTNEXTLINE(cppcoreguidelines-owning-memory) - Private constructor
+    return std::shared_ptr<DeferredClientReaper>(new DeferredClientReaper());
+  }
+
+  static auto sharedInstance() -> std::shared_ptr<DeferredClientReaper>
+  {
+    if (exitGuardDestroyed().load(std::memory_order_acquire))
+    {
+      // Static exit guard already ran; hand back a standalone reaper owned by
+      // the caller/deleter instead of touching a destroyed static object.
+      return createStandalone();
+    }
+
+    struct ReaperHolder
+    {
+      std::shared_ptr<DeferredClientReaper> reaper = DeferredClientReaper::createStandalone();
+
+      ReaperHolder() = default;
+      ReaperHolder(const ReaperHolder &) = delete;
+      auto operator=(const ReaperHolder &) -> ReaperHolder & = delete;
+      ReaperHolder(ReaperHolder &&) = delete;
+      auto operator=(ReaperHolder &&) -> ReaperHolder & = delete;
+
+      ~ReaperHolder() noexcept
+      {
+        if (reaper)
+        {
+          try
+          {
+            reaper->drain();
+          }
+          catch (...)
+          {
+            suppressException();
+          }
+        }
+        exitGuardDestroyed().store(true, std::memory_order_release);
+        reaper.reset();
+      }
+    };
+
+    static const ReaperHolder holder;
+    return holder.reaper;
+  }
+
+  static auto drainGlobalIfAlive() -> void
+  {
+    if (exitGuardDestroyed().load(std::memory_order_acquire))
+    {
+      return;
+    }
+    sharedInstance()->drain();
   }
 
   auto enqueue(const Client *client) noexcept -> void
@@ -263,7 +313,11 @@ public:
         workerActive_ = true;
         try
         {
-          worker_ = std::thread([this]() noexcept -> void { run(); });
+          // Keep the reaper alive for the lifetime of the worker thread so a
+          // static-teardown drop after ReaperHolder has run never destroys the
+          // reaper on the client-owned thread that called enqueue().
+          std::shared_ptr<DeferredClientReaper> self = shared_from_this();
+          worker_ = std::thread([self = std::move(self)]() noexcept -> void { self->run(); });
         }
         catch (...)
         {
@@ -330,6 +384,15 @@ public:
 
   ~DeferredClientReaper() noexcept
   {
+    if (worker_.joinable() && worker_.get_id() == std::this_thread::get_id())
+    {
+      // Reachable only when the static exit guard already finished and the
+      // final queued Client finished tearing down on this reaper thread; the
+      // thread is returning immediately to OS exit and cannot join itself.
+      worker_.detach();
+      return;
+    }
+
     try
     {
       drain();
@@ -347,6 +410,12 @@ public:
 
 private:
   DeferredClientReaper() = default;
+
+  static auto exitGuardDestroyed() noexcept -> std::atomic<bool> &
+  {
+    static std::atomic<bool> destroyed {false};
+    return destroyed;
+  }
 
   static auto isCurrentReaperWorker() noexcept -> bool &
   {
@@ -418,10 +487,6 @@ private:
   std::thread worker_;
 };
 
-static auto deferClientDeletion(const Client *client) noexcept -> void
-{
-  DeferredClientReaper::instance().enqueue(client);
-}
 static auto makeReadyResponseFuture(jsonrpc::Response response) -> std::future<jsonrpc::Response>
 {
   std::promise<jsonrpc::Response> promise;
@@ -559,6 +624,7 @@ struct Client::ActiveSubscription
   std::string idKey;
   SubscriptionStreamEnd onStreamEnd;
   std::shared_ptr<boost::asio::steady_timer> timeoutTimer;
+  std::weak_ptr<SubscriptionWorker> worker;
   bool cancelOnTimeout = true;
   bool sendStarted = false;
   bool sendCompleted = false;
@@ -606,8 +672,8 @@ struct Client::SubscriptionWorker
 {
   std::thread thread;
   std::atomic<bool> done {false};
+  std::atomic<bool> cancelled {false};
 };
-
 struct Client::DrainedSubscriptions
 {
   std::vector<std::shared_ptr<ActiveSubscription>> active;
@@ -1947,21 +2013,27 @@ private:
 
 auto Client::waitForDeferredDeletions() -> void
 {
-  DeferredClientReaper::instance().drain();
+  if (currentOwnedClientFrame() != nullptr || jsonrpc::Router::isCurrentThreadAnyTimeoutWorker())
+  {
+    throw std::logic_error("Client::waitForDeferredDeletions() cannot be called from a client- or router-owned thread");
+  }
+  DeferredClientReaper::drainGlobalIfAlive();
 }
 
 auto Client::create(lifecycle::session::SessionOptions options) -> std::shared_ptr<Client>
 {
-  // Ensure DeferredClientReaper is constructed before any static Client owner
-  // finishes constructing so static teardown destroys it after those owners.
-  static_cast<void>(DeferredClientReaper::instance());
+  // Capture shared ownership of the process-wide reaper inside each Client's
+  // custom deleter so the reaper always outlives every Client regardless of
+  // static destruction order, while ReaperHolder deterministically drains at
+  // program exit.
+  std::shared_ptr<DeferredClientReaper> reaper = DeferredClientReaper::sharedInstance();
 
   // Extract error reporter before moving options
   sdk::ErrorReporter errorReporter = std::move(options.errorReporter);
 
   // NOLINTNEXTLINE(modernize-return-braced-init-list)
   return std::shared_ptr<Client>(new Client(std::make_shared<lifecycle::Session>(std::move(options)), std::move(errorReporter)),
-                                 [](Client *client) noexcept -> void
+                                 [reaper = std::move(reaper)](Client *client) noexcept -> void
                                  {
                                    if (!client)
                                    {
@@ -1974,7 +2046,7 @@ auto Client::create(lifecycle::session::SessionOptions options) -> std::shared_p
                                    // thread including the stdio reader and router timer).
                                    if (isCurrentThreadOwnedBy(client) || client->router_.isCurrentThreadTimeoutWorker())
                                    {
-                                     deferClientDeletion(client);
+                                     reaper->enqueue(client);
                                      return;
                                    }
 
@@ -1994,8 +2066,8 @@ Client::Client(std::shared_ptr<lifecycle::Session> session, sdk::ErrorReporter e
         opts.errorReporter = errorReporter;
         return opts;
       }())
-  , asyncWorkPool_(std::make_unique<boost::asio::thread_pool>(kClientAsyncWorkerCount))
   , callbackDispatchPool_(std::make_unique<boost::asio::thread_pool>(kClientCallbackWorkerCount))
+  , asyncWorkPool_(std::make_unique<boost::asio::thread_pool>(kClientAsyncWorkerCount))
 {
   if (!session_)
   {
@@ -3075,6 +3147,17 @@ auto Client::discoverPeer(lifecycle::session::RequestOptions options) -> Discove
 
 auto Client::resolveProtocolModeBeforeSend() -> void
 {
+  // On stdio, a single readerLoop_ thread reads every response from the
+  // subprocess. Blocking here for an in-flight probe (or starting discoverPeer)
+  // would deadlock readerLoop_ for the full probe timeout and misclassify a
+  // modern peer as legacy. Skipping leaves activeMode_/probeAttempted_ untouched
+  // so the caller returns and readerLoop_ immediately delivers the probe reply.
+  if (hasThreadRoleFor(this, ClientThreadRole::kStdioReader))
+  {
+    return;
+  }
+
+  std::shared_ptr<transport::Transport> transport;
   std::shared_ptr<std::promise<void>> ownProbePromise;
   std::shared_future<void> waitFuture;
   {
@@ -3091,12 +3174,13 @@ auto Client::resolveProtocolModeBeforeSend() -> void
       }
       waitFuture = inFlightProbe_;
     }
-    else if (probeAttempted_)
+    else if (probeAttempted_ || !transport_)
     {
       return;
     }
     else
     {
+      transport = transport_;
       ownProbePromise = std::make_shared<std::promise<void>>();
       inFlightProbe_ = ownProbePromise->get_future().share();
       inFlightProbeThread_ = std::this_thread::get_id();
@@ -3125,13 +3209,9 @@ auto Client::resolveProtocolModeBeforeSend() -> void
 
     ~ProbeFinishGuard() noexcept
     {
-      if (settled_)
-      {
-        return;
-      }
       try
       {
-        failUnresolved(std::make_exception_ptr(std::runtime_error("server/discover probe aborted")));
+        settle(/*resolved=*/false, std::make_exception_ptr(std::runtime_error("server/discover probe aborted")));
       }
       catch (...)
       {
@@ -3139,7 +3219,7 @@ auto Client::resolveProtocolModeBeforeSend() -> void
       }
     }
 
-    auto completeResolved() -> void
+    auto settle(bool resolved, std::exception_ptr failure = nullptr) -> void
     {
       if (settled_)
       {
@@ -3148,27 +3228,16 @@ auto Client::resolveProtocolModeBeforeSend() -> void
       settled_ = true;
       {
         const std::scoped_lock lock(client_.mutex_);
-        client_.probeAttempted_ = true;
+        client_.probeAttempted_ = resolved;
         client_.inFlightProbe_ = {};
         client_.inFlightProbeThread_.reset();
+      }
+      if (failure != nullptr)
+      {
+        promise_->set_exception(std::move(failure));
+        return;
       }
       promise_->set_value();
-    }
-
-    auto failUnresolved(std::exception_ptr failure) -> void
-    {
-      if (settled_)
-      {
-        return;
-      }
-      settled_ = true;
-      {
-        const std::scoped_lock lock(client_.mutex_);
-        client_.probeAttempted_ = false;
-        client_.inFlightProbe_ = {};
-        client_.inFlightProbeThread_.reset();
-      }
-      promise_->set_exception(std::move(failure));
     }
 
   private:
@@ -3179,6 +3248,15 @@ auto Client::resolveProtocolModeBeforeSend() -> void
 
   ProbeFinishGuard guard(*this, std::move(ownProbePromise));
 
+  // Never probe or latch legacy mode when the transport is not running
+  // (e.g. before start() or after stop()): release unresolved so the caller
+  // hits its normal transport error path while keeping protocol mode intact.
+  if (!transport->isRunning())
+  {
+    guard.settle(/*resolved=*/false);
+    return;
+  }
+
   try
   {
     // Bounded probe: a silent legacy peer (no server/discover support) must
@@ -3188,14 +3266,14 @@ auto Client::resolveProtocolModeBeforeSend() -> void
     probeOptions.timeout = kDiscoverProbeTimeout;
     probeOptions.cancelOnTimeout = true;
     static_cast<void>(discoverPeer(probeOptions));
-    guard.completeResolved();
+    guard.settle(/*resolved=*/true);
   }
   catch (const AuthorizationFailure &failure)
   {
     // HTTP 401/403 or a token provider error says nothing about the server's
     // era: keep the 2026-07-28 mode and headers, leave the era unresolved so
     // the next request probes again, and report the failure to all waiters.
-    guard.failUnresolved(failure.cause());
+    guard.settle(/*resolved=*/false, failure.cause());
     std::rethrow_exception(failure.cause());
   }
   catch (const UnsupportedProtocolVersionError &)
@@ -3206,10 +3284,19 @@ auto Client::resolveProtocolModeBeforeSend() -> void
     // would poison the lifecycle. Individual requests surface -32022 as
     // ordinary error responses.
     session_->setStatelessMode(/*enabled=*/true);
-    guard.completeResolved();
+    guard.settle(/*resolved=*/true);
   }
   catch (const std::exception &)
   {
+    // If Client::stop() aborted the probe locally, do not misclassify as a
+    // legacy peer: leave the era unresolved so callers hit the stopped-transport
+    // error path cleanly.
+    if (!asyncWorkEnabled_.load())
+    {
+      guard.settle(/*resolved=*/false);
+      return;
+    }
+
     // Legacy or unreachable peer: fall back to the initialize handshake
     // without corrupting lifecycle state (soft unsupported-version outcome).
     std::shared_ptr<transport::http::SharedHeaderState> headerState;
@@ -3233,7 +3320,7 @@ auto Client::resolveProtocolModeBeforeSend() -> void
     // Modern discovery temporarily disabled lifecycle enforcement; restore it
     // before the caller performs the legacy initialize handshake.
     session_->setStatelessMode(/*enabled=*/false);
-    guard.completeResolved();
+    guard.settle(/*resolved=*/true);
   }
 }
 
@@ -4138,6 +4225,10 @@ auto Client::drainActiveSubscriptionsLocked() -> DrainedSubscriptions
       continue;
     }
     entry.second->cancelled.store(true);
+    if (const auto worker = entry.second->worker.lock())
+    {
+      worker->cancelled.store(true, std::memory_order_release);
+    }
     if (entry.second->timeoutTimer)
     {
       entry.second->timeoutTimer->cancel();
@@ -4198,95 +4289,111 @@ auto Client::stop() -> void
   {
     throw std::logic_error("Client::stop() cannot be called from an internal subscription worker thread");
   }
+  if (hasThreadRoleFor(this, ClientThreadRole::kStdioReader))
+  {
+    throw std::logic_error("Client::stop() cannot be called from the stdio transport reader thread");
+  }
+  if (hasThreadRoleFor(this, ClientThreadRole::kTransportInbound))
+  {
+    throw std::logic_error("Client::stop() cannot be called from a transport inbound handler thread");
+  }
+  if (router_.isCurrentThreadTimeoutWorker())
+  {
+    throw std::logic_error("Client::stop() cannot be called from the router timeout worker thread");
+  }
 
   const bool calledFromCallbackWorker = hasThreadRoleFor(this, ClientThreadRole::kCallbackWorker);
-  const bool calledFromStdioReader = hasThreadRoleFor(this, ClientThreadRole::kStdioReader);
-  const bool calledFromTransportInbound = hasThreadRoleFor(this, ClientThreadRole::kTransportInbound);
-  const bool calledFromRouterTimeout = router_.isCurrentThreadTimeoutWorker();
 
-  // Serialize external stop() / ~Client() callers so none returns while another
-  // stop() is still joining workers or shutting down the transport. Callback,
-  // stdio-reader, transport-inbound, and router-timeout threads skip stopMutex_
-  // so they cannot deadlock against an external stop() waiting to join them.
-  std::unique_lock<std::mutex> stopLock;
-  if (!calledFromCallbackWorker && !calledFromStdioReader && !calledFromTransportInbound && !calledFromRouterTimeout)
-  {
-    stopLock = std::unique_lock<std::mutex>(stopMutex_);
-  }
+  // Declare functor-owning locals BEFORE stopLock so stopMutex_ is always
+  // released before any user callback, handler, or transport destructor runs.
+  DrainedSubscriptions drained;
+  std::shared_ptr<transport::Transport> transport;
+  std::vector<std::shared_ptr<SubscriptionWorker>> subscriptionWorkers;
   std::unique_ptr<boost::asio::thread_pool> asyncWorkPool;
   std::unique_ptr<boost::asio::thread_pool> callbackDispatchPool;
-  std::shared_ptr<transport::Transport> transport;
-  DrainedSubscriptions drained;
-  std::vector<std::shared_ptr<SubscriptionWorker>> subscriptionWorkers;
+
   {
-    const std::scoped_lock lock(mutex_);
-    asyncWorkEnabled_.store(false);
-    callbackDispatchEnabled_.store(false);
-    subscriptionsEnabled_.store(false);
-    asyncWorkPool = std::move(asyncWorkPool_);
-    if (calledFromCallbackWorker)
+    // Serialize external stop() / ~Client() callers so none returns while
+    // another stop() is still joining workers or shutting down the transport.
+    // Callback worker threads skip stopMutex_ so they cannot deadlock against
+    // an external stop() waiting to join callbackDispatchPool_.
+    std::unique_lock<std::mutex> stopLock;
+    if (!calledFromCallbackWorker)
     {
-      if (callbackDispatchPool_)
+      stopLock = std::unique_lock<std::mutex>(stopMutex_);
+    }
+
+    {
+      const std::scoped_lock lock(mutex_);
+      asyncWorkEnabled_.store(false);
+      callbackDispatchEnabled_.store(false);
+      subscriptionsEnabled_.store(false);
+      asyncWorkPool = std::move(asyncWorkPool_);
+      if (calledFromCallbackWorker)
       {
-        callbackDispatchPool_->stop();
+        if (callbackDispatchPool_)
+        {
+          callbackDispatchPool_->stop();
+        }
       }
+      else
+      {
+        callbackDispatchPool = std::move(callbackDispatchPool_);
+      }
+      transport = transport_;
+      drained = drainActiveSubscriptionsLocked();
+      subscriptionWorkers = std::move(subscriptionWorkers_);
+      subscriptionWorkers_.clear();
     }
-    else
-    {
-      callbackDispatchPool = std::move(callbackDispatchPool_);
-    }
-    transport = transport_;
-    drained = drainActiveSubscriptionsLocked();
-    subscriptionWorkers = std::move(subscriptionWorkers_);
-    subscriptionWorkers_.clear();
-  }
 
-  cancelSubscriptionsForStop(transport, drained.active);
+    cancelSubscriptionsForStop(transport, drained.active);
 
-  // End long-lived HTTP response streams and stop the transport unconditionally
-  // BEFORE joining workers so blocked stream sends and stdio reader loops
-  // (including an unexpected disconnect race) finish before stop() returns.
-  if (transport)
-  {
-    transport->closeStreams();
-    if (!calledFromTransportInbound)
+    // End long-lived HTTP response streams and stop the transport
+    // unconditionally BEFORE joining workers so blocked stream sends and
+    // reader/listen loops finish before stop() returns.
+    if (transport)
     {
+      transport->closeStreams();
       transport->stop();
     }
-  }
 
-  // Abort any in-flight outbound router requests so workers blocked on router
-  // futures (dispatchModernRequest, sendRequestAsync, etc.) wake at once.
-  abortAllInFlightRequests("Client stopped before response was received.");
-  const std::exception_ptr stopFailure = std::make_exception_ptr(std::runtime_error("subscriptions/listen stopped because the client is stopping"));
-  for (const std::shared_ptr<ActiveSubscription> &subscription : drained.active)
-  {
-    abortRouterRequest(subscription->id, "Client stopped before response was received.");
-    subscription->reportEnd(std::nullopt, stopFailure);
-  }
+    // Abort any in-flight outbound router requests so workers blocked on router
+    // futures wake at once, then stop and join router_'s timeout worker so no
+    // timeout handler can call back into this Client after stop() returns.
+    abortAllInFlightRequests("Client stopped before response was received.");
+    router_.stopTimeoutWorker();
 
-  for (const std::shared_ptr<SubscriptionWorker> &worker : subscriptionWorkers)
-  {
-    if (worker && worker->thread.joinable())
+    const std::exception_ptr stopFailure = std::make_exception_ptr(std::runtime_error("subscriptions/listen stopped because the client is stopping"));
+    for (const std::shared_ptr<ActiveSubscription> &subscription : drained.active)
     {
-      worker->thread.join();
+      abortRouterRequest(subscription->id, "Client stopped before response was received.");
+      subscription->reportEnd(std::nullopt, stopFailure);
     }
-  }
 
-  if (asyncWorkPool)
-  {
-    asyncWorkPool->stop();
-    asyncWorkPool->join();
-  }
+    for (const std::shared_ptr<SubscriptionWorker> &worker : subscriptionWorkers)
+    {
+      if (worker && worker->thread.joinable())
+      {
+        worker->thread.join();
+      }
+    }
 
-  if (callbackDispatchPool)
-  {
-    callbackDispatchPool->stop();
-    callbackDispatchPool->join();
-  }
+    if (asyncWorkPool)
+    {
+      asyncWorkPool->stop();
+      asyncWorkPool->join();
+    }
 
-  session_->stop();
-  // drained.handlers and drained.active are destroyed here, outside mutex_.
+    if (callbackDispatchPool)
+    {
+      callbackDispatchPool->stop();
+      callbackDispatchPool->join();
+    }
+
+    session_->stop();
+  }
+  // stopLock is released here before callbackDispatchPool, asyncWorkPool,
+  // subscriptionWorkers, transport, and drained (user functors) are destroyed.
 }
 
 auto Client::sendRequest(std::string method, jsonrpc::JsonValue params, lifecycle::session::RequestOptions options) -> std::future<jsonrpc::Response>
@@ -4754,10 +4861,17 @@ auto Client::finishSubscription(const std::string &idKey, std::optional<jsonrpc:
     }
     active = std::move(it->second);
     activeSubscriptions_.erase(it);
-    if (active && active->timeoutTimer)
+    if (active)
     {
-      active->timeoutTimer->cancel();
-      active->timeoutTimer.reset();
+      if (const auto worker = active->worker.lock())
+      {
+        worker->cancelled.store(true, std::memory_order_release);
+      }
+      if (active->timeoutTimer)
+      {
+        active->timeoutTimer->cancel();
+        active->timeoutTimer.reset();
+      }
     }
     const auto handlerIt = subscriptionHandlers_.find(idKey);
     if (handlerIt != subscriptionHandlers_.end())
@@ -4849,6 +4963,7 @@ auto Client::startSubscriptionListen(jsonrpc::JsonValue params,
   const auto active = std::make_shared<ActiveSubscription>(requestId, idKey, std::move(onStreamEnd), options.cancelOnTimeout);
   const auto requestPtr = std::make_shared<jsonrpc::Request>(std::move(request));
   const auto worker = std::make_shared<SubscriptionWorker>();
+  active->worker = worker;
   SubscriptionWorker *rawWorker = worker.get();
 
   // Dispatch on a managed (joined) thread outside asyncWorkPool_ so long-lived
@@ -4862,16 +4977,16 @@ auto Client::startSubscriptionListen(jsonrpc::JsonValue params,
     const std::scoped_lock lock(mutex_);
     if (subscriptionsEnabled_.load() && asyncWorkEnabled_.load())
     {
-      std::size_t liveWorkerCount = 0U;
+      std::size_t activeWorkerCount = 0U;
       for (const std::shared_ptr<SubscriptionWorker> &existing : subscriptionWorkers_)
       {
-        if (existing && !existing->done.load(std::memory_order_acquire))
+        if (existing && !existing->done.load(std::memory_order_acquire) && !existing->cancelled.load(std::memory_order_acquire))
         {
-          ++liveWorkerCount;
+          ++activeWorkerCount;
         }
       }
 
-      if (activeSubscriptions_.size() >= maxConcurrentSubscriptions_ || liveWorkerCount >= maxConcurrentSubscriptions_)
+      if (activeSubscriptions_.size() >= maxConcurrentSubscriptions_ || activeWorkerCount >= maxConcurrentSubscriptions_)
       {
         // Suppress ~ActiveSubscription() end-report on synchronous rejection.
         active->reported.store(true);
@@ -4887,7 +5002,6 @@ auto Client::startSubscriptionListen(jsonrpc::JsonValue params,
         subscriptionHandlers_[idKey] = std::move(handler);
       }
       activeSubscriptions_[idKey] = active;
-
       try
       {
         // Create and arm timeoutTimer entirely while holding mutex_ so
@@ -4925,8 +5039,13 @@ auto Client::startSubscriptionListen(jsonrpc::JsonValue params,
                   if (timedOut)
                   {
                     // Mark cancelled BEFORE unlocking so any pending worker
-                    // cannot send subscriptions/listen after timeout.
+                    // cannot send subscriptions/listen after timeout and the
+                    // cap slot is freed immediately.
                     timedOut->cancelled.store(true);
+                    if (const auto worker = timedOut->worker.lock())
+                    {
+                      worker->cancelled.store(true, std::memory_order_release);
+                    }
                     wasSendStarted = timedOut->sendStarted;
                     if (timedOut->timeoutTimer)
                     {
@@ -5084,6 +5203,10 @@ auto Client::cancelSubscription(const jsonrpc::RequestId &subscriptionId) -> voi
     {
       return;
     }
+    if (const auto worker = it->second->worker.lock())
+    {
+      worker->cancelled.store(true, std::memory_order_release);
+    }
     wasSendStarted = it->second->sendStarted;
     transport = transport_;
     if (!wasSendStarted)
@@ -5119,6 +5242,11 @@ auto Client::cancelSubscription(const jsonrpc::RequestId &subscriptionId) -> voi
 
   if (transport && transport->closeRequestStream(subscriptionId))
   {
+    // HTTP stream-close cancellation was accepted: free the active slot and
+    // settle the subscription immediately so an immediate listen() at the cap
+    // succeeds without waiting for the unwinding worker thread.
+    abortRouterRequest(subscriptionId, "Subscription cancelled");
+    finishSubscription(idKey, std::nullopt, std::make_exception_ptr(std::runtime_error("Subscription cancelled")));
     return;
   }
 

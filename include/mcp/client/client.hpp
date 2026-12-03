@@ -183,6 +183,7 @@ public:
   /// Waits until any Client whose last shared_ptr was released on a
   /// client-owned thread has finished destruction and joins the deferred
   /// deletion worker.
+  /// @throws std::logic_error if called from any Client- or Router-owned thread.
   static auto waitForDeferredDeletions() -> void;
   explicit Client(std::shared_ptr<Session> session, sdk::ErrorReporter errorReporter = {});
   ~Client() noexcept;
@@ -406,8 +407,15 @@ public:
   /// authorization failure is thrown (see Exceptions) with the client left
   /// started and the era unresolved.
   auto start() -> void;
+  /// Stops the transport, router timeout worker, subscription workers, internal
+  /// pools, and session so no Client or Router thread can call into this Client
+  /// after stop() returns. Calling stop() from a sendRequestAsync response
+  /// callback completes shutdown and defers only the callback-pool join to the
+  /// next external stop() or ~Client(). Calling stop() from any other Client-
+  /// or Router-owned thread (inbound request/notification handlers, listen()
+  /// handlers, task-augmented async workers, or router timeout callbacks) is
+  /// not allowed and throws std::logic_error without mutating state.
   auto stop() -> void;
-
   auto sendRequest(std::string method, jsonrpc::JsonValue params, lifecycle::session::RequestOptions options = {}) -> std::future<jsonrpc::Response>;
   auto sendRequestAsync(std::string method, jsonrpc::JsonValue params, const lifecycle::session::ResponseCallback &callback, lifecycle::session::RequestOptions options = {})
     -> void;
@@ -563,6 +571,14 @@ private:
   auto isStatelessActive() const -> bool;
   auto defaultMrtrInputFetcher() const -> mrtr::MrtrRoundTrip::InputFetcher;
 
+  // Teardown invariant: Client::stop() stops the transport, aborts in-flight
+  // requests, stops and joins router_'s timeout worker, and joins every worker
+  // pool/thread before returning, so no Client or Router thread can touch this
+  // Client after stop() returns. As a second line of defense in ~Client(),
+  // member declaration order guarantees reverse-order destruction tears down
+  // subscriptionWorkers_ -> asyncWorkPool_ -> callbackDispatchPool_ -> router_
+  // while transport_, per-request/subscription maps, errorReporter_, session_,
+  // and mutex_ are still alive (transport_ is already stopped by stop()).
   mutable std::mutex stopMutex_;
   mutable std::mutex mutex_;
   std::shared_ptr<Session> session_;
@@ -590,7 +606,7 @@ private:
   std::optional<jsonrpc::RequestId> pendingInitializeRequestId_;
   std::int64_t nextRequestId_ = 1;
   sdk::ErrorReporter errorReporter_;
-  jsonrpc::Router router_;
+  std::shared_ptr<transport::Transport> transport_;
   /// Fingerprint of the transport credentials (never the raw token);
   /// nullopt when the transport carries no explicit authorization identity.
   std::optional<std::string> dynamicAuthContext_;
@@ -625,14 +641,12 @@ private:
   sdk::ExtensionsMap declaredExtensions_;
   /// Extensions this client implements (see extensionRegistry()).
   ext::ExtensionRegistry extensionRegistry_;
-  // Workers and transport are declared last so member destruction tears them
-  // down before router_, maps, session_, and mutex_ even as defense-in-depth.
-  std::unique_ptr<boost::asio::thread_pool> asyncWorkPool_;
+  jsonrpc::Router router_;
   std::unique_ptr<boost::asio::thread_pool> callbackDispatchPool_;
+  std::unique_ptr<boost::asio::thread_pool> asyncWorkPool_;
   /// Managed (joined) subscription send threads; never detached and reaped on
   /// completion or stop().
   std::vector<std::shared_ptr<SubscriptionWorker>> subscriptionWorkers_;
-  std::shared_ptr<transport::Transport> transport_;
 };
 
 }  // namespace mcp::client
