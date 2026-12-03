@@ -344,6 +344,10 @@ protocol revisions and known limits are in [docs/extensions.md](docs/extensions.
 
 ### Fixed
 
+- Examples: `http_listen_example` proposed `2026-07-28` in an `initialize` handshake and failed; it now uses
+  `2025-11-25`, the revision its session-based GET listen belongs to. `http_client_auth` decoded the hex digits
+  `a` to `f` of a percent-encoded redirect wrongly and stopped with "HTTP endpoint URL must be a valid absolute URL".
+  The examples that end on their own now run under `ctest` (label `examples`).
 - A `Router` that uses a shared timeout pool (`RouterOptions::timeoutPool`, `applySharedPools()`, and therefore every
   session of a `StreamableHttpServerRunner`) could be destroyed while one of its timeout handlers was still running
   on that pool, for example while it sent the cancellation that follows a timeout. The destructor now waits for
