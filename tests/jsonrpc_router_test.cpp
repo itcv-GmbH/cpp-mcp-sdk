@@ -1035,4 +1035,61 @@ TEST_CASE("Router destruction waits for a timeout handler that runs on a shared 
   sharedPool->stop();
   sharedPool->join();
 }
+
+TEST_CASE("Router can be destroyed from its own timeout handler on a dedicated timeout worker", "[jsonrpc][router]")
+{
+  static constexpr std::chrono::milliseconds kShortTimeout {50};
+  static constexpr std::chrono::seconds kBoundWait {5};
+
+  struct Owner
+  {
+    std::mutex mutex;
+    std::unique_ptr<mcp::jsonrpc::Router> router;
+    std::promise<void> destroyed;
+  };
+  const auto owner = std::make_shared<Owner>();
+  owner->router = std::make_unique<mcp::jsonrpc::Router>();
+
+  // The cancellation that follows a timeout is sent from the timeout handler,
+  // on the router's own timeout worker.
+  owner->router->setOutboundMessageSender(
+    [weakOwner = std::weak_ptr<Owner>(owner)](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Message &message) -> void
+    {
+      const std::shared_ptr<Owner> lockedOwner = weakOwner.lock();
+      if (lockedOwner == nullptr || !std::holds_alternative<mcp::jsonrpc::Notification>(message))
+      {
+        return;
+      }
+
+      std::unique_ptr<mcp::jsonrpc::Router> router;
+      {
+        const std::scoped_lock lock(lockedOwner->mutex);
+        router = std::move(lockedOwner->router);
+      }
+      router.reset();
+      lockedOwner->destroyed.set_value();
+    });
+
+  mcp::jsonrpc::OutboundRequestOptions options;
+  options.timeout = kShortTimeout;
+
+  mcp::jsonrpc::Request request;
+  request.id = kTimeoutRequestId;
+  request.method = "ping";
+  request.params = mcp::jsonrpc::JsonValue::object();
+
+  std::future<mcp::jsonrpc::Response> response;
+  {
+    const std::scoped_lock lock(owner->mutex);
+    response = owner->router->sendRequest(mcp::jsonrpc::RequestContext {}, request, options);
+  }
+
+  // The destructor must return on the worker (it must not wait for itself),
+  // and the worker must be able to leave its handler afterwards.
+  REQUIRE(owner->destroyed.get_future().wait_for(kBoundWait) == std::future_status::ready);
+  REQUIRE(response.wait_for(kBoundWait) == std::future_status::ready);
+  const mcp::jsonrpc::Response timedOut = response.get();
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::ErrorResponse>(timedOut));
+  REQUIRE(std::get<mcp::jsonrpc::ErrorResponse>(timedOut).error.message == "Request timed out.");
+}
 // NOLINTEND(readability-function-cognitive-complexity)

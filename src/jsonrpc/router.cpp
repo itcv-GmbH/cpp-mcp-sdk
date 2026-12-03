@@ -95,6 +95,40 @@ static void deleteThreadPoolWithReporter(boost::asio::thread_pool *pool, const E
   }
 }
 
+// ~thread_pool() joins its workers, so it must never run on one of them: on
+// POSIX the self-join fails and the pool is freed under the running worker, on
+// Windows it waits for itself forever. The pools are handed to a helper thread,
+// whose join returns once the worker has left its handler.
+static void destroyThreadPoolsOffThread(std::vector<std::shared_ptr<boost::asio::thread_pool>> pools, const ErrorReporter &errorReporter)
+{
+  if (pools.empty())
+  {
+    return;
+  }
+
+  // A raw pointer, so that a failed thread start leaks the pools instead of
+  // destroying them here.
+  // NOLINTNEXTLINE(cppcoreguidelines-owning-memory)
+  const auto *handedOver = new std::vector<std::shared_ptr<boost::asio::thread_pool>>(std::move(pools));
+  try
+  {
+    std::thread deletionThread(::mcp::detail::threadBoundary(
+      [handedOver]() noexcept -> void
+      {
+        // NOLINTNEXTLINE(cppcoreguidelines-owning-memory)
+        delete handedOver;
+      },
+      errorReporter,
+      "RouterTimeoutPoolDeletion"));
+    deletionThread.detach();
+  }
+  // NOLINTNEXTLINE(bugprone-empty-catch)
+  catch (...)
+  {
+    // Thread creation failed: leak the pools.
+  }
+}
+
 static auto senderKey(const RequestContext &context) -> std::string
 {
   if (context.sessionId.has_value())
@@ -414,6 +448,21 @@ Router::~Router() noexcept
     // one handler that cannot be waited for.
     timeoutHandlerGate_->close(isCurrentThreadTimeoutWorker() ? 1U : 0U);
     stopTimeoutWorker();
+    if (isCurrentThreadTimeoutWorker())
+    {
+      // This thread belongs to one of the pools below (stopTimeoutWorker() only
+      // retired it), so their destructors must run elsewhere.
+      std::vector<std::shared_ptr<boost::asio::thread_pool>> ownThreadPools;
+      {
+        const std::scoped_lock lock(mutex_);
+        ownThreadPools.swap(retiredTimeoutPools_);
+        if (timeoutPool_)
+        {
+          ownThreadPools.push_back(std::move(timeoutPool_));
+        }
+      }
+      detail::destroyThreadPoolsOffThread(std::move(ownThreadPools), options_.errorReporter);
+    }
     {
       const std::scoped_lock lock(mutex_);
       timeoutPool_.reset();
