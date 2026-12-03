@@ -36,12 +36,14 @@ and how a lane run turns into an evidence record.
   files; `<PKG>` must be the file's `package`, and `polarity` must agree with `P`/`N`.
 - `rows`: requirement row ids from `rows.json`.
 - `lane`: `L1` to `L7` (plan section 7).
-- `test`: the CTest test name. For conformance scenarios it is
-  `conformance:<leg>:<scenario>`, for example `conformance:server:tasks-lifecycle`
-  (`<leg>` is `server`, `client` or `authorization-server`).
+- `test`: the CTest test name — including for L5 conformance scenarios (for example
+  `mcp_sdk_conformance_official_server_tasks-lifecycle` or
+  `mcp_sdk_conformance_official_client_auth_client-credentials-jwt`). `make_evidence.py`
+  also accepts `conformance:<leg>:<scenario>` (with `<leg>` one of `server`, `client` or
+  `authorization-server`) when resolving directly from conformance runner directories.
 - `case`: the Catch2 test case title, exactly as Catch2 reports it (`SCENARIO("x")` is
   `Scenario: x`). Required on `L1` and `L2`; omitted for scenarios whose result is the whole
-  CTest test or the conformance scenario.
+  CTest test or a conformance directory entry.
 - Every `L1`/`L2` scenario's id is a tag on exactly one Catch2 test case:
   `TEST_CASE("tasks/get returns the status variant", "[ext][ext_tasks][TSK-P-012]")`.
 
@@ -85,33 +87,40 @@ executable's own JUnit reporter; the CTest file alone is not enough. A scenario 
 has no per-case result is recorded as `not-run`, and a passing case whose executable failed
 under CTest (crash, sanitizer report at exit) is recorded as `fail`.
 
-Per-case JUnit without changing the test commands: Catch2 3.x adds a JUnit reporter that
+Per-case JUnit without changing the test arguments: Catch2 3.x adds a JUnit reporter that
 writes to `$XML_OUTPUT_FILE` when `$BAZEL_TEST` is set, next to the default console
-reporter. `tools/extensions/catch2_junit_launcher.py` sets both per executable
-(`<dir>/<executable>.xml`) when `MCP_EXT_JUNIT_DIR` is set. It is attached as the CTest test
-launcher, which needs CMake 3.29 or newer (`CMAKE_TEST_LAUNCHER`); the `cmake` package of
-Ubuntu 24.04 is 3.28, so a Linux lane needs a newer CMake (for example from `pip`) or runs the
-executables directly with `--reporter console --reporter JUnit::out=<dir>/<test>.xml`.
-The launcher sets these variables for every test it starts; executables without Catch2 ignore
-them. Child processes inherit them, so a Catch2 test must not spawn another Catch2 executable
-(the helpers the tests spawn today, such as `mcp_sdk_test_stdio_subprocess_server`, are not
-Catch2 programs).
+reporter. There are two ways to wire it:
+
+1. **Version-independent CMake option (used in CI on Linux, macOS and Windows; works on
+   CMake 3.16+ and needs no Python on the test runner):** pass
+   `-DMCP_SDK_CATCH2_JUNIT_DIR=<dir>` at configure time. `tests/CMakeLists.txt` creates the
+   directory and sets `BAZEL_TEST=1` and `XML_OUTPUT_FILE=<dir>/<test>.xml` on every
+   `mcp_add_test` CTest entry.
+2. **Runtime launcher (CMake >= 3.29 only):** configure with
+   `-DCMAKE_TEST_LAUNCHER=<python3>;<repo>/tools/extensions/catch2_junit_launcher.py` and
+   pass `MCP_EXT_JUNIT_DIR=<dir>` when invoking `ctest`.
+
+Child processes inherit both environment variables, so a Catch2 test must not spawn another
+Catch2 executable (the helpers the tests spawn today, such as
+`mcp_sdk_test_stdio_subprocess_server`, are not Catch2 programs).
 
 ```sh
-cmake -S . -B build/ci ... "-DCMAKE_TEST_LAUNCHER=$(command -v python3);$PWD/tools/extensions/catch2_junit_launcher.py"
+cmake -S . -B build/ci ... -DMCP_SDK_CATCH2_JUNIT_DIR="$PWD/build/junit"
 cmake --build build/ci --parallel 4
 started=$(date -u +%FT%TZ)
-MCP_EXT_JUNIT_DIR=build/junit ctest --test-dir build/ci -L mode_stateless --output-junit "$PWD/build/junit/ctest.xml"; rc=$?
-python3 tools/extensions/make_evidence.py --lane L1-unit-stateless --exit-code "$rc" \
+ctest --test-dir build/ci --output-junit "$PWD/build/junit/ctest.xml"; rc=$?
+python3 tools/extensions/make_evidence.py --lane L1-unit-linux --exit-code "$rc" \
   --started-at "$started" --finished-at "$(date -u +%FT%TZ)" --compiler "gcc 14.2" \
   --ctest-junit build/junit/ctest.xml --catch2-junit build/junit \
-  --out "evidence/L1-unit-stateless-$(git rev-parse HEAD).json"
+  --out "evidence/L1-unit-linux-$(git rev-parse HEAD).json"
 ```
 
 Pass the lane's real exit code; `make_evidence.py` records it and does not judge the run.
 The lane name starts with the registry lane (`L1-...` records satisfy `L1` scenarios). A
 filtered run (`-R`, `-E`, a subset of labels) is not a full lane unless the lane is defined by
-that filter.
+that filter. In GitLab CI, each lane job archives its JUnit XMLs and lane metadata, and the
+final `evidence:collect` stage runs `tools/extensions/collect_ci_evidence.py collect` to build
+and verify every lane's evidence record.
 
 ### Integration lanes (L3, L4)
 
@@ -121,10 +130,11 @@ Scenarios without `case` take the CTest result of `test`: run the lane's CTest l
 
 ### Conformance lane (L5)
 
-Run the conformance runner with `-o <dir>`; it writes one `checks.json` per scenario under
-`<dir>/<leg prefix><scenario>-<timestamp>/`. Pass `<dir>` as `--conformance`. A scenario is
-`fail` if any check is `FAILURE`, `pass` if none failed and at least one is `SUCCESS`, and
-`skipped` otherwise.
+Registered L5 scenarios bind their CTest test names (`mcp_sdk_conformance_official_...` in
+`tests/extensions/registry/*_l5.json`) and resolve from the lane's `--ctest-junit` file.
+`make_evidence.py` also supports scenarios whose `test` is `conformance:<leg>:<scenario>`:
+pass the conformance runner's `-o <dir>` as `--conformance` (`fail` if any check is
+`FAILURE`, `pass` if none failed and at least one is `SUCCESS`, `skipped` otherwise).
 
 ### Acceptance
 
@@ -139,4 +149,5 @@ python3 tools/checks/check_extension_scenarios.py --evidence <all records of the
 ```sh
 python3 tools/checks/test_check_extension_scenarios.py
 python3 tools/extensions/test_make_evidence.py
+python3 tools/extensions/test_collect_ci_evidence.py
 ```

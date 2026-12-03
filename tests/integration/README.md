@@ -114,11 +114,10 @@ L4 smoke tests (`tests/interop_ts`):
 
 `tests/interop_ts/scripts/run_interop.py` starts each server on an ephemeral
 port, runs the client under a hard timeout, always stops the server, and writes
-`<build>/tests/interop_ts/results/<direction>.json`. Each test starts a fresh C++
-server: a second TypeScript client against one long-lived C++ server fails its
-`server/discover` probe, because the C++ server rejects a reused JSON-RPC id from
-an unrelated stateless request (suspected defect D2, see
-`tests/conformance_official/KNOWN_GAPS.md`).
+`<build>/tests/interop_ts/results/<direction>.json`. Each test starts a fresh
+C++ server for test isolation (the earlier stateless cross-request JSON-RPC id
+collision, defect D2, was fixed in commit `63c4193`; see
+`tests/conformance_official/KNOWN_GAPS.md` and `tests/ext_framework_defects_test.cpp`).
 
 ```
 cmake -S . -B build/ci ... -DMCP_SDK_INTEGRATION_TESTS=ON -DMCP_SDK_TS_INTEROP_TESTS=ON -DMCP_SDK_CONFORMANCE_TESTS=ON
