@@ -3017,3 +3017,431 @@ TEST_CASE("Client cache eligibility predicates reject MRTR state and input_requi
   inputRequiredResult["resultType"] = "input_required";
   REQUIRE(mcp::client::detail::isInputRequiredResult(inputRequiredResult));
 }
+
+TEST_CASE("TSK-12: direct elicitation/create accepts multi-select enum schemas and string-array answers", "[client][elicitation][validation][TSK-P-842]")
+{
+  auto client = mcp::client::Client::create();
+  auto transport = std::make_shared<RecordingTransport>();
+  client->attachTransport(transport);
+  client->start();
+
+  mcp::lifecycle::session::ElicitationCapability elicitationCapability;
+  elicitationCapability.form = true;
+
+  mcp::client::ClientInitializeConfiguration configuration;
+  configuration.capabilities = mcp::lifecycle::session::ClientCapabilities(std::nullopt, std::nullopt, elicitationCapability, std::nullopt, std::nullopt);
+  client->setInitializeConfiguration(std::move(configuration));
+
+  const auto invokedCount = std::make_shared<std::atomic<int>>(0);
+  client->setFormElicitationHandler(
+    [invokedCount](const mcp::client::ElicitationCreateContext &, const mcp::client::FormElicitationRequest &) -> mcp::client::FormElicitationResult
+    {
+      ++(*invokedCount);
+      mcp::client::FormElicitationResult result;
+      result.action = mcp::client::ElicitationAction::kAccept;
+      result.content = mcp::jsonrpc::JsonValue::parse(R"({"colors":["Red","Blue"],"hexColors":["#FF0000"],"primary":"Green","accent":"#00FF00"})");
+      return result;
+    });
+
+  auto initializeFuture = client->initialize();
+  const auto outboundMessages = transport->messages();
+  REQUIRE(outboundMessages.size() == 1);
+  const auto &initializeRequest = std::get<mcp::jsonrpc::Request>(outboundMessages.front());
+  REQUIRE(client->handleResponse(mcp::jsonrpc::RequestContext {}, makeSuccessfulInitializeResponse(initializeRequest.id)));
+  static_cast<void>(initializeFuture.get());
+
+  mcp::jsonrpc::Request request;
+  request.id = std::int64_t {9842};
+  request.method = "elicitation/create";
+  request.params = mcp::jsonrpc::JsonValue::parse(R"({
+    "mode": "form",
+    "message": "Select colors",
+    "requestedSchema": {
+      "type": "object",
+      "properties": {
+        "colors": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 2,
+          "items": { "type": "string", "enum": ["Red", "Green", "Blue"] }
+        },
+        "hexColors": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "anyOf": [
+              { "const": "#FF0000", "title": "Red" },
+              { "const": "#00FF00", "title": "Green" }
+            ]
+          }
+        },
+        "primary": { "type": "string", "enum": ["Red", "Green", "Blue"] },
+        "accent": {
+          "type": "string",
+          "oneOf": [
+            { "const": "#FF0000", "title": "Red" },
+            { "const": "#00FF00", "title": "Green" }
+          ]
+        }
+      },
+      "required": ["colors", "hexColors", "primary", "accent"]
+    }
+  })");
+
+  const auto response = client->handleRequest(mcp::jsonrpc::RequestContext {}, request).get();
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(response));
+  CHECK(invokedCount->load() == 1);
+  const auto &result = std::get<mcp::jsonrpc::SuccessResponse>(response).result;
+  REQUIRE(result["action"].as<std::string>() == "accept");
+  REQUIRE(result["content"]["colors"].is_array());
+  REQUIRE(result["content"]["colors"].size() == 2U);
+  CHECK(result["content"]["colors"][0].as<std::string>() == "Red");
+  CHECK(result["content"]["colors"][1].as<std::string>() == "Blue");
+  REQUIRE(result["content"]["hexColors"].is_array());
+  REQUIRE(result["content"]["hexColors"].size() == 1U);
+  CHECK(result["content"]["hexColors"][0].as<std::string>() == "#FF0000");
+
+  client->stop();
+}
+
+TEST_CASE("TSK-12: direct elicitation/create rejects malformed array schemas with invalid params and bad array answers", "[client][elicitation][validation][TSK-N-843]")
+{
+  auto client = mcp::client::Client::create();
+  auto transport = std::make_shared<RecordingTransport>();
+  client->attachTransport(transport);
+  client->start();
+
+  mcp::lifecycle::session::ElicitationCapability elicitationCapability;
+  elicitationCapability.form = true;
+
+  mcp::client::ClientInitializeConfiguration configuration;
+  configuration.capabilities = mcp::lifecycle::session::ClientCapabilities(std::nullopt, std::nullopt, elicitationCapability, std::nullopt, std::nullopt);
+  client->setInitializeConfiguration(std::move(configuration));
+
+  const auto invokedCount = std::make_shared<std::atomic<int>>(0);
+  const auto answerJson = std::make_shared<std::string>(R"({"colors":["Yellow"]})");
+  client->setFormElicitationHandler(
+    [invokedCount, answerJson](const mcp::client::ElicitationCreateContext &, const mcp::client::FormElicitationRequest &) -> mcp::client::FormElicitationResult
+    {
+      ++(*invokedCount);
+      mcp::client::FormElicitationResult result;
+      result.action = mcp::client::ElicitationAction::kAccept;
+      result.content = mcp::jsonrpc::JsonValue::parse(*answerJson);
+      return result;
+    });
+
+  auto initializeFuture = client->initialize();
+  const auto outboundMessages = transport->messages();
+  REQUIRE(outboundMessages.size() == 1);
+  const auto &initializeRequest = std::get<mcp::jsonrpc::Request>(outboundMessages.front());
+  REQUIRE(client->handleResponse(mcp::jsonrpc::RequestContext {}, makeSuccessfulInitializeResponse(initializeRequest.id)));
+  static_cast<void>(initializeFuture.get());
+
+  const std::vector<std::string> badSchemas = {
+    R"({"type":"object","properties":{"tags":{"type":"array","items":{"type":"string"}}}})",
+    R"({"type":"object","properties":{"tags":{"type":"array","items":{"type":"object","properties":{"x":{"type":"string"}}}}}})",
+    R"({"type":"object","properties":{"tags":{"type":"array","items":{"type":"string","enum":["Red",7]}}}})",
+    R"({"type":"object","properties":{"tags":{"type":"array","items":{"anyOf":[{"const":"#FF0000"}]}}}})",
+  };
+
+  std::int64_t requestId = 98430;
+  for (const std::string &schemaText : badSchemas)
+  {
+    mcp::jsonrpc::Request request;
+    request.id = requestId++;
+    request.method = "elicitation/create";
+    request.params = mcp::jsonrpc::JsonValue::object();
+    (*request.params)["mode"] = "form";
+    (*request.params)["message"] = "Pick";
+    (*request.params)["requestedSchema"] = mcp::jsonrpc::JsonValue::parse(schemaText);
+
+    const auto response = client->handleRequest(mcp::jsonrpc::RequestContext {}, request).get();
+    REQUIRE(std::holds_alternative<mcp::jsonrpc::ErrorResponse>(response));
+    CHECK(std::get<mcp::jsonrpc::ErrorResponse>(response).error.code == static_cast<std::int32_t>(mcp::JsonRpcErrorCode::kInvalidParams));
+  }
+  REQUIRE(invokedCount->load() == 0);
+
+  const std::vector<std::string> badAnswers = {
+    R"({"colors":["Yellow"]})",
+    R"({"colors":[]})",
+    R"({"colors":[1,2]})",
+  };
+  for (const std::string &badAnswer : badAnswers)
+  {
+    *answerJson = badAnswer;
+    mcp::jsonrpc::Request request;
+    request.id = requestId++;
+    request.method = "elicitation/create";
+    request.params = mcp::jsonrpc::JsonValue::parse(R"({
+      "mode": "form",
+      "message": "Pick colors",
+      "requestedSchema": {
+        "type": "object",
+        "properties": {
+          "colors": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string", "enum": ["Red", "Green", "Blue"] }
+          }
+        },
+        "required": ["colors"]
+      }
+    })");
+
+    const auto response = client->handleRequest(mcp::jsonrpc::RequestContext {}, request).get();
+    REQUIRE(std::holds_alternative<mcp::jsonrpc::ErrorResponse>(response));
+    CHECK(std::get<mcp::jsonrpc::ErrorResponse>(response).error.code == static_cast<std::int32_t>(mcp::JsonRpcErrorCode::kInternalError));
+  }
+
+  client->stop();
+}
+
+TEST_CASE("TSK-12: direct elicitation/create accepts fractional number values in form elicitation results", "[client][elicitation][validation][TSK-P-846]")
+{
+  auto client = mcp::client::Client::create();
+  auto transport = std::make_shared<RecordingTransport>();
+  client->attachTransport(transport);
+  client->start();
+
+  mcp::lifecycle::session::ElicitationCapability elicitationCapability;
+  elicitationCapability.form = true;
+
+  mcp::client::ClientInitializeConfiguration configuration;
+  configuration.capabilities = mcp::lifecycle::session::ClientCapabilities(std::nullopt, std::nullopt, elicitationCapability, std::nullopt, std::nullopt);
+  client->setInitializeConfiguration(std::move(configuration));
+
+  client->setFormElicitationHandler(
+    [](const mcp::client::ElicitationCreateContext &, const mcp::client::FormElicitationRequest &) -> mcp::client::FormElicitationResult
+    {
+      mcp::client::FormElicitationResult result;
+      result.action = mcp::client::ElicitationAction::kAccept;
+      result.content = mcp::jsonrpc::JsonValue::parse(R"({"rating":4.5,"whole":2})");
+      return result;
+    });
+
+  auto initializeFuture = client->initialize();
+  const auto outboundMessages = transport->messages();
+  REQUIRE(outboundMessages.size() == 1);
+  const auto &initializeRequest = std::get<mcp::jsonrpc::Request>(outboundMessages.front());
+  REQUIRE(client->handleResponse(mcp::jsonrpc::RequestContext {}, makeSuccessfulInitializeResponse(initializeRequest.id)));
+  static_cast<void>(initializeFuture.get());
+
+  mcp::jsonrpc::Request request;
+  request.id = std::int64_t {9846};
+  request.method = "elicitation/create";
+  request.params = mcp::jsonrpc::JsonValue::parse(R"({
+    "mode": "form",
+    "message": "Rate item",
+    "requestedSchema": {
+      "type": "object",
+      "properties": {
+        "rating": { "type": "number", "minimum": 0.5, "maximum": 5.0, "default": 3.5 },
+        "whole": { "type": "integer", "minimum": 1, "maximum": 10 }
+      },
+      "required": ["rating", "whole"]
+    }
+  })");
+
+  const auto response = client->handleRequest(mcp::jsonrpc::RequestContext {}, request).get();
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(response));
+  const auto &result = std::get<mcp::jsonrpc::SuccessResponse>(response).result;
+  REQUIRE(result["action"].as<std::string>() == "accept");
+  CHECK(result["content"]["rating"].as<double>() == 4.5);
+  CHECK(result["content"]["whole"].as<std::int64_t>() == 2);
+
+  client->stop();
+}
+
+TEST_CASE("TSK-12: direct elicitation/create rejects fractional values for integer fields and out-of-range numbers", "[client][elicitation][validation][TSK-N-847]")
+{
+  auto client = mcp::client::Client::create();
+  auto transport = std::make_shared<RecordingTransport>();
+  client->attachTransport(transport);
+  client->start();
+
+  mcp::lifecycle::session::ElicitationCapability elicitationCapability;
+  elicitationCapability.form = true;
+
+  mcp::client::ClientInitializeConfiguration configuration;
+  configuration.capabilities = mcp::lifecycle::session::ClientCapabilities(std::nullopt, std::nullopt, elicitationCapability, std::nullopt, std::nullopt);
+  client->setInitializeConfiguration(std::move(configuration));
+
+  const auto answerJson = std::make_shared<std::string>(R"({"rating":4.5,"count":2.5})");
+  client->setFormElicitationHandler(
+    [answerJson](const mcp::client::ElicitationCreateContext &, const mcp::client::FormElicitationRequest &) -> mcp::client::FormElicitationResult
+    {
+      mcp::client::FormElicitationResult result;
+      result.action = mcp::client::ElicitationAction::kAccept;
+      result.content = mcp::jsonrpc::JsonValue::parse(*answerJson);
+      return result;
+    });
+
+  auto initializeFuture = client->initialize();
+  const auto outboundMessages = transport->messages();
+  REQUIRE(outboundMessages.size() == 1);
+  const auto &initializeRequest = std::get<mcp::jsonrpc::Request>(outboundMessages.front());
+  REQUIRE(client->handleResponse(mcp::jsonrpc::RequestContext {}, makeSuccessfulInitializeResponse(initializeRequest.id)));
+  static_cast<void>(initializeFuture.get());
+
+  const std::vector<std::string> badAnswers = {
+    R"({"rating":4.5,"count":2.5})",
+    R"({"rating":5.5,"count":2})",
+    R"({"rating":0.1,"count":2})",
+  };
+
+  std::int64_t requestId = 98470;
+  for (const std::string &badAnswer : badAnswers)
+  {
+    *answerJson = badAnswer;
+    mcp::jsonrpc::Request request;
+    request.id = requestId++;
+    request.method = "elicitation/create";
+    request.params = mcp::jsonrpc::JsonValue::parse(R"({
+      "mode": "form",
+      "message": "Provide numbers",
+      "requestedSchema": {
+        "type": "object",
+        "properties": {
+          "rating": { "type": "number", "minimum": 0.5, "maximum": 5.0 },
+          "count": { "type": "integer", "minimum": 1, "maximum": 10 }
+        },
+        "required": ["rating", "count"]
+      }
+    })");
+
+    const auto response = client->handleRequest(mcp::jsonrpc::RequestContext {}, request).get();
+    REQUIRE(std::holds_alternative<mcp::jsonrpc::ErrorResponse>(response));
+    CHECK(std::get<mcp::jsonrpc::ErrorResponse>(response).error.code == static_cast<std::int32_t>(mcp::JsonRpcErrorCode::kInternalError));
+  }
+
+  client->stop();
+}
+
+TEST_CASE("TSK-12: direct elicitation/create accepts valid compilable form requestedSchema with supported dialect and constraints", "[client][elicitation][validation][TSK-P-860]")
+{
+  auto client = mcp::client::Client::create();
+  auto transport = std::make_shared<RecordingTransport>();
+  client->attachTransport(transport);
+  client->start();
+
+  mcp::lifecycle::session::ElicitationCapability elicitationCapability;
+  elicitationCapability.form = true;
+
+  mcp::client::ClientInitializeConfiguration configuration;
+  configuration.capabilities = mcp::lifecycle::session::ClientCapabilities(std::nullopt, std::nullopt, elicitationCapability, std::nullopt, std::nullopt);
+  client->setInitializeConfiguration(std::move(configuration));
+
+  const auto invokedCount = std::make_shared<std::atomic<int>>(0);
+  client->setFormElicitationHandler(
+    [invokedCount](const mcp::client::ElicitationCreateContext &, const mcp::client::FormElicitationRequest &) -> mcp::client::FormElicitationResult
+    {
+      ++(*invokedCount);
+      mcp::client::FormElicitationResult result;
+      result.action = mcp::client::ElicitationAction::kAccept;
+      result.content = mcp::jsonrpc::JsonValue::parse(R"({"handle":"octocat","email":"octocat@example.com"})");
+      return result;
+    });
+
+  auto initializeFuture = client->initialize();
+  const auto outboundMessages = transport->messages();
+  REQUIRE(outboundMessages.size() == 1);
+  const auto &initializeRequest = std::get<mcp::jsonrpc::Request>(outboundMessages.front());
+  REQUIRE(client->handleResponse(mcp::jsonrpc::RequestContext {}, makeSuccessfulInitializeResponse(initializeRequest.id)));
+  static_cast<void>(initializeFuture.get());
+
+  mcp::jsonrpc::Request request;
+  request.id = std::int64_t {9850};
+  request.method = "elicitation/create";
+  request.params = mcp::jsonrpc::JsonValue::parse(R"({
+    "mode": "form",
+    "message": "Profile",
+    "requestedSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "UserProfile",
+      "description": "Flat user profile",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "handle": { "type": "string", "minLength": 3, "maxLength": 20, "pattern": "^[a-z]+$" },
+        "email": { "type": "string", "format": "email" }
+      },
+      "required": ["handle", "email"]
+    }
+  })");
+
+  const auto response = client->handleRequest(mcp::jsonrpc::RequestContext {}, request).get();
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(response));
+  CHECK(invokedCount->load() == 1);
+  const auto &result = std::get<mcp::jsonrpc::SuccessResponse>(response).result;
+  CHECK(result["content"]["handle"].as<std::string>() == "octocat");
+  CHECK(result["content"]["email"].as<std::string>() == "octocat@example.com");
+
+  client->stop();
+}
+
+TEST_CASE("TSK-12: direct elicitation/create refuses uncompilable, $ref/$defs, or unsupported-keyword form requestedSchema with invalid params before invoking handler",
+          "[client][elicitation][validation][TSK-N-861]")
+{
+  auto client = mcp::client::Client::create();
+  auto transport = std::make_shared<RecordingTransport>();
+  client->attachTransport(transport);
+  client->start();
+
+  mcp::lifecycle::session::ElicitationCapability elicitationCapability;
+  elicitationCapability.form = true;
+
+  mcp::client::ClientInitializeConfiguration configuration;
+  configuration.capabilities = mcp::lifecycle::session::ClientCapabilities(std::nullopt, std::nullopt, elicitationCapability, std::nullopt, std::nullopt);
+  client->setInitializeConfiguration(std::move(configuration));
+
+  const auto invokedCount = std::make_shared<std::atomic<int>>(0);
+  client->setFormElicitationHandler(
+    [invokedCount](const mcp::client::ElicitationCreateContext &, const mcp::client::FormElicitationRequest &) -> mcp::client::FormElicitationResult
+    {
+      ++(*invokedCount);
+      mcp::client::FormElicitationResult result;
+      result.action = mcp::client::ElicitationAction::kAccept;
+      result.content = mcp::jsonrpc::JsonValue::parse(R"({"name":"octocat"})");
+      return result;
+    });
+
+  auto initializeFuture = client->initialize();
+  const auto outboundMessages = transport->messages();
+  REQUIRE(outboundMessages.size() == 1);
+  const auto &initializeRequest = std::get<mcp::jsonrpc::Request>(outboundMessages.front());
+  REQUIRE(client->handleResponse(mcp::jsonrpc::RequestContext {}, makeSuccessfulInitializeResponse(initializeRequest.id)));
+  static_cast<void>(initializeFuture.get());
+
+  const std::vector<std::string> badSchemas = {
+    R"({"type":"object","$defs":{"Name":{"type":"string"}},"properties":{"name":{"$ref":"#/$defs/Name"}}})",
+    R"({"type":"object","$defs":{"Unused":{"type":"string"}},"properties":{"name":{"type":"string"}}})",
+    R"({"type":"object","definitions":{"Unused":{"type":"string"}},"properties":{"name":{"type":"string"}}})",
+    R"({"$schema":"https://example.com/unknown-dialect","type":"object","properties":{"name":{"type":"string"}}})",
+    R"({"type":"object","properties":{"name":{"type":"string","pattern":"["}}})",
+    R"({"type":"object","properties":{"name":{"type":"string","minLength":"bad"}}})",
+    R"({"type":"object","properties":{"name":{"type":"string","minLength":-1}}})",
+    R"({"type":"object","properties":{"name":{"type":"string","format":"bogus"}}})",
+    R"({"type":"object","allOf":[{"required":["name"]}],"properties":{"name":{"type":"string"}}})",
+    R"({"type":"object","not":{"required":["secret"]},"properties":{"name":{"type":"string"}}})",
+    R"({"type":"object","properties":{"name":{"type":"string","anyOf":[{"minLength":1}]}}})",
+  };
+
+  std::int64_t requestId = 98510;
+  for (const std::string &schemaText : badSchemas)
+  {
+    mcp::jsonrpc::Request request;
+    request.id = requestId++;
+    request.method = "elicitation/create";
+    request.params = mcp::jsonrpc::JsonValue::object();
+    (*request.params)["mode"] = "form";
+    (*request.params)["message"] = "Collect fields";
+    (*request.params)["requestedSchema"] = mcp::jsonrpc::JsonValue::parse(schemaText);
+
+    const auto response = client->handleRequest(mcp::jsonrpc::RequestContext {}, request).get();
+    REQUIRE(std::holds_alternative<mcp::jsonrpc::ErrorResponse>(response));
+    CHECK(std::get<mcp::jsonrpc::ErrorResponse>(response).error.code == static_cast<std::int32_t>(mcp::JsonRpcErrorCode::kInvalidParams));
+  }
+  REQUIRE(invokedCount->load() == 0);
+
+  client->stop();
+}

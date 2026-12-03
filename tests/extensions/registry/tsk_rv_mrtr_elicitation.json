@@ -1,0 +1,146 @@
+{
+  "package": "TSK",
+  "scenarios": [
+    {
+      "id": "TSK-P-840",
+      "polarity": "positive",
+      "rows": [
+        "TSK-12"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_mrtr",
+      "case": "TSK-12: makeInputFetcher accepts multi-select and single-select enum schemas and string-array answers"
+    },
+    {
+      "id": "TSK-N-841",
+      "polarity": "negative",
+      "rows": [
+        "TSK-12"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_mrtr",
+      "case": "TSK-12: makeInputFetcher rejects malformed multi-select enum schemas and invalid array answers"
+    },
+    {
+      "id": "TSK-P-842",
+      "polarity": "positive",
+      "rows": [
+        "TSK-12"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_client",
+      "case": "TSK-12: direct elicitation/create accepts multi-select enum schemas and string-array answers"
+    },
+    {
+      "id": "TSK-N-843",
+      "polarity": "negative",
+      "rows": [
+        "TSK-12"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_client",
+      "case": "TSK-12: direct elicitation/create rejects malformed array schemas with invalid params and bad array answers"
+    },
+    {
+      "id": "TSK-P-844",
+      "polarity": "positive",
+      "rows": [
+        "TSK-12"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_mrtr",
+      "case": "TSK-12: makeInputFetcher accepts fractional number values in form elicitation results"
+    },
+    {
+      "id": "TSK-N-845",
+      "polarity": "negative",
+      "rows": [
+        "TSK-12"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_mrtr",
+      "case": "TSK-12: makeInputFetcher rejects fractional values for integer fields, out-of-range numbers, and non-finite doubles"
+    },
+    {
+      "id": "TSK-P-846",
+      "polarity": "positive",
+      "rows": [
+        "TSK-12"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_client",
+      "case": "TSK-12: direct elicitation/create accepts fractional number values in form elicitation results"
+    },
+    {
+      "id": "TSK-N-847",
+      "polarity": "negative",
+      "rows": [
+        "TSK-12"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_client",
+      "case": "TSK-12: direct elicitation/create rejects fractional values for integer fields and out-of-range numbers"
+    },
+    {
+      "id": "TSK-P-848",
+      "polarity": "positive",
+      "rows": [
+        "TSK-12"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_mrtr",
+      "case": "TSK-12: makeInputFetcher accepts valid compilable form requestedSchema with supported dialect and constraints"
+    },
+    {
+      "id": "TSK-N-849",
+      "polarity": "negative",
+      "rows": [
+        "TSK-12"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_mrtr",
+      "case": "TSK-12: makeInputFetcher refuses uncompilable, $ref/$defs, or unsupported-keyword form requestedSchema before invoking handler"
+    },
+    {
+      "id": "TSK-P-860",
+      "polarity": "positive",
+      "rows": [
+        "TSK-12"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_client",
+      "case": "TSK-12: direct elicitation/create accepts valid compilable form requestedSchema with supported dialect and constraints"
+    },
+    {
+      "id": "TSK-N-861",
+      "polarity": "negative",
+      "rows": [
+        "TSK-12"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_client",
+      "case": "TSK-12: direct elicitation/create refuses uncompilable, $ref/$defs, or unsupported-keyword form requestedSchema with invalid params before invoking handler"
+    },
+    {
+      "id": "TSK-P-862",
+      "polarity": "positive",
+      "rows": [
+        "TSK-12",
+        "TSK-14"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_client",
+      "case": "TSK-12: waitForTask fulfils task form inputRequests with multi-select enum string arrays and fractional numbers"
+    },
+    {
+      "id": "TSK-N-863",
+      "polarity": "negative",
+      "rows": [
+        "TSK-12"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_client",
+      "case": "TSK-12: waitForTask refuses task form inputRequests with uncompilable or $ref/$defs requestedSchema before invoking handler or sending tasks/update"
+    }
+  ]
+}

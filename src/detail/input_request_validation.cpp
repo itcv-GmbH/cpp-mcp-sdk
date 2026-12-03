@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -11,35 +12,357 @@
 #include "mcp/detail/input_request_validation.hpp"
 
 #include "mcp/schema/format_diagnostics.hpp"
+#include "mcp/schema/schema_validation_options.hpp"
+#include "mcp/schema/tool_schema_kind.hpp"
 #include "mcp/schema/validation_result.hpp"
 #include "mcp/schema/validator.hpp"
 #include "mcp/sdk/version.hpp"
-
 namespace mcp::detail
 {
 
 static constexpr std::uint32_t kDecimalBase = 10U;
 static constexpr std::uint32_t kMaxValidPort = 65535U;
 
+enum class NumberPropertyKind : std::uint8_t
+{
+  kNumber,
+  kInteger,
+};
+
+static auto modernMcpSchemaValidator() -> const schema::Validator &
+{
+  static const schema::Validator validator = schema::Validator::loadPinnedMcpSchemaForRevision(sdk::kProtocolVersion20260728);
+  return validator;
+}
+
+static auto isNonNegativeInteger(const jsonrpc::JsonValue &value) noexcept -> bool
+{
+  if (value.is_bool())
+  {
+    return false;
+  }
+  if (value.is_uint64())
+  {
+    return true;
+  }
+  return value.is_int64() && value.as<std::int64_t>() >= 0;
+}
+
+static auto isIntegerValue(const jsonrpc::JsonValue &value) noexcept -> bool
+{
+  return !value.is_bool() && (value.is_int64() || value.is_uint64());
+}
+
+static auto isFiniteNumber(const jsonrpc::JsonValue &value) noexcept -> bool
+{
+  if (value.is_bool())
+  {
+    return false;
+  }
+  if (value.is_int64() || value.is_uint64())
+  {
+    return true;
+  }
+  return value.is_double() && std::isfinite(value.as<double>());
+}
+
+static auto isStringArray(const jsonrpc::JsonValue &value) -> bool
+{
+  if (!value.is_array())
+  {
+    return false;
+  }
+  return std::all_of(value.array_range().begin(), value.array_range().end(), [](const auto &entry) -> bool { return entry.is_string(); });
+}
+
+static auto isValidStringFormat(std::string_view format) noexcept -> bool
+{
+  return format == "email" || format == "uri" || format == "date" || format == "date-time";
+}
+
+static auto isValidTitledEnumOption(const jsonrpc::JsonValue &entry) -> bool
+{
+  if (!entry.is_object() || !entry.contains("const") || !entry.contains("title"))
+  {
+    return false;
+  }
+  if (!entry["const"].is_string() || !entry["title"].is_string())
+  {
+    return false;
+  }
+  return std::all_of(entry.object_range().begin(), entry.object_range().end(), [](const auto &member) -> bool { return member.key() == "const" || member.key() == "title"; });
+}
+
+static auto isValidTitledEnumOptions(const jsonrpc::JsonValue &options) -> bool
+{
+  if (!options.is_array() || options.empty())
+  {
+    return false;
+  }
+  return std::all_of(options.array_range().begin(), options.array_range().end(), [](const auto &entry) -> bool { return isValidTitledEnumOption(entry); });
+}
+
+static auto isValidFormStringKeyword(std::string_view key, const jsonrpc::JsonValue &value) -> bool
+{
+  if (key == "type")
+  {
+    return true;
+  }
+  if (key == "title" || key == "description" || key == "default" || key == "pattern")
+  {
+    return value.is_string();
+  }
+  if (key == "minLength" || key == "maxLength")
+  {
+    return isNonNegativeInteger(value);
+  }
+  if (key == "format")
+  {
+    return value.is_string() && isValidStringFormat(value.as<std::string>());
+  }
+  if (key == "enum")
+  {
+    return isStringArray(value) && !value.empty();
+  }
+  if (key == "enumNames")
+  {
+    return isStringArray(value);
+  }
+  if (key == "oneOf")
+  {
+    return isValidTitledEnumOptions(value);
+  }
+  return false;
+}
+
+static auto validateFormStringProperty(const jsonrpc::JsonValue &propertySchema) -> bool
+{
+  const bool hasEnum = propertySchema.contains("enum");
+  const bool hasOneOf = propertySchema.contains("oneOf");
+  if (hasEnum && hasOneOf)
+  {
+    return false;
+  }
+  if (propertySchema.contains("enumNames") && !hasEnum)
+  {
+    return false;
+  }
+
+  return std::all_of(
+    propertySchema.object_range().begin(), propertySchema.object_range().end(), [](const auto &member) -> bool { return isValidFormStringKeyword(member.key(), member.value()); });
+}
+
+static auto isValidFormNumberKeyword(std::string_view key, const jsonrpc::JsonValue &value, NumberPropertyKind kind) -> bool
+{
+  if (key == "type")
+  {
+    return true;
+  }
+  if (key == "title" || key == "description")
+  {
+    return value.is_string();
+  }
+  if (key == "minimum" || key == "maximum")
+  {
+    return isFiniteNumber(value);
+  }
+  if (key == "default")
+  {
+    return kind == NumberPropertyKind::kInteger ? isIntegerValue(value) : isFiniteNumber(value);
+  }
+  return false;
+}
+
+static auto validateFormNumberProperty(const jsonrpc::JsonValue &propertySchema, NumberPropertyKind kind) -> bool
+{
+  return std::all_of(propertySchema.object_range().begin(),
+                     propertySchema.object_range().end(),
+                     [kind](const auto &member) -> bool { return isValidFormNumberKeyword(member.key(), member.value(), kind); });
+}
+
+static auto isValidFormBooleanKeyword(std::string_view key, const jsonrpc::JsonValue &value) -> bool
+{
+  if (key == "type")
+  {
+    return true;
+  }
+  if (key == "title" || key == "description")
+  {
+    return value.is_string();
+  }
+  if (key == "default")
+  {
+    return value.is_bool();
+  }
+  return false;
+}
+
+static auto validateFormBooleanProperty(const jsonrpc::JsonValue &propertySchema) -> bool
+{
+  return std::all_of(
+    propertySchema.object_range().begin(), propertySchema.object_range().end(), [](const auto &member) -> bool { return isValidFormBooleanKeyword(member.key(), member.value()); });
+}
+
+static auto validateFormMultiSelectItems(const jsonrpc::JsonValue &itemsSchema) -> bool
+{
+  if (!itemsSchema.is_object())
+  {
+    return false;
+  }
+
+  const bool hasEnum = itemsSchema.contains("enum");
+  const bool hasAnyOf = itemsSchema.contains("anyOf");
+  if (hasEnum == hasAnyOf)
+  {
+    return false;
+  }
+
+  if (hasEnum)
+  {
+    // UntitledMultiSelectEnumSchema: { type: "string", enum: string[] }
+    if (!itemsSchema.contains("type") || !itemsSchema["type"].is_string() || itemsSchema["type"].as<std::string>() != "string")
+    {
+      return false;
+    }
+    if (!isStringArray(itemsSchema["enum"]) || itemsSchema["enum"].empty())
+    {
+      return false;
+    }
+    return std::all_of(
+      itemsSchema.object_range().begin(), itemsSchema.object_range().end(), [](const auto &member) -> bool { return member.key() == "type" || member.key() == "enum"; });
+  }
+
+  // TitledMultiSelectEnumSchema: { anyOf: Array<{ const: string, title: string }> }
+  if (!isValidTitledEnumOptions(itemsSchema["anyOf"]))
+  {
+    return false;
+  }
+  return std::all_of(itemsSchema.object_range().begin(),
+                     itemsSchema.object_range().end(),
+                     [](const auto &member) -> bool
+                     {
+                       const std::string_view key = member.key();
+                       const jsonrpc::JsonValue &value = member.value();
+                       return key == "anyOf" || (key == "type" && value.is_string() && value.as<std::string>() == "string");
+                     });
+}
+
+static auto isValidFormArrayKeyword(std::string_view key, const jsonrpc::JsonValue &value) -> bool
+{
+  if (key == "type" || key == "items")
+  {
+    return true;
+  }
+  if (key == "title" || key == "description")
+  {
+    return value.is_string();
+  }
+  if (key == "minItems" || key == "maxItems")
+  {
+    return isNonNegativeInteger(value);
+  }
+  if (key == "uniqueItems")
+  {
+    return value.is_bool();
+  }
+  if (key == "default")
+  {
+    return isStringArray(value);
+  }
+  return false;
+}
+
+static auto validateFormArrayProperty(const jsonrpc::JsonValue &propertySchema) -> bool
+{
+  if (!propertySchema.contains("items") || !validateFormMultiSelectItems(propertySchema["items"]))
+  {
+    return false;
+  }
+
+  return std::all_of(
+    propertySchema.object_range().begin(), propertySchema.object_range().end(), [](const auto &member) -> bool { return isValidFormArrayKeyword(member.key(), member.value()); });
+}
+
 static auto validateFormSchemaPrimitiveProperty(const jsonrpc::JsonValue &propertySchema) -> bool
 {
-  if (!propertySchema.is_object())
-  {
-    return false;
-  }
-
-  if (propertySchema.contains("properties") || propertySchema.contains("items") || propertySchema.contains("additionalProperties"))
-  {
-    return false;
-  }
-
-  if (!propertySchema.contains("type") || !propertySchema["type"].is_string())
+  if (!propertySchema.is_object() || !propertySchema.contains("type") || !propertySchema["type"].is_string())
   {
     return false;
   }
 
   const std::string type = propertySchema["type"].as<std::string>();
-  return type == "string" || type == "integer" || type == "number" || type == "boolean";
+  if (type == "string")
+  {
+    return validateFormStringProperty(propertySchema);
+  }
+  if (type == "number")
+  {
+    return validateFormNumberProperty(propertySchema, NumberPropertyKind::kNumber);
+  }
+  if (type == "integer")
+  {
+    return validateFormNumberProperty(propertySchema, NumberPropertyKind::kInteger);
+  }
+  if (type == "boolean")
+  {
+    return validateFormBooleanProperty(propertySchema);
+  }
+  if (type == "array")
+  {
+    return validateFormArrayProperty(propertySchema);
+  }
+
+  return false;
+}
+
+static auto validateFormRequestedSchemaTopLevelKeyword(std::string_view key, const jsonrpc::JsonValue &value) -> std::optional<std::string>
+{
+  if (key == "type" || key == "properties")
+  {
+    return std::nullopt;
+  }
+  if (key == "$schema" || key == "title" || key == "description")
+  {
+    if (!value.is_string())
+    {
+      return "elicitation/create form mode requires requestedSchema." + std::string(key) + " to be a string when present";
+    }
+    return std::nullopt;
+  }
+  if (key == "required")
+  {
+    if (!value.is_array())
+    {
+      return "elicitation/create form mode requires requestedSchema.required to be an array when present";
+    }
+    if (!isStringArray(value))
+    {
+      return "elicitation/create form mode requires requestedSchema.required entries to be strings";
+    }
+    return std::nullopt;
+  }
+  if (key == "additionalProperties")
+  {
+    if (!value.is_bool())
+    {
+      return "elicitation/create form mode requires requestedSchema.additionalProperties to be a boolean when present";
+    }
+    return std::nullopt;
+  }
+  return "elicitation/create form mode does not support requestedSchema keyword '" + std::string(key) + "'";
+}
+
+static auto validateFormRequestedSchemaTopLevelKeywords(const jsonrpc::JsonValue &requestedSchema) -> std::optional<std::string>
+{
+  for (const auto &member : requestedSchema.object_range())
+  {
+    if (const auto error = validateFormRequestedSchemaTopLevelKeyword(member.key(), member.value()); error.has_value())
+    {
+      return error;
+    }
+  }
+
+  return std::nullopt;
 }
 
 auto validateFormRequestedSchemaObject(const jsonrpc::JsonValue &requestedSchema) -> std::optional<std::string>
@@ -59,28 +382,28 @@ auto validateFormRequestedSchemaObject(const jsonrpc::JsonValue &requestedSchema
     return "elicitation/create form mode requires requestedSchema.properties to be an object";
   }
 
+  if (const auto topLevelError = validateFormRequestedSchemaTopLevelKeywords(requestedSchema); topLevelError.has_value())
+  {
+    return topLevelError;
+  }
+
   for (const auto &property : requestedSchema["properties"].object_range())
   {
     if (!validateFormSchemaPrimitiveProperty(property.value()))
     {
-      return "elicitation/create form mode only supports flat primitive properties";
+      return "elicitation/create form mode only supports flat primitive and multi-select enum properties";
     }
   }
 
-  if (requestedSchema.contains("required"))
+  // Compile requestedSchema now so malformed keywords (such as invalid regex
+  // patterns), unknown $schema dialects, or budget violations fail before any
+  // user handler runs.
+  schema::SchemaValidationOptions compileOptions;
+  compileOptions.mode = schema::ToolSchemaMode::kModern;
+  const schema::ValidationResult compileResult = modernMcpSchemaValidator().validateToolSchema(requestedSchema, schema::ToolSchemaKind::kInput, compileOptions);
+  if (!compileResult.valid)
   {
-    if (!requestedSchema["required"].is_array())
-    {
-      return "elicitation/create form mode requires requestedSchema.required to be an array when present";
-    }
-
-    for (const auto &requiredEntry : requestedSchema["required"].array_range())
-    {
-      if (!requiredEntry.is_string())
-      {
-        return "elicitation/create form mode requires requestedSchema.required entries to be strings";
-      }
-    }
+    return "elicitation/create form mode requestedSchema is invalid: " + schema::formatDiagnostics(compileResult);
   }
 
   return std::nullopt;
@@ -98,7 +421,7 @@ auto validateFormRequestedSchema(const jsonrpc::JsonValue &params) -> std::optio
 
 static auto validateFormContentValue(const jsonrpc::JsonValue &value) -> bool
 {
-  return value.is_string() || value.is_int64() || value.is_uint64() || value.is_double() || value.is_bool();
+  return value.is_string() || isFiniteNumber(value) || value.is_bool() || isStringArray(value);
 }
 
 auto validateFormResultContent(const jsonrpc::JsonValue &content) -> bool
@@ -110,7 +433,6 @@ auto validateFormResultContent(const jsonrpc::JsonValue &content) -> bool
 
   return std::all_of(content.object_range().begin(), content.object_range().end(), [](const auto &property) -> bool { return validateFormContentValue(property.value()); });
 }
-
 auto validateFormResultContentAgainstSchema(const jsonrpc::JsonValue &requestedSchema, const jsonrpc::JsonValue &content) -> std::optional<std::string>
 {
   const schema::ValidationResult validationResult = schema::Validator::validateInstanceAgainstSchema(requestedSchema, content);
@@ -513,14 +835,11 @@ auto validateSamplingRequestSemantics(bool samplingToolsEnabled, const jsonrpc::
   return std::nullopt;
 }
 
-static auto modernMcpSchemaValidator() -> const schema::Validator &
-{
-  static const schema::Validator validator = schema::Validator::loadPinnedMcpSchemaForRevision(sdk::kProtocolVersion20260728);
-  return validator;
-}
-
 auto validateModernElicitResultSchema(const jsonrpc::JsonValue &result) -> std::optional<std::string>
 {
+  // Note: modernMcpSchemaValidator() patches the upstream
+  // typescript-json-schema `--defaultNumberType integer` discrepancy in
+  // ElicitResult.content so fractional double values (NumberSchema) pass.
   const schema::ValidationResult validationResult = modernMcpSchemaValidator().validateInstance(result, "ElicitResult");
   if (!validationResult.valid)
   {

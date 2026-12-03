@@ -1378,3 +1378,133 @@ TEST_CASE("TSK-18: listenTasks() on a stopped client fails at once without openi
   REQUIRE(fixture.runner->streamCount() == 0);
   gate->open();
 }
+
+TEST_CASE("TSK-12: waitForTask fulfils task form inputRequests with multi-select enum string arrays and fractional numbers", "[ext][ext_tasks][TSK-P-862]")
+{
+  const auto formCalls = std::make_shared<std::atomic<int>>(0);
+  const HttpFixture fixture(
+    [](mcp::server::Server &server) -> void
+    {
+      tsk_test::registerTool(server,
+                             "elicit_survey",
+                             [](const ToolCallContext &) -> CallToolResult
+                             {
+                               return CallToolResult::runAsTask(
+                                 [](ToolTaskContext &task) -> CallToolResult
+                                 {
+                                   mcp::mrtr::InputRequests requests;
+                                   requests.emplace("survey", JsonValue::parse(R"({
+                                                      "method": "elicitation/create",
+                                                      "params": {
+                                                        "mode": "form",
+                                                        "message": "Complete survey",
+                                                        "requestedSchema": {
+                                                          "type": "object",
+                                                          "properties": {
+                                                            "colors": {
+                                                              "type": "array",
+                                                              "minItems": 1,
+                                                              "maxItems": 2,
+                                                              "items": { "type": "string", "enum": ["Red", "Green", "Blue"] }
+                                                            },
+                                                            "hexColors": {
+                                                              "type": "array",
+                                                              "minItems": 1,
+                                                              "items": {
+                                                                "anyOf": [
+                                                                  { "const": "#FF0000", "title": "Red" },
+                                                                  { "const": "#00FF00", "title": "Green" }
+                                                                ]
+                                                              }
+                                                            },
+                                                            "rating": {
+                                                              "type": "number",
+                                                              "minimum": 0.5,
+                                                              "maximum": 5.0
+                                                            }
+                                                          },
+                                                          "required": ["colors", "hexColors", "rating"]
+                                                        }
+                                                      }
+                                                    })"));
+                                   const auto answers = task.requestInput(std::move(requests));
+                                   if (!answers.has_value() || answers->count("survey") == 0U)
+                                   {
+                                     return CallToolResult::text("no survey answer");
+                                   }
+                                   const JsonValue &content = answers->at("survey").at("content");
+                                   const std::string c0 = content.at("colors").at(0).as<std::string>();
+                                   const std::string c1 = content.at("colors").at(1).as<std::string>();
+                                   const std::string h0 = content.at("hexColors").at(0).as<std::string>();
+                                   const double rating = content.at("rating").as<double>();
+                                   return CallToolResult::text(c0 + "," + c1 + ";" + h0 + ";" + (rating == 4.5 ? "4.5" : "bad"));
+                                 });
+                             });
+    },
+    /*declareTasks=*/true);
+
+  fixture.client->setFormElicitationHandler(
+    [formCalls](const mcp::client::ElicitationCreateContext &, const mcp::client::FormElicitationRequest &) -> mcp::client::FormElicitationResult
+    {
+      ++(*formCalls);
+      mcp::client::FormElicitationResult result;
+      result.action = mcp::client::ElicitationAction::kAccept;
+      result.content = JsonValue::parse(R"({"colors":["Red","Blue"],"hexColors":["#FF0000"],"rating":4.5})");
+      return result;
+    });
+
+  mcp::client::TaskHandle handle = fixture.client->callToolOrTask("elicit_survey").task.value();
+  mcp::client::TaskWaitOptions options;
+  options.sleep = [](std::chrono::milliseconds) -> void {};
+  const mcp::util::Task finished = fixture.client->waitForTask(handle, options);
+  REQUIRE(finished.status == TaskStatus::kCompleted);
+  REQUIRE(finished.result.has_value());
+  CHECK(firstText(*finished.result) == "Red,Blue;#FF0000;4.5");
+  CHECK(formCalls->load() == 1);
+  CHECK(handle.answeredInputKeys == std::set<std::string> {"survey"});
+}
+
+TEST_CASE("TSK-12: waitForTask refuses task form inputRequests with uncompilable or $ref/$defs requestedSchema before invoking handler or sending tasks/update",
+          "[ext][ext_tasks][TSK-N-863]")
+{
+  const std::vector<std::string> badInputRequests = {
+    R"({"form":{"method":"elicitation/create","params":{"mode":"form","message":"Ref","requestedSchema":{"type":"object","$defs":{"Name":{"type":"string"}},"properties":{"name":{"type":"string","$ref":"#/$defs/Name"}}}}}})",
+    R"({"form":{"method":"elicitation/create","params":{"mode":"form","message":"Bad regex","requestedSchema":{"type":"object","properties":{"name":{"type":"string","pattern":"["}}}}}})",
+    R"({"form":{"method":"elicitation/create","params":{"mode":"form","message":"Unsupported allOf","requestedSchema":{"type":"object","allOf":[{"required":["name"]}],"properties":{"name":{"type":"string"}}}}}})",
+    R"({"form":{"method":"elicitation/create","params":{"mode":"form","message":"Unknown dialect","requestedSchema":{"$schema":"https://example.com/unknown","type":"object","properties":{"name":{"type":"string"}}}}}})",
+  };
+
+  for (const std::string &requestJson : badInputRequests)
+  {
+    auto client = mcp::client::Client::create();
+    auto transport = std::make_shared<ScriptedTaskInputTransport>(client, JsonValue::parse(requestJson));
+    client->attachTransport(transport);
+
+    mcp::lifecycle::session::ElicitationCapability elicitationCap;
+    elicitationCap.form = true;
+    mcp::client::ClientInitializeConfiguration configuration;
+    configuration.capabilities = mcp::lifecycle::session::ClientCapabilities(std::nullopt, std::nullopt, elicitationCap, std::nullopt, std::nullopt);
+    client->setInitializeConfiguration(std::move(configuration));
+    client->declareExtension(std::string(mcp::util::kTasksExtensionId));
+    client->setProtocolMode(mcp::client::ClientProtocolMode::kStateless);
+
+    const auto formCalls = std::make_shared<std::atomic<int>>(0);
+    client->setFormElicitationHandler(
+      [formCalls](const mcp::client::ElicitationCreateContext &, const mcp::client::FormElicitationRequest &) -> mcp::client::FormElicitationResult
+      {
+        ++(*formCalls);
+        mcp::client::FormElicitationResult result;
+        result.action = mcp::client::ElicitationAction::kDecline;
+        return result;
+      });
+
+    client->start();
+    mcp::client::TaskHandle handle = makeTaskHandle("task-input-check");
+    requireDeclinedInput(*client, handle);
+    REQUIRE(transport->getCount() == 1);
+    CHECK(formCalls->load() == 0);
+    CHECK(transport->updateCount() == 0);
+    CHECK(handle.answeredInputKeys.empty());
+    client->stop();
+  }
+}

@@ -887,13 +887,117 @@ static auto extensionMethodDefinitionName(std::string_view methodName, bool mode
   return {};
 }
 
+static auto replaceIntegerWithNumberInTypeArray(JsonValue &branch) -> void
+{
+  if (!branch.is_object() || !branch.contains("type") || !branch.at("type").is_array())
+  {
+    return;
+  }
+
+  for (JsonValue &typeEntry : branch.at("type").array_range())
+  {
+    if (typeEntry.is_string() && typeEntry.as<std::string>() == "integer")
+    {
+      typeEntry = "number";
+    }
+  }
+}
+
+static auto patchElicitResultContentTypes(JsonValue &definitions) -> void
+{
+  if (!definitions.contains("ElicitResult") || !definitions.at("ElicitResult").is_object())
+  {
+    return;
+  }
+
+  JsonValue &elicitResult = definitions.at("ElicitResult");
+  if (!elicitResult.contains("properties") || !elicitResult.at("properties").is_object())
+  {
+    return;
+  }
+
+  JsonValue &properties = elicitResult.at("properties");
+  if (!properties.contains("content") || !properties.at("content").is_object())
+  {
+    return;
+  }
+
+  JsonValue &content = properties.at("content");
+  if (!content.contains("additionalProperties") || !content.at("additionalProperties").is_object())
+  {
+    return;
+  }
+
+  JsonValue &additionalProperties = content.at("additionalProperties");
+  if (!additionalProperties.contains("anyOf") || !additionalProperties.at("anyOf").is_array())
+  {
+    return;
+  }
+
+  for (JsonValue &branch : additionalProperties.at("anyOf").array_range())
+  {
+    replaceIntegerWithNumberInTypeArray(branch);
+  }
+}
+
+static auto patchNumberSchemaKeywordTypes(JsonValue &definitions) -> void
+{
+  if (!definitions.contains("NumberSchema") || !definitions.at("NumberSchema").is_object())
+  {
+    return;
+  }
+
+  JsonValue &numberSchema = definitions.at("NumberSchema");
+  if (!numberSchema.contains("properties") || !numberSchema.at("properties").is_object())
+  {
+    return;
+  }
+
+  JsonValue &properties = numberSchema.at("properties");
+  for (const std::string_view keyword : {std::string_view("minimum"), std::string_view("maximum"), std::string_view("default")})
+  {
+    const std::string key(keyword);
+    if (!properties.contains(key) || !properties.at(key).is_object())
+    {
+      continue;
+    }
+    JsonValue &keywordSchema = properties.at(key);
+    if (keywordSchema.contains("type") && keywordSchema.at("type").is_string() && keywordSchema.at("type").as<std::string>() == "integer")
+    {
+      keywordSchema["type"] = "number";
+    }
+  }
+}
+
+/// Patches an upstream MCP schema generation discrepancy at load time without
+/// modifying vendored `schema.json` files: upstream `typescript-json-schema`
+/// ran with `--defaultNumberType integer`, emitting `"integer"` instead of
+/// `"number"` in `ElicitResult.content` (`2025-11-25`, `2026-07-28`, and
+/// `ext-tasks/2026-07-28`) and in `2025-11-25`
+/// `NumberSchema.{minimum,maximum,default}`, contradicting `schema.ts` where
+/// `ElicitResult.content` allows `string | number | boolean | string[]` and
+/// `NumberSchema` bounds/defaults are `number`.
+static auto patchUpstreamElicitNumberTypes(JsonValue &document) -> void
+{
+  if (!document.is_object() || !document.contains("$defs") || !document.at("$defs").is_object())
+  {
+    return;
+  }
+
+  JsonValue &definitions = document.at("$defs");
+  patchElicitResultContentTypes(definitions);
+  patchNumberSchemaKeywordTypes(definitions);
+}
+
 static auto tasksExtensionSchemaDocument() -> const JsonValue &
 {
   static const JsonValue document = []() -> JsonValue
   {
     try
     {
-      return JsonValue::parse(std::string(detail::pinnedTasksExtensionSchemaJson()));
+      JsonValue parsed = JsonValue::parse(std::string(detail::pinnedTasksExtensionSchemaJson()));
+      patchUpstreamElicitNumberTypes(parsed);
+      return parsed;
     }
     catch (const std::exception &exception)
     {
@@ -970,12 +1074,12 @@ auto Validator::loadPinnedMcpSchema() -> Validator
   try
   {
     validator.schemaDocument_ = JsonValue::parse(std::string(detail::pinnedSchemaJson()));
+    patchUpstreamElicitNumberTypes(validator.schemaDocument_);
   }
   catch (const std::exception &exception)
   {
     throw std::runtime_error(std::string("Failed to parse embedded pinned MCP schema: ") + exception.what());
   }
-
   validator.metadata_.localPath = std::string(detail::pinnedSchemaSourcePath());
   validator.metadata_.upstreamSchemaUrl = std::string(kPinnedSchemaUpstreamUrl);
   validator.metadata_.upstreamRef = std::string(kPinnedSchemaUpstreamRef);
@@ -995,12 +1099,12 @@ auto Validator::loadPinnedMcpSchemaForRevision(std::string_view protocolVersion)
   try
   {
     validator.schemaDocument_ = JsonValue::parse(std::string(detail::pinnedModernSchemaJson()));
+    patchUpstreamElicitNumberTypes(validator.schemaDocument_);
   }
   catch (const std::exception &exception)
   {
     throw std::runtime_error(std::string("Failed to parse embedded modern MCP schema: ") + exception.what());
   }
-
   validator.metadata_.localPath = std::string(detail::pinnedModernSchemaSourcePath());
   validator.metadata_.upstreamSchemaUrl = std::string(kPinnedModernSchemaUpstreamUrl);
   validator.metadata_.upstreamRef = std::string(kPinnedModernSchemaUpstreamRef);

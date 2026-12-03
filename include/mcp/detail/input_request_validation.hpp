@@ -11,8 +11,11 @@ namespace mcp::detail
 {
 
 /// Validates a form-mode elicitation `requestedSchema` object against MCP's
-/// flat primitive property restrictions. Returns `std::nullopt` when valid, or
-/// a diagnostic message describing the violation.
+/// restricted flat primitive property subset (strings, numbers/integers,
+/// booleans, single-select enums, and untitled/titled multi-select enums),
+/// rejecting `$ref`/`$defs`/unsupported keywords and compiling the schema to
+/// catch malformed keywords or unknown dialects before any callback runs.
+/// Returns `std::nullopt` when valid, or a diagnostic message otherwise.
 [[nodiscard]] MCP_SDK_EXPORT auto validateFormRequestedSchemaObject(const jsonrpc::JsonValue &requestedSchema) -> std::optional<std::string>;
 
 /// Validates `params.requestedSchema` for a form-mode `elicitation/create`
@@ -20,9 +23,9 @@ namespace mcp::detail
 [[nodiscard]] MCP_SDK_EXPORT auto validateFormRequestedSchema(const jsonrpc::JsonValue &params) -> std::optional<std::string>;
 
 /// Returns `true` when `content` is a JSON object whose property values are
-/// flat primitives (string, number/integer, boolean).
+/// valid MCP form elicitation values (string, finite number/integer, boolean,
+/// or array of strings for multi-select enums).
 [[nodiscard]] MCP_SDK_EXPORT auto validateFormResultContent(const jsonrpc::JsonValue &content) -> bool;
-
 /// Validates accepted form-mode elicitation `content` against `requestedSchema`
 /// using the JSON Schema validator. Returns `std::nullopt` when valid, or
 /// formatted diagnostics otherwise.
