@@ -32,8 +32,9 @@ public:
   /// Validates `options` before any network traffic. Throws OAuthClientError when the
   /// endpoint is not an http(s) URL (the extension serves HTTP transports only), when plain
   /// http is not permitted by the discovery policy, when the client id is missing, when
-  /// neither a client secret nor an assertion signer is configured, or when a client secret
-  /// has no `client.issuer` and bindCredentialsOnFirstDiscovery is not set.
+  /// `client.method` is ClientAuthenticationMethod::kNone, when neither a client secret nor
+  /// an assertion signer is configured, or when a client secret has no `client.issuer` and
+  /// bindCredentialsOnFirstDiscovery is not set.
   explicit OAuthClientCredentialsProvider(OAuthResourceAuthorizationOptions options);
   OAuthClientCredentialsProvider(const OAuthClientCredentialsProvider &) = delete;
   auto operator=(const OAuthClientCredentialsProvider &) -> OAuthClientCredentialsProvider & = delete;

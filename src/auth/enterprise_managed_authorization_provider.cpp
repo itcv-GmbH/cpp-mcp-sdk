@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <chrono>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -11,6 +12,8 @@
 #include "mcp/auth/enterprise_managed_authorization_provider.hpp"
 
 #include "mcp/auth/access_token_rejection.hpp"
+#include "mcp/auth/authorization_server_metadata.hpp"
+#include "mcp/auth/client_authentication_method.hpp"
 #include "mcp/auth/detail/resource_authorization_session.hpp"
 #include "mcp/auth/enterprise_authorization_error.hpp"
 #include "mcp/auth/enterprise_identity_assertion.hpp"
@@ -19,6 +22,7 @@
 #include "mcp/auth/oauth_client_error.hpp"
 #include "mcp/auth/oauth_client_error_code.hpp"
 #include "mcp/auth/oauth_clock.hpp"
+#include "mcp/auth/oauth_http_security_policy.hpp"
 #include "mcp/auth/oauth_query_parameter.hpp"
 #include "mcp/auth/oauth_resource_authorization_options.hpp"
 #include "mcp/auth/oauth_scope_set.hpp"
@@ -28,6 +32,7 @@
 #include "mcp/auth/oauth_token_result.hpp"
 #include "mcp/auth/oauth_token_success.hpp"
 #include "mcp/detail/ascii.hpp"
+#include "mcp/detail/url.hpp"
 
 // NOLINTBEGIN(llvm-prefer-static-over-anonymous-namespace)
 
@@ -48,6 +53,115 @@ constexpr std::string_view kErrorAccessDenied = "access_denied";
 auto currentTime(const OAuthClock &clock) -> std::chrono::system_clock::time_point
 {
   return clock ? clock() : std::chrono::system_clock::now();
+}
+
+/// Adds a non-negative second count to a system_clock::time_point, clamping at time_point::max()
+/// without signed duration overflow on any clock tick resolution (ns, us, 100ns).
+auto saturatingAddNonNegativeSeconds(std::chrono::system_clock::time_point base, std::chrono::seconds delta) noexcept -> std::chrono::system_clock::time_point
+{
+  using Duration = std::chrono::system_clock::duration;
+  using TimePoint = std::chrono::system_clock::time_point;
+
+  if (delta <= std::chrono::seconds::zero())
+  {
+    return base;
+  }
+
+  constexpr auto kMaxRepresentableSeconds = std::chrono::duration_cast<std::chrono::seconds>(Duration::max());
+  const Duration baseTicks = base.time_since_epoch();
+  if (baseTicks >= Duration::zero())
+  {
+    const Duration room = Duration::max() - baseTicks;
+    if (delta > std::chrono::duration_cast<std::chrono::seconds>(room))
+    {
+      return TimePoint::max();
+    }
+
+    return TimePoint(baseTicks + std::chrono::duration_cast<Duration>(delta));
+  }
+
+  if (delta <= kMaxRepresentableSeconds)
+  {
+    return TimePoint(baseTicks + std::chrono::duration_cast<Duration>(delta));
+  }
+
+  const auto stepTicks = std::chrono::duration_cast<Duration>(kMaxRepresentableSeconds);
+  const Duration shifted = baseTicks + stepTicks;
+  const std::chrono::seconds remaining = delta - kMaxRepresentableSeconds;
+  if (shifted < Duration::zero())
+  {
+    if (remaining > kMaxRepresentableSeconds)
+    {
+      return TimePoint::max();
+    }
+
+    return TimePoint(shifted + std::chrono::duration_cast<Duration>(remaining));
+  }
+
+  const Duration room = Duration::max() - shifted;
+  if (remaining > std::chrono::duration_cast<std::chrono::seconds>(room))
+  {
+    return TimePoint::max();
+  }
+
+  return TimePoint(shifted + std::chrono::duration_cast<Duration>(remaining));
+}
+
+auto computeReuseUntil(std::chrono::system_clock::time_point now, std::chrono::seconds expiresIn, std::chrono::seconds refreshMargin) noexcept
+  -> std::chrono::system_clock::time_point
+{
+  if (expiresIn <= std::chrono::seconds::zero())
+  {
+    return now;
+  }
+
+  constexpr std::int64_t kHalfDivisor = 2;
+  const std::chrono::seconds clampedMargin = (std::max)(std::chrono::seconds::zero(), refreshMargin);
+  const std::chrono::seconds effectiveMargin = (std::min)(clampedMargin, expiresIn / kHalfDivisor);
+  const std::chrono::seconds effectiveLifetime = expiresIn - effectiveMargin;
+  return saturatingAddNonNegativeSeconds(now, effectiveLifetime);
+}
+
+auto validateTokenEndpoint(const AuthorizationServerMetadata &metadata, const OAuthHttpSecurityPolicy &policy) -> void
+{
+  if (!metadata.tokenEndpoint.has_value())
+  {
+    throw OAuthClientError(OAuthClientErrorCode::kMetadataValidation, "Authorization server metadata does not include token_endpoint");
+  }
+
+  const std::string_view endpointText = *metadata.tokenEndpoint;
+  if (endpointText.empty() || mcp::detail::containsAsciiWhitespaceOrControl(endpointText))
+  {
+    throw OAuthClientError(OAuthClientErrorCode::kInvalidInput, "token_endpoint must be non-empty and contain no whitespace or control characters");
+  }
+
+  if (endpointText.find('#') != std::string_view::npos)
+  {
+    throw OAuthClientError(OAuthClientErrorCode::kInvalidInput, "token_endpoint must not include a fragment");
+  }
+
+  const std::optional<mcp::detail::ParsedAbsoluteUrl> parsed = mcp::detail::parseAbsoluteUrl(endpointText);
+  if (!parsed.has_value() || parsed->host.empty())
+  {
+    throw OAuthClientError(OAuthClientErrorCode::kInvalidInput, "token_endpoint must be an absolute URL");
+  }
+
+  const bool loopbackHttp = policy.allowLoopbackHttp && parsed->scheme == "http" && mcp::detail::isLoopbackHost(parsed->host);
+  const bool allowedScheme = parsed->scheme == "https" || (parsed->scheme == "http" && (!policy.requireHttps || loopbackHttp));
+  if (!allowedScheme)
+  {
+    throw OAuthClientError(OAuthClientErrorCode::kSecurityPolicyViolation, "token_endpoint must use HTTPS");
+  }
+}
+
+auto validateResourceGrantTarget(const GrantTarget &target, const OAuthResourceAuthorizationOptions &options) -> void
+{
+  validateTokenEndpoint(target.authorizationServer, options.tokenEndpointSecurityPolicy);
+  const ClientAuthenticationMethod method = selectClientAuthenticationMethod(target.authorizationServer, target.client);
+  if (method == ClientAuthenticationMethod::kPrivateKeyJwt && target.client.assertionLifetime <= std::chrono::seconds::zero())
+  {
+    throw OAuthClientError(OAuthClientErrorCode::kInvalidInput, "Client assertion lifetime must be positive");
+  }
 }
 
 auto sameScopes(const std::optional<OAuthScopeSet> &left, const std::optional<OAuthScopeSet> &right) -> bool
@@ -225,28 +339,50 @@ struct EnterpriseManagedAuthorizationProvider::Impl
   /// refused) obtain a fresh one, at most once per acquisition. Refresh tokens are never used.
   auto acquire(const GrantTarget &target, const OAuthResourceAuthorizationOptions &options) -> OAuthTokenResult
   {
-    // The jwt-bearer request must authenticate as registered with the resource authorization
-    // server: refuse before the IdP ever sees the subject token.
-    static_cast<void>(selectClientAuthenticationMethod(target.authorizationServer, target.client));
+    // The jwt-bearer request must target a policy-compliant token endpoint and authenticate as
+    // registered with the resource authorization server: refuse before the IdP ever sees the
+    // subject token.
+    validateResourceGrantTarget(target, options);
 
-    const std::scoped_lock lock(grantMutex);
     const std::chrono::system_clock::time_point now = currentTime(options.clock);
-    if (grant.has_value() && reusable(*grant, target, now))
+    std::optional<IdentityGrant> cachedGrant;
     {
-      OAuthTokenResult result = presentGrant(target, options, grant->assertion);
+      const std::scoped_lock lock(grantMutex);
+      if (grant.has_value() && reusable(*grant, target, now))
+      {
+        cachedGrant = *grant;
+      }
+    }
+
+    if (cachedGrant.has_value())
+    {
+      OAuthTokenResult result = presentGrant(target, options, cachedGrant->assertion);
       if (!isInvalidGrant(result))
       {
         return requireSuccess(std::move(result));
       }
 
-      grant.reset();
+      const std::scoped_lock lock(grantMutex);
+      if (grant.has_value() && grant->assertion == cachedGrant->assertion)
+      {
+        grant.reset();
+      }
     }
 
-    grant = exchangeIdentityAssertion(target, options, now);
-    OAuthTokenResult result = presentGrant(target, options, grant->assertion);
+    const IdentityGrant freshGrant = exchangeIdentityAssertion(target, options, now);
+    {
+      const std::scoped_lock lock(grantMutex);
+      grant = freshGrant;
+    }
+
+    OAuthTokenResult result = presentGrant(target, options, freshGrant.assertion);
     if (isInvalidGrant(result))
     {
-      grant.reset();
+      const std::scoped_lock lock(grantMutex);
+      if (grant.has_value() && grant->assertion == freshGrant.assertion)
+      {
+        grant.reset();
+      }
     }
 
     return requireSuccess(std::move(result));
@@ -277,6 +413,8 @@ struct EnterpriseManagedAuthorizationProvider::Impl
   /// RFC 8693 token exchange at the IdP for an ID-JAG (ID-JAG draft-04 section 4.3).
   auto exchangeIdentityAssertion(const GrantTarget &target, const OAuthResourceAuthorizationOptions &options, std::chrono::system_clock::time_point now) const -> IdentityGrant
   {
+    validateTokenEndpoint(identity.identityProvider, options.tokenEndpointSecurityPolicy);
+
     EnterpriseIdentityAssertion assertion = identity.identityAssertion();
     if (assertion.subjectToken.empty())
     {
@@ -319,8 +457,7 @@ struct EnterpriseManagedAuthorizationProvider::Impl
     issued.scopes = target.scopes;
     if (success.expiresIn.has_value())
     {
-      const std::chrono::seconds margin = std::min(options.refreshMargin, *success.expiresIn / 2);
-      issued.reuseUntil = now + *success.expiresIn - margin;
+      issued.reuseUntil = computeReuseUntil(now, *success.expiresIn, options.refreshMargin);
     }
 
     return issued;

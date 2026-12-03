@@ -1,0 +1,66 @@
+{
+  "package": "OCC",
+  "scenarios": [
+    {
+      "id": "OCC-P-350",
+      "polarity": "positive",
+      "rows": [
+        "OCC-02"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_credentials",
+      "case": "OCC-02: concurrent 401 challenges coalesce into one discovery and one token request while session queries do not block"
+    },
+    {
+      "id": "OCC-N-351",
+      "polarity": "negative",
+      "rows": [
+        "OCC-02"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_credentials",
+      "case": "OCC-02: concurrent 401 challenges coalesce a single failed discovery and deliver the error to every waiter"
+    },
+    {
+      "id": "OCC-P-352",
+      "polarity": "positive",
+      "rows": [
+        "OCC-01",
+        "OCC-02"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_credentials",
+      "case": "OCC-01/02: callbacks re-entering the authorization session never deadlock on AB-BA lock inversion"
+    },
+    {
+      "id": "OCC-N-353",
+      "polarity": "negative",
+      "rows": [
+        "OCC-01"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_credentials",
+      "case": "OCC-01: explicit client authentication method none is refused even when credentials are configured"
+    },
+    {
+      "id": "OCC-N-354",
+      "polarity": "negative",
+      "rows": [
+        "OCC-02"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_credentials",
+      "case": "OCC-02: a pre-registered secret bound to an issuer never falls back to another listed authorization server"
+    },
+    {
+      "id": "OCC-P-355",
+      "polarity": "positive",
+      "rows": [
+        "OCC-02"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_credentials",
+      "case": "OCC-02: an unpinned assertion-signer client falls back to the next listed authorization server on first discovery and binds to it"
+    }
+  ]
+}

@@ -27,17 +27,18 @@ inline constexpr std::string_view kClientAuthenticationJwtType = "client-authent
 /// Chooses how `client` authenticates at the authorization server described by `metadata`.
 /// Advertised methods come from token_endpoint_auth_methods_supported, or are
 /// client_secret_basic alone when the field is absent (RFC 8414 section 2). An explicit
-/// client.method must be advertised and have its credential; otherwise the first advertised
-/// method the client holds a credential for wins, in the order private_key_jwt,
-/// client_secret_basic, client_secret_post, then none for a client without credentials.
-/// Throws OAuthClientError(kMetadataValidation or kInvalidInput) when nothing fits.
+/// client.method must be advertised, have its credential, and (for private_key_jwt) use a
+/// signer algorithm listed in token_endpoint_auth_signing_alg_values_supported; otherwise
+/// the first advertised method the client holds a credential for wins, in the order
+/// private_key_jwt, client_secret_basic, client_secret_post, then none for a client without
+/// credentials. Throws OAuthClientError(kMetadataValidation or kInvalidInput) when nothing fits.
 MCP_SDK_EXPORT auto selectClientAuthenticationMethod(const AuthorizationServerMetadata &metadata, const OAuthClientAuthentication &client) -> ClientAuthenticationMethod;
 
 /// Builds a private_key_jwt client assertion (RFC 7523 section 3, RFC 10070 section 4):
 /// header alg (which must be listed in token_endpoint_auth_signing_alg_values_supported),
 /// kid when the signer has one, typ "client-authentication+jwt"; claims iss = sub = client
 /// id, aud = metadata issuer as the sole string value (never the token endpoint), iat =
-/// `issuedAt`, exp = iat + client.assertionLifetime, and a fresh random jti.
+/// `issuedAt`, exp = iat + client.assertionLifetime (clamped on overflow), and a fresh random jti.
 MCP_SDK_EXPORT auto buildClientAssertion(const AuthorizationServerMetadata &metadata, const OAuthClientAuthentication &client, std::chrono::system_clock::time_point issuedAt)
   -> std::string;
 

@@ -231,5 +231,145 @@ TEST_CASE("Malformed client authentication and grant metadata fields are refused
   }
 }
 
+TEST_CASE("Unpinned authorization discovery falls back through listed authorization_servers in order on discovery failure", "[auth][oauth][metadata][AU0-P-346]")
+{
+  SECTION("falls back when first authorization server returns 404 or mismatched issuer")
+  {
+    CannedTransport transport;
+    transport.responses.emplace(
+      std::string(kPrmUrl),
+      jsonResponse(R"({"resource":"https://mcp.example.com/mcp","authorization_servers":["https://as1.example.com","https://as2.example.com","https://as3.example.com"]})"));
+    transport.responses.emplace("https://as1.example.com/.well-known/oauth-authorization-server", asMetadataFor("https://wrong-issuer.example.com"));
+    transport.responses.emplace("https://as2.example.com/.well-known/openid-configuration",
+                                jsonResponse(R"({"issuer":"https://as2.example.com","token_endpoint":"https://as2.example.com/token"})"));
+    transport.responses.emplace("https://as3.example.com/.well-known/oauth-authorization-server",
+                                jsonResponse(R"({"issuer":"https://as3.example.com","token_endpoint":"https://as3.example.com/token"})"));
+
+    const auth::AuthorizationDiscoveryResult result = discover(transport);
+
+    REQUIRE(result.selectedAuthorizationServer == "https://as2.example.com");
+    REQUIRE(result.authorizationServerMetadata.issuer == "https://as2.example.com");
+    REQUIRE(result.authorizationServerMetadataUrl == "https://as2.example.com/.well-known/openid-configuration");
+    REQUIRE(result.authorizationServerMetadata.tokenEndpoint == std::optional<std::string>("https://as2.example.com/token"));
+    REQUIRE(*transport.requestedUrls
+            == std::vector<std::string> {
+              std::string(kPrmUrl),
+              "https://as1.example.com/.well-known/oauth-authorization-server",
+              "https://as1.example.com/.well-known/openid-configuration",
+              "https://as2.example.com/.well-known/oauth-authorization-server",
+              "https://as2.example.com/.well-known/openid-configuration",
+            });
+  }
+
+  SECTION("falls back when first authorization server fails with a network error")
+  {
+    auto requestedUrls = std::make_shared<std::vector<std::string>>();
+    auth::AuthorizationDiscoveryRequest request;
+    request.mcpEndpointUrl = std::string(kEndpoint);
+    request.wwwAuthenticateHeaderValues = {"Bearer resource_metadata=\"" + std::string(kPrmUrl) + "\""};
+    request.dnsResolver = [](std::string_view) -> std::vector<std::string> { return {"93.184.216.34"}; };
+    request.httpFetcher = [requestedUrls](const auth::DiscoveryHttpRequest &httpRequest) -> auth::DiscoveryHttpResponse
+    {
+      requestedUrls->push_back(httpRequest.url);
+      if (httpRequest.url == kPrmUrl)
+      {
+        return jsonResponse(R"({"resource":"https://mcp.example.com/mcp","authorization_servers":["https://down.example.com","https://backup.example.com"]})");
+      }
+
+      if (httpRequest.url.rfind("https://down.example.com/", 0) == 0)
+      {
+        throw auth::AuthorizationDiscoveryError(auth::AuthorizationDiscoveryErrorCode::kNetworkFailure, "connection refused");
+      }
+
+      if (httpRequest.url == "https://backup.example.com/.well-known/oauth-authorization-server")
+      {
+        return jsonResponse(R"({"issuer":"https://backup.example.com","token_endpoint":"https://backup.example.com/token"})");
+      }
+
+      auth::DiscoveryHttpResponse notFound;
+      notFound.statusCode = 404;
+      return notFound;
+    };
+
+    const auth::AuthorizationDiscoveryResult result = auth::discoverAuthorizationMetadata(request);
+
+    REQUIRE(result.selectedAuthorizationServer == "https://backup.example.com");
+    REQUIRE(result.authorizationServerMetadata.issuer == "https://backup.example.com");
+    REQUIRE(result.authorizationServerMetadataUrl == "https://backup.example.com/.well-known/oauth-authorization-server");
+    REQUIRE(requestedUrls->size() == 4U);
+  }
+}
+
+TEST_CASE("Pinned authorization discovery never falls back to another authorization server and security policy violations fail closed", "[auth][oauth][metadata][AU0-N-347]")
+{
+  SECTION("pinned authorizationServerIssuer does not probe other listed servers on discovery failure")
+  {
+    CannedTransport transport;
+    transport.responses.emplace(
+      std::string(kPrmUrl), jsonResponse(R"({"resource":"https://mcp.example.com/mcp","authorization_servers":["https://pinned.example.com","https://fallback.example.com"]})"));
+    transport.responses.emplace("https://fallback.example.com/.well-known/oauth-authorization-server",
+                                jsonResponse(R"({"issuer":"https://fallback.example.com","token_endpoint":"https://fallback.example.com/token"})"));
+
+    auth::AuthorizationDiscoveryRequest request;
+    request.mcpEndpointUrl = std::string(kEndpoint);
+    request.wwwAuthenticateHeaderValues = {"Bearer resource_metadata=\"" + std::string(kPrmUrl) + "\""};
+    request.httpFetcher = transport.fetcher();
+    request.dnsResolver = [](std::string_view) -> std::vector<std::string> { return {"93.184.216.34"}; };
+    request.authorizationServerIssuer = "https://pinned.example.com";
+
+    try
+    {
+      static_cast<void>(auth::discoverAuthorizationMetadata(request));
+      FAIL("Expected pinned authorization discovery to fail without falling back");
+    }
+    catch (const auth::AuthorizationDiscoveryError &error)
+    {
+      REQUIRE(error.code() == auth::AuthorizationDiscoveryErrorCode::kNotFound);
+    }
+
+    REQUIRE(*transport.requestedUrls
+            == std::vector<std::string> {
+              std::string(kPrmUrl),
+              "https://pinned.example.com/.well-known/oauth-authorization-server",
+              "https://pinned.example.com/.well-known/openid-configuration",
+            });
+  }
+
+  SECTION("security policy violation on an earlier authorization server fails closed without falling back")
+  {
+    CannedTransport transport;
+    transport.responses.emplace(std::string(kPrmUrl),
+                                jsonResponse(R"({"resource":"https://mcp.example.com/mcp","authorization_servers":["https://ssrf.example.com","https://backup.example.com"]})"));
+    transport.responses.emplace("https://backup.example.com/.well-known/oauth-authorization-server",
+                                jsonResponse(R"({"issuer":"https://backup.example.com","token_endpoint":"https://backup.example.com/token"})"));
+
+    auth::AuthorizationDiscoveryRequest request;
+    request.mcpEndpointUrl = std::string(kEndpoint);
+    request.wwwAuthenticateHeaderValues = {"Bearer resource_metadata=\"" + std::string(kPrmUrl) + "\""};
+    request.httpFetcher = transport.fetcher();
+    request.dnsResolver = [](std::string_view host) -> std::vector<std::string>
+    {
+      if (host == "ssrf.example.com")
+      {
+        return {"127.0.0.1"};
+      }
+
+      return {"93.184.216.34"};
+    };
+
+    try
+    {
+      static_cast<void>(auth::discoverAuthorizationMetadata(request));
+      FAIL("Expected SSRF security policy violation to fail closed");
+    }
+    catch (const auth::AuthorizationDiscoveryError &error)
+    {
+      REQUIRE(error.code() == auth::AuthorizationDiscoveryErrorCode::kSecurityPolicyViolation);
+    }
+
+    REQUIRE(*transport.requestedUrls == std::vector<std::string> {std::string(kPrmUrl)});
+  }
+}
+
 // NOLINTEND(llvm-prefer-static-over-anonymous-namespace, readability-function-cognitive-complexity, cppcoreguidelines-avoid-magic-numbers,
 // readability-magic-numbers)

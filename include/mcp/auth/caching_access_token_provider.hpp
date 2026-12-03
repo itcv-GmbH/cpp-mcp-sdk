@@ -1,8 +1,11 @@
 #pragma once
 
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <exception>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -39,6 +42,16 @@ public:
   [[nodiscard]] auto issuer() const -> std::string;
 
 private:
+  struct PendingAcquisition
+  {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool done = false;
+    bool superseded = false;
+    std::optional<std::string> token;
+    std::exception_ptr error;
+  };
+
   /// Forgets the cached token; the caller holds mutex_.
   auto dropToken() -> void;
 
@@ -46,8 +59,10 @@ private:
   CachingAccessTokenProviderOptions options_;
   std::uint64_t instance_ = 0;
   std::uint64_t epoch_ = 0;
+  std::uint64_t bindingVersion_ = 0;
   std::optional<std::string> token_;
   std::optional<std::chrono::system_clock::time_point> refreshAt_;
+  std::shared_ptr<PendingAcquisition> inFlight_;
 };
 
 }  // namespace mcp::auth

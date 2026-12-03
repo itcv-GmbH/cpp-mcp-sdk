@@ -188,10 +188,44 @@ auto ResourceAuthorizationSession::accessToken() -> std::optional<std::string>
   return tokens->accessToken();
 }
 
-auto ResourceAuthorizationSession::handleUnauthorized(const AccessTokenRejection &rejection) -> void
+auto ResourceAuthorizationSession::waitForDiscovery(const std::shared_ptr<PendingDiscovery> &pending, bool coalesced, const AccessTokenRejection &rejection) -> bool
 {
-  const std::scoped_lock lock(mutex_);
+  std::exception_ptr error;
+  {
+    std::unique_lock pendingLock(pending->mutex);
+    pending->cv.wait(pendingLock, [&pending]() -> bool { return pending->done; });
+    error = pending->error;
+  }
 
+  if (!coalesced)
+  {
+    return false;
+  }
+
+  if (error != nullptr)
+  {
+    std::rethrow_exception(error);
+  }
+
+  if (rejection.rejectedToken.has_value() && rejection.rejectedToken != pending->rejectedToken)
+  {
+    std::shared_ptr<CachingAccessTokenProvider> tokens;
+    {
+      const std::scoped_lock lock(mutex_);
+      tokens = tokens_;
+    }
+
+    if (tokens != nullptr)
+    {
+      tokens->handleUnauthorized(rejection);
+    }
+  }
+
+  return true;
+}
+
+auto ResourceAuthorizationSession::runDiscovery(const AccessTokenRejection &rejection, const std::string &requiredIssuer) -> void
+{
   AuthorizationDiscoveryRequest discovery;
   discovery.mcpEndpointUrl = options_.mcpEndpointUrl;
   discovery.wwwAuthenticateHeaderValues = rejection.wwwAuthenticate;
@@ -200,7 +234,7 @@ auto ResourceAuthorizationSession::handleUnauthorized(const AccessTokenRejection
   discovery.securityPolicy = options_.discoverySecurityPolicy;
   // Pre-registered credentials stay with the server they belong to: the pinned issuer, or the
   // one the first discovery bound them to (MCP "Authorization Server Binding").
-  discovery.authorizationServerIssuer = target_.has_value() ? target_->authorizationServer.issuer : options_.client.issuer;
+  discovery.authorizationServerIssuer = requiredIssuer;
   AuthorizationDiscoveryResult discovered = discoverAuthorizationMetadata(discovery);
 
   GrantTarget target;
@@ -211,25 +245,124 @@ auto ResourceAuthorizationSession::handleUnauthorized(const AccessTokenRejection
   target.client.issuer = target.authorizationServer.issuer;
 
   auto acquire = [this, target]() -> OAuthTokenResult { return grant_(target, options_); };
-  if (!target_.has_value())
+
+  std::shared_ptr<CachingAccessTokenProvider> existingTokens;
+  bool needsCreate = false;
+  bool needsRebind = false;
+  {
+    const std::scoped_lock lock(mutex_);
+    if (!target_.has_value())
+    {
+      needsCreate = true;
+    }
+    else if (!sameGrantTarget(*target_, target))
+    {
+      existingTokens = tokens_;
+      needsRebind = true;
+    }
+    else
+    {
+      existingTokens = tokens_;
+    }
+  }
+
+  if (needsCreate)
   {
     CachingAccessTokenProviderOptions cacheOptions;
     cacheOptions.issuer = target.authorizationServer.issuer;
     cacheOptions.acquireToken = std::move(acquire);
     cacheOptions.refreshMargin = options_.refreshMargin;
     cacheOptions.clock = options_.clock;
-    tokens_ = std::make_shared<CachingAccessTokenProvider>(std::move(cacheOptions));
+    auto createdTokens = std::make_shared<CachingAccessTokenProvider>(std::move(cacheOptions));
+    const std::scoped_lock lock(mutex_);
+    tokens_ = std::move(createdTokens);
+    target_ = std::move(target);
+    return;
   }
-  else if (!sameGrantTarget(*target_, target))
+
+  if (needsRebind)
   {
-    tokens_->rebind(target.authorizationServer.issuer, std::move(acquire));
+    existingTokens->rebind(target.authorizationServer.issuer, std::move(acquire));
   }
   else
   {
-    tokens_->handleUnauthorized(rejection);
+    existingTokens->handleUnauthorized(rejection);
   }
 
+  const std::scoped_lock lock(mutex_);
   target_ = std::move(target);
+}
+
+auto ResourceAuthorizationSession::handleUnauthorized(const AccessTokenRejection &rejection) -> void
+{
+  for (;;)
+  {
+    std::shared_ptr<PendingDiscovery> pending;
+    bool isLeader = false;
+    bool coalesced = false;
+    std::string requiredIssuer;
+
+    {
+      const std::scoped_lock lock(mutex_);
+      requiredIssuer = target_.has_value() ? target_->authorizationServer.issuer : options_.client.issuer;
+      if (inFlightDiscovery_ != nullptr)
+      {
+        pending = inFlightDiscovery_;
+        coalesced = pending->wwwAuthenticate == rejection.wwwAuthenticate && pending->requiredIssuer == requiredIssuer;
+      }
+      else
+      {
+        pending = std::make_shared<PendingDiscovery>();
+        pending->wwwAuthenticate = rejection.wwwAuthenticate;
+        pending->requiredIssuer = requiredIssuer;
+        pending->rejectedToken = rejection.rejectedToken;
+        inFlightDiscovery_ = pending;
+        isLeader = true;
+      }
+    }
+
+    if (!isLeader)
+    {
+      if (waitForDiscovery(pending, coalesced, rejection))
+      {
+        return;
+      }
+
+      continue;
+    }
+
+    std::exception_ptr caughtError;
+    try
+    {
+      runDiscovery(rejection, requiredIssuer);
+    }
+    catch (...)
+    {
+      caughtError = std::current_exception();
+    }
+
+    {
+      const std::scoped_lock lock(mutex_);
+      if (inFlightDiscovery_ == pending)
+      {
+        inFlightDiscovery_.reset();
+      }
+    }
+
+    {
+      const std::scoped_lock pendingLock(pending->mutex);
+      pending->error = caughtError;
+      pending->done = true;
+    }
+    pending->cv.notify_all();
+
+    if (caughtError != nullptr)
+    {
+      std::rethrow_exception(caughtError);
+    }
+
+    return;
+  }
 }
 
 auto ResourceAuthorizationSession::authorizationContext() const -> std::optional<std::string>

@@ -7,8 +7,12 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <exception>
 #include <functional>
+#include <future>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -16,6 +20,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -1277,6 +1282,347 @@ TEST_CASE("EMA-01/03/06: over real loopback HTTP a public IdP client and a Basic
     REQUIRE(capabilities.at("extensions").at(std::string(mcp::sdk::kExtensionEnterpriseManagedAuthorizationId)) == JsonValue::object());
   }
   REQUIRE(sawPing);
+}
+
+TEST_CASE("EMA-05/07: identity assertion callback re-entering the provider never deadlocks and concurrent callers coalesce into one exchange", "[auth][oauth][ema][EMA-P-360]")
+{
+  struct GateState
+  {
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::shared_ptr<auth::EnterpriseManagedAuthorizationProvider> provider;
+    int assertionCalls = 0;
+    int idpRequests = 0;
+    int asRequests = 0;
+    bool releaseAssertion = false;
+    std::string observedIssuer;
+    std::optional<std::string> observedContext;
+
+    auto waitForAssertion(int count) -> bool
+    {
+      std::unique_lock lock(mutex);
+      return cv.wait_for(lock, std::chrono::seconds(5), [this, count]() -> bool { return assertionCalls >= count; });
+    }
+
+    auto openAssertion() -> void
+    {
+      {
+        const std::scoped_lock lock(mutex);
+        releaseAssertion = true;
+      }
+      cv.notify_all();
+    }
+  };
+
+  auto state = std::make_shared<GateState>();
+  auth::EnterpriseManagedAuthorizationOptions options;
+  options.resourceAuthorization.mcpEndpointUrl = std::string(kEndpoint);
+  options.resourceAuthorization.client.clientId = std::string(kClientId);
+  options.resourceAuthorization.client.clientSecret = std::string(kClientSecret);
+  options.resourceAuthorization.client.issuer = std::string(kIssuer);
+  options.resourceAuthorization.discoveryDnsResolver = [](std::string_view) -> std::vector<std::string> { return {"93.184.216.34"}; };
+  options.resourceAuthorization.clock = []() -> std::chrono::system_clock::time_point { return std::chrono::system_clock::time_point(std::chrono::seconds(1800000000)); };
+  options.resourceAuthorization.discoveryHttpFetcher = [](const auth::DiscoveryHttpRequest &request) -> auth::DiscoveryHttpResponse
+  {
+    auth::DiscoveryHttpResponse response;
+    response.statusCode = 200;
+    if (request.url == kPrmPathUrl)
+    {
+      response.body = protectedResourceMetadata(kEndpoint, kIssuer);
+    }
+    else if (request.url == kAsMetadataUrl)
+    {
+      response.body = authorizationServerMetadata(kIssuer);
+    }
+    else
+    {
+      response.statusCode = 404;
+    }
+
+    return response;
+  };
+  options.resourceAuthorization.tokenHttpExecutor = [state](const auth::OAuthTokenHttpRequest &request) -> auth::OAuthHttpResponse
+  {
+    const std::scoped_lock lock(state->mutex);
+    if (request.url == kIdpTokenEndpoint)
+    {
+      ++state->idpRequests;
+      return jsonResponse(200, R"({"issued_token_type":"urn:ietf:params:oauth:token-type:id-jag","access_token":"id-jag-coalesced","token_type":"N_A","expires_in":300})");
+    }
+
+    ++state->asRequests;
+    return jsonResponse(200, R"({"access_token":"ema-coalesced-1","token_type":"Bearer","expires_in":3600})");
+  };
+  options.identityProvider.issuer = std::string(kIdpIssuer);
+  options.identityProvider.tokenEndpoint = std::string(kIdpTokenEndpoint);
+  options.identityProvider.tokenEndpointAuthMethodsSupported = std::vector<std::string> {"client_secret_basic"};
+  options.identityProviderClient.clientId = std::string(kIdpClientId);
+  options.identityProviderClient.clientSecret = std::string(kIdpClientSecret);
+  options.identityAssertion = [state]() -> auth::EnterpriseIdentityAssertion
+  {
+    std::shared_ptr<auth::EnterpriseManagedAuthorizationProvider> current;
+    {
+      std::unique_lock lock(state->mutex);
+      ++state->assertionCalls;
+      current = state->provider;
+      state->cv.notify_all();
+      state->cv.wait(lock, [state]() -> bool { return state->releaseAssertion; });
+    }
+
+    if (current != nullptr)
+    {
+      // Re-enter the provider from the assertion callback: no mutex may be held across this.
+      const std::string issuer = current->authorizationServerIssuer();
+      const std::optional<std::string> context = current->authorizationContext();
+      auth::AccessTokenRejection nestedRejection;
+      nestedRejection.wwwAuthenticate = {std::string(kChallenge)};
+      current->handleUnauthorized(nestedRejection);
+      const std::scoped_lock lock(state->mutex);
+      state->observedIssuer = issuer;
+      state->observedContext = context;
+    }
+
+    return {std::string(kIdToken), auth::EnterpriseSubjectTokenType::kIdToken};
+  };
+
+  auto provider = std::make_shared<auth::EnterpriseManagedAuthorizationProvider>(std::move(options));
+  {
+    const std::scoped_lock lock(state->mutex);
+    state->provider = provider;
+  }
+
+  auth::AccessTokenRejection rejection;
+  rejection.wwwAuthenticate = {std::string(kChallenge)};
+  provider->handleUnauthorized(rejection);
+
+  auto startTokenCall = [provider]() -> std::pair<std::thread, std::future<std::optional<std::string>>>
+  {
+    auto done = std::make_shared<std::promise<std::optional<std::string>>>();
+    std::future<std::optional<std::string>> future = done->get_future();
+    std::thread worker(
+      [provider, done]() -> void
+      {
+        try
+        {
+          done->set_value(provider->accessToken());
+        }
+        catch (...)
+        {
+          done->set_exception(std::current_exception());
+        }
+      });
+    return {std::move(worker), std::move(future)};
+  };
+
+  auto [leaderThread, leaderFuture] = startTokenCall();
+  REQUIRE(state->waitForAssertion(1));
+
+  // authorizationContext() must not block behind the in-flight identityAssertion callback.
+  auto contextDone = std::make_shared<std::promise<std::optional<std::string>>>();
+  std::future<std::optional<std::string>> contextFuture = contextDone->get_future();
+  std::thread contextThread([provider, contextDone]() -> void { contextDone->set_value(provider->authorizationContext()); });
+
+  const bool contextCompleted = contextFuture.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+  if (!contextCompleted)
+  {
+    state->openAssertion();
+    {
+      const std::scoped_lock lock(state->mutex);
+      state->provider.reset();
+    }
+    if (leaderFuture.wait_for(std::chrono::milliseconds(200)) == std::future_status::ready)
+    {
+      leaderThread.join();
+    }
+    else
+    {
+      leaderThread.detach();
+    }
+    if (contextFuture.wait_for(std::chrono::milliseconds(200)) == std::future_status::ready)
+    {
+      contextThread.join();
+    }
+    else
+    {
+      contextThread.detach();
+    }
+    FAIL("authorizationContext() blocked behind an in-flight EMA identity assertion callback");
+  }
+  contextThread.join();
+  REQUIRE(contextFuture.get().has_value());
+
+  auto [waiter1Thread, waiter1Future] = startTokenCall();
+  auto [waiter2Thread, waiter2Future] = startTokenCall();
+  REQUIRE(waiter1Future.wait_for(std::chrono::milliseconds(30)) == std::future_status::timeout);
+  REQUIRE(waiter2Future.wait_for(std::chrono::milliseconds(30)) == std::future_status::timeout);
+
+  state->openAssertion();
+  const bool leaderReady = leaderFuture.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+  const bool waiter1Ready = waiter1Future.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+  const bool waiter2Ready = waiter2Future.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+  {
+    const std::scoped_lock lock(state->mutex);
+    state->provider.reset();
+  }
+  if (!leaderReady || !waiter1Ready || !waiter2Ready)
+  {
+    if (leaderReady)
+    {
+      leaderThread.join();
+    }
+    else
+    {
+      leaderThread.detach();
+    }
+    if (waiter1Ready)
+    {
+      waiter1Thread.join();
+    }
+    else
+    {
+      waiter1Thread.detach();
+    }
+    if (waiter2Ready)
+    {
+      waiter2Thread.join();
+    }
+    else
+    {
+      waiter2Thread.detach();
+    }
+    FAIL("EMA identity assertion callback re-entering the provider deadlocked");
+  }
+
+  leaderThread.join();
+  waiter1Thread.join();
+  waiter2Thread.join();
+  REQUIRE(leaderFuture.get() == std::optional<std::string>("ema-coalesced-1"));
+  REQUIRE(waiter1Future.get() == std::optional<std::string>("ema-coalesced-1"));
+  REQUIRE(waiter2Future.get() == std::optional<std::string>("ema-coalesced-1"));
+
+  const std::scoped_lock lock(state->mutex);
+  REQUIRE(state->assertionCalls == 1);
+  REQUIRE(state->idpRequests == 1);
+  REQUIRE(state->asRequests == 1);
+  REQUIRE(state->observedIssuer == kIssuer);
+  REQUIRE(state->observedContext.has_value());
+}
+
+TEST_CASE("EMA-03: an invalid or plain-HTTP resource token endpoint is refused before the subject token reaches the IdP", "[auth][oauth][ema][EMA-N-361]")
+{
+  SECTION("plain-HTTP resource token_endpoint is refused before identityAssertion or IdP exchange")
+  {
+    const auto peers = makePeers();
+    peers->documents[std::string(kAsMetadataUrl)] =
+      R"({"issuer":"https://auth.example.com","token_endpoint":"http://auth.example.com/token","token_endpoint_auth_methods_supported":["client_secret_basic"]})";
+    const AssertionSource assertions;
+    const auto transport = makeTransport(peers, makeOptions(peers, assertions));
+
+    const auto [code, message] = captureOAuthError([&transport]() -> void { static_cast<void>(transport->send(ping())); });
+    REQUIRE(code == auth::OAuthClientErrorCode::kSecurityPolicyViolation);
+    requireNoSecrets(message, *peers);
+    REQUIRE(*assertions.calls == 0);
+    REQUIRE(peers->idpRequests.empty());
+    REQUIRE(peers->asRequests.empty());
+  }
+
+  SECTION("missing resource token_endpoint is refused before identityAssertion or IdP exchange")
+  {
+    const auto peers = makePeers();
+    peers->documents[std::string(kAsMetadataUrl)] = R"({"issuer":"https://auth.example.com","token_endpoint_auth_methods_supported":["client_secret_basic"]})";
+    const AssertionSource assertions;
+    const auto transport = makeTransport(peers, makeOptions(peers, assertions));
+
+    const auto [code, message] = captureOAuthError([&transport]() -> void { static_cast<void>(transport->send(ping())); });
+    REQUIRE(code == auth::OAuthClientErrorCode::kMetadataValidation);
+    requireNoSecrets(message, *peers);
+    REQUIRE(*assertions.calls == 0);
+    REQUIRE(peers->idpRequests.empty());
+    REQUIRE(peers->asRequests.empty());
+  }
+
+  SECTION("fragment-bearing resource token_endpoint is refused before identityAssertion or IdP exchange")
+  {
+    const auto peers = makePeers();
+    peers->documents[std::string(kAsMetadataUrl)] =
+      R"({"issuer":"https://auth.example.com","token_endpoint":"https://auth.example.com/token#frag","token_endpoint_auth_methods_supported":["client_secret_basic"]})";
+    const AssertionSource assertions;
+    const auto transport = makeTransport(peers, makeOptions(peers, assertions));
+
+    const auto [code, message] = captureOAuthError([&transport]() -> void { static_cast<void>(transport->send(ping())); });
+    REQUIRE(code == auth::OAuthClientErrorCode::kInvalidInput);
+    requireNoSecrets(message, *peers);
+    REQUIRE(*assertions.calls == 0);
+    REQUIRE(peers->idpRequests.empty());
+    REQUIRE(peers->asRequests.empty());
+  }
+}
+
+TEST_CASE("EMA-03: explicit private_key_jwt with an unadvertised signer algorithm is refused before the subject token reaches the IdP", "[auth][oauth][ema][EMA-N-362]")
+{
+  const auto peers = makePeers(R"(["private_key_jwt"])", R"(,"token_endpoint_auth_signing_alg_values_supported":["RS256"])");
+  const AssertionSource assertions;
+  auth::EnterpriseManagedAuthorizationOptions options = makeOptions(peers, assertions);
+  options.resourceAuthorization.client.clientSecret.reset();
+  options.resourceAuthorization.client.assertionSigner = std::make_shared<jose::PemJwsSigner>(kEcPrivateKeyPem);
+  options.resourceAuthorization.client.method = auth::ClientAuthenticationMethod::kPrivateKeyJwt;
+  const auto transport = makeTransport(peers, std::move(options));
+
+  const auto [code, message] = captureOAuthError([&transport]() -> void { static_cast<void>(transport->send(ping())); });
+  REQUIRE(code == auth::OAuthClientErrorCode::kMetadataValidation);
+  requireNoSecrets(message, *peers);
+  REQUIRE(*assertions.calls == 0);
+  REQUIRE(peers->idpRequests.empty());
+  REQUIRE(peers->asRequests.empty());
+}
+
+TEST_CASE("EMA-05: huge and negative ID-JAG expires_in values clamp without signed overflow", "[auth][oauth][ema][EMA-P-363]")
+{
+  SECTION("large ID-JAG expires_in near time_point::max clamps reuseUntil and stays reusable")
+  {
+    const auto peers = makePeers();
+    peers->tokenLifetime = 10;
+    peers->identityProvider = [](Peers &targetPeers, const auth::OAuthTokenHttpRequest &) -> auth::OAuthHttpResponse
+    {
+      ++targetPeers.grantsIssued;
+      const std::string grant = "eyJ0eXAiOiJvYXV0aC1pZC1qYWcrand0In0.id-jag-max-" + std::to_string(targetPeers.grantsIssued) + ".c2ln";
+      targetPeers.issuedGrants.push_back(grant);
+      return jsonResponse(200, R"({"issued_token_type":"urn:ietf:params:oauth:token-type:id-jag","access_token":")" + grant + R"(","token_type":"N_A","expires_in":4294967295})");
+    };
+
+    const Clock clock;
+    *clock.now = std::chrono::system_clock::time_point::max() - std::chrono::seconds(100);
+    const AssertionSource assertions;
+    const auto transport = makeTransport(peers, makeOptions(peers, assertions, clock));
+
+    REQUIRE(transport->send(ping()).statusCode == 200);
+    clock.advance(std::chrono::seconds(10));
+    REQUIRE(transport->send(ping()).statusCode == 200);
+
+    // The short-lived access token renewed by reusing the still-valid ID-JAG; only one IdP exchange ran.
+    REQUIRE(peers->idpRequests.size() == 1U);
+    REQUIRE(peers->asRequests.size() == 2U);
+    REQUIRE(*assertions.calls == 1);
+  }
+
+  SECTION("zero ID-JAG expires_in is not reused on access token renewal")
+  {
+    const auto peers = makePeers();
+    peers->grantLifetime = 0;
+    peers->tokenLifetime = 10;
+
+    const Clock clock;
+    const AssertionSource assertions;
+    const auto transport = makeTransport(peers, makeOptions(peers, assertions, clock));
+
+    REQUIRE(transport->send(ping()).statusCode == 200);
+    clock.advance(std::chrono::seconds(10));
+    REQUIRE(transport->send(ping()).statusCode == 200);
+
+    REQUIRE(peers->idpRequests.size() == 2U);
+    REQUIRE(peers->asRequests.size() == 2U);
+    REQUIRE(*assertions.calls == 2);
+  }
 }
 
 // NOLINTEND(llvm-prefer-static-over-anonymous-namespace, readability-function-cognitive-complexity, cppcoreguidelines-avoid-magic-numbers,

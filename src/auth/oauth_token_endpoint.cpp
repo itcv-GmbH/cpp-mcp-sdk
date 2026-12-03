@@ -6,8 +6,8 @@
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <limits>
 #include <mutex>
-#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -67,6 +67,86 @@ auto currentTime(const OAuthClock &clock) -> std::chrono::system_clock::time_poi
   return clock ? clock() : std::chrono::system_clock::now();
 }
 
+constexpr auto saturatingAddInt64(std::int64_t base, std::int64_t delta) noexcept -> std::int64_t
+{
+  if (delta > 0 && base > std::numeric_limits<std::int64_t>::max() - delta)
+  {
+    return std::numeric_limits<std::int64_t>::max();
+  }
+
+  if (delta < 0 && base < std::numeric_limits<std::int64_t>::min() - delta)
+  {
+    return std::numeric_limits<std::int64_t>::min();
+  }
+
+  return base + delta;
+}
+
+/// Adds a non-negative second count to a system_clock::time_point, clamping at time_point::max()
+/// without signed duration overflow on any clock tick resolution (ns, us, 100ns).
+auto saturatingAddNonNegativeSeconds(std::chrono::system_clock::time_point base, std::chrono::seconds delta) noexcept -> std::chrono::system_clock::time_point
+{
+  using Duration = std::chrono::system_clock::duration;
+  using TimePoint = std::chrono::system_clock::time_point;
+
+  if (delta <= std::chrono::seconds::zero())
+  {
+    return base;
+  }
+
+  constexpr auto kMaxRepresentableSeconds = std::chrono::duration_cast<std::chrono::seconds>(Duration::max());
+  const Duration baseTicks = base.time_since_epoch();
+  if (baseTicks >= Duration::zero())
+  {
+    const Duration room = Duration::max() - baseTicks;
+    if (delta > std::chrono::duration_cast<std::chrono::seconds>(room))
+    {
+      return TimePoint::max();
+    }
+
+    return TimePoint(baseTicks + std::chrono::duration_cast<Duration>(delta));
+  }
+
+  if (delta <= kMaxRepresentableSeconds)
+  {
+    return TimePoint(baseTicks + std::chrono::duration_cast<Duration>(delta));
+  }
+
+  const auto stepTicks = std::chrono::duration_cast<Duration>(kMaxRepresentableSeconds);
+  const Duration shifted = baseTicks + stepTicks;
+  const std::chrono::seconds remaining = delta - kMaxRepresentableSeconds;
+  if (shifted < Duration::zero())
+  {
+    if (remaining > kMaxRepresentableSeconds)
+    {
+      return TimePoint::max();
+    }
+
+    return TimePoint(shifted + std::chrono::duration_cast<Duration>(remaining));
+  }
+
+  const Duration room = Duration::max() - shifted;
+  if (remaining > std::chrono::duration_cast<std::chrono::seconds>(room))
+  {
+    return TimePoint::max();
+  }
+
+  return TimePoint(shifted + std::chrono::duration_cast<Duration>(remaining));
+}
+
+auto computeRefreshTime(std::chrono::system_clock::time_point now, std::chrono::seconds expiresIn, std::chrono::seconds refreshMargin) noexcept
+  -> std::chrono::system_clock::time_point
+{
+  if (expiresIn <= std::chrono::seconds::zero())
+  {
+    return now;
+  }
+
+  const std::chrono::seconds clampedMargin = (std::max)(std::chrono::seconds::zero(), refreshMargin);
+  const std::chrono::seconds effectiveMargin = (std::min)(clampedMargin, expiresIn / 2);
+  const std::chrono::seconds effectiveLifetime = expiresIn - effectiveMargin;
+  return saturatingAddNonNegativeSeconds(now, effectiveLifetime);
+}
 auto isAsciiAlphanumeric(unsigned char character) noexcept -> bool
 {
   return (character >= 'A' && character <= 'Z') || (character >= 'a' && character <= 'z') || (character >= '0' && character <= '9');
@@ -449,6 +529,50 @@ auto parseSuccess(const jsonrpc::JsonValue &object, std::string_view issuer) -> 
   return success;
 }
 
+struct ValidatedToken
+{
+  std::string accessToken;
+  std::optional<std::chrono::system_clock::time_point> refreshAt;
+};
+
+auto acquireAndValidateBearerToken(const std::function<OAuthTokenResult()> &acquireToken,
+                                   std::string_view expectedIssuer,
+                                   std::chrono::system_clock::time_point now,
+                                   std::chrono::seconds refreshMargin) -> ValidatedToken
+{
+  OAuthTokenResult result = acquireToken();
+  if (const auto *error = std::get_if<OAuthTokenErrorResponse>(&result); error != nullptr)
+  {
+    throw OAuthTokenEndpointError(*error);
+  }
+
+  OAuthTokenSuccess &success = std::get<OAuthTokenSuccess>(result);
+  // Invariant 8: a token minted by another authorization server is never cached or sent.
+  if (success.issuer != expectedIssuer)
+  {
+    throw OAuthClientError(OAuthClientErrorCode::kSecurityPolicyViolation, "Token was minted by an authorization server other than the one this provider is bound to");
+  }
+
+  if (!mcp::detail::equalsIgnoreCaseAscii(success.tokenType, "Bearer"))
+  {
+    throw OAuthClientError(OAuthClientErrorCode::kInvalidTokenResponse, "Token endpoint issued a token_type other than Bearer");
+  }
+
+  if (!isBearerCredential(success.accessToken))
+  {
+    throw OAuthClientError(OAuthClientErrorCode::kInvalidTokenResponse, "Token endpoint issued an access_token that is not an RFC 6750 bearer credential");
+  }
+
+  ValidatedToken validated;
+  validated.accessToken = std::move(success.accessToken);
+  if (success.expiresIn.has_value())
+  {
+    validated.refreshAt = computeRefreshTime(now, *success.expiresIn, refreshMargin);
+  }
+
+  return validated;
+}
+
 }  // namespace
 
 OAuthTokenEndpointError::OAuthTokenEndpointError(OAuthTokenErrorResponse response)
@@ -475,6 +599,12 @@ auto selectClientAuthenticationMethod(const AuthorizationServerMetadata &metadat
     if (!hasCredentialFor(*client.method, client))
     {
       throw OAuthClientError(OAuthClientErrorCode::kInvalidInput, "Configured token endpoint authentication method has no credential");
+    }
+
+    if (*client.method == ClientAuthenticationMethod::kPrivateKeyJwt && !signerAlgorithmAdvertised(metadata, client))
+    {
+      throw OAuthClientError(OAuthClientErrorCode::kMetadataValidation,
+                             "Authorization server does not advertise the client assertion signer algorithm in token_endpoint_auth_signing_alg_values_supported");
     }
 
     return *client.method;
@@ -545,7 +675,7 @@ auto buildClientAssertion(const AuthorizationServerMetadata &metadata, const OAu
   // endpoint URL is never used.
   claims["aud"] = metadata.issuer;
   claims["iat"] = issuedAtSeconds;
-  claims["exp"] = issuedAtSeconds + client.assertionLifetime.count();
+  claims["exp"] = saturatingAddInt64(issuedAtSeconds, static_cast<std::int64_t>(client.assertionLifetime.count()));
   claims["jti"] = jose::encodeBase64Url(std::string_view(reinterpret_cast<const char *>(jtiEntropy.data()), jtiEntropy.size()));
 
   try
@@ -599,6 +729,10 @@ auto buildTokenEndpointHttpRequest(const OAuthTokenRequest &request) -> OAuthTok
   }
 
   const ClientAuthenticationMethod method = selectClientAuthenticationMethod(metadata, client);
+  if (request.grantType == kGrantTypeClientCredentials && method == ClientAuthenticationMethod::kNone)
+  {
+    throw OAuthClientError(OAuthClientErrorCode::kInvalidInput, "client_credentials requires client authentication and does not permit method 'none'");
+  }
 
   OAuthTokenHttpRequest httpRequest;
   httpRequest.method = "POST";
@@ -720,46 +854,124 @@ CachingAccessTokenProvider::CachingAccessTokenProvider(CachingAccessTokenProvide
 
 auto CachingAccessTokenProvider::accessToken() -> std::optional<std::string>
 {
-  const std::scoped_lock lock(mutex_);
-  const std::chrono::system_clock::time_point now = currentTime(options_.clock);
-  if (token_.has_value() && (!refreshAt_.has_value() || now < *refreshAt_))
+  for (;;)
   {
-    return token_;
+    const std::chrono::system_clock::time_point now = currentTime(options_.clock);
+    std::shared_ptr<PendingAcquisition> pending;
+    bool isLeader = false;
+    std::string expectedIssuer;
+    std::function<OAuthTokenResult()> acquireToken;
+    std::uint64_t expectedBindingVersion = 0;
+
+    {
+      const std::scoped_lock lock(mutex_);
+      if (token_.has_value() && (!refreshAt_.has_value() || now < *refreshAt_))
+      {
+        return token_;
+      }
+
+      if (inFlight_ != nullptr)
+      {
+        pending = inFlight_;
+      }
+      else
+      {
+        dropToken();
+        pending = std::make_shared<PendingAcquisition>();
+        inFlight_ = pending;
+        isLeader = true;
+        expectedIssuer = options_.issuer;
+        acquireToken = options_.acquireToken;
+        expectedBindingVersion = bindingVersion_;
+      }
+    }
+
+    if (!isLeader)
+    {
+      bool superseded = false;
+      std::exception_ptr error;
+      std::optional<std::string> token;
+      {
+        std::unique_lock pendingLock(pending->mutex);
+        pending->cv.wait(pendingLock, [&pending]() -> bool { return pending->done; });
+        superseded = pending->superseded;
+        error = pending->error;
+        token = pending->token;
+      }
+
+      if (superseded)
+      {
+        continue;
+      }
+
+      if (error != nullptr)
+      {
+        std::rethrow_exception(error);
+      }
+
+      return token;
+    }
+
+    std::optional<std::string> acquiredToken;
+    std::optional<std::chrono::system_clock::time_point> computedRefreshAt;
+    std::exception_ptr caughtError;
+    try
+    {
+      ValidatedToken validated = acquireAndValidateBearerToken(acquireToken, expectedIssuer, now, options_.refreshMargin);
+      acquiredToken = std::move(validated.accessToken);
+      computedRefreshAt = validated.refreshAt;
+    }
+    catch (...)
+    {
+      caughtError = std::current_exception();
+    }
+
+    bool superseded = false;
+    {
+      const std::scoped_lock lock(mutex_);
+      if (inFlight_ == pending)
+      {
+        inFlight_.reset();
+      }
+
+      superseded = bindingVersion_ != expectedBindingVersion;
+      if (!superseded && caughtError == nullptr)
+      {
+        token_ = acquiredToken;
+        refreshAt_ = computedRefreshAt;
+      }
+    }
+
+    {
+      const std::scoped_lock pendingLock(pending->mutex);
+      pending->superseded = superseded;
+      if (!superseded)
+      {
+        if (caughtError != nullptr)
+        {
+          pending->error = caughtError;
+        }
+        else
+        {
+          pending->token = acquiredToken;
+        }
+      }
+      pending->done = true;
+    }
+    pending->cv.notify_all();
+
+    if (superseded)
+    {
+      continue;
+    }
+
+    if (caughtError != nullptr)
+    {
+      std::rethrow_exception(caughtError);
+    }
+
+    return acquiredToken;
   }
-
-  dropToken();
-
-  OAuthTokenResult result = options_.acquireToken();
-  if (const auto *error = std::get_if<OAuthTokenErrorResponse>(&result); error != nullptr)
-  {
-    throw OAuthTokenEndpointError(*error);
-  }
-
-  OAuthTokenSuccess &success = std::get<OAuthTokenSuccess>(result);
-  // Invariant 8: a token minted by another authorization server is never cached or sent.
-  if (success.issuer != options_.issuer)
-  {
-    throw OAuthClientError(OAuthClientErrorCode::kSecurityPolicyViolation, "Token was minted by an authorization server other than the one this provider is bound to");
-  }
-
-  if (!mcp::detail::equalsIgnoreCaseAscii(success.tokenType, "Bearer"))
-  {
-    throw OAuthClientError(OAuthClientErrorCode::kInvalidTokenResponse, "Token endpoint issued a token_type other than Bearer");
-  }
-
-  if (!isBearerCredential(success.accessToken))
-  {
-    throw OAuthClientError(OAuthClientErrorCode::kInvalidTokenResponse, "Token endpoint issued an access_token that is not an RFC 6750 bearer credential");
-  }
-
-  if (success.expiresIn.has_value())
-  {
-    const std::chrono::seconds margin = std::min(options_.refreshMargin, *success.expiresIn / 2);
-    refreshAt_ = now + *success.expiresIn - margin;
-  }
-
-  token_ = std::move(success.accessToken);
-  return token_;
 }
 
 auto CachingAccessTokenProvider::handleUnauthorized(const AccessTokenRejection &rejection) -> void
@@ -774,10 +986,11 @@ auto CachingAccessTokenProvider::handleUnauthorized(const AccessTokenRejection &
 
 auto CachingAccessTokenProvider::authorizationContext() const -> std::optional<std::string>
 {
+  const std::chrono::system_clock::time_point now = currentTime(options_.clock);
   const std::scoped_lock lock(mutex_);
   // A token due for renewal is replaced by the next request: that request already belongs to
   // the successor's context.
-  const bool renewalDue = token_.has_value() && refreshAt_.has_value() && currentTime(options_.clock) >= *refreshAt_;
+  const bool renewalDue = token_.has_value() && refreshAt_.has_value() && now >= *refreshAt_;
   return std::to_string(instance_) + ":" + std::to_string(epoch_ + (renewalDue ? 1U : 0U)) + ":" + options_.issuer;
 }
 
@@ -793,7 +1006,9 @@ auto CachingAccessTokenProvider::rebind(std::string issuer, std::function<OAuthT
   options_.acquireToken = std::move(acquireToken);
   token_.reset();
   refreshAt_.reset();
+  inFlight_.reset();
   ++epoch_;
+  ++bindingVersion_;
 }
 
 auto CachingAccessTokenProvider::dropToken() -> void

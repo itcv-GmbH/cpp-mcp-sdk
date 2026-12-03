@@ -789,7 +789,7 @@ auto firstResourceMetadataChallenge(const std::vector<BearerWwwAuthenticateChall
   return std::nullopt;
 }
 
-auto selectAuthorizationServer(const ProtectedResourceMetadata &metadata, std::string_view requiredIssuer, bool allowLoopbackHttp) -> std::string
+auto selectAuthorizationServerCandidates(const ProtectedResourceMetadata &metadata, std::string_view requiredIssuer, bool allowLoopbackHttp) -> std::vector<std::string>
 {
   if (!requiredIssuer.empty())
   {
@@ -802,6 +802,7 @@ auto selectAuthorizationServer(const ProtectedResourceMetadata &metadata, std::s
     }
   }
 
+  std::vector<std::string> candidates;
   for (const std::string &candidate : metadata.authorizationServers)
   {
     if (!requiredIssuer.empty() && candidate != requiredIssuer)
@@ -819,7 +820,7 @@ auto selectAuthorizationServer(const ProtectedResourceMetadata &metadata, std::s
 
       // The issuer identifier is kept verbatim: RFC 8414 section 3.3 compares the
       // document's issuer with it for identity, without normalization.
-      return std::string(mcp::detail::trimAsciiWhitespace(candidate));
+      candidates.emplace_back(mcp::detail::trimAsciiWhitespace(candidate));
     }
     catch (const AuthorizationDiscoveryError &)
     {
@@ -827,7 +828,13 @@ auto selectAuthorizationServer(const ProtectedResourceMetadata &metadata, std::s
     }
   }
 
-  throw AuthorizationDiscoveryError(AuthorizationDiscoveryErrorCode::kMetadataValidation, "Protected resource metadata did not contain a usable HTTPS authorization server issuer");
+  if (candidates.empty())
+  {
+    throw AuthorizationDiscoveryError(AuthorizationDiscoveryErrorCode::kMetadataValidation,
+                                      "Protected resource metadata did not contain a usable HTTPS authorization server issuer");
+  }
+
+  return candidates;
 }
 
 auto buildAuthorizationServerMetadataCandidateUrls(std::string_view issuer) -> std::vector<std::string>
@@ -1246,46 +1253,74 @@ auto discoverAuthorizationMetadata(const AuthorizationDiscoveryRequest &request)
     throw AuthorizationDiscoveryError(AuthorizationDiscoveryErrorCode::kMetadataValidation, "Protected resource metadata.resource does not match the MCP endpoint URL");
   }
 
-  result.selectedAuthorizationServer = selectAuthorizationServer(result.protectedResourceMetadata, request.authorizationServerIssuer, policy.allowLoopbackHttp);
-  const std::vector<std::string> metadataEndpoints = buildAuthorizationServerMetadataCandidateUrls(result.selectedAuthorizationServer);
+  const std::vector<std::string> authorizationServerCandidates =
+    selectAuthorizationServerCandidates(result.protectedResourceMetadata, request.authorizationServerIssuer, policy.allowLoopbackHttp);
 
   bool authorizationMetadataResolved = false;
-  for (const std::string &metadataEndpoint : metadataEndpoints)
+  std::optional<AuthorizationDiscoveryError> lastNetworkFailure;
+  for (const std::string &candidateIssuer : authorizationServerCandidates)
   {
-    const DiscoveryHttpResponse authorizationMetadataResponse = executeDiscoveryGet(metadataEndpoint, httpFetcher, dnsResolver, policy);
-    if (authorizationMetadataResponse.statusCode == kHttpStatusNotFound)
+    const std::vector<std::string> metadataEndpoints = buildAuthorizationServerMetadataCandidateUrls(candidateIssuer);
+    for (const std::string &metadataEndpoint : metadataEndpoints)
     {
-      continue;
+      DiscoveryHttpResponse authorizationMetadataResponse;
+      try
+      {
+        authorizationMetadataResponse = executeDiscoveryGet(metadataEndpoint, httpFetcher, dnsResolver, policy);
+      }
+      catch (const AuthorizationDiscoveryError &error)
+      {
+        if (error.code() == AuthorizationDiscoveryErrorCode::kNetworkFailure)
+        {
+          lastNetworkFailure = error;
+          continue;
+        }
+
+        // Security policy violations (SSRF, HTTPS downgrade, cross-origin redirect, redirect
+        // limit) and invalid input fail closed instead of falling back to another issuer.
+        throw;
+      }
+
+      if (authorizationMetadataResponse.statusCode != kHttpStatusOk)
+      {
+        continue;
+      }
+
+      AuthorizationServerMetadata parsedAuthorizationMetadata;
+      try
+      {
+        parsedAuthorizationMetadata = parseAuthorizationServerMetadataDocument(authorizationMetadataResponse.body, policy.allowLoopbackHttp);
+      }
+      catch (const AuthorizationDiscoveryError &)
+      {
+        continue;
+      }
+
+      if (parsedAuthorizationMetadata.issuer != candidateIssuer)
+      {
+        continue;
+      }
+
+      result.selectedAuthorizationServer = candidateIssuer;
+      result.authorizationServerMetadataUrl = metadataEndpoint;
+      result.authorizationServerMetadata = std::move(parsedAuthorizationMetadata);
+      authorizationMetadataResolved = true;
+      break;
     }
 
-    if (authorizationMetadataResponse.statusCode != kHttpStatusOk)
+    if (authorizationMetadataResolved)
     {
-      continue;
+      break;
     }
-
-    AuthorizationServerMetadata parsedAuthorizationMetadata;
-    try
-    {
-      parsedAuthorizationMetadata = parseAuthorizationServerMetadataDocument(authorizationMetadataResponse.body, policy.allowLoopbackHttp);
-    }
-    catch (const AuthorizationDiscoveryError &)
-    {
-      continue;
-    }
-
-    if (parsedAuthorizationMetadata.issuer != result.selectedAuthorizationServer)
-    {
-      continue;
-    }
-
-    result.authorizationServerMetadataUrl = metadataEndpoint;
-    result.authorizationServerMetadata = std::move(parsedAuthorizationMetadata);
-    authorizationMetadataResolved = true;
-    break;
   }
 
   if (!authorizationMetadataResolved)
   {
+    if (lastNetworkFailure.has_value())
+    {
+      throw *lastNetworkFailure;
+    }
+
     throw AuthorizationDiscoveryError(AuthorizationDiscoveryErrorCode::kNotFound, "Authorization server metadata discovery failed for every RFC8414/OIDC candidate endpoint");
   }
 

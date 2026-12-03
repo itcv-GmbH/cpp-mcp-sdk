@@ -7,6 +7,7 @@
 #include "mcp/auth/oauth_client_credentials_provider.hpp"
 
 #include "mcp/auth/access_token_rejection.hpp"
+#include "mcp/auth/client_authentication_method.hpp"
 #include "mcp/auth/detail/resource_authorization_session.hpp"
 #include "mcp/auth/oauth_client_error.hpp"
 #include "mcp/auth/oauth_client_error_code.hpp"
@@ -39,6 +40,12 @@ auto requestClientCredentialsToken(const detail::ResourceAuthorizationSession::G
 
 auto requireCredentials(OAuthResourceAuthorizationOptions options) -> OAuthResourceAuthorizationOptions
 {
+  if (options.client.method == ClientAuthenticationMethod::kNone)
+  {
+    // The extension's clients MUST authenticate; explicit method "none" is never permitted.
+    throw OAuthClientError(OAuthClientErrorCode::kInvalidInput, std::string(kFlowName) + " does not permit client authentication method 'none'; clients must authenticate");
+  }
+
   const bool hasSecret = options.client.clientSecret.has_value() && !options.client.clientSecret->empty();
   if (!hasSecret && options.client.assertionSigner == nullptr)
   {

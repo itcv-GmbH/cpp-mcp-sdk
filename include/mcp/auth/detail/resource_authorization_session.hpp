@@ -1,11 +1,14 @@
 #pragma once
 
+#include <condition_variable>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include <mcp/auth/access_token_rejection.hpp>
 #include <mcp/auth/authorization_server_metadata.hpp>
@@ -66,12 +69,27 @@ public:
   [[nodiscard]] auto boundIssuer() const -> std::string;
 
 private:
+  struct PendingDiscovery
+  {
+    std::vector<std::string> wwwAuthenticate;
+    std::string requiredIssuer;
+    std::optional<std::string> rejectedToken;
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool done = false;
+    std::exception_ptr error;
+  };
+
+  auto waitForDiscovery(const std::shared_ptr<PendingDiscovery> &pending, bool coalesced, const AccessTokenRejection &rejection) -> bool;
+  auto runDiscovery(const AccessTokenRejection &rejection, const std::string &requiredIssuer) -> void;
+
   OAuthResourceAuthorizationOptions options_;
   std::string flowName_;
   Grant grant_;
   mutable std::mutex mutex_;
   std::optional<GrantTarget> target_;
   std::shared_ptr<CachingAccessTokenProvider> tokens_;
+  std::shared_ptr<PendingDiscovery> inFlightDiscovery_;
 };
 
 }  // namespace mcp::auth::detail

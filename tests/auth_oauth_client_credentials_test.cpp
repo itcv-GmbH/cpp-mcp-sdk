@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <exception>
 #include <functional>
@@ -1532,6 +1533,485 @@ TEST_CASE("OCC-05: non-HTTP endpoints such as stdio are refused before any netwo
   REQUIRE(captureOAuthError([&client, &provider, &staticToken]() -> void { auth::connectOAuthClientCredentials(*client, provider, staticToken); }).first
           == auth::OAuthClientErrorCode::kInvalidInput);
   REQUIRE(peers->log.empty());
+}
+
+TEST_CASE("OCC-02: concurrent 401 challenges coalesce into one discovery and one token request while session queries do not block", "[auth][oauth][occ][OCC-P-350]")
+{
+  struct GateState
+  {
+    std::mutex mutex;
+    std::condition_variable cv;
+    int discoveryRequests = 0;
+    int tokenRequests = 0;
+    int waitersStarted = 0;
+    bool releaseDiscovery = false;
+    bool releaseToken = false;
+
+    auto waitForDiscovery(int count) -> bool
+    {
+      std::unique_lock lock(mutex);
+      return cv.wait_for(lock, std::chrono::seconds(5), [this, count]() -> bool { return discoveryRequests >= count; });
+    }
+
+    auto waitForToken(int count) -> bool
+    {
+      std::unique_lock lock(mutex);
+      return cv.wait_for(lock, std::chrono::seconds(5), [this, count]() -> bool { return tokenRequests >= count; });
+    }
+
+    auto waitForWaiters(int count) -> bool
+    {
+      std::unique_lock lock(mutex);
+      return cv.wait_for(lock, std::chrono::seconds(5), [this, count]() -> bool { return waitersStarted >= count; });
+    }
+
+    auto openDiscovery() -> void
+    {
+      {
+        const std::scoped_lock lock(mutex);
+        releaseDiscovery = true;
+      }
+      cv.notify_all();
+    }
+
+    auto openToken() -> void
+    {
+      {
+        const std::scoped_lock lock(mutex);
+        releaseToken = true;
+      }
+      cv.notify_all();
+    }
+  };
+
+  auto state = std::make_shared<GateState>();
+  auth::OAuthResourceAuthorizationOptions options;
+  options.mcpEndpointUrl = std::string(kEndpoint);
+  options.client = secretClient();
+  options.client.issuer = std::string(kIssuer);
+  options.discoveryDnsResolver = publicResolver();
+  options.clock = []() -> std::chrono::system_clock::time_point { return kNow; };
+  options.discoveryHttpFetcher = [state](const auth::DiscoveryHttpRequest &request) -> auth::DiscoveryHttpResponse
+  {
+    {
+      std::unique_lock lock(state->mutex);
+      ++state->discoveryRequests;
+      state->cv.notify_all();
+      state->cv.wait(lock, [state]() -> bool { return state->releaseDiscovery; });
+    }
+
+    auth::DiscoveryHttpResponse response;
+    response.statusCode = 200;
+    if (request.url == kPrmPathUrl)
+    {
+      response.body = protectedResourceMetadata(kEndpoint, kIssuer);
+    }
+    else if (request.url == kAsMetadataUrl)
+    {
+      response.body = authorizationServerMetadata(kIssuer, R"(["client_secret_basic"])");
+    }
+    else
+    {
+      response.statusCode = 404;
+    }
+
+    return response;
+  };
+  options.tokenHttpExecutor = [state](const auth::OAuthTokenHttpRequest &) -> auth::OAuthHttpResponse
+  {
+    int id = 0;
+    {
+      std::unique_lock lock(state->mutex);
+      ++state->tokenRequests;
+      id = state->tokenRequests;
+      state->cv.notify_all();
+      state->cv.wait(lock, [state]() -> bool { return state->releaseToken; });
+    }
+
+    return jsonResponse(200, R"({"access_token":"occ-coalesced-)" + std::to_string(id) + R"(","token_type":"Bearer","expires_in":3600})");
+  };
+
+  const auto provider = std::make_shared<auth::OAuthClientCredentialsProvider>(std::move(options));
+  auth::AccessTokenRejection rejection;
+  rejection.wwwAuthenticate = {std::string(kChallenge)};
+
+  std::future<void> discoveryLeader = std::async(std::launch::async, [provider, rejection]() -> void { provider->handleUnauthorized(rejection); });
+  REQUIRE(state->waitForDiscovery(1));
+
+  // authorizationContext() and authorizationServerIssuer() must not block during in-flight discovery.
+  std::future<std::string> issuerProbe = std::async(std::launch::async, [provider]() -> std::string { return provider->authorizationServerIssuer(); });
+  std::future<std::optional<std::string>> contextProbe = std::async(std::launch::async, [provider]() -> std::optional<std::string> { return provider->authorizationContext(); });
+  const bool queriesCompleted =
+    issuerProbe.wait_for(std::chrono::seconds(5)) == std::future_status::ready && contextProbe.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+  if (!queriesCompleted)
+  {
+    state->openDiscovery();
+    state->openToken();
+    discoveryLeader.get();
+    static_cast<void>(issuerProbe.get());
+    static_cast<void>(contextProbe.get());
+    FAIL("authorizationContext() or authorizationServerIssuer() blocked behind in-flight discovery");
+  }
+  REQUIRE(issuerProbe.get() == kIssuer);
+  REQUIRE_FALSE(contextProbe.get().has_value());
+
+  auto waiterDiscovery = [provider, rejection, state]() -> void
+  {
+    {
+      const std::scoped_lock lock(state->mutex);
+      ++state->waitersStarted;
+    }
+    state->cv.notify_all();
+    provider->handleUnauthorized(rejection);
+  };
+  std::future<void> waiter1 = std::async(std::launch::async, waiterDiscovery);
+  std::future<void> waiter2 = std::async(std::launch::async, waiterDiscovery);
+  REQUIRE(state->waitForWaiters(2));
+  REQUIRE(waiter1.wait_for(std::chrono::milliseconds(30)) == std::future_status::timeout);
+  REQUIRE(waiter2.wait_for(std::chrono::milliseconds(30)) == std::future_status::timeout);
+
+  state->openDiscovery();
+  discoveryLeader.get();
+  waiter1.get();
+  waiter2.get();
+
+  // One discovery = 1 PRM GET + 1 AS metadata GET = 2 requests total.
+  {
+    const std::scoped_lock lock(state->mutex);
+    REQUIRE(state->discoveryRequests == 2);
+  }
+
+  // Concurrent accessToken() calls coalesce into one token request.
+  std::future<std::optional<std::string>> token1 = std::async(std::launch::async, [provider]() -> std::optional<std::string> { return provider->accessToken(); });
+  REQUIRE(state->waitForToken(1));
+  std::future<std::optional<std::string>> token2 = std::async(std::launch::async, [provider]() -> std::optional<std::string> { return provider->accessToken(); });
+  std::future<std::optional<std::string>> token3 = std::async(std::launch::async, [provider]() -> std::optional<std::string> { return provider->accessToken(); });
+  REQUIRE(token2.wait_for(std::chrono::milliseconds(30)) == std::future_status::timeout);
+  REQUIRE(token3.wait_for(std::chrono::milliseconds(30)) == std::future_status::timeout);
+
+  state->openToken();
+  REQUIRE(token1.get() == std::optional<std::string>("occ-coalesced-1"));
+  REQUIRE(token2.get() == std::optional<std::string>("occ-coalesced-1"));
+  REQUIRE(token3.get() == std::optional<std::string>("occ-coalesced-1"));
+  const std::scoped_lock lock(state->mutex);
+  REQUIRE(state->tokenRequests == 1);
+}
+
+TEST_CASE("OCC-02: concurrent 401 challenges coalesce a single failed discovery and deliver the error to every waiter", "[auth][oauth][occ][OCC-N-351]")
+{
+  struct GateState
+  {
+    std::mutex mutex;
+    std::condition_variable cv;
+    int discoveryRequests = 0;
+    int tokenRequests = 0;
+    int waitersStarted = 0;
+    bool releaseDiscovery = false;
+
+    auto waitForDiscovery(int count) -> bool
+    {
+      std::unique_lock lock(mutex);
+      return cv.wait_for(lock, std::chrono::seconds(5), [this, count]() -> bool { return discoveryRequests >= count; });
+    }
+
+    auto waitForWaiters(int count) -> bool
+    {
+      std::unique_lock lock(mutex);
+      return cv.wait_for(lock, std::chrono::seconds(5), [this, count]() -> bool { return waitersStarted >= count; });
+    }
+
+    auto openDiscovery() -> void
+    {
+      {
+        const std::scoped_lock lock(mutex);
+        releaseDiscovery = true;
+      }
+      cv.notify_all();
+    }
+  };
+
+  auto state = std::make_shared<GateState>();
+  auth::OAuthResourceAuthorizationOptions options;
+  options.mcpEndpointUrl = std::string(kEndpoint);
+  options.client = secretClient();
+  options.client.issuer = std::string(kIssuer);
+  options.discoveryDnsResolver = publicResolver();
+  options.clock = []() -> std::chrono::system_clock::time_point { return kNow; };
+  options.discoveryHttpFetcher = [state](const auth::DiscoveryHttpRequest &) -> auth::DiscoveryHttpResponse
+  {
+    std::unique_lock lock(state->mutex);
+    ++state->discoveryRequests;
+    state->cv.notify_all();
+    state->cv.wait(lock, [state]() -> bool { return state->releaseDiscovery; });
+    auth::DiscoveryHttpResponse notFound;
+    notFound.statusCode = 404;
+    return notFound;
+  };
+  options.tokenHttpExecutor = [state](const auth::OAuthTokenHttpRequest &) -> auth::OAuthHttpResponse
+  {
+    const std::scoped_lock lock(state->mutex);
+    ++state->tokenRequests;
+    return jsonResponse(500, R"({"error":"server_error"})");
+  };
+
+  const auto provider = std::make_shared<auth::OAuthClientCredentialsProvider>(std::move(options));
+  auth::AccessTokenRejection rejection;
+  rejection.wwwAuthenticate = {std::string(kChallenge)};
+
+  auto runDiscovery = [provider, rejection, state](bool signalWaiter) -> auth::AuthorizationDiscoveryErrorCode
+  {
+    if (signalWaiter)
+    {
+      {
+        const std::scoped_lock lock(state->mutex);
+        ++state->waitersStarted;
+      }
+      state->cv.notify_all();
+    }
+
+    try
+    {
+      provider->handleUnauthorized(rejection);
+    }
+    catch (const auth::AuthorizationDiscoveryError &error)
+    {
+      return error.code();
+    }
+
+    return auth::AuthorizationDiscoveryErrorCode::kInvalidInput;
+  };
+
+  std::future<auth::AuthorizationDiscoveryErrorCode> leader = std::async(std::launch::async, runDiscovery, false);
+  REQUIRE(state->waitForDiscovery(1));
+
+  std::future<auth::AuthorizationDiscoveryErrorCode> waiter1 = std::async(std::launch::async, runDiscovery, true);
+  std::future<auth::AuthorizationDiscoveryErrorCode> waiter2 = std::async(std::launch::async, runDiscovery, true);
+  REQUIRE(state->waitForWaiters(2));
+  REQUIRE(waiter1.wait_for(std::chrono::milliseconds(30)) == std::future_status::timeout);
+  REQUIRE(waiter2.wait_for(std::chrono::milliseconds(30)) == std::future_status::timeout);
+
+  state->openDiscovery();
+  REQUIRE(leader.get() == auth::AuthorizationDiscoveryErrorCode::kNotFound);
+  REQUIRE(waiter1.get() == auth::AuthorizationDiscoveryErrorCode::kNotFound);
+  REQUIRE(waiter2.get() == auth::AuthorizationDiscoveryErrorCode::kNotFound);
+
+  const std::scoped_lock lock(state->mutex);
+  REQUIRE(state->discoveryRequests == 1);
+  REQUIRE(state->tokenRequests == 0);
+}
+
+TEST_CASE("OCC-01/02: callbacks re-entering the authorization session never deadlock on AB-BA lock inversion", "[auth][oauth][occ][OCC-P-352]")
+{
+  struct ReentryState
+  {
+    std::mutex mutex;
+    std::shared_ptr<auth::OAuthClientCredentialsProvider> provider;
+    bool reenteredDiscovery = false;
+    bool reenteredToken = false;
+    std::string observedIssuerInDiscovery;
+    std::string observedIssuerInToken;
+    std::optional<std::string> observedContextInToken;
+  };
+
+  auto state = std::make_shared<ReentryState>();
+  auth::OAuthResourceAuthorizationOptions options;
+  options.mcpEndpointUrl = std::string(kEndpoint);
+  options.client = secretClient();
+  options.client.issuer = std::string(kIssuer);
+  options.discoveryDnsResolver = publicResolver();
+  options.clock = []() -> std::chrono::system_clock::time_point { return kNow; };
+  options.discoveryHttpFetcher = [state](const auth::DiscoveryHttpRequest &request) -> auth::DiscoveryHttpResponse
+  {
+    std::shared_ptr<auth::OAuthClientCredentialsProvider> current;
+    bool shouldReenter = false;
+    {
+      const std::scoped_lock lock(state->mutex);
+      current = state->provider;
+      if (!state->reenteredDiscovery)
+      {
+        state->reenteredDiscovery = true;
+        shouldReenter = true;
+      }
+    }
+
+    if (shouldReenter && current != nullptr)
+    {
+      const std::string issuer = current->authorizationServerIssuer();
+      static_cast<void>(current->authorizationContext());
+      const std::scoped_lock lock(state->mutex);
+      state->observedIssuerInDiscovery = issuer;
+    }
+
+    auth::DiscoveryHttpResponse response;
+    response.statusCode = 200;
+    if (request.url == kPrmPathUrl)
+    {
+      response.body = protectedResourceMetadata(kEndpoint, kIssuer);
+    }
+    else if (request.url == kAsMetadataUrl)
+    {
+      response.body = authorizationServerMetadata(kIssuer, R"(["client_secret_basic"])");
+    }
+    else
+    {
+      response.statusCode = 404;
+    }
+
+    return response;
+  };
+  options.tokenHttpExecutor = [state](const auth::OAuthTokenHttpRequest &) -> auth::OAuthHttpResponse
+  {
+    std::shared_ptr<auth::OAuthClientCredentialsProvider> current;
+    bool shouldReenter = false;
+    {
+      const std::scoped_lock lock(state->mutex);
+      current = state->provider;
+      if (!state->reenteredToken)
+      {
+        state->reenteredToken = true;
+        shouldReenter = true;
+      }
+    }
+
+    if (shouldReenter && current != nullptr)
+    {
+      const std::string issuer = current->authorizationServerIssuer();
+      const std::optional<std::string> context = current->authorizationContext();
+      auth::AccessTokenRejection nestedRejection;
+      nestedRejection.wwwAuthenticate = {std::string(kChallenge)};
+      // Re-entering handleUnauthorized() from inside an in-flight token request triggers the
+      // classic AB-BA inversion if either mutex is held across callbacks.
+      current->handleUnauthorized(nestedRejection);
+      const std::scoped_lock lock(state->mutex);
+      state->observedIssuerInToken = issuer;
+      state->observedContextInToken = context;
+    }
+
+    return jsonResponse(200, R"({"access_token":"reentrant-tok-1","token_type":"Bearer","expires_in":3600})");
+  };
+
+  auto provider = std::make_shared<auth::OAuthClientCredentialsProvider>(std::move(options));
+  {
+    const std::scoped_lock lock(state->mutex);
+    state->provider = provider;
+  }
+
+  auto resultToken = std::make_shared<std::optional<std::string>>();
+  const std::optional<std::exception_ptr> outcome = runWithin(
+    [provider, resultToken]() -> void
+    {
+      auth::AccessTokenRejection rejection;
+      rejection.wwwAuthenticate = {std::string(kChallenge)};
+      provider->handleUnauthorized(rejection);
+      *resultToken = provider->accessToken();
+    },
+    std::chrono::seconds(5));
+
+  // Clear cyclic shared_ptr reference from state before asserting.
+  {
+    const std::scoped_lock lock(state->mutex);
+    state->provider.reset();
+  }
+
+  REQUIRE(outcome.has_value());
+  REQUIRE(*outcome == nullptr);
+  REQUIRE(*resultToken == std::optional<std::string>("reentrant-tok-1"));
+  const std::scoped_lock lock(state->mutex);
+  REQUIRE(state->observedIssuerInDiscovery == kIssuer);
+  REQUIRE(state->observedIssuerInToken == kIssuer);
+  REQUIRE(state->observedContextInToken.has_value());
+}
+
+TEST_CASE("OCC-01: explicit client authentication method none is refused even when credentials are configured", "[auth][oauth][occ][OCC-N-353]")
+{
+  const auto peers = makePeers(R"(["none","client_secret_basic"])");
+
+  auth::OAuthClientAuthentication secretWithNone = secretClient();
+  secretWithNone.method = auth::ClientAuthenticationMethod::kNone;
+  const auto [secretCode, secretMessage] =
+    captureOAuthError([&peers, &secretWithNone]() -> void { auth::OAuthClientCredentialsProvider provider(makeOptions(peers, secretWithNone)); });
+  REQUIRE(secretCode == auth::OAuthClientErrorCode::kInvalidInput);
+  REQUIRE_FALSE(contains(secretMessage, kClientSecret));
+
+  const auto signer = std::make_shared<jose::PemJwsSigner>(kEcPrivateKeyPem);
+  auth::OAuthClientAuthentication signerWithNone = jwtClient(signer);
+  signerWithNone.method = auth::ClientAuthenticationMethod::kNone;
+  const auto [signerCode, signerMessage] =
+    captureOAuthError([&peers, &signerWithNone]() -> void { auth::OAuthClientCredentialsProvider provider(makeOptions(peers, signerWithNone)); });
+  REQUIRE(signerCode == auth::OAuthClientErrorCode::kInvalidInput);
+  REQUIRE(peers->log.empty());
+  REQUIRE(peers->tokenRequests.empty());
+}
+
+TEST_CASE("OCC-02: a pre-registered secret bound to an issuer never falls back to another listed authorization server", "[auth][oauth][occ][OCC-N-354]")
+{
+  SECTION("explicitly pinned client secret does not fall back when pinned issuer fails discovery")
+  {
+    const auto peers = std::make_shared<Peers>();
+    peers->documents[std::string(kPrmPathUrl)] = R"({"resource":"https://mcp.example.com/mcp","authorization_servers":["https://as-a.example.com","https://as-b.example.com"]})";
+    peers->documents["https://as-b.example.com/.well-known/oauth-authorization-server"] = authorizationServerMetadata("https://as-b.example.com", R"(["client_secret_basic"])");
+    peers->tokenEndpoint = issueBearerToken;
+
+    auth::OAuthClientAuthentication client = secretClient();
+    client.issuer = "https://as-a.example.com";
+    auth::OAuthResourceAuthorizationOptions options = makeOptions(peers, client);
+    options.bindCredentialsOnFirstDiscovery = false;
+    const auto transport = makeTransport(std::make_shared<auth::OAuthClientCredentialsProvider>(std::move(options)), mcpExecutor(peers));
+
+    const auto [code, message] = captureDiscoveryError([&transport]() -> void { static_cast<void>(transport->send(ping())); });
+    REQUIRE(code == auth::AuthorizationDiscoveryErrorCode::kNotFound);
+    REQUIRE_FALSE(contains(message, kClientSecret));
+    REQUIRE(countPrefix(peers->log, "GET https://as-b.example.com") == 0U);
+    REQUIRE(peers->tokenRequests.empty());
+  }
+
+  SECTION("first-discovery bound client secret never falls back to another server on a subsequent 401")
+  {
+    const auto peers = makePeers();
+    const auto provider = std::make_shared<auth::OAuthClientCredentialsProvider>(makeOptions(peers, secretClient()));
+    const auto transport = makeTransport(provider, mcpExecutor(peers));
+    REQUIRE(transport->send(ping()).statusCode == 200);
+    REQUIRE(provider->authorizationServerIssuer() == kIssuer);
+
+    // Later 401: PRM still lists the bound issuer first plus a second issuer, while the bound
+    // issuer's metadata endpoint now returns 404. Must fail without probing or sending secrets
+    // to the second issuer.
+    peers->acceptedTokens.clear();
+    peers->documents[std::string(kPrmPathUrl)] =
+      R"({"resource":"https://mcp.example.com/mcp","authorization_servers":["https://auth.example.com","https://other-as.example.com"]})";
+    peers->documents.erase(std::string(kAsMetadataUrl));
+    peers->documents["https://other-as.example.com/.well-known/oauth-authorization-server"] =
+      authorizationServerMetadata("https://other-as.example.com", R"(["client_secret_basic"])");
+
+    const auto [code, message] = captureDiscoveryError([&transport]() -> void { static_cast<void>(transport->send(ping())); });
+    REQUIRE(code == auth::AuthorizationDiscoveryErrorCode::kNotFound);
+    REQUIRE_FALSE(contains(message, kClientSecret));
+    REQUIRE(countPrefix(peers->log, "GET https://other-as.example.com") == 0U);
+    REQUIRE(countPrefix(peers->log, "POST https://other-as.example.com") == 0U);
+    REQUIRE(peers->tokenRequests.size() == 1U);
+    REQUIRE(provider->authorizationServerIssuer() == kIssuer);
+  }
+}
+
+TEST_CASE("OCC-02: an unpinned assertion-signer client falls back to the next listed authorization server on first discovery and binds to it", "[auth][oauth][occ][OCC-P-355]")
+{
+  const auto peers = std::make_shared<Peers>();
+  peers->documents[std::string(kPrmPathUrl)] =
+    R"({"resource":"https://mcp.example.com/mcp","authorization_servers":["https://down-as.example.com","https://backup-as.example.com"]})";
+  peers->documents["https://backup-as.example.com/.well-known/oauth-authorization-server"] =
+    authorizationServerMetadata("https://backup-as.example.com", R"(["private_key_jwt"])", R"(,"token_endpoint_auth_signing_alg_values_supported":["ES256"])");
+  peers->tokenEndpoint = issueBearerToken;
+
+  const auto signer = std::make_shared<jose::PemJwsSigner>(kEcPrivateKeyPem);
+  auth::OAuthResourceAuthorizationOptions options = makeOptions(peers, jwtClient(signer));
+  options.bindCredentialsOnFirstDiscovery = false;
+  const auto provider = std::make_shared<auth::OAuthClientCredentialsProvider>(std::move(options));
+  const auto transport = makeTransport(provider, mcpExecutor(peers));
+
+  REQUIRE(transport->send(ping()).statusCode == 200);
+  REQUIRE(provider->authorizationServerIssuer() == "https://backup-as.example.com");
+  REQUIRE(peers->tokenRequests.size() == 1U);
+  REQUIRE(peers->tokenRequests.front().url == "https://backup-as.example.com/token");
 }
 
 // NOLINTEND(llvm-prefer-static-over-anonymous-namespace, readability-function-cognitive-complexity, cppcoreguidelines-avoid-magic-numbers,

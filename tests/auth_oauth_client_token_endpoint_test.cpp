@@ -2,6 +2,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <set>
@@ -586,6 +587,55 @@ TEST_CASE("private_key_jwt is not selected when the signer's algorithm is not ad
   requireOAuthError([&]() { static_cast<void>(auth::selectClientAuthenticationMethod(request.authorizationServerMetadata, request.client)); },
                     auth::OAuthClientErrorCode::kMetadataValidation);
   requireOAuthError([&]() { static_cast<void>(auth::requestToken(request, recorder.executor())); }, auth::OAuthClientErrorCode::kMetadataValidation);
+  REQUIRE(recorder.requests->empty());
+}
+
+TEST_CASE("buildClientAssertion clamps exp to int64 max when issuedAt plus assertionLifetime would overflow", "[auth][oauth][token_endpoint][AU0-P-343]")
+{
+  auth::AuthorizationServerMetadata metadata = makeMetadata();
+  metadata.tokenEndpointAuthSigningAlgValuesSupported = std::vector<std::string> {"ES256"};
+
+  auth::OAuthClientAuthentication client = makeJwtClient();
+  client.assertionLifetime = std::chrono::seconds::max();
+
+  const std::string assertion = auth::buildClientAssertion(metadata, client, kFixedNow);
+  const JsonValue claims = JsonValue::parse(jose::parseJwsCompact(assertion).payload);
+  REQUIRE(claims["iat"].as<std::int64_t>() == 1800000000);
+  REQUIRE(claims["exp"].as<std::int64_t>() == std::numeric_limits<std::int64_t>::max());
+  REQUIRE(claims["exp"].as<std::int64_t>() >= claims["iat"].as<std::int64_t>());
+}
+
+TEST_CASE("Explicit private_key_jwt is refused by selectClientAuthenticationMethod when the signer algorithm is not advertised", "[auth][oauth][token_endpoint][AU0-N-344]")
+{
+  RecordingExecutor recorder;
+  auth::OAuthClientAuthentication client = makeJwtClient();
+  client.method = auth::ClientAuthenticationMethod::kPrivateKeyJwt;
+
+  auth::OAuthTokenRequest request = makeTokenRequest(client);
+  request.authorizationServerMetadata.tokenEndpointAuthMethodsSupported = std::vector<std::string> {"private_key_jwt"};
+
+  // Missing token_endpoint_auth_signing_alg_values_supported.
+  requireOAuthError([&]() { static_cast<void>(auth::selectClientAuthenticationMethod(request.authorizationServerMetadata, request.client)); },
+                    auth::OAuthClientErrorCode::kMetadataValidation);
+
+  // Advertised list does not include the ES256 signer algorithm.
+  request.authorizationServerMetadata.tokenEndpointAuthSigningAlgValuesSupported = std::vector<std::string> {"RS256"};
+  requireOAuthError([&]() { static_cast<void>(auth::selectClientAuthenticationMethod(request.authorizationServerMetadata, request.client)); },
+                    auth::OAuthClientErrorCode::kMetadataValidation);
+  requireOAuthError([&]() { static_cast<void>(auth::requestToken(request, recorder.executor())); }, auth::OAuthClientErrorCode::kMetadataValidation);
+  REQUIRE(recorder.requests->empty());
+}
+
+TEST_CASE("client_credentials token request with explicit method none is refused before any HTTP request", "[auth][oauth][token_endpoint][AU0-N-345]")
+{
+  RecordingExecutor recorder;
+  auth::OAuthClientAuthentication client = makeSecretClient();
+  client.method = auth::ClientAuthenticationMethod::kNone;
+
+  auth::OAuthTokenRequest request = makeTokenRequest(client);
+  request.authorizationServerMetadata.tokenEndpointAuthMethodsSupported = std::vector<std::string> {"none", "client_secret_basic"};
+
+  requireOAuthError([&]() { static_cast<void>(auth::requestToken(request, recorder.executor())); }, auth::OAuthClientErrorCode::kInvalidInput);
   REQUIRE(recorder.requests->empty());
 }
 
