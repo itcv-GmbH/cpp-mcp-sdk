@@ -79,20 +79,28 @@ protocol revisions and known limits are in [docs/extensions.md](docs/extensions.
   for one; the optional `JwksCacheOptions::refreshExecutor` runs retrievals off the request path. Opt-in; application
   verifiers keep working unchanged.
 - **Limits, cancellation, and egress filtering**: `RuntimeLimits::maxSseBufferedBytes` (default 4 MiB) caps what one
-  live SSE stream holds for a slow reader, on the server and on the client. `HttpClientOptions::connectTimeout`
-  (default 30 s), `requestTimeout` (default zero, no deadline), `maxResponseBodyBytes` (zero keeps 8 MiB),
-  `dnsResolver`, `addressFilter`, and `HttpClientAddressBlockedError` (exported from `<mcp/transport/all.hpp>`).
-  `mcp::transport::http::RequestCancellation` (`ServerRequest::cancellation`) and `HttpClientRuntime::cancelInFlight()`
-  for thread-safe cancellation of in-flight HTTP client exchanges. `DiscoverySecurityPolicy::requestTimeout` (default
-  30 s), passed to a custom fetcher as `DiscoveryHttpRequest::timeout` together with
-  `DiscoveryHttpRequest::maxResponseBytes`, and a `maxResponseBytes` parameter on `fetchDiscoveryResource()`. Defaults
-  are listed in [docs/security.md](docs/security.md).
+  live SSE stream holds for a slow reader, on the server and on the client. `Client::kDefaultMaxConcurrentSubscriptions`
+  (default `64`), `Client::setMaxConcurrentSubscriptions()`, and `Client::maxConcurrentSubscriptions()` bound concurrent
+  active `subscriptions/listen` streams per client. `HttpClientOptions::connectTimeout` (default 30 s), `requestTimeout`
+  (default zero, no deadline), `maxResponseBodyBytes` (zero keeps 8 MiB), `dnsResolver`, `addressFilter`, and
+  `HttpClientAddressBlockedError` (exported from `<mcp/transport/all.hpp>`). `mcp::transport::http::RequestCancellation`
+  (`ServerRequest::cancellation`, including `waitFor()` for interruptible waits) and `HttpClientRuntime::cancelInFlight()`
+  for thread-safe cancellation of in-flight HTTP client exchanges and SSE reconnect/listen-poll backoff waits.
+  `DiscoverySecurityPolicy::requestTimeout` (default 30 s), passed to a custom fetcher as `DiscoveryHttpRequest::timeout`
+  together with `DiscoveryHttpRequest::maxResponseBytes`, and a `maxResponseBytes` parameter on
+  `fetchDiscoveryResource()`. Defaults are listed in [docs/security.md](docs/security.md).
 - `Server::validateStart()` runs a server's start validators without starting it, including those registered for the
   extensions it advertises with `Server::setExtensionStartValidator()`.
-- Lower-level transport, MRTR, and server APIs: `StreamableHttpServer::streamCount()` and `setStreamClosedHandler()`,
-  `StreamableHttpServerRunner::streamCount()`, `Transport::closeRequestStream()` and
-  `StreamableHttpClient::closeRequestStream()`, `SseStreamChannel(maxBufferedBytes, maxBufferedWrites)` and
-  `bufferedBytes()`, `mcp::http::sse::EventStreamParser`, `jsonrpc::Router::stopOutboundRequests()`,
+- `Client::waitForDeferredDeletions()` waits for any `Client` whose last `std::shared_ptr<Client>` was dropped on a
+  client- or router-owned thread to finish destruction and joins the deferred-deletion reaper thread (throws
+  `std::logic_error` if called from a client- or router-owned thread).
+- Lower-level transport, MRTR, and server APIs: `StreamableHttpServer::streamCount()`, `pendingSessionCount()`, and
+  `setStreamClosedHandler()`, `StreamableHttpServerRunner::streamCount()` and `pendingSessionCount()`,
+  `Transport::closeRequestStream()` and `StreamableHttpClient::closeRequestStream()`,
+  `SseStreamChannel(maxBufferedBytes, maxBufferedWrites)` and `bufferedBytes()`,
+  `mcp::http::sse::EventStreamParser` (including `EventStreamParser(std::size_t maxMessageSizeBytes)`),
+  `jsonrpc::Router::stopOutboundRequests()`, `abortInFlightRequest()`, `abortAllInFlightRequests()`,
+  `stopTimeoutWorker()`, `isCurrentThreadTimeoutWorker()`, and `isCurrentThreadAnyTimeoutWorker()`,
   `util::TaskReceiver::setErrorReporter()`, `TaskRecordResult::revision` and `TaskInputUpdateResult::revision`,
   `mrtr::makeInputFetcher(InputHandlerSet, ClientCapabilityKinds, RequestContext)` and
   `ClientCapabilityKinds::samplingTools`, and `SubscriptionScope`, with which `SubscriptionRegistry` keys a
@@ -155,17 +163,21 @@ protocol revisions and known limits are in [docs/extensions.md](docs/extensions.
   `allowAuthorizationServerFallback` is set to `false` (failing closed on `kSecurityPolicyViolation`).
 - `AccessTokenProvider::authorizationContext()` is a new pure virtual function, so custom provider classes must
   implement it. The client scopes private cached results by it, so a result fetched with one token is never served for
-  another (the scope used to follow only the static bearer token). While a provider is set, a static `bearerToken` on
-  the same options is no longer sent.
+  another (the scope used to follow only the static bearer token). `Client` calls
+  `AccessTokenProvider::accessTokenWithContext()` when overridden (as by the built-in providers) for atomic token and
+  cache-key pairing, and skips private-cache storage (fail-closed) if a concurrent `401` rotation overlaps a non-atomic
+  custom provider read. While a provider is set, a static `bearerToken` on the same options is no longer sent.
 - HTTP client connects, the MCP transport's included, give up after 30 s (`HttpClientOptions::connectTimeout`; zero
   waits as before). The built-in discovery fetcher gives up after 30 s and throws `AuthorizationDiscoveryError`
   (`kNetworkFailure`) instead of raw Boost errors; the providers' built-in token executor gives up after 30 s and stops
   reading a response at 1 MiB.
 - The loopback-HTTP opt-ins of the authorization providers and of `discoverAuthorizationMetadata()` are ignored unless
-  the MCP endpoint is itself a loopback host. `JwksCache` rejects `jwksUri` values containing `#fragment` at
-  construction with `std::invalid_argument`, narrows `allowLoopbackHttp` to loopback `jwks_uri` hosts so remote
-  endpoints cannot redirect to plain loopback HTTP, and no longer admits plain `http` via `requireHttps = false`. The
-  JWKS size limit applies while the body is read.
+  the MCP endpoint is itself a loopback host. Dynamic client registration (`resolveClientRegistration`) narrows
+  `securityPolicy.allowLoopbackHttp` to loopback `http` or `https` `authorizationServerMetadata.issuer` hosts, so a
+  remote issuer cannot use it to reach loopback HTTP or HTTPS `registration_endpoint` URLs. `JwksCache` rejects
+  `jwksUri` values containing `#fragment` at construction with `std::invalid_argument`, narrows `allowLoopbackHttp` to
+  loopback `jwks_uri` hosts so remote endpoints cannot redirect to plain loopback HTTP, and no longer admits plain
+  `http` via `requireHttps = false`. The JWKS size limit applies while the body is read.
 - `StreamableHttpServerRunner::start()` calls the server factory once and runs that server's start validators before
   it binds. When one refuses (for example an MCP Apps tool linking an unreadable UI resource), `start()` reports the
   reason to `transportOptions.http.errorReporter` and throws, and the runner stays stopped; before, the first request
@@ -241,21 +253,37 @@ protocol revisions and known limits are in [docs/extensions.md](docs/extensions.
   and surfaced as `-32603`.
 - Extension declarations made with `Client::declareExtension()` survive a later `setInitializeConfiguration()`; use
   `withdrawExtension()` to remove one.
-- A client that is destroyed while a task-augmented `elicitation/create` is being handled now waits for that
-  handler, as it does for all other in-flight work. Before, the handler's worker kept the client alive and its
-  destruction finished later on a background thread, which could still be running when the process exited.
+- `Client::stop()` and `~Client()` serialize teardown, cancel open subscriptions, unconditionally shut down the
+  transport (including shutting down the stdio subprocess and joining its reader thread even during concurrent
+  unexpected disconnects), abort in-flight requests, stop and join the router's outbound timeout worker
+  (`Router::stopTimeoutWorker()`), join subscription and internal worker pools (including task-augmented
+  `elicitation/create` handlers), and release internal locks before invoking or destroying user callbacks, so no client
+  or router thread calls into the client after `stop()` returns. Calling `Client::stop()` from inbound
+  request/notification handlers, `listen()` handlers, task-augmented async workers, or router timeout callbacks now
+  throws `std::logic_error` without modifying client or transport state (move `stop()` to an application thread; calling
+  `Client::stop()` from a `sendRequestAsync` response callback remains allowed and completes shutdown while deferring
+  only the callback-pool join to the next external `stop()` or `~Client()`). Dropping the last
+  `std::shared_ptr<Client>` on any client- or router-owned thread defers destruction to an on-demand reaper thread
+  (shared by each `Client` deleter so static-storage clients tear down cleanly at exit); call
+  `Client::waitForDeferredDeletions()` from an external thread to join deferred destructions deterministically before
+  exit (`waitForDeferredDeletions()` throws `std::logic_error` on any client- or router-owned thread).
 - `Client::listen()` and `Client::listenTasks()` no longer start detached threads or occupy the client's bounded
   request worker pool: non-blocking transports use completion-driven stream tracking and streaming sends run on
-  dedicated joined subscription workers, so opening many concurrent streams no longer starves other requests. Stopping
-  or destroying `Client` cancels open subscriptions, stops the transport, and aborts in-flight requests before joining
-  workers, so teardown returns promptly across Streamable HTTP, subprocess stdio, and in-process transports. A
-  `listen()` on a stopped client fails at once with "client is stopping".
+  dedicated joined subscription workers, so opening concurrent streams no longer starves other requests. Concurrent
+  active `subscriptions/listen` streams are capped at `Client::kDefaultMaxConcurrentSubscriptions` (`64`, throwing
+  `std::runtime_error` when exceeded; call `Client::setMaxConcurrentSubscriptions()` with a positive limit to adjust the
+  cap). Cancelling a subscription (`ClientSubscription::cancel()`, `Client::cancelSubscription()`, or a listen timeout)
+  frees its cap slot immediately so an immediate replacement `listen()` at the cap succeeds on both Streamable HTTP and
+  stdio; a cancelled or timed-out listen request is never sent afterwards, and cancelling before send starts sends
+  neither `closeRequestStream()` nor `notifications/cancelled`. A `listen()` on a stopped client fails at once with
+  "client is stopping".
 - OAuth token requests now unconditionally refuse cross-origin redirects regardless of
   `OAuthHttpSecurityPolicy::requireSameOriginRedirects`. OAuth token endpoints (including redirect hops) and dynamic
   client registration (`resolveClientRegistration`, with a 30 s default `requestTimeout` and 1 MiB body limit in the
   built-in executor) now block private and local addresses by default; authorization servers on private networks
   require setting `OAuthHttpSecurityPolicy::allowPrivateAndLocalAddresses = true` (while `allowLoopbackHttp` continues
-  to exempt loopback hosts). Outbound SSRF filtering across discovery, JWKS, Server Cards, token endpoints, and dynamic
+  to exempt loopback hosts, narrowed on `resolveClientRegistration` to loopback issuers). Outbound SSRF filtering across
+  discovery, JWKS, Server Cards, token endpoints, and dynamic
   registration also blocks IPv6 transition, special-purpose, site-local, and scoped ranges (`::/96`, `::ffff:0:0:0/96`,
   NAT64 `64:ff9b::/96` and `64:ff9b:1::/48`, `100::/64`, `100:0:0:1::/64`, `2001::/23`, `2002::/16`, `3fff::/20`,
   `5f00::/16`, `fec0::/10`, ISATAP with private IPv4), IPv4 `192.88.99.0/24`, trailing-dot `localhost.`/`*.localhost.`
@@ -269,13 +297,19 @@ protocol revisions and known limits are in [docs/extensions.md](docs/extensions.
   `Mcp-Param-*` headers as well as comma-joined `MCP-Protocol-Version` or `Mcp-Method` values with HTTP `400` and
   JSON-RPC `-32020` (`HeaderMismatch`) on `2026-07-28` requests, and rejects duplicate `MCP-Protocol-Version` headers
   with HTTP `400` on legacy requests and in `validateServerRequest()`.
-- `Server::stop()` and `~Server()` now close open subscriptions, abort in-flight outbound requests, cancel in-flight
-  legacy and modern tasks, and join all task workers before returning (avoiding deadlock if called from inside a
-  worker, and reporting cancellation or teardown exceptions through the error reporter without skipping joins). A tool
-  task handler that ignores cancellation and blocks indefinitely in user code will block `Server::stop()` and
-  `~Server()` indefinitely; handlers should check `ToolTaskContext::isCancelled()` / `waitForCancellation()` or
-  register `onCancel()`. `StreamableHttpServerRunner` offloads per-session `Server::stop()` calls triggered by HTTP
-  `DELETE`, 404 cleanup, or idle/LRU eviction onto a background pool so unrelated sessions are not stalled.
+- `Server::stop()` and `~Server()` now close open subscriptions, cancel in-flight legacy and modern tasks before
+  aborting in-flight outbound requests (so workers released by an aborted server-to-client request find their task
+  already cancelled instead of recording a normal completion), and join all task workers before returning (avoiding
+  deadlock if called from inside a worker, and reporting cancellation or teardown exceptions through the error reporter
+  without skipping joins). A tool task handler that ignores cancellation and blocks indefinitely in user code will block
+  `Server::stop()` and `~Server()` indefinitely; handlers should check `ToolTaskContext::isCancelled()` /
+  `waitForCancellation()` or register `onCancel()`. `ToolTaskContext` mutators (`setStatusMessage()`, `setTtl()`,
+  `setPollInterval()`, `requestInput()`) return `false` / `std::nullopt` without touching the `TaskStore` after the
+  owning `Server` has been destroyed. `StreamableHttpServerRunner` closes each session's outbound path before clearing
+  transport state and offloads per-session `Server::stop()` calls triggered by HTTP `DELETE`, 404 cleanup, or idle/LRU
+  eviction onto a background pool so unrelated sessions are not stalled; `StreamableHttpServer::enqueueServerMessage()`
+  refuses session-targeted messages for inactive or removed sessions (and when `maxSseBufferedMessages == 0`),
+  preventing unbounded queue growth and stale delivery if a session ID is reused.
 - `InMemoryTaskStore` now requires exact `authContext` equality (`storedTask.authContext == callerAuthContext`):
   anonymous (`std::nullopt`) tasks are no longer visible to authenticated callers, and authenticated tasks remain
   invisible to anonymous callers; anonymous-to-anonymous access (such as stdio) still works.
@@ -291,11 +325,18 @@ protocol revisions and known limits are in [docs/extensions.md](docs/extensions.
   MRTR/task flows).
 - Live Streamable HTTP SSE streams now discard unterminated trailing bytes at stream EOF per the WHATWG Server-Sent
   Events specification instead of failing with a JSON parse error (`sse::parseEvents()` keeps EOF flush for whole-body
-  compatibility). Cancelling a Streamable HTTP request (`closeRequestStream()`) or stopping
-  `StreamableHttpClientTransport` / `HttpClientRuntime` now aborts in-flight exchanges immediately even before response
-  headers arrive; `closeRequestStream()` remembers a bounded set of modern request IDs cancelled before `send()`
-  starts (cleared on `closeLiveStreams()` and `stop()`), and late cancellations after completion no longer abort a
-  subsequent request reusing that ID.
+  compatibility). `EventStreamParser` and `StreamableHttpClient` also discard data-less `event:` blocks per WHATWG SSE
+  (retaining only `id`/`retry` metadata), clear `Last-Event-ID` on an empty `id:` field so no empty `Last-Event-ID`
+  header is sent, and enforce `maxMessageSizeBytes` across each single SSE line and across the combined `id` + `event` +
+  `data` size of each event.
+- Cancelling a Streamable HTTP request (`closeRequestStream()`) or stopping `StreamableHttpClientTransport` /
+  `HttpClientRuntime` now aborts in-flight exchanges immediately even before response headers arrive and interrupts SSE
+  reconnect and listen-poll backoff waits at once (`RequestCancellation::waitFor()`). `closeRequestStream()` remembers a
+  bounded set of modern request IDs cancelled before `send()` starts (cleared on `closeLiveStreams()` and `stop()`),
+  late cancellations after completion do not abort a subsequent request reusing that ID, and a new `send()` reusing that
+  ID registers its live cancellation state immediately so cancellation during request preparation or execution still
+  aborts it. `RequestCancellation::cancel()` runs its hook at most once and destroys captured hook state before
+  unblocking `clearHook()`, and `clearHook()` is safe to call reentrantly from inside a hook.
 - `jwt::verificationFailureName()` now returns the full set of stable `snake_case` failure names even when built with
   `MCP_SDK_ENABLE_AUTH=OFF`.
 
@@ -330,14 +371,18 @@ protocol revisions and known limits are in [docs/extensions.md](docs/extensions.
   `refreshInterval`, `maximumAge`, `minimumFetchInterval`, and `fetchTimeout` durations.
 - Token provider concurrency and lifetime clamping: `CachingAccessTokenProvider`, `OAuthClientCredentialsProvider`, and
   `EnterpriseManagedAuthorizationProvider` now coalesce concurrent token acquisitions and `401` discoveries without
-  holding locks across HTTP I/O or callbacks; `rebind()` wakes waiting callers immediately; concurrent waiters on a
-  failed acquisition or discovery receive independent exception instances; oversized or non-positive token, assertion,
-  and ID-JAG lifetimes clamp safely instead of overflowing.
+  holding locks across HTTP I/O or callbacks; `CachingAccessTokenProvider::rebind()` wakes waiting callers atomically
+  with leader commits and waiters re-check the binding before returning, so concurrent callers are never left parked and
+  never receive a token or error from a replaced authorization server; concurrent waiters on a failed acquisition or
+  discovery receive independent exception instances (falling back to the original `std::exception_ptr` if cloning throws
+  instead of terminating the process); oversized or non-positive token, assertion, and ID-JAG lifetimes clamp safely
+  instead of overflowing.
 - URL parsing now terminates paths and queries at `#`, preventing fragment text after `?` from leaking into request
   targets.
-- Live Streamable HTTP SSE parsing: fixed streams failing when an initial event spans the HTTP header read and
-  subsequent stream reads; SSE parsing now discards `:` keep-alive comments without counting them toward
-  `maxMessageSizeBytes`, strips an optional leading UTF-8 BOM across chunk boundaries, supports CR/LF/CRLF line
+- Live Streamable HTTP SSE parsing and exchange teardown: fixed streams failing when an initial event spans the HTTP
+  header read and subsequent stream reads, and ensured `HttpClientRuntime` releases an exchange's cancellation hook
+  before destroying its connection on every path; SSE parsing discards `:` keep-alive comments without counting them
+  toward `maxMessageSizeBytes`, strips an optional leading UTF-8 BOM across chunk boundaries, supports CR/LF/CRLF line
   endings, ignores `id:` fields containing NUL, ignores invalid `retry:` values without clearing earlier delays,
   preserves `Last-Event-ID`/`retry`/`responseStreamOpen`, and resumes pre-`2026-07-28` streams on clean EOF before the
   final response.
@@ -349,9 +394,11 @@ protocol revisions and known limits are in [docs/extensions.md](docs/extensions.
   error responses) through one closed-on-exit output channel.
 - `StreamableHttpServerRunner` and `SubscriptionRegistry` now buffer notifications emitted between
   `subscriptions/listen` acknowledgment queuing and activation in FIFO order (capped at 4096 messages per subscription;
-  overflowing terminates the subscription with a JSON-RPC internal error and closes the HTTP SSE stream), and
-  `SubscriptionRegistry::close()` waits for any in-progress drain so no buffered notification follows the final
-  response.
+  overflowing terminates the subscription with a JSON-RPC internal error and closes the HTTP SSE stream, including when
+  `SubscriptionRegistry::close()`, `closeAll()`, or `Server::stop()` closes an overflowed subscription before activation
+  drains it), `SubscriptionRegistry::close()` waits for any in-progress drain so no buffered notification follows the
+  final response, and re-entering `SubscriptionRegistry::activate()` from a `SubscriptionSink::write()` callback on the
+  draining thread no longer self-deadlocks.
 - `TaskReceiver` status notifications now track monotonic per-task store revisions (with full-field fingerprint and
   sticky-terminal fallback for custom stores leaving `revision == 0`), delivering sub-second metadata updates (`ttl`,
   `pollInterval`, `statusMessage`, `inputRequests`) without delivering stale states after newer ones.
@@ -368,7 +415,11 @@ protocol revisions and known limits are in [docs/extensions.md](docs/extensions.
   freshness.
 - Client caching, startup probe, and paginated tool schemas: `listTools()`, `listResources()`, `readResource()`,
   `listResourceTemplates()`, and `listPrompts()` now store private responses under the authorization context that
-  actually obtained the response (including after mid-call HTTP 401 token binding or rotation); concurrent initial
-  requests on a stateless-configured client now wait for a single `server/discover` probe; paginated `listTools()`
-  calls now retain `x-mcp-header` tool input schemas across continuation pages while still clearing disappeared tools
-  on a fresh first-page listing.
+  actually obtained the response (including after mid-call HTTP 401 token binding or rotation, skipping cache storage if
+  a concurrent `401` rotation overlaps a non-atomic custom provider read); all high-level stateless `Client` operations
+  (`callTool`, `callToolOrTask`, `getPrompt`, `listen`, `listenTasks`, `waitForTask`, list/read helpers, `sendRequest`,
+  `sendNotification`) wait for a single coalesced `server/discover` probe, calls before `start()` or after `stop()` fail
+  without latching legacy mode, and stdio inbound handlers running on the stdio reader thread skip waiting on an
+  in-flight probe so sending notifications during startup does not stall or misclassify a modern server as legacy;
+  paginated `listTools()` calls retain `x-mcp-header` tool input schemas across continuation pages while still clearing
+  disappeared tools on a fresh first-page listing.

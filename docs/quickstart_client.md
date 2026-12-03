@@ -41,6 +41,13 @@ const auto tools = client->listTools();
 client->stop();
 ```
 
+Shutdown rules for `Client::stop()` and deferred destruction:
+
+- Calling `Client::stop()` from an application thread stops the transport, router timeout worker, subscription workers, internal pools, and session before returning.
+- Calling `Client::stop()` from a `sendRequestAsync` response callback completes shutdown and defers only the callback-pool join to the next external `stop()` or `~Client()`.
+- Calling `Client::stop()` from any other client- or router-owned thread (inbound request/notification handlers, `listen()` handlers, task-augmented async workers, or router timeout callbacks) throws `std::logic_error` without modifying client or transport state.
+- Dropping the last `std::shared_ptr<Client>` on a client- or router-owned thread defers destruction to a reaper thread; call `mcp::Client::waitForDeferredDeletions()` from an external thread to join deferred destructions deterministically (`waitForDeferredDeletions()` throws `std::logic_error` if called from any client- or router-owned thread).
+
 Lifecycle ordering reminder for request-based APIs:
 
 1. `initialize`

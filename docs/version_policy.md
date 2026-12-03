@@ -13,7 +13,7 @@ Defined in `include/mcp/sdk/version.hpp`:
 
 ### Stateless (`2026-07-28`)
 
-Set `ClientProtocolMode::kStateless`, or set `ClientInitializeConfiguration::protocolVersion` to `2026-07-28`. The client skips `initialize`, sends protocol/capability/identity metadata on every request, and probes `server/discover` before its first operation. It selects the newest mutually supported revision and falls back to the legacy lifecycle when the peer is not modern.
+Set `ClientProtocolMode::kStateless`, or set `ClientInitializeConfiguration::protocolVersion` to `2026-07-28`. The client skips `initialize`, sends protocol/capability/identity metadata on every request, and probes `server/discover` once in `start()` (or before its first operation, with concurrent high-level operations waiting on that single probe). It selects the newest mutually supported revision and falls back to the legacy lifecycle when a running peer answers as non-modern. Calls made before `start()` or after `stop()` fail with transport errors without falling back to legacy mode, and authorization failures (`401`/`403` or token-provider exceptions) likewise leave the mode unresolved rather than falling back.
 
 Streamable HTTP requests carry `MCP-Protocol-Version`, `Mcp-Method`, and `Mcp-Name`; modern traffic does not use `Mcp-Session-Id`. Servers dispatch each request independently. Duplicate `MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name`, or `Mcp-Param-*` headers, and comma-joined `MCP-Protocol-Version` or `Mcp-Method` values, are rejected with HTTP `400` and JSON-RPC `-32020` (`HeaderMismatch`).
 

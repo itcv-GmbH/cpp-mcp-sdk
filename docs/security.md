@@ -44,16 +44,20 @@ once with a fresh token. While a provider is set, a static `bearerToken` on the 
 
 - A provider implements `authorizationContext()`: an opaque key that changes whenever the token the next request
   carries changes (another token, another issuer), never contains the token and needs no network I/O. Providers may
-  also override `accessTokenWithContext()` (`TokenWithContext`) to return the token and context atomically. The client
-  scopes private cached results by it, so a result fetched with one token is never served for another. Custom
-  provider classes must implement `authorizationContext()` (it is pure virtual).
+  also override `accessTokenWithContext()` (`TokenWithContext`) to return the token and context atomically (the built-in
+  providers do); for custom providers that do not override it, the client fails closed and skips private-cache storage
+  when a concurrent `401` rotation overlaps the read. The client scopes private cached results by this context, so a
+  result fetched with one token is never served for another. Custom provider classes must implement
+  `authorizationContext()` (it is pure virtual).
 - `CachingAccessTokenProvider` caches a token and acquires a new one `refreshMargin` (default 30 s) before it expires.
   `CachingAccessTokenProvider`, `OAuthClientCredentialsProvider`, and `EnterpriseManagedAuthorizationProvider` coalesce
   concurrent token acquisitions and `401` discoveries into one in-flight request without holding internal locks across
   HTTP I/O or callbacks, so `authorizationContext()` and `rebind()` do not block on in-flight acquisitions.
-  `CachingAccessTokenProvider::rebind()` wakes parked waiters immediately, and concurrent waiters on a failed
-  acquisition or discovery receive independent exception instances. Oversized or non-positive token, assertion, and
-  ID-JAG lifetimes clamp safely to clock limits instead of overflowing.
+  `CachingAccessTokenProvider::rebind()` wakes parked waiters atomically with in-flight commits, and waiters re-check
+  the binding before returning so they retry against the new authorization server and never receive a token or error
+  from a replaced binding. Concurrent waiters on a failed acquisition or discovery receive independent exception
+  instances (falling back to the original `std::exception_ptr` if cloning throws instead of terminating). Oversized or
+  non-positive token, assertion, and ID-JAG lifetimes clamp safely to clock limits instead of overflowing.
 - `OAuthClientCredentialsProvider` and `EnterpriseManagedAuthorizationProvider` (see [extensions.md](extensions.md))
   build on the same hook; `connectOAuthClientCredentials()`/`connectEnterpriseManagedAuthorization()` refuse an
   options object with a static `bearerToken`, another provider or another endpoint.
@@ -212,6 +216,9 @@ production.
 - `JwksCache` narrows `allowLoopbackHttp` to loopback `jwks_uri` hosts so a remote JWKS endpoint cannot redirect to
   plain loopback HTTP; `requireHttps = false` does not admit plain `http`.
 - `ServerCardClient` narrows `allowLoopbackHttp` to loopback top-level card or catalog URLs, also on redirects.
+- Dynamic client registration (`resolveClientRegistration`) narrows `securityPolicy.allowLoopbackHttp` to loopback
+  `http` or `https` `authorizationServerMetadata.issuer` hosts, so a remote issuer cannot use it to reach loopback HTTP
+  or HTTPS `registration_endpoint` URLs.
 
 ## HTTP client deadlines, cancellation, and egress filtering
 
@@ -229,8 +236,10 @@ production.
   each resolved numeric IP through `addressFilter` before opening a TCP socket (preserving the original `Host` header
   and TLS SNI/hostname verification), and throws `HttpClientAddressBlockedError` if every resolved candidate is
   rejected.
-- `RequestCancellation` (`ServerRequest::cancellation`) and `HttpClientRuntime::cancelInFlight()` cooperatively abort
-  in-flight exchanges during DNS resolution, connect, TLS handshake, request write, header read, or whole-body read.
+- `RequestCancellation` (`ServerRequest::cancellation`, with `waitFor()`) and `HttpClientRuntime::cancelInFlight()` cooperatively abort
+  in-flight exchanges during DNS resolution, connect, TLS handshake, request write, header read, or whole-body read, and
+  interrupt SSE reconnect and listen-poll backoff waits on `closeRequestStream()`, `closeLiveStreams()`, or transport `stop()`.
+
 ## Resource servers: bearer tokens and challenges
 
 With `StreamableHttpServerOptions::http.authorization` set, every MCP request needs a bearer token that the
@@ -370,9 +379,11 @@ Where limits apply:
   `Mcp-Param-*` headers and comma-joined `MCP-Protocol-Version`/`Mcp-Method` values are rejected with HTTP `400` and
   `-32020` on `2026-07-28`; duplicate legacy `MCP-Protocol-Version` and `validateServerRequest()` return HTTP `400`)
 - router in-flight request limits
-- Streamable HTTP SSE buffering, reconnect backpressure, and pre-activation subscription buffering (capped at 4096
-  pending messages per subscription; overflowing terminates the subscription with a JSON-RPC internal error and closes
-  the HTTP SSE stream)
+- Streamable HTTP SSE parsing (`maxMessageSizeBytes` applies to each single SSE line and the combined `id` + `event` +
+  `data` size of each event), SSE buffering, reconnect backpressure, and pre-activation subscription buffering (capped at
+  4096 pending messages per subscription; overflowing terminates the subscription with a JSON-RPC internal error and
+  closes the HTTP SSE stream, including when `SubscriptionRegistry::close()`, `closeAll()`, or `Server::stop()` closes an
+  overflowed subscription before activation drains it)
 - task store TTL, per-auth-context active-task caps, and strict `InMemoryTaskStore` principal isolation (anonymous
   tasks are visible only to anonymous callers, and authenticated tasks only to the matching `authContext`)
 
@@ -382,8 +393,11 @@ sides. The server holds at most `maxSseBufferedBytes` (never less than one messa
 its stream closed and its subscription ended, instead of growing server memory. The notifications a stateless request
 emits while it is handled are held under the same limits. A live stream also ends at `maxSseStreamDuration`, checked
 on delivery and on an idle stream, and a stream whose client goes away is freed and its subscription ended at once.
-The client stops reading a streamed response while it holds `maxSseBufferedBytes` unread, so TCP flow control slows
-the server down.
+On the client, concurrent active `subscriptions/listen` streams are capped at `Client::kDefaultMaxConcurrentSubscriptions`
+(default `64`; configure with `Client::setMaxConcurrentSubscriptions()`, which requires a positive limit, and exceeding
+the cap throws `std::runtime_error`), and `ClientSubscription::cancel()` frees its cap slot immediately. The client
+stops reading a streamed response while it holds `maxSseBufferedBytes` unread, so TCP flow control slows the server
+down.
 
 ## Minimal hardening checklist
 
