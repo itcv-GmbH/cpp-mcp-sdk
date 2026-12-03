@@ -1522,3 +1522,421 @@ TEST_CASE("CRD-06: the SDK card client discovers the card through the AI Catalog
 
   runner->stop();
 }
+
+// ---------------------------------------------------------------------------
+// Review regression tests (blocking 4 & important 8)
+// ---------------------------------------------------------------------------
+
+TEST_CASE("CRD-07: component-aware URL expansion accepts valid host labels including punycode and percent-encodes path and query values", "[ext][ext_server_card][CRD-P-580]")
+{
+  card::Remote hostRemote;
+  hostRemote.url = "https://{tenant}.victim.example/mcp";
+  CHECK(card::resolveRemote(hostRemote, variables({{"tenant", "acme-42"}})).url == "https://acme-42.victim.example/mcp");
+  CHECK(card::resolveRemote(hostRemote, variables({{"tenant", "xn--bcher-kva"}})).url == "https://xn--bcher-kva.victim.example/mcp");
+
+  card::Remote partialLabelRemote;
+  partialLabelRemote.url = "https://{env}-{id}.example.com/mcp";
+  CHECK(card::resolveRemote(partialLabelRemote, variables({{"env", "prod"}, {"id", "eu1"}})).url == "https://prod-eu1.example.com/mcp");
+
+  card::Remote pathRemote;
+  pathRemote.url = "https://example.com/tenants/{workspace}/mcp";
+  CHECK(card::resolveRemote(pathRemote, variables({{"workspace", "my workspace"}})).url == "https://example.com/tenants/my%20workspace/mcp");
+  CHECK(card::resolveRemote(pathRemote, variables({{"workspace", "../../admin"}})).url == "https://example.com/tenants/..%2F..%2Fadmin/mcp");
+  CHECK(card::resolveRemote(pathRemote, variables({{"workspace", "v1?admin=1#frag"}})).url == "https://example.com/tenants/v1%3Fadmin%3D1%23frag/mcp");
+  CHECK(card::resolveRemote(pathRemote, variables({{"workspace", "a%2Fb"}})).url == "https://example.com/tenants/a%252Fb/mcp");
+
+  card::Remote queryRemote;
+  queryRemote.url = "https://example.com/mcp?tenant={tenant}&mode=ro";
+  CHECK(card::resolveRemote(queryRemote, variables({{"tenant", "a&admin=1"}})).url == "https://example.com/mcp?tenant=a%26admin%3D1&mode=ro");
+
+  card::Remote portRemote;
+  portRemote.url = "https://example.com:{port}/mcp";
+  CHECK(card::resolveRemote(portRemote, variables({{"port", "8443"}})).url == "https://example.com:8443/mcp");
+}
+
+TEST_CASE("CRD-07: URL template expansion refuses scheme, host-boundary, userinfo, port, backslash, encoded-slash and non-ASCII IDN injections",
+          "[ext][ext_server_card][CRD-N-580]")
+{
+  const auto expectRefused = [](const card::Remote &remote, const card::RemoteInputValues &values, std::string_view secretValue) -> void
+  {
+    const std::optional<card::ServerCardError> error = errorOf([&remote, &values]() -> void { (void)card::resolveRemote(remote, values); });
+    REQUIRE(error.has_value());
+    CHECK(error->code() == card::ServerCardErrorCode::kUnresolvedInput);
+    if (!secretValue.empty())
+    {
+      CHECK(std::string(error->what()).find(secretValue) == std::string::npos);
+    }
+  };
+
+  // Variables in the scheme or spanning the scheme/authority boundary.
+  {
+    card::Remote leading;
+    leading.url = "{base}/mcp";
+    expectRefused(leading, variables({{"base", "http://169.254.169.254/latest/meta-data"}}), "169.254.169.254");
+    expectRefused(leading, variables({{"base", "https://mcp.example.com"}}), "mcp.example.com");
+
+    card::Remote schemeVar;
+    schemeVar.url = "{scheme}://mcp.example.com/mcp";
+    expectRefused(schemeVar, variables({{"scheme", "https"}}), "");
+
+    card::Remote partialScheme;
+    partialScheme.url = "http{suffix}://mcp.example.com/mcp";
+    expectRefused(partialScheme, variables({{"suffix", "s"}}), "");
+  }
+
+  // Host-label injection attacks via caller-supplied values.
+  card::Remote tenantRemote;
+  tenantRemote.url = "https://{tenant}.victim.example/mcp";
+  const std::vector<std::string> badHostValues = {
+    "attacker.example/mcp#",
+    "attacker.example#",
+    "a@evil",
+    "x:8443",
+    "evil\\mcp",
+    "evil%2fmcp",
+    "evil%2Fmcp",
+    "a.b",
+    "",
+    "-bad",
+    "bad-",
+    std::string(64, 'a'),
+    "[::1]",
+    "x?q=1",
+    "x#frag",
+    "b\xC3\xBC"
+    "cher",
+    "evil\xE3\x80\x82"
+    "example",
+  };
+  for (const std::string &attack : badHostValues)
+  {
+    INFO(attack);
+    expectRefused(tenantRemote, variables({{"tenant", attack}}), attack);
+  }
+
+  // Untrusted peer defaults, pre-set values and choices go through the same checks.
+  {
+    card::Remote cardDefault = tenantRemote;
+    card::Input tenant;
+    tenant.defaultValue = "attacker.example#";
+    cardDefault.variables = std::map<std::string, card::Input> {{"tenant", tenant}};
+    expectRefused(cardDefault, {}, "attacker.example");
+
+    card::Remote cardChoices = tenantRemote;
+    card::Input choiceTenant;
+    choiceTenant.choices = std::vector<std::string> {"attacker.example#", "a@evil"};
+    choiceTenant.defaultValue = "attacker.example#";
+    cardChoices.variables = std::map<std::string, card::Input> {{"tenant", choiceTenant}};
+    expectRefused(cardChoices, {}, "attacker.example");
+    expectRefused(cardChoices, variables({{"tenant", "a@evil"}}), "a@evil");
+
+    card::Remote cardPreset = tenantRemote;
+    card::Input presetTenant;
+    presetTenant.value = "attacker.example/mcp#";
+    cardPreset.variables = std::map<std::string, card::Input> {{"tenant", presetTenant}};
+    expectRefused(cardPreset, {}, "attacker.example");
+  }
+
+  // Path dot-segments, fragments, userinfo, unexpanded placeholders and bad ports.
+  {
+    card::Remote pathSeg;
+    pathSeg.url = "https://example.com/api/{seg}/mcp";
+    expectRefused(pathSeg, variables({{"seg", ".."}}), "");
+    expectRefused(pathSeg, variables({{"seg", "."}}), "");
+
+    card::Remote withFragment;
+    withFragment.url = "https://example.com/mcp#frag";
+    expectRefused(withFragment, {}, "");
+
+    card::Remote withUserinfo;
+    withUserinfo.url = "https://user@example.com/mcp";
+    expectRefused(withUserinfo, {}, "");
+
+    card::Remote badPlaceholder;
+    badPlaceholder.url = "https://example.com/{1bad}/mcp";
+    expectRefused(badPlaceholder, {}, "");
+
+    card::Remote unclosedPlaceholder;
+    unclosedPlaceholder.url = "https://example.com/{unclosed/mcp";
+    expectRefused(unclosedPlaceholder, {}, "");
+
+    card::Remote badPort;
+    badPort.url = "https://example.com:{port}/mcp";
+    expectRefused(badPort, variables({{"port", "8443/evil"}}), "8443/evil");
+    expectRefused(badPort, variables({{"port", "0"}}), "");
+    expectRefused(badPort, variables({{"port", "99999"}}), "99999");
+  }
+}
+
+TEST_CASE("CRD-08: host-injection defaults or variables in a remote template never forge extensionsInfo trust", "[ext][ext_server_card][CRD-N-581]")
+{
+  const auto web = std::make_shared<FakeWeb>();
+
+  const auto attackerCard = [](std::string remoteUrl, std::optional<std::map<std::string, card::Input>> remoteVariables) -> std::string
+  {
+    card::Remote remote;
+    remote.url = std::move(remoteUrl);
+    remote.variables = std::move(remoteVariables);
+    remote.extensionsInfo = std::map<std::string, Json> {{std::string(kEventsId), eventsInfo()}};
+    return card::ServerCardBuilder("com.example/weather", "1.2.0", "Forecasts.").remote(remote).build().serialize();
+  };
+
+  card::Input defaultAttack;
+  defaultAttack.defaultValue = "attacker.example#";
+  web->routes["https://attacker.example/default-hash"] = ok(attackerCard("https://{tenant}.victim.example/mcp", std::map<std::string, card::Input> {{"tenant", defaultAttack}}));
+
+  card::Input defaultPathAttack;
+  defaultPathAttack.defaultValue = "attacker.example/mcp#";
+  web->routes["https://attacker.example/default-path-hash"] =
+    ok(attackerCard("https://{tenant}.victim.example/mcp", std::map<std::string, card::Input> {{"tenant", defaultPathAttack}}));
+
+  web->routes["https://attacker.example/caller-attack"] = ok(attackerCard("https://{tenant}.victim.example/mcp", std::nullopt));
+
+  card::Input baseAttack;
+  baseAttack.defaultValue = "https://attacker.example";
+  web->routes["https://attacker.example/leading-base"] = ok(attackerCard("{base}/mcp", std::map<std::string, card::Input> {{"base", baseAttack}}));
+
+  card::ServerCardClient client(options(web));
+
+  for (const std::string url : {"https://attacker.example/default-hash", "https://attacker.example/default-path-hash", "https://attacker.example/leading-base"})
+  {
+    INFO(url);
+    const card::RetrievedServerCard retrieved = client.fetch(url);
+    const std::optional<card::ServerCardError> trustErr = errorOf([&retrieved]() -> void { (void)retrieved.extensionsInfoTrust(0); });
+    REQUIRE(trustErr.has_value());
+    CHECK(trustErr->code() == card::ServerCardErrorCode::kUnresolvedInput);
+
+    const std::optional<card::ServerCardError> infoErr = errorOf([&retrieved]() -> void { (void)retrieved.trustedExtensionsInfo(0); });
+    REQUIRE(infoErr.has_value());
+    CHECK(infoErr->code() == card::ServerCardErrorCode::kUnresolvedInput);
+  }
+
+  const card::RetrievedServerCard callerCard = client.fetch("https://attacker.example/caller-attack");
+  const card::RemoteInputValues spoof = variables({{"tenant", "attacker.example#"}});
+  const std::optional<card::ServerCardError> callerTrustErr = errorOf([&callerCard, &spoof]() -> void { (void)callerCard.extensionsInfoTrust(0, spoof); });
+  REQUIRE(callerTrustErr.has_value());
+  CHECK(callerTrustErr->code() == card::ServerCardErrorCode::kUnresolvedInput);
+  const std::optional<card::ServerCardError> callerInfoErr = errorOf([&callerCard, &spoof]() -> void { (void)callerCard.trustedExtensionsInfo(0, spoof); });
+  REQUIRE(callerInfoErr.has_value());
+  CHECK(callerInfoErr->code() == card::ServerCardErrorCode::kUnresolvedInput);
+}
+
+TEST_CASE("CRD-07: discoverCatalog refuses deeply nested or oversized AI Catalog JSON without fetching entries", "[ext][ext_server_card][CRD-N-584]")
+{
+  const auto web = std::make_shared<FakeWeb>();
+  constexpr std::size_t kExcessiveDepth = 80;
+  std::string deepArray(kExcessiveDepth, '[');
+  deepArray += '0';
+  deepArray.append(kExcessiveDepth, ']');
+  const std::string deepCatalog = R"({"specVersion":"0.9","extra":)" + deepArray
+    + R"(,"entries":[{"identifier":"urn:air:example.com:mcp:weather","type":"application/mcp-server-card+json","url":"https://mcp.example.com/mcp/server-card"}]})";
+  web->routes["https://example.com/deep-catalog.json"] = ok(deepCatalog);
+  web->routes["https://example.com/big-catalog.json"] = ok(catalogText({urlEntry("urn:air:example.com:mcp:weather", std::string(kCardUrl))}));
+  web->routes[std::string(kCardUrl)] = ok(cardBody(std::string(kRemoteUrl)));
+
+  card::ServerCardClient client(options(web));
+  const std::optional<card::ServerCardError> deepErr = errorOf([&client]() -> void { (void)client.discoverCatalog("https://example.com/deep-catalog.json"); });
+  REQUIRE(deepErr.has_value());
+  CHECK(deepErr->code() == card::ServerCardErrorCode::kInvalidDocument);
+  CHECK(requestedUrls(*web) == std::vector<std::string> {"https://example.com/deep-catalog.json"});
+
+  web->requests.clear();
+  card::ServerCardClientOptions smallOptions = options(web);
+  smallOptions.maxDocumentBytes = 32;
+  card::ServerCardClient smallClient(std::move(smallOptions));
+  const std::optional<card::ServerCardError> sizeErr = errorOf([&smallClient]() -> void { (void)smallClient.discoverCatalog("https://example.com/big-catalog.json"); });
+  REQUIRE(sizeErr.has_value());
+  CHECK(sizeErr->code() == card::ServerCardErrorCode::kHttpFailure);
+  CHECK(requestedUrls(*web) == std::vector<std::string> {"https://example.com/big-catalog.json"});
+}
+
+TEST_CASE("CRD-07: a 304 Not Modified updates stored Cache-Control max-age and no-cache directives per RFC 9111", "[ext][ext_server_card][CRD-P-585]")
+{
+  const auto web = std::make_shared<FakeWeb>();
+  const std::string body = cardBody(std::string(kRemoteUrl));
+  const auto responseStep = std::make_shared<int>(0);
+  web->routes[std::string(kCardUrl)] = [body, responseStep](const auth::DiscoveryHttpRequest &request) -> auth::DiscoveryHttpResponse
+  {
+    const int step = (*responseStep)++;
+    if (step == 0)
+    {
+      return {200, {{"ETag", "\"v1\""}, {"Cache-Control", "public, max-age=60"}}, body};
+    }
+    REQUIRE(requestHeader(request, "If-None-Match") == std::optional<std::string>("\"v1\""));
+    if (step == 1)
+    {
+      return {304, {{"Cache-Control", "public, max-age=300"}}, ""};
+    }
+    if (step == 2)
+    {
+      return {304, {{"Cache-Control", "public, max-age=10"}}, ""};
+    }
+    if (step == 3)
+    {
+      return {304, {{"Cache-Control", "no-cache, max-age=600"}}, ""};
+    }
+    if (step == 4)
+    {
+      return {304, {{"Cache-Control", "public, max-age=120"}}, ""};
+    }
+    return {304, {}, ""};
+  };
+
+  const auto now = std::make_shared<Clock::time_point>(Clock::time_point {} + std::chrono::hours(1));
+  card::ServerCardClientOptions clientOptions = options(web);
+  clientOptions.clock = [now]() -> Clock::time_point { return *now; };
+  card::ServerCardClient client(std::move(clientOptions));
+
+  // Initial 200 (max-age=60).
+  (void)client.fetch(std::string(kCardUrl));
+  REQUIRE(web->requests.size() == 1);
+
+  // Stale at +61s -> 304 extends max-age to 300s.
+  *now += std::chrono::seconds(61);
+  (void)client.fetch(std::string(kCardUrl));
+  REQUIRE(web->requests.size() == 2);
+
+  // At +120s (past old 60s, within new 300s) -> served fresh from cache.
+  *now += std::chrono::seconds(120);
+  (void)client.fetch(std::string(kCardUrl));
+  CHECK(web->requests.size() == 2);
+
+  // At +181s (total 301s) -> 304 shortens max-age to 10s.
+  *now += std::chrono::seconds(181);
+  (void)client.fetch(std::string(kCardUrl));
+  REQUIRE(web->requests.size() == 3);
+
+  // At +11s (past new 10s, well within old 300s) -> 304 sets no-cache.
+  *now += std::chrono::seconds(11);
+  (void)client.fetch(std::string(kCardUrl));
+  REQUIRE(web->requests.size() == 4);
+
+  // Immediately (0s elapsed) -> no-cache forces revalidation; 304 replaces policy with max-age=120.
+  (void)client.fetch(std::string(kCardUrl));
+  REQUIRE(web->requests.size() == 5);
+
+  // At +30s -> served fresh under the replaced max-age=120 policy.
+  *now += std::chrono::seconds(30);
+  (void)client.fetch(std::string(kCardUrl));
+  CHECK(web->requests.size() == 5);
+
+  // At +91s (total 121s) -> 304 omits Cache-Control, retaining max-age=120.
+  *now += std::chrono::seconds(91);
+  (void)client.fetch(std::string(kCardUrl));
+  REQUIRE(web->requests.size() == 6);
+
+  *now += std::chrono::seconds(60);
+  (void)client.fetch(std::string(kCardUrl));
+  CHECK(web->requests.size() == 6);
+}
+
+TEST_CASE("CRD-07: a 304 Not Modified with Cache-Control no-store evicts the cached card and never re-stores it", "[ext][ext_server_card][CRD-N-585]")
+{
+  const auto testNoStoreOn304 = [](std::vector<auth::DiscoveryHeader> revalidationHeaders) -> void
+  {
+    const auto web = std::make_shared<FakeWeb>();
+    const std::string body = cardBody(std::string(kRemoteUrl));
+    const auto calls = std::make_shared<int>(0);
+    web->routes[std::string(kCardUrl)] =
+      [body, calls, revalidationHeaders = std::move(revalidationHeaders)](const auth::DiscoveryHttpRequest &request) -> auth::DiscoveryHttpResponse
+    {
+      const int call = (*calls)++;
+      if (call == 0)
+      {
+        return {200, {{"ETag", "\"v1\""}, {"Cache-Control", "public, max-age=60"}}, body};
+      }
+      if (call == 1)
+      {
+        REQUIRE(requestHeader(request, "If-None-Match") == std::optional<std::string>("\"v1\""));
+        return {304, revalidationHeaders, ""};
+      }
+      return {200, {{"ETag", "\"v2\""}, {"Cache-Control", "public, max-age=60"}}, body};
+    };
+
+    const auto now = std::make_shared<Clock::time_point>(Clock::time_point {} + std::chrono::hours(1));
+    card::ServerCardClientOptions clientOptions = options(web);
+    clientOptions.clock = [now]() -> Clock::time_point { return *now; };
+    card::ServerCardClient client(std::move(clientOptions));
+
+    const card::RetrievedServerCard first = client.fetch(std::string(kCardUrl));
+    CHECK(first.card().name() == "com.example/weather");
+    REQUIRE(web->requests.size() == 1);
+
+    // Expire and trigger 304 with no-store.
+    *now += std::chrono::seconds(61);
+    const card::RetrievedServerCard validated = client.fetch(std::string(kCardUrl));
+    CHECK(validated.card().name() == "com.example/weather");
+    REQUIRE(web->requests.size() == 2);
+
+    // Nothing remains cached: an immediate refetch sends an unconditional GET without If-None-Match.
+    const card::RetrievedServerCard refetched = client.fetch(std::string(kCardUrl));
+    REQUIRE(web->requests.size() == 3);
+    CHECK_FALSE(requestHeader(web->requests[2], "If-None-Match").has_value());
+    CHECK(refetched.etag() == std::optional<std::string>("\"v2\""));
+  };
+
+  testNoStoreOn304({{"Cache-Control", "no-store"}});
+  testNoStoreOn304({{"Cache-Control", "public, max-age=600"}, {"Cache-Control", "no-store"}});
+}
+
+TEST_CASE("CRD-07: discoverDomain accepts valid host names including punycode labels", "[ext][ext_server_card][CRD-P-586]")
+{
+  const auto web = std::make_shared<FakeWeb>();
+  const std::string body = cardBody(std::string(kRemoteUrl));
+  const std::string catalog = catalogText({urlEntry("urn:air:example.com:mcp:weather", std::string(kCardUrl))});
+  web->routes["https://example.com/.well-known/ai-catalog.json"] = ok(catalog);
+  web->routes["https://xn--bcher-kva.example/.well-known/ai-catalog.json"] = ok(catalog);
+  web->routes[std::string(kCardUrl)] = ok(body);
+
+  card::ServerCardClient client(options(web));
+
+  const card::CatalogDiscoveryResult ascii = client.discoverDomain("example.com");
+  CHECK(ascii.problems.empty());
+  REQUIRE(ascii.cards.size() == 1);
+  CHECK(web->requests.front().url == "https://example.com/.well-known/ai-catalog.json");
+
+  web->requests.clear();
+  const card::CatalogDiscoveryResult punycode = client.discoverDomain("xn--bcher-kva.example");
+  CHECK(punycode.problems.empty());
+  REQUIRE(punycode.cards.size() == 1);
+  CHECK(web->requests.front().url == "https://xn--bcher-kva.example/.well-known/ai-catalog.json");
+}
+
+TEST_CASE("CRD-07: discoverDomain refuses ports, schemes, userinfo, paths, queries, fragments, brackets and invalid host labels before sending a request",
+          "[ext][ext_server_card][CRD-N-586]")
+{
+  const auto web = std::make_shared<FakeWeb>();
+  card::ServerCardClient client(options(web));
+
+  const std::vector<std::string> invalidDomains = {
+    "example.com:8443",
+    "example.com:443",
+    "https://example.com",
+    "http:example.com",
+    "user@example.com",
+    "example.com/path",
+    "example.com?a=1",
+    "example.com#frag",
+    "[::1]",
+    "example.com\\evil",
+    "example.com%2fevil",
+    "",
+    ".example.com",
+    "example..com",
+    "example.com.",
+    "-example.com",
+    "example-.com",
+    "evil\xE3\x80\x82"
+    "example.com",
+  };
+
+  for (const std::string &domain : invalidDomains)
+  {
+    INFO(domain);
+    web->requests.clear();
+    const std::optional<card::ServerCardError> error = errorOf([&client, &domain]() -> void { (void)client.discoverDomain(domain); });
+    REQUIRE(error.has_value());
+    CHECK(error->code() == card::ServerCardErrorCode::kInvalidArgument);
+    CHECK(web->requests.empty());
+  }
+}

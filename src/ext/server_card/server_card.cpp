@@ -13,8 +13,13 @@
 #include "mcp/ext/server_card/server_card.hpp"
 
 #include <jsoncons/json.hpp>
+#include <jsoncons/json_error.hpp>
+#include <jsoncons/json_options.hpp>
 
+#include "mcp/detail/ascii.hpp"
 #include "mcp/detail/initialize_codec.hpp"
+#include "mcp/detail/parsed_absolute_url.hpp"
+#include "mcp/detail/url.hpp"
 #include "mcp/ext/server_card/input.hpp"
 #include "mcp/ext/server_card/key_value_input.hpp"
 #include "mcp/ext/server_card/remote.hpp"
@@ -142,23 +147,107 @@ auto isVersionRange(std::string_view version) -> bool
   return false;
 }
 
-/// RFC 3986 absolute URI (`format: uri`): scheme ":" followed by a non-empty
-/// remainder without whitespace or control characters.
-auto isAbsoluteUri(std::string_view value) -> bool
+/// Allowed URI schemes for a Server Card URI field.
+enum class AllowedUriSchemes : std::uint8_t
 {
-  const std::size_t colon = value.find(':');
-  if (colon == std::string_view::npos || colon == 0 || colon + 1 == value.size() || containsSpaceOrControl(value))
+  /// `http` or `https` (websiteUrl, repository.url).
+  kHttpOrHttps,
+  /// `http`, `https` or base64-encoded `data:image/*` (icons[].src).
+  kIcon,
+};
+
+auto isHttpOrHttpsUri(std::string_view value) -> bool
+{
+  const std::optional<mcp::detail::ParsedAbsoluteUrl> parsed = mcp::detail::parseAbsoluteUrl(value);
+  return parsed.has_value() && (parsed->scheme == "http" || parsed->scheme == "https");
+}
+
+auto isBase64Data(std::string_view payload) -> bool
+{
+  constexpr std::size_t kMaxBase64Padding = 2;
+  if (payload.empty())
   {
     return false;
   }
 
-  if (!isAsciiAlpha(value.front()))
+  std::size_t padding = 0;
+  for (const char character : payload)
+  {
+    if (character == '=')
+    {
+      ++padding;
+      if (padding > kMaxBase64Padding)
+      {
+        return false;
+      }
+      continue;
+    }
+    if (padding > 0 || (!isAsciiAlnum(character) && character != '+' && character != '/'))
+    {
+      return false;
+    }
+  }
+  return payload.size() > padding;
+}
+
+/// RFC 2397 `data:` URI carrying base64-encoded `image/*` data (schema.json `Icon.src`).
+auto isBase64ImageDataUri(std::string_view value) -> bool
+{
+  constexpr std::string_view kDataScheme = "data:";
+  constexpr std::string_view kImageTypePrefix = "image/";
+  constexpr std::string_view kBase64Param = "base64";
+
+  if (containsSpaceOrControl(value) || value.size() <= kDataScheme.size())
+  {
+    return false;
+  }
+  if (!mcp::detail::equalsIgnoreCaseAscii(value.substr(0, kDataScheme.size()), kDataScheme))
   {
     return false;
   }
 
-  const std::string_view scheme = value.substr(0, colon);
-  return std::all_of(scheme.begin(), scheme.end(), [](char character) -> bool { return isAsciiAlnum(character) || character == '+' || character == '-' || character == '.'; });
+  const std::size_t comma = value.find(',', kDataScheme.size());
+  if (comma == std::string_view::npos)
+  {
+    return false;
+  }
+
+  const std::string_view metadata = value.substr(kDataScheme.size(), comma - kDataScheme.size());
+  const std::string_view payload = value.substr(comma + 1);
+  if (!isBase64Data(payload))
+  {
+    return false;
+  }
+
+  const std::size_t firstSemi = metadata.find(';');
+  if (firstSemi == std::string_view::npos)
+  {
+    return false;
+  }
+
+  const std::string_view mediaType = metadata.substr(0, firstSemi);
+  if (mediaType.size() <= kImageTypePrefix.size() || !mcp::detail::equalsIgnoreCaseAscii(mediaType.substr(0, kImageTypePrefix.size()), kImageTypePrefix))
+  {
+    return false;
+  }
+
+  const std::string_view subtype = mediaType.substr(kImageTypePrefix.size());
+  if (!transport::http::isAsciiToken(subtype))
+  {
+    return false;
+  }
+
+  const std::size_t lastSemi = metadata.rfind(';');
+  return mcp::detail::equalsIgnoreCaseAscii(metadata.substr(lastSemi + 1), kBase64Param);
+}
+
+auto isAllowedUri(std::string_view value, AllowedUriSchemes allowed) -> bool
+{
+  if (isHttpOrHttpsUri(value))
+  {
+    return true;
+  }
+  return allowed == AllowedUriSchemes::kIcon && isBase64ImageDataUri(value);
 }
 
 auto isTemplateIdentifier(std::string_view name) -> bool
@@ -293,12 +382,14 @@ public:
     }
   }
 
-  auto uriMember(const Json &object, std::string_view key, const std::string &path, Presence presence) -> void
+  auto uriMember(const Json &object, std::string_view key, const std::string &path, Presence presence, AllowedUriSchemes allowed) -> void
   {
     const std::optional<std::string> value = stringMember(object, key, path, presence);
-    if (value.has_value() && !isAbsoluteUri(*value))
+    if (value.has_value() && !isAllowedUri(*value, allowed))
     {
-      add(path + std::string(key), "must be an absolute URI");
+      const std::string_view detail =
+        allowed == AllowedUriSchemes::kIcon ? "must be an absolute URI with an http, https or base64 image data: scheme" : "must be an absolute URI with an http or https scheme";
+      add(path + std::string(key), detail);
     }
   }
 
@@ -372,7 +463,7 @@ public:
     }
 
     const std::string prefix = path + ".";
-    uriMember(value, "src", prefix, Presence::kRequired);
+    uriMember(value, "src", prefix, Presence::kRequired, AllowedUriSchemes::kIcon);
     stringMember(value, "mimeType", prefix, Presence::kOptional);
     stringArrayMember(value, "sizes", prefix);
     const std::optional<std::string> theme = stringMember(value, "theme", prefix, Presence::kOptional);
@@ -391,7 +482,7 @@ public:
     }
 
     const std::string prefix = path + ".";
-    uriMember(value, "url", prefix, Presence::kRequired);
+    uriMember(value, "url", prefix, Presence::kRequired, AllowedUriSchemes::kHttpOrHttps);
     stringMember(value, "source", prefix, Presence::kRequired);
     const std::optional<std::string> subfolder = stringMember(value, "subfolder", prefix, Presence::kOptional);
     if (subfolder.has_value() && !isCleanRelativePath(*subfolder))
@@ -504,7 +595,7 @@ public:
 
     lengthBetween(stringMember(document, "description", "", Presence::kRequired), "description", 1, kTextMaxLength);
     lengthBetween(stringMember(document, "title", "", Presence::kOptional), "title", 1, kTextMaxLength);
-    uriMember(document, "websiteUrl", "", Presence::kOptional);
+    uriMember(document, "websiteUrl", "", Presence::kOptional, AllowedUriSchemes::kHttpOrHttps);
 
     if (document.contains("repository"))
     {
@@ -845,10 +936,25 @@ auto ServerCard::fromJson(const jsoncons::json &document) -> ServerCard
 
 auto ServerCard::parse(std::string_view text) -> ServerCard
 {
+  if (text.size() > kMaxServerCardDocumentBytes)
+  {
+    throw ServerCardError(ServerCardErrorCode::kInvalidDocument, {"$: the document exceeds " + std::to_string(kMaxServerCardDocumentBytes) + " bytes"});
+  }
+
   Json document;
   try
   {
-    document = Json::parse(std::string(text));
+    jsoncons::json_options parseOptions;
+    parseOptions.max_nesting_depth(kMaxServerCardJsonNestingDepth);
+    document = Json::parse(text, parseOptions);
+  }
+  catch (const jsoncons::ser_error &error)
+  {
+    if (error.code() == jsoncons::json_errc::max_nesting_depth_exceeded)
+    {
+      throw ServerCardError(ServerCardErrorCode::kInvalidDocument, {"$: JSON nesting depth exceeds " + std::to_string(kMaxServerCardJsonNestingDepth)});
+    }
+    throw ServerCardError(ServerCardErrorCode::kInvalidDocument, {"$: the document is not valid JSON"});
   }
   catch (const std::exception &)
   {

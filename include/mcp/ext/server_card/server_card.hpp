@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -27,6 +28,10 @@ inline constexpr std::string_view kAiCatalogMediaType = "application/ai-catalog+
 inline constexpr std::string_view kAiCatalogPath = "/.well-known/ai-catalog.json";
 /// AI Catalog version this SDK produces (Agent-Card/ai-catalog v0.9.0).
 inline constexpr std::string_view kAiCatalogSpecVersion = "0.9";
+/// Maximum JSON document size accepted by ServerCard::parse() (1 MiB).
+inline constexpr std::size_t kMaxServerCardDocumentBytes = std::size_t {1024} * 1024;
+/// Maximum JSON nesting depth accepted when parsing Server Cards and AI Catalogs.
+inline constexpr int kMaxServerCardJsonNestingDepth = 64;
 
 /**
  * @brief A validated MCP Server Card.

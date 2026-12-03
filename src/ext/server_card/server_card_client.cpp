@@ -19,6 +19,8 @@
 #include <boost/asio/ip/address.hpp>
 #include <boost/asio/ip/tcp.hpp>
 #include <jsoncons/json.hpp>
+#include <jsoncons/json_error.hpp>
+#include <jsoncons/json_options.hpp>
 
 #include "mcp/auth/discovery_header.hpp"
 #include "mcp/auth/discovery_http_request.hpp"
@@ -72,6 +74,12 @@ constexpr std::int64_t kMaxAgeCapSeconds = 365LL * 24 * 60 * 60;
 constexpr std::int64_t kDecimalBase = 10;
 constexpr unsigned char kAsciiDelete = 0x7FU;
 constexpr unsigned char kAsciiSpace = 0x20U;
+constexpr std::size_t kMaxHostLabelLength = 63;
+constexpr std::size_t kMaxHostNameLength = 253;
+constexpr std::uint32_t kMaxPortNumber = 65535U;
+constexpr unsigned int kHexNibbleShift = 4U;
+constexpr unsigned int kHexNibbleMask = 0x0FU;
+constexpr std::string_view kSchemeSeparator = "://";
 
 /// Hop-by-hop fields (RFC 9110 section 7.6.1: Connection and the fields it
 /// names as requiring removal) and fields that frame or route the message
@@ -124,16 +132,6 @@ auto authorityOf(const ParsedAbsoluteUrl &url) -> std::string
   return url.scheme + "://" + hostForUrl(url) + (url.hasExplicitPort ? ":" + std::to_string(url.port) : std::string {});
 }
 
-auto originOfUrl(std::string_view url) -> std::optional<std::string>
-{
-  const std::optional<ParsedAbsoluteUrl> parsed = parseHttpUrl(url);
-  if (!parsed.has_value())
-  {
-    return std::nullopt;
-  }
-  return originOf(*parsed);
-}
-
 auto resolveLocation(const ParsedAbsoluteUrl &current, std::string_view location) -> std::string
 {
   const std::string_view trimmed = mcp::detail::trimAsciiWhitespace(location);
@@ -167,6 +165,29 @@ auto headerValue(const std::vector<auth::DiscoveryHeader> &headers, std::string_
   return std::nullopt;
 }
 
+/// Combines every occurrence of a list-valued HTTP header (RFC 9110 section 5.3).
+auto combinedHeaderValue(const std::vector<auth::DiscoveryHeader> &headers, std::string_view name) -> std::optional<std::string>
+{
+  std::optional<std::string> combined;
+  for (const auth::DiscoveryHeader &header : headers)
+  {
+    if (!mcp::detail::equalsIgnoreCaseAscii(header.name, name))
+    {
+      continue;
+    }
+    if (!combined.has_value())
+    {
+      combined = header.value;
+    }
+    else
+    {
+      combined->push_back(',');
+      combined->append(header.value);
+    }
+  }
+  return combined;
+}
+
 auto containsControl(std::string_view text) -> bool
 {
   return std::any_of(
@@ -181,6 +202,40 @@ struct CachePolicy
   std::optional<std::chrono::seconds> maxAge;
 };
 
+auto nextCacheDirective(std::string_view &remaining) -> std::string_view
+{
+  bool inQuotes = false;
+  bool escaped = false;
+  for (std::size_t index = 0; index < remaining.size(); ++index)
+  {
+    const char character = remaining[index];
+    if (escaped)
+    {
+      escaped = false;
+      continue;
+    }
+    if (inQuotes && character == '\\')
+    {
+      escaped = true;
+      continue;
+    }
+    if (character == '"')
+    {
+      inQuotes = !inQuotes;
+      continue;
+    }
+    if (!inQuotes && character == ',')
+    {
+      const std::string_view part = remaining.substr(0, index);
+      remaining.remove_prefix(index + 1);
+      return part;
+    }
+  }
+  const std::string_view part = remaining;
+  remaining = std::string_view {};
+  return part;
+}
+
 auto parseCacheControl(const std::optional<std::string> &header) -> CachePolicy
 {
   CachePolicy policy;
@@ -192,15 +247,13 @@ auto parseCacheControl(const std::optional<std::string> &header) -> CachePolicy
   std::string_view remaining = *header;
   while (!remaining.empty())
   {
-    const std::size_t comma = remaining.find(',');
-    const std::string directive = mcp::detail::toLowerAscii(mcp::detail::trimAsciiWhitespace(remaining.substr(0, comma)));
-    remaining = comma == std::string_view::npos ? std::string_view {} : remaining.substr(comma + 1);
+    const std::string directive = mcp::detail::toLowerAscii(mcp::detail::trimAsciiWhitespace(nextCacheDirective(remaining)));
 
     if (directive == "no-store")
     {
       policy.store = false;
     }
-    else if (directive == "no-cache")
+    else if (directive == "no-cache" || directive.rfind("no-cache=", 0) == 0)
     {
       policy.alwaysRevalidate = true;
     }
@@ -219,7 +272,7 @@ auto parseCacheControl(const std::optional<std::string> &header) -> CachePolicy
       std::int64_t seconds = 0;
       for (const char digit : digits)
       {
-        seconds = std::min((seconds * kDecimalBase) + (digit - '0'), kMaxAgeCapSeconds);
+        seconds = (std::min)((seconds * kDecimalBase) + (digit - '0'), kMaxAgeCapSeconds);
       }
       policy.maxAge = std::chrono::seconds(seconds);
     }
@@ -433,14 +486,493 @@ auto variableValue(const std::string &name,
   return *value;
 }
 
-auto resolveRemoteUrl(const Remote &remote, const std::map<std::string, std::string> &variables) -> std::string
+auto isAsciiAlpha(char character) -> bool
 {
-  const std::string url = substitute(remote.url, [&](const std::string &name) -> std::string { return variableValue(name, remote.variables, std::nullopt, variables); });
-  if (!parseHttpUrl(url).has_value())
+  return (character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z');
+}
+
+auto isAsciiDigit(char character) -> bool
+{
+  return character >= '0' && character <= '9';
+}
+
+auto isAsciiAlnum(char character) -> bool
+{
+  return isAsciiAlpha(character) || isAsciiDigit(character);
+}
+
+auto isHostLabelChar(char character) -> bool
+{
+  return isAsciiAlnum(character) || character == '-';
+}
+
+/// RFC 1035 / RFC 1123 ASCII DNS host label (accepts punycode A-labels such as `xn--...`).
+auto isValidHostLabel(std::string_view label) -> bool
+{
+  if (label.empty() || label.size() > kMaxHostLabelLength)
   {
-    fail(ServerCardErrorCode::kUnresolvedInput, "url: does not resolve to an absolute http(s) URL");
+    return false;
   }
-  return url;
+  if (!isAsciiAlnum(label.front()) || !isAsciiAlnum(label.back()))
+  {
+    return false;
+  }
+  return std::all_of(label.begin(), label.end(), isHostLabelChar);
+}
+
+/// Strictly a DNS host name: non-empty ASCII labels separated by dots (no scheme,
+/// userinfo, port, path, query, fragment, brackets, escapes or trailing dot).
+auto isValidDomainName(std::string_view domain) -> bool
+{
+  if (domain.empty() || domain.size() > kMaxHostNameLength)
+  {
+    return false;
+  }
+
+  std::size_t start = 0;
+  while (start <= domain.size())
+  {
+    const std::size_t dot = domain.find('.', start);
+    const std::size_t end = dot == std::string_view::npos ? domain.size() : dot;
+    if (!isValidHostLabel(domain.substr(start, end - start)))
+    {
+      return false;
+    }
+    if (dot == std::string_view::npos)
+    {
+      break;
+    }
+    start = dot + 1;
+  }
+  return true;
+}
+
+/// RFC 3986 section 2.3 unreserved characters; every other byte is percent-encoded
+/// when expanding path and query template variables so reserved delimiters
+/// (`/`, `?`, `#`, `&`, `=`, `%`, spaces, braces, backslashes) cannot inject structure.
+auto percentEncodeRfc3986(std::string_view value) -> std::string
+{
+  static constexpr std::string_view kHex = "0123456789ABCDEF";
+  std::string encoded;
+  encoded.reserve(value.size());
+  for (const char character : value)
+  {
+    if (isAsciiAlnum(character) || character == '-' || character == '.' || character == '_' || character == '~')
+    {
+      encoded.push_back(character);
+    }
+    else
+    {
+      const unsigned int byte = static_cast<unsigned char>(character);
+      encoded.push_back('%');
+      encoded.push_back(kHex[(byte >> kHexNibbleShift) & kHexNibbleMask]);
+      encoded.push_back(kHex[byte & kHexNibbleMask]);
+    }
+  }
+  return encoded;
+}
+
+/// Validates that a URL template contains no whitespace, control characters,
+/// fragments, backslashes or malformed `{...}` placeholders.
+auto validateUrlTemplateSyntax(std::string_view tmpl) -> void
+{
+  if (tmpl.empty())
+  {
+    fail(ServerCardErrorCode::kUnresolvedInput, "url: template is empty");
+  }
+
+  for (const char character : tmpl)
+  {
+    const auto byte = static_cast<unsigned char>(character);
+    if (byte <= kAsciiSpace || byte == kAsciiDelete)
+    {
+      fail(ServerCardErrorCode::kUnresolvedInput, "url: template contains whitespace or control characters");
+    }
+    if (character == '#')
+    {
+      fail(ServerCardErrorCode::kUnresolvedInput, "url: fragments are not allowed");
+    }
+    if (character == '\\')
+    {
+      fail(ServerCardErrorCode::kUnresolvedInput, "url: backslashes are not allowed");
+    }
+  }
+
+  std::size_t position = 0;
+  while (position < tmpl.size())
+  {
+    const std::size_t brace = tmpl.find_first_of("{}", position);
+    if (brace == std::string_view::npos)
+    {
+      break;
+    }
+    if (tmpl[brace] == '}')
+    {
+      fail(ServerCardErrorCode::kUnresolvedInput, "url: malformed template placeholder");
+    }
+    const std::size_t close = tmpl.find('}', brace + 1);
+    const std::size_t nested = tmpl.find('{', brace + 1);
+    if (close == std::string_view::npos || (nested != std::string_view::npos && nested < close))
+    {
+      fail(ServerCardErrorCode::kUnresolvedInput, "url: malformed template placeholder");
+    }
+    const std::string_view name = tmpl.substr(brace + 1, close - brace - 1);
+    if (!isTemplateIdentifier(name))
+    {
+      fail(ServerCardErrorCode::kUnresolvedInput, "url: malformed template placeholder");
+    }
+    position = close + 1;
+  }
+}
+
+using VariableLookup = std::function<std::string(const std::string &)>;
+
+/// Expands validated `{identifier}` placeholders in @p component, transforming
+/// each literal span with @p onLiteral and each variable with @p onVariable.
+auto expandComponent(std::string_view component, const std::function<void(std::string_view)> &onLiteral, const std::function<void(const std::string &)> &onVariable) -> void
+{
+  std::size_t position = 0;
+  while (position < component.size())
+  {
+    const std::size_t open = component.find('{', position);
+    if (open == std::string_view::npos)
+    {
+      onLiteral(component.substr(position));
+      break;
+    }
+    if (open > position)
+    {
+      onLiteral(component.substr(position, open - position));
+    }
+    const std::size_t close = component.find('}', open + 1);
+    onVariable(std::string(component.substr(open + 1, close - open - 1)));
+    position = close + 1;
+  }
+}
+
+/// Expands a DNS host template label-by-label. A variable may hold only ASCII
+/// host-label characters and can never add labels or inject authority delimiters.
+auto expandHostTemplate(std::string_view hostTemplate, const VariableLookup &lookup) -> std::string
+{
+  if (hostTemplate.empty())
+  {
+    fail(ServerCardErrorCode::kUnresolvedInput, "url: host is empty");
+  }
+
+  const bool hasTrailingDot = hostTemplate.size() > 1 && hostTemplate.back() == '.';
+  if (hasTrailingDot)
+  {
+    hostTemplate.remove_suffix(1);
+  }
+
+  std::string expandedHost;
+  std::size_t start = 0;
+  while (start <= hostTemplate.size())
+  {
+    const std::size_t dot = hostTemplate.find('.', start);
+    const std::size_t end = dot == std::string_view::npos ? hostTemplate.size() : dot;
+    const std::string_view labelTemplate = hostTemplate.substr(start, end - start);
+    if (labelTemplate.empty())
+    {
+      fail(ServerCardErrorCode::kUnresolvedInput, "url: host contains an empty label");
+    }
+
+    std::string expandedLabel;
+    expandComponent(
+      labelTemplate,
+      [&expandedLabel](std::string_view literal) -> void
+      {
+        if (!std::all_of(literal.begin(), literal.end(), isHostLabelChar))
+        {
+          fail(ServerCardErrorCode::kUnresolvedInput, "url: host template contains invalid characters");
+        }
+        expandedLabel.append(literal);
+      },
+      [&expandedLabel, &lookup](const std::string &name) -> void
+      {
+        const std::string value = lookup(name);
+        if (value.empty() || !std::all_of(value.begin(), value.end(), isHostLabelChar))
+        {
+          fail(ServerCardErrorCode::kUnresolvedInput, "variable " + name + ": value is not a valid host label");
+        }
+        expandedLabel.append(value);
+      });
+
+    if (!isValidHostLabel(expandedLabel))
+    {
+      fail(ServerCardErrorCode::kUnresolvedInput, "url: expanded host label is invalid");
+    }
+
+    if (!expandedHost.empty())
+    {
+      expandedHost.push_back('.');
+    }
+    expandedHost.append(expandedLabel);
+
+    if (dot == std::string_view::npos)
+    {
+      break;
+    }
+    start = dot + 1;
+  }
+
+  if (expandedHost.size() > kMaxHostNameLength)
+  {
+    fail(ServerCardErrorCode::kUnresolvedInput, "url: expanded host exceeds maximum length");
+  }
+  if (hasTrailingDot)
+  {
+    expandedHost.push_back('.');
+  }
+  return expandedHost;
+}
+
+auto expandPortTemplate(std::string_view portTemplate, const VariableLookup &lookup) -> std::pair<std::string, std::uint16_t>
+{
+  if (portTemplate.empty())
+  {
+    fail(ServerCardErrorCode::kUnresolvedInput, "url: port is empty");
+  }
+
+  std::string portText;
+  expandComponent(
+    portTemplate,
+    [&portText](std::string_view literal) -> void
+    {
+      if (!std::all_of(literal.begin(), literal.end(), isAsciiDigit))
+      {
+        fail(ServerCardErrorCode::kUnresolvedInput, "url: port template is not numeric");
+      }
+      portText.append(literal);
+    },
+    [&portText, &lookup](const std::string &name) -> void
+    {
+      const std::string value = lookup(name);
+      if (value.empty() || !std::all_of(value.begin(), value.end(), isAsciiDigit))
+      {
+        fail(ServerCardErrorCode::kUnresolvedInput, "variable " + name + ": value is not a valid port");
+      }
+      portText.append(value);
+    });
+
+  if (portText.empty() || portText.front() == '0')
+  {
+    fail(ServerCardErrorCode::kUnresolvedInput, "url: expanded port is invalid");
+  }
+
+  std::uint32_t portNumber = 0;
+  for (const char digit : portText)
+  {
+    portNumber = (portNumber * static_cast<std::uint32_t>(kDecimalBase)) + static_cast<std::uint32_t>(digit - '0');
+    if (portNumber > kMaxPortNumber)
+    {
+      fail(ServerCardErrorCode::kUnresolvedInput, "url: expanded port is out of range");
+    }
+  }
+  return {std::move(portText), static_cast<std::uint16_t>(portNumber)};
+}
+
+auto expandPathTemplate(std::string_view pathTemplate, const VariableLookup &lookup) -> std::string
+{
+  if (pathTemplate.empty())
+  {
+    return {};
+  }
+
+  std::string expandedPath;
+  std::size_t start = 0;
+  while (start <= pathTemplate.size())
+  {
+    const std::size_t slash = pathTemplate.find('/', start);
+    const std::size_t end = slash == std::string_view::npos ? pathTemplate.size() : slash;
+    const std::string_view segment = pathTemplate.substr(start, end - start);
+
+    std::string expandedSegment;
+    expandComponent(
+      segment,
+      [&expandedSegment](std::string_view literal) -> void { expandedSegment.append(literal); },
+      [&expandedSegment, &lookup](const std::string &name) -> void { expandedSegment.append(percentEncodeRfc3986(lookup(name))); });
+
+    if (expandedSegment == "." || expandedSegment == "..")
+    {
+      fail(ServerCardErrorCode::kUnresolvedInput, "url: path segment cannot be a dot segment");
+    }
+    expandedPath.append(expandedSegment);
+
+    if (slash == std::string_view::npos)
+    {
+      break;
+    }
+    expandedPath.push_back('/');
+    start = slash + 1;
+  }
+  return expandedPath;
+}
+
+auto expandQueryTemplate(std::string_view queryTemplate, const VariableLookup &lookup) -> std::string
+{
+  std::string expandedQuery;
+  expandComponent(
+    queryTemplate,
+    [&expandedQuery](std::string_view literal) -> void { expandedQuery.append(literal); },
+    [&expandedQuery, &lookup](const std::string &name) -> void { expandedQuery.append(percentEncodeRfc3986(lookup(name))); });
+  return expandedQuery;
+}
+
+struct ResolvedUrl
+{
+  std::string url;
+  ParsedAbsoluteUrl parsed;
+};
+
+/// Parses the URL template into URI components first, expands each variable
+/// according to its component rules, and verifies the parsed result matches
+/// the template's scheme and authority shape.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+auto resolveRemoteUrlParsed(const Remote &remote, const std::map<std::string, std::string> &variables) -> ResolvedUrl
+{
+  const std::string_view tmpl = remote.url;
+  validateUrlTemplateSyntax(tmpl);
+
+  const std::size_t schemeEnd = tmpl.find(kSchemeSeparator);
+  if (schemeEnd == std::string_view::npos || schemeEnd == 0)
+  {
+    fail(ServerCardErrorCode::kUnresolvedInput, "url: template must have an explicit http:// or https:// scheme");
+  }
+
+  const std::string expectedScheme = mcp::detail::toLowerAscii(tmpl.substr(0, schemeEnd));
+  if (expectedScheme != "http" && expectedScheme != "https")
+  {
+    fail(ServerCardErrorCode::kUnresolvedInput, "url: template scheme must be literal http or https");
+  }
+
+  const std::string_view remainder = tmpl.substr(schemeEnd + kSchemeSeparator.size());
+  const std::size_t authorityEnd = remainder.find_first_of("/?");
+  const std::string_view authorityTemplate = authorityEnd == std::string_view::npos ? remainder : remainder.substr(0, authorityEnd);
+  if (authorityTemplate.empty())
+  {
+    fail(ServerCardErrorCode::kUnresolvedInput, "url: authority is empty");
+  }
+  if (authorityTemplate.find('@') != std::string_view::npos)
+  {
+    fail(ServerCardErrorCode::kUnresolvedInput, "url: user information is not allowed");
+  }
+
+  std::string_view pathTemplate;
+  bool hasQuery = false;
+  std::string_view queryTemplate;
+  if (authorityEnd != std::string_view::npos)
+  {
+    if (remainder[authorityEnd] == '/')
+    {
+      const std::size_t queryPos = remainder.find('?', authorityEnd);
+      pathTemplate = queryPos == std::string_view::npos ? remainder.substr(authorityEnd) : remainder.substr(authorityEnd, queryPos - authorityEnd);
+      if (queryPos != std::string_view::npos)
+      {
+        hasQuery = true;
+        queryTemplate = remainder.substr(queryPos + 1);
+      }
+    }
+    else
+    {
+      hasQuery = true;
+      queryTemplate = remainder.substr(authorityEnd + 1);
+    }
+  }
+
+  const VariableLookup lookup = [&](const std::string &name) -> std::string { return variableValue(name, remote.variables, std::nullopt, variables); };
+
+  bool isIpv6 = false;
+  std::string expandedHostForUrl;
+  std::string expectedLowerHost;
+  std::optional<std::string_view> portTemplate;
+
+  if (authorityTemplate.front() == '[')
+  {
+    const std::size_t closeBracket = authorityTemplate.find(']');
+    if (closeBracket == std::string_view::npos || closeBracket <= 1)
+    {
+      fail(ServerCardErrorCode::kUnresolvedInput, "url: invalid IPv6 host literal");
+    }
+    const std::string_view ipv6Literal = authorityTemplate.substr(1, closeBracket - 1);
+    if (ipv6Literal.find_first_of("{}") != std::string_view::npos)
+    {
+      fail(ServerCardErrorCode::kUnresolvedInput, "url: template variables are not allowed inside an IPv6 literal");
+    }
+    boost::system::error_code ipv6Error;
+    (void)boost::asio::ip::make_address_v6(ipv6Literal, ipv6Error);
+    if (ipv6Error)
+    {
+      fail(ServerCardErrorCode::kUnresolvedInput, "url: invalid IPv6 host literal");
+    }
+    if (closeBracket + 1 < authorityTemplate.size())
+    {
+      if (authorityTemplate[closeBracket + 1] != ':')
+      {
+        fail(ServerCardErrorCode::kUnresolvedInput, "url: invalid authority after IPv6 literal");
+      }
+      portTemplate = authorityTemplate.substr(closeBracket + 2);
+    }
+    isIpv6 = true;
+    expandedHostForUrl = "[" + std::string(ipv6Literal) + "]";
+    expectedLowerHost = mcp::detail::toLowerAscii(ipv6Literal);
+  }
+  else
+  {
+    if (authorityTemplate.find_first_of("[]") != std::string_view::npos)
+    {
+      fail(ServerCardErrorCode::kUnresolvedInput, "url: unexpected brackets in host");
+    }
+    const std::size_t colonPos = authorityTemplate.find(':');
+    std::string_view hostTemplate = authorityTemplate;
+    if (colonPos != std::string_view::npos)
+    {
+      if (authorityTemplate.find(':', colonPos + 1) != std::string_view::npos)
+      {
+        fail(ServerCardErrorCode::kUnresolvedInput, "url: multiple colons in authority");
+      }
+      hostTemplate = authorityTemplate.substr(0, colonPos);
+      portTemplate = authorityTemplate.substr(colonPos + 1);
+    }
+    expandedHostForUrl = expandHostTemplate(hostTemplate, lookup);
+    expectedLowerHost = mcp::detail::toLowerAscii(expandedHostForUrl);
+  }
+
+  std::optional<std::pair<std::string, std::uint16_t>> expandedPort;
+  if (portTemplate.has_value())
+  {
+    expandedPort = expandPortTemplate(*portTemplate, lookup);
+  }
+
+  const std::string expandedPath = expandPathTemplate(pathTemplate, lookup);
+  const std::string expandedQuery = hasQuery ? expandQueryTemplate(queryTemplate, lookup) : std::string {};
+
+  std::string url = expectedScheme + std::string(kSchemeSeparator) + expandedHostForUrl;
+  if (expandedPort.has_value())
+  {
+    url.push_back(':');
+    url.append(expandedPort->first);
+  }
+  url.append(expandedPath);
+  if (hasQuery)
+  {
+    url.push_back('?');
+    url.append(expandedQuery);
+  }
+
+  if (url.find_first_of("#{}\\") != std::string::npos)
+  {
+    fail(ServerCardErrorCode::kUnresolvedInput, "url: expanded URL contains disallowed characters");
+  }
+
+  std::optional<ParsedAbsoluteUrl> parsed = parseHttpUrl(url);
+  if (!parsed.has_value() || parsed->scheme != expectedScheme || parsed->ipv6Literal != isIpv6 || parsed->host != expectedLowerHost
+      || parsed->hasExplicitPort != expandedPort.has_value() || (expandedPort.has_value() && parsed->port != expandedPort->second))
+  {
+    fail(ServerCardErrorCode::kUnresolvedInput, "url: expanded URL does not match template structure");
+  }
+
+  return ResolvedUrl {std::move(url), std::move(*parsed)};
 }
 
 auto suppliedHeader(const std::map<std::string, std::string> &headers, std::string_view name) -> std::optional<std::string>
@@ -501,7 +1033,7 @@ auto resolveRemote(const Remote &remote, const RemoteInputValues &values) -> Res
 {
   ResolvedRemote resolved;
   resolved.type = remote.type;
-  resolved.url = resolveRemoteUrl(remote, values.variables);
+  resolved.url = resolveRemoteUrlParsed(remote, values.variables).url;
   resolved.supportedProtocolVersions = remote.supportedProtocolVersions;
 
   if (!remote.headers.has_value())
@@ -633,7 +1165,8 @@ auto RetrievedServerCard::extensionsInfoTrust(std::size_t remoteIndex, const Rem
     return ExtensionsInfoTrust::kCrossOriginRedirect;
   }
 
-  if (originOfUrl(resolveRemoteUrl(remote, values.variables)) != origins.back())
+  const ResolvedUrl resolved = resolveRemoteUrlParsed(remote, values.variables);
+  if (originOf(resolved.parsed) != origins.back())
   {
     return ExtensionsInfoTrust::kDifferentOrigin;
   }
@@ -920,7 +1453,7 @@ struct ServerCardClient::Impl
       }
 
       Exchange exchange = get(cardUrl, headers, policy);
-      const std::optional<std::string> cacheControl = headerValue(exchange.response.headers, "Cache-Control");
+      const std::optional<std::string> cacheControl = combinedHeaderValue(exchange.response.headers, "Cache-Control");
 
       if (exchange.response.statusCode == kStatusNotModified && cached.has_value())
       {
@@ -934,18 +1467,35 @@ struct ServerCardClient::Impl
           continue;
         }
 
+        const bool storedAllowsStore = cached->policy.store;
         if (cacheControl.has_value())
         {
+          // RFC 9111 sections 3.2 & 4.3.4: headers on a 304 replace the stored ones.
           cached->policy = parseCacheControl(cacheControl);
         }
+        if (!storedAllowsStore || !cached->policy.store)
+        {
+          const std::scoped_lock lock(mutex);
+          cache.erase(cardUrl);
+          return cached->card;
+        }
+
         if (std::optional<std::string> etag = headerValue(exchange.response.headers, "ETag"); etag.has_value())
         {
           cached->card = ServerCardClient::withProvenance(cached->card.card(), cached->card.urlChain(), /*inlineCatalogEntry=*/false, std::move(etag));
         }
-        cached->freshUntil = freshUntil(cached->policy, now());
+        const Clock::time_point responseTime = now();
+        cached->freshUntil = freshUntil(cached->policy, responseTime);
         {
           const std::scoped_lock lock(mutex);
-          storeLocked(cardUrl, *cached);
+          if (cached->card.etag().has_value() || cached->freshUntil > responseTime)
+          {
+            storeLocked(cardUrl, *cached);
+          }
+          else
+          {
+            cache.erase(cardUrl);
+          }
         }
         return cached->card;
       }
@@ -958,13 +1508,14 @@ struct ServerCardClient::Impl
       RetrievedServerCard retrieved = ServerCardClient::withProvenance(
         ServerCard::parse(exchange.response.body), std::move(exchange.urlChain), /*inlineCatalogEntry=*/false, headerValue(exchange.response.headers, "ETag"));
 
-      const CachePolicy policy = parseCacheControl(cacheControl);
-      const Clock::time_point fresh = freshUntil(policy, now());
+      const CachePolicy responsePolicy = parseCacheControl(cacheControl);
+      const Clock::time_point responseTime = now();
+      const Clock::time_point fresh = freshUntil(responsePolicy, responseTime);
       {
         const std::scoped_lock lock(mutex);
-        if (policy.store && (retrieved.etag().has_value() || fresh > requestTime))
+        if (responsePolicy.store && (retrieved.etag().has_value() || fresh > responseTime))
         {
-          storeLocked(cardUrl, CacheEntry {retrieved, policy, fresh, 0});
+          storeLocked(cardUrl, CacheEntry {retrieved, responsePolicy, fresh, 0});
         }
         else
         {
@@ -984,10 +1535,25 @@ struct ServerCardClient::Impl
       fail(ServerCardErrorCode::kHttpFailure, "GET " + catalogUrl + " answered HTTP " + std::to_string(exchange.response.statusCode));
     }
 
+    if (exchange.response.body.size() > options.maxDocumentBytes)
+    {
+      fail(ServerCardErrorCode::kHttpFailure, "response exceeds " + std::to_string(options.maxDocumentBytes) + " bytes");
+    }
+
     Json catalog;
     try
     {
-      catalog = Json::parse(exchange.response.body);
+      jsoncons::json_options parseOptions;
+      parseOptions.max_nesting_depth(kMaxServerCardJsonNestingDepth);
+      catalog = Json::parse(exchange.response.body, parseOptions);
+    }
+    catch (const jsoncons::ser_error &error)
+    {
+      if (error.code() == jsoncons::json_errc::max_nesting_depth_exceeded)
+      {
+        fail(ServerCardErrorCode::kInvalidDocument, "the AI Catalog exceeds the maximum JSON nesting depth");
+      }
+      fail(ServerCardErrorCode::kInvalidDocument, "the AI Catalog is not valid JSON");
     }
     catch (const std::exception &)
     {
@@ -1118,9 +1684,9 @@ auto ServerCardClient::fetchCatalogEntry(const UnresolvedCatalogEntry &entry) ->
 
 auto ServerCardClient::discoverDomain(std::string_view domain) -> CatalogDiscoveryResult
 {
-  if (domain.empty() || domain.find_first_of("/?#@\\") != std::string_view::npos || containsControl(domain) || domain.find(' ') != std::string_view::npos)
+  if (!isValidDomainName(domain))
   {
-    fail(ServerCardErrorCode::kInvalidArgument, "not a domain name: " + std::string(domain));
+    fail(ServerCardErrorCode::kInvalidArgument, "not a valid domain name");
   }
   return discoverCatalog("https://" + std::string(domain) + std::string(kAiCatalogPath));
 }

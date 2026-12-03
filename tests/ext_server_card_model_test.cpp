@@ -475,3 +475,113 @@ TEST_CASE("CRD-01: header names that are not RFC 9110 tokens are rejected at con
     CHECK(hasProblemStartingWith(built->problems(), "remotes[0].headers[0].name: must be an HTTP field name"));
   }
 }
+
+TEST_CASE("CRD-01: ServerCard::parse accepts cards within the document byte and JSON nesting depth limits", "[ext][ext_server_card][CRD-P-582]")
+{
+  // Root object (1) + _meta (2) + 62 nested arrays = exact max nesting depth (64).
+  const auto exactNestedArrays = static_cast<std::size_t>(card::kMaxServerCardJsonNestingDepth - 2);
+  std::string nested(exactNestedArrays, '[');
+  nested += '1';
+  nested.append(exactNestedArrays, ']');
+  const std::string cardJson = std::string(R"({"$schema":")") + std::string(card::kServerCardSchemaUrl)
+    + R"(","name":"com.example/weather","version":"1.0.0","description":"Forecasts for any city.","_meta":{"com.example/deep":)" + nested + R"(}})";
+  const card::ServerCard parsed = card::ServerCard::parse(cardJson);
+  REQUIRE(parsed.meta().has_value());
+  CHECK(parsed.meta()->contains("com.example/deep"));
+
+  const std::vector<std::pair<std::string, Json>> allowedUris = {
+    {"https websiteUrl", withMember(minimalCard(), "websiteUrl", Json("https://example.com/docs"))},
+    {"http websiteUrl", withMember(minimalCard(), "websiteUrl", Json("http://example.com/docs"))},
+    {"https repository.url", withMember(minimalCard(), "repository", Json::parse(R"({"url":"https://github.com/example/weather","source":"github"})"))},
+    {"http repository.url", withMember(minimalCard(), "repository", Json::parse(R"({"url":"http://git.example.com/weather","source":"git"})"))},
+    {"https icon", withMember(minimalCard(), "icons", Json::parse(R"([{"src":"https://example.com/icon.png"}])"))},
+    {"http icon", withMember(minimalCard(), "icons", Json::parse(R"([{"src":"http://example.com/icon.png"}])"))},
+    {"base64 png data icon", withMember(minimalCard(), "icons", Json::parse(R"([{"src":"data:image/png;base64,iVBORw0KGgo="}])"))},
+    {"base64 svg data icon", withMember(minimalCard(), "icons", Json::parse(R"([{"src":"data:image/svg+xml;base64,PHN2Zz48L3N2Zz4="}])"))},
+  };
+  for (const auto &entry : allowedUris)
+  {
+    INFO(entry.first);
+    CHECK(card::ServerCard::validate(entry.second).empty());
+    const card::ServerCard valid = card::ServerCard::fromJson(entry.second);
+    CHECK(valid.name() == "com.example/weather");
+  }
+}
+
+TEST_CASE("CRD-01: ServerCard::parse refuses documents exceeding the standalone byte limit or JSON nesting depth limit", "[ext][ext_server_card][CRD-N-582]")
+{
+  const std::string base = card::ServerCardBuilder("com.example/weather", "1.0.0", "Forecasts.").build().serialize();
+  REQUIRE(base.size() < card::kMaxServerCardDocumentBytes);
+  const std::size_t padLength = (card::kMaxServerCardDocumentBytes - base.size()) + 1;
+  const std::string oversized = base + std::string(padLength, ' ');
+  REQUIRE(oversized.size() == card::kMaxServerCardDocumentBytes + 1);
+
+  const std::optional<card::ServerCardError> tooLarge = errorOf([&oversized]() -> void { (void)card::ServerCard::parse(oversized); });
+  REQUIRE(tooLarge.has_value());
+  CHECK(tooLarge->code() == card::ServerCardErrorCode::kInvalidDocument);
+
+  const auto excessiveDepth = static_cast<std::size_t>(card::kMaxServerCardJsonNestingDepth + 1);
+  std::string deepArray(excessiveDepth, '[');
+  deepArray += '0';
+  deepArray.append(excessiveDepth, ']');
+  const std::string deepCard = std::string(R"({"$schema":")") + std::string(card::kServerCardSchemaUrl)
+    + R"(","name":"com.example/weather","version":"1.0.0","description":"Forecasts.","_meta":{"com.example/deep":)" + deepArray + R"(}})";
+
+  const std::optional<card::ServerCardError> tooDeepCard = errorOf([&deepCard]() -> void { (void)card::ServerCard::parse(deepCard); });
+  REQUIRE(tooDeepCard.has_value());
+  CHECK(tooDeepCard->code() == card::ServerCardErrorCode::kInvalidDocument);
+
+  const std::optional<card::ServerCardError> tooDeepRaw = errorOf([&deepArray]() -> void { (void)card::ServerCard::parse(deepArray); });
+  REQUIRE(tooDeepRaw.has_value());
+  CHECK(tooDeepRaw->code() == card::ServerCardErrorCode::kInvalidDocument);
+}
+
+TEST_CASE("CRD-01: websiteUrl, repository.url and icons[].src refuse disallowed URI schemes", "[ext][ext_server_card][CRD-N-583]")
+{
+  struct Disallowed
+  {
+    std::string label;
+    Json document;
+    std::string prefix;
+  };
+
+  const std::vector<Disallowed> cases = {
+    {"javascript websiteUrl", withMember(minimalCard(), "websiteUrl", Json("javascript:alert(1)")), "websiteUrl: must be an absolute URI"},
+    {"file websiteUrl", withMember(minimalCard(), "websiteUrl", Json("file:///etc/passwd")), "websiteUrl: must be an absolute URI"},
+    {"data websiteUrl", withMember(minimalCard(), "websiteUrl", Json("data:text/html,<h1>x</h1>")), "websiteUrl: must be an absolute URI"},
+    {"ftp websiteUrl", withMember(minimalCard(), "websiteUrl", Json("ftp://example.com/")), "websiteUrl: must be an absolute URI"},
+    {"vbscript websiteUrl", withMember(minimalCard(), "websiteUrl", Json("vbscript:msgbox(1)")), "websiteUrl: must be an absolute URI"},
+    {"javascript repository.url",
+     withMember(minimalCard(), "repository", Json::parse(R"json({"url":"javascript:alert(1)","source":"github"})json")),
+     "repository.url: must be an absolute URI"},
+    {"file repository.url", withMember(minimalCard(), "repository", Json::parse(R"({"url":"file:///srv/repo","source":"git"})")), "repository.url: must be an absolute URI"},
+    {"data repository.url",
+     withMember(minimalCard(), "repository", Json::parse(R"({"url":"data:text/plain;base64,QQ==","source":"git"})")),
+     "repository.url: must be an absolute URI"},
+    {"ftp repository.url",
+     withMember(minimalCard(), "repository", Json::parse(R"({"url":"ftp://example.com/repo.git","source":"git"})")),
+     "repository.url: must be an absolute URI"},
+    {"ssh repository.url",
+     withMember(minimalCard(), "repository", Json::parse(R"({"url":"ssh://git@example.com/repo.git","source":"git"})")),
+     "repository.url: must be an absolute URI"},
+    {"javascript icon", withMember(minimalCard(), "icons", Json::parse(R"json([{"src":"javascript:alert(1)"}])json")), "icons[0].src: must be an absolute URI"},
+    {"file icon", withMember(minimalCard(), "icons", Json::parse(R"([{"src":"file:///etc/passwd"}])")), "icons[0].src: must be an absolute URI"},
+    {"ftp icon", withMember(minimalCard(), "icons", Json::parse(R"([{"src":"ftp://example.com/icon.png"}])")), "icons[0].src: must be an absolute URI"},
+    {"data html icon", withMember(minimalCard(), "icons", Json::parse(R"([{"src":"data:text/html;base64,PHNjcmlwdD4="}])")), "icons[0].src: must be an absolute URI"},
+    {"data js icon", withMember(minimalCard(), "icons", Json::parse(R"([{"src":"data:application/javascript;base64,YWxlcnQoMSk="}])")), "icons[0].src: must be an absolute URI"},
+    {"non-base64 data image icon", withMember(minimalCard(), "icons", Json::parse(R"([{"src":"data:image/png,raw-not-base64"}])")), "icons[0].src: must be an absolute URI"},
+    {"empty base64 data image icon", withMember(minimalCard(), "icons", Json::parse(R"([{"src":"data:image/png;base64,"}])")), "icons[0].src: must be an absolute URI"},
+    {"malformed base64 data image icon",
+     withMember(minimalCard(), "icons", Json::parse(R"([{"src":"data:image/png;base64,not!valid"}])")),
+     "icons[0].src: must be an absolute URI"},
+  };
+
+  for (const Disallowed &entry : cases)
+  {
+    INFO(entry.label);
+    CHECK(hasProblemStartingWith(card::ServerCard::validate(entry.document), entry.prefix));
+    const std::optional<card::ServerCardError> error = errorOf([&entry]() -> void { (void)card::ServerCard::fromJson(entry.document); });
+    REQUIRE(error.has_value());
+    CHECK(error->code() == card::ServerCardErrorCode::kInvalidDocument);
+  }
+}
