@@ -11,6 +11,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -459,6 +460,16 @@ public:
   [[nodiscard]] auto validateResultType(std::string_view method, const jsonrpc::JsonValue &result) const -> std::string;
 
 private:
+  struct SendAuthContextCapture;
+  struct ActiveSubscription;
+  struct SubscriptionWorker;
+
+  enum class ToolSchemaUpdateMode : std::uint8_t
+  {
+    kReplace,
+    kMerge,
+  };
+
   auto nextRequestId() -> jsonrpc::RequestId;
   auto applyInitializeDefaults(jsonrpc::Request &request) const -> void;
   auto applyModernMeta(jsonrpc::Request &request, const lifecycle::session::RequestOptions &options) const -> void;
@@ -467,18 +478,31 @@ private:
   auto isPendingInitializeResponse(const jsonrpc::Response &response) const -> bool;
   auto postManagedTask(std::function<void()> task) -> bool;
   auto postCallbackTask(std::function<void()> task) -> bool;
-  // Sends one subscriptions/listen request on an async worker (see
-  // dispatchSubscriptionListen) and reports how its stream ended: the final
-  // response, or the exception that ended it. @p onStreamEnd runs exactly
-  // once, on that worker, or on the calling or stopping thread when the
-  // client dropped the request because it is stopping. Returns the request id.
+  auto isSubscriptionWorkerThreadLocked() const noexcept -> bool;
+  auto drainActiveSubscriptionsLocked() -> std::vector<std::shared_ptr<ActiveSubscription>>;
+  auto cancelSubscriptionsForStop(const std::shared_ptr<transport::Transport> &transport, const std::vector<std::shared_ptr<ActiveSubscription>> &activeSubscriptions) -> void;
+  auto reapFinishedSubscriptionWorkers() -> void;
+  auto finishSubscription(const std::string &idKey, std::optional<jsonrpc::Response> response, const std::exception_ptr &failure) -> void;
+  auto abortRouterRequest(const jsonrpc::RequestId &requestId, std::string_view reason) -> void;
+  auto abortAllInFlightRequests(std::string_view reason) -> void;
+  auto handleTransportDisconnected(std::string_view reason) -> void;
+  auto registerRequestSendState(const std::string &requestKey, const std::optional<jsonrpc::JsonValue> &inputSchema, const std::shared_ptr<SendAuthContextCapture> &authCapture)
+    -> void;
+  // Sends one subscriptions/listen request on a managed subscription worker
+  // (see dispatchSubscriptionListen) and reports how its stream ended: the
+  // final response, or the exception that ended it. @p onStreamEnd runs
+  // exactly once. Returns the request id.
   using SubscriptionStreamEnd = std::function<void(const jsonrpc::RequestId &, std::optional<jsonrpc::Response>, const std::exception_ptr &)>;
-  auto startSubscriptionListen(jsonrpc::JsonValue params, lifecycle::session::RequestOptions options, jsonrpc::NotificationHandler handler, SubscriptionStreamEnd onStreamEnd)
-    -> jsonrpc::RequestId;
+  auto startSubscriptionListen(jsonrpc::JsonValue params,
+                               const lifecycle::session::RequestOptions &options,
+                               jsonrpc::NotificationHandler handler,
+                               SubscriptionStreamEnd onStreamEnd) -> jsonrpc::RequestId;
   auto effectiveAuthContext(const lifecycle::session::RequestOptions &options) const -> std::string;
+  auto resolveStoreAuthContext(const lifecycle::session::RequestOptions &options, const std::shared_ptr<SendAuthContextCapture> &capture) const -> std::string;
   auto updateTransportAuthContext(const std::optional<std::string> &bearerToken) -> void;
-  // Stateless-mode helpers: lazy server/discover probe with legacy fallback,
-  // and transparent single retry on UnsupportedProtocolVersionError (-32022).
+  // Stateless-mode helpers: coalesced server/discover probe with legacy
+  // fallback, and transparent single retry on UnsupportedProtocolVersionError
+  // (-32022).
   auto resolveProtocolModeBeforeSend() -> void;
   // discover() without unwrapping: an authorization failure is thrown wrapped
   // (client.cpp), so the probe can tell it apart from a legacy answer.
@@ -487,14 +511,18 @@ private:
   // recorded while sending request @p id, if any; removes the record. Every
   // router_.sendRequest() call is followed by this call.
   auto takeAuthorizationFailure(const jsonrpc::RequestId &id) -> std::exception_ptr;
-  auto dispatchModernRequest(jsonrpc::Request request, lifecycle::session::RequestOptions options) -> std::future<jsonrpc::Response>;
+  auto sendRequestWithAuthCapture(std::string method, jsonrpc::JsonValue params, lifecycle::session::RequestOptions options, std::shared_ptr<SendAuthContextCapture> authCapture)
+    -> std::future<jsonrpc::Response>;
+  auto dispatchModernRequest(jsonrpc::Request request, lifecycle::session::RequestOptions options, std::shared_ptr<SendAuthContextCapture> authCapture = nullptr)
+    -> std::future<jsonrpc::Response>;
   static auto extractRetryVersion(const jsonrpc::Response &response) -> std::optional<std::string>;
   // Pushes the selected stateless version into the shared HTTP header state
   // so MCP-Protocol-Version (and modern routing headers) match _meta.
   auto syncHttpProtocolVersionHeader() -> void;
-  // Records the tool input schemas of the last tools/list page (used by the
-  // HTTP header annotation provider for Mcp-Param-* emission).
-  auto recordToolSchemas(const ListToolsResult &result) -> void;
+  // Records tool input schemas of a tools/list page (used by the HTTP header
+  // annotation provider for Mcp-Param-* emission). Fresh first pages replace;
+  // continuation cursor pages merge.
+  auto recordToolSchemas(const ListToolsResult &result, ToolSchemaUpdateMode mode) -> void;
   // Builds Mcp-Param-{name} headers for a tools/call message from the
   // recorded input schemas (2026-07-28, SEP-2243).
   auto buildMcpParamHeaders(const jsonrpc::Message &message) const -> transport::http::HeaderList;
@@ -509,7 +537,11 @@ private:
   // `didRetry` (optional) reports whether the returned response was produced
   // by a retry attempt (i.e. carried inputResponses/requestState); such
   // results must not be cached.
-  auto runModernRound(std::string_view method, jsonrpc::JsonValue params, lifecycle::session::RequestOptions options, bool *didRetry = nullptr) -> jsonrpc::Response;
+  auto runModernRound(std::string_view method,
+                      jsonrpc::JsonValue params,
+                      lifecycle::session::RequestOptions options,
+                      bool *didRetry = nullptr,
+                      const std::shared_ptr<SendAuthContextCapture> &authCapture = nullptr) -> jsonrpc::Response;
   // Shared tools/call result parsing (callTool, callToolOrTask).
   auto parseToolCallResponse(const jsonrpc::Response &response, bool modern) const -> ToolCallOutcome;
   auto isStatelessActive() const -> bool;
@@ -523,6 +555,8 @@ private:
   ClientProtocolMode activeMode_ = ClientProtocolMode::kLegacy;
   bool protocolModeExplicit_ = false;
   bool probeAttempted_ = false;
+  std::shared_future<void> inFlightProbe_;
+  std::optional<std::thread::id> inFlightProbeThread_;
   std::string activeProtocolVersion_ {std::string(kStatelessProtocolVersion)};
   /// Capabilities advertised by the last successful stateless discover.
   std::optional<lifecycle::session::ServerCapabilities> discoveredServerCapabilities_;
@@ -537,6 +571,7 @@ private:
   std::atomic<bool> asyncWorkEnabled_ {true};
   std::unique_ptr<boost::asio::thread_pool> callbackDispatchPool_;
   std::atomic<bool> callbackDispatchEnabled_ {true};
+  std::atomic<bool> subscriptionsEnabled_ {true};
   std::optional<jsonrpc::RequestId> pendingInitializeRequestId_;
   std::int64_t nextRequestId_ = 1;
   sdk::ErrorReporter errorReporter_;
@@ -556,11 +591,23 @@ private:
   /// Active subscriptions/listen notification demux, keyed by the listen
   /// request id (io.modelcontextprotocol/subscriptionId).
   std::unordered_map<std::string, jsonrpc::NotificationHandler> subscriptionHandlers_;
+  /// Open subscriptions/listen streams, keyed like subscriptionHandlers_.
+  std::unordered_map<std::string, std::shared_ptr<ActiveSubscription>> activeSubscriptions_;
+  /// Managed (joined) subscription send threads; never detached and reaped on
+  /// completion or stop().
+  std::vector<std::shared_ptr<SubscriptionWorker>> subscriptionWorkers_;
+  /// Outbound requests currently registered in router_, keyed by
+  /// requestSchemaKey(id), so stop() and disconnect abort them promptly.
+  std::unordered_map<std::string, jsonrpc::RequestId> inFlightRequestIds_;
   /// Last-known tool input schemas by tool name, for Mcp-Param-* emission.
   std::unordered_map<std::string, jsonrpc::JsonValue> toolInputSchemas_;
   /// Per-request schemas consumed synchronously by the HTTP annotation
   /// provider, keyed by JSON-RPC request id.
   std::unordered_map<std::string, jsonrpc::JsonValue> requestInputSchemas_;
+  /// Per-request authorization-context captures for cacheable methods, keyed
+  /// like requestInputSchemas_ and consumed synchronously by
+  /// dispatchOutboundMessage.
+  std::unordered_map<std::string, std::shared_ptr<SendAuthContextCapture>> requestAuthCaptures_;
   /// Authorization failures of request sends, keyed like requestInputSchemas_;
   /// recorded by dispatchOutboundMessage and taken right after the send.
   std::unordered_map<std::string, std::exception_ptr> authorizationFailures_;

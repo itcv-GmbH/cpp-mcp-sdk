@@ -15,6 +15,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -1253,4 +1254,127 @@ TEST_CASE("TSK-12: waitForTask fulfils valid declared URL elicitation, sampling,
   CHECK(transport->lastInputResponses()->at("sample").at("model").as<std::string>() == "test-model");
   CHECK(transport->lastInputResponses()->at("roots").at("roots").at(0).at("uri").as<std::string>() == "file:///workspace");
   client->stop();
+}
+namespace
+{
+
+auto waitUntil(const std::function<bool()> &condition) -> bool
+{
+  const auto deadline = std::chrono::steady_clock::now() + tsk_test::kBoundedWait;
+  while (!condition())
+  {
+    if (std::chrono::steady_clock::now() >= deadline)
+    {
+      return false;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  return true;
+}
+
+}  // namespace
+
+TEST_CASE("TSK-18: stop() and ~Client() return promptly with an open listenTasks stream over Streamable HTTP", "[ext][ext_tasks][TSK-P-370]")
+{
+  const auto gate = std::make_shared<tsk_test::Gate>();
+  const HttpFixture fixture([gate](mcp::server::Server &server) -> void { tsk_test::registerTool(server, "slow_compute", gatedTool(gate)); }, true);
+
+  const std::string taskId = fixture.client->callToolOrTask("slow_compute").task.value().taskId();
+  const auto inbox = std::make_shared<TaskInbox>();
+  const auto subscription = fixture.client->listenTasks({taskId}, [inbox](const mcp::util::Task &task) -> void { inbox->push(task); });
+  REQUIRE(subscription->isActive());
+
+  // Stop the client without cancelling the subscription first.
+  fixture.client->stop();
+  REQUIRE_FALSE(subscription->isActive());
+  REQUIRE(waitUntil([&fixture]() -> bool { return fixture.runner->streamCount() == 0; }));
+
+  // Destroy a second client directly (~Client()) with an open listenTasks stream.
+  auto other = connectAnotherClient(fixture);
+  const std::string otherTaskId = other->callToolOrTask("slow_compute").task.value().taskId();
+  const auto otherInbox = std::make_shared<TaskInbox>();
+  const auto otherSub = other->listenTasks({otherTaskId}, [otherInbox](const mcp::util::Task &task) -> void { otherInbox->push(task); });
+  REQUIRE(otherSub->isActive());
+
+  other.reset();
+  REQUIRE_FALSE(otherSub->isActive());
+  REQUIRE(waitUntil([&fixture]() -> bool { return fixture.runner->streamCount() == 0; }));
+  gate->open();
+}
+
+TEST_CASE("TSK-18: 8 concurrent open listenTasks streams do not starve fetchTask or listTools", "[ext][ext_tasks][TSK-P-371]")
+{
+  constexpr std::size_t kStreamCount = 8U;
+
+  const auto gate = std::make_shared<tsk_test::Gate>();
+  const HttpFixture fixture([gate](mcp::server::Server &server) -> void { tsk_test::registerTool(server, "slow_compute", gatedTool(gate)); }, true);
+
+  const std::string taskId = fixture.client->callToolOrTask("slow_compute").task.value().taskId();
+
+  std::vector<std::shared_ptr<TaskInbox>> inboxes;
+  std::vector<std::shared_ptr<mcp::client::ClientSubscription>> subscriptions;
+  inboxes.reserve(kStreamCount);
+  subscriptions.reserve(kStreamCount);
+  for (std::size_t index = 0; index < kStreamCount; ++index)
+  {
+    auto inbox = std::make_shared<TaskInbox>();
+    auto sub = fixture.client->listenTasks({taskId}, [inbox](const mcp::util::Task &task) -> void { inbox->push(task); });
+    REQUIRE(sub->isActive());
+    REQUIRE(sub->acknowledgedFilter().value().taskIds == std::vector<std::string> {taskId});
+    inboxes.push_back(std::move(inbox));
+    subscriptions.push_back(std::move(sub));
+  }
+
+  // With 8 concurrent open listenTasks streams (> 4 async workers), fetchTask
+  // and listTools must still complete without starving.
+  const mcp::util::Task polled = fixture.client->fetchTask(taskId);
+  REQUIRE(polled.taskId == taskId);
+  REQUIRE(polled.status == TaskStatus::kWorking);
+
+  const auto tools = fixture.client->listTools();
+  REQUIRE(tools.tools.size() == 1U);
+  REQUIRE(tools.tools.front().name == "slow_compute");
+
+  gate->open();
+  for (const auto &inbox : inboxes)
+  {
+    const std::optional<mcp::util::Task> completed = inbox->waitForStatus(TaskStatus::kCompleted);
+    REQUIRE(completed.has_value());
+    REQUIRE(completed->taskId == taskId);
+  }
+
+  fixture.client->stop();
+  for (const auto &sub : subscriptions)
+  {
+    REQUIRE_FALSE(sub->isActive());
+  }
+  REQUIRE(waitUntil([&fixture]() -> bool { return fixture.runner->streamCount() == 0; }));
+}
+
+TEST_CASE("TSK-18: listenTasks() on a stopped client fails at once without opening a stream", "[ext][ext_tasks][TSK-N-371]")
+{
+  const auto gate = std::make_shared<tsk_test::Gate>();
+  const HttpFixture fixture([gate](mcp::server::Server &server) -> void { tsk_test::registerTool(server, "slow_compute", gatedTool(gate)); }, true);
+
+  const std::string taskId = fixture.client->callToolOrTask("slow_compute").task.value().taskId();
+  fixture.client->stop();
+
+  const auto delivered = std::make_shared<std::atomic<int>>(0);
+  mcp::lifecycle::session::RequestOptions listenOptions;
+  listenOptions.timeout = std::chrono::milliseconds(5000);
+  std::string failure;
+  try
+  {
+    static_cast<void>(fixture.client->listenTasks({taskId}, [delivered](const mcp::util::Task &) -> void { ++*delivered; }, listenOptions));
+    FAIL("listenTasks() on a stopped client must throw");
+  }
+  catch (const std::exception &error)
+  {
+    failure = error.what();
+  }
+
+  REQUIRE(failure.find("client is stopping") != std::string::npos);
+  REQUIRE(delivered->load() == 0);
+  REQUIRE(fixture.runner->streamCount() == 0);
+  gate->open();
 }

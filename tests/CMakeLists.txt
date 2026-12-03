@@ -343,6 +343,10 @@ endfunction()
 
 # F1 extension framework (plan section 6.2).
 mcp_add_ext_test(mcp_sdk_test_ext_framework_defects ext_framework_defects_test.cpp ext_framework)
+target_compile_definitions(mcp_sdk_test_ext_framework_defects
+    PRIVATE
+        MCP_TEST_MATRIX_STDIO_SERVER_PATH="$<TARGET_FILE:mcp_sdk_test_matrix_stdio_server>"
+)
 mcp_add_ext_test(mcp_sdk_test_ext_framework_server ext_framework_server_test.cpp ext_framework)
 mcp_add_ext_test(mcp_sdk_test_ext_framework_client ext_framework_client_test.cpp ext_framework)
 mcp_add_ext_test(mcp_sdk_test_ext_framework_http ext_framework_http_test.cpp ext_framework)

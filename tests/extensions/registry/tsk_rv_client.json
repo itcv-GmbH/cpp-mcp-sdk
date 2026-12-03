@@ -1,0 +1,35 @@
+{
+  "package": "TSK",
+  "scenarios": [
+    {
+      "id": "TSK-P-370",
+      "polarity": "positive",
+      "rows": [
+        "TSK-18"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_client",
+      "case": "TSK-18: stop() and ~Client() return promptly with an open listenTasks stream over Streamable HTTP"
+    },
+    {
+      "id": "TSK-P-371",
+      "polarity": "positive",
+      "rows": [
+        "TSK-18"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_client",
+      "case": "TSK-18: 8 concurrent open listenTasks streams do not starve fetchTask or listTools"
+    },
+    {
+      "id": "TSK-N-371",
+      "polarity": "negative",
+      "rows": [
+        "TSK-18"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_client",
+      "case": "TSK-18: listenTasks() on a stopped client fails at once without opening a stream"
+    }
+  ]
+}

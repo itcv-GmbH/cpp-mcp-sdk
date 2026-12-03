@@ -12,6 +12,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <future>
@@ -1207,5 +1208,432 @@ TEST_CASE("D4: result validation still rejects a malformed core field next to ex
     auto client = makeClient(modern, /*malformedToolContent=*/true);
     REQUIRE_THROWS_AS(client->callTool("widget"), std::runtime_error);
     client->stop();
+  }
+}
+// ---------------------------------------------------------------------------
+// Blocking 2 regressions: stop() / ~Client() with open subscriptions on every
+// transport and concurrency without asyncWorkPool_ starvation
+// ---------------------------------------------------------------------------
+
+#ifndef MCP_TEST_MATRIX_STDIO_SERVER_PATH
+#  error "MCP_TEST_MATRIX_STDIO_SERVER_PATH must be defined by CMake."
+#endif
+
+namespace
+{
+
+/// In-process transport for subscription lifecycle tests. Acknowledges every
+/// `subscriptions/listen` request and keeps the listen response open
+/// indefinitely (optionally ignoring `notifications/cancelled`), while answering
+/// `server/discover`, `tools/list`, and `tools/call` immediately.
+class InProcessListenTransport final : public mcp::transport::Transport
+{
+public:
+  explicit InProcessListenTransport(std::weak_ptr<mcp::client::Client> client)
+    : client_(std::move(client))
+  {
+  }
+
+  auto attach(std::weak_ptr<mcp::Session> session) -> void override { static_cast<void>(session); }
+
+  auto start() -> void override { running_.store(true); }
+
+  auto stop() noexcept -> void override { running_.store(false); }
+
+  auto isRunning() const noexcept -> bool override { return running_.load(); }
+
+  auto send(mcp::jsonrpc::Message message) -> void override
+  {
+    if (!running_.load())
+    {
+      throw std::runtime_error("InProcessListenTransport is stopped");
+    }
+
+    {
+      const std::scoped_lock lock(mutex_);
+      if (std::holds_alternative<mcp::jsonrpc::Request>(message))
+      {
+        const auto &req = std::get<mcp::jsonrpc::Request>(message);
+        sentRequestMethods_.push_back(req.method);
+      }
+      else if (std::holds_alternative<mcp::jsonrpc::Notification>(message))
+      {
+        const auto &notif = std::get<mcp::jsonrpc::Notification>(message);
+        sentNotifications_.push_back(notif);
+      }
+    }
+
+    const std::shared_ptr<mcp::client::Client> client = client_.lock();
+    if (!client || !std::holds_alternative<mcp::jsonrpc::Request>(message))
+    {
+      return;
+    }
+
+    const auto &request = std::get<mcp::jsonrpc::Request>(message);
+    if (request.method == "server/discover")
+    {
+      JsonValue result = JsonValue::object();
+      result["resultType"] = std::string(mcp::sdk::kResultTypeComplete);
+      result["supportedVersions"] = JsonValue::array({std::string(kModernVersion)});
+      JsonValue capabilities = JsonValue::object();
+      capabilities["tools"] = JsonValue::object();
+      capabilities["tools"]["listChanged"] = true;
+      result["capabilities"] = std::move(capabilities);
+      static_cast<void>(client->handleResponse(mcp::jsonrpc::RequestContext {}, makeSuccess(request.id, std::move(result))));
+      return;
+    }
+
+    if (request.method == "subscriptions/listen")
+    {
+      mcp::jsonrpc::Notification ack;
+      ack.method = std::string(mcp::server::kSubscriptionsAcknowledgedNotificationMethod);
+      JsonValue ackParams = JsonValue::object();
+      JsonValue meta = JsonValue::object();
+      if (std::holds_alternative<std::int64_t>(request.id))
+      {
+        meta[std::string(mcp::sdk::kMetaSubscriptionIdKey)] = std::get<std::int64_t>(request.id);
+      }
+      else
+      {
+        meta[std::string(mcp::sdk::kMetaSubscriptionIdKey)] = std::get<std::string>(request.id);
+      }
+      ackParams["_meta"] = std::move(meta);
+      ackParams["notifications"] = JsonValue::object();
+      ackParams["notifications"]["toolsListChanged"] = true;
+      ack.params = std::move(ackParams);
+      client->handleMessage(mcp::jsonrpc::RequestContext {}, mcp::jsonrpc::Message {std::move(ack)});
+      // Intentionally do NOT send a final response for subscriptions/listen:
+      // the stream stays open even if notifications/cancelled arrives.
+      return;
+    }
+
+    if (request.method == "tools/list")
+    {
+      JsonValue result = JsonValue::object();
+      result["resultType"] = std::string(mcp::sdk::kResultTypeComplete);
+      result["tools"] = JsonValue::array();
+      result["ttlMs"] = std::int64_t {0};
+      result["cacheScope"] = "private";
+      static_cast<void>(client->handleResponse(mcp::jsonrpc::RequestContext {}, makeSuccess(request.id, std::move(result))));
+      return;
+    }
+  }
+
+  [[nodiscard]] auto countSentRequests(std::string_view method) const -> std::size_t
+  {
+    const std::scoped_lock lock(mutex_);
+    std::size_t count = 0;
+    for (const std::string &sent : sentRequestMethods_)
+    {
+      if (sent == method)
+      {
+        ++count;
+      }
+    }
+    return count;
+  }
+
+  [[nodiscard]] auto sawCancelledFor(const mcp::jsonrpc::RequestId &requestId) const -> bool
+  {
+    const std::scoped_lock lock(mutex_);
+    for (const mcp::jsonrpc::Notification &notif : sentNotifications_)
+    {
+      if (notif.method != mcp::util::cancellation::kCancelledNotificationMethod || !notif.params.has_value() || !notif.params->is_object() || !notif.params->contains("requestId"))
+      {
+        continue;
+      }
+
+      const JsonValue &idVal = (*notif.params)["requestId"];
+      if (std::holds_alternative<std::int64_t>(requestId) && idVal.is_int64() && idVal.as<std::int64_t>() == std::get<std::int64_t>(requestId))
+      {
+        return true;
+      }
+      if (std::holds_alternative<std::string>(requestId) && idVal.is_string() && idVal.as<std::string>() == std::get<std::string>(requestId))
+      {
+        return true;
+      }
+    }
+    return false;
+  }
+
+private:
+  std::weak_ptr<mcp::client::Client> client_;
+  std::atomic<bool> running_ {false};
+  mutable std::mutex mutex_;
+  std::vector<std::string> sentRequestMethods_;
+  std::vector<mcp::jsonrpc::Notification> sentNotifications_;
+};
+
+auto listChangedAndEchoFactory(const std::shared_ptr<CapturedServer> &captured) -> mcp::server::ServerFactory
+{
+  return [captured]() -> std::shared_ptr<mcp::server::Server>
+  {
+    mcp::lifecycle::session::ToolsCapability tools;
+    tools.listChanged = true;
+    mcp::server::ServerConfiguration configuration;
+    configuration.capabilities = mcp::lifecycle::session::ServerCapabilities(std::nullopt, std::nullopt, std::nullopt, std::nullopt, tools, std::nullopt, std::nullopt);
+    auto server = mcp::server::Server::create(std::move(configuration));
+    mcp::server::ToolDefinition echoTool;
+    echoTool.name = "echo";
+    echoTool.description = "Echo test tool";
+    echoTool.inputSchema = JsonValue::object();
+    echoTool.inputSchema["type"] = "object";
+    echoTool.inputSchema["properties"] = JsonValue::object();
+    server->registerTool(std::move(echoTool), [](const mcp::server::ToolCallContext &) -> mcp::server::CallToolResult { return mcp::server::CallToolResult::text("echoed-http"); });
+    const std::scoped_lock lock(captured->mutex);
+    captured->server = server;
+    return server;
+  };
+}
+
+}  // namespace
+
+TEST_CASE("Subscriptions: stop() and ~Client() return promptly with an open listen stream on an in-process transport", "[ext][ext_framework][F1-P-370]")
+{
+  mcp::server::SubscriptionFilter filter;
+  filter.toolsListChanged = true;
+
+  // Case 1: explicit Client::stop() with an open listen stream on a peer that
+  // never answers notifications/cancelled.
+  {
+    auto client = mcp::client::Client::create();
+    client->setProtocolMode(mcp::client::ClientProtocolMode::kStateless);
+    auto transport = std::make_shared<InProcessListenTransport>(client);
+    client->attachTransport(transport);
+    client->start();
+
+    const std::shared_ptr<mcp::client::ClientSubscription> subscription =
+      client->listen(filter, [](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Notification &) -> void {});
+    REQUIRE(subscription->isActive());
+
+    client->stop();
+    REQUIRE_FALSE(subscription->isActive());
+    REQUIRE(transport->sawCancelledFor(subscription->subscriptionId()));
+  }
+
+  // Case 2: ~Client() directly with an open listen stream on a silent peer.
+  {
+    auto client = mcp::client::Client::create();
+    client->setProtocolMode(mcp::client::ClientProtocolMode::kStateless);
+    auto transport = std::make_shared<InProcessListenTransport>(client);
+    client->attachTransport(transport);
+    client->start();
+
+    const std::shared_ptr<mcp::client::ClientSubscription> subscription =
+      client->listen(filter, [](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Notification &) -> void {});
+    REQUIRE(subscription->isActive());
+
+    const mcp::jsonrpc::RequestId listenId = subscription->subscriptionId();
+    client.reset();
+    REQUIRE_FALSE(subscription->isActive());
+    REQUIRE(transport->sawCancelledFor(listenId));
+  }
+}
+
+TEST_CASE("Subscriptions: listen() on a stopped in-process client fails at once without sending a listen request", "[ext][ext_framework][F1-N-370]")
+{
+  auto client = mcp::client::Client::create();
+  client->setProtocolMode(mcp::client::ClientProtocolMode::kStateless);
+  auto transport = std::make_shared<InProcessListenTransport>(client);
+  client->attachTransport(transport);
+  client->start();
+  client->stop();
+
+  mcp::server::SubscriptionFilter filter;
+  filter.toolsListChanged = true;
+  mcp::lifecycle::session::RequestOptions listenOptions;
+  listenOptions.timeout = std::chrono::milliseconds(5000);
+
+  std::string failure;
+  try
+  {
+    static_cast<void>(client->listen(filter, [](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Notification &) -> void {}, listenOptions));
+    FAIL("listen() on a stopped client must throw");
+  }
+  catch (const std::exception &error)
+  {
+    failure = error.what();
+  }
+
+  REQUIRE(failure.find("client is stopping") != std::string::npos);
+  REQUIRE(transport->countSentRequests("subscriptions/listen") == 0U);
+}
+
+TEST_CASE("Subscriptions: stop() and ~Client() return promptly with an open listen stream on subprocess stdio", "[ext][ext_framework][F1-P-371]")
+{
+  mcp::transport::StdioClientOptions stdioOptions;
+  stdioOptions.executablePath = std::string(MCP_TEST_MATRIX_STDIO_SERVER_PATH);
+  stdioOptions.arguments = {"--server-revision", std::string(kModernVersion)};
+
+  mcp::server::SubscriptionFilter filter;
+  filter.toolsListChanged = true;
+
+  // Case 1: explicit Client::stop() with an open subprocess stdio listen stream.
+  {
+    auto client = mcp::client::Client::create();
+    client->setProtocolMode(mcp::client::ClientProtocolMode::kStateless);
+    client->connectStdio(stdioOptions);
+    client->start();
+    REQUIRE(client->activeProtocolMode() == mcp::client::ClientProtocolMode::kStateless);
+
+    const std::shared_ptr<mcp::client::ClientSubscription> subscription =
+      client->listen(filter, [](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Notification &) -> void {});
+    REQUIRE(subscription->isActive());
+
+    client->stop();
+    REQUIRE_FALSE(subscription->isActive());
+  }
+
+  // Case 2: ~Client() directly with an open subprocess stdio listen stream.
+  {
+    auto client = mcp::client::Client::create();
+    client->setProtocolMode(mcp::client::ClientProtocolMode::kStateless);
+    client->connectStdio(stdioOptions);
+    client->start();
+    REQUIRE(client->activeProtocolMode() == mcp::client::ClientProtocolMode::kStateless);
+
+    const std::shared_ptr<mcp::client::ClientSubscription> subscription =
+      client->listen(filter, [](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Notification &) -> void {});
+    REQUIRE(subscription->isActive());
+
+    client.reset();
+    REQUIRE_FALSE(subscription->isActive());
+  }
+}
+
+TEST_CASE("Subscriptions: 8 concurrent open Streamable HTTP listen streams do not starve listTools or callTool", "[ext][ext_framework][F1-P-372]")
+{
+  constexpr std::size_t kStreamCount = 8U;
+
+  const auto captured = std::make_shared<CapturedServer>();
+  mcp::server::StreamableHttpServerRunner runner(listChangedAndEchoFactory(captured), makeRunnerOptions());
+  runner.start();
+
+  auto client = mcp::client::Client::create();
+  client->setProtocolMode(mcp::client::ClientProtocolMode::kStateless);
+  mcp_http::HttpClientOptions options;
+  options.endpointUrl = "http://127.0.0.1:" + std::to_string(runner.localPort()) + "/mcp";
+  client->connectHttp(options);
+  client->start();
+
+  struct DeliveryState
+  {
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::size_t totalReceived = 0;
+    std::vector<std::size_t> perStream;
+
+    explicit DeliveryState(std::size_t count)
+      : perStream(count, 0U)
+    {
+    }
+  };
+  const auto delivery = std::make_shared<DeliveryState>(kStreamCount);
+
+  mcp::server::SubscriptionFilter filter;
+  filter.toolsListChanged = true;
+  std::vector<std::shared_ptr<mcp::client::ClientSubscription>> subscriptions;
+  subscriptions.reserve(kStreamCount);
+  for (std::size_t index = 0; index < kStreamCount; ++index)
+  {
+    subscriptions.push_back(client->listen(filter,
+                                           [delivery, index](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Notification &notification) -> void
+                                           {
+                                             if (notification.method != mcp::server::kToolsListChangedNotificationMethod)
+                                             {
+                                               return;
+                                             }
+                                             {
+                                               const std::scoped_lock lock(delivery->mutex);
+                                               ++delivery->perStream[index];
+                                               ++delivery->totalReceived;
+                                             }
+                                             delivery->cv.notify_all();
+                                           }));
+    REQUIRE(subscriptions.back()->isActive());
+  }
+
+  const std::shared_ptr<mcp::server::Server> server = captured->get();
+  REQUIRE(server != nullptr);
+  REQUIRE(server->subscriptionRegistry()->activeCount() == kStreamCount);
+
+  // With 8 live streams open (> kClientAsyncWorkerCount = 4), ordinary modern
+  // requests must still complete without starving on the request worker pool.
+  const auto listed = client->listTools();
+  REQUIRE(listed.tools.size() == 1U);
+  REQUIRE(listed.tools.front().name == "echo");
+
+  const auto called = client->callTool("echo");
+  REQUIRE(called.content.size() == 1U);
+  REQUIRE(called.content[0]["text"].as<std::string>() == "echoed-http");
+
+  // All 8 open streams remain live and receive server fan-out notifications.
+  server->notifyToolsListChanged();
+  {
+    std::unique_lock<std::mutex> lock(delivery->mutex);
+    REQUIRE(delivery->cv.wait_for(lock, kGateTimeout, [&delivery]() -> bool { return delivery->totalReceived >= kStreamCount; }));
+    for (std::size_t index = 0; index < kStreamCount; ++index)
+    {
+      REQUIRE(delivery->perStream[index] == 1U);
+    }
+  }
+
+  client->stop();
+  for (const auto &subscription : subscriptions)
+  {
+    REQUIRE_FALSE(subscription->isActive());
+  }
+  REQUIRE(eventually([&server, &runner]() -> bool { return server->subscriptionRegistry()->activeCount() == 0 && runner.streamCount() == 0; }));
+  runner.stop();
+}
+
+TEST_CASE("Subscriptions: 8 concurrent open subprocess stdio listen streams do not starve listTools or callTool", "[ext][ext_framework][F1-P-373]")
+{
+  constexpr std::size_t kStreamCount = 8U;
+
+  mcp::transport::StdioClientOptions stdioOptions;
+  stdioOptions.executablePath = std::string(MCP_TEST_MATRIX_STDIO_SERVER_PATH);
+  stdioOptions.arguments = {"--server-revision", std::string(kModernVersion)};
+
+  auto client = mcp::client::Client::create();
+  client->setProtocolMode(mcp::client::ClientProtocolMode::kStateless);
+  client->connectStdio(stdioOptions);
+  client->start();
+  REQUIRE(client->activeProtocolMode() == mcp::client::ClientProtocolMode::kStateless);
+
+  mcp::server::SubscriptionFilter filter;
+  filter.toolsListChanged = true;
+  std::vector<std::shared_ptr<mcp::client::ClientSubscription>> subscriptions;
+  subscriptions.reserve(kStreamCount);
+  for (std::size_t index = 0; index < kStreamCount; ++index)
+  {
+    subscriptions.push_back(client->listen(filter, [](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Notification &) -> void {}));
+    REQUIRE(subscriptions.back()->isActive());
+  }
+
+  const auto listed = client->listTools();
+  REQUIRE(listed.tools.size() == 1U);
+  REQUIRE(listed.tools.front().name == "echo");
+
+  const auto called = client->callTool("echo");
+  REQUIRE(called.content.size() == 1U);
+  REQUIRE(called.content[0]["text"].as<std::string>() == "echoed");
+
+  // Cancelling half of the subscriptions cleans them up cleanly with no error.
+  for (std::size_t index = 0; index < kStreamCount / 2U; ++index)
+  {
+    subscriptions[index]->cancel();
+    REQUIRE_FALSE(subscriptions[index]->isActive());
+    REQUIRE_FALSE(subscriptions[index]->error().has_value());
+  }
+
+  // Ordinary requests keep working with the remaining subscriptions open.
+  const auto listedAgain = client->listTools();
+  REQUIRE(listedAgain.tools.size() == 1U);
+
+  client->stop();
+  for (const auto &subscription : subscriptions)
+  {
+    REQUIRE_FALSE(subscription->isActive());
   }
 }
