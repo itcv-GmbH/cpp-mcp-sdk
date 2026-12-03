@@ -48,6 +48,7 @@
 #include <mcp/transport/http/streamable_http_client.hpp>
 #include <mcp/transport/http/streamable_http_client_options.hpp>
 #include <mcp/transport/http/streamable_http_server.hpp>
+#include <mcp/transport/transport.hpp>
 
 namespace
 {
@@ -3098,5 +3099,372 @@ TEST_CASE("stateless client: gated calls before start or after stop fail without
 
     REQUIRE_THROWS_AS(client->sendNotification("notifications/ping", mcp::jsonrpc::JsonValue::object()), std::runtime_error);
     REQUIRE(client->activeProtocolMode() == ClientProtocolMode::kStateless);
+  }
+}
+
+TEST_CASE("stateless client: pre-start request concurrent with start probes once and fails as not started", "[client][stateless][F1-P-970]")
+{
+  static constexpr std::chrono::seconds kBoundWait {5};
+
+  struct GateState
+  {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool running = false;
+    bool gateNotRunningIsRunning = false;
+    bool flipSequenceMode = false;
+    bool threadAGated = false;
+    bool releaseThreadA = false;
+    bool startCompleted = false;
+    std::optional<std::thread::id> threadAId;
+    int threadAIsRunningCalls = 0;
+    int otherThreadIsRunningCalls = 0;
+    int discoverCalls = 0;
+    int toolsListCalls = 0;
+  };
+
+  class GatedPreStartTransport final : public mcp::transport::Transport
+  {
+  public:
+    GatedPreStartTransport(std::weak_ptr<Client> client, std::shared_ptr<GateState> state)
+      : client_(std::move(client))
+      , state_(std::move(state))
+    {
+    }
+
+    auto attach(std::weak_ptr<mcp::Session> session) -> void override { static_cast<void>(session); }
+
+    auto start() -> void override
+    {
+      {
+        const std::scoped_lock lock(state_->mutex);
+        state_->running = true;
+      }
+      state_->cv.notify_all();
+    }
+
+    auto stop() noexcept -> void override
+    {
+      try
+      {
+        {
+          const std::scoped_lock lock(state_->mutex);
+          state_->running = false;
+          state_->releaseThreadA = true;
+        }
+        state_->cv.notify_all();
+      }
+      catch (...)
+      {
+        // noexcept guarantee
+      }
+    }
+
+    auto isRunning() const noexcept -> bool override
+    {
+      try
+      {
+        std::unique_lock<std::mutex> lock(state_->mutex);
+        if (state_->gateNotRunningIsRunning && !state_->running)
+        {
+          const bool snapshot = state_->running;
+          state_->gateNotRunningIsRunning = false;
+          state_->threadAGated = true;
+          state_->cv.notify_all();
+          static_cast<void>(state_->cv.wait_for(lock, kBoundWait, [this]() -> bool { return state_->releaseThreadA; }));
+          return snapshot;
+        }
+        if (state_->flipSequenceMode && state_->threadAId.has_value())
+        {
+          if (std::this_thread::get_id() == *state_->threadAId)
+          {
+            ++state_->threadAIsRunningCalls;
+            if (state_->threadAIsRunningCalls == 1)
+            {
+              return true;
+            }
+            if (state_->threadAIsRunningCalls == 2)
+            {
+              state_->threadAGated = true;
+              state_->cv.notify_all();
+              static_cast<void>(state_->cv.wait_for(lock, kBoundWait, [this]() -> bool { return state_->releaseThreadA; }));
+              return false;
+            }
+            return false;
+          }
+          ++state_->otherThreadIsRunningCalls;
+          state_->cv.notify_all();
+        }
+        return state_->running;
+      }
+      catch (...)
+      {
+        return false;
+      }
+    }
+
+    auto send(mcp::jsonrpc::Message message) -> void override
+    {
+      {
+        const std::scoped_lock lock(state_->mutex);
+        if (!state_->running)
+        {
+          throw std::runtime_error("GatedPreStartTransport is not running");
+        }
+      }
+
+      if (!std::holds_alternative<mcp::jsonrpc::Request>(message))
+      {
+        return;
+      }
+
+      const auto &request = std::get<mcp::jsonrpc::Request>(message);
+      const std::shared_ptr<Client> client = client_.lock();
+      if (!client)
+      {
+        return;
+      }
+
+      if (request.method == "server/discover")
+      {
+        {
+          const std::scoped_lock lock(state_->mutex);
+          ++state_->discoverCalls;
+        }
+        mcp::jsonrpc::SuccessResponse response;
+        response.id = request.id;
+        response.result = makeFullCapabilitiesDiscoverResult();
+        static_cast<void>(client->handleResponse(mcp::jsonrpc::RequestContext {}, mcp::jsonrpc::Response {std::move(response)}));
+        return;
+      }
+
+      if (request.method == "tools/list")
+      {
+        {
+          const std::scoped_lock lock(state_->mutex);
+          ++state_->toolsListCalls;
+        }
+        mcp::jsonrpc::JsonValue result = mcp::jsonrpc::JsonValue::object();
+        result["resultType"] = std::string(mcp::sdk::kResultTypeComplete);
+        result["tools"] = mcp::jsonrpc::JsonValue::array();
+        result["ttlMs"] = std::int64_t {0};
+        result["cacheScope"] = "private";
+        mcp::jsonrpc::SuccessResponse response;
+        response.id = request.id;
+        response.result = std::move(result);
+        static_cast<void>(client->handleResponse(mcp::jsonrpc::RequestContext {}, mcp::jsonrpc::Response {std::move(response)}));
+      }
+    }
+
+  private:
+    std::weak_ptr<Client> client_;
+    std::shared_ptr<GateState> state_;
+  };
+
+  struct ReleaseGuard
+  {
+    std::shared_ptr<GateState> state;
+    ~ReleaseGuard() noexcept
+    {
+      try
+      {
+        if (state)
+        {
+          {
+            const std::scoped_lock lock(state->mutex);
+            state->releaseThreadA = true;
+          }
+          state->cv.notify_all();
+        }
+      }
+      catch (...)
+      {
+        // noexcept
+      }
+    }
+  };
+
+  SECTION("1. Pre-start request never publishes probe placeholder and fails with not-started error while concurrent start probes once")
+  {
+    const auto state = std::make_shared<GateState>();
+    state->gateNotRunningIsRunning = true;
+
+    auto client = Client::create();
+    client->setProtocolMode(ClientProtocolMode::kStateless);
+    auto transport = std::make_shared<GatedPreStartTransport>(client, state);
+    client->attachTransport(transport);
+
+    std::mutex resultMutex;
+    std::optional<mcp::jsonrpc::Response> threadAResponse;
+    std::exception_ptr threadAException;
+    std::exception_ptr threadBException;
+
+    std::vector<std::thread> workers;
+    ScopedStatelessThreadJoin joinGuard(workers);
+    const ReleaseGuard releaseGuard {state};
+
+    workers.emplace_back(
+      [&client, &resultMutex, &threadAResponse, &threadAException]() -> void
+      {
+        try
+        {
+          mcp::jsonrpc::Response response = client->sendRequest("tools/list", mcp::jsonrpc::JsonValue::object()).get();
+          const std::scoped_lock lock(resultMutex);
+          threadAResponse = std::move(response);
+        }
+        catch (...)
+        {
+          const std::scoped_lock lock(resultMutex);
+          threadAException = std::current_exception();
+        }
+      });
+
+    {
+      std::unique_lock<std::mutex> lock(state->mutex);
+      REQUIRE(state->cv.wait_for(lock, kBoundWait, [&state]() -> bool { return state->threadAGated; }));
+    }
+
+    workers.emplace_back(
+      [&client, state, &resultMutex, &threadBException]() -> void
+      {
+        try
+        {
+          client->start();
+        }
+        catch (...)
+        {
+          const std::scoped_lock lock(resultMutex);
+          threadBException = std::current_exception();
+        }
+        {
+          const std::scoped_lock lock(state->mutex);
+          state->startCompleted = true;
+        }
+        state->cv.notify_all();
+      });
+
+    bool startFinishedWhileThreadAGated = false;
+    {
+      std::unique_lock<std::mutex> lock(state->mutex);
+      startFinishedWhileThreadAGated = state->cv.wait_for(lock, kBoundWait, [&state]() -> bool { return state->startCompleted; });
+      state->releaseThreadA = true;
+    }
+    state->cv.notify_all();
+
+    for (std::thread &worker : workers)
+    {
+      worker.join();
+    }
+
+    REQUIRE(threadAException == nullptr);
+    REQUIRE(threadBException == nullptr);
+    REQUIRE(startFinishedWhileThreadAGated);
+    {
+      const std::scoped_lock lock(state->mutex);
+      REQUIRE(state->discoverCalls == 1);
+      REQUIRE(state->toolsListCalls == 0);
+    }
+    REQUIRE(client->activeProtocolMode() == ClientProtocolMode::kStateless);
+    REQUIRE(threadAResponse.has_value());
+    REQUIRE(std::holds_alternative<mcp::jsonrpc::ErrorResponse>(*threadAResponse));
+    const auto &error = std::get<mcp::jsonrpc::ErrorResponse>(*threadAResponse).error;
+    REQUIRE_THAT(error.message, Catch::Matchers::ContainsSubstring("Failed to send outbound request"));
+    REQUIRE(error.data.has_value());
+    REQUIRE(error.data->is_string());
+    REQUIRE_THAT(error.data->as_string(), Catch::Matchers::ContainsSubstring("must be running"));
+
+    // Subsequent request after start() succeeds without re-probing.
+    const auto listed = client->listTools();
+    REQUIRE(listed.tools.empty());
+    {
+      const std::scoped_lock lock(state->mutex);
+      REQUIRE(state->discoverCalls == 1);
+      REQUIRE(state->toolsListCalls == 1);
+    }
+    client->stop();
+  }
+
+  SECTION("2. Waiter re-checks and runs probe when an in-flight probe attempt settles unresolved")
+  {
+    const auto state = std::make_shared<GateState>();
+    state->running = true;
+    state->flipSequenceMode = true;
+
+    auto client = Client::create();
+    client->setProtocolMode(ClientProtocolMode::kStateless);
+    auto transport = std::make_shared<GatedPreStartTransport>(client, state);
+    client->attachTransport(transport);
+
+    std::mutex resultMutex;
+    std::optional<mcp::jsonrpc::Response> threadAResponse;
+    std::exception_ptr threadAException;
+    std::exception_ptr threadBException;
+
+    std::vector<std::thread> workers;
+    ScopedStatelessThreadJoin joinGuard(workers);
+    const ReleaseGuard releaseGuard {state};
+
+    workers.emplace_back(
+      [&client, state, &resultMutex, &threadAResponse, &threadAException]() -> void
+      {
+        {
+          const std::scoped_lock lock(state->mutex);
+          state->threadAId = std::this_thread::get_id();
+        }
+        try
+        {
+          mcp::jsonrpc::Response response = client->sendRequest("tools/list", mcp::jsonrpc::JsonValue::object()).get();
+          const std::scoped_lock lock(resultMutex);
+          threadAResponse = std::move(response);
+        }
+        catch (...)
+        {
+          const std::scoped_lock lock(resultMutex);
+          threadAException = std::current_exception();
+        }
+      });
+
+    {
+      std::unique_lock<std::mutex> lock(state->mutex);
+      REQUIRE(state->cv.wait_for(lock, kBoundWait, [&state]() -> bool { return state->threadAGated; }));
+    }
+
+    workers.emplace_back(
+      [&client, &resultMutex, &threadBException]() -> void
+      {
+        try
+        {
+          client->start();
+        }
+        catch (...)
+        {
+          const std::scoped_lock lock(resultMutex);
+          threadBException = std::current_exception();
+        }
+      });
+
+    {
+      std::unique_lock<std::mutex> lock(state->mutex);
+      REQUIRE(state->cv.wait_for(lock, kBoundWait, [&state]() -> bool { return state->otherThreadIsRunningCalls >= 1; }));
+      state->releaseThreadA = true;
+    }
+    state->cv.notify_all();
+
+    for (std::thread &worker : workers)
+    {
+      worker.join();
+    }
+
+    REQUIRE(threadAException == nullptr);
+    REQUIRE(threadBException == nullptr);
+    {
+      const std::scoped_lock lock(state->mutex);
+      REQUIRE(state->discoverCalls == 1);
+      REQUIRE(state->toolsListCalls == 0);
+    }
+    REQUIRE(client->activeProtocolMode() == ClientProtocolMode::kStateless);
+    REQUIRE(threadAResponse.has_value());
+    REQUIRE(std::holds_alternative<mcp::jsonrpc::ErrorResponse>(*threadAResponse));
+    client->stop();
   }
 }

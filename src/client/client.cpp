@@ -3145,7 +3145,73 @@ auto Client::discoverPeer(lifecycle::session::RequestOptions options) -> Discove
   return parsed;
 }
 
-auto Client::resolveProtocolModeBeforeSend() -> void
+auto Client::claimProbeSlot(std::shared_ptr<transport::Transport> &transport, std::shared_ptr<std::promise<void>> &ownProbePromise) -> std::optional<ProbeGateOutcome>
+{
+  std::shared_ptr<transport::Transport> checkedRunningTransport;
+  for (;;)
+  {
+    std::shared_ptr<transport::Transport> candidateTransport;
+    std::shared_future<void> waitFuture;
+    {
+      const std::scoped_lock lock(mutex_);
+      if (protocolMode_ != ClientProtocolMode::kStateless || activeMode_ != ClientProtocolMode::kStateless)
+      {
+        return ProbeGateOutcome::kProceed;
+      }
+      if (inFlightProbe_.valid())
+      {
+        if (inFlightProbeThread_.has_value() && *inFlightProbeThread_ == std::this_thread::get_id())
+        {
+          return ProbeGateOutcome::kProceed;
+        }
+        waitFuture = inFlightProbe_;
+      }
+      else if (probeAttempted_)
+      {
+        return ProbeGateOutcome::kProceed;
+      }
+      else if (!transport_)
+      {
+        return ProbeGateOutcome::kTransportNotAttached;
+      }
+      else if (checkedRunningTransport == transport_)
+      {
+        transport = transport_;
+        ownProbePromise = std::make_shared<std::promise<void>>();
+        inFlightProbe_ = ownProbePromise->get_future().share();
+        inFlightProbeThread_ = std::this_thread::get_id();
+      }
+      else
+      {
+        candidateTransport = transport_;
+      }
+    }
+
+    if (waitFuture.valid())
+    {
+      checkedRunningTransport.reset();
+      waitFuture.get();
+      continue;
+    }
+
+    if (ownProbePromise != nullptr)
+    {
+      return std::nullopt;
+    }
+
+    // Never publish a probe placeholder when the transport is not running
+    // (e.g. before start() or after stop()): leave protocol mode intact and
+    // let the caller fail with its normal not-running error path.
+    if (!candidateTransport->isRunning())
+    {
+      return ProbeGateOutcome::kTransportNotRunning;
+    }
+
+    checkedRunningTransport = std::move(candidateTransport);
+  }
+}
+
+auto Client::resolveProtocolModeBeforeSend() -> ProbeGateOutcome
 {
   // On stdio, a single readerLoop_ thread reads every response from the
   // subprocess. Blocking here for an in-flight probe (or starting discoverPeer)
@@ -3154,43 +3220,14 @@ auto Client::resolveProtocolModeBeforeSend() -> void
   // so the caller returns and readerLoop_ immediately delivers the probe reply.
   if (hasThreadRoleFor(this, ClientThreadRole::kStdioReader))
   {
-    return;
+    return ProbeGateOutcome::kProceed;
   }
 
   std::shared_ptr<transport::Transport> transport;
   std::shared_ptr<std::promise<void>> ownProbePromise;
-  std::shared_future<void> waitFuture;
+  if (const auto immediate = claimProbeSlot(transport, ownProbePromise); immediate.has_value())
   {
-    const std::scoped_lock lock(mutex_);
-    if (protocolMode_ != ClientProtocolMode::kStateless || activeMode_ != ClientProtocolMode::kStateless)
-    {
-      return;
-    }
-    if (inFlightProbe_.valid())
-    {
-      if (inFlightProbeThread_.has_value() && *inFlightProbeThread_ == std::this_thread::get_id())
-      {
-        return;
-      }
-      waitFuture = inFlightProbe_;
-    }
-    else if (probeAttempted_ || !transport_)
-    {
-      return;
-    }
-    else
-    {
-      transport = transport_;
-      ownProbePromise = std::make_shared<std::promise<void>>();
-      inFlightProbe_ = ownProbePromise->get_future().share();
-      inFlightProbeThread_ = std::this_thread::get_id();
-    }
-  }
-
-  if (waitFuture.valid())
-  {
-    waitFuture.get();
-    return;
+    return *immediate;
   }
 
   class ProbeFinishGuard
@@ -3248,15 +3285,14 @@ auto Client::resolveProtocolModeBeforeSend() -> void
 
   ProbeFinishGuard guard(*this, std::move(ownProbePromise));
 
-  // Never probe or latch legacy mode when the transport is not running
-  // (e.g. before start() or after stop()): release unresolved so the caller
-  // hits its normal transport error path while keeping protocol mode intact.
+  // If the transport stopped between the pre-publish check and publishing
+  // inFlightProbe_, settle unresolved so waiting callers re-check and probe
+  // themselves if the transport is running.
   if (!transport->isRunning())
   {
     guard.settle(/*resolved=*/false);
-    return;
+    return ProbeGateOutcome::kTransportNotRunning;
   }
-
   try
   {
     // Bounded probe: a silent legacy peer (no server/discover support) must
@@ -3294,9 +3330,8 @@ auto Client::resolveProtocolModeBeforeSend() -> void
     if (!asyncWorkEnabled_.load())
     {
       guard.settle(/*resolved=*/false);
-      return;
+      return ProbeGateOutcome::kTransportNotRunning;
     }
-
     // Legacy or unreachable peer: fall back to the initialize handshake
     // without corrupting lifecycle state (soft unsupported-version outcome).
     std::shared_ptr<transport::http::SharedHeaderState> headerState;
@@ -3321,6 +3356,21 @@ auto Client::resolveProtocolModeBeforeSend() -> void
     // before the caller performs the legacy initialize handshake.
     session_->setStatelessMode(/*enabled=*/false);
     guard.settle(/*resolved=*/true);
+  }
+
+  return ProbeGateOutcome::kProceed;
+}
+
+auto Client::ensureProtocolModeResolvedOrThrow() -> void
+{
+  const ProbeGateOutcome gate = resolveProtocolModeBeforeSend();
+  if (gate == ProbeGateOutcome::kTransportNotAttached)
+  {
+    throw std::runtime_error("Client transport is not attached");
+  }
+  if (gate == ProbeGateOutcome::kTransportNotRunning)
+  {
+    throw std::runtime_error("Client transport must be running before sending messages");
   }
 }
 
@@ -3501,7 +3551,7 @@ auto Client::runModernRound(std::string_view method,
                             bool *didRetry,
                             const std::shared_ptr<SendAuthContextCapture> &authCapture) -> jsonrpc::Response
 {
-  resolveProtocolModeBeforeSend();
+  ensureProtocolModeResolvedOrThrow();
 
   const jsonrpc::RequestId initialId = nextRequestId();
   mrtr::MrtrRoundTrip round(std::string(method), std::move(params), initialId, initialId, defaultMrtrInputFetcher(), [this]() -> jsonrpc::RequestId { return nextRequestId(); });
@@ -3660,7 +3710,7 @@ auto Client::initialize(lifecycle::session::RequestOptions options) -> std::futu
 
 auto Client::listTools(std::optional<std::string> cursor, lifecycle::session::RequestOptions options) -> ListToolsResult  // NOLINT(performance-unnecessary-value-param)
 {
-  resolveProtocolModeBeforeSend();
+  ensureProtocolModeResolvedOrThrow();
   ensureServerCapabilityAvailable(*this, "tools", kToolsListMethod);
 
   const bool modern = isStatelessActive();
@@ -3710,7 +3760,7 @@ auto Client::listTools(std::optional<std::string> cursor, lifecycle::session::Re
 
 auto Client::callTool(const std::string &name, jsonrpc::JsonValue arguments, lifecycle::session::RequestOptions options) -> server::CallToolResult
 {
-  resolveProtocolModeBeforeSend();
+  ensureProtocolModeResolvedOrThrow();
   ensureServerCapabilityAvailable(*this, "tools", kToolsCallMethod);
 
   jsonrpc::JsonValue params = jsonrpc::JsonValue::object();
@@ -3832,7 +3882,7 @@ auto Client::parseToolCallResponse(const jsonrpc::Response &response, bool moder
 
 auto Client::callToolOrTask(const std::string &name, jsonrpc::JsonValue arguments, lifecycle::session::RequestOptions options) -> ToolCallOutcome
 {
-  resolveProtocolModeBeforeSend();
+  ensureProtocolModeResolvedOrThrow();
   ensureServerCapabilityAvailable(*this, "tools", kToolsCallMethod);
 
   jsonrpc::JsonValue params = jsonrpc::JsonValue::object();
@@ -3856,7 +3906,7 @@ auto Client::callToolOrTask(const std::string &name, jsonrpc::JsonValue argument
 
 auto Client::listResources(std::optional<std::string> cursor, lifecycle::session::RequestOptions options) -> ListResourcesResult  // NOLINT(performance-unnecessary-value-param)
 {
-  resolveProtocolModeBeforeSend();
+  ensureProtocolModeResolvedOrThrow();
   ensureServerCapabilityAvailable(*this, "resources", kResourcesListMethod);
 
   const bool modern = isStatelessActive();
@@ -3901,7 +3951,7 @@ auto Client::listResources(std::optional<std::string> cursor, lifecycle::session
 
 auto Client::readResource(const std::string &uri, lifecycle::session::RequestOptions options) -> ReadResourceResult  // NOLINT(performance-unnecessary-value-param)
 {
-  resolveProtocolModeBeforeSend();
+  ensureProtocolModeResolvedOrThrow();
   ensureServerCapabilityAvailable(*this, "resources", kResourcesReadMethod);
 
   const bool modern = isStatelessActive();
@@ -3941,7 +3991,7 @@ auto Client::listResourceTemplates(std::optional<std::string> cursor,
                                    lifecycle::session::RequestOptions options)  // NOLINT(performance-unnecessary-value-param)
   -> ListResourceTemplatesResult  // NOLINT(performance-unnecessary-value-param)
 {
-  resolveProtocolModeBeforeSend();
+  ensureProtocolModeResolvedOrThrow();
   ensureServerCapabilityAvailable(*this, "resources", kResourcesTemplatesListMethod);
   const bool modern = isStatelessActive();
 
@@ -3985,7 +4035,7 @@ auto Client::listResourceTemplates(std::optional<std::string> cursor,
 
 auto Client::listPrompts(std::optional<std::string> cursor, lifecycle::session::RequestOptions options) -> ListPromptsResult  // NOLINT(performance-unnecessary-value-param)
 {
-  resolveProtocolModeBeforeSend();
+  ensureProtocolModeResolvedOrThrow();
   ensureServerCapabilityAvailable(*this, "prompts", kPromptsListMethod);
 
   const bool modern = isStatelessActive();
@@ -4033,7 +4083,7 @@ auto Client::getPrompt(const std::string &name,
                        lifecycle::session::RequestOptions options)  // NOLINT(performance-unnecessary-value-param)
   -> server::PromptGetResult  // NOLINT(performance-unnecessary-value-param)
 {
-  resolveProtocolModeBeforeSend();
+  ensureProtocolModeResolvedOrThrow();
   ensureServerCapabilityAvailable(*this, "prompts", kPromptsGetMethod);
 
   jsonrpc::JsonValue params = jsonrpc::JsonValue::object();
@@ -4211,7 +4261,7 @@ auto Client::start() -> void
   // version header are settled before the first ordinary request. A legacy
   // peer keeps the initialize handshake requirement (explicit initialize()
   // by the caller, exactly as before).
-  resolveProtocolModeBeforeSend();
+  static_cast<void>(resolveProtocolModeBeforeSend());
 }
 
 auto Client::drainActiveSubscriptionsLocked() -> DrainedSubscriptions
@@ -4313,16 +4363,28 @@ auto Client::stop() -> void
   std::unique_ptr<boost::asio::thread_pool> callbackDispatchPool;
 
   {
-    // Serialize external stop() / ~Client() callers so none returns while
-    // another stop() is still joining workers or shutting down the transport.
-    // Callback worker threads skip stopMutex_ so they cannot deadlock against
-    // an external stop() waiting to join callbackDispatchPool_.
+    // Serialize stop() / ~Client() callers so none returns while another stop()
+    // is still joining workers or shutting down the transport. When called from
+    // a sendRequestAsync callback worker:
+    // - If another stop() already holds stopMutex_, return immediately rather
+    //   than blocking (which would deadlock if that stop() joins
+    //   callbackDispatchPool_) or running a second partial shutdown.
+    // - Otherwise acquire stopMutex_ via try_to_lock so concurrent external
+    //   stop() callers wait until everything except the deferred self-join of
+    //   callbackDispatchPool_ finishes.
     std::unique_lock<std::mutex> stopLock;
-    if (!calledFromCallbackWorker)
+    if (calledFromCallbackWorker)
+    {
+      stopLock = std::unique_lock<std::mutex>(stopMutex_, std::try_to_lock);
+      if (!stopLock.owns_lock())
+      {
+        return;
+      }
+    }
+    else
     {
       stopLock = std::unique_lock<std::mutex>(stopMutex_);
     }
-
     {
       const std::scoped_lock lock(mutex_);
       asyncWorkEnabled_.store(false);
@@ -4406,7 +4468,7 @@ auto Client::sendRequestWithAuthCapture(std::string method,
                                         lifecycle::session::RequestOptions options,
                                         std::shared_ptr<SendAuthContextCapture> authCapture) -> std::future<jsonrpc::Response>
 {
-  resolveProtocolModeBeforeSend();
+  const ProbeGateOutcome gate = resolveProtocolModeBeforeSend();
 
   jsonrpc::Request request;
   request.id = nextRequestId();
@@ -4423,10 +4485,16 @@ auto Client::sendRequestWithAuthCapture(std::string method,
 
   if (stateless)
   {
+    if (gate != ProbeGateOutcome::kProceed)
+    {
+      const std::string reason = gate == ProbeGateOutcome::kTransportNotAttached ? "Client transport is not attached" : "Client transport must be running before sending messages";
+      std::promise<jsonrpc::Response> errorPromise;
+      errorPromise.set_value(jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(jsonrpc::JsonValue(reason), "Failed to send outbound request."), request.id));
+      return errorPromise.get_future();
+    }
     applyModernMeta(request, options);
     return dispatchModernRequest(std::move(request), std::move(options), std::move(authCapture));
   }
-
   if (isInitializeRequest)
   {
     applyInitializeDefaults(request);
@@ -4571,7 +4639,7 @@ auto Client::sendRequestAsync(std::string method, jsonrpc::JsonValue params, con
 
 auto Client::sendNotification(std::string method, std::optional<jsonrpc::JsonValue> params) -> void
 {
-  resolveProtocolModeBeforeSend();
+  ensureProtocolModeResolvedOrThrow();
   sendNotificationWithoutProbe(std::move(method), std::move(params));
 }
 
@@ -4659,7 +4727,7 @@ auto Client::requestTaskCancellation(const std::string &taskId, lifecycle::sessi
 // NOLINTNEXTLINE(readability-function-cognitive-complexity) - One polling loop with input fulfilment.
 auto Client::waitForTask(TaskHandle &handle, TaskWaitOptions options) -> util::Task
 {
-  resolveProtocolModeBeforeSend();
+  ensureProtocolModeResolvedOrThrow();
   const auto now = [&options]() -> std::chrono::steady_clock::time_point { return options.clock ? options.clock() : std::chrono::steady_clock::now(); };
   const auto sleep = [&options](std::chrono::milliseconds interval) -> void
   {
@@ -4943,7 +5011,7 @@ auto Client::startSubscriptionListen(jsonrpc::JsonValue params,
                                      jsonrpc::NotificationHandler handler,
                                      SubscriptionStreamEnd onStreamEnd) -> jsonrpc::RequestId
 {
-  resolveProtocolModeBeforeSend();
+  ensureProtocolModeResolvedOrThrow();
 
   if (!isStatelessActive())
   {
@@ -5137,13 +5205,14 @@ auto Client::startSubscriptionListen(jsonrpc::JsonValue params,
               finishSubscription(active->idKey, std::nullopt, std::current_exception());
             }
 
-            // Release captures while ClientOwnedThreadGuard is still active
-            // and before marking done so any last shared_ptr<Client> owned by
-            // callbacks defers cleanly off this thread.
+            // Release captures and post background reaping while
+            // ClientOwnedThreadGuard is still active, then mark done as the
+            // worker's very last action so it never touches this Client again
+            // once a concurrent reap can remove it from subscriptionWorkers_.
             active.reset();
             requestPtr.reset();
-            rawWorker->done.store(true, std::memory_order_release);
             static_cast<void>(postManagedTask([this]() -> void { reapFinishedSubscriptionWorkers(); }));
+            rawWorker->done.store(true, std::memory_order_release);
           });
       }
       catch (...)
@@ -5294,7 +5363,7 @@ auto Client::unregisterSubscriptionHandler(const std::string &subscriptionId) ->
 auto Client::listen(const server::SubscriptionFilter &filter, jsonrpc::NotificationHandler handler, lifecycle::session::RequestOptions options)
   -> std::shared_ptr<ClientSubscription>
 {
-  resolveProtocolModeBeforeSend();
+  ensureProtocolModeResolvedOrThrow();
 
   if (!isStatelessActive())
   {

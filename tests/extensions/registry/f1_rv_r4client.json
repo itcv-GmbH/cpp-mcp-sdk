@@ -1,0 +1,45 @@
+{
+  "package": "F1",
+  "scenarios": [
+    {
+      "id": "F1-P-970",
+      "polarity": "positive",
+      "rows": [
+        "F1-09"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_client_stateless",
+      "case": "stateless client: pre-start request concurrent with start probes once and fails as not started"
+    },
+    {
+      "id": "F1-N-971",
+      "polarity": "negative",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_framework_defects",
+      "case": "Lifecycle: callback worker stop concurrent with external stop does not run a second partial shutdown"
+    },
+    {
+      "id": "F1-P-972",
+      "polarity": "positive",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_framework_defects",
+      "case": "Lifecycle: finished subscription workers do not touch client after marking done during concurrent reap and stop"
+    },
+    {
+      "id": "F1-P-973",
+      "polarity": "positive",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_jsonrpc_router",
+      "case": "Router::stopTimeoutWorker does not disable timeouts for subsequent requests"
+    }
+  ]
+}

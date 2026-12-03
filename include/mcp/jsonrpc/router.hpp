@@ -8,6 +8,7 @@
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/thread_pool.hpp>
@@ -159,8 +160,10 @@ public:
   /// Stops this Router's dedicated outbound request-timeout worker pool and
   /// joins it unless called from that worker thread itself (or when the pool
   /// is externally shared via RouterOptions::timeoutPool / applySharedPools).
-  /// After this call returns on any non-timeout thread, no timeout handler
-  /// will run or arm on a dedicated pool again.
+  /// After this call returns on any non-timeout thread, no timeout handler from
+  /// the stopped worker will run; a later sendRequest() with a timeout creates
+  /// a fresh dedicated timeout worker on demand (and a shared timeoutPool is
+  /// never marked stopped).
   auto stopTimeoutWorker() noexcept -> void;
 
   /// True when called on this Router's outbound request-timeout timer thread.
@@ -265,13 +268,13 @@ private:
   PendingTaskCancellationMap pendingTaskCancellationByRequestId_;
   RequestIdByProgressTokenMap requestIdsByProgressToken_;
   bool outboundStopped_ = false;
-  bool timeoutPoolStopped_ = false;
   std::string outboundStopReason_;
   std::shared_ptr<InboundState> inboundState_;
 
   RouterOptions options_;
 
   std::shared_ptr<boost::asio::thread_pool> timeoutPool_;
+  std::vector<std::shared_ptr<boost::asio::thread_pool>> retiredTimeoutPools_;
 };
 
 }  // namespace mcp::jsonrpc

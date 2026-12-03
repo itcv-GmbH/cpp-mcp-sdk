@@ -4396,3 +4396,402 @@ TEST_CASE("Lifecycle: pre-main static Client holder survives static destruction 
   REQUIRE(gPreMainStaticClientHolder.client != nullptr);
   REQUIRE_FALSE(state->destroyed.load());
 }
+
+TEST_CASE("Lifecycle: callback worker stop concurrent with external stop does not run a second partial shutdown", "[ext][ext_framework][F1-N-971]")
+{
+  struct StopGateState
+  {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool gateFirstStop = true;
+    bool firstStopEntered = false;
+    bool releaseFirstStop = false;
+    bool callbackEntered = false;
+    bool releaseCallbackToStop = false;
+    bool callbackStopReturned = false;
+    bool callbackStopSucceeded = false;
+    bool callbackBodyDone = false;
+    bool externalThreadStarted = false;
+    bool externalSawCallbackBodyDone = false;
+    std::atomic<int> transportStopCalls {0};
+    std::atomic<int> closeStreamsCalls {0};
+    std::atomic<int> activeTransportStopCalls {0};
+    std::atomic<int> maxConcurrentTransportStopCalls {0};
+  };
+
+  class GatedConcurrentStopTransport final : public mcp::transport::Transport
+  {
+  public:
+    GatedConcurrentStopTransport(std::weak_ptr<mcp::client::Client> client, std::shared_ptr<StopGateState> state)
+      : client_(std::move(client))
+      , state_(std::move(state))
+    {
+    }
+
+    auto attach(std::weak_ptr<mcp::Session> session) -> void override { static_cast<void>(session); }
+
+    auto start() -> void override { running_.store(true); }
+
+    auto closeStreams() noexcept -> void override { state_->closeStreamsCalls.fetch_add(1); }
+
+    auto stop() noexcept -> void override
+    {
+      const int callIndex = state_->transportStopCalls.fetch_add(1) + 1;
+      const int activeNow = state_->activeTransportStopCalls.fetch_add(1) + 1;
+      int observedMax = state_->maxConcurrentTransportStopCalls.load();
+      while (activeNow > observedMax && !state_->maxConcurrentTransportStopCalls.compare_exchange_weak(observedMax, activeNow))
+      {
+      }
+
+      try
+      {
+        if (callIndex == 1)
+        {
+          std::unique_lock<std::mutex> lock(state_->mutex);
+          if (state_->gateFirstStop)
+          {
+            state_->firstStopEntered = true;
+            state_->cv.notify_all();
+            static_cast<void>(state_->cv.wait_for(lock, kGateTimeout, [this]() -> bool { return state_->releaseFirstStop; }));
+          }
+        }
+      }
+      catch (...)
+      {
+        // noexcept guarantee
+      }
+
+      running_.store(false);
+      state_->activeTransportStopCalls.fetch_sub(1);
+    }
+
+    auto isRunning() const noexcept -> bool override { return running_.load(); }
+
+    auto send(mcp::jsonrpc::Message message) -> void override
+    {
+      if (!running_.load())
+      {
+        throw std::runtime_error("GatedConcurrentStopTransport is stopped");
+      }
+      if (!std::holds_alternative<mcp::jsonrpc::Request>(message))
+      {
+        return;
+      }
+      const auto &request = std::get<mcp::jsonrpc::Request>(message);
+      const std::shared_ptr<mcp::client::Client> client = client_.lock();
+      if (!client)
+      {
+        return;
+      }
+      if (request.method == "server/discover")
+      {
+        JsonValue result = JsonValue::object();
+        result["resultType"] = std::string(mcp::sdk::kResultTypeComplete);
+        result["supportedVersions"] = JsonValue::array({std::string(kModernVersion)});
+        result["capabilities"] = JsonValue::object();
+        static_cast<void>(client->handleResponse(mcp::jsonrpc::RequestContext {}, makeSuccess(request.id, std::move(result))));
+        return;
+      }
+      if (request.method == "ping")
+      {
+        JsonValue result = JsonValue::object();
+        result["resultType"] = std::string(mcp::sdk::kResultTypeComplete);
+        static_cast<void>(client->handleResponse(mcp::jsonrpc::RequestContext {}, makeSuccess(request.id, std::move(result))));
+      }
+    }
+
+  private:
+    std::weak_ptr<mcp::client::Client> client_;
+    std::shared_ptr<StopGateState> state_;
+    std::atomic<bool> running_ {false};
+  };
+
+  struct StopReleaseGuard
+  {
+    std::shared_ptr<StopGateState> state;
+    ~StopReleaseGuard() noexcept
+    {
+      try
+      {
+        if (state)
+        {
+          {
+            const std::scoped_lock lock(state->mutex);
+            state->releaseCallbackToStop = true;
+            state->releaseFirstStop = true;
+          }
+          state->cv.notify_all();
+        }
+      }
+      catch (...)
+      {
+        // noexcept
+      }
+    }
+  };
+
+  SECTION("1. Callback worker stop returns immediately without a second partial shutdown while external stop holds stopMutex_")
+  {
+    const auto state = std::make_shared<StopGateState>();
+    auto client = mcp::client::Client::create();
+    client->setProtocolMode(mcp::client::ClientProtocolMode::kStateless);
+    auto transport = std::make_shared<GatedConcurrentStopTransport>(client, state);
+    client->attachTransport(transport);
+    client->start();
+
+    std::weak_ptr<mcp::client::Client> weakClient = client;
+    client->sendRequestAsync("ping",
+                             JsonValue::object(),
+                             [weakClient, state](const mcp::jsonrpc::Response &) -> void
+                             {
+                               {
+                                 std::unique_lock<std::mutex> lock(state->mutex);
+                                 state->callbackEntered = true;
+                                 state->cv.notify_all();
+                                 static_cast<void>(state->cv.wait_for(lock, kGateTimeout, [&state]() -> bool { return state->releaseCallbackToStop; }));
+                               }
+                               bool ok = false;
+                               if (const auto c = weakClient.lock())
+                               {
+                                 try
+                                 {
+                                   c->stop();
+                                   ok = true;
+                                 }
+                                 catch (...)
+                                 {
+                                   ok = false;
+                                 }
+                               }
+                               {
+                                 const std::scoped_lock lock(state->mutex);
+                                 state->callbackStopSucceeded = ok;
+                                 state->callbackStopReturned = true;
+                               }
+                               state->cv.notify_all();
+                             });
+
+    {
+      std::unique_lock<std::mutex> lock(state->mutex);
+      REQUIRE(state->cv.wait_for(lock, kGateTimeout, [&state]() -> bool { return state->callbackEntered; }));
+    }
+
+    std::thread externalStopThread([&client]() -> void { client->stop(); });
+    ScopedThreadJoin joinExternal(externalStopThread);
+    const StopReleaseGuard releaseGuard {state};
+
+    {
+      std::unique_lock<std::mutex> lock(state->mutex);
+      REQUIRE(state->cv.wait_for(lock, kGateTimeout, [&state]() -> bool { return state->firstStopEntered; }));
+      state->releaseCallbackToStop = true;
+    }
+    state->cv.notify_all();
+
+    {
+      std::unique_lock<std::mutex> lock(state->mutex);
+      REQUIRE(state->cv.wait_for(lock, kGateTimeout, [&state]() -> bool { return state->callbackStopReturned; }));
+    }
+
+    // While externalStopThread is still paused inside transport->stop(), the
+    // callback worker's stop() must have returned at once without calling
+    // transport->closeStreams() or transport->stop() a second time.
+    const int stopsWhileExternalActive = state->transportStopCalls.load();
+    const int closesWhileExternalActive = state->closeStreamsCalls.load();
+    const int maxConcurrentWhileActive = state->maxConcurrentTransportStopCalls.load();
+
+    {
+      const std::scoped_lock lock(state->mutex);
+      state->releaseFirstStop = true;
+    }
+    state->cv.notify_all();
+    externalStopThread.join();
+
+    REQUIRE(state->callbackStopSucceeded);
+    REQUIRE(stopsWhileExternalActive == 1);
+    REQUIRE(closesWhileExternalActive == 1);
+    REQUIRE(maxConcurrentWhileActive == 1);
+    REQUIRE(state->maxConcurrentTransportStopCalls.load() == 1);
+  }
+
+  SECTION("2. Callback worker stop serializes against concurrent external stop and defers only the callback-pool join")
+  {
+    const auto state = std::make_shared<StopGateState>();
+    state->releaseCallbackToStop = true;
+    auto client = mcp::client::Client::create();
+    client->setProtocolMode(mcp::client::ClientProtocolMode::kStateless);
+    auto transport = std::make_shared<GatedConcurrentStopTransport>(client, state);
+    client->attachTransport(transport);
+    client->start();
+
+    std::weak_ptr<mcp::client::Client> weakClient = client;
+    client->sendRequestAsync("ping",
+                             JsonValue::object(),
+                             [weakClient, state](const mcp::jsonrpc::Response &) -> void
+                             {
+                               bool ok = false;
+                               if (const auto c = weakClient.lock())
+                               {
+                                 try
+                                 {
+                                   c->stop();
+                                   ok = true;
+                                 }
+                                 catch (...)
+                                 {
+                                   ok = false;
+                                 }
+                               }
+                               {
+                                 const std::scoped_lock lock(state->mutex);
+                                 state->callbackStopSucceeded = ok;
+                                 state->callbackBodyDone = true;
+                               }
+                               state->cv.notify_all();
+                             });
+
+    std::thread externalStopThread;
+    ScopedThreadJoin joinExternal(externalStopThread);
+    const StopReleaseGuard releaseGuard {state};
+
+    {
+      std::unique_lock<std::mutex> lock(state->mutex);
+      REQUIRE(state->cv.wait_for(lock, kGateTimeout, [&state]() -> bool { return state->firstStopEntered; }));
+    }
+
+    externalStopThread = std::thread(
+      [&client, state]() -> void
+      {
+        {
+          const std::scoped_lock lock(state->mutex);
+          state->externalThreadStarted = true;
+        }
+        state->cv.notify_all();
+        client->stop();
+        const std::scoped_lock lock(state->mutex);
+        state->externalSawCallbackBodyDone = state->callbackBodyDone;
+      });
+
+    {
+      std::unique_lock<std::mutex> lock(state->mutex);
+      REQUIRE(state->cv.wait_for(lock, kGateTimeout, [&state]() -> bool { return state->externalThreadStarted; }));
+      state->releaseFirstStop = true;
+    }
+    state->cv.notify_all();
+    externalStopThread.join();
+
+    REQUIRE(state->callbackStopSucceeded);
+    REQUIRE(state->externalSawCallbackBodyDone);
+    REQUIRE(state->maxConcurrentTransportStopCalls.load() == 1);
+  }
+}
+
+TEST_CASE("Lifecycle: finished subscription workers do not touch client after marking done during concurrent reap and stop", "[ext][ext_framework][F1-P-972]")
+{
+  class ImmediateCloseListenTransport final : public mcp::transport::Transport
+  {
+  public:
+    explicit ImmediateCloseListenTransport(std::weak_ptr<mcp::client::Client> client)
+      : client_(std::move(client))
+    {
+    }
+
+    auto attach(std::weak_ptr<mcp::Session> session) -> void override { static_cast<void>(session); }
+    auto start() -> void override { running_.store(true); }
+    auto stop() noexcept -> void override { running_.store(false); }
+    auto isRunning() const noexcept -> bool override { return running_.load(); }
+
+    auto send(mcp::jsonrpc::Message message) -> void override
+    {
+      if (!running_.load())
+      {
+        throw std::runtime_error("ImmediateCloseListenTransport is stopped");
+      }
+      if (!std::holds_alternative<mcp::jsonrpc::Request>(message))
+      {
+        return;
+      }
+      const auto &request = std::get<mcp::jsonrpc::Request>(message);
+      const std::shared_ptr<mcp::client::Client> client = client_.lock();
+      if (!client)
+      {
+        return;
+      }
+      if (request.method == "server/discover")
+      {
+        JsonValue result = JsonValue::object();
+        result["resultType"] = std::string(mcp::sdk::kResultTypeComplete);
+        result["supportedVersions"] = JsonValue::array({std::string(kModernVersion)});
+        JsonValue capabilities = JsonValue::object();
+        capabilities["tools"] = JsonValue::object();
+        capabilities["tools"]["listChanged"] = true;
+        result["capabilities"] = std::move(capabilities);
+        static_cast<void>(client->handleResponse(mcp::jsonrpc::RequestContext {}, makeSuccess(request.id, std::move(result))));
+        return;
+      }
+      if (request.method == "subscriptions/listen")
+      {
+        JsonValue result = JsonValue::object();
+        result["resultType"] = std::string(mcp::sdk::kResultTypeComplete);
+        static_cast<void>(client->handleResponse(mcp::jsonrpc::RequestContext {}, makeSuccess(request.id, std::move(result))));
+      }
+    }
+
+  private:
+    std::weak_ptr<mcp::client::Client> client_;
+    std::atomic<bool> running_ {false};
+  };
+
+  static constexpr std::size_t kIterations = 24U;
+  for (std::size_t iteration = 0U; iteration < kIterations; ++iteration)
+  {
+    auto client = mcp::client::Client::create();
+    client->setProtocolMode(mcp::client::ClientProtocolMode::kStateless);
+    auto transport = std::make_shared<ImmediateCloseListenTransport>(client);
+    client->attachTransport(transport);
+    client->start();
+
+    JsonValue params = JsonValue::object();
+    params["notifications"] = JsonValue::object();
+    params["notifications"]["toolsListChanged"] = true;
+    auto [listenId, listenFuture] = client->dispatchSubscriptionListen(std::move(params));
+    static_cast<void>(listenId);
+    REQUIRE(listenFuture.wait_for(kGateTimeout) == std::future_status::ready);
+    static_cast<void>(listenFuture.get());
+
+    // Concurrently trigger reapFinishedSubscriptionWorkers() via a follow-up
+    // dispatchSubscriptionListen() while another thread calls stop().
+    std::thread reaperThread(
+      [&client]() -> void
+      {
+        try
+        {
+          JsonValue followUpParams = JsonValue::object();
+          followUpParams["notifications"] = JsonValue::object();
+          followUpParams["notifications"]["toolsListChanged"] = true;
+          auto [followId, followFuture] = client->dispatchSubscriptionListen(std::move(followUpParams));
+          static_cast<void>(followId);
+          if (followFuture.wait_for(kGateTimeout) == std::future_status::ready)
+          {
+            try
+            {
+              static_cast<void>(followFuture.get());
+            }
+            catch (...)
+            {
+              // Dropped due to concurrent stop().
+            }
+          }
+        }
+        catch (...)
+        {
+          // Stopped concurrently.
+        }
+      });
+    ScopedThreadJoin joinReaper(reaperThread);
+
+    client->stop();
+    reaperThread.join();
+    client.reset();
+  }
+  mcp::client::Client::waitForDeferredDeletions();
+}

@@ -218,7 +218,8 @@ public:
   // info and per-request log level). A stateless client probes the peer with
   // server/discover (in start(), else before its first request); a peer that
   // answers with a non-modern error (or not at all) falls back to kLegacy
-  // behavior without corrupting lifecycle state. An authorization failure
+  // behavior without corrupting lifecycle state. Sends issued from an inbound
+  // handler do not wait for the era probe. An authorization failure
   // (HTTP 401/403 or a token provider error) is not a legacy signal: the
   // failure is thrown, the client stays in kStateless with the era unresolved,
   // and the next request probes again. Setting a ClientInitializeConfiguration whose
@@ -410,7 +411,8 @@ public:
   /// Stops the transport, router timeout worker, subscription workers, internal
   /// pools, and session so no Client or Router thread can call into this Client
   /// after stop() returns. Calling stop() from a sendRequestAsync response
-  /// callback completes shutdown and defers only the callback-pool join to the
+  /// callback returns immediately if another stop() is already in progress, or
+  /// otherwise completes shutdown and defers only the callback-pool join to the
   /// next external stop() or ~Client(). Calling stop() from any other Client-
   /// or Router-owned thread (inbound request/notification handlers, listen()
   /// handlers, task-augmented async workers, or router timeout callbacks) is
@@ -492,6 +494,12 @@ private:
     kMerge,
   };
 
+  enum class ProbeGateOutcome : std::uint8_t
+  {
+    kProceed,
+    kTransportNotAttached,
+    kTransportNotRunning,
+  };
   auto nextRequestId() -> jsonrpc::RequestId;
   auto applyInitializeDefaults(jsonrpc::Request &request) const -> void;
   auto applyModernMeta(jsonrpc::Request &request, const lifecycle::session::RequestOptions &options) const -> void;
@@ -527,7 +535,9 @@ private:
   // Stateless-mode helpers: coalesced server/discover probe with legacy
   // fallback, and transparent single retry on UnsupportedProtocolVersionError
   // (-32022).
-  auto resolveProtocolModeBeforeSend() -> void;
+  auto claimProbeSlot(std::shared_ptr<transport::Transport> &transport, std::shared_ptr<std::promise<void>> &ownProbePromise) -> std::optional<ProbeGateOutcome>;
+  auto resolveProtocolModeBeforeSend() -> ProbeGateOutcome;
+  auto ensureProtocolModeResolvedOrThrow() -> void;
   // discover() without unwrapping: an authorization failure is thrown wrapped
   // (client.cpp), so the probe can tell it apart from a legacy answer.
   auto discoverPeer(lifecycle::session::RequestOptions options) -> DiscoverResult;

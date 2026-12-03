@@ -324,6 +324,7 @@ Router::~Router() noexcept
     std::vector<std::shared_ptr<InFlightRequestState>> inFlightRequests;
     {
       const std::scoped_lock lock(mutex_);
+      outboundStopped_ = true;
       inFlightRequests.reserve(inFlightRequests_.size());
       for (const auto &entry : inFlightRequests_)
       {
@@ -779,11 +780,10 @@ auto Router::armRequestTimeout(const std::shared_ptr<InFlightRequestState> &inFl
   }
 
   const std::scoped_lock lock(mutex_);
-  if (timeoutPoolStopped_ || outboundStopped_)
+  if (outboundStopped_)
   {
     return;
   }
-
   ensureTimeoutPoolLocked();
   if (timeoutPool_ == nullptr)
   {
@@ -1054,10 +1054,10 @@ auto Router::stopTimeoutWorker() noexcept -> void
     try
     {
       const std::scoped_lock lock(mutex_);
-      timeoutPoolStopped_ = true;
       if (timeoutPool_ && !options_.timeoutPool)
       {
         timeoutPool_->stop();
+        retiredTimeoutPools_.push_back(std::move(timeoutPool_));
       }
     }
     catch (...)
@@ -1070,20 +1070,23 @@ auto Router::stopTimeoutWorker() noexcept -> void
   try
   {
     const std::scoped_lock stopLock(timeoutStopMutex_);
-    std::shared_ptr<boost::asio::thread_pool> poolToStop;
+    std::vector<std::shared_ptr<boost::asio::thread_pool>> poolsToStop;
     {
       const std::scoped_lock lock(mutex_);
-      timeoutPoolStopped_ = true;
+      poolsToStop.swap(retiredTimeoutPools_);
       if (timeoutPool_ && !options_.timeoutPool)
       {
-        poolToStop = std::move(timeoutPool_);
+        poolsToStop.push_back(std::move(timeoutPool_));
       }
     }
 
-    if (poolToStop != nullptr)
+    for (const auto &pool : poolsToStop)
     {
-      poolToStop->stop();
-      poolToStop->join();
+      if (pool != nullptr)
+      {
+        pool->stop();
+        pool->join();
+      }
     }
   }
   catch (...)
