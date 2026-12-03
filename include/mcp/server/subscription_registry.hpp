@@ -46,8 +46,10 @@ namespace mcp::server
  * Closing a subscription gracefully (`close`, `closeAll`) delivers
  * `notifications/cancelled` referencing the listen request ID followed by
  * the final empty result, then invokes the completion callback with that
- * response. Cancelling (`cancel`) removes the entry without any
- * server-to-client message and invokes completion with std::nullopt.
+ * response; if the subscription overflowed its pending buffer, it ends with
+ * the overflow error response instead. Cancelling (`cancel`) removes the
+ * entry without any server-to-client message and invokes completion with
+ * std::nullopt.
  */
 class MCP_SDK_EXPORT SubscriptionRegistry
 {

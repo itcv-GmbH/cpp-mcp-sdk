@@ -2102,3 +2102,253 @@ TEST_CASE("StreamableHttpServer closes SSE stream with error when pending subscr
   }
   REQUIRE(sawErrorResponse);
 }
+
+TEST_CASE("StreamableHttpServerRunner leaves no pending transport state when offloaded session stop emits task cancellation notifications",
+          "[server][streamable_http_runner][tasks][TSK-N-921]")
+{
+  struct CancelTrackingTaskStore final : public mcp::util::TaskStore
+  {
+    CancelTrackingTaskStore(std::shared_ptr<mcp::util::InMemoryTaskStore> innerIn, std::shared_ptr<std::promise<void>> cancelCalledIn)
+      : inner(std::move(innerIn))
+      , cancelCalled(std::move(cancelCalledIn))
+    {
+    }
+
+    auto createTask(mcp::util::TaskCreateOptions options) -> mcp::util::TaskRecordResult override { return inner->createTask(std::move(options)); }
+    auto getTask(std::string_view taskId, const std::optional<std::string> &authContext) -> mcp::util::TaskRecordResult override { return inner->getTask(taskId, authContext); }
+    auto listTasks(const std::optional<std::string> &authContext) -> std::vector<mcp::util::Task> override { return inner->listTasks(authContext); }
+    auto updateTaskStatus(std::string_view taskId, mcp::util::TaskStatus status, std::optional<std::string> statusMessage, const std::optional<std::string> &authContext)
+      -> mcp::util::TaskRecordResult override
+    {
+      return inner->updateTaskStatus(taskId, status, std::move(statusMessage), authContext);
+    }
+    auto setTaskResult(std::string_view taskId,
+                       mcp::util::TaskStatus terminalStatus,
+                       std::optional<std::string> statusMessage,
+                       mcp::jsonrpc::JsonValue result,
+                       const std::optional<std::string> &authContext) -> mcp::util::TaskRecordResult override
+    {
+      return inner->setTaskResult(taskId, terminalStatus, std::move(statusMessage), std::move(result), authContext);
+    }
+    auto setTaskError(std::string_view taskId,
+                      mcp::util::TaskStatus terminalStatus,
+                      std::optional<std::string> statusMessage,
+                      mcp::JsonRpcError error,
+                      const std::optional<std::string> &authContext) -> mcp::util::TaskRecordResult override
+    {
+      return inner->setTaskError(taskId, terminalStatus, std::move(statusMessage), std::move(error), authContext);
+    }
+    auto cancelTask(std::string_view taskId, std::optional<std::string> statusMessage, mcp::JsonRpcError cancellationError, const std::optional<std::string> &authContext)
+      -> mcp::util::TaskRecordResult override
+    {
+      mcp::util::TaskRecordResult result = inner->cancelTask(taskId, std::move(statusMessage), std::move(cancellationError), authContext);
+      std::call_once(cancelOnce, [this]() -> void { cancelCalled->set_value(); });
+      return result;
+    }
+    auto waitForTaskTerminal(std::string_view taskId, const std::optional<std::string> &authContext) -> mcp::util::TaskTerminalResult override
+    {
+      return inner->waitForTaskTerminal(taskId, authContext);
+    }
+
+    std::shared_ptr<mcp::util::InMemoryTaskStore> inner;
+    std::shared_ptr<std::promise<void>> cancelCalled;
+    std::once_flag cancelOnce;
+  };
+
+  struct WorkerGate
+  {
+    std::promise<void> entered;
+    std::once_flag enteredOnce;
+    std::promise<void> release;
+    std::shared_future<void> releaseFuture = release.get_future().share();
+    std::once_flag releaseOnce;
+    std::atomic<bool> exited {false};
+
+    auto markEntered() -> void
+    {
+      std::call_once(enteredOnce, [this]() -> void { entered.set_value(); });
+    }
+    auto open() -> void
+    {
+      std::call_once(releaseOnce, [this]() -> void { release.set_value(); });
+    }
+  };
+
+  struct ExitSignal
+  {
+    std::promise<void> destroyed;
+    ~ExitSignal() { destroyed.set_value(); }
+  };
+
+  auto makeBlockingTaskCallJson = []() -> std::string
+  { return R"({"jsonrpc":"2.0","id":9210,"method":"tools/call","params":{"name":"slow-notify-task","arguments":{},"task":{"ttl":10000}}})"; };
+
+  auto makeRunnerFactory = [](const std::shared_ptr<WorkerGate> &gate, const std::shared_ptr<CancelTrackingTaskStore> &trackedStore, std::shared_ptr<ExitSignal> server1ExitSignal)
+  {
+    const auto createdCount = std::make_shared<std::atomic<int>>(0);
+    return [gate, trackedStore, server1ExitSignal = std::move(server1ExitSignal), createdCount]() mutable -> std::shared_ptr<mcp::server::Server>
+    {
+      const bool isFirstServer = createdCount->fetch_add(1) == 0;
+      mcp::lifecycle::session::ToolsCapability toolsCapability;
+      mcp::lifecycle::session::TasksCapability tasksCapability;
+      tasksCapability.toolsCall = true;
+      tasksCapability.cancel = true;
+      mcp::server::ServerConfiguration config;
+      config.capabilities = mcp::lifecycle::session::ServerCapabilities(std::nullopt, std::nullopt, std::nullopt, std::nullopt, toolsCapability, tasksCapability, std::nullopt);
+      config.emitTaskStatusNotifications = true;
+      if (isFirstServer)
+      {
+        config.taskStore = trackedStore;
+      }
+      auto server = mcp::server::Server::create(std::move(config));
+
+      mcp::server::ToolDefinition def;
+      def.name = "slow-notify-task";
+      def.description = "Blocks until test releases gate";
+      def.inputSchema = mcp::jsonrpc::JsonValue::object();
+      def.inputSchema["type"] = "object";
+      def.execution = mcp::jsonrpc::JsonValue::object();
+      (*def.execution)["taskSupport"] = "optional";
+
+      std::shared_ptr<ExitSignal> handlerExitSignal = isFirstServer ? std::move(server1ExitSignal) : nullptr;
+      server->registerTool(std::move(def),
+                           [gate, handlerExitSignal = std::move(handlerExitSignal)](const mcp::server::ToolCallContext &) -> mcp::server::CallToolResult
+                           {
+                             gate->markEntered();
+                             static_cast<void>(gate->releaseFuture.wait_for(std::chrono::seconds {10}));
+                             gate->exited.store(true);
+                             return mcp::server::CallToolResult::text("done");
+                           });
+      return server;
+    };
+  };
+
+  SECTION("DELETE session offloaded stop leaves transport pending queue empty and fresh session starts clean")
+  {
+    const auto gate = std::make_shared<WorkerGate>();
+    const auto cancelCalled = std::make_shared<std::promise<void>>();
+    auto cancelFuture = cancelCalled->get_future();
+    const auto trackedStore = std::make_shared<CancelTrackingTaskStore>(std::make_shared<mcp::util::InMemoryTaskStore>(), cancelCalled);
+    auto server1ExitSignal = std::make_shared<ExitSignal>();
+    auto server1DestroyedFuture = server1ExitSignal->destroyed.get_future();
+
+    mcp::server::StreamableHttpServerRunnerOptions options;
+    options.transportOptions.http.endpoint.bindAddress = "127.0.0.1";
+    options.transportOptions.http.endpoint.path = "/mcp";
+    options.transportOptions.http.requireSessionId = true;
+    options.transportOptions.allowDeleteSession = true;
+    options.transportOptions.http.workerThreadCount = 1U;
+
+    mcp::server::StreamableHttpServerRunner runner(makeRunnerFactory(gate, trackedStore, std::move(server1ExitSignal)), std::move(options));
+    struct GateGuard
+    {
+      std::shared_ptr<WorkerGate> gate;
+      ~GateGuard() { gate->open(); }
+    } gateGuard {gate};
+    runner.start();
+
+    mcp_transport::http::HttpClientOptions clientOptions;
+    clientOptions.endpointUrl = "http://127.0.0.1:" + std::to_string(runner.localPort()) + "/mcp";
+    mcp_transport::http::HttpClientRuntime client(std::move(clientOptions));
+
+    const mcp_http::ServerResponse init1 = client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeInitializeRequestJson()));
+    REQUIRE(init1.statusCode == 200);
+    const std::optional<std::string> session1 = mcp_http::getHeader(init1.headers, mcp_http::kHeaderMcpSessionId);
+    REQUIRE(session1.has_value());
+    REQUIRE(client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeInitializedNotificationJson(), *session1)).statusCode == 202);
+
+    const mcp_http::ServerResponse taskResp = client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeBlockingTaskCallJson(), *session1));
+    REQUIRE(taskResp.statusCode == 200);
+    REQUIRE(gate->entered.get_future().wait_for(std::chrono::seconds {10}) == std::future_status::ready);
+
+    const mcp_http::ServerResponse delResp = client.execute(makeRequest(mcp_http::ServerRequestMethod::kDelete, "/mcp", std::nullopt, *session1));
+    REQUIRE(delResp.statusCode == 204);
+    REQUIRE_FALSE(gate->exited.load());
+
+    REQUIRE(cancelFuture.wait_for(std::chrono::seconds {10}) == std::future_status::ready);
+    gate->open();
+    REQUIRE(server1DestroyedFuture.wait_for(std::chrono::seconds {10}) == std::future_status::ready);
+
+    REQUIRE(runner.pendingSessionCount() == 0);
+    REQUIRE(runner.streamCount() == 0);
+
+    // A brand-new session starts with an empty outbound queue (priming event only).
+    const mcp_http::ServerResponse init2 = client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeInitializeRequestJson()));
+    REQUIRE(init2.statusCode == 200);
+    const std::optional<std::string> session2 = mcp_http::getHeader(init2.headers, mcp_http::kHeaderMcpSessionId);
+    REQUIRE(session2.has_value());
+    REQUIRE(*session2 != *session1);
+    REQUIRE(client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeInitializedNotificationJson(), *session2)).statusCode == 202);
+    const mcp_http::ServerResponse sse2 = client.execute(makeRequest(mcp_http::ServerRequestMethod::kGet, "/mcp", std::nullopt, *session2, "text/event-stream"));
+    REQUIRE(sse2.statusCode == 200);
+    const auto events = mcp::http::sse::parseEvents(sse2.body);
+    REQUIRE(events.size() == 1);
+    REQUIRE(events.front().data.empty());
+    REQUIRE(runner.pendingSessionCount() == 0);
+
+    runner.stop();
+  }
+
+  SECTION("LRU eviction offloaded stop leaves transport pending queue empty and replacement session starts clean")
+  {
+    const auto gate = std::make_shared<WorkerGate>();
+    const auto cancelCalled = std::make_shared<std::promise<void>>();
+    auto cancelFuture = cancelCalled->get_future();
+    const auto trackedStore = std::make_shared<CancelTrackingTaskStore>(std::make_shared<mcp::util::InMemoryTaskStore>(), cancelCalled);
+    auto server1ExitSignal = std::make_shared<ExitSignal>();
+    auto server1DestroyedFuture = server1ExitSignal->destroyed.get_future();
+
+    mcp::server::StreamableHttpServerRunnerOptions options;
+    options.transportOptions.http.endpoint.bindAddress = "127.0.0.1";
+    options.transportOptions.http.endpoint.path = "/mcp";
+    options.transportOptions.http.requireSessionId = true;
+    options.transportOptions.http.workerThreadCount = 1U;
+    options.maxSessionCount = 1;
+
+    mcp::server::StreamableHttpServerRunner runner(makeRunnerFactory(gate, trackedStore, std::move(server1ExitSignal)), std::move(options));
+    struct GateGuard
+    {
+      std::shared_ptr<WorkerGate> gate;
+      ~GateGuard() { gate->open(); }
+    } gateGuard {gate};
+    runner.start();
+
+    mcp_transport::http::HttpClientOptions clientOptions;
+    clientOptions.endpointUrl = "http://127.0.0.1:" + std::to_string(runner.localPort()) + "/mcp";
+    mcp_transport::http::HttpClientRuntime client(std::move(clientOptions));
+
+    const mcp_http::ServerResponse init1 = client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeInitializeRequestJson()));
+    REQUIRE(init1.statusCode == 200);
+    const std::optional<std::string> session1 = mcp_http::getHeader(init1.headers, mcp_http::kHeaderMcpSessionId);
+    REQUIRE(session1.has_value());
+    REQUIRE(client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeInitializedNotificationJson(), *session1)).statusCode == 202);
+
+    const mcp_http::ServerResponse taskResp = client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeBlockingTaskCallJson(), *session1));
+    REQUIRE(taskResp.statusCode == 200);
+    REQUIRE(gate->entered.get_future().wait_for(std::chrono::seconds {10}) == std::future_status::ready);
+
+    // Creating Session 2 LRU-evicts Session 1 and offloads its stop.
+    const mcp_http::ServerResponse init2 = client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeInitializeRequestJson()));
+    REQUIRE(init2.statusCode == 200);
+    const std::optional<std::string> session2 = mcp_http::getHeader(init2.headers, mcp_http::kHeaderMcpSessionId);
+    REQUIRE(session2.has_value());
+    REQUIRE(*session2 != *session1);
+    REQUIRE_FALSE(gate->exited.load());
+
+    REQUIRE(cancelFuture.wait_for(std::chrono::seconds {10}) == std::future_status::ready);
+    gate->open();
+    REQUIRE(server1DestroyedFuture.wait_for(std::chrono::seconds {10}) == std::future_status::ready);
+
+    REQUIRE(runner.pendingSessionCount() == 0);
+
+    REQUIRE(client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeInitializedNotificationJson(), *session2)).statusCode == 202);
+    const mcp_http::ServerResponse sse2 = client.execute(makeRequest(mcp_http::ServerRequestMethod::kGet, "/mcp", std::nullopt, *session2, "text/event-stream"));
+    REQUIRE(sse2.statusCode == 200);
+    const auto events = mcp::http::sse::parseEvents(sse2.body);
+    REQUIRE(events.size() == 1);
+    REQUIRE(events.front().data.empty());
+    REQUIRE(runner.pendingSessionCount() == 0);
+
+    runner.stop();
+  }
+}

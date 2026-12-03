@@ -102,6 +102,9 @@ public:
   /// tail's reader closes it.
   [[nodiscard]] auto streamCount() const -> std::size_t;
 
+  /// Number of sessions for which server messages are currently queued without a stream.
+  [[nodiscard]] auto pendingSessionCount() const -> std::size_t;
+
 private:
   struct Impl;
   std::unique_ptr<Impl> impl_;

@@ -1,0 +1,25 @@
+{
+  "package": "TSK",
+  "scenarios": [
+    {
+      "id": "TSK-N-921",
+      "polarity": "negative",
+      "rows": [
+        "TSK-16"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_server_streamable_http_runner",
+      "case": "StreamableHttpServerRunner leaves no pending transport state when offloaded session stop emits task cancellation notifications"
+    },
+    {
+      "id": "TSK-N-924",
+      "polarity": "negative",
+      "rows": [
+        "TSK-16"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_server",
+      "case": "ToolTaskContext mutators after worker drops the last Server reference do not invoke task store"
+    }
+  ]
+}

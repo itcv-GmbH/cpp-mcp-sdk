@@ -2698,6 +2698,15 @@ struct StreamableHttpServer::Impl
 
   auto enqueueServerMessage(const jsonrpc::Message &message, const std::optional<std::string> &sessionId) -> bool
   {
+    if (sessionId.has_value())
+    {
+      const auto session = sessions.find(*sessionId);
+      if (session == sessions.end() || session->second.state != SessionLookupState::kActive)
+      {
+        return false;
+      }
+    }
+
     StreamState *stream = chooseTargetStream(sessionId, message);
     if (stream != nullptr)
     {
@@ -2712,6 +2721,11 @@ struct StreamableHttpServer::Impl
       }
 
       return true;
+    }
+
+    if (options.http.limits.maxSseBufferedMessages == 0)
+    {
+      return false;
     }
 
     auto &pendingMessages = pendingMessagesBySession[sessionKey(sessionId)];
@@ -2856,6 +2870,12 @@ auto StreamableHttpServer::streamCount() const -> std::size_t
 {
   const std::scoped_lock lock(impl_->mutex);
   return impl_->streams.size();
+}
+
+auto StreamableHttpServer::pendingSessionCount() const -> std::size_t
+{
+  const std::scoped_lock lock(impl_->mutex);
+  return impl_->pendingMessagesBySession.size();
 }
 
 }  // namespace mcp::transport::http

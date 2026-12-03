@@ -39,6 +39,10 @@ public:
   /// (transport::http::StreamableHttpServer::streamCount()).
   [[nodiscard]] auto streamCount() const -> std::size_t;
 
+  /// Number of sessions for which the runner's transport has queued server
+  /// messages without a stream (transport::http::StreamableHttpServer::pendingSessionCount()).
+  [[nodiscard]] auto pendingSessionCount() const -> std::size_t;
+
 private:
   struct Impl;
   std::unique_ptr<Impl> impl_;

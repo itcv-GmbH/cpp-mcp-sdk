@@ -93,6 +93,38 @@ private:
   transport::http::StreamableHttpServer *server_;
 };
 
+/// Per-session outbound gate layered over the runner's TransportHandle.
+/// Closing it waits for any in-flight enqueue from this session's server and
+/// drops every later one, even if the session id is later reused.
+class SessionOutboundGate
+{
+public:
+  explicit SessionOutboundGate(std::shared_ptr<TransportHandle> transport)
+    : transport_(std::move(transport))
+  {
+  }
+
+  template<typename Function>
+  auto use(Function &&function) -> bool
+  {
+    const std::shared_lock lock(mutex_);
+    return transport_ && transport_->use(std::forward<Function>(function));
+  }
+
+  auto close() -> void
+  {
+    std::shared_ptr<TransportHandle> droppedTransport;
+    {
+      const std::unique_lock lock(mutex_);
+      droppedTransport = std::move(transport_);
+    }
+  }
+
+private:
+  std::shared_mutex mutex_;
+  std::shared_ptr<TransportHandle> transport_;
+};
+
 /// Subscriptions: pushes subscription-stream messages through the transport's
 /// request-scoped SSE stream. The transport writes the acknowledgment (from
 /// preResponseMessages) under its own lock when creating the stream, so any
@@ -167,6 +199,7 @@ struct StreamableHttpServerRunner::Impl
   struct SessionEntry
   {
     std::shared_ptr<Server> server;
+    std::shared_ptr<SessionOutboundGate> outboundGate;
     std::chrono::steady_clock::time_point lastActivity;
   };
 
@@ -269,15 +302,24 @@ struct StreamableHttpServerRunner::Impl
   auto removeServer(const std::string &sessionId) -> void
   {
     std::shared_ptr<Server> serverToStop;
-
+    std::shared_ptr<SessionOutboundGate> gateToClose;
     {
       const std::scoped_lock lock(sessionMutex);
       const auto it = sessionServers.find(sessionId);
       if (it != sessionServers.end())
       {
-        serverToStop = it->second.server;
+        serverToStop = std::move(it->second.server);
+        gateToClose = std::move(it->second.outboundGate);
         sessionServers.erase(it);
       }
+    }
+
+    // Close the session's outbound gate before removing transport state so
+    // nothing its still-stopping server emits can re-create pending queues
+    // or deliver stale notifications to a later session.
+    if (gateToClose)
+    {
+      gateToClose->close();
     }
 
     // Clear transport-level session/stream state immediately so subsequent
@@ -300,6 +342,7 @@ struct StreamableHttpServerRunner::Impl
   auto stopAllServers() -> void
   {
     std::vector<std::shared_ptr<Server>> serversToStop;
+    std::vector<std::shared_ptr<SessionOutboundGate>> gatesToClose;
     std::shared_ptr<Server> singleServerToStop;
     std::shared_ptr<Server> statelessServerToStop;
     std::unique_ptr<boost::asio::thread_pool> stopPoolToJoin;
@@ -307,10 +350,13 @@ struct StreamableHttpServerRunner::Impl
     {
       const std::scoped_lock lock(sessionMutex);
 
-      // Collect all per-session servers
-      for (const auto &pair : sessionServers)
+      // Collect all per-session servers and their outbound gates
+      serversToStop.reserve(sessionServers.size());
+      gatesToClose.reserve(sessionServers.size());
+      for (auto &pair : sessionServers)
       {
-        serversToStop.push_back(pair.second.server);
+        serversToStop.push_back(std::move(pair.second.server));
+        gatesToClose.push_back(std::move(pair.second.outboundGate));
       }
       sessionServers.clear();
 
@@ -332,6 +378,15 @@ struct StreamableHttpServerRunner::Impl
       const std::scoped_lock lock(stopPoolMutex);
       stopPoolShutDown = true;
       stopPoolToJoin = std::move(sessionStopPool);
+    }
+
+    // Close per-session outbound gates before stopping servers outside lock
+    for (const auto &gate : gatesToClose)
+    {
+      if (gate)
+      {
+        gate->close();
+      }
     }
 
     // Stop all per-session servers outside lock
@@ -398,8 +453,15 @@ struct StreamableHttpServerRunner::Impl
       return;
     }
 
+    struct EvictedSession
+    {
+      std::string sessionId;
+      std::shared_ptr<Server> server;
+      std::shared_ptr<SessionOutboundGate> outboundGate;
+    };
+
     const auto now = std::chrono::steady_clock::now();
-    std::vector<std::pair<std::string, std::shared_ptr<Server>>> evictedServers;
+    std::vector<EvictedSession> evictedServers;
 
     {
       const std::scoped_lock lock(sessionMutex);
@@ -418,7 +480,7 @@ struct StreamableHttpServerRunner::Impl
           const auto idleDuration = now - it->second.lastActivity;
           if (idleDuration >= *options.idleSessionTimeout)
           {
-            evictedServers.emplace_back(it->first, it->second.server);
+            evictedServers.push_back(EvictedSession {it->first, std::move(it->second.server), std::move(it->second.outboundGate)});
             it = sessionServers.erase(it);
           }
           else
@@ -462,19 +524,23 @@ struct StreamableHttpServerRunner::Impl
           const auto mapIt = sessionServers.find(sorted[i].first);
           if (mapIt != sessionServers.end())
           {
-            evictedServers.emplace_back(mapIt->first, mapIt->second.server);
+            evictedServers.push_back(EvictedSession {mapIt->first, std::move(mapIt->second.server), std::move(mapIt->second.outboundGate)});
             sessionServers.erase(mapIt);
           }
         }
       }
     }  // release sessionMutex
 
-    // Remove transport state immediately and offload evicted server stops so
-    // the HTTP thread serving another request never stalls on task-worker joins.
-    for (auto &[sessionId, server] : evictedServers)
+    // Close each evicted session's outbound gate before removing transport
+    // state, then offload server stop so HTTP threads never stall on joins.
+    for (auto &evicted : evictedServers)
     {
-      streamableServer.removeSession(sessionId);
-      scheduleServerStop(std::move(server));
+      if (evicted.outboundGate)
+      {
+        evicted.outboundGate->close();
+      }
+      streamableServer.removeSession(evicted.sessionId);
+      scheduleServerStop(std::move(evicted.server));
     }
   }
 
@@ -485,7 +551,7 @@ struct StreamableHttpServerRunner::Impl
   auto resolveExistingSession(const std::string &sessionId) -> std::shared_ptr<Server>
   {
     std::shared_ptr<Server> expiredServer;
-
+    std::shared_ptr<SessionOutboundGate> expiredGate;
     {
       const std::scoped_lock lock(sessionMutex);
       const auto it = sessionServers.find(sessionId);
@@ -499,7 +565,8 @@ struct StreamableHttpServerRunner::Impl
         const auto idleDuration = std::chrono::steady_clock::now() - it->second.lastActivity;
         if (idleDuration >= *options.idleSessionTimeout)
         {
-          expiredServer = it->second.server;
+          expiredServer = std::move(it->second.server);
+          expiredGate = std::move(it->second.outboundGate);
           sessionServers.erase(it);
         }
       }
@@ -512,6 +579,10 @@ struct StreamableHttpServerRunner::Impl
     }
 
     // Finish idle-expiry cleanup outside the lock without stalling HTTP threads.
+    if (expiredGate)
+    {
+      expiredGate->close();
+    }
     streamableServer.removeSession(sessionId);
     scheduleServerStop(std::move(expiredServer));
     return nullptr;
@@ -813,9 +884,9 @@ struct StreamableHttpServerRunner::Impl
 
         // Transactional create: build/start/initialize outside the map, commit on success
         server = createServerWithSharedPools();
-
+        const auto outboundGate = std::make_shared<SessionOutboundGate>(transportHandle);
         server->setOutboundMessageSender(
-          [handle = transportHandle, sessionId = *routingSessionId](const jsonrpc::RequestContext &msgContext, const jsonrpc::Message &message) -> void
+          [handle = outboundGate, sessionId = *routingSessionId](const jsonrpc::RequestContext &msgContext, const jsonrpc::Message &message) -> void
           {
             // NOLINTNEXTLINE(misc-const-correctness)
             std::optional<std::string> targetSessionId = msgContext.sessionId.has_value() ? msgContext.sessionId : sessionId;
@@ -832,6 +903,7 @@ struct StreamableHttpServerRunner::Impl
         }
         catch (...)
         {
+          outboundGate->close();
           try
           {
             server->stop();
@@ -845,6 +917,7 @@ struct StreamableHttpServerRunner::Impl
 
         if (!result.response.has_value() || std::holds_alternative<jsonrpc::ErrorResponse>(*result.response))
         {
+          outboundGate->close();
           try
           {
             server->stop();
@@ -862,7 +935,7 @@ struct StreamableHttpServerRunner::Impl
         bool overCapacity = false;
         {
           const std::scoped_lock lock(sessionMutex);
-          auto [it, inserted] = sessionServers.try_emplace(*routingSessionId, SessionEntry {server, std::chrono::steady_clock::now()});
+          auto [it, inserted] = sessionServers.try_emplace(*routingSessionId, SessionEntry {server, outboundGate, std::chrono::steady_clock::now()});
           committed = inserted;
           if (inserted && options.maxSessionCount.has_value() && sessionServers.size() > *options.maxSessionCount)
           {
@@ -874,6 +947,7 @@ struct StreamableHttpServerRunner::Impl
 
         if (!committed)
         {
+          outboundGate->close();
           try
           {
             server->stop();
@@ -1195,6 +1269,11 @@ auto StreamableHttpServerRunner::localPort() const noexcept -> std::uint16_t
 auto StreamableHttpServerRunner::streamCount() const -> std::size_t
 {
   return impl_->streamableServer.streamCount();
+}
+
+auto StreamableHttpServerRunner::pendingSessionCount() const -> std::size_t
+{
+  return impl_->streamableServer.pendingSessionCount();
 }
 
 auto StreamableHttpServerRunner::options() const -> const StreamableHttpServerRunnerOptions &

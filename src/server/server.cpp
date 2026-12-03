@@ -2490,7 +2490,8 @@ auto Server::launchToolTask(const jsonrpc::RequestContext &context,
     {
       try
       {
-        ToolTaskContext taskContext(taskId, context, toolName, std::move(arguments), taskReceiver);
+        ToolTaskContext taskContext(
+          taskId, context, toolName, std::move(arguments), taskReceiver, std::shared_ptr<const std::atomic<bool>>(workersState, &workersState->serverDestroyed));
         jsonrpc::Response toolResponse;
         std::optional<std::string> statusMessage;
         try

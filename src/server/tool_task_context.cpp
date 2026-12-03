@@ -1,3 +1,4 @@
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -25,14 +26,24 @@
 namespace mcp::server
 {
 
-ToolTaskContext::ToolTaskContext(
-  std::string taskId, jsonrpc::RequestContext requestContext, std::string toolName, jsonrpc::JsonValue arguments, std::shared_ptr<util::TaskReceiver> receiver)
+ToolTaskContext::ToolTaskContext(std::string taskId,
+                                 jsonrpc::RequestContext requestContext,
+                                 std::string toolName,
+                                 jsonrpc::JsonValue arguments,
+                                 std::shared_ptr<util::TaskReceiver> receiver,
+                                 std::shared_ptr<const std::atomic<bool>> serverDestroyed)
   : taskId_(std::move(taskId))
   , requestContext_(std::move(requestContext))
   , toolName_(std::move(toolName))
   , arguments_(std::move(arguments))
   , receiver_(std::move(receiver))
+  , serverDestroyed_(std::move(serverDestroyed))
 {
+}
+
+auto ToolTaskContext::isServerDestroyed() const noexcept -> bool
+{
+  return serverDestroyed_ && serverDestroyed_->load(std::memory_order_acquire);
 }
 
 auto ToolTaskContext::taskId() const noexcept -> const std::string &
@@ -57,7 +68,7 @@ auto ToolTaskContext::arguments() const noexcept -> const jsonrpc::JsonValue &
 
 auto ToolTaskContext::setStatusMessage(std::optional<std::string> statusMessage) -> bool
 {
-  if (!receiver_)
+  if (!receiver_ || isServerDestroyed())
   {
     return false;
   }
@@ -69,7 +80,7 @@ auto ToolTaskContext::setStatusMessage(std::optional<std::string> statusMessage)
 
 auto ToolTaskContext::setTtl(std::optional<std::int64_t> ttlMs) -> bool
 {
-  if (!receiver_)
+  if (!receiver_ || isServerDestroyed())
   {
     return false;
   }
@@ -81,7 +92,7 @@ auto ToolTaskContext::setTtl(std::optional<std::int64_t> ttlMs) -> bool
 
 auto ToolTaskContext::setPollInterval(std::optional<std::int64_t> pollIntervalMs) -> bool
 {
-  if (!receiver_)
+  if (!receiver_ || isServerDestroyed())
   {
     return false;
   }
@@ -102,7 +113,7 @@ auto ToolTaskContext::supportsInputRequest(const jsonrpc::JsonValue &inputReques
 
 auto ToolTaskContext::requestInput(mrtr::InputRequests inputRequests, std::optional<std::string> statusMessage) -> std::optional<mrtr::InputResponses>
 {
-  if (!receiver_)
+  if (!receiver_ || isServerDestroyed())
   {
     return std::nullopt;
   }
@@ -157,7 +168,7 @@ auto ToolTaskContext::requestInput(mrtr::InputRequests inputRequests, std::optio
     responses.emplace(std::string(entry.key()), entry.value());
   }
 
-  if (receiver_->updateTaskStatus(requestContext_, taskId_, util::TaskStatus::kWorking).error != util::TaskStoreError::kNone)
+  if (isServerDestroyed() || receiver_->updateTaskStatus(requestContext_, taskId_, util::TaskStatus::kWorking).error != util::TaskStoreError::kNone)
   {
     return std::nullopt;
   }

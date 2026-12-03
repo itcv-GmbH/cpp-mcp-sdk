@@ -367,14 +367,15 @@ auto SubscriptionRegistry::cancelOnDrainWriteFailure(const Key &key) -> void
 auto SubscriptionRegistry::waitForDrains(const std::vector<Key> &keysToWait) -> bool
 {
   bool anyActivated = false;
+  const std::thread::id currentThreadId = std::this_thread::get_id();
   std::unique_lock<std::mutex> lock(mutex_);
   for (const Key &key : keysToWait)
   {
     drainCv_.wait(lock,
-                  [this, &key]() -> bool
+                  [this, &key, currentThreadId]() -> bool
                   {
                     const auto it = subscriptions_.find(key);
-                    return it == subscriptions_.end() || it->second.closed || !it->second.draining;
+                    return it == subscriptions_.end() || it->second.closed || !it->second.draining || it->second.drainThreadId == currentThreadId;
                   });
     const auto it = subscriptions_.find(key);
     if (it != subscriptions_.end() && !it->second.closed && it->second.state == EntryState::kActive)
@@ -723,6 +724,7 @@ auto SubscriptionRegistry::close(const jsonrpc::RequestId &requestId, std::optio
     jsonrpc::RequestId requestId;
     std::shared_ptr<SubscriptionSink> sink;
     Completion completion;
+    bool overflowed = false;
   };
 
   std::vector<ClosingEntry> closing;
@@ -756,7 +758,7 @@ auto SubscriptionRegistry::close(const jsonrpc::RequestId &requestId, std::optio
       const auto it = subscriptions_.find(key);
       if (it != subscriptions_.end())
       {
-        closing.push_back(ClosingEntry {it->first.second, std::move(it->second.sink), std::move(it->second.completion)});
+        closing.push_back(ClosingEntry {it->first.second, std::move(it->second.sink), std::move(it->second.completion), it->second.state == EntryState::kOverflowed});
         subscriptions_.erase(it);
       }
     }
@@ -767,6 +769,12 @@ auto SubscriptionRegistry::close(const jsonrpc::RequestId &requestId, std::optio
   {
     try
     {
+      if (closingEntry.overflowed)
+      {
+        failOverflowedSubscription(closingEntry.requestId, closingEntry.sink, closingEntry.completion);
+        continue;
+      }
+
       const std::shared_ptr<SubscriptionSink> &sink = closingEntry.sink;
       const Completion &completion = closingEntry.completion;
       // Server-initiated teardown: cancelled notification, then final response.

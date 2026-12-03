@@ -1741,5 +1741,66 @@ TEST_CASE("HTTP server preserves legacy session requests with single MCP-Protoco
   REQUIRE(handlerCalls == 1);
 }
 
+TEST_CASE("StreamableHttpServer refuses enqueueServerMessage for removed or inactive sessions without recreating pending queues", "[transport][http][server][F1-N-920]")
+{
+  auto makeStatusNotification = []() -> mcp::jsonrpc::Message
+  {
+    mcp::jsonrpc::Notification notification;
+    notification.method = "notifications/tasks/status";
+    notification.params = mcp::jsonrpc::JsonValue::object();
+    (*notification.params)["taskId"] = "task-churn";
+    (*notification.params)["status"] = "cancelled";
+    return mcp::jsonrpc::Message {std::move(notification)};
+  };
+
+  SECTION("removeSession prevents pending queue recreation and stale delivery on same-id re-registration or new session")
+  {
+    mcp_http::StreamableHttpServerOptions options;
+    options.http.requireSessionId = true;
+    mcp_http::StreamableHttpServer server(options);
+    server.upsertSession("session-churn", mcp_http::SessionLookupState::kActive, std::string(mcp::sdk::kProtocolVersion20251125));
+    server.removeSession("session-churn");
+
+    REQUIRE_FALSE(server.enqueueServerMessage(makeStatusNotification(), std::string("session-churn")));
+    REQUIRE(server.pendingSessionCount() == 0);
+
+    // Re-registering the same session id must not deliver stale messages.
+    server.upsertSession("session-churn", mcp_http::SessionLookupState::kActive, std::string(mcp::sdk::kProtocolVersion20251125));
+    const mcp_http::ServerResponse reopened = server.handleRequest(makeHeaderedRequest(mcp_http::ServerRequestMethod::kGet, "/mcp", std::nullopt, "session-churn"));
+    REQUIRE(reopened.statusCode == 200);
+    REQUIRE(reopened.sse.has_value());
+    REQUIRE(reopened.sse->events.size() == 1);
+    REQUIRE(reopened.sse->events.front().data.empty());
+
+    // A distinct new session also starts with an empty queue.
+    server.upsertSession("session-fresh", mcp_http::SessionLookupState::kActive, std::string(mcp::sdk::kProtocolVersion20251125));
+    const mcp_http::ServerResponse freshStream = server.handleRequest(makeHeaderedRequest(mcp_http::ServerRequestMethod::kGet, "/mcp", std::nullopt, "session-fresh"));
+    REQUIRE(freshStream.statusCode == 200);
+    REQUIRE(freshStream.sse.has_value());
+    REQUIRE(freshStream.sse->events.size() == 1);
+    REQUIRE(freshStream.sse->events.front().data.empty());
+  }
+
+  SECTION("DELETE and non-active session states refuse enqueueServerMessage without growing pending map")
+  {
+    mcp_http::StreamableHttpServerOptions options;
+    options.http.requireSessionId = true;
+    options.allowDeleteSession = true;
+    mcp_http::StreamableHttpServer server(options);
+    server.upsertSession("session-del", mcp_http::SessionLookupState::kActive, std::string(mcp::sdk::kProtocolVersion20251125));
+
+    const mcp_http::ServerResponse delResp = server.handleRequest(makeHeaderedRequest(mcp_http::ServerRequestMethod::kDelete, "/mcp", std::nullopt, "session-del"));
+    REQUIRE(delResp.statusCode == 204);
+
+    REQUIRE_FALSE(server.enqueueServerMessage(makeStatusNotification(), std::string("session-del")));
+    REQUIRE(server.pendingSessionCount() == 0);
+
+    server.upsertSession("session-del", mcp_http::SessionLookupState::kActive, std::string(mcp::sdk::kProtocolVersion20251125));
+    REQUIRE(server.setSessionState("session-del", mcp_http::SessionLookupState::kTerminated));
+    REQUIRE_FALSE(server.enqueueServerMessage(makeStatusNotification(), std::string("session-del")));
+    REQUIRE(server.pendingSessionCount() == 0);
+  }
+}
+
 // NOLINTEND(llvm-prefer-static-over-anonymous-namespace, readability-function-cognitive-complexity, cppcoreguidelines-avoid-magic-numbers,
 // readability-magic-numbers, misc-const-correctness)

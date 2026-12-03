@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -32,7 +33,12 @@ class MCP_SDK_EXPORT ToolTaskContext
 {
 public:
   /// @p receiver null makes an inline context (see the class description).
-  ToolTaskContext(std::string taskId, jsonrpc::RequestContext requestContext, std::string toolName, jsonrpc::JsonValue arguments, std::shared_ptr<util::TaskReceiver> receiver);
+  ToolTaskContext(std::string taskId,
+                  jsonrpc::RequestContext requestContext,
+                  std::string toolName,
+                  jsonrpc::JsonValue arguments,
+                  std::shared_ptr<util::TaskReceiver> receiver,
+                  std::shared_ptr<const std::atomic<bool>> serverDestroyed = nullptr);
 
   [[nodiscard]] auto taskId() const noexcept -> const std::string &;
   /// The `tools/call` request that created the task (caller's auth context,
@@ -41,13 +47,15 @@ public:
   [[nodiscard]] auto toolName() const noexcept -> const std::string &;
   [[nodiscard]] auto arguments() const noexcept -> const jsonrpc::JsonValue &;
 
-  /// Replaces the task's `statusMessage`. False when there is no task or it
-  /// already reached a terminal status.
+  /// Replaces the task's `statusMessage`. False when there is no task, it
+  /// already reached a terminal status, or the owning server was destroyed.
   auto setStatusMessage(std::optional<std::string> statusMessage) -> bool;
   /// Changes `ttlMs` (from `createdAt`; std::nullopt is unlimited). False
-  /// when there is no task, it is terminal, or the store refuses the value.
+  /// when there is no task, it is terminal, the owning server was destroyed,
+  /// or the store refuses the value.
   auto setTtl(std::optional<std::int64_t> ttlMs) -> bool;
-  /// Changes `pollIntervalMs`. False when there is no task or it is terminal.
+  /// Changes `pollIntervalMs`. False when there is no task, it is terminal,
+  /// or the owning server was destroyed.
   auto setPollInterval(std::optional<std::int64_t> pollIntervalMs) -> bool;
 
   /// Whether the client declared support for @p inputRequest (an
@@ -84,11 +92,14 @@ public:
   auto onCancel(std::function<void()> callback) -> bool;
 
 private:
+  [[nodiscard]] auto isServerDestroyed() const noexcept -> bool;
+
   std::string taskId_;
   jsonrpc::RequestContext requestContext_;
   std::string toolName_;
   jsonrpc::JsonValue arguments_;
   std::shared_ptr<util::TaskReceiver> receiver_;
+  std::shared_ptr<const std::atomic<bool>> serverDestroyed_;
 };
 
 }  // namespace mcp::server
