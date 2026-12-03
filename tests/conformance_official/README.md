@@ -41,8 +41,8 @@ Python 3 for the runner.
 
 | Label | Tests |
 |---|---|
-| `conformance_official` | `mcp_sdk_conformance_official_setup_npm` (the `npm ci` fixture setup), `mcp_sdk_conformance_official_server_<scenario>` for the 33 core scenarios that pass, the 3 Skills server scenarios and 8 Tasks scenarios, and `mcp_sdk_conformance_official_client_<scenario>[_2026-07-28]` for the 7 client scenarios on both wires (see "Extension scenarios") |
-| `conformance_gap` | the 4 core scenarios that fail today, `mcp_sdk_conformance_official_server_tasks-dispatch-and-envelope`, and `mcp_sdk_conformance_official_server_requirements_2026-07-28` (the whole requirement set against one long-lived fixture). See `KNOWN_GAPS.md`. |
+| `conformance_official` | `mcp_sdk_conformance_official_setup_npm` (the `npm ci` fixture setup), `mcp_sdk_conformance_official_server_<scenario>` for the 33 core scenarios that pass, the 3 Skills server scenarios and 9 Tasks scenarios, and `mcp_sdk_conformance_official_client_<scenario>[_2026-07-28]` for the 7 client scenarios on both wires (see "Extension scenarios") |
+| `conformance_gap` | the 4 core scenarios that fail today and `mcp_sdk_conformance_official_server_requirements_2026-07-28` (the whole requirement set against one long-lived fixture). See `KNOWN_GAPS.md`. |
 
 The client fixture and the auth scenarios need `MCP_SDK_ENABLE_AUTH`; the Skills
 fixture and scenarios need `MCP_SDK_ENABLE_SKILLS`. Without them those tests are
@@ -186,7 +186,7 @@ suggests polling every 250 ms. Its tools, as the scenario sources at the pin
 | `tasks-request-headers` | `conformance_official` | 4 plus `wire-schema-valid`: matched `Mcp-Method`/`Mcp-Name` accepted, mismatched `Mcp-Method` and `Mcp-Name` refused with `-32020` |
 | `tasks-required-task-error` | `conformance_official` | 2 plus `wire-schema-valid`: `-32021` and `data.requiredCapabilities.extensions` |
 | `tasks-mrtr-composition` | `conformance_official` | 1 plus `wire-schema-valid`: multi round-trip input, then the task, whose result carries the answer |
-| `tasks-dispatch-and-envelope` | `conformance_gap` | 7 of 9 pass; `tasks/update` with a never-issued key whose value is not an `InputResponse` is refused by schema validation (`KNOWN_GAPS.md`) |
+| `tasks-dispatch-and-envelope` | `conformance_official` | 8 plus `wire-schema-valid`: removed methods, the legacy `task` parameter, strong consistency, unknown task, and `tasks/update` with a never-issued key |
 | `tasks-status-notifications` | not registered | at the pin it returns one SKIPPED check without contacting the server (its harness awaits a rewrite against `subscriptions/listen`); a skipped check cannot pass a test |
 
 The plan (section 7) counted 9 `tasks-*` scenarios; the pin has 10, and the

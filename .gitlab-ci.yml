@@ -692,6 +692,8 @@ build:windows:msvc:
 
 evidence:collect:
   stage: evidence
+  # Also after a failed lane: the records of what failed are the point.
+  when: always
   image: python:3.12-slim
   tags: [linux, docker]
   timeout: 15m
