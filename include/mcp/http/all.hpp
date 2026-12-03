@@ -10,3 +10,4 @@
 #include <mcp/http/sse/encoding.hpp>
 #include <mcp/http/sse/event.hpp>
 #include <mcp/http/sse/event_id_cursor.hpp>
+#include <mcp/http/sse/event_stream_parser.hpp>

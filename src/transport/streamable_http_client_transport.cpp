@@ -42,7 +42,7 @@ public:
                                 http::StreamableHttpClient::RequestExecutor requestExecutor,
                                 std::function<void(const jsonrpc::Message &)> inboundMessageHandler)
     : options_(withLiveMessageHandler(std::move(options), inboundMessageHandler))
-    , client_(std::move(options_), std::move(requestExecutor))
+    , client_(std::move(options_), wrapExecutor(std::move(requestExecutor)))
     , inboundMessageHandler_(std::move(inboundMessageHandler))
     , enableGetListen_(options_.enableGetListen)
   {
@@ -81,18 +81,11 @@ public:
 
   auto stop() noexcept -> void override
   {
-    // Unblock send() calls reading long-lived response streams first.
-    closeStreams();
-
+    bool wasRunning = false;
     std::unique_ptr<detail::InboundLoop> inboundLoop;
     {
-      // Idempotent: check if already stopped
       const std::scoped_lock lock(mutex_);
-      if (!running_)
-      {
-        return;
-      }
-
+      wasRunning = running_;
       running_ = false;
 
       // Signal the listen loop to stop and detach the loop instance while protected by mutex.
@@ -103,11 +96,16 @@ public:
       listenLoopStarted_ = false;
     }
 
+    // Unblock any in-flight send()/listen() calls (before or after headers) and
+    // clear remembered early-cancel request ids unconditionally.
+    closeStreams();
+
     if (inboundLoop != nullptr)
     {
       try
       {
         inboundLoop->stop();
+        closeStreams();
         inboundLoop->join();
       }
       catch (...)
@@ -115,6 +113,11 @@ public:
         // Suppress exceptions - stop() is noexcept
         suppressException();
       }
+    }
+
+    if (!wasRunning)
+    {
+      return;
     }
 
     try
@@ -186,6 +189,28 @@ public:
   }
 
 private:
+  auto wrapExecutor(http::StreamableHttpClient::RequestExecutor requestExecutor) -> http::StreamableHttpClient::RequestExecutor
+  {
+    if (!requestExecutor)
+    {
+      return requestExecutor;
+    }
+
+    return [this, executor = std::move(requestExecutor)](const http::ServerRequest &request) -> http::ServerResponse
+    {
+      if (request.method != http::ServerRequestMethod::kDelete)
+      {
+        const std::scoped_lock lock(mutex_);
+        if (!running_)
+        {
+          throw std::runtime_error("HTTP transport stopped before request completed.");
+        }
+      }
+
+      return executor(request);
+    };
+  }
+
   /// Messages of response streams read live reach the transport's inbound
   /// handler as they arrive, like every other inbound message.
   static auto withLiveMessageHandler(http::StreamableHttpClientOptions options, const std::function<void(const jsonrpc::Message &)> &inboundMessageHandler)
@@ -194,7 +219,6 @@ private:
     options.liveMessageHandler = inboundMessageHandler;
     return options;
   }
-
   auto startListenLoop() -> void
   {
     const std::scoped_lock lock(mutex_);

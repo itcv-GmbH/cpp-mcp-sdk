@@ -11,9 +11,9 @@
 #include <mcp/transport/http/http_server_runtime.hpp>
 #include <mcp/transport/http/http_status_error.hpp>
 #include <mcp/transport/http/protocol_version_header_state.hpp>
+#include <mcp/transport/http/request_cancellation.hpp>
 #include <mcp/transport/http/request_header_validation.hpp>
 #include <mcp/transport/http/request_kind.hpp>
-#include <mcp/transport/http/request_validation_options.hpp>
 #include <mcp/transport/http/request_validation_result.hpp>
 #include <mcp/transport/http/request_validator.hpp>
 #include <mcp/transport/http/server_request.hpp>

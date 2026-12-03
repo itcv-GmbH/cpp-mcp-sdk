@@ -25,6 +25,11 @@ public:
 
   [[nodiscard]] auto execute(const http::ServerRequest &request) const -> http::ServerResponse;
 
+  /// Aborts every exchange currently in flight on this runtime (resolve,
+  /// connect, TLS handshake, request write, header read, or whole-body read).
+  /// Safe to call from any thread; does not affect later execute() calls.
+  auto cancelInFlight() const noexcept -> void;
+
 private:
   struct Impl;
   std::unique_ptr<Impl> impl_;

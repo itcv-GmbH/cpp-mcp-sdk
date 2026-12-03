@@ -1,0 +1,135 @@
+{
+  "package": "F1",
+  "scenarios": [
+    {
+      "id": "F1-P-640",
+      "polarity": "positive",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_runtime",
+      "case": "HttpClientRuntime aborts in-flight exchanges before response headers arrive"
+    },
+    {
+      "id": "F1-P-641",
+      "polarity": "positive",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_client",
+      "case": "StreamableHttpClient::closeRequestStream unblocks send blocked before response headers arrive"
+    },
+    {
+      "id": "F1-P-642",
+      "polarity": "positive",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_client",
+      "case": "closeLiveStreams and StreamableHttpClientTransport::stop unblock send before response headers arrive"
+    },
+    {
+      "id": "F1-N-643",
+      "polarity": "negative",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_client",
+      "case": "Pre-header cancellation isolates sibling requests and legacy closeRequestStream aborts nothing"
+    },
+    {
+      "id": "F1-N-644",
+      "polarity": "negative",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_client",
+      "case": "Late closeRequestStream after send completes does not cancel a subsequent request reusing the id"
+    },
+    {
+      "id": "F1-N-645",
+      "polarity": "negative",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_client",
+      "case": "closeLiveStreams and transport stop clear unconsumed early-cancelled request ids"
+    },
+    {
+      "id": "F1-P-646",
+      "polarity": "positive",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_client",
+      "case": "Live SSE stream ignores keep-alive comment lines past maxMessageSizeBytes without aborting"
+    },
+    {
+      "id": "F1-P-647",
+      "polarity": "positive",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_sse",
+      "case": "WHATWG SSE parser handles leading BOM, CR/LF/CRLF line endings, comments, and field rules"
+    },
+    {
+      "id": "F1-N-648",
+      "polarity": "negative",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_sse",
+      "case": "WHATWG SSE parser ignores id with NUL, non-numeric retry, and standalone comments"
+    },
+    {
+      "id": "F1-P-649",
+      "polarity": "positive",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_client",
+      "case": "Live SSE stream handles split leading UTF-8 BOM and CR-only line endings"
+    },
+    {
+      "id": "F1-P-650",
+      "polarity": "positive",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_client",
+      "case": "Live SSE send records Last-Event-ID and responseStreamOpen matching non-live semantics"
+    },
+    {
+      "id": "F1-P-651",
+      "polarity": "positive",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_client",
+      "case": "Pre-2026-07-28 live SSE send resumes via GET Last-Event-ID on clean EOF before final response"
+    },
+    {
+      "id": "F1-N-652",
+      "polarity": "negative",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_client",
+      "case": "Modern 2026-07-28 live SSE send never issues GET resume on EOF even after receiving event ids"
+    }
+  ]
+}

@@ -1133,5 +1133,334 @@ TEST_CASE("HttpServerRuntime refuses oversized request headers with 431 without 
   REQUIRE_FALSE(resp.keep_alive());
   REQUIRE(handlerCalls->load() == 0U);
 }
+namespace
+{
+
+/// Raw TCP server that accepts loopback connections, records receipt of bytes
+/// (or immediate TCP accept for TLS handshake stall), and never responds.
+class R2SilentServer
+{
+public:
+  explicit R2SilentServer(bool signalOnAccept)
+    : signalOnAccept_(signalOnAccept)
+    , acceptor_(io_, tcp::endpoint(asio::ip::address_v4::loopback(), 0))
+    , port_(acceptor_.local_endpoint().port())
+  {
+    work_.emplace(io_.get_executor());
+    startAccept();
+    worker_ = std::thread([this]() -> void { io_.run(); });
+  }
+
+  ~R2SilentServer() { stop(); }
+
+  R2SilentServer(const R2SilentServer &) = delete;
+  R2SilentServer(R2SilentServer &&) = delete;
+  auto operator=(const R2SilentServer &) -> R2SilentServer & = delete;
+  auto operator=(R2SilentServer &&) -> R2SilentServer & = delete;
+
+  [[nodiscard]] auto httpEndpointUrl() const -> std::string { return "http://127.0.0.1:" + std::to_string(port_) + "/mcp"; }
+  [[nodiscard]] auto httpsEndpointUrl() const -> std::string { return "https://127.0.0.1:" + std::to_string(port_) + "/mcp"; }
+
+  [[nodiscard]] auto waitReady(std::chrono::milliseconds limit = std::chrono::seconds {5}) -> bool
+  {
+    const std::optional<std::string> token = readyChannel_.read(limit);
+    return token.has_value() && !token->empty();
+  }
+
+  auto closeAccepted() -> void
+  {
+    asio::post(io_,
+               [this]() -> void
+               {
+                 for (const std::shared_ptr<tcp::socket> &sock : sockets_)
+                 {
+                   boost::system::error_code ignored;
+                   sock->close(ignored);
+                 }
+                 sockets_.clear();
+               });
+  }
+
+  auto stop() -> void
+  {
+    if (stopped_.exchange(true))
+    {
+      return;
+    }
+    readyChannel_.close();
+    asio::post(io_,
+               [this]() -> void
+               {
+                 boost::system::error_code ignored;
+                 acceptor_.close(ignored);
+                 for (const std::shared_ptr<tcp::socket> &sock : sockets_)
+                 {
+                   sock->close(ignored);
+                 }
+                 sockets_.clear();
+                 work_.reset();
+               });
+    if (worker_.joinable())
+    {
+      worker_.join();
+    }
+  }
+
+private:
+  auto startAccept() -> void
+  {
+    auto sock = std::make_shared<tcp::socket>(io_);
+    acceptor_.async_accept(*sock,
+                           [this, sock](const boost::system::error_code &error) -> void
+                           {
+                             if (error)
+                             {
+                               return;
+                             }
+                             sockets_.push_back(sock);
+                             if (signalOnAccept_)
+                             {
+                               static_cast<void>(readyChannel_.write("1"));
+                             }
+                             else
+                             {
+                               auto buf = std::make_shared<std::string>(1024U, '\0');
+                               sock->async_read_some(asio::buffer(buf->data(), buf->size()),
+                                                     [this, sock, buf](const boost::system::error_code &readError, std::size_t bytes) -> void
+                                                     {
+                                                       if (!readError && bytes > 0U)
+                                                       {
+                                                         static_cast<void>(readyChannel_.write("1"));
+                                                       }
+                                                     });
+                             }
+                             startAccept();
+                           });
+  }
+
+  bool signalOnAccept_ = false;
+  asio::io_context io_ {1};
+  std::optional<asio::executor_work_guard<asio::io_context::executor_type>> work_;
+  tcp::acceptor acceptor_;
+  std::uint16_t port_ = 0;
+  std::vector<std::shared_ptr<tcp::socket>> sockets_;
+  mcp_http::SseStreamChannel readyChannel_;
+  std::atomic<bool> stopped_ {false};
+  std::thread worker_;
+};
+
+class R2ThreadGuard
+{
+public:
+  R2ThreadGuard(std::thread &thread, std::function<void()> abortAction)
+    : thread_(thread)
+    , abortAction_(std::move(abortAction))
+  {
+  }
+
+  ~R2ThreadGuard()
+  {
+    if (abortAction_)
+    {
+      try
+      {
+        abortAction_();
+      }
+      catch (...)
+      {
+      }
+    }
+    if (thread_.joinable())
+    {
+      thread_.join();
+    }
+  }
+
+  R2ThreadGuard(const R2ThreadGuard &) = delete;
+  R2ThreadGuard(R2ThreadGuard &&) = delete;
+  auto operator=(const R2ThreadGuard &) -> R2ThreadGuard & = delete;
+  auto operator=(R2ThreadGuard &&) -> R2ThreadGuard & = delete;
+
+private:
+  std::thread &thread_;
+  std::function<void()> abortAction_;
+};
+
+}  // namespace
+
+TEST_CASE("HttpClientRuntime aborts in-flight exchanges before response headers arrive", "[transport][http][runtime][F1-P-640]")
+{
+  constexpr std::chrono::seconds kWaitBound {5};
+
+  SECTION("cancelInFlight aborts a plain HTTP exchange stalled waiting for headers")
+  {
+    R2SilentServer silent(/*signalOnAccept=*/false);
+    mcp_http::HttpClientOptions options = makeClientOptions(silent.httpEndpointUrl());
+    options.requestTimeout = std::chrono::seconds {30};
+    const mcp_http::HttpClientRuntime runtime(std::move(options));
+
+    const auto doneChannel = std::make_shared<mcp_http::SseStreamChannel>();
+    const auto capturedError = std::make_shared<std::exception_ptr>();
+    std::thread caller(
+      [&runtime, doneChannel, capturedError]() -> void
+      {
+        mcp_http::ServerRequest request;
+        request.method = mcp_http::ServerRequestMethod::kPost;
+        request.path = "/mcp";
+        request.body = "{}";
+        request.streamResponse = true;
+        try
+        {
+          static_cast<void>(runtime.execute(request));
+        }
+        catch (...)
+        {
+          *capturedError = std::current_exception();
+        }
+        static_cast<void>(doneChannel->write("1"));
+      });
+    const R2ThreadGuard guard(caller,
+                              [&runtime, &silent]() -> void
+                              {
+                                runtime.cancelInFlight();
+                                silent.closeAccepted();
+                              });
+
+    REQUIRE(silent.waitReady(kWaitBound));
+    runtime.cancelInFlight();
+    const std::optional<std::string> doneToken = doneChannel->read(kWaitBound);
+    REQUIRE(doneToken.has_value());
+    REQUIRE_FALSE(doneToken->empty());
+    caller.join();
+    REQUIRE(*capturedError != nullptr);
+  }
+
+  SECTION("RequestCancellation aborts only the cancelled exchange while another on the same runtime completes")
+  {
+    mcp_http::HttpServerRuntime server(makeServerOptions());
+    const auto firstEntered = std::make_shared<mcp_http::SseStreamChannel>();
+    const auto releaseFirst = std::make_shared<mcp_http::SseStreamChannel>();
+    server.setRequestHandler(
+      [firstEntered, releaseFirst](const mcp_http::ServerRequest &request) -> mcp_http::ServerResponse
+      {
+        if (request.path == "/stall")
+        {
+          static_cast<void>(firstEntered->write("1"));
+          static_cast<void>(releaseFirst->read(std::chrono::seconds {5}));
+        }
+        mcp_http::ServerResponse response;
+        response.statusCode = 200;
+        response.body = "ok";
+        return response;
+      });
+    server.start();
+
+    mcp_http::HttpClientOptions options = makeClientOptions("http://127.0.0.1:" + std::to_string(server.localPort()) + "/mcp");
+    options.requestTimeout = std::chrono::seconds {30};
+    const mcp_http::HttpClientRuntime runtime(std::move(options));
+
+    const auto cancelFirst = std::make_shared<mcp_http::RequestCancellation>();
+    const auto doneFirst = std::make_shared<mcp_http::SseStreamChannel>();
+    const auto errFirst = std::make_shared<std::exception_ptr>();
+    std::thread firstThread(
+      [&runtime, cancelFirst, doneFirst, errFirst]() -> void
+      {
+        mcp_http::ServerRequest request;
+        request.method = mcp_http::ServerRequestMethod::kPost;
+        request.path = "/stall";
+        request.body = "{}";
+        request.streamResponse = true;
+        request.cancellation = cancelFirst;
+        try
+        {
+          static_cast<void>(runtime.execute(request));
+        }
+        catch (...)
+        {
+          *errFirst = std::current_exception();
+        }
+        static_cast<void>(doneFirst->write("1"));
+      });
+    const R2ThreadGuard guard(firstThread,
+                              [cancelFirst, releaseFirst, &server]() -> void
+                              {
+                                cancelFirst->cancel();
+                                static_cast<void>(releaseFirst->write("1"));
+                                server.stop();
+                              });
+
+    const std::optional<std::string> entered = firstEntered->read(kWaitBound);
+    REQUIRE(entered.has_value());
+    REQUIRE_FALSE(entered->empty());
+
+    cancelFirst->cancel();
+    const std::optional<std::string> firstDone = doneFirst->read(kWaitBound);
+    REQUIRE(firstDone.has_value());
+    REQUIRE_FALSE(firstDone->empty());
+    firstThread.join();
+    REQUIRE(*errFirst != nullptr);
+
+    // A subsequent exchange on the same runtime still succeeds.
+    mcp_http::ServerRequest okRequest;
+    okRequest.method = mcp_http::ServerRequestMethod::kPost;
+    okRequest.path = "/mcp";
+    okRequest.body = "{}";
+    const mcp_http::ServerResponse okResponse = runtime.execute(okRequest);
+    REQUIRE(okResponse.statusCode == 200);
+    REQUIRE(okResponse.body == "ok");
+
+    static_cast<void>(releaseFirst->write("1"));
+    server.stop();
+  }
+
+#if MCP_SDK_ENABLE_TLS
+  SECTION("RequestCancellation aborts a stalled TLS handshake before ServerHello")
+  {
+    R2SilentServer silentTls(/*signalOnAccept=*/true);
+    mcp_http::HttpClientOptions options = makeClientOptions(silentTls.httpsEndpointUrl());
+    options.tls.verifyPeer = false;
+    options.connectTimeout = std::chrono::seconds {30};
+    options.requestTimeout = std::chrono::seconds {30};
+    const mcp_http::HttpClientRuntime runtime(std::move(options));
+
+    const auto cancellation = std::make_shared<mcp_http::RequestCancellation>();
+    const auto doneChannel = std::make_shared<mcp_http::SseStreamChannel>();
+    const auto capturedError = std::make_shared<std::exception_ptr>();
+    std::thread caller(
+      [&runtime, cancellation, doneChannel, capturedError]() -> void
+      {
+        mcp_http::ServerRequest request;
+        request.method = mcp_http::ServerRequestMethod::kPost;
+        request.path = "/mcp";
+        request.body = "{}";
+        request.streamResponse = true;
+        request.cancellation = cancellation;
+        try
+        {
+          static_cast<void>(runtime.execute(request));
+        }
+        catch (...)
+        {
+          *capturedError = std::current_exception();
+        }
+        static_cast<void>(doneChannel->write("1"));
+      });
+    const R2ThreadGuard guard(caller,
+                              [cancellation, &silentTls]() -> void
+                              {
+                                cancellation->cancel();
+                                silentTls.closeAccepted();
+                              });
+
+    REQUIRE(silentTls.waitReady(kWaitBound));
+    cancellation->cancel();
+    const std::optional<std::string> doneToken = doneChannel->read(kWaitBound);
+    REQUIRE(doneToken.has_value());
+    REQUIRE_FALSE(doneToken->empty());
+    caller.join();
+    REQUIRE(*capturedError != nullptr);
+  }
+#endif
+}
 
 // NOLINTEND(llvm-prefer-static-over-anonymous-namespace, cppcoreguidelines-avoid-magic-numbers, readability-magic-numbers)
