@@ -15,7 +15,7 @@ Defined in `include/mcp/sdk/version.hpp`:
 
 Set `ClientProtocolMode::kStateless`, or set `ClientInitializeConfiguration::protocolVersion` to `2026-07-28`. The client skips `initialize`, sends protocol/capability/identity metadata on every request, and probes `server/discover` before its first operation. It selects the newest mutually supported revision and falls back to the legacy lifecycle when the peer is not modern.
 
-Streamable HTTP requests carry `MCP-Protocol-Version`, `Mcp-Method`, and `Mcp-Name`; modern traffic does not use `Mcp-Session-Id`. Servers dispatch each request independently.
+Streamable HTTP requests carry `MCP-Protocol-Version`, `Mcp-Method`, and `Mcp-Name`; modern traffic does not use `Mcp-Session-Id`. Servers dispatch each request independently. Duplicate `MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name`, or `Mcp-Param-*` headers, and comma-joined `MCP-Protocol-Version` or `Mcp-Method` values, are rejected with HTTP `400` and JSON-RPC `-32020` (`HeaderMismatch`).
 
 ### Legacy (`2025-11-25` and earlier)
 
@@ -26,7 +26,7 @@ Legacy mode retains the `initialize` / `notifications/initialized` lifecycle and
 - `2025-03-26`
 - `2024-11-05`
 
-If the server returns a revision the client does not support, initialization fails with a lifecycle error. When a legacy HTTP request has neither a protocol header nor session state, request validation falls back to `2025-03-26`.
+If the server returns a revision the client does not support, initialization fails with a lifecycle error. When a legacy HTTP request has neither a protocol header nor session state, request validation falls back to `2025-03-26`. Duplicate `MCP-Protocol-Version` headers on legacy requests (and in `validateServerRequest()`) are rejected with HTTP `400`.
 
 ## Upgrade strategy
 

@@ -9,7 +9,7 @@ This quickstart starts with a concise `SimpleServer` onboarding path, then cover
 
 ## Simplest path
 
-Start with [`examples/simple_stdio_server/`](../examples/simple_stdio_server/) for a concise stdio server. `mcp::server::SimpleServer` infers MCP capabilities from the tools, resources, and prompts you register, and its `runStdio()` method owns the blocking stdio runner.
+Start with [`examples/simple_stdio_server/`](../examples/simple_stdio_server/) for a concise stdio server. `mcp::server::SimpleServer` infers MCP capabilities from the tools, resources, and prompts you register (including those added inside `configure()` callbacks), and its `runStdio()` method owns the blocking stdio runner.
 
 Build the example:
 
@@ -31,8 +31,8 @@ For an end-to-end protocol check, run the [example's smoke test](../examples/sim
 
 The SDK provides three high-level runners that handle transport lifecycle and session management:
 
-- **STDIO Runner** (`mcp::server::StdioServerRunner`): Guarantees no logs to stdout (logs go to stderr). Creates one `Server` instance per `run()` call.
-- **HTTP Runner** (`mcp::server::StreamableHttpServerRunner`): Provides `start()`/`stop()` methods and creates one `mcp::Server` per `MCP-Session-Id` via a `ServerFactory`. Supports multi-client isolation when `requireSessionId=true`.
+- **STDIO Runner** (`mcp::server::StdioServerRunner`): Guarantees no logs to stdout (logs go to stderr), serializes all stdout writes (responses, outbound notifications, subscription fan-out, and error responses) through one output channel, creates one `Server` instance per `run()` call, and stops the server before closing the output channel on exit.
+- **HTTP Runner** (`mcp::server::StreamableHttpServerRunner`): Provides `start()`/`stop()` methods and creates one `mcp::Server` per `MCP-Session-Id` via a `ServerFactory`. Supports multi-client isolation when `requireSessionId=true`, and offloads per-session `Server::stop()` calls (on HTTP `DELETE`, 404 cleanup, or idle/LRU eviction) onto a background pool so unrelated sessions are not stalled waiting for task workers.
 - **Combined Runner** (`mcp::server::CombinedServerRunner`): Supports starting STDIO, HTTP, or both in a single process. Shares a `ServerFactory` across transports.
 
 ## Prerequisites
@@ -51,11 +51,11 @@ cmake -S . -B build/ci -DCMAKE_TOOLCHAIN_FILE=build/dev/conan_generators/conan_t
 cmake --build build/ci --target mcp_sdk_example_stdio_server mcp_sdk_example_http_server_auth mcp_sdk_example_dual_transport_server
 ```
 
-`MCP_SDK_BUILD_EXAMPLES` defaults to `ON`, but keeping it explicit in quickstart commands avoids confusion in custom builds.
+`MCP_SDK_BUILD_EXAMPLES` defaults to `ON` in CMake, while the Conan toolchain sets it to `OFF`; keep `-DMCP_SDK_BUILD_EXAMPLES=ON` explicit in quickstart commands.
 
 ## Run a stdio server
 
-The stdio server example uses `mcp::server::StdioServerRunner`, which guarantees no logs go to stdout (they're written to stderr). The runner creates one `Server` instance per `run()` call and calls `start()` before processing messages.
+The stdio server example uses `mcp::server::StdioServerRunner`, which guarantees no logs go to stdout (they are written to stderr) and serializes all stdout writes through a single output channel closed on exit. The runner creates one `Server` instance per `run()` call, calls `start()` before processing messages, and calls `Server::stop()` when `run()` exits. `Server::stop()` and `~Server()` cancel and join in-flight task workers, so a tool task handler that ignores cancellation and blocks indefinitely in user code will block shutdown indefinitely.
 
 Start the example:
 

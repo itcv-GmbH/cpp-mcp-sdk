@@ -305,6 +305,7 @@ ctest --test-dir build/ci -C Release -L interop_ts --output-on-failure
 | `MCP_SDK_CONFORMANCE_TESTS` | OFF | Build the official MCP conformance suite lane (needs Node.js and npm) |
 | `MCP_SDK_TS_INTEROP_TESTS` | OFF | Build interop tests against the TypeScript MCP SDK (needs Node.js and npm) |
 | `MCP_SDK_SANITIZER` | (none) | `address` builds with AddressSanitizer and UndefinedBehaviorSanitizer, `thread` with ThreadSanitizer (GCC and Clang) |
+| `MCP_SDK_CATCH2_JUNIT_DIR` | (empty) | Directory for per-executable Catch2 JUnit XML files produced by `ctest` (empty disables) |
 
 Skills hashes skill files with OpenSSL, so `MCP_SDK_ENABLE_SKILLS=ON` requires
 `MCP_SDK_ENABLE_TLS=ON` and `MCP_SDK_ENABLE_AUTH=ON`. Turning TLS or auth off while

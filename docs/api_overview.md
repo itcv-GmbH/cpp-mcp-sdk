@@ -15,6 +15,9 @@ This document defines the initial public API surface and module boundaries for t
   - `include/mcp/transport/transport.hpp` defines the base transport contract (`attach`, `start`, `stop`, `send`).
   - `include/mcp/transport/stdio_transport.hpp` defines stdio transport options and type.
   - `include/mcp/transport/streamable_http_client_transport.hpp` defines Streamable HTTP transport options and type.
+  - `include/mcp/transport/http/request_cancellation.hpp` defines `mcp::transport::http::RequestCancellation` (`ServerRequest::cancellation`), and `HttpClientRuntime::cancelInFlight()` cancels in-flight HTTP exchanges before or after response headers arrive.
+  - `include/mcp/transport/http/http_client_address_blocked_error.hpp` (also exported from `include/mcp/transport/all.hpp`) defines `HttpClientAddressBlockedError`, thrown when `HttpClientOptions::addressFilter` rejects every resolved address.
+  - `include/mcp/http/sse/event_stream_parser.hpp` defines `mcp::http::sse::EventStreamParser`, the incremental WHATWG Server-Sent Events parser shared by `parseEvents()` and live streams.
 - Role facades:
   - `include/mcp/server.hpp` defines `mcp::Server` as a server-facing facade over a shared session.
   - `include/mcp/client.hpp` defines `mcp::Client` as a client-facing facade over a shared session.
@@ -30,8 +33,9 @@ The SDK provides runners for different transport types. The following rules defi
 ### STDIO Runner
 
 - Creates a `Server` instance from the `ServerFactory` at the start of each `run()` call.
+- Serializes all stdout writes (responses, outbound notifications, subscription fan-out, and error responses) through one output channel.
 - Calls `mcp::Server::start()` before processing messages within `run()`.
-- Calls `mcp::Server::stop()` when `run()` exits (including on exceptions).
+- Calls `mcp::Server::stop()` when `run()` exits (including on exceptions) and closes the output channel afterwards.
 
 ### Streamable HTTP Runner
 
@@ -62,22 +66,22 @@ The SDK provides runners for different transport types. The following rules defi
 
 ### Cleanup Triggers
 
-- **HTTP DELETE**: When an HTTP DELETE request is received for a specific sessionId, the runner must drop the corresponding `Server` instance after calling `mcp::Server::stop()`.
-- **HTTP 404**: When the transport returns HTTP 404 for a session (indicating the session is expired or terminated), the runner must drop the corresponding `Server` instance after calling `mcp::Server::stop()`.
+- **HTTP DELETE**: When an HTTP DELETE request is received for a specific sessionId, the runner drops the corresponding `Server` instance and offloads `mcp::Server::stop()` onto a background pool so unrelated HTTP sessions are not stalled waiting for task workers.
+- **HTTP 404 / eviction**: When the transport returns HTTP 404 for a session (expired or terminated) or evicts an idle/LRU session, the runner drops the corresponding `Server` instance and offloads `mcp::Server::stop()` onto the same background pool.
 
 ### Lifecycle Requirements
 
 - **Start**: The runner must call `mcp::Server::start()` for every `Server` instance it creates before handling any messages. `Server::start()` first runs the start validators installed with `Server::setStartValidator()` (in name order) and throws the first refusal; `Server::validateStart()` runs them without starting.
-- **Stop**: The runner must call `mcp::Server::stop()` before dropping a `Server` instance due to HTTP DELETE, HTTP 404 cleanup, runner stop, or runner destruction.
+- **Stop**: The runner must call `mcp::Server::stop()` before dropping a `Server` instance due to HTTP DELETE, HTTP 404 cleanup, eviction, runner stop, or runner destruction. `Server::stop()` and `~Server()` close open subscriptions, abort in-flight outbound requests (`jsonrpc::Router::stopOutboundRequests()`), cancel in-flight legacy and modern tasks, and join all task workers; a user tool handler that ignores cancellation and blocks indefinitely in user code will block `Server::stop()` and `~Server()` indefinitely.
 - Auth:
   - `include/mcp/auth/all.hpp` is the umbrella header for all auth types including async auth providers, verifiers, OAuth server/client types, protected resource metadata, the token endpoint client, the token providers and the authorization extension helpers. It includes `include/mcp/auth/jose/all.hpp` and, through the extension helpers, `include/mcp/client/client.hpp`; the JWT verifier has its own umbrella header (below).
   - `include/mcp/auth/oauth_token_endpoint.hpp` is the token endpoint client: `requestToken()` sends a form-encoded token request (any grant type, `resource` always included) with client authentication (`client_secret_basic`, `client_secret_post`, `private_key_jwt`, chosen from the server metadata) and parses the RFC 6749 success and error responses.
-  - `include/mcp/auth/access_token_provider.hpp` defines `AccessTokenProvider`, the token source of the HTTP client transport (`HttpClientOptions::accessTokenProvider`, `StreamableHttpClientOptions::accessTokenProvider`): the transport asks it for a token before each request and reports a `401` through `handleUnauthorized()`. Implementations also provide `authorizationContext()`, an opaque key that changes with the token and scopes the client's private result cache. `CachingAccessTokenProvider` caches a token, refreshes it before expiry and is bound to one issuer.
+  - `include/mcp/auth/access_token_provider.hpp` defines `AccessTokenProvider`, the token source of the HTTP client transport (`HttpClientOptions::accessTokenProvider`, `StreamableHttpClientOptions::accessTokenProvider`): the transport asks it for a token before each request and reports a `401` through `handleUnauthorized()`. Implementations also provide `authorizationContext()`, an opaque key that changes with the token and scopes the client's private result cache, and may override `accessTokenWithContext()` (`TokenWithContext`) to return the token and authorization context atomically. `CachingAccessTokenProvider` caches a token, refreshes it before expiry and is bound to one issuer.
   - `OAuthClientCredentialsProvider` and `EnterpriseManagedAuthorizationProvider` implement it for the two authorization extensions; `include/mcp/auth/authorization_extensions.hpp` connects a client with one of them and declares or advertises the extension.
   - `include/mcp/auth/jose/all.hpp` holds the JWS primitives (RS256, ES256): compact parse, sign and verify, JWK and PEM key import, and the `JwsSigner` interface (`PemJwsSigner`, or an HSM/KMS-backed implementation).
   - `include/mcp/auth/jwt/all.hpp` holds the built-in JWT access-token verifier (`AccessTokenVerifier`, an `OAuthTokenVerifier`) and its `JwksCache` (`JwksCacheOptions::fetchTimeout` bounds each key retrieval; an optional `refreshExecutor` keeps retrievals off the request path).
-  - Deadlines of the HTTP clients: `HttpClientOptions::connectTimeout` (30 s), `requestTimeout` (none by default) and `maxResponseBodyBytes` (8 MiB when zero); `DiscoverySecurityPolicy::requestTimeout` (30 s) for discovery fetches; `OAuthResourceAuthorizationOptions::tokenRequestTimeout` (30 s) for the providers' token requests. Defaults are listed in [security.md](security.md).
-  - With `MCP_SDK_ENABLE_AUTH=OFF` these headers stay available, and every token-endpoint, JOSE and JWT entry point throws the "disabled" error.
+  - Deadlines of the HTTP clients: `HttpClientOptions::connectTimeout` (30 s), `requestTimeout` (none by default) and `maxResponseBodyBytes` (8 MiB when zero); `DiscoverySecurityPolicy::requestTimeout` (30 s) for discovery and Server Card fetches; `OAuthResourceAuthorizationOptions::tokenRequestTimeout` (30 s) for the providers' token requests; `ResolveClientRegistrationRequest::requestTimeout` (30 s) and `securityPolicy` (`OAuthHttpSecurityPolicy`) for dynamic client registration. Defaults are listed in [security.md](security.md).
+  - With `MCP_SDK_ENABLE_AUTH=OFF` these headers stay available: constructors and token-endpoint, JOSE, and JWT key/parsing operations throw `OAuthClientError` (`kSecurityPolicyViolation`), while `jwt::verificationFailureName()` stays `noexcept` and returns the full `snake_case` names (and `KeySet::size()`/`empty()` and `AccessTokenVerifier::verify()`/`verifyToken()` do not throw).
 - Core constants and protocol errors:
   - `include/mcp/sdk/version.hpp` defines protocol and SDK version constants and negotiated-version accessors.
   - `include/mcp/sdk/errors.hpp` defines structured JSON-RPC error data (`code`, `message`, `data`).
@@ -87,11 +91,11 @@ The SDK provides runners for different transport types. The following rules defi
   - `include/mcp/server/streamable_http_runner.hpp` defines `mcp::server::StreamableHttpServerRunner` for Streamable HTTP.
   - `include/mcp/server/combined_runner.hpp` defines `mcp::server::CombinedServerRunner` for multi-transport servers.
 - Extensions (every extension is off until the application enables it; see [extensions.md](extensions.md)):
-  - `include/mcp/ext/all.hpp` is the extension framework: `ExtensionRegistry` and `ExtensionDescriptor` (methods, `Mcp-Name` sources and `resultType` values bound to an extension id), `clientDeclaresExtension()`/`clientExtensionSettings()` for handlers, and `makeMissingExtensionError()` (`-32021`). It does not include the extension modules below.
-  - `include/mcp/ext/apps/all.hpp`: MCP Apps (`enableApps` for capabilities, `SimpleServer` or `Server`, `registerUiResource`, `linkTool(Server&, ToolDefinition&, const ToolUiLink&)`, `registerAppTool`, `validateToolUiLinks`, `requireReadableUiLinks`, `clientSupportsApps`; client `declareAppsSupport`, `resolveToolUiResourceUri`).
-  - `include/mcp/ext/skills/all.hpp`: Skills (`SkillCatalog`, `SkillsServer`, `SkillsClient`; listings report rejected entries in `SkillListPage::problems`; `kRequiredMaxMessageSizeBytes` is the transport limit hosts and servers need). Present only when built with `MCP_SDK_ENABLE_SKILLS=ON`.
+  - `include/mcp/ext/all.hpp` is the extension framework: `ExtensionRegistry` and `ExtensionDescriptor` (methods, `Mcp-Name` sources and `resultType` values bound to an extension id), `clientDeclaresExtension()`/`clientExtensionSettings()` for handlers, and `makeMissingExtensionError()` (`-32021`). `ExtensionRegistry` starts with the built-in `io.modelcontextprotocol/ui` descriptor (`knownRevisions = {"2026-01-26"}`) without enabling Apps. It does not include the extension modules below.
+  - `include/mcp/ext/apps/all.hpp`: MCP Apps (`kStableRevision`, `isValidCspDomain`, `enableApps` for capabilities, `SimpleServer` or `Server`, `registerUiResource`, `linkTool(Server&, ToolDefinition&, const ToolUiLink&)`, `registerAppTool`, `validateToolUiLinks`, `requireReadableUiLinks`, `clientSupportsApps`; client `declareAppsSupport`, `resolveToolUiResourceUri`).
+  - `include/mcp/ext/skills/all.hpp`: Skills (`SkillCatalog`, `SkillCatalogOptions`, `SkillsServer`, `SkillsClient`, `SkillsClientOptions`; listings report rejected entries in `SkillListPage::problems`; `kRequiredMaxMessageSizeBytes` is the transport limit hosts and servers need). Present only when built with `MCP_SDK_ENABLE_SKILLS=ON`.
   - `include/mcp/ext/server_card/all.hpp`: Server Cards (`ServerCardBuilder`, `ServerCardPublisher`, `ServerCardClient`; catalog entries past `maxCatalogEntryFetches` come back as `UnresolvedCatalogEntry` for `fetchCatalogEntry()`).
-  - Tasks live in the server and client modules: `CallToolResult::runAsTask()` with `ToolTaskContext` (`include/mcp/server/tool_task_context.hpp`), and `Client::callToolOrTask()`, `fetchTask()`, `provideTaskInput()`, `requestTaskCancellation()`, `waitForTask()` (`TaskWaitOptions`) and `listenTasks()` with `TaskHandle`.
+  - Tasks live in the server and client modules: `CallToolResult::runAsTask()` with `ToolTaskContext` (`include/mcp/server/tool_task_context.hpp`), `TaskRecordResult::revision` / `TaskInputUpdateResult::revision` and `TaskReceiver::setErrorReporter()`, `mrtr::makeInputFetcher(InputHandlerSet, ClientCapabilityKinds, RequestContext)` (`ClientCapabilityKinds::samplingTools`), and `Client::callToolOrTask()`, `fetchTask()`, `provideTaskInput()`, `requestTaskCancellation()`, `waitForTask()` (`TaskWaitOptions`) and `listenTasks()` with `TaskHandle`.
   - Capabilities: `ServerCapabilities::setExtension()`, `ClientCapabilities::setExtension()`, `SimpleServer::extension()` and `Client::declareExtension()` opt in; `Client::serverExtensions()` reads the server's advertisement.
   - `jsonrpc::RequestContext` carries `clientExtensions` (the caller's validated declarations) and `requestMeta` (the raw request `_meta`).
 - Extra HTTP routes:
@@ -147,7 +151,7 @@ The factory is invoked by the runner to create Server instances:
 
 ### STDIO Runner
 
-The STDIO runner provides a blocking `run()` method that reads JSON-RPC messages from stdin and writes responses to stdout. Log messages are written to stderr by default to avoid polluting the JSON-RPC protocol stream.
+The STDIO runner provides a blocking `run()` method that reads JSON-RPC messages from stdin and serializes all stdout writes (responses, outbound notifications, subscription fan-out, and error responses) through one output channel closed after `Server::stop()` when `run()` exits. Log messages are written to stderr by default to avoid polluting the JSON-RPC protocol stream.
 
 ```cpp
 #include <mcp/server.hpp>

@@ -45,7 +45,7 @@ toolchain commands above for any build.
 | Option | Default | Description |
 |--------|---------|-------------|
 | `MCP_SDK_BUILD_TESTS` | ON | Build test suite |
-| `MCP_SDK_BUILD_EXAMPLES` | ON | Build examples |
+| `MCP_SDK_BUILD_EXAMPLES` | ON | Build examples (the Conan toolchain sets it to OFF; pass `-DMCP_SDK_BUILD_EXAMPLES=ON`) |
 | `BUILD_SHARED_LIBS` | OFF | Build shared libraries |
 | `MCP_SDK_ENABLE_TLS` | ON | Enable TLS (requires OpenSSL) |
 | `MCP_SDK_ENABLE_AUTH` | ON | Enable OAuth features |
@@ -54,6 +54,7 @@ toolchain commands above for any build.
 | `MCP_SDK_CONFORMANCE_TESTS` | OFF | Build the official MCP conformance suite lane (needs Node.js and npm) |
 | `MCP_SDK_TS_INTEROP_TESTS` | OFF | Build interop tests against the TypeScript MCP SDK (needs Node.js and npm) |
 | `MCP_SDK_SANITIZER` | (none) | `address` (ASan + UBSan) or `thread` (TSan) instrumentation; on Linux run TSan tests under `setarch "$(uname -m)" -R` |
+| `MCP_SDK_CATCH2_JUNIT_DIR` | (empty) | Directory for per-executable Catch2 JUnit XML files produced by `ctest` (empty disables) |
 
 ### Build Timeout
 
