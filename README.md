@@ -19,16 +19,19 @@
 
 ### Cross-Platform Support
 
-- **Linux** (Ubuntu 24.04+)
-- **macOS** (14+)
-- **Windows** (Server 2022+)
+Built and tested in CI on:
+
+- **Linux** (Ubuntu 24.04, GCC 13 and 14)
+- **macOS** (15, Apple Clang, arm64)
+- **Windows** (Server 2022, MSVC 14.3)
 
 ### Production-Ready
 
-- Comprehensive test suite (18K+ lines, conformance + integration tests)
+- Unit, conformance and cross-SDK integration tests (Python and TypeScript reference SDKs, the
+  official conformance suite), plus AddressSanitizer and ThreadSanitizer lanes on Linux
 - CI/CD with pinned dependencies for reproducible builds
 - Extensive documentation and security guidelines
-- Zero raw pointers - RAII throughout
+- RAII and smart pointers throughout the public API
 
 ## Quick Start
 
@@ -36,7 +39,7 @@
 
 - CMake 3.16+
 - C++17 compiler
-- Conan 2 (with Python) for dependency management
+- Conan 2.28+ (with Python) for dependency management
 - Python 3.12+ (for codebase checks)
 
 Dependencies are provided by **Conan 2** (`conanfile.py`); see
@@ -68,11 +71,14 @@ Windows uses the multi-config Visual Studio generator, so the build type is pass
 build/test time instead of configure time:
 
 ```bash
-conan install . --output-folder=build/dev -o "&:with_tests=True" -s build_type=Release --build=missing
+conan install . --output-folder=build/dev -o "&:with_tests=True" -s compiler.cppstd=17 -s build_type=Release --build=missing
 
 cmake -S . -B build\ci -DCMAKE_TOOLCHAIN_FILE=build/dev/conan_generators/conan_toolchain.cmake
 cmake --build build\ci --config Release --parallel
 ```
+
+`-s compiler.cppstd=17` is needed with MSVC: Conan's default there is C++14, and a Catch2
+built that way does not link with the C++17 test suite.
 
 Note: on Windows hosts whose user profile path contains spaces, point
 `CONAN_HOME` at a space-free location (e.g. a junction) — the Boost build tool
@@ -85,10 +91,13 @@ Note: on Windows hosts whose user profile path contains spaces, point
 ctest --test-dir build/ci -C Release --output-on-failure --parallel 2
 
 # Run specific test
-ctest --test-dir build/ci -C Release -R mcp_sdk_smoke_test -V
+ctest --test-dir build/ci -C Release -R mcp_sdk_test_smoke -V
 ```
 
 ### Basic Example - MCP Server
+
+`SimpleServer` is the shortest way to a working server: register tools, resources and prompts,
+then run it on stdio.
 
 ```cpp
 #include <string>
@@ -114,6 +123,10 @@ auto main() -> int
 }
 ```
 
+`examples/simple_stdio_server/` is this server with a prompt added. For Streamable HTTP,
+capabilities you set yourself or the extensions, use `mcp::server::Server` with a runner; see
+the [Server Quickstart](docs/quickstart_server.md).
+
 For a missing URI matched by a resource template, a handler may throw
 `mcp::server::ResourceReadError` carrying `kResourceNotFound`. The server
 returns the appropriate revision's resource-not-found code and the requested
@@ -127,48 +140,62 @@ authenticated identity; applications must authorize any requested scope.
 
 ### Basic Example - MCP Client
 
+This client starts the server above as a child process, talks to it over stdio and calls its
+`echo` tool. Pass the path of the server executable as the first argument.
+
 ```cpp
 #include <exception>
 #include <iostream>
+#include <string>
 #include <utility>
 
 #include <mcp/client.hpp>
 #include <mcp/jsonrpc/types.hpp>
-#include <mcp/transport/http/http_client_options.hpp>
+#include <mcp/transport/all.hpp>
 
-auto main() -> int
+auto main(int argc, char **argv) -> int
 {
+  if (argc < 2)
+  {
+    std::cerr << "usage: client <path-to-server-executable>" << '\n';
+    return 2;
+  }
+
   try
   {
-    // Create client
     auto client = mcp::Client::create();
-    
-    // Connect to MCP server via HTTP and start its transport lifecycle.
-    mcp::transport::http::HttpClientOptions httpOptions;
-    httpOptions.endpointUrl = "http://localhost:8080/mcp";
-    client->connectHttp(httpOptions);
+
+    // Start the server above as a child process and talk to it over stdio.
+    mcp::transport::StdioClientOptions stdioOptions;
+    stdioOptions.executablePath = argv[1];
+    client->connectStdio(stdioOptions);
     client->start();
 
+    // The handshake comes first; it also sends notifications/initialized.
+    static_cast<void>(client->initialize().get());
 
-    // List available tools
-    const auto toolsResult = client->listTools();
-    std::cout << "Available tools: " << toolsResult.tools.size() << '\n';
+    const auto tools = client->listTools();
+    std::cout << "Available tools: " << tools.tools.size() << '\n';
 
-    // Call a tool
     mcp::jsonrpc::JsonValue arguments = mcp::jsonrpc::JsonValue::object();
-    arguments["message"] = "Hello, MCP!";
-    client->callTool("echo", std::move(arguments));
+    arguments["text"] = "Hello, MCP!";
+    const auto result = client->callTool("echo", std::move(arguments));
+    std::cout << result.content.at(0)["text"].as<std::string>() << '\n';
 
     client->stop();
     return 0;
   }
-  catch (const std::exception& e)
+  catch (const std::exception &error)
   {
-    std::cerr << "Client error: " << e.what() << '\n';
+    std::cerr << "Client error: " << error.what() << '\n';
     return 1;
   }
 }
 ```
+
+For a server reached over HTTP, replace the stdio lines with `connectHttp()` and
+`mcp::transport::http::HttpClientOptions::endpointUrl`; see the
+[Client Quickstart](docs/quickstart_client.md).
 
 ## Installation
 
@@ -201,8 +228,16 @@ them up for you.
 
 ### Using CMake FetchContent
 
+The SDK finds its dependencies with `find_package()` (jsoncons, Boost, OpenSSL, and yaml-cpp
+while Skills is on), so your project has to provide them, for example through its own Conan
+toolchain. Switch off the SDK's tests, examples and clang-tidy run for an embedded build:
+
 ```cmake
 include(FetchContent)
+
+set(MCP_SDK_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(MCP_SDK_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(MCP_SDK_ENABLE_CLANG_TIDY OFF CACHE BOOL "" FORCE)
 
 FetchContent_Declare(
   mcp_sdk
@@ -223,12 +258,14 @@ target_link_libraries(your_target PRIVATE mcp::sdk)
 - [Security Guidelines](docs/security.md) - Security best practices
 - [Dependencies](docs/dependencies.md) - Dependency management
 - [Version Policy](docs/version_policy.md) - Protocol versioning strategy
+- [Schema Pinning](docs/schema_pinning.md) - The pinned MCP JSON Schema the SDK validates against
 
 ## Examples
 
 See [`examples/`](examples/) directory for complete working examples:
 
-- `minimal_example.cpp` - Basic SDK usage
+- `minimal_example.cpp` - Prints the SDK version (checks that a program builds and links)
+- `simple_stdio_server/` - stdio server built with `SimpleServer`
 - `stdio_server/` - stdio transport server
 - `dual_transport_server/` - Multi-transport server (stdio + HTTP)
 - `http_listen_example/` - HTTP server with listen mode
@@ -251,14 +288,16 @@ include/mcp/
 ├── server/          # Server component (tools, resources, prompts)
 ├── client/          # Client component (roots, sampling, elicitation)
 ├── transport/       # Transports (stdio, Streamable HTTP)
+├── http/            # Server-Sent Events encoding and parsing
 ├── jsonrpc/         # JSON-RPC 2.0 layer
+├── mrtr/            # Multi round-trip requests
 ├── auth/            # OAuth authorization (jose/: JWS primitives, jwt/: JWT verifier)
 ├── ext/             # Extension framework and extensions (apps/, skills/, server_card/)
 ├── security/        # Security policies and limits
 ├── schema/          # JSON Schema validation
 ├── lifecycle/       # Session lifecycle management
+├── sdk/             # Protocol versions, error codes, metadata keys
 └── util/            # Utilities (tasks, cancellation, progress)
-```
 
 ## Testing
 
@@ -289,6 +328,9 @@ ctest --test-dir build/ci -C Release -L conformance_official --output-on-failure
 
 # TypeScript SDK interop (requires MCP_SDK_TS_INTEROP_TESTS=ON, Node.js and npm)
 ctest --test-dir build/ci -C Release -L interop_ts --output-on-failure
+
+# Examples that run on their own (requires MCP_SDK_BUILD_EXAMPLES=ON)
+ctest --test-dir build/ci -C Release -L examples --output-on-failure
 ```
 
 ## Build Options
@@ -297,6 +339,7 @@ ctest --test-dir build/ci -C Release -L interop_ts --output-on-failure
 |--------|---------|-------------|
 | `MCP_SDK_BUILD_TESTS` | ON | Build test suite |
 | `MCP_SDK_BUILD_EXAMPLES` | ON | Build examples (the Conan toolchain sets it to OFF; pass `-DMCP_SDK_BUILD_EXAMPLES=ON`) |
+| `MCP_SDK_ENABLE_CLANG_TIDY` | ON | Run clang-tidy during the build when it is installed (set OFF for package and embedded builds) |
 | `BUILD_SHARED_LIBS` | OFF | Build shared libraries |
 | `MCP_SDK_ENABLE_TLS` | ON | Enable TLS (requires OpenSSL) |
 | `MCP_SDK_ENABLE_AUTH` | ON | Enable OAuth features |
@@ -305,6 +348,7 @@ ctest --test-dir build/ci -C Release -L interop_ts --output-on-failure
 | `MCP_SDK_CONFORMANCE_TESTS` | OFF | Build the official MCP conformance suite lane (needs Node.js and npm) |
 | `MCP_SDK_TS_INTEROP_TESTS` | OFF | Build interop tests against the TypeScript MCP SDK (needs Node.js and npm) |
 | `MCP_SDK_SANITIZER` | (none) | `address` builds with AddressSanitizer and UndefinedBehaviorSanitizer, `thread` with ThreadSanitizer (GCC and Clang) |
+| `MCP_SDK_COVERAGE` | OFF | Instrument the build for coverage and add the `mcp-sdk-coverage` and `mcp-sdk-coverage-gate` targets |
 | `MCP_SDK_CATCH2_JUNIT_DIR` | (empty) | Directory for per-executable Catch2 JUnit XML files produced by `ctest` (empty disables) |
 
 Skills hashes skill files with OpenSSL, so `MCP_SDK_ENABLE_SKILLS=ON` requires

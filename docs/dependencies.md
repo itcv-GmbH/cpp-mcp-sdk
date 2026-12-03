@@ -66,10 +66,10 @@ dependency is not resolved and tests are skipped.
 
 ### Using Conan 2
 
-The repository ships an in-repo `conanfile.py` recipe (`cpp-mcp-sdk`) as the single
-dependency graph for builds and packages. Only the Boost libraries the SDK actually
-uses are built (`system`, `filesystem`, `process`; `asio`/`beast` are header-only),
-so the install is much smaller than a full Boost build.
+The repository ships an in-repo `conanfile.py` recipe (`cpp-mcp-sdk`, requiring Conan
+`>= 2.28`) as the single dependency graph for builds and packages. Only the Boost
+libraries the SDK actually uses are built (`system`, `filesystem`, `process`;
+`asio`/`beast` are header-only), so the install is much smaller than a full Boost build.
 
 Developer flow (macOS/Linux) — the `-o "&:with_tests=True"` option pulls the Catch2
 `test_requires` and the `openssl` tool-require used by the TLS test fixtures:
@@ -82,10 +82,12 @@ ctest --test-dir build/ci -C Release --output-on-failure --parallel 2
 ```
 
 Windows (multi-config Visual Studio generator — omit `CMAKE_BUILD_TYPE` at configure,
-pass `--config`/`-C` at build/test time):
+pass `--config`/`-C` at build/test time, and pin `-s compiler.cppstd=17` because MSVC's
+Conan default is C++14, under which Catch2 omits `StringMaker<std::string_view>` and
+test linking fails):
 
 ```bash
-conan install . --output-folder=build/dev -o "&:with_tests=True" -s build_type=Release --build=missing
+conan install . --output-folder=build/dev -o "&:with_tests=True" -s compiler.cppstd=17 -s build_type=Release --build=missing
 
 cmake -S . -B build\ci -DCMAKE_TOOLCHAIN_FILE=build/dev/conan_generators/conan_toolchain.cmake
 cmake --build build\ci --config Release --parallel
@@ -128,6 +130,7 @@ this working tree with:
 
 ```bash
 conan create . --version=0.2.5 --build=missing
+# On Windows (MSVC), add: -s compiler.cppstd=17
 ```
 
 Consumers add `cpp-mcp-sdk/[>=0.2 <0.3]` to their requirements and link
@@ -141,8 +144,9 @@ target_link_libraries(your_target PRIVATE mcp::mcp_sdk)
 Boost / jsoncons / OpenSSL / yaml-cpp are required by the recipe as minimum-version
 ranges (`boost/[>=1.83 <1.91]`, `jsoncons/[>=1.7 <2]`, `openssl/[>=3.4 <4]`,
 `yaml-cpp/[>=0.9 <1]` while `with_skills=True`); a consumer's own (higher) pins win in
-the dependency graph. The recipe's `with_tls` / `with_auth` / `with_skills` /
-`with_legacy_http_sse_*` options map to the `MCP_SDK_*` feature flags above; tests,
+the dependency graph. The recipe's `shared` / `with_tls` / `with_auth` / `with_skills` /
+`with_legacy_http_sse_fallback` / `with_legacy_http_sse_server_compatibility` options
+map to `BUILD_SHARED_LIBS` and the corresponding `MCP_SDK_*` CMake flags; tests,
 examples and clang-tidy are always off in package builds.
 
 ### Platform Notes
@@ -171,7 +175,10 @@ find_package(Boost CONFIG REQUIRED)  # header-only asio/beast/process aliased on
 
 # OpenSSL: TLS and/or auth builds (config package first, then the FindOpenSSL module)
 if(MCP_SDK_ENABLE_TLS OR MCP_SDK_ENABLE_AUTH)
-    find_package(OpenSSL REQUIRED)
+    find_package(OpenSSL CONFIG QUIET)
+    if(NOT OpenSSL_FOUND)
+        find_package(OpenSSL REQUIRED)
+    endif()
 endif()
 
 # yaml-cpp: Skills builds only (linked PRIVATE)

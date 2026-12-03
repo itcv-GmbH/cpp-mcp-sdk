@@ -12,7 +12,7 @@ This example demonstrates:
 
 The MCP 2025-11-25 transport specification introduced "Listening for Messages from the Server" - a mechanism for servers to send requests to clients without waiting for a client request. This is achieved via HTTP GET SSE (Server-Sent Events):
 
-- **Client-side**: Configure `HttpClientOptions.enableGetListen = true` to enable GET requests for receiving server-initiated messages.
+- **Client-side**: Configure `StreamableHttpClientOptions::enableGetListen = true` (also available on `HttpClientOptions`, on by default) to enable GET requests for receiving server-initiated messages.
 - **Server-side**: Use `StreamableHttpServer::enqueueServerMessage()` to queue messages for delivery to connected clients.
 
 ## Key Concepts
@@ -75,4 +75,13 @@ cmake --build build/ci --target mcp_sdk_example_http_listen
 
 === Shutting Down ===
 === Example completed successfully ===
+
+Server-initiated message flow demonstrated:
+  1. Server returned useSse=true in initialize response
+  2. Client enabled GET SSE listen
+  3. Server called enqueueServerMessage(roots/list)
+  4. Client received request via GET SSE
+  5. Client invoked roots provider callback
+  6. Client sent response back to server
+  7. Server received and validated response
 ```

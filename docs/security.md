@@ -137,8 +137,8 @@ Credentials and tokens obtained from one authorization server are never sent to 
   fields and `string[]` for multi-select enums, while rejecting non-finite numbers and fractional answers for `integer`
   fields).
 - These checks, together with declared client capability checks (`elicitation.form`, `elicitation.url`, `sampling`,
-  `sampling.tools`, `roots`) and sampling request/result validation, apply equally to direct server-initiated requests
-  and `2026-07-28` MRTR/task `inputRequests`.
+  `sampling.tools`, `roots`) and sampling request (`CreateMessageRequest`) and result validation, apply equally to
+  direct server-initiated requests and `2026-07-28` MRTR/task `inputRequests`.
 
 Application-side expectation: do not auto-open URL-elicitation links without explicit user consent.
 
@@ -171,11 +171,11 @@ any allowed address of a dual-homed host and refusing hosts with no allowed addr
 Custom fetchers and executors retain strict pre-flight DNS validation (refusing a host if any resolved address is
 blocked).
 
-`requestTimeout` is the deadline of each discovery GET, from connecting to the last body byte; zero disables it.
-The built-in fetcher enforces it and throws `AuthorizationDiscoveryError` (`kNetworkFailure`) when it passes. A custom
-`DiscoveryHttpFetcher` receives it as `DiscoveryHttpRequest::timeout`, together with `maxResponseBytes`, the largest
-body the caller accepts (`fetchDiscoveryResource(..., maxResponseBytes)`), and should enforce both. DNS lookups are
-bounded only by the system resolver.
+`requestTimeout` is the deadline of each discovery retrieval, redirects included, from the first connection to the last
+body byte; zero disables it. The built-in fetcher enforces it and throws `AuthorizationDiscoveryError`
+(`kNetworkFailure`) when it passes. A custom `DiscoveryHttpFetcher` receives it as `DiscoveryHttpRequest::timeout`,
+together with `maxResponseBytes`, the largest body the caller accepts (`fetchDiscoveryResource(..., maxResponseBytes)`),
+and should enforce both. DNS lookups are bounded only by the system resolver.
 
 ### Token request and dynamic registration execution defaults
 
@@ -283,12 +283,13 @@ security-relevant defaults:
   until the cached set reaches `maximumAge` (default 3600 s since the last successful retrieval). Tokens whose key is
   not cached are refused at once, and past `maximumAge` every token is refused until a retrieval succeeds.
 - Threads. What holds: verification runs on `tokenVerificationExecutor` when it is set. With
-  `JwksCacheOptions::refreshExecutor` set, no retrieval runs on the I/O or verification threads, and a request whose
-  key is cached within `maximumAge` never waits for a refresh. Every retrieval and every wait is bounded by
-  `fetchTimeout`. What does not hold: the server's I/O worker still waits for the verification result, so a request
-  that needs a retrieval (empty cache, unknown `kid`, set past `maximumAge`) holds that worker for up to
-  `fetchTimeout` (10 s by default). Without a refresh executor, a refresh of a stale set still runs inline and delays
-  that request, bounded by `fetchTimeout`.
+  `JwksCacheOptions::refreshExecutor` set (on a pool separate from `tokenVerificationExecutor` so concurrent cache
+  misses cannot starve refreshes), no retrieval runs on the I/O or verification threads, and a request whose key is
+  cached within `maximumAge` never waits for a refresh. Every retrieval and every wait is bounded by `fetchTimeout`.
+  What does not hold: the server's I/O worker still waits for the verification result, so a request that needs a
+  retrieval (empty cache, unknown `kid`, set past `maximumAge`) holds that worker for up to `fetchTimeout` (10 s by
+  default). Without a refresh executor, a refresh of a stale set still runs inline and delays that request, bounded by
+  `fetchTimeout`.
 - Diagnostics name the failure and the claim, never the token, its segments or claim values.
 
 ## Extensions
@@ -327,8 +328,8 @@ Every extension is off until the application enables it ([extensions.md](extensi
   trusts a remote's `extensionsInfo` only when the card came over HTTPS from the expanded remote origin without a
   cross-origin redirect. One catalog discovery fetches at most `maxCatalogEntryFetches` (16) entries and the card
   cache holds at most `maxCachedCards` (64) cards. The default card fetcher enforces
-  `DiscoverySecurityPolicy::requestTimeout` (30 s, redirects included) and `maxDocumentBytes`, and resolves DNS once
-  per hop at connect time through `HttpClientOptions::addressFilter`.
+  `DiscoverySecurityPolicy::requestTimeout` (30 s, redirects included) and `maxDocumentBytes` (default 1 MiB; zero
+  accepts no body), and resolves DNS once per hop at connect time through `HttpClientOptions::addressFilter`.
 - MCP Apps: the SDK serves and links UI resources but does not render them; sandboxing the HTML and enforcing its CSP
   is the host's job. `apps::isUiResourceUri()` requires lowercase `ui://`, a non-empty authority (not `.` or `..`),
   RFC 3986 characters without whitespace, control bytes, backslashes, or malformed percent-escapes, and no raw or
@@ -380,10 +381,10 @@ Where limits apply:
   `-32020` on `2026-07-28`; duplicate legacy `MCP-Protocol-Version` and `validateServerRequest()` return HTTP `400`)
 - router in-flight request limits
 - Streamable HTTP SSE parsing (`maxMessageSizeBytes` applies to each single SSE line and the combined `id` + `event` +
-  `data` size of each event), SSE buffering, reconnect backpressure, and pre-activation subscription buffering (capped at
-  4096 pending messages per subscription; overflowing terminates the subscription with a JSON-RPC internal error and
-  closes the HTTP SSE stream, including when `SubscriptionRegistry::close()`, `closeAll()`, or `Server::stop()` closes an
-  overflowed subscription before activation drains it)
+  `data` size of each event; zero accepts no event payload), SSE buffering, reconnect backpressure, and pre-activation
+  subscription buffering (capped at 4096 pending messages per subscription; overflowing terminates the subscription with
+  a JSON-RPC internal error and closes the HTTP SSE stream, including when `SubscriptionRegistry::close()`,
+  `closeAll()`, or `Server::stop()` closes an overflowed subscription before activation drains it)
 - task store TTL, per-auth-context active-task caps, and strict `InMemoryTaskStore` principal isolation (anonymous
   tasks are visible only to anonymous callers, and authenticated tasks only to the matching `authContext`)
 

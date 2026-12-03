@@ -18,7 +18,7 @@ ctest --test-dir build/ci -C Release --output-on-failure --parallel 2
 Windows uses the multi-config Visual Studio generator:
 
 ```bash
-conan install . --output-folder=build/dev -o "&:with_tests=True" -s build_type=Release --build=missing
+conan install . --output-folder=build/dev -o "&:with_tests=True" -s compiler.cppstd=17 -s build_type=Release --build=missing
 
 cmake -S . -B build\ci -DCMAKE_TOOLCHAIN_FILE=build/dev/conan_generators/conan_toolchain.cmake
 cmake --build build\ci --config Release --parallel
@@ -80,7 +80,7 @@ ctest --test-dir build\ci -C Release --output-on-failure                 # Windo
 ### Run Single Test
 
 ```bash
-ctest --test-dir build/ci -C Release -R mcp_sdk_smoke_test -V
+ctest --test-dir build/ci -C Release -R mcp_sdk_test_smoke -V
 
 ctest --test-dir build/ci -C Release -R "jsonrpc_messages" -V
 
@@ -90,7 +90,7 @@ ctest --test-dir build/ci -C Release -R "jsonrpc_messages" -V
 
 Windows (multi-config):
 ```bash
-ctest --test-dir build\ci -C Release -R mcp_sdk_smoke_test -V
+ctest --test-dir build\ci -C Release -R mcp_sdk_test_smoke -V
 ./build/ci/tests/Release/mcp_sdk_test_smoke.exe
 ```
 
@@ -201,5 +201,5 @@ cmake/              CMake modules (Options.cmake, Dependencies.cmake)
 
 - Framework: Catch2 v3 (`#include <catch2/catch_test_macros.hpp>`)
 - Use `TEST_CASE("description", "[tag]")` with descriptive tags
-- Test naming: `mcp_sdk_test_<module>` executable, test names in CTest follow `mcp_sdk_<module>_test`
+- Test naming: the executable and its CTest name are both `mcp_sdk_test_<module>`
 - Integration tests (external SDKs) are opt-in via `MCP_SDK_INTEGRATION_TESTS=ON`

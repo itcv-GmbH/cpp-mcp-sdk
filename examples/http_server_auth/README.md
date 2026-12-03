@@ -2,6 +2,8 @@
 
 A Streamable HTTP MCP server running over HTTPS with OAuth-style bearer authorization challenge support.
 
+Built only when the SDK is configured with `MCP_SDK_ENABLE_TLS=ON` and `MCP_SDK_ENABLE_AUTH=ON`.
+
 This example demonstrates how to build a secure, production-ready MCP server that requires clients to authenticate using Bearer tokens:
 - **Streamable HTTP transport**: Handles `POST /mcp` for requests and `GET /mcp` (Server-Sent Events) for server-to-client messages.
 - **Authorization via `WWW-Authenticate`**: Challenges unauthenticated requests with `WWW-Authenticate: Bearer ...`.
@@ -11,9 +13,9 @@ This example demonstrates how to build a secure, production-ready MCP server tha
 ## Code Flow
 
 1. **Token Verifier**: Implements a custom `ExampleTokenVerifier` that checks if the incoming Bearer token is valid and has the required scopes.
-2. **Server Configuration**: Configures the `StreamableHttpServer` with `OAuthServerAuthorizationOptions`, pointing to the authorization server and defining required scopes.
+2. **Server Configuration**: Configures `StreamableHttpServerRunner` (`StreamableHttpServerRunnerOptions`) with `OAuthServerAuthorizationOptions`, pointing to the authorization server and defining required scopes.
 3. **TLS/HTTPS Setup**: Loads the provided SSL certificate and private key to start the server securely. (OAuth Bearer tokens MUST be transmitted over HTTPS).
-4. **Event Loop**: Starts the Boost.Asio event loop to listen for incoming HTTP/HTTPS connections.
+4. **Event Loop**: Starts the Boost.Asio event loop to listen for incoming HTTPS connections until ENTER is pressed.
 
 ## Build
 
@@ -44,7 +46,7 @@ Then run the server:
 
 ## Verify Request Sequence
 
-With the server running, you can execute a minimal client flow using Python to see the authorization challenge and successful token usage:
+With the server running, an unauthenticated `POST /mcp` `initialize` request receives `401 Unauthorized` with a `WWW-Authenticate: Bearer ...` challenge. To verify authenticated token usage (`dev-token-read` or `dev-token-write`), run:
 
 ```bash
 python3 - <<'PY'
@@ -92,7 +94,7 @@ print("session id:", session_id)
 _, status, _ = post({"jsonrpc": "2.0", "method": "notifications/initialized"}, session_id)
 print("notifications/initialized status:", status)
 
-# 3. Call Tool (Requires Auth)
+# 3. List Tools (Requires Auth)
 _, status, tools_body = post({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}, session_id)
 print("tools/list status:", status)
 print("tools/list body:", tools_body)

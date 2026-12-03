@@ -18,8 +18,8 @@ If you want to get up and running quickly with runnable examples, start here:
 
 - **[Security Notes and Defaults](security.md)** - Covers origin validation, token storage expectations, access token providers and issuer binding, bearer-token challenges and the JWT verifier, SSRF safeguards, URL validation, and runtime limits.
 - **[Version Policy](version_policy.md)** - Explains `2026-07-28` stateless mode, revision selection, fallback mechanics, and legacy compatibility.
-- **[Schema Pinning](schema_pinning.md)** - Details how the SDK embeds and validates against a pinned copy of the canonical MCP JSON Schema.
+- **[Schema Pinning](schema_pinning.md)** - Details how the SDK embeds and validates against revision-pinned copies of the canonical MCP JSON Schema.
 
 ---
 
-> **Note:** The code examples provided in the `examples/` directory of this repository perfectly mirror the usage described in the quickstarts.
+> **Note:** Complete runnable examples live in [`examples/`](../examples/README.md). The quickstarts walk through the core server and client examples; additional examples (extensions, `http_listen_example/`, `jwt_resource_server/`, `consumer_find_package/`, and `minimal_example.cpp`) are listed in [`examples/README.md`](../examples/README.md).

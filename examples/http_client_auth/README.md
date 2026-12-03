@@ -2,6 +2,8 @@
 
 OAuth discovery, PKCE, and loopback redirect receiver example for MCP clients.
 
+Built only when the SDK is configured with `MCP_SDK_ENABLE_TLS=ON` and `MCP_SDK_ENABLE_AUTH=ON`.
+
 This example demonstrates how an MCP Client handles the full OAuth 2.1 authorization flow required by secure MCP servers, including:
 - **RFC9728 Protected Resource Metadata Discovery**: Finding the authorization server associated with an MCP endpoint.
 - **RFC8414 Authorization Server Metadata Discovery**: Fetching the OAuth server's endpoints (authorization, token).
@@ -11,17 +13,17 @@ This example demonstrates how an MCP Client handles the full OAuth 2.1 authoriza
 
 ## Architecture & Code Flow
 
-1. **Mock Discovery & Authorization**: The example spins up an in-process mock HTTPS server to simulate an external identity provider (like Auth0 or Keycloak).
+1. **Mock Discovery & Authorization**: The example uses an in-process mock request callback (`executeMockAuthorizationServerRequest`) to simulate protected resource metadata and authorization server endpoints.
 2. **Discovery**: The client queries the mock server to discover the OAuth endpoints.
 3. **Loopback Receiver**: The client starts a `LoopbackRedirectReceiver` on `127.0.0.1` on a random port.
 4. **Authorization URL**: The client generates the authorization URL and prompts the user to "visit" it (in this example, it automatically simulates the callback).
 5. **Callback Capture**: The loopback receiver catches the HTTP redirect containing the `code=...` parameter.
 6. **Token Exchange**: The client exchanges the code and PKCE verifier for a Bearer token.
-7. **Authenticated MCP Request**: The client attaches the Bearer token to the `Authorization` header of the MCP HTTP client and connects successfully.
+7. **Output**: The example prints the received authorization code, token response status, and token response body, then stops the loopback receiver (it does not connect to an MCP server).
 
 ## Security Note
 
-For local demo purposes, this example explicitly relaxes discovery policy checks:
+For local demo purposes, this example explicitly relaxes discovery and token-request security policy checks:
 - `requireHttps = false`
 - `allowPrivateAndLocalAddresses = true`
 

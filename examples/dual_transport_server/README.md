@@ -2,7 +2,7 @@
 
 An advanced example demonstrating how to run a single MCP server logic core exposed over **multiple transports simultaneously**.
 
-This example runs a single `mcp::server::Server` instance that can be accessed via:
+This example exposes a shared server factory (`makeServer()`) over two transports in one process:
 1. **stdio** (Standard Input/Output, for local process connections)
 2. **Streamable HTTP** (HTTP POST/GET SSE, for remote or decoupled clients)
 
@@ -10,8 +10,8 @@ This example runs a single `mcp::server::Server` instance that can be accessed v
 
 1. **Server Factory**: The example defines a factory method (`makeServer()`) to instantiate the core MCP server logic with its registered tools, resources, and prompts.
 2. **Multi-Threading**: Because `stdio` uses a blocking `read()` loop on `stdin` and HTTP requires its own Boost.Asio event loop, they cannot easily share the same thread.
-3. **CombinedRunner**: The SDK provides a `CombinedRunner` which takes multiple runner configurations (in this case, `StdioServerRunnerOptions` and `StreamableHttpServerRunnerOptions`) and multiplexes them securely. It spins up the necessary background threads to run both transports concurrently while proxying their requests to the shared `mcp::server::Server` instance.
-4. **Signal Handling**: Demonstrates graceful shutdown by trapping `SIGINT`/`SIGTERM` and correctly shutting down both the HTTP server and stdio transport.
+3. **CombinedServerRunner**: The SDK provides `mcp::server::CombinedServerRunner`, configured with `CombinedServerRunnerOptions` (containing `stdioOptions` and `httpOptions`, with `requireSessionId = true` for multi-client isolation). The example starts the HTTP runner in the background with `startHttp()` and runs `stdioRunner()->run()` on a background thread; `ServerFactory` builds a fresh `mcp::server::Server` per session.
+4. **Signal Handling**: Demonstrates graceful shutdown by trapping `SIGINT` and stopping both the HTTP server and the stdio transport.
 
 ## Build
 

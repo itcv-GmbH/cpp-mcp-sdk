@@ -6,13 +6,13 @@ This example demonstrates how to set up and expose core MCP capabilities:
 - **Tools** (`tools/list`, `tools/call`): Exposes an `echo` tool and a `delayed_echo` tool.
 - **Resources** (`resources/list`, `resources/read`): Exposes a static text resource.
 - **Prompts** (`prompts/list`, `prompts/get`): Exposes a prompt template with arguments.
-- **Tasks** (`params.task`): Demonstrates how tools can report progress and be canceled asynchronously (seen in `delayed_echo`).
+- **Tasks** (`params.task`): Enables legacy `tasks` capabilities (`tools/call`, `tasks/list`, `tasks/cancel`) and marks both tools with `taskSupport: "optional"` (with `delayed_echo` sleeping briefly so callers can observe asynchronous task execution).
 
 ## Architecture & Code Flow
 
 1. **Server Initialization**: The server is created using `mcp::server::Server::create()` and configured with specific capabilities (Tools, Resources, Prompts, Tasks).
 2. **Registration**: Tools, resources, and prompts are registered with callback lambda functions that execute when the client requests them.
-3. **Transport Attachment**: A `mcp::transport::StdioTransport` is created and attached to the server.
+3. **Runner Setup**: A `mcp::server::StdioServerRunner` is created with the server factory and `StdioServerRunnerOptions` (`allowStderrLogs = false`), attaching the stdio transport to the server.
 4. **Event Loop**: The server runs a blocking event loop reading newline-delimited JSON-RPC messages from `stdin` and writing responses to `stdout`.
 
 ## Build
@@ -31,7 +31,7 @@ cmake --build build/ci --target mcp_sdk_example_stdio_server
 
 ## Quick manual smoke test
 
-Because this uses stdio, you can interact with it directly in your terminal. In another terminal, pipe the `initialize`, `notifications/initialized`, and `tools/list` JSON-RPC messages into the server:
+Because this uses stdio, you can pipe the `initialize`, `notifications/initialized`, and `tools/list` JSON-RPC messages directly into the server:
 
 ```bash
 printf '%s\n' \
