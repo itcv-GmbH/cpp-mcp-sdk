@@ -23,6 +23,7 @@
 #include <boost/asio/ip/tcp.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
+#include <mcp/auth/access_token_provider.hpp>
 #include <mcp/http/all.hpp>
 #include <mcp/jsonrpc/all.hpp>
 #include <mcp/sdk/version.hpp>
@@ -2704,6 +2705,578 @@ TEST_CASE("Live and whole-body SSE reject oversized id, event, combined fields, 
     runLiveChunks({": " + std::string(300U, 'c')}, delivered);
     REQUIRE(delivered == 0U);
   }
+}
+
+namespace
+{
+
+class ChunkedSseStreamSource final : public mcp_http::SseStreamSource
+{
+public:
+  explicit ChunkedSseStreamSource(std::vector<std::string> chunks)
+    : chunks_(std::move(chunks))
+  {
+  }
+
+  auto read(std::chrono::milliseconds) -> std::optional<std::string> override
+  {
+    const std::scoped_lock lock(mutex_);
+    if (closed_ || index_ >= chunks_.size())
+    {
+      closed_ = true;
+      return std::nullopt;
+    }
+    return chunks_[index_++];
+  }
+
+  auto setAvailabilityCallback(std::function<void()>) -> void override {}
+
+  auto close() -> void override
+  {
+    const std::scoped_lock lock(mutex_);
+    closed_ = true;
+  }
+
+  [[nodiscard]] auto isClosed() const -> bool override
+  {
+    const std::scoped_lock lock(mutex_);
+    return closed_;
+  }
+
+private:
+  mutable std::mutex mutex_;
+  std::vector<std::string> chunks_;
+  std::size_t index_ = 0U;
+  bool closed_ = false;
+};
+
+class ScriptedAccessTokenProvider final : public mcp::auth::AccessTokenProvider
+{
+public:
+  explicit ScriptedAccessTokenProvider(std::function<std::optional<std::string>()> fetchToken)
+    : fetchToken_(std::move(fetchToken))
+  {
+  }
+
+  [[nodiscard]] auto accessToken() -> std::optional<std::string> override { return fetchToken_(); }
+
+  auto handleUnauthorized(const mcp::auth::AccessTokenRejection &) -> void override {}
+
+  [[nodiscard]] auto authorizationContext() const -> std::optional<std::string> override { return std::nullopt; }
+
+private:
+  std::function<std::optional<std::string>()> fetchToken_;
+};
+
+struct ExactSizedSseCase
+{
+  std::string framed;
+  std::string expectedPayload;
+  std::optional<std::string> expectedId;
+};
+
+auto makeSingleLineResponseSseCase(std::int64_t requestId,
+                                   std::size_t dataBytes,
+                                   std::string_view eol,
+                                   std::optional<std::string> id = std::nullopt,
+                                   std::optional<std::string> eventName = std::nullopt) -> ExactSizedSseCase
+{
+  const std::string prefix = R"({"jsonrpc":"2.0","id":)" + std::to_string(requestId) + R"(,"result":{"p":")";
+  const std::string suffix = R"("}})";
+  REQUIRE(dataBytes >= prefix.size() + suffix.size());
+  const std::string payload(dataBytes - prefix.size() - suffix.size(), 'a');
+  const std::string data = prefix + payload + suffix;
+  REQUIRE(data.size() == dataBytes);
+
+  std::string framed;
+  if (id.has_value())
+  {
+    framed += "id: " + *id + std::string(eol);
+  }
+  if (eventName.has_value())
+  {
+    framed += "event: " + *eventName + std::string(eol);
+  }
+  framed += "data: " + data + std::string(eol) + std::string(eol);
+  return ExactSizedSseCase {std::move(framed), payload, std::move(id)};
+}
+
+auto makeMultiLineResponseSseCase(std::int64_t requestId, std::size_t dataBytes, std::string_view eol) -> ExactSizedSseCase
+{
+  const std::string line1 = R"({"jsonrpc":"2.0",)";
+  const std::string line2 = R"("id":)" + std::to_string(requestId) + ",";
+  const std::string line3 = R"("result":{)";
+  const std::string line4Prefix = R"("p":")";
+  const std::string line4Suffix = R"("}})";
+  const std::size_t fixedBytes = line1.size() + 1U + line2.size() + 1U + line3.size() + 1U + line4Prefix.size() + line4Suffix.size();
+  REQUIRE(dataBytes >= fixedBytes);
+  const std::string payload(dataBytes - fixedBytes, 'b');
+  const std::string line4 = line4Prefix + payload + line4Suffix;
+  REQUIRE((line1 + "\n" + line2 + "\n" + line3 + "\n" + line4).size() == dataBytes);
+
+  std::string framed;
+  framed += "data: " + line1 + std::string(eol);
+  framed += "data: " + line2 + std::string(eol);
+  framed += "data: " + line3 + std::string(eol);
+  framed += "data: " + line4 + std::string(eol);
+  framed += std::string(eol);
+  return ExactSizedSseCase {std::move(framed), payload, std::nullopt};
+}
+
+auto runWholeBodySseSend(std::int64_t requestId, std::size_t limit, std::string body) -> mcp_http::StreamableHttpSendResult
+{
+  mcp_http::StreamableHttpClientOptions options = makeModernClientOptions("http://localhost/mcp");
+  options.limits.maxMessageSizeBytes = limit;
+
+  mcp_http::StreamableHttpClient client(std::move(options),
+                                        [body = std::move(body)](const mcp_http::ServerRequest &) -> mcp_http::ServerResponse
+                                        {
+                                          mcp_http::ServerResponse response;
+                                          response.statusCode = 200;
+                                          mcp_http::setHeader(response.headers, mcp_http::kHeaderContentType, "text/event-stream");
+                                          response.body = body;
+                                          return response;
+                                        });
+
+  return client.send(makeModernRequestWithId(requestId, "tools/list"));
+}
+
+auto runLiveChunkedSseSend(std::int64_t requestId, std::size_t limit, std::string initialBytes, std::vector<std::string> liveChunks, std::size_t *deliveredLiveMessages = nullptr)
+  -> mcp_http::StreamableHttpSendResult
+{
+  const auto liveCount = std::make_shared<std::atomic<std::size_t>>(0);
+  const auto source = std::make_shared<ChunkedSseStreamSource>(std::move(liveChunks));
+
+  mcp_http::StreamableHttpClientOptions options = makeModernClientOptions("http://localhost/mcp");
+  options.limits.maxMessageSizeBytes = limit;
+  options.liveMessageHandler = [liveCount](const mcp::jsonrpc::Message &) -> void { liveCount->fetch_add(1, std::memory_order_relaxed); };
+
+  mcp_http::StreamableHttpClient client(std::move(options),
+                                        [initialBytes = std::move(initialBytes), source](const mcp_http::ServerRequest &) -> mcp_http::ServerResponse
+                                        {
+                                          mcp_http::ServerResponse response;
+                                          response.statusCode = 200;
+                                          mcp_http::setHeader(response.headers, mcp_http::kHeaderContentType, "text/event-stream");
+                                          response.body = initialBytes;
+                                          mcp_http::SseStreamResponse sse;
+                                          sse.live = source;
+                                          response.sse = std::move(sse);
+                                          return response;
+                                        });
+
+  try
+  {
+    mcp_http::StreamableHttpSendResult result = client.send(makeModernRequestWithId(requestId, "subscriptions/listen"));
+    if (deliveredLiveMessages != nullptr)
+    {
+      *deliveredLiveMessages = liveCount->load(std::memory_order_relaxed);
+    }
+    return result;
+  }
+  catch (...)
+  {
+    if (deliveredLiveMessages != nullptr)
+    {
+      *deliveredLiveMessages = liveCount->load(std::memory_order_relaxed);
+    }
+    throw;
+  }
+}
+
+auto requireResponsePayload(const mcp_http::StreamableHttpSendResult &result, std::string_view expectedPayload, const std::optional<std::string> &expectedId = std::nullopt) -> void
+{
+  REQUIRE(result.response.has_value());
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(*result.response));
+  const auto &success = std::get<mcp::jsonrpc::SuccessResponse>(*result.response);
+  REQUIRE(success.result.is_object());
+  REQUIRE(success.result.contains("p"));
+  REQUIRE(success.result["p"].as<std::string>() == expectedPayload);
+  if (expectedId.has_value())
+  {
+    REQUIRE(result.lastEventId == expectedId);
+  }
+}
+
+}  // namespace
+
+TEST_CASE("Live and whole-body SSE accept events at limit - 1 and limit for single-line and multi-line data across LF, CRLF, and every chunk split",
+          "[transport][http][client][F1-P-962]")
+{
+  constexpr std::int64_t kRequestId = 962;
+  constexpr std::size_t kSmallLimit = 64U;
+
+  auto verifyAcceptedEverywhere = [](std::size_t limit, const ExactSizedSseCase &testCase) -> void
+  {
+    requireResponsePayload(runWholeBodySseSend(kRequestId, limit, testCase.framed), testCase.expectedPayload, testCase.expectedId);
+
+    std::vector<std::string> singleBytes;
+    singleBytes.reserve(testCase.framed.size());
+    for (const char ch : testCase.framed)
+    {
+      singleBytes.emplace_back(1U, ch);
+    }
+    requireResponsePayload(runLiveChunkedSseSend(kRequestId, limit, {}, std::move(singleBytes)), testCase.expectedPayload, testCase.expectedId);
+
+    for (std::size_t split = 0; split <= testCase.framed.size(); ++split)
+    {
+      CAPTURE(split);
+      const std::string first = testCase.framed.substr(0, split);
+      const std::string second = testCase.framed.substr(split);
+      requireResponsePayload(runLiveChunkedSseSend(kRequestId, limit, first, {second}), testCase.expectedPayload, testCase.expectedId);
+      requireResponsePayload(runLiveChunkedSseSend(kRequestId, limit, {}, {first, second}), testCase.expectedPayload, testCase.expectedId);
+    }
+  };
+
+  SECTION("single-line data at limit - 1 and limit with LF and CRLF")
+  {
+    for (const std::size_t dataSize : {kSmallLimit - 1U, kSmallLimit})
+    {
+      for (const std::string_view eol : {std::string_view("\n"), std::string_view("\r\n")})
+      {
+        CAPTURE(dataSize, eol);
+        verifyAcceptedEverywhere(kSmallLimit, makeSingleLineResponseSseCase(kRequestId, dataSize, eol));
+      }
+    }
+  }
+
+  SECTION("multi-line data at limit - 1 and limit with LF and CRLF")
+  {
+    for (const std::size_t dataSize : {kSmallLimit - 1U, kSmallLimit})
+    {
+      for (const std::string_view eol : {std::string_view("\n"), std::string_view("\r\n")})
+      {
+        CAPTURE(dataSize, eol);
+        verifyAcceptedEverywhere(kSmallLimit, makeMultiLineResponseSseCase(kRequestId, dataSize, eol));
+      }
+    }
+  }
+
+  SECTION("combined id + event + data at limit - 1 and limit")
+  {
+    constexpr std::size_t kCombinedLimit = 80U;
+    const std::string eventId = "evt-962";
+    const std::string eventName = "message";
+    for (const std::size_t totalBytes : {kCombinedLimit - 1U, kCombinedLimit})
+    {
+      const std::size_t dataBytes = totalBytes - eventId.size() - eventName.size();
+      CAPTURE(totalBytes, dataBytes);
+      verifyAcceptedEverywhere(kCombinedLimit, makeSingleLineResponseSseCase(kRequestId, dataBytes, "\r\n", eventId, eventName));
+    }
+  }
+
+  SECTION("256-byte limit accepts 252-byte and 256-byte CRLF single-line and multi-line events across mid-event chunk splits")
+  {
+    constexpr std::size_t kLimit256 = 256U;
+    const ExactSizedSseCase single252 = makeSingleLineResponseSseCase(kRequestId, 252U, "\r\n");
+    requireResponsePayload(runWholeBodySseSend(kRequestId, kLimit256, single252.framed), single252.expectedPayload);
+    requireResponsePayload(runLiveChunkedSseSend(kRequestId, kLimit256, {}, {single252.framed}), single252.expectedPayload);
+
+    // Multi-line 252-byte JSON split right before final "\r\n\r\n" (triggers pendingBytes > 256 if checked).
+    const std::vector<std::string> lines = {
+      R"({"jsonrpc":"2.0",)",
+      R"("id":962,)",
+      R"("result":{)",
+      R"("a":1,)",
+      R"("b":2,)",
+      R"("c":3,)",
+      R"("d":4,)",
+      R"("e":5,)",
+      R"("f":6,)",
+    };
+    std::size_t runningDataBytes = 0U;
+    for (const std::string &line : lines)
+    {
+      runningDataBytes += line.size() + 1U;  // line + joined '\n'
+    }
+    const std::string lastPrefix = R"("p":")";
+    const std::string lastSuffix = R"("}})";
+    const std::string tailPayload(252U - runningDataBytes - lastPrefix.size() - lastSuffix.size(), 'm');
+    const std::string lastLine = lastPrefix + tailPayload + lastSuffix;
+
+    std::string multi252;
+    for (const std::string &line : lines)
+    {
+      multi252 += "data: " + line + "\r\n";
+    }
+    const std::string chunk1 = multi252 + "data: " + lastLine;
+    const std::string chunk2 = "\r\n\r\n";
+    requireResponsePayload(runWholeBodySseSend(kRequestId, kLimit256, chunk1 + chunk2), tailPayload);
+    requireResponsePayload(runLiveChunkedSseSend(kRequestId, kLimit256, {}, {chunk1, chunk2}), tailPayload);
+
+    // Exact 256-byte two-line event ending chunk 1 right after "\r\n" (before blank line "\r\n").
+    const std::string twoLine1 = R"({"jsonrpc":"2.0","id":962,)";
+    const std::string twoLine2Prefix = R"("result":{"p":")";
+    const std::string twoLine2Suffix = R"("}})";
+    const std::string twoPayload(256U - (twoLine1.size() + 1U + twoLine2Prefix.size() + twoLine2Suffix.size()), 't');
+    const std::string twoChunk1 = "data: " + twoLine1 + "\r\ndata: " + twoLine2Prefix + twoPayload + twoLine2Suffix + "\r\n";
+    const std::string twoChunk2 = "\r\n";
+    requireResponsePayload(runWholeBodySseSend(kRequestId, kLimit256, twoChunk1 + twoChunk2), twoPayload);
+    requireResponsePayload(runLiveChunkedSseSend(kRequestId, kLimit256, {}, {twoChunk1, twoChunk2}), twoPayload);
+  }
+}
+
+TEST_CASE("Live and whole-body SSE reject events at limit + 1 and endless lines identically across single-line, multi-line, LF, CRLF, and every chunk split",
+          "[transport][http][client][F1-N-963]")
+{
+  constexpr std::int64_t kRequestId = 963;
+  constexpr std::size_t kSmallLimit = 64U;
+
+  auto verifyRejectedEverywhere = [](std::size_t limit, const std::string &framed) -> void
+  {
+    REQUIRE_THROWS_WITH(runWholeBodySseSend(kRequestId, limit, framed), Catch::Matchers::ContainsSubstring("max message size"));
+
+    std::vector<std::string> singleBytes;
+    singleBytes.reserve(framed.size());
+    for (const char ch : framed)
+    {
+      singleBytes.emplace_back(1U, ch);
+    }
+    std::size_t delivered = 99U;
+    REQUIRE_THROWS_WITH(runLiveChunkedSseSend(kRequestId, limit, {}, std::move(singleBytes), &delivered), Catch::Matchers::ContainsSubstring("max message size"));
+    REQUIRE(delivered == 0U);
+
+    for (std::size_t split = 0; split <= framed.size(); ++split)
+    {
+      CAPTURE(split);
+      const std::string first = framed.substr(0, split);
+      const std::string second = framed.substr(split);
+
+      delivered = 99U;
+      REQUIRE_THROWS_WITH(runLiveChunkedSseSend(kRequestId, limit, first, {second}, &delivered), Catch::Matchers::ContainsSubstring("max message size"));
+      REQUIRE(delivered == 0U);
+
+      delivered = 99U;
+      REQUIRE_THROWS_WITH(runLiveChunkedSseSend(kRequestId, limit, {}, {first, second}, &delivered), Catch::Matchers::ContainsSubstring("max message size"));
+      REQUIRE(delivered == 0U);
+    }
+  };
+
+  SECTION("single-line data at limit + 1 is rejected on live and whole-body paths")
+  {
+    for (const std::string_view eol : {std::string_view("\n"), std::string_view("\r\n")})
+    {
+      CAPTURE(eol);
+      verifyRejectedEverywhere(kSmallLimit, makeSingleLineResponseSseCase(kRequestId, kSmallLimit + 1U, eol).framed);
+    }
+  }
+
+  SECTION("multi-line data at limit + 1 is rejected on live and whole-body paths")
+  {
+    for (const std::string_view eol : {std::string_view("\n"), std::string_view("\r\n")})
+    {
+      CAPTURE(eol);
+      verifyRejectedEverywhere(kSmallLimit, makeMultiLineResponseSseCase(kRequestId, kSmallLimit + 1U, eol).framed);
+    }
+  }
+
+  SECTION("combined id + event + data at limit + 1 is rejected on live and whole-body paths")
+  {
+    constexpr std::size_t kCombinedLimit = 80U;
+    const std::string eventId = "evt-963";
+    const std::string eventName = "message";
+    const std::size_t dataBytes = (kCombinedLimit + 1U) - eventId.size() - eventName.size();
+    verifyRejectedEverywhere(kCombinedLimit, makeSingleLineResponseSseCase(kRequestId, dataBytes, "\r\n", eventId, eventName).framed);
+  }
+
+  SECTION("endless comment line and oversized data-less event are rejected on both live and whole-body paths")
+  {
+    const std::string trailingResponse = "data: " + mcp::jsonrpc::serializeMessage(makeSuccessResponse(kRequestId)) + "\n\n";
+    const std::string endlessComment = ": " + std::string(kSmallLimit + 10U, 'c') + "\n" + trailingResponse;
+    const std::string oversizedDatalessEvent = "event: " + std::string(kSmallLimit + 1U, 'e') + "\n\n" + trailingResponse;
+
+    for (const std::string &payload : {endlessComment, oversizedDatalessEvent})
+    {
+      REQUIRE_THROWS_WITH(runWholeBodySseSend(kRequestId, kSmallLimit, payload), Catch::Matchers::ContainsSubstring("max message size"));
+
+      std::size_t delivered = 99U;
+      REQUIRE_THROWS_WITH(runLiveChunkedSseSend(kRequestId, kSmallLimit, {}, {payload}, &delivered), Catch::Matchers::ContainsSubstring("max message size"));
+      REQUIRE(delivered == 0U);
+    }
+  }
+}
+
+TEST_CASE("Pre-dispatch send failure does not record request id as recently completed so a pre-registration cancel aborts the retry", "[transport][http][client][F1-P-964]")
+{
+  auto makeEchoExecutor = [](const std::shared_ptr<std::atomic<std::size_t>> &executorCalls)
+  {
+    return [executorCalls](const mcp_http::ServerRequest &request) -> mcp_http::ServerResponse
+    {
+      executorCalls->fetch_add(1, std::memory_order_relaxed);
+      const mcp::jsonrpc::Message parsed = mcp::jsonrpc::parseMessage(request.body);
+      const mcp::jsonrpc::RequestId id = std::get<mcp::jsonrpc::Request>(parsed).id;
+      mcp::jsonrpc::SuccessResponse success;
+      success.id = id;
+      success.result = mcp::jsonrpc::JsonValue::object();
+      mcp_http::ServerResponse response;
+      response.statusCode = 200;
+      mcp_http::setHeader(response.headers, mcp_http::kHeaderContentType, "application/json");
+      response.body = mcp::jsonrpc::serializeMessage(mcp::jsonrpc::Message {std::move(success)});
+      return response;
+    };
+  };
+
+  SECTION("headerAnnotationProvider throws before dispatch")
+  {
+    const auto executorCalls = std::make_shared<std::atomic<std::size_t>>(0);
+    const auto shouldThrow = std::make_shared<std::atomic<bool>>(true);
+
+    mcp_http::StreamableHttpClientOptions options = makeModernClientOptions("http://localhost/mcp");
+    options.headerAnnotationProvider = [shouldThrow](const mcp::jsonrpc::Message &) -> mcp_http::HeaderList
+    {
+      if (shouldThrow->load(std::memory_order_acquire))
+      {
+        throw std::runtime_error("annotation provider unavailable");
+      }
+      return {};
+    };
+
+    mcp_http::StreamableHttpClient client(std::move(options), makeEchoExecutor(executorCalls));
+    const mcp::jsonrpc::RequestId id {std::int64_t {9641}};
+
+    REQUIRE_THROWS_WITH(client.send(makeModernRequestWithId(id, "tools/list")), Catch::Matchers::ContainsSubstring("annotation provider unavailable"));
+    REQUIRE(executorCalls->load(std::memory_order_relaxed) == 0U);
+
+    // Cancel arrives before the retry registers; it must cancel the retry rather than be dropped.
+    shouldThrow->store(false, std::memory_order_release);
+    REQUIRE(client.closeRequestStream(id));
+    REQUIRE_THROWS_WITH(client.send(makeModernRequestWithId(id, "tools/list")), Catch::Matchers::Equals(std::string(kR2TerminationError)));
+    REQUIRE(executorCalls->load(std::memory_order_relaxed) == 0U);
+  }
+
+  SECTION("accessTokenProvider throws or returns unsendable token before dispatch")
+  {
+    const auto executorCalls = std::make_shared<std::atomic<std::size_t>>(0);
+    const auto mode = std::make_shared<std::atomic<int>>(0);  // 0 = throw, 1 = invalid token, 2 = valid token
+
+    mcp_http::StreamableHttpClientOptions options = makeModernClientOptions("http://localhost/mcp");
+    options.accessTokenProvider = std::make_shared<ScriptedAccessTokenProvider>(
+      [mode]() -> std::optional<std::string>
+      {
+        const int current = mode->load(std::memory_order_acquire);
+        if (current == 0)
+        {
+          throw std::runtime_error("token provider failed");
+        }
+        if (current == 1)
+        {
+          return std::string("bad\r\ntoken");
+        }
+        return std::string("valid-token");
+      });
+
+    mcp_http::StreamableHttpClient client(std::move(options), makeEchoExecutor(executorCalls));
+
+    const mcp::jsonrpc::RequestId throwId {std::int64_t {9642}};
+    REQUIRE_THROWS_WITH(client.send(makeModernRequestWithId(throwId, "tools/list")), Catch::Matchers::ContainsSubstring("token provider failed"));
+    REQUIRE(executorCalls->load(std::memory_order_relaxed) == 0U);
+
+    mode->store(2, std::memory_order_release);
+    REQUIRE(client.closeRequestStream(throwId));
+    REQUIRE_THROWS_WITH(client.send(makeModernRequestWithId(throwId, "tools/list")), Catch::Matchers::Equals(std::string(kR2TerminationError)));
+    REQUIRE(executorCalls->load(std::memory_order_relaxed) == 0U);
+
+    mode->store(1, std::memory_order_release);
+    const mcp::jsonrpc::RequestId invalidTokenId {std::string("req-9642-invalid")};
+    REQUIRE_THROWS_WITH(client.send(makeModernRequestWithId(invalidTokenId, "tools/list")), Catch::Matchers::ContainsSubstring("bearer credential"));
+    REQUIRE(executorCalls->load(std::memory_order_relaxed) == 0U);
+
+    mode->store(2, std::memory_order_release);
+    REQUIRE(client.closeRequestStream(invalidTokenId));
+    REQUIRE_THROWS_WITH(client.send(makeModernRequestWithId(invalidTokenId, "tools/list")), Catch::Matchers::Equals(std::string(kR2TerminationError)));
+    REQUIRE(executorCalls->load(std::memory_order_relaxed) == 0U);
+  }
+
+  SECTION("close already requested before dispatch does not mark id completed")
+  {
+    const auto executorCalls = std::make_shared<std::atomic<std::size_t>>(0);
+    mcp_http::StreamableHttpClient client(makeModernClientOptions("http://localhost/mcp"), makeEchoExecutor(executorCalls));
+    const mcp::jsonrpc::RequestId id {std::int64_t {9643}};
+
+    REQUIRE(client.closeRequestStream(id));
+    REQUIRE_THROWS_WITH(client.send(makeModernRequestWithId(id, "tools/list")), Catch::Matchers::Equals(std::string(kR2TerminationError)));
+    REQUIRE(executorCalls->load(std::memory_order_relaxed) == 0U);
+
+    // Another cancel targeting the retry before registration must also cancel the retry.
+    REQUIRE(client.closeRequestStream(id));
+    REQUIRE_THROWS_WITH(client.send(makeModernRequestWithId(id, "tools/list")), Catch::Matchers::Equals(std::string(kR2TerminationError)));
+    REQUIRE(executorCalls->load(std::memory_order_relaxed) == 0U);
+  }
+
+  SECTION("pre-dispatch throw after an earlier completed request still honours cancel on the retry")
+  {
+    const auto executorCalls = std::make_shared<std::atomic<std::size_t>>(0);
+    const auto shouldThrow = std::make_shared<std::atomic<bool>>(false);
+
+    mcp_http::StreamableHttpClientOptions options = makeModernClientOptions("http://localhost/mcp");
+    options.headerAnnotationProvider = [shouldThrow](const mcp::jsonrpc::Message &) -> mcp_http::HeaderList
+    {
+      if (shouldThrow->load(std::memory_order_acquire))
+      {
+        throw std::runtime_error("transient annotation error");
+      }
+      return {};
+    };
+
+    mcp_http::StreamableHttpClient client(std::move(options), makeEchoExecutor(executorCalls));
+    const mcp::jsonrpc::RequestId id {std::int64_t {9644}};
+
+    const mcp_http::StreamableHttpSendResult first = client.send(makeModernRequestWithId(id, "tools/list"));
+    REQUIRE(first.response.has_value());
+    REQUIRE(executorCalls->load(std::memory_order_relaxed) == 1U);
+
+    shouldThrow->store(true, std::memory_order_release);
+    REQUIRE_THROWS_WITH(client.send(makeModernRequestWithId(id, "tools/list")), Catch::Matchers::ContainsSubstring("transient annotation error"));
+    REQUIRE(executorCalls->load(std::memory_order_relaxed) == 1U);
+
+    shouldThrow->store(false, std::memory_order_release);
+    REQUIRE(client.closeRequestStream(id));
+    REQUIRE_THROWS_WITH(client.send(makeModernRequestWithId(id, "tools/list")), Catch::Matchers::Equals(std::string(kR2TerminationError)));
+    REQUIRE(executorCalls->load(std::memory_order_relaxed) == 1U);
+  }
+}
+
+TEST_CASE("Late closeRequestStream after clean live SSE stream end does not cancel a subsequent request reusing the id", "[transport][http][client][F1-N-965]")
+{
+  const auto executorCalls = std::make_shared<std::atomic<std::size_t>>(0);
+  mcp_http::StreamableHttpClient client(makeModernClientOptions("http://localhost/mcp"),
+                                        [executorCalls](const mcp_http::ServerRequest &request) -> mcp_http::ServerResponse
+                                        {
+                                          const std::size_t call = executorCalls->fetch_add(1, std::memory_order_relaxed);
+                                          if (call == 0U)
+                                          {
+                                            const auto source = std::make_shared<ChunkedSseStreamSource>(std::vector<std::string> {});
+                                            mcp_http::ServerResponse response;
+                                            response.statusCode = 200;
+                                            mcp_http::setHeader(response.headers, mcp_http::kHeaderContentType, "text/event-stream");
+                                            mcp_http::SseStreamResponse sse;
+                                            sse.live = source;
+                                            response.sse = std::move(sse);
+                                            return response;
+                                          }
+
+                                          const mcp::jsonrpc::Message parsed = mcp::jsonrpc::parseMessage(request.body);
+                                          const mcp::jsonrpc::RequestId id = std::get<mcp::jsonrpc::Request>(parsed).id;
+                                          mcp::jsonrpc::SuccessResponse success;
+                                          success.id = id;
+                                          success.result = mcp::jsonrpc::JsonValue::object();
+                                          mcp_http::ServerResponse response;
+                                          response.statusCode = 200;
+                                          mcp_http::setHeader(response.headers, mcp_http::kHeaderContentType, "application/json");
+                                          response.body = mcp::jsonrpc::serializeMessage(mcp::jsonrpc::Message {std::move(success)});
+                                          return response;
+                                        });
+
+  const mcp::jsonrpc::RequestId id {std::int64_t {965}};
+  REQUIRE_THROWS_WITH(client.send(makeModernRequestWithId(id, "subscriptions/listen")), Catch::Matchers::Equals(std::string(kR2TerminationError)));
+  REQUIRE(executorCalls->load(std::memory_order_relaxed) == 1U);
+
+  // Late cancel arrives after the live stream ended cleanly at EOF.
+  REQUIRE(client.closeRequestStream(id));
+
+  // Reusing the id must NOT be aborted by that late cancel.
+  const mcp_http::StreamableHttpSendResult next = client.send(makeModernRequestWithId(id, "tools/list"));
+  REQUIRE(executorCalls->load(std::memory_order_relaxed) == 2U);
+  REQUIRE(next.response.has_value());
 }
 
 // NOLINTEND(llvm-prefer-static-over-anonymous-namespace, readability-function-cognitive-complexity, cppcoreguidelines-avoid-magic-numbers,

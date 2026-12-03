@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -33,9 +34,10 @@ class EventStreamParser
 public:
   EventStreamParser() = default;
 
-  /// Constructs a parser enforcing a maximum byte limit on each single line
-  /// and on the combined `id` + `event` + `data` size of any single event.
-  /// Zero disables the limit.
+  /// Constructs a parser enforcing a maximum byte limit on the combined
+  /// `id` + `event` + `data` payload of any single event, plus a matching
+  /// single-line guard (with a fixed 7-byte allowance for the SSE field
+  /// prefix) against unbounded lines. Zero disables the limit.
   explicit EventStreamParser(std::size_t maxMessageSizeBytes) noexcept
     : maxMessageSizeBytes_(maxMessageSizeBytes)
   {
@@ -137,10 +139,24 @@ public:
 
 private:
   static constexpr std::array<unsigned char, 3> kUtf8Bom {0xEFU, 0xBBU, 0xBFU};
+  /// Fixed allowance for the longest recognized SSE field prefix ("event: " / "retry: ").
+  static constexpr std::size_t kMaxFieldPrefixBytes = 7U;
+
+  [[nodiscard]] auto maxLineLength() const noexcept -> std::size_t
+  {
+    return maxMessageSizeBytes_ > std::numeric_limits<std::size_t>::max() - kMaxFieldPrefixBytes ? std::numeric_limits<std::size_t>::max()
+                                                                                                 : maxMessageSizeBytes_ + kMaxFieldPrefixBytes;
+  }
 
   auto ensureLineWithinLimit(std::size_t segmentLength) const -> void
   {
-    if (maxMessageSizeBytes_ > 0U && segmentLength > maxMessageSizeBytes_ - lineBuffer_.size())
+    if (maxMessageSizeBytes_ == 0U)
+    {
+      return;
+    }
+
+    const std::size_t lineLimit = maxLineLength();
+    if (lineBuffer_.size() > lineLimit || segmentLength > lineLimit - lineBuffer_.size())
     {
       throw std::runtime_error("SSE message exceeds configured max message size.");
     }

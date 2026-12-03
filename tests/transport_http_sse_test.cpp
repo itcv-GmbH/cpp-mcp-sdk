@@ -1,5 +1,6 @@
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -382,6 +383,264 @@ TEST_CASE("Bounded EventStreamParser rejects oversized single lines and oversize
     const std::vector<sse::Event> events = parser.takeEvents();
     REQUIRE(eventsEqual(events, {makeEvent("one", "e1"), makeEvent("two", "e2")}));
     REQUIRE(parser.pendingBytes() == 0U);
+  }
+}
+
+TEST_CASE("Bounded EventStreamParser accepts events at limit - 1 and limit for single-line and multi-line data across LF, CRLF, and every chunk split",
+          "[transport][http][sse][F1-P-960]")
+{
+  constexpr std::size_t kLimit = 32U;
+
+  auto parseBoundedWholeBody = [](std::string_view input, std::size_t limit) -> std::vector<sse::Event>
+  {
+    sse::EventStreamParser parser(limit);
+    parser.feed(input);
+    parser.finishAndFlush();
+    return parser.takeEvents();
+  };
+
+  auto parseBoundedByteByByte = [](std::string_view input, std::size_t limit) -> std::vector<sse::Event>
+  {
+    sse::EventStreamParser parser(limit);
+    std::vector<sse::Event> collected;
+    for (std::size_t index = 0; index < input.size(); ++index)
+    {
+      parser.feed(input.substr(index, 1));
+      std::vector<sse::Event> batch = parser.takeEvents();
+      collected.insert(collected.end(), std::make_move_iterator(batch.begin()), std::make_move_iterator(batch.end()));
+    }
+    parser.finish();
+    std::vector<sse::Event> tail = parser.takeEvents();
+    collected.insert(collected.end(), std::make_move_iterator(tail.begin()), std::make_move_iterator(tail.end()));
+    return collected;
+  };
+
+  auto parseBoundedTwoChunkSplit = [](std::string_view input, std::size_t splitAt, std::size_t limit) -> std::vector<sse::Event>
+  {
+    sse::EventStreamParser parser(limit);
+    std::vector<sse::Event> collected;
+    parser.feed(input.substr(0, splitAt));
+    {
+      std::vector<sse::Event> batch = parser.takeEvents();
+      collected.insert(collected.end(), std::make_move_iterator(batch.begin()), std::make_move_iterator(batch.end()));
+    }
+    parser.feed(input.substr(splitAt));
+    {
+      std::vector<sse::Event> batch = parser.takeEvents();
+      collected.insert(collected.end(), std::make_move_iterator(batch.begin()), std::make_move_iterator(batch.end()));
+    }
+    parser.finish();
+    {
+      std::vector<sse::Event> batch = parser.takeEvents();
+      collected.insert(collected.end(), std::make_move_iterator(batch.begin()), std::make_move_iterator(batch.end()));
+    }
+    return collected;
+  };
+
+  auto verifyAcceptedAllFramings = [&](std::string_view input, const sse::Event &expected) -> void
+  {
+    const std::vector<sse::Event> expectedList = {expected};
+    REQUIRE(eventsEqual(parseBoundedWholeBody(input, kLimit), expectedList));
+    REQUIRE(eventsEqual(parseBoundedByteByByte(input, kLimit), expectedList));
+    for (std::size_t split = 0; split <= input.size(); ++split)
+    {
+      CAPTURE(split);
+      REQUIRE(eventsEqual(parseBoundedTwoChunkSplit(input, split, kLimit), expectedList));
+    }
+  };
+
+  SECTION("single-line data at limit - 1 and limit with LF and CRLF")
+  {
+    for (const std::size_t dataSize : {kLimit - 1U, kLimit})
+    {
+      const std::string data(dataSize, 'd');
+      for (const std::string_view eol : {std::string_view("\n"), std::string_view("\r\n")})
+      {
+        for (const std::string_view prefix : {std::string_view("data: "), std::string_view("data:")})
+        {
+          std::string framed;
+          framed.append(prefix);
+          framed.append(data);
+          framed.append(eol);
+          framed.append(eol);
+          CAPTURE(dataSize, eol, prefix);
+          verifyAcceptedAllFramings(framed, makeEvent(data));
+        }
+      }
+    }
+  }
+
+  SECTION("multi-line data at limit - 1 and limit with LF and CRLF")
+  {
+    for (const std::size_t dataSize : {kLimit - 1U, kLimit})
+    {
+      // Four lines joined by 3 '\n' bytes: 7 + 1 + 7 + 1 + 7 + 1 + tail == dataSize.
+      const std::string partA(7U, 'a');
+      const std::string partB(7U, 'b');
+      const std::string partC(7U, 'c');
+      const std::string partD(dataSize - 24U, 'd');
+      const std::string expectedData = partA + "\n" + partB + "\n" + partC + "\n" + partD;
+      REQUIRE(expectedData.size() == dataSize);
+
+      for (const std::string_view eol : {std::string_view("\n"), std::string_view("\r\n")})
+      {
+        std::string framed;
+        framed += "data: " + partA + std::string(eol);
+        framed += "data: " + partB + std::string(eol);
+        framed += "data: " + partC + std::string(eol);
+        framed += "data: " + partD + std::string(eol);
+        framed += std::string(eol);
+        CAPTURE(dataSize, eol);
+        verifyAcceptedAllFramings(framed, makeEvent(expectedData));
+      }
+    }
+  }
+
+  SECTION("id, event, and combined id + event + data at limit - 1 and limit")
+  {
+    const std::string fullId(kLimit, 'i');
+    verifyAcceptedAllFramings("id: " + fullId + "\r\n\r\n", makeEvent("", fullId));
+
+    const std::string fullEvent(kLimit, 'e');
+    verifyAcceptedAllFramings("event: " + fullEvent + "\r\ndata:\r\n\r\n", makeEvent("", std::nullopt, std::nullopt, fullEvent));
+
+    for (const std::size_t totalSize : {kLimit - 1U, kLimit})
+    {
+      const std::string id(8U, 'i');
+      const std::string eventName(8U, 'e');
+      const std::string data(totalSize - id.size() - eventName.size(), 'd');
+      const std::string framed = "id: " + id + "\r\nevent: " + eventName + "\r\ndata: " + data + "\r\n\r\n";
+      CAPTURE(totalSize);
+      verifyAcceptedAllFramings(framed, makeEvent(data, id, std::nullopt, eventName));
+    }
+  }
+
+  SECTION("maximum size_t limit saturates line allowance without unsigned overflow")
+  {
+    sse::EventStreamParser parser(std::numeric_limits<std::size_t>::max());
+    parser.feed("data: ok\r\n\r\n");
+    const std::vector<sse::Event> events = parser.takeEvents();
+    REQUIRE(eventsEqual(events, {makeEvent("ok")}));
+  }
+}
+
+TEST_CASE("Bounded EventStreamParser rejects events at limit + 1 and endless lines across single-line, multi-line, LF, CRLF, and every chunk split",
+          "[transport][http][sse][F1-N-961]")
+{
+  constexpr std::size_t kLimit = 32U;
+
+  auto verifyRejectedAllFramings = [](std::string_view input) -> void
+  {
+    {
+      sse::EventStreamParser parser(kLimit);
+      REQUIRE_THROWS(
+        [&]() -> void
+        {
+          parser.feed(input);
+          parser.finishAndFlush();
+        }());
+      REQUIRE(parser.takeEvents().empty());
+    }
+    {
+      sse::EventStreamParser parser(kLimit);
+      REQUIRE_THROWS(
+        [&]() -> void
+        {
+          for (std::size_t index = 0; index < input.size(); ++index)
+          {
+            parser.feed(input.substr(index, 1));
+            REQUIRE(parser.takeEvents().empty());
+          }
+          parser.finish();
+        }());
+      REQUIRE(parser.takeEvents().empty());
+    }
+    for (std::size_t split = 0; split <= input.size(); ++split)
+    {
+      CAPTURE(split);
+      sse::EventStreamParser parser(kLimit);
+      REQUIRE_THROWS(
+        [&]() -> void
+        {
+          parser.feed(input.substr(0, split));
+          REQUIRE(parser.takeEvents().empty());
+          parser.feed(input.substr(split));
+          REQUIRE(parser.takeEvents().empty());
+          parser.finish();
+        }());
+      REQUIRE(parser.takeEvents().empty());
+    }
+  };
+
+  SECTION("single-line data at limit + 1 is rejected for LF and CRLF")
+  {
+    const std::string data(kLimit + 1U, 'd');
+    for (const std::string_view eol : {std::string_view("\n"), std::string_view("\r\n")})
+    {
+      for (const std::string_view prefix : {std::string_view("data: "), std::string_view("data:")})
+      {
+        std::string framed;
+        framed.append(prefix);
+        framed.append(data);
+        framed.append(eol);
+        framed.append(eol);
+        CAPTURE(eol, prefix);
+        verifyRejectedAllFramings(framed);
+      }
+    }
+  }
+
+  SECTION("multi-line data at limit + 1 is rejected for LF and CRLF")
+  {
+    const std::string partA(7U, 'a');
+    const std::string partB(7U, 'b');
+    const std::string partC(7U, 'c');
+    const std::string partD((kLimit + 1U) - 24U, 'd');
+    REQUIRE((partA + "\n" + partB + "\n" + partC + "\n" + partD).size() == kLimit + 1U);
+
+    for (const std::string_view eol : {std::string_view("\n"), std::string_view("\r\n")})
+    {
+      std::string framed;
+      framed += "data: " + partA + std::string(eol);
+      framed += "data: " + partB + std::string(eol);
+      framed += "data: " + partC + std::string(eol);
+      framed += "data: " + partD + std::string(eol);
+      framed += std::string(eol);
+      CAPTURE(eol);
+      verifyRejectedAllFramings(framed);
+    }
+  }
+
+  SECTION("id, event, and combined id + event + data at limit + 1 are rejected")
+  {
+    verifyRejectedAllFramings("id: " + std::string(kLimit + 1U, 'i') + "\r\n\r\n");
+    verifyRejectedAllFramings("event: " + std::string(kLimit + 1U, 'e') + "\r\ndata:\r\n\r\n");
+    verifyRejectedAllFramings("event:" + std::string(kLimit + 1U, 'e') + "\r\ndata:\r\n\r\n");
+    verifyRejectedAllFramings("id: " + std::string(8U, 'i') + "\r\nevent: " + std::string(8U, 'e') + "\r\ndata: " + std::string(kLimit - 15U, 'd') + "\r\n\r\n");
+  }
+
+  SECTION("endless unterminated lines past field-prefix allowance throw immediately")
+  {
+    const std::vector<std::string> endlessLines = {
+      ": " + std::string(kLimit + 6U, 'c'),
+      "data: " + std::string(kLimit + 2U, 'd'),
+      "unknown: " + std::string(kLimit, 'u'),
+    };
+    for (const std::string &line : endlessLines)
+    {
+      {
+        sse::EventStreamParser parser(kLimit);
+        REQUIRE_THROWS(parser.feed(line));
+        REQUIRE(parser.takeEvents().empty());
+      }
+      {
+        sse::EventStreamParser parser(kLimit);
+        const std::size_t half = line.size() / 2U;
+        parser.feed(line.substr(0, half));
+        REQUIRE_THROWS(parser.feed(line.substr(half)));
+        REQUIRE(parser.takeEvents().empty());
+      }
+    }
   }
 }
 

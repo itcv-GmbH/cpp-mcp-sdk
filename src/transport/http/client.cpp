@@ -19,7 +19,6 @@
 #include "mcp/auth/access_token_rejection.hpp"
 #include "mcp/detail/parsed_absolute_url.hpp"
 #include "mcp/detail/url.hpp"
-#include "mcp/http/sse/encoding.hpp"
 #include "mcp/http/sse/event.hpp"
 #include "mcp/http/sse/event_stream_parser.hpp"
 #include "mcp/jsonrpc/error_response.hpp"
@@ -329,10 +328,18 @@ static auto applyLastEventId(std::optional<std::string> &target, const std::opti
   }
 }
 
+static auto parseBoundedSseEvents(std::string_view payload, std::size_t maxMessageSizeBytes) -> std::vector<mcp::http::sse::Event>
+{
+  mcp::http::sse::EventStreamParser parser(maxMessageSizeBytes);
+  parser.feed(payload);
+  parser.finishAndFlush();
+  return parser.takeEvents();
+}
+
 static auto parseSsePayload(std::string_view payload, const std::optional<jsonrpc::RequestId> &awaitedRequestId, std::size_t maxMessageSizeBytes) -> ParsedSsePayload
 {
   ParsedSsePayload parsed;
-  const std::vector<mcp::http::sse::Event> events = mcp::http::sse::parseEvents(payload);
+  const std::vector<mcp::http::sse::Event> events = parseBoundedSseEvents(payload, maxMessageSizeBytes);
   parsed.messages.reserve(events.size());
 
   for (const auto &event : events)
@@ -377,7 +384,7 @@ static auto parseSsePayload(std::string_view payload, const std::optional<jsonrp
 static auto parseLegacySsePayload(std::string_view payload, std::size_t maxMessageSizeBytes) -> ParsedLegacySsePayload
 {
   ParsedLegacySsePayload parsed;
-  const std::vector<mcp::http::sse::Event> events = mcp::http::sse::parseEvents(payload);
+  const std::vector<mcp::http::sse::Event> events = parseBoundedSseEvents(payload, maxMessageSizeBytes);
   parsed.messages.reserve(events.size());
   bool sawDispatchedEvent = false;
 
@@ -838,11 +845,6 @@ struct StreamableHttpClient::Impl
       throw std::runtime_error("Expected text/event-stream response while processing SSE stream.");
     }
 
-    if (response.body.size() > options.limits.maxMessageSizeBytes)
-    {
-      throw std::runtime_error("SSE payload exceeds configured max message size.");
-    }
-
     ParsedSsePayload parsed = parseSsePayload(response.body, awaitedRequestId, options.limits.maxMessageSizeBytes);
     applyLastEventId(streamState.lastEventId, parsed.lastEventId);
     updateRetry(streamState, parsed.retryMilliseconds);
@@ -861,11 +863,6 @@ struct StreamableHttpClient::Impl
     if (contentType != ResponseContentType::kSse)
     {
       throw std::runtime_error("Expected text/event-stream response while using legacy HTTP+SSE fallback transport.");
-    }
-
-    if (response.body.size() > options.limits.maxMessageSizeBytes)
-    {
-      throw std::runtime_error("Legacy SSE payload exceeds configured max message size.");
     }
 
     ParsedLegacySsePayload parsed = parseLegacySsePayload(response.body, options.limits.maxMessageSizeBytes);
@@ -999,7 +996,7 @@ struct StreamableHttpClient::Impl
   /// One-shot GET resume of a request-scoped POST SSE stream. Never touches listenState.
   auto resumeResponseStreamOnce(std::string lastEventId, const std::optional<jsonrpc::RequestId> &awaitedRequestId, std::uint32_t retryMilliseconds) -> StreamableHttpSendResult
   {
-    const LiveStreamLease resumeLease(*this, awaitedRequestId);
+    LiveStreamLease resumeLease(*this, awaitedRequestId);
     if (resumeLease.isCloseRequested())
     {
       throw std::runtime_error(std::string(kSseStreamTerminatedError));
@@ -1037,6 +1034,7 @@ struct StreamableHttpClient::Impl
     if (resumed.statusCode == kStatusNotFound)
     {
       result.responseStreamOpen = false;
+      resumeLease.markCompleted();
       return result;
     }
 
@@ -1047,6 +1045,7 @@ struct StreamableHttpClient::Impl
       result.response = std::move(parsed.matchingResponse);
     }
     populateResponseStreamMetadata(result, streamState);
+    resumeLease.markCompleted();
     return result;
   }
 
@@ -1256,7 +1255,7 @@ struct StreamableHttpClient::Impl
             }
           }
 
-          if (requestId_.has_value())
+          if (completed_ && requestId_.has_value())
           {
             impl_->recordRecentlyCompletedLocked(*requestId_);
           }
@@ -1326,12 +1325,15 @@ struct StreamableHttpClient::Impl
       return false;
     }
 
+    auto markCompleted() noexcept -> void { completed_ = true; }
+
   private:
     Impl *impl_;
     std::optional<jsonrpc::RequestId> requestId_;
     std::shared_ptr<RequestCancellation> cancellation_;
     std::uint64_t key_ = 0;
     std::shared_ptr<SseStreamSource> source_;
+    bool completed_ = false;
   };
 
   auto recordRecentlyCompletedLocked(const jsonrpc::RequestId &requestId) -> void
@@ -1594,17 +1596,7 @@ struct StreamableHttpClient::Impl
 
       parser.feed(chunk);
       const std::vector<mcp::http::sse::Event> events = parser.takeEvents();
-      if (dispatchLiveEvents(events, requestId, streamState, result))
-      {
-        return true;
-      }
-
-      if (parser.pendingBytes() > options.limits.maxMessageSizeBytes)
-      {
-        throw std::runtime_error("SSE message exceeds configured max message size.");
-      }
-
-      return false;
+      return dispatchLiveEvents(events, requestId, streamState, result);
     };
 
     if (feedBytes(initialBytes))
@@ -1698,7 +1690,7 @@ struct StreamableHttpClient::Impl
     return response;
   }
 
-  auto finishSseSend(const ServerResponse &response, const jsonrpc::RequestId &requestId, const LiveStreamLease &liveLease, StreamableHttpSendResult &result) const -> void
+  auto finishSseSend(const ServerResponse &response, const jsonrpc::RequestId &requestId, LiveStreamLease &liveLease, StreamableHttpSendResult &result) const -> void
   {
     // POST SSE is request-scoped and must not clobber the separate GET listenState.
     // In-call resumption uses resumeSseStreamUntilResponse; external resumption uses
@@ -1719,6 +1711,7 @@ struct StreamableHttpClient::Impl
       if (readLiveResponseStream(*liveLease.source(), requestId, response.body, streamState, result))
       {
         populateResponseStreamMetadata(result, streamState);
+        liveLease.markCompleted();
         return;
       }
 
@@ -1728,19 +1721,35 @@ struct StreamableHttpClient::Impl
         !liveLease.isCloseRequested() && !isModernNegotiated() && streamState.active && streamState.lastEventId.has_value() && !streamState.lastEventId->empty();
       if (!canResume)
       {
+        if (!liveLease.isCloseRequested())
+        {
+          liveLease.markCompleted();
+        }
         throw std::runtime_error(std::string(kSseStreamTerminatedError));
       }
 
-      StreamableHttpSendResult resumed = resumeSseStreamUntilResponse(requestId, streamState, liveLease.cancellation());
-      for (jsonrpc::Message &resumedMessage : resumed.messages)
+      try
       {
-        deliverLiveMessage(std::move(resumedMessage), result);
+        StreamableHttpSendResult resumed = resumeSseStreamUntilResponse(requestId, streamState, liveLease.cancellation());
+        for (jsonrpc::Message &resumedMessage : resumed.messages)
+        {
+          deliverLiveMessage(std::move(resumedMessage), result);
+        }
+        result.response = std::move(resumed.response);
+        result.statusCode = resumed.statusCode;
+        result.lastEventId = std::move(resumed.lastEventId);
+        result.responseStreamOpen = resumed.responseStreamOpen;
+        liveLease.markCompleted();
+        return;
       }
-      result.response = std::move(resumed.response);
-      result.statusCode = resumed.statusCode;
-      result.lastEventId = std::move(resumed.lastEventId);
-      result.responseStreamOpen = resumed.responseStreamOpen;
-      return;
+      catch (...)
+      {
+        if (!streamState.active && !liveLease.isCloseRequested())
+        {
+          liveLease.markCompleted();
+        }
+        throw;
+      }
     }
 
     ParsedSsePayload parsed = parseSseResponse(response, requestId, streamState);
@@ -1749,15 +1758,28 @@ struct StreamableHttpClient::Impl
     {
       result.response = std::move(parsed.matchingResponse);
       populateResponseStreamMetadata(result, streamState);
+      liveLease.markCompleted();
       return;
     }
 
-    StreamableHttpSendResult resumed = resumeSseStreamUntilResponse(requestId, streamState, liveLease.cancellation());
-    result.messages.insert(result.messages.end(), resumed.messages.begin(), resumed.messages.end());
-    result.response = std::move(resumed.response);
-    result.statusCode = resumed.statusCode;
-    result.lastEventId = std::move(resumed.lastEventId);
-    result.responseStreamOpen = resumed.responseStreamOpen;
+    try
+    {
+      StreamableHttpSendResult resumed = resumeSseStreamUntilResponse(requestId, streamState, liveLease.cancellation());
+      result.messages.insert(result.messages.end(), resumed.messages.begin(), resumed.messages.end());
+      result.response = std::move(resumed.response);
+      result.statusCode = resumed.statusCode;
+      result.lastEventId = std::move(resumed.lastEventId);
+      result.responseStreamOpen = resumed.responseStreamOpen;
+      liveLease.markCompleted();
+    }
+    catch (...)
+    {
+      if (!streamState.active && !liveLease.isCloseRequested())
+      {
+        liveLease.markCompleted();
+      }
+      throw;
+    }
   }
 
   auto send(const jsonrpc::Message &message) -> StreamableHttpSendResult
@@ -1777,7 +1799,9 @@ struct StreamableHttpClient::Impl
 
     if (legacyState.has_value())
     {
-      return sendLegacy(message, liveLease.cancellation());
+      StreamableHttpSendResult legacyResult = sendLegacy(message, liveLease.cancellation());
+      liveLease.markCompleted();
+      return legacyResult;
     }
 
     // Release Impl::mutex before building the request (which may invoke
@@ -1794,7 +1818,9 @@ struct StreamableHttpClient::Impl
     if (shouldAttemptLegacyFallback(message, response))
     {
       beginLegacyFallback();
-      return sendLegacy(message, liveLease.cancellation());
+      StreamableHttpSendResult legacyResult = sendLegacy(message, liveLease.cancellation());
+      liveLease.markCompleted();
+      return legacyResult;
     }
 
     // A 2026-07-28 request refused with an HTTP error status carries its
@@ -1805,6 +1831,7 @@ struct StreamableHttpClient::Impl
       StreamableHttpSendResult result;
       result.statusCode = response.statusCode;
       result.response = std::move(refusal);
+      liveLease.markCompleted();
       return result;
     }
 
@@ -1834,7 +1861,7 @@ struct StreamableHttpClient::Impl
       {
         throw unexpectedStatus(response, "202");
       }
-
+      liveLease.markCompleted();
       return result;
     }
 
@@ -1864,6 +1891,7 @@ struct StreamableHttpClient::Impl
       }
 
       result.response = parsedResponse;
+      liveLease.markCompleted();
       return result;
     }
 
