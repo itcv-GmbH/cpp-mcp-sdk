@@ -1,3 +1,4 @@
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -10,6 +11,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 
 #include "mcp/auth/authorization_discovery_result.hpp"
@@ -39,6 +41,11 @@ auto validateOptions(const JwksCacheOptions &options) -> void
   if (uri.empty() || uri.size() != options.jwksUri.size())
   {
     throw std::invalid_argument("JWKS cache requires a jwks_uri without surrounding whitespace");
+  }
+
+  if (uri.find('#') != std::string_view::npos)
+  {
+    throw std::invalid_argument("JWKS cache jwks_uri must not contain a fragment");
   }
 
   // RFC 8414 section 2: jwks_uri is an https URL. Plain HTTP only for a loopback test fixture.
@@ -85,15 +92,57 @@ auto retrievalPolicy(const JwksCacheOptions &options) -> DiscoverySecurityPolicy
   return policy;
 }
 
+/// True when at least @p threshold seconds have elapsed from @p since to @p until, without
+/// converting @p threshold to steady_clock::duration ticks (which overflows int64_t nanoseconds
+/// above ~292 years) or overflowing (until - since).
+[[nodiscard]] auto elapsedAtLeast(std::chrono::steady_clock::time_point since, std::chrono::steady_clock::time_point until, std::chrono::seconds threshold) noexcept -> bool
+{
+  if (until < since)
+  {
+    return false;
+  }
+
+  if (threshold.count() <= 0)
+  {
+    return true;
+  }
+
+  using Rep = std::chrono::steady_clock::rep;
+  using Period = std::chrono::steady_clock::period;
+  using UnsignedRep = std::make_unsigned_t<Rep>;
+  const UnsignedRep elapsedTicks = static_cast<UnsignedRep>(until.time_since_epoch().count()) - static_cast<UnsignedRep>(since.time_since_epoch().count());
+  const auto thresholdSeconds = static_cast<std::uint64_t>(threshold.count());
+
+  if constexpr (Period::num == 1)
+  {
+    const auto elapsedSeconds = static_cast<std::uint64_t>(elapsedTicks / static_cast<UnsignedRep>(Period::den));
+    return elapsedSeconds >= thresholdSeconds;
+  }
+  else
+  {
+    const auto wholeChunks = static_cast<std::uint64_t>(elapsedTicks / static_cast<UnsignedRep>(Period::den));
+    const auto remainderTicks = static_cast<std::uint64_t>(elapsedTicks % static_cast<UnsignedRep>(Period::den));
+    const auto periodNum = static_cast<std::uint64_t>(Period::num);
+    const auto periodDen = static_cast<std::uint64_t>(Period::den);
+    if (wholeChunks >= (thresholdSeconds / periodNum) + 1U)
+    {
+      return true;
+    }
+
+    const std::uint64_t elapsedSeconds = (wholeChunks * periodNum) + ((remainderTicks * periodNum) / periodDen);
+    return elapsedSeconds >= thresholdSeconds;
+  }
+}
+
 }  // namespace
 
 struct JwksCache::Impl
 {
   using TimePoint = std::chrono::steady_clock::time_point;
 
-  /// One retrieval begun by begin(). However it ends (it ran, the executor dropped it unrun,
-  /// or the executor refused it), its destructor publishes the result and clears the in-flight
-  /// state, so no failure path leaves the cache waiting for a retrieval that never finishes.
+  /// One retrieval begun by begin(). Finishing happens once: at the end of run(), or in the
+  /// destructor if the executor dropped it unrun or refused it, so no failure path leaves the
+  /// cache waiting for a retrieval that never finishes.
   class Attempt
   {
   public:
@@ -107,16 +156,10 @@ struct JwksCache::Impl
     auto operator=(const Attempt &) -> Attempt & = delete;
     auto operator=(Attempt &&) -> Attempt & = delete;
 
-    ~Attempt()
-    {
-      if (begun_)
-      {
-        state_->finish(std::move(retrieved_));
-      }
-    }
+    ~Attempt() { complete(std::nullopt); }
 
     /// Marks the retrieval in flight; the caller holds the cache lock and must release it
-    /// before this object can be destroyed.
+    /// before this object can run or be destroyed.
     auto begin(TimePoint startedAt) -> void
     {
       state_->fetching = true;
@@ -124,19 +167,29 @@ struct JwksCache::Impl
       // A fetch timeout too large for the clock means no limit (no overflow).
       const std::chrono::steady_clock::time_point realNow = std::chrono::steady_clock::now();
       state_->waitLimit.reset();
-      if (state_->options.fetchTimeout < std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::time_point::max() - realNow))
+      const std::chrono::steady_clock::duration maxRemaining = realNow.time_since_epoch() >= std::chrono::steady_clock::duration::zero()
+        ? (std::chrono::steady_clock::time_point::max() - realNow)
+        : std::chrono::steady_clock::duration::max();
+      if (state_->options.fetchTimeout < std::chrono::duration_cast<std::chrono::milliseconds>(maxRemaining))
       {
         state_->waitLimit = realNow + state_->options.fetchTimeout;
       }
-      begun_ = true;
+      pending_.store(true, std::memory_order_release);
     }
 
-    auto run() -> void { retrieved_ = state_->retrieve(); }
+    auto run() -> void { complete(state_->retrieve()); }
 
   private:
+    auto complete(std::optional<KeySet> retrieved) noexcept -> void
+    {
+      if (pending_.exchange(false, std::memory_order_acq_rel))
+      {
+        state_->finish(std::move(retrieved));
+      }
+    }
+
     std::shared_ptr<Impl> state_;
-    std::optional<KeySet> retrieved_;
-    bool begun_ = false;
+    std::atomic<bool> pending_ {false};
   };
 
   explicit Impl(JwksCacheOptions cacheOptions)
@@ -193,9 +246,9 @@ struct JwksCache::Impl
     retrievalFinished.notify_all();
   }
 
-  [[nodiscard]] auto mayAttempt(TimePoint instant) const -> bool { return !lastAttempt.has_value() || instant - *lastAttempt >= options.minimumFetchInterval; }
+  [[nodiscard]] auto mayAttempt(TimePoint instant) const -> bool { return !lastAttempt.has_value() || elapsedAtLeast(*lastAttempt, instant, options.minimumFetchInterval); }
 
-  [[nodiscard]] auto stale(TimePoint instant) const -> bool { return !keys.has_value() || !fetchedAt.has_value() || instant - *fetchedAt >= options.refreshInterval; }
+  [[nodiscard]] auto stale(TimePoint instant) const -> bool { return !keys.has_value() || !fetchedAt.has_value() || elapsedAtLeast(*fetchedAt, instant, options.refreshInterval); }
 
   /// Answers from the cache as it is now.
   [[nodiscard]] auto answer(TimePoint instant, jose::JwsAlgorithm algorithm, const std::optional<std::string> &keyId, std::size_t maxCandidates) const -> KeyResolution
@@ -207,7 +260,7 @@ struct JwksCache::Impl
       return resolution;
     }
 
-    if (instant - *fetchedAt >= options.maximumAge)
+    if (elapsedAtLeast(*fetchedAt, instant, options.maximumAge))
     {
       resolution.status = KeyResolutionStatus::kExpired;
       return resolution;
@@ -233,26 +286,29 @@ struct JwksCache::Impl
   }
 
   /// Hands one retrieval to @p executor. The lock is released while the executor is called,
-  /// because a task it drops (or runs at once) finishes the attempt.
+  /// because a task it drops (or runs at once) finishes the attempt. Returns the generation
+  /// active when the attempt began so the caller can detect completion before relocking.
   static auto retrieveInBackground(std::unique_lock<std::mutex> &lock,
                                    const std::shared_ptr<Impl> &self,
                                    TimePoint startedAt,
-                                   const std::function<void(std::function<void()>)> &executor) -> void
+                                   const std::function<void(std::function<void()>)> &executor) -> std::uint64_t
   {
     auto attempt = std::make_shared<Attempt>(self);
     attempt->begin(startedAt);
+    const std::uint64_t startedGeneration = self->generation;
     lock.unlock();
     try
     {
-      executor([attempt]() -> void { attempt->run(); });
+      executor([attempt = std::move(attempt)]() -> void { attempt->run(); });
     }
     catch (...)
     {
-      // Refused: the attempt finishes as failed once the last reference below is gone.
+      // Refused: the attempt finishes as failed once any remaining handle is gone.
     }
 
     attempt.reset();
     lock.lock();
+    return startedGeneration;
   }
 
   JwksCacheOptions options;
@@ -287,7 +343,6 @@ auto JwksCache::resolve(jose::JwsAlgorithm algorithm, const std::optional<std::s
   // A lookup sees at most one completed retrieval: its own, or the one that was in flight
   // when it arrived. This bounds refetches for unknown keys and avoids retry loops.
   bool retrievalSeen = false;
-  bool retrievalStarted = false;
   while (true)
   {
     const Impl::TimePoint instant = state.now();
@@ -316,7 +371,6 @@ auto JwksCache::resolve(jose::JwsAlgorithm algorithm, const std::optional<std::s
       continue;
     }
 
-    retrievalSeen = retrievalSeen || retrievalStarted;
     KeyResolution cached = state.answer(instant, algorithm, keyId, maxCandidates);
     // A set past the refresh interval is refreshed; an unfamiliar "kid" sends the verifier
     // back to jwks_uri (OIDC Core section 10.1.1).
@@ -333,12 +387,18 @@ auto JwksCache::resolve(jose::JwsAlgorithm algorithm, const std::optional<std::s
       continue;
     }
 
-    Impl::retrieveInBackground(lock, impl_, instant, refreshExecutor_);
-    retrievalStarted = true;
+    const std::uint64_t startedGeneration = Impl::retrieveInBackground(lock, impl_, instant, refreshExecutor_);
     if (cached.status == KeyResolutionStatus::kFound)
     {
       // Past the refresh interval but within the maximum age: no request waits for the refresh.
       return cached;
+    }
+
+    if (state.generation != startedGeneration)
+    {
+      // Our retrieval already finished while the lock was released; do not wait on any later
+      // retrieval that another lookup may have started since.
+      retrievalSeen = true;
     }
   }
 }

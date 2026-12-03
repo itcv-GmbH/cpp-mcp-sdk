@@ -10,6 +10,7 @@
 #include "mcp/auth/jose/jws_public_key.hpp"
 #include "mcp/auth/jwt/access_token_verifier.hpp"
 #include "mcp/auth/jwt/access_token_verifier_options.hpp"
+#include "mcp/auth/jwt/detail/verification_failure_name.hpp"
 #include "mcp/auth/jwt/jwks_cache.hpp"
 #include "mcp/auth/jwt/jwks_cache_options.hpp"
 #include "mcp/auth/jwt/key_resolution.hpp"
@@ -120,9 +121,9 @@ auto AccessTokenVerifier::verify(std::string_view /*token*/, std::string_view /*
   return outcome;
 }
 
-auto verificationFailureName(VerificationFailure /*failure*/) noexcept -> std::string_view
+auto verificationFailureName(VerificationFailure failure) noexcept -> std::string_view
 {
-  return "verification_error";
+  return detail::verificationFailureName(failure);
 }
 
 }  // namespace mcp::auth::jwt

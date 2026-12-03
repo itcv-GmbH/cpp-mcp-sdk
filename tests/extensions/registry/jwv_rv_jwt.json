@@ -1,0 +1,11 @@
+{
+  "package": "JWV",
+  "scenarios": [
+    {"id": "JWV-P-720", "polarity": "positive", "rows": ["JWV-05"], "lane": "L1", "test": "mcp_sdk_test_auth_oauth_client_jwt_claims", "case": "JWV accepts far-future and far-past NumericDate claims clamped to the clock range"},
+    {"id": "JWV-N-721", "polarity": "negative", "rows": ["JWV-05"], "lane": "L1", "test": "mcp_sdk_test_auth_oauth_client_jwt_claims", "case": "JWV refuses extreme past exp and extreme future nbf claims without overflowing"},
+    {"id": "JWV-N-722", "polarity": "negative", "rows": ["JWV-09", "JWV-12"], "lane": "L1", "test": "mcp_sdk_test_auth_oauth_client_jwt_jwks", "case": "JWV never waits on a second background retrieval started after its own retrieval finished"},
+    {"id": "JWV-P-723", "polarity": "positive", "rows": ["JWV-09"], "lane": "L1", "test": "mcp_sdk_test_auth_oauth_client_jwt_jwks", "case": "JWV serves cached keys when refreshInterval, maximumAge, minimumFetchInterval and fetchTimeout are at chrono maxima"},
+    {"id": "JWV-N-724", "polarity": "negative", "rows": ["JWV-09"], "lane": "L1", "test": "mcp_sdk_test_auth_oauth_client_jwt_jwks", "case": "JWV refuses a jwks_uri containing a fragment before any fetch"},
+    {"id": "JWV-P-725", "polarity": "positive", "rows": ["JWV-08"], "lane": "L1", "test": "mcp_sdk_test_auth_oauth_client_disabled", "case": "JWV maps every VerificationFailure enumerator to its stable snake_case name"}
+  ]
+}

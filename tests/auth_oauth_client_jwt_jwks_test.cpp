@@ -942,6 +942,266 @@ TEST_CASE("JWV never destroys the refresh executor on an executor thread when a 
   REQUIRE(record->destroyedOn == std::this_thread::get_id());
 }
 
+TEST_CASE("JWV never waits on a second background retrieval started after its own retrieval finished", "[jwv][JWV-N-722][JWV-09][JWV-12]")
+{
+  struct RaceState
+  {
+    std::atomic<int> executorCalls {0};
+    std::atomic<int> fetchCalls {0};
+    std::atomic<bool> secondFetchCompleted {false};
+    std::promise<void> secondAttemptInFlight;
+    std::promise<void> releaseSecondAttempt;
+    std::shared_future<void> releaseSecondFuture {releaseSecondAttempt.get_future().share()};
+    std::shared_ptr<const jwt::JwksCache> cache;
+    std::mutex threadsMutex;
+    std::vector<std::thread> workers;
+    std::optional<jwt::KeyResolution> secondCallerResult;
+  };
+
+  const auto state = std::make_shared<RaceState>();
+
+  class Cleanup
+  {
+  public:
+    explicit Cleanup(std::shared_ptr<RaceState> raceState)
+      : state_(std::move(raceState))
+    {
+    }
+
+    Cleanup(const Cleanup &) = delete;
+    Cleanup(Cleanup &&) = delete;
+    auto operator=(const Cleanup &) -> Cleanup & = delete;
+    auto operator=(Cleanup &&) -> Cleanup & = delete;
+
+    auto release() -> void
+    {
+      if (!released_)
+      {
+        released_ = true;
+        state_->releaseSecondAttempt.set_value();
+      }
+    }
+
+    ~Cleanup()
+    {
+      release();
+      std::vector<std::thread> toJoin;
+      {
+        const std::scoped_lock lock(state_->threadsMutex);
+        toJoin.swap(state_->workers);
+      }
+      for (std::thread &worker : toJoin)
+      {
+        if (worker.joinable())
+        {
+          worker.join();
+        }
+      }
+    }
+
+  private:
+    std::shared_ptr<RaceState> state_;
+    bool released_ = false;
+  };
+
+  Cleanup cleanup(state);
+
+  FakeClocks clocks;
+  jwt::JwksCacheOptions options;
+  options.jwksUri = std::string(kJwksUri);
+  options.dnsResolver = publicResolver();
+  options.clock = clocks.steady();
+  options.minimumFetchInterval = seconds(0);
+  options.fetchTimeout = seconds(30);
+  options.httpFetcher = [state](const mcp::auth::DiscoveryHttpRequest & /*request*/) -> mcp::auth::DiscoveryHttpResponse
+  {
+    const int attempt = state->fetchCalls.fetch_add(1) + 1;
+    mcp::auth::DiscoveryHttpResponse response;
+    if (attempt == 1)
+    {
+      // Attempt 1 fails immediately so the cache stays empty.
+      response.statusCode = 503;
+      return response;
+    }
+
+    // Attempt 2 succeeds with valid keys once released.
+    response.statusCode = 200;
+    response.body = defaultJwks();
+    return response;
+  };
+  options.refreshExecutor = [state](std::function<void()> task) -> void
+  {
+    const int callNumber = state->executorCalls.fetch_add(1) + 1;
+    if (callNumber == 1)
+    {
+      // Run attempt 1 to completion and release its task handle so ~Attempt() calls finish()
+      // while caller 1 still has the cache mutex unlocked.
+      {
+        const std::function<void()> firstAttempt = std::move(task);
+        firstAttempt();
+      }
+      // Start caller 2 before caller 1 reacquires the cache mutex.
+      std::future<void> secondStarted = state->secondAttemptInFlight.get_future();
+      {
+        const std::scoped_lock lock(state->threadsMutex);
+        state->workers.emplace_back([state]() -> void { state->secondCallerResult = state->cache->resolve(jose::JwsAlgorithm::kRs256, std::string(kRsaKeyId), 3U); });
+      }
+
+      // Wait deterministically until attempt 2 is in flight, then return to caller 1.
+      secondStarted.wait();
+      return;
+    }
+
+    // Hold attempt 2 on a worker thread until the test opens the gate.
+    {
+      const std::scoped_lock lock(state->threadsMutex);
+      state->workers.emplace_back(
+        [state, work = std::move(task)]() -> void
+        {
+          state->releaseSecondFuture.wait();
+          work();
+          state->secondFetchCompleted.store(true);
+        });
+    }
+    state->secondAttemptInFlight.set_value();
+  };
+
+  state->cache = std::make_shared<const jwt::JwksCache>(std::move(options));
+
+  auto firstDone = std::make_shared<std::promise<jwt::KeyResolution>>();
+  std::future<jwt::KeyResolution> firstFuture = firstDone->get_future();
+  std::thread firstCaller([state, firstDone]() -> void { firstDone->set_value(state->cache->resolve(jose::JwsAlgorithm::kRs256, std::string(kRsaKeyId), 3U)); });
+
+  // Caller 1 must return immediately with its own failed retrieval's outcome while attempt 2 is
+  // still held in flight; waiting on attempt 2 blocks until cleanup releases the gate.
+  const std::future_status firstStatus = firstFuture.wait_for(seconds(2));
+  const bool completedBeforeSecondReleased = (firstStatus == std::future_status::ready) && !state->secondFetchCompleted.load();
+
+  cleanup.release();
+  firstCaller.join();
+  const jwt::KeyResolution firstOutcome = firstFuture.get();
+
+  REQUIRE(completedBeforeSecondReleased);
+  REQUIRE(firstOutcome.status == jwt::KeyResolutionStatus::kUnavailable);
+
+  // Join caller 2 and verify attempt 2 populated the cache for caller 2.
+  {
+    std::vector<std::thread> toJoin;
+    {
+      const std::scoped_lock lock(state->threadsMutex);
+      toJoin.swap(state->workers);
+    }
+    for (std::thread &worker : toJoin)
+    {
+      if (worker.joinable())
+      {
+        worker.join();
+      }
+    }
+  }
+
+  REQUIRE(state->fetchCalls.load() == 2);
+  REQUIRE(state->secondCallerResult.has_value());
+  REQUIRE(state->secondCallerResult->status == jwt::KeyResolutionStatus::kFound);
+}
+
+TEST_CASE("JWV serves cached keys when refreshInterval, maximumAge, minimumFetchInterval and fetchTimeout are at chrono maxima", "[jwv][JWV-P-723][JWV-09]")
+{
+  // All four durations at their representation limits must neither overflow nor disable the cache.
+  {
+    VerifierFixture fixture;
+    fixture.cacheOptions.refreshInterval = std::chrono::seconds::max();
+    fixture.cacheOptions.maximumAge = std::chrono::seconds::max();
+    fixture.cacheOptions.minimumFetchInterval = std::chrono::seconds::max();
+    fixture.cacheOptions.fetchTimeout = std::chrono::milliseconds::max();
+
+    requireAccepted(fixture.verify(rsaToken()));
+    REQUIRE(fixture.endpoint.fetchCount() == 1U);
+
+    fixture.clocks.advance(seconds(36000));
+    requireAccepted(fixture.verify(rsaToken()));
+    REQUIRE(fixture.endpoint.fetchCount() == 1U);
+
+    // Unknown kid stays throttled because minimumFetchInterval did not wrap negative.
+    requireRefused(fixture.verify(rotatedToken()), VerificationFailure::kUnknownKey);
+    REQUIRE(fixture.endpoint.fetchCount() == 1U);
+  }
+
+  // Normal refreshInterval with maximumAge at seconds::max() keeps serving cached keys during an outage.
+  {
+    VerifierFixture fixture;
+    fixture.cacheOptions.refreshInterval = seconds(600);
+    fixture.cacheOptions.maximumAge = std::chrono::seconds::max();
+    fixture.cacheOptions.minimumFetchInterval = seconds(30);
+    fixture.cacheOptions.fetchTimeout = std::chrono::milliseconds::max();
+
+    requireAccepted(fixture.verify(rsaToken()));
+    REQUIRE(fixture.endpoint.fetchCount() == 1U);
+
+    fixture.endpoint.setDown(true);
+    fixture.clocks.advance(seconds(10000));
+    requireAccepted(fixture.verify(rsaToken()));
+    REQUIRE(fixture.endpoint.fetchCount() == 2U);
+  }
+
+  // Durations above int64_t nanoseconds (~292 years) must not overflow in seconds-to-nanoseconds comparisons.
+  {
+    VerifierFixture fixture;
+    fixture.cacheOptions.refreshInterval = seconds(10000000000LL);
+    fixture.cacheOptions.maximumAge = seconds(20000000000LL);
+    fixture.cacheOptions.minimumFetchInterval = seconds(10000000000LL);
+
+    requireAccepted(fixture.verify(rsaToken()));
+    fixture.clocks.advance(seconds(3600));
+    requireAccepted(fixture.verify(rsaToken()));
+    REQUIRE(fixture.endpoint.fetchCount() == 1U);
+  }
+
+  // Background retrieval with fetchTimeout == milliseconds::max() waits without overflowing waitLimit.
+  {
+    ThreadExecutor background;
+    VerifierFixture fixture;
+    fixture.cacheOptions.refreshExecutor = background.function();
+    fixture.cacheOptions.fetchTimeout = std::chrono::milliseconds::max();
+    fixture.endpoint.hold();
+    fixture.build();
+    const EndpointRelease release(fixture.endpoint);
+
+    auto outcomePromise = std::make_shared<std::promise<jwt::VerificationOutcome>>();
+    std::future<jwt::VerificationOutcome> outcomeFuture = outcomePromise->get_future();
+    const std::shared_ptr<jwt::AccessTokenVerifier> verifier = fixture.verifier;
+    std::thread caller([verifier, outcomePromise, tok = rsaToken()]() -> void { outcomePromise->set_value(verifier->verify(tok, kAudience, {})); });
+
+    REQUIRE(fixture.endpoint.awaitFetches(1U));
+    fixture.endpoint.release();
+    caller.join();
+    background.join();
+
+    requireAccepted(outcomeFuture.get());
+    REQUIRE(fixture.endpoint.fetchCount() == 1U);
+  }
+}
+
+TEST_CASE("JWV refuses a jwks_uri containing a fragment before any fetch", "[jwv][JWV-N-724][JWV-09]")
+{
+  VerifierFixture fixture;
+  for (const std::string_view uri :
+       {std::string_view("https://as.example.com/jwks#section"), std::string_view("https://as.example.com/jwks#"), std::string_view("https://as.example.com/jwks?v=1#frag")})
+  {
+    CAPTURE(uri);
+    jwt::JwksCacheOptions options = fixture.cacheOptions;
+    options.jwksUri = std::string(uri);
+    requireConstructionRefused(options);
+  }
+
+  jwt::JwksCacheOptions loopback = fixture.cacheOptions;
+  loopback.jwksUri = "http://127.0.0.1:8080/jwks#frag";
+  loopback.securityPolicy.allowLoopbackHttp = true;
+  requireConstructionRefused(loopback);
+
+  REQUIRE(fixture.endpoint.fetchCount() == 0U);
+}
+
 #if MCP_SDK_ENABLE_TLS
 
 namespace

@@ -38,10 +38,10 @@ namespace mcp::auth::jwt
 class MCP_SDK_EXPORT JwksCache
 {
 public:
-  /// Throws std::invalid_argument for an empty or non-HTTPS URI (plain http only for a
-  /// loopback host with allowLoopbackHttp), a non-positive refresh interval or fetch timeout,
-  /// a maximum age shorter than the refresh interval, a negative fetch interval, or zero size
-  /// limits. Nothing is fetched here.
+  /// Throws std::invalid_argument for an empty, fragment-bearing or non-HTTPS URI (plain http
+  /// only for a loopback host with allowLoopbackHttp), a non-positive refresh interval or fetch
+  /// timeout, a maximum age shorter than the refresh interval, a negative fetch interval, or
+  /// zero size limits. Nothing is fetched here.
   explicit JwksCache(JwksCacheOptions options);
   JwksCache(const JwksCache &) = delete;
   auto operator=(const JwksCache &) -> JwksCache & = delete;

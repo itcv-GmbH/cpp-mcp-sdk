@@ -23,6 +23,8 @@
 #include "mcp/auth/jwt/access_token_profile.hpp"
 #include "mcp/auth/jwt/access_token_verifier.hpp"
 #include "mcp/auth/jwt/access_token_verifier_options.hpp"
+#include "mcp/auth/jwt/detail/numeric_date.hpp"
+#include "mcp/auth/jwt/detail/verification_failure_name.hpp"
 #include "mcp/auth/jwt/key_resolution.hpp"
 #include "mcp/auth/jwt/key_resolution_status.hpp"
 #include "mcp/auth/jwt/scope_claim_requirement.hpp"
@@ -54,8 +56,6 @@ constexpr std::string_view kTaskIsolationKeyPrefix = "jwt-sha256:";
 constexpr std::string_view kHexDigits = "0123456789abcdef";
 constexpr unsigned int kNibbleBits = 4U;
 constexpr unsigned int kNibbleMask = 0x0FU;
-// 9999-12-31T23:59:59Z: NumericDate values beyond it are clamped instead of overflowing.
-constexpr double kLatestRepresentableSeconds = 253402300799.0;
 // RFC 6749 section 3.3 NQCHAR ranges (printable ASCII without '"' and '\').
 constexpr unsigned char kScopeCharacterExclamationMark = 0x21U;
 constexpr unsigned char kScopeCharacterRangeOneFirst = 0x23U;
@@ -153,10 +153,9 @@ auto numericDate(const JsonValue &value) -> std::optional<double>
   return seconds;
 }
 
-auto toTimePoint(double seconds) -> std::chrono::system_clock::time_point
+auto toTimePoint(double seconds) noexcept -> std::chrono::system_clock::time_point
 {
-  const double clamped = std::clamp(seconds, -kLatestRepresentableSeconds, kLatestRepresentableSeconds);
-  return std::chrono::system_clock::time_point(std::chrono::duration_cast<std::chrono::system_clock::duration>(std::chrono::duration<double>(clamped)));
+  return detail::numericDateToTimePoint(seconds);
 }
 
 /// RFC 6749 section 3.3: scope-token = 1*( %x21 / %x23-5B / %x5D-7E ).
@@ -714,59 +713,7 @@ auto AccessTokenVerifier::verify(std::string_view token, std::string_view expect
 
 auto verificationFailureName(VerificationFailure failure) noexcept -> std::string_view
 {
-  switch (failure)
-  {
-    case VerificationFailure::kTokenTooLarge:
-      return "token_too_large";
-    case VerificationFailure::kEncryptedToken:
-      return "encrypted_token";
-    case VerificationFailure::kMalformedToken:
-      return "malformed_token";
-    case VerificationFailure::kMalformedHeader:
-      return "malformed_header";
-    case VerificationFailure::kDuplicateHeaderMember:
-      return "duplicate_header_member";
-    case VerificationFailure::kAlgorithmNotAllowed:
-      return "algorithm_not_allowed";
-    case VerificationFailure::kCriticalHeader:
-      return "critical_header";
-    case VerificationFailure::kInvalidType:
-      return "invalid_type";
-    case VerificationFailure::kNestedToken:
-      return "nested_token";
-    case VerificationFailure::kUnknownKey:
-      return "unknown_key";
-    case VerificationFailure::kKeySetUnavailable:
-      return "key_set_unavailable";
-    case VerificationFailure::kKeySetExpired:
-      return "key_set_expired";
-    case VerificationFailure::kInvalidSignature:
-      return "invalid_signature";
-    case VerificationFailure::kMalformedPayload:
-      return "malformed_payload";
-    case VerificationFailure::kDuplicatePayloadMember:
-      return "duplicate_payload_member";
-    case VerificationFailure::kMissingClaim:
-      return "missing_claim";
-    case VerificationFailure::kInvalidClaim:
-      return "invalid_claim";
-    case VerificationFailure::kIssuerMismatch:
-      return "issuer_mismatch";
-    case VerificationFailure::kAudienceMismatch:
-      return "audience_mismatch";
-    case VerificationFailure::kExpired:
-      return "expired";
-    case VerificationFailure::kNotYetValid:
-      return "not_yet_valid";
-    case VerificationFailure::kSubjectRejected:
-      return "subject_rejected";
-    case VerificationFailure::kInsufficientScope:
-      return "insufficient_scope";
-    case VerificationFailure::kVerificationError:
-      break;
-  }
-
-  return "verification_error";
+  return detail::verificationFailureName(failure);
 }
 
 }  // namespace mcp::auth::jwt

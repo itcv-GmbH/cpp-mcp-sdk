@@ -3,8 +3,12 @@
 // section 6.8.
 
 #include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
+#include <ratio>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -12,6 +16,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 #include <mcp/auth/jwt/all.hpp>
+#include <mcp/auth/jwt/detail/numeric_date.hpp>
 #include <mcp/auth/oauth_token_verification_request.hpp>
 #include <mcp/auth/oauth_token_verification_status.hpp>
 
@@ -643,5 +648,105 @@ TEST_CASE("JWV maps every refusal to an invalid-token result without claims", "[
   }
 }
 
+TEST_CASE("JWV accepts far-future and far-past NumericDate claims clamped to the clock range", "[jwv][JWV-P-720][JWV-05]")
+{
+  using WindowsHundredNs = std::chrono::duration<std::int64_t, std::ratio<1, 10000000>>;
+
+  const auto checkClockDuration = [](auto tag) -> void
+  {
+    using Duration = decltype(tag);
+    using Rep = typename Duration::rep;
+    using Period = typename Duration::period;
+    using mcp::auth::jwt::detail::numericDateToDuration;
+
+    REQUIRE(numericDateToDuration<Duration>(0.0) == Duration::zero());
+    REQUIRE(numericDateToDuration<Duration>(-0.0) == Duration::zero());
+    REQUIRE(numericDateToDuration<Duration>(1767225600.5) == std::chrono::duration_cast<Duration>(std::chrono::milliseconds(1767225600500LL)));
+    REQUIRE(numericDateToDuration<Duration>(-0.5) == std::chrono::duration_cast<Duration>(std::chrono::milliseconds(-500)));
+
+    // Non-finite inputs never trigger float-cast-overflow UB.
+    REQUIRE(numericDateToDuration<Duration>(std::numeric_limits<double>::quiet_NaN()) == Duration::zero());
+    REQUIRE(numericDateToDuration<Duration>(-std::numeric_limits<double>::quiet_NaN()) == Duration::zero());
+    REQUIRE(numericDateToDuration<Duration>(std::numeric_limits<double>::infinity()) == Duration::max());
+    REQUIRE(numericDateToDuration<Duration>(-std::numeric_limits<double>::infinity()) == Duration::min());
+
+    // Out-of-range finite extremes clamp cleanly to [min(), max()].
+    REQUIRE(numericDateToDuration<Duration>(1e20) == Duration::max());
+    REQUIRE(numericDateToDuration<Duration>(-1e20) == Duration::min());
+    REQUIRE(numericDateToDuration<Duration>(std::numeric_limits<double>::max()) == Duration::max());
+    REQUIRE(numericDateToDuration<Duration>(-std::numeric_limits<double>::max()) == Duration::min());
+
+    // Boundary around +/-2^63 ticks where IEEE-754 double rounds above INT64_MAX.
+    const double ticksPerSecond = static_cast<double>(Period::den) / static_cast<double>(Period::num);
+    const double maxTicks = static_cast<double>(std::numeric_limits<Rep>::max());
+    const double minTicks = static_cast<double>(std::numeric_limits<Rep>::min());
+    const double positiveLimit = maxTicks / ticksPerSecond;
+    const double negativeLimit = minTicks / ticksPerSecond;
+
+    REQUIRE(numericDateToDuration<Duration>(std::nextafter(positiveLimit, std::numeric_limits<double>::infinity())) == Duration::max());
+    const Duration justBelowMax = numericDateToDuration<Duration>(std::nextafter(positiveLimit, 0.0));
+    REQUIRE(justBelowMax > Duration::zero());
+    REQUIRE(justBelowMax <= Duration::max());
+
+    REQUIRE(numericDateToDuration<Duration>(std::nextafter(negativeLimit, -std::numeric_limits<double>::infinity())) == Duration::min());
+    const Duration justAboveMin = numericDateToDuration<Duration>(std::nextafter(negativeLimit, 0.0));
+    REQUIRE(justAboveMin < Duration::zero());
+    REQUIRE(justAboveMin >= Duration::min());
+  };
+
+  checkClockDuration(std::chrono::nanoseconds {});
+  checkClockDuration(std::chrono::microseconds {});
+  checkClockDuration(WindowsHundredNs {});
+  checkClockDuration(std::chrono::system_clock::duration {});
+
+  // 9999-12-31T23:59:59Z exceeds Linux libstdc++ nanoseconds (~2262-04-11) but fits macOS
+  // microseconds and Windows 100 ns ticks.
+  REQUIRE(mcp::auth::jwt::detail::numericDateToDuration<std::chrono::nanoseconds>(253402300799.0) == std::chrono::nanoseconds::max());
+  REQUIRE(mcp::auth::jwt::detail::numericDateToDuration<std::chrono::nanoseconds>(-253402300799.0) == std::chrono::nanoseconds::min());
+  REQUIRE(mcp::auth::jwt::detail::numericDateToDuration<std::chrono::microseconds>(253402300799.0) == std::chrono::seconds(253402300799LL));
+  REQUIRE(mcp::auth::jwt::detail::numericDateToDuration<std::chrono::microseconds>(-253402300799.0) == std::chrono::seconds(-253402300799LL));
+  const WindowsHundredNs year9999Windows = mcp::auth::jwt::detail::numericDateToDuration<WindowsHundredNs>(253402300799.0);
+  REQUIRE(year9999Windows < WindowsHundredNs::max());
+  REQUIRE(std::chrono::duration_cast<std::chrono::seconds>(year9999Windows) >= std::chrono::seconds(253402300798LL));
+  REQUIRE(std::chrono::duration_cast<std::chrono::seconds>(year9999Windows) <= std::chrono::seconds(253402300800LL));
+
+  // End-to-end signed JWT verification against the host platform's system_clock.
+  VerifierFixture fixture;
+
+  JsonValue year9999 = claims();
+  year9999["exp"] = 253402300799.0;
+  year9999["iat"] = -253402300799.0;
+  const jwt::VerificationOutcome year9999Outcome = fixture.verify(rsaToken(year9999));
+  requireAccepted(year9999Outcome);
+  REQUIRE(year9999Outcome.claims->expiresAt == mcp::auth::jwt::detail::numericDateToTimePoint(253402300799.0));
+  REQUIRE(year9999Outcome.claims->expiresAt > std::chrono::system_clock::time_point(std::chrono::seconds(kNow)));
+  REQUIRE(year9999Outcome.claims->issuedAt == mcp::auth::jwt::detail::numericDateToTimePoint(-253402300799.0));
+
+  JsonValue extreme = claims();
+  extreme["exp"] = 1e20;
+  extreme["nbf"] = -1e20;
+  extreme["iat"] = -1e20;
+  const jwt::VerificationOutcome extremeOutcome = fixture.verify(rsaToken(extreme));
+  requireAccepted(extremeOutcome);
+  REQUIRE(extremeOutcome.claims->expiresAt == std::chrono::system_clock::time_point::max());
+  REQUIRE(extremeOutcome.claims->notBefore == std::chrono::system_clock::time_point::min());
+  REQUIRE(extremeOutcome.claims->issuedAt == std::chrono::system_clock::time_point::min());
+
+  JsonValue futureIssued = claims();
+  futureIssued["exp"] = 1e20;
+  futureIssued["iat"] = 1e20;
+  const jwt::VerificationOutcome futureIssuedOutcome = fixture.verify(rsaToken(futureIssued));
+  requireAccepted(futureIssuedOutcome);
+  REQUIRE(futureIssuedOutcome.claims->issuedAt == std::chrono::system_clock::time_point::max());
+}
+
+TEST_CASE("JWV refuses extreme past exp and extreme future nbf claims without overflowing", "[jwv][JWV-N-721][JWV-05]")
+{
+  VerifierFixture fixture;
+  requireClaimRefused(fixture.verify(rsaToken(with("exp", -1e20))), VerificationFailure::kExpired, "exp");
+  requireClaimRefused(fixture.verify(rsaToken(with("exp", -253402300799.0))), VerificationFailure::kExpired, "exp");
+  requireClaimRefused(fixture.verify(rsaToken(with("nbf", 1e20))), VerificationFailure::kNotYetValid, "nbf");
+  requireClaimRefused(fixture.verify(rsaToken(with("nbf", 253402300799.0))), VerificationFailure::kNotYetValid, "nbf");
+}
 // NOLINTEND(llvm-prefer-static-over-anonymous-namespace, readability-function-cognitive-complexity, cppcoreguidelines-avoid-magic-numbers,
 // readability-magic-numbers)
