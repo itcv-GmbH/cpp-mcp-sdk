@@ -659,6 +659,11 @@ auto Router::addInFlightRequest(const std::shared_ptr<InFlightRequestState> &inF
 {
   const std::scoped_lock lock(mutex_);
 
+  if (outboundStopped_)
+  {
+    return detail::makeInternalErrorResponse(inFlightRequest->request.id, outboundStopReason_, std::nullopt);
+  }
+
   if (inFlightRequests_.size() >= options_.maxConcurrentInFlightRequests)
   {
     return Response {makeErrorResponse(makeInvalidRequestError(std::nullopt, "Exceeded configured max concurrent in-flight outbound requests."), inFlightRequest->request.id)};
@@ -850,6 +855,37 @@ auto Router::sendRequest(const RequestContext &context, Request request, Outboun
 auto Router::sendNotification(const RequestContext &context, Notification notification) const -> void
 {
   static_cast<void>(dispatchOutboundMessage(context, Message {std::move(notification)}));
+}
+
+auto Router::stopOutboundRequests(std::string_view reason) -> void
+{
+  const std::string effectiveReason = reason.empty() ? std::string("Router stopped before response was received.") : std::string(reason);
+  std::vector<std::shared_ptr<InFlightRequestState>> inFlightRequests;
+  {
+    const std::scoped_lock lock(mutex_);
+    outboundStopped_ = true;
+    outboundStopReason_ = effectiveReason;
+    inFlightRequests.reserve(inFlightRequests_.size());
+    for (const auto &entry : inFlightRequests_)
+    {
+      inFlightRequests.push_back(entry.second);
+    }
+
+    inFlightRequests_.clear();
+    requestIdsByProgressToken_.clear();
+    pendingTaskCancellationByRequestId_.clear();
+  }
+
+  for (const auto &requestState : inFlightRequests)
+  {
+    if (requestState->timeoutTimer)
+    {
+      requestState->timeoutTimer->cancel();
+      requestState->timeoutTimer.reset();
+    }
+
+    detail::setPromiseValueNoThrow(requestState->promise, detail::makeInternalErrorResponse(requestState->request.id, effectiveReason, std::nullopt));
+  }
 }
 
 auto Router::dispatchResponse(const RequestContext &context, const Response &response) -> bool

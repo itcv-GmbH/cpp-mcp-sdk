@@ -48,7 +48,7 @@ namespace
 constexpr std::string_view kName = "StreamableHttpServerRunner";  // NOLINT(llvm-prefer-static-over-anonymous-namespace)
 
 constexpr std::size_t kDefaultSharedCompletionWorkerCount = 4;
-
+constexpr std::size_t kSessionStopWorkerCount = 2;
 namespace detail
 {
 
@@ -210,6 +210,62 @@ struct StreamableHttpServerRunner::Impl
 
   mutable std::mutex sessionMutex;
 
+  // Dedicated lazy pool for stopping evicted/deleted per-session servers off
+  // the HTTP I/O threads so joining a session's task workers never stalls
+  // unrelated sessions. Joined during stopAllServers() before transport teardown.
+  std::mutex stopPoolMutex;
+  bool stopPoolShutDown = false;
+  std::unique_ptr<boost::asio::thread_pool> sessionStopPool;
+
+  auto scheduleServerStop(std::shared_ptr<Server> server) -> void
+  {
+    if (!server)
+    {
+      return;
+    }
+
+    bool runInline = false;
+    {
+      const std::scoped_lock lock(stopPoolMutex);
+      if (stopPoolShutDown)
+      {
+        runInline = true;
+      }
+      else
+      {
+        if (!sessionStopPool)
+        {
+          sessionStopPool = std::make_unique<boost::asio::thread_pool>(kSessionStopWorkerCount);
+        }
+        boost::asio::post(*sessionStopPool,
+                          [server = std::move(server)]() mutable -> void
+                          {
+                            try
+                            {
+                              server->stop();
+                            }
+                            catch (...)
+                            {
+                              ::detail::suppressException();
+                            }
+                          });
+        return;
+      }
+    }
+
+    if (runInline)
+    {
+      try
+      {
+        server->stop();
+      }
+      catch (...)
+      {
+        ::detail::suppressException();
+      }
+    }
+  }
+
   auto removeServer(const std::string &sessionId) -> void
   {
     std::shared_ptr<Server> serverToStop;
@@ -224,22 +280,13 @@ struct StreamableHttpServerRunner::Impl
       }
     }
 
-    // Stop server outside the lock
-    if (serverToStop)
-    {
-      try
-      {
-        serverToStop->stop();
-      }
-      catch (...)
-      {
-        ::detail::suppressException();
-      }
-    }
-
-    // Always clear transport-level session/stream state so runner and transport stay aligned
-    // even when removeServer is invoked outside the DELETE/404 cleanup paths.
+    // Clear transport-level session/stream state immediately so subsequent
+    // requests see 404 without waiting on offloaded task-worker joins.
     streamableServer.removeSession(sessionId);
+
+    // Offload server->stop() off the HTTP worker thread so joining any
+    // in-flight task workers cannot stall other sessions.
+    scheduleServerStop(std::move(serverToStop));
   }
 
   auto removeServer(const std::optional<std::string> &sessionId) -> void
@@ -255,6 +302,7 @@ struct StreamableHttpServerRunner::Impl
     std::vector<std::shared_ptr<Server>> serversToStop;
     std::shared_ptr<Server> singleServerToStop;
     std::shared_ptr<Server> statelessServerToStop;
+    std::unique_ptr<boost::asio::thread_pool> stopPoolToJoin;
 
     {
       const std::scoped_lock lock(sessionMutex);
@@ -278,6 +326,12 @@ struct StreamableHttpServerRunner::Impl
     {
       const std::scoped_lock lock(spareMutex);
       spareServer.reset();
+    }
+
+    {
+      const std::scoped_lock lock(stopPoolMutex);
+      stopPoolShutDown = true;
+      stopPoolToJoin = std::move(sessionStopPool);
     }
 
     // Stop all per-session servers outside lock
@@ -318,8 +372,14 @@ struct StreamableHttpServerRunner::Impl
         ::detail::suppressException();
       }
     }
-  }
 
+    // Wait for any previously-offloaded DELETE/eviction server stops to finish
+    // before returning from runner shutdown / destroying transportHandle.
+    if (stopPoolToJoin)
+    {
+      stopPoolToJoin->join();
+    }
+  }
   /// Evict idle and/or over-capacity sessions.
   /// @param excludeSessionId When set, that session is never idle-evicted or LRU-evicted
   ///        (used for the session currently being served so a concurrent request cannot
@@ -409,19 +469,12 @@ struct StreamableHttpServerRunner::Impl
       }
     }  // release sessionMutex
 
-    // Stop evicted servers and clean up transport state outside the lock
-    for (const auto &[sessionId, server] : evictedServers)
+    // Remove transport state immediately and offload evicted server stops so
+    // the HTTP thread serving another request never stalls on task-worker joins.
+    for (auto &[sessionId, server] : evictedServers)
     {
-      try
-      {
-        server->stop();
-      }
-      catch (...)
-      {
-        ::detail::suppressException();
-      }
-
       streamableServer.removeSession(sessionId);
+      scheduleServerStop(std::move(server));
     }
   }
 
@@ -458,16 +511,9 @@ struct StreamableHttpServerRunner::Impl
       }
     }
 
-    // Finish idle-expiry cleanup outside the lock
-    try
-    {
-      expiredServer->stop();
-    }
-    catch (...)
-    {
-      ::detail::suppressException();
-    }
+    // Finish idle-expiry cleanup outside the lock without stalling HTTP threads.
     streamableServer.removeSession(sessionId);
+    scheduleServerStop(std::move(expiredServer));
     return nullptr;
   }
 
@@ -635,17 +681,21 @@ struct StreamableHttpServerRunner::Impl
     const std::shared_ptr<SubscriptionRegistry> registry = weakRegistry.lock();
     if (!registry)
     {
+      boost::asio::post(*completionPool,
+                        [handle = transportHandle, streamId]() -> void
+                        { static_cast<void>(handle->use([&streamId](transport::http::StreamableHttpServer &server) -> bool { return server.terminateStream(streamId); })); });
       return;
     }
 
     if (!registry->activateIfIdle(requestId, std::string_view(streamId)))
     {
       boost::asio::post(*completionPool,
-                        [weakRegistry = std::move(weakRegistry), requestId = std::move(requestId), streamId]() -> void
+                        [weakRegistry = std::move(weakRegistry), handle = transportHandle, requestId = std::move(requestId), streamId]() -> void
                         {
-                          if (const std::shared_ptr<SubscriptionRegistry> targetRegistry = weakRegistry.lock())
+                          const std::shared_ptr<SubscriptionRegistry> targetRegistry = weakRegistry.lock();
+                          if (!targetRegistry || !targetRegistry->activate(requestId, std::string_view(streamId)))
                           {
-                            static_cast<void>(targetRegistry->activate(requestId, std::string_view(streamId)));
+                            static_cast<void>(handle->use([&streamId](transport::http::StreamableHttpServer &server) -> bool { return server.terminateStream(streamId); }));
                           }
                         });
     }
@@ -1030,6 +1080,10 @@ auto StreamableHttpServerRunner::start() -> void
     return;
   }
 
+  {
+    const std::scoped_lock lock(impl_->stopPoolMutex);
+    impl_->stopPoolShutDown = false;
+  }
   // A server that would refuse to start (Server::validateStart) stops the
   // runner's start before it accepts connections; the reason reaches the
   // error reporter and propagates. The validated server serves the first

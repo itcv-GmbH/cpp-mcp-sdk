@@ -14,6 +14,7 @@
 
 #include <mcp/export.hpp>
 #include <mcp/jsonrpc/all.hpp>
+#include <mcp/sdk/error_reporter.hpp>
 #include <mcp/util/create_task_result.hpp>
 #include <mcp/util/in_memory_task_store.hpp>
 #include <mcp/util/task_augmentation_request.hpp>
@@ -58,6 +59,7 @@ public:
                         std::size_t listPageSize = kDefaultTaskListPageSize);
 
   auto setStatusObserver(TaskStatusObserver observer) -> void;
+  auto setErrorReporter(sdk::ErrorReporter reporter) -> void;
 
   auto createTask(const jsonrpc::RequestContext &context,
                   const TaskAugmentationRequest &augmentation,
@@ -133,8 +135,10 @@ private:
   {
     std::uint64_t revision = 0;
     std::string fingerprint;
+    bool terminal = false;
   };
 
+  auto rememberNotifiedTaskStateLocked(const std::string &taskId, NotifiedTaskState state) -> void;
   auto notifyStatusObserver(const jsonrpc::RequestContext &context, const TaskRecordResult &result) -> void;
   [[nodiscard]] auto cancellationState(std::string_view taskId) const -> std::shared_ptr<CancellationState>;
 
@@ -150,6 +154,7 @@ private:
   std::deque<std::string> notifiedTaskOrder_;
   mutable std::mutex cancellationMutex_;
   std::unordered_map<std::string, std::shared_ptr<CancellationState>> cancellations_;
+  sdk::ErrorReporter errorReporter_;
 };
 
 }  // namespace mcp::util

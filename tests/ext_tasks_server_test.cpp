@@ -1894,3 +1894,172 @@ TEST_CASE("TSK-23: anonymous callers can read, update, subscribe to, and cancel 
   REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(tsk_test::taskRequest(*server, 4, "tasks/cancel", cancelId, std::nullopt)));
   REQUIRE(store->awaitTerminal(cancelId, std::nullopt).task.status == TaskStatus::kCancelled);
 }
+TEST_CASE("Server::stop reports throwing onCancel callbacks and closeAll exceptions while still joining all workers", "[ext][ext_tasks][TSK-P-782]")
+{
+  SECTION("Throwing onCancel callback is reported, later onCancel callbacks still run, and worker is joined")
+  {
+    struct SharedState
+    {
+      std::promise<void> callbacksInstalled;
+      std::promise<void> workerRelease;
+      std::shared_future<void> workerReleaseFuture = workerRelease.get_future().share();
+      std::once_flag releaseOnce;
+      std::atomic<bool> secondCallbackRan {false};
+      std::atomic<bool> workerExited {false};
+      std::mutex reporterMutex;
+      std::vector<std::string> reportedMessages;
+
+      auto release() -> void
+      {
+        std::call_once(releaseOnce, [this]() -> void { workerRelease.set_value(); });
+      }
+    };
+    const auto state = std::make_shared<SharedState>();
+    struct ReleaseGuard
+    {
+      std::shared_ptr<SharedState> state;
+      ~ReleaseGuard() { state->release(); }
+    } releaseGuard {state};
+
+    const auto store = std::make_shared<ObservedTaskStore>();
+    mcp::server::ServerConfiguration config;
+    config.capabilities = mcp::lifecycle::session::ServerCapabilities(
+      std::nullopt, std::nullopt, std::nullopt, std::nullopt, mcp::lifecycle::session::ToolsCapability {}, mcp::lifecycle::session::TasksCapability {}, std::nullopt);
+    config.taskStore = store;
+    config.sessionOptions.errorReporter = [state](const mcp::sdk::ErrorEvent &event) -> void
+    {
+      const std::scoped_lock lock(state->reporterMutex);
+      state->reportedMessages.push_back(std::string(event.message()));
+    };
+    auto server = mcp::server::Server::create(std::move(config));
+
+    tsk_test::registerTool(*server,
+                           "throwing-cancel",
+                           [state](const ToolCallContext &) -> CallToolResult
+                           {
+                             return CallToolResult::runAsTask(
+                               [state](ToolTaskContext &task) -> CallToolResult
+                               {
+                                 task.onCancel([]() -> void { throw std::runtime_error("onCancel boom"); });
+                                 task.onCancel(
+                                   [state]() -> void
+                                   {
+                                     state->secondCallbackRan.store(true);
+                                     state->release();
+                                   });
+                                 state->callbacksInstalled.set_value();
+                                 static_cast<void>(state->workerReleaseFuture.wait_for(tsk_test::kBoundedWait));
+                                 state->workerExited.store(true);
+                                 return CallToolResult::text("done");
+                               });
+                           });
+
+    const std::string taskId = taskIdOf(tsk_test::callTool(*server, 7821, "throwing-cancel"));
+    REQUIRE_FALSE(taskId.empty());
+    REQUIRE(state->callbacksInstalled.get_future().wait_for(tsk_test::kBoundedWait) == std::future_status::ready);
+
+    bool stopThrew = false;
+    try
+    {
+      server->stop();
+    }
+    catch (...)
+    {
+      stopThrew = true;
+    }
+
+    REQUIRE_FALSE(stopThrew);
+    REQUIRE(state->secondCallbackRan.load());
+    REQUIRE(state->workerExited.load());
+
+    {
+      const std::scoped_lock lock(state->reporterMutex);
+      const bool sawBoom =
+        std::any_of(state->reportedMessages.begin(), state->reportedMessages.end(), [](const std::string &msg) -> bool { return msg.find("onCancel boom") != std::string::npos; });
+      REQUIRE(sawBoom);
+    }
+
+    // A second stop() must not deadlock on poisoned joiningThreadIds.
+    std::future<void> secondStop = std::async(std::launch::async, [&server]() -> void { server->stop(); });
+    REQUIRE(secondStop.wait_for(tsk_test::kBoundedWait) == std::future_status::ready);
+    secondStop.get();
+  }
+
+  SECTION("Throwing subscription sink during closeAll is reported and does not skip cancelling or joining workers")
+  {
+    struct ThrowingSink final : public mcp::server::SubscriptionSink
+    {
+      auto write(const mcp::jsonrpc::Message &) -> bool override { throw std::runtime_error("sink close boom"); }
+    };
+
+    struct SharedState
+    {
+      std::promise<void> workerEntered;
+      std::atomic<bool> observedCancel {false};
+      std::atomic<bool> workerExited {false};
+      std::mutex reporterMutex;
+      std::vector<std::string> reportedMessages;
+    };
+    const auto state = std::make_shared<SharedState>();
+
+    const auto store = std::make_shared<ObservedTaskStore>();
+    mcp::server::ServerConfiguration config;
+    config.capabilities = mcp::lifecycle::session::ServerCapabilities(
+      std::nullopt, std::nullopt, std::nullopt, std::nullopt, mcp::lifecycle::session::ToolsCapability {}, mcp::lifecycle::session::TasksCapability {}, std::nullopt);
+    config.taskStore = store;
+    config.sessionOptions.errorReporter = [state](const mcp::sdk::ErrorEvent &event) -> void
+    {
+      const std::scoped_lock lock(state->reporterMutex);
+      state->reportedMessages.push_back(std::string(event.message()));
+    };
+    auto server = mcp::server::Server::create(std::move(config));
+
+    tsk_test::registerTool(*server,
+                           "wait-cancel",
+                           [state](const ToolCallContext &) -> CallToolResult
+                           {
+                             return CallToolResult::runAsTask(
+                               [state](ToolTaskContext &task) -> CallToolResult
+                               {
+                                 state->workerEntered.set_value();
+                                 state->observedCancel.store(task.waitForCancellation(tsk_test::kBoundedWait));
+                                 state->workerExited.store(true);
+                                 return CallToolResult::text("done");
+                               });
+                           });
+
+    const std::string taskId = taskIdOf(tsk_test::callTool(*server, 7822, "wait-cancel"));
+    REQUIRE(state->workerEntered.get_future().wait_for(tsk_test::kBoundedWait) == std::future_status::ready);
+
+    const auto throwingSink = std::make_shared<ThrowingSink>();
+    JsonValue listenParams = JsonValue::object();
+    listenParams["notifications"] = JsonValue::object();
+    listenParams["notifications"]["taskIds"] = JsonValue::array();
+    listenParams["notifications"]["taskIds"].push_back(taskId);
+    std::vector<mcp::jsonrpc::Message> ackOut;
+    const std::optional<mcp::jsonrpc::Response> subErr = server->openSubscriptionStream(
+      {}, tsk_test::modernRequest(7823, "subscriptions/listen", std::move(listenParams), true), throwingSink, ackOut, [](const std::optional<mcp::jsonrpc::Response> &) -> void {});
+    REQUIRE_FALSE(subErr.has_value());
+    REQUIRE(server->subscriptionRegistry()->activate(mcp::jsonrpc::RequestId {std::int64_t {7823}}));
+
+    bool stopThrew = false;
+    try
+    {
+      server->stop();
+    }
+    catch (...)
+    {
+      stopThrew = true;
+    }
+
+    REQUIRE_FALSE(stopThrew);
+    REQUIRE(state->observedCancel.load());
+    REQUIRE(state->workerExited.load());
+    {
+      const std::scoped_lock lock(state->reporterMutex);
+      const bool sawBoom = std::any_of(
+        state->reportedMessages.begin(), state->reportedMessages.end(), [](const std::string &msg) -> bool { return msg.find("sink close boom") != std::string::npos; });
+      REQUIRE(sawBoom);
+    }
+  }
+}

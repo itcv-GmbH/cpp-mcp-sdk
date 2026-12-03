@@ -805,18 +805,34 @@ TEST_CASE("Server teardown is safe with in-flight task-augmented tools worker", 
   toolDefinition.execution = mcp::jsonrpc::JsonValue::object();
   (*toolDefinition.execution)["taskSupport"] = "optional";
 
-  std::promise<void> handlerEnteredPromise;
-  auto handlerEnteredFuture = handlerEnteredPromise.get_future();
-  std::promise<void> releaseHandlerPromise;
-  auto releaseHandlerFuture = releaseHandlerPromise.get_future();
-  std::promise<void> handlerFinishedPromise;
-  auto handlerFinishedFuture = handlerFinishedPromise.get_future();
+  struct TeardownState
+  {
+    std::promise<void> handlerEnteredPromise;
+    std::promise<void> releaseHandlerPromise;
+    std::shared_future<void> releaseHandlerFuture = releaseHandlerPromise.get_future().share();
+    std::once_flag releaseOnce;
+    std::promise<void> handlerFinishedPromise;
+
+    auto release() -> void
+    {
+      std::call_once(releaseOnce, [this]() -> void { releaseHandlerPromise.set_value(); });
+    }
+  };
+  const auto state = std::make_shared<TeardownState>();
+  struct ReleaseGuard
+  {
+    std::shared_ptr<TeardownState> state;
+    ~ReleaseGuard() { state->release(); }
+  } releaseGuard {state};
+
+  auto handlerEnteredFuture = state->handlerEnteredPromise.get_future();
+  auto handlerFinishedFuture = state->handlerFinishedPromise.get_future();
 
   server->registerTool(toolDefinition,
-                       [&handlerEnteredPromise, &releaseHandlerFuture, &handlerFinishedPromise](const mcp::server::ToolCallContext &) -> mcp::server::CallToolResult
+                       [state](const mcp::server::ToolCallContext &) -> mcp::server::CallToolResult
                        {
-                         handlerEnteredPromise.set_value();
-                         releaseHandlerFuture.wait();
+                         state->handlerEnteredPromise.set_value();
+                         static_cast<void>(state->releaseHandlerFuture.wait_for(std::chrono::seconds {10}));
 
                          mcp::server::CallToolResult result;
                          result.content = mcp::jsonrpc::JsonValue::array();
@@ -825,7 +841,7 @@ TEST_CASE("Server teardown is safe with in-flight task-augmented tools worker", 
                          content["text"] = "done";
                          result.content.push_back(std::move(content));
 
-                         handlerFinishedPromise.set_value();
+                         state->handlerFinishedPromise.set_value();
                          return result;
                        });
 
@@ -839,7 +855,7 @@ TEST_CASE("Server teardown is safe with in-flight task-augmented tools worker", 
   (*createRequest.params)["arguments"] = mcp::jsonrpc::JsonValue::object();
   (*createRequest.params)["arguments"]["value"] = "payload";
   (*createRequest.params)["task"] = mcp::jsonrpc::JsonValue::object();
-  (*createRequest.params)["task"]["ttl"] = std::int64_t {2000};
+  (*createRequest.params)["task"]["ttl"] = std::int64_t {10000};
 
   const mcp::jsonrpc::Response createResponse = dispatchRequest(*server, createRequest);
   REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(createResponse));
@@ -848,20 +864,34 @@ TEST_CASE("Server teardown is safe with in-flight task-augmented tools worker", 
   const std::string taskId = createSuccess.result["task"]["taskId"].as<std::string>();
   REQUIRE_FALSE(taskId.empty());
 
-  REQUIRE(handlerEnteredFuture.wait_for(std::chrono::seconds(1)) == std::future_status::ready);
+  REQUIRE(handlerEnteredFuture.wait_for(std::chrono::seconds {10}) == std::future_status::ready);
 
   std::future<void> destroyFuture = std::async(std::launch::async, [server = std::move(server)]() mutable -> void { server.reset(); });
+  struct DestroyJoinGuard
+  {
+    std::shared_ptr<TeardownState> state;
+    std::future<void> &destroyFuture;
+    ~DestroyJoinGuard()
+    {
+      state->release();
+      if (destroyFuture.valid())
+      {
+        static_cast<void>(destroyFuture.wait_for(std::chrono::seconds {10}));
+      }
+    }
+  } destroyJoinGuard {state, destroyFuture};
 
-  releaseHandlerPromise.set_value();
-  REQUIRE(handlerFinishedFuture.wait_for(std::chrono::seconds(1)) == std::future_status::ready);
-  REQUIRE(destroyFuture.wait_for(std::chrono::seconds(1)) == std::future_status::ready);
-  destroyFuture.get();
-
+  // ~Server() cancels in-flight legacy tasks before joining the worker.
   const mcp::util::TaskTerminalResult terminalResult = taskStore->waitForTaskTerminal(taskId, std::nullopt);
   REQUIRE(terminalResult.error == mcp::util::TaskStoreError::kNone);
   REQUIRE(terminalResult.task.taskId == taskId);
-  REQUIRE(terminalResult.task.status == mcp::util::TaskStatus::kCompleted);
-  REQUIRE(terminalResult.result.has_value());
+  REQUIRE(terminalResult.task.status == mcp::util::TaskStatus::kCancelled);
+  REQUIRE(terminalResult.errorPayload.has_value());
+
+  state->release();
+  REQUIRE(handlerFinishedFuture.wait_for(std::chrono::seconds {10}) == std::future_status::ready);
+  REQUIRE(destroyFuture.wait_for(std::chrono::seconds {10}) == std::future_status::ready);
+  destroyFuture.get();
 }
 
 TEST_CASE("Server tools/call enforces tool-level task support negotiation", "[server][tasks][negotiation]")
@@ -2370,4 +2400,413 @@ TEST_CASE("Server::stop guarantees no task worker touches callbacks after stop r
     externalStop.get();
     REQUIRE(state->workerDone.load());
   }
+}
+
+TEST_CASE("Server::stop aborts in-flight legacy sendRequest futures and cancels legacy tasks before joining", "[server][tasks][teardown][TSK-P-780]")
+{
+  struct SharedState
+  {
+    std::promise<mcp::jsonrpc::RequestId> outboundSent;
+    std::once_flag outboundOnce;
+    std::atomic<bool> workerSawError {false};
+    std::atomic<bool> workerExited {false};
+  };
+  const auto state = std::make_shared<SharedState>();
+
+  mcp::lifecycle::session::ToolsCapability toolsCapability;
+  mcp::lifecycle::session::TasksCapability tasksCapability;
+  tasksCapability.toolsCall = true;
+  auto taskStore = std::make_shared<mcp::util::InMemoryTaskStore>();
+
+  mcp::server::ServerConfiguration configuration;
+  configuration.capabilities = mcp::lifecycle::session::ServerCapabilities(std::nullopt, std::nullopt, std::nullopt, std::nullopt, toolsCapability, tasksCapability, std::nullopt);
+  configuration.taskStore = taskStore;
+
+  auto server = mcp::server::Server::create(std::move(configuration));
+  std::weak_ptr<mcp::server::Server> weakServer = server;
+
+  server->setOutboundMessageSender(
+    [state](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Message &message) -> void
+    {
+      if (std::holds_alternative<mcp::jsonrpc::Request>(message))
+      {
+        const mcp::jsonrpc::RequestId reqId = std::get<mcp::jsonrpc::Request>(message).id;
+        std::call_once(state->outboundOnce, [state, reqId]() -> void { state->outboundSent.set_value(reqId); });
+      }
+    });
+
+  mcp::server::ToolDefinition toolDefinition = makeToolDefinition("legacy-sendrequest-task");
+  toolDefinition.execution = mcp::jsonrpc::JsonValue::object();
+  (*toolDefinition.execution)["taskSupport"] = "optional";
+
+  server->registerTool(toolDefinition,
+                       [state, weakServer](const mcp::server::ToolCallContext &callContext) -> mcp::server::CallToolResult
+                       {
+                         if (const auto owner = weakServer.lock())
+                         {
+                           mcp::jsonrpc::Request outbound;
+                           outbound.id = std::int64_t {78001};
+                           outbound.method = "elicitation/create";
+                           outbound.params = mcp::jsonrpc::JsonValue::object();
+                           // Default options: timeout == 0ms (no timeout).
+                           const mcp::jsonrpc::Response reply = owner->sendRequest(callContext.requestContext, std::move(outbound)).get();
+                           state->workerSawError.store(std::holds_alternative<mcp::jsonrpc::ErrorResponse>(reply));
+                         }
+                         state->workerExited.store(true);
+                         return mcp::server::CallToolResult::text("done");
+                       });
+
+  completeInitialization(*server);
+
+  mcp::jsonrpc::Request createRequest;
+  createRequest.id = std::int64_t {7800};
+  createRequest.method = "tools/call";
+  createRequest.params = mcp::jsonrpc::JsonValue::object();
+  (*createRequest.params)["name"] = "legacy-sendrequest-task";
+  (*createRequest.params)["arguments"] = mcp::jsonrpc::JsonValue::object();
+  (*createRequest.params)["arguments"]["value"] = "payload";
+  (*createRequest.params)["task"] = mcp::jsonrpc::JsonValue::object();
+  (*createRequest.params)["task"]["ttl"] = std::int64_t {10000};
+
+  const mcp::jsonrpc::Response createResponse = dispatchRequest(*server, createRequest);
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(createResponse));
+  const std::string taskId = std::get<mcp::jsonrpc::SuccessResponse>(createResponse).result["task"]["taskId"].as<std::string>();
+
+  auto outboundFuture = state->outboundSent.get_future();
+  REQUIRE(outboundFuture.wait_for(std::chrono::seconds {10}) == std::future_status::ready);
+  const mcp::jsonrpc::RequestId outboundId = outboundFuture.get();
+
+  std::future<void> stopFuture = std::async(std::launch::async, [&server]() -> void { server->stop(); });
+
+  // Safety guard so an unfixed deadlock fails cleanly instead of hanging forever.
+  struct UnblockGuard
+  {
+    std::shared_ptr<mcp::server::Server> &server;
+    std::future<void> &stopFuture;
+    mcp::jsonrpc::RequestId outboundId;
+    ~UnblockGuard()
+    {
+      if (stopFuture.valid() && stopFuture.wait_for(std::chrono::seconds {0}) != std::future_status::ready)
+      {
+        mcp::jsonrpc::SuccessResponse fallback;
+        fallback.id = outboundId;
+        fallback.result = mcp::jsonrpc::JsonValue::object();
+        static_cast<void>(server->handleResponse({}, mcp::jsonrpc::Response {fallback}));
+        static_cast<void>(stopFuture.wait_for(std::chrono::seconds {5}));
+      }
+    }
+  } unblockGuard {server, stopFuture, outboundId};
+
+  REQUIRE(stopFuture.wait_for(std::chrono::seconds {5}) == std::future_status::ready);
+  stopFuture.get();
+
+  REQUIRE(state->workerExited.load());
+  REQUIRE(state->workerSawError.load());
+
+  const mcp::util::TaskRecordResult taskRecord = taskStore->getTask(taskId, std::nullopt);
+  REQUIRE(taskRecord.error == mcp::util::TaskStoreError::kNone);
+  REQUIRE(taskRecord.task.status == mcp::util::TaskStatus::kCancelled);
+
+  // Post-stop outbound ping must fail immediately without hanging.
+  mcp::jsonrpc::Request postStopPing;
+  postStopPing.id = std::int64_t {78002};
+  postStopPing.method = "ping";
+  std::future<mcp::jsonrpc::Response> postStopFuture = server->sendRequest({}, std::move(postStopPing));
+  REQUIRE(postStopFuture.wait_for(std::chrono::seconds {5}) == std::future_status::ready);
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::ErrorResponse>(postStopFuture.get()));
+}
+
+TEST_CASE("Task worker dropping the last Server reference invokes no errorReporter or task store write after Server destruction", "[server][tasks][teardown][TSK-N-783]")
+{
+  struct SpyTaskStore final : public mcp::util::TaskStore
+  {
+    SpyTaskStore(std::shared_ptr<mcp::util::InMemoryTaskStore> innerIn, std::shared_ptr<std::atomic<bool>> serverDestroyedIn, std::shared_ptr<std::atomic<int>> postDestroyWritesIn)
+      : inner(std::move(innerIn))
+      , serverDestroyed(std::move(serverDestroyedIn))
+      , postDestroyWrites(std::move(postDestroyWritesIn))
+    {
+    }
+
+    auto createTask(mcp::util::TaskCreateOptions options) -> mcp::util::TaskRecordResult override { return inner->createTask(std::move(options)); }
+    auto getTask(std::string_view taskId, const std::optional<std::string> &authContext) -> mcp::util::TaskRecordResult override { return inner->getTask(taskId, authContext); }
+    auto listTasks(const std::optional<std::string> &authContext) -> std::vector<mcp::util::Task> override { return inner->listTasks(authContext); }
+    auto updateTaskStatus(std::string_view taskId, mcp::util::TaskStatus status, std::optional<std::string> statusMessage, const std::optional<std::string> &authContext)
+      -> mcp::util::TaskRecordResult override
+    {
+      return inner->updateTaskStatus(taskId, status, std::move(statusMessage), authContext);
+    }
+    auto setTaskResult(std::string_view taskId,
+                       mcp::util::TaskStatus terminalStatus,
+                       std::optional<std::string> statusMessage,
+                       mcp::jsonrpc::JsonValue result,
+                       const std::optional<std::string> &authContext) -> mcp::util::TaskRecordResult override
+    {
+      if (serverDestroyed->load())
+      {
+        postDestroyWrites->fetch_add(1);
+      }
+      return inner->setTaskResult(taskId, terminalStatus, std::move(statusMessage), std::move(result), authContext);
+    }
+    auto setTaskError(std::string_view taskId,
+                      mcp::util::TaskStatus terminalStatus,
+                      std::optional<std::string> statusMessage,
+                      mcp::JsonRpcError error,
+                      const std::optional<std::string> &authContext) -> mcp::util::TaskRecordResult override
+    {
+      if (serverDestroyed->load())
+      {
+        postDestroyWrites->fetch_add(1);
+      }
+      return inner->setTaskError(taskId, terminalStatus, std::move(statusMessage), std::move(error), authContext);
+    }
+    auto cancelTask(std::string_view taskId, std::optional<std::string> statusMessage, mcp::JsonRpcError cancellationError, const std::optional<std::string> &authContext)
+      -> mcp::util::TaskRecordResult override
+    {
+      return inner->cancelTask(taskId, std::move(statusMessage), std::move(cancellationError), authContext);
+    }
+    auto waitForTaskTerminal(std::string_view taskId, const std::optional<std::string> &authContext) -> mcp::util::TaskTerminalResult override
+    {
+      return inner->waitForTaskTerminal(taskId, authContext);
+    }
+
+    std::shared_ptr<mcp::util::InMemoryTaskStore> inner;
+    std::shared_ptr<std::atomic<bool>> serverDestroyed;
+    std::shared_ptr<std::atomic<int>> postDestroyWrites;
+  };
+
+  struct ExitSignal
+  {
+    std::promise<void> destroyed;
+    ~ExitSignal() { destroyed.set_value(); }
+  };
+
+  auto runDropInsideHandlerCase = [](bool throwAfterDrop) -> void
+  {
+    const auto serverDestroyed = std::make_shared<std::atomic<bool>>(false);
+    const auto postDestroyWrites = std::make_shared<std::atomic<int>>(0);
+    const auto postDestroyErrors = std::make_shared<std::atomic<int>>(0);
+    auto innerStore = std::make_shared<mcp::util::InMemoryTaskStore>();
+    auto spyStore = std::make_shared<SpyTaskStore>(innerStore, serverDestroyed, postDestroyWrites);
+
+    struct SyncState
+    {
+      std::promise<void> workerLocked;
+      std::promise<void> mainDropped;
+      std::shared_future<void> mainDroppedFuture = mainDropped.get_future().share();
+      std::once_flag dropOnce;
+      auto releaseMainDrop() -> void
+      {
+        std::call_once(dropOnce, [this]() -> void { mainDropped.set_value(); });
+      }
+    };
+    const auto sync = std::make_shared<SyncState>();
+    struct ReleaseGuard
+    {
+      std::shared_ptr<SyncState> sync;
+      ~ReleaseGuard() { sync->releaseMainDrop(); }
+    } releaseGuard {sync};
+
+    auto exitSignal = std::make_shared<ExitSignal>();
+    auto exitFuture = exitSignal->destroyed.get_future();
+
+    auto completionPool = std::make_shared<boost::asio::thread_pool>(1);
+    mcp::lifecycle::session::ToolsCapability toolsCapability;
+    mcp::lifecycle::session::TasksCapability tasksCapability;
+    tasksCapability.cancel = true;
+
+    auto reporterToken = std::make_shared<int>(1);
+    std::weak_ptr<int> weakReporterToken = reporterToken;
+    const auto reporterExpiredAtDrop = std::make_shared<std::atomic<bool>>(false);
+
+    mcp::server::ServerConfiguration config;
+    config.capabilities = mcp::lifecycle::session::ServerCapabilities(std::nullopt, std::nullopt, std::nullopt, std::nullopt, toolsCapability, tasksCapability, std::nullopt);
+    config.taskStore = spyStore;
+    config.routerOptionsOverride = mcp::jsonrpc::RouterOptions {};
+    config.routerOptionsOverride->completionPool = completionPool;
+    config.sessionOptions.errorReporter = [serverDestroyed, postDestroyErrors, reporterToken = std::move(reporterToken)](const mcp::sdk::ErrorEvent &) -> void
+    {
+      if (serverDestroyed->load())
+      {
+        postDestroyErrors->fetch_add(1);
+      }
+    };
+
+    auto server = mcp::server::Server::create(std::move(config));
+    std::weak_ptr<mcp::server::Server> weakServer = server;
+
+    server->registerTool(
+      makeToolDefinition("self-destroy-tool"),
+      [sync, weakServer, serverDestroyed, weakReporterToken, reporterExpiredAtDrop, throwAfterDrop, exitSignal = std::move(exitSignal)](
+        const mcp::server::ToolCallContext &) mutable -> mcp::server::CallToolResult
+      {
+        return mcp::server::CallToolResult::runAsTask(
+          [sync, weakServer, serverDestroyed, weakReporterToken, reporterExpiredAtDrop, throwAfterDrop, exitSignal](mcp::server::ToolTaskContext &) -> mcp::server::CallToolResult
+          {
+            auto owner = weakServer.lock();
+            sync->workerLocked.set_value();
+            static_cast<void>(sync->mainDroppedFuture.wait_for(std::chrono::seconds {10}));
+            owner.reset();
+            serverDestroyed->store(true);
+            reporterExpiredAtDrop->store(weakReporterToken.expired());
+            if (throwAfterDrop)
+            {
+              throw std::runtime_error("post-destroy failure");
+            }
+            return mcp::server::CallToolResult::text("late-result");
+          });
+      });
+
+    mcp::jsonrpc::Request call = makeModernEnvelope("tools/call", 7831);
+    (*call.params)["_meta"]["io.modelcontextprotocol/clientCapabilities"]["extensions"] = mcp::jsonrpc::JsonValue::object();
+    (*call.params)["_meta"]["io.modelcontextprotocol/clientCapabilities"]["extensions"]["io.modelcontextprotocol/tasks"] = mcp::jsonrpc::JsonValue::object();
+    (*call.params)["name"] = "self-destroy-tool";
+    (*call.params)["arguments"] = mcp::jsonrpc::JsonValue::object();
+    (*call.params)["arguments"]["value"] = "x";
+
+    const mcp::jsonrpc::Response createResponse = dispatchRequest(*server, call);
+    REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(createResponse));
+    REQUIRE(sync->workerLocked.get_future().wait_for(std::chrono::seconds {10}) == std::future_status::ready);
+
+    // Drop the last external reference so the worker owns the final Server reference.
+    server.reset();
+    sync->releaseMainDrop();
+
+    // Wait for the worker closure (and its full epilogue) to finish.
+    REQUIRE(exitFuture.wait_for(std::chrono::seconds {10}) == std::future_status::ready);
+    completionPool->join();
+    REQUIRE(reporterExpiredAtDrop->load());
+    REQUIRE(postDestroyErrors->load() == 0);
+    REQUIRE(postDestroyWrites->load() == 0);
+  };
+
+  SECTION("Worker drops last Server reference then throws")
+  {
+    runDropInsideHandlerCase(true);
+  }
+
+  SECTION("Worker drops last Server reference then returns")
+  {
+    runDropInsideHandlerCase(false);
+  }
+
+  SECTION("Worker handler capture owning the last Server reference finishes its epilogue before Server destruction")
+  {
+    const auto serverDestroyed = std::make_shared<std::atomic<bool>>(false);
+    const auto postDestroyWrites = std::make_shared<std::atomic<int>>(0);
+    auto innerStore = std::make_shared<mcp::util::InMemoryTaskStore>();
+    auto spyStore = std::make_shared<SpyTaskStore>(innerStore, serverDestroyed, postDestroyWrites);
+
+    struct SyncState
+    {
+      std::promise<void> workerEntered;
+      std::promise<void> mainDropped;
+      std::shared_future<void> mainDroppedFuture = mainDropped.get_future().share();
+      std::once_flag dropOnce;
+      auto releaseMainDrop() -> void
+      {
+        std::call_once(dropOnce, [this]() -> void { mainDropped.set_value(); });
+      }
+    };
+    const auto sync = std::make_shared<SyncState>();
+    struct ReleaseGuard
+    {
+      std::shared_ptr<SyncState> sync;
+      ~ReleaseGuard() { sync->releaseMainDrop(); }
+    } releaseGuard {sync};
+
+    auto exitSignal = std::make_shared<ExitSignal>();
+    auto exitFuture = exitSignal->destroyed.get_future();
+
+    mcp::lifecycle::session::ToolsCapability toolsCapability;
+    mcp::lifecycle::session::TasksCapability tasksCapability;
+    tasksCapability.cancel = true;
+
+    mcp::server::ServerConfiguration config;
+    config.capabilities = mcp::lifecycle::session::ServerCapabilities(std::nullopt, std::nullopt, std::nullopt, std::nullopt, toolsCapability, tasksCapability, std::nullopt);
+    config.taskStore = spyStore;
+
+    auto server = mcp::server::Server::create(std::move(config));
+    std::weak_ptr<mcp::server::Server> weakServer = server;
+
+    server->registerTool(makeToolDefinition("capture-owner-tool"),
+                         [sync, weakServer, exitSignal = std::move(exitSignal)](const mcp::server::ToolCallContext &) mutable -> mcp::server::CallToolResult
+                         {
+                           auto owner = weakServer.lock();
+                           return mcp::server::CallToolResult::runAsTask(
+                             [exitSignal, owner = std::move(owner), sync](mcp::server::ToolTaskContext &) -> mcp::server::CallToolResult
+                             {
+                               sync->workerEntered.set_value();
+                               static_cast<void>(sync->mainDroppedFuture.wait_for(std::chrono::seconds {10}));
+                               return mcp::server::CallToolResult::text("epilogue-completed");
+                             });
+                         });
+
+    mcp::jsonrpc::Request call = makeModernEnvelope("tools/call", 7832);
+    (*call.params)["_meta"]["io.modelcontextprotocol/clientCapabilities"]["extensions"] = mcp::jsonrpc::JsonValue::object();
+    (*call.params)["_meta"]["io.modelcontextprotocol/clientCapabilities"]["extensions"]["io.modelcontextprotocol/tasks"] = mcp::jsonrpc::JsonValue::object();
+    (*call.params)["name"] = "capture-owner-tool";
+    (*call.params)["arguments"] = mcp::jsonrpc::JsonValue::object();
+    (*call.params)["arguments"]["value"] = "x";
+
+    const mcp::jsonrpc::Response createResponse = dispatchRequest(*server, call);
+    REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(createResponse));
+    const std::string taskId = std::get<mcp::jsonrpc::SuccessResponse>(createResponse).result["taskId"].as<std::string>();
+    REQUIRE_FALSE(taskId.empty());
+    REQUIRE(sync->workerEntered.get_future().wait_for(std::chrono::seconds {10}) == std::future_status::ready);
+    // Drop external reference while worker capture holds the last Server reference.
+    server.reset();
+    sync->releaseMainDrop();
+
+    REQUIRE(exitFuture.wait_for(std::chrono::seconds {10}) == std::future_status::ready);
+    const mcp::util::TaskRecordResult record = innerStore->getTask(taskId, std::nullopt);
+    REQUIRE(record.error == mcp::util::TaskStoreError::kNone);
+    REQUIRE(record.task.status == mcp::util::TaskStatus::kCompleted);
+    REQUIRE(postDestroyWrites->load() == 0);
+  }
+}
+
+TEST_CASE("Server::start failure after stop does not re-enable task worker spawning", "[server][tasks][teardown][TSK-N-787]")
+{
+  const auto workStarts = std::make_shared<std::atomic<int>>(0);
+  auto taskStore = std::make_shared<mcp::util::InMemoryTaskStore>();
+
+  mcp::lifecycle::session::ToolsCapability toolsCapability;
+  mcp::lifecycle::session::TasksCapability tasksCapability;
+  tasksCapability.cancel = true;
+
+  mcp::server::ServerConfiguration configuration;
+  configuration.capabilities = mcp::lifecycle::session::ServerCapabilities(std::nullopt, std::nullopt, std::nullopt, std::nullopt, toolsCapability, tasksCapability, std::nullopt);
+  configuration.taskStore = taskStore;
+
+  auto server = mcp::server::Server::create(std::move(configuration));
+  server->registerTool(makeToolDefinition("after-failed-restart"),
+                       [workStarts](const mcp::server::ToolCallContext &) -> mcp::server::CallToolResult
+                       {
+                         return mcp::server::CallToolResult::runAsTask(
+                           [workStarts](mcp::server::ToolTaskContext &) -> mcp::server::CallToolResult
+                           {
+                             workStarts->fetch_add(1);
+                             return mcp::server::CallToolResult::text("should-not-run");
+                           });
+                       });
+
+  server->stop();
+  REQUIRE_THROWS_AS(server->start(), mcp::lifecycle::session::LifecycleError);
+
+  mcp::jsonrpc::Request call = makeModernEnvelope("tools/call", 7871);
+  (*call.params)["_meta"]["io.modelcontextprotocol/clientCapabilities"]["extensions"] = mcp::jsonrpc::JsonValue::object();
+  (*call.params)["_meta"]["io.modelcontextprotocol/clientCapabilities"]["extensions"]["io.modelcontextprotocol/tasks"] = mcp::jsonrpc::JsonValue::object();
+  (*call.params)["name"] = "after-failed-restart";
+  (*call.params)["arguments"] = mcp::jsonrpc::JsonValue::object();
+  (*call.params)["arguments"]["value"] = "x";
+
+  const mcp::jsonrpc::Response createResponse = dispatchRequest(*server, call);
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(createResponse));
+  const std::string taskId = std::get<mcp::jsonrpc::SuccessResponse>(createResponse).result["taskId"].as<std::string>();
+  REQUIRE_FALSE(taskId.empty());
+  server->stop();
+  REQUIRE(workStarts->load() == 0);
+  const mcp::util::TaskRecordResult record = taskStore->getTask(taskId, std::nullopt);
+  REQUIRE(record.error == mcp::util::TaskStoreError::kNone);
+  REQUIRE(record.task.status == mcp::util::TaskStatus::kCancelled);
 }

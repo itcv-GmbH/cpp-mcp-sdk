@@ -66,6 +66,8 @@ public:
 
   /// Runs the start validators (validateStart), then starts the session.
   auto start() -> void;
+  /// Closes open subscriptions, aborts in-flight outbound requests, cancels in-flight task workers, and joins them; a user handler that ignores cancellation and blocks forever in
+  /// user code will block stop() and ~Server() indefinitely.
   auto stop() -> void;
 
   /// Runs every start validator in name order without starting anything;
@@ -250,11 +252,6 @@ private:
   /// cancels only subscriptions the notifying caller opened.
   auto handleSubscriptionCancelled(const jsonrpc::RequestContext &context, const jsonrpc::Notification &notification) -> void;
 
-  enum class TaskStopAction : std::uint8_t
-  {
-    kJoinOnly,
-    kCancelThenJoin,
-  };
   struct TaskWorkerState;
   auto cancelTaskWorkerTargets(const std::vector<std::pair<jsonrpc::RequestContext, std::string>> &targets) -> void;
   auto joinTaskWorkersOnStop() -> void;

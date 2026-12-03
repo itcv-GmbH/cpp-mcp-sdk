@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <condition_variable>
@@ -16,6 +17,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -174,7 +176,6 @@ struct Server::TaskWorkerState
   {
     std::string taskId;
     jsonrpc::RequestContext context;
-    TaskStopAction stopAction = TaskStopAction::kJoinOnly;
     std::thread thread;
     bool finished = false;
   };
@@ -182,8 +183,58 @@ struct Server::TaskWorkerState
   std::mutex mutex;
   std::condition_variable joinCv;
   bool stopping = false;
+  bool destroyed = false;
+  std::atomic<bool> serverDestroyed {false};
+  ErrorReporter errorReporter;
   std::vector<std::shared_ptr<Entry>> entries;
   std::set<std::thread::id> joiningThreadIds;
+
+  auto reportError(const sdk::ErrorEvent &event) noexcept -> void
+  {
+    if (serverDestroyed.load(std::memory_order_acquire))
+    {
+      return;
+    }
+    ErrorReporter reporterCopy;
+    {
+      const std::scoped_lock lock(mutex);
+      if (destroyed)
+      {
+        return;
+      }
+      reporterCopy = errorReporter;
+    }
+    sdk::reportError(reporterCopy, event.component(), event.message());
+  }
+
+  auto reportCurrentException(std::string_view component) noexcept -> void
+  {
+    if (serverDestroyed.load(std::memory_order_acquire))
+    {
+      return;
+    }
+    ErrorReporter reporterCopy;
+    {
+      const std::scoped_lock lock(mutex);
+      if (destroyed)
+      {
+        return;
+      }
+      reporterCopy = errorReporter;
+    }
+    sdk::reportCurrentException(reporterCopy, component);
+  }
+
+  auto markDestroyed() noexcept -> void
+  {
+    ErrorReporter droppedReporter;
+    {
+      const std::scoped_lock lock(mutex);
+      destroyed = true;
+      serverDestroyed.store(true, std::memory_order_release);
+      droppedReporter = std::move(errorReporter);
+    }
+  }
 
   [[nodiscard]] auto isWorkerThreadLocked(std::thread::id threadId) const -> bool
   {
@@ -215,7 +266,7 @@ struct Server::TaskWorkerState
   {
     for (const std::shared_ptr<Entry> &entry : entries)
     {
-      if (entry && entry->stopAction == TaskStopAction::kCancelThenJoin)
+      if (entry)
       {
         targets.emplace_back(entry->context, entry->taskId);
       }
@@ -239,10 +290,7 @@ struct Server::TaskWorkerState
         joiningThreadIds.insert(workerId);
         joinedIds.push_back(workerId);
       }
-      if (entry->stopAction == TaskStopAction::kCancelThenJoin)
-      {
-        cancelTargets.emplace_back(entry->context, entry->taskId);
-      }
+      cancelTargets.emplace_back(entry->context, entry->taskId);
     }
   }
 
@@ -256,9 +304,7 @@ struct Server::TaskWorkerState
   }
 
   template<typename Work>
-  static auto spawn(
-    const std::shared_ptr<TaskWorkerState> &state, std::string taskId, jsonrpc::RequestContext context, TaskStopAction stopAction, const ErrorReporter &errorReporter, Work &&work)
-    -> bool
+  static auto spawn(const std::shared_ptr<TaskWorkerState> &state, std::string taskId, jsonrpc::RequestContext context, Work work) -> bool
   {
     if (!state)
     {
@@ -276,23 +322,34 @@ struct Server::TaskWorkerState
         auto entry = std::make_shared<Entry>();
         entry->taskId = std::move(taskId);
         entry->context = std::move(context);
-        entry->stopAction = stopAction;
+        auto boundaryReporter = [state](const sdk::ErrorEvent &event) -> void { state->reportError(event); };
         entry->thread = std::thread(::mcp::detail::threadBoundary(
           // NOLINTNEXTLINE(bugprone-exception-escape) - All exceptions are handled inside work and via threadBoundary.
-          [state, entry, work = std::forward<Work>(work)]() mutable noexcept -> void
+          [state, entry, workSlot = std::optional<Work>(std::in_place, std::move(work))]() mutable noexcept -> void
           {
             try
             {
-              work();
+              (*workSlot)();
             }
             catch (...)
             {
-              // Exceptions are reported inside work or via threadBoundary.
+              state->reportCurrentException("ServerToolTask");
+            }
+            // Destroy captured handler state (which may hold the last Server
+            // reference) only after the worker epilogue has finished, and before
+            // marking the entry finished for reaping.
+            try
+            {
+              workSlot.reset();
+            }
+            catch (...)
+            {
+              state->reportCurrentException("ServerToolTask");
             }
             const std::scoped_lock doneLock(state->mutex);
             entry->finished = true;
           },
-          errorReporter,
+          std::move(boundaryReporter),
           "ServerToolTask"));
         state->entries.push_back(std::move(entry));
         spawned = true;
@@ -381,8 +438,10 @@ Server::Server(std::shared_ptr<lifecycle::Session> session, ServerConfiguration 
   taskStatusObserverState_->session = session_;
   taskStatusObserverState_->emitTaskStatusNotifications = configuration_.emitTaskStatusNotifications;
   taskWorkers_ = std::make_shared<TaskWorkerState>();
+  taskWorkers_->errorReporter = configuration_.sessionOptions.errorReporter;
 
   taskReceiver_ = std::make_shared<util::TaskReceiver>(configuration_.taskStore, configuration_.defaultTaskPollInterval, detail::kTasksPageSize);
+  taskReceiver_->setErrorReporter(configuration_.sessionOptions.errorReporter);
   subscriptionRegistry_ = std::make_shared<SubscriptionRegistry>();
   taskReceiver_->setStatusObserver(
     [weakRegistry = std::weak_ptr<SubscriptionRegistry>(subscriptionRegistry_), weakObserverState = std::weak_ptr<TaskStatusObserverState>(taskStatusObserverState_)](
@@ -551,19 +610,27 @@ Server::~Server() noexcept
         }
       }
     }
+    // Gate any post-destruction epilogue work on a detached self-destructing
+    // worker and release the server's errorReporter before ~Server() returns.
+    taskWorkers_->markDestroyed();
+  }
+
+  if (taskReceiver_)
+  {
+    taskReceiver_->setErrorReporter(nullptr);
   }
 }
 
 auto Server::start() -> void
 {
   validateStart();
+  session_->setRole(lifecycle::session::SessionRole::kServer);
+  session_->start();
   if (taskWorkers_)
   {
     const std::scoped_lock lock(taskWorkers_->mutex);
     taskWorkers_->stopping = false;
   }
-  session_->setRole(lifecycle::session::SessionRole::kServer);
-  session_->start();
 }
 
 auto Server::cancelTaskWorkerTargets(const std::vector<std::pair<jsonrpc::RequestContext, std::string>> &targets) -> void
@@ -581,9 +648,16 @@ auto Server::cancelTaskWorkerTargets(const std::vector<std::pair<jsonrpc::Reques
     }
     catch (...)
     {
-      // Still raise the cooperative cancellation signal below so workers unblock.
+      reportCurrentException(configuration_.sessionOptions.errorReporter, "Server::stop(cancelTask)");
     }
-    taskReceiver_->raiseCancellation(taskId);
+    try
+    {
+      taskReceiver_->raiseCancellation(taskId);
+    }
+    catch (...)
+    {
+      reportCurrentException(configuration_.sessionOptions.errorReporter, "Server::stop(raiseCancellation)");
+    }
   }
 }
 
@@ -632,32 +706,85 @@ auto Server::joinTaskWorkersOnStop() -> void
       }
     }
 
-    cancelTaskWorkerTargets(cancelTargets);
-
-    for (const std::shared_ptr<TaskWorkerState::Entry> &entry : workersToStop)
+    struct BatchJoinGuard
     {
-      if (entry && entry->thread.joinable())
+      TaskWorkerState *state = nullptr;
+      std::vector<std::shared_ptr<TaskWorkerState::Entry>> *workersToStop = nullptr;
+      std::vector<std::thread::id> *joinedIds = nullptr;
+      const ErrorReporter *errorReporter = nullptr;
+
+      BatchJoinGuard(TaskWorkerState *stateIn,
+                     std::vector<std::shared_ptr<TaskWorkerState::Entry>> *workersIn,
+                     std::vector<std::thread::id> *joinedIdsIn,
+                     const ErrorReporter *errorReporterIn) noexcept
+        : state(stateIn)
+        , workersToStop(workersIn)
+        , joinedIds(joinedIdsIn)
+        , errorReporter(errorReporterIn)
       {
-        entry->thread.join();
       }
-    }
+      BatchJoinGuard(const BatchJoinGuard &) = delete;
+      auto operator=(const BatchJoinGuard &) -> BatchJoinGuard & = delete;
+      BatchJoinGuard(BatchJoinGuard &&) = delete;
+      auto operator=(BatchJoinGuard &&) -> BatchJoinGuard & = delete;
 
-    if (!joinedIds.empty())
-    {
-      const std::scoped_lock lock(state->mutex);
-      state->clearJoinedIdsLocked(joinedIds);
-    }
+      ~BatchJoinGuard() noexcept
+      {
+        for (const std::shared_ptr<TaskWorkerState::Entry> &entry : *workersToStop)
+        {
+          if (entry && entry->thread.joinable())
+          {
+            try
+            {
+              entry->thread.join();
+            }
+            catch (...)
+            {
+              reportCurrentException(*errorReporter, "Server::stop(join)");
+            }
+          }
+        }
+        if (!joinedIds->empty())
+        {
+          const std::scoped_lock lock(state->mutex);
+          state->clearJoinedIdsLocked(*joinedIds);
+        }
+      }
+    };
+    const BatchJoinGuard batchGuard(state.get(), &workersToStop, &joinedIds, &configuration_.sessionOptions.errorReporter);
+
+    cancelTaskWorkerTargets(cancelTargets);
   }
 }
+
 auto Server::stop() -> void
 {
+  if (taskWorkers_)
+  {
+    const std::scoped_lock lock(taskWorkers_->mutex);
+    taskWorkers_->stopping = true;
+  }
+
   // Subscriptions: close every open listen stream gracefully (cancelled
   // notification + final empty result) before cancelling workers and stopping
-  // the session.
+  // the session. Exceptions from custom sinks/completions must never skip
+  // outbound request abort or worker joining.
   if (subscriptionRegistry_)
   {
-    static_cast<void>(subscriptionRegistry_->closeAll());
+    try
+    {
+      static_cast<void>(subscriptionRegistry_->closeAll());
+    }
+    catch (...)
+    {
+      reportCurrentException(configuration_.sessionOptions.errorReporter, "Server::stop(closeAll)");
+    }
   }
+
+  // Abort any in-flight outbound requests (legacy elicitation/sampling round
+  // trips) and reject new ones before joining workers so workers awaiting
+  // Server::sendRequest().get() cannot deadlock shutdown.
+  router_.stopOutboundRequests("Server is shutting down.");
 
   if (taskWorkers_)
   {
@@ -2248,20 +2375,19 @@ auto Server::handleToolsCallRequest(const jsonrpc::RequestContext &context, cons
   }
 
   std::string taskId = createTaskResult.task.taskId;
+  taskReceiver_->trackCancellation(taskId);
   ToolDefinition definitionCopy = *definition;
   ToolHandler handlerCopy = handler;
   jsonrpc::JsonValue argumentsCopy = std::move(arguments);
   jsonrpc::RequestContext backgroundContext = context;
   const std::shared_ptr<util::TaskReceiver> taskReceiver = taskReceiver_;
-  const ErrorReporter errorReporter = configuration_.sessionOptions.errorReporter;
+  const std::shared_ptr<TaskWorkerState> workersState = taskWorkers_;
   const std::string trackedTaskId = taskId;
   const jsonrpc::RequestContext trackedContext = backgroundContext;
   const bool spawned = TaskWorkerState::spawn(
     taskWorkers_,
     trackedTaskId,
     trackedContext,
-    TaskStopAction::kJoinOnly,
-    errorReporter,
     [taskId = std::move(taskId),
      toolName,
      definitionCopy = std::move(definitionCopy),
@@ -2269,33 +2395,38 @@ auto Server::handleToolsCallRequest(const jsonrpc::RequestContext &context, cons
      argumentsCopy = std::move(argumentsCopy),
      backgroundContext = std::move(backgroundContext),
      taskReceiver,
-     errorReporter]() mutable -> void
+     workersState]() mutable -> void
     {
       try
       {
         const jsonrpc::Response toolResponse = detail::executeToolCall(
           backgroundContext, jsonrpc::RequestId {std::string("task-") + taskId}, toolName, definitionCopy, handlerCopy, std::move(argumentsCopy), std::nullopt, std::nullopt);
 
-        util::TaskStatus successStatus = util::TaskStatus::kCompleted;
-        if (std::holds_alternative<jsonrpc::SuccessResponse>(toolResponse))
+        if (!workersState->serverDestroyed.load(std::memory_order_acquire))
         {
-          const auto &success = std::get<jsonrpc::SuccessResponse>(toolResponse);
-          if (success.result.contains("isError") && success.result["isError"].is_bool() && success.result["isError"].as<bool>())
+          util::TaskStatus successStatus = util::TaskStatus::kCompleted;
+          if (std::holds_alternative<jsonrpc::SuccessResponse>(toolResponse))
           {
-            successStatus = util::TaskStatus::kFailed;
+            const auto &success = std::get<jsonrpc::SuccessResponse>(toolResponse);
+            if (success.result.contains("isError") && success.result["isError"].is_bool() && success.result["isError"].as<bool>())
+            {
+              successStatus = util::TaskStatus::kFailed;
+            }
           }
-        }
 
-        static_cast<void>(taskReceiver->completeTaskWithResponse(backgroundContext, taskId, toolResponse, successStatus));
+          static_cast<void>(taskReceiver->completeTaskWithResponse(backgroundContext, taskId, toolResponse, successStatus));
+        }
       }
       catch (...)
       {
-        reportCurrentException(errorReporter, "ServerToolTask");
+        workersState->reportCurrentException("ServerToolTask");
       }
+      taskReceiver->releaseCancellation(taskId);
     });
   if (!spawned)
   {
     static_cast<void>(taskReceiver->cancelTask(trackedContext, trackedTaskId, std::string("Task cancelled because server is stopping.")));
+    taskReceiver->releaseCancellation(trackedTaskId);
   }
 
   jsonrpc::SuccessResponse response;
@@ -2337,14 +2468,12 @@ auto Server::launchToolTask(const jsonrpc::RequestContext &context,
   taskReceiver_->trackCancellation(taskId);
 
   const std::shared_ptr<util::TaskReceiver> taskReceiver = taskReceiver_;
-  const ErrorReporter errorReporter = configuration_.sessionOptions.errorReporter;
+  const std::shared_ptr<TaskWorkerState> workersState = taskWorkers_;
   const bool spawned = TaskWorkerState::spawn(
     taskWorkers_,
     taskId,
     context,
-    TaskStopAction::kCancelThenJoin,
-    errorReporter,
-    [taskId, toolName, definition, arguments = std::move(arguments), context, taskReceiver, errorReporter, launch = std::move(launch)]() mutable -> void
+    [taskId, toolName, definition, arguments = std::move(arguments), context, taskReceiver, workersState, launch = std::move(launch)]() mutable -> void
     {
       try
       {
@@ -2383,12 +2512,16 @@ auto Server::launchToolTask(const jsonrpc::RequestContext &context,
 
         // `completed` covers every result, `isError: true` included;
         // an ErrorResponse moves the task to `failed`. A task that
-        // was cancelled meanwhile stays cancelled.
-        static_cast<void>(taskReceiver->completeTaskWithResponse(context, taskId, toolResponse, util::TaskStatus::kCompleted, std::move(statusMessage)));
+        // was cancelled meanwhile stays cancelled. Skip writing after
+        // worker self-destruction already ran ~Server().
+        if (!workersState->serverDestroyed.load(std::memory_order_acquire))
+        {
+          static_cast<void>(taskReceiver->completeTaskWithResponse(context, taskId, toolResponse, util::TaskStatus::kCompleted, std::move(statusMessage)));
+        }
       }
       catch (...)
       {
-        reportCurrentException(errorReporter, "ServerToolTask");
+        workersState->reportCurrentException("ServerToolTask");
       }
       taskReceiver->releaseCancellation(taskId);
     });

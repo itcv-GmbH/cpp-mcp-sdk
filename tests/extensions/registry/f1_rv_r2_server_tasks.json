@@ -1,0 +1,45 @@
+{
+  "package": "F1",
+  "scenarios": [
+    {
+      "id": "F1-N-784",
+      "polarity": "negative",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_subscription_registry",
+      "case": "SubscriptionRegistry overflow in pending or activating state ends with an error response and leaves no zombie"
+    },
+    {
+      "id": "F1-N-785",
+      "polarity": "negative",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_server_streamable_http_runner",
+      "case": "StreamableHttpServer closes SSE stream with error when pending subscription overflows before stream open"
+    },
+    {
+      "id": "F1-N-786",
+      "polarity": "negative",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_subscription_registry",
+      "case": "SubscriptionRegistry::close waits for in-progress drain so no buffered notification follows the final response"
+    },
+    {
+      "id": "F1-N-789",
+      "polarity": "negative",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_server_stdio_runner",
+      "case": "StdioServerRunner answers overflowed pending subscription with an error response instead of silent drop"
+    }
+  ]
+}

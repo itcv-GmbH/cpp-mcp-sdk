@@ -4,6 +4,8 @@
 #include <cstddef>
 #include <mutex>
 #include <optional>
+#include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -141,6 +143,11 @@ public:
   auto sendNotification(const RequestContext &context, Notification notification) const -> void;
   auto dispatchResponse(const RequestContext &context, const Response &response) -> bool;
 
+  /// Aborts all currently in-flight outbound requests with an internal error
+  /// carrying @p reason and rejects subsequent outbound requests with the same
+  /// error. Safe to call during owner shutdown before joining worker threads.
+  auto stopOutboundRequests(std::string_view reason = "Router stopped before response was received.") -> void;
+
   auto emitProgress(
     const RequestContext &context, const Request &request, double progress, std::optional<double> total = std::nullopt, std::optional<std::string> message = std::nullopt) -> bool;
 
@@ -233,6 +240,8 @@ private:
   RequestIdSet ignoredResponseIds_;
   PendingTaskCancellationMap pendingTaskCancellationByRequestId_;
   RequestIdByProgressTokenMap requestIdsByProgressToken_;
+  bool outboundStopped_ = false;
+  std::string outboundStopReason_;
   std::shared_ptr<InboundState> inboundState_;
 
   RouterOptions options_;

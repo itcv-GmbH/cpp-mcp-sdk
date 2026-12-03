@@ -1511,9 +1511,10 @@ private:
 
 TEST_CASE("StreamableHttpServerRunner delivers notifications emitted between ack queuing and activate in order", "[server][streamable_http_runner][subscriptions][F1-P-462]")
 {
-  // Block the runner's single-thread completionPool behind a gate so that any
-  // async post of activate() is deterministically stalled after the transport
-  // queues the acknowledgment.
+  // Exercise the exact StreamableHttpServer + Server activation seam with a
+  // gated single-thread completionPool so pre-activation notifications arrive
+  // while the subscription is still kPending, forcing activateIfIdle() to
+  // return false and draining via completionPool in FIFO order after ack.
   auto completionPool = std::make_shared<boost::asio::thread_pool>(1);
   struct PoolGate
   {
@@ -1541,32 +1542,89 @@ TEST_CASE("StreamableHttpServerRunner delivers notifications emitted between ack
                     });
   REQUIRE(poolGate->entered.get_future().wait_for(std::chrono::seconds {10}) == std::future_status::ready);
 
-  std::shared_ptr<mcp::server::Server> capturedServer;
-  std::mutex serverMutex;
-  auto factory = [&capturedServer, &serverMutex]() -> std::shared_ptr<mcp::server::Server>
+  mcp_http::StreamableHttpServerOptions transportOptions;
+  mcp_http::StreamableHttpServer streamableServer(transportOptions);
+
+  mcp::lifecycle::session::ResourcesCapability resourcesCapability;
+  resourcesCapability.subscribe = true;
+  resourcesCapability.listChanged = true;
+  mcp::server::ServerConfiguration config;
+  config.capabilities = mcp::lifecycle::session::ServerCapabilities(std::nullopt, std::nullopt, std::nullopt, resourcesCapability, std::nullopt, std::nullopt, std::nullopt);
+  auto server = mcp::server::Server::create(std::move(config));
+
+  struct StreamSink final : public mcp::server::SubscriptionSink
   {
-    mcp::lifecycle::session::ResourcesCapability resourcesCapability;
-    resourcesCapability.subscribe = true;
-    resourcesCapability.listChanged = true;
-    mcp::server::ServerConfiguration config;
-    config.capabilities = mcp::lifecycle::session::ServerCapabilities(std::nullopt, std::nullopt, std::nullopt, resourcesCapability, std::nullopt, std::nullopt, std::nullopt);
-    auto server = mcp::server::Server::create(std::move(config));
-    const std::scoped_lock lock(serverMutex);
-    capturedServer = server;
-    return server;
+    mcp_http::StreamableHttpServer *transport;
+    std::string streamId;
+    StreamSink(mcp_http::StreamableHttpServer *transportIn, std::string streamIdIn)
+      : transport(transportIn)
+      , streamId(std::move(streamIdIn))
+    {
+    }
+    auto write(const mcp::jsonrpc::Message &message) -> bool override { return transport->enqueueServerMessageToStream(streamId, message); }
   };
 
-  mcp::server::StreamableHttpServerRunnerOptions options;
-  options.transportOptions.http.endpoint.bindAddress = "127.0.0.1";
-  options.transportOptions.http.endpoint.path = "/mcp";
-  options.sharedCompletionPool = completionPool;
+  std::mutex pendingMutex;
+  std::optional<mcp::jsonrpc::RequestId> pendingRequestId;
+  std::atomic<bool> activateIfIdleReturnedFalse {false};
 
-  mcp::server::StreamableHttpServerRunner runner(std::move(factory), std::move(options));
-  runner.start();
+  streamableServer.setRequestHandler(
+    [&server, &streamableServer, &pendingMutex, &pendingRequestId](const mcp::jsonrpc::RequestContext &context,
+                                                                   const mcp::jsonrpc::Request &request) -> mcp_http::StreamableRequestResult
+    {
+      mcp_http::StreamableRequestResult result;
+      const std::string streamId = *context.streamId;
+      std::vector<mcp::jsonrpc::Message> ackOut;
+      auto sink = std::make_shared<StreamSink>(&streamableServer, streamId);
+      auto completion = [&streamableServer, streamId](const std::optional<mcp::jsonrpc::Response> &finalResponse) -> void
+      {
+        if (!finalResponse.has_value())
+        {
+          static_cast<void>(streamableServer.terminateStream(streamId));
+        }
+      };
+      const std::optional<mcp::jsonrpc::Response> err = server->openSubscriptionStream(context, request, std::move(sink), ackOut, std::move(completion));
+      if (err.has_value())
+      {
+        result.response = *err;
+        return result;
+      }
+      {
+        const std::scoped_lock lock(pendingMutex);
+        pendingRequestId = request.id;
+      }
+      result.useSse = true;
+      result.terminateSseAfterResponse = false;
+      result.streamId = streamId;
+      result.preResponseMessages = std::move(ackOut);
+      return result;
+    });
 
-  mcp_transport::http::HttpClientOptions clientOptions;
-  clientOptions.endpointUrl = "http://127.0.0.1:" + std::to_string(runner.localPort()) + "/mcp";
-  mcp_transport::http::HttpClientRuntime client(std::move(clientOptions));
+  streamableServer.setStreamOpenedHandler(
+    [&server, &completionPool, &pendingMutex, &pendingRequestId, &activateIfIdleReturnedFalse](const std::string &streamId) -> void
+    {
+      mcp::jsonrpc::RequestId requestId;
+      {
+        const std::scoped_lock lock(pendingMutex);
+        if (!pendingRequestId.has_value())
+        {
+          return;
+        }
+        requestId = *pendingRequestId;
+      }
+      // Emit notifications while the entry is still kPending (after ack is queued,
+      // before activateIfIdle transitions it) so activateIfIdle must defer to completionPool.
+      static_cast<void>(server->subscriptionRegistry()->notifyResourceUpdated("file:///window-1"));
+      static_cast<void>(server->subscriptionRegistry()->notifyResourceUpdated("file:///window-2"));
+
+      if (!server->subscriptionRegistry()->activateIfIdle(requestId, std::string_view(streamId)))
+      {
+        activateIfIdleReturnedFalse.store(true);
+        boost::asio::post(*completionPool,
+                          [registry = server->subscriptionRegistry(), requestId, streamId]() -> void
+                          { static_cast<void>(registry->activate(requestId, std::string_view(streamId))); });
+      }
+    });
 
   mcp::jsonrpc::JsonValue params = mcp::jsonrpc::JsonValue::object();
   mcp::jsonrpc::JsonValue meta = mcp::jsonrpc::JsonValue::object();
@@ -1588,53 +1646,28 @@ TEST_CASE("StreamableHttpServerRunner delivers notifications emitted between ack
                                                   "/mcp",
                                                   mcp::jsonrpc::serializeMessage(mcp::jsonrpc::Message {listen}),
                                                   std::nullopt,
-                                                  std::nullopt,
+                                                  "text/event-stream",
                                                   std::nullopt,
                                                   std::string_view(mcp::sdk::kProtocolVersion20260728));
   mcp_http::setHeader(listenReq.headers, mcp_http::kHeaderMcpMethod, "subscriptions/listen");
   listenReq.streamResponse = true;
 
-  mcp_http::ServerResponse response = client.execute(listenReq);
+  mcp_http::ServerResponse response = streamableServer.handleRequest(listenReq);
   REQUIRE(response.statusCode == 200);
   REQUIRE(response.sse.has_value());
   REQUIRE(response.sse->live != nullptr);
+  REQUIRE(activateIfIdleReturnedFalse.load());
 
-  std::string streamBytes = response.body;
-  const auto ackMessages = readLiveMessagesUntil(
-    *response.sse->live,
-    streamBytes,
-    [](const std::vector<mcp::jsonrpc::Message> &messages) -> bool
-    {
-      for (const auto &msg : messages)
-      {
-        if (std::holds_alternative<mcp::jsonrpc::Notification>(msg) && std::get<mcp::jsonrpc::Notification>(msg).method == "notifications/subscriptions/acknowledged")
-        {
-          return true;
-        }
-      }
-      return false;
-    });
-  REQUIRE_FALSE(ackMessages.empty());
+  // While completionPool is still gated, window-1 and window-2 are buffered and
+  // after-3 emitted now must also queue behind them without overtaking.
+  static_cast<void>(server->subscriptionRegistry()->notifyResourceUpdated("file:///after-3"));
 
-  std::shared_ptr<mcp::server::Server> server;
-  {
-    const std::scoped_lock lock(serverMutex);
-    server = capturedServer;
-  }
-  REQUIRE(server != nullptr);
-
-  // Emit while completionPool is STILL blocked behind poolGate.
-  static_cast<void>(server->subscriptionRegistry()->notifyResourceUpdated("file:///window-1"));
-  static_cast<void>(server->subscriptionRegistry()->notifyResourceUpdated("file:///window-2"));
-
-  // Release poolGate and wait on a completionPool barrier so any queued work drains.
   poolGate->open();
   std::promise<void> poolDrained;
   boost::asio::post(*completionPool, [&poolDrained]() -> void { poolDrained.set_value(); });
   REQUIRE(poolDrained.get_future().wait_for(std::chrono::seconds {10}) == std::future_status::ready);
 
-  static_cast<void>(server->subscriptionRegistry()->notifyResourceUpdated("file:///after-3"));
-
+  std::string streamBytes = response.body;
   const auto finalMessages = readLiveMessagesUntil(*response.sse->live,
                                                    streamBytes,
                                                    [](const std::vector<mcp::jsonrpc::Message> &messages) -> bool
@@ -1643,8 +1676,12 @@ TEST_CASE("StreamableHttpServerRunner delivers notifications emitted between ack
                                                      return !uris.empty() && uris.back() == "file:///after-3";
                                                    });
   response.sse->live->close();
-  runner.stop();
+  server->stop();
+  completionPool->join();
 
+  REQUIRE_FALSE(finalMessages.empty());
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::Notification>(finalMessages.front()));
+  REQUIRE(std::get<mcp::jsonrpc::Notification>(finalMessages.front()).method == "notifications/subscriptions/acknowledged");
   const std::vector<std::string> expected {"file:///window-1", "file:///window-2", "file:///after-3"};
   REQUIRE(extractUpdatedResourceUris(finalMessages) == expected);
 }
@@ -1712,4 +1749,356 @@ TEST_CASE("SubscriptionRegistry discards buffered notifications when cancelled b
   REQUIRE(registry.cancel(id));
   REQUIRE_FALSE(registry.activate(id));
   REQUIRE(sink->messages().empty());
+}
+
+TEST_CASE("StreamableHttpServerRunner offloads session Server::stop on DELETE and eviction so other sessions proceed", "[server][streamable_http_runner][TSK-P-781]")
+{
+  struct WorkerGate
+  {
+    std::promise<void> entered;
+    std::once_flag enteredOnce;
+    std::promise<void> release;
+    std::shared_future<void> releaseFuture = release.get_future().share();
+    std::once_flag releaseOnce;
+    std::atomic<bool> exited {false};
+
+    auto markEntered() -> void
+    {
+      std::call_once(enteredOnce, [this]() -> void { entered.set_value(); });
+    }
+    auto open() -> void
+    {
+      std::call_once(releaseOnce, [this]() -> void { release.set_value(); });
+    }
+  };
+
+  auto makeBlockingTaskCallJson = []() -> std::string
+  { return R"({"jsonrpc":"2.0","id":7810,"method":"tools/call","params":{"name":"slow-task","arguments":{},"task":{"ttl":10000}}})"; };
+
+  auto makeRunnerFactory = [](const std::shared_ptr<WorkerGate> &gate)
+  {
+    return [gate]() -> std::shared_ptr<mcp::server::Server>
+    {
+      mcp::lifecycle::session::ToolsCapability toolsCapability;
+      mcp::lifecycle::session::TasksCapability tasksCapability;
+      tasksCapability.toolsCall = true;
+      mcp::server::ServerConfiguration config;
+      config.capabilities = mcp::lifecycle::session::ServerCapabilities(std::nullopt, std::nullopt, std::nullopt, std::nullopt, toolsCapability, tasksCapability, std::nullopt);
+      auto server = mcp::server::Server::create(std::move(config));
+
+      mcp::server::ToolDefinition def;
+      def.name = "slow-task";
+      def.description = "Blocks until test releases gate";
+      def.inputSchema = mcp::jsonrpc::JsonValue::object();
+      def.inputSchema["type"] = "object";
+      def.execution = mcp::jsonrpc::JsonValue::object();
+      (*def.execution)["taskSupport"] = "optional";
+
+      server->registerTool(std::move(def),
+                           [gate](const mcp::server::ToolCallContext &) -> mcp::server::CallToolResult
+                           {
+                             gate->markEntered();
+                             static_cast<void>(gate->releaseFuture.wait_for(std::chrono::seconds {10}));
+                             gate->exited.store(true);
+                             return mcp::server::CallToolResult::text("done");
+                           });
+      return server;
+    };
+  };
+
+  SECTION("DELETE returns promptly and Session 2 succeeds on a 1-worker HTTP runtime while Session 1 task worker is still blocked")
+  {
+    const auto gate = std::make_shared<WorkerGate>();
+    struct GateGuard
+    {
+      std::shared_ptr<WorkerGate> gate;
+      ~GateGuard() { gate->open(); }
+    } gateGuard {gate};
+
+    mcp::server::StreamableHttpServerRunnerOptions options;
+    options.transportOptions.http.endpoint.bindAddress = "127.0.0.1";
+    options.transportOptions.http.endpoint.path = "/mcp";
+    options.transportOptions.http.requireSessionId = true;
+    options.transportOptions.http.workerThreadCount = 1U;
+
+    mcp::server::StreamableHttpServerRunner runner(makeRunnerFactory(gate), std::move(options));
+    runner.start();
+
+    mcp_transport::http::HttpClientOptions clientOptions;
+    clientOptions.endpointUrl = "http://127.0.0.1:" + std::to_string(runner.localPort()) + "/mcp";
+    mcp_transport::http::HttpClientRuntime client(std::move(clientOptions));
+
+    // Session 1: initialize + launch blocking legacy task.
+    const mcp_http::ServerResponse init1 = client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeInitializeRequestJson()));
+    REQUIRE(init1.statusCode == 200);
+    const std::optional<std::string> session1 = mcp_http::getHeader(init1.headers, mcp_http::kHeaderMcpSessionId);
+    REQUIRE(session1.has_value());
+    REQUIRE(client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeInitializedNotificationJson(), *session1)).statusCode == 202);
+
+    // Session 2: initialize before deleting Session 1.
+    const mcp_http::ServerResponse init2 = client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeInitializeRequestJson()));
+    REQUIRE(init2.statusCode == 200);
+    const std::optional<std::string> session2 = mcp_http::getHeader(init2.headers, mcp_http::kHeaderMcpSessionId);
+    REQUIRE(session2.has_value());
+    REQUIRE(client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeInitializedNotificationJson(), *session2)).statusCode == 202);
+
+    const mcp_http::ServerResponse taskResp = client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeBlockingTaskCallJson(), *session1));
+    REQUIRE(taskResp.statusCode == 200);
+    REQUIRE(gate->entered.get_future().wait_for(std::chrono::seconds {10}) == std::future_status::ready);
+
+    // DELETE Session 1 while its worker is STILL blocked behind gate.
+    std::future<mcp_http::ServerResponse> deleteFuture =
+      std::async(std::launch::async,
+                 [&client, session1 = *session1]() -> mcp_http::ServerResponse
+                 { return client.execute(makeRequest(mcp_http::ServerRequestMethod::kDelete, "/mcp", std::nullopt, session1)); });
+    struct DeleteGuard
+    {
+      std::shared_ptr<WorkerGate> gate;
+      std::future<mcp_http::ServerResponse> &deleteFuture;
+      ~DeleteGuard()
+      {
+        gate->open();
+        if (deleteFuture.valid())
+        {
+          static_cast<void>(deleteFuture.wait_for(std::chrono::seconds {5}));
+        }
+      }
+    } deleteGuard {gate, deleteFuture};
+
+    REQUIRE(deleteFuture.wait_for(std::chrono::seconds {5}) == std::future_status::ready);
+    REQUIRE(deleteFuture.get().statusCode == 204);
+    REQUIRE_FALSE(gate->exited.load());
+
+    // Session 2 must still be served immediately on the single HTTP worker thread.
+    const mcp_http::ServerResponse listResp =
+      client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", R"({"jsonrpc":"2.0","id":7811,"method":"tools/list","params":{}})", *session2));
+    REQUIRE(listResp.statusCode == 200);
+    REQUIRE_FALSE(gate->exited.load());
+
+    gate->open();
+    runner.stop();
+    REQUIRE(gate->exited.load());
+  }
+
+  SECTION("LRU eviction returns promptly on a 1-worker HTTP runtime while evicted session task worker is still blocked")
+  {
+    const auto gate = std::make_shared<WorkerGate>();
+    struct GateGuard
+    {
+      std::shared_ptr<WorkerGate> gate;
+      ~GateGuard() { gate->open(); }
+    } gateGuard {gate};
+
+    mcp::server::StreamableHttpServerRunnerOptions options;
+    options.transportOptions.http.endpoint.bindAddress = "127.0.0.1";
+    options.transportOptions.http.endpoint.path = "/mcp";
+    options.transportOptions.http.requireSessionId = true;
+    options.transportOptions.http.workerThreadCount = 1U;
+    options.maxSessionCount = 1;
+
+    mcp::server::StreamableHttpServerRunner runner(makeRunnerFactory(gate), std::move(options));
+    runner.start();
+
+    mcp_transport::http::HttpClientOptions clientOptions;
+    clientOptions.endpointUrl = "http://127.0.0.1:" + std::to_string(runner.localPort()) + "/mcp";
+    mcp_transport::http::HttpClientRuntime client(std::move(clientOptions));
+
+    const mcp_http::ServerResponse init1 = client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeInitializeRequestJson()));
+    REQUIRE(init1.statusCode == 200);
+    const std::optional<std::string> session1 = mcp_http::getHeader(init1.headers, mcp_http::kHeaderMcpSessionId);
+    REQUIRE(session1.has_value());
+    REQUIRE(client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeInitializedNotificationJson(), *session1)).statusCode == 202);
+
+    const mcp_http::ServerResponse taskResp = client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeBlockingTaskCallJson(), *session1));
+    REQUIRE(taskResp.statusCode == 200);
+    REQUIRE(gate->entered.get_future().wait_for(std::chrono::seconds {10}) == std::future_status::ready);
+
+    // Creating Session 2 triggers LRU eviction of Session 1; must NOT block on Session 1's worker.
+    std::future<mcp_http::ServerResponse> init2Future =
+      std::async(std::launch::async,
+                 [&client]() -> mcp_http::ServerResponse { return client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeInitializeRequestJson())); });
+    struct EvictGuard
+    {
+      std::shared_ptr<WorkerGate> gate;
+      std::future<mcp_http::ServerResponse> &init2Future;
+      ~EvictGuard()
+      {
+        gate->open();
+        if (init2Future.valid())
+        {
+          static_cast<void>(init2Future.wait_for(std::chrono::seconds {5}));
+        }
+      }
+    } evictGuard {gate, init2Future};
+
+    REQUIRE(init2Future.wait_for(std::chrono::seconds {5}) == std::future_status::ready);
+    REQUIRE(init2Future.get().statusCode == 200);
+    REQUIRE_FALSE(gate->exited.load());
+
+    gate->open();
+    runner.stop();
+    REQUIRE(gate->exited.load());
+  }
+}
+
+TEST_CASE("StreamableHttpServer closes SSE stream with error when pending subscription overflows before stream open", "[server][streamable_http_runner][subscriptions][F1-N-785]")
+{
+  auto completionPool = std::make_shared<boost::asio::thread_pool>(1);
+
+  mcp_http::StreamableHttpServerOptions transportOptions;
+  mcp_http::StreamableHttpServer streamableServer(transportOptions);
+
+  mcp::lifecycle::session::ToolsCapability toolsCapability;
+  toolsCapability.listChanged = true;
+  mcp::server::ServerConfiguration config;
+  config.capabilities = mcp::lifecycle::session::ServerCapabilities(std::nullopt, std::nullopt, std::nullopt, std::nullopt, toolsCapability, std::nullopt, std::nullopt);
+  auto server = mcp::server::Server::create(std::move(config));
+  struct StreamSink final : public mcp::server::SubscriptionSink
+  {
+    mcp_http::StreamableHttpServer *transport;
+    std::string streamId;
+    StreamSink(mcp_http::StreamableHttpServer *transportIn, std::string streamIdIn)
+      : transport(transportIn)
+      , streamId(std::move(streamIdIn))
+    {
+    }
+    auto write(const mcp::jsonrpc::Message &message) -> bool override { return transport->enqueueServerMessageToStream(streamId, message); }
+  };
+
+  std::mutex pendingMutex;
+  std::optional<mcp::jsonrpc::RequestId> pendingRequestId;
+  std::atomic<bool> activateIfIdleReturnedFalse {false};
+
+  streamableServer.setRequestHandler(
+    [&server, &streamableServer, &pendingMutex, &pendingRequestId](const mcp::jsonrpc::RequestContext &context,
+                                                                   const mcp::jsonrpc::Request &request) -> mcp_http::StreamableRequestResult
+    {
+      mcp_http::StreamableRequestResult result;
+      const std::string streamId = *context.streamId;
+      std::vector<mcp::jsonrpc::Message> ackOut;
+      auto sink = std::make_shared<StreamSink>(&streamableServer, streamId);
+      auto completion = [&streamableServer, streamId](const std::optional<mcp::jsonrpc::Response> &finalResponse) -> void
+      {
+        if (!finalResponse.has_value())
+        {
+          static_cast<void>(streamableServer.terminateStream(streamId));
+        }
+      };
+      const std::optional<mcp::jsonrpc::Response> err = server->openSubscriptionStream(context, request, std::move(sink), ackOut, std::move(completion));
+      if (err.has_value())
+      {
+        result.response = *err;
+        return result;
+      }
+      {
+        const std::scoped_lock lock(pendingMutex);
+        pendingRequestId = request.id;
+      }
+      // Overflow the pending subscription BEFORE createStream / onStreamOpened.
+      for (std::size_t i = 0; i < 4097; ++i)
+      {
+        static_cast<void>(server->subscriptionRegistry()->notifyToolsListChanged());
+      }
+      result.useSse = true;
+      result.terminateSseAfterResponse = false;
+      result.streamId = streamId;
+      result.preResponseMessages = std::move(ackOut);
+      return result;
+    });
+
+  streamableServer.setStreamOpenedHandler(
+    [&server, &streamableServer, &completionPool, &pendingMutex, &pendingRequestId, &activateIfIdleReturnedFalse](const std::string &streamId) -> void
+    {
+      mcp::jsonrpc::RequestId requestId;
+      {
+        const std::scoped_lock lock(pendingMutex);
+        if (!pendingRequestId.has_value())
+        {
+          return;
+        }
+        requestId = *pendingRequestId;
+      }
+      if (!server->subscriptionRegistry()->activateIfIdle(requestId, std::string_view(streamId)))
+      {
+        activateIfIdleReturnedFalse.store(true);
+        boost::asio::post(*completionPool,
+                          [registry = server->subscriptionRegistry(), &streamableServer, requestId, streamId]() -> void
+                          {
+                            if (!registry->activate(requestId, std::string_view(streamId)))
+                            {
+                              static_cast<void>(streamableServer.terminateStream(streamId));
+                            }
+                          });
+      }
+    });
+
+  mcp::jsonrpc::JsonValue params = mcp::jsonrpc::JsonValue::object();
+  mcp::jsonrpc::JsonValue meta = mcp::jsonrpc::JsonValue::object();
+  meta[std::string(mcp::sdk::kMetaProtocolVersionKey)] = std::string(mcp::sdk::kProtocolVersion20260728);
+  meta[std::string(mcp::sdk::kMetaClientCapabilitiesKey)] = mcp::jsonrpc::JsonValue::object();
+  params["_meta"] = std::move(meta);
+  params["notifications"] = mcp::jsonrpc::JsonValue::object();
+  params["notifications"]["toolsListChanged"] = true;
+
+  mcp::jsonrpc::Request listen;
+  listen.id = std::int64_t {785};
+  listen.method = "subscriptions/listen";
+  listen.params = std::move(params);
+
+  mcp_http::ServerRequest listenReq = makeRequest(mcp_http::ServerRequestMethod::kPost,
+                                                  "/mcp",
+                                                  mcp::jsonrpc::serializeMessage(mcp::jsonrpc::Message {listen}),
+                                                  std::nullopt,
+                                                  "text/event-stream",
+                                                  std::nullopt,
+                                                  std::string_view(mcp::sdk::kProtocolVersion20260728));
+  mcp_http::setHeader(listenReq.headers, mcp_http::kHeaderMcpMethod, "subscriptions/listen");
+  listenReq.streamResponse = true;
+
+  mcp_http::ServerResponse response = streamableServer.handleRequest(listenReq);
+  REQUIRE(response.statusCode == 200);
+  REQUIRE(response.sse.has_value());
+  REQUIRE(response.sse->live != nullptr);
+
+  std::promise<void> poolDrained;
+  boost::asio::post(*completionPool, [&poolDrained]() -> void { poolDrained.set_value(); });
+  REQUIRE(poolDrained.get_future().wait_for(std::chrono::seconds {10}) == std::future_status::ready);
+
+  REQUIRE(activateIfIdleReturnedFalse.load());
+  REQUIRE(server->subscriptionRegistry()->activeCount() == 0);
+  REQUIRE(streamableServer.streamCount() == 0);
+
+  // Drain the live SSE stream until EOF; it must carry an ErrorResponse and close.
+  std::string streamBytes = response.body;
+  bool reachedEof = false;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds {5};
+  while (std::chrono::steady_clock::now() < deadline)
+  {
+    const std::optional<std::string> chunk = response.sse->live->read(std::chrono::milliseconds {50});
+    if (!chunk.has_value())
+    {
+      reachedEof = true;
+      break;
+    }
+    streamBytes += *chunk;
+  }
+  response.sse->live->close();
+  server->stop();
+  completionPool->join();
+  REQUIRE(reachedEof);
+  const auto events = mcp::http::sse::parseEvents(streamBytes);
+  bool sawErrorResponse = false;
+  for (const auto &event : events)
+  {
+    if (event.data.empty())
+    {
+      continue;
+    }
+    const auto msg = mcp::jsonrpc::parseMessage(event.data);
+    if (std::holds_alternative<mcp::jsonrpc::ErrorResponse>(msg) && std::get<mcp::jsonrpc::ErrorResponse>(msg).id == mcp::jsonrpc::RequestId {std::int64_t {785}})
+    {
+      sawErrorResponse = true;
+    }
+  }
+  REQUIRE(sawErrorResponse);
 }

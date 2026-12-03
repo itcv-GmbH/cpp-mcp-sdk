@@ -10,6 +10,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -102,12 +103,12 @@ public:
 
   /// Transitions matching pending subscriptions to active without performing
   /// sink I/O (safe to call under a transport lock) when no notifications are
-  /// buffered. Returns true when every matching subscription is immediately
-  /// active; returns false when at least one matching subscription has
-  /// buffered notifications that must be drained via `activate(...)` outside
-  /// the transport lock.
+  /// buffered. Returns true when at least one matching subscription exists and
+  /// every matching subscription is immediately active; returns false when no
+  /// matching subscription exists or when at least one matching subscription
+  /// has buffered notifications or overflowed and must be handled via
+  /// `activate(...)` outside the transport lock.
   auto activateIfIdle(const jsonrpc::RequestId &requestId, std::optional<std::string_view> stream = std::nullopt) -> bool;
-
   /// True when a matching subscription is registered and activated (or draining).
   auto isActive(const jsonrpc::RequestId &requestId, std::optional<std::string_view> stream = std::nullopt) const -> bool;
   /// Number of registered (pending + activated) subscriptions.
@@ -159,6 +160,7 @@ private:
     kPending,
     kActivating,
     kActive,
+    kOverflowed,
   };
 
   struct Entry
@@ -169,10 +171,10 @@ private:
     SubscriptionScope scope;
     EntryState state = EntryState::kPending;
     bool draining = false;
+    std::thread::id drainThreadId {};
     bool closed = false;
     std::deque<jsonrpc::Message> pendingMessages;
   };
-
   /// Snapshot of one subscription notification for delivery outside the lock.
   struct DirectDelivery
   {
@@ -184,7 +186,11 @@ private:
   static auto requestIdToJson(const jsonrpc::RequestId &requestId) -> jsonrpc::JsonValue;
   static auto matches(const Key &key, const jsonrpc::RequestId &requestId, std::optional<std::string_view> stream) -> bool;
   static auto buildNotificationMessage(const jsonrpc::RequestId &requestId, std::string_view method, const jsonrpc::JsonValue &params) -> jsonrpc::Message;
-  auto drainPendingKey(const Key &key) -> void;
+  static auto failOverflowedSubscription(const jsonrpc::RequestId &requestId, const std::shared_ptr<SubscriptionSink> &sink, const Completion &completion) -> void;
+  auto clearDrainingKeys(const std::vector<Key> &keys, std::size_t startIndex) noexcept -> void;
+  auto cancelOnDrainWriteFailure(const Key &key) -> void;
+  auto waitForDrains(const std::vector<Key> &keysToWait) -> bool;
+  auto drainPendingKey(const Key &key) -> bool;
   auto dispatchNotification(const std::function<bool(const Entry &)> &predicate, std::string_view method, const jsonrpc::JsonValue &params) -> std::size_t;
   /// Removes and completes the entries selected under the lock (no messages).
   auto cancelMatching(const std::function<bool(const Key &, const Entry &)> &predicate) -> std::size_t;

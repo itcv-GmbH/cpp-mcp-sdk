@@ -35,6 +35,7 @@
 #include "mcp/jsonrpc/success_response.hpp"
 #include "mcp/jsonrpc/types.hpp"
 #include "mcp/schema/validator.hpp"
+#include "mcp/sdk/error_reporter.hpp"
 #include "mcp/sdk/errors.hpp"
 #include "mcp/sdk/meta.hpp"
 #include "mcp/security/crypto_random.hpp"
@@ -1611,6 +1612,16 @@ auto TaskReceiver::setStatusObserver(TaskStatusObserver observer) -> void
   statusObserver_ = std::move(observer);
 }
 
+auto TaskReceiver::setErrorReporter(sdk::ErrorReporter reporter) -> void
+{
+  sdk::ErrorReporter previous;
+  {
+    const std::scoped_lock lock(cancellationMutex_);
+    previous = std::move(errorReporter_);
+    errorReporter_ = std::move(reporter);
+  }
+}
+
 auto TaskReceiver::createTask(const jsonrpc::RequestContext &context, const TaskAugmentationRequest &augmentation, std::optional<std::string> statusMessage) -> CreateTaskResult
 {
   TaskCreateOptions createOptions;
@@ -1721,7 +1732,19 @@ auto TaskReceiver::onCancellation(std::string_view taskId, std::function<void()>
     }
   }
 
-  callback();
+  sdk::ErrorReporter errorReporter;
+  {
+    const std::scoped_lock lock(cancellationMutex_);
+    errorReporter = errorReporter_;
+  }
+  try
+  {
+    callback();
+  }
+  catch (...)
+  {
+    sdk::reportCurrentException(errorReporter, "TaskReceiver::onCancellation");
+  }
   return true;
 }
 
@@ -1745,9 +1768,22 @@ auto TaskReceiver::raiseCancellation(std::string_view taskId) -> void
   }
   state->condition.notify_all();
 
+  sdk::ErrorReporter errorReporter;
+  {
+    const std::scoped_lock lock(cancellationMutex_);
+    errorReporter = errorReporter_;
+  }
+
   for (const std::function<void()> &callback : callbacks)
   {
-    callback();
+    try
+    {
+      callback();
+    }
+    catch (...)
+    {
+      sdk::reportCurrentException(errorReporter, "TaskReceiver::raiseCancellation");
+    }
   }
 }
 
@@ -1924,6 +1960,18 @@ auto TaskReceiver::handleTasksCancelRequest(const jsonrpc::RequestContext &conte
   return response;
 }
 
+auto TaskReceiver::rememberNotifiedTaskStateLocked(const std::string &taskId, NotifiedTaskState state) -> void
+{
+  constexpr std::size_t kRememberedTasks = 4096;
+  if (notifiedTaskOrder_.size() >= kRememberedTasks)
+  {
+    notifiedTaskStates_.erase(notifiedTaskOrder_.front());
+    notifiedTaskOrder_.pop_front();
+  }
+  notifiedTaskOrder_.push_back(taskId);
+  notifiedTaskStates_.emplace(taskId, std::move(state));
+}
+
 auto TaskReceiver::notifyStatusObserver(const jsonrpc::RequestContext &context, const TaskRecordResult &result) -> void
 {
   if (!statusObserver_ || result.error != TaskStoreError::kNone)
@@ -1947,12 +1995,16 @@ auto TaskReceiver::notifyStatusObserver(const jsonrpc::RequestContext &context, 
   // or already-reported states (even if the task expired before getTask).
   // Custom stores that leave revision == 0 fall back to a full state
   // fingerprint covering status, statusMessage, lastUpdatedAt, ttl,
-  // pollInterval, inputRequests, result and error.
-  constexpr std::size_t kRememberedTasks = 4096;
+  // pollInterval, inputRequests, result and error, plus a sticky terminal flag.
+  const bool terminal = isTerminalTaskStatus(task.status);
   const auto known = notifiedTaskStates_.find(task.taskId);
   if (revision > 0)
   {
-    if (known != notifiedTaskStates_.end())
+    if (known == notifiedTaskStates_.end())
+    {
+      rememberNotifiedTaskStateLocked(task.taskId, NotifiedTaskState {revision, {}, terminal});
+    }
+    else
     {
       if (revision <= known->second.revision)
       {
@@ -1960,38 +2012,24 @@ auto TaskReceiver::notifyStatusObserver(const jsonrpc::RequestContext &context, 
       }
       known->second.revision = revision;
       known->second.fingerprint.clear();
-    }
-    else
-    {
-      if (notifiedTaskOrder_.size() >= kRememberedTasks)
-      {
-        notifiedTaskStates_.erase(notifiedTaskOrder_.front());
-        notifiedTaskOrder_.pop_front();
-      }
-      notifiedTaskOrder_.push_back(task.taskId);
-      notifiedTaskStates_.emplace(task.taskId, NotifiedTaskState {revision, {}});
+      known->second.terminal = known->second.terminal || terminal;
     }
   }
   else
   {
     std::string fingerprint = detail::buildTaskNotificationFingerprint(task);
-    if (known != notifiedTaskStates_.end())
+    if (known == notifiedTaskStates_.end())
     {
-      if (known->second.revision > 0 || known->second.fingerprint == fingerprint)
+      rememberNotifiedTaskStateLocked(task.taskId, NotifiedTaskState {0, std::move(fingerprint), terminal});
+    }
+    else
+    {
+      if (known->second.revision > 0 || known->second.terminal || known->second.fingerprint == fingerprint)
       {
         return;
       }
       known->second.fingerprint = std::move(fingerprint);
-    }
-    else
-    {
-      if (notifiedTaskOrder_.size() >= kRememberedTasks)
-      {
-        notifiedTaskStates_.erase(notifiedTaskOrder_.front());
-        notifiedTaskOrder_.pop_front();
-      }
-      notifiedTaskOrder_.push_back(task.taskId);
-      notifiedTaskStates_.emplace(task.taskId, NotifiedTaskState {0, std::move(fingerprint)});
+      known->second.terminal = terminal;
     }
   }
 

@@ -1,7 +1,13 @@
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <future>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <variant>
 #include <vector>
 
@@ -455,4 +461,263 @@ TEST_CASE("Task ids are honored after the extension gate", "[subscriptions][regi
   REQUIRE(sink->messages.size() == 1);
 }
 
+TEST_CASE("SubscriptionRegistry overflow in pending or activating state ends with an error response and leaves no zombie", "[subscriptions][registry][F1-N-784]")
+{
+  constexpr std::size_t kOverflowCount = 4097;
+
+  SECTION("Overflow while pending rejects activateIfIdle and answers with an error on activate")
+  {
+    mcp::server::SubscriptionRegistry registry;
+    auto sink = std::make_shared<RecordingSink>();
+    std::vector<mcp::jsonrpc::Message> ackOut;
+    bool completionCalled = false;
+    std::optional<mcp::jsonrpc::Response> completionResponse;
+
+    const mcp::jsonrpc::RequestId id {std::int64_t {7841}};
+    REQUIRE_FALSE(registry
+                    .open(id,
+                          makeFilter(true, false, false),
+                          makeSupported(),
+                          sink,
+                          ackOut,
+                          [&completionCalled, &completionResponse](const std::optional<mcp::jsonrpc::Response> &resp) -> void
+                          {
+                            completionCalled = true;
+                            completionResponse = resp;
+                          })
+                    .has_value());
+
+    for (std::size_t i = 0; i < kOverflowCount; ++i)
+    {
+      static_cast<void>(registry.notifyToolsListChanged());
+    }
+
+    // Must not silently become active or look idle on stream-open.
+    REQUIRE_FALSE(registry.activateIfIdle(id));
+    REQUIRE_FALSE(registry.activate(id));
+    REQUIRE(registry.activeCount() == 0);
+    REQUIRE_FALSE(registry.isActive(id));
+
+    REQUIRE(completionCalled);
+    REQUIRE(completionResponse.has_value());
+    REQUIRE(std::holds_alternative<mcp::jsonrpc::ErrorResponse>(*completionResponse));
+    REQUIRE(std::get<mcp::jsonrpc::ErrorResponse>(*completionResponse).id == id);
+
+    REQUIRE(sink->messages.size() == 1);
+    REQUIRE(std::holds_alternative<mcp::jsonrpc::ErrorResponse>(sink->messages.front()));
+    REQUIRE(std::get<mcp::jsonrpc::ErrorResponse>(sink->messages.front()).id == id);
+
+    // No further deliveries after overflow.
+    REQUIRE(registry.notifyToolsListChanged() == 0);
+    REQUIRE(sink->messages.size() == 1);
+  }
+
+  SECTION("Overflow while activating stops draining and ends with an error response")
+  {
+    struct GatedOverflowSink final : public mcp::server::SubscriptionSink
+    {
+      auto write(const mcp::jsonrpc::Message &message) -> bool override
+      {
+        bool pauseNow = false;
+        {
+          const std::scoped_lock lock(mutex);
+          messages.push_back(message);
+          if (!firstEntered)
+          {
+            firstEntered = true;
+            pauseNow = true;
+          }
+        }
+        cv.notify_all();
+
+        if (pauseNow)
+        {
+          std::unique_lock<std::mutex> lock(mutex);
+          cv.wait_for(lock, std::chrono::seconds {10}, [this]() -> bool { return released; });
+        }
+        return true;
+      }
+
+      auto waitFirstEntered() -> bool
+      {
+        std::unique_lock<std::mutex> lock(mutex);
+        return cv.wait_for(lock, std::chrono::seconds {10}, [this]() -> bool { return firstEntered; });
+      }
+
+      auto release() -> void
+      {
+        {
+          const std::scoped_lock lock(mutex);
+          released = true;
+        }
+        cv.notify_all();
+      }
+
+      mutable std::mutex mutex;
+      std::condition_variable cv;
+      bool firstEntered = false;
+      bool released = false;
+      std::vector<mcp::jsonrpc::Message> messages;
+    };
+
+    mcp::server::SubscriptionRegistry registry;
+    auto sink = std::make_shared<GatedOverflowSink>();
+    struct ReleaseGuard
+    {
+      std::shared_ptr<GatedOverflowSink> sink;
+      ~ReleaseGuard() { sink->release(); }
+    } guard {sink};
+
+    std::mutex completionMutex;
+    bool completionCalled = false;
+    std::optional<mcp::jsonrpc::Response> completionResponse;
+    std::vector<mcp::jsonrpc::Message> ackOut;
+
+    const mcp::jsonrpc::RequestId id {std::int64_t {7842}};
+    REQUIRE_FALSE(registry
+                    .open(id,
+                          makeFilter(true, false, false),
+                          makeSupported(),
+                          sink,
+                          ackOut,
+                          [&completionMutex, &completionCalled, &completionResponse](const std::optional<mcp::jsonrpc::Response> &resp) -> void
+                          {
+                            const std::scoped_lock lock(completionMutex);
+                            completionCalled = true;
+                            completionResponse = resp;
+                          })
+                    .has_value());
+
+    static_cast<void>(registry.notifyToolsListChanged());
+    static_cast<void>(registry.notifyToolsListChanged());
+
+    std::future<bool> activateFuture = std::async(std::launch::async, [&registry, id]() -> bool { return registry.activate(id); });
+    REQUIRE(sink->waitFirstEntered());
+
+    for (std::size_t i = 0; i < kOverflowCount; ++i)
+    {
+      static_cast<void>(registry.notifyToolsListChanged());
+    }
+
+    sink->release();
+    REQUIRE(activateFuture.wait_for(std::chrono::seconds {10}) == std::future_status::ready);
+    REQUIRE_FALSE(activateFuture.get());
+
+    REQUIRE(registry.activeCount() == 0);
+    REQUIRE_FALSE(registry.isActive(id));
+    {
+      const std::scoped_lock lock(completionMutex);
+      REQUIRE(completionCalled);
+      REQUIRE(completionResponse.has_value());
+      REQUIRE(std::holds_alternative<mcp::jsonrpc::ErrorResponse>(*completionResponse));
+    }
+    {
+      const std::scoped_lock lock(sink->mutex);
+      REQUIRE_FALSE(sink->messages.empty());
+      REQUIRE(std::holds_alternative<mcp::jsonrpc::ErrorResponse>(sink->messages.back()));
+      REQUIRE(std::get<mcp::jsonrpc::ErrorResponse>(sink->messages.back()).id == id);
+    }
+    REQUIRE(registry.notifyToolsListChanged() == 0);
+  }
+}
+
+TEST_CASE("SubscriptionRegistry::close waits for in-progress drain so no buffered notification follows the final response", "[subscriptions][registry][F1-N-786]")
+{
+  struct DrainGateSink final : public mcp::server::SubscriptionSink
+  {
+    auto write(const mcp::jsonrpc::Message &message) -> bool override
+    {
+      bool pauseNow = false;
+      {
+        const std::scoped_lock lock(mutex);
+        messages.push_back(message);
+        if (!firstEntered)
+        {
+          firstEntered = true;
+          pauseNow = true;
+        }
+      }
+      cv.notify_all();
+
+      if (pauseNow)
+      {
+        std::unique_lock<std::mutex> lock(mutex);
+        cv.wait_for(lock, std::chrono::seconds {10}, [this]() -> bool { return released; });
+      }
+      return true;
+    }
+
+    auto waitFirstEntered() -> bool
+    {
+      std::unique_lock<std::mutex> lock(mutex);
+      return cv.wait_for(lock, std::chrono::seconds {10}, [this]() -> bool { return firstEntered; });
+    }
+
+    auto release() -> void
+    {
+      {
+        const std::scoped_lock lock(mutex);
+        released = true;
+      }
+      cv.notify_all();
+    }
+
+    mutable std::mutex mutex;
+    std::condition_variable cv;
+    bool firstEntered = false;
+    bool released = false;
+    std::vector<mcp::jsonrpc::Message> messages;
+  };
+
+  mcp::server::SubscriptionRegistry registry;
+  auto sink = std::make_shared<DrainGateSink>();
+  struct ReleaseGuard
+  {
+    std::shared_ptr<DrainGateSink> sink;
+    ~ReleaseGuard() { sink->release(); }
+  } guard {sink};
+
+  std::vector<mcp::jsonrpc::Message> ackOut;
+  const mcp::jsonrpc::RequestId id {std::int64_t {786}};
+  REQUIRE_FALSE(registry.open(id, makeFilter(true, false, false), makeSupported(), sink, ackOut, {}).has_value());
+
+  for (int i = 0; i < 5; ++i)
+  {
+    static_cast<void>(registry.notifyToolsListChanged());
+  }
+
+  std::future<bool> activateFuture = std::async(std::launch::async, [&registry, id]() -> bool { return registry.activate(id); });
+  REQUIRE(sink->waitFirstEntered());
+
+  std::future<bool> closeFuture = std::async(std::launch::async, [&registry, id]() -> bool { return registry.close(id); });
+
+  // Wait deterministically until close() has marked the entry closed under lock.
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds {10};
+  while (registry.isActive(id) && std::chrono::steady_clock::now() < deadline)
+  {
+    std::this_thread::yield();
+  }
+  REQUIRE_FALSE(registry.isActive(id));
+
+  // While drainPendingKey is still paused inside write(), close() must NOT have
+  // written notifications/cancelled or the final response yet.
+  {
+    const std::scoped_lock lock(sink->mutex);
+    REQUIRE(sink->messages.size() == 1);
+  }
+
+  sink->release();
+  REQUIRE(activateFuture.wait_for(std::chrono::seconds {10}) == std::future_status::ready);
+  REQUIRE(closeFuture.wait_for(std::chrono::seconds {10}) == std::future_status::ready);
+  static_cast<void>(activateFuture.get());
+  REQUIRE(closeFuture.get());
+
+  const std::scoped_lock lock(sink->mutex);
+  REQUIRE(sink->messages.size() >= 3);
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(sink->messages.back()));
+  REQUIRE(std::get<mcp::jsonrpc::SuccessResponse>(sink->messages.back()).id == id);
+  const auto &beforeFinal = sink->messages[sink->messages.size() - 2];
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::Notification>(beforeFinal));
+  REQUIRE(std::get<mcp::jsonrpc::Notification>(beforeFinal).method == "notifications/cancelled");
+}
 // NOLINTEND(readability-function-cognitive-complexity)

@@ -1,0 +1,65 @@
+{
+  "package": "TSK",
+  "scenarios": [
+    {
+      "id": "TSK-P-780",
+      "polarity": "positive",
+      "rows": [
+        "TSK-16"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_server",
+      "case": "Server::stop aborts in-flight legacy sendRequest futures and cancels legacy tasks before joining"
+    },
+    {
+      "id": "TSK-P-781",
+      "polarity": "positive",
+      "rows": [
+        "TSK-16"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_server_streamable_http_runner",
+      "case": "StreamableHttpServerRunner offloads session Server::stop on DELETE and eviction so other sessions proceed"
+    },
+    {
+      "id": "TSK-P-782",
+      "polarity": "positive",
+      "rows": [
+        "TSK-16"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_server",
+      "case": "Server::stop reports throwing onCancel callbacks and closeAll exceptions while still joining all workers"
+    },
+    {
+      "id": "TSK-N-783",
+      "polarity": "negative",
+      "rows": [
+        "TSK-16"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_server",
+      "case": "Task worker dropping the last Server reference invokes no errorReporter or task store write after Server destruction"
+    },
+    {
+      "id": "TSK-N-787",
+      "polarity": "negative",
+      "rows": [
+        "TSK-16"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_server",
+      "case": "Server::start failure after stop does not re-enable task worker spawning"
+    },
+    {
+      "id": "TSK-N-788",
+      "polarity": "negative",
+      "rows": [
+        "TSK-20"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_tasks",
+      "case": "TaskReceiver never emits a stale non-terminal state after terminal notification when store leaves revision at zero"
+    }
+  ]
+}

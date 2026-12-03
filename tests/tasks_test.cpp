@@ -795,3 +795,133 @@ TEST_CASE("TaskReceiver never delivers an older task state after a newer mutatio
   const std::scoped_lock lock(observedMutex);
   REQUIRE(observedStatuses == std::vector<mcp::util::TaskStatus> {mcp::util::TaskStatus::kCompleted});
 }
+
+TEST_CASE("TaskReceiver never emits a stale non-terminal state after terminal notification when store leaves revision at zero", "[tasks][notifications][TSK-N-788]")
+{
+  struct ZeroRevisionRaceStore final : public mcp::util::TaskStore
+  {
+    explicit ZeroRevisionRaceStore(std::shared_ptr<mcp::util::InMemoryTaskStore> innerIn)
+      : inner(std::move(innerIn))
+    {
+    }
+
+    static auto clearRevision(mcp::util::TaskRecordResult result) -> mcp::util::TaskRecordResult
+    {
+      result.revision = 0;
+      return result;
+    }
+
+    auto createTask(mcp::util::TaskCreateOptions options) -> mcp::util::TaskRecordResult override { return clearRevision(inner->createTask(std::move(options))); }
+    auto getTask(std::string_view taskId, const std::optional<std::string> &authContext) -> mcp::util::TaskRecordResult override
+    {
+      return clearRevision(inner->getTask(taskId, authContext));
+    }
+    auto listTasks(const std::optional<std::string> &authContext) -> std::vector<mcp::util::Task> override { return inner->listTasks(authContext); }
+    auto updateTaskStatus(std::string_view taskId, mcp::util::TaskStatus status, std::optional<std::string> statusMessage, const std::optional<std::string> &authContext)
+      -> mcp::util::TaskRecordResult override
+    {
+      mcp::util::TaskRecordResult res = clearRevision(inner->updateTaskStatus(taskId, status, std::move(statusMessage), authContext));
+      if (status == mcp::util::TaskStatus::kInputRequired)
+      {
+        statusMutated.set_value();
+        static_cast<void>(releaseStatusFuture.wait_for(std::chrono::seconds {10}));
+      }
+      return res;
+    }
+    auto setTaskResult(std::string_view taskId,
+                       mcp::util::TaskStatus terminalStatus,
+                       std::optional<std::string> statusMessage,
+                       mcp::jsonrpc::JsonValue result,
+                       const std::optional<std::string> &authContext) -> mcp::util::TaskRecordResult override
+    {
+      return clearRevision(inner->setTaskResult(taskId, terminalStatus, std::move(statusMessage), std::move(result), authContext));
+    }
+    auto setTaskError(std::string_view taskId,
+                      mcp::util::TaskStatus terminalStatus,
+                      std::optional<std::string> statusMessage,
+                      mcp::JsonRpcError error,
+                      const std::optional<std::string> &authContext) -> mcp::util::TaskRecordResult override
+    {
+      return clearRevision(inner->setTaskError(taskId, terminalStatus, std::move(statusMessage), std::move(error), authContext));
+    }
+    auto cancelTask(std::string_view taskId, std::optional<std::string> statusMessage, mcp::JsonRpcError cancellationError, const std::optional<std::string> &authContext)
+      -> mcp::util::TaskRecordResult override
+    {
+      return clearRevision(inner->cancelTask(taskId, std::move(statusMessage), std::move(cancellationError), authContext));
+    }
+    auto waitForTaskTerminal(std::string_view taskId, const std::optional<std::string> &authContext) -> mcp::util::TaskTerminalResult override
+    {
+      return inner->waitForTaskTerminal(taskId, authContext);
+    }
+
+    auto release() -> void
+    {
+      std::call_once(releaseOnce, [this]() -> void { releaseStatus.set_value(); });
+    }
+
+    std::shared_ptr<mcp::util::InMemoryTaskStore> inner;
+    std::promise<void> statusMutated;
+    std::promise<void> releaseStatus;
+    std::shared_future<void> releaseStatusFuture = releaseStatus.get_future().share();
+    std::once_flag releaseOnce;
+  };
+
+  std::mutex clockMutex;
+  auto currentTime = std::chrono::system_clock::time_point {std::chrono::seconds {1785232800}};
+  mcp::util::InMemoryTaskStoreOptions storeOptions;
+  storeOptions.clock = [&clockMutex, &currentTime]() -> std::chrono::system_clock::time_point
+  {
+    const std::scoped_lock lock(clockMutex);
+    return currentTime;
+  };
+
+  auto innerStore = std::make_shared<mcp::util::InMemoryTaskStore>(std::move(storeOptions));
+  auto store = std::make_shared<ZeroRevisionRaceStore>(innerStore);
+  struct ReleaseGuard
+  {
+    std::shared_ptr<ZeroRevisionRaceStore> store;
+    ~ReleaseGuard() { store->release(); }
+  } guard {store};
+
+  mcp::util::TaskReceiver receiver(store);
+
+  std::mutex observedMutex;
+  std::vector<mcp::util::TaskStatus> observedStatuses;
+  receiver.setStatusObserver(
+    [&observedMutex, &observedStatuses](const mcp::jsonrpc::RequestContext &, const mcp::util::Task &task) -> void
+    {
+      const std::scoped_lock lock(observedMutex);
+      observedStatuses.push_back(task.status);
+    });
+
+  mcp::jsonrpc::RequestContext context;
+  mcp::util::TaskCreateOptions createOptions;
+  createOptions.ttl = 500;
+  const mcp::util::CreateTaskResult created = receiver.createTask(context, std::move(createOptions));
+  const std::string taskId = created.task.taskId;
+
+  std::future<mcp::util::TaskRecordResult> staleUpdateFuture =
+    std::async(std::launch::async,
+               [&receiver, context, taskId]() -> mcp::util::TaskRecordResult
+               { return receiver.updateTaskStatus(context, taskId, mcp::util::TaskStatus::kInputRequired, std::string("need input")); });
+
+  REQUIRE(store->statusMutated.get_future().wait_for(std::chrono::seconds {10}) == std::future_status::ready);
+
+  mcp::jsonrpc::SuccessResponse doneResponse;
+  doneResponse.id = std::int64_t {1};
+  doneResponse.result = mcp::jsonrpc::JsonValue::object();
+  const mcp::util::TaskRecordResult completed = receiver.completeTaskWithResponse(context, taskId, mcp::jsonrpc::Response {doneResponse});
+  REQUIRE(completed.error == mcp::util::TaskStoreError::kNone);
+
+  {
+    const std::scoped_lock lock(clockMutex);
+    currentTime += std::chrono::seconds {2};
+  }
+
+  store->release();
+  REQUIRE(staleUpdateFuture.wait_for(std::chrono::seconds {10}) == std::future_status::ready);
+  static_cast<void>(staleUpdateFuture.get());
+
+  const std::scoped_lock lock(observedMutex);
+  REQUIRE(observedStatuses == std::vector<mcp::util::TaskStatus> {mcp::util::TaskStatus::kCompleted});
+}

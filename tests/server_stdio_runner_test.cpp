@@ -852,3 +852,159 @@ TEST_CASE("StdioServerRunner writes nothing to closed output after run exits", "
 
   REQUIRE(output.str().size() == sizeAfterRun);
 }
+TEST_CASE("StdioServerRunner answers overflowed pending subscription with an error response instead of silent drop", "[server][stdio_runner][F1-N-789]")
+{
+  class AckGatedOutput final : public std::streambuf
+  {
+  public:
+    auto waitForAckWrite() -> bool
+    {
+      std::unique_lock<std::mutex> lock(mutex_);
+      return cv_.wait_for(lock, std::chrono::seconds {10}, [this]() -> bool { return ackPaused_; });
+    }
+
+    auto release() -> void
+    {
+      {
+        const std::scoped_lock lock(mutex_);
+        released_ = true;
+      }
+      cv_.notify_all();
+    }
+
+    [[nodiscard]] auto str() const -> std::string
+    {
+      const std::scoped_lock lock(mutex_);
+      return text_;
+    }
+
+  protected:
+    auto overflow(int_type character) -> int_type override
+    {
+      if (!traits_type::eq_int_type(character, traits_type::eof()))
+      {
+        const char ch = traits_type::to_char_type(character);
+        xsputn(&ch, 1);
+      }
+      return traits_type::not_eof(character);
+    }
+
+    auto xsputn(const char_type *data, std::streamsize count) -> std::streamsize override
+    {
+      bool shouldPause = false;
+      {
+        const std::scoped_lock lock(mutex_);
+        text_.append(data, static_cast<std::size_t>(count));
+        if (!ackPaused_ && text_.find("notifications/subscriptions/acknowledged") != std::string::npos)
+        {
+          ackPaused_ = true;
+          shouldPause = true;
+        }
+      }
+      cv_.notify_all();
+
+      if (shouldPause)
+      {
+        std::unique_lock<std::mutex> lock(mutex_);
+        cv_.wait_for(lock, std::chrono::seconds {10}, [this]() -> bool { return released_; });
+      }
+      return count;
+    }
+
+  private:
+    mutable std::mutex mutex_;
+    std::condition_variable cv_;
+    bool ackPaused_ = false;
+    bool released_ = false;
+    std::string text_;
+  };
+
+  struct SharedServer
+  {
+    std::mutex mutex;
+    std::shared_ptr<mcp::server::Server> server;
+  };
+  const auto sharedServer = std::make_shared<SharedServer>();
+
+  auto factory = [sharedServer]() -> std::shared_ptr<mcp::server::Server>
+  {
+    mcp::lifecycle::session::ToolsCapability toolsCapability;
+    toolsCapability.listChanged = true;
+    mcp::lifecycle::session::ServerCapabilities capabilities(std::nullopt, std::nullopt, std::nullopt, std::nullopt, toolsCapability, std::nullopt, std::nullopt);
+    mcp::server::ServerConfiguration config;
+    config.capabilities = capabilities;
+    auto server = mcp::server::Server::create(std::move(config));
+    const std::scoped_lock lock(sharedServer->mutex);
+    sharedServer->server = server;
+    return server;
+  };
+
+  BlockingLineSource source;
+  std::istream input(&source);
+  AckGatedOutput outputBuffer;
+  std::ostream output(&outputBuffer);
+  std::ostringstream stderrOutput;
+
+  struct OutputReleaseGuard
+  {
+    AckGatedOutput &buf;
+    ~OutputReleaseGuard() { buf.release(); }
+  } outputReleaseGuard {outputBuffer};
+
+  mcp::server::StdioServerRunner runner(std::move(factory));
+  std::thread runnerThread([&runner, &input, &output, &stderrOutput]() -> void { runner.run(input, output, stderrOutput); });
+  RunnerShutdownGuard shutdownGuard {source, runnerThread};
+
+  source.push(makeModernListenRequestJson());
+  REQUIRE(outputBuffer.waitForAckWrite());
+
+  std::shared_ptr<mcp::server::Server> server;
+  {
+    const std::scoped_lock lock(sharedServer->mutex);
+    server = sharedServer->server;
+  }
+  REQUIRE(server != nullptr);
+
+  // Overflow the pending subscription buffer while StdioServerRunner is paused
+  // between openSubscriptionStream() and activate().
+  for (std::size_t i = 0; i < 4097; ++i)
+  {
+    static_cast<void>(server->subscriptionRegistry()->notifyToolsListChanged());
+  }
+
+  outputBuffer.release();
+  source.close();
+  runnerThread.join();
+
+  REQUIRE(server->subscriptionRegistry()->activeCount() == 0);
+
+  std::istringstream lines(outputBuffer.str());
+  std::string line;
+  bool sawAck = false;
+  bool sawErrorResponse = false;
+  while (std::getline(lines, line))
+  {
+    if (line.empty())
+    {
+      continue;
+    }
+    const auto parsed = mcp::jsonrpc::parseMessage(line);
+    if (std::holds_alternative<mcp::jsonrpc::Notification>(parsed))
+    {
+      if (std::get<mcp::jsonrpc::Notification>(parsed).method == "notifications/subscriptions/acknowledged")
+      {
+        sawAck = true;
+      }
+    }
+    else if (std::holds_alternative<mcp::jsonrpc::ErrorResponse>(parsed))
+    {
+      const auto &err = std::get<mcp::jsonrpc::ErrorResponse>(parsed);
+      if (err.id == mcp::jsonrpc::RequestId {std::int64_t {1}})
+      {
+        sawErrorResponse = true;
+      }
+    }
+  }
+  REQUIRE(sawAck);
+  REQUIRE(sawErrorResponse);
+}
