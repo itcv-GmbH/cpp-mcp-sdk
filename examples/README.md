@@ -53,7 +53,7 @@ cmake --build build/ci --parallel
 # build/ci/examples/
 ```
 
-The examples that need no peer and end on their own (`minimal_example.cpp`, `bidirectional_sampling_elicitation/`, `http_listen_example/`, `http_client_auth/` and the four in-process extension examples) also run as tests when the test suite is built:
+Every example also runs as a test. The ones that need no peer and end on their own (`minimal_example.cpp`, `bidirectional_sampling_elicitation/`, `http_listen_example/`, `http_client_auth/` and the four in-process extension examples) are run directly; the server examples (`stdio_server/`, `simple_stdio_server/`, `dual_transport_server/`, `http_server_auth/`) are driven by `smoke_test_servers.py` (Python 3, not on Windows). They run when the test suite is built:
 
 ```bash
 ctest --test-dir build/ci -C Release -L examples --output-on-failure

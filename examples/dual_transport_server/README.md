@@ -27,7 +27,8 @@ cmake --build build/ci --target mcp_sdk_example_dual_transport_server
 ./build/ci/examples/dual_transport_server/mcp_sdk_example_dual_transport_server
 ```
 
-By default, the HTTP transport will bind to `127.0.0.1:8080/mcp`.
+By default, the HTTP transport will bind to `127.0.0.1:8080/mcp`. Pass another port as the first argument (`0` lets
+the system choose); the bound port is printed on stderr.
 
 ## Testing Both Transports
 

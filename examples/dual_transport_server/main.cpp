@@ -5,8 +5,10 @@
 #include <cstdio>
 #include <exception>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
@@ -50,7 +52,7 @@ namespace
 constexpr std::int64_t kDelayedEchoMilliseconds = 300;
 constexpr const char *kHttpPath = "/mcp";
 constexpr const char *kHttpBind = "127.0.0.1";
-constexpr std::uint16_t kHttpPort = 8080;
+constexpr std::uint16_t kDefaultHttpPort = 8080;
 
 constexpr std::int64_t kPollingIntervalMs = 50;
 
@@ -188,7 +190,7 @@ auto makeServer() -> std::shared_ptr<mcp::server::Server>
 }
 
 // NOLINTNEXTLINE(llvm-prefer-static-over-anonymous-namespace)
-auto runCombinedRunnerExample() -> void
+auto runCombinedRunnerExample(std::uint16_t httpPort) -> void
 {
   std::cerr << "=== CombinedServerRunner Example ===" << '\n';
 
@@ -206,7 +208,7 @@ auto runCombinedRunnerExample() -> void
 
   // Configure HTTP transport
   options.httpOptions.transportOptions.http.endpoint.bindAddress = kHttpBind;
-  options.httpOptions.transportOptions.http.endpoint.port = kHttpPort;
+  options.httpOptions.transportOptions.http.endpoint.port = httpPort;
   options.httpOptions.transportOptions.http.endpoint.path = kHttpPath;
   options.httpOptions.transportOptions.http.requireSessionId = true;  // Multi-client isolation
 
@@ -295,7 +297,7 @@ auto runCombinedRunnerExample() -> void
 }
 
 // NOLINTNEXTLINE(llvm-prefer-static-over-anonymous-namespace)
-auto runExplicitCompositionExample() -> void
+auto runExplicitCompositionExample(std::uint16_t httpPort) -> void
 {
   std::cerr << "=== Explicit Composition Example (StdioServerRunner + StreamableHttpServerRunner) ===" << '\n';
 
@@ -309,7 +311,7 @@ auto runExplicitCompositionExample() -> void
   // Create HTTP runner
   mcp::server::StreamableHttpServerRunnerOptions httpOptions;
   httpOptions.transportOptions.http.endpoint.bindAddress = kHttpBind;
-  httpOptions.transportOptions.http.endpoint.port = kHttpPort;
+  httpOptions.transportOptions.http.endpoint.port = httpPort;
   httpOptions.transportOptions.http.endpoint.path = kHttpPath;
   httpOptions.transportOptions.http.requireSessionId = true;  // Multi-client isolation
   mcp::server::StreamableHttpServerRunner httpRunner(serverFactory, httpOptions);
@@ -342,7 +344,7 @@ auto handleSignal(int /*signal*/) -> void
 }  // namespace
 
 // NOLINTNEXTLINE(bugprone-exception-escape)
-auto main() -> int
+auto main(int argc, char *argv[]) -> int
 {
   // Set up signal handler for SIGINT
   static_cast<void>(std::signal(SIGINT, handleSignal));
@@ -357,7 +359,18 @@ auto main() -> int
   // - Graceful shutdown on SIGINT
   try
   {
-    runCombinedRunnerExample();
+    // Optional first argument: the HTTP port (0 lets the system choose; the bound port is printed).
+    std::uint16_t httpPort = kDefaultHttpPort;
+    if (argc > 1)
+    {
+      const std::uint64_t parsed = std::stoull(argv[1]);  // NOLINT(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+      if (parsed > std::numeric_limits<std::uint16_t>::max())
+      {
+        throw std::invalid_argument("the HTTP port must be between 0 and 65535");
+      }
+      httpPort = static_cast<std::uint16_t>(parsed);
+    }
+    runCombinedRunnerExample(httpPort);
   }
   catch (const std::exception &error)
   {

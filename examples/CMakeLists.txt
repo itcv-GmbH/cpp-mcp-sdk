@@ -40,9 +40,9 @@ if(MCP_SDK_ENABLE_TLS AND MCP_SDK_ENABLE_AUTH)
     add_subdirectory(jwt_resource_server)
 endif()
 
-# Smoke tests: the examples that need no peer and end on their own run under
-# ctest (label `examples`), so an example that stops working is noticed.
-# Names are written out literally, like the other tests.
+# Smoke tests: every example runs under ctest (label `examples`), so an example that
+# stops working is noticed. The examples that need no peer and end on their own are run
+# directly. Names are written out literally, like the other tests.
 if(MCP_SDK_BUILD_TESTS)
     function(mcp_add_example_smoke_test TARGET_NAME)
         add_test(NAME ${TARGET_NAME} COMMAND ${TARGET_NAME})
@@ -60,6 +60,26 @@ if(MCP_SDK_BUILD_TESTS)
     endif()
     if(MCP_SDK_ENABLE_TLS AND MCP_SDK_ENABLE_AUTH)
         mcp_add_example_smoke_test(mcp_sdk_example_http_client_auth)
+    endif()
+
+    # The server examples wait for a peer; smoke_test_servers.py is that peer. Needs a
+    # Python 3 interpreter (http_server_auth also the openssl command for a throwaway
+    # certificate). Not registered on Windows, where the script has not been run.
+    find_package(Python3 3.9 COMPONENTS Interpreter QUIET)
+    if(Python3_Interpreter_FOUND AND NOT WIN32)
+        function(mcp_add_example_server_smoke_test TARGET_NAME MODE)
+            add_test(NAME ${TARGET_NAME}
+                COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/smoke_test_servers.py" ${MODE} "$<TARGET_FILE:${TARGET_NAME}>")
+            set_tests_properties(${TARGET_NAME} PROPERTIES LABELS "examples" TIMEOUT 120)
+        endfunction()
+
+        mcp_add_example_server_smoke_test(mcp_sdk_example_stdio_server stdio)
+        mcp_add_example_server_smoke_test(mcp_sdk_example_simple_stdio_server stdio)
+        mcp_add_example_server_smoke_test(mcp_sdk_example_dual_transport_server dual)
+        find_program(MCP_SDK_EXAMPLES_OPENSSL openssl)
+        if(MCP_SDK_ENABLE_TLS AND MCP_SDK_ENABLE_AUTH AND MCP_SDK_EXAMPLES_OPENSSL)
+            mcp_add_example_server_smoke_test(mcp_sdk_example_http_server_auth http-auth)
+        endif()
     endif()
 
     # consumer_find_package is a project of its own: it is configured and built against the
