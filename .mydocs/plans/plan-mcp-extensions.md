@@ -611,7 +611,7 @@ Not run on 2026-12-02: GCC 14 and MSVC builds, Linux, Node 24, and every GitLab 
 | ID | What | Why | Unlock or decision needed |
 |---|---|---|---|
 | DEV-1 | As planned: the C++ tasks client has no cross-implementation peer | No released reference server implements 2026-07-28 tasks | unchanged |
-| DEV-2 | Confirmed: on legacy sessions `mcp` 2.2.0 servers drop `capabilities.extensions` and stateless servers lose per-request declarations; four scenarios run non-gating under `reference_gap` | python-sdk #3776, #3800 | a Python release with the fixes |
+| DEV-2 | Confirmed: on legacy sessions `mcp` 2.2.0 servers drop `capabilities.extensions`, and stateless servers do not see what a legacy client declared at `initialize`; four scenarios run non-gating under `reference_gap` | python-sdk #3776 (fixed on `main` 2026-10-27, not in 2.3.0). The stateless case has no upstream issue: #3800 (open) is related but reports the 2026-07-28 per-request path, and upstream may not intend legacy-on-stateless to work (checked 2026-12-04) | a Python release after 2.3.0 for the first two; for the other two an upstream answer, or drop the scenarios |
 | DEV-3 | As planned: Server Cards have no cross-implementation test | nothing released; conformance PR open | unchanged |
 | DEV-5 | **JWV-12 is not met as worded.** Verification runs on the configured executor, retrievals are bounded by `fetchTimeout`, and with a refresh executor a request whose key is cached never waits. But the HTTP server's I/O worker still waits for the verification result, so a request that needs a retrieval holds a worker for up to `fetchTimeout` (10 s default) | The server's authorization step is synchronous by design; making it asynchronous is a core redesign outside this plan | **Owner:** accept the reworded row ("verification on the configured executor; with a refresh executor retrievals run off the request path; a request needing a retrieval waits at most `fetchTimeout`") or commission the redesign |
 | DEV-6 | Scenario registry is one file per package and lane under `tests/extensions/registry/`, not a single `scenario_registry.json` | Parallel packages could not share one file | none; the gate reads the directory |
@@ -693,6 +693,18 @@ A second review of `e3af66a..db2dc92` confirmed the first review's blocking find
 | Remove `SessionOptions::threading` | removed with `SessionThreading`, `HandlerThreadingPolicy` and `Executor`; nothing in `src/` read them. Source-breaking for code that set the option |
 | Refresh the embedded `2025-11-25` schema | `schema.json` and `schema.ts` are upstream `c4c367f9`; the load-time `NumberSchema` patch is gone, the `ElicitResult.content` patch stays (still `integer` upstream) |
 | Restrict the `-32022` retry to stateless revisions | the retry selects only from revisions `>= 2026-07-28`. With one such revision in the SDK the retry cannot fire today; it takes effect with the next revision. The two tests that pinned a retry with `2025-11-25` now assert that no retry happens |
+
+### 16.6 After the merge: examples against a real identity provider (2026-12-04)
+
+`feat/extensions` was merged to `main` as `24ce7eb` (merge request 6). Follow-up on branch `test/examples-e2e`:
+
+| Item | Result |
+|---|---|
+| `oauth_client_credentials`, `jwt_resource_server` end to end | CTest label `idp_e2e` (`tests/idp_e2e/`), against Keycloak 26.8.2 in Docker: client secret, `private_key_jwt`, wrong secret, wrong audience |
+| `enterprise_managed_authorization` end to end | Keycloak accepts the ID-JAG as the MCP authorization server (experimental feature `identity-assertion-jwt`). The enterprise IdP is a stand-in in the test script: Keycloak cannot issue an ID-JAG (keycloak#49998 open) and no server image was found that can |
+| `consumer_find_package` | built against the installed SDK and run under `ctest -L examples` |
+| Scenario registry | the `idp_e2e` tests are not registered as a lane in `tests/extensions/registry/`; they have their own CI job on both hosts |
+| DEV-2 wording | corrected: python-sdk#3800 is related to the two stateless gap scenarios, not the same case |
 
 ## Appendix A: Events (deferred)
 

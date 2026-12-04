@@ -19,7 +19,7 @@ cmake --build build/ci --target mcp_sdk_example_oauth_client_credentials
 
 ## Run
 
-Needs a protected MCP server and its authorization server with a registered client. The secret is read from the environment so it does not appear in the process list.
+Needs a protected MCP server and its authorization server with a registered client. The secret is read from the environment so it does not appear in the process list. [`tests/idp_e2e/`](../../tests/idp_e2e/README.md) runs this example against Keycloak and `jwt_resource_server`, and shows a working setup.
 
 ```bash
 MCP_EXAMPLE_CLIENT_SECRET=<secret> ./build/ci/examples/oauth_client_credentials/mcp_sdk_example_oauth_client_credentials \

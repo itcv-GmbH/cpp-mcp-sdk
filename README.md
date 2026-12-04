@@ -331,6 +331,10 @@ ctest --test-dir build/ci -C Release -L interop_ts --output-on-failure
 
 # Examples that run on their own (requires MCP_SDK_BUILD_EXAMPLES=ON)
 ctest --test-dir build/ci -C Release -L examples --output-on-failure
+
+# OAuth examples against a real Keycloak (requires MCP_SDK_IDP_E2E_TESTS=ON and a
+# running Keycloak: tests/idp_e2e/start_keycloak.sh; see tests/idp_e2e/README.md)
+ctest --test-dir build/ci -C Release -L idp_e2e --output-on-failure
 ```
 
 ## Build Options
@@ -347,6 +351,7 @@ ctest --test-dir build/ci -C Release -L examples --output-on-failure
 | `MCP_SDK_INTEGRATION_TESTS` | OFF | Build integration tests |
 | `MCP_SDK_CONFORMANCE_TESTS` | OFF | Build the official MCP conformance suite lane (needs Node.js and npm) |
 | `MCP_SDK_TS_INTEROP_TESTS` | OFF | Build interop tests against the TypeScript MCP SDK (needs Node.js and npm) |
+| `MCP_SDK_IDP_E2E_TESTS` | OFF | Run the OAuth examples end to end against a Keycloak identity provider (needs a running Keycloak, Python 3 and `openssl`; see `tests/idp_e2e/README.md`) |
 | `MCP_SDK_SANITIZER` | (none) | `address` builds with AddressSanitizer and UndefinedBehaviorSanitizer, `thread` with ThreadSanitizer (GCC and Clang) |
 | `MCP_SDK_COVERAGE` | OFF | Instrument the build for coverage and add the `mcp-sdk-coverage` and `mcp-sdk-coverage-gate` targets |
 | `MCP_SDK_CATCH2_JUNIT_DIR` | (empty) | Directory for per-executable Catch2 JUnit XML files produced by `ctest` (empty disables) |

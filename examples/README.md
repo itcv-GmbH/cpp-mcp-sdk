@@ -59,4 +59,8 @@ The examples that need no peer and end on their own (`minimal_example.cpp`, `bid
 ctest --test-dir build/ci -C Release -L examples --output-on-failure
 ```
 
+`consumer_find_package/` is part of that run: it is configured and built against the installed SDK and then executed.
+
+`oauth_client_credentials/`, `enterprise_managed_authorization/` and `jwt_resource_server/` run end to end against a Keycloak in Docker; see [`tests/idp_e2e/`](../tests/idp_e2e/README.md).
+
 For detailed instructions on running each example, see the individual `README.md` files inside each example directory.

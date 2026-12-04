@@ -687,11 +687,66 @@ build:windows:msvc:
       - build/ci/evidence-meta/L1-unit-windows.json
 
 # ---------------------------------------------------------------------------
+# OAuth examples end to end against a real Keycloak (CTest label `idp_e2e`,
+# tests/idp_e2e/README.md): oauth_client_credentials and
+# enterprise_managed_authorization against jwt_resource_server, with Keycloak
+# as the authorization server. Keycloak runs as a service container. The
+# examples accept plain http only on loopback, so socat forwards
+# 127.0.0.1:8080 to the service; Keycloak then names that URL as its issuer.
+# Only the three examples are built. One compile job less than the VM allows:
+# Keycloak (heap capped at 512 MB) shares its memory.
+# The image tag is also in tests/idp_e2e/start_keycloak.sh and .github/workflows/ci.yml.
+# ---------------------------------------------------------------------------
+
+e2e:linux:keycloak:
+  extends: .linux-gcc-base
+  stage: build
+  timeout: 90m
+  services:
+    - name: quay.io/keycloak/keycloak:26.8.2
+      alias: keycloak
+      command: ["start-dev", "--features=identity-assertion-jwt"]
+  variables:
+    KC_BOOTSTRAP_ADMIN_USERNAME: admin
+    KC_BOOTSTRAP_ADMIN_PASSWORD: admin
+    JAVA_OPTS_KC_HEAP: "-Xms128m -Xmx512m"
+    HEALTHCHECK_TCP_PORT: "8080"
+  script:
+    - apt-get install -y -qq --no-install-recommends socat openssl
+    - conan profile detect --force
+    - >-
+      conan install . --output-folder=build/dev -o "&:with_tests=True"
+      -s compiler=gcc -s compiler.version=14 -s arch=x86_64 -s build_type=Release
+      --build=missing
+    - >-
+      cmake --fresh -S . -B build/ci
+      -DCMAKE_TOOLCHAIN_FILE=build/dev/conan_generators/conan_toolchain.cmake
+      -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+      -DMCP_SDK_BUILD_EXAMPLES=ON -DMCP_SDK_IDP_E2E_TESTS=ON
+    - >-
+      cmake --build build/ci
+      --parallel "$(( CMAKE_BUILD_PARALLEL_LEVEL > 1 ? CMAKE_BUILD_PARALLEL_LEVEL - 1 : 1 ))"
+      --target mcp_sdk_example_jwt_resource_server mcp_sdk_example_oauth_client_credentials
+      mcp_sdk_example_enterprise_managed_authorization
+    - socat TCP-LISTEN:8080,bind=127.0.0.1,fork,reuseaddr TCP:keycloak:8080 &
+    - python3 tests/idp_e2e/keycloak_e2e.py wait-ready --timeout 300
+    - >-
+      ctest --test-dir build/ci -C Release -L idp_e2e --output-on-failure --no-tests=error
+      --output-junit "$CI_PROJECT_DIR/build/ci/junit-idp-e2e.xml"
+  artifacts:
+    when: always
+    expire_in: 1 week
+    reports:
+      junit: build/ci/junit-idp-e2e.xml
+    paths:
+      - build/ci/junit-idp-e2e.xml
+
+# ---------------------------------------------------------------------------
 # Evidence record assembly and verification (plan section 4).
 # Builds one immutable evidence record per lane via tools/extensions/make_evidence.py
 # and fails if any expected lane is missing, exited non-zero, omitted Catch2 per-case
 # XMLs, or reported any gating scenario in tests/extensions/registry/ as anything
-# other than "pass". The four DEV-2 upstream mcp==2.2.0 gaps (python-sdk#3776, #3800)
+# other than "pass". The four DEV-2 upstream mcp==2.2.0 gaps (python-sdk#3776; two related to #3800)
 # are passed as explicit --known-gap IDs and must still have been executed.
 # ---------------------------------------------------------------------------
 

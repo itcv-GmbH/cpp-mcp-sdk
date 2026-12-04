@@ -110,6 +110,10 @@ protocol revisions and known limits are in [docs/extensions.md](docs/extensions.
   Catch2 JUnit XML files produced by `ctest`, empty by default).
 - Build option `MCP_SDK_SANITIZER` (`address` for AddressSanitizer with UndefinedBehaviorSanitizer, `thread` for
   ThreadSanitizer), off by default.
+- Build option `MCP_SDK_IDP_E2E_TESTS` (off by default) and the `idp_e2e` tests: the `oauth_client_credentials`,
+  `enterprise_managed_authorization` and `jwt_resource_server` examples run end to end against a Keycloak in Docker
+  (`tests/idp_e2e/README.md`). The `consumer_find_package` example is built against the installed SDK and run under
+  `ctest -L examples`.
 - Examples `tasks_extension`, `apps_extension`, `skills_extension`, `server_card`, `oauth_client_credentials`,
   `enterprise_managed_authorization` and `jwt_resource_server` (using separate bounded `boost::asio::thread_pool`
   pools joined on shutdown for JWT verification and JWKS refreshes); documentation in `docs/extensions.md`.

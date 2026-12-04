@@ -631,3 +631,80 @@ jobs:
           path: |
             ${{ env.BUILD_DIR }}/junit-sanitize-${{ matrix.sanitizer }}.xml
           if-no-files-found: warn
+
+  # OAuth examples end to end against a real Keycloak (GitLab job
+  # e2e:linux:keycloak; tests/idp_e2e/README.md). A `services:` entry cannot pass
+  # the `start-dev` command, so the container is started by the helper script.
+  idp-e2e:
+    name: IdP E2E / Keycloak / Linux Release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CONAN_HOME: ${{ github.workspace }}/.conan
+      BUILD_DIR: build/ci-idp-e2e
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Conan
+        run: python3 -m pip install conan==2.31.2
+
+      - name: Restore Conan cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.CONAN_HOME }}
+          key: conan-Linux-idp-e2e-${{ hashFiles('conanfile.py') }}
+          restore-keys: |
+            conan-Linux-idp-e2e-
+            conan-Linux-
+
+      - name: Detect Conan profile
+        run: conan profile detect --force
+
+      - name: Install dependencies (developer graph)
+        run: >-
+          conan install . --output-folder=build/dev -o "&:with_tests=True"
+          -s build_type=Release --build=missing
+
+      - name: Configure
+        run: >-
+          cmake -S . -B "$BUILD_DIR"
+          "-DCMAKE_TOOLCHAIN_FILE=build/dev/conan_generators/conan_toolchain.cmake"
+          -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+          -DMCP_SDK_BUILD_EXAMPLES=ON -DMCP_SDK_IDP_E2E_TESTS=ON
+
+      - name: Build the OAuth examples
+        run: >-
+          cmake --build "$BUILD_DIR" --parallel 4
+          --target mcp_sdk_example_jwt_resource_server mcp_sdk_example_oauth_client_credentials
+          mcp_sdk_example_enterprise_managed_authorization
+
+      - name: Start Keycloak
+        run: tests/idp_e2e/start_keycloak.sh 8080
+
+      - name: Run IdP end-to-end tests
+        run: >-
+          ctest --test-dir "$BUILD_DIR" -C Release -L idp_e2e
+          --output-on-failure --no-tests=error
+          --output-junit "$GITHUB_WORKSPACE/$BUILD_DIR/junit-idp-e2e.xml"
+
+      - name: Keycloak log
+        if: failure()
+        run: docker logs mcp-sdk-idp-e2e-keycloak 2>&1 | tail -200
+
+      - name: Publish IdP end-to-end JUnit results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: idp-e2e-results
+          path: |
+            ${{ env.BUILD_DIR }}/junit-idp-e2e.xml
+          if-no-files-found: warn

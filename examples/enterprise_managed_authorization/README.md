@@ -22,7 +22,7 @@ cmake --build build/ci --target mcp_sdk_example_enterprise_managed_authorization
 
 ## Run
 
-Needs the IdP, the MCP server and its authorization server. Secrets are read from the environment.
+Needs the IdP, the MCP server and its authorization server. Secrets are read from the environment. [`tests/idp_e2e/`](../../tests/idp_e2e/README.md) runs this example with Keycloak as the authorization server and a stand-in IdP, and shows a working setup.
 
 ```bash
 MCP_EXAMPLE_CLIENT_SECRET=<secret at the MCP authorization server> \
