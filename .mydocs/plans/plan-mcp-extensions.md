@@ -668,7 +668,7 @@ Linux GCC 14 sanitizer runs in a local container found three more problems on th
 | REV-1 | Closed by the second review (section 16.4), which re-read the round-4 changes and the router fix `db2dc92` | none |
 | REV-2 | A request sent from an inbound handler on the stdio reader thread does not wait for the era probe (documented in `client.hpp`) | none planned |
 | REV-3 | `Router`'s inbound completion pool is not joined by `Client::stop()`, so an error reporter can still be called after `stop()` returns when an asynchronous request handler throws late; predates the branch | none planned |
-| REV-4 | The Windows branch of the Skills file reader is compiled and its unit tests pass on MSVC, but its link and reparse-point cases have no Windows-specific test | a Windows test with junctions |
+| REV-4 | Closed on 2026-12-05: scenarios SKL-N-820 and SKL-N-821 test the Windows branch of the Skills file reader with junctions and symbolic links, at registration and at read time. Run on a Windows machine with MSVC 19.4x; with the reparse-point checks disabled, three of the registration cases fail. The read-time cases are covered by a second check (final path), so they pass either way | none |
 | REV-5 | Behaviour changes for existing users grew: `CHANGELOG.md`, section Changed | owner reads it before the version decision (DEV-11) |
 
 ### 16.4 Second external review (2026-12-04)

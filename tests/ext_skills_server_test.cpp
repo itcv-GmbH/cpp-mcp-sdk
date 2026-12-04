@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -348,6 +349,67 @@ public:
 private:
   std::thread worker_;
   fs::path fifo_;
+};
+#endif
+
+#if defined(_WIN32)
+/// A junction or symbolic link that is removed again on scope exit (the link, never its target).
+class WindowsLink
+{
+public:
+  /// A directory junction: needs no privilege, unlike a symbolic link.
+  static auto junction(const fs::path &link, const fs::path &target) -> WindowsLink
+  {
+    const std::string command = "mklink /J \"" + link.string() + "\" \"" + target.string() + "\" >nul 2>&1";
+    REQUIRE(std::system(command.c_str()) == 0);  // NOLINT(concurrency-mt-unsafe, cert-env33-c)
+    return WindowsLink(link);
+  }
+
+  static auto directorySymlink(const fs::path &link, const fs::path &target) -> WindowsLink
+  {
+    fs::create_directory_symlink(target, link);
+    return WindowsLink(link);
+  }
+
+  static auto fileSymlink(const fs::path &link, const fs::path &target) -> WindowsLink
+  {
+    fs::create_symlink(target, link);
+    return WindowsLink(link);
+  }
+
+  /// False when this account holds no SeCreateSymbolicLinkPrivilege and Developer Mode is off.
+  static auto symbolicLinksAvailable() -> bool
+  {
+    const TemporaryDirectory scratch;
+    scratch.write("target.txt", "x");
+    std::error_code error;
+    fs::create_symlink(scratch.path() / "target.txt", scratch.path() / "link.txt", error);
+    return !error;
+  }
+
+  ~WindowsLink()
+  {
+    std::error_code error;
+    fs::remove(path_, error);
+  }
+
+  WindowsLink(const WindowsLink &) = delete;
+  auto operator=(const WindowsLink &) -> WindowsLink & = delete;
+  WindowsLink(WindowsLink &&other) noexcept
+    : path_(std::exchange(other.path_, fs::path()))
+  {
+  }
+  auto operator=(WindowsLink &&) -> WindowsLink & = delete;
+
+  [[nodiscard]] auto path() const -> const fs::path & { return path_; }
+
+private:
+  explicit WindowsLink(fs::path path)
+    : path_(std::move(path))
+  {
+  }
+
+  fs::path path_;
 };
 #endif
 
@@ -1762,4 +1824,171 @@ TEST_CASE("SKL-07: disk-backed reads refuse a hidden-directory symlink swap or n
   // Unmodified sibling file still reads cleanly.
   REQUIRE(servedBytes(resultOf(call(*server, modernRequest(4, "resources/read", uriParams("skill://git-workflow/SKILL.md"))))) == kGitSkillMarkdown);
   REQUIRE(warnings->count() == expectedWarnings);
+}
+
+// Windows has two kinds of directory link. A symbolic link needs a privilege (or Developer
+// Mode) to create; a junction does not, so any local user can plant one. Both are reparse
+// points and both must be refused. These cases run on Windows only.
+TEST_CASE("SKL-07: on Windows, registration refuses junctions and symbolic links inside a skill and never walks a junction", "[ext][ext_skills][SKL-N-820]")
+{
+#if defined(_WIN32)
+  const TemporaryDirectory outside;
+  outside.write("secret.md", "secret\n");
+  outside.write("docs/secret.md", "secret\n");
+  outside.write("elsewhere/hidden-skill/SKILL.md", "---\nname: hidden-skill\ndescription: Behind a directory link\n---\n");
+
+  SECTION("a junction inside a skill")
+  {
+    const TemporaryDirectory tree;
+    tree.write("git-workflow/SKILL.md", kGitSkillMarkdown);
+    const WindowsLink link = WindowsLink::junction(tree.path() / "git-workflow" / "references", outside.path() / "docs");
+    skills::SkillCatalog catalog;
+    REQUIRE_THROWS_AS(catalog.addDirectory(tree.path()), std::invalid_argument);
+    REQUIRE(catalog.skills().empty());
+    REQUIRE_FALSE(catalog.readFile("skill://git-workflow/references/secret.md").has_value());
+  }
+
+  SECTION("a junction outside every skill is skipped and the skill behind it is not registered")
+  {
+    const TemporaryDirectory tree;
+    tree.write("git-workflow/SKILL.md", kGitSkillMarkdown);
+    const WindowsLink link = WindowsLink::junction(tree.path() / "elsewhere", outside.path() / "elsewhere");
+    WarningLog log;
+    skills::SkillCatalog catalog(log.options());
+    catalog.addDirectory(tree.path());
+    REQUIRE(catalog.skills().size() == 1);
+    REQUIRE_FALSE(catalog.findSkill("skill://elsewhere/hidden-skill/SKILL.md").has_value());
+    REQUIRE_FALSE(catalog.readFile("skill://elsewhere/hidden-skill/SKILL.md").has_value());
+    REQUIRE(log.paths() == std::set<std::string> {"elsewhere"});
+  }
+
+  SECTION("a skills directory that is itself a junction")
+  {
+    const TemporaryDirectory real;
+    real.write("git-workflow/SKILL.md", kGitSkillMarkdown);
+    const TemporaryDirectory holder;
+    const WindowsLink link = WindowsLink::junction(holder.path() / "skills", real.path());
+    skills::SkillCatalog catalog;
+    REQUIRE_THROWS(catalog.addDirectory(link.path()));
+    REQUIRE(catalog.skills().empty());
+  }
+
+  SECTION("symbolic links inside a skill")
+  {
+    if (!WindowsLink::symbolicLinksAvailable())
+    {
+      WARN("this account may not create symbolic links; the symbolic link cases did not run");
+      return;
+    }
+    const TemporaryDirectory fileTree;
+    fileTree.write("git-workflow/SKILL.md", kGitSkillMarkdown);
+    const WindowsLink fileLink = WindowsLink::fileSymlink(fileTree.path() / "git-workflow" / "link.md", outside.path() / "secret.md");
+    skills::SkillCatalog linkedFile;
+    REQUIRE_THROWS_AS(linkedFile.addDirectory(fileTree.path()), std::invalid_argument);
+    REQUIRE(linkedFile.skills().empty());
+
+    const TemporaryDirectory directoryTree;
+    directoryTree.write("git-workflow/SKILL.md", kGitSkillMarkdown);
+    const WindowsLink directoryLink = WindowsLink::directorySymlink(directoryTree.path() / "git-workflow" / "references", outside.path() / "docs");
+    skills::SkillCatalog linkedDirectory;
+    REQUIRE_THROWS_AS(linkedDirectory.addDirectory(directoryTree.path()), std::invalid_argument);
+    REQUIRE(linkedDirectory.skills().empty());
+    REQUIRE_FALSE(linkedDirectory.readFile("skill://git-workflow/references/secret.md").has_value());
+  }
+
+  // Nothing behind a link was touched.
+  REQUIRE(fs::exists(outside.path() / "docs" / "secret.md"));
+  REQUIRE(fs::exists(outside.path() / "elsewhere" / "hidden-skill" / "SKILL.md"));
+#else
+  SUCCEED("Windows only");
+#endif
+}
+
+TEST_CASE("SKL-07: on Windows, disk-backed reads refuse a directory swapped for a junction or symbolic link and a file swapped for a symbolic link", "[ext][ext_skills][SKL-N-821]")
+{
+#if defined(_WIN32)
+  const TemporaryDirectory outside;
+  const TemporaryDirectory directory;
+
+  const std::string reviewContent = "# Review\n\nTwo approvals.\n";
+  const std::string notesContent = "# Notes\n\nOriginal notes.\n";
+  const std::string guideContent = "# Guide\n\nUse the template.\n";
+
+  directory.write("git-workflow/SKILL.md", kGitSkillMarkdown);
+  directory.write("git-workflow/references/REVIEW.md", reviewContent);
+  directory.write("pdf-processing/SKILL.md", kPdfSkillMarkdown);
+  directory.write("pdf-processing/notes.md", notesContent);
+  directory.write("pdf-processing/docs/guide.md", guideContent);
+  directory.write(".git/REVIEW.md", reviewContent);
+
+  // The same bytes outside the root, so size and digest would still match.
+  outside.write("references/REVIEW.md", reviewContent);
+  outside.write("notes.md", notesContent);
+  outside.write("docs/guide.md", guideContent);
+
+  const auto warnings = std::make_shared<WarningLog>();
+  skills::SkillCatalogOptions options;
+  options.onWarning = [warnings](const skills::SkillWarning &warning) -> void
+  {
+    const std::scoped_lock lock(warnings->mutex);
+    warnings->warnings.push_back(warning);
+  };
+  skills::SkillCatalog catalog(std::move(options));
+  catalog.addDirectory(directory.path());
+  const auto server = makeServer(skills::SkillsServer(std::move(catalog)));
+
+  const auto read = [&server](std::int64_t id, std::string_view uri) -> mcp::jsonrpc::Response { return call(*server, modernRequest(id, "resources/read", uriParams(uri))); };
+
+  // Before any swap the file is served.
+  REQUIRE(servedBytes(resultOf(read(1, "skill://git-workflow/references/REVIEW.md"))) == reviewContent);
+  std::size_t expectedWarnings = 0;
+
+  const fs::path references = directory.path() / "git-workflow" / "references";
+  fs::remove_all(references);
+  {
+    // 1. Intermediate directory swapped for a junction that leaves the root.
+    const WindowsLink link = WindowsLink::junction(references, outside.path() / "references");
+    REQUIRE(errorCodeOf(read(2, "skill://git-workflow/references/REVIEW.md")) == kInternalError);
+    ++expectedWarnings;
+  }
+  {
+    // 2. The same directory swapped for a junction to a hidden directory inside the root.
+    const WindowsLink link = WindowsLink::junction(references, directory.path() / ".git");
+    REQUIRE(errorCodeOf(read(3, "skill://git-workflow/references/REVIEW.md")) == kInternalError);
+    ++expectedWarnings;
+  }
+
+  if (WindowsLink::symbolicLinksAvailable())
+  {
+    // 3. Intermediate directory swapped for a directory symbolic link.
+    const fs::path docs = directory.path() / "pdf-processing" / "docs";
+    fs::remove_all(docs);
+    const WindowsLink directoryLink = WindowsLink::directorySymlink(docs, outside.path() / "docs");
+    REQUIRE(errorCodeOf(read(4, "skill://pdf-processing/docs/guide.md")) == kInternalError);
+    ++expectedWarnings;
+
+    // 4. File swapped for a file symbolic link.
+    const fs::path notes = directory.path() / "pdf-processing" / "notes.md";
+    fs::remove(notes);
+    const WindowsLink fileLink = WindowsLink::fileSymlink(notes, outside.path() / "notes.md");
+    REQUIRE(errorCodeOf(read(5, "skill://pdf-processing/notes.md")) == kInternalError);
+    ++expectedWarnings;
+  }
+  else
+  {
+    WARN("this account may not create symbolic links; the symbolic link cases did not run");
+  }
+
+  // An untouched file is still served, and every refusal was reported once.
+  REQUIRE(servedBytes(resultOf(read(6, "skill://git-workflow/SKILL.md"))) == kGitSkillMarkdown);
+  REQUIRE(warnings->count() == expectedWarnings);
+
+  // Nothing behind a link was touched.
+  REQUIRE(fs::exists(outside.path() / "references" / "REVIEW.md"));
+  REQUIRE(fs::exists(outside.path() / "notes.md"));
+  REQUIRE(fs::exists(outside.path() / "docs" / "guide.md"));
+  REQUIRE(fs::exists(directory.path() / ".git" / "REVIEW.md"));
+#else
+  SUCCEED("Windows only");
+#endif
 }
