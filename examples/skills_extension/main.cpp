@@ -56,8 +56,19 @@ static auto printSkill(const skills::SkillsClient &host, const skills::RemoteSki
   // Reads exactly the file asked for; nothing is prefetched.
   const skills::SkillFileContent markdown = host.readSkillFile(skill);
   std::cout << "[host] read SKILL.md, verified: " << (markdown.verified ? "yes" : "no") << ", body " << markdown.body.value_or("").size() << " bytes\n";
-  const skills::SkillFileContent review = host.readSkillFile(skill, "references/REVIEW.md");
-  std::cout << "[host] read " << review.uri << ", verified: " << (review.verified ? "yes" : "no") << '\n';
+
+  // One supporting file, when the skill lists any. A file the manifest does not
+  // list cannot be read: readSkillFile() refuses it before any request.
+  for (const skills::SkillResource &file : skill.entry.resources)
+  {
+    if (file.uri == skill.entry.uri)
+    {
+      continue;
+    }
+    const skills::SkillFileContent supporting = host.readSkillFile(skill, file.uri);
+    std::cout << "[host] read " << supporting.uri << ", verified: " << (supporting.verified ? "yes" : "no") << '\n';
+    break;
+  }
 
   if (host.directoryRead())
   {
