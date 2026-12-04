@@ -81,15 +81,10 @@ namespace lifecycle
  *
  * State transitions are performed atomically under mutex_. All state queries are atomic.
  *
- * @par Handler Threading Configuration:
- * The SessionOptions::threading field allows configuration of handler threading behavior:
- * - HandlerThreadingPolicy::kIoThread: Handlers are invoked directly on the I/O thread
- * - HandlerThreadingPolicy::kExecutor: Handlers are dispatched to the configured Executor
- *
- * Note: The threading policy is stored in SessionOptions but actual threading behavior
- * is determined by the Router and Client/Server implementations that use the Session.
- * Callbacks may be invoked on I/O threads or internal worker threads depending on
- * the transport and client/server configuration.
+ * @par Handler Threading:
+ * The Session does not run handlers. Where callbacks run is decided by the
+ * Router and the Client or Server that use the Session: on transport I/O
+ * threads or on their internal worker threads, depending on the transport.
  *
  * @section Exceptions
  *

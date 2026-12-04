@@ -3,8 +3,6 @@
 #include <mcp/lifecycle/session/client_capabilities.hpp>
 #include <mcp/lifecycle/session/completions_capability.hpp>
 #include <mcp/lifecycle/session/elicitation_capability.hpp>
-#include <mcp/lifecycle/session/executor.hpp>
-#include <mcp/lifecycle/session/handler_threading_policy.hpp>
 #include <mcp/lifecycle/session/icon.hpp>
 #include <mcp/lifecycle/session/implementation.hpp>
 #include <mcp/lifecycle/session/lifecycle_error.hpp>
@@ -20,6 +18,5 @@
 #include <mcp/lifecycle/session/session_options.hpp>
 #include <mcp/lifecycle/session/session_role.hpp>
 #include <mcp/lifecycle/session/session_state.hpp>
-#include <mcp/lifecycle/session/session_threading.hpp>
 #include <mcp/lifecycle/session/tasks_capability.hpp>
 #include <mcp/lifecycle/session/tools_capability.hpp>

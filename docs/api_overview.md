@@ -118,11 +118,10 @@ The SDK provides runners for different transport types. The following rules defi
 
 ## Threading Model
 
-- `SessionOptions::threading` defines `HandlerThreadingPolicy` (`kIoThread` and `kExecutor`, default `kExecutor`) and `SessionThreading::handlerExecutor`, but these fields are stored on `Session` and not currently utilized by the runtime.
-- Actual client threading behavior:
+- Client threading behavior:
   - Inbound handler callbacks (`RootsProvider`, `SamplingCreateMessageHandler`, `FormElicitationHandler`, `UrlElicitationHandler`, `UrlElicitationCompletionHandler`) run serially on the router/I/O thread.
   - `Client::sendRequestAsync(...)` response callbacks run serially on an internal single-threaded `boost::asio::thread_pool`.
-- Actual HTTP server threading behavior:
+- HTTP server threading behavior:
   - `HttpServerOptions::workerThreadCount` (`0` = `std::thread::hardware_concurrency()`, bounded to `[1, 256]`) sets the Boost.Asio I/O worker pool size.
   - `StreamableHttpServerRunnerOptions::sharedCompletionPool` and `sharedTimeoutPool` let callers inject shared `boost::asio::thread_pool` instances for per-session routers (otherwise the runner creates default shared pools).
 

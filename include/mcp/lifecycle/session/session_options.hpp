@@ -3,7 +3,6 @@
 #include <string>
 #include <vector>
 
-#include <mcp/lifecycle/session/session_threading.hpp>
 #include <mcp/sdk/error_reporter.hpp>
 #include <mcp/sdk/version.hpp>
 
@@ -15,7 +14,6 @@ namespace mcp::lifecycle::session
  */
 struct SessionOptions
 {
-  SessionThreading threading;
   // Legacy handshake path advertises the legacy revisions only; the modern
   // 2026-07-28 revision is negotiated per request once dispatch lands.
   std::vector<std::string> supportedProtocolVersions = {
