@@ -2108,7 +2108,9 @@ TEST_CASE("Subscriptions: cancelSubscription does not call closeRequestStream or
   JsonValue closeResult = JsonValue::object();
   closeResult["resultType"] = std::string(mcp::sdk::kResultTypeComplete);
   REQUIRE(client->handleResponse(mcp::jsonrpc::RequestContext {}, makeSuccess(listenId, std::move(closeResult))));
-  REQUIRE_FALSE(subscription->isActive());
+  // handleResponse() resolves the listen future; the subscription worker
+  // records the end of the stream a moment later.
+  REQUIRE(eventually([&subscription]() -> bool { return !subscription->isActive(); }));
 
   client->cancelSubscription(listenId);
 
