@@ -484,7 +484,9 @@ class Runner:
         proc = subprocess.run([str(part) for part in argv], env=merged_env,
                               cwd=str(cwd or self.repo_root), capture_output=True, text=True)
         if proc.returncode != 0:
-            tail = (proc.stderr or proc.stdout or "").strip()[-2000:]
+            # Both streams: ctest names the failed tests and prints their output
+            # on stdout, and only "Errors while running CTest" on stderr.
+            tail = "\n".join(text.strip()[-6000:] for text in (proc.stdout, proc.stderr) if text and text.strip())
             raise CoverageError("command failed (%d): %s\n%s" % (proc.returncode, label, tail))
         return proc
 
