@@ -1,0 +1,13 @@
+{
+  "package": "JWV",
+  "scenarios": [
+    {
+      "id": "JWV-N-325",
+      "polarity": "negative",
+      "rows": ["JWV-09"],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_jwt_jwks",
+      "case": "JWV blocks DNS rebinding on the built-in JWKS fetcher before connecting"
+    }
+  ]
+}

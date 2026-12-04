@@ -32,6 +32,9 @@ include(cmake/Options.cmake)
 # Code coverage instrumentation (MCP_SDK_COVERAGE, default OFF)
 include(cmake/Coverage.cmake)
 
+# Sanitizer instrumentation (MCP_SDK_SANITIZER, default none)
+include(cmake/Sanitizers.cmake)
+
 # Set default build type if not specified (single-config generators)
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE "Release" CACHE STRING "Build type" FORCE)
@@ -79,8 +82,10 @@ set(MCP_SDK_SOURCES
     src/auth/protected_resource_metadata.cpp
     src/client/client.cpp
     src/detail/inbound_loop.cpp
+    src/ext/extension_registry.cpp
     src/lifecycle/session.cpp
     src/detail/initialize_codec.cpp
+    src/detail/input_request_validation.cpp
     src/mrtr/codec.cpp
     src/mrtr/input_fetcher.cpp
     src/mrtr/round.cpp
@@ -98,16 +103,78 @@ set(MCP_SDK_SOURCES
     src/transport/http/client.cpp
     src/transport/http/runtime.cpp
     src/transport/http/server.cpp
+    src/transport/http/sse_stream_channel.cpp
     src/transport/stdio.cpp
     src/transport/streamable_http_client_transport.cpp
     src/util/tasks.cpp
     src/sdk/version.cpp
+    # TSK tasks extension (plan section 6.3)
+    src/server/tool_task_context.cpp
+    src/client/task_handle.cpp
+    # APP: MCP Apps extension (plan section 6.4).
+    src/ext/apps/apps_client.cpp
+    src/ext/apps/apps_server.cpp
+    src/ext/apps/ui_meta.cpp
+    # CRD Server Cards (plan section 6.10).
+    src/ext/server_card/server_card.cpp
+    src/ext/server_card/server_card_client.cpp
+    src/ext/server_card/server_card_publisher.cpp
+    # OCC client credentials and EMA enterprise-managed authorization providers (plan
+    # sections 6.6 and 6.7). Built in both auth modes: they reach token endpoints only
+    # through the token endpoint client, which throws its "disabled" error when auth is OFF.
+    src/auth/resource_authorization_session.cpp
+    src/auth/oauth_client_credentials_provider.cpp
+    src/auth/enterprise_managed_authorization_provider.cpp
+    src/auth/authorization_extensions.cpp
 )
 
 if(MCP_SDK_ENABLE_AUTH)
-    list(APPEND MCP_SDK_SOURCES src/auth/oauth_client.cpp)
+    list(APPEND MCP_SDK_SOURCES
+        src/auth/oauth_client.cpp
+        src/auth/oauth_token_endpoint.cpp
+        src/auth/jose/jose.cpp
+    )
 else()
-    list(APPEND MCP_SDK_SOURCES src/auth/oauth_client_disabled.cpp)
+    list(APPEND MCP_SDK_SOURCES
+        src/auth/oauth_client_disabled.cpp
+        src/auth/oauth_token_endpoint_disabled.cpp
+        src/auth/jose/jose_disabled.cpp
+    )
+endif()
+
+# SKL: Skills extension (io.modelcontextprotocol/skills, plan section 6.9).
+# Compiled only with MCP_SDK_ENABLE_SKILLS; yaml-cpp is linked PRIVATE.
+set(MCP_SDK_REQUIRES_YAML_CPP OFF)
+if(MCP_SDK_ENABLE_SKILLS)
+    list(APPEND MCP_SDK_SOURCES
+        src/ext/skills/skill.cpp
+        src/ext/skills/skill_catalog.cpp
+        src/ext/skills/skill_markdown.cpp
+        src/ext/skills/skill_uri.cpp
+        src/ext/skills/skills_client.cpp
+        src/ext/skills/skills_server.cpp
+    )
+    target_link_libraries(mcp_sdk PRIVATE yaml-cpp::yaml-cpp)
+    # A static mcp_sdk names its PRIVATE dependencies in its link interface.
+    if(NOT BUILD_SHARED_LIBS)
+        set(MCP_SDK_REQUIRES_YAML_CPP ON)
+    endif()
+endif()
+target_compile_definitions(mcp_sdk PUBLIC MCP_SDK_ENABLE_SKILLS=$<BOOL:${MCP_SDK_ENABLE_SKILLS}>)
+
+# JWV built-in JWT access-token verifier (plan section 6.8). Compiled out with auth, like
+# the OAuth foundation: the stub fails every entry point.
+if(MCP_SDK_ENABLE_AUTH)
+    list(APPEND MCP_SDK_SOURCES
+        src/auth/jwt_access_token_verifier.cpp
+        src/auth/jwt_jwks_cache.cpp
+        src/auth/jwt_key_set.cpp
+        src/auth/jwt_strict_json.cpp
+    )
+else()
+    list(APPEND MCP_SDK_SOURCES
+        src/auth/jwt_disabled.cpp
+    )
 endif()
 
 target_sources(mcp_sdk PRIVATE ${MCP_SDK_SOURCES})
@@ -149,6 +216,12 @@ mcp_embed_pinned_schema("${MCP_SDK_PINNED_MCP_SCHEMA_FILE}" MCP_SDK_PINNED_MCP_S
 
 set(MCP_SDK_PINNED_MODERN_MCP_SCHEMA_FILE "${CMAKE_CURRENT_SOURCE_DIR}/.docs/requirements/mcp-spec-2026-07-28/schema/schema.json")
 mcp_embed_pinned_schema("${MCP_SDK_PINNED_MODERN_MCP_SCHEMA_FILE}" MCP_SDK_PINNED_MODERN_MCP_SCHEMA_JSON_CHUNKS MCP_SDK_PINNED_MODERN_MCP_SCHEMA_FILE)
+
+# Vendored io.modelcontextprotocol/tasks extension schema (ext-tasks v0.2.3,
+# see .docs/requirements/ext-specs/MANIFEST.md): task messages and results are
+# validated against it.
+set(MCP_SDK_PINNED_TASKS_EXTENSION_SCHEMA_FILE "${CMAKE_CURRENT_SOURCE_DIR}/.docs/requirements/ext-specs/ext-tasks/schema/2026-07-28/schema.json")
+mcp_embed_pinned_schema("${MCP_SDK_PINNED_TASKS_EXTENSION_SCHEMA_FILE}" MCP_SDK_PINNED_TASKS_EXTENSION_SCHEMA_JSON_CHUNKS MCP_SDK_PINNED_TASKS_EXTENSION_SCHEMA_FILE)
 
 configure_file(
     "${CMAKE_CURRENT_SOURCE_DIR}/src/schema/pinned_schema_data.cpp.in"
@@ -280,9 +353,14 @@ install(TARGETS mcp_sdk
     PUBLIC_HEADER DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
 )
 
-# Install headers
+# Install headers (a Skills-off build ships no Skills headers: SKL)
+set(MCP_SDK_HEADER_INSTALL_EXCLUDES)
+if(NOT MCP_SDK_ENABLE_SKILLS)
+    set(MCP_SDK_HEADER_INSTALL_EXCLUDES REGEX "/mcp/ext/skills(/|$)" EXCLUDE)
+endif()
 install(DIRECTORY include/
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+    ${MCP_SDK_HEADER_INSTALL_EXCLUDES}
 )
 
 install(FILES

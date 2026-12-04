@@ -41,8 +41,8 @@ public:
   StreamableHttpClientTransport(http::StreamableHttpClientOptions options,
                                 http::StreamableHttpClient::RequestExecutor requestExecutor,
                                 std::function<void(const jsonrpc::Message &)> inboundMessageHandler)
-    : options_(std::move(options))
-    , client_(std::move(options_), std::move(requestExecutor))
+    : options_(withLiveMessageHandler(std::move(options), inboundMessageHandler))
+    , client_(std::move(options_), wrapExecutor(std::move(requestExecutor)))
     , inboundMessageHandler_(std::move(inboundMessageHandler))
     , enableGetListen_(options_.enableGetListen)
   {
@@ -81,15 +81,11 @@ public:
 
   auto stop() noexcept -> void override
   {
+    bool wasRunning = false;
     std::unique_ptr<detail::InboundLoop> inboundLoop;
     {
-      // Idempotent: check if already stopped
       const std::scoped_lock lock(mutex_);
-      if (!running_)
-      {
-        return;
-      }
-
+      wasRunning = running_;
       running_ = false;
 
       // Signal the listen loop to stop and detach the loop instance while protected by mutex.
@@ -100,11 +96,16 @@ public:
       listenLoopStarted_ = false;
     }
 
+    // Unblock any in-flight send()/listen() calls (before or after headers) and
+    // clear remembered early-cancel request ids unconditionally.
+    closeStreams();
+
     if (inboundLoop != nullptr)
     {
       try
       {
         inboundLoop->stop();
+        closeStreams();
         inboundLoop->join();
       }
       catch (...)
@@ -112,6 +113,11 @@ public:
         // Suppress exceptions - stop() is noexcept
         suppressException();
       }
+    }
+
+    if (!wasRunning)
+    {
+      return;
     }
 
     try
@@ -132,6 +138,10 @@ public:
     const std::scoped_lock lock(mutex_);
     return running_;
   }
+
+  auto closeStreams() noexcept -> void override { client_.closeLiveStreams(); }
+
+  auto closeRequestStream(const jsonrpc::RequestId &requestId) noexcept -> bool override { return client_.closeRequestStream(requestId); }
 
   auto send(jsonrpc::Message message) -> void override
   {
@@ -179,6 +189,36 @@ public:
   }
 
 private:
+  auto wrapExecutor(http::StreamableHttpClient::RequestExecutor requestExecutor) -> http::StreamableHttpClient::RequestExecutor
+  {
+    if (!requestExecutor)
+    {
+      return requestExecutor;
+    }
+
+    return [this, executor = std::move(requestExecutor)](const http::ServerRequest &request) -> http::ServerResponse
+    {
+      if (request.method != http::ServerRequestMethod::kDelete)
+      {
+        const std::scoped_lock lock(mutex_);
+        if (!running_)
+        {
+          throw std::runtime_error("HTTP transport stopped before request completed.");
+        }
+      }
+
+      return executor(request);
+    };
+  }
+
+  /// Messages of response streams read live reach the transport's inbound
+  /// handler as they arrive, like every other inbound message.
+  static auto withLiveMessageHandler(http::StreamableHttpClientOptions options, const std::function<void(const jsonrpc::Message &)> &inboundMessageHandler)
+    -> http::StreamableHttpClientOptions
+  {
+    options.liveMessageHandler = inboundMessageHandler;
+    return options;
+  }
   auto startListenLoop() -> void
   {
     const std::scoped_lock lock(mutex_);
@@ -230,10 +270,13 @@ private:
             return;
           }
         }
+        if (!listenLoopRunning_.load())
+        {
+          return;
+        }
 
         // Poll the listen stream for new messages
         const auto pollResult = client_.pollListenStream();
-
         // Handle HTTP 404 - session terminated by server, stop the loop
         if (pollResult.statusCode == http::detail::kHttpStatusNotFound)
         {
@@ -251,6 +294,10 @@ private:
       }
       catch (...)
       {
+        if (!listenLoopRunning_.load())
+        {
+          break;
+        }
         // Error containment: listen loop failures should not crash the process
         // Keep POST send operational even if listen loop fails
         // Report the exception through the error reporter if configured

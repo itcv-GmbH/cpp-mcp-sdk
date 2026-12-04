@@ -1,0 +1,327 @@
+{
+  "package": "APP",
+  "scenarios": [
+    {
+      "id": "APP-N-010",
+      "polarity": "negative",
+      "rows": [
+        "APP-01"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_apps_server",
+      "case": "APP-01: registration rejects a wrong MIME type, a non-ui URI and anything but exactly one of text or blob"
+    },
+    {
+      "id": "APP-N-020",
+      "polarity": "negative",
+      "rows": [
+        "APP-02"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_apps_server",
+      "case": "APP-02: unset fields and unrequested permissions are absent from both placements"
+    },
+    {
+      "id": "APP-N-030",
+      "polarity": "negative",
+      "rows": [
+        "APP-03"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_apps_server",
+      "case": "APP-03: the flat key is off by default and invalid links are refused"
+    },
+    {
+      "id": "APP-N-040",
+      "polarity": "negative",
+      "rows": [
+        "APP-04"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_apps_server",
+      "case": "APP-04: a link no resource serves stops the start and nothing is served"
+    },
+    {
+      "id": "APP-N-041",
+      "polarity": "negative",
+      "rows": [
+        "APP-04"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_apps_server",
+      "case": "APP-04: hand-written links that are not ui:// or unreadable also stop the start"
+    },
+    {
+      "id": "APP-N-042",
+      "polarity": "negative",
+      "rows": [
+        "APP-04"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_apps_server",
+      "case": "APP-04: linkTool with core registerTool stops the start when no resource serves the link"
+    },
+    {
+      "id": "APP-N-043",
+      "polarity": "negative",
+      "rows": [
+        "APP-04"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_apps_server",
+      "case": "APP-04: a flat ui/resourceUri that differs from a readable nested key is checked too"
+    },
+    {
+      "id": "APP-N-050",
+      "polarity": "negative",
+      "rows": [
+        "APP-05"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_apps_server",
+      "case": "APP-05: missing, malformed or inexact mimeTypes, or no declaration, mean no Apps support"
+    },
+    {
+      "id": "APP-N-060",
+      "polarity": "negative",
+      "rows": [
+        "APP-06"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_apps_server",
+      "case": "APP-06: an empty content result never reaches the client and no client loses the linked tool"
+    },
+    {
+      "id": "APP-N-061",
+      "polarity": "negative",
+      "rows": [
+        "APP-06"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_apps_server",
+      "case": "APP-06: runAsTask work that returns no content never delivers empty content, on the task or inline"
+    },
+    {
+      "id": "APP-N-070",
+      "polarity": "negative",
+      "rows": [
+        "APP-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_apps_server",
+      "case": "APP-07: a server that did not enable Apps advertises nothing for it"
+    },
+    {
+      "id": "APP-N-080",
+      "polarity": "negative",
+      "rows": [
+        "APP-08",
+        "APP-05"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_apps_client",
+      "case": "APP-08: an undeclared client sends no Apps declaration and the server sees no Apps support"
+    },
+    {
+      "id": "APP-N-090",
+      "polarity": "negative",
+      "rows": [
+        "APP-09"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_apps_client",
+      "case": "APP-09: the client adds no _meta where the server sent none"
+    },
+    {
+      "id": "APP-N-100",
+      "polarity": "negative",
+      "rows": [
+        "APP-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_apps_client",
+      "case": "APP-10: values that are not ui:// strings resolve to nothing"
+    },
+    {
+      "id": "APP-N-110",
+      "polarity": "negative",
+      "rows": [
+        "APP-11"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_apps_client",
+      "case": "APP-11: malformed _meta.ui fields are dropped and never widen permissions or visibility"
+    },
+    {
+      "id": "APP-P-010",
+      "polarity": "positive",
+      "rows": [
+        "APP-01"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_apps_server",
+      "case": "APP-01: a registered UI resource reads back with the exact MIME type and exactly one of text or blob"
+    },
+    {
+      "id": "APP-P-020",
+      "polarity": "positive",
+      "rows": [
+        "APP-02"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_apps_server",
+      "case": "APP-02: typed _meta.ui is emitted on the content item and on the list entry"
+    },
+    {
+      "id": "APP-P-030",
+      "polarity": "positive",
+      "rows": [
+        "APP-03"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_apps_server",
+      "case": "APP-03: a linked tool lists _meta.ui.resourceUri and visibility, and the opt-in flat key carries the same URI"
+    },
+    {
+      "id": "APP-P-040",
+      "polarity": "positive",
+      "rows": [
+        "APP-04"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_apps_server",
+      "case": "APP-04: links are checked at start, so a tool may be registered before its resource"
+    },
+    {
+      "id": "APP-P-041",
+      "polarity": "positive",
+      "rows": [
+        "APP-04"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_apps_server",
+      "case": "APP-04: an unlisted or template-served UI resource stays readable and satisfies the start check"
+    },
+    {
+      "id": "APP-P-042",
+      "polarity": "positive",
+      "rows": [
+        "APP-04"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_apps_server",
+      "case": "APP-04: linkTool with core registerTool passes the start check when a core resource serves the link"
+    },
+    {
+      "id": "APP-P-043",
+      "polarity": "positive",
+      "rows": [
+        "APP-04"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_apps_server",
+      "case": "APP-04: a flat key that differs from the nested key passes the start check when both are readable"
+    },
+    {
+      "id": "APP-P-050",
+      "polarity": "positive",
+      "rows": [
+        "APP-05"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_apps_server",
+      "case": "APP-05: clientSupportsApps is true for the exact MIME type in modern requests and legacy sessions"
+    },
+    {
+      "id": "APP-P-060",
+      "polarity": "positive",
+      "rows": [
+        "APP-06"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_apps_server",
+      "case": "APP-06: a linked tool answers identical fallback content with and without Apps support"
+    },
+    {
+      "id": "APP-P-061",
+      "polarity": "positive",
+      "rows": [
+        "APP-06"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_apps_server",
+      "case": "APP-06: an Apps tool that answers with runAsTask returns the work's content as a task result and inline"
+    },
+    {
+      "id": "APP-P-070",
+      "polarity": "positive",
+      "rows": [
+        "APP-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_apps_server",
+      "case": "APP-07: an Apps server advertises the extension with empty settings in discover and initialize"
+    },
+    {
+      "id": "APP-P-080",
+      "polarity": "positive",
+      "rows": [
+        "APP-08",
+        "APP-05"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_apps_client",
+      "case": "APP-08: a declared client sends mimeTypes in every stateless request and in legacy initialize"
+    },
+    {
+      "id": "APP-P-090",
+      "polarity": "positive",
+      "rows": [
+        "APP-09"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_apps_client",
+      "case": "APP-09: tool, resource and content _meta survive a round trip through the SDK client and server unchanged"
+    },
+    {
+      "id": "APP-P-100",
+      "polarity": "positive",
+      "rows": [
+        "APP-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_apps_client",
+      "case": "APP-10: the nested resourceUri wins over a conflicting flat key, and the flat key is the fallback"
+    },
+    {
+      "id": "APP-P-110",
+      "polarity": "positive",
+      "rows": [
+        "APP-11"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_apps_client",
+      "case": "APP-11: the typed _meta.ui parse reads known fields and ignores unknown keys"
+    },
+    {
+      "id": "APP-N-044",
+      "polarity": "negative",
+      "rows": [
+        "APP-04"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_apps_server",
+      "case": "APP-04: a server that advertises Apps and writes _meta.ui by hand with core registerTool only does not start with a dangling link"
+    },
+    {
+      "id": "APP-P-044",
+      "polarity": "positive",
+      "rows": [
+        "APP-04"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_apps_server",
+      "case": "APP-04: a hand-written readable link with core registerTool only starts, and a server without Apps keeps core behaviour"
+    }
+  ]
+}

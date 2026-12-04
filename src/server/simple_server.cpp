@@ -1,7 +1,9 @@
 #include <algorithm>
 #include <exception>
+#include <functional>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -52,6 +54,18 @@ static auto applyTaskSupport(ToolDefinition &definition, ToolTaskSupport taskSup
   (*definition.execution)["taskSupport"] = taskSupportToString(taskSupport);
 }
 
+static auto definitionSupportsTasks(const ToolDefinition &definition) -> bool
+{
+  if (!definition.execution.has_value() || !definition.execution->is_object() || !definition.execution->contains("taskSupport")
+      || !(*definition.execution)["taskSupport"].is_string())
+  {
+    return false;
+  }
+
+  const std::string support = (*definition.execution)["taskSupport"].as<std::string>();
+  return support == "optional" || support == "required";
+}
+
 struct SimpleServer::Impl
 {
   struct ToolRegistration
@@ -97,6 +111,8 @@ struct SimpleServer::Impl
   std::vector<ResourceTemplateRegistration> resourceTemplateRegistrations;
   std::vector<PromptRegistration> promptRegistrations;
   std::optional<lifecycle::session::TasksCapability> tasksCapability;
+  lifecycle::session::ServerCapabilities extensionCapabilities;
+  std::vector<std::function<void(Server &)>> configurers;
   bool registrationsSealed = false;
 };
 
@@ -198,6 +214,25 @@ auto SimpleServer::enableTasks(lifecycle::session::TasksCapability capability) -
   return *this;
 }
 
+auto SimpleServer::extension(std::string identifier, jsoncons::json settings) -> SimpleServer &
+{
+  impl_->ensureMutable();
+  impl_->extensionCapabilities.setExtension(std::move(identifier), std::move(settings));
+  return *this;
+}
+
+auto SimpleServer::configure(std::function<void(Server &)> configurer) -> SimpleServer &
+{
+  impl_->ensureMutable();
+  if (!configurer)
+  {
+    throw std::invalid_argument("SimpleServer configure hook must not be null");
+  }
+
+  impl_->configurers.push_back(std::move(configurer));
+  return *this;
+}
+
 auto SimpleServer::build() -> std::shared_ptr<Server>
 {
   // Static registrations: do not advertise list-changed notifications.
@@ -222,20 +257,9 @@ auto SimpleServer::build() -> std::shared_ptr<Server>
   std::optional<lifecycle::session::TasksCapability> tasksCapability = impl_->tasksCapability;
   if (!tasksCapability.has_value())
   {
-    const bool hasTaskSupportingTool =
-      std::any_of(impl_->toolRegistrations.begin(),
-                  impl_->toolRegistrations.end(),
-                  [](const Impl::ToolRegistration &registration) -> bool
-                  {
-                    if (!registration.definition.execution.has_value() || !registration.definition.execution->is_object()
-                        || !registration.definition.execution->contains("taskSupport") || !(*registration.definition.execution)["taskSupport"].is_string())
-                    {
-                      return false;
-                    }
-
-                    const std::string support = (*registration.definition.execution)["taskSupport"].as<std::string>();
-                    return support == "optional" || support == "required";
-                  });
+    const bool hasTaskSupportingTool = std::any_of(impl_->toolRegistrations.begin(),
+                                                   impl_->toolRegistrations.end(),
+                                                   [](const Impl::ToolRegistration &registration) -> bool { return definitionSupportsTasks(registration.definition); });
     if (hasTaskSupportingTool)
     {
       lifecycle::session::TasksCapability inferred;
@@ -247,8 +271,8 @@ auto SimpleServer::build() -> std::shared_ptr<Server>
   }
 
   ServerConfiguration configuration = impl_->configuration;
-  configuration.capabilities =
-    lifecycle::session::ServerCapabilities(std::nullopt, std::nullopt, promptsCapability, resourcesCapability, toolsCapability, tasksCapability, std::nullopt);
+  configuration.capabilities = lifecycle::session::ServerCapabilities(
+    std::nullopt, std::nullopt, promptsCapability, resourcesCapability, toolsCapability, tasksCapability, std::nullopt, impl_->extensionCapabilities.extensions());
 
   const std::shared_ptr<Server> server = Server::create(std::move(configuration));
   for (const Impl::ToolRegistration &toolRegistration : impl_->toolRegistrations)
@@ -269,6 +293,66 @@ auto SimpleServer::build() -> std::shared_ptr<Server>
   for (const Impl::PromptRegistration &promptRegistration : impl_->promptRegistrations)
   {
     server->registerPrompt(promptRegistration.definition, promptRegistration.handler);
+  }
+
+  for (const std::function<void(Server &)> &configurer : impl_->configurers)
+  {
+    configurer(*server);
+  }
+
+  bool hasConfiguredTools = false;
+  bool hasConfiguredTaskTool = false;
+  {
+    const std::scoped_lock lock(server->toolsMutex_);
+    hasConfiguredTools = !server->tools_.empty();
+    hasConfiguredTaskTool =
+      std::any_of(server->tools_.begin(), server->tools_.end(), [](const RegisteredTool &registered) -> bool { return definitionSupportsTasks(registered.definition); });
+  }
+
+  bool hasConfiguredResources = false;
+  {
+    const std::scoped_lock lock(server->resourcesMutex_);
+    hasConfiguredResources = !server->resources_.empty() || !server->resourceTemplates_.empty();
+  }
+
+  bool hasConfiguredPrompts = false;
+  {
+    const std::scoped_lock lock(server->promptsMutex_);
+    hasConfiguredPrompts = !server->prompts_.empty();
+  }
+
+  bool capabilitiesUpdated = false;
+  if (hasConfiguredPrompts && !promptsCapability.has_value())
+  {
+    promptsCapability = lifecycle::session::PromptsCapability {};
+    capabilitiesUpdated = true;
+  }
+  if (hasConfiguredResources && !resourcesCapability.has_value())
+  {
+    resourcesCapability = lifecycle::session::ResourcesCapability {};
+    capabilitiesUpdated = true;
+  }
+  if (hasConfiguredTools && !toolsCapability.has_value())
+  {
+    toolsCapability = lifecycle::session::ToolsCapability {};
+    capabilitiesUpdated = true;
+  }
+  if (hasConfiguredTaskTool && !tasksCapability.has_value())
+  {
+    lifecycle::session::TasksCapability inferred;
+    inferred.toolsCall = true;
+    inferred.list = true;
+    inferred.cancel = true;
+    tasksCapability = inferred;
+    capabilitiesUpdated = true;
+  }
+
+  if (capabilitiesUpdated)
+  {
+    const lifecycle::session::ServerCapabilities &current = server->configuration_.capabilities;
+    server->configuration_.capabilities = lifecycle::session::ServerCapabilities(
+      current.logging(), current.completions(), promptsCapability, resourcesCapability, toolsCapability, tasksCapability, current.experimental(), current.extensions());
+    server->configureSessionInitialization();
   }
 
   impl_->registrationsSealed = true;

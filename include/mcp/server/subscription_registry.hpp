@@ -1,19 +1,25 @@
 #pragma once
 
+#include <condition_variable>
 #include <cstddef>
-#include <functional>
+#include <cstdint>
+#include <deque>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <string>
 #include <string_view>
-#include <unordered_map>
+#include <thread>
+#include <utility>
 #include <vector>
 
 #include <mcp/export.hpp>
 #include <mcp/jsonrpc/message.hpp>
 #include <mcp/jsonrpc/response.hpp>
 #include <mcp/jsonrpc/types.hpp>
-#include <mcp/server/request_id_hash.hpp>
 #include <mcp/server/subscription.hpp>
+#include <mcp/server/subscription_scope.hpp>
 #include <mcp/server/subscription_sink.hpp>
 
 namespace mcp::server
@@ -22,24 +28,28 @@ namespace mcp::server
 /**
  * @brief Active `subscriptions/listen` bookkeeping and per-type fan-out.
  *
- * Tracks the set of open subscriptions keyed by their JSON-RPC request ID.
+ * Tracks the set of open subscriptions keyed by their stream and JSON-RPC
+ * request ID (SubscriptionScope::stream): on a shared stateless server two
+ * callers may hold subscriptions with the same request ID at once.
  * A subscription is opened in two phases so transport-facing callers can
  * order the acknowledgment ahead of any notification:
  *
  *   1. `open` validates the filter against the server's supported set,
  *      stores the entry (pending), and returns the acknowledgment message
- *      that must be delivered first.
- *   2. `activate` marks the entry deliverable; until then fan-out skips it.
- *
- * Fan-out (`notify*`) delivers only the notification types each subscription
+ *      that must be delivered first. Notifications emitted before `activate`
+ *      are buffered in FIFO order without touching the sink.
+ *   2. `activate` drains buffered notifications in order (without overtaking
+ *      by concurrent notifications) and marks the entry deliverable.
  * explicitly opted in to, always carrying
  * `io.modelcontextprotocol/subscriptionId` in `params._meta`.
  *
  * Closing a subscription gracefully (`close`, `closeAll`) delivers
  * `notifications/cancelled` referencing the listen request ID followed by
  * the final empty result, then invokes the completion callback with that
- * response. Cancelling (`cancel`) removes the entry without any
- * server-to-client message and invokes completion with std::nullopt.
+ * response; if the subscription overflowed its pending buffer, it ends with
+ * the overflow error response instead. Cancelling (`cancel`) removes the
+ * entry without any server-to-client message and invokes completion with
+ * std::nullopt.
  */
 class MCP_SDK_EXPORT SubscriptionRegistry
 {
@@ -66,32 +76,67 @@ public:
    * @param completion Invoked exactly once when the subscription closes:
    *        with the final empty result for graceful (server-initiated)
    *        teardown, or std::nullopt for client cancellation/abort.
+   * @param agreedTaskIds When set, the task ids the subscription honors and
+   *        acknowledges instead of the requested ones (the server keeps only
+   *        tasks the caller may access); the requested filter still decides
+   *        whether the request opted in to anything.
+   * @param scope The stream carrying the subscription and its owner.
    * @return Error response when the request is invalid (bad id type, missing
-   *         sink, duplicate subscription); std::nullopt on success.
+   *         sink, duplicate request id on the same stream); std::nullopt on
+   *         success.
    */
   auto open(const jsonrpc::RequestId &requestId,
             const SubscriptionFilter &requested,
             const SubscriptionFilter &supported,
             std::shared_ptr<SubscriptionSink> sink,
             std::vector<jsonrpc::Message> &ackOut,
-            Completion completion) -> std::optional<jsonrpc::Response>;
+            Completion completion,
+            std::optional<std::vector<std::string>> agreedTaskIds = std::nullopt,
+            SubscriptionScope scope = {}) -> std::optional<jsonrpc::Response>;
 
-  /// Make a pending subscription deliverable. Idempotent.
-  auto activate(const jsonrpc::RequestId &requestId) -> bool;
+  // The calls below select subscriptions by request id and, when @p stream
+  // is given, by the stream they were opened on (SubscriptionScope::stream).
+  // Without @p stream every subscription with that request id matches, which
+  // is exact only where one peer owns the registry (stdio, in-process).
 
-  /// True when the subscription is registered and activated.
-  auto isActive(const jsonrpc::RequestId &requestId) const -> bool;
+  /// Make a pending subscription deliverable, draining any buffered
+  /// notifications in FIFO order before enabling direct delivery. Idempotent.
+  auto activate(const jsonrpc::RequestId &requestId, std::optional<std::string_view> stream = std::nullopt) -> bool;
 
+  /// Transitions matching pending subscriptions to active without performing
+  /// sink I/O (safe to call under a transport lock) when no notifications are
+  /// buffered. Returns true when at least one matching subscription exists and
+  /// every matching subscription is immediately active; returns false when no
+  /// matching subscription exists or when at least one matching subscription
+  /// has buffered notifications or overflowed and must be handled via
+  /// `activate(...)` outside the transport lock.
+  auto activateIfIdle(const jsonrpc::RequestId &requestId, std::optional<std::string_view> stream = std::nullopt) -> bool;
+  /// True when a matching subscription is registered and activated (or draining).
+  auto isActive(const jsonrpc::RequestId &requestId, std::optional<std::string_view> stream = std::nullopt) const -> bool;
   /// Number of registered (pending + activated) subscriptions.
   auto activeCount() const -> std::size_t;
 
   /// Client-initiated cancellation or transport abort: no messages are sent.
   /// Unknown ids are ignored (returns false).
-  auto cancel(const jsonrpc::RequestId &requestId) -> bool;
+  auto cancel(const jsonrpc::RequestId &requestId, std::optional<std::string_view> stream = std::nullopt) -> bool;
+
+  /// Cancellation requested by a caller (`notifications/cancelled`): cancels
+  /// the subscriptions with @p requestId that @p owner opened. A subscription
+  /// on a per-request stream (non-empty SubscriptionScope::stream) is only
+  /// cancelled for an authenticated owner: anonymous callers of a shared
+  /// server cannot be told apart, and on Streamable HTTP closing the stream
+  /// is the cancellation. Returns the number cancelled.
+  auto cancelOwned(const jsonrpc::RequestId &requestId, const std::optional<std::string> &owner) -> std::size_t;
+
+  /// Transport abort of one per-request stream (Streamable HTTP: its reader
+  /// went away, which is the cancellation): cancels every subscription
+  /// opened on @p stream (SubscriptionScope::stream) without any message.
+  /// Returns whether one was registered.
+  auto cancelStream(std::string_view stream) -> bool;
 
   /// Server-initiated graceful teardown of one subscription. Unknown ids are
   /// ignored (returns false).
-  auto close(const jsonrpc::RequestId &requestId) -> bool;
+  auto close(const jsonrpc::RequestId &requestId, std::optional<std::string_view> stream = std::nullopt) -> bool;
 
   /// Server-initiated graceful teardown of every subscription (shutdown).
   /// Returns the number of subscriptions closed.
@@ -110,31 +155,50 @@ public:
   auto notifyTaskUpdated(std::string_view taskId, const jsonrpc::JsonValue &taskState) -> std::size_t;
 
 private:
+  using Key = std::pair<std::string, jsonrpc::RequestId>;
+
+  enum class EntryState : std::uint8_t
+  {
+    kPending,
+    kActivating,
+    kActive,
+    kOverflowed,
+  };
+
   struct Entry
   {
     SubscriptionFilter honored;
     std::shared_ptr<SubscriptionSink> sink;
     Completion completion;
-    jsonrpc::RequestId requestId;
-    bool active = false;
+    SubscriptionScope scope;
+    EntryState state = EntryState::kPending;
+    bool draining = false;
+    std::thread::id drainThreadId {};
     bool closed = false;
+    std::deque<jsonrpc::Message> pendingMessages;
   };
-
-  /// Snapshot of one subscription for delivery outside the registry lock.
-  struct DeliveryJob
+  /// Snapshot of one subscription notification for delivery outside the lock.
+  struct DirectDelivery
   {
-    jsonrpc::RequestId requestId;
-    SubscriptionFilter honored;
+    Key key;
     std::shared_ptr<SubscriptionSink> sink;
+    jsonrpc::Message message;
   };
 
   static auto requestIdToJson(const jsonrpc::RequestId &requestId) -> jsonrpc::JsonValue;
-  auto collectDeliveries(const std::function<bool(const Entry &)> &predicate) -> std::vector<DeliveryJob>;
-  auto writeNotification(const DeliveryJob &job, std::string_view method, const jsonrpc::JsonValue &params) -> void;
-  auto writeListChangedNotification(const DeliveryJob &job, std::string_view method) -> void;
-
+  static auto matches(const Key &key, const jsonrpc::RequestId &requestId, std::optional<std::string_view> stream) -> bool;
+  static auto buildNotificationMessage(const jsonrpc::RequestId &requestId, std::string_view method, const jsonrpc::JsonValue &params) -> jsonrpc::Message;
+  static auto failOverflowedSubscription(const jsonrpc::RequestId &requestId, const std::shared_ptr<SubscriptionSink> &sink, const Completion &completion) -> void;
+  auto clearDrainingKeys(const std::vector<Key> &keys, std::size_t startIndex) noexcept -> void;
+  auto cancelOnDrainWriteFailure(const Key &key) -> void;
+  auto waitForDrains(const std::vector<Key> &keysToWait) -> bool;
+  auto drainPendingKey(const Key &key) -> bool;
+  auto dispatchNotification(const std::function<bool(const Entry &)> &predicate, std::string_view method, const jsonrpc::JsonValue &params) -> std::size_t;
+  /// Removes and completes the entries selected under the lock (no messages).
+  auto cancelMatching(const std::function<bool(const Key &, const Entry &)> &predicate) -> std::size_t;
   mutable std::mutex mutex_;
-  std::unordered_map<jsonrpc::RequestId, Entry, RequestIdHash> subscriptions_;
+  std::condition_variable drainCv_;
+  std::map<Key, Entry> subscriptions_;
 };
 
 }  // namespace mcp::server

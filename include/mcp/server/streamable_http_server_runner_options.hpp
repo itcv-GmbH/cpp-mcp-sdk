@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <memory>
 #include <optional>
+#include <vector>
 
 #include <boost/asio/thread_pool.hpp>
 #include <mcp/transport/all.hpp>
@@ -32,6 +33,15 @@ struct StreamableHttpServerRunnerOptions
   /// Optional shared timeout pool used by all per-session Routers.
   /// When not set, the runner creates a default single-thread pool.
   std::shared_ptr<boost::asio::thread_pool> sharedTimeoutPool;
+
+  /// Extra `GET` routes served next to the MCP endpoint (for example an
+  /// extension's discovery document). Paths match with the query string
+  /// ignored; `HttpRoute::servedBeforeAuthorization` selects whether a
+  /// route bypasses origin and bearer-token checks. `OPTIONS` on a route is
+  /// answered automatically; unregistered paths keep answering 404. Invalid
+  /// or colliding routes make the runner constructor throw
+  /// std::invalid_argument.
+  std::vector<transport::http::HttpRoute> routes;
 };
 
 }  // namespace mcp::server

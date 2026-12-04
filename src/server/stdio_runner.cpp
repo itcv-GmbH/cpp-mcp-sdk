@@ -43,31 +43,62 @@ constexpr std::string_view kName = "StdioServerRunner";  // NOLINT(llvm-prefer-s
 namespace mcp::server
 {
 
-/// Writes subscription-stream messages to the stdio output channel.
-/// All writers (the input loop and fan-out threads) serialize on the shared
-/// output mutex so stream messages never interleave with request responses.
-class StdioSubscriptionSink final : public SubscriptionSink
+/// Shared synchronized channel wrapping the stdio output stream.
+/// Every writer (the input loop, outbound message sender, catch-all error
+/// responses, and subscription fan-out threads) writes through this single
+/// mutex. Closing the channel on exit from `run()` waits for any in-flight
+/// write and prevents callbacks retained past `run()` from touching a
+/// destroyed stream.
+class StdioOutputChannel final
 {
 public:
-  StdioSubscriptionSink(std::ostream &output, std::mutex &outputMutex)
+  explicit StdioOutputChannel(std::ostream &output)
     : output_(&output)
-    , outputMutex_(&outputMutex)
   {
   }
 
-  auto write(const jsonrpc::Message &message) -> bool override
+  auto write(const jsonrpc::Message &message) -> bool
   {
-    const std::scoped_lock lock(*outputMutex_);
     jsonrpc::EncodeOptions options;
     options.disallowEmbeddedNewlines = true;
-    *output_ << jsonrpc::serializeMessage(message, options) << '\n';
+    const std::string serialized = jsonrpc::serializeMessage(message, options);
+
+    const std::scoped_lock lock(mutex_);
+    if (output_ == nullptr)
+    {
+      return false;
+    }
+    *output_ << serialized << '\n';
     output_->flush();
     return true;
   }
 
+  auto close() noexcept -> void
+  {
+    const std::scoped_lock lock(mutex_);
+    output_ = nullptr;
+  }
+
 private:
+  std::mutex mutex_;
   std::ostream *output_;
-  std::mutex *outputMutex_;
+};
+
+/// Writes subscription-stream messages to the stdio output channel.
+/// All writers (the input loop, outbound sender, and fan-out threads) serialize
+/// on the shared output channel so stream messages never interleave.
+class StdioSubscriptionSink final : public SubscriptionSink
+{
+public:
+  explicit StdioSubscriptionSink(std::shared_ptr<StdioOutputChannel> outputChannel)
+    : outputChannel_(std::move(outputChannel))
+  {
+  }
+
+  auto write(const jsonrpc::Message &message) -> bool override { return outputChannel_ && outputChannel_->write(message); }
+
+private:
+  std::shared_ptr<StdioOutputChannel> outputChannel_;
 };
 
 struct StdioServerRunner::Impl
@@ -83,32 +114,11 @@ struct StdioServerRunner::Impl
   std::shared_ptr<Server> server;
   std::atomic<bool> stopRequested {false};
 
-  /// Serializes writes to the output channel. The input loop writes request
-  /// responses; subscription fan-out and graceful-close completions may write
-  /// from other threads, so every write takes this lock.
-  mutable std::mutex outputMutex;
-
-  static auto writeMessage(const jsonrpc::Message &message, std::ostream &output) -> void
-  {
-    jsonrpc::EncodeOptions options;
-    options.disallowEmbeddedNewlines = true;
-    const auto serialized = jsonrpc::serializeMessage(message, options);
-    output << serialized << '\n';
-    output.flush();
-  }
-
-  /// Serialized write: locks outputMutex then writes one message.
-  auto writeOutput(const jsonrpc::Message &message, std::ostream &output) const -> void
-  {
-    const std::scoped_lock lock(outputMutex);
-    writeMessage(message, output);
-  }
-
   /// Subscriptions: long-lived `subscriptions/listen` handling that never
   /// blocks the input loop (the listen request stays open until cancelled or
   /// closed by the server; the ack is written synchronously and fan-out
   /// deliveries flow through the subscription sink).
-  auto handleListenRequest(const jsonrpc::Request &request, const jsonrpc::RequestContext &context, std::ostream &output) const -> void
+  auto handleListenRequest(const jsonrpc::Request &request, const jsonrpc::RequestContext &context, const std::shared_ptr<StdioOutputChannel> &outputChannel) const -> void
   {
     if (!server)
     {
@@ -116,7 +126,7 @@ struct StdioServerRunner::Impl
     }
 
     std::vector<jsonrpc::Message> ackOut;
-    auto sink = std::make_shared<StdioSubscriptionSink>(output, outputMutex);
+    auto sink = std::make_shared<StdioSubscriptionSink>(outputChannel);
 
     // Completion: invoked exactly once when the subscription ends. Graceful
     // server teardown already wrote the final response via the sink (see
@@ -127,7 +137,7 @@ struct StdioServerRunner::Impl
     if (error.has_value())
     {
       const jsonrpc::Message errorMessage = std::visit([](const auto &typedResponse) -> jsonrpc::Message { return jsonrpc::Message {typedResponse}; }, *error);
-      writeOutput(errorMessage, output);
+      static_cast<void>(outputChannel->write(errorMessage));
       return;
     }
 
@@ -135,7 +145,7 @@ struct StdioServerRunner::Impl
     // deliverable so no notification can precede it on the channel.
     for (const jsonrpc::Message &ack : ackOut)
     {
-      writeOutput(ack, output);
+      static_cast<void>(outputChannel->write(ack));
     }
     static_cast<void>(server->subscriptionRegistry()->activate(request.id));
   }
@@ -158,7 +168,10 @@ struct StdioServerRunner::Impl
     }
   }
 
-  auto processMessage(const jsonrpc::Message &message, const jsonrpc::RequestContext &context, std::ostream &output, std::ostream &errorStream) const -> void;
+  auto processMessage(const jsonrpc::Message &message,
+                      const jsonrpc::RequestContext &context,
+                      const std::shared_ptr<StdioOutputChannel> &outputChannel,
+                      std::ostream &errorStream) const -> void;
 };
 
 StdioServerRunner::StdioServerRunner(ServerFactory serverFactory)
@@ -228,22 +241,54 @@ private:
   std::shared_ptr<Server> server_;
 };
 
+/// RAII guard to close the shared stdio output channel after Server::stop()
+/// finishes so retained callbacks cannot touch a destroyed ostream.
+class OutputChannelGuard final
+{
+public:
+  explicit OutputChannelGuard(std::shared_ptr<StdioOutputChannel> channelIn)
+    : channel_(std::move(channelIn))
+  {
+  }
+
+  ~OutputChannelGuard() noexcept
+  {
+    if (channel_ != nullptr)
+    {
+      channel_->close();
+    }
+  }
+
+  OutputChannelGuard(const OutputChannelGuard &) = delete;
+  auto operator=(const OutputChannelGuard &) -> OutputChannelGuard & = delete;
+  OutputChannelGuard(OutputChannelGuard &&) = delete;
+  auto operator=(OutputChannelGuard &&) -> OutputChannelGuard & = delete;
+
+private:
+  std::shared_ptr<StdioOutputChannel> channel_;
+};
+
 }  // namespace
 
 auto StdioServerRunner::run(std::istream &input, std::ostream &output, std::ostream &errorStream) -> void
 {
+  // Shared synchronized output channel: closed last (after ServerStopGuard
+  // stops the server and gracefully closes open subscriptions).
+  const auto outputChannel = std::make_shared<StdioOutputChannel>(output);
+  const OutputChannelGuard channelGuard(outputChannel);
   // Create exactly one Server instance via the factory
   impl_->server = impl_->serverFactory();
 
-  // Set up the outbound message sender to write serialized JSON-RPC to output
-  impl_->server->setOutboundMessageSender([&output](const jsonrpc::RequestContext &, const jsonrpc::Message &message) -> void { Impl::writeMessage(message, output); });
+  // Set up the outbound message sender to write serialized JSON-RPC through
+  // the same synchronized output channel as responses and subscriptions.
+  impl_->server->setOutboundMessageSender([outputChannel](const jsonrpc::RequestContext &, const jsonrpc::Message &message) -> void
+                                          { static_cast<void>(outputChannel->write(message)); });
 
   // Call server->start() before processing messages
   impl_->server->start();
 
   // RAII guard ensures server->stop() is called on all exit paths (including exceptions)
   const ServerStopGuard stopGuard(impl_->server);
-
   const auto &limits = impl_->options.transportOptions.limits;
   const auto maxMessageSize = limits.maxMessageSizeBytes;
 
@@ -264,17 +309,16 @@ auto StdioServerRunner::run(std::istream &input, std::ostream &output, std::ostr
     if (input.eof() && !line.empty())
     {
       // Reject unterminated EOF frame - write parse error to output
-      impl_->writeOutput(jsonrpc::Message {jsonrpc::makeUnknownIdErrorResponse(jsonrpc::makeParseError(std::nullopt, "Unterminated EOF frame: message not followed by newline"))},
-                         output);
+      static_cast<void>(outputChannel->write(
+        jsonrpc::Message {jsonrpc::makeUnknownIdErrorResponse(jsonrpc::makeParseError(std::nullopt, "Unterminated EOF frame: message not followed by newline"))}));
       break;
     }
 
     // Reject lines that exceed maxMessageSizeBytes before parsing (unconditionally enforced)
     if (line.size() > static_cast<std::size_t>(maxMessageSize))
     {
-      impl_->writeOutput(jsonrpc::Message {jsonrpc::makeUnknownIdErrorResponse(
-                           jsonrpc::makeParseError(std::nullopt, "Message exceeds maximum size limit of " + std::to_string(maxMessageSize) + " bytes"))},
-                         output);
+      static_cast<void>(outputChannel->write(jsonrpc::Message {
+        jsonrpc::makeUnknownIdErrorResponse(jsonrpc::makeParseError(std::nullopt, "Message exceeds maximum size limit of " + std::to_string(maxMessageSize) + " bytes"))}));
       continue;
     }
 
@@ -282,7 +326,7 @@ auto StdioServerRunner::run(std::istream &input, std::ostream &output, std::ostr
     {
       const jsonrpc::Message message = jsonrpc::parseMessage(line);
 
-      impl_->processMessage(message, context, output, errorStream);
+      impl_->processMessage(message, context, outputChannel, errorStream);
     }
     catch (const std::exception &error)
     {
@@ -290,7 +334,7 @@ auto StdioServerRunner::run(std::istream &input, std::ostream &output, std::ostr
       // Report error through error reporter if configured
       reportError(impl_->options.errorReporter, "StdioServerRunner", error.what());
       // Emit parse error response with fixed non-sensitive message
-      impl_->writeOutput(jsonrpc::Message {jsonrpc::makeUnknownIdErrorResponse(jsonrpc::makeParseError(std::nullopt, "Parse error"))}, output);
+      static_cast<void>(outputChannel->write(jsonrpc::Message {jsonrpc::makeUnknownIdErrorResponse(jsonrpc::makeParseError(std::nullopt, "Parse error"))}));
     }
     catch (...)
     {
@@ -298,14 +342,17 @@ auto StdioServerRunner::run(std::istream &input, std::ostream &output, std::ostr
       // Report unknown exception through error reporter if configured
       reportError(impl_->options.errorReporter, "StdioServerRunner", "Unknown exception");
       // Emit parse error response with fixed non-sensitive message
-      impl_->writeOutput(jsonrpc::Message {jsonrpc::makeUnknownIdErrorResponse(jsonrpc::makeParseError(std::nullopt, "Parse error"))}, output);
+      static_cast<void>(outputChannel->write(jsonrpc::Message {jsonrpc::makeUnknownIdErrorResponse(jsonrpc::makeParseError(std::nullopt, "Parse error"))}));
     }
   }
 
-  // Guard destructor will call server->stop() on exit
+  // Guard destructors stop the server first, then close the output channel.
 }
 
-auto StdioServerRunner::Impl::processMessage(const jsonrpc::Message &message, const jsonrpc::RequestContext &context, std::ostream &output, std::ostream &errorStream) const -> void
+auto StdioServerRunner::Impl::processMessage(const jsonrpc::Message &message,
+                                             const jsonrpc::RequestContext &context,
+                                             const std::shared_ptr<StdioOutputChannel> &outputChannel,
+                                             std::ostream &errorStream) const -> void
 {
   if (std::holds_alternative<jsonrpc::Request>(message))
   {
@@ -317,7 +364,7 @@ auto StdioServerRunner::Impl::processMessage(const jsonrpc::Message &message, co
       // other traffic keep flowing while the stream is open.
       if (request.method == kSubscriptionsListenMethod)
       {
-        handleListenRequest(request, context, output);
+        handleListenRequest(request, context, outputChannel);
         return;
       }
 
@@ -325,11 +372,11 @@ auto StdioServerRunner::Impl::processMessage(const jsonrpc::Message &message, co
       // Write response - convert Response variant to Message variant
       if (std::holds_alternative<jsonrpc::SuccessResponse>(response))
       {
-        writeOutput(jsonrpc::Message {std::get<jsonrpc::SuccessResponse>(response)}, output);
+        static_cast<void>(outputChannel->write(jsonrpc::Message {std::get<jsonrpc::SuccessResponse>(response)}));
       }
       else
       {
-        writeOutput(jsonrpc::Message {std::get<jsonrpc::ErrorResponse>(response)}, output);
+        static_cast<void>(outputChannel->write(jsonrpc::Message {std::get<jsonrpc::ErrorResponse>(response)}));
       }
     }
     catch (const std::exception &error)
@@ -338,7 +385,7 @@ auto StdioServerRunner::Impl::processMessage(const jsonrpc::Message &message, co
       // Report error through error reporter if configured
       reportError(options.errorReporter, "StdioServerRunner", error.what());
       // Emit internal error response with fixed non-sensitive message
-      writeOutput(jsonrpc::Message {jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "Internal error"), request.id)}, output);
+      static_cast<void>(outputChannel->write(jsonrpc::Message {jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "Internal error"), request.id)}));
     }
     catch (...)
     {
@@ -346,7 +393,7 @@ auto StdioServerRunner::Impl::processMessage(const jsonrpc::Message &message, co
       // Report unknown exception through error reporter if configured
       reportError(options.errorReporter, "StdioServerRunner", "Unknown exception");
       // Emit internal error response with fixed non-sensitive message
-      Impl::writeMessage(jsonrpc::Message {jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "Internal error"), request.id)}, output);
+      static_cast<void>(outputChannel->write(jsonrpc::Message {jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "Internal error"), request.id)}));
     }
   }
   else if (std::holds_alternative<jsonrpc::Notification>(message))

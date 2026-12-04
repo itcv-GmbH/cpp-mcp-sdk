@@ -4,6 +4,7 @@ include(CMakeFindDependencyMacro)
 
 set(mcp_sdk_ENABLE_TLS "@MCP_SDK_ENABLE_TLS@")
 set(mcp_sdk_ENABLE_AUTH "@MCP_SDK_ENABLE_AUTH@")
+set(mcp_sdk_ENABLE_SKILLS "@MCP_SDK_ENABLE_SKILLS@")
 
 find_dependency(jsoncons CONFIG REQUIRED)
 
@@ -37,6 +38,12 @@ if(@MCP_SDK_REQUIRES_OPENSSL@)
   if(NOT OpenSSL_FOUND)
     find_dependency(OpenSSL REQUIRED)
   endif()
+endif()
+
+# The Skills extension links yaml-cpp PRIVATE; a static mcp_sdk still names
+# it in its link interface, so consumers of a static Skills build need it.
+if(@MCP_SDK_REQUIRES_YAML_CPP@)
+  find_dependency(yaml-cpp CONFIG REQUIRED)
 endif()
 
 include("${CMAKE_CURRENT_LIST_DIR}/mcp_sdkTargets.cmake")

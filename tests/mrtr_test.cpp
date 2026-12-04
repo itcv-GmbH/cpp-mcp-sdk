@@ -1,4 +1,5 @@
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -824,7 +825,9 @@ TEST_CASE("mrtr server rejects undeclared input capabilities with -32021", "[mrt
   const auto &error = std::get<mcp::jsonrpc::ErrorResponse>(response).error;
   CHECK(error.code == static_cast<std::int32_t>(mcp::JsonRpcErrorCode::kMissingRequiredClientCapability));
   REQUIRE(error.data.has_value());
-  CHECK(error.data->at("requiredCapabilities").at(0).as<std::string>() == "elicitation/create");
+  // requiredCapabilities is a ClientCapabilities object (2026-07-28).
+  CHECK(error.data->at("requiredCapabilities").at("elicitation").contains("form"));
+  CHECK(error.data->at("requiredCapabilities").at("roots").is_object());
 
   // Mixed: roots declared, elicitation not -> still all-or-nothing -32021.
   mcp::jsonrpc::Request mixedRequest;
@@ -840,4 +843,916 @@ TEST_CASE("mrtr server rejects undeclared input capabilities with -32021", "[mrt
   const mcp::jsonrpc::Response mixedResponse = server->handleRequest(mcp::jsonrpc::RequestContext {}, mixedRequest).get();
   REQUIRE(std::holds_alternative<mcp::jsonrpc::ErrorResponse>(mixedResponse));
   CHECK(std::get<mcp::jsonrpc::ErrorResponse>(mixedResponse).error.code == static_cast<std::int32_t>(mcp::JsonRpcErrorCode::kMissingRequiredClientCapability));
+}
+TEST_CASE("TSK-12: makeInputFetcher rejects unsafe or malformed URL-mode elicitation URLs without invoking handler", "[mrtr][TSK-N-490]")
+{
+  int invokedCount = 0;
+  mcp::mrtr::InputHandlerSet handlers;
+  handlers.urlElicitation = [&invokedCount](const mcp::client::ElicitationCreateContext &, const mcp::client::UrlElicitationRequest &) -> mcp::client::UrlElicitationResult
+  {
+    ++invokedCount;
+    mcp::client::UrlElicitationResult result;
+    result.action = mcp::client::ElicitationAction::kAccept;
+    return result;
+  };
+  const auto fetcher = mcp::mrtr::makeInputFetcher(std::move(handlers), mcp::jsonrpc::RequestContext {});
+
+  const std::vector<std::string> rejectedUrls = {
+    "javascript:alert(1)",
+    "javascript://example.com/%0aalert(1)",
+    "file:///etc/passwd",
+    "file://localhost/etc/passwd",
+    "data:text/html,<script>alert(1)</script>",
+    "ftp://example.com/auth",
+    "/relative/path",
+    "https://user:pass@example.com/auth",
+    "https://example.com:70000/auth",
+    "https://example .com/auth",
+    "https://example.com/auth\nnext",
+    "https://",
+  };
+
+  for (const std::string &badUrl : rejectedUrls)
+  {
+    mcp::mrtr::InputRequiredResult required;
+    required.inputRequests = InputRequests {};
+    JsonValue request = JsonValue::object();
+    request["method"] = "elicitation/create";
+    request["params"] = JsonValue::object();
+    request["params"]["mode"] = "url";
+    request["params"]["message"] = "Sign in";
+    request["params"]["url"] = badUrl;
+    (*required.inputRequests)["auth"] = std::move(request);
+
+    const auto responses = fetcher(required);
+    CHECK_FALSE(responses.has_value());
+  }
+  REQUIRE(invokedCount == 0);
+}
+
+TEST_CASE("TSK-12: makeInputFetcher rejects non-primitive or malformed form requestedSchema without invoking handler", "[mrtr][TSK-N-491]")
+{
+  int invokedCount = 0;
+  mcp::mrtr::InputHandlerSet handlers;
+  handlers.formElicitation = [&invokedCount](const mcp::client::ElicitationCreateContext &, const mcp::client::FormElicitationRequest &) -> mcp::client::FormElicitationResult
+  {
+    ++invokedCount;
+    mcp::client::FormElicitationResult result;
+    result.action = mcp::client::ElicitationAction::kAccept;
+    result.content = parse(R"({"name":"octocat"})");
+    return result;
+  };
+  const auto fetcher = mcp::mrtr::makeInputFetcher(std::move(handlers), mcp::jsonrpc::RequestContext {});
+
+  const std::vector<std::string_view> badSchemas = {
+    R"({"type":"object","properties":{"profile":{"type":"object"}}})",
+    R"({"type":"object","properties":{"tags":{"type":"array"}}})",
+    R"({"type":"object","properties":{"nested":{"type":"string","properties":{}}}})",
+    R"({"type":"object","properties":{"extra":{"type":"string","additionalProperties":false}}})",
+    R"({"type":"array","properties":{"name":{"type":"string"}}})",
+    R"({"type":"object"})",
+    R"({"type":"object","properties":{"name":{"type":"string"}},"required":"name"})",
+    R"({"type":"object","properties":{"name":{"type":"string"}},"required":[42]})",
+  };
+
+  for (const std::string_view schemaJson : badSchemas)
+  {
+    mcp::mrtr::InputRequiredResult required;
+    required.inputRequests = InputRequests {};
+    JsonValue request = JsonValue::object();
+    request["method"] = "elicitation/create";
+    request["params"] = JsonValue::object();
+    request["params"]["mode"] = "form";
+    request["params"]["message"] = "Provide details";
+    request["params"]["requestedSchema"] = parse(schemaJson);
+    (*required.inputRequests)["details"] = std::move(request);
+
+    const auto responses = fetcher(required);
+    CHECK_FALSE(responses.has_value());
+  }
+  REQUIRE(invokedCount == 0);
+}
+
+TEST_CASE("TSK-12: makeInputFetcher rejects form elicitation content violating flat primitive or requestedSchema rules", "[mrtr][TSK-N-492]")
+{
+  const JsonValue formRequest = parse(R"({
+    "method": "elicitation/create",
+    "params": {
+      "mode": "form",
+      "message": "Provide profile",
+      "requestedSchema": {
+        "type": "object",
+        "properties": {
+          "name": { "type": "string" },
+          "age": { "type": "integer", "minimum": 18 }
+        },
+        "required": ["name"]
+      }
+    }
+  })");
+
+  auto runCase = [&](const mcp::client::FormElicitationResult &handlerResult) -> std::optional<InputResponses>
+  {
+    mcp::mrtr::InputHandlerSet handlers;
+    handlers.formElicitation = [handlerResult](const mcp::client::ElicitationCreateContext &, const mcp::client::FormElicitationRequest &) -> mcp::client::FormElicitationResult
+    { return handlerResult; };
+    const auto fetcher = mcp::mrtr::makeInputFetcher(std::move(handlers), mcp::jsonrpc::RequestContext {});
+    mcp::mrtr::InputRequiredResult required;
+    required.inputRequests = InputRequests {};
+    (*required.inputRequests)["profile"] = formRequest;
+    return fetcher(required);
+  };
+
+  {
+    mcp::client::FormElicitationResult missingContent;
+    missingContent.action = mcp::client::ElicitationAction::kAccept;
+    CHECK_FALSE(runCase(missingContent).has_value());
+  }
+  {
+    mcp::client::FormElicitationResult nestedContent;
+    nestedContent.action = mcp::client::ElicitationAction::kAccept;
+    nestedContent.content = parse(R"({"name":{"first":"octocat"}})");
+    CHECK_FALSE(runCase(nestedContent).has_value());
+  }
+  {
+    mcp::client::FormElicitationResult missingRequired;
+    missingRequired.action = mcp::client::ElicitationAction::kAccept;
+    missingRequired.content = parse(R"({"age":21})");
+    CHECK_FALSE(runCase(missingRequired).has_value());
+  }
+  {
+    mcp::client::FormElicitationResult wrongType;
+    wrongType.action = mcp::client::ElicitationAction::kAccept;
+    wrongType.content = parse(R"({"name":123})");
+    CHECK_FALSE(runCase(wrongType).has_value());
+  }
+  {
+    mcp::client::FormElicitationResult belowMinimum;
+    belowMinimum.action = mcp::client::ElicitationAction::kAccept;
+    belowMinimum.content = parse(R"({"name":"octocat","age":10})");
+    CHECK_FALSE(runCase(belowMinimum).has_value());
+  }
+  {
+    mcp::client::FormElicitationResult nullField;
+    nullField.action = mcp::client::ElicitationAction::kAccept;
+    nullField.content = parse(R"({"name":"octocat","extra":null})");
+    CHECK_FALSE(runCase(nullField).has_value());
+  }
+  {
+    mcp::client::FormElicitationResult declineWithContent;
+    declineWithContent.action = mcp::client::ElicitationAction::kDecline;
+    declineWithContent.content = parse(R"({"name":"octocat"})");
+    CHECK_FALSE(runCase(declineWithContent).has_value());
+  }
+  {
+    mcp::client::FormElicitationResult cancelWithContent;
+    cancelWithContent.action = mcp::client::ElicitationAction::kCancel;
+    cancelWithContent.content = parse(R"({"name":"octocat"})");
+    CHECK_FALSE(runCase(cancelWithContent).has_value());
+  }
+}
+
+TEST_CASE("TSK-12: makeInputFetcher rejects invalid sampling request semantics without invoking handler", "[mrtr][TSK-N-493]")
+{
+  int invokedCount = 0;
+  mcp::mrtr::InputHandlerSet handlers;
+  handlers.sampling = [&invokedCount](const mcp::client::SamplingCreateMessageContext &, const JsonValue &) -> std::optional<JsonValue>
+  {
+    ++invokedCount;
+    return parse(R"({"role":"assistant","model":"test-model","content":{"type":"text","text":"ok"}})");
+  };
+  const auto fetcher = mcp::mrtr::makeInputFetcher(std::move(handlers), mcp::jsonrpc::RequestContext {});
+
+  const std::vector<std::string_view> badSamplingParams = {
+    R"({"maxTokens":16})",
+    R"({"maxTokens":16,"messages":"not-an-array"})",
+    R"({"maxTokens":16,"messages":[{"role":"system","content":{"type":"text","text":"hi"}}]})",
+    R"({"maxTokens":16,"messages":[{"role":"user","content":[{"type":"text","text":"hi"},{"type":"tool_result","toolUseId":"t1","content":"done"}]}]})",
+    R"({"maxTokens":16,"messages":[
+      {"role":"user","content":[{"type":"text","text":"go"}]},
+      {"role":"assistant","content":[{"type":"tool_use","id":"tu-1","name":"f","input":{}}]},
+      {"role":"user","content":[{"type":"tool_result","toolUseId":"tu-2","content":"done"}]}
+    ]})",
+    R"({"maxTokens":16,"messages":[{"role":"user","content":{"type":"text","text":"hi"}}],"tools":[{"name":"t","inputSchema":{"type":"object"}}]})",
+    R"({"maxTokens":16,"messages":[{"role":"user","content":{"type":"text","text":"hi"}}],"toolChoice":{"mode":"auto"}})",
+    // Shape errors that the CreateMessageRequest schema catches.
+    R"({"messages":[{"role":"user","content":{"type":"text","text":"hi"}}]})",
+    R"({"maxTokens":"many","messages":[{"role":"user","content":{"type":"text","text":"hi"}}]})",
+    R"({"maxTokens":16,"messages":[{"role":"user","content":{"type":"text"}}]})",
+  };
+
+  for (const std::string_view paramsJson : badSamplingParams)
+  {
+    mcp::mrtr::InputRequiredResult required;
+    required.inputRequests = InputRequests {};
+    JsonValue request = JsonValue::object();
+    request["method"] = "sampling/createMessage";
+    request["params"] = parse(paramsJson);
+    (*required.inputRequests)["sample"] = std::move(request);
+
+    const auto responses = fetcher(required);
+    CHECK_FALSE(responses.has_value());
+  }
+  REQUIRE(invokedCount == 0);
+}
+
+TEST_CASE("TSK-12: makeInputFetcher rejects malformed sampling CreateMessageResult payloads", "[mrtr][TSK-N-494]")
+{
+  const JsonValue validSampling = parse(R"({
+    "method": "sampling/createMessage",
+    "params": {
+      "maxTokens": 32,
+      "messages": [
+        { "role": "user", "content": { "type": "text", "text": "hello" } }
+      ]
+    }
+  })");
+
+  const std::vector<std::string_view> badResults = {
+    R"({"role":"assistant","content":{"type":"text","text":"ok"}})",
+    R"({"role":"assistant","model":"test-model"})",
+    R"({"role":"system","model":"test-model","content":{"type":"text","text":"ok"}})",
+    R"({"role":"assistant","model":"test-model","content":{"type":"text"}})",
+    R"("plain-string")",
+  };
+
+  for (const std::string_view resultJson : badResults)
+  {
+    mcp::mrtr::InputHandlerSet handlers;
+    handlers.sampling = [resultJson](const mcp::client::SamplingCreateMessageContext &, const JsonValue &) -> std::optional<JsonValue> { return parse(resultJson); };
+    const auto fetcher = mcp::mrtr::makeInputFetcher(std::move(handlers), mcp::jsonrpc::RequestContext {});
+
+    mcp::mrtr::InputRequiredResult required;
+    required.inputRequests = InputRequests {};
+    (*required.inputRequests)["sample"] = validSampling;
+
+    const auto responses = fetcher(required);
+    CHECK_FALSE(responses.has_value());
+  }
+}
+
+TEST_CASE("TSK-14: makeInputFetcher rejects a mixed inputRequests batch before invoking any handler", "[mrtr][TSK-N-495]")
+{
+  int formInvoked = 0;
+  int urlInvoked = 0;
+  mcp::mrtr::InputHandlerSet handlers;
+  handlers.formElicitation = [&formInvoked](const mcp::client::ElicitationCreateContext &, const mcp::client::FormElicitationRequest &) -> mcp::client::FormElicitationResult
+  {
+    ++formInvoked;
+    mcp::client::FormElicitationResult result;
+    result.action = mcp::client::ElicitationAction::kAccept;
+    result.content = parse(R"({"name":"octocat"})");
+    return result;
+  };
+  handlers.urlElicitation = [&urlInvoked](const mcp::client::ElicitationCreateContext &, const mcp::client::UrlElicitationRequest &) -> mcp::client::UrlElicitationResult
+  {
+    ++urlInvoked;
+    mcp::client::UrlElicitationResult result;
+    result.action = mcp::client::ElicitationAction::kAccept;
+    return result;
+  };
+  const auto fetcher = mcp::mrtr::makeInputFetcher(std::move(handlers), mcp::jsonrpc::RequestContext {});
+
+  mcp::mrtr::InputRequiredResult mixedBadUrl;
+  mixedBadUrl.inputRequests = InputRequests {};
+  (*mixedBadUrl.inputRequests)["a_valid_form"] = parse(
+    R"({"method":"elicitation/create","params":{"mode":"form","message":"Name?","requestedSchema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}})");
+  (*mixedBadUrl.inputRequests)["z_bad_url"] = parse(R"json({"method":"elicitation/create","params":{"mode":"url","message":"Click","url":"javascript:alert(1)"}})json");
+  CHECK_FALSE(fetcher(mixedBadUrl).has_value());
+  CHECK(formInvoked == 0);
+  CHECK(urlInvoked == 0);
+
+  mcp::mrtr::InputRequiredResult mixedMissingHandler;
+  mixedMissingHandler.inputRequests = InputRequests {};
+  (*mixedMissingHandler.inputRequests)["a_valid_form"] = parse(
+    R"({"method":"elicitation/create","params":{"mode":"form","message":"Name?","requestedSchema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}})");
+  (*mixedMissingHandler.inputRequests)["z_sampling"] =
+    parse(R"({"method":"sampling/createMessage","params":{"maxTokens":16,"messages":[{"role":"user","content":{"type":"text","text":"hi"}}]}})");
+  CHECK_FALSE(fetcher(mixedMissingHandler).has_value());
+  CHECK(formInvoked == 0);
+}
+
+TEST_CASE("TSK-12: makeInputFetcher accepts valid form, URL, sampling, and roots inputRequests and returns validated answers", "[mrtr][TSK-P-496]")
+{
+  int formInvoked = 0;
+  int urlInvoked = 0;
+  int samplingInvoked = 0;
+  int rootsInvoked = 0;
+
+  mcp::mrtr::InputHandlerSet handlers;
+  handlers.formElicitation = [&formInvoked](const mcp::client::ElicitationCreateContext &, const mcp::client::FormElicitationRequest &request) -> mcp::client::FormElicitationResult
+  {
+    ++formInvoked;
+    mcp::client::FormElicitationResult result;
+    if (request.message == "Decline me")
+    {
+      result.action = mcp::client::ElicitationAction::kDecline;
+      return result;
+    }
+    result.action = mcp::client::ElicitationAction::kAccept;
+    result.content = parse(R"({"name":"octocat","age":30})");
+    return result;
+  };
+  handlers.urlElicitation = [&urlInvoked](const mcp::client::ElicitationCreateContext &, const mcp::client::UrlElicitationRequest &) -> mcp::client::UrlElicitationResult
+  {
+    ++urlInvoked;
+    mcp::client::UrlElicitationResult result;
+    result.action = mcp::client::ElicitationAction::kAccept;
+    return result;
+  };
+  handlers.sampling = [&samplingInvoked](const mcp::client::SamplingCreateMessageContext &, const JsonValue &) -> std::optional<JsonValue>
+  {
+    ++samplingInvoked;
+    return parse(R"({"role":"assistant","model":"test-model","stopReason":"endTurn","content":{"type":"text","text":"Paris"}})");
+  };
+  handlers.roots = [&rootsInvoked](const mcp::client::RootsListContext &) -> std::vector<mcp::client::RootEntry>
+  {
+    ++rootsInvoked;
+    mcp::client::RootEntry root;
+    root.uri = "file:///workspace";
+    root.name = "workspace";
+    return {root};
+  };
+  const auto fetcher = mcp::mrtr::makeInputFetcher(std::move(handlers), mcp::jsonrpc::RequestContext {});
+
+  mcp::mrtr::InputRequiredResult required;
+  required.inputRequests = InputRequests {};
+  (*required.inputRequests)["form_ok"] = parse(
+    R"({"method":"elicitation/create","params":{"mode":"form","message":"Profile","requestedSchema":{"type":"object","properties":{"name":{"type":"string"},"age":{"type":"integer","minimum":18}},"required":["name"]}}})");
+  (*required.inputRequests)["form_decline"] =
+    parse(R"({"method":"elicitation/create","params":{"mode":"form","message":"Decline me","requestedSchema":{"type":"object","properties":{"name":{"type":"string"}}}}})");
+  (*required.inputRequests)["url_https"] = parse(R"({"method":"elicitation/create","params":{"mode":"url","message":"Sign in","url":"https://mcp.example.com/auth"}})");
+  (*required.inputRequests)["url_http_dev"] = parse(R"({"method":"elicitation/create","params":{"mode":"url","message":"Local login","url":"http://127.0.0.1:8080/auth"}})");
+  (*required.inputRequests)["sample_ok"] =
+    parse(R"({"method":"sampling/createMessage","params":{"maxTokens":32,"messages":[{"role":"user","content":{"type":"text","text":"Capital of France?"}}]}})");
+  (*required.inputRequests)["roots_ok"] = parse(R"({"method":"roots/list","params":{}})");
+
+  const auto responses = fetcher(required);
+  REQUIRE(responses.has_value());
+  CHECK(formInvoked == 2);
+  CHECK(urlInvoked == 2);
+  CHECK(samplingInvoked == 1);
+  CHECK(rootsInvoked == 1);
+  CHECK(responses->at("form_ok").at("action").as<std::string>() == "accept");
+  CHECK(responses->at("form_ok").at("content").at("name").as<std::string>() == "octocat");
+  CHECK(responses->at("form_ok").at("content").at("age").as<int>() == 30);
+  CHECK(responses->at("form_decline").at("action").as<std::string>() == "decline");
+  CHECK_FALSE(responses->at("form_decline").contains("content"));
+  CHECK(responses->at("url_https").at("action").as<std::string>() == "accept");
+  CHECK(responses->at("url_http_dev").at("action").as<std::string>() == "accept");
+  CHECK(responses->at("sample_ok").at("model").as<std::string>() == "test-model");
+  CHECK(responses->at("sample_ok").at("content").at("text").as<std::string>() == "Paris");
+  CHECK(responses->at("roots_ok").at("roots").at(0).at("uri").as<std::string>() == "file:///workspace");
+}
+
+TEST_CASE("TSK-14: makeInputFetcher refuses inputRequests for undeclared client capabilities even when handlers exist", "[mrtr][TSK-N-497]")
+{
+  int formInvoked = 0;
+  int urlInvoked = 0;
+  int samplingInvoked = 0;
+  int rootsInvoked = 0;
+
+  auto makeAllHandlers = [&]() -> mcp::mrtr::InputHandlerSet
+  {
+    mcp::mrtr::InputHandlerSet handlers;
+    handlers.formElicitation = [&formInvoked](const mcp::client::ElicitationCreateContext &, const mcp::client::FormElicitationRequest &) -> mcp::client::FormElicitationResult
+    {
+      ++formInvoked;
+      mcp::client::FormElicitationResult result;
+      result.action = mcp::client::ElicitationAction::kAccept;
+      result.content = parse(R"({"name":"octocat"})");
+      return result;
+    };
+    handlers.urlElicitation = [&urlInvoked](const mcp::client::ElicitationCreateContext &, const mcp::client::UrlElicitationRequest &) -> mcp::client::UrlElicitationResult
+    {
+      ++urlInvoked;
+      mcp::client::UrlElicitationResult result;
+      result.action = mcp::client::ElicitationAction::kAccept;
+      return result;
+    };
+    handlers.sampling = [&samplingInvoked](const mcp::client::SamplingCreateMessageContext &, const JsonValue &) -> std::optional<JsonValue>
+    {
+      ++samplingInvoked;
+      return parse(R"({"role":"assistant","model":"test-model","content":{"type":"text","text":"ok"}})");
+    };
+    handlers.roots = [&rootsInvoked](const mcp::client::RootsListContext &) -> std::vector<mcp::client::RootEntry>
+    {
+      ++rootsInvoked;
+      mcp::client::RootEntry root;
+      root.uri = "file:///workspace";
+      return {root};
+    };
+    return handlers;
+  };
+
+  // Empty capabilities: every kind is refused even with all handlers registered.
+  {
+    const mcp::mrtr::ClientCapabilityKinds none;
+    const auto fetcher = mcp::mrtr::makeInputFetcher(makeAllHandlers(), none, mcp::jsonrpc::RequestContext {});
+
+    mcp::mrtr::InputRequiredResult formReq;
+    formReq.inputRequests = InputRequests {};
+    (*formReq.inputRequests)["form"] =
+      parse(R"({"method":"elicitation/create","params":{"mode":"form","message":"Name?","requestedSchema":{"type":"object","properties":{"name":{"type":"string"}}}}})");
+    CHECK_FALSE(fetcher(formReq).has_value());
+
+    mcp::mrtr::InputRequiredResult urlReq;
+    urlReq.inputRequests = InputRequests {};
+    (*urlReq.inputRequests)["url"] = parse(R"({"method":"elicitation/create","params":{"mode":"url","message":"Sign in","url":"https://mcp.example.com/auth"}})");
+    CHECK_FALSE(fetcher(urlReq).has_value());
+
+    mcp::mrtr::InputRequiredResult samplingReq;
+    samplingReq.inputRequests = InputRequests {};
+    (*samplingReq.inputRequests)["sample"] =
+      parse(R"({"method":"sampling/createMessage","params":{"maxTokens":16,"messages":[{"role":"user","content":{"type":"text","text":"hi"}}]}})");
+    CHECK_FALSE(fetcher(samplingReq).has_value());
+
+    mcp::mrtr::InputRequiredResult rootsReq;
+    rootsReq.inputRequests = InputRequests {};
+    (*rootsReq.inputRequests)["roots"] = parse(R"({"method":"roots/list","params":{}})");
+    CHECK_FALSE(fetcher(rootsReq).has_value());
+  }
+
+  // Form-only elicitation refuses URL mode; URL-only refuses form mode.
+  {
+    mcp::mrtr::ClientCapabilityKinds formOnly;
+    formOnly.elicitationForm = true;
+    const auto fetcher = mcp::mrtr::makeInputFetcher(makeAllHandlers(), formOnly, mcp::jsonrpc::RequestContext {});
+    mcp::mrtr::InputRequiredResult urlReq;
+    urlReq.inputRequests = InputRequests {};
+    (*urlReq.inputRequests)["url"] = parse(R"({"method":"elicitation/create","params":{"mode":"url","message":"Sign in","url":"https://mcp.example.com/auth"}})");
+    CHECK_FALSE(fetcher(urlReq).has_value());
+  }
+  {
+    mcp::mrtr::ClientCapabilityKinds urlOnly;
+    urlOnly.elicitationUrl = true;
+    const auto fetcher = mcp::mrtr::makeInputFetcher(makeAllHandlers(), urlOnly, mcp::jsonrpc::RequestContext {});
+    mcp::mrtr::InputRequiredResult formReq;
+    formReq.inputRequests = InputRequests {};
+    (*formReq.inputRequests)["form"] =
+      parse(R"({"method":"elicitation/create","params":{"mode":"form","message":"Name?","requestedSchema":{"type":"object","properties":{"name":{"type":"string"}}}}})");
+    CHECK_FALSE(fetcher(formReq).has_value());
+  }
+
+  // Sampling without sampling.tools refuses tools/toolChoice.
+  {
+    mcp::mrtr::ClientCapabilityKinds samplingNoTools;
+    mcp::mrtr::parseClientCapabilityKinds(parse(R"({"sampling":{}})"), samplingNoTools);
+    REQUIRE(samplingNoTools.sampling);
+    REQUIRE_FALSE(samplingNoTools.samplingTools);
+    const auto fetcher = mcp::mrtr::makeInputFetcher(makeAllHandlers(), samplingNoTools, mcp::jsonrpc::RequestContext {});
+    mcp::mrtr::InputRequiredResult withTools;
+    withTools.inputRequests = InputRequests {};
+    (*withTools.inputRequests)["sample"] = parse(
+      R"({"method":"sampling/createMessage","params":{"maxTokens":16,"messages":[{"role":"user","content":{"type":"text","text":"hi"}}],"tools":[{"name":"t","inputSchema":{"type":"object"}}]}})");
+    CHECK_FALSE(fetcher(withTools).has_value());
+  }
+
+  CHECK(formInvoked == 0);
+  CHECK(urlInvoked == 0);
+  CHECK(samplingInvoked == 0);
+  CHECK(rootsInvoked == 0);
+}
+
+TEST_CASE("TSK-14: makeInputFetcher accepts sampling tools requests when sampling.tools capability is declared", "[mrtr][TSK-P-498]")
+{
+  mcp::mrtr::ClientCapabilityKinds kinds;
+  mcp::mrtr::parseClientCapabilityKinds(parse(R"({"sampling":{"tools":{}}})"), kinds);
+  REQUIRE(kinds.sampling);
+  REQUIRE(kinds.samplingTools);
+
+  int samplingInvoked = 0;
+  mcp::mrtr::InputHandlerSet handlers;
+  handlers.sampling = [&samplingInvoked](const mcp::client::SamplingCreateMessageContext &, const JsonValue &) -> std::optional<JsonValue>
+  {
+    ++samplingInvoked;
+    return parse(R"({"role":"assistant","model":"test-model","stopReason":"endTurn","content":{"type":"text","text":"sunny"}})");
+  };
+  const auto fetcher = mcp::mrtr::makeInputFetcher(std::move(handlers), kinds, mcp::jsonrpc::RequestContext {});
+
+  mcp::mrtr::InputRequiredResult required;
+  required.inputRequests = InputRequests {};
+  (*required.inputRequests)["sample"] = parse(R"({
+    "method": "sampling/createMessage",
+    "params": {
+      "maxTokens": 32,
+      "messages": [
+        {"role": "user", "content": [{"type": "text", "text": "weather?"}]},
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "tu-1", "name": "weather", "input": {}}]},
+        {"role": "user", "content": [{"type": "tool_result", "toolUseId": "tu-1", "content": [{"type": "text", "text": "sunny"}]}]}
+      ],
+      "tools": [{"name": "weather", "inputSchema": {"type": "object"}}],
+      "toolChoice": {"mode": "auto"}
+    }
+  })");
+
+  const auto responses = fetcher(required);
+  REQUIRE(responses.has_value());
+  CHECK(samplingInvoked == 1);
+  CHECK(responses->at("sample").at("content").at("text").as<std::string>() == "sunny");
+}
+
+TEST_CASE("TSK-12: makeInputFetcher accepts multi-select and single-select enum schemas and string-array answers", "[mrtr][TSK-P-840]")
+{
+  int formInvoked = 0;
+  mcp::mrtr::InputHandlerSet handlers;
+  handlers.formElicitation = [&formInvoked](const mcp::client::ElicitationCreateContext &, const mcp::client::FormElicitationRequest &request) -> mcp::client::FormElicitationResult
+  {
+    ++formInvoked;
+    mcp::client::FormElicitationResult result;
+    result.action = mcp::client::ElicitationAction::kAccept;
+    if (request.message == "Empty optional multi-select")
+    {
+      result.content = parse(R"({"tags":[]})");
+      return result;
+    }
+    result.content = parse(R"({
+      "colors": ["Red", "Blue"],
+      "hexColors": ["#FF0000", "#0000FF"],
+      "primary": "Green",
+      "accent": "#00FF00",
+      "legacy": "high"
+    })");
+    return result;
+  };
+  const auto fetcher = mcp::mrtr::makeInputFetcher(std::move(handlers), mcp::jsonrpc::RequestContext {});
+
+  mcp::mrtr::InputRequiredResult required;
+  required.inputRequests = InputRequests {};
+  (*required.inputRequests)["enums"] = parse(R"({
+    "method": "elicitation/create",
+    "params": {
+      "mode": "form",
+      "message": "Select options",
+      "requestedSchema": {
+        "type": "object",
+        "properties": {
+          "colors": {
+            "type": "array",
+            "title": "Colors",
+            "description": "Pick 1-2 colors",
+            "minItems": 1,
+            "maxItems": 2,
+            "items": { "type": "string", "enum": ["Red", "Green", "Blue"] },
+            "default": ["Red"]
+          },
+          "hexColors": {
+            "type": "array",
+            "title": "Hex Colors",
+            "minItems": 1,
+            "maxItems": 2,
+            "items": {
+              "anyOf": [
+                { "const": "#FF0000", "title": "Red" },
+                { "const": "#00FF00", "title": "Green" },
+                { "const": "#0000FF", "title": "Blue" }
+              ]
+            },
+            "default": ["#FF0000"]
+          },
+          "primary": {
+            "type": "string",
+            "enum": ["Red", "Green", "Blue"],
+            "default": "Red"
+          },
+          "accent": {
+            "type": "string",
+            "oneOf": [
+              { "const": "#FF0000", "title": "Red" },
+              { "const": "#00FF00", "title": "Green" }
+            ],
+            "default": "#FF0000"
+          },
+          "legacy": {
+            "type": "string",
+            "enum": ["low", "high"],
+            "enumNames": ["Low", "High"],
+            "default": "low"
+          }
+        },
+        "required": ["colors", "hexColors", "primary", "accent", "legacy"]
+      }
+    }
+  })");
+  (*required.inputRequests)["optional_empty"] = parse(R"({
+    "method": "elicitation/create",
+    "params": {
+      "mode": "form",
+      "message": "Empty optional multi-select",
+      "requestedSchema": {
+        "type": "object",
+        "properties": {
+          "tags": {
+            "type": "array",
+            "minItems": 0,
+            "items": { "type": "string", "enum": ["alpha", "beta"] }
+          }
+        }
+      }
+    }
+  })");
+
+  const auto responses = fetcher(required);
+  REQUIRE(responses.has_value());
+  CHECK(formInvoked == 2);
+  REQUIRE(responses->at("enums").at("action").as<std::string>() == "accept");
+  const auto &colors = responses->at("enums").at("content").at("colors");
+  REQUIRE(colors.is_array());
+  REQUIRE(colors.size() == 2U);
+  CHECK(colors[0].as<std::string>() == "Red");
+  CHECK(colors[1].as<std::string>() == "Blue");
+  const auto &hexColors = responses->at("enums").at("content").at("hexColors");
+  REQUIRE(hexColors.is_array());
+  REQUIRE(hexColors.size() == 2U);
+  CHECK(hexColors[0].as<std::string>() == "#FF0000");
+  CHECK(hexColors[1].as<std::string>() == "#0000FF");
+  CHECK(responses->at("optional_empty").at("content").at("tags").is_array());
+  CHECK(responses->at("optional_empty").at("content").at("tags").empty());
+}
+
+TEST_CASE("TSK-12: makeInputFetcher rejects malformed multi-select enum schemas and invalid array answers", "[mrtr][TSK-N-841]")
+{
+  int invokedCount = 0;
+  mcp::mrtr::InputHandlerSet badSchemaHandlers;
+  badSchemaHandlers.formElicitation = [&invokedCount](const mcp::client::ElicitationCreateContext &,
+                                                      const mcp::client::FormElicitationRequest &) -> mcp::client::FormElicitationResult
+  {
+    ++invokedCount;
+    mcp::client::FormElicitationResult result;
+    result.action = mcp::client::ElicitationAction::kAccept;
+    result.content = parse(R"({"tags":["Red"]})");
+    return result;
+  };
+  const auto badSchemaFetcher = mcp::mrtr::makeInputFetcher(std::move(badSchemaHandlers), mcp::jsonrpc::RequestContext {});
+
+  const std::vector<std::string_view> badArraySchemas = {
+    R"({"type":"object","properties":{"tags":{"type":"array"}}})",
+    R"({"type":"object","properties":{"tags":{"type":"array","items":{"type":"string"}}}})",
+    R"({"type":"object","properties":{"tags":{"type":"array","items":{"type":"integer","enum":[1,2]}}}})",
+    R"({"type":"object","properties":{"tags":{"type":"array","items":{"type":"object","properties":{"x":{"type":"string"}}}}}})",
+    R"({"type":"object","properties":{"tags":{"type":"array","items":{"type":"string","enum":[]}}}})",
+    R"({"type":"object","properties":{"tags":{"type":"array","items":{"type":"string","enum":["Red",42]}}}})",
+    R"({"type":"object","properties":{"tags":{"type":"array","items":{"anyOf":[]}}}})",
+    R"({"type":"object","properties":{"tags":{"type":"array","items":{"anyOf":[{"const":"#FF0000"}]}}}})",
+    R"({"type":"object","properties":{"tags":{"type":"array","items":{"anyOf":[{"const":1,"title":"One"}]}}}})",
+    R"({"type":"object","properties":{"tags":{"type":"array","items":{"$ref":"#/$defs/Color"}}}})",
+    R"({"type":"object","properties":{"tags":{"type":"array","minItems":-1,"items":{"type":"string","enum":["Red"]}}}})",
+    R"({"type":"object","properties":{"tags":{"type":"array","maxItems":"two","items":{"type":"string","enum":["Red"]}}}})",
+    R"({"type":"object","properties":{"tags":{"type":"array","default":["Red",1],"items":{"type":"string","enum":["Red"]}}}})",
+  };
+
+  for (const std::string_view schemaJson : badArraySchemas)
+  {
+    mcp::mrtr::InputRequiredResult required;
+    required.inputRequests = InputRequests {};
+    JsonValue request = JsonValue::object();
+    request["method"] = "elicitation/create";
+    request["params"] = JsonValue::object();
+    request["params"]["mode"] = "form";
+    request["params"]["message"] = "Pick";
+    request["params"]["requestedSchema"] = parse(schemaJson);
+    (*required.inputRequests)["pick"] = std::move(request);
+
+    CHECK_FALSE(badSchemaFetcher(required).has_value());
+  }
+  REQUIRE(invokedCount == 0);
+
+  const JsonValue validMultiSelect = parse(R"({
+    "method": "elicitation/create",
+    "params": {
+      "mode": "form",
+      "message": "Pick 1-2 colors",
+      "requestedSchema": {
+        "type": "object",
+        "properties": {
+          "colors": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 2,
+            "items": { "type": "string", "enum": ["Red", "Green", "Blue"] }
+          }
+        },
+        "required": ["colors"]
+      }
+    }
+  })");
+
+  const std::vector<std::string_view> badAnswers = {
+    R"({"colors":["Yellow"]})",
+    R"({"colors":[]})",
+    R"({"colors":["Red","Green","Blue"]})",
+    R"({"colors":[1,2]})",
+    R"({"colors":["Red",42]})",
+    R"({"colors":[["Red"]]})",
+  };
+
+  for (const std::string_view answerJson : badAnswers)
+  {
+    mcp::mrtr::InputHandlerSet handlers;
+    handlers.formElicitation = [answerJson](const mcp::client::ElicitationCreateContext &, const mcp::client::FormElicitationRequest &) -> mcp::client::FormElicitationResult
+    {
+      mcp::client::FormElicitationResult result;
+      result.action = mcp::client::ElicitationAction::kAccept;
+      result.content = parse(answerJson);
+      return result;
+    };
+    const auto fetcher = mcp::mrtr::makeInputFetcher(std::move(handlers), mcp::jsonrpc::RequestContext {});
+    mcp::mrtr::InputRequiredResult required;
+    required.inputRequests = InputRequests {};
+    (*required.inputRequests)["pick"] = validMultiSelect;
+    CHECK_FALSE(fetcher(required).has_value());
+  }
+}
+
+TEST_CASE("TSK-12: makeInputFetcher accepts fractional number values in form elicitation results", "[mrtr][TSK-P-844]")
+{
+  int formInvoked = 0;
+  mcp::mrtr::InputHandlerSet handlers;
+  handlers.formElicitation = [&formInvoked](const mcp::client::ElicitationCreateContext &, const mcp::client::FormElicitationRequest &) -> mcp::client::FormElicitationResult
+  {
+    ++formInvoked;
+    mcp::client::FormElicitationResult result;
+    result.action = mcp::client::ElicitationAction::kAccept;
+    result.content = parse(R"({"rating":4.5,"offset":-0.25,"whole":3})");
+    return result;
+  };
+  const auto fetcher = mcp::mrtr::makeInputFetcher(std::move(handlers), mcp::jsonrpc::RequestContext {});
+
+  mcp::mrtr::InputRequiredResult required;
+  required.inputRequests = InputRequests {};
+  (*required.inputRequests)["score"] = parse(R"({
+    "method": "elicitation/create",
+    "params": {
+      "mode": "form",
+      "message": "Rate experience",
+      "requestedSchema": {
+        "type": "object",
+        "properties": {
+          "rating": { "type": "number", "minimum": 0.5, "maximum": 5.0, "default": 3.5 },
+          "offset": { "type": "number", "minimum": -1.5, "maximum": 1.5 },
+          "whole": { "type": "integer", "minimum": 1, "maximum": 10 }
+        },
+        "required": ["rating", "offset", "whole"]
+      }
+    }
+  })");
+
+  const auto responses = fetcher(required);
+  REQUIRE(responses.has_value());
+  CHECK(formInvoked == 1);
+  REQUIRE(responses->at("score").at("action").as<std::string>() == "accept");
+  CHECK(responses->at("score").at("content").at("rating").as<double>() == 4.5);
+  CHECK(responses->at("score").at("content").at("offset").as<double>() == -0.25);
+  CHECK(responses->at("score").at("content").at("whole").as<std::int64_t>() == 3);
+}
+
+TEST_CASE("TSK-12: makeInputFetcher rejects fractional values for integer fields, out-of-range numbers, and non-finite doubles", "[mrtr][TSK-N-845]")
+{
+  const JsonValue numberForm = parse(R"({
+    "method": "elicitation/create",
+    "params": {
+      "mode": "form",
+      "message": "Provide numbers",
+      "requestedSchema": {
+        "type": "object",
+        "properties": {
+          "rating": { "type": "number", "minimum": 0.5, "maximum": 5.0 },
+          "count": { "type": "integer", "minimum": 1, "maximum": 10 }
+        },
+        "required": ["rating", "count"]
+      }
+    }
+  })");
+
+  auto runContent = [&](JsonValue content) -> std::optional<InputResponses>
+  {
+    mcp::mrtr::InputHandlerSet handlers;
+    handlers.formElicitation = [content = std::move(content)](const mcp::client::ElicitationCreateContext &,
+                                                              const mcp::client::FormElicitationRequest &) -> mcp::client::FormElicitationResult
+    {
+      mcp::client::FormElicitationResult result;
+      result.action = mcp::client::ElicitationAction::kAccept;
+      result.content = content;
+      return result;
+    };
+    const auto fetcher = mcp::mrtr::makeInputFetcher(std::move(handlers), mcp::jsonrpc::RequestContext {});
+    mcp::mrtr::InputRequiredResult required;
+    required.inputRequests = InputRequests {};
+    (*required.inputRequests)["nums"] = numberForm;
+    return fetcher(required);
+  };
+
+  CHECK_FALSE(runContent(parse(R"({"rating":4.5,"count":2.5})")).has_value());
+  CHECK_FALSE(runContent(parse(R"({"rating":5.25,"count":2})")).has_value());
+  CHECK_FALSE(runContent(parse(R"({"rating":0.25,"count":2})")).has_value());
+  CHECK_FALSE(runContent(parse(R"({"rating":"4.5","count":2})")).has_value());
+
+  JsonValue nanContent = JsonValue::object();
+  nanContent["rating"] = std::numeric_limits<double>::quiet_NaN();
+  nanContent["count"] = 2;
+  CHECK_FALSE(runContent(std::move(nanContent)).has_value());
+
+  JsonValue infContent = JsonValue::object();
+  infContent["rating"] = std::numeric_limits<double>::infinity();
+  infContent["count"] = 2;
+  CHECK_FALSE(runContent(std::move(infContent)).has_value());
+}
+
+TEST_CASE("TSK-12: makeInputFetcher accepts valid compilable form requestedSchema with supported dialect and constraints", "[mrtr][TSK-P-848]")
+{
+  int formInvoked = 0;
+  mcp::mrtr::InputHandlerSet handlers;
+  handlers.formElicitation = [&formInvoked](const mcp::client::ElicitationCreateContext &, const mcp::client::FormElicitationRequest &) -> mcp::client::FormElicitationResult
+  {
+    ++formInvoked;
+    mcp::client::FormElicitationResult result;
+    result.action = mcp::client::ElicitationAction::kAccept;
+    result.content = parse(R"({"handle":"octocat","email":"octocat@example.com","active":true})");
+    return result;
+  };
+  const auto fetcher = mcp::mrtr::makeInputFetcher(std::move(handlers), mcp::jsonrpc::RequestContext {});
+
+  mcp::mrtr::InputRequiredResult required;
+  required.inputRequests = InputRequests {};
+  (*required.inputRequests)["profile"] = parse(R"({
+    "method": "elicitation/create",
+    "params": {
+      "mode": "form",
+      "message": "Profile",
+      "requestedSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "UserProfile",
+        "description": "Flat user profile fields",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "handle": { "type": "string", "minLength": 3, "maxLength": 20, "pattern": "^[a-z]+$" },
+          "email": { "type": "string", "format": "email" },
+          "active": { "type": "boolean", "default": true }
+        },
+        "required": ["handle", "email"]
+      }
+    }
+  })");
+
+  const auto responses = fetcher(required);
+  REQUIRE(responses.has_value());
+  CHECK(formInvoked == 1);
+  CHECK(responses->at("profile").at("content").at("handle").as<std::string>() == "octocat");
+  CHECK(responses->at("profile").at("content").at("email").as<std::string>() == "octocat@example.com");
+  CHECK(responses->at("profile").at("content").at("active").as<bool>());
+}
+
+TEST_CASE("TSK-12: makeInputFetcher refuses uncompilable, $ref/$defs, or unsupported-keyword form requestedSchema before invoking handler", "[mrtr][TSK-N-849]")
+{
+  int invokedCount = 0;
+  mcp::mrtr::InputHandlerSet handlers;
+  handlers.formElicitation = [&invokedCount](const mcp::client::ElicitationCreateContext &, const mcp::client::FormElicitationRequest &) -> mcp::client::FormElicitationResult
+  {
+    ++invokedCount;
+    // Even if the handler declines, an invalid requestedSchema must be refused in Pass 1 before any callback runs.
+    mcp::client::FormElicitationResult result;
+    result.action = mcp::client::ElicitationAction::kDecline;
+    return result;
+  };
+  const auto fetcher = mcp::mrtr::makeInputFetcher(std::move(handlers), mcp::jsonrpc::RequestContext {});
+
+  const std::vector<std::string_view> badSchemas = {
+    R"({"type":"object","$defs":{"Name":{"type":"string"}},"properties":{"name":{"$ref":"#/$defs/Name"}}})",
+    R"({"type":"object","$defs":{"Unused":{"type":"string"}},"properties":{"name":{"type":"string"}}})",
+    R"({"type":"object","definitions":{"Unused":{"type":"string"}},"properties":{"name":{"type":"string"}}})",
+    R"({"type":"object","properties":{"name":{"type":"string","$ref":"#/$defs/Name"}}})",
+    R"({"type":"object","$id":"https://example.com/schema","properties":{"name":{"type":"string"}}})",
+    R"({"$schema":"https://example.com/unknown-dialect","type":"object","properties":{"name":{"type":"string"}}})",
+    R"({"$schema":123,"type":"object","properties":{"name":{"type":"string"}}})",
+    R"({"type":"object","properties":{"name":{"type":"string","pattern":"["}}})",
+    R"({"type":"object","properties":{"name":{"type":"string","minLength":"bad"}}})",
+    R"({"type":"object","properties":{"name":{"type":"string","minLength":-1}}})",
+    R"({"type":"object","properties":{"name":{"type":"string","maxLength":1.5}}})",
+    R"({"type":"object","properties":{"name":{"type":"string","format":"bogus"}}})",
+    R"({"type":"object","properties":{"age":{"type":"number","minimum":"bad"}}})",
+    R"({"type":"object","properties":{"flag":{"type":"boolean","default":"true"}}})",
+    R"({"type":"object","allOf":[{"required":["name"]}],"properties":{"name":{"type":"string"}}})",
+    R"({"type":"object","not":{"required":["secret"]},"properties":{"name":{"type":"string"}}})",
+    R"({"type":"object","patternProperties":{"^x-":{"type":"string"}},"properties":{"name":{"type":"string"}}})",
+    R"({"type":"object","additionalProperties":{"type":"string"},"properties":{"name":{"type":"string"}}})",
+    R"({"type":"object","properties":{"name":{"type":"string","anyOf":[{"minLength":1}]}}})",
+    R"({"type":"object","properties":{"name":{"type":"string","oneOf":[{"const":"a","title":"A","$ref":"#/$defs/X"}]}}})",
+  };
+
+  for (const std::string_view schemaJson : badSchemas)
+  {
+    mcp::mrtr::InputRequiredResult required;
+    required.inputRequests = InputRequests {};
+    JsonValue request = JsonValue::object();
+    request["method"] = "elicitation/create";
+    request["params"] = JsonValue::object();
+    request["params"]["mode"] = "form";
+    request["params"]["message"] = "Provide details";
+    request["params"]["requestedSchema"] = parse(schemaJson);
+    (*required.inputRequests)["details"] = std::move(request);
+
+    CHECK_FALSE(fetcher(required).has_value());
+  }
+  REQUIRE(invokedCount == 0);
 }

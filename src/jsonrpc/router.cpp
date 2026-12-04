@@ -1,4 +1,5 @@
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -9,6 +10,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -35,6 +37,7 @@
 #include "mcp/jsonrpc/success_response.hpp"
 #include "mcp/jsonrpc/types.hpp"
 #include "mcp/sdk/error_reporter.hpp"
+#include "mcp/sdk/version.hpp"
 #include "mcp/util/cancellation.hpp"
 #include "mcp/util/cancellation/cancelled_notification.hpp"
 #include "mcp/util/progress.hpp"
@@ -46,6 +49,9 @@ namespace detail
 {
 
 static constexpr const char *kDefaultSender = "__default_sender__";
+// Session ids are visible ASCII only (0x21-0x7E), so a leading space keeps
+// per-stream sender keys disjoint from session-keyed ones.
+static constexpr std::string_view kStreamSenderPrefix = " stream:";
 static constexpr std::size_t kIntegralRequestIdHashSeed = 0x9e3779b97f4a7c15ULL;
 static constexpr std::size_t kStringRequestIdHashSeed = 0x85ebca6bULL;
 static constexpr std::size_t kInboundCompletionWorkerCount = 4;
@@ -89,6 +95,40 @@ static void deleteThreadPoolWithReporter(boost::asio::thread_pool *pool, const E
   }
 }
 
+// ~thread_pool() joins its workers, so it must never run on one of them: on
+// POSIX the self-join fails and the pool is freed under the running worker, on
+// Windows it waits for itself forever. The pools are handed to a helper thread,
+// whose join returns once the worker has left its handler.
+static void destroyThreadPoolsOffThread(std::vector<std::shared_ptr<boost::asio::thread_pool>> pools, const ErrorReporter &errorReporter)
+{
+  if (pools.empty())
+  {
+    return;
+  }
+
+  // A raw pointer, so that a failed thread start leaks the pools instead of
+  // destroying them here.
+  // NOLINTNEXTLINE(cppcoreguidelines-owning-memory)
+  const auto *handedOver = new std::vector<std::shared_ptr<boost::asio::thread_pool>>(std::move(pools));
+  try
+  {
+    std::thread deletionThread(::mcp::detail::threadBoundary(
+      [handedOver]() noexcept -> void
+      {
+        // NOLINTNEXTLINE(cppcoreguidelines-owning-memory)
+        delete handedOver;
+      },
+      errorReporter,
+      "RouterTimeoutPoolDeletion"));
+    deletionThread.detach();
+  }
+  // NOLINTNEXTLINE(bugprone-empty-catch)
+  catch (...)
+  {
+    // Thread creation failed: leak the pools.
+  }
+}
+
 static auto senderKey(const RequestContext &context) -> std::string
 {
   if (context.sessionId.has_value())
@@ -96,7 +136,22 @@ static auto senderKey(const RequestContext &context) -> std::string
     return *context.sessionId;
   }
 
+  // Stateless Streamable HTTP: every request travels on its own
+  // request-scoped response stream, so concurrent clients of one shared
+  // stateless server never share a request-id scope.
+  if (context.streamId.has_value())
+  {
+    return std::string(kStreamSenderPrefix) + *context.streamId;
+  }
+
   return kDefaultSender;
+}
+
+/// True for requests dispatched under a stateless (2026-07-28+) revision.
+/// Revisions are YYYY-MM-DD strings, so the comparison is chronological.
+static auto isStatelessRequestContext(const RequestContext &context) -> bool
+{
+  return context.protocolVersion.size() == sdk::kProtocolVersion20260728.size() && context.protocolVersion >= sdk::kProtocolVersion20260728;
 }
 
 static auto requestIdToString(const RequestId &requestId) -> std::string
@@ -211,7 +266,76 @@ static auto invokeNotificationHandler(const NotificationHandler &methodHandler, 
   }
 }
 
+struct RouterTimeoutThreadFrame
+{
+  const Router *router = nullptr;
+  RouterTimeoutThreadFrame *previous = nullptr;
+};
+
+static auto currentTimeoutThreadFrame() noexcept -> RouterTimeoutThreadFrame *&
+{
+  thread_local RouterTimeoutThreadFrame *head = nullptr;
+  return head;
+}
+
+class RouterTimeoutThreadGuard
+{
+public:
+  explicit RouterTimeoutThreadGuard(const Router &router) noexcept
+    : frame_ {&router, currentTimeoutThreadFrame()}
+  {
+    currentTimeoutThreadFrame() = &frame_;
+  }
+
+  ~RouterTimeoutThreadGuard() noexcept { currentTimeoutThreadFrame() = frame_.previous; }
+
+  RouterTimeoutThreadGuard(const RouterTimeoutThreadGuard &) = delete;
+  auto operator=(const RouterTimeoutThreadGuard &) -> RouterTimeoutThreadGuard & = delete;
+  RouterTimeoutThreadGuard(RouterTimeoutThreadGuard &&) = delete;
+  auto operator=(RouterTimeoutThreadGuard &&) -> RouterTimeoutThreadGuard & = delete;
+
+private:
+  RouterTimeoutThreadFrame frame_;
+};
+
 }  // namespace detail
+
+struct Router::TimeoutHandlerGate
+{
+  /// False once the router is being destroyed: the handler must not touch it.
+  [[nodiscard]] auto enter() -> bool
+  {
+    const std::scoped_lock lock(mutex);
+    if (closed)
+    {
+      return false;
+    }
+    ++active;
+    return true;
+  }
+
+  auto leave() -> void
+  {
+    {
+      const std::scoped_lock lock(mutex);
+      --active;
+    }
+    condition.notify_all();
+  }
+
+  /// Refuses further handlers and waits until at most @p remaining still run.
+  auto close(std::size_t remaining) -> void
+  {
+    std::unique_lock<std::mutex> lock(mutex);
+    closed = true;
+    condition.wait(lock, [this, remaining]() -> bool { return active <= remaining; });
+  }
+
+  std::mutex mutex;
+  std::condition_variable condition;
+  std::size_t active = 0;
+  bool closed = false;
+};
 
 auto Router::RequestIdHash::operator()(const RequestId &requestId) const noexcept -> std::size_t
 {
@@ -231,6 +355,7 @@ auto Router::RequestIdEqual::operator()(const RequestId &left, const RequestId &
 Router::Router(RouterOptions options)
   : inboundState_(std::make_shared<Router::InboundState>())
   , options_(std::move(options))
+  , timeoutHandlerGate_(std::make_shared<Router::TimeoutHandlerGate>())
 {
   // Prefer externally-provided shared pools. Dedicated pools are allocated lazily
   // on first use so applySharedPools() can inject shared pools after construction
@@ -272,6 +397,7 @@ Router::~Router() noexcept
     std::vector<std::shared_ptr<InFlightRequestState>> inFlightRequests;
     {
       const std::scoped_lock lock(mutex_);
+      outboundStopped_ = true;
       inFlightRequests.reserve(inFlightRequests_.size());
       for (const auto &entry : inFlightRequests_)
       {
@@ -316,16 +442,31 @@ Router::~Router() noexcept
       inboundState_->completionPool = nullptr;
     }
 
-    // Handle timeoutPool - stop it but don't wait/join (unsafe with references).
-    // When using a shared pool (options_.timeoutPool was provided externally),
-    // the owner manages the pool lifetime — only stop when we own the pool.
-    if (timeoutPool_ && !options_.timeoutPool)
+    // Stop and join dedicated timeoutPool_ (if owned), and wait for the handlers
+    // that run on a shared one, so no timeout handler can touch Router state
+    // after destruction begins. A handler that destroys its own router is the
+    // one handler that cannot be waited for.
+    timeoutHandlerGate_->close(isCurrentThreadTimeoutWorker() ? 1U : 0U);
+    stopTimeoutWorker();
+    if (isCurrentThreadTimeoutWorker())
     {
-      timeoutPool_->stop();
+      // This thread belongs to one of the pools below (stopTimeoutWorker() only
+      // retired it), so their destructors must run elsewhere.
+      std::vector<std::shared_ptr<boost::asio::thread_pool>> ownThreadPools;
+      {
+        const std::scoped_lock lock(mutex_);
+        ownThreadPools.swap(retiredTimeoutPools_);
+        if (timeoutPool_)
+        {
+          ownThreadPools.push_back(std::move(timeoutPool_));
+        }
+      }
+      detail::destroyThreadPoolsOffThread(std::move(ownThreadPools), options_.errorReporter);
     }
-    timeoutPool_.reset();
-
-    // Don't wait for completion pool - handlers may be blocked indefinitely.
+    {
+      const std::scoped_lock lock(mutex_);
+      timeoutPool_.reset();
+    }
     // The pool is kept alive by inboundState_ which handlers capture,
     // and will be cleaned up when handlers eventually complete.
     // This means the pool may be leaked if handlers never complete,
@@ -357,10 +498,13 @@ auto Router::applySharedPools(std::shared_ptr<boost::asio::thread_pool> completi
     return;
   }
 
-  // Mark both as externally owned so ~Router does not stop() them.
-  options_.timeoutPool = timeoutPool;
-  options_.completionPool = completionPool;
-  timeoutPool_ = std::move(timeoutPool);
+  {
+    const std::scoped_lock lock(mutex_);
+    // Mark both as externally owned so ~Router / stopTimeoutWorker do not stop() them.
+    options_.timeoutPool = timeoutPool;
+    options_.completionPool = completionPool;
+    timeoutPool_ = std::move(timeoutPool);
+  }
 
   {
     const std::scoped_lock lock(inboundState_->mutex);
@@ -368,7 +512,7 @@ auto Router::applySharedPools(std::shared_ptr<boost::asio::thread_pool> completi
   }
 }
 
-auto Router::ensureTimeoutPool() -> void
+auto Router::ensureTimeoutPoolLocked() -> void
 {
   if (timeoutPool_)
   {
@@ -378,7 +522,6 @@ auto Router::ensureTimeoutPool() -> void
   // Dedicated 1-thread timeout pool (created only when no shared pool was injected).
   timeoutPool_ = std::make_shared<boost::asio::thread_pool>(1);
 }
-
 auto Router::ensureCompletionPool() -> void
 {
   {
@@ -408,22 +551,47 @@ auto Router::ensureCompletionPool() -> void
 
 auto Router::registerRequestHandler(std::string method, RequestHandler handler) -> void
 {
-  const std::scoped_lock lock(mutex_);
-  requestHandlers_[std::move(method)] = std::move(handler);
+  RequestHandler previous;
+  {
+    const std::scoped_lock lock(mutex_);
+    auto &slot = requestHandlers_[std::move(method)];
+    previous = std::move(slot);
+    slot = std::move(handler);
+  }
 }
 
 auto Router::registerNotificationHandler(std::string method, NotificationHandler handler) -> void
 {
-  const std::scoped_lock lock(mutex_);
-  notificationHandlers_[std::move(method)] = std::move(handler);
+  NotificationHandler previous;
+  {
+    const std::scoped_lock lock(mutex_);
+    auto &slot = notificationHandlers_[std::move(method)];
+    previous = std::move(slot);
+    slot = std::move(handler);
+  }
 }
 
 auto Router::unregisterHandler(const std::string &method) -> bool
 {
-  const std::scoped_lock lock(mutex_);
-
-  const bool removedRequestHandler = requestHandlers_.erase(method) > 0;
-  const bool removedNotificationHandler = notificationHandlers_.erase(method) > 0;
+  RequestHandler removedRequest;
+  NotificationHandler removedNotification;
+  bool removedRequestHandler = false;
+  bool removedNotificationHandler = false;
+  {
+    const std::scoped_lock lock(mutex_);
+    if (const auto requestIt = requestHandlers_.find(method); requestIt != requestHandlers_.end())
+    {
+      removedRequest = std::move(requestIt->second);
+      requestHandlers_.erase(requestIt);
+      removedRequestHandler = true;
+    }
+    if (const auto notificationIt = notificationHandlers_.find(method); notificationIt != notificationHandlers_.end())
+    {
+      removedNotification = std::move(notificationIt->second);
+      notificationHandlers_.erase(notificationIt);
+      removedNotificationHandler = true;
+    }
+  }
 
   return removedRequestHandler || removedNotificationHandler;
 }
@@ -438,11 +606,19 @@ auto Router::dispatchRequest(const RequestContext &context, const Request &reque
   {
     const std::scoped_lock lock(mutex_);
 
-    auto &senderIds = seenRequestIdsBySender_[sender];
-    const bool isNewId = senderIds.insert(request.id).second;
-    if (!isNewId)
+    // Legacy revisions: an id MUST NOT have been used before within the
+    // session, so seen ids are kept for the session's lifetime. 2026-07-28
+    // only forbids ids still awaiting a response (basic/index "Requests");
+    // stateless requests are checked against in-flight ids below and leave
+    // nothing behind once answered.
+    if (!detail::isStatelessRequestContext(context))
     {
-      return detail::makeReadyFuture(Response {makeErrorResponse(makeInvalidRequestError(std::nullopt, "Duplicate request id for sender within session."), request.id)});
+      auto &senderIds = seenRequestIdsBySender_[sender];
+      const bool isNewId = senderIds.insert(request.id).second;
+      if (!isNewId)
+      {
+        return detail::makeReadyFuture(Response {makeErrorResponse(makeInvalidRequestError(std::nullopt, "Duplicate request id for sender within session."), request.id)});
+      }
     }
 
     const auto requestHandlerIt = requestHandlers_.find(request.method);
@@ -465,6 +641,12 @@ auto Router::dispatchRequest(const RequestContext &context, const Request &reque
     if (inboundActivation == InboundRequestActivationResult::kDuplicateProgressToken)
     {
       return detail::makeReadyFuture(Response {makeErrorResponse(makeInvalidRequestError(std::nullopt, "Duplicate progress token for active inbound request."), request.id)});
+    }
+
+    if (inboundActivation == InboundRequestActivationResult::kDuplicateRequestId)
+    {
+      return detail::makeReadyFuture(
+        Response {makeErrorResponse(makeInvalidRequestError(std::nullopt, "Duplicate request id for an in-flight request of this sender."), request.id)});
     }
 
     return detail::makeReadyFuture(
@@ -625,6 +807,11 @@ auto Router::addInFlightRequest(const std::shared_ptr<InFlightRequestState> &inF
 {
   const std::scoped_lock lock(mutex_);
 
+  if (outboundStopped_)
+  {
+    return detail::makeInternalErrorResponse(inFlightRequest->request.id, outboundStopReason_, std::nullopt);
+  }
+
   if (inFlightRequests_.size() >= options_.maxConcurrentInFlightRequests)
   {
     return Response {makeErrorResponse(makeInvalidRequestError(std::nullopt, "Exceeded configured max concurrent in-flight outbound requests."), inFlightRequest->request.id)};
@@ -683,42 +870,53 @@ auto Router::armRequestTimeout(const std::shared_ptr<InFlightRequestState> &inFl
     return;
   }
 
-  ensureTimeoutPool();
+  const std::scoped_lock lock(mutex_);
+  if (outboundStopped_)
+  {
+    return;
+  }
+  ensureTimeoutPoolLocked();
   if (timeoutPool_ == nullptr)
+  {
+    return;
+  }
+
+  const auto inFlightIt = inFlightRequests_.find(inFlightRequest->request.id);
+  if (inFlightIt == inFlightRequests_.end())
   {
     return;
   }
 
   const auto timeoutTimer = std::make_shared<boost::asio::steady_timer>(timeoutPool_->get_executor());
   timeoutTimer->expires_after(timeout);
-
-  {
-    const std::scoped_lock lock(mutex_);
-    const auto inFlightIt = inFlightRequests_.find(inFlightRequest->request.id);
-    if (inFlightIt == inFlightRequests_.end())
-    {
-      return;
-    }
-
-    inFlightIt->second->timeoutTimer = timeoutTimer;
-  }
+  inFlightIt->second->timeoutTimer = timeoutTimer;
 
   timeoutTimer->async_wait(
-    [this, requestId = inFlightRequest->request.id, errorReporter = options_.errorReporter](const auto &errorCode) -> void
+    [this, gate = timeoutHandlerGate_, requestId = inFlightRequest->request.id, errorReporter = options_.errorReporter](const auto &errorCode) -> void
     {
-      try
+      // A wait that the destructor cancelled can be delivered after the router
+      // is gone; the gate, not `this`, says whether it still exists.
+      if (!gate->enter())
       {
-        if (errorCode)
-        {
-          return;
-        }
+        return;
+      }
 
-        handleRequestTimeout(requestId);
-      }
-      catch (...)
       {
-        reportCurrentException(errorReporter, "Router::timeout callback");
+        const detail::RouterTimeoutThreadGuard timeoutGuard(*this);
+        try
+        {
+          if (!errorCode)
+          {
+            handleRequestTimeout(requestId);
+          }
+        }
+        catch (...)
+        {
+          reportCurrentException(errorReporter, "Router::timeout callback");
+        }
       }
+
+      gate->leave();
     });
 }
 
@@ -818,6 +1016,37 @@ auto Router::sendNotification(const RequestContext &context, Notification notifi
   static_cast<void>(dispatchOutboundMessage(context, Message {std::move(notification)}));
 }
 
+auto Router::stopOutboundRequests(std::string_view reason) -> void
+{
+  const std::string effectiveReason = reason.empty() ? std::string("Router stopped before response was received.") : std::string(reason);
+  std::vector<std::shared_ptr<InFlightRequestState>> inFlightRequests;
+  {
+    const std::scoped_lock lock(mutex_);
+    outboundStopped_ = true;
+    outboundStopReason_ = effectiveReason;
+    inFlightRequests.reserve(inFlightRequests_.size());
+    for (const auto &entry : inFlightRequests_)
+    {
+      inFlightRequests.push_back(entry.second);
+    }
+
+    inFlightRequests_.clear();
+    requestIdsByProgressToken_.clear();
+    pendingTaskCancellationByRequestId_.clear();
+  }
+
+  for (const auto &requestState : inFlightRequests)
+  {
+    if (requestState->timeoutTimer)
+    {
+      requestState->timeoutTimer->cancel();
+      requestState->timeoutTimer.reset();
+    }
+
+    detail::setPromiseValueNoThrow(requestState->promise, detail::makeInternalErrorResponse(requestState->request.id, effectiveReason, std::nullopt));
+  }
+}
+
 auto Router::dispatchResponse(const RequestContext &context, const Response &response) -> bool
 {
   static_cast<void>(context);
@@ -872,6 +1101,116 @@ auto Router::dispatchResponse(const RequestContext &context, const Response &res
   return true;
 }
 
+auto Router::abortInFlightRequest(const RequestId &requestId, std::string_view reason) -> bool
+{
+  const std::shared_ptr<InFlightRequestState> inFlightRequest = popInFlightRequest(requestId, MarkIgnoredResponseId::kNo);
+  if (inFlightRequest == nullptr)
+  {
+    return false;
+  }
+
+  if (inFlightRequest->timeoutTimer)
+  {
+    inFlightRequest->timeoutTimer->cancel();
+    inFlightRequest->timeoutTimer.reset();
+  }
+
+  detail::setPromiseValueNoThrow(inFlightRequest->promise, detail::makeInternalErrorResponse(requestId, std::string(reason), std::nullopt));
+  return true;
+}
+
+auto Router::abortAllInFlightRequests(std::string_view reason) -> std::size_t
+{
+  std::vector<std::shared_ptr<InFlightRequestState>> aborted;
+  {
+    const std::scoped_lock lock(mutex_);
+    aborted.reserve(inFlightRequests_.size());
+    for (auto &entry : inFlightRequests_)
+    {
+      aborted.push_back(std::move(entry.second));
+    }
+    inFlightRequests_.clear();
+    requestIdsByProgressToken_.clear();
+  }
+
+  for (const auto &requestState : aborted)
+  {
+    if (requestState->timeoutTimer)
+    {
+      requestState->timeoutTimer->cancel();
+      requestState->timeoutTimer.reset();
+    }
+
+    detail::setPromiseValueNoThrow(requestState->promise, detail::makeInternalErrorResponse(requestState->request.id, std::string(reason), std::nullopt));
+  }
+
+  return aborted.size();
+}
+
+auto Router::stopTimeoutWorker() noexcept -> void
+{
+  if (isCurrentThreadTimeoutWorker())
+  {
+    try
+    {
+      const std::scoped_lock lock(mutex_);
+      if (timeoutPool_ && !options_.timeoutPool)
+      {
+        timeoutPool_->stop();
+        retiredTimeoutPools_.push_back(std::move(timeoutPool_));
+      }
+    }
+    catch (...)
+    {
+      // noexcept guarantee
+    }
+    return;
+  }
+
+  try
+  {
+    const std::scoped_lock stopLock(timeoutStopMutex_);
+    std::vector<std::shared_ptr<boost::asio::thread_pool>> poolsToStop;
+    {
+      const std::scoped_lock lock(mutex_);
+      poolsToStop.swap(retiredTimeoutPools_);
+      if (timeoutPool_ && !options_.timeoutPool)
+      {
+        poolsToStop.push_back(std::move(timeoutPool_));
+      }
+    }
+
+    for (const auto &pool : poolsToStop)
+    {
+      if (pool != nullptr)
+      {
+        pool->stop();
+        pool->join();
+      }
+    }
+  }
+  catch (...)
+  {
+    // noexcept guarantee
+  }
+}
+
+auto Router::isCurrentThreadTimeoutWorker() const noexcept -> bool
+{
+  for (const detail::RouterTimeoutThreadFrame *frame = detail::currentTimeoutThreadFrame(); frame != nullptr; frame = frame->previous)
+  {
+    if (frame->router == this)
+    {
+      return true;
+    }
+  }
+  return false;
+}
+
+auto Router::isCurrentThreadAnyTimeoutWorker() noexcept -> bool
+{
+  return detail::currentTimeoutThreadFrame() != nullptr;
+}
 auto Router::emitProgress(const RequestContext &context, const Request &request, double progress, std::optional<double> total, std::optional<std::string> message) -> bool
 {
   const std::optional<RequestId> progressToken = util::progress::extractProgressToken(request);
@@ -960,6 +1299,11 @@ auto Router::markInboundRequestActive(const RequestContext &context, const Reque
   requestState.progressToken = util::progress::extractProgressToken(request);
 
   auto &senderRequests = inboundState_->inboundRequestsBySender[sender];
+  if (senderRequests.find(request.id) != senderRequests.end())
+  {
+    return InboundRequestActivationResult::kDuplicateRequestId;
+  }
+
   senderRequests[request.id] = requestState;
 
   if (requestState.progressToken.has_value())

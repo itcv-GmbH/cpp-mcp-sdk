@@ -1,9 +1,10 @@
 # cpp-mcp-sdk platform-matrix pipeline (Conan 2 only — vcpkg is deprecated).
 #
-# Runner topology on this instance (verified 2026-08-27 via glab api):
-#   - Linux jobs: tags [linux, docker] -> runner-autoscaler-instance
-#     (id 80; instance runner, Docker executor on ephemeral Hetzner VMs,
-#     amd64).
+# Runner topology on this instance (Linux verified 2026-12-03, the rest
+# 2026-08-27, via glab api):
+#   - Linux jobs: Docker executor on ephemeral Hetzner VMs, amd64. Tags
+#     [linux, docker] match both runner-autoscaler-4gb (id 81) and
+#     runner-autoscaler-8gb (id 82); the build jobs add the tag 8gb.
 #   - Windows job: tags [windows, build] -> WINBUILD02/03/04 shared runners
 #     (shell executor, PowerShell, MSVC 14.3; CMake/Ninja on PATH). Conan is
 #     fetched as the portable standalone zip from the pinned GitHub release
@@ -28,7 +29,11 @@
 # checks, full ctest suite (Release + Debug), the auth-off feature-matrix
 # variant, the per-mode coverage gate (Linux; GNU/lcov backend), and the
 # package consumer contract via `conan create` (test_package links
-# mcp::mcp_sdk against the exact boost/jsoncons/openssl pins).
+# mcp::mcp_sdk against the exact boost/jsoncons/openssl pins). GitLab also
+# runs the sanitizer lanes (AddressSanitizer with UBSan, ThreadSanitizer) and
+# is the gating host for the interop and conformance lanes (L3 Python
+# reference SDKs, L4 TypeScript SDK, L5 official conformance suite); see the
+# lane section below.
 #
 # CONAN_HOME is isolated per job inside the project dir: the Conan cache is
 # not concurrency-safe, and the macOS/Windows runners are shared across
@@ -36,19 +41,24 @@
 
 variables:
   CONAN_HOME: "$CI_PROJECT_DIR/.conan"
-  # The autoscaler Hetzner VMs expose more cores than RAM can feed for this
-  # codebase's heaviest TUs (jsoncons/Boost template churn peaks at >1.5 GB
-  # per cc1plus); unrestricted --parallel OOM-kills the compiler. 4 jobs is
-  # the configuration proven on GitHub's 4-core ubuntu-24.04 runners.
+  # The number of compile jobs is bounded by memory, not by cores. One source,
+  # src/transport/http/runtime.cpp, needs 2.1 GB to compile (Release), 2.3 GB
+  # (Debug), 2.6 GB (coverage) and 3.1 GB (AddressSanitizer); every other
+  # source stays below 1.2 GB (measured with GCC 13/14 on 2026-12-03). 4 jobs
+  # suit the macOS and Windows runners. The Linux build jobs ask for the 8 GB
+  # autoscaler runner and derive their value from the VM's memory (see
+  # .linux-base): on the 4 GB runner the coverage and the AddressSanitizer
+  # builds had their compiler OOM-killed (pipelines 31683 and 31686).
   CMAKE_BUILD_PARALLEL_LEVEL: "4"
 
 stages:
   - lint
   - build
+  - evidence
 
 # ---------------------------------------------------------------------------
 # Codebase enforcement checks (naming, include policy, namespace layout,
-# index hygiene, version consistency).
+# index hygiene, version consistency, extension scenario registry + tooling).
 # ---------------------------------------------------------------------------
 
 lint:codebase-checks:
@@ -61,6 +71,9 @@ lint:codebase-checks:
     - apt-get install -y -qq --no-install-recommends git
   script:
     - python3 tools/checks/run_checks.py
+    - python3 tools/checks/test_check_extension_scenarios.py
+    - python3 tools/extensions/test_make_evidence.py
+    - python3 tools/extensions/test_collect_ci_evidence.py
 
 # ---------------------------------------------------------------------------
 # Linux (Conan Center binaries where available; boost builds from source
@@ -69,7 +82,7 @@ lint:codebase-checks:
 
 .linux-base:
   image: ubuntu:24.04
-  tags: [linux, docker]
+  tags: [linux, docker, 8gb]
   before_script:
     - apt-get update -qq
     # g++ gives the stock-GCC jobs (coverage) a compiler; the gcc-14 jobs
@@ -78,6 +91,11 @@ lint:codebase-checks:
     # Ninja is installed.
     - apt-get install -y -qq --no-install-recommends git ca-certificates g++ make pkg-config cmake ninja-build python3-pip
     - python3 -m pip install -q --break-system-packages conan==2.31.2
+    # Compile jobs from the VM's memory: 3 GB for the one heavy source, one
+    # more job per further 1.2 GB, at most four (four on 8 GB, one on 4 GB).
+    - >-
+      export CMAKE_BUILD_PARALLEL_LEVEL="$(awk '/^MemTotal:/ { jobs = 1 + int(($2 - 3145728) / 1258291); if (jobs < 1) jobs = 1; if (jobs > 4) jobs = 4; print jobs }' /proc/meminfo)"
+    - echo "compile jobs $CMAKE_BUILD_PARALLEL_LEVEL"
 
 .linux-gcc-base:
   extends: .linux-base
@@ -99,7 +117,9 @@ build:linux:gcc-14:
   timeout: 90m
   script:
     - conan profile detect --force
-    # Developer graph: full ctest suite.
+    - rm -rf build/ci/catch2-junit-linux build/ci/evidence-meta
+    # Developer graph: full ctest suite + all examples (the command-line -D
+    # overrides the toolchain's non-FORCE MCP_SDK_BUILD_EXAMPLES=OFF default).
     - >-
       conan install . --output-folder=build/dev -o "&:with_tests=True"
       -s compiler=gcc -s compiler.version=14 -s arch=x86_64 -s build_type=Release
@@ -108,14 +128,42 @@ build:linux:gcc-14:
       cmake --fresh -S . -B build/ci
       -DCMAKE_TOOLCHAIN_FILE=build/dev/conan_generators/conan_toolchain.cmake
       -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
-    - cmake --build build/ci --parallel 4
-    - ctest --test-dir build/ci -C Release --output-on-failure --no-tests=error --parallel 2
+      -DMCP_SDK_BUILD_EXAMPLES=ON
+      -DMCP_SDK_CATCH2_JUNIT_DIR="$CI_PROJECT_DIR/build/ci/catch2-junit-linux"
+    - cmake --build build/ci --parallel "$CMAKE_BUILD_PARALLEL_LEVEL"
+    - started_at="$(date -u +%FT%TZ)"
+    - rc=0
+    - >-
+      ctest --test-dir build/ci -C Release --output-on-failure --no-tests=error --parallel 2
+      --output-junit "$CI_PROJECT_DIR/build/ci/junit-release.xml" || rc=$?
+    - >-
+      python3 tools/extensions/collect_ci_evidence.py write-meta
+      --lane L1-unit-linux
+      --out "$CI_PROJECT_DIR/build/ci/evidence-meta/L1-unit-linux.json"
+      --exit-code "$rc"
+      --started-at "$started_at"
+      --finished-at "$(date -u +%FT%TZ)"
+      --build-dir build/ci
+      --ctest-junit build/ci/junit-release.xml
+      --catch2-junit build/ci/catch2-junit-linux
+    - test "$rc" -eq 0
     # Package contract: builds the library + runs test_package (a consumer
     # against find_package(mcp_sdk) -> mcp::mcp_sdk with exact dep pins).
     - >-
       conan create . --version="$(tr -d '[:space:]' < VERSION)"
       -s compiler=gcc -s compiler.version=14 -s arch=x86_64 -s build_type=Release
       --build=missing
+  # Evidence records (plan section 4) are built from these JUnit files; they
+  # must outlast the release, hence six months instead of the usual week.
+  artifacts:
+    when: always
+    expire_in: 6 months
+    reports:
+      junit: build/ci/junit-release.xml
+    paths:
+      - build/ci/junit-release.xml
+      - build/ci/catch2-junit-linux/*.xml
+      - build/ci/evidence-meta/L1-unit-linux.json
 
 build:linux:gcc-14:debug:
   extends: .linux-gcc-base
@@ -123,6 +171,7 @@ build:linux:gcc-14:debug:
   timeout: 90m
   script:
     - conan profile detect --force
+    - rm -rf build/ci/catch2-junit-linux-debug build/ci/evidence-meta
     - >-
       conan install . --output-folder=build/dev -o "&:with_tests=True"
       -s compiler=gcc -s compiler.version=14 -s arch=x86_64 -s build_type=Debug
@@ -131,10 +180,35 @@ build:linux:gcc-14:debug:
       cmake --fresh -S . -B build/ci
       -DCMAKE_TOOLCHAIN_FILE=build/dev/conan_generators/conan_toolchain.cmake
       -DCMAKE_BUILD_TYPE=Debug -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
-    - cmake --build build/ci --parallel 4
-    - ctest --test-dir build/ci -C Debug --output-on-failure --no-tests=error --parallel 2
+      -DMCP_SDK_CATCH2_JUNIT_DIR="$CI_PROJECT_DIR/build/ci/catch2-junit-linux-debug"
+    - cmake --build build/ci --parallel "$CMAKE_BUILD_PARALLEL_LEVEL"
+    - started_at="$(date -u +%FT%TZ)"
+    - rc=0
+    - >-
+      ctest --test-dir build/ci -C Debug --output-on-failure --no-tests=error --parallel 2
+      --output-junit "$CI_PROJECT_DIR/build/ci/junit-debug.xml" || rc=$?
+    - >-
+      python3 tools/extensions/collect_ci_evidence.py write-meta
+      --lane L1-unit-linux-debug
+      --out "$CI_PROJECT_DIR/build/ci/evidence-meta/L1-unit-linux-debug.json"
+      --exit-code "$rc"
+      --started-at "$started_at"
+      --finished-at "$(date -u +%FT%TZ)"
+      --build-dir build/ci
+      --ctest-junit build/ci/junit-debug.xml
+      --catch2-junit build/ci/catch2-junit-linux-debug
+    - test "$rc" -eq 0
+  artifacts:
+    when: always
+    expire_in: 6 months
+    reports:
+      junit: build/ci/junit-debug.xml
+    paths:
+      - build/ci/junit-debug.xml
+      - build/ci/catch2-junit-linux-debug/*.xml
+      - build/ci/evidence-meta/L1-unit-linux-debug.json
 
-# Feature-matrix variant (mirrors the GitHub auth-off job): the OAuth client
+# Feature-matrix variant (L2, mirrors the GitHub auth-off job): the OAuth client
 # degrades to its disabled implementation; authorization suites are excluded.
 build:linux:auth-off:
   extends: .linux-gcc-base
@@ -142,18 +216,48 @@ build:linux:auth-off:
   timeout: 90m
   script:
     - conan profile detect --force
+    - rm -rf build/ci/catch2-junit-auth-off build/ci/evidence-meta
     - >-
-      conan install . --output-folder=build/dev -o "&:with_tests=True" -o "&:with_auth=False"
+      conan install . --output-folder=build/dev -o "&:with_tests=True" -o "&:with_auth=False" -o "&:with_skills=False"
       -s compiler=gcc -s compiler.version=14 -s arch=x86_64 -s build_type=Release
       --build=missing
     - >-
       cmake --fresh -S . -B build/ci
       -DCMAKE_TOOLCHAIN_FILE=build/dev/conan_generators/conan_toolchain.cmake
       -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
-    - cmake --build build/ci --parallel 4
-    - ctest --test-dir build/ci -C Release -R mcp_sdk_test_auth_oauth_client_disabled --output-on-failure --no-tests=error
-    - ctest --test-dir build/ci -C Release --output-on-failure --no-tests=error --parallel 2 -E "authorization|mcp_sdk_test_auth_oauth_client"
-
+      -DMCP_SDK_CATCH2_JUNIT_DIR="$CI_PROJECT_DIR/build/ci/catch2-junit-auth-off"
+    - cmake --build build/ci --parallel "$CMAKE_BUILD_PARALLEL_LEVEL"
+    - started_at="$(date -u +%FT%TZ)"
+    - rc=0
+    - >-
+      ctest --test-dir build/ci -C Release -R mcp_sdk_test_auth_oauth_client_disabled
+      --output-on-failure --no-tests=error
+      --output-junit "$CI_PROJECT_DIR/build/ci/junit-auth-off-disabled.xml" || rc=$?
+    - >-
+      ctest --test-dir build/ci -C Release --output-on-failure --no-tests=error --parallel 2
+      -E "authorization|mcp_sdk_test_auth_oauth_client"
+      --output-junit "$CI_PROJECT_DIR/build/ci/junit-auth-off-core.xml" || rc=$?
+    - >-
+      python3 tools/extensions/collect_ci_evidence.py write-meta
+      --lane L2-auth-off
+      --out "$CI_PROJECT_DIR/build/ci/evidence-meta/L2-auth-off.json"
+      --exit-code "$rc"
+      --started-at "$started_at"
+      --finished-at "$(date -u +%FT%TZ)"
+      --build-dir build/ci
+      --ctest-junit build/ci/junit-auth-off-disabled.xml
+      --ctest-junit build/ci/junit-auth-off-core.xml
+      --catch2-junit build/ci/catch2-junit-auth-off
+    - test "$rc" -eq 0
+  artifacts:
+    when: always
+    expire_in: 6 months
+    reports:
+      junit: build/ci/junit-auth-off-*.xml
+    paths:
+      - build/ci/junit-auth-off-*.xml
+      - build/ci/catch2-junit-auth-off/*.xml
+      - build/ci/evidence-meta/L2-auth-off.json
 # Per-mode (legacy + stateless) library line-coverage gate: MCP_SDK_COVERAGE
 # instrumentation (GNU/gcov/lcov backend). The gate threshold is per mode:
 # coverage_profiles.json's threshold_percent overrides MCP_SDK_COVERAGE_THRESHOLD
@@ -180,7 +284,7 @@ coverage:linux:gcc:
       cmake --fresh -S . -B build/ci
       -DCMAKE_TOOLCHAIN_FILE=build/dev/conan_generators/conan_toolchain.cmake
       -DCMAKE_BUILD_TYPE=Debug -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
-    - cmake --build build/ci --parallel 4
+    - cmake --build build/ci --parallel "$CMAKE_BUILD_PARALLEL_LEVEL"
     - cmake --build build/ci --target mcp-sdk-coverage-gate
   artifacts:
     when: always
@@ -188,6 +292,262 @@ coverage:linux:gcc:
     paths:
       - build/ci/coverage-report/
 
+# ---------------------------------------------------------------------------
+# Sanitizer lanes: the full ctest suite, instrumented through
+# MCP_SDK_SANITIZER (cmake/Sanitizers.cmake). Dependencies are not
+# instrumented. The Hetzner VMs run with vm.mmap_rnd_bits=32, under which
+# ThreadSanitizer cannot map its shadow memory (36 of 40 starts failed in a
+# probe on 2026-12-03), so that lane runs its tests with address-space
+# randomisation switched off.
+# ---------------------------------------------------------------------------
+
+.linux-sanitize:
+  extends: .linux-gcc-base
+  stage: build
+  timeout: 90m
+  script:
+    - conan profile detect --force
+    - rm -rf "build/ci/catch2-junit-sanitize-$SANITIZER" build/ci/evidence-meta
+    - >-
+      conan install . --output-folder=build/dev -o "&:with_tests=True"
+      -s compiler=gcc -s compiler.version=14 -s arch=x86_64 -s build_type=Release
+      --build=missing
+    - >-
+      cmake --fresh -S . -B build/ci
+      -DCMAKE_TOOLCHAIN_FILE=build/dev/conan_generators/conan_toolchain.cmake
+      -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+      -DMCP_SDK_SANITIZER="$SANITIZER"
+      -DMCP_SDK_CATCH2_JUNIT_DIR="$CI_PROJECT_DIR/build/ci/catch2-junit-sanitize-$SANITIZER"
+    - cmake --build build/ci --parallel "$CMAKE_BUILD_PARALLEL_LEVEL"
+    - started_at="$(date -u +%FT%TZ)"
+    - rc=0
+    - >-
+      $TEST_WRAPPER ctest --test-dir build/ci -C Release --output-on-failure --no-tests=error --parallel 2
+      --output-junit "$CI_PROJECT_DIR/build/ci/junit-sanitize-$SANITIZER.xml" || rc=$?
+    - >-
+      python3 tools/extensions/collect_ci_evidence.py write-meta
+      --lane "L6-sanitize-$SANITIZER"
+      --out "$CI_PROJECT_DIR/build/ci/evidence-meta/L6-sanitize-$SANITIZER.json"
+      --exit-code "$rc"
+      --started-at "$started_at"
+      --finished-at "$(date -u +%FT%TZ)"
+      --build-dir build/ci
+      --ctest-junit "build/ci/junit-sanitize-$SANITIZER.xml"
+      --catch2-junit "build/ci/catch2-junit-sanitize-$SANITIZER"
+    - test "$rc" -eq 0
+  artifacts:
+    when: always
+    expire_in: 6 months
+    reports:
+      junit: build/ci/junit-sanitize-*.xml
+    paths:
+      - build/ci/junit-sanitize-*.xml
+      - build/ci/catch2-junit-sanitize-*/*.xml
+      - build/ci/evidence-meta/L6-sanitize-*.json
+sanitize:linux:address:
+  extends: .linux-sanitize
+  variables:
+    SANITIZER: address
+    TEST_WRAPPER: ""
+
+sanitize:linux:thread:
+  extends: .linux-sanitize
+  variables:
+    SANITIZER: thread
+    TEST_WRAPPER: "setarch x86_64 -R"
+
+# ---------------------------------------------------------------------------
+# Interop and conformance lanes (plan section 7: L3, L4, L5). Each lane is a
+# CTest label behind an opt-in CMake option, so the same command runs
+# locally; these jobs are the gating hosts (GitHub Actions mirrors them as
+# advisory). Linux/gcc-14 only, as on GitHub. Every lane job publishes its
+# `ctest --output-junit` file and the runners' JSON results for six months:
+# the plan's evidence records are built from them and must outlast the
+# release.
+# ---------------------------------------------------------------------------
+
+# L3: Python reference SDKs (mcp 1.30.0 handshake lane, mcp 2.2.0 stateless
+# lane), pinned by tests/integration/fixtures/*requirements*.txt.
+interop:linux:python-reference:
+  extends: .linux-gcc-base
+  stage: build
+  timeout: 90m
+  before_script:
+    - !reference [.linux-gcc-base, before_script]
+    # The setup tests create virtual environments; Ubuntu's python3 needs
+    # python3-venv for that (ensurepip is split out of the base package).
+    - apt-get install -y -qq --no-install-recommends python3-venv
+  script:
+    - conan profile detect --force
+    - >-
+      conan install . --output-folder=build/dev -o "&:with_tests=True"
+      -s compiler=gcc -s compiler.version=14 -s arch=x86_64 -s build_type=Release
+      --build=missing
+    # The recipe's toolchain pins MCP_SDK_INTEGRATION_TESTS=OFF for the shared
+    # developer/published graph; the command-line -D (applied on top of the
+    # toolchain's non-FORCE cache set) enables the lane for this job only.
+    - >-
+      cmake --fresh -S . -B build/ci
+      -DCMAKE_TOOLCHAIN_FILE=build/dev/conan_generators/conan_toolchain.cmake
+      -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+      -DMCP_SDK_INTEGRATION_TESTS=ON
+    - cmake --build build/ci --parallel "$CMAKE_BUILD_PARALLEL_LEVEL"
+    # Sequential, like the GitHub job: the reference tests order themselves
+    # behind the venv setup tests. Run the four DEV-2 known gaps (`reference_gap`)
+    # non-gating right afterwards (reusing the v2 venv) so the L3 evidence record
+    # records their actual outcome instead of leaving them not-run.
+    - started_at="$(date -u +%FT%TZ)"
+    - rc=0
+    - >-
+      ctest --test-dir build/ci -C Release -L integration --output-on-failure --no-tests=error
+      --output-junit "$CI_PROJECT_DIR/build/ci/junit-integration.xml" || rc=$?
+    - >-
+      ctest --test-dir build/ci -C Release -L reference_gap --output-on-failure --no-tests=error
+      --output-junit "$CI_PROJECT_DIR/build/ci/junit-reference-gap.xml"
+      || echo "Known reference SDK gaps still fail (non-gating): tests/integration/COVERAGE.md"
+    - >-
+      python3 tools/extensions/collect_ci_evidence.py write-meta
+      --lane L3-interop-python
+      --out "$CI_PROJECT_DIR/build/ci/evidence-meta/L3-interop-python.json"
+      --exit-code "$rc"
+      --started-at "$started_at"
+      --finished-at "$(date -u +%FT%TZ)"
+      --build-dir build/ci
+      --peer-version mcp-v1=1.30.0
+      --peer-version mcp=2.2.0
+      --ctest-junit build/ci/junit-integration.xml
+      --ctest-junit build/ci/junit-reference-gap.xml
+    - test "$rc" -eq 0
+  artifacts:
+    when: always
+    expire_in: 6 months
+    reports:
+      junit: build/ci/junit-integration.xml
+    paths:
+      - build/ci/junit-integration.xml
+      - build/ci/junit-reference-gap.xml
+      - build/ci/evidence-meta/L3-interop-python.json
+# Node.js for the L4/L5 lanes: Node 24 LTS (supported until 2028-04). The
+# lockfiles need node >= 22 (strictest `engines` entry; Node 20 is end of
+# life), and Node 24 is what both upstreams build with (the conformance
+# suite's CI, the TypeScript SDK's release workflow). Ubuntu 24.04's own
+# nodejs (18.x) is too old, so the official tarball is fetched and its
+# SHA-256 (from nodejs.org/dist/v24.23.0/SHASUMS256.txt) checked before use.
+.linux-node-base:
+  extends: .linux-gcc-base
+  variables:
+    NODE_VERSION: "24.23.0"
+    NODE_DIST_SHA256: "87245483164e626bcc267117435d5642609c53df37a26cc51d9545cc9956b49a"
+  before_script:
+    - !reference [.linux-gcc-base, before_script]
+    - apt-get install -y -qq --no-install-recommends curl
+    - curl -fsSL --retry 3 -o /tmp/node.tar.gz "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.gz"
+    - echo "${NODE_DIST_SHA256}  /tmp/node.tar.gz" | sha256sum -c -
+    - mkdir -p /opt/node && tar -xzf /tmp/node.tar.gz -C /opt/node --strip-components=1
+    - export PATH="/opt/node/bin:$PATH"
+    - node --version && npm --version
+
+# L4: TypeScript SDK interop (@modelcontextprotocol/client and /server
+# 2.4.0, /node 2.1.2, /ext-tasks 0.2.3), pinned by
+# tests/interop_ts/package-lock.json and installed by an `npm ci` setup test.
+interop:linux:typescript:
+  extends: .linux-node-base
+  stage: build
+  timeout: 90m
+  script:
+    - conan profile detect --force
+    - >-
+      conan install . --output-folder=build/dev -o "&:with_tests=True"
+      -s compiler=gcc -s compiler.version=14 -s arch=x86_64 -s build_type=Release
+      --build=missing
+    - >-
+      cmake --fresh -S . -B build/ci
+      -DCMAKE_TOOLCHAIN_FILE=build/dev/conan_generators/conan_toolchain.cmake
+      -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+      -DMCP_SDK_TS_INTEROP_TESTS=ON
+    - cmake --build build/ci --parallel "$CMAKE_BUILD_PARALLEL_LEVEL"
+    - started_at="$(date -u +%FT%TZ)"
+    - rc=0
+    - >-
+      ctest --test-dir build/ci -C Release -L interop_ts --output-on-failure --no-tests=error
+      --output-junit "$CI_PROJECT_DIR/build/ci/junit-interop-ts.xml" || rc=$?
+    - >-
+      python3 tools/extensions/collect_ci_evidence.py write-meta
+      --lane L4-interop-typescript
+      --out "$CI_PROJECT_DIR/build/ci/evidence-meta/L4-interop-typescript.json"
+      --exit-code "$rc"
+      --started-at "$started_at"
+      --finished-at "$(date -u +%FT%TZ)"
+      --build-dir build/ci
+      --peer-version "node=$NODE_VERSION"
+      --peer-version @modelcontextprotocol/client=2.4.0
+      --peer-version @modelcontextprotocol/server=2.4.0
+      --peer-version @modelcontextprotocol/node=2.1.2
+      --peer-version @modelcontextprotocol/ext-tasks=0.2.3
+      --ctest-junit build/ci/junit-interop-ts.xml
+    - test "$rc" -eq 0
+  artifacts:
+    when: always
+    expire_in: 6 months
+    reports:
+      junit: build/ci/junit-interop-ts.xml
+    paths:
+      - build/ci/junit-interop-ts.xml
+      - build/ci/tests/interop_ts/results/
+      - build/ci/evidence-meta/L4-interop-typescript.json
+# L5: official conformance suite (@modelcontextprotocol/conformance
+# 0.2.0-alpha.12), pinned by tests/conformance_official/package-lock.json.
+# `conformance_official` gates: the core 2026-07-28 server scenarios that pass
+# today. `conformance_gap` runs the core scenarios that still fail
+# (tests/conformance_official/KNOWN_GAPS.md) first and never fails the job;
+# its JUnit file and JSON results are kept so each commit records their state.
+conformance:linux:official:
+  extends: .linux-node-base
+  stage: build
+  timeout: 90m
+  script:
+    - conan profile detect --force
+    - >-
+      conan install . --output-folder=build/dev -o "&:with_tests=True"
+      -s compiler=gcc -s compiler.version=14 -s arch=x86_64 -s build_type=Release
+      --build=missing
+    - >-
+      cmake --fresh -S . -B build/ci
+      -DCMAKE_TOOLCHAIN_FILE=build/dev/conan_generators/conan_toolchain.cmake
+      -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+      -DMCP_SDK_CONFORMANCE_TESTS=ON
+    - cmake --build build/ci --parallel "$CMAKE_BUILD_PARALLEL_LEVEL"
+    - >-
+      ctest --test-dir build/ci -C Release -L conformance_gap --output-on-failure --no-tests=error
+      --output-junit "$CI_PROJECT_DIR/build/ci/junit-conformance-gap.xml"
+      || echo "Known conformance gaps still fail (non-gating): tests/conformance_official/KNOWN_GAPS.md"
+    - started_at="$(date -u +%FT%TZ)"
+    - rc=0
+    - >-
+      ctest --test-dir build/ci -C Release -L conformance_official --output-on-failure --no-tests=error --parallel 2
+      --output-junit "$CI_PROJECT_DIR/build/ci/junit-conformance-official.xml" || rc=$?
+    - >-
+      python3 tools/extensions/collect_ci_evidence.py write-meta
+      --lane L5-conformance-official
+      --out "$CI_PROJECT_DIR/build/ci/evidence-meta/L5-conformance-official.json"
+      --exit-code "$rc"
+      --started-at "$started_at"
+      --finished-at "$(date -u +%FT%TZ)"
+      --build-dir build/ci
+      --peer-version "node=$NODE_VERSION"
+      --peer-version @modelcontextprotocol/conformance=0.2.0-alpha.12
+      --ctest-junit build/ci/junit-conformance-official.xml
+    - test "$rc" -eq 0
+  artifacts:
+    when: always
+    expire_in: 6 months
+    reports:
+      junit: build/ci/junit-conformance-official.xml
+    paths:
+      - build/ci/junit-conformance-official.xml
+      - build/ci/junit-conformance-gap.xml
+      - build/ci/tests/conformance_official/results/
+      - build/ci/evidence-meta/L5-conformance-official.json
 # ---------------------------------------------------------------------------
 # macOS (Mac mini runner) and Windows (WINBUILD shell runners): Release
 # ctest + package contract in one job each, mirroring the sibling SDKs.
@@ -202,6 +562,7 @@ build:macos:
     - export PATH="$(python3 -c 'import site; print(site.USER_BASE + "/bin")'):$PATH"
   script:
     - conan profile detect --force
+    - rm -rf build/ci/catch2-junit-macos build/ci/evidence-meta
     - >-
       conan install . --output-folder=build/dev -o "&:with_tests=True"
       -s build_type=Release --build=missing
@@ -209,10 +570,36 @@ build:macos:
       cmake --fresh -S . -B build/ci
       -DCMAKE_TOOLCHAIN_FILE=build/dev/conan_generators/conan_toolchain.cmake
       -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+      -DMCP_SDK_BUILD_EXAMPLES=ON
+      -DMCP_SDK_CATCH2_JUNIT_DIR="$CI_PROJECT_DIR/build/ci/catch2-junit-macos"
     - cmake --build build/ci --parallel 4
-    - ctest --test-dir build/ci -C Release --output-on-failure --no-tests=error --parallel 2
+    - started_at="$(date -u +%FT%TZ)"
+    - rc=0
+    - >-
+      ctest --test-dir build/ci -C Release --output-on-failure --no-tests=error --parallel 2
+      --output-junit "$CI_PROJECT_DIR/build/ci/junit-macos.xml" || rc=$?
+    - >-
+      python3 tools/extensions/collect_ci_evidence.py write-meta
+      --lane L1-unit-macos
+      --out "$CI_PROJECT_DIR/build/ci/evidence-meta/L1-unit-macos.json"
+      --exit-code "$rc"
+      --started-at "$started_at"
+      --finished-at "$(date -u +%FT%TZ)"
+      --build-dir build/ci
+      --ctest-junit build/ci/junit-macos.xml
+      --catch2-junit build/ci/catch2-junit-macos
+    - test "$rc" -eq 0
     - conan remove "cpp-mcp-sdk/*" -c
     - conan create . --version="$(tr -d '[:space:]' < VERSION)" -s build_type=Release --build=missing
+  artifacts:
+    when: always
+    expire_in: 6 months
+    reports:
+      junit: build/ci/junit-macos.xml
+    paths:
+      - build/ci/junit-macos.xml
+      - build/ci/catch2-junit-macos/*.xml
+      - build/ci/evidence-meta/L1-unit-macos.json
 
 build:windows:msvc:
   stage: build
@@ -235,6 +622,12 @@ build:windows:msvc:
     - $env:PATH = "$($conanExe.DirectoryName);$env:PATH"
   script:
     - conan profile detect --force
+    # Remove-Item on a missing path leaves $? false even with SilentlyContinue,
+    # and the runner fails the job on that: only remove what exists.
+    - >-
+      foreach ($stale in 'build/ci/catch2-junit-windows', 'build/ci/evidence-meta') {
+        if (Test-Path $stale) { Remove-Item -Recurse -Force $stale }
+      }
     # compiler.cppstd=17 is load-bearing: MSVC's implicit default is C++14,
     # and Catch2 built under a cppstd-14 config omits the
     # StringMaker<std::string_view> specialization (its declaration is gated
@@ -249,11 +642,117 @@ build:windows:msvc:
       cmake --fresh -S . -B build/ci
       "-DCMAKE_TOOLCHAIN_FILE=build/dev/conan_generators/conan_toolchain.cmake"
       -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+      -DMCP_SDK_BUILD_EXAMPLES=ON
+      "-DMCP_SDK_CATCH2_JUNIT_DIR=$env:CI_PROJECT_DIR/build/ci/catch2-junit-windows"
     - cmake --build build/ci --config Release --parallel 4
-    - ctest --test-dir build/ci -C Release --output-on-failure --no-tests=error --parallel 2
+    - |
+      $startedAt = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+      $prevNativeErr = if (Test-Path variable:PSNativeCommandUseErrorActionPreference) { $PSNativeCommandUseErrorActionPreference } else { $null }
+      if ($null -ne $prevNativeErr) { $PSNativeCommandUseErrorActionPreference = $false }
+      ctest --test-dir build/ci -C Release --output-on-failure --no-tests=error --parallel 2 --output-junit "$env:CI_PROJECT_DIR\build\ci\junit-windows.xml"
+      $rc = $LASTEXITCODE
+      if ($null -ne $prevNativeErr) { $PSNativeCommandUseErrorActionPreference = $prevNativeErr }
+      $finishedAt = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+      $compilerFile = Get-ChildItem -Path build/ci/CMakeFiles -Recurse -Filter CMakeCXXCompiler.cmake | Select-Object -First 1
+      $compilerText = if ($compilerFile) { Get-Content $compilerFile.FullName -Raw } else { '' }
+      $compId = if ($compilerText -match 'set\(CMAKE_CXX_COMPILER_ID "([^"]+)"\)') { $Matches[1] } else { 'MSVC' }
+      $compVer = if ($compilerText -match 'set\(CMAKE_CXX_COMPILER_VERSION "([^"]+)"\)') { $Matches[1] } else { 'unknown' }
+      $metaDir = Join-Path $env:CI_PROJECT_DIR 'build\ci\evidence-meta'
+      New-Item -ItemType Directory -Force -Path $metaDir | Out-Null
+      $meta = [ordered]@{
+        lane = 'L1-unit-windows'
+        compiler = "$compId $compVer"
+        os = [System.Environment]::OSVersion.VersionString
+        started_at = $startedAt
+        finished_at = $finishedAt
+        exit_code = [int]$rc
+        peer_versions = @{}
+        ctest_junit = @('build/ci/junit-windows.xml')
+        catch2_junit = @('build/ci/catch2-junit-windows')
+        conformance = @()
+      }
+      [System.IO.File]::WriteAllText((Join-Path $metaDir 'L1-unit-windows.json'), ($meta | ConvertTo-Json -Depth 4), [System.Text.UTF8Encoding]::new($false))
+      if ($rc -ne 0) { exit $rc }
     - conan remove "cpp-mcp-sdk/*" -c
     - $sdkVersion = (Get-Content VERSION -Raw).Trim()
     - conan create . --version=$sdkVersion -s compiler.cppstd=17 -s build_type=Release --build=missing
+  artifacts:
+    when: always
+    expire_in: 6 months
+    reports:
+      junit: build/ci/junit-windows.xml
+    paths:
+      - build/ci/junit-windows.xml
+      - build/ci/catch2-junit-windows/*.xml
+      - build/ci/evidence-meta/L1-unit-windows.json
+
+# ---------------------------------------------------------------------------
+# Evidence record assembly and verification (plan section 4).
+# Builds one immutable evidence record per lane via tools/extensions/make_evidence.py
+# and fails if any expected lane is missing, exited non-zero, omitted Catch2 per-case
+# XMLs, or reported any gating scenario in tests/extensions/registry/ as anything
+# other than "pass". The four DEV-2 upstream mcp==2.2.0 gaps (python-sdk#3776, #3800)
+# are passed as explicit --known-gap IDs and must still have been executed.
+# ---------------------------------------------------------------------------
+
+evidence:collect:
+  stage: evidence
+  # Also after a failed lane: the records of what failed are the point.
+  when: always
+  image: python:3.12-slim
+  tags: [linux, docker]
+  timeout: 15m
+  needs:
+    - job: build:linux:gcc-14
+      artifacts: true
+    - job: build:linux:gcc-14:debug
+      artifacts: true
+    - job: build:macos
+      artifacts: true
+    - job: build:windows:msvc
+      artifacts: true
+    - job: build:linux:auth-off
+      artifacts: true
+    - job: interop:linux:python-reference
+      artifacts: true
+    - job: interop:linux:typescript
+      artifacts: true
+    - job: conformance:linux:official
+      artifacts: true
+    - job: sanitize:linux:address
+      artifacts: true
+    - job: sanitize:linux:thread
+      artifacts: true
+  script:
+    - >-
+      python3 tools/extensions/collect_ci_evidence.py collect
+      --meta-dir build/ci/evidence-meta
+      --out-dir evidence
+      --commit "$CI_COMMIT_SHA"
+      --host gitlab
+      --expected-lane L1-unit-linux
+      --expected-lane L1-unit-linux-debug
+      --expected-lane L1-unit-macos
+      --expected-lane L1-unit-windows
+      --expected-lane L2-auth-off
+      --expected-lane L3-interop-python
+      --expected-lane L4-interop-typescript
+      --expected-lane L5-conformance-official
+      --expected-lane L6-sanitize-address
+      --expected-lane L6-sanitize-thread
+      --verify-l1-catch2-lane L6-sanitize-address
+      --verify-l1-catch2-lane L6-sanitize-thread
+      --require-catch2-lane L2-auth-off
+      --require-ctest-pass L2-auth-off:mcp_sdk_test_auth_oauth_client_disabled
+      --known-gap APP-P-814
+      --known-gap APP-P-815
+      --known-gap F1-P-807
+      --known-gap F1-P-808
+  artifacts:
+    when: always
+    expire_in: 6 months
+    paths:
+      - evidence/
 
 # ---------------------------------------------------------------------------
 # Publishes the vMAJOR.MINOR.PATCH tag to the Ordis project Conan registry

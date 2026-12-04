@@ -5,23 +5,51 @@ This document defines the initial public API surface and module boundaries for t
 ## Module Boundaries
 
 - JSON-RPC core:
-  - `include/mcp/jsonrpc/messages.hpp` contains message-level types for requests, notifications, and responses.
+  - `include/mcp/jsonrpc/all.hpp` (umbrella over `message.hpp`, `request.hpp`, `notification.hpp`, `response.hpp`, etc.) contains message-level types for requests, notifications, and responses.
   - `include/mcp/jsonrpc/router.hpp` contains method-based handler registration and dispatch contracts.
 - Lifecycle session:
-  - `include/mcp/lifecycle/session.hpp` contains `mcp::Session`, lifecycle state, outbound request APIs, and transport binding.
+  - `include/mcp/lifecycle/session.hpp` contains `mcp::lifecycle::Session` (aliased as `mcp::Session` in `include/mcp/session.hpp`), lifecycle state, outbound lifecycle enforcement, and transport attachment.
 - Schema validation:
   - `include/mcp/schema/validator.hpp` contains pinned MCP schema loading and validation APIs for method messages and tool schemas.
 - Transports:
   - `include/mcp/transport/transport.hpp` defines the base transport contract (`attach`, `start`, `stop`, `send`).
   - `include/mcp/transport/stdio_transport.hpp` defines stdio transport options and type.
-  - `include/mcp/transport/streamable_http_client_transport.hpp` defines Streamable HTTP transport options and type.
+  - `include/mcp/transport/streamable_http_client_transport.hpp` defines the Streamable HTTP client transport factory (`makeStreamableHttpClientTransport`) and includes client options.
+  - `include/mcp/transport/http/request_cancellation.hpp` defines `mcp::transport::http::RequestCancellation` (`ServerRequest::cancellation`, with `waitFor()` for interruptible waits, single-run hook consumption that destroys hook state before unblocking `clearHook()`, and reentrant-safe `clearHook()`), and `HttpClientRuntime::cancelInFlight()` cancels in-flight HTTP exchanges before or after response headers arrive.
+  - `include/mcp/transport/http/http_client_address_blocked_error.hpp` (also exported from `include/mcp/transport/all.hpp`) defines `HttpClientAddressBlockedError`, thrown when `HttpClientOptions::addressFilter` rejects every resolved address.
+  - `include/mcp/http/sse/event_stream_parser.hpp` defines `mcp::http::sse::EventStreamParser`, the incremental WHATWG Server-Sent Events parser shared by `parseEvents()` and live streams; `EventStreamParser(std::size_t maxMessageSizeBytes)` enforces a byte limit on each single line and on the combined `id` + `event` + `data` size of each event, discards data-less `event:` blocks, and treats empty `id:` fields as clearing `Last-Event-ID`.
 - Role facades:
-  - `include/mcp/server.hpp` defines `mcp::Server` as a server-facing facade over a shared session.
-  - `include/mcp/client.hpp` defines `mcp::Client` as a client-facing facade over a shared session.
+  - `include/mcp/server.hpp` defines `mcp::Server` as a server-facing facade over a shared session; `include/mcp/server/simple_server.hpp` defines `mcp::server::SimpleServer`, a registration-first server builder.
+  - `include/mcp/client.hpp` defines `mcp::Client` as a client-facing facade over a shared session. `Client::stop()` stops the transport, router timeout worker (`jsonrpc::Router::stopTimeoutWorker()`), subscription workers, internal pools, and session so no client or router thread calls into the client afterwards; calling `stop()` from a `sendRequestAsync` response callback returns immediately if another `stop()` is already in progress, or otherwise completes shutdown and defers only the callback-pool join to the next external `stop()` or `~Client()`, while calling `stop()` from inbound request/notification handlers, `listen()` handlers, task-augmented async workers, or router timeout callbacks throws `std::logic_error` without mutating state. Dropping the last `std::shared_ptr<Client>` on a client- or router-owned thread defers destruction to a reaper thread; call `Client::waitForDeferredDeletions()` from an external thread to join deferred destructions deterministically (`waitForDeferredDeletions()` throws `std::logic_error` on any client- or router-owned thread).
   - `include/mcp/session.hpp` defines `mcp::Session` for lifecycle session management.
-- Runners:
-  - `include/mcp/server/streamable_http_runner.hpp` defines `ServerFactory` contract and session isolation rules for HTTP runners.
-  - `ServerFactory = std::function<std::shared_ptr<mcp::Server>()>` - a session-agnostic factory for creating Server instances.
+- Auth:
+  - `include/mcp/auth/all.hpp` is the umbrella header for all auth types including async auth providers, verifiers, OAuth server/client types, protected resource metadata, the token endpoint client, the token providers and the authorization extension helpers. It includes `include/mcp/auth/jose/all.hpp` and, through the extension helpers, `include/mcp/client/client.hpp`; the JWT verifier has its own umbrella header (below).
+  - `include/mcp/auth/oauth_token_endpoint.hpp` is the token endpoint client: `requestToken()` sends a form-encoded token request (any grant type, `resource` always included) with client authentication (`client_secret_basic`, `client_secret_post`, `private_key_jwt`, chosen from the server metadata) and parses the RFC 6749 success and error responses.
+  - `include/mcp/auth/access_token_provider.hpp` defines `AccessTokenProvider`, the token source of the HTTP client transport (`HttpClientOptions::accessTokenProvider`, `StreamableHttpClientOptions::accessTokenProvider`): the transport asks it for a token before each request and reports a `401` through `handleUnauthorized()`. Implementations also provide `authorizationContext()`, an opaque key that changes with the token and scopes the client's private result cache, and may override `accessTokenWithContext()` (`TokenWithContext`) to return the token and authorization context atomically; for custom providers that do not override `accessTokenWithContext()`, the client fails closed and skips private-cache storage if a concurrent `401` rotation overlaps the read. `CachingAccessTokenProvider` caches a token, refreshes it before expiry and is bound to one issuer.
+  - `OAuthClientCredentialsProvider` and `EnterpriseManagedAuthorizationProvider` implement it for the two authorization extensions; `include/mcp/auth/authorization_extensions.hpp` connects a client with one of them and declares or advertises the extension.
+  - `include/mcp/auth/jose/all.hpp` holds the JWS primitives (RS256, ES256): compact parse, sign and verify, JWK and PEM key import, and the `JwsSigner` interface (`PemJwsSigner`, or an HSM/KMS-backed implementation).
+  - `include/mcp/auth/jwt/all.hpp` holds the built-in JWT access-token verifier (`AccessTokenVerifier`, an `OAuthTokenVerifier`) and its `JwksCache` (`JwksCacheOptions::fetchTimeout` bounds each key retrieval; an optional `refreshExecutor` keeps retrievals off the request path).
+  - Deadlines of the HTTP clients: `HttpClientOptions::connectTimeout` (30 s), `requestTimeout` (none by default) and `maxResponseBodyBytes` (8 MiB when zero); `DiscoverySecurityPolicy::requestTimeout` (30 s) for discovery and Server Card fetches; `OAuthResourceAuthorizationOptions::tokenRequestTimeout` (30 s) for the providers' token requests; `ResolveClientRegistrationRequest::requestTimeout` (30 s) and `securityPolicy` (`OAuthHttpSecurityPolicy`) for dynamic client registration. Defaults are listed in [security.md](security.md).
+  - With `MCP_SDK_ENABLE_AUTH=OFF` these headers stay available: constructors and token-endpoint, JOSE, and JWT key/parsing operations throw `OAuthClientError` (`kSecurityPolicyViolation`), while `jwt::verificationFailureName()` stays `noexcept` and returns the full `snake_case` names (and `KeySet::size()`/`empty()` and `AccessTokenVerifier::verify()`/`verifyToken()` do not throw).
+- Core constants and protocol errors:
+  - `include/mcp/sdk/version.hpp` defines protocol and SDK version constants and negotiated-version accessors.
+  - `include/mcp/sdk/errors.hpp` defines structured JSON-RPC error data (`code`, `message`, `data`).
+- Server runners (high-level transport orchestration):
+  - `include/mcp/server/all.hpp` provides access to all server and runner types via convenience includes.
+  - `include/mcp/server/server_factory.hpp` defines `mcp::server::ServerFactory` (`std::function<std::shared_ptr<Server>()>`), a session-agnostic factory for creating `Server` instances.
+  - `include/mcp/server/stdio_runner.hpp` defines `mcp::server::StdioServerRunner` for STDIO transport.
+  - `include/mcp/server/streamable_http_runner.hpp` defines `mcp::server::StreamableHttpServerRunner` for Streamable HTTP.
+  - `include/mcp/server/combined_runner.hpp` defines `mcp::server::CombinedServerRunner` for multi-transport servers.
+- Extensions (every extension is off until the application enables it; see [extensions.md](extensions.md)):
+  - `include/mcp/ext/all.hpp` is the extension framework: `ExtensionRegistry` and `ExtensionDescriptor` (methods, `Mcp-Name` sources and `resultType` values bound to an extension id), `clientDeclaresExtension()`/`clientExtensionSettings()` for handlers, and `makeMissingExtensionError()` (`-32021`). `ExtensionRegistry` starts with the built-in `io.modelcontextprotocol/ui` descriptor (`knownRevisions = {"2026-01-26"}`) without enabling Apps. It does not include the extension modules below.
+  - `include/mcp/ext/apps/all.hpp`: MCP Apps (`kStableRevision`, `isValidCspDomain`, `enableApps` for capabilities, `SimpleServer` or `Server`, `registerUiResource`, `linkTool(Server&, ToolDefinition&, const ToolUiLink&)`, `registerAppTool`, `validateToolUiLinks`, `requireReadableUiLinks`, `clientSupportsApps`; client `declareAppsSupport`, `resolveToolUiResourceUri`).
+  - `include/mcp/ext/skills/all.hpp`: Skills (`SkillCatalog`, `SkillCatalogOptions`, `SkillsServer`, `SkillsClient`, `SkillsClientOptions`; listings report rejected entries in `SkillListPage::problems`; `kRequiredMaxMessageSizeBytes` is the transport limit hosts and servers need). Present only when built with `MCP_SDK_ENABLE_SKILLS=ON`.
+  - `include/mcp/ext/server_card/all.hpp`: Server Cards (`ServerCardBuilder`, `ServerCardPublisher`, `ServerCardClient`; catalog entries past `maxCatalogEntryFetches` come back as `UnresolvedCatalogEntry` for `fetchCatalogEntry()`).
+  - Tasks live in the server and client modules: `CallToolResult::runAsTask()` with `ToolTaskContext` (`include/mcp/server/tool_task_context.hpp`), `TaskRecordResult::revision` / `TaskInputUpdateResult::revision` and `TaskReceiver::setErrorReporter()`, `mrtr::makeInputFetcher(InputHandlerSet, ClientCapabilityKinds, RequestContext)` (`ClientCapabilityKinds::samplingTools`), and `Client::callToolOrTask()`, `fetchTask()`, `provideTaskInput()`, `requestTaskCancellation()`, `waitForTask()` (`TaskWaitOptions`) and `listenTasks()` with `TaskHandle`.
+  - Capabilities: `ServerCapabilities::setExtension()`, `ClientCapabilities::setExtension()`, `SimpleServer::extension()` and `Client::declareExtension()` opt in; `Client::serverExtensions()` reads the server's advertisement.
+  - `jsonrpc::RequestContext` carries `clientExtensions` (the caller's validated declarations) and `requestMeta` (the raw request `_meta`).
+- Extra HTTP routes:
+  - `include/mcp/transport/http/http_route.hpp` defines `HttpRoute` (path, handler, whether it is served before authorization, `OPTIONS` headers). Routes are added with `StreamableHttpServer::addRoute()` or `StreamableHttpServerRunnerOptions::routes`; they answer `GET` and `OPTIONS` next to the MCP endpoint.
 
 ## Runner Behavior Rules
 
@@ -30,14 +58,19 @@ The SDK provides runners for different transport types. The following rules defi
 ### STDIO Runner
 
 - Creates a `Server` instance from the `ServerFactory` at the start of each `run()` call.
+- Serializes all stdout writes (responses, outbound notifications, subscription fan-out, and error responses) through one output channel.
 - Calls `mcp::Server::start()` before processing messages within `run()`.
-- Calls `mcp::Server::stop()` when `run()` exits (including on exceptions).
+- Calls `mcp::Server::stop()` when `run()` exits (including on exceptions) and closes the output channel afterwards.
 
 ### Streamable HTTP Runner
 
+- `start()` calls the `ServerFactory` once and runs that server's start validators (`Server::validateStart()`) before it accepts connections. When a validator refuses (for example the MCP Apps check that every linked UI resource is readable), the reason goes to `transportOptions.http.errorReporter`, `start()` rethrows it, and the runner stays stopped. The validated server serves the first session, or the stateless requests, so the number of factory calls is unchanged.
+- Modern `2026-07-28` stateless requests do not use `MCP-Session-Id` regardless of `requireSessionId`; one shared stateless `Server` instance serves all modern requests concurrently.
+- For legacy handshake requests (`2025-11-25` and earlier), `transportOptions.http.requireSessionId` (default `false`) selects between multi-client and single-client mode:
+
 #### requireSessionId=true (multi-client mode)
 
-- Creates a new `Server` instance per unique MCP-Session-Id.
+- Creates a new `Server` instance per unique MCP-Session-Id (the first session gets the server `start()` validated).
 - Session creation is triggered on the first accepted "initialize" request for a newly issued MCP-Session-Id.
 - Uses `RequestContext.sessionId` as the key to track per-session servers.
 - **Treats missing sessionId in requests as an internal error.**
@@ -46,60 +79,51 @@ The SDK provides runners for different transport types. The following rules defi
 
 #### requireSessionId=false (single-client mode)
 
-- Uses exactly one `Server` instance for all requests.
+- Uses exactly one `Server` instance for all legacy requests.
 - Treats `RequestContext.sessionId` as `std::nullopt` (the header is ignored).
-- Server instance is created and started on first accepted "initialize" request (not during runner initialization).
+- The server instance is created by the runner's `start()` and started (`Server::start()`) on the first accepted "initialize" request.
 - Does not provide per-session isolation; all clients share the same Server instance.
 - Calls `mcp::Server::stop()` when the runner is stopped or destroyed.
 
 ### Combined Runner
 
-- Creates one `Server` instance for STDIO transport.
-- Creates one `Server` instance per HTTP session when `requireSessionId=true`.
-- Uses the same lifecycle rules as individual runners for each transport.
+- Creates one `Server` instance for STDIO transport per `runStdio()` call.
+- Creates one `Server` instance per HTTP session when `requireSessionId=true` (and follows `StreamableHttpServerRunner` rules for `requireSessionId=false` and `2026-07-28` stateless requests).
+- Uses the same lifecycle rules as individual runners for each transport; its HTTP part goes through the Streamable HTTP runner's `start()`, so a refused start validator stops it before it serves.
 
 ### Cleanup Triggers
 
-- **HTTP DELETE**: When an HTTP DELETE request is received for a specific sessionId, the runner must drop the corresponding `Server` instance after calling `mcp::Server::stop()`.
-- **HTTP 404**: When the transport returns HTTP 404 for a session (indicating the session is expired or terminated), the runner must drop the corresponding `Server` instance after calling `mcp::Server::stop()`.
+- **HTTP DELETE**: When an HTTP DELETE request is received for a specific sessionId, the runner closes the session's outbound path before removing transport state, drops the corresponding `Server` instance, and offloads `mcp::Server::stop()` onto a background pool so unrelated HTTP sessions are not stalled waiting for task workers.
+- **HTTP 404 / eviction**: When the transport returns HTTP 404 for a session (expired or terminated) or evicts an idle/LRU session, the runner closes the session's outbound path before removing transport state, drops the corresponding `Server` instance, and offloads `mcp::Server::stop()` onto the same background pool. `StreamableHttpServer::enqueueServerMessage()` refuses session-targeted messages for inactive or removed sessions.
 
 ### Lifecycle Requirements
 
-- **Start**: The runner must call `mcp::Server::start()` for every `Server` instance it creates before handling any messages.
-- **Stop**: The runner must call `mcp::Server::stop()` before dropping a `Server` instance due to HTTP DELETE, HTTP 404 cleanup, runner stop, or runner destruction.
-- Auth:
-  - `include/mcp/auth/all.hpp` is the umbrella header for all auth types including async auth providers, verifiers, OAuth server/client types, and protected resource metadata.
-- Core constants and protocol errors:
-  - `include/mcp/sdk/version.hpp` defines protocol and SDK version constants and negotiated-version accessors.
-  - `include/mcp/sdk/errors.hpp` defines structured JSON-RPC error data (`code`, `message`, `data`).
-- Server runners (high-level transport orchestration):
-  - `include/mcp/server/all.hpp` provides access to all server and runner types via convenience includes.
-  - `include/mcp/server/stdio_runner.hpp` defines `mcp::server::StdioServerRunner` for STDIO transport.
-  - `include/mcp/server/streamable_http_runner.hpp` defines `mcp::server::StreamableHttpServerRunner` for Streamable HTTP.
-  - `include/mcp/server/combined_runner.hpp` defines `mcp::server::CombinedServerRunner` for multi-transport servers.
+- **Start**: The runner must call `mcp::Server::start()` for every `Server` instance it creates before handling any messages. `Server::start()` first runs the start validators installed with `Server::setStartValidator()` and `Server::setExtensionStartValidator()` (in name order) and throws the first refusal; `Server::validateStart()` runs them without starting.
+- **Stop**: The runner must call `mcp::Server::stop()` before dropping a `Server` instance due to HTTP DELETE, HTTP 404 cleanup, eviction, runner stop, or runner destruction. `Server::stop()` and `~Server()` close open subscriptions, cancel in-flight legacy and modern tasks before aborting in-flight outbound requests (`jsonrpc::Router::stopOutboundRequests()`), and join all task workers; a user tool handler that ignores cancellation and blocks indefinitely in user code will block `Server::stop()` and `~Server()` indefinitely.
 
 ## Ownership Model
 
-- `mcp::Client` and `mcp::Server` are thin facades that own `std::shared_ptr<mcp::Session>`.
-- `mcp::Session` owns JSON-RPC routing state and negotiated protocol version state.
-- A transport is attached to a session via `Session::attachTransport` and is started/stopped through the session lifecycle APIs.
+- `mcp::Client` and `mcp::Server` own a `std::shared_ptr<mcp::Session>` and their own `mcp::jsonrpc::Router`.
+- `mcp::Session` owns lifecycle state (`SessionState`) and negotiated protocol version/capability state.
+- `mcp::Client` owns the attached `mcp::transport::Transport` (via `connectStdio`, `connectHttp`, or `attachTransport`) and starts/stops it in `Client::start()` and `Client::stop()`. `Session::attachTransport()` only stores the transport pointer used by `Session::sendNotification()`; `Session::start()` and `Session::stop()` do not start or stop the transport.
 
 ## Handler and Request Model
 
-- Incoming request handlers are registered as `method -> RequestHandler` through `mcp::jsonrpc::Router` and exposed through `mcp::Session`.
-- Outbound requests support two completion styles:
-  - `Session::sendRequest(...)` returns `std::future<mcp::jsonrpc::Response>`.
-  - `Session::sendRequestAsync(...)` accepts a callback (`ResponseCallback`).
-- Notifications are one-way and use `Session::sendNotification(...)`.
+- Incoming request and notification handlers are registered as `method -> handler` through `mcp::jsonrpc::Router` (exposed via `Client::registerRequestHandler()`, `Client::registerNotificationHandler()`, `Server::registerRequestHandler()`, and `Server::registerNotificationHandler()`).
+- Outbound requests support two completion styles on `mcp::Client`:
+  - `Client::sendRequest(...)` returns `std::future<mcp::jsonrpc::Response>`.
+  - `Client::sendRequestAsync(...)` accepts a callback (`mcp::lifecycle::session::ResponseCallback`).
+  - `Server::sendRequest(...)` sends legacy server-initiated requests and returns `std::future<mcp::jsonrpc::Response>` (`Session::sendRequest()` and `Session::sendRequestAsync()` are compatibility wrappers that only enforce lifecycle and return a placeholder `ErrorResponse`).
+- Notifications are one-way and use `Client::sendNotification(...)` or `Server::sendNotification(...)` (which delegates to `Session::sendNotification(...)` on legacy sessions).
 
 ## Threading Model
 
-- The session exposes explicit threading policy through `SessionOptions::threading`.
-- Handler execution policy is configurable:
-  - `HandlerThreadingPolicy::kIoThread`: handlers run on the transport/IO execution context.
-  - `HandlerThreadingPolicy::kExecutor`: handlers run on a separate executor.
-- Applications may provide a custom executor implementation through `SessionThreading::handlerExecutor`.
-- If no custom executor is provided while using `kExecutor`, the implementation is expected to provide a default executor in the session runtime.
+- Client threading behavior:
+  - Inbound handler callbacks (`RootsProvider`, `SamplingCreateMessageHandler`, `FormElicitationHandler`, `UrlElicitationHandler`, `UrlElicitationCompletionHandler`) run serially on the router/I/O thread.
+  - `Client::sendRequestAsync(...)` response callbacks run serially on an internal single-threaded `boost::asio::thread_pool`.
+- HTTP server threading behavior:
+  - `HttpServerOptions::workerThreadCount` (`0` = `std::thread::hardware_concurrency()`, bounded to `[1, 256]`) sets the Boost.Asio I/O worker pool size.
+  - `StreamableHttpServerRunnerOptions::sharedCompletionPool` and `sharedTimeoutPool` let callers inject shared `boost::asio::thread_pool` instances for per-session routers (otherwise the runner creates default shared pools).
 
 ## Server Runners
 
@@ -115,20 +139,23 @@ Server runners provide high-level APIs for running MCP servers over various tran
 
 ### ServerFactory Contract
 
-All runners use a `ServerFactory` to create `mcp::Server` instances:
+All runners use a `ServerFactory` (defined in `include/mcp/server/server_factory.hpp`) to create `mcp::Server` instances:
 
 ```cpp
-using mcp::server::ServerFactory = std::function<std::shared_ptr<mcp::Server>()>;
+namespace mcp::server
+{
+using ServerFactory = std::function<std::shared_ptr<Server>()>;
+}
 ```
 
 The factory is invoked by the runner to create Server instances:
 - `mcp::server::StdioServerRunner`: creates one Server instance per `run()` call.
-- `mcp::server::StreamableHttpServerRunner`: creates one Server per session (when `requireSessionId=true`).
-- `mcp::server::CombinedServerRunner`: creates one Server for STDIO and one per HTTP session.
+- `mcp::server::StreamableHttpServerRunner`: creates one Server in `start()`, validates it and uses it for the first session (or all stateless requests), then one per further session (when `requireSessionId=true`).
+- `mcp::server::CombinedServerRunner`: creates one Server for STDIO per `runStdio()` call and delegates HTTP Server creation to `StreamableHttpServerRunner` (one per HTTP session when `requireSessionId=true`).
 
 ### STDIO Runner
 
-The STDIO runner provides a blocking `run()` method that reads JSON-RPC messages from stdin and writes responses to stdout. Log messages are written to stderr by default to avoid polluting the JSON-RPC protocol stream.
+The STDIO runner provides a blocking `run()` method that reads JSON-RPC messages from stdin and serializes all stdout writes (responses, outbound notifications, subscription fan-out, and error responses) through one output channel closed after `Server::stop()` when `run()` exits. Log messages are written to stderr by default to avoid polluting the JSON-RPC protocol stream.
 
 ```cpp
 #include <mcp/server.hpp>
@@ -160,9 +187,10 @@ mcp::server::StdioServerRunner runner(makeServer, options);
 
 ### Streamable HTTP Runner
 
-The HTTP runner provides `start()`/`stop()` methods for non-blocking operation. It manages an underlying `mcp::transport::HttpServerRuntime` and handles SSE streaming for notifications.
+The HTTP runner provides `start()`/`stop()` methods for non-blocking operation, plus `streamCount()` and `pendingSessionCount()` (forwarding `StreamableHttpServer::streamCount()` and `StreamableHttpServer::pendingSessionCount()` to inspect active stream records and sessions with queued server messages awaiting a stream). It manages an underlying `mcp::transport::http::HttpServerRuntime` and handles SSE streaming for notifications.
 
 ```cpp
+#include <iostream>
 #include <mcp/server.hpp>
 #include <mcp/server/streamable_http_runner.hpp>
 
@@ -182,16 +210,20 @@ runner.stop();
 
 For multi-client deployments, enable session IDs:
 ```cpp
+mcp::server::StreamableHttpServerRunnerOptions options;
 options.transportOptions.http.requireSessionId = true;
 ```
 
-This ensures each client receives a unique session ID, enabling proper request routing and isolation. See task-002 for the complete session isolation contract.
+This ensures each client receives a unique session ID, enabling proper request routing and isolation. See [Runner Behavior Rules](#runner-behavior-rules) for the complete session isolation contract.
 
 ### Combined Runner
 
 The combined runner supports running multiple transports simultaneously:
 
 ```cpp
+#include <mcp/server.hpp>
+#include <mcp/server/combined_runner.hpp>
+
 mcp::server::ServerFactory makeServer = [] {
   auto server = mcp::Server::create();
   server->registerTool(/* ... */);
@@ -204,15 +236,15 @@ options.enableHttp = true;
 options.httpOptions.transportOptions.http.requireSessionId = true;
 
 mcp::server::CombinedServerRunner runner(makeServer, options);
-runner.start();  // Starts HTTP in background, runs STDIO in foreground
-runner.stop();   // Stops HTTP
+runner.start();  // Starts HTTP in background, runs STDIO in foreground (stops HTTP on STDIO EOF)
+runner.stop();   // Stops HTTP if still running
 ```
 
 ### Relationship to Transport Primitives
 
 Runners wrap the lower-level transport types:
 - `mcp::server::StdioServerRunner` directly handles stdio I/O without using `StdioTransport::run()`.
-- `mcp::server::StreamableHttpServerRunner` owns `mcp::transport::HttpServerRuntime` and delegates to `mcp::transport::http::StreamableHttpServer`.
+- `mcp::server::StreamableHttpServerRunner` owns `mcp::transport::http::HttpServerRuntime` and delegates to `mcp::transport::http::StreamableHttpServer`.
 - `mcp::server::CombinedServerRunner` orchestrates multiple runners.
 
 Applications needing direct transport access can use the transport headers directly. Runners provide convenience; transports provide flexibility.

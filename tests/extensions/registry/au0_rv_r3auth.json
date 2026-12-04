@@ -1,0 +1,55 @@
+{
+  "package": "AU0",
+  "scenarios": [
+    {
+      "id": "AU0-P-940",
+      "polarity": "positive",
+      "rows": [
+        "AU0-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_token_provider",
+      "case": "CapturedException falls back to the original exception_ptr without terminating when cloning throws"
+    },
+    {
+      "id": "AU0-N-941",
+      "polarity": "negative",
+      "rows": [
+        "AU0-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_token_provider",
+      "case": "CachingAccessTokenProvider::rebind racing leader commit never leaves a waiter parked or returns an old-binding token"
+    },
+    {
+      "id": "AU0-N-942",
+      "polarity": "negative",
+      "rows": [
+        "AU0-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_token_provider",
+      "case": "CachingAccessTokenProvider waiter resuming after leader completion and rebind starts over against the new binding"
+    },
+    {
+      "id": "AU0-N-943",
+      "polarity": "negative",
+      "rows": [
+        "AU0-08"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_client_registration",
+      "case": "AU0-08: dynamic client registration ignores allowLoopbackHttp for non-loopback issuers"
+    },
+    {
+      "id": "AU0-P-944",
+      "polarity": "positive",
+      "rows": [
+        "AU0-08"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_client_registration",
+      "case": "AU0-08: dynamic client registration honours allowLoopbackHttp when the issuer is a loopback host"
+    }
+  ]
+}

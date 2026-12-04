@@ -1,0 +1,115 @@
+{
+  "package": "CRD",
+  "scenarios": [
+    {
+      "id": "CRD-P-580",
+      "polarity": "positive",
+      "rows": [
+        "CRD-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_client",
+      "case": "CRD-07: component-aware URL expansion accepts valid host labels including punycode and percent-encodes path and query values"
+    },
+    {
+      "id": "CRD-N-580",
+      "polarity": "negative",
+      "rows": [
+        "CRD-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_client",
+      "case": "CRD-07: URL template expansion refuses scheme, host-boundary, userinfo, port, backslash, encoded-slash and non-ASCII IDN injections"
+    },
+    {
+      "id": "CRD-N-581",
+      "polarity": "negative",
+      "rows": [
+        "CRD-08"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_client",
+      "case": "CRD-08: host-injection defaults or variables in a remote template never forge extensionsInfo trust"
+    },
+    {
+      "id": "CRD-P-582",
+      "polarity": "positive",
+      "rows": [
+        "CRD-01"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_model",
+      "case": "CRD-01: ServerCard::parse accepts cards within the document byte and JSON nesting depth limits"
+    },
+    {
+      "id": "CRD-N-582",
+      "polarity": "negative",
+      "rows": [
+        "CRD-01"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_model",
+      "case": "CRD-01: ServerCard::parse refuses documents exceeding the standalone byte limit or JSON nesting depth limit"
+    },
+    {
+      "id": "CRD-N-583",
+      "polarity": "negative",
+      "rows": [
+        "CRD-01"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_model",
+      "case": "CRD-01: websiteUrl, repository.url and icons[].src refuse disallowed URI schemes"
+    },
+    {
+      "id": "CRD-N-584",
+      "polarity": "negative",
+      "rows": [
+        "CRD-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_client",
+      "case": "CRD-07: discoverCatalog refuses deeply nested or oversized AI Catalog JSON without fetching entries"
+    },
+    {
+      "id": "CRD-P-585",
+      "polarity": "positive",
+      "rows": [
+        "CRD-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_client",
+      "case": "CRD-07: a 304 Not Modified updates stored Cache-Control max-age and no-cache directives per RFC 9111"
+    },
+    {
+      "id": "CRD-N-585",
+      "polarity": "negative",
+      "rows": [
+        "CRD-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_client",
+      "case": "CRD-07: a 304 Not Modified with Cache-Control no-store evicts the cached card and never re-stores it"
+    },
+    {
+      "id": "CRD-P-586",
+      "polarity": "positive",
+      "rows": [
+        "CRD-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_client",
+      "case": "CRD-07: discoverDomain accepts valid host names including punycode labels"
+    },
+    {
+      "id": "CRD-N-586",
+      "polarity": "negative",
+      "rows": [
+        "CRD-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_client",
+      "case": "CRD-07: discoverDomain refuses ports, schemes, userinfo, paths, queries, fragments, brackets and invalid host labels before sending a request"
+    }
+  ]
+}

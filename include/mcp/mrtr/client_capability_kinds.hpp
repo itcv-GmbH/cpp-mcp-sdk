@@ -15,6 +15,7 @@ struct ClientCapabilityKinds
   bool elicitationUrl = false;
   bool sampling = false;
   bool roots = false;
+  bool samplingTools = false;
 };
 
 }  // namespace mcp::mrtr

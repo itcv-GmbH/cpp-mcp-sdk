@@ -433,6 +433,7 @@ TEST_CASE("Client registration strategy selection follows pre-reg then CIMD then
   request.strategyConfiguration.dynamic.enabled = true;
   request.strategyConfiguration.dynamic.clientName = "Dynamic Client";
   request.strategyConfiguration.dynamic.redirectUris = {"http://127.0.0.1:8721/callback"};
+  request.securityPolicy.dnsResolver = [](std::string_view) -> std::vector<std::string> { return {"93.184.216.34"}; };
 
   std::uint32_t dynamicCalls = 0;
   request.httpExecutor = [&dynamicCalls](const mcp::auth::ClientRegistrationHttpRequest &) -> mcp::auth::ClientRegistrationHttpResponse
@@ -607,6 +608,7 @@ TEST_CASE("Authorization flow enforces SSRF and redirect hardening", "[conforman
     mcp::auth::OAuthTokenRequestExecutionRequest request;
     request.tokenRequest.method = "POST";
     request.tokenRequest.url = "https://auth.example.com/token";
+    request.securityPolicy.dnsResolver = [](std::string_view) -> std::vector<std::string> { return {"93.184.216.34"}; };
     request.requestExecutor = [&redirectedEndpointCalls](const mcp::auth::OAuthTokenHttpRequest &tokenRequest) -> mcp::auth::OAuthHttpResponse
     {
       mcp::auth::OAuthHttpResponse response;

@@ -14,6 +14,12 @@ Mode split:
 - **Stateless Mode**: the 2026-07-28 stateless core, exercised by
   `mcp_sdk_test_revision_matrix` (stateless lanes) and
   `mcp_sdk_test_modern_conformance` (modern-surface scenarios).
+- **Extensions**: the extension framework, MCP Apps, the OAuth client-credentials
+  and enterprise-managed authorization extensions and the built-in JWT verifier,
+  exercised against the Python reference SDK `mcp==2.2.0` in both directions
+  (`mcp_sdk_integration_reference_v2_ext_*`, label `integration_reference_ext`;
+  scenarios in `tests/extensions/registry/*_l3.json`). Items under
+  `### Known Gaps` run under the non-gating label `reference_gap`.
 
 ## Legacy Mode (2025-11-25 and earlier)
 
@@ -155,3 +161,110 @@ test even while the corresponding product work is not complete. When the
 product work lands, the status flips to Covered (and the mapped test asserts
 the full contract); until then the mapping pins the currently real observable
 (constants / absence semantics) so the row can never silently vanish.
+
+## Extensions (Python reference SDK v2)
+
+Cross-implementation only: every mapped test runs the C++ SDK against
+`mcp==2.2.0` (and, for auth, the test-owned authorization server and IdP in
+`python/oauth_test_server.py`). A Known Gaps row names the side at fault; its
+test runs under the non-gating label `reference_gap` and never counts as
+coverage for another row.
+
+### Framework
+
+| Protocol Item | Test Coverage |
+|--------------|---------------|
+| server extension advertisement (2026-07-28) | Covered |
+| server extension advertisement (initialize) | Covered (C++ server; Python server is a known gap) |
+| client extension declaration (2026-07-28 per request) | Covered |
+| client extension declaration (initialize) | Covered |
+| extension settings round trip | Covered |
+| unknown extension revision refused | Covered |
+| undeclared extension absent | Covered |
+
+### Apps
+
+| Protocol Item | Test Coverage |
+|--------------|---------------|
+| io.modelcontextprotocol/ui advertisement | Covered (C++ server; Python server on initialize is a known gap) |
+| Apps not advertised unless enabled | Covered |
+| ui:// resource read with the exact MIME type | Covered |
+| _meta.ui on resource list entry and content | Covered |
+| _meta.ui.resourceUri and visibility on tool | Covered |
+| deprecated ui/resourceUri key absent by default | Covered |
+| Apps client declaration (mimeTypes) | Covered |
+| exact MIME string required for Apps support | Covered |
+| tool text with and without Apps declaration | Covered |
+| tools/list independent of client capability | Covered |
+| typed _meta.ui parse tolerating unknown keys | Covered |
+
+### Auth
+
+| Protocol Item | Test Coverage |
+|--------------|---------------|
+| client_credentials with client_secret_basic | Covered |
+| client_credentials with private_key_jwt | Covered |
+| RFC 9728 discovery from the 401 challenge | Covered |
+| RFC 8707 resource in every token request | Covered |
+| no authorization endpoint or dynamic registration | Covered |
+| oauth-client-credentials declaration and advertisement | Covered |
+| enterprise-managed-authorization declaration and advertisement | Covered |
+| token exchange for an ID-JAG (IdP leg) | Covered |
+| jwt-bearer grant with an ID-JAG | Covered |
+| ID-JAG re-presented after access token expiry | Covered |
+| wrong issued_token_type refused before the jwt-bearer leg | Covered |
+| expired access token re-acquired exactly once | Covered |
+| 403 insufficient_scope without step-up | Covered |
+| authorization failure reported on the first request | Covered |
+
+### JWT Verifier
+
+| Protocol Item | Test Coverage |
+|--------------|---------------|
+| JWT access token accepted (RS256) | Covered |
+| JWT access token accepted (ES256) | Covered |
+| 401 without token carries resource_metadata | Covered |
+| wrong audience refused with 401 invalid_token | Covered |
+| expired token refused with 401 invalid_token | Covered |
+| foreign issuer refused with 401 invalid_token | Covered |
+| unpublished key refused with 401 invalid_token | Covered |
+| missing scope refused with 403 insufficient_scope | Covered |
+| ID-JAG presented as access token refused | Covered |
+| key rotation with exactly one JWKS refetch | Covered |
+| withdrawn key refused after cache refresh | Covered |
+| cached key accepted during JWKS outage | Covered |
+| unknown key refused during JWKS outage | Covered |
+
+### Known Gaps
+
+| Protocol Item | Side at fault | Reference |
+|--------------|---------------|-----------|
+| Python server extension advertisement in initialize result | Python (mcp 2.2.0) | python-sdk#3776, fix on main only, not in 2.2.0 or 2.3.0; plan deviation DEV-2 |
+| Python server Apps advertisement in initialize result | Python (mcp 2.2.0) | python-sdk#3776; plan deviation DEV-2 |
+| Python stateless server sees the legacy client extension declaration | Python (mcp 2.2.0) | python-sdk#3800 (open): with stateless_http=True later legacy requests never see the initialize capabilities; plan deviation DEV-2 |
+| Python stateless server sees the legacy Apps declaration | Python (mcp 2.2.0) | python-sdk#3800 (open); plan deviation DEV-2 |
+
+### Test Mapping (extensions)
+
+mcp_sdk_integration_reference_v2_ext_framework_python_client_modern: server extension advertisement (2026-07-28), client extension declaration (2026-07-28 per request), extension settings round trip, unknown extension revision refused, undeclared extension absent
+mcp_sdk_integration_reference_v2_ext_framework_python_client_legacy: server extension advertisement (initialize), client extension declaration (initialize), extension settings round trip, undeclared extension absent
+mcp_sdk_integration_reference_v2_ext_framework_cpp_client_modern: server extension advertisement (2026-07-28), client extension declaration (2026-07-28 per request), extension settings round trip, unknown extension revision refused, undeclared extension absent
+mcp_sdk_integration_reference_v2_ext_framework_cpp_client_legacy: client extension declaration (initialize), extension settings round trip, undeclared extension absent
+mcp_sdk_integration_reference_v2_ext_framework_cpp_client_legacy_server_advertisement: Python server extension advertisement in initialize result
+mcp_sdk_integration_reference_v2_ext_framework_cpp_client_legacy_stateless_server: Python stateless server sees the legacy client extension declaration
+mcp_sdk_integration_reference_v2_ext_apps_python_client_modern: io.modelcontextprotocol/ui advertisement, ui:// resource read with the exact MIME type, _meta.ui on resource list entry and content, _meta.ui.resourceUri and visibility on tool, deprecated ui/resourceUri key absent by default, Apps client declaration (mimeTypes), exact MIME string required for Apps support, tool text with and without Apps declaration, tools/list independent of client capability
+mcp_sdk_integration_reference_v2_ext_apps_python_client_legacy: io.modelcontextprotocol/ui advertisement, ui:// resource read with the exact MIME type, _meta.ui on resource list entry and content, _meta.ui.resourceUri and visibility on tool, deprecated ui/resourceUri key absent by default, Apps client declaration (mimeTypes), exact MIME string required for Apps support, tool text with and without Apps declaration, tools/list independent of client capability
+mcp_sdk_integration_reference_v2_ext_apps_cpp_client_modern: io.modelcontextprotocol/ui advertisement, ui:// resource read with the exact MIME type, _meta.ui on resource list entry and content, _meta.ui.resourceUri and visibility on tool, Apps client declaration (mimeTypes), tool text with and without Apps declaration, typed _meta.ui parse tolerating unknown keys
+mcp_sdk_integration_reference_v2_ext_apps_cpp_client_legacy: ui:// resource read with the exact MIME type, _meta.ui on resource list entry and content, _meta.ui.resourceUri and visibility on tool, Apps client declaration (mimeTypes), tool text with and without Apps declaration, typed _meta.ui parse tolerating unknown keys
+mcp_sdk_integration_reference_v2_ext_apps_cpp_client_legacy_server_advertisement: Python server Apps advertisement in initialize result
+mcp_sdk_integration_reference_v2_ext_apps_cpp_client_legacy_stateless_server: Python stateless server sees the legacy Apps declaration
+mcp_sdk_integration_reference_v2_ext_auth_python_client_credentials_basic: client_credentials with client_secret_basic, RFC 9728 discovery from the 401 challenge, RFC 8707 resource in every token request, no authorization endpoint or dynamic registration, oauth-client-credentials declaration and advertisement, enterprise-managed-authorization declaration and advertisement, Apps not advertised unless enabled, JWT access token accepted (RS256), 401 without token carries resource_metadata
+mcp_sdk_integration_reference_v2_ext_auth_python_private_key_jwt: client_credentials with private_key_jwt, RFC 9728 discovery from the 401 challenge, RFC 8707 resource in every token request, no authorization endpoint or dynamic registration, JWT access token accepted (RS256)
+mcp_sdk_integration_reference_v2_ext_auth_python_identity_assertion: jwt-bearer grant with an ID-JAG, RFC 8707 resource in every token request, no authorization endpoint or dynamic registration, enterprise-managed-authorization declaration and advertisement, JWT access token accepted (RS256), ID-JAG presented as access token refused
+mcp_sdk_integration_reference_v2_ext_auth_cpp_resource_server_negatives: JWT access token accepted (RS256), wrong audience refused with 401 invalid_token, expired token refused with 401 invalid_token, foreign issuer refused with 401 invalid_token, unpublished key refused with 401 invalid_token, missing scope refused with 403 insufficient_scope
+mcp_sdk_integration_reference_v2_ext_auth_cpp_resource_server_jwks_rotation: JWT access token accepted (RS256), JWT access token accepted (ES256), key rotation with exactly one JWKS refetch, withdrawn key refused after cache refresh, cached key accepted during JWKS outage, unknown key refused during JWKS outage
+mcp_sdk_integration_reference_v2_ext_auth_cpp_client_credentials: client_credentials with client_secret_basic, client_credentials with private_key_jwt, RFC 9728 discovery from the 401 challenge, RFC 8707 resource in every token request, no authorization endpoint or dynamic registration, oauth-client-credentials declaration and advertisement
+mcp_sdk_integration_reference_v2_ext_auth_cpp_client_expired_token: expired access token re-acquired exactly once
+mcp_sdk_integration_reference_v2_ext_auth_cpp_client_insufficient_scope: 403 insufficient_scope without step-up
+mcp_sdk_integration_reference_v2_ext_auth_cpp_client_enterprise: token exchange for an ID-JAG (IdP leg), jwt-bearer grant with an ID-JAG, ID-JAG re-presented after access token expiry, wrong issued_token_type refused before the jwt-bearer leg, RFC 9728 discovery from the 401 challenge, RFC 8707 resource in every token request, no authorization endpoint or dynamic registration, enterprise-managed-authorization declaration and advertisement
+mcp_sdk_integration_reference_v2_ext_auth_cpp_client_auth_failure_reporting: authorization failure reported on the first request

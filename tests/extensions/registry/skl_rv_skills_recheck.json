@@ -1,0 +1,7 @@
+{
+  "package": "SKL",
+  "scenarios": [
+    {"id": "SKL-P-810", "polarity": "positive", "rows": ["SKL-04", "SKL-07"], "lane": "L1", "test": "mcp_sdk_test_ext_skills_server", "case": "SKL-07: disk-backed catalog registered via a relative path serves nested and multi-chunk files after CWD changes"},
+    {"id": "SKL-N-811", "polarity": "negative", "rows": ["SKL-04", "SKL-07"], "lane": "L1", "test": "mcp_sdk_test_ext_skills_server", "case": "SKL-07: disk-backed reads refuse a hidden-directory symlink swap or non-directory intermediate inside the same root"}
+  ]
+}

@@ -6,6 +6,7 @@
 #include <optional>
 #include <string>
 
+#include <mcp/auth/access_token_provider.hpp>
 #include <mcp/jsonrpc/message.hpp>
 #include <mcp/sdk/error_reporter.hpp>
 #include <mcp/security/limits.hpp>
@@ -20,6 +21,9 @@ struct StreamableHttpClientOptions
 {
   std::string endpointUrl;
   std::optional<std::string> bearerToken;
+  /// Source of bearer tokens, consulted before every request; when set, `bearerToken` is not
+  /// used. After an HTTP 401 the provider is told and the request is retried exactly once.
+  std::shared_ptr<auth::AccessTokenProvider> accessTokenProvider;
   ClientTlsConfiguration tls;
   security::RuntimeLimits limits;
   std::shared_ptr<SharedHeaderState> headerState = std::make_shared<SharedHeaderState>();
@@ -55,6 +59,16 @@ struct StreamableHttpClientOptions
   /// absent. Leave unset for legacy peers or transports without custom
   /// header support.
   std::function<HeaderList(const jsonrpc::Message &)> headerAnnotationProvider;
+
+  /// Receives the server messages of a response stream that send() reads
+  /// live (a 2026-07-28 response stream that stays open, e.g.
+  /// `subscriptions/listen`): each message is passed as soon as it arrives,
+  /// on the thread blocked in send(), and is not repeated in
+  /// StreamableHttpSendResult::messages. Without a handler those messages are
+  /// collected into StreamableHttpSendResult::messages, returned once send()
+  /// returns. StreamableHttpClientTransport sets it to its inbound message
+  /// handler.
+  std::function<void(const jsonrpc::Message &)> liveMessageHandler;
 };
 
 }  // namespace mcp::transport::http

@@ -29,6 +29,16 @@ public:
    */
   static auto loadPinnedMcpSchemaForRevision(std::string_view protocolVersion) -> Validator;
 
+  /**
+   * @brief Loads the vendored io.modelcontextprotocol/tasks extension schema
+   * (ext-tasks `schema/2026-07-28/schema.json`).
+   *
+   * Use validateInstance() with its definitions (`GetTaskResult`,
+   * `CreateTaskResult`, `TaskStatusNotification`, ...). Message parsing
+   * already validates task messages against this document.
+   */
+  static auto loadTasksExtensionSchema() -> Validator;
+
   auto validateInstance(const JsonValue &instance, std::string_view definitionName = "JSONRPCMessage") const -> ValidationResult;
   auto validateMcpMethodMessage(const JsonValue &messageJson) const -> ValidationResult;
 

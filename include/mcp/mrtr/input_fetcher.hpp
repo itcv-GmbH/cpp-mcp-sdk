@@ -4,6 +4,7 @@
 #include <mcp/client/roots_provider.hpp>
 #include <mcp/client/sampling.hpp>
 #include <mcp/client/url_elicitation_handler.hpp>
+#include <mcp/mrtr/client_capability_kinds.hpp>
 #include <mcp/mrtr/round.hpp>
 #include <mcp/mrtr/types.hpp>
 
@@ -29,13 +30,26 @@ struct InputHandlerSet
 /**
  * @brief Builds an `MrtrRoundTrip::InputFetcher` translating modern
  * `inputRequests` (elicitation/create form+URL, sampling/createMessage,
- * roots/list) into `inputResponses` via the legacy handler surfaces.
+ * roots/list) into `inputResponses` via the legacy handler surfaces,
+ * enforcing the client's declared capabilities and the same validation rules
+ * as direct server-initiated requests.
  *
- * The fetcher returns `std::nullopt` (round rejection) when a request kind
- * has no registered handler, a handler throws, or a handler declines —
- * never a partial response map. Roots returned by the provider must be
- * `file://` URIs, mirroring the legacy roots/list validation.
+ * Every request in an `inputRequests` map is validated against
+ * @p declaredCapabilities, handler presence, URL-mode elicitation URL rules,
+ * form-mode schema restrictions, and sampling request semantics before any
+ * user handler is invoked. Handler outputs are validated against form schema
+ * and MCP result schemas (and `file://` root URI rules). The fetcher returns
+ * `std::nullopt` (round rejection) on any failure — never a partial map.
+ */
+MCP_SDK_EXPORT auto makeInputFetcher(InputHandlerSet handlers, ClientCapabilityKinds declaredCapabilities, jsonrpc::RequestContext requestContext) -> MrtrRoundTrip::InputFetcher;
+
+/**
+ * @brief Convenience overload inferring declared capabilities from the
+ * registered handlers in @p handlers (with `samplingTools` disabled).
+ *
+ * Enforces all request and response validation rules; callers that declare
+ * capabilities separately from handler registration (such as `Client`) should
+ * use the overload taking explicit `ClientCapabilityKinds`.
  */
 MCP_SDK_EXPORT auto makeInputFetcher(InputHandlerSet handlers, jsonrpc::RequestContext requestContext) -> MrtrRoundTrip::InputFetcher;
-
 }  // namespace mcp::mrtr

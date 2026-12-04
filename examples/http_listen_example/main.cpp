@@ -87,7 +87,7 @@ auto main() -> int
           mcp::jsonrpc::SuccessResponse response;
           response.id = request.id;
           response.result = mcp::jsonrpc::JsonValue::object();
-          response.result["protocolVersion"] = std::string(mcp::kLatestProtocolVersion);
+          response.result["protocolVersion"] = std::string(mcp::sdk::kProtocolVersion20251125);
 
           // Include roots capability to indicate server supports server-initiated requests
           // This is REQUIRED for the client to enable GET SSE listen
@@ -176,7 +176,7 @@ auto main() -> int
     rootsCapability.listChanged = true;
 
     mcp::client::ClientInitializeConfiguration initConfig;
-    initConfig.protocolVersion = std::string(mcp::kLatestProtocolVersion);
+    initConfig.protocolVersion = std::string(mcp::sdk::kProtocolVersion20251125);
     initConfig.capabilities = mcp::lifecycle::session::ClientCapabilities(rootsCapability, std::nullopt, std::nullopt, std::nullopt, std::nullopt);
     initConfig.clientInfo = mcp::lifecycle::session::Implementation(std::string(kClientInfoName), std::string(kClientInfoVersion));
     client->setInitializeConfiguration(initConfig);

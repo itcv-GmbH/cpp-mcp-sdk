@@ -1,0 +1,13 @@
+{
+  "package": "SKL",
+  "scenarios": [
+    {"id": "SKL-N-550", "polarity": "negative", "rows": ["SKL-04", "SKL-07"], "lane": "L1", "test": "mcp_sdk_test_ext_skills_server", "case": "SKL-07: disk-backed reads refuse a symlinked intermediate directory, a leaf symlink swap, a FIFO, and a grown file"},
+    {"id": "SKL-N-551", "polarity": "negative", "rows": ["SKL-04", "SKL-05"], "lane": "L1", "test": "mcp_sdk_test_ext_skills_frontmatter", "case": "SKL-05: skill entries with traversal, unsafe separators, or Windows device names in skill or file paths are refused"},
+    {"id": "SKL-N-552", "polarity": "negative", "rows": ["SKL-06", "SKL-07"], "lane": "L1", "test": "mcp_sdk_test_ext_skills_server", "case": "SKL-06: percent-encoded SKILL.md and unsafe URIs never bypass dynamic skill directory or file guards"},
+    {"id": "SKL-N-553", "polarity": "negative", "rows": ["SKL-07"], "lane": "L1", "test": "mcp_sdk_test_ext_skills_server", "case": "SKL-07: addDirectory refuses a tree that exceeds maxDirectoryFiles or maxDirectoryBytes"},
+    {"id": "SKL-P-553", "polarity": "positive", "rows": ["SKL-07"], "lane": "L1", "test": "mcp_sdk_test_ext_skills_server", "case": "SKL-07: addDirectory accepts a tree at exactly maxDirectoryFiles and maxDirectoryBytes"},
+    {"id": "SKL-N-554", "polarity": "negative", "rows": ["SKL-09", "SKL-10"], "lane": "L1", "test": "mcp_sdk_test_ext_skills_client", "case": "SKL-09: client rejects directory entries with unsafe paths or outside the requested directory"},
+    {"id": "SKL-N-555", "polarity": "negative", "rows": ["SKL-10"], "lane": "L1", "test": "mcp_sdk_test_ext_skills_client", "case": "SKL-10: client enforces maxDynamicSkillFiles and maxDynamicSkillBytes caps on dynamic skills"},
+    {"id": "SKL-P-555", "polarity": "positive", "rows": ["SKL-10"], "lane": "L1", "test": "mcp_sdk_test_ext_skills_client", "case": "SKL-10: client accepts dynamic skill reads up to exact file-count and byte caps and tracks skills separately"}
+  ]
+}

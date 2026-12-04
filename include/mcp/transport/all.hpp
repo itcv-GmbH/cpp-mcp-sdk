@@ -3,12 +3,16 @@
 #include <mcp/transport/http/header_annotations.hpp>
 #include <mcp/transport/http/header_utils.hpp>
 #include <mcp/transport/http/header_value_codec.hpp>
+#include <mcp/transport/http/http_client_address_blocked_error.hpp>
 #include <mcp/transport/http/http_client_options.hpp>
 #include <mcp/transport/http/http_client_runtime.hpp>
 #include <mcp/transport/http/http_endpoint_config.hpp>
+#include <mcp/transport/http/http_route.hpp>
 #include <mcp/transport/http/http_server_options.hpp>
 #include <mcp/transport/http/http_server_runtime.hpp>
+#include <mcp/transport/http/http_status_error.hpp>
 #include <mcp/transport/http/protocol_version_header_state.hpp>
+#include <mcp/transport/http/request_cancellation.hpp>
 #include <mcp/transport/http/request_header_validation.hpp>
 #include <mcp/transport/http/request_kind.hpp>
 #include <mcp/transport/http/request_validation_options.hpp>
@@ -21,7 +25,9 @@
 #include <mcp/transport/http/session_lookup_state.hpp>
 #include <mcp/transport/http/session_resolution.hpp>
 #include <mcp/transport/http/shared_header_state.hpp>
+#include <mcp/transport/http/sse_stream_channel.hpp>
 #include <mcp/transport/http/sse_stream_response.hpp>
+#include <mcp/transport/http/sse_stream_source.hpp>
 #include <mcp/transport/http/streamable_http_client.hpp>
 #include <mcp/transport/http/streamable_http_client_options.hpp>
 #include <mcp/transport/http/streamable_http_listen_result.hpp>

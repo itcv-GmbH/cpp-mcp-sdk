@@ -1,0 +1,127 @@
+{
+  "package": "TSK",
+  "scenarios": [
+    {
+      "id": "TSK-N-490",
+      "polarity": "negative",
+      "rows": [
+        "TSK-12"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_mrtr",
+      "case": "TSK-12: makeInputFetcher rejects unsafe or malformed URL-mode elicitation URLs without invoking handler"
+    },
+    {
+      "id": "TSK-N-491",
+      "polarity": "negative",
+      "rows": [
+        "TSK-12"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_mrtr",
+      "case": "TSK-12: makeInputFetcher rejects non-primitive or malformed form requestedSchema without invoking handler"
+    },
+    {
+      "id": "TSK-N-492",
+      "polarity": "negative",
+      "rows": [
+        "TSK-12"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_mrtr",
+      "case": "TSK-12: makeInputFetcher rejects form elicitation content violating flat primitive or requestedSchema rules"
+    },
+    {
+      "id": "TSK-N-493",
+      "polarity": "negative",
+      "rows": [
+        "TSK-12"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_mrtr",
+      "case": "TSK-12: makeInputFetcher rejects invalid sampling request semantics without invoking handler"
+    },
+    {
+      "id": "TSK-N-494",
+      "polarity": "negative",
+      "rows": [
+        "TSK-12"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_mrtr",
+      "case": "TSK-12: makeInputFetcher rejects malformed sampling CreateMessageResult payloads"
+    },
+    {
+      "id": "TSK-N-495",
+      "polarity": "negative",
+      "rows": [
+        "TSK-14"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_mrtr",
+      "case": "TSK-14: makeInputFetcher rejects a mixed inputRequests batch before invoking any handler"
+    },
+    {
+      "id": "TSK-P-496",
+      "polarity": "positive",
+      "rows": [
+        "TSK-12"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_mrtr",
+      "case": "TSK-12: makeInputFetcher accepts valid form, URL, sampling, and roots inputRequests and returns validated answers"
+    },
+    {
+      "id": "TSK-N-497",
+      "polarity": "negative",
+      "rows": [
+        "TSK-14"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_mrtr",
+      "case": "TSK-14: makeInputFetcher refuses inputRequests for undeclared client capabilities even when handlers exist"
+    },
+    {
+      "id": "TSK-P-498",
+      "polarity": "positive",
+      "rows": [
+        "TSK-14"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_mrtr",
+      "case": "TSK-14: makeInputFetcher accepts sampling tools requests when sampling.tools capability is declared"
+    },
+    {
+      "id": "TSK-N-499",
+      "polarity": "negative",
+      "rows": [
+        "TSK-14",
+        "TSK-12"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_client",
+      "case": "TSK-14: waitForTask refuses task inputRequests for undeclared client capabilities without invoking handlers or sending tasks/update"
+    },
+    {
+      "id": "TSK-N-500",
+      "polarity": "negative",
+      "rows": [
+        "TSK-12"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_client",
+      "case": "TSK-12: waitForTask refuses unsafe URL elicitation, invalid form schema, bad form content, and bad sampling result without sending tasks/update"
+    },
+    {
+      "id": "TSK-P-501",
+      "polarity": "positive",
+      "rows": [
+        "TSK-12",
+        "TSK-14"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_client",
+      "case": "TSK-12: waitForTask fulfils valid declared URL elicitation, sampling, and roots task inputRequests"
+    }
+  ]
+}

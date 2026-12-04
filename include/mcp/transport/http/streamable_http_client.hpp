@@ -62,6 +62,21 @@ public:
   // Returns true if termination was successful (2xx response), false if server doesn't support it (405).
   auto terminateSession() -> bool;
 
+  /// Closes every open response stream send() is currently reading live
+  /// (SseStreamResponse::live, e.g. a 2026-07-28 `subscriptions/listen`), so
+  /// those send() calls return by throwing the stream-termination error.
+  /// A send() whose request was issued before this call and whose live stream
+  /// arrives afterwards is closed as well.
+  auto closeLiveStreams() noexcept -> void;
+
+  /// Cancels request @p requestId on 2026-07-28, where closing its response
+  /// stream is the cancellation: closes the live stream send() reads for it,
+  /// or, when its response has not arrived yet, the stream that response
+  /// opens. The send() then throws the stream-termination error. Returns
+  /// false, closing nothing, before 2026-07-28 is negotiated (a disconnect
+  /// is not a cancellation there).
+  auto closeRequestStream(const jsonrpc::RequestId &requestId) noexcept -> bool;
+
 private:
   struct Impl;
   std::unique_ptr<Impl> impl_;

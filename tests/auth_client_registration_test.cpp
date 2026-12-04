@@ -1,11 +1,20 @@
+#include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <memory>
 #include <string>
+#include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/ip/address_v4.hpp>
+#include <boost/asio/ip/tcp.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <mcp/auth/all.hpp>
 #include <mcp/jsonrpc/all.hpp>
+#include <mcp/transport/all.hpp>
 
 namespace
 {
@@ -37,6 +46,11 @@ auto makeDynamicRegistrationSuccessResponse(std::string clientId, std::vector<st
   return response;
 }
 
+auto publicDnsResolver() -> mcp::auth::DiscoveryDnsResolver
+{
+  return [](std::string_view) -> std::vector<std::string> { return {"93.184.216.34"}; };
+}
+
 }  // namespace
 
 TEST_CASE("CIMD strategy is selected only with AS support and HTTPS client_id", "[auth][registration]")
@@ -44,6 +58,7 @@ TEST_CASE("CIMD strategy is selected only with AS support and HTTPS client_id", 
   mcp::auth::ResolveClientRegistrationRequest request;
   request.authorizationServerMetadata.issuer = "https://auth.example.com";
   request.authorizationServerMetadata.registrationEndpoint = "https://auth.example.com/register";
+  request.securityPolicy.dnsResolver = publicDnsResolver();
   request.strategyConfiguration.clientIdMetadataDocument = mcp::auth::ClientIdMetadataDocumentConfiguration {
     "https://client.example.com/oauth/client-metadata.json",
     "Example MCP Client",
@@ -106,6 +121,7 @@ TEST_CASE("Dynamic registration is selected only when supported and enabled", "[
   mcp::auth::ResolveClientRegistrationRequest request;
   request.authorizationServerMetadata.issuer = "https://auth.example.com";
   request.authorizationServerMetadata.registrationEndpoint = "https://auth.example.com/register";
+  request.securityPolicy.dnsResolver = publicDnsResolver();
   request.authorizationServerMetadata.clientIdMetadataDocumentSupported = false;
   request.strategyConfiguration.dynamic.enabled = true;
   request.strategyConfiguration.dynamic.clientName = "SDK Dynamic Client";
@@ -204,6 +220,7 @@ TEST_CASE("Dynamic registration fails on non-201 responses with actionable error
   mcp::auth::ResolveClientRegistrationRequest request;
   request.authorizationServerMetadata.issuer = "https://auth.example.com";
   request.authorizationServerMetadata.registrationEndpoint = "https://auth.example.com/register";
+  request.securityPolicy.dnsResolver = publicDnsResolver();
   request.authorizationServerMetadata.clientIdMetadataDocumentSupported = false;
   request.strategyConfiguration.dynamic.enabled = true;
   request.strategyConfiguration.dynamic.clientName = "Test Client";
@@ -282,6 +299,7 @@ TEST_CASE("Dynamic registration response JSON missing required fields is rejecte
   mcp::auth::ResolveClientRegistrationRequest request;
   request.authorizationServerMetadata.issuer = "https://auth.example.com";
   request.authorizationServerMetadata.registrationEndpoint = "https://auth.example.com/register";
+  request.securityPolicy.dnsResolver = publicDnsResolver();
   request.authorizationServerMetadata.clientIdMetadataDocumentSupported = false;
   request.strategyConfiguration.dynamic.enabled = true;
   request.strategyConfiguration.dynamic.clientName = "Test Client";
@@ -384,6 +402,7 @@ TEST_CASE("token_endpoint_auth_method parsing allows only supported values", "[a
   mcp::auth::ResolveClientRegistrationRequest request;
   request.authorizationServerMetadata.issuer = "https://auth.example.com";
   request.authorizationServerMetadata.registrationEndpoint = "https://auth.example.com/register";
+  request.securityPolicy.dnsResolver = publicDnsResolver();
   request.authorizationServerMetadata.clientIdMetadataDocumentSupported = false;
   request.strategyConfiguration.dynamic.enabled = true;
   request.strategyConfiguration.dynamic.clientName = "Test Client";
@@ -645,6 +664,7 @@ TEST_CASE("Dynamic registration payload includes OIDC application_type", "[auth]
   mcp::auth::ResolveClientRegistrationRequest request;
   request.authorizationServerMetadata.issuer = "https://auth.example.com";
   request.authorizationServerMetadata.registrationEndpoint = "https://auth.example.com/register";
+  request.securityPolicy.dnsResolver = publicDnsResolver();
   request.authorizationServerMetadata.clientIdMetadataDocumentSupported = false;
   request.strategyConfiguration.dynamic.enabled = true;
   request.strategyConfiguration.dynamic.clientName = "SDK Dynamic Client";
@@ -691,6 +711,7 @@ TEST_CASE("Dynamic client registration rejects invalid application_type values",
     mcp::auth::ResolveClientRegistrationRequest request;
     request.authorizationServerMetadata.issuer = "https://auth.example.com";
     request.authorizationServerMetadata.registrationEndpoint = "https://auth.example.com/register";
+    request.securityPolicy.dnsResolver = publicDnsResolver();
     request.authorizationServerMetadata.clientIdMetadataDocumentSupported = false;
     request.strategyConfiguration.dynamic.enabled = true;
     request.strategyConfiguration.dynamic.redirectUris = {"http://127.0.0.1:8721/callback"};
@@ -727,6 +748,7 @@ TEST_CASE("Dynamic client registration rejects invalid application_type values",
     mcp::auth::ResolveClientRegistrationRequest request;
     request.authorizationServerMetadata.issuer = "https://auth.example.com";
     request.authorizationServerMetadata.registrationEndpoint = "https://auth.example.com/register";
+    request.securityPolicy.dnsResolver = publicDnsResolver();
     request.authorizationServerMetadata.clientIdMetadataDocumentSupported = false;
     request.strategyConfiguration.dynamic.enabled = true;
     request.strategyConfiguration.dynamic.redirectUris = {"http://127.0.0.1:8721/callback"};
@@ -816,6 +838,7 @@ TEST_CASE("Dynamic registration credentials never cross issuer boundaries", "[au
 {
   mcp::auth::ResolveClientRegistrationRequest request;
   request.authorizationServerMetadata.registrationEndpoint = "https://auth.example.com/register";
+  request.securityPolicy.dnsResolver = publicDnsResolver();
   request.authorizationServerMetadata.clientIdMetadataDocumentSupported = false;
   request.strategyConfiguration.dynamic.enabled = true;
   request.strategyConfiguration.dynamic.clientName = "SDK Dynamic Client";
@@ -871,6 +894,7 @@ TEST_CASE("Client registration strategy precedence is deterministic", "[auth][re
   mcp::auth::ResolveClientRegistrationRequest request;
   request.authorizationServerMetadata.issuer = "https://auth.example.com";
   request.authorizationServerMetadata.registrationEndpoint = "https://auth.example.com/register";
+  request.securityPolicy.dnsResolver = publicDnsResolver();
   request.authorizationServerMetadata.clientIdMetadataDocumentSupported = true;
   request.strategyConfiguration.dynamic.enabled = true;
   request.strategyConfiguration.dynamic.clientName = "Dynamic Fallback Client";
@@ -925,4 +949,285 @@ TEST_CASE("Client registration strategy precedence is deterministic", "[auth][re
     REQUIRE(result.client.clientId == "dyn-client-001");
     REQUIRE(dynamicExecutorCalled);
   }
+}
+
+TEST_CASE("AU0-08: dynamic client registration blocks SSRF to loopback and private addresses before connecting", "[auth][registration][security][AU0-N-678]")
+{
+  boost::asio::io_context ioContext;
+  boost::asio::ip::tcp::acceptor acceptor(ioContext, boost::asio::ip::tcp::endpoint(boost::asio::ip::address_v4::loopback(), 0));
+  const std::uint16_t port = acceptor.local_endpoint().port();
+  const auto acceptedConnections = std::make_shared<std::atomic<int>>(0);
+  auto socket = std::make_shared<boost::asio::ip::tcp::socket>(ioContext);
+  acceptor.async_accept(*socket,
+                        [socket, acceptedConnections](const boost::system::error_code &error) -> void
+                        {
+                          if (!error)
+                          {
+                            acceptedConnections->fetch_add(1);
+                            boost::system::error_code closeError;
+                            socket->close(closeError);
+                          }
+                        });
+  std::thread acceptThread([&ioContext]() -> void { ioContext.run(); });
+
+  const auto stopListener = [&]() -> void
+  {
+    boost::system::error_code ignored;
+    acceptor.close(ignored);
+    ioContext.stop();
+    if (acceptThread.joinable())
+    {
+      acceptThread.join();
+    }
+  };
+
+  try
+  {
+    for (const std::string &blockedUrl : std::vector<std::string> {
+           "https://127.0.0.1:" + std::to_string(port) + "/register",
+           "https://169.254.169.254/register",
+           "https://localhost./register",
+         })
+    {
+      INFO(blockedUrl);
+      mcp::auth::ResolveClientRegistrationRequest request;
+      request.authorizationServerMetadata.issuer = "https://auth.example.com";
+      request.authorizationServerMetadata.registrationEndpoint = blockedUrl;
+      request.authorizationServerMetadata.clientIdMetadataDocumentSupported = false;
+      request.strategyConfiguration.dynamic.enabled = true;
+      request.strategyConfiguration.dynamic.clientName = "SSRF Probe";
+      request.strategyConfiguration.dynamic.redirectUris = {"http://127.0.0.1:8721/callback"};
+
+      try
+      {
+        static_cast<void>(mcp::auth::resolveClientRegistration(request));
+        FAIL("Expected SSRF rejection for registration_endpoint: " + blockedUrl);
+      }
+      catch (const mcp::auth::ClientRegistrationError &error)
+      {
+        REQUIRE(error.code() == mcp::auth::ClientRegistrationErrorCode::kMetadataValidation);
+      }
+    }
+
+    // Built-in executor connect-time DNS filtering resolves once and refuses loopback before connecting.
+    {
+      const auto resolverCalls = std::make_shared<std::atomic<int>>(0);
+      mcp::auth::ResolveClientRegistrationRequest request;
+      request.authorizationServerMetadata.issuer = "https://auth.example.com";
+      request.authorizationServerMetadata.registrationEndpoint = "https://rebind-dcr.example:" + std::to_string(port) + "/register";
+      request.authorizationServerMetadata.clientIdMetadataDocumentSupported = false;
+      request.strategyConfiguration.dynamic.enabled = true;
+      request.strategyConfiguration.dynamic.clientName = "SSRF Rebind Probe";
+      request.strategyConfiguration.dynamic.redirectUris = {"http://127.0.0.1:8721/callback"};
+      request.securityPolicy.dnsResolver = [resolverCalls](std::string_view) -> std::vector<std::string>
+      {
+        resolverCalls->fetch_add(1);
+        return {"127.0.0.1"};
+      };
+
+      try
+      {
+        static_cast<void>(mcp::auth::resolveClientRegistration(request));
+        FAIL("Expected connect-time SSRF rejection for DNS resolving to loopback");
+      }
+      catch (const mcp::auth::ClientRegistrationError &error)
+      {
+        REQUIRE(error.code() == mcp::auth::ClientRegistrationErrorCode::kMetadataValidation);
+      }
+      REQUIRE(resolverCalls->load() == 1);
+    }
+
+    // Custom executor keeps strict pre-flight and blocks dual-homed hosts containing a blocked IP.
+    {
+      const auto executorCalls = std::make_shared<std::atomic<int>>(0);
+      mcp::auth::ResolveClientRegistrationRequest request;
+      request.authorizationServerMetadata.issuer = "https://auth.example.com";
+      request.authorizationServerMetadata.registrationEndpoint = "https://dual-dcr.example/register";
+      request.authorizationServerMetadata.clientIdMetadataDocumentSupported = false;
+      request.strategyConfiguration.dynamic.enabled = true;
+      request.strategyConfiguration.dynamic.clientName = "Custom Executor SSRF Probe";
+      request.strategyConfiguration.dynamic.redirectUris = {"http://127.0.0.1:8721/callback"};
+      request.securityPolicy.dnsResolver = [](std::string_view) -> std::vector<std::string> { return {"10.0.0.1", "93.184.216.34"}; };
+      request.httpExecutor = [executorCalls](const mcp::auth::ClientRegistrationHttpRequest &) -> mcp::auth::ClientRegistrationHttpResponse
+      {
+        executorCalls->fetch_add(1);
+        return makeDynamicRegistrationSuccessResponse("should-not-run", {"http://127.0.0.1:8721/callback"}, "none");
+      };
+
+      try
+      {
+        static_cast<void>(mcp::auth::resolveClientRegistration(request));
+        FAIL("Expected custom executor pre-flight SSRF rejection");
+      }
+      catch (const mcp::auth::ClientRegistrationError &error)
+      {
+        REQUIRE(error.code() == mcp::auth::ClientRegistrationErrorCode::kMetadataValidation);
+      }
+      REQUIRE(executorCalls->load() == 0);
+    }
+
+    // Non-positive requestTimeout is rejected before any network traffic.
+    {
+      mcp::auth::ResolveClientRegistrationRequest request;
+      request.authorizationServerMetadata.issuer = "https://auth.example.com";
+      request.authorizationServerMetadata.registrationEndpoint = "https://auth.example.com/register";
+      request.authorizationServerMetadata.clientIdMetadataDocumentSupported = false;
+      request.strategyConfiguration.dynamic.enabled = true;
+      request.strategyConfiguration.dynamic.redirectUris = {"http://127.0.0.1:8721/callback"};
+      request.requestTimeout = std::chrono::milliseconds::zero();
+
+      try
+      {
+        static_cast<void>(mcp::auth::resolveClientRegistration(request));
+        FAIL("Expected invalid input for non-positive requestTimeout");
+      }
+      catch (const mcp::auth::ClientRegistrationError &error)
+      {
+        REQUIRE(error.code() == mcp::auth::ClientRegistrationErrorCode::kInvalidInput);
+      }
+    }
+  }
+  catch (...)
+  {
+    stopListener();
+    throw;
+  }
+
+  stopListener();
+  REQUIRE(acceptedConnections->load() == 0);
+}
+
+TEST_CASE("AU0-08: dynamic client registration ignores allowLoopbackHttp for non-loopback issuers", "[auth][registration][security][AU0-N-943]")
+{
+  mcp::transport::http::HttpServerOptions serverOptions;
+  serverOptions.endpoint.bindAddress = "127.0.0.1";
+  serverOptions.endpoint.port = 0;
+  mcp::transport::http::HttpServerRuntime server(serverOptions);
+  const auto requests = std::make_shared<std::atomic<int>>(0);
+  server.setRequestHandler(
+    [requests](const mcp::transport::http::ServerRequest &) -> mcp::transport::http::ServerResponse
+    {
+      requests->fetch_add(1);
+      mcp::transport::http::ServerResponse response;
+      response.statusCode = 201;
+      response.body = R"({"client_id":"should-not-register","redirect_uris":["http://127.0.0.1:8721/callback"],"token_endpoint_auth_method":"none"})";
+      return response;
+    });
+  server.start();
+  struct StopGuard
+  {
+    mcp::transport::http::HttpServerRuntime *target;
+    ~StopGuard() noexcept { target->stop(); }
+  };
+  const StopGuard stopGuard {&server};
+  const std::uint16_t port = server.localPort();
+
+  // Built-in executor: remote issuer with allowLoopbackHttp=true must refuse both plain HTTP
+  // and HTTPS loopback registration_endpoints before connecting.
+  for (const std::string &issuer : std::vector<std::string> {"https://remote.example", "ftp://127.0.0.1"})
+  {
+    for (const std::string &endpoint : std::vector<std::string> {
+           "http://127.0.0.1:" + std::to_string(port) + "/register",
+           "https://127.0.0.1:" + std::to_string(port) + "/register",
+         })
+    {
+      INFO("issuer=" << issuer << " endpoint=" << endpoint);
+      mcp::auth::ResolveClientRegistrationRequest request;
+      request.authorizationServerMetadata.issuer = issuer;
+      request.authorizationServerMetadata.registrationEndpoint = endpoint;
+      request.authorizationServerMetadata.clientIdMetadataDocumentSupported = false;
+      request.strategyConfiguration.dynamic.enabled = true;
+      request.strategyConfiguration.dynamic.clientName = "Remote Issuer Probe";
+      request.strategyConfiguration.dynamic.redirectUris = {"http://127.0.0.1:8721/callback"};
+      request.securityPolicy.allowLoopbackHttp = true;
+
+      try
+      {
+        static_cast<void>(mcp::auth::resolveClientRegistration(request));
+        FAIL("Expected remote issuer to ignore allowLoopbackHttp for endpoint: " + endpoint);
+      }
+      catch (const mcp::auth::ClientRegistrationError &error)
+      {
+        REQUIRE(error.code() == mcp::auth::ClientRegistrationErrorCode::kMetadataValidation);
+      }
+    }
+  }
+
+  // Custom executor: remote issuer with allowLoopbackHttp=true must also be blocked before invocation.
+  {
+    const auto executorCalls = std::make_shared<std::atomic<int>>(0);
+    for (const std::string &endpoint : std::vector<std::string> {
+           "http://127.0.0.1:" + std::to_string(port) + "/register",
+           "https://127.0.0.1:" + std::to_string(port) + "/register",
+         })
+    {
+      mcp::auth::ResolveClientRegistrationRequest request;
+      request.authorizationServerMetadata.issuer = "https://remote.example";
+      request.authorizationServerMetadata.registrationEndpoint = endpoint;
+      request.authorizationServerMetadata.clientIdMetadataDocumentSupported = false;
+      request.strategyConfiguration.dynamic.enabled = true;
+      request.strategyConfiguration.dynamic.clientName = "Remote Custom Executor Probe";
+      request.strategyConfiguration.dynamic.redirectUris = {"http://127.0.0.1:8721/callback"};
+      request.securityPolicy.allowLoopbackHttp = true;
+      request.httpExecutor = [executorCalls](const mcp::auth::ClientRegistrationHttpRequest &) -> mcp::auth::ClientRegistrationHttpResponse
+      {
+        executorCalls->fetch_add(1);
+        return makeDynamicRegistrationSuccessResponse("should-not-run", {"http://127.0.0.1:8721/callback"}, "none");
+      };
+
+      try
+      {
+        static_cast<void>(mcp::auth::resolveClientRegistration(request));
+        FAIL("Expected custom executor rejection for remote issuer with loopback endpoint: " + endpoint);
+      }
+      catch (const mcp::auth::ClientRegistrationError &error)
+      {
+        REQUIRE(error.code() == mcp::auth::ClientRegistrationErrorCode::kMetadataValidation);
+      }
+    }
+    REQUIRE(executorCalls->load() == 0);
+  }
+
+  REQUIRE(requests->load() == 0);
+}
+
+TEST_CASE("AU0-08: dynamic client registration honours allowLoopbackHttp when the issuer is a loopback host", "[auth][registration][security][AU0-P-944]")
+{
+  mcp::transport::http::HttpServerOptions serverOptions;
+  serverOptions.endpoint.bindAddress = "127.0.0.1";
+  serverOptions.endpoint.port = 0;
+  mcp::transport::http::HttpServerRuntime server(serverOptions);
+  const auto requests = std::make_shared<std::atomic<int>>(0);
+  server.setRequestHandler(
+    [requests](const mcp::transport::http::ServerRequest &) -> mcp::transport::http::ServerResponse
+    {
+      requests->fetch_add(1);
+      mcp::transport::http::ServerResponse response;
+      response.statusCode = 201;
+      response.headers.push_back(mcp::transport::http::Header {"Content-Type", "application/json"});
+      response.body = R"({"client_id":"dyn-loopback-client","redirect_uris":["http://127.0.0.1:8721/callback"],"token_endpoint_auth_method":"none"})";
+      return response;
+    });
+  server.start();
+  struct StopGuard
+  {
+    mcp::transport::http::HttpServerRuntime *target;
+    ~StopGuard() noexcept { target->stop(); }
+  };
+  const StopGuard stopGuard {&server};
+  const std::uint16_t port = server.localPort();
+
+  mcp::auth::ResolveClientRegistrationRequest request;
+  request.authorizationServerMetadata.issuer = "http://127.0.0.1:" + std::to_string(port);
+  request.authorizationServerMetadata.registrationEndpoint = "http://127.0.0.1:" + std::to_string(port) + "/register";
+  request.authorizationServerMetadata.clientIdMetadataDocumentSupported = false;
+  request.strategyConfiguration.dynamic.enabled = true;
+  request.strategyConfiguration.dynamic.clientName = "Loopback Harness Client";
+  request.strategyConfiguration.dynamic.redirectUris = {"http://127.0.0.1:8721/callback"};
+  request.securityPolicy.allowLoopbackHttp = true;
+
+  const mcp::auth::ClientRegistrationResult result = mcp::auth::resolveClientRegistration(request);
+  REQUIRE(result.strategy == mcp::auth::ClientRegistrationStrategy::kDynamic);
+  REQUIRE(result.client.clientId == "dyn-loopback-client");
+  REQUIRE(requests->load() == 1);
 }

@@ -45,7 +45,6 @@ constexpr std::uint16_t kHttpStatusFound = 302;
 constexpr std::uint16_t kHttpStatusBadRequest = 400;
 constexpr std::uint16_t kHttpStatusNotFound = 404;
 constexpr int kLoopbackTimeoutSeconds = 10;
-constexpr int kHexBase = 16;
 constexpr int kHexOffset = 10;
 constexpr std::string_view kMockAuthBaseUrl = "https://127.0.0.1:9443";
 
@@ -57,11 +56,11 @@ auto hexValue(char c) -> int  // NOLINT(llvm-prefer-static-over-anonymous-namesp
   }
   if (c >= 'a' && c <= 'f')
   {
-    return kHexBase - kHexOffset + (c - 'a');
+    return kHexOffset + (c - 'a');
   }
   if (c >= 'A' && c <= 'F')
   {
-    return kHexBase - kHexOffset + (c - 'A');
+    return kHexOffset + (c - 'A');
   }
 
   return -1;
@@ -362,8 +361,8 @@ auto main() -> int
     tokenExecutionRequest.tokenRequest = tokenHttpRequest;
     tokenExecutionRequest.requestExecutor = executeTokenHttpRequest;
     tokenExecutionRequest.securityPolicy.requireHttps = false;
+    tokenExecutionRequest.securityPolicy.allowPrivateAndLocalAddresses = true;
     tokenExecutionRequest.securityPolicy.requireSameOriginRedirects = false;
-
     const mcp::auth::OAuthHttpResponse tokenResponse = mcp::auth::executeTokenRequestWithPolicy(tokenExecutionRequest);
 
     std::cout << "authorization code received: " << callbackCode.code << '\n';

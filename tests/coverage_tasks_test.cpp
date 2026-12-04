@@ -300,43 +300,33 @@ TEST_CASE("parseDetailedTask restores the failed-task error payload", "[coverage
   REQUIRE((*decoded->error->data)["retryable"].as<bool>() == true);
 }
 
-TEST_CASE("parseDetailedTask tolerates error objects with missing or wrong-typed fields", "[coverage][tasks][parse]")
+TEST_CASE("parseDetailedTask requires a well-formed error object on failed tasks", "[coverage][tasks][parse]")
 {
   JsonValue task = JsonValue::object();
   task["taskId"] = "t-err";
   task["status"] = "failed";
   task["createdAt"] = "2026-07-28T00:00:00Z";
   task["lastUpdatedAt"] = "2026-07-28T00:00:00Z";
+  task["ttlMs"] = JsonValue::null();
   task["error"] = JsonValue::object();
 
-  // Error object present but empty: code defaults to 0, message empty, no data.
-  std::optional<Task> decoded = parseDetailedTask(task);
-  REQUIRE(decoded.has_value());
-  REQUIRE(decoded->error.has_value());
-  REQUIRE(decoded->error->code == 0);
-  REQUIRE(decoded->error->message.empty());
-  REQUIRE_FALSE(decoded->error->data.has_value());
-
-  // Non-integer code / non-string message are ignored; `data` is carried.
+  // A FailedTask carries a JSON-RPC error with integer code and string
+  // message (ext-tasks FailedTask): an empty or wrong-typed one is refused.
+  REQUIRE_FALSE(parseDetailedTask(task).has_value());
   task["error"]["code"] = "not-a-number";
   task["error"]["message"] = 7;
-  task["error"]["data"] = JsonValue::object();
-  task["error"]["data"]["k"] = "v";
-  decoded = parseDetailedTask(task);
-  REQUIRE(decoded.has_value());
-  REQUIRE(decoded->error.has_value());
-  REQUIRE(decoded->error->code == 0);
-  REQUIRE(decoded->error->message.empty());
-  REQUIRE(decoded->error->data.has_value());
-  REQUIRE((*decoded->error->data)["k"].as<std::string_view>() == "v");
+  REQUIRE_FALSE(parseDetailedTask(task).has_value());
 
-  // Integer code and message both restored.
+  // Integer code and message restored, `data` carried.
   task["error"]["code"] = 1234;
   task["error"]["message"] = "detail";
-  decoded = parseDetailedTask(task);
+  task["error"]["data"] = JsonValue::object();
+  task["error"]["data"]["k"] = "v";
+  const std::optional<Task> decoded = parseDetailedTask(task);
   REQUIRE(decoded.has_value());
   REQUIRE(decoded->error->code == 1234);
   REQUIRE(decoded->error->message == "detail");
+  REQUIRE((*decoded->error->data)["k"].as<std::string_view>() == "v");
 }
 
 TEST_CASE("parseDetailedTask accepts unsigned encodings for ttlMs and pollIntervalMs", "[coverage][tasks][parse]")
@@ -1198,13 +1188,16 @@ TEST_CASE("legacy tasks/cancel reports the terminal status name", "[coverage][ta
   REQUIRE(std::get<ErrorResponse>(receiver.handleTasksCancelRequest(context, makeTaskRequest("tasks/cancel", 3, completedTask))).error.message
           == "Cannot cancel task: already in terminal status 'completed'");
 
-  // The modern cancel has no dedicated terminal branch: it reports the generic failure.
+  // 2026-07-28 tasks/cancel is an idempotent acknowledgement: cancelling a
+  // task that is already terminal is acknowledged (TSK-16).
   Request modernCancel = makeTaskRequest("tasks/cancel", 4, taskId);
   (*modernCancel.params)["_meta"] = JsonValue::object();
   (*modernCancel.params)["_meta"][std::string(kClientCapabilitiesMetaKey)] = JsonValue::object();
   (*modernCancel.params)["_meta"][std::string(kClientCapabilitiesMetaKey)]["extensions"] = JsonValue::object();
   (*modernCancel.params)["_meta"][std::string(kClientCapabilitiesMetaKey)]["extensions"][std::string(kTasksExtensionId)] = JsonValue::object();
-  REQUIRE(std::get<ErrorResponse>(receiver.handleTasksCancelRequestModern(context, modernCancel)).error.message == "Failed to cancel task: Task not found");
+  const Response modernAck = receiver.handleTasksCancelRequestModern(context, modernCancel);
+  REQUIRE(std::holds_alternative<SuccessResponse>(modernAck));
+  REQUIRE(std::get<SuccessResponse>(modernAck).result["resultType"].as<std::string>() == "complete");
 }
 
 TEST_CASE("tasks/update maps store failures to the generic update error", "[coverage][tasks][input]")
@@ -1263,10 +1256,19 @@ TEST_CASE("updateTaskStatus clears stale input state on non-input statuses", "[c
   REQUIRE_FALSE(resumed.task.inputRequests.has_value());
   REQUIRE_FALSE(resumed.task.statusMessage.has_value());
 
-  // Re-entering input_required with fresh requests succeeds.
-  const TaskRecordResult again = store.setTaskInputRequired(taskId, makeInputRequests(), std::nullopt, std::nullopt, "owner");
+  // Re-entering input_required works with keys new to the task; a key is
+  // never reused within a task (TSK-13).
+  JsonValue fresh = JsonValue::object();
+  const JsonValue issued = makeInputRequests();
+  for (const auto &entry : issued.object_range())
+  {
+    fresh[std::string(entry.key()) + "-2"] = entry.value();
+  }
+  const TaskRecordResult again = store.setTaskInputRequired(taskId, fresh, std::nullopt, std::nullopt, "owner");
   REQUIRE(again.error == TaskStoreError::kNone);
   REQUIRE(again.task.inputRequests.has_value());
+  REQUIRE(store.updateTaskStatus(taskId, TaskStatus::kWorking, std::nullopt, "owner").error == TaskStoreError::kNone);
+  REQUIRE(store.setTaskInputRequired(taskId, makeInputRequests(), std::nullopt, std::nullopt, "owner").error == TaskStoreError::kInputKeyReused);
 }
 
 TEST_CASE("setTaskResult and setTaskError clear each other's payloads", "[coverage][tasks][terminal]")
@@ -1312,22 +1314,24 @@ TEST_CASE("listTasks filters and orders by auth context", "[coverage][tasks][acc
   const std::string unbound = createWorkingTask(store, std::nullopt);
   const std::string secondA = createWorkingTask(store, "a");
 
-  // Unbound tasks are visible to every auth context.
+  // Unbound tasks are visible only to anonymous callers, never to authenticated principals.
   const std::vector<Task> forA = store.listTasks("a");
-  REQUIRE(forA.size() == 3);
+  REQUIRE(forA.size() == 2);
   REQUIRE(forA[0].taskId == firstA);
-  REQUIRE(forA[1].taskId == unbound);
-  REQUIRE(forA[2].taskId == secondA);
+  REQUIRE(forA[1].taskId == secondA);
 
   const std::vector<Task> forB = store.listTasks("b");
-  REQUIRE(forB.size() == 1);
-  REQUIRE(forB[0].taskId == unbound);
+  REQUIRE(forB.empty());
+
+  const std::vector<Task> forAnonymous = store.listTasks(std::nullopt);
+  REQUIRE(forAnonymous.size() == 1);
+  REQUIRE(forAnonymous[0].taskId == unbound);
 
   // Terminal tasks still appear in the listing until they expire.
   JsonValue payload = JsonValue::object();
   payload["ok"] = true;
   static_cast<void>(store.setTaskResult(firstA, TaskStatus::kCompleted, std::nullopt, std::move(payload), "a"));
-  REQUIRE(store.listTasks("a").size() == 3);
+  REQUIRE(store.listTasks("a").size() == 2);
 }
 
 TEST_CASE("createTask applies ttl and pollInterval to the stored record", "[coverage][tasks][store]")

@@ -1,0 +1,65 @@
+{
+  "package": "AU0",
+  "scenarios": [
+    {
+      "id": "AU0-N-675",
+      "polarity": "negative",
+      "rows": [
+        "AU0-06"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_metadata",
+      "case": "Discovery with allowAuthorizationServerFallback false probes only the first usable authorization server"
+    },
+    {
+      "id": "AU0-P-676",
+      "polarity": "positive",
+      "rows": [
+        "AU0-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_token_provider",
+      "case": "CachingAccessTokenProvider::accessToken stays un-wedged if copying acquireToken throws during pending setup"
+    },
+    {
+      "id": "AU0-P-677",
+      "polarity": "positive",
+      "rows": [
+        "AU0-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_token_provider",
+      "case": "CachingAccessTokenProvider::rebind immediately wakes parked waiters without blocking on the superseded leader"
+    },
+    {
+      "id": "AU0-N-678",
+      "polarity": "negative",
+      "rows": [
+        "AU0-08"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_client_registration",
+      "case": "AU0-08: dynamic client registration blocks SSRF to loopback and private addresses before connecting"
+    },
+    {
+      "id": "AU0-P-679",
+      "polarity": "positive",
+      "rows": [
+        "AU0-08"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_protected_resource_metadata",
+      "case": "AU0-08: discovery built-in fetcher connects to an allowed address of a dual-homed host in one DNS lookup while custom fetchers keep strict preflight"
+    },
+    {
+      "id": "AU0-N-682",
+      "polarity": "negative",
+      "rows": [
+        "AU0-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_token_provider",
+      "case": "Concurrent failed CachingAccessTokenProvider::accessToken callers each receive an independent exception instance"
+    }
+  ]
+}

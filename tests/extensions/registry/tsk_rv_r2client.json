@@ -1,0 +1,25 @@
+{
+  "package": "TSK",
+  "scenarios": [
+    {
+      "id": "TSK-P-610",
+      "polarity": "positive",
+      "rows": [
+        "TSK-18"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_client",
+      "case": "TSK-18: callToolOrTask and listenTasks wait for the single server/discover probe after initial 403"
+    },
+    {
+      "id": "TSK-N-610",
+      "polarity": "negative",
+      "rows": [
+        "TSK-18"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_client",
+      "case": "TSK-18: callToolOrTask and listenTasks wait for legacy probe fallback and send no modern task requests"
+    }
+  ]
+}

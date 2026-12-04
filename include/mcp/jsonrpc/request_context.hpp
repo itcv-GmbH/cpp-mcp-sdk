@@ -7,6 +7,7 @@
 
 #include <jsoncons/json.hpp>
 #include <mcp/export.hpp>
+#include <mcp/sdk/meta.hpp>
 #include <mcp/sdk/version.hpp>
 
 namespace mcp::jsonrpc
@@ -71,12 +72,35 @@ struct RequestContext
   /**
    * @brief Address of the request-scoped SSE response stream.
    *
-   * Set by the transport for long-lived modern streams (e.g.
-   * `subscriptions/listen`) so server-side publishers can target change
-   * notifications at the exact stream; consumed by the runner's outbound
-   * message sender.
+   * The Streamable HTTP transport assigns it to every stateless (2026-07-28+)
+   * POST request before the request is handled, and `subscriptions/listen`
+   * streams are addressed the same way. Server-initiated messages sent with
+   * this context (progress, log messages, custom notifications) are
+   * delivered on that request's response stream, ahead of its response, by
+   * the runner's outbound message sender. The router also uses it to scope
+   * request ids per stateless HTTP request.
    */
   std::optional<std::string> streamId;
+
+  /**
+   * @brief Extensions the calling client declared, set by `server::Server`
+   * for every request and notification it dispatches.
+   *
+   * Modern (2026-07-28+) requests: read from this request's
+   * `_meta.io.modelcontextprotocol/clientCapabilities.extensions` only.
+   * Legacy requests: the client capabilities negotiated at `initialize`.
+   * Entries are validated on receipt: invalid identifiers, non-object
+   * settings and settings carrying a `revision` the server does not know
+   * are dropped. Read it through `mcp::ext::clientExtensionSettings`.
+   */
+  sdk::ExtensionsMap clientExtensions;
+
+  /**
+   * @brief The raw `params._meta` object of the request being handled, set
+   * by `server::Server`; absent when the request carried no `_meta` object.
+   * Peer data: treat as untrusted.
+   */
+  std::optional<jsoncons::json> requestMeta;
 };
 
 }  // namespace mcp::jsonrpc

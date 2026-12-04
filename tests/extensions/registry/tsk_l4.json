@@ -1,0 +1,87 @@
+{
+  "package": "TSK",
+  "scenarios": [
+    {
+      "id": "TSK-P-850",
+      "polarity": "positive",
+      "rows": [
+        "TSK-01",
+        "TSK-06",
+        "TSK-07",
+        "TSK-08",
+        "TSK-09",
+        "TSK-11",
+        "TSK-26"
+      ],
+      "lane": "L4",
+      "test": "mcp_sdk_interop_ts_tasks_ts_client_to_cpp_server_lifecycle"
+    },
+    {
+      "id": "TSK-P-851",
+      "polarity": "positive",
+      "rows": [
+        "TSK-09",
+        "TSK-12",
+        "TSK-15",
+        "TSK-25"
+      ],
+      "lane": "L4",
+      "test": "mcp_sdk_interop_ts_tasks_ts_client_to_cpp_server_input"
+    },
+    {
+      "id": "TSK-P-852",
+      "polarity": "positive",
+      "rows": [
+        "TSK-16"
+      ],
+      "lane": "L4",
+      "test": "mcp_sdk_interop_ts_tasks_ts_client_to_cpp_server_cancel"
+    },
+    {
+      "id": "TSK-P-853",
+      "polarity": "positive",
+      "rows": [
+        "TSK-11"
+      ],
+      "lane": "L4",
+      "test": "mcp_sdk_interop_ts_tasks_ts_client_to_cpp_server_failed"
+    },
+    {
+      "id": "TSK-P-854",
+      "polarity": "positive",
+      "rows": [
+        "TSK-21"
+      ],
+      "lane": "L4",
+      "test": "mcp_sdk_interop_ts_tasks_ts_client_to_cpp_server_mcp_name"
+    },
+    {
+      "id": "TSK-N-855",
+      "polarity": "negative",
+      "rows": [
+        "TSK-21"
+      ],
+      "lane": "L4",
+      "test": "mcp_sdk_interop_ts_tasks_ts_client_to_cpp_server_mcp_name_mismatch"
+    },
+    {
+      "id": "TSK-N-856",
+      "polarity": "negative",
+      "rows": [
+        "TSK-03",
+        "TSK-04"
+      ],
+      "lane": "L4",
+      "test": "mcp_sdk_interop_ts_tasks_ts_client_to_cpp_server_undeclared"
+    },
+    {
+      "id": "TSK-N-857",
+      "polarity": "negative",
+      "rows": [
+        "TSK-10"
+      ],
+      "lane": "L4",
+      "test": "mcp_sdk_interop_ts_tasks_ts_client_to_cpp_server_unknown_task"
+    }
+  ]
+}

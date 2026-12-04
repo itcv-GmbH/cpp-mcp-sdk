@@ -101,10 +101,17 @@ inline auto parseRetryField(std::string_view value) -> std::optional<std::uint32
   return static_cast<std::uint32_t>(parsed);
 }
 
-inline auto flushParsedEvent(std::vector<Event> &events, Event &current, bool hasFields) -> void
+inline auto flushParsedEvent(std::vector<Event> &events, Event &current, bool hasData) -> void
 {
-  if (!hasFields)
+  if (!hasData)
   {
+    current.event.reset();
+    if (current.id.has_value() || current.retryMilliseconds.has_value())
+    {
+      current.data.clear();
+      events.push_back(std::move(current));
+    }
+    current = Event {};
     return;
   }
 

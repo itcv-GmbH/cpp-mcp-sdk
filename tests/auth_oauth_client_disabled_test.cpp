@@ -1,7 +1,12 @@
+#include <array>
+#include <cstddef>
 #include <functional>
 #include <string>
+#include <string_view>
+#include <utility>
 
 #include <catch2/catch_test_macros.hpp>
+#include <mcp/auth/jwt/verification_failure.hpp>
 #include <mcp/auth/oauth_client.hpp>
 
 namespace
@@ -73,4 +78,44 @@ TEST_CASE("OAuth client entrypoints report build-time disable when auth is off",
   stepUpRequest.resource = "https://resource.example.com/mcp";
   expectAuthDisabledSecurityViolation([&stepUpRequest]() { static_cast<void>(mcp::auth::executeProtectedResourceRequestWithStepUp(stepUpRequest)); });
 #endif
+}
+
+TEST_CASE("JWV maps every VerificationFailure enumerator to its stable snake_case name", "[jwv][JWV-P-725][JWV-08]")
+{
+  using mcp::auth::jwt::VerificationFailure;
+  using mcp::auth::jwt::verificationFailureName;
+
+  constexpr std::size_t kFailureCount = 24U;
+  constexpr std::array<std::pair<VerificationFailure, std::string_view>, kFailureCount> kExpectedNames {{
+    {VerificationFailure::kTokenTooLarge, "token_too_large"},
+    {VerificationFailure::kEncryptedToken, "encrypted_token"},
+    {VerificationFailure::kMalformedToken, "malformed_token"},
+    {VerificationFailure::kMalformedHeader, "malformed_header"},
+    {VerificationFailure::kDuplicateHeaderMember, "duplicate_header_member"},
+    {VerificationFailure::kAlgorithmNotAllowed, "algorithm_not_allowed"},
+    {VerificationFailure::kCriticalHeader, "critical_header"},
+    {VerificationFailure::kInvalidType, "invalid_type"},
+    {VerificationFailure::kNestedToken, "nested_token"},
+    {VerificationFailure::kUnknownKey, "unknown_key"},
+    {VerificationFailure::kKeySetUnavailable, "key_set_unavailable"},
+    {VerificationFailure::kKeySetExpired, "key_set_expired"},
+    {VerificationFailure::kInvalidSignature, "invalid_signature"},
+    {VerificationFailure::kMalformedPayload, "malformed_payload"},
+    {VerificationFailure::kDuplicatePayloadMember, "duplicate_payload_member"},
+    {VerificationFailure::kMissingClaim, "missing_claim"},
+    {VerificationFailure::kInvalidClaim, "invalid_claim"},
+    {VerificationFailure::kIssuerMismatch, "issuer_mismatch"},
+    {VerificationFailure::kAudienceMismatch, "audience_mismatch"},
+    {VerificationFailure::kExpired, "expired"},
+    {VerificationFailure::kNotYetValid, "not_yet_valid"},
+    {VerificationFailure::kSubjectRejected, "subject_rejected"},
+    {VerificationFailure::kInsufficientScope, "insufficient_scope"},
+    {VerificationFailure::kVerificationError, "verification_error"},
+  }};
+
+  for (const auto &[failure, expected] : kExpectedNames)
+  {
+    CAPTURE(expected);
+    REQUIRE(verificationFailureName(failure) == expected);
+  }
 }

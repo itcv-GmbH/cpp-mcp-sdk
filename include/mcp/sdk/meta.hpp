@@ -53,6 +53,8 @@ inline constexpr std::string_view kResultTypeTask = "task";
 // Official extension identifiers the SDK negotiates.
 inline constexpr std::string_view kExtensionTasksId = "io.modelcontextprotocol/tasks";
 inline constexpr std::string_view kExtensionUiId = "io.modelcontextprotocol/ui";
+inline constexpr std::string_view kExtensionOAuthClientCredentialsId = "io.modelcontextprotocol/oauth-client-credentials";
+inline constexpr std::string_view kExtensionEnterpriseManagedAuthorizationId = "io.modelcontextprotocol/enterprise-managed-authorization";
 
 /**
  * @brief Settings map for the `extensions` capability field.

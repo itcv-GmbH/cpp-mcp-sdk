@@ -1,0 +1,55 @@
+{
+  "package": "F1",
+  "scenarios": [
+    {
+      "id": "F1-P-460",
+      "polarity": "positive",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_server_stdio_runner",
+      "case": "StdioServerRunner serializes outbound sender, catch-all error, and subscription writes through one lock"
+    },
+    {
+      "id": "F1-N-460",
+      "polarity": "negative",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_server_stdio_runner",
+      "case": "StdioServerRunner writes nothing to closed output after run exits"
+    },
+    {
+      "id": "F1-P-462",
+      "polarity": "positive",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_server_streamable_http_runner",
+      "case": "StreamableHttpServerRunner delivers notifications emitted between ack queuing and activate in order"
+    },
+    {
+      "id": "F1-P-463",
+      "polarity": "positive",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_server_streamable_http_runner",
+      "case": "SubscriptionRegistry delivers notifications buffered across pending and activating phases in order"
+    },
+    {
+      "id": "F1-N-463",
+      "polarity": "negative",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_server_streamable_http_runner",
+      "case": "SubscriptionRegistry discards buffered notifications when cancelled before activate"
+    }
+  ]
+}

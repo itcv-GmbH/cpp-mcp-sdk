@@ -1,0 +1,118 @@
+{
+  "package": "F1",
+  "scenarios": [
+    {
+      "id": "F1-P-430",
+      "polarity": "positive",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_runtime",
+      "case": "HttpServerRuntime accepts request bodies above 1 MiB when limits.maxMessageSizeBytes permits them"
+    },
+    {
+      "id": "F1-N-431",
+      "polarity": "negative",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_runtime",
+      "case": "HttpServerRuntime refuses request bodies exceeding limits.maxMessageSizeBytes with 413 without invoking handler"
+    },
+    {
+      "id": "F1-N-432",
+      "polarity": "negative",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_runtime",
+      "case": "HttpServerRuntime refuses oversized request headers with 431 without invoking handler"
+    },
+    {
+      "id": "F1-N-433",
+      "polarity": "negative",
+      "rows": [
+        "F1-04",
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_headers",
+      "case": "validateRoutingHeaders rejects duplicate MCP-Protocol-Version, Mcp-Method, Mcp-Name, and Mcp-Param headers"
+    },
+    {
+      "id": "F1-P-434",
+      "polarity": "positive",
+      "rows": [
+        "F1-04",
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_headers",
+      "case": "validateRoutingHeaders and validateMcpParamHeadersAgainstBody accept single values containing literal commas"
+    },
+    {
+      "id": "F1-N-435",
+      "polarity": "negative",
+      "rows": [
+        "F1-04",
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_server",
+      "case": "HTTP server rejects duplicate and comma-joined routing headers on modern POST with HTTP 400 and -32020"
+    },
+    {
+      "id": "F1-N-436",
+      "polarity": "negative",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_server",
+      "case": "HTTP server rejects duplicate legacy MCP-Protocol-Version on legacy requests"
+    },
+    {
+      "id": "F1-P-437",
+      "polarity": "positive",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_server",
+      "case": "HTTP server preserves legacy session requests with single MCP-Protocol-Version and MCP-Session-Id"
+    },
+    {
+      "id": "F1-N-438",
+      "polarity": "negative",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_live_stream",
+      "case": "Live SSE write times out at connectionIoTimeout even when peer bytes arrive during the write"
+    },
+    {
+      "id": "F1-P-439",
+      "polarity": "positive",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_live_stream",
+      "case": "SseStreamChannel invokes availability callbacks outside its mutex and allows re-entrant close, read, and callback replacement"
+    },
+    {
+      "id": "F1-P-440",
+      "polarity": "positive",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_live_stream",
+      "case": "Live SSE stream stays open past connectionIoTimeout while idle even after peer bytes arrive during a write"
+    }
+  ]
+}

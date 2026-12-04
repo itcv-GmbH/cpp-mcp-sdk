@@ -9,8 +9,9 @@ This mirror exists so other requirements documents (e.g.
 Sources (canonical):
 
 - Spec pages: https://modelcontextprotocol.io/specification/2026-07-28/
-- Schema (TypeScript, source of truth): https://github.com/modelcontextprotocol/specification/blob/main/schema/2026-07-28/schema.ts
-- Schema (JSON, generated): https://github.com/modelcontextprotocol/specification/blob/main/schema/2026-07-28/schema.json
+- Schema (TypeScript, source of truth): https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/schema/2026-07-28/schema.ts
+- Schema (JSON, generated): https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/schema/2026-07-28/schema.json
+  (pinned commit and digests in `MANIFEST.md`)
 - Extensions (included for the Tasks and extension-framework references): https://modelcontextprotocol.io/extensions/
 
 Mirror contents:

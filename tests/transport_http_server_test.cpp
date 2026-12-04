@@ -1572,5 +1572,235 @@ TEST_CASE("HTTP server maps modern handler error codes to HTTP status", "[transp
   }
 }
 
+TEST_CASE("HTTP server rejects duplicate and comma-joined routing headers on modern POST with HTTP 400 and -32020", "[transport][http][server][stateless][F1-N-435]")
+{
+  mcp_http::StreamableHttpServer server;
+  std::size_t handlerCalls = 0;
+  server.setRequestHandler(
+    [&handlerCalls](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Request &request) -> mcp_http::StreamableRequestResult
+    {
+      ++handlerCalls;
+      mcp_http::StreamableRequestResult result;
+      mcp::jsonrpc::SuccessResponse response;
+      response.id = request.id;
+      response.result = mcp::jsonrpc::JsonValue::object();
+      result.response = response;
+      return result;
+    });
+
+  SECTION("duplicate MCP-Protocol-Version headers including smuggling order")
+  {
+    const std::string body = makeModernRequestBody(301, "ping");
+    mcp_http::ServerRequest modernFirst = makeModernRequest(body, std::string_view(mcp::sdk::kProtocolVersion20260728), std::nullopt, "ping");
+    modernFirst.headers.push_back(mcp_http::Header {"mcp-protocol-version", std::string(mcp::sdk::kProtocolVersion20251125)});
+    const mcp::jsonrpc::ErrorResponse err1 = requireErrorResponse(server.handleRequest(modernFirst));
+    REQUIRE(err1.error.code == static_cast<std::int32_t>(mcp::JsonRpcErrorCode::kHeaderMismatch));
+    REQUIRE(handlerCalls == 0);
+
+    mcp_http::ServerRequest identicalDup = makeModernRequest(body, std::string_view(mcp::sdk::kProtocolVersion20260728), std::nullopt, "ping");
+    identicalDup.headers.push_back(mcp_http::Header {"MCP-Protocol-Version", std::string(mcp::sdk::kProtocolVersion20260728)});
+    const mcp::jsonrpc::ErrorResponse err2 = requireErrorResponse(server.handleRequest(identicalDup));
+    REQUIRE(err2.error.code == static_cast<std::int32_t>(mcp::JsonRpcErrorCode::kHeaderMismatch));
+    REQUIRE(handlerCalls == 0);
+
+    // Smuggling attempt: legacy version first, modern version second, legacy-shaped body.
+    const std::string legacyBody = makeRequestBody(302, "ping");
+    mcp_http::ServerRequest smuggled = makeHeaderedRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", legacyBody);
+    smuggled.headers.push_back(mcp_http::Header {"MCP-Protocol-Version", std::string(mcp::sdk::kProtocolVersion20251125)});
+    smuggled.headers.push_back(mcp_http::Header {"MCP-Protocol-Version", std::string(mcp::sdk::kProtocolVersion20260728)});
+    smuggled.headers.push_back(mcp_http::Header {"Mcp-Method", "ping"});
+    const mcp::jsonrpc::ErrorResponse err3 = requireErrorResponse(server.handleRequest(smuggled));
+    REQUIRE(err3.error.code == static_cast<std::int32_t>(mcp::JsonRpcErrorCode::kHeaderMismatch));
+    REQUIRE(handlerCalls == 0);
+  }
+
+  SECTION("comma-joined MCP-Protocol-Version in one header line")
+  {
+    const std::string body = makeModernRequestBody(303, "ping");
+    mcp_http::ServerRequest foldedModern = makeModernRequest(body, "2026-07-28, 2026-07-28", std::nullopt, "ping");
+    const mcp::jsonrpc::ErrorResponse err1 = requireErrorResponse(server.handleRequest(foldedModern));
+    REQUIRE(err1.error.code == static_cast<std::int32_t>(mcp::JsonRpcErrorCode::kHeaderMismatch));
+    REQUIRE(handlerCalls == 0);
+
+    const std::string legacyBody = makeRequestBody(304, "ping");
+    mcp_http::ServerRequest foldedMixed = makeHeaderedRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", legacyBody);
+    foldedMixed.headers.push_back(mcp_http::Header {"MCP-Protocol-Version", "2025-11-25, 2026-07-28"});
+    foldedMixed.headers.push_back(mcp_http::Header {"Mcp-Method", "ping"});
+    const mcp::jsonrpc::ErrorResponse err2 = requireErrorResponse(server.handleRequest(foldedMixed));
+    REQUIRE(err2.error.code == static_cast<std::int32_t>(mcp::JsonRpcErrorCode::kHeaderMismatch));
+    REQUIRE(handlerCalls == 0);
+  }
+
+  SECTION("duplicate Mcp-Method, Mcp-Name, and Mcp-Param headers")
+  {
+    const std::string pingBody = makeModernRequestBody(305, "ping");
+    mcp_http::ServerRequest dupMethod = makeModernRequest(pingBody, std::string_view(mcp::sdk::kProtocolVersion20260728), std::nullopt, "ping");
+    dupMethod.headers.push_back(mcp_http::Header {"mcp-method", "tools/call"});
+    const mcp::jsonrpc::ErrorResponse errMethod = requireErrorResponse(server.handleRequest(dupMethod));
+    REQUIRE(errMethod.error.code == static_cast<std::int32_t>(mcp::JsonRpcErrorCode::kHeaderMismatch));
+    REQUIRE(handlerCalls == 0);
+
+    mcp::jsonrpc::Request callReq;
+    callReq.id = std::int64_t {306};
+    callReq.method = "tools/call";
+    mcp::jsonrpc::JsonValue params = mcp::jsonrpc::JsonValue::object();
+    params["name"] = "get_weather";
+    mcp::jsonrpc::JsonValue meta = mcp::jsonrpc::JsonValue::object();
+    meta[std::string(mcp::sdk::kMetaProtocolVersionKey)] = std::string(mcp::sdk::kProtocolVersion20260728);
+    meta[std::string(mcp::sdk::kMetaClientCapabilitiesKey)] = mcp::jsonrpc::JsonValue::object();
+    params["_meta"] = std::move(meta);
+    callReq.params = std::move(params);
+    const std::string callBody = mcp::jsonrpc::serializeMessage(mcp::jsonrpc::Message {callReq});
+
+    mcp_http::ServerRequest dupName = makeModernRequest(callBody, std::string_view(mcp::sdk::kProtocolVersion20260728), std::nullopt, "tools/call", "get_weather");
+    dupName.headers.push_back(mcp_http::Header {"mcp-name", "other_tool"});
+    const mcp::jsonrpc::ErrorResponse errName = requireErrorResponse(server.handleRequest(dupName));
+    REQUIRE(errName.error.code == static_cast<std::int32_t>(mcp::JsonRpcErrorCode::kHeaderMismatch));
+    REQUIRE(handlerCalls == 0);
+
+    mcp_http::ServerRequest dupParam = makeModernRequest(callBody, std::string_view(mcp::sdk::kProtocolVersion20260728), std::nullopt, "tools/call", "get_weather");
+    dupParam.headers.push_back(mcp_http::Header {"Mcp-Param-Region", "us-west1"});
+    dupParam.headers.push_back(mcp_http::Header {"mcp-param-region", "eu-central1"});
+    const mcp::jsonrpc::ErrorResponse errParam = requireErrorResponse(server.handleRequest(dupParam));
+    REQUIRE(errParam.error.code == static_cast<std::int32_t>(mcp::JsonRpcErrorCode::kHeaderMismatch));
+    REQUIRE(handlerCalls == 0);
+  }
+
+  SECTION("GET and DELETE with mixed legacy+modern MCP-Protocol-Version return 405")
+  {
+    mcp_http::StreamableHttpServerOptions opts;
+    opts.allowGetSse = true;
+    opts.allowDeleteSession = true;
+    mcp_http::StreamableHttpServer mixedServer(opts);
+    mixedServer.upsertSession("legacy-session", mcp_http::SessionLookupState::kActive, std::string(mcp::sdk::kProtocolVersion20251125));
+
+    mcp_http::ServerRequest getReq = makeHeaderedRequest(mcp_http::ServerRequestMethod::kGet, "/mcp", std::nullopt, "legacy-session");
+    getReq.headers.push_back(mcp_http::Header {"MCP-Protocol-Version", std::string(mcp::sdk::kProtocolVersion20251125)});
+    getReq.headers.push_back(mcp_http::Header {"MCP-Protocol-Version", std::string(mcp::sdk::kProtocolVersion20260728)});
+    REQUIRE(mixedServer.handleRequest(getReq).statusCode == 405);
+
+    mcp_http::ServerRequest delReq = makeHeaderedRequest(mcp_http::ServerRequestMethod::kDelete, "/mcp", std::nullopt, "legacy-session");
+    delReq.headers.push_back(mcp_http::Header {"MCP-Protocol-Version", std::string(mcp::sdk::kProtocolVersion20251125)});
+    delReq.headers.push_back(mcp_http::Header {"MCP-Protocol-Version", std::string(mcp::sdk::kProtocolVersion20260728)});
+    REQUIRE(mixedServer.handleRequest(delReq).statusCode == 405);
+  }
+}
+
+TEST_CASE("HTTP server rejects duplicate legacy MCP-Protocol-Version on legacy requests", "[transport][http][server][F1-N-436]")
+{
+  mcp_http::StreamableHttpServerOptions options;
+  options.http.requireSessionId = true;
+  mcp_http::StreamableHttpServer server(options);
+  server.upsertSession("legacy-session", mcp_http::SessionLookupState::kActive, std::string(mcp::sdk::kProtocolVersion20251125));
+  std::size_t handlerCalls = 0;
+  server.setRequestHandler(
+    [&handlerCalls](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Request &request) -> mcp_http::StreamableRequestResult
+    {
+      ++handlerCalls;
+      mcp_http::StreamableRequestResult result;
+      mcp::jsonrpc::SuccessResponse response;
+      response.id = request.id;
+      response.result = mcp::jsonrpc::JsonValue::object();
+      result.response = response;
+      return result;
+    });
+
+  mcp_http::ServerRequest dupLegacy = makeHeaderedRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeRequestBody(310, "ping"), "legacy-session");
+  dupLegacy.headers.push_back(mcp_http::Header {"MCP-Protocol-Version", std::string(mcp::sdk::kProtocolVersion20251125)});
+  dupLegacy.headers.push_back(mcp_http::Header {"MCP-Protocol-Version", std::string(mcp::sdk::kProtocolVersion20250618)});
+  const mcp_http::ServerResponse response = server.handleRequest(dupLegacy);
+  REQUIRE(response.statusCode == 400);
+  REQUIRE(handlerCalls == 0);
+}
+
+TEST_CASE("HTTP server preserves legacy session requests with single MCP-Protocol-Version and MCP-Session-Id", "[transport][http][server][F1-P-437]")
+{
+  mcp_http::StreamableHttpServerOptions options;
+  options.http.requireSessionId = true;
+  mcp_http::StreamableHttpServer server(options);
+  server.upsertSession("legacy-session", mcp_http::SessionLookupState::kActive, std::string(mcp::sdk::kProtocolVersion20251125));
+  std::size_t handlerCalls = 0;
+  server.setRequestHandler(
+    [&handlerCalls](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Request &request) -> mcp_http::StreamableRequestResult
+    {
+      ++handlerCalls;
+      mcp_http::StreamableRequestResult result;
+      mcp::jsonrpc::SuccessResponse response;
+      response.id = request.id;
+      response.result = mcp::jsonrpc::JsonValue::object();
+      result.response = response;
+      return result;
+    });
+
+  mcp_http::ServerRequest legacyReq = makeHeaderedRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeRequestBody(311, "ping"), "legacy-session");
+  mcp_http::setHeader(legacyReq.headers, mcp_http::kHeaderMcpProtocolVersion, std::string(mcp::sdk::kProtocolVersion20251125));
+  // Legacy session-only header behaviour stays unchanged.
+  legacyReq.headers.push_back(mcp_http::Header {"MCP-Session-Id", "legacy-session"});
+  const mcp_http::ServerResponse response = server.handleRequest(legacyReq);
+  REQUIRE(response.statusCode == 200);
+  REQUIRE(handlerCalls == 1);
+}
+
+TEST_CASE("StreamableHttpServer refuses enqueueServerMessage for removed or inactive sessions without recreating pending queues", "[transport][http][server][F1-N-920]")
+{
+  auto makeStatusNotification = []() -> mcp::jsonrpc::Message
+  {
+    mcp::jsonrpc::Notification notification;
+    notification.method = "notifications/tasks/status";
+    notification.params = mcp::jsonrpc::JsonValue::object();
+    (*notification.params)["taskId"] = "task-churn";
+    (*notification.params)["status"] = "cancelled";
+    return mcp::jsonrpc::Message {std::move(notification)};
+  };
+
+  SECTION("removeSession prevents pending queue recreation and stale delivery on same-id re-registration or new session")
+  {
+    mcp_http::StreamableHttpServerOptions options;
+    options.http.requireSessionId = true;
+    mcp_http::StreamableHttpServer server(options);
+    server.upsertSession("session-churn", mcp_http::SessionLookupState::kActive, std::string(mcp::sdk::kProtocolVersion20251125));
+    server.removeSession("session-churn");
+
+    REQUIRE_FALSE(server.enqueueServerMessage(makeStatusNotification(), std::string("session-churn")));
+    REQUIRE(server.pendingSessionCount() == 0);
+
+    // Re-registering the same session id must not deliver stale messages.
+    server.upsertSession("session-churn", mcp_http::SessionLookupState::kActive, std::string(mcp::sdk::kProtocolVersion20251125));
+    const mcp_http::ServerResponse reopened = server.handleRequest(makeHeaderedRequest(mcp_http::ServerRequestMethod::kGet, "/mcp", std::nullopt, "session-churn"));
+    REQUIRE(reopened.statusCode == 200);
+    REQUIRE(reopened.sse.has_value());
+    REQUIRE(reopened.sse->events.size() == 1);
+    REQUIRE(reopened.sse->events.front().data.empty());
+
+    // A distinct new session also starts with an empty queue.
+    server.upsertSession("session-fresh", mcp_http::SessionLookupState::kActive, std::string(mcp::sdk::kProtocolVersion20251125));
+    const mcp_http::ServerResponse freshStream = server.handleRequest(makeHeaderedRequest(mcp_http::ServerRequestMethod::kGet, "/mcp", std::nullopt, "session-fresh"));
+    REQUIRE(freshStream.statusCode == 200);
+    REQUIRE(freshStream.sse.has_value());
+    REQUIRE(freshStream.sse->events.size() == 1);
+    REQUIRE(freshStream.sse->events.front().data.empty());
+  }
+
+  SECTION("DELETE and non-active session states refuse enqueueServerMessage without growing pending map")
+  {
+    mcp_http::StreamableHttpServerOptions options;
+    options.http.requireSessionId = true;
+    options.allowDeleteSession = true;
+    mcp_http::StreamableHttpServer server(options);
+    server.upsertSession("session-del", mcp_http::SessionLookupState::kActive, std::string(mcp::sdk::kProtocolVersion20251125));
+
+    const mcp_http::ServerResponse delResp = server.handleRequest(makeHeaderedRequest(mcp_http::ServerRequestMethod::kDelete, "/mcp", std::nullopt, "session-del"));
+    REQUIRE(delResp.statusCode == 204);
+
+    REQUIRE_FALSE(server.enqueueServerMessage(makeStatusNotification(), std::string("session-del")));
+    REQUIRE(server.pendingSessionCount() == 0);
+
+    server.upsertSession("session-del", mcp_http::SessionLookupState::kActive, std::string(mcp::sdk::kProtocolVersion20251125));
+    REQUIRE(server.setSessionState("session-del", mcp_http::SessionLookupState::kTerminated));
+    REQUIRE_FALSE(server.enqueueServerMessage(makeStatusNotification(), std::string("session-del")));
+    REQUIRE(server.pendingSessionCount() == 0);
+  }
+}
+
 // NOLINTEND(llvm-prefer-static-over-anonymous-namespace, readability-function-cognitive-complexity, cppcoreguidelines-avoid-magic-numbers,
 // readability-magic-numbers, misc-const-correctness)

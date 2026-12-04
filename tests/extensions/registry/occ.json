@@ -1,0 +1,299 @@
+{
+  "package": "OCC",
+  "scenarios": [
+    {
+      "id": "OCC-N-001",
+      "polarity": "negative",
+      "rows": [
+        "OCC-01"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_credentials",
+      "case": "OCC-01: missing credentials fail before any network call"
+    },
+    {
+      "id": "OCC-N-002",
+      "polarity": "negative",
+      "rows": [
+        "OCC-01"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_credentials",
+      "case": "OCC-01: no dynamic registration and no browser: only discovery and one token request"
+    },
+    {
+      "id": "OCC-N-003",
+      "polarity": "negative",
+      "rows": [
+        "OCC-01"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_credentials",
+      "case": "OCC-01: an authentication method the client cannot satisfy is refused before any token request"
+    },
+    {
+      "id": "OCC-N-004",
+      "polarity": "negative",
+      "rows": [
+        "OCC-01"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_credentials",
+      "case": "OCC-01: token endpoint errors never echo the secret or the assertion"
+    },
+    {
+      "id": "OCC-N-005",
+      "polarity": "negative",
+      "rows": [
+        "OCC-01"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_credentials",
+      "case": "OCC-01: plain-http token endpoints are refused unless loopback HTTP is opted in for a loopback host"
+    },
+    {
+      "id": "OCC-N-010",
+      "polarity": "negative",
+      "rows": [
+        "OCC-02"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_credentials",
+      "case": "OCC-02: metadata whose issuer differs from the discovery issuer is never used"
+    },
+    {
+      "id": "OCC-N-011",
+      "polarity": "negative",
+      "rows": [
+        "OCC-02"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_credentials",
+      "case": "OCC-02: protected resource metadata for another resource stops the flow"
+    },
+    {
+      "id": "OCC-N-012",
+      "polarity": "negative",
+      "rows": [
+        "OCC-02"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_credentials",
+      "case": "OCC-02: credentials never reach an authorization server they are not registered with"
+    },
+    {
+      "id": "OCC-N-013",
+      "polarity": "negative",
+      "rows": [
+        "OCC-02"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_credentials",
+      "case": "OCC-02: loopback HTTP is refused by default for the endpoint, discovery and the token endpoint"
+    },
+    {
+      "id": "OCC-N-020",
+      "polarity": "negative",
+      "rows": [
+        "OCC-03"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_credentials",
+      "case": "OCC-03: neither side announces the extension unless asked to"
+    },
+    {
+      "id": "OCC-N-030",
+      "polarity": "negative",
+      "rows": [
+        "OCC-04"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_credentials",
+      "case": "OCC-04: a token for another audience is refused with 401 and never reaches a handler"
+    },
+    {
+      "id": "OCC-N-031",
+      "polarity": "negative",
+      "rows": [
+        "OCC-04"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_credentials",
+      "case": "OCC-04: a token without the required scope is refused with 403 insufficient_scope and not retried"
+    },
+    {
+      "id": "OCC-N-032",
+      "polarity": "negative",
+      "rows": [
+        "OCC-04"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_credentials",
+      "case": "OCC-04: an expired token is refused and replaced by exactly one new token"
+    },
+    {
+      "id": "OCC-N-040",
+      "polarity": "negative",
+      "rows": [
+        "OCC-05"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_credentials",
+      "case": "OCC-05: non-HTTP endpoints such as stdio are refused before any network call"
+    },
+    {
+      "id": "OCC-P-001",
+      "polarity": "positive",
+      "rows": [
+        "OCC-01",
+        "OCC-02"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_credentials",
+      "case": "OCC-01/02: a 401 challenge leads through discovery to a client_credentials token sent as Bearer"
+    },
+    {
+      "id": "OCC-P-002",
+      "polarity": "positive",
+      "rows": [
+        "OCC-01"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_credentials",
+      "case": "OCC-01: client_secret_basic sends the exact token request"
+    },
+    {
+      "id": "OCC-P-003",
+      "polarity": "positive",
+      "rows": [
+        "OCC-01"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_credentials",
+      "case": "OCC-01: client_secret_post sends the secret in the body when only that method is advertised"
+    },
+    {
+      "id": "OCC-P-004",
+      "polarity": "positive",
+      "rows": [
+        "OCC-01"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_credentials",
+      "case": "OCC-01: private_key_jwt sends a signed assertion and no client_id in the body"
+    },
+    {
+      "id": "OCC-P-005",
+      "polarity": "positive",
+      "rows": [
+        "OCC-01"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_credentials",
+      "case": "OCC-01: scope is optional: omitted without a source, taken from the challenge when announced"
+    },
+    {
+      "id": "OCC-P-010",
+      "polarity": "positive",
+      "rows": [
+        "OCC-02"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_credentials",
+      "case": "OCC-02: without resource_metadata the well-known fallbacks are tried in priority order"
+    },
+    {
+      "id": "OCC-P-011",
+      "polarity": "positive",
+      "rows": [
+        "OCC-02"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_credentials",
+      "case": "OCC-02: an issuer with a path tries its three metadata locations in priority order"
+    },
+    {
+      "id": "OCC-P-012",
+      "polarity": "positive",
+      "rows": [
+        "OCC-02",
+        "OCC-03",
+        "OCC-05"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_credentials",
+      "case": "OCC-02/03/05: over real loopback HTTP the opt-in policy runs the whole flow with the default executors"
+    },
+    {
+      "id": "OCC-P-020",
+      "polarity": "positive",
+      "rows": [
+        "OCC-03"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_credentials",
+      "case": "OCC-03: the client declares and the server advertises the extension with settings {}"
+    },
+    {
+      "id": "OCC-P-030",
+      "polarity": "positive",
+      "rows": [
+        "OCC-04"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_credentials",
+      "case": "OCC-04: the SDK server challenges with resource_metadata and accepts a token issued for its resource"
+    },
+    {
+      "id": "OCC-N-014",
+      "polarity": "negative",
+      "rows": [
+        "OCC-02"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_credentials",
+      "case": "OCC-02: a client secret without a pinned issuer is refused before any traffic, whatever server the resource names"
+    },
+    {
+      "id": "OCC-P-013",
+      "polarity": "positive",
+      "rows": [
+        "OCC-02"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_credentials",
+      "case": "OCC-02: an assertion-signer client binds to the first discovered server without any opt-in"
+    },
+    {
+      "id": "OCC-N-015",
+      "polarity": "negative",
+      "rows": [
+        "OCC-01",
+        "OCC-02"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_credentials",
+      "case": "OCC-02: loopback HTTP opt-ins have no effect unless the MCP endpoint itself is a loopback host"
+    },
+    {
+      "id": "OCC-N-016",
+      "polarity": "negative",
+      "rows": [
+        "OCC-01"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_credentials",
+      "case": "OCC-01: the built-in token executor gives up on a token endpoint that accepts and never answers"
+    },
+    {
+      "id": "OCC-N-017",
+      "polarity": "negative",
+      "rows": [
+        "OCC-02"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_credentials",
+      "case": "OCC-02: the built-in discovery fetcher gives up on a metadata endpoint that accepts and never answers"
+    }
+  ]
+}

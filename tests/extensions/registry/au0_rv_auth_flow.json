@@ -1,0 +1,86 @@
+{
+  "package": "AU0",
+  "scenarios": [
+    {
+      "id": "AU0-P-340",
+      "polarity": "positive",
+      "rows": [
+        "AU0-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_token_provider",
+      "case": "Concurrent CachingAccessTokenProvider::accessToken callers coalesce into one request while authorizationContext and rebind do not block"
+    },
+    {
+      "id": "AU0-N-341",
+      "polarity": "negative",
+      "rows": [
+        "AU0-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_token_provider",
+      "case": "Concurrent CachingAccessTokenProvider::accessToken callers coalesce a single failed request and deliver the error to every waiter"
+    },
+    {
+      "id": "AU0-P-342",
+      "polarity": "positive",
+      "rows": [
+        "AU0-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_token_provider",
+      "case": "CachingAccessTokenProvider clamps huge and negative expiresIn values without signed overflow"
+    },
+    {
+      "id": "AU0-P-343",
+      "polarity": "positive",
+      "rows": [
+        "AU0-04"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_token_endpoint",
+      "case": "buildClientAssertion clamps exp to int64 max when issuedAt plus assertionLifetime would overflow"
+    },
+    {
+      "id": "AU0-N-344",
+      "polarity": "negative",
+      "rows": [
+        "AU0-02",
+        "AU0-04"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_token_endpoint",
+      "case": "Explicit private_key_jwt is refused by selectClientAuthenticationMethod when the signer algorithm is not advertised"
+    },
+    {
+      "id": "AU0-N-345",
+      "polarity": "negative",
+      "rows": [
+        "AU0-02"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_token_endpoint",
+      "case": "client_credentials token request with explicit method none is refused before any HTTP request"
+    },
+    {
+      "id": "AU0-P-346",
+      "polarity": "positive",
+      "rows": [
+        "AU0-06"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_metadata",
+      "case": "Unpinned authorization discovery falls back through listed authorization_servers in order on discovery failure"
+    },
+    {
+      "id": "AU0-N-347",
+      "polarity": "negative",
+      "rows": [
+        "AU0-06"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_metadata",
+      "case": "Pinned authorization discovery never falls back to another authorization server and security policy violations fail closed"
+    }
+  ]
+}

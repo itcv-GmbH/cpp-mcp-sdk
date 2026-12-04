@@ -11,6 +11,7 @@
 #include <mcp/util/task_create_options.hpp>
 #include <mcp/util/task_input_result.hpp>
 #include <mcp/util/task_input_update_result.hpp>
+#include <mcp/util/task_metadata_update.hpp>
 #include <mcp/util/task_record_result.hpp>
 #include <mcp/util/task_terminal_result.hpp>
 
@@ -64,6 +65,10 @@ public:
   virtual auto applyTaskInputResponses(std::string_view taskId, const jsonrpc::JsonValue &inputResponses, const std::optional<std::string> &authContext) -> TaskInputUpdateResult;
 
   virtual auto waitForTaskInput(std::string_view taskId, const std::optional<std::string> &authContext) -> TaskInputResult;
+
+  /// Changes statusMessage, ttl or pollInterval of a non-terminal task
+  /// without a status change. Default: kUnsupported.
+  virtual auto updateTaskMetadata(std::string_view taskId, const TaskMetadataUpdate &update, const std::optional<std::string> &authContext) -> TaskRecordResult;
 };
 
 }  // namespace mcp::util

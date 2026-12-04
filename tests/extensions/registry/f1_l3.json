@@ -1,0 +1,142 @@
+{
+  "package": "F1",
+  "scenarios": [
+    {
+      "id": "F1-P-800",
+      "polarity": "positive",
+      "rows": [
+        "F1-01"
+      ],
+      "lane": "L3",
+      "test": "mcp_sdk_integration_reference_v2_ext_framework_python_client_modern"
+    },
+    {
+      "id": "F1-P-801",
+      "polarity": "positive",
+      "rows": [
+        "F1-02"
+      ],
+      "lane": "L3",
+      "test": "mcp_sdk_integration_reference_v2_ext_framework_python_client_modern"
+    },
+    {
+      "id": "F1-N-800",
+      "polarity": "negative",
+      "rows": [
+        "F1-08"
+      ],
+      "lane": "L3",
+      "test": "mcp_sdk_integration_reference_v2_ext_framework_python_client_modern"
+    },
+    {
+      "id": "F1-N-801",
+      "polarity": "negative",
+      "rows": [
+        "F1-01"
+      ],
+      "lane": "L3",
+      "test": "mcp_sdk_integration_reference_v2_ext_framework_python_client_modern"
+    },
+    {
+      "id": "F1-P-802",
+      "polarity": "positive",
+      "rows": [
+        "F1-01"
+      ],
+      "lane": "L3",
+      "test": "mcp_sdk_integration_reference_v2_ext_framework_python_client_legacy"
+    },
+    {
+      "id": "F1-P-803",
+      "polarity": "positive",
+      "rows": [
+        "F1-02"
+      ],
+      "lane": "L3",
+      "test": "mcp_sdk_integration_reference_v2_ext_framework_python_client_legacy"
+    },
+    {
+      "id": "F1-N-802",
+      "polarity": "negative",
+      "rows": [
+        "F1-01"
+      ],
+      "lane": "L3",
+      "test": "mcp_sdk_integration_reference_v2_ext_framework_python_client_legacy"
+    },
+    {
+      "id": "F1-P-804",
+      "polarity": "positive",
+      "rows": [
+        "F1-09"
+      ],
+      "lane": "L3",
+      "test": "mcp_sdk_integration_reference_v2_ext_framework_cpp_client_modern"
+    },
+    {
+      "id": "F1-P-805",
+      "polarity": "positive",
+      "rows": [
+        "F1-02"
+      ],
+      "lane": "L3",
+      "test": "mcp_sdk_integration_reference_v2_ext_framework_cpp_client_modern"
+    },
+    {
+      "id": "F1-N-803",
+      "polarity": "negative",
+      "rows": [
+        "F1-08",
+        "F1-09"
+      ],
+      "lane": "L3",
+      "test": "mcp_sdk_integration_reference_v2_ext_framework_cpp_client_modern"
+    },
+    {
+      "id": "F1-N-804",
+      "polarity": "negative",
+      "rows": [
+        "F1-02"
+      ],
+      "lane": "L3",
+      "test": "mcp_sdk_integration_reference_v2_ext_framework_cpp_client_modern"
+    },
+    {
+      "id": "F1-P-806",
+      "polarity": "positive",
+      "rows": [
+        "F1-02"
+      ],
+      "lane": "L3",
+      "test": "mcp_sdk_integration_reference_v2_ext_framework_cpp_client_legacy"
+    },
+    {
+      "id": "F1-N-805",
+      "polarity": "negative",
+      "rows": [
+        "F1-02"
+      ],
+      "lane": "L3",
+      "test": "mcp_sdk_integration_reference_v2_ext_framework_cpp_client_legacy"
+    },
+    {
+      "id": "F1-P-807",
+      "polarity": "positive",
+      "rows": [
+        "F1-09"
+      ],
+      "lane": "L3",
+      "test": "mcp_sdk_integration_reference_v2_ext_framework_cpp_client_legacy_server_advertisement"
+    },
+    {
+      "id": "F1-P-808",
+      "polarity": "positive",
+      "rows": [
+        "F1-01",
+        "F1-02"
+      ],
+      "lane": "L3",
+      "test": "mcp_sdk_integration_reference_v2_ext_framework_cpp_client_legacy_stateless_server"
+    }
+  ]
+}

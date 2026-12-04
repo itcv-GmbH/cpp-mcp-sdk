@@ -87,6 +87,21 @@ target_link_libraries(mcp_sdk_test_integration_cpp_client_roots PRIVATE mcp::sdk
 add_executable(mcp_sdk_test_integration_cpp_client_tasks cpp_client_tasks_fixture.cpp)
 target_link_libraries(mcp_sdk_test_integration_cpp_client_tasks PRIVATE mcp::sdk)
 
+# Extension interop fixtures (Python reference SDK v2, lane L3)
+add_executable(mcp_sdk_test_integration_cpp_server_extensions cpp_server_extensions_fixture.cpp)
+target_link_libraries(mcp_sdk_test_integration_cpp_server_extensions PRIVATE mcp::sdk)
+
+add_executable(mcp_sdk_test_integration_cpp_client_extensions cpp_client_extensions_fixture.cpp)
+target_link_libraries(mcp_sdk_test_integration_cpp_client_extensions PRIVATE mcp::sdk)
+
+if(MCP_SDK_ENABLE_AUTH)
+    add_executable(mcp_sdk_test_integration_cpp_resource_server_jwt cpp_resource_server_jwt_fixture.cpp)
+    target_link_libraries(mcp_sdk_test_integration_cpp_resource_server_jwt PRIVATE mcp::sdk)
+
+    add_executable(mcp_sdk_test_integration_cpp_client_oauth cpp_client_oauth_fixture.cpp)
+    target_link_libraries(mcp_sdk_test_integration_cpp_client_oauth PRIVATE mcp::sdk)
+endif()
+
 add_test(
     NAME mcp_sdk_integration_reference_setup_python_sdk
     COMMAND
@@ -470,3 +485,98 @@ set_tests_properties(
         LABELS "integration;integration_reference;integration_reference_v2"
         TIMEOUT 300
 )
+
+# Extension interop against the Python reference SDK v2 (lane L3; scenarios in
+# tests/extensions/registry/*_l3.json). Gating tests carry the integration labels. Known gaps
+# carry only the non-gating label `reference_gap` (not matched by `ctest -L integration`); each
+# one names the side at fault in its failure message and in COVERAGE.md.
+set(MCP_SDK_INTEGRATION_EXT_GATING_LABELS "integration;integration_reference;integration_reference_v2;integration_reference_ext")
+set(MCP_SDK_INTEGRATION_EXT_GAP_LABELS "reference_gap")
+set(MCP_SDK_INTEGRATION_EXT_FIXTURE_ARGUMENTS
+    --cpp-server "$<TARGET_FILE:mcp_sdk_test_integration_cpp_server_extensions>"
+    --cpp-client "$<TARGET_FILE:mcp_sdk_test_integration_cpp_client_extensions>"
+    --python-server-script "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/reference_python_extensions_server_v2.py"
+)
+
+function(mcp_add_reference_v2_ext_test name script scenario labels)
+    add_test(
+        NAME ${name}
+        COMMAND
+            "${MCP_SDK_INTEGRATION_PYTHON_V2_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/scripts/${script}"
+            --scenario ${scenario}
+            ${ARGN}
+    )
+    set_tests_properties(
+        ${name}
+        PROPERTIES
+            DEPENDS mcp_sdk_integration_reference_setup_python_v2_sdk
+            ENVIRONMENT "PYTHONUNBUFFERED=1"
+            LABELS "${labels}"
+            TIMEOUT 300
+    )
+endfunction()
+
+# Extension framework (F1): an arbitrary extension id negotiated in both directions.
+mcp_add_reference_v2_ext_test(mcp_sdk_integration_reference_v2_ext_framework_python_client_modern
+    ext_framework_interop.py python-client-modern "${MCP_SDK_INTEGRATION_EXT_GATING_LABELS}" ${MCP_SDK_INTEGRATION_EXT_FIXTURE_ARGUMENTS})
+mcp_add_reference_v2_ext_test(mcp_sdk_integration_reference_v2_ext_framework_python_client_legacy
+    ext_framework_interop.py python-client-legacy "${MCP_SDK_INTEGRATION_EXT_GATING_LABELS}" ${MCP_SDK_INTEGRATION_EXT_FIXTURE_ARGUMENTS})
+mcp_add_reference_v2_ext_test(mcp_sdk_integration_reference_v2_ext_framework_cpp_client_modern
+    ext_framework_interop.py cpp-client-modern "${MCP_SDK_INTEGRATION_EXT_GATING_LABELS}" ${MCP_SDK_INTEGRATION_EXT_FIXTURE_ARGUMENTS})
+mcp_add_reference_v2_ext_test(mcp_sdk_integration_reference_v2_ext_framework_cpp_client_legacy
+    ext_framework_interop.py cpp-client-legacy "${MCP_SDK_INTEGRATION_EXT_GATING_LABELS}" ${MCP_SDK_INTEGRATION_EXT_FIXTURE_ARGUMENTS})
+# Known gaps, Python side (plan deviation DEV-2): python-sdk#3776 (mcp 2.2.0 omits
+# capabilities.extensions from initialize) and python-sdk#3800 (a stateless_http=True server
+# does not pass the initialize capabilities to later legacy requests).
+mcp_add_reference_v2_ext_test(mcp_sdk_integration_reference_v2_ext_framework_cpp_client_legacy_server_advertisement
+    ext_framework_interop.py cpp-client-legacy-server-advertisement "${MCP_SDK_INTEGRATION_EXT_GAP_LABELS}" ${MCP_SDK_INTEGRATION_EXT_FIXTURE_ARGUMENTS})
+mcp_add_reference_v2_ext_test(mcp_sdk_integration_reference_v2_ext_framework_cpp_client_legacy_stateless_server
+    ext_framework_interop.py cpp-client-legacy-stateless-server "${MCP_SDK_INTEGRATION_EXT_GAP_LABELS}" ${MCP_SDK_INTEGRATION_EXT_FIXTURE_ARGUMENTS})
+
+# MCP Apps (APP).
+mcp_add_reference_v2_ext_test(mcp_sdk_integration_reference_v2_ext_apps_python_client_modern
+    ext_apps_interop.py python-client-modern "${MCP_SDK_INTEGRATION_EXT_GATING_LABELS}" ${MCP_SDK_INTEGRATION_EXT_FIXTURE_ARGUMENTS})
+mcp_add_reference_v2_ext_test(mcp_sdk_integration_reference_v2_ext_apps_python_client_legacy
+    ext_apps_interop.py python-client-legacy "${MCP_SDK_INTEGRATION_EXT_GATING_LABELS}" ${MCP_SDK_INTEGRATION_EXT_FIXTURE_ARGUMENTS})
+mcp_add_reference_v2_ext_test(mcp_sdk_integration_reference_v2_ext_apps_cpp_client_modern
+    ext_apps_interop.py cpp-client-modern "${MCP_SDK_INTEGRATION_EXT_GATING_LABELS}" ${MCP_SDK_INTEGRATION_EXT_FIXTURE_ARGUMENTS})
+mcp_add_reference_v2_ext_test(mcp_sdk_integration_reference_v2_ext_apps_cpp_client_legacy
+    ext_apps_interop.py cpp-client-legacy "${MCP_SDK_INTEGRATION_EXT_GATING_LABELS}" ${MCP_SDK_INTEGRATION_EXT_FIXTURE_ARGUMENTS})
+# Known gaps, Python side: python-sdk#3776 and python-sdk#3800 (plan deviation DEV-2).
+mcp_add_reference_v2_ext_test(mcp_sdk_integration_reference_v2_ext_apps_cpp_client_legacy_server_advertisement
+    ext_apps_interop.py cpp-client-legacy-server-advertisement "${MCP_SDK_INTEGRATION_EXT_GAP_LABELS}" ${MCP_SDK_INTEGRATION_EXT_FIXTURE_ARGUMENTS})
+mcp_add_reference_v2_ext_test(mcp_sdk_integration_reference_v2_ext_apps_cpp_client_legacy_stateless_server
+    ext_apps_interop.py cpp-client-legacy-stateless-server "${MCP_SDK_INTEGRATION_EXT_GAP_LABELS}" ${MCP_SDK_INTEGRATION_EXT_FIXTURE_ARGUMENTS})
+
+# Auth extensions (OCC, EMA) and the built-in JWT verifier (JWV), against the test-owned
+# authorization server in python/oauth_test_server.py.
+if(MCP_SDK_ENABLE_AUTH)
+    set(MCP_SDK_INTEGRATION_EXT_AUTH_ARGUMENTS
+        --cpp-resource-server "$<TARGET_FILE:mcp_sdk_test_integration_cpp_resource_server_jwt>"
+        --cpp-client "$<TARGET_FILE:mcp_sdk_test_integration_cpp_client_oauth>"
+        --python-resource-server-script "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/reference_python_resource_server_v2.py"
+    )
+    mcp_add_reference_v2_ext_test(mcp_sdk_integration_reference_v2_ext_auth_python_client_credentials_basic
+        ext_auth_interop.py python-client-credentials-basic "${MCP_SDK_INTEGRATION_EXT_GATING_LABELS}" ${MCP_SDK_INTEGRATION_EXT_AUTH_ARGUMENTS})
+    mcp_add_reference_v2_ext_test(mcp_sdk_integration_reference_v2_ext_auth_python_private_key_jwt
+        ext_auth_interop.py python-private-key-jwt "${MCP_SDK_INTEGRATION_EXT_GATING_LABELS}" ${MCP_SDK_INTEGRATION_EXT_AUTH_ARGUMENTS})
+    mcp_add_reference_v2_ext_test(mcp_sdk_integration_reference_v2_ext_auth_python_identity_assertion
+        ext_auth_interop.py python-identity-assertion "${MCP_SDK_INTEGRATION_EXT_GATING_LABELS}" ${MCP_SDK_INTEGRATION_EXT_AUTH_ARGUMENTS})
+    mcp_add_reference_v2_ext_test(mcp_sdk_integration_reference_v2_ext_auth_cpp_resource_server_negatives
+        ext_auth_interop.py cpp-resource-server-negatives "${MCP_SDK_INTEGRATION_EXT_GATING_LABELS}" ${MCP_SDK_INTEGRATION_EXT_AUTH_ARGUMENTS})
+    mcp_add_reference_v2_ext_test(mcp_sdk_integration_reference_v2_ext_auth_cpp_resource_server_jwks_rotation
+        ext_auth_interop.py cpp-resource-server-jwks-rotation "${MCP_SDK_INTEGRATION_EXT_GATING_LABELS}" ${MCP_SDK_INTEGRATION_EXT_AUTH_ARGUMENTS})
+    mcp_add_reference_v2_ext_test(mcp_sdk_integration_reference_v2_ext_auth_cpp_client_credentials
+        ext_auth_interop.py cpp-client-credentials "${MCP_SDK_INTEGRATION_EXT_GATING_LABELS}" ${MCP_SDK_INTEGRATION_EXT_AUTH_ARGUMENTS})
+    mcp_add_reference_v2_ext_test(mcp_sdk_integration_reference_v2_ext_auth_cpp_client_expired_token
+        ext_auth_interop.py cpp-client-expired-token "${MCP_SDK_INTEGRATION_EXT_GATING_LABELS}" ${MCP_SDK_INTEGRATION_EXT_AUTH_ARGUMENTS})
+    mcp_add_reference_v2_ext_test(mcp_sdk_integration_reference_v2_ext_auth_cpp_client_insufficient_scope
+        ext_auth_interop.py cpp-client-insufficient-scope "${MCP_SDK_INTEGRATION_EXT_GATING_LABELS}" ${MCP_SDK_INTEGRATION_EXT_AUTH_ARGUMENTS})
+    mcp_add_reference_v2_ext_test(mcp_sdk_integration_reference_v2_ext_auth_cpp_client_enterprise
+        ext_auth_interop.py cpp-client-enterprise "${MCP_SDK_INTEGRATION_EXT_GATING_LABELS}" ${MCP_SDK_INTEGRATION_EXT_AUTH_ARGUMENTS})
+    # Authorization failures of the client's first request (the start-up server/discover
+    # probe) reach the application: 401/403 with their status, a refused token exchange typed.
+    mcp_add_reference_v2_ext_test(mcp_sdk_integration_reference_v2_ext_auth_cpp_client_auth_failure_reporting
+        ext_auth_interop.py cpp-client-auth-failure-reporting "${MCP_SDK_INTEGRATION_EXT_GATING_LABELS}" ${MCP_SDK_INTEGRATION_EXT_AUTH_ARGUMENTS})
+endif()

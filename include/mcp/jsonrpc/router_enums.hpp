@@ -23,6 +23,8 @@ enum class InboundRequestActivationResult : std::uint8_t
   kShuttingDown,
   kDuplicateProgressToken,
   kLimitExceeded,
+  /// The sender already has an in-flight request with this id.
+  kDuplicateRequestId,
 };
 
 }  // namespace mcp::jsonrpc

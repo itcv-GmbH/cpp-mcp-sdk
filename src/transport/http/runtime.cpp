@@ -1,10 +1,13 @@
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <functional>
 #include <future>
+#include <limits>
 #include <list>
 #include <memory>
 #include <mutex>
@@ -22,15 +25,21 @@
 #include <boost/asio/ip/address.hpp>
 #include <boost/asio/ip/address_v4.hpp>
 #include <boost/asio/ip/tcp.hpp>
+#include <boost/asio/post.hpp>
+#include <boost/asio/steady_timer.hpp>
 #include <boost/asio/strand.hpp>
+#include <boost/asio/write.hpp>
 #include <boost/beast/core.hpp>  // NOLINT(misc-include-cleaner)
 #include <boost/beast/http.hpp>  // NOLINT(misc-include-cleaner)
 
 #include "mcp/detail/url.hpp"
 #include "mcp/sdk/error_reporter.hpp"
 #include "mcp/transport/http/header_utils.hpp"
+#include "mcp/transport/http/http_client_address_blocked_error.hpp"
 #include "mcp/transport/http/http_client_runtime.hpp"
 #include "mcp/transport/http/http_server_runtime.hpp"
+#include "mcp/transport/http/sse_stream_channel.hpp"
+#include "mcp/transport/http/sse_stream_source.hpp"
 
 #if MCP_SDK_ENABLE_TLS
 #  include <boost/asio/ssl.hpp>  // NOLINT(misc-include-cleaner)
@@ -331,6 +340,8 @@ auto toBeastMethod(http::ServerRequestMethod method) -> beast_http::verb
       return beast_http::verb::post;
     case http::ServerRequestMethod::kDelete:
       return beast_http::verb::delete_;
+    case http::ServerRequestMethod::kOptions:
+      return beast_http::verb::options;
   }
 
   return beast_http::verb::unknown;
@@ -346,6 +357,8 @@ auto toServerRequestMethod(beast_http::verb method) -> std::optional<http::Serve
       return http::ServerRequestMethod::kPost;
     case beast_http::verb::delete_:
       return http::ServerRequestMethod::kDelete;
+    case beast_http::verb::options:
+      return http::ServerRequestMethod::kOptions;
     default:
       return std::nullopt;
   }
@@ -363,9 +376,9 @@ auto toHeaderList(const HeaderFields &fields) -> http::HeaderList
   return headers;
 }
 
-auto toBeastResponse(const beast_http::request<beast_http::string_body> &request, const http::ServerResponse &response) -> beast_http::response<beast_http::string_body>
+auto toBeastResponse(unsigned httpVersion, http::ServerResponse response) -> beast_http::response<beast_http::string_body>
 {
-  beast_http::response<beast_http::string_body> outbound {static_cast<beast_http::status>(response.statusCode), request.version()};
+  beast_http::response<beast_http::string_body> outbound {static_cast<beast_http::status>(response.statusCode), httpVersion != 0U ? httpVersion : 11U};
   outbound.keep_alive(false);
 
   for (const http::Header &header : response.headers)
@@ -373,7 +386,7 @@ auto toBeastResponse(const beast_http::request<beast_http::string_body> &request
     outbound.set(header.name, header.value);
   }
 
-  outbound.body() = response.body;
+  outbound.body() = std::move(response.body);
   outbound.prepare_payload();
   return outbound;
 }
@@ -387,17 +400,6 @@ auto toServerResponse(const beast_http::response<beast_http::string_body> &respo
   return translated;
 }
 
-template<typename Stream>
-auto writeAndRead(Stream &stream, const beast_http::request<beast_http::string_body> &request) -> beast_http::response<beast_http::string_body>
-{
-  beast_http::write(stream, request);
-
-  beast::flat_buffer buffer;
-  beast_http::response<beast_http::string_body> response;
-  beast_http::read(stream, buffer, response);
-  return response;
-}
-
 #if MCP_SDK_ENABLE_TLS
 auto shouldIgnoreTlsShutdownError(const beast::error_code &error) -> bool
 {
@@ -405,6 +407,469 @@ auto shouldIgnoreTlsShutdownError(const beast::error_code &error) -> bool
 }
 #endif
 
+/// Deadline of a client operation; unset waits as long as the peer takes.
+using ClientDeadline = std::optional<std::chrono::steady_clock::time_point>;
+/// Shared per-exchange cancellation state for the pre-live phase of
+/// HttpClientRuntime::execute() (resolve, connect, TLS handshake, write,
+/// header read, whole-body read). Safe to cancel from any thread; callbacks
+/// are posted to the connection's single-threaded io_context and never
+/// destroyed under the mutex.
+struct InFlightCancelState
+{
+  auto attach(asio::io_context *ioContext, std::function<void()> closeOnIoThread) -> void
+  {
+    std::function<void()> previousClose;
+    {
+      const std::scoped_lock lock(mutex_);
+      ioContext_ = ioContext;
+      previousClose = std::exchange(closeOnIoThread_, std::move(closeOnIoThread));
+      if (cancelled_.load(std::memory_order_acquire) && ioContext_ != nullptr && closeOnIoThread_)
+      {
+        asio::post(*ioContext_, closeOnIoThread_);
+      }
+    }
+    previousClose = nullptr;
+  }
+
+  auto detach() noexcept -> void
+  {
+    std::function<void()> previousClose;
+    {
+      const std::scoped_lock lock(mutex_);
+      ioContext_ = nullptr;
+      previousClose = std::exchange(closeOnIoThread_, nullptr);
+    }
+    previousClose = nullptr;
+  }
+
+  auto cancel() noexcept -> void
+  {
+    const std::scoped_lock lock(mutex_);
+    cancelled_.store(true, std::memory_order_release);
+    if (ioContext_ != nullptr && closeOnIoThread_)
+    {
+      try
+      {
+        asio::post(*ioContext_, closeOnIoThread_);
+      }
+      catch (...)
+      {
+        // Best-effort abort; cancelled_ is already set.
+      }
+    }
+  }
+
+  [[nodiscard]] auto isCancelled() const noexcept -> bool { return cancelled_.load(std::memory_order_acquire); }
+
+private:
+  std::mutex mutex_;
+  std::atomic<bool> cancelled_ {false};
+  asio::io_context *ioContext_ = nullptr;
+  std::function<void()> closeOnIoThread_;
+};
+
+/// One client connection: its own event loop, the TLS context (TLS only),
+/// the resolver, the stream and the response parser state. Declaration order
+/// closes the stream and resolver before the event loop goes away.
+template<typename Stream>
+struct ClientConnection
+{
+  asio::io_context ioContext {1};
+#if MCP_SDK_ENABLE_TLS
+  std::unique_ptr<ssl::context> tlsContext;
+#endif
+  std::optional<tcp::resolver> resolver;
+  std::optional<Stream> stream;
+  beast::flat_buffer buffer;
+  beast_http::response_parser<beast_http::string_body> parser;
+  /// Bounds the operations runClientOperation runs (HttpClientOptions deadlines).
+  ClientDeadline deadline;
+  /// Shared cancellation state for pre-live phases of this exchange.
+  std::shared_ptr<InFlightCancelState> cancelState;
+};
+
+template<typename Stream>
+auto cancelClientConnectionOnIoThread(ClientConnection<Stream> &connection) noexcept -> void
+{
+  if (connection.resolver.has_value())
+  {
+    connection.resolver->cancel();
+  }
+  if (connection.stream.has_value())
+  {
+    beast::error_code ignored;
+    beast::get_lowest_layer(*connection.stream).cancel(ignored);
+    beast::get_lowest_layer(*connection.stream).close(ignored);
+  }
+}
+
+auto shutdownClientConnection(tcp::socket &socket) -> void
+{
+  beast::error_code error;
+  socket.shutdown(tcp::socket::shutdown_both, error);
+}
+
+/// Runs the asynchronous operation `start` begins (it receives the completion handler) on
+/// the connection's own event loop until it completes. When cancellation or the
+/// connection's deadline fires first, the active resolver/socket is closed, ending the
+/// operation with asio::error::operation_aborted or beast::error::timeout. The event
+/// loop is left ready for later runs.
+template<typename Stream, typename Start>
+auto runClientOperation(ClientConnection<Stream> &connection, Start start) -> beast::error_code
+{
+  if (connection.cancelState && connection.cancelState->isCancelled())
+  {
+    return asio::error::operation_aborted;
+  }
+
+  beast::error_code result;
+  bool expired = false;
+  asio::steady_timer timer(connection.ioContext);
+  start(
+    [&result, &timer](const beast::error_code &error, auto &&...) -> void
+    {
+      result = error;
+      timer.cancel();
+    });
+  if (connection.deadline.has_value())
+  {
+    timer.expires_at(*connection.deadline);
+    timer.async_wait(
+      [&expired, &connection](const beast::error_code &error) -> void
+      {
+        if (error)
+        {
+          return;  // Cancelled: the operation finished first.
+        }
+
+        expired = true;
+        cancelClientConnectionOnIoThread(connection);
+      });
+  }
+
+  connection.ioContext.restart();
+  connection.ioContext.run();
+  connection.ioContext.restart();
+  if (connection.cancelState && connection.cancelState->isCancelled())
+  {
+    return asio::error::operation_aborted;
+  }
+  return expired ? beast::error_code(beast::error::timeout) : result;
+}
+auto throwIfFailed(const beast::error_code &error) -> void
+{
+  if (error)
+  {
+    throw beast::system_error(error);
+  }
+}
+
+auto closeAfterExchange(ClientConnection<tcp::socket> &connection) -> void
+{
+  shutdownClientConnection(*connection.stream);
+}
+
+#if MCP_SDK_ENABLE_TLS
+auto closeAfterExchange(ClientConnection<ssl::stream<tcp::socket>> &connection) -> void
+{
+  // The response is complete: a peer that never answers close_notify cannot hold the
+  // exchange past its deadline.
+  const beast::error_code error = runClientOperation(connection, [&connection](auto handler) -> void { connection.stream->async_shutdown(std::move(handler)); });
+  if (error && error != beast::error::timeout && !shouldIgnoreTlsShutdownError(error))
+  {
+    throw beast::system_error(error);
+  }
+}
+#endif
+
+/// Sends the request and reads the whole response within the connection's deadline; the
+/// parser's body limit applies while the body arrives.
+template<typename Stream>
+auto exchangeWhole(ClientConnection<Stream> &connection, const beast_http::request<beast_http::string_body> &outbound) -> http::ServerResponse
+{
+  throwIfFailed(runClientOperation(connection, [&connection, &outbound](auto handler) -> void { beast_http::async_write(*connection.stream, outbound, std::move(handler)); }));
+  throwIfFailed(
+    runClientOperation(connection, [&connection](auto handler) -> void { beast_http::async_read(*connection.stream, connection.buffer, connection.parser, std::move(handler)); }));
+  http::ServerResponse response = toServerResponse(connection.parser.get());
+  closeAfterExchange(connection);
+  return response;
+}
+
+/// True when a response whose header was just read is an open
+/// `text/event-stream`: its body is delimited by chunked framing or by the
+/// connection closing, not by Content-Length.
+auto isOpenEventStream(const beast_http::response_parser<beast_http::string_body> &parser) -> bool
+{
+  if (parser.is_done() || parser.content_length().has_value())
+  {
+    return false;
+  }
+
+  const auto contentTypeValue = parser.get()[beast_http::field::content_type];
+  std::string contentType = http::detail::toLowerAscii(std::string_view(contentTypeValue.data(), contentTypeValue.size()));
+  const std::size_t parametersSeparator = contentType.find(';');
+  if (parametersSeparator != std::string::npos)
+  {
+    contentType.erase(parametersSeparator);
+  }
+
+  return http::detail::trimAsciiWhitespace(contentType) == "text/event-stream";
+}
+
+/// Parses the body bytes already buffered behind the header without waiting
+/// for more, and returns them decoded. The parser stays non-eager: each put
+/// (and each later read_some) completes per parsed element, so a body chunk
+/// is handed over without waiting for the next chunk header.
+template<typename Stream>
+auto takeBufferedBody(ClientConnection<Stream> &connection) -> std::string
+{
+  beast_http::response_parser<beast_http::string_body> &parser = connection.parser;
+  while (connection.buffer.size() > 0 && !parser.is_done())
+  {
+    beast::error_code error;
+    const std::size_t consumed = parser.put(connection.buffer.data(), error);
+    connection.buffer.consume(consumed);
+    if (error == beast_http::error::need_more)
+    {
+      break;
+    }
+
+    if (error)
+    {
+      throw beast::system_error(error);
+    }
+
+    if (consumed == 0)
+    {
+      break;
+    }
+  }
+
+  return std::exchange(parser.get().body(), std::string());
+}
+
+/// Live tail of a streamed response (ServerRequest::streamResponse): owns
+/// the connection and reads the rest of the body on its own thread into an
+/// SseStreamChannel. close() aborts a blocked read from any thread; the
+/// destructor closes and joins.
+///
+/// Flow control: once the consumer leaves @p maxBufferedBytes unread, no
+/// further read is started until it reads again, so a slow consumer makes
+/// TCP push back on the server instead of growing this buffer.
+template<typename Stream>
+class StreamedResponseSource final : public http::SseStreamSource
+{
+public:
+  StreamedResponseSource(std::unique_ptr<ClientConnection<Stream>> connection, std::size_t maxBufferedBytes)
+    : connection_(std::move(connection))
+    , maxBufferedBytes_(maxBufferedBytes)
+  {
+  }
+
+  ~StreamedResponseSource() override
+  {
+    try
+    {
+      close();
+    }
+    catch (...)
+    {
+      // Destructors must not throw; the join below still waits for the reader.
+    }
+
+    if (reader_.joinable())
+    {
+      reader_.join();
+    }
+  }
+
+  StreamedResponseSource(const StreamedResponseSource &) = delete;
+  StreamedResponseSource(StreamedResponseSource &&) = delete;
+  auto operator=(const StreamedResponseSource &) -> StreamedResponseSource & = delete;
+  auto operator=(StreamedResponseSource &&) -> StreamedResponseSource & = delete;
+
+  /// Starts the reader thread, or ends the stream at once when the body
+  /// already completed.
+  auto start() -> void
+  {
+    if (connection_->parser.is_done())
+    {
+      channel_.finish();
+      return;
+    }
+
+    // Keeps the reader's event loop alive while reading is paused.
+    work_.emplace(connection_->ioContext.get_executor());
+    readMore();
+    reader_ = std::thread(
+      [this]() noexcept -> void
+      {
+        try
+        {
+          connection_->ioContext.run();
+        }
+        catch (...)
+        {
+          // A failing read ends the stream below.
+        }
+
+        try
+        {
+          channel_.finish();
+        }
+        catch (...)
+        {
+          // Nothing left to notify.
+        }
+      });
+  }
+
+  auto read(std::chrono::milliseconds maxWait) -> std::optional<std::string> override
+  {
+    std::optional<std::string> bytes = channel_.read(maxWait);
+    resumeReading();
+    return bytes;
+  }
+
+  auto setAvailabilityCallback(std::function<void()> callback) -> void override { channel_.setAvailabilityCallback(std::move(callback)); }
+
+  auto close() -> void override
+  {
+    channel_.close();
+    // The socket belongs to the reader thread's event loop: abort its read
+    // there. After that loop ended the handler never runs and the socket
+    // closes with the connection.
+    asio::post(connection_->ioContext,
+               [this]() -> void
+               {
+                 beast::error_code error;
+                 beast::get_lowest_layer(*connection_->stream).cancel(error);
+                 beast::get_lowest_layer(*connection_->stream).close(error);
+                 work_.reset();
+               });
+  }
+
+  [[nodiscard]] auto isClosed() const -> bool override { return channel_.isClosed(); }
+
+private:
+  auto readMore() -> void
+  {
+    beast_http::async_read_some(*connection_->stream, connection_->buffer, connection_->parser, [this](beast::error_code error, std::size_t) -> void { onRead(error); });
+  }
+
+  auto onRead(beast::error_code error) -> void
+  {
+    std::string &body = connection_->parser.get().body();
+    const bool accepted = body.empty() || channel_.write(body);
+    body.clear();
+    if (error || !accepted || connection_->parser.is_done())
+    {
+      channel_.finish();
+      work_.reset();
+      return;
+    }
+
+    {
+      // Checked under pauseMutex_ so a consumer that drains the buffer
+      // concurrently either sees the pause (and resumes) or is seen here.
+      const std::scoped_lock lock(pauseMutex_);
+      const std::size_t buffered = channel_.bufferedBytes();
+      if (buffered > 0 && buffered >= maxBufferedBytes_)
+      {
+        paused_ = true;
+        return;
+      }
+    }
+
+    readMore();
+  }
+
+  /// Consumer side, after a read: restarts a paused reader on its loop.
+  auto resumeReading() -> void
+  {
+    {
+      const std::scoped_lock lock(pauseMutex_);
+      if (!paused_)
+      {
+        return;
+      }
+      paused_ = false;
+    }
+
+    asio::post(connection_->ioContext, [this]() -> void { readMore(); });
+  }
+
+  std::unique_ptr<ClientConnection<Stream>> connection_;
+  std::size_t maxBufferedBytes_;
+  http::SseStreamChannel channel_;
+  std::optional<asio::executor_work_guard<asio::io_context::executor_type>> work_;
+  std::mutex pauseMutex_;
+  bool paused_ = false;
+  std::thread reader_;
+};
+
+/// Sends a request over an established connection and reads the response.
+/// With `streamResponse`, an open `text/event-stream` response returns after
+/// its header and the body bytes already received; the connection then moves
+/// into the response's live source, which holds at most
+/// @p maxStreamedBufferBytes unread (see StreamedResponseSource) and reads
+/// without a deadline. Every other response is read whole. The write, the
+/// header and a body read whole run within the connection's deadline.
+template<typename Stream, typename OnBeforeLiveHandoff>
+auto exchangeOverConnection(std::unique_ptr<ClientConnection<Stream>> &connection,
+                            const beast_http::request<beast_http::string_body> &outbound,
+                            bool streamResponse,
+                            std::size_t maxStreamedBufferBytes,
+                            OnBeforeLiveHandoff onBeforeLiveHandoff) -> http::ServerResponse
+{
+  if (!streamResponse)
+  {
+    return exchangeWhole(*connection, outbound);
+  }
+
+  ClientConnection<Stream> &exchange = *connection;
+  beast_http::response_parser<beast_http::string_body> &parser = exchange.parser;
+  throwIfFailed(runClientOperation(exchange, [&exchange, &outbound](auto handler) -> void { beast_http::async_write(*exchange.stream, outbound, std::move(handler)); }));
+  throwIfFailed(
+    runClientOperation(exchange, [&exchange, &parser](auto handler) -> void { beast_http::async_read_header(*exchange.stream, exchange.buffer, parser, std::move(handler)); }));
+  if (!isOpenEventStream(parser))
+  {
+    throwIfFailed(
+      runClientOperation(exchange, [&exchange, &parser](auto handler) -> void { beast_http::async_read(*exchange.stream, exchange.buffer, parser, std::move(handler)); }));
+    http::ServerResponse response = toServerResponse(parser.get());
+    closeAfterExchange(exchange);
+    return response;
+  }
+
+  // The body lasts as long as the stream stays open.
+  parser.body_limit(std::numeric_limits<std::uint64_t>::max());
+
+  http::ServerResponse response;
+  response.statusCode = static_cast<std::uint16_t>(parser.get().result_int());
+  response.headers = toHeaderList(parser.get().base());
+  response.body = takeBufferedBody(*connection);
+
+  // Detach pre-header cancellation before moving the connection onto
+  // StreamedResponseSource's reader thread, drain any posted cancel handler on
+  // this thread, and abort cleanly if cancellation raced with the header read.
+  onBeforeLiveHandoff();
+  connection->ioContext.restart();
+  connection->ioContext.poll();
+  connection->ioContext.restart();
+  if (connection->cancelState && connection->cancelState->isCancelled())
+  {
+    cancelClientConnectionOnIoThread(*connection);
+    throw beast::system_error(asio::error::operation_aborted);
+  }
+  connection->cancelState.reset();
+
+  auto live = std::make_shared<StreamedResponseSource<Stream>>(std::move(connection), maxStreamedBufferBytes);
+  live->start();
+  http::SseStreamResponse sse;
+  sse.live = std::move(live);
+  response.sse = std::move(sse);
+  return response;
+}
 auto applyConnectionTimeout(beast::tcp_stream &stream, std::chrono::milliseconds timeout) -> void
 {
   if (timeout.count() > 0)
@@ -429,10 +894,401 @@ auto applyConnectionTimeout(TlsServerStream &stream, std::chrono::milliseconds t
 // Async session classes
 // ---------------------------------------------------------------------------
 
+/// Maximum serialized HTTP request header size (start line + header fields).
+/// Kept independent of RuntimeLimits::maxMessageSizeBytes so raising the body
+/// limit (e.g. 24 MiB for Skills) does not uncap header buffering and lowering
+/// the body limit (e.g. 32 bytes) still admits valid HTTP headers.
+constexpr std::uint32_t kMaxHttpRequestHeaderBytes = 64U * 1024U;
+/// Bounded discard cap when tearing down a rejected oversized request cleanly
+/// (RFC 9112 section 9.6) so clients can read the 413/431 response without a
+/// TCP reset while preventing unbounded reads from a hostile peer.
+constexpr std::size_t kMaxErrorDrainBytes = 2U * 1024U * 1024U;
+constexpr std::chrono::milliseconds kMaxErrorDrainTimeout {500};
+
+auto makeLimitErrorResponse(unsigned httpVersion, beast_http::status status, std::string_view message) -> beast_http::response<beast_http::string_body>
+{
+  beast_http::response<beast_http::string_body> response {status, httpVersion != 0U ? httpVersion : 11U};
+  response.keep_alive(false);
+  response.set(beast_http::field::content_type, "text/plain");
+  response.body() = std::string(message);
+  response.prepare_payload();
+  return response;
+}
+
+auto errorDrainTimeout(std::chrono::milliseconds connectionIoTimeout) -> std::chrono::milliseconds
+{
+  if (connectionIoTimeout.count() > 0 && connectionIoTimeout < kMaxErrorDrainTimeout)
+  {
+    return connectionIoTimeout;
+  }
+  return kMaxErrorDrainTimeout;
+}
+
+/// Writes an open SSE response whose later events arrive through
+/// SseStreamResponse::live: `Transfer-Encoding: chunked`, status, headers and
+/// the initial body at once, then one chunk per batch of bytes the source
+/// yields, then the last chunk once the source ends. Mixed into the session
+/// classes (CRTP); every member runs on the session strand.
+///
+/// No thread waits for data: an idle session keeps a timer pending that the
+/// source's availability callback cancels through the strand. A read stays
+/// pending on the connection throughout, so a client that goes away ends the
+/// stream (closing the source) without waiting for the next write, and the
+/// session's cancel() (HttpServerRuntime::stop) aborts every pending
+/// operation, which ends the stream as well. The per-operation
+/// connectionIoTimeout applies to each write, never to the idle wait; the
+/// idle timer fires at `limits.maxSseStreamDuration` after the response
+/// started, which ends the response (last chunk) and closes the source.
+template<typename Derived>
+class LiveSseResponseWriter
+{
+public:
+  LiveSseResponseWriter() = default;
+  ~LiveSseResponseWriter() = default;
+  LiveSseResponseWriter(const LiveSseResponseWriter &) = delete;
+  LiveSseResponseWriter(LiveSseResponseWriter &&) = delete;
+  auto operator=(const LiveSseResponseWriter &) -> LiveSseResponseWriter & = delete;
+  auto operator=(LiveSseResponseWriter &&) -> LiveSseResponseWriter & = delete;
+
+protected:
+  [[nodiscard]] static auto isLiveResponse(const http::ServerResponse &response) -> bool
+  {
+    return response.sse.has_value() && response.sse->live != nullptr && !response.sse->terminateStream;
+  }
+
+  auto startLiveResponse(unsigned httpVersion, http::ServerResponse response) -> void
+  {
+    Derived &session = derived();
+    liveSource_ = std::move(response.sse->live);
+    livePendingChunk_ = std::move(response.body);
+    liveIdleTimer_.emplace(session.strand_);
+    liveWriteTimer_.emplace(session.strand_);
+    liveDeadline_ = liveDeadlineAfter(session.options_.limits.maxSseStreamDuration);
+    if (liveCancelled_)
+    {
+      endLiveResponse();
+      return;
+    }
+
+    liveHeader_ = beast_http::response<beast_http::empty_body> {static_cast<beast_http::status>(response.statusCode), httpVersion != 0U ? httpVersion : 11U};
+    liveHeader_.keep_alive(false);
+    for (const http::Header &header : response.headers)
+    {
+      liveHeader_.set(header.name, header.value);
+    }
+    liveHeader_.chunked(true);
+    liveHeaderSerializer_.emplace(liveHeader_);
+
+    const std::weak_ptr<Derived> weakSession = session.weak_from_this();
+    liveSource_->setAvailabilityCallback(
+      [weakSession]() -> void
+      {
+        // Post onto the strand so live writes stay serialized on the session strand.
+        if (const std::shared_ptr<Derived> self = weakSession.lock())
+        {
+          asio::post(self->strand_, [self]() -> void { self->onLiveDataAvailable(); });
+        }
+      });
+
+    // Disable tcp_stream's built-in deadlines once before starting live I/O:
+    // watchForDisconnect() carries no deadline and live writes are bounded by
+    // the dedicated liveWriteTimer_, so peer bytes arriving mid-write can never
+    // clear an active write deadline and write timeouts can never leak onto the
+    // idle watch read.
+    beast::get_lowest_layer(session.stream_).expires_never();
+    watchForDisconnect();
+
+    liveWriting_ = true;
+    armLiveWriteTimeout();
+    beast_http::async_write_header(
+      session.stream_,
+      *liveHeaderSerializer_,
+      asio::bind_executor(session.strand_, [self = session.shared_from_this()](beast::error_code ec, std::size_t) -> void { self->onLiveWritten(ec); }));
+  }
+
+  /// Part of the session's cancel(); runs on the strand.
+  auto cancelLiveResponse() noexcept -> void
+  {
+    liveCancelled_ = true;
+    cancelLiveWriteTimeout();
+    if (liveIdleTimer_.has_value())
+    {
+      try
+      {
+        liveIdleTimer_->cancel();
+      }
+      catch (...)
+      {
+        // The pending socket operations are cancelled as well and end the stream.
+      }
+    }
+  }
+
+private:
+  auto derived() -> Derived & { return static_cast<Derived &>(*this); }
+
+  auto watchForDisconnect() -> void
+  {
+    Derived &session = derived();
+    liveWatching_ = true;
+    session.stream_.async_read_some(
+      asio::buffer(liveWatchBuffer_),
+      asio::bind_executor(session.strand_, [self = session.shared_from_this()](beast::error_code ec, std::size_t) -> void { self->onWatchRead(ec); }));
+  }
+  auto onWatchRead(beast::error_code ec) -> void
+  {
+    liveWatching_ = false;
+    if (liveEnded_)
+    {
+      completeLiveResponse();
+      return;
+    }
+
+    // An error means the client went away (or the session was cancelled);
+    // bytes sent after the request are ignored.
+    if (ec || liveCancelled_)
+    {
+      endLiveResponse();
+      return;
+    }
+
+    watchForDisconnect();
+  }
+
+  auto onLiveWritten(beast::error_code ec) -> void
+  {
+    liveWriting_ = false;
+    cancelLiveWriteTimeout();
+    if (liveEnded_)
+    {
+      completeLiveResponse();
+      return;
+    }
+    if (ec || liveLastChunkWritten_)
+    {
+      endLiveResponse();
+      return;
+    }
+
+    writeNextLiveChunk();
+  }
+
+  auto writeNextLiveChunk() -> void
+  {
+    if (liveCancelled_)
+    {
+      endLiveResponse();
+      return;
+    }
+
+    if (asio::steady_timer::clock_type::now() >= liveDeadline_)
+    {
+      // maxSseStreamDuration: the response ends here; its producer sees the
+      // source closed and stops delivering to it.
+      liveSource_->close();
+      livePendingChunk_.clear();
+      writeLastLiveChunk();
+      return;
+    }
+
+    if (livePendingChunk_.empty())
+    {
+      std::optional<std::string> next = liveSource_->read(std::chrono::milliseconds {0});
+      if (!next.has_value())
+      {
+        writeLastLiveChunk();
+        return;
+      }
+
+      if (next->empty())
+      {
+        waitForLiveData();
+        return;
+      }
+
+      livePendingChunk_ = std::move(*next);
+    }
+
+    Derived &session = derived();
+    liveChunk_ = std::exchange(livePendingChunk_, std::string());
+    liveWriting_ = true;
+    armLiveWriteTimeout();
+    asio::async_write(session.stream_,
+                      beast_http::make_chunk(asio::buffer(liveChunk_)),
+                      asio::bind_executor(session.strand_, [self = session.shared_from_this()](beast::error_code ec, std::size_t) -> void { self->onLiveWritten(ec); }));
+  }
+
+  auto writeLastLiveChunk() -> void
+  {
+    Derived &session = derived();
+    liveLastChunkWritten_ = true;
+    liveWriting_ = true;
+    armLiveWriteTimeout();
+    asio::async_write(session.stream_,
+                      beast_http::make_chunk_last(),
+                      asio::bind_executor(session.strand_, [self = session.shared_from_this()](beast::error_code ec, std::size_t) -> void { self->onLiveWritten(ec); }));
+  }
+
+  auto waitForLiveData() -> void
+  {
+    Derived &session = derived();
+    liveWaiting_ = true;
+    liveIdleTimer_->expires_at(liveDeadline_);
+    liveIdleTimer_->async_wait(asio::bind_executor(session.strand_, [self = session.shared_from_this()](beast::error_code) -> void { self->onLiveWake(); }));
+  }
+  auto onLiveWake() -> void
+  {
+    liveWaiting_ = false;
+    if (liveEnded_)
+    {
+      completeLiveResponse();
+      return;
+    }
+
+    writeNextLiveChunk();
+  }
+
+  auto onLiveDataAvailable() -> void
+  {
+    if (liveWaiting_ && liveIdleTimer_.has_value())
+    {
+      liveIdleTimer_->cancel();
+    }
+  }
+
+  /// Ends the stream once: detaches from and closes the source, then aborts
+  /// the operations still pending and closes the connection.
+  auto endLiveResponse() -> void
+  {
+    if (liveEnded_)
+    {
+      return;
+    }
+
+    liveEnded_ = true;
+    liveSource_->setAvailabilityCallback({});
+    liveSource_->close();
+    cancelLiveWriteTimeout();
+    if (liveIdleTimer_.has_value())
+    {
+      liveIdleTimer_->cancel();
+    }
+
+    beast::error_code ec;
+    auto &socket = beast::get_lowest_layer(derived().stream_).socket();
+    socket.cancel(ec);
+    socket.shutdown(tcp::socket::shutdown_both, ec);
+    completeLiveResponse();
+  }
+
+  auto armLiveWriteTimeout() -> void
+  {
+    Derived &session = derived();
+    if (!liveWriteTimer_.has_value())
+    {
+      return;
+    }
+
+    const asio::steady_timer::time_point deadline = liveDeadlineAfter(session.options_.connectionIoTimeout);
+    if (deadline == asio::steady_timer::time_point::max())
+    {
+      return;
+    }
+
+    const std::uint64_t generation = ++liveWriteGeneration_;
+    ++liveWriteTimersPending_;
+    liveWriteTimer_->expires_at(deadline);
+    liveWriteTimer_->async_wait(
+      asio::bind_executor(session.strand_, [self = session.shared_from_this(), generation](beast::error_code ec) -> void { self->onLiveWriteTimeout(ec, generation); }));
+  }
+
+  auto cancelLiveWriteTimeout() noexcept -> void
+  {
+    ++liveWriteGeneration_;
+    if (liveWriteTimer_.has_value())
+    {
+      try
+      {
+        liveWriteTimer_->cancel();
+      }
+      catch (...)
+      {
+        // Socket cancellation in endLiveResponse/cancel also aborts the write.
+      }
+    }
+  }
+
+  auto onLiveWriteTimeout(beast::error_code ec, std::uint64_t generation) -> void
+  {
+    if (liveWriteTimersPending_ > 0U)
+    {
+      --liveWriteTimersPending_;
+    }
+    if (liveEnded_)
+    {
+      completeLiveResponse();
+      return;
+    }
+    if (ec || !liveWriting_ || generation != liveWriteGeneration_)
+    {
+      return;
+    }
+
+    endLiveResponse();
+  }
+
+  /// Finishes the session after the stream ended and its last pending
+  /// operation completed.
+  auto completeLiveResponse() -> void
+  {
+    if (!liveEnded_ || liveCompleted_ || liveWriting_ || liveWatching_ || liveWaiting_ || liveWriteTimersPending_ > 0U)
+    {
+      return;
+    }
+
+    liveCompleted_ = true;
+    derived().finish();
+  }
+  /// Deadline of a live response opened now; time_point::max() without a
+  /// positive limit or when the limit does not fit the clock.
+  static auto liveDeadlineAfter(std::chrono::milliseconds limit) -> asio::steady_timer::time_point
+  {
+    const asio::steady_timer::time_point now = asio::steady_timer::clock_type::now();
+    if (limit.count() <= 0 || limit >= std::chrono::duration_cast<std::chrono::milliseconds>(asio::steady_timer::time_point::max() - now))
+    {
+      return asio::steady_timer::time_point::max();
+    }
+
+    return now + limit;
+  }
+
+  std::shared_ptr<http::SseStreamSource> liveSource_;
+  std::optional<asio::steady_timer> liveIdleTimer_;
+  std::optional<asio::steady_timer> liveWriteTimer_;
+  asio::steady_timer::time_point liveDeadline_ = asio::steady_timer::time_point::max();
+  std::uint64_t liveWriteGeneration_ = 0U;
+  std::size_t liveWriteTimersPending_ = 0U;
+  beast_http::response<beast_http::empty_body> liveHeader_;
+  std::optional<beast_http::response_serializer<beast_http::empty_body>> liveHeaderSerializer_;
+  std::string livePendingChunk_;
+  std::string liveChunk_;
+  std::array<char, 256> liveWatchBuffer_ {};
+  bool liveCancelled_ = false;
+  bool liveWriting_ = false;
+  bool liveWatching_ = false;
+  bool liveWaiting_ = false;
+  bool liveLastChunkWritten_ = false;
+  bool liveEnded_ = false;
+  bool liveCompleted_ = false;
+};
+
 class PlainSession
   : public Session
+  , public LiveSseResponseWriter<PlainSession>
   , public std::enable_shared_from_this<PlainSession>
 {
+  friend class LiveSseResponseWriter<PlainSession>;
+
 public:
   PlainSession(tcp::socket socket, HttpServerOptions options, SessionRegistry &registry, std::function<void()> onDone, HttpRequestHandler requestHandler)
     : stream_(std::move(socket))
@@ -457,6 +1313,8 @@ public:
       asio::dispatch(strand_,
                      [self = shared_from_this()]() noexcept -> void
                      {
+                       self->cancelled_ = true;
+                       self->cancelLiveResponse();
                        beast::error_code ec;
                        self->stream_.socket().cancel(ec);
                      });
@@ -480,20 +1338,51 @@ public:
 
   auto doRead() -> void
   {
+    parser_.emplace();
+    parser_->header_limit(kMaxHttpRequestHeaderBytes);
+    parser_->body_limit(static_cast<std::uint64_t>(options_.limits.maxMessageSizeBytes));
     applyConnectionTimeout(stream_, options_.connectionIoTimeout);
-    beast_http::async_read(stream_, buffer_, request_, asio::bind_executor(strand_, beast::bind_front_handler(&PlainSession::onRead, shared_from_this())));
+    beast_http::async_read(stream_, buffer_, *parser_, asio::bind_executor(strand_, beast::bind_front_handler(&PlainSession::onRead, shared_from_this())));
   }
 
   auto onRead(beast::error_code ec, std::size_t) -> void
   {
+    if (ec == beast_http::error::body_limit)
+    {
+      const unsigned httpVersion = parser_.has_value() ? parser_->get().version() : 11U;
+      buffer_.clear();
+      drainBeforeClose_ = true;
+      response_ = makeLimitErrorResponse(httpVersion, beast_http::status::payload_too_large, "Request body exceeds configured max message size.");
+      doWrite();
+      return;
+    }
+
+    if (ec == beast_http::error::header_limit)
+    {
+      const unsigned httpVersion = parser_.has_value() ? parser_->get().version() : 11U;
+      buffer_.clear();
+      drainBeforeClose_ = true;
+      response_ = makeLimitErrorResponse(httpVersion, beast_http::status::request_header_fields_too_large, "Request headers exceed maximum allowed size.");
+      doWrite();
+      return;
+    }
+
     if (ec)
     {
       finish();
       return;
     }
 
-    const http::ServerResponse serverResponse = dispatchRequest(request_);
-    response_ = toBeastResponse(request_, serverResponse);
+    beast_http::request<beast_http::string_body> request = parser_->release();
+    const unsigned httpVersion = request.version();
+    http::ServerResponse serverResponse = dispatchRequest(std::move(request));
+    if (isLiveResponse(serverResponse))
+    {
+      startLiveResponse(httpVersion, std::move(serverResponse));
+      return;
+    }
+
+    response_ = toBeastResponse(httpVersion, std::move(serverResponse));
     doWrite();
   }
 
@@ -508,12 +1397,44 @@ public:
     if (ec)
     {
       reportError(options_.errorReporter, "HttpServerRuntime", std::string("PlainSession write error: ") + ec.message());
+      beast::error_code shutdownEc;
+      stream_.socket().shutdown(tcp::socket::shutdown_both, shutdownEc);
+      finish();
+      return;
     }
+
+    if (drainBeforeClose_ && !cancelled_)
+    {
+      beast::error_code shutdownEc;
+      stream_.socket().shutdown(tcp::socket::shutdown_send, shutdownEc);
+      stream_.expires_after(errorDrainTimeout(options_.connectionIoTimeout));
+      doDrainRead();
+      return;
+    }
+
     beast::error_code shutdownEc;
     stream_.socket().shutdown(tcp::socket::shutdown_both, shutdownEc);
     finish();
   }
 
+  auto doDrainRead() -> void
+  {
+    stream_.async_read_some(asio::buffer(drainBuffer_), asio::bind_executor(strand_, beast::bind_front_handler(&PlainSession::onDrainRead, shared_from_this())));
+  }
+
+  auto onDrainRead(beast::error_code ec, std::size_t bytesTransferred) -> void
+  {
+    drainedBytes_ += bytesTransferred;
+    if (ec || bytesTransferred == 0U || drainedBytes_ >= kMaxErrorDrainBytes)
+    {
+      beast::error_code shutdownEc;
+      stream_.socket().shutdown(tcp::socket::shutdown_receive, shutdownEc);
+      finish();
+      return;
+    }
+
+    doDrainRead();
+  }
   auto finish() noexcept -> void
   {
     // Unregister first: the registry keeps this control block alive until
@@ -529,7 +1450,7 @@ public:
   }
 
 private:
-  auto dispatchRequest(const beast_http::request<beast_http::string_body> &request) -> http::ServerResponse
+  auto dispatchRequest(beast_http::request<beast_http::string_body> request) -> http::ServerResponse
   {
     const std::optional<http::ServerRequestMethod> method = toServerRequestMethod(request.method());
     if (!method.has_value())
@@ -543,8 +1464,7 @@ private:
     translated.method = *method;
     translated.path = std::string(request.target());
     translated.headers = toHeaderList(request.base());
-    translated.body = request.body();
-
+    translated.body = std::move(request.body());
     if (!requestHandler_)
     {
       http::ServerResponse unavailable;
@@ -581,8 +1501,12 @@ private:
   beast::tcp_stream stream_;
   asio::strand<asio::any_io_executor> strand_;
   beast::flat_buffer buffer_;
-  beast_http::request<beast_http::string_body> request_;
+  std::optional<beast_http::request_parser<beast_http::string_body>> parser_;
   beast_http::response<beast_http::string_body> response_;
+  bool drainBeforeClose_ = false;
+  bool cancelled_ = false;
+  std::size_t drainedBytes_ = 0U;
+  std::array<char, 4096> drainBuffer_ {};
   HttpServerOptions options_;
   SessionRegistry &registry_;
   std::optional<SessionRegistry::Position> position_;
@@ -593,8 +1517,11 @@ private:
 #if MCP_SDK_ENABLE_TLS
 class TlsSession
   : public Session
+  , public LiveSseResponseWriter<TlsSession>
   , public std::enable_shared_from_this<TlsSession>
 {
+  friend class LiveSseResponseWriter<TlsSession>;
+
 public:
   TlsSession(tcp::socket socket,
              std::shared_ptr<ssl::context> tlsContext,
@@ -625,6 +1552,8 @@ public:
       asio::dispatch(strand_,
                      [self = shared_from_this()]() noexcept -> void
                      {
+                       self->cancelled_ = true;
+                       self->cancelLiveResponse();
                        // Cancel on the underlying TCP stream: aborts a pending
                        // handshake, read, or write; the corresponding handler
                        // observes operation_aborted.
@@ -667,20 +1596,51 @@ public:
 
   auto doRead() -> void
   {
+    parser_.emplace();
+    parser_->header_limit(kMaxHttpRequestHeaderBytes);
+    parser_->body_limit(static_cast<std::uint64_t>(options_.limits.maxMessageSizeBytes));
     applyConnectionTimeout(stream_, options_.connectionIoTimeout);
-    beast_http::async_read(stream_, buffer_, request_, asio::bind_executor(strand_, beast::bind_front_handler(&TlsSession::onRead, shared_from_this())));
+    beast_http::async_read(stream_, buffer_, *parser_, asio::bind_executor(strand_, beast::bind_front_handler(&TlsSession::onRead, shared_from_this())));
   }
 
   auto onRead(beast::error_code ec, std::size_t) -> void
   {
+    if (ec == beast_http::error::body_limit)
+    {
+      const unsigned httpVersion = parser_.has_value() ? parser_->get().version() : 11U;
+      buffer_.clear();
+      drainBeforeClose_ = true;
+      response_ = makeLimitErrorResponse(httpVersion, beast_http::status::payload_too_large, "Request body exceeds configured max message size.");
+      doWrite();
+      return;
+    }
+
+    if (ec == beast_http::error::header_limit)
+    {
+      const unsigned httpVersion = parser_.has_value() ? parser_->get().version() : 11U;
+      buffer_.clear();
+      drainBeforeClose_ = true;
+      response_ = makeLimitErrorResponse(httpVersion, beast_http::status::request_header_fields_too_large, "Request headers exceed maximum allowed size.");
+      doWrite();
+      return;
+    }
+
     if (ec)
     {
       finish();
       return;
     }
 
-    const http::ServerResponse serverResponse = dispatchRequest(request_);
-    response_ = toBeastResponse(request_, serverResponse);
+    beast_http::request<beast_http::string_body> request = parser_->release();
+    const unsigned httpVersion = request.version();
+    http::ServerResponse serverResponse = dispatchRequest(std::move(request));
+    if (isLiveResponse(serverResponse))
+    {
+      startLiveResponse(httpVersion, std::move(serverResponse));
+      return;
+    }
+
+    response_ = toBeastResponse(httpVersion, std::move(serverResponse));
     doWrite();
   }
 
@@ -696,6 +1656,20 @@ public:
     {
       reportError(options_.errorReporter, "HttpServerRuntime", std::string("TlsSession write error: ") + ec.message());
     }
+    else if (drainBeforeClose_)
+    {
+      if (cancelled_)
+      {
+        beast::error_code shutdownEc;
+        beast::get_lowest_layer(stream_).socket().shutdown(tcp::socket::shutdown_both, shutdownEc);
+        finish();
+        return;
+      }
+      beast::get_lowest_layer(stream_).expires_after(errorDrainTimeout(options_.connectionIoTimeout));
+      stream_.async_shutdown(asio::bind_executor(strand_, beast::bind_front_handler(&TlsSession::onDrainTlsShutdown, shared_from_this())));
+      return;
+    }
+
     {
       beast::error_code shutdownEc;
       stream_.shutdown(shutdownEc);
@@ -708,6 +1682,41 @@ public:
     finish();
   }
 
+  auto onDrainTlsShutdown(beast::error_code ec) -> void
+  {
+    if (cancelled_ || ec == asio::error::operation_aborted || ec == beast::error::timeout)
+    {
+      beast::error_code shutdownEc;
+      beast::get_lowest_layer(stream_).socket().shutdown(tcp::socket::shutdown_both, shutdownEc);
+      finish();
+      return;
+    }
+
+    beast::error_code shutdownEc;
+    beast::get_lowest_layer(stream_).socket().shutdown(tcp::socket::shutdown_send, shutdownEc);
+    beast::get_lowest_layer(stream_).expires_after(errorDrainTimeout(options_.connectionIoTimeout));
+    doDrainRead();
+  }
+
+  auto doDrainRead() -> void
+  {
+    beast::get_lowest_layer(stream_).async_read_some(asio::buffer(drainBuffer_),
+                                                     asio::bind_executor(strand_, beast::bind_front_handler(&TlsSession::onDrainRead, shared_from_this())));
+  }
+
+  auto onDrainRead(beast::error_code ec, std::size_t bytesTransferred) -> void
+  {
+    drainedBytes_ += bytesTransferred;
+    if (ec || bytesTransferred == 0U || drainedBytes_ >= kMaxErrorDrainBytes)
+    {
+      beast::error_code shutdownEc;
+      beast::get_lowest_layer(stream_).socket().shutdown(tcp::socket::shutdown_receive, shutdownEc);
+      finish();
+      return;
+    }
+
+    doDrainRead();
+  }
   auto finish() noexcept -> void
   {
     // Unregister first: the registry keeps this control block alive until
@@ -723,7 +1732,7 @@ public:
   }
 
 private:
-  auto dispatchRequest(const beast_http::request<beast_http::string_body> &request) -> http::ServerResponse
+  auto dispatchRequest(beast_http::request<beast_http::string_body> request) -> http::ServerResponse
   {
     const std::optional<http::ServerRequestMethod> method = toServerRequestMethod(request.method());
     if (!method.has_value())
@@ -737,8 +1746,7 @@ private:
     translated.method = *method;
     translated.path = std::string(request.target());
     translated.headers = toHeaderList(request.base());
-    translated.body = request.body();
-
+    translated.body = std::move(request.body());
     if (!requestHandler_)
     {
       http::ServerResponse unavailable;
@@ -776,8 +1784,12 @@ private:
   asio::strand<asio::any_io_executor> strand_;
   std::shared_ptr<ssl::context> tlsContext_;
   beast::flat_buffer buffer_;
-  beast_http::request<beast_http::string_body> request_;
+  std::optional<beast_http::request_parser<beast_http::string_body>> parser_;
   beast_http::response<beast_http::string_body> response_;
+  bool drainBeforeClose_ = false;
+  bool cancelled_ = false;
+  std::size_t drainedBytes_ = 0U;
+  std::array<char, 4096> drainBuffer_ {};
   HttpServerOptions options_;
   SessionRegistry &registry_;
   std::optional<SessionRegistry::Position> position_;
@@ -1217,18 +2229,47 @@ struct HttpClientRuntime::Impl
 #endif
   }
 
+  /// Deadlines of one exchange, measured from its start.
+  struct Deadlines
+  {
+    ClientDeadline connect;
+    ClientDeadline request;
+  };
+
+  /// @p started plus @p timeout; no deadline when @p timeout is not positive
+  /// or the deadline does not fit the clock (a huge timeout must not wrap
+  /// into one that already passed).
+  [[nodiscard]] static auto deadlineAfter(std::chrono::steady_clock::time_point started, std::chrono::milliseconds timeout) -> ClientDeadline
+  {
+    if (timeout.count() <= 0 || timeout >= std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::time_point::max() - started))
+    {
+      return std::nullopt;
+    }
+
+    return started + timeout;
+  }
+
   [[nodiscard]] auto execute(const http::ServerRequest &request) const -> http::ServerResponse
   {
+    const std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
+    Deadlines deadlines;
+    deadlines.request = deadlineAfter(started, options_.requestTimeout);
+    deadlines.connect = deadlines.request;
+    if (const ClientDeadline connectBy = deadlineAfter(started, options_.connectTimeout); connectBy.has_value())
+    {
+      deadlines.connect = deadlines.connect.has_value() ? std::min(*deadlines.connect, *connectBy) : *connectBy;
+    }
+
     if (endpoint_.useTls)
     {
 #if MCP_SDK_ENABLE_TLS
-      return executeTls(request);
+      return executeTls(request, deadlines);
 #else
       throw std::runtime_error("TLS support is disabled (MCP_SDK_ENABLE_TLS=OFF).");
 #endif
     }
 
-    return executePlain(request);
+    return executePlain(request, deadlines);
   }
 
   [[nodiscard]] auto buildRequest(const http::ServerRequest &request) const -> beast_http::request<beast_http::string_body>
@@ -1257,7 +2298,8 @@ struct HttpClientRuntime::Impl
       outbound.set(beast_http::field::host, hostHeaderValue(endpoint_));
     }
 
-    if (options_.bearerToken.has_value() && !options_.bearerToken->empty() && !outbound.base().count(beast_http::field::authorization))
+    // With an access token provider the transport attaches the provider's token, or none.
+    if (!options_.accessTokenProvider && options_.bearerToken.has_value() && !options_.bearerToken->empty() && !outbound.base().count(beast_http::field::authorization))
     {
       outbound.set(beast_http::field::authorization, "Bearer " + *options_.bearerToken);
     }
@@ -1266,33 +2308,260 @@ struct HttpClientRuntime::Impl
     return outbound;
   }
 
-  [[nodiscard]] auto executePlain(const http::ServerRequest &request) const -> http::ServerResponse
+  template<typename Stream>
+  auto limitResponseBody(ClientConnection<Stream> &connection) const -> void
   {
-    asio::io_context ioContext {1};
-    tcp::resolver resolver {ioContext};
-    const auto endpoints = resolver.resolve(endpoint_.host, endpoint_.port);
+    if (options_.maxResponseBodyBytes > 0U)
+    {
+      connection.parser.body_limit(options_.maxResponseBodyBytes);
+    }
+  }
 
-    tcp::socket socket {ioContext};
-    asio::connect(socket, endpoints);
+  class ExchangeCancelGuard
+  {
+  public:
+    template<typename Stream>
+    ExchangeCancelGuard(const Impl &impl, ClientConnection<Stream> &connection, std::shared_ptr<http::RequestCancellation> requestCancellation)
+      : impl_(&impl)
+      , state_(std::make_shared<InFlightCancelState>())
+      , requestCancellation_(std::move(requestCancellation))
+    {
+      connection.cancelState = state_;
+      state_->attach(&connection.ioContext, [&connection]() -> void { cancelClientConnectionOnIoThread(connection); });
+      std::function<void()> cancelHook;
+      if (requestCancellation_)
+      {
+        std::shared_ptr<InFlightCancelState> cancelTarget = state_;
+        cancelHook = [cancelTarget = std::move(cancelTarget)]() -> void { cancelTarget->cancel(); };
+      }
+      {
+        const std::scoped_lock lock(impl_->activeExchangesMutex_);
+        impl_->activeExchanges_.push_back(state_);
+      }
+      if (requestCancellation_)
+      {
+        requestCancellation_->setHook(std::move(cancelHook));
+      }
+    }
 
-    const beast_http::response<beast_http::string_body> response = writeAndRead(socket, buildRequest(request));
+    ~ExchangeCancelGuard() { release(); }
 
-    beast::error_code error;
-    socket.shutdown(tcp::socket::shutdown_both, error);
-    return toServerResponse(response);
+    ExchangeCancelGuard(const ExchangeCancelGuard &) = delete;
+    ExchangeCancelGuard(ExchangeCancelGuard &&) = delete;
+    auto operator=(const ExchangeCancelGuard &) -> ExchangeCancelGuard & = delete;
+    auto operator=(ExchangeCancelGuard &&) -> ExchangeCancelGuard & = delete;
+
+    auto release() noexcept -> void
+    {
+      if (released_)
+      {
+        return;
+      }
+      released_ = true;
+
+      if (requestCancellation_)
+      {
+        requestCancellation_->clearHook();
+      }
+
+      std::vector<std::shared_ptr<InFlightCancelState>> dropped;
+      {
+        const std::scoped_lock lock(impl_->activeExchangesMutex_);
+        std::vector<std::shared_ptr<InFlightCancelState>> &active = impl_->activeExchanges_;
+        for (auto it = active.begin(); it != active.end();)
+        {
+          if (*it == state_)
+          {
+            dropped.push_back(std::move(*it));
+            it = active.erase(it);
+          }
+          else
+          {
+            ++it;
+          }
+        }
+      }
+      dropped.clear();
+
+      if (state_)
+      {
+        state_->detach();
+      }
+    }
+
+  private:
+    const Impl *impl_;
+    std::shared_ptr<InFlightCancelState> state_;
+    std::shared_ptr<http::RequestCancellation> requestCancellation_;
+    bool released_ = false;
+  };
+
+  auto cancelInFlight() const noexcept -> void
+  {
+    std::vector<std::shared_ptr<InFlightCancelState>> snapshot;
+    try
+    {
+      const std::scoped_lock lock(activeExchangesMutex_);
+      snapshot = activeExchanges_;
+    }
+    catch (...)
+    {
+      // Out of memory: cancel any exchanges already collected.
+    }
+
+    for (const std::shared_ptr<InFlightCancelState> &state : snapshot)
+    {
+      if (state)
+      {
+        state->cancel();
+      }
+    }
+  }
+
+  template<typename Stream>
+  [[nodiscard]] auto resolveEndpoints(ClientConnection<Stream> &connection) const -> std::vector<tcp::endpoint>
+  {
+    if (connection.cancelState && connection.cancelState->isCancelled())
+    {
+      throw beast::system_error(asio::error::operation_aborted);
+    }
+
+    const auto parsedPort = std::stoul(endpoint_.port);
+    const auto portNumber = static_cast<std::uint16_t>(parsedPort);
+
+    std::vector<tcp::endpoint> candidates;
+    boost::system::error_code literalError;
+    const asio::ip::address literalAddress = asio::ip::make_address(endpoint_.host, literalError);
+    if (!literalError)
+    {
+      candidates.emplace_back(literalAddress, portNumber);
+    }
+    else if (options_.dnsResolver)
+    {
+      const std::vector<std::string> resolved = options_.dnsResolver(endpoint_.host);
+      if (connection.cancelState && connection.cancelState->isCancelled())
+      {
+        throw beast::system_error(asio::error::operation_aborted);
+      }
+      if (resolved.empty())
+      {
+        throw std::runtime_error("DNS resolution returned no addresses for host '" + endpoint_.host + "'.");
+      }
+
+      candidates.reserve(resolved.size());
+      for (const std::string &addressText : resolved)
+      {
+        boost::system::error_code parseError;
+        const asio::ip::address parsedAddress = asio::ip::make_address(addressText, parseError);
+        if (parseError)
+        {
+          throw std::runtime_error("DNS resolver returned an invalid IP address for host '" + endpoint_.host + "'.");
+        }
+        candidates.emplace_back(parsedAddress, portNumber);
+      }
+    }
+    else
+    {
+      tcp::resolver &resolver = connection.resolver.emplace(connection.ioContext);
+      tcp::resolver::results_type results;
+      const beast::error_code resolveError =
+        runClientOperation(connection,
+                           [this, &resolver, &results](auto handler) -> void
+                           {
+                             resolver.async_resolve(endpoint_.host,
+                                                    endpoint_.port,
+                                                    [&results, handler = std::move(handler)](const beast::error_code &error, tcp::resolver::results_type resolved) mutable -> void
+                                                    {
+                                                      if (!error)
+                                                      {
+                                                        results = std::move(resolved);
+                                                      }
+                                                      handler(error);
+                                                    });
+                           });
+      connection.resolver.reset();
+      throwIfFailed(resolveError);
+
+      for (const auto &entry : results)
+      {
+        candidates.push_back(entry.endpoint());
+      }
+      if (candidates.empty())
+      {
+        throw std::runtime_error("DNS resolution returned no addresses for host '" + endpoint_.host + "'.");
+      }
+    }
+
+    if (!options_.addressFilter)
+    {
+      return candidates;
+    }
+
+    std::vector<tcp::endpoint> accepted;
+    accepted.reserve(candidates.size());
+    std::string firstRejected;
+    for (const tcp::endpoint &candidate : candidates)
+    {
+      const std::string addressText = candidate.address().to_string();
+      if (options_.addressFilter(addressText))
+      {
+        accepted.push_back(candidate);
+      }
+      else if (firstRejected.empty())
+      {
+        firstRejected = addressText;
+      }
+    }
+
+    if (accepted.empty())
+    {
+      throw HttpClientAddressBlockedError(firstRejected, "Connection refused by address policy for host '" + endpoint_.host + "': resolved address is blocked.");
+    }
+
+    return accepted;
+  }
+
+  template<typename Stream>
+  [[nodiscard]] static auto makeConnectCondition(const ClientConnection<Stream> &connection)
+  {
+    return [&connection](const boost::system::error_code &, const tcp::endpoint &) -> bool
+    {
+      const bool cancelled = connection.cancelState && connection.cancelState->isCancelled();
+      const bool timedOut = connection.deadline.has_value() && std::chrono::steady_clock::now() >= *connection.deadline;
+      return !cancelled && !timedOut;
+    };
+  }
+
+  [[nodiscard]] auto executePlain(const http::ServerRequest &request, const Deadlines &deadlines) const -> http::ServerResponse
+  {
+    auto connection = std::make_unique<ClientConnection<tcp::socket>>();
+    ExchangeCancelGuard cancelGuard(*this, *connection, request.cancellation);
+    limitResponseBody(*connection);
+    connection->deadline = deadlines.connect;
+    const std::vector<tcp::endpoint> endpoints = resolveEndpoints(*connection);
+
+    tcp::socket &socket = connection->stream.emplace(connection->ioContext);
+    throwIfFailed(runClientOperation(
+      *connection, [&socket, &endpoints, &connection](auto handler) -> void { asio::async_connect(socket, endpoints, makeConnectCondition(*connection), std::move(handler)); }));
+
+    connection->deadline = deadlines.request;
+    const beast_http::request<beast_http::string_body> outbound = buildRequest(request);
+    return exchangeOverConnection(connection, outbound, request.streamResponse, options_.limits.maxSseBufferedBytes, [&cancelGuard]() -> void { cancelGuard.release(); });
   }
 
 #if MCP_SDK_ENABLE_TLS
-  [[nodiscard]] auto executeTls(const http::ServerRequest &request) const -> http::ServerResponse
+  [[nodiscard]] auto executeTls(const http::ServerRequest &request, const Deadlines &deadlines) const -> http::ServerResponse
   {
-    asio::io_context ioContext {1};
-    tcp::resolver resolver {ioContext};
-    const auto endpoints = resolver.resolve(endpoint_.host, endpoint_.port);
+    auto connection = std::make_unique<ClientConnection<ssl::stream<tcp::socket>>>();
+    ExchangeCancelGuard cancelGuard(*this, *connection, request.cancellation);
+    limitResponseBody(*connection);
+    connection->deadline = deadlines.connect;
+    const std::vector<tcp::endpoint> endpoints = resolveEndpoints(*connection);
 
-    ssl::context context(ssl::context::tls_client);
-    configureClientTlsContext(context, options_.tls);
+    connection->tlsContext = std::make_unique<ssl::context>(ssl::context::tls_client);
+    configureClientTlsContext(*connection->tlsContext, options_.tls);
 
-    ssl::stream<tcp::socket> stream(ioContext, context);
+    ssl::stream<tcp::socket> &stream = connection->stream.emplace(connection->ioContext, *connection->tlsContext);
 
     const std::string sniHost = options_.tls.serverNameIndication.has_value() && !options_.tls.serverNameIndication->empty() ? *options_.tls.serverNameIndication : endpoint_.host;
     if (!sniHost.empty())
@@ -1313,26 +2582,22 @@ struct HttpClientRuntime::Impl
       }
     }
 
-    asio::connect(stream.next_layer(), endpoints);
-    stream.handshake(ssl::stream_base::client);
+    throwIfFailed(runClientOperation(*connection,
+                                     [&stream, &endpoints, &connection](auto handler) -> void
+                                     { asio::async_connect(stream.next_layer(), endpoints, makeConnectCondition(*connection), std::move(handler)); }));
+    throwIfFailed(runClientOperation(*connection, [&stream](auto handler) -> void { stream.async_handshake(ssl::stream_base::client, std::move(handler)); }));
 
-    const beast_http::response<beast_http::string_body> response = writeAndRead(stream, buildRequest(request));
-
-    beast::error_code error;
-    stream.shutdown(error);
-    if (error && !shouldIgnoreTlsShutdownError(error))
-    {
-      throw beast::system_error(error);
-    }
-
-    return toServerResponse(response);
+    connection->deadline = deadlines.request;
+    const beast_http::request<beast_http::string_body> outbound = buildRequest(request);
+    return exchangeOverConnection(connection, outbound, request.streamResponse, options_.limits.maxSseBufferedBytes, [&cancelGuard]() -> void { cancelGuard.release(); });
   }
 #endif
 
   HttpClientOptions options_;
   ParsedEndpointUrl endpoint_;
+  mutable std::mutex activeExchangesMutex_;
+  mutable std::vector<std::shared_ptr<InFlightCancelState>> activeExchanges_;
 };
-
 HttpServerRuntime::HttpServerRuntime(HttpServerOptions options)
   : impl_(std::make_unique<Impl>(std::move(options)))
 {
@@ -1388,6 +2653,13 @@ auto HttpClientRuntime::execute(const http::ServerRequest &request) const -> htt
   return impl_->execute(request);
 }
 
+auto HttpClientRuntime::cancelInFlight() const noexcept -> void
+{
+  if (impl_)
+  {
+    impl_->cancelInFlight();
+  }
+}
 }  // namespace mcp::transport::http
 
 // NOLINTEND(misc-include-cleaner, llvm-prefer-static-over-anonymous-namespace, readability-identifier-naming,

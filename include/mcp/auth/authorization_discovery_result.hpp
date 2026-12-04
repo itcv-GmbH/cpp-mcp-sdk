@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <optional>
 #include <string>
 #include <vector>
@@ -33,5 +34,15 @@ MCP_SDK_EXPORT auto parseAuthorizationServerMetadata(std::string_view jsonDocume
 MCP_SDK_EXPORT auto selectScopesForAuthorization(const std::vector<BearerWwwAuthenticateChallenge> &bearerChallenges, const ProtectedResourceMetadata &metadata)
   -> std::optional<OAuthScopeSet>;
 MCP_SDK_EXPORT auto discoverAuthorizationMetadata(const AuthorizationDiscoveryRequest &request) -> AuthorizationDiscoveryResult;
+/// One GET under the discovery security policy: HTTPS, private-address checks, the redirect
+/// rules and the request deadline of `policy`. An empty `fetcher` uses the SDK's HTTPS fetcher
+/// (certificate verification on), which stops reading a body longer than `maxResponseBytes`
+/// (zero: the transport default); an empty `resolver` uses system DNS. Throws
+/// AuthorizationDiscoveryError.
+MCP_SDK_EXPORT auto fetchDiscoveryResource(const std::string &url,
+                                           const DiscoveryHttpFetcher &fetcher,
+                                           const DiscoveryDnsResolver &resolver,
+                                           const DiscoverySecurityPolicy &policy,
+                                           std::size_t maxResponseBytes = 0) -> DiscoveryHttpResponse;
 
 }  // namespace mcp::auth

@@ -15,6 +15,7 @@ with (see package_info()).
 """
 
 from conan import ConanFile
+from conan.errors import ConanInvalidConfiguration
 from conan.tools.cmake import CMake, CMakeDeps, CMakeToolchain
 
 required_conan_version = ">=2.28"
@@ -35,6 +36,10 @@ class McpSdkConan(ConanFile):
         "with_auth": [True, False],
         "with_legacy_http_sse_fallback": [True, False],
         "with_legacy_http_sse_server_compatibility": [True, False],
+        # Skills extension (io.modelcontextprotocol/skills): needs yaml-cpp
+        # for SKILL.md frontmatter and OpenSSL (SHA-256), so it requires
+        # with_tls and with_auth (see validate()).
+        "with_skills": [True, False],
         # Developer/CI builds: resolve the Catch2 test dependency and build
         # the ctest suite (MCP_SDK_BUILD_TESTS). Never enabled by the
         # published package (test_package runs the consumer contract instead).
@@ -47,6 +52,7 @@ class McpSdkConan(ConanFile):
         "with_auth": True,
         "with_legacy_http_sse_fallback": False,
         "with_legacy_http_sse_server_compatibility": False,
+        "with_skills": True,
         "with_tests": False,
         # Only build the Boost libraries this SDK actually uses (asio/beast
         # are header-only and always available): system, filesystem (needs
@@ -105,6 +111,7 @@ class McpSdkConan(ConanFile):
         "include/*",
         ".docs/requirements/mcp-spec-2025-11-25/schema/schema.json",
         ".docs/requirements/mcp-spec-2026-07-28/schema/schema.json",
+        ".docs/requirements/ext-specs/ext-tasks/schema/2026-07-28/schema.json",
     )
 
     def requirements(self):
@@ -116,6 +123,8 @@ class McpSdkConan(ConanFile):
             self.requires("boost/1.90.0")
             self.requires("jsoncons/1.7.0")
             self.requires("openssl/3.4.6")
+            if self.options.with_skills:
+                self.requires("yaml-cpp/0.9.0")
             self.test_requires("catch2/3.15.3")
             # The ctest TLS fixtures are generated at build time by
             # tests/fixtures/generate_test_certs.{sh,ps1}. tests/CMakeLists.txt
@@ -138,6 +147,10 @@ class McpSdkConan(ConanFile):
             self.requires("boost/[>=1.83 <1.91]")
             self.requires("jsoncons/[>=1.7 <2]")
             self.requires("openssl/[>=3.4 <4]")
+            if self.options.with_skills:
+                # yaml-cpp is a 0.x library; the floor is the audited 0.9.0
+                # and the ceiling stops before 1.0.
+                self.requires("yaml-cpp/[>=0.9 <1]")
 
     def config_options(self):
         if self.settings.os == "Windows":
@@ -146,6 +159,15 @@ class McpSdkConan(ConanFile):
     def configure(self):
         if self.options.shared:
             self.options.rm_safe("fPIC")
+
+    def validate(self):
+        # Skills hashes skill files with OpenSSL (SHA-256); an explicit
+        # with_tls=False or with_auth=False is never overridden silently.
+        if self.options.with_skills and not (self.options.with_tls and self.options.with_auth):
+            raise ConanInvalidConfiguration(
+                "with_skills=True requires with_tls=True and with_auth=True (OpenSSL provides "
+                'SHA-256 for the Skills extension); add -o "&:with_skills=False" to build without Skills'
+            )
 
     def package_id(self):
         # with_tests only toggles the in-tree ctest suite; the packaged
@@ -169,6 +191,7 @@ class McpSdkConan(ConanFile):
         tc.variables["MCP_SDK_ENABLE_LEGACY_HTTP_SSE_SERVER_COMPATIBILITY"] = (
             "ON" if self.options.with_legacy_http_sse_server_compatibility else "OFF"
         )
+        tc.variables["MCP_SDK_ENABLE_SKILLS"] = "ON" if self.options.with_skills else "OFF"
         tc.variables["MCP_SDK_BUILD_TESTS"] = "ON" if self.options.with_tests else "OFF"
         # Coverage instrumentation is a CI-only knob; it rides on a conf
         # (not an option) so it can never fork package binaries:
@@ -206,7 +229,8 @@ class McpSdkConan(ConanFile):
     def package_info(self):
         # The installed mcp_sdkConfig.cmake (lib/cmake/mcp_sdk) defines the
         # real consumer target mcp::mcp_sdk and find_dependency()s Boost/
-        # jsoncons/OpenSSL itself. Declaring builddirs puts <root>/lib/cmake
+        # jsoncons/OpenSSL (and yaml-cpp for a static Skills build) itself.
+        # Declaring builddirs puts <root>/lib/cmake
         # on CMAKE_PREFIX_PATH via the consumer's conan_toolchain.cmake, so
         # find_package(mcp_sdk CONFIG) resolves the self-installed config;
         # CMakeDeps adds no targets for this package (libs empty, and its

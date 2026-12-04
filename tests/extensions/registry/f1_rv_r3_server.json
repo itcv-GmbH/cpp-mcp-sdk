@@ -1,0 +1,35 @@
+{
+  "package": "F1",
+  "scenarios": [
+    {
+      "id": "F1-N-920",
+      "polarity": "negative",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_server",
+      "case": "StreamableHttpServer refuses enqueueServerMessage for removed or inactive sessions without recreating pending queues"
+    },
+    {
+      "id": "F1-N-922",
+      "polarity": "negative",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_subscription_registry",
+      "case": "SubscriptionRegistry close and closeAll end overflowed subscriptions with an error instead of normal completion"
+    },
+    {
+      "id": "F1-P-923",
+      "polarity": "positive",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_subscription_registry",
+      "case": "SubscriptionRegistry::activate does not deadlock when re-entered from SubscriptionSink::write on the draining thread"
+    }
+  ]
+}

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <vector>
@@ -26,6 +27,7 @@ struct TaskInputUpdateResult
   std::vector<std::string> ignoredKeys;
   // True when no outstanding input requests remain after this update.
   bool allOutstandingSatisfied = false;
+  /// Monotonic per-task mutation revision (zero when unset by custom stores).
+  std::uint64_t revision = 0;
 };
-
 }  // namespace mcp::util

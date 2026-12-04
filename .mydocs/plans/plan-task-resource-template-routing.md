@@ -31,8 +31,8 @@ struct UriTemplateMatch
 };
 
 /**
- * Match a URI template (e.g. "retivum://entities/{tenant_id}/{entity_id}")
- * against a concrete URI (e.g. "retivum://entities/acme/123").
+ * Match a URI template (e.g. "app://entities/{tenant_id}/{entity_id}")
+ * against a concrete URI (e.g. "app://entities/acme/123").
  *
  * Supports single-segment {var} placeholders only (each captures one path
  * segment, no '/' in the captured value).

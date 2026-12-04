@@ -1,6 +1,6 @@
 # AGENTS.md - MCP C++ SDK Development Guide
 
-Model Context Protocol (MCP) SDK for C++ - A CMake-based C++20 library for implementing MCP servers and clients.
+Model Context Protocol (MCP) SDK for C++ - A CMake-based C++17 library for implementing MCP servers and clients.
 
 ## Build Commands
 
@@ -18,7 +18,7 @@ ctest --test-dir build/ci -C Release --output-on-failure --parallel 2
 Windows uses the multi-config Visual Studio generator:
 
 ```bash
-conan install . --output-folder=build/dev -o "&:with_tests=True" -s build_type=Release --build=missing
+conan install . --output-folder=build/dev -o "&:with_tests=True" -s compiler.cppstd=17 -s build_type=Release --build=missing
 
 cmake -S . -B build\ci -DCMAKE_TOOLCHAIN_FILE=build/dev/conan_generators/conan_toolchain.cmake
 cmake --build build\ci --config Release --parallel
@@ -45,11 +45,16 @@ toolchain commands above for any build.
 | Option | Default | Description |
 |--------|---------|-------------|
 | `MCP_SDK_BUILD_TESTS` | ON | Build test suite |
-| `MCP_SDK_BUILD_EXAMPLES` | ON | Build examples |
+| `MCP_SDK_BUILD_EXAMPLES` | ON | Build examples (the Conan toolchain sets it to OFF; pass `-DMCP_SDK_BUILD_EXAMPLES=ON`) |
 | `BUILD_SHARED_LIBS` | OFF | Build shared libraries |
 | `MCP_SDK_ENABLE_TLS` | ON | Enable TLS (requires OpenSSL) |
 | `MCP_SDK_ENABLE_AUTH` | ON | Enable OAuth features |
 | `MCP_SDK_INTEGRATION_TESTS` | OFF | Build integration tests |
+| `MCP_SDK_ENABLE_SKILLS` | ON | Build the Skills extension (needs yaml-cpp; requires `MCP_SDK_ENABLE_TLS=ON` and `MCP_SDK_ENABLE_AUTH=ON`, else configuring fails) |
+| `MCP_SDK_CONFORMANCE_TESTS` | OFF | Build the official MCP conformance suite lane (needs Node.js and npm) |
+| `MCP_SDK_TS_INTEROP_TESTS` | OFF | Build interop tests against the TypeScript MCP SDK (needs Node.js and npm) |
+| `MCP_SDK_SANITIZER` | (none) | `address` (ASan + UBSan) or `thread` (TSan) instrumentation; on Linux run TSan tests under `setarch "$(uname -m)" -R` |
+| `MCP_SDK_CATCH2_JUNIT_DIR` | (empty) | Directory for per-executable Catch2 JUnit XML files produced by `ctest` (empty disables) |
 
 ### Build Timeout
 
@@ -75,7 +80,7 @@ ctest --test-dir build\ci -C Release --output-on-failure                 # Windo
 ### Run Single Test
 
 ```bash
-ctest --test-dir build/ci -C Release -R mcp_sdk_smoke_test -V
+ctest --test-dir build/ci -C Release -R mcp_sdk_test_smoke -V
 
 ctest --test-dir build/ci -C Release -R "jsonrpc_messages" -V
 
@@ -85,7 +90,7 @@ ctest --test-dir build/ci -C Release -R "jsonrpc_messages" -V
 
 Windows (multi-config):
 ```bash
-ctest --test-dir build\ci -C Release -R mcp_sdk_smoke_test -V
+ctest --test-dir build\ci -C Release -R mcp_sdk_test_smoke -V
 ./build/ci/tests/Release/mcp_sdk_test_smoke.exe
 ```
 
@@ -107,7 +112,7 @@ clang-tidy runs automatically during build if installed. Resolve all warnings be
 
 ### Language
 
-- C++20, CMake 3.16+
+- C++17, CMake 3.16+
 - `.cpp` source, `.hpp` headers
 - `#pragma once` for header guards
 
@@ -144,6 +149,7 @@ In `.cpp` files, always include the corresponding `.hpp` first among project hea
 | Namespaces | `lower_case` | `mcp::server`, `mcp::detail` |
 | Macros | `UPPER_CASE` | `MCP_SDK_ENABLE_TLS` |
 | Template params | `CamelCase` | `ProcessType`, `Allocator` |
+| Extension code | `include/mcp/ext/<name>/` maps to namespace `mcp::ext::<name>`, one top-level class/struct per public header; sources in `src/ext/<name>/`, listed in the root `CMakeLists.txt`; tests `tests/ext_<name>_*_test.cpp` | `include/mcp/ext/apps/ui_resource.hpp` → `mcp::ext::apps::UiResource` |
 
 ### Return Types
 
@@ -195,5 +201,5 @@ cmake/              CMake modules (Options.cmake, Dependencies.cmake)
 
 - Framework: Catch2 v3 (`#include <catch2/catch_test_macros.hpp>`)
 - Use `TEST_CASE("description", "[tag]")` with descriptive tags
-- Test naming: `mcp_sdk_test_<module>` executable, test names in CTest follow `mcp_sdk_<module>_test`
+- Test naming: the executable and its CTest name are both `mcp_sdk_test_<module>`
 - Integration tests (external SDKs) are opt-in via `MCP_SDK_INTEGRATION_TESTS=ON`

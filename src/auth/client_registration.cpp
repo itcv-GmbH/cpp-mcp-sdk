@@ -1,6 +1,7 @@
 // NOLINTBEGIN(cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
 // jsoncons::JsonValue operator[] is a map lookup, not array indexing - safe by design
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -14,6 +15,10 @@
 #include <utility>
 #include <vector>
 
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/ip/address.hpp>
+#include <boost/asio/ip/tcp.hpp>
+
 #include "mcp/auth/client_authentication_method.hpp"
 #include "mcp/auth/client_credentials_store.hpp"
 #include "mcp/auth/client_id_metadata_document_configuration.hpp"
@@ -25,17 +30,19 @@
 #include "mcp/auth/client_registration_strategy.hpp"
 #include "mcp/auth/dynamic_client_registration_configuration.hpp"
 #include "mcp/auth/in_memory_client_credentials_store.hpp"
+#include "mcp/auth/oauth_http_security_policy.hpp"
 #include "mcp/auth/pre_registered_client_configuration.hpp"
 #include "mcp/auth/resolve_client_registration_request.hpp"
 #include "mcp/detail/ascii.hpp"
+#include "mcp/detail/blocked_address.hpp"
 #include "mcp/detail/url.hpp"
 #include "mcp/jsonrpc/types.hpp"
 #include "mcp/transport/http/header.hpp"
+#include "mcp/transport/http/http_client_address_blocked_error.hpp"
 #include "mcp/transport/http/http_client_options.hpp"
 #include "mcp/transport/http/http_client_runtime.hpp"
 #include "mcp/transport/http/server_request.hpp"
 #include "mcp/transport/http/server_response.hpp"
-
 // NOLINTBEGIN(llvm-prefer-static-over-anonymous-namespace, readability-static-definition-in-anonymous-namespace)
 
 namespace mcp::auth
@@ -47,13 +54,14 @@ using transport::http::ServerRequestMethod;
 
 constexpr std::uint16_t kHttpStatusOk = 200;
 constexpr std::uint16_t kHttpStatusCreated = 201;
+constexpr std::uint64_t kMaximumRegistrationResponseBytes = 1048576U;
 
 struct ParsedUrl
 {
   std::string scheme;
+  std::string host;
   std::string path;
 };
-
 static auto validateAbsoluteUrl(std::string_view rawUrl, std::string_view fieldName, ClientRegistrationErrorCode errorCode) -> ParsedUrl
 {
   const std::string_view trimmedUrl = mcp::detail::trimAsciiWhitespace(rawUrl);
@@ -80,6 +88,7 @@ static auto validateAbsoluteUrl(std::string_view rawUrl, std::string_view fieldN
 
   ParsedUrl parsed;
   parsed.scheme = parsedAbsolute->scheme;
+  parsed.host = parsedAbsolute->host;
   parsed.path = parsedAbsolute->path.empty() ? "/" : parsedAbsolute->path;
 
   return parsed;
@@ -130,23 +139,6 @@ static auto requireTrimmedValue(std::string_view value, std::string_view fieldNa
   }
 
   return std::string(trimmed);
-}
-
-static auto toTokenEndpointAuthMethod(ClientAuthenticationMethod method) -> std::string_view
-{
-  switch (method)
-  {
-    case ClientAuthenticationMethod::kNone:
-      return "none";
-    case ClientAuthenticationMethod::kClientSecretBasic:
-      return "client_secret_basic";
-    case ClientAuthenticationMethod::kClientSecretPost:
-      return "client_secret_post";
-    case ClientAuthenticationMethod::kPrivateKeyJwt:
-      return "private_key_jwt";
-  }
-
-  return "none";
 }
 
 static auto parseTokenEndpointAuthMethod(std::string_view methodText, ClientRegistrationErrorCode errorCode) -> ClientAuthenticationMethod
@@ -279,13 +271,95 @@ static auto parseRequestMethod(std::string_view method) -> ServerRequestMethod
   throw ClientRegistrationError(ClientRegistrationErrorCode::kInvalidInput, "Unsupported registration HTTP method: '" + std::string(method) + "'");
 }
 
-static auto defaultHttpExecutor(const ClientRegistrationHttpRequest &request) -> ClientRegistrationHttpResponse
+static auto resolveRegistrationHostWithSystemDns(std::string_view host) -> std::vector<std::string>
+{
+  boost::asio::io_context ioContext;
+  boost::asio::ip::tcp::resolver resolver(ioContext);
+  boost::system::error_code resolveError;
+  const auto endpoints = resolver.resolve(host, "", resolveError);
+  if (resolveError)
+  {
+    throw ClientRegistrationError(ClientRegistrationErrorCode::kNetworkFailure, "Failed to resolve registration_endpoint host: " + resolveError.message());
+  }
+
+  std::vector<std::string> addresses;
+  for (const auto &endpoint : endpoints)
+  {
+    addresses.push_back(endpoint.endpoint().address().to_string());
+  }
+
+  std::sort(addresses.begin(), addresses.end());
+  addresses.erase(std::unique(addresses.begin(), addresses.end()), addresses.end());
+  return addresses;
+}
+
+static auto validateRegistrationEndpointHostWithoutDns(std::string_view host, const OAuthHttpSecurityPolicy &policy) -> bool
+{
+  if (policy.allowPrivateAndLocalAddresses || (policy.allowLoopbackHttp && mcp::detail::isLoopbackHost(host)))
+  {
+    return false;
+  }
+
+  if (mcp::detail::isLocalhostHostName(host))
+  {
+    throw ClientRegistrationError(ClientRegistrationErrorCode::kMetadataValidation, "registration_endpoint host resolves to localhost");
+  }
+
+  boost::system::error_code addressError;
+  const boost::asio::ip::address parsedAddress = boost::asio::ip::make_address(std::string(host), addressError);
+  if (!addressError)
+  {
+    if (mcp::detail::isBlockedAddress(parsedAddress))
+    {
+      throw ClientRegistrationError(ClientRegistrationErrorCode::kMetadataValidation, "registration_endpoint resolves to a blocked private or local address");
+    }
+
+    return false;
+  }
+
+  return true;
+}
+
+static auto validateRegistrationEndpointHostStrict(std::string_view host, const OAuthHttpSecurityPolicy &policy) -> void
+{
+  if (!validateRegistrationEndpointHostWithoutDns(host, policy))
+  {
+    return;
+  }
+
+  const std::vector<std::string> resolvedAddresses = policy.dnsResolver ? policy.dnsResolver(host) : resolveRegistrationHostWithSystemDns(host);
+  if (resolvedAddresses.empty())
+  {
+    throw ClientRegistrationError(ClientRegistrationErrorCode::kNetworkFailure, "registration_endpoint DNS resolution produced no addresses");
+  }
+
+  for (const std::string &resolvedAddressText : resolvedAddresses)
+  {
+    boost::system::error_code resolvedAddressError;
+    const boost::asio::ip::address resolvedAddress = boost::asio::ip::make_address(resolvedAddressText, resolvedAddressError);
+    if (resolvedAddressError)
+    {
+      throw ClientRegistrationError(ClientRegistrationErrorCode::kNetworkFailure, "registration_endpoint DNS resolver returned an invalid address value");
+    }
+
+    if (!mcp::detail::isAllowedOutboundAddress(resolvedAddress, host, policy.allowPrivateAndLocalAddresses, policy.allowLoopbackHttp))
+    {
+      throw ClientRegistrationError(ClientRegistrationErrorCode::kMetadataValidation, "registration_endpoint DNS resolver returned a blocked private or local address");
+    }
+  }
+}
+
+static auto defaultHttpExecutor(const ClientRegistrationHttpRequest &request, std::string_view host, const OAuthHttpSecurityPolicy &policy, std::chrono::milliseconds timeout)
+  -> ClientRegistrationHttpResponse
 {
   transport::http::HttpClientOptions options;
   options.endpointUrl = request.url;
   options.tls.verifyPeer = true;
-
-  const transport::http::HttpClientRuntime runtime(std::move(options));
+  options.requestTimeout = timeout;
+  options.maxResponseBodyBytes = kMaximumRegistrationResponseBytes;
+  options.dnsResolver = policy.dnsResolver;
+  options.addressFilter = [requestHost = std::string(host), allowPrivate = policy.allowPrivateAndLocalAddresses, allowLoopback = policy.allowLoopbackHttp](
+                            std::string_view address) -> bool { return mcp::detail::isAllowedOutboundAddressText(address, requestHost, allowPrivate, allowLoopback); };
 
   transport::http::ServerRequest runtimeRequest;
   runtimeRequest.method = parseRequestMethod(request.method);
@@ -296,20 +370,32 @@ static auto defaultHttpExecutor(const ClientRegistrationHttpRequest &request) ->
     runtimeRequest.headers.push_back(transport::http::Header {header.name, header.value});
   }
 
-  const transport::http::ServerResponse runtimeResponse = runtime.execute(runtimeRequest);
+  transport::http::ServerResponse runtimeResponse;
+  try
+  {
+    const transport::http::HttpClientRuntime runtime(std::move(options));
+    runtimeResponse = runtime.execute(runtimeRequest);
+  }
+  catch (const transport::http::HttpClientAddressBlockedError &error)
+  {
+    throw ClientRegistrationError(ClientRegistrationErrorCode::kMetadataValidation, std::string("Dynamic client registration request blocked: ") + error.what());
+  }
+  catch (const std::exception &error)
+  {
+    throw ClientRegistrationError(ClientRegistrationErrorCode::kNetworkFailure, std::string("Dynamic client registration request failed: ") + error.what());
+  }
 
   ClientRegistrationHttpResponse response;
   response.statusCode = runtimeResponse.statusCode;
-  response.body = runtimeResponse.body;
+  response.body = std::move(runtimeResponse.body);
   response.headers.reserve(runtimeResponse.headers.size());
-  for (const transport::http::Header &header : runtimeResponse.headers)
+  for (transport::http::Header &header : runtimeResponse.headers)
   {
-    response.headers.push_back(ClientRegistrationHeader {header.name, header.value});
+    response.headers.push_back(ClientRegistrationHeader {std::move(header.name), std::move(header.value)});
   }
 
   return response;
 }
-
 static auto resolvePreRegistered(const PreRegisteredClientConfiguration &configuration, std::string_view discoveredAuthorizationServerIssuer) -> ClientRegistrationResult
 {
   ClientRegistrationResult result;
@@ -408,7 +494,7 @@ static auto buildDynamicClientRegistrationPayload(const DynamicClientRegistratio
   payload["response_types"] = jsonrpc::JsonValue::array();
   payload["response_types"].push_back("code");
 
-  payload["token_endpoint_auth_method"] = toTokenEndpointAuthMethod(configuration.authenticationMethod);
+  payload["token_endpoint_auth_method"] = clientAuthenticationMethodName(configuration.authenticationMethod);
 
   // Required by the 2026-07-28 revision: MCP clients MUST specify an appropriate
   // OIDC application_type during Dynamic Client Registration. Defaults to "web",
@@ -506,9 +592,20 @@ static auto resolveDynamic(const ResolveClientRegistrationRequest &request) -> C
   }
 
   const ParsedUrl parsedRegistrationEndpoint = validateAbsoluteUrl(*registrationEndpoint, "registration_endpoint", ClientRegistrationErrorCode::kMetadataValidation);
-  if (parsedRegistrationEndpoint.scheme != "https")
+  OAuthHttpSecurityPolicy effectivePolicy = request.securityPolicy;
+  const std::optional<mcp::detail::ParsedAbsoluteUrl> parsedIssuer = mcp::detail::parseAbsoluteUrl(mcp::detail::trimAsciiWhitespace(request.authorizationServerMetadata.issuer));
+  const bool loopbackIssuer = parsedIssuer.has_value() && (parsedIssuer->scheme == "http" || parsedIssuer->scheme == "https") && mcp::detail::isLoopbackHost(parsedIssuer->host);
+  effectivePolicy.allowLoopbackHttp = effectivePolicy.allowLoopbackHttp && loopbackIssuer;
+
+  const bool loopbackHttp = effectivePolicy.allowLoopbackHttp && parsedRegistrationEndpoint.scheme == "http" && mcp::detail::isLoopbackHost(parsedRegistrationEndpoint.host);
+  const bool allowedScheme = parsedRegistrationEndpoint.scheme == "https" || (parsedRegistrationEndpoint.scheme == "http" && (!effectivePolicy.requireHttps || loopbackHttp));
+  if (!allowedScheme)
   {
     throw ClientRegistrationError(ClientRegistrationErrorCode::kMetadataValidation, "registration_endpoint must use HTTPS for dynamic client registration");
+  }
+  if (request.requestTimeout <= std::chrono::milliseconds::zero())
+  {
+    throw ClientRegistrationError(ClientRegistrationErrorCode::kInvalidInput, "Dynamic client registration requires a positive requestTimeout");
   }
 
   const std::string issuer = requireTrimmedValue(request.authorizationServerMetadata.issuer, "authorization server issuer", ClientRegistrationErrorCode::kInvalidInput);
@@ -527,12 +624,6 @@ static auto resolveDynamic(const ResolveClientRegistrationRequest &request) -> C
     return result;
   }
 
-  ClientRegistrationHttpExecutor executor = request.httpExecutor;
-  if (!executor)
-  {
-    executor = defaultHttpExecutor;
-  }
-
   ClientRegistrationHttpRequest httpRequest;
   httpRequest.method = "POST";
   httpRequest.url = std::string(mcp::detail::trimAsciiWhitespace(*registrationEndpoint));
@@ -540,7 +631,17 @@ static auto resolveDynamic(const ResolveClientRegistrationRequest &request) -> C
   httpRequest.headers.push_back(ClientRegistrationHeader {"Accept", "application/json"});
   httpRequest.body = buildDynamicClientRegistrationPayload(request.strategyConfiguration.dynamic);
 
-  const ClientRegistrationHttpResponse httpResponse = executor(httpRequest);
+  ClientRegistrationHttpResponse httpResponse;
+  if (request.httpExecutor)
+  {
+    validateRegistrationEndpointHostStrict(parsedRegistrationEndpoint.host, effectivePolicy);
+    httpResponse = request.httpExecutor(httpRequest);
+  }
+  else
+  {
+    static_cast<void>(validateRegistrationEndpointHostWithoutDns(parsedRegistrationEndpoint.host, effectivePolicy));
+    httpResponse = defaultHttpExecutor(httpRequest, parsedRegistrationEndpoint.host, effectivePolicy, request.requestTimeout);
+  }
   const ResolvedClientIdentity dynamicIdentity = parseDynamicClientRegistrationResponse(httpResponse, request.strategyConfiguration.dynamic);
   credentialsStore->save(issuer, dynamicIdentity);
 
@@ -551,6 +652,23 @@ static auto resolveDynamic(const ResolveClientRegistrationRequest &request) -> C
 }
 
 }  // namespace
+
+auto clientAuthenticationMethodName(ClientAuthenticationMethod method) noexcept -> std::string_view
+{
+  switch (method)
+  {
+    case ClientAuthenticationMethod::kNone:
+      return "none";
+    case ClientAuthenticationMethod::kClientSecretBasic:
+      return "client_secret_basic";
+    case ClientAuthenticationMethod::kClientSecretPost:
+      return "client_secret_post";
+    case ClientAuthenticationMethod::kPrivateKeyJwt:
+      return "private_key_jwt";
+  }
+
+  return "none";
+}
 
 ClientRegistrationError::ClientRegistrationError(ClientRegistrationErrorCode code, const std::string &message)
   : std::runtime_error(message)
@@ -656,7 +774,7 @@ auto buildClientIdMetadataDocumentPayload(const ClientIdMetadataDocumentConfigur
   payload["response_types"] = jsonrpc::JsonValue::array();
   payload["response_types"].push_back("code");
 
-  payload["token_endpoint_auth_method"] = toTokenEndpointAuthMethod(configuration.authenticationMethod);
+  payload["token_endpoint_auth_method"] = clientAuthenticationMethodName(configuration.authenticationMethod);
 
   if (configuration.clientUri.has_value())
   {

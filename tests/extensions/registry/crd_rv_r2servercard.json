@@ -1,0 +1,105 @@
+{
+  "package": "CRD",
+  "scenarios": [
+    {
+      "id": "CRD-P-700",
+      "polarity": "positive",
+      "rows": [
+        "CRD-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_client",
+      "case": "CRD-07: leading base-URL templates, whole-host multi-label DNS variables and literal canonical IPv4 remotes resolve cleanly"
+    },
+    {
+      "id": "CRD-N-700",
+      "polarity": "negative",
+      "rows": [
+        "CRD-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_client",
+      "case": "CRD-07: leading base-URL templates refuse non-HTTPS origins, unsafe base URLs, non-delimiter suffixes and multi-label values in partial host labels"
+    },
+    {
+      "id": "CRD-P-701",
+      "polarity": "positive",
+      "rows": [
+        "CRD-08"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_client",
+      "case": "CRD-08: extensionsInfo is trusted when a leading base-URL or whole-host default expands to the card's own HTTPS origin"
+    },
+    {
+      "id": "CRD-N-701",
+      "polarity": "negative",
+      "rows": [
+        "CRD-08"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_client",
+      "case": "CRD-08: extensionsInfo is never trusted when a leading base-URL or whole-host default or choice expands to another origin or invalid URL"
+    },
+    {
+      "id": "CRD-N-702",
+      "polarity": "negative",
+      "rows": [
+        "CRD-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_client",
+      "case": "CRD-07: host variables, literal non-canonical IPv4 hosts, trailing DNS dots and discoverDomain refuse numeric and inet_aton host literals"
+    },
+    {
+      "id": "CRD-P-703",
+      "polarity": "positive",
+      "rows": [
+        "CRD-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_client",
+      "case": "CRD-07: valid literal percent-encoding in path and query templates is preserved alongside encoded variables"
+    },
+    {
+      "id": "CRD-N-703",
+      "polarity": "negative",
+      "rows": [
+        "CRD-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_client",
+      "case": "CRD-07: path and query template expansion refuses percent-encoded dot segments, malformed or spliced percent escapes, literal encoded slashes and empty path segments"
+    },
+    {
+      "id": "CRD-P-704",
+      "polarity": "positive",
+      "rows": [
+        "CRD-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_client",
+      "case": "CRD-07: cache freshness deducts Age and request-to-response delay on 200 and 304 responses per RFC 9111"
+    },
+    {
+      "id": "CRD-N-704",
+      "polarity": "negative",
+      "rows": [
+        "CRD-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_client",
+      "case": "CRD-07: a 304 with a mismatched ETag never rewrites the stored validator and triggers an unconditional refetch"
+    },
+    {
+      "id": "CRD-N-705",
+      "polarity": "negative",
+      "rows": [
+        "CRD-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_server_card_client",
+      "case": "CRD-07: an in-flight 304 revalidation never resurrects a concurrently no-store-evicted card or overwrites a newer 200 entry"
+    }
+  ]
+}

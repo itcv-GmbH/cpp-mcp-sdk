@@ -1,0 +1,114 @@
+{
+  "package": "OCC",
+  "scenarios": [
+    {
+      "id": "OCC-P-800",
+      "polarity": "positive",
+      "rows": [
+        "OCC-01",
+        "OCC-02"
+      ],
+      "lane": "L3",
+      "test": "mcp_sdk_integration_reference_v2_ext_auth_cpp_client_credentials"
+    },
+    {
+      "id": "OCC-P-801",
+      "polarity": "positive",
+      "rows": [
+        "OCC-01"
+      ],
+      "lane": "L3",
+      "test": "mcp_sdk_integration_reference_v2_ext_auth_cpp_client_credentials"
+    },
+    {
+      "id": "OCC-N-800",
+      "polarity": "negative",
+      "rows": [
+        "OCC-01"
+      ],
+      "lane": "L3",
+      "test": "mcp_sdk_integration_reference_v2_ext_auth_cpp_client_credentials"
+    },
+    {
+      "id": "OCC-P-802",
+      "polarity": "positive",
+      "rows": [
+        "OCC-03"
+      ],
+      "lane": "L3",
+      "test": "mcp_sdk_integration_reference_v2_ext_auth_cpp_client_credentials"
+    },
+    {
+      "id": "OCC-P-803",
+      "polarity": "positive",
+      "rows": [
+        "OCC-03"
+      ],
+      "lane": "L3",
+      "test": "mcp_sdk_integration_reference_v2_ext_auth_python_client_credentials_basic"
+    },
+    {
+      "id": "OCC-P-804",
+      "polarity": "positive",
+      "rows": [
+        "OCC-04"
+      ],
+      "lane": "L3",
+      "test": "mcp_sdk_integration_reference_v2_ext_auth_python_client_credentials_basic"
+    },
+    {
+      "id": "OCC-P-805",
+      "polarity": "positive",
+      "rows": [
+        "OCC-04"
+      ],
+      "lane": "L3",
+      "test": "mcp_sdk_integration_reference_v2_ext_auth_python_private_key_jwt"
+    },
+    {
+      "id": "OCC-N-801",
+      "polarity": "negative",
+      "rows": [
+        "OCC-04"
+      ],
+      "lane": "L3",
+      "test": "mcp_sdk_integration_reference_v2_ext_auth_cpp_resource_server_negatives"
+    },
+    {
+      "id": "OCC-N-802",
+      "polarity": "negative",
+      "rows": [
+        "OCC-04"
+      ],
+      "lane": "L3",
+      "test": "mcp_sdk_integration_reference_v2_ext_auth_cpp_resource_server_negatives"
+    },
+    {
+      "id": "OCC-P-806",
+      "polarity": "positive",
+      "rows": [
+        "OCC-02"
+      ],
+      "lane": "L3",
+      "test": "mcp_sdk_integration_reference_v2_ext_auth_cpp_client_expired_token"
+    },
+    {
+      "id": "OCC-N-803",
+      "polarity": "negative",
+      "rows": [
+        "OCC-02"
+      ],
+      "lane": "L3",
+      "test": "mcp_sdk_integration_reference_v2_ext_auth_cpp_client_insufficient_scope"
+    },
+    {
+      "id": "OCC-N-804",
+      "polarity": "negative",
+      "rows": [
+        "OCC-02"
+      ],
+      "lane": "L3",
+      "test": "mcp_sdk_integration_reference_v2_ext_auth_cpp_client_auth_failure_reporting"
+    }
+  ]
+}

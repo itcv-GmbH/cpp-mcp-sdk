@@ -1,0 +1,130 @@
+{
+  "package": "JWV",
+  "scenarios": [
+    {
+      "id": "JWV-P-800",
+      "polarity": "positive",
+      "rows": [
+        "JWV-01",
+        "JWV-04",
+        "JWV-09"
+      ],
+      "lane": "L3",
+      "test": "mcp_sdk_integration_reference_v2_ext_auth_python_client_credentials_basic"
+    },
+    {
+      "id": "JWV-P-801",
+      "polarity": "positive",
+      "rows": [
+        "JWV-04",
+        "JWV-06"
+      ],
+      "lane": "L3",
+      "test": "mcp_sdk_integration_reference_v2_ext_auth_cpp_resource_server_jwks_rotation"
+    },
+    {
+      "id": "JWV-P-802",
+      "polarity": "positive",
+      "rows": [
+        "JWV-07"
+      ],
+      "lane": "L3",
+      "test": "mcp_sdk_integration_reference_v2_ext_auth_cpp_resource_server_negatives"
+    },
+    {
+      "id": "JWV-N-800",
+      "polarity": "negative",
+      "rows": [
+        "JWV-05",
+        "JWV-08"
+      ],
+      "lane": "L3",
+      "test": "mcp_sdk_integration_reference_v2_ext_auth_cpp_resource_server_negatives"
+    },
+    {
+      "id": "JWV-N-801",
+      "polarity": "negative",
+      "rows": [
+        "JWV-05",
+        "JWV-08"
+      ],
+      "lane": "L3",
+      "test": "mcp_sdk_integration_reference_v2_ext_auth_cpp_resource_server_negatives"
+    },
+    {
+      "id": "JWV-N-802",
+      "polarity": "negative",
+      "rows": [
+        "JWV-05",
+        "JWV-08"
+      ],
+      "lane": "L3",
+      "test": "mcp_sdk_integration_reference_v2_ext_auth_cpp_resource_server_negatives"
+    },
+    {
+      "id": "JWV-N-803",
+      "polarity": "negative",
+      "rows": [
+        "JWV-06",
+        "JWV-08"
+      ],
+      "lane": "L3",
+      "test": "mcp_sdk_integration_reference_v2_ext_auth_cpp_resource_server_negatives"
+    },
+    {
+      "id": "JWV-N-804",
+      "polarity": "negative",
+      "rows": [
+        "JWV-07"
+      ],
+      "lane": "L3",
+      "test": "mcp_sdk_integration_reference_v2_ext_auth_cpp_resource_server_negatives"
+    },
+    {
+      "id": "JWV-N-805",
+      "polarity": "negative",
+      "rows": [
+        "JWV-05",
+        "JWV-06"
+      ],
+      "lane": "L3",
+      "test": "mcp_sdk_integration_reference_v2_ext_auth_python_identity_assertion"
+    },
+    {
+      "id": "JWV-P-803",
+      "polarity": "positive",
+      "rows": [
+        "JWV-09"
+      ],
+      "lane": "L3",
+      "test": "mcp_sdk_integration_reference_v2_ext_auth_cpp_resource_server_jwks_rotation"
+    },
+    {
+      "id": "JWV-N-806",
+      "polarity": "negative",
+      "rows": [
+        "JWV-09"
+      ],
+      "lane": "L3",
+      "test": "mcp_sdk_integration_reference_v2_ext_auth_cpp_resource_server_jwks_rotation"
+    },
+    {
+      "id": "JWV-P-804",
+      "polarity": "positive",
+      "rows": [
+        "JWV-09"
+      ],
+      "lane": "L3",
+      "test": "mcp_sdk_integration_reference_v2_ext_auth_cpp_resource_server_jwks_rotation"
+    },
+    {
+      "id": "JWV-N-807",
+      "polarity": "negative",
+      "rows": [
+        "JWV-09"
+      ],
+      "lane": "L3",
+      "test": "mcp_sdk_integration_reference_v2_ext_auth_cpp_resource_server_jwks_rotation"
+    }
+  ]
+}

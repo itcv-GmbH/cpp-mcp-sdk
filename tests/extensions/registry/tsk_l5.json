@@ -1,0 +1,126 @@
+{
+  "package": "TSK",
+  "scenarios": [
+    {
+      "id": "TSK-P-900",
+      "polarity": "positive",
+      "rows": [
+        "TSK-06",
+        "TSK-08",
+        "TSK-09",
+        "TSK-11",
+        "TSK-16"
+      ],
+      "lane": "L5",
+      "test": "mcp_sdk_conformance_official_server_tasks-lifecycle"
+    },
+    {
+      "id": "TSK-P-901",
+      "polarity": "positive",
+      "rows": [
+        "TSK-01",
+        "TSK-02"
+      ],
+      "lane": "L5",
+      "test": "mcp_sdk_conformance_official_server_tasks-capability-negotiation"
+    },
+    {
+      "id": "TSK-N-902",
+      "polarity": "negative",
+      "rows": [
+        "TSK-03"
+      ],
+      "lane": "L5",
+      "test": "mcp_sdk_conformance_official_server_tasks-capability-negotiation"
+    },
+    {
+      "id": "TSK-P-903",
+      "polarity": "positive",
+      "rows": [
+        "TSK-07",
+        "TSK-10"
+      ],
+      "lane": "L5",
+      "test": "mcp_sdk_conformance_official_server_tasks-wire-fields"
+    },
+    {
+      "id": "TSK-N-904",
+      "polarity": "negative",
+      "rows": [
+        "TSK-08",
+        "TSK-09"
+      ],
+      "lane": "L5",
+      "test": "mcp_sdk_conformance_official_server_tasks-request-state-removal"
+    },
+    {
+      "id": "TSK-P-905",
+      "polarity": "positive",
+      "rows": [
+        "TSK-09",
+        "TSK-12",
+        "TSK-15",
+        "TSK-26"
+      ],
+      "lane": "L5",
+      "test": "mcp_sdk_conformance_official_server_tasks-mrtr-input"
+    },
+    {
+      "id": "TSK-P-906",
+      "polarity": "positive",
+      "rows": [
+        "TSK-21"
+      ],
+      "lane": "L5",
+      "test": "mcp_sdk_conformance_official_server_tasks-request-headers"
+    },
+    {
+      "id": "TSK-N-907",
+      "polarity": "negative",
+      "rows": [
+        "TSK-21"
+      ],
+      "lane": "L5",
+      "test": "mcp_sdk_conformance_official_server_tasks-request-headers"
+    },
+    {
+      "id": "TSK-P-908",
+      "polarity": "positive",
+      "rows": [
+        "TSK-06",
+        "TSK-08",
+        "TSK-15"
+      ],
+      "lane": "L5",
+      "test": "mcp_sdk_conformance_official_server_tasks-dispatch-and-envelope"
+    },
+    {
+      "id": "TSK-N-909",
+      "polarity": "negative",
+      "rows": [
+        "TSK-10",
+        "TSK-22"
+      ],
+      "lane": "L5",
+      "test": "mcp_sdk_conformance_official_server_tasks-dispatch-and-envelope"
+    },
+    {
+      "id": "TSK-N-910",
+      "polarity": "negative",
+      "rows": [
+        "TSK-04"
+      ],
+      "lane": "L5",
+      "test": "mcp_sdk_conformance_official_server_tasks-required-task-error"
+    },
+    {
+      "id": "TSK-P-911",
+      "polarity": "positive",
+      "rows": [
+        "TSK-25"
+      ],
+      "lane": "L5",
+      "test": "mcp_sdk_conformance_official_server_tasks-mrtr-composition"
+    }
+  ]
+}

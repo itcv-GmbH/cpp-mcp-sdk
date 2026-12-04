@@ -1,5 +1,6 @@
 #include <mcp/auth/all.hpp>
 #include <mcp/client/all.hpp>
+#include <mcp/ext/all.hpp>
 #include <mcp/http/all.hpp>
 #include <mcp/jsonrpc/all.hpp>
 #include <mcp/lifecycle/all.hpp>

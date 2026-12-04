@@ -62,12 +62,18 @@
 #include <mcp/auth/protected_resource_metadata_data.hpp>
 
 // OAuth client types
+#include <mcp/auth/access_token_provider.hpp>
+#include <mcp/auth/access_token_rejection.hpp>
+#include <mcp/auth/caching_access_token_provider.hpp>
+#include <mcp/auth/caching_access_token_provider_options.hpp>
 #include <mcp/auth/in_memory_oauth_token_storage.hpp>
 #include <mcp/auth/oauth_access_token.hpp>
 #include <mcp/auth/oauth_authorization_url_request.hpp>
 #include <mcp/auth/oauth_client.hpp>
+#include <mcp/auth/oauth_client_authentication.hpp>
 #include <mcp/auth/oauth_client_error.hpp>
 #include <mcp/auth/oauth_client_error_code.hpp>
+#include <mcp/auth/oauth_clock.hpp>
 #include <mcp/auth/oauth_http_header.hpp>
 #include <mcp/auth/oauth_http_request_executor.hpp>
 #include <mcp/auth/oauth_http_response.hpp>
@@ -78,8 +84,28 @@
 #include <mcp/auth/oauth_step_up_authorization_request.hpp>
 #include <mcp/auth/oauth_step_up_authorizer.hpp>
 #include <mcp/auth/oauth_step_up_execution_request.hpp>
+#include <mcp/auth/oauth_token_endpoint.hpp>
+#include <mcp/auth/oauth_token_endpoint_error.hpp>
+#include <mcp/auth/oauth_token_error_response.hpp>
 #include <mcp/auth/oauth_token_exchange_request.hpp>
 #include <mcp/auth/oauth_token_http_request.hpp>
+#include <mcp/auth/oauth_token_request.hpp>
 #include <mcp/auth/oauth_token_request_execution_request.hpp>
+#include <mcp/auth/oauth_token_result.hpp>
 #include <mcp/auth/oauth_token_storage.hpp>
+#include <mcp/auth/oauth_token_success.hpp>
 #include <mcp/auth/pkce_code_pair.hpp>
+
+// Non-interactive token providers: OAuth client credentials (OCC) and enterprise-managed
+// authorization (EMA) extensions
+#include <mcp/auth/authorization_extensions.hpp>
+#include <mcp/auth/enterprise_authorization_error.hpp>
+#include <mcp/auth/enterprise_identity_assertion.hpp>
+#include <mcp/auth/enterprise_managed_authorization_options.hpp>
+#include <mcp/auth/enterprise_managed_authorization_provider.hpp>
+#include <mcp/auth/enterprise_subject_token_type.hpp>
+#include <mcp/auth/oauth_client_credentials_provider.hpp>
+#include <mcp/auth/oauth_resource_authorization_options.hpp>
+
+// JOSE (JWS signing and verification)
+#include <mcp/auth/jose/all.hpp>

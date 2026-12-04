@@ -1,6 +1,7 @@
 #pragma once
 
 #include <optional>
+#include <string>
 #include <string_view>
 
 #include <jsoncons/json.hpp>
@@ -43,6 +44,18 @@ public:
 
   auto hasCapability(std::string_view capability) const -> bool;
   auto hasExtension(std::string_view identifier) const -> bool;
+
+  /**
+   * @brief Advertises extension @p identifier with @p settings, replacing
+   * any previous settings (F1-02: no need to rebuild the whole object).
+   * @throws std::invalid_argument when @p identifier is not a valid
+   * extension identifier or @p settings is not an object.
+   */
+  auto setExtension(std::string identifier, jsoncons::json settings = jsoncons::json::object()) -> void;
+  /// Stops advertising @p identifier; false when it was not advertised.
+  auto removeExtension(std::string_view identifier) -> bool;
+  /// Advertised settings for @p identifier, if any.
+  auto extensionSettings(std::string_view identifier) const -> std::optional<jsoncons::json>;
 
 private:
   std::optional<LoggingCapability> logging_;

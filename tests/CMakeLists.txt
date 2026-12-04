@@ -27,6 +27,13 @@ add_custom_command(
 
 add_custom_target(generate_test_certs ALL DEPENDS ${TEST_CERTS_GENERATED})
 
+set(_mcp_catch2_junit_dir "")
+if(MCP_SDK_CATCH2_JUNIT_DIR)
+    file(TO_CMAKE_PATH "${MCP_SDK_CATCH2_JUNIT_DIR}" _mcp_catch2_junit_dir_raw)
+    get_filename_component(_mcp_catch2_junit_dir "${_mcp_catch2_junit_dir_raw}" ABSOLUTE BASE_DIR "${CMAKE_BINARY_DIR}")
+    file(MAKE_DIRECTORY "${_mcp_catch2_junit_dir}")
+endif()
+
 # Helper function to define a test executable
 function(mcp_add_test TEST_NAME SOURCE_FILE)
     add_executable(${TEST_NAME} ${SOURCE_FILE})
@@ -54,6 +61,12 @@ function(mcp_add_test TEST_NAME SOURCE_FILE)
     # genuinely pin behavior to one era override LABELS afterwards, e.g.:
     #   set_tests_properties(<name> PROPERTIES LABELS "<tags>;mode_legacy")
     set_tests_properties(${TEST_NAME} PROPERTIES LABELS "mode_legacy;mode_stateless")
+    if(_mcp_catch2_junit_dir)
+        set_property(TEST ${TEST_NAME} APPEND PROPERTY ENVIRONMENT
+            "BAZEL_TEST=1"
+            "XML_OUTPUT_FILE=${_mcp_catch2_junit_dir}/${TEST_NAME}.xml"
+        )
+    endif()
 endfunction()
 
 # Helper function for tests without Catch2 (e.g., smoke tests)
@@ -187,7 +200,53 @@ mcp_add_test(mcp_sdk_test_runtime_limits runtime_limits_test.cpp)
 mcp_add_test(mcp_sdk_test_auth_protected_resource_metadata auth_protected_resource_metadata_test.cpp)
 mcp_add_test(mcp_sdk_test_auth_client_registration auth_client_registration_test.cpp)
 mcp_add_test(mcp_sdk_test_auth_oauth_client auth_oauth_client_test.cpp)
+# AU0 OAuth foundation (JOSE, token endpoint client, AS metadata, token provider).
+# Built only with MCP_SDK_ENABLE_AUTH, and named under mcp_sdk_test_auth_oauth_client so the
+# auth-off CI job's exclusion pattern also covers them.
+if(MCP_SDK_ENABLE_AUTH)
+    mcp_add_test(mcp_sdk_test_auth_oauth_client_jose auth_oauth_client_jose_test.cpp)
+    mcp_add_test(mcp_sdk_test_auth_oauth_client_token_endpoint auth_oauth_client_token_endpoint_test.cpp)
+    mcp_add_test(mcp_sdk_test_auth_oauth_client_metadata auth_oauth_client_metadata_test.cpp)
+    mcp_add_test(mcp_sdk_test_auth_oauth_client_token_provider auth_oauth_client_token_provider_test.cpp)
+    set_tests_properties(
+        mcp_sdk_test_auth_oauth_client_jose
+        mcp_sdk_test_auth_oauth_client_token_endpoint
+        mcp_sdk_test_auth_oauth_client_metadata
+        mcp_sdk_test_auth_oauth_client_token_provider
+        PROPERTIES LABELS "auth;ext;ext_au0;mode_legacy;mode_stateless"
+    )
+    # OCC client credentials and EMA enterprise-managed authorization (plan sections 6.6, 6.7).
+    mcp_add_test(mcp_sdk_test_auth_oauth_client_credentials auth_oauth_client_credentials_test.cpp)
+    mcp_add_test(mcp_sdk_test_auth_oauth_client_enterprise auth_oauth_client_enterprise_test.cpp)
+    set_tests_properties(mcp_sdk_test_auth_oauth_client_credentials PROPERTIES LABELS "auth;ext;ext_occ;mode_legacy;mode_stateless" TIMEOUT 120)
+    set_tests_properties(mcp_sdk_test_auth_oauth_client_enterprise PROPERTIES LABELS "auth;ext;ext_ema;mode_legacy;mode_stateless" TIMEOUT 120)
+    # JWV built-in JWT access-token verifier (plan section 6.8). Vectors live in tests/data/jwt.
+    mcp_add_test(mcp_sdk_test_auth_oauth_client_jwt_structure auth_oauth_client_jwt_structure_test.cpp)
+    mcp_add_test(mcp_sdk_test_auth_oauth_client_jwt_signature auth_oauth_client_jwt_signature_test.cpp)
+    mcp_add_test(mcp_sdk_test_auth_oauth_client_jwt_claims auth_oauth_client_jwt_claims_test.cpp)
+    mcp_add_test(mcp_sdk_test_auth_oauth_client_jwt_jwks auth_oauth_client_jwt_jwks_test.cpp)
+    mcp_add_test(mcp_sdk_test_auth_oauth_client_jwt_server auth_oauth_client_jwt_server_test.cpp)
+    mcp_add_test(mcp_sdk_test_auth_oauth_client_jwt_ported_pyjwt auth_oauth_client_jwt_ported_pyjwt_test.cpp)
+    mcp_add_test(mcp_sdk_test_auth_oauth_client_jwt_ported_jose auth_oauth_client_jwt_ported_jose_test.cpp)
+    mcp_add_test(mcp_sdk_test_auth_oauth_client_jwt_ported_jwtcpp auth_oauth_client_jwt_ported_jwtcpp_test.cpp)
+    set(MCP_SDK_JWV_TESTS
+        mcp_sdk_test_auth_oauth_client_jwt_structure
+        mcp_sdk_test_auth_oauth_client_jwt_signature
+        mcp_sdk_test_auth_oauth_client_jwt_claims
+        mcp_sdk_test_auth_oauth_client_jwt_jwks
+        mcp_sdk_test_auth_oauth_client_jwt_server
+        mcp_sdk_test_auth_oauth_client_jwt_ported_pyjwt
+        mcp_sdk_test_auth_oauth_client_jwt_ported_jose
+        mcp_sdk_test_auth_oauth_client_jwt_ported_jwtcpp
+    )
+    foreach(jwv_test IN LISTS MCP_SDK_JWV_TESTS)
+        target_compile_definitions(${jwv_test} PRIVATE MCP_TEST_JWT_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data/jwt")
+        set_tests_properties(${jwv_test} PROPERTIES LABELS "auth;ext;ext_jwv;mode_legacy;mode_stateless" TIMEOUT 120)
+    endforeach()
+    target_compile_definitions(mcp_sdk_test_auth_oauth_client_jwt_jwks PRIVATE MCP_TEST_TLS_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
+endif()
 mcp_add_test(mcp_sdk_test_transport_stdio transport_stdio_test.cpp)
+mcp_add_test(mcp_sdk_test_transport_http_live_stream transport_http_live_stream_test.cpp)
 
 mcp_add_test_no_catch2(mcp_sdk_test_stdio_subprocess_server transport_stdio_subprocess_server.cpp)
 
@@ -207,6 +266,7 @@ mcp_add_test(mcp_sdk_test_transport_http_common transport_http_common_test.cpp)
 mcp_add_test(mcp_sdk_test_transport_http_common_integration transport_http_common_integration_test.cpp)
 mcp_add_test(mcp_sdk_test_transport_http_server transport_http_server_test.cpp)
 mcp_add_test(mcp_sdk_test_transport_http_client transport_http_client_test.cpp)
+mcp_add_test(mcp_sdk_test_transport_http_sse transport_http_sse_test.cpp)
 mcp_add_test(mcp_sdk_test_transport_http_headers transport_http_headers_test.cpp)
 set_tests_properties(mcp_sdk_test_transport_http_headers
     PROPERTIES LABELS "transport;mode_stateless"
@@ -269,6 +329,76 @@ target_compile_definitions(mcp_sdk_test_coverage_transport
 mcp_add_test(mcp_sdk_test_coverage_server coverage_server_test.cpp)
 mcp_add_test(mcp_sdk_test_coverage_server_infra coverage_server_infra_test.cpp)
 mcp_add_test(mcp_sdk_test_coverage_client coverage_client_test.cpp)
+
+# Extension tests. Every test case carries a scenario-id tag recorded in
+# tests/extensions/registry/<package>.json. Test names are written out
+# literally: tools/checks/check_extension_scenarios.py looks them up here.
+function(mcp_add_ext_test TEST_NAME TEST_SOURCE EXT_LABEL)
+    mcp_add_test(${TEST_NAME} ${TEST_SOURCE})
+    set_tests_properties(${TEST_NAME}
+        PROPERTIES
+            LABELS "ext;${EXT_LABEL};mode_legacy;mode_stateless"
+            TIMEOUT 120
+    )
+endfunction()
+
+# F1 extension framework (plan section 6.2).
+mcp_add_ext_test(mcp_sdk_test_ext_framework_defects ext_framework_defects_test.cpp ext_framework)
+target_compile_definitions(mcp_sdk_test_ext_framework_defects
+    PRIVATE
+        MCP_TEST_MATRIX_STDIO_SERVER_PATH="$<TARGET_FILE:mcp_sdk_test_matrix_stdio_server>"
+)
+mcp_add_ext_test(mcp_sdk_test_ext_framework_server ext_framework_server_test.cpp ext_framework)
+mcp_add_ext_test(mcp_sdk_test_ext_framework_client ext_framework_client_test.cpp ext_framework)
+mcp_add_ext_test(mcp_sdk_test_ext_framework_http ext_framework_http_test.cpp ext_framework)
+
+# APP MCP Apps (plan section 6.4). The server suite validates emitted
+# `_meta.ui` against the vendored ext-apps stable schema.
+mcp_add_ext_test(mcp_sdk_test_ext_apps_server ext_apps_server_test.cpp ext_apps)
+mcp_add_ext_test(mcp_sdk_test_ext_apps_client ext_apps_client_test.cpp ext_apps)
+set(MCP_TEST_EXT_APPS_SCHEMA "${PROJECT_SOURCE_DIR}/.docs/requirements/ext-specs/ext-apps/stable-298e884e/src/generated/schema.json")
+target_compile_definitions(mcp_sdk_test_ext_apps_server PRIVATE MCP_TEST_EXT_APPS_SCHEMA_PATH="${MCP_TEST_EXT_APPS_SCHEMA}")
+target_compile_definitions(mcp_sdk_test_ext_apps_client PRIVATE MCP_TEST_EXT_APPS_SCHEMA_PATH="${MCP_TEST_EXT_APPS_SCHEMA}")
+
+# CRD Server Cards (plan section 6.10). The model and client suites read the
+# upstream ext-server-card fixtures from the vendored spec directory.
+mcp_add_ext_test(mcp_sdk_test_ext_server_card_model ext_server_card_model_test.cpp ext_server_card)
+mcp_add_ext_test(mcp_sdk_test_ext_server_card_server ext_server_card_server_test.cpp ext_server_card)
+mcp_add_ext_test(mcp_sdk_test_ext_server_card_client ext_server_card_client_test.cpp ext_server_card)
+foreach(_crd_suite IN ITEMS mcp_sdk_test_ext_server_card_model mcp_sdk_test_ext_server_card_client)
+    target_compile_definitions(${_crd_suite}
+        PRIVATE
+            MCP_TEST_SERVER_CARD_FIXTURE_DIR="${PROJECT_SOURCE_DIR}/.docs/requirements/ext-specs/ext-server-card/examples/ServerCard"
+    )
+endforeach()
+# Private/local address classification shared by the discovery fetchers.
+mcp_add_test(mcp_sdk_test_detail_blocked_address detail_blocked_address_test.cpp)
+
+# SKL Skills extension (plan section 6.9). Built only with MCP_SDK_ENABLE_SKILLS;
+# 2026-07-28 results are validated against the vendored ext-skills schema.
+if(MCP_SDK_ENABLE_SKILLS)
+    mcp_add_ext_test(mcp_sdk_test_ext_skills_frontmatter ext_skills_frontmatter_test.cpp ext_skills)
+    mcp_add_ext_test(mcp_sdk_test_ext_skills_server ext_skills_server_test.cpp ext_skills)
+    mcp_add_ext_test(mcp_sdk_test_ext_skills_client ext_skills_client_test.cpp ext_skills)
+    foreach(_skills_suite IN ITEMS frontmatter server client)
+        target_compile_definitions(mcp_sdk_test_ext_skills_${_skills_suite}
+            PRIVATE
+                MCP_TEST_SKILLS_SCHEMA_PATH="${PROJECT_SOURCE_DIR}/.docs/requirements/ext-specs/ext-skills/schema/beta/schema.json"
+        )
+    endforeach()
+endif()
+
+# TSK tasks extension (plan section 6.3).
+mcp_add_ext_test(mcp_sdk_test_ext_tasks_wire ext_tasks_wire_test.cpp ext_tasks)
+mcp_add_ext_test(mcp_sdk_test_ext_tasks_server ext_tasks_server_test.cpp ext_tasks)
+mcp_add_ext_test(mcp_sdk_test_ext_tasks_client ext_tasks_client_test.cpp ext_tasks)
+
 if(MCP_SDK_INTEGRATION_TESTS)
     add_subdirectory(integration)
+endif()
+if(MCP_SDK_CONFORMANCE_TESTS)
+    add_subdirectory(conformance_official)
+endif()
+if(MCP_SDK_TS_INTEROP_TESTS)
+    add_subdirectory(interop_ts)
 endif()

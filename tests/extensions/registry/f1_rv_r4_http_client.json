@@ -1,0 +1,65 @@
+{
+  "package": "F1",
+  "scenarios": [
+    {
+      "id": "F1-P-960",
+      "polarity": "positive",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_sse",
+      "case": "Bounded EventStreamParser accepts events at limit - 1 and limit for single-line and multi-line data across LF, CRLF, and every chunk split"
+    },
+    {
+      "id": "F1-N-961",
+      "polarity": "negative",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_sse",
+      "case": "Bounded EventStreamParser rejects events at limit + 1 and endless lines across single-line, multi-line, LF, CRLF, and every chunk split"
+    },
+    {
+      "id": "F1-P-962",
+      "polarity": "positive",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_client",
+      "case": "Live and whole-body SSE accept events at limit - 1 and limit for single-line and multi-line data across LF, CRLF, and every chunk split"
+    },
+    {
+      "id": "F1-N-963",
+      "polarity": "negative",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_client",
+      "case": "Live and whole-body SSE reject events at limit + 1 and endless lines identically across single-line, multi-line, LF, CRLF, and every chunk split"
+    },
+    {
+      "id": "F1-P-964",
+      "polarity": "positive",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_client",
+      "case": "Pre-dispatch send failure does not record request id as recently completed so a pre-registration cancel aborts the retry"
+    },
+    {
+      "id": "F1-N-965",
+      "polarity": "negative",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_client",
+      "case": "Late closeRequestStream after clean live SSE stream end does not cancel a subsequent request reusing the id"
+    }
+  ]
+}

@@ -1,0 +1,13 @@
+{
+  "package": "EMA",
+  "scenarios": [
+    {
+      "id": "EMA-N-310",
+      "polarity": "negative",
+      "rows": ["EMA-01"],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_enterprise",
+      "case": "EMA-01: cross-origin 307 redirect on IdP token exchange never leaks subject_token even when requireSameOriginRedirects is false"
+    }
+  ]
+}

@@ -56,8 +56,18 @@ This manifest lists the files mirrored into `.docs/requirements/mcp-spec-2026-07
 
 ## Schemas
 
-- `schema/schema.ts` <- https://raw.githubusercontent.com/modelcontextprotocol/specification/main/schema/2026-07-28/schema.ts
-- `schema/schema.json` <- https://raw.githubusercontent.com/modelcontextprotocol/specification/main/schema/2026-07-28/schema.json
+Refreshed on 2026-12-02 from `modelcontextprotocol/modelcontextprotocol` (formerly `modelcontextprotocol/specification`)
+at `main` = `d1671b88867e0a533e684deadcda3d3db8a41bfa`. The last commit touching `schema/2026-07-28/` at that point is
+`2bbace557bbf2cb5d03d6f9b48905415cd7607b0` (#3586); the refresh therefore contains #3185, #3516, #3556 and #3586.
+PR #3469 changed only `schema/draft/` and is not part of the 2026-07-28 schema. Against the previous copy (fetched
+2026-08-15, after `271ecc9a`), `schema.json` differs only in three `description` strings (`InvalidParamsError`,
+`PrimitiveSchemaDefinition`, `Tool.inputSchema`); no validation keyword changed. `schema.ts` differs only in doc comments
+and `@example` references.
+
+- `schema/schema.ts` <- https://raw.githubusercontent.com/modelcontextprotocol/modelcontextprotocol/d1671b88867e0a533e684deadcda3d3db8a41bfa/schema/2026-07-28/schema.ts (sha256 `862681b71ee6323250ee47741796e6c7503c1649bfdaa303748fb39323028464`)
+- `schema/schema.json` <- https://raw.githubusercontent.com/modelcontextprotocol/modelcontextprotocol/d1671b88867e0a533e684deadcda3d3db8a41bfa/schema/2026-07-28/schema.json (sha256 `2e3a8972df2154523045cd33e388f8856b3505cbcd7d38d048f3cd3cf6c5d937`)
+
+The spec pages above were not refreshed with the schema; they are the earlier website mirror.
 
 ## Index
 

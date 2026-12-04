@@ -4,8 +4,11 @@
 #include <cstddef>
 #include <mutex>
 #include <optional>
+#include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/thread_pool.hpp>
@@ -141,6 +144,35 @@ public:
   auto sendNotification(const RequestContext &context, Notification notification) const -> void;
   auto dispatchResponse(const RequestContext &context, const Response &response) -> bool;
 
+  /// Aborts all currently in-flight outbound requests with an internal error
+  /// carrying @p reason and rejects subsequent outbound requests with the same
+  /// error. Safe to call during owner shutdown before joining worker threads.
+  auto stopOutboundRequests(std::string_view reason = "Router stopped before response was received.") -> void;
+
+  /// Aborts one in-flight outbound request immediately, cancelling its timeout
+  /// timer and completing its future with an internal error response.
+  auto abortInFlightRequest(const RequestId &requestId, std::string_view reason) -> bool;
+
+  /// Aborts every currently in-flight outbound request immediately, cancelling
+  /// all timeout timers and completing their futures with an internal error.
+  auto abortAllInFlightRequests(std::string_view reason) -> std::size_t;
+
+  /// Stops this Router's dedicated outbound request-timeout worker pool and
+  /// joins it unless called from that worker thread itself (or when the pool
+  /// is externally shared via RouterOptions::timeoutPool / applySharedPools).
+  /// After this call returns on any non-timeout thread, no timeout handler from
+  /// the stopped worker will run; a later sendRequest() with a timeout creates
+  /// a fresh dedicated timeout worker on demand (and a shared timeoutPool is
+  /// never marked stopped).
+  auto stopTimeoutWorker() noexcept -> void;
+
+  /// True when called on this Router's outbound request-timeout timer thread.
+  /// Lock-free (reads thread-local state), safe from custom deleters.
+  [[nodiscard]] auto isCurrentThreadTimeoutWorker() const noexcept -> bool;
+
+  /// True when called on any Router's outbound request-timeout timer thread.
+  /// Lock-free (reads thread-local state).
+  [[nodiscard]] static auto isCurrentThreadAnyTimeoutWorker() noexcept -> bool;
   auto emitProgress(
     const RequestContext &context, const Request &request, double progress, std::optional<double> total = std::nullopt, std::optional<std::string> message = std::nullopt) -> bool;
 
@@ -218,10 +250,12 @@ private:
   auto dispatchOutboundMessage(const RequestContext &context, Message message) const -> std::optional<std::string>;
 
   /// Lazily create a dedicated timeout pool when none was provided/shared.
-  auto ensureTimeoutPool() -> void;
+  /// Caller must hold mutex_.
+  auto ensureTimeoutPoolLocked() -> void;
   /// Lazily create a dedicated completion pool when none was provided/shared.
   auto ensureCompletionPool() -> void;
 
+  mutable std::mutex timeoutStopMutex_;
   mutable std::mutex mutex_;
   std::unordered_map<std::string, RequestHandler> requestHandlers_;
   std::unordered_map<std::string, NotificationHandler> notificationHandlers_;
@@ -233,11 +267,20 @@ private:
   RequestIdSet ignoredResponseIds_;
   PendingTaskCancellationMap pendingTaskCancellationByRequestId_;
   RequestIdByProgressTokenMap requestIdsByProgressToken_;
+  bool outboundStopped_ = false;
+  std::string outboundStopReason_;
   std::shared_ptr<InboundState> inboundState_;
 
   RouterOptions options_;
 
   std::shared_ptr<boost::asio::thread_pool> timeoutPool_;
+  std::vector<std::shared_ptr<boost::asio::thread_pool>> retiredTimeoutPools_;
+
+  /// Counts the timeout handlers that are running. The destructor closes it and
+  /// waits for them: a shared timeout pool is not joined, so its handlers could
+  /// otherwise still be using the router.
+  struct TimeoutHandlerGate;
+  std::shared_ptr<TimeoutHandlerGate> timeoutHandlerGate_;
 };
 
 }  // namespace mcp::jsonrpc

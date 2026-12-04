@@ -284,3 +284,94 @@ TEST_CASE("SimpleServer build produces independent servers and seals further reg
   REQUIRE(firstToolsList.result["tools"].size() == 1);
   REQUIRE(secondToolsList.result["tools"].size() == 1);
 }
+
+TEST_CASE("SimpleServer advertises capabilities for tools, resources, templates and prompts registered in configure", "[server][simple]")
+{
+  auto simpleServer = mcp::server::SimpleServer::create("configure-capabilities-server", "1.0.0");
+  simpleServer.configure(
+    [](mcp::server::Server &server) -> void
+    {
+      mcp::server::ToolDefinition tool;
+      tool.name = "configured_tool";
+      tool.description = "Registered inside configure";
+      tool.inputSchema = mcp::schema::object().build();
+      server.registerTool(std::move(tool), [](const mcp::server::ToolCallContext &) -> mcp::server::CallToolResult { return mcp::server::CallToolResult::text("configured"); });
+
+      mcp::server::ResourceDefinition resource;
+      resource.uri = "resource://configured";
+      resource.name = "configured";
+      resource.mimeType = "text/plain";
+      server.registerResource(std::move(resource),
+                              [](const mcp::server::ResourceReadContext &context) -> std::vector<mcp::server::ResourceContent>
+                              { return {mcp::server::ResourceContent::text(context.uri, "configured-body", std::string("text/plain"))}; });
+
+      mcp::server::PromptDefinition prompt;
+      prompt.name = "configured_prompt";
+      prompt.description = "Prompt registered inside configure";
+      server.registerPrompt(std::move(prompt),
+                            [](const mcp::server::PromptGetContext &) -> mcp::server::PromptGetResult
+                            {
+                              mcp::server::PromptGetResult result;
+                              result.messages.push_back(mcp::server::PromptMessage::userText("prompt-body"));
+                              return result;
+                            });
+    });
+
+  const std::shared_ptr<mcp::server::Server> configuredServer = simpleServer.build();
+  const mcp::jsonrpc::Response initializeRpcResponse = dispatchRequest(*configuredServer, makeInitializeRequest());
+  const mcp::jsonrpc::SuccessResponse &initializeResponse = requireSuccessResponse(initializeRpcResponse);
+  const mcp::jsonrpc::JsonValue &capabilities = initializeResponse.result["capabilities"];
+  REQUIRE(capabilities.contains("tools"));
+  REQUIRE(capabilities.contains("resources"));
+  REQUIRE(capabilities.contains("prompts"));
+
+  mcp::jsonrpc::Notification initializedNotification;
+  initializedNotification.method = "notifications/initialized";
+  configuredServer->handleNotification(mcp::jsonrpc::RequestContext {}, initializedNotification);
+
+  mcp::jsonrpc::Request toolsListRequest;
+  toolsListRequest.id = kToolsListRequestId;
+  toolsListRequest.method = "tools/list";
+  toolsListRequest.params = mcp::jsonrpc::JsonValue::object();
+  const mcp::jsonrpc::Response toolsListRpcResponse = dispatchRequest(*configuredServer, toolsListRequest);
+  const mcp::jsonrpc::SuccessResponse &toolsList = requireSuccessResponse(toolsListRpcResponse);
+  REQUIRE(toolsList.result["tools"].size() == 1);
+
+  mcp::jsonrpc::Request resourceReadRequest;
+  resourceReadRequest.id = kResourceReadRequestId;
+  resourceReadRequest.method = "resources/read";
+  resourceReadRequest.params = mcp::jsonrpc::JsonValue::object();
+  (*resourceReadRequest.params)["uri"] = "resource://configured";
+  const mcp::jsonrpc::Response resourceReadRpcResponse = dispatchRequest(*configuredServer, resourceReadRequest);
+  const mcp::jsonrpc::SuccessResponse &resourceRead = requireSuccessResponse(resourceReadRpcResponse);
+  REQUIRE(resourceRead.result["contents"].size() == 1);
+  REQUIRE(resourceRead.result["contents"][0]["text"].as<std::string>() == "configured-body");
+
+  mcp::jsonrpc::Request promptGetRequest;
+  promptGetRequest.id = kPromptGetRequestId;
+  promptGetRequest.method = "prompts/get";
+  promptGetRequest.params = mcp::jsonrpc::JsonValue::object();
+  (*promptGetRequest.params)["name"] = "configured_prompt";
+  const mcp::jsonrpc::Response promptGetRpcResponse = dispatchRequest(*configuredServer, promptGetRequest);
+  const mcp::jsonrpc::SuccessResponse &promptGet = requireSuccessResponse(promptGetRpcResponse);
+  REQUIRE(promptGet.result["messages"].size() == 1);
+
+  // A resource template alone registered in configure() also advertises resources.
+  auto templateOnlyServer = mcp::server::SimpleServer::create("configure-template-server", "1.0.0");
+  templateOnlyServer.configure(
+    [](mcp::server::Server &server) -> void
+    {
+      mcp::server::ResourceTemplateDefinition tmpl;
+      tmpl.uriTemplate = "resource://items/{id}";
+      tmpl.name = "items";
+      server.registerResourceTemplate(std::move(tmpl),
+                                      [](const mcp::server::ResourceReadContext &context) -> std::vector<mcp::server::ResourceContent>
+                                      { return {mcp::server::ResourceContent::text(context.uri, "item-body", std::string("text/plain"))}; });
+    });
+  const std::shared_ptr<mcp::server::Server> builtTemplateServer = templateOnlyServer.build();
+  const mcp::jsonrpc::Response templateInitRpc = dispatchRequest(*builtTemplateServer, makeInitializeRequest());
+  const mcp::jsonrpc::SuccessResponse &templateInit = requireSuccessResponse(templateInitRpc);
+  REQUIRE(templateInit.result["capabilities"].contains("resources"));
+  REQUIRE_FALSE(templateInit.result["capabilities"].contains("tools"));
+  REQUIRE_FALSE(templateInit.result["capabilities"].contains("prompts"));
+}

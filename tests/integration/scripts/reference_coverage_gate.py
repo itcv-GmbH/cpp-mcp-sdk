@@ -4,13 +4,22 @@ Coverage gate for MCP protocol surface items, per protocol mode.
 
 This script parses COVERAGE.md and verifies that every protocol surface item
 in a mode's gated tables (Requests / Notifications / Headers / Errors / Meta /
-Caching / Tasks, including rows listed under "### Pending Surface") is mapped
-to at least one test in that mode's Test Mapping section.
+Caching / Tasks, the extension tables Framework / Apps / Auth / JWT Verifier /
+Known Gaps, including rows listed under "### Pending Surface") is mapped to at
+least one test in that mode's Test Mapping section.
 
 The 100%-mapped-surface semantics are unchanged from the original single-mode
 gate; this extension scopes the check per mode so the legacy (initialize/
-session) surface and the stateless (2026-07-28) surface are each verified
-independently. This gate is distinct from numeric line coverage.
+session) surface, the stateless (2026-07-28) surface and the extensions
+surface are each verified independently. This gate is distinct from numeric
+line coverage.
+
+Known gaps: a "### Known Gaps" table lists items whose test runs under a
+non-gating label because one side is known to be broken. Each row must name
+the side at fault and a reference (upstream issue or SDK location) in its
+second and third columns. A test mapped to a known-gap item counts as a gap
+test, and an item of any other gated table must be mapped to at least one test
+that is not a gap test, so a known failure never counts as coverage.
 
 Supported formats:
 - New: one "## <mode>" section per mode, each with its own gated tables and
@@ -22,13 +31,31 @@ import argparse
 import re
 import sys
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 #: Headings whose item tables are gated (first column = protocol item).
 #: Pending Surface rows are gated too: a listed surface item must always be
 #: mapped to a test, regardless of its status column ("Pending" marks the
 #: product/test status, never an escape hatch from the mapping duty).
-GATED_HEADINGS = frozenset({"requests", "notifications", "headers", "errors", "meta", "caching", "tasks"})
+GATED_HEADINGS = frozenset(
+    {
+        "requests",
+        "notifications",
+        "headers",
+        "errors",
+        "meta",
+        "caching",
+        "tasks",
+        "framework",
+        "apps",
+        "auth",
+        "jwt verifier",
+        "known gaps",
+    }
+)
+
+#: Heading of the table whose rows are known gaps (see the module docstring).
+KNOWN_GAPS_HEADING = "known gaps"
 
 #: First-column cells that are table chrome, not protocol items.
 TABLE_CHROME_CELLS = frozenset({"protocol item", "test coverage", "coverage", "status"})
@@ -46,9 +73,13 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def parse_item_table(lines: List[str]) -> List[str]:
-    """Parse a markdown table's first column into protocol item names."""
-    items: List[str] = []
+Table = Tuple[str, List[List[str]]]
+"""A gated table: (heading, rows); each row is its cells, the protocol item first."""
+
+
+def parse_table_rows(lines: List[str]) -> List[List[str]]:
+    """Parse a markdown table into rows of cells, skipping header and separator rows."""
+    rows: List[List[str]] = []
     for line in lines:
         match = re.match(r"^\|\s*`?([^`|\n]+)`?\s*\|", line)
         if not match:
@@ -58,16 +89,17 @@ def parse_item_table(lines: List[str]) -> List[str]:
             continue  # separator row
         if item.lower() in TABLE_CHROME_CELLS:
             continue  # header row
-        items.append(item)
-    return items
+        rest = line.strip().strip("|").split("|")[1:]
+        rows.append([item] + [cell.strip() for cell in rest])
+    return rows
 
 
-def parse_mode_section(section: str) -> Tuple[str, List[Tuple[str, List[str]]], Dict[str, List[str]]]:
+def parse_mode_section(section: str) -> Tuple[str, List[Table], Dict[str, List[str]]]:
     """Parse one mode section into (name, gated tables, test mapping)."""
     lines = section.splitlines()
     name = lines[0].lstrip("#").strip() if lines else "legacy"
 
-    gated_tables: List[Tuple[str, List[str]]] = []
+    gated_tables: List[Table] = []
     mapping: Dict[str, List[str]] = {}
 
     current_heading: Optional[str] = None
@@ -76,9 +108,9 @@ def parse_mode_section(section: str) -> Tuple[str, List[Tuple[str, List[str]]], 
     def flush_table() -> None:
         nonlocal current_heading, current_rows
         if current_heading is not None and current_rows:
-            items = parse_item_table(current_rows)
+            rows = parse_table_rows(current_rows)
             if current_heading in GATED_HEADINGS or current_heading.startswith("pending"):
-                gated_tables.append((current_heading, items))
+                gated_tables.append((current_heading, rows))
         current_heading = None
         current_rows = []
 
@@ -116,9 +148,9 @@ def parse_mode_section(section: str) -> Tuple[str, List[Tuple[str, List[str]]], 
     return name, gated_tables, mapping
 
 
-def extract_modes(content: str) -> List[Tuple[str, List[Tuple[str, List[str]]], Dict[str, List[str]]]]:
+def extract_modes(content: str) -> List[Tuple[str, List[Table], Dict[str, List[str]]]]:
     """Split content into per-mode sections. Flat files become one legacy mode."""
-    modes: List[Tuple[str, List[Tuple[str, List[str]]], Dict[str, List[str]]]] = []
+    modes: List[Tuple[str, List[Table], Dict[str, List[str]]]] = []
 
     if "## " not in content:
         name, gated, mapping = parse_mode_section("## legacy\n" + content)
@@ -132,18 +164,32 @@ def extract_modes(content: str) -> List[Tuple[str, List[Tuple[str, List[str]]], 
     return modes
 
 
-def check_mode(name: str, gated_tables: List[Tuple[str, List[str]]], mapping: Dict[str, List[str]]) -> Tuple[bool, List[Tuple[str, str]]]:
-    """Return (all_covered, uncovered_items) where uncovered items are (heading, item)."""
-    covered: set[str] = set()
-    for items in mapping.values():
-        covered.update(items)
+def check_mode(name: str, gated_tables: List[Table], mapping: Dict[str, List[str]]) -> Tuple[bool, List[Tuple[str, str]]]:
+    """Return (all_covered, problems) where problems are (heading, item description)."""
+    gap_items: Set[str] = {row[0] for heading, rows in gated_tables if heading == KNOWN_GAPS_HEADING for row in rows}
+    gap_tests = {test for test, items in mapping.items() if gap_items.intersection(items)}
 
-    uncovered: List[Tuple[str, str]] = []
-    for heading, items in gated_tables:
-        for item in items:
-            if item not in covered:
-                uncovered.append((heading, item))
-    return len(uncovered) == 0, uncovered
+    covered: Set[str] = set()
+    covered_by_gating_test: Set[str] = set()
+    for test, items in mapping.items():
+        covered.update(items)
+        if test not in gap_tests:
+            covered_by_gating_test.update(items)
+
+    problems: List[Tuple[str, str]] = []
+    for heading, rows in gated_tables:
+        for row in rows:
+            item = row[0]
+            if heading == KNOWN_GAPS_HEADING:
+                if len(row) < 3 or not row[1] or not row[2]:
+                    problems.append((heading, f"{item} (needs the side at fault and a reference)"))
+                if item not in covered:
+                    problems.append((heading, item))
+            elif item not in covered:
+                problems.append((heading, item))
+            elif item not in covered_by_gating_test:
+                problems.append((heading, f"{item} (mapped only to known-gap tests)"))
+    return len(problems) == 0, problems
 
 
 def main() -> int:

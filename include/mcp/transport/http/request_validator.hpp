@@ -75,7 +75,20 @@ inline auto validateServerRequest(const HeaderList &headers, RequestValidationOp
     }
   }
 
-  const auto headerProtocolVersion = getHeader(headers, kHeaderMcpProtocolVersion);
+  std::optional<std::string_view> headerProtocolVersion;
+  for (const Header &header : headers)
+  {
+    if (!detail::equalsIgnoreCaseAscii(header.name, kHeaderMcpProtocolVersion))
+    {
+      continue;
+    }
+    if (headerProtocolVersion.has_value())
+    {
+      return rejectRequest(detail::kHttpStatusBadRequest, "Duplicate MCP-Protocol-Version");
+    }
+    headerProtocolVersion = header.value;
+  }
+
   if (headerProtocolVersion.has_value())
   {
     const std::string_view normalizedVersion = detail::trimAsciiWhitespace(*headerProtocolVersion);

@@ -19,6 +19,10 @@ struct ResourceDefinition
   std::optional<std::uint64_t> size;
   std::optional<jsonrpc::JsonValue> annotations;
   std::optional<jsonrpc::JsonValue> metadata;
+  /// False keeps the resource readable but out of `resources/list` and its
+  /// list-changed notification (for example MCP Apps UI resources, which
+  /// hosts discover through tool metadata).
+  bool listed = true;
 };
 
 }  // namespace mcp::server

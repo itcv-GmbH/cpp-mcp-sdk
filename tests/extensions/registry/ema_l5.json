@@ -1,0 +1,31 @@
+{
+  "package": "EMA",
+  "scenarios": [
+    {
+      "id": "EMA-P-900",
+      "polarity": "positive",
+      "rows": [
+        "EMA-01",
+        "EMA-02",
+        "EMA-03",
+        "EMA-04",
+        "EMA-07"
+      ],
+      "lane": "L5",
+      "test": "mcp_sdk_conformance_official_client_auth_enterprise-managed-authorization"
+    },
+    {
+      "id": "EMA-P-901",
+      "polarity": "positive",
+      "rows": [
+        "EMA-01",
+        "EMA-02",
+        "EMA-03",
+        "EMA-04",
+        "EMA-07"
+      ],
+      "lane": "L5",
+      "test": "mcp_sdk_conformance_official_client_auth_enterprise-managed-authorization_2026-07-28"
+    }
+  ]
+}

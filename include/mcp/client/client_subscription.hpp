@@ -3,9 +3,13 @@
 #include <atomic>
 #include <functional>
 #include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
 
 #include <mcp/export.hpp>
 #include <mcp/jsonrpc/types.hpp>
+#include <mcp/server/subscription.hpp>
 
 namespace mcp::client
 {
@@ -37,8 +41,10 @@ public:
    * @brief Cancels the subscription.
    *
    * On stdio this sends `notifications/cancelled` referencing the listen
-   * request id; on HTTP it closes/aborts the listen response stream (the
-   * transport cancel seam). Idempotent: a second call is a no-op.
+   * request id; on Streamable HTTP it closes the listen response stream,
+   * which is the cancellation there (no `notifications/cancelled` is sent).
+   * Idempotent: a second call is a no-op. A stream ended this way leaves
+   * error() empty.
    */
   auto cancel() -> void;
 
@@ -49,6 +55,16 @@ public:
   /// `io.modelcontextprotocol/subscriptionId` on every stream message).
   auto subscriptionId() const noexcept -> const jsonrpc::RequestId &;
 
+  /// The filter the server agreed to honor
+  /// (`notifications/subscriptions/acknowledged`), for example only the
+  /// requested task ids the caller may observe. Set before Client::listen
+  /// returns.
+  [[nodiscard]] auto acknowledgedFilter() const -> std::optional<server::SubscriptionFilter>;
+
+  /// Why the stream ended, when it did not end by cancel() or a graceful
+  /// server close (JSON-RPC error or transport failure).
+  [[nodiscard]] auto error() const -> std::optional<std::string>;
+
 private:
   friend class Client;
 
@@ -56,6 +72,9 @@ private:
   std::function<void()> transportCancelFn_;
   jsonrpc::RequestId id_ = std::int64_t {0};
   std::atomic<bool> closed_ {false};
+  mutable std::mutex stateMutex_;
+  std::optional<server::SubscriptionFilter> acknowledged_;
+  std::optional<std::string> error_;
 };
 
 }  // namespace mcp::client

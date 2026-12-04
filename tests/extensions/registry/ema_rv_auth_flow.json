@@ -1,0 +1,46 @@
+{
+  "package": "EMA",
+  "scenarios": [
+    {
+      "id": "EMA-P-360",
+      "polarity": "positive",
+      "rows": [
+        "EMA-05",
+        "EMA-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_enterprise",
+      "case": "EMA-05/07: identity assertion callback re-entering the provider never deadlocks and concurrent callers coalesce into one exchange"
+    },
+    {
+      "id": "EMA-N-361",
+      "polarity": "negative",
+      "rows": [
+        "EMA-03"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_enterprise",
+      "case": "EMA-03: an invalid or plain-HTTP resource token endpoint is refused before the subject token reaches the IdP"
+    },
+    {
+      "id": "EMA-N-362",
+      "polarity": "negative",
+      "rows": [
+        "EMA-03"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_enterprise",
+      "case": "EMA-03: explicit private_key_jwt with an unadvertised signer algorithm is refused before the subject token reaches the IdP"
+    },
+    {
+      "id": "EMA-P-363",
+      "polarity": "positive",
+      "rows": [
+        "EMA-05"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_auth_oauth_client_enterprise",
+      "case": "EMA-05: huge and negative ID-JAG expires_in values clamp without signed overflow"
+    }
+  ]
+}

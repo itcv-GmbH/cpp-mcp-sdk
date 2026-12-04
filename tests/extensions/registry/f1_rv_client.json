@@ -1,0 +1,115 @@
+{
+  "package": "F1",
+  "scenarios": [
+    {
+      "id": "F1-P-370",
+      "polarity": "positive",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_framework_defects",
+      "case": "Subscriptions: stop() and ~Client() return promptly with an open listen stream on an in-process transport"
+    },
+    {
+      "id": "F1-N-370",
+      "polarity": "negative",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_framework_defects",
+      "case": "Subscriptions: listen() on a stopped in-process client fails at once without sending a listen request"
+    },
+    {
+      "id": "F1-P-371",
+      "polarity": "positive",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_framework_defects",
+      "case": "Subscriptions: stop() and ~Client() return promptly with an open listen stream on subprocess stdio"
+    },
+    {
+      "id": "F1-P-372",
+      "polarity": "positive",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_framework_defects",
+      "case": "Subscriptions: 8 concurrent open Streamable HTTP listen streams do not starve listTools or callTool"
+    },
+    {
+      "id": "F1-P-373",
+      "polarity": "positive",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_framework_defects",
+      "case": "Subscriptions: 8 concurrent open subprocess stdio listen streams do not starve listTools or callTool"
+    },
+    {
+      "id": "F1-P-374",
+      "polarity": "positive",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_client_stateless",
+      "case": "stateless client: 401 token rotation caches private responses under the post-rotation authorization context"
+    },
+    {
+      "id": "F1-N-374",
+      "polarity": "negative",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_client_stateless",
+      "case": "stateless client: a private response obtained after a 401 rotation is never served to the pre-rotation authorization context"
+    },
+    {
+      "id": "F1-P-375",
+      "polarity": "positive",
+      "rows": [
+        "F1-09"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_client_stateless",
+      "case": "stateless client: concurrent first requests coalesce on one server/discover probe and observe its negotiated version"
+    },
+    {
+      "id": "F1-N-375",
+      "polarity": "negative",
+      "rows": [
+        "F1-09"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_client_stateless",
+      "case": "stateless client: concurrent first requests against a legacy peer wait for probe fallback and send no modern requests"
+    },
+    {
+      "id": "F1-P-376",
+      "polarity": "positive",
+      "rows": [
+        "F1-04"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_client_stateless",
+      "case": "stateless client: paginated tools/list preserves x-mcp-header schemas from earlier pages"
+    },
+    {
+      "id": "F1-N-376",
+      "polarity": "negative",
+      "rows": [
+        "F1-04"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_client_stateless",
+      "case": "stateless client: a fresh first-page tools/list drops schemas of tools that disappeared"
+    }
+  ]
+}

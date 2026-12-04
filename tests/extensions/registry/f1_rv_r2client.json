@@ -1,0 +1,155 @@
+{
+  "package": "F1",
+  "scenarios": [
+    {
+      "id": "F1-P-610",
+      "polarity": "positive",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_framework_defects",
+      "case": "Lifecycle: stop() and ~Client() wait for stdio readerLoop_ during unexpected subprocess disconnect"
+    },
+    {
+      "id": "F1-P-611",
+      "polarity": "positive",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_framework_defects",
+      "case": "Lifecycle: dropping last shared_ptr<Client> on any client-owned thread finishes deterministically via waitForDeferredDeletions"
+    },
+    {
+      "id": "F1-P-612",
+      "polarity": "positive",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_framework_defects",
+      "case": "Lifecycle: user callbacks are never destroyed while Client::mutex_ is held"
+    },
+    {
+      "id": "F1-P-613",
+      "polarity": "positive",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_framework_defects",
+      "case": "Subscriptions: racing short listen timeouts with Client::stop() and destruction never touches destroyed asyncWorkPool"
+    },
+    {
+      "id": "F1-N-613",
+      "polarity": "negative",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_framework_defects",
+      "case": "Subscriptions: timed-out listen never leaves an uncancelled stream or touches destroyed asyncWorkPool"
+    },
+    {
+      "id": "F1-N-614",
+      "polarity": "negative",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_framework_defects",
+      "case": "Subscriptions: cancelSubscription does not call closeRequestStream or send cancel for inactive ids"
+    },
+    {
+      "id": "F1-P-615",
+      "polarity": "positive",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_framework_defects",
+      "case": "Subscriptions: cancelSubscription racing SubscriptionWorker send still cancels stream on non-HTTP transport"
+    },
+    {
+      "id": "F1-P-616",
+      "polarity": "positive",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_framework_defects",
+      "case": "Subscriptions: setMaxConcurrentSubscriptions enforces custom cap and releases slots on cancel"
+    },
+    {
+      "id": "F1-N-616",
+      "polarity": "negative",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_framework_defects",
+      "case": "Subscriptions: concurrent listen streams are capped and reject excess without sending"
+    },
+    {
+      "id": "F1-P-617",
+      "polarity": "positive",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_framework_defects",
+      "case": "Lifecycle: Router::abortInFlightRequest and abortAllInFlightRequests resolve pending futures cleanly"
+    },
+    {
+      "id": "F1-N-617",
+      "polarity": "negative",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_framework_defects",
+      "case": "Lifecycle: legacy-mode timeout, early send rejection, and stop() clean up per-request state without leaking or hanging"
+    },
+    {
+      "id": "F1-P-618",
+      "polarity": "positive",
+      "rows": [
+        "F1-09"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_client_stateless",
+      "case": "stateless client: callTool, getPrompt, listTools, readResource, and listen all wait for the single era probe"
+    },
+    {
+      "id": "F1-N-619",
+      "polarity": "negative",
+      "rows": [
+        "F1-09"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_client_stateless",
+      "case": "stateless client: callTool, getPrompt, readResource, and listen send no modern requests when probe falls back to legacy"
+    },
+    {
+      "id": "F1-P-620",
+      "polarity": "positive",
+      "rows": [
+        "F1-09"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_client_stateless",
+      "case": "stateless client: accessTokenWithContext pairs token and context atomically across concurrent 401 rotation"
+    },
+    {
+      "id": "F1-N-621",
+      "polarity": "negative",
+      "rows": [
+        "F1-09"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_client_stateless",
+      "case": "stateless client: concurrent 401 rotation never pairs an old token with the post-rotation context key"
+    }
+  ]
+}

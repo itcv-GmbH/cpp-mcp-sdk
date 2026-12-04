@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -76,6 +77,34 @@ inline auto getHeader(const HeaderList &headers, std::string_view name) -> std::
   }
 
   return std::nullopt;
+}
+
+inline auto getHeaders(const HeaderList &headers, std::string_view name) -> std::vector<std::string_view>
+{
+  std::vector<std::string_view> values;
+  for (const Header &header : headers)
+  {
+    if (detail::equalsIgnoreCaseAscii(header.name, name))
+    {
+      values.push_back(header.value);
+    }
+  }
+
+  return values;
+}
+
+inline auto countHeaders(const HeaderList &headers, std::string_view name) noexcept -> std::size_t
+{
+  std::size_t count = 0U;
+  for (const Header &header : headers)
+  {
+    if (detail::equalsIgnoreCaseAscii(header.name, name))
+    {
+      ++count;
+    }
+  }
+
+  return count;
 }
 
 inline auto isValidSessionId(std::string_view sessionId) noexcept -> bool

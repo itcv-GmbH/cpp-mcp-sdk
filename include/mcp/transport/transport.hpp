@@ -65,6 +65,23 @@ public:
   virtual auto stop() -> void = 0;
   virtual auto isRunning() const noexcept -> bool = 0;
   virtual auto send(jsonrpc::Message message) -> void = 0;
+
+  /// Ends every open long-lived response stream, so blocked send() calls on
+  /// them return; default no-op.
+  virtual auto closeStreams() noexcept -> void {}
+
+  /// Cancels request @p requestId the Streamable HTTP way (2026-07-28
+  /// cancellation.md: "Closing the SSE response stream is the cancellation
+  /// signal"): closes that request's response stream, also one whose response
+  /// has not arrived yet, so a send() reading it returns. Returns true when
+  /// this transport cancels requests that way, whether or not the stream was
+  /// still open; false (the default) when the caller must send
+  /// `notifications/cancelled` instead.
+  virtual auto closeRequestStream(const jsonrpc::RequestId &requestId) noexcept -> bool
+  {
+    static_cast<void>(requestId);
+    return false;
+  }
 };
 
 }  // namespace mcp::transport

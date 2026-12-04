@@ -1,0 +1,115 @@
+{
+  "package": "F1",
+  "scenarios": [
+    {
+      "id": "F1-P-400",
+      "polarity": "positive",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_live_stream",
+      "case": "Live SSE event split inside data across header read and live tail arrives once"
+    },
+    {
+      "id": "F1-P-401",
+      "polarity": "positive",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_live_stream",
+      "case": "Live SSE multi-line data event split between data lines across header read and live tail"
+    },
+    {
+      "id": "F1-P-402",
+      "polarity": "positive",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_live_stream",
+      "case": "Live SSE event split inside a UTF-8 sequence across header read and live tail"
+    },
+    {
+      "id": "F1-P-403",
+      "polarity": "positive",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_live_stream",
+      "case": "Live SSE event split between CR and LF across header read and live tail"
+    },
+    {
+      "id": "F1-P-404",
+      "polarity": "positive",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_live_stream",
+      "case": "Live SSE header read with a complete event plus half of a second delivers both in order"
+    },
+    {
+      "id": "F1-N-405",
+      "polarity": "negative",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_live_stream",
+      "case": "Live SSE stream reaching EOF with an unterminated trailing event discards it"
+    },
+    {
+      "id": "F1-N-406",
+      "polarity": "negative",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_live_stream",
+      "case": "closeRequestStream before send registers remembers the id and opens no stream"
+    },
+    {
+      "id": "F1-P-407",
+      "polarity": "positive",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_live_stream",
+      "case": "closeRequestStream before live stream attaches closes the server stream and leaves no live entry"
+    },
+    {
+      "id": "F1-N-408",
+      "polarity": "negative",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_live_stream",
+      "case": "closeRequestStream on legacy protocol returns false and remembers nothing"
+    },
+    {
+      "id": "F1-P-409",
+      "polarity": "positive",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_client",
+      "case": "Non-live complete SSE response still flushes a final unterminated event"
+    },
+    {
+      "id": "F1-P-410",
+      "polarity": "positive",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_live_stream",
+      "case": "closeRequestStream pending id set is bounded and evicts the oldest unused ids"
+    }
+  ]
+}

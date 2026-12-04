@@ -41,19 +41,39 @@ const auto tools = client->listTools();
 client->stop();
 ```
 
-Lifecycle ordering reminder for request-based APIs:
+Shutdown rules for `Client::stop()` and deferred destruction:
 
-1. `initialize`
-2. `notifications/initialized`
-3. normal requests (for example `tools/list`)
+- Calling `Client::stop()` from an application thread stops the transport, router timeout worker, subscription workers, internal pools, and session before returning.
+- Calling `Client::stop()` from a `sendRequestAsync` response callback returns immediately if another `stop()` is already in progress, or otherwise completes shutdown and defers only the callback-pool join to the next external `stop()` or `~Client()`.
+- Calling `Client::stop()` from any other client- or router-owned thread (inbound request/notification handlers, `listen()` handlers, task-augmented async workers, or router timeout callbacks) throws `std::logic_error` without modifying client or transport state.
+- Dropping the last `std::shared_ptr<Client>` on a client- or router-owned thread defers destruction to a reaper thread; call `mcp::Client::waitForDeferredDeletions()` from an external thread to join deferred destructions deterministically (`waitForDeferredDeletions()` throws `std::logic_error` if called from any client- or router-owned thread).
 
-If you bypass `Client::initialize()` and send lifecycle messages manually, use:
+Protocol modes and lifecycle ordering:
+
+- **Legacy mode (`mcp::client::ClientProtocolMode::kLegacy`, default)** uses the `initialize` handshake (protocol revisions `2025-11-25` and earlier):
+  1. `initialize`
+  2. `notifications/initialized`
+  3. normal requests (for example `tools/list`)
+
+  If you bypass `Client::initialize()` and send lifecycle messages manually, use:
+
+  ```cpp
+  client->sendNotification("notifications/initialized");
+  ```
+
+  before calling request methods such as `listTools()`.
+- **Stateless mode (`mcp::client::ClientProtocolMode::kStateless`, `2026-07-28`)** skips `initialize` and sends protocol, capability, and identity metadata on each request. Enable it before `start()` with `client->setProtocolMode(mcp::client::ClientProtocolMode::kStateless)` (or by setting `ClientInitializeConfiguration::protocolVersion` to `"2026-07-28"`). `Client::start()` probes the peer with `server/discover` automatically (you can also call `client->discover()` explicitly); `activeProtocolMode()` and `selectedProtocolVersion()` report the resolved mode and version. If a running peer answers as legacy, the client falls back to `kLegacy` (where the `initialize` handshake applies). Authorization failures (`401`/`403` thrown as `mcp::transport::http::HttpStatusError`, or exceptions from an `AccessTokenProvider`) propagate from `start()`, `discover()`, and requests without falling back to `kLegacy`, leaving the mode unresolved for the next probe. See [Version Policy](version_policy.md) for details.
 
 ```cpp
-client->sendNotification("notifications/initialized");
+client->setProtocolMode(mcp::client::ClientProtocolMode::kStateless);
+client->connectStdio(stdioOptions);
+client->start();  // Probes server/discover; falls back to kLegacy on legacy peers.
+if (client->activeProtocolMode() == mcp::client::ClientProtocolMode::kLegacy)
+{
+  static_cast<void>(client->initialize().get());
+}
+const auto tools = client->listTools();
 ```
-
-before calling request methods such as `listTools()`.
 
 ## HTTP auth + loopback receiver example
 
@@ -79,7 +99,7 @@ Expected terminal output includes lines like:
 - `authorization code received: ...`
 - `token response status: 200`
 
-Important: this example is local-only and relaxes discovery policy checks:
+Important: this example is local-only and relaxes discovery and token-request policy checks:
 
 - `requireHttps = false`
 - `allowPrivateAndLocalAddresses = true`
@@ -91,21 +111,21 @@ Do not use those relaxed settings in production.
 The HTTP client can fall back to the deprecated two-endpoint transport when a server does not support modern Streamable HTTP.
 
 - Build default: `MCP_SDK_ENABLE_LEGACY_HTTP_SSE_FALLBACK=OFF`
-- Runtime default: `HttpClientOptions.enableLegacyHttpSseFallback = std::nullopt` (inherits build default)
+- Runtime default: `mcp::transport::http::HttpClientOptions::enableLegacyHttpSseFallback = std::nullopt` (inherits build default)
 - Fallback trigger: initialize `POST` returns HTTP `400`, `404`, or `405`
 - No fallback trigger: auth and server errors (for example `401`, `403`, `5xx`)
 
 Opt in per client:
 
 ```cpp
-mcp::transport::HttpClientOptions options;
+mcp::transport::http::HttpClientOptions options;
 options.endpointUrl = "http://127.0.0.1:8000/mcp";
 options.enableLegacyHttpSseFallback = true;
 options.legacyFallbackSsePath = "/events";
 options.legacyFallbackPostPath = "/rpc";
 ```
 
-When fallback activates, the client opens the SSE endpoint and expects an initial `endpoint` event. If present, that event can override the default POST path (`/rpc`).
+When fallback activates, the client opens the SSE endpoint and requires an initial `endpoint` event whose URI overrides the default POST path (`/rpc`).
 
 ## Host responsibility in OAuth login
 
@@ -119,10 +139,10 @@ Run:
 ./build/ci/examples/bidirectional_sampling_elicitation/mcp_sdk_example_bidirectional_sampling_elicitation
 ```
 
-This demonstrates server-initiated requests and task-augmented flow:
+This standalone example drives an `mcp::server::Server` with an `OutboundMessageSender` acting as a simulated host to demonstrate server-initiated requests and task-augmented flow:
 
-- `sampling/createMessage`
+- `sampling/createMessage` (task-augmented)
 - `tasks/result`
-- `elicitation/create`
+- `elicitation/create` (form mode)
 
-Use this as the reference for wiring `setSamplingCreateMessageHandler`, `setFormElicitationHandler`, `setUrlElicitationHandler`, and task-capable request handling in client code.
+In real `mcp::Client` code, register handlers with `setSamplingCreateMessageHandler`, `setFormElicitationHandler`, `setUrlElicitationHandler`, and `setRootsProvider` (for `2026-07-28` multi-round-trip and task `inputRequests`, the default MRTR fetcher dispatches to those same registered handlers, or you can override it with `setMrtrInputFetcher`). See [`examples/http_listen_example/`](../examples/http_listen_example/) for a `Client` wiring `setRootsProvider` over Streamable HTTP and [`examples/tasks_extension/`](../examples/tasks_extension/) for a `Client` wiring `setFormElicitationHandler` for `2026-07-28` in-task input.

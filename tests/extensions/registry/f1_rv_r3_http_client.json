@@ -1,0 +1,85 @@
+{
+  "package": "F1",
+  "scenarios": [
+    {
+      "id": "F1-P-870",
+      "polarity": "positive",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_runtime",
+      "case": "HttpClientRuntime completes non-streaming and non-SSE exchanges safely under concurrent cancellation"
+    },
+    {
+      "id": "F1-P-871",
+      "polarity": "positive",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_runtime",
+      "case": "RequestCancellation handles reentrant clearHook, destroys hook before releasing clearHook, and runs hook once"
+    },
+    {
+      "id": "F1-P-872",
+      "polarity": "positive",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_client",
+      "case": "StreamableHttpClient::closeRequestStream cancels a reused request id blocked before executor dispatch"
+    },
+    {
+      "id": "F1-N-873",
+      "polarity": "negative",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_sse",
+      "case": "WHATWG SSE parser dispatches no event for data-less event blocks and clears stale event type"
+    },
+    {
+      "id": "F1-N-874",
+      "polarity": "negative",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_client",
+      "case": "Empty SSE id resets Last-Event-ID so client never emits empty Last-Event-ID header and ignores data-less endpoint block"
+    },
+    {
+      "id": "F1-P-875",
+      "polarity": "positive",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_client",
+      "case": "closeLiveStreams and transport stop interrupt pollListenStream and SSE resume reconnect backoff immediately"
+    },
+    {
+      "id": "F1-N-876",
+      "polarity": "negative",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_client",
+      "case": "Live and whole-body SSE reject oversized id, event, combined fields, and oversized lines against maxMessageSizeBytes"
+    },
+    {
+      "id": "F1-N-877",
+      "polarity": "negative",
+      "rows": [
+        "F1-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_sse",
+      "case": "Bounded EventStreamParser rejects oversized single lines and oversized combined id, event, and data"
+    }
+  ]
+}

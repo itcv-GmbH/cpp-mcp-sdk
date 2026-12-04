@@ -10,6 +10,12 @@ on:
 permissions:
   contents: read
 
+# Compile jobs are bounded by memory, not cores: one source,
+# src/transport/http/runtime.cpp, needs 2 to 3 GB with GCC and 1.6 GB with
+# AppleClang, every other source about 1 GB. A bare `--parallel` runs an
+# unbounded `make -j` under the Makefile generator and takes the runner down.
+# The Linux and Windows runners have 4 cores and 16 GB, the macOS arm64 runner
+# 3 cores and 7 GB.
 jobs:
   build-and-test:
     name: ${{ matrix.target }} / ${{ matrix.build_type }}
@@ -24,7 +30,7 @@ jobs:
           - target: linux-x86_64
             os: ubuntu-24.04
           - target: macos-arm64
-            os: macos-14
+            os: macos-15
           - target: windows-x86_64
             os: windows-2022
 
@@ -63,9 +69,14 @@ jobs:
       - name: Detect Conan profile
         run: conan profile detect --force
 
+      # compiler.cppstd=17 on Windows only, as in .gitlab-ci.yml: MSVC's
+      # implicit default is C++14, and a Catch2 built that way lacks the
+      # StringMaker<std::string_view> specialization the test suites link
+      # against (LNK2019). Elsewhere the setting would fork package ids.
       - name: Install dependencies (developer graph)
         run: >-
           conan install . --output-folder=build/dev -o "&:with_tests=True"
+          ${{ runner.os == 'Windows' && '-s compiler.cppstd=17' || '' }}
           -s build_type=${{ matrix.build_type }} --build=missing
 
       # Windows uses the default Visual Studio multi-config generator (found
@@ -77,9 +88,10 @@ jobs:
           cmake -S . -B "${{ env.BUILD_DIR }}"
           "-DCMAKE_TOOLCHAIN_FILE=build/dev/conan_generators/conan_toolchain.cmake"
           -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+          -DMCP_SDK_BUILD_EXAMPLES=${{ matrix.build_type == 'Release' && 'ON' || 'OFF' }}
 
       - name: Build
-        run: cmake --build "${{ env.BUILD_DIR }}" --config "${{ matrix.build_type }}" --parallel
+        run: cmake --build "${{ env.BUILD_DIR }}" --config "${{ matrix.build_type }}" --parallel ${{ runner.os == 'macOS' && 3 || 4 }}
 
       - name: Test (ctest)
         run: ctest --test-dir "${{ env.BUILD_DIR }}" -C "${{ matrix.build_type }}" --output-on-failure --no-tests=error --parallel 2
@@ -130,10 +142,11 @@ jobs:
       # Auth-off is a Conan option, not a -D define: the recipe's toolchain
       # propagates with_auth=False to MCP_SDK_ENABLE_AUTH. The OAuth client
       # degrades to its disabled implementation; authorization suites are
-      # excluded.
+      # excluded. Skills needs auth, so it is switched off with it (leaving
+      # it on is a configure-time error).
       - name: Install dependencies (auth disabled)
         run: >-
-          conan install . --output-folder=build/dev -o "&:with_tests=True" -o "&:with_auth=False"
+          conan install . --output-folder=build/dev -o "&:with_tests=True" -o "&:with_auth=False" -o "&:with_skills=False"
           -s build_type=Release --build=missing
 
       - name: Configure
@@ -143,7 +156,7 @@ jobs:
           -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
 
       - name: Build
-        run: cmake --build "$BUILD_DIR" --parallel
+        run: cmake --build "$BUILD_DIR" --parallel 4
 
       - name: Test - Auth Disabled Specific
         run: ctest --test-dir "$BUILD_DIR" -C Release -R mcp_sdk_test_auth_oauth_client_disabled --output-on-failure --no-tests=error
@@ -160,7 +173,7 @@ jobs:
       matrix:
         include:
           - os: ubuntu-24.04
-          - os: macos-14
+          - os: macos-15
 
     env:
       CONAN_HOME: ${{ github.workspace }}/.conan
@@ -213,10 +226,17 @@ jobs:
           -DMCP_SDK_INTEGRATION_TESTS=ON
 
       - name: Build
-        run: cmake --build "$BUILD_DIR" --parallel 4
+        run: cmake --build "$BUILD_DIR" --parallel ${{ runner.os == 'macOS' && 3 || 4 }}
 
+      # By label, as on GitLab: the reference SDK's own known defects run
+      # under the non-gating label reference_gap and share the name prefix.
       - name: Run Integration Tests
-        run: ctest --test-dir "$BUILD_DIR" -C Release -R integration_reference --output-on-failure --no-tests=error
+        run: ctest --test-dir "$BUILD_DIR" -C Release -L integration --output-on-failure --no-tests=error
+
+      - name: Run Known Reference SDK Gaps (non-gating)
+        run: >-
+          ctest --test-dir "$BUILD_DIR" -C Release -L reference_gap --output-on-failure --no-tests=error
+          || echo "Known reference SDK gaps still fail (non-gating): tests/integration/COVERAGE.md"
 
   # Per-mode (legacy + stateless) library line-coverage gate: MCP_SDK_COVERAGE
   # instrumentation (llvm-cov on macOS/AppleClang, lcov/gcov on Linux/GCC),
@@ -234,7 +254,7 @@ jobs:
           - target: linux-x86_64
             os: ubuntu-24.04
           - target: macos-arm64
-            os: macos-14
+            os: macos-15
 
     env:
       CONAN_HOME: ${{ github.workspace }}/.conan
@@ -286,7 +306,7 @@ jobs:
           -DCMAKE_BUILD_TYPE=Debug -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
 
       - name: Build
-        run: cmake --build "$BUILD_DIR" --parallel
+        run: cmake --build "$BUILD_DIR" --parallel ${{ runner.os == 'macOS' && 3 || 4 }}
 
       - name: Enforce per-mode coverage gate
         run: cmake --build "$BUILD_DIR" --target mcp-sdk-coverage-gate
@@ -316,7 +336,7 @@ jobs:
           - target: linux-x86_64
             os: ubuntu-24.04
           - target: macos-arm64
-            os: macos-14
+            os: macos-15
 
     env:
       CONAN_HOME: ${{ github.workspace }}/.conan
@@ -366,7 +386,7 @@ jobs:
           -DCMAKE_BUILD_TYPE=Debug -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
 
       - name: Build
-        run: cmake --build "$BUILD_DIR" --parallel
+        run: cmake --build "$BUILD_DIR" --parallel ${{ runner.os == 'macOS' && 3 || 4 }}
 
       - name: Record per-mode baselines
         run: |
@@ -381,3 +401,233 @@ jobs:
           path: |
             tools/coverage/baseline/**
           if-no-files-found: error
+
+  # L4 advisory mirror of GitLab interop:linux:typescript (plan section 7).
+  interop-typescript:
+    name: TypeScript Interop (L4) / Linux Release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CONAN_HOME: ${{ github.workspace }}/.conan
+      BUILD_DIR: build/ci-interop-ts
+      NODE_VERSION: "24.23.0"
+      NODE_DIST_SHA256: "87245483164e626bcc267117435d5642609c53df37a26cc51d9545cc9956b49a"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install pinned Node.js 24 LTS
+        run: |
+          curl -fsSL --retry 3 -o /tmp/node.tar.gz "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.gz"
+          echo "${NODE_DIST_SHA256}  /tmp/node.tar.gz" | sha256sum -c -
+          sudo mkdir -p /opt/node && sudo tar -xzf /tmp/node.tar.gz -C /opt/node --strip-components=1
+          echo "/opt/node/bin" >> "$GITHUB_PATH"
+          /opt/node/bin/node --version && /opt/node/bin/npm --version
+
+      - name: Install Conan
+        run: python3 -m pip install conan==2.31.2
+
+      - name: Restore Conan cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.CONAN_HOME }}
+          key: conan-Linux-interop-ts-${{ hashFiles('conanfile.py') }}
+          restore-keys: |
+            conan-Linux-interop-ts-
+            conan-Linux-
+
+      - name: Detect Conan profile
+        run: conan profile detect --force
+
+      - name: Install dependencies (developer graph)
+        run: >-
+          conan install . --output-folder=build/dev -o "&:with_tests=True"
+          -s build_type=Release --build=missing
+
+      - name: Configure
+        run: >-
+          cmake -S . -B "$BUILD_DIR"
+          "-DCMAKE_TOOLCHAIN_FILE=build/dev/conan_generators/conan_toolchain.cmake"
+          -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+          -DMCP_SDK_TS_INTEROP_TESTS=ON
+
+      - name: Build
+        run: cmake --build "$BUILD_DIR" --parallel 4
+
+      - name: Run TypeScript Interop Tests
+        run: >-
+          ctest --test-dir "$BUILD_DIR" -C Release -L interop_ts --output-on-failure --no-tests=error
+          --output-junit "$GITHUB_WORKSPACE/$BUILD_DIR/junit-interop-ts.xml"
+
+      - name: Publish TypeScript interop results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: interop-ts-results
+          path: |
+            ${{ env.BUILD_DIR }}/junit-interop-ts.xml
+            ${{ env.BUILD_DIR }}/tests/interop_ts/results/**
+          if-no-files-found: warn
+
+  # L5 advisory mirror of GitLab conformance:linux:official (plan section 7).
+  conformance-official:
+    name: Official Conformance (L5) / Linux Release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CONAN_HOME: ${{ github.workspace }}/.conan
+      BUILD_DIR: build/ci-conformance-official
+      NODE_VERSION: "24.23.0"
+      NODE_DIST_SHA256: "87245483164e626bcc267117435d5642609c53df37a26cc51d9545cc9956b49a"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install pinned Node.js 24 LTS
+        run: |
+          curl -fsSL --retry 3 -o /tmp/node.tar.gz "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.gz"
+          echo "${NODE_DIST_SHA256}  /tmp/node.tar.gz" | sha256sum -c -
+          sudo mkdir -p /opt/node && sudo tar -xzf /tmp/node.tar.gz -C /opt/node --strip-components=1
+          echo "/opt/node/bin" >> "$GITHUB_PATH"
+          /opt/node/bin/node --version && /opt/node/bin/npm --version
+
+      - name: Install Conan
+        run: python3 -m pip install conan==2.31.2
+
+      - name: Restore Conan cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.CONAN_HOME }}
+          key: conan-Linux-conformance-${{ hashFiles('conanfile.py') }}
+          restore-keys: |
+            conan-Linux-conformance-
+            conan-Linux-
+
+      - name: Detect Conan profile
+        run: conan profile detect --force
+
+      - name: Install dependencies (developer graph)
+        run: >-
+          conan install . --output-folder=build/dev -o "&:with_tests=True"
+          -s build_type=Release --build=missing
+
+      - name: Configure
+        run: >-
+          cmake -S . -B "$BUILD_DIR"
+          "-DCMAKE_TOOLCHAIN_FILE=build/dev/conan_generators/conan_toolchain.cmake"
+          -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+          -DMCP_SDK_CONFORMANCE_TESTS=ON
+
+      - name: Build
+        run: cmake --build "$BUILD_DIR" --parallel 4
+
+      - name: Run Known Conformance Gaps (non-gating)
+        run: >-
+          ctest --test-dir "$BUILD_DIR" -C Release -L conformance_gap --output-on-failure --no-tests=error
+          --output-junit "$GITHUB_WORKSPACE/$BUILD_DIR/junit-conformance-gap.xml"
+          || echo "Known conformance gaps still fail (non-gating): tests/conformance_official/KNOWN_GAPS.md"
+
+      - name: Run Official Conformance Suite
+        run: >-
+          ctest --test-dir "$BUILD_DIR" -C Release -L conformance_official --output-on-failure --no-tests=error --parallel 2
+          --output-junit "$GITHUB_WORKSPACE/$BUILD_DIR/junit-conformance-official.xml"
+
+      - name: Publish conformance results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: conformance-official-results
+          path: |
+            ${{ env.BUILD_DIR }}/junit-conformance-official.xml
+            ${{ env.BUILD_DIR }}/junit-conformance-gap.xml
+            ${{ env.BUILD_DIR }}/tests/conformance_official/results/**
+          if-no-files-found: warn
+
+  # L6 advisory mirror of GitLab sanitize:linux:address and sanitize:linux:thread (plan section 7).
+  sanitize:
+    name: Sanitizer (L6) / ${{ matrix.sanitizer }} / Linux Release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - sanitizer: address
+            test_wrapper: ""
+          - sanitizer: thread
+            test_wrapper: "setarch x86_64 -R"
+    env:
+      CONAN_HOME: ${{ github.workspace }}/.conan
+      BUILD_DIR: build/ci-sanitize-${{ matrix.sanitizer }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Conan
+        run: python3 -m pip install conan==2.31.2
+
+      - name: Restore Conan cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.CONAN_HOME }}
+          key: conan-Linux-sanitize-${{ matrix.sanitizer }}-${{ hashFiles('conanfile.py') }}
+          restore-keys: |
+            conan-Linux-sanitize-${{ matrix.sanitizer }}-
+            conan-Linux-
+
+      - name: Detect Conan profile
+        run: conan profile detect --force
+
+      - name: Install dependencies (developer graph)
+        run: >-
+          conan install . --output-folder=build/dev -o "&:with_tests=True"
+          -s build_type=Release --build=missing
+
+      - name: Configure
+        run: >-
+          cmake -S . -B "$BUILD_DIR"
+          "-DCMAKE_TOOLCHAIN_FILE=build/dev/conan_generators/conan_toolchain.cmake"
+          -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+          -DMCP_SDK_SANITIZER=${{ matrix.sanitizer }}
+
+      - name: Build
+        run: cmake --build "$BUILD_DIR" --parallel 4
+
+      - name: Run Sanitizer Tests
+        run: >-
+          ${{ matrix.test_wrapper }} ctest --test-dir "$BUILD_DIR" -C Release
+          --output-on-failure --no-tests=error --parallel 2
+          --output-junit "$GITHUB_WORKSPACE/$BUILD_DIR/junit-sanitize-${{ matrix.sanitizer }}.xml"
+
+      - name: Publish sanitizer JUnit results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sanitize-${{ matrix.sanitizer }}-results
+          path: |
+            ${{ env.BUILD_DIR }}/junit-sanitize-${{ matrix.sanitizer }}.xml
+          if-no-files-found: warn

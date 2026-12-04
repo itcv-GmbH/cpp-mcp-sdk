@@ -1,20 +1,26 @@
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 
 #include <mcp/export.hpp>
 #include <mcp/jsonrpc/all.hpp>
+#include <mcp/sdk/error_reporter.hpp>
 #include <mcp/util/create_task_result.hpp>
 #include <mcp/util/in_memory_task_store.hpp>
 #include <mcp/util/task_augmentation_request.hpp>
 #include <mcp/util/task_input_result.hpp>
 #include <mcp/util/task_input_update_result.hpp>
+#include <mcp/util/task_metadata_update.hpp>
 #include <mcp/util/task_record_result.hpp>
 #include <mcp/util/task_status.hpp>
 #include <mcp/util/task_store.hpp>
@@ -53,10 +59,20 @@ public:
                         std::size_t listPageSize = kDefaultTaskListPageSize);
 
   auto setStatusObserver(TaskStatusObserver observer) -> void;
+  auto setErrorReporter(sdk::ErrorReporter reporter) -> void;
 
   auto createTask(const jsonrpc::RequestContext &context,
                   const TaskAugmentationRequest &augmentation,
                   std::optional<std::string> statusMessage = std::string("The operation is now in progress.")) -> CreateTaskResult;
+
+  /// Creates a task with explicit options for the caller of @p context (its
+  /// auth context binds the task). An unset pollInterval takes this
+  /// receiver's default. Throws std::runtime_error when the store refuses.
+  auto createTask(const jsonrpc::RequestContext &context, TaskCreateOptions options) -> CreateTaskResult;
+
+  /// Changes statusMessage, ttl or pollInterval without a status change and
+  /// notifies the status observer.
+  auto updateTaskMetadata(const jsonrpc::RequestContext &context, std::string_view taskId, const TaskMetadataUpdate &update) -> TaskRecordResult;
 
   auto updateTaskStatus(const jsonrpc::RequestContext &context, std::string_view taskId, TaskStatus status, std::optional<std::string> statusMessage = std::nullopt)
     -> TaskRecordResult;
@@ -100,13 +116,45 @@ public:
 
   auto waitForTaskInput(const jsonrpc::RequestContext &context, std::string_view taskId) -> TaskInputResult;
 
+  // Cooperative cancellation signal for in-process task workers. A worker
+  // tracks its task while it runs; a successful cancelTask (and so
+  // tasks/cancel) raises the signal. Untracked tasks have no signal.
+  auto trackCancellation(std::string_view taskId) -> void;
+  auto releaseCancellation(std::string_view taskId) -> void;
+  auto raiseCancellation(std::string_view taskId) -> void;
+  [[nodiscard]] auto isCancellationRequested(std::string_view taskId) const -> bool;
+  /// Blocks up to @p timeout for the signal; returns whether it is raised.
+  auto waitForCancellation(std::string_view taskId, std::chrono::milliseconds timeout) const -> bool;
+  /// Runs @p callback once when the signal is raised (immediately when it
+  /// already is). Returns false when the task is not tracked.
+  auto onCancellation(std::string_view taskId, std::function<void()> callback) -> bool;
+
 private:
+  struct CancellationState;
+  struct NotifiedTaskState
+  {
+    std::uint64_t revision = 0;
+    std::string fingerprint;
+    bool terminal = false;
+  };
+
+  auto rememberNotifiedTaskStateLocked(const std::string &taskId, NotifiedTaskState state) -> void;
   auto notifyStatusObserver(const jsonrpc::RequestContext &context, const TaskRecordResult &result) -> void;
+  [[nodiscard]] auto cancellationState(std::string_view taskId) const -> std::shared_ptr<CancellationState>;
 
   std::shared_ptr<TaskStore> store_;
   std::optional<std::int64_t> defaultPollInterval_;
   std::size_t listPageSize_ = kDefaultTaskListPageSize;
   TaskStatusObserver statusObserver_;
+  // Serializes status notifications and remembers the revision/state last
+  // reported per task, so a subscriber never sees an older state of a task
+  // after a newer one without swallowing sub-second updates.
+  std::recursive_mutex statusNotifyMutex_;
+  std::unordered_map<std::string, NotifiedTaskState> notifiedTaskStates_;
+  std::deque<std::string> notifiedTaskOrder_;
+  mutable std::mutex cancellationMutex_;
+  std::unordered_map<std::string, std::shared_ptr<CancellationState>> cancellations_;
+  sdk::ErrorReporter errorReporter_;
 };
 
 }  // namespace mcp::util

@@ -1,0 +1,65 @@
+{
+  "package": "TSK",
+  "scenarios": [
+    {
+      "id": "TSK-P-461",
+      "polarity": "positive",
+      "rows": [
+        "TSK-16"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_server",
+      "case": "Server::stop cancels and joins blocking modern task workers before returning"
+    },
+    {
+      "id": "TSK-N-461",
+      "polarity": "negative",
+      "rows": [
+        "TSK-16"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_server",
+      "case": "Server::stop guarantees no task worker touches callbacks after stop returns and handles self-stop without deadlock"
+    },
+    {
+      "id": "TSK-P-464",
+      "polarity": "positive",
+      "rows": [
+        "TSK-20"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_server",
+      "case": "TSK-20: sub-second metadata and input updates within the same lastUpdatedAt second are all delivered"
+    },
+    {
+      "id": "TSK-N-464",
+      "polarity": "negative",
+      "rows": [
+        "TSK-20"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_tasks",
+      "case": "TaskReceiver never delivers an older task state after a newer mutation has been notified"
+    },
+    {
+      "id": "TSK-N-465",
+      "polarity": "negative",
+      "rows": [
+        "TSK-23"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_server",
+      "case": "TSK-23: authenticated principals cannot reach anonymous tasks and anonymous callers cannot reach authenticated tasks"
+    },
+    {
+      "id": "TSK-P-465",
+      "polarity": "positive",
+      "rows": [
+        "TSK-23"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_server",
+      "case": "TSK-23: anonymous callers can read, update, subscribe to, and cancel their own anonymous tasks"
+    }
+  ]
+}

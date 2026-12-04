@@ -16,7 +16,7 @@ The `cpp-mcp-sdk` Conan package installs its own CMake configuration files
 consumer's `conan_toolchain.cmake` puts that directory on `CMAKE_PREFIX_PATH`, so
 `find_package(mcp_sdk CONFIG)` resolves the package's own installed config, which
 imports the `mcp::mcp_sdk` target and `find_dependency()`s Boost / jsoncons /
-OpenSSL itself. The `CMakeDeps` generator in the consumer graph provides those
+OpenSSL (and yaml-cpp for a static Skills build) itself. The `CMakeDeps` generator in the consumer graph provides those
 dependency configs.
 
 ## Build

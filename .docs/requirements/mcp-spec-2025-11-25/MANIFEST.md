@@ -37,8 +37,14 @@ This manifest lists the files mirrored into `.docs/requirements/mcp-spec-2025-11
 
 ## Schemas
 
-- `schema/schema.ts` <- https://raw.githubusercontent.com/modelcontextprotocol/specification/main/schema/2025-11-25/schema.ts
-- `schema/schema.json` <- https://raw.githubusercontent.com/modelcontextprotocol/specification/main/schema/2025-11-25/schema.json
+Refreshed on 2026-12-04 from `modelcontextprotocol/modelcontextprotocol` (formerly `modelcontextprotocol/specification`)
+at `c4c367f9f58296a7053f5c78a52fd02bfbb56a49`, the last commit that touched `schema/2025-11-25/schema.json`; `main`
+(`e1effa02`) has the same file. Against the previous copy (the original of 2025-11-25, `40f50ed5`), `schema.json`
+differs in two places: `Task.ttl` may be `null` (`357adac4`), and `NumberSchema` `minimum`, `maximum` and `default`
+are `number` instead of `integer` (`c4c367f9`).
+
+- `schema/schema.ts` <- https://raw.githubusercontent.com/modelcontextprotocol/modelcontextprotocol/c4c367f9f58296a7053f5c78a52fd02bfbb56a49/schema/2025-11-25/schema.ts (sha256 `e74b56e73b2e37bdb595f74ba22e428ad7f07aa3519355ba661d681298ed38ac`)
+- `schema/schema.json` <- https://raw.githubusercontent.com/modelcontextprotocol/modelcontextprotocol/c4c367f9f58296a7053f5c78a52fd02bfbb56a49/schema/2025-11-25/schema.json (sha256 `268a5f82ba70fd7e4b6dc4aa1e64f116f74b4d0edcb69dc046829c79dd4e97e7`)
 
 ## Index
 

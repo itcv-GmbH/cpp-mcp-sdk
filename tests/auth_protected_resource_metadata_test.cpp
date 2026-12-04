@@ -1,15 +1,21 @@
+#include <atomic>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/ip/address_v4.hpp>
+#include <boost/asio/ip/tcp.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <mcp/auth/all.hpp>
-
+#include <mcp/transport/all.hpp>
 // NOLINTBEGIN(llvm-prefer-static-over-anonymous-namespace, readability-function-cognitive-complexity, cppcoreguidelines-avoid-magic-numbers,
 // readability-magic-numbers, misc-const-correctness)
 
@@ -507,6 +513,200 @@ TEST_CASE("Authorization server metadata parses RFC 9207 iss parameter support",
     }
   }
 }
+namespace
+{
 
+struct LoopbackConnectionObserver
+{
+  LoopbackConnectionObserver()
+    : acceptor(ioContext, boost::asio::ip::tcp::endpoint(boost::asio::ip::address_v4::loopback(), 0))
+    , acceptedConnections(std::make_shared<std::atomic<int>>(0))
+  {
+    startAccept();
+    worker = std::thread([this]() -> void { ioContext.run(); });
+  }
+
+  ~LoopbackConnectionObserver()
+  {
+    boost::system::error_code ignored;
+    acceptor.close(ignored);
+    ioContext.stop();
+    if (worker.joinable())
+    {
+      worker.join();
+    }
+  }
+
+  LoopbackConnectionObserver(const LoopbackConnectionObserver &) = delete;
+  LoopbackConnectionObserver(LoopbackConnectionObserver &&) = delete;
+  auto operator=(const LoopbackConnectionObserver &) -> LoopbackConnectionObserver & = delete;
+  auto operator=(LoopbackConnectionObserver &&) -> LoopbackConnectionObserver & = delete;
+
+  [[nodiscard]] auto port() const -> std::uint16_t { return acceptor.local_endpoint().port(); }
+
+  auto startAccept() -> void
+  {
+    auto socket = std::make_shared<boost::asio::ip::tcp::socket>(ioContext);
+    acceptor.async_accept(*socket,
+                          [this, socket, counter = acceptedConnections](const boost::system::error_code &error) -> void
+                          {
+                            if (!error)
+                            {
+                              counter->fetch_add(1);
+                              boost::system::error_code closeError;
+                              socket->close(closeError);
+                              startAccept();
+                            }
+                          });
+  }
+
+  boost::asio::io_context ioContext;
+  boost::asio::ip::tcp::acceptor acceptor;
+  std::shared_ptr<std::atomic<int>> acceptedConnections;
+  std::thread worker;
+};
+
+}  // namespace
+
+TEST_CASE("AU0-08: discovery blocks trailing-dot localhost names and IPv6 transition literals before DNS", "[auth][discovery][security][AU0-N-312]")
+{
+  for (const std::string url : {
+         "https://localhost./.well-known/oauth-authorization-server",
+         "https://sub.localhost./.well-known/oauth-authorization-server",
+         "https://[64:ff9b::127.0.0.1]/.well-known/oauth-authorization-server",
+         "https://[2002:7f00:0001::]/.well-known/oauth-authorization-server",
+         "https://[fe80::1%25eth0]/.well-known/oauth-authorization-server",
+       })
+  {
+    INFO(url);
+    int dnsCalls = 0;
+    int fetchCalls = 0;
+    const mcp::auth::DiscoverySecurityPolicy policy;
+    try
+    {
+      static_cast<void>(mcp::auth::fetchDiscoveryResource(
+        url,
+        [&fetchCalls](const mcp::auth::DiscoveryHttpRequest &) -> mcp::auth::DiscoveryHttpResponse
+        {
+          ++fetchCalls;
+          return {200, {}, "{}"};
+        },
+        [&dnsCalls](std::string_view) -> std::vector<std::string>
+        {
+          ++dnsCalls;
+          return {"93.184.216.34"};
+        },
+        policy));
+      FAIL("Expected discovery to reject URL: " + url);
+    }
+    catch (const mcp::auth::AuthorizationDiscoveryError &error)
+    {
+      const bool expectedCode =
+        error.code() == mcp::auth::AuthorizationDiscoveryErrorCode::kSecurityPolicyViolation || error.code() == mcp::auth::AuthorizationDiscoveryErrorCode::kInvalidInput;
+      CHECK(expectedCode);
+    }
+
+    CHECK(dnsCalls == 0);
+    CHECK(fetchCalls == 0);
+  }
+}
+
+TEST_CASE("AU0-08: discovery built-in fetcher blocks DNS rebinding to loopback before connecting", "[auth][discovery][security][AU0-N-313]")
+{
+  const LoopbackConnectionObserver listener;
+  const auto resolverCalls = std::make_shared<std::atomic<int>>(0);
+  const mcp::auth::DiscoveryDnsResolver rebindingResolver = [resolverCalls](std::string_view) -> std::vector<std::string>
+  {
+    resolverCalls->fetch_add(1);
+    return std::vector<std::string> {"127.0.0.1"};
+  };
+
+  const std::string url = "https://rebind.example:" + std::to_string(listener.port()) + "/.well-known/oauth-authorization-server";
+  const mcp::auth::DiscoverySecurityPolicy policy;
+  try
+  {
+    static_cast<void>(mcp::auth::fetchDiscoveryResource(url, {}, rebindingResolver, policy));
+    FAIL("Expected built-in discovery fetcher to refuse DNS rebinding to loopback");
+  }
+  catch (const mcp::auth::AuthorizationDiscoveryError &error)
+  {
+    REQUIRE(error.code() == mcp::auth::AuthorizationDiscoveryErrorCode::kSecurityPolicyViolation);
+  }
+
+  REQUIRE(resolverCalls->load() == 1);
+  REQUIRE(listener.acceptedConnections->load() == 0);
+}
+
+TEST_CASE("AU0-08: discovery built-in fetcher connects to an allowed address of a dual-homed host in one DNS lookup while custom fetchers keep strict preflight",
+          "[auth][discovery][security][AU0-P-679]")
+{
+  // Part 1: built-in fetcher with a dual-homed host (blocked private/link-local IPs + one
+  // allowed address) resolves DNS once and connects only to the allowed address.
+  {
+    mcp::transport::http::HttpServerOptions serverOptions;
+    serverOptions.endpoint.bindAddress = "127.0.0.1";
+    serverOptions.endpoint.port = 0;
+    mcp::transport::http::HttpServerRuntime server(serverOptions);
+    const auto requests = std::make_shared<std::atomic<int>>(0);
+    server.setRequestHandler(
+      [requests](const mcp::transport::http::ServerRequest &) -> mcp::transport::http::ServerResponse
+      {
+        requests->fetch_add(1);
+        mcp::transport::http::ServerResponse response;
+        response.statusCode = 200;
+        response.body = R"({"issuer":"https://dual.example"})";
+        return response;
+      });
+    server.start();
+    struct StopGuard
+    {
+      mcp::transport::http::HttpServerRuntime *target;
+      ~StopGuard() noexcept { target->stop(); }
+    };
+    const StopGuard stopGuard {&server};
+
+    const auto resolverCalls = std::make_shared<std::atomic<int>>(0);
+    const mcp::auth::DiscoveryDnsResolver dualHomedResolver = [resolverCalls](std::string_view) -> std::vector<std::string>
+    {
+      resolverCalls->fetch_add(1);
+      return {"10.255.255.1", "169.254.169.254", "127.0.0.1"};
+    };
+
+    mcp::auth::DiscoverySecurityPolicy policy;
+    policy.allowLoopbackHttp = true;
+    const std::string url = "http://localhost:" + std::to_string(server.localPort()) + "/.well-known/oauth-authorization-server";
+    const mcp::auth::DiscoveryHttpResponse response = mcp::auth::fetchDiscoveryResource(url, {}, dualHomedResolver, policy);
+
+    REQUIRE(response.statusCode == 200);
+    REQUIRE(response.body == R"({"issuer":"https://dual.example"})");
+    REQUIRE(resolverCalls->load() == 1);
+    REQUIRE(requests->load() == 1);
+  }
+
+  // Part 2: custom fetcher has no connect-time filter, so strict pre-flight still rejects a
+  // dual-homed host that includes any blocked IP.
+  {
+    const auto fetchCalls = std::make_shared<std::atomic<int>>(0);
+    const mcp::auth::DiscoverySecurityPolicy policy;
+    try
+    {
+      static_cast<void>(mcp::auth::fetchDiscoveryResource(
+        "https://dual-custom.example/.well-known/oauth-authorization-server",
+        [fetchCalls](const mcp::auth::DiscoveryHttpRequest &) -> mcp::auth::DiscoveryHttpResponse
+        {
+          fetchCalls->fetch_add(1);
+          return {200, {}, "{}"};
+        },
+        [](std::string_view) -> std::vector<std::string> { return {"10.0.0.1", "93.184.216.34"}; },
+        policy));
+      FAIL("Expected custom discovery fetcher to refuse dual-homed host with blocked IP");
+    }
+    catch (const mcp::auth::AuthorizationDiscoveryError &error)
+    {
+      REQUIRE(error.code() == mcp::auth::AuthorizationDiscoveryErrorCode::kSecurityPolicyViolation);
+    }
+    REQUIRE(fetchCalls->load() == 0);
+  }
+}
 // NOLINTEND(llvm-prefer-static-over-anonymous-namespace, readability-function-cognitive-complexity, cppcoreguidelines-avoid-magic-numbers,
 // readability-magic-numbers, misc-const-correctness)

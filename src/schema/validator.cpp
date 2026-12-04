@@ -33,13 +33,22 @@ namespace mcp::schema
 using JsonSchema = jsoncons::jsonschema::json_schema<JsonValue>;
 using WalkResult = jsoncons::jsonschema::walk_result;
 
-constexpr std::string_view kPinnedSchemaUpstreamUrl = "https://raw.githubusercontent.com/modelcontextprotocol/specification/main/schema/2025-11-25/schema.json";
+// The upstream commits whose schema.json files are the vendored copies (same SHA-256).
+constexpr std::string_view kPinnedSchemaUpstreamUrl =
+  "https://raw.githubusercontent.com/modelcontextprotocol/modelcontextprotocol/c4c367f9f58296a7053f5c78a52fd02bfbb56a49/schema/2025-11-25/schema.json";
 constexpr std::string_view kPinnedSchemaUpstreamRef = "2025-11-25";
-constexpr std::string_view kPinnedSchemaSha256 = "1ffe4c5577974012f5fa02af14ea88df4b7146679df1abaaad497c8d9230ca8a";
+constexpr std::string_view kPinnedSchemaSha256 = "268a5f82ba70fd7e4b6dc4aa1e64f116f74b4d0edcb69dc046829c79dd4e97e7";
 
-constexpr std::string_view kPinnedModernSchemaUpstreamUrl = "https://raw.githubusercontent.com/modelcontextprotocol/specification/main/schema/2026-07-28/schema.json";
+constexpr std::string_view kPinnedModernSchemaUpstreamUrl =
+  "https://raw.githubusercontent.com/modelcontextprotocol/modelcontextprotocol/d1671b88867e0a533e684deadcda3d3db8a41bfa/schema/2026-07-28/schema.json";
 constexpr std::string_view kPinnedModernSchemaUpstreamRef = "2026-07-28";
-constexpr std::string_view kPinnedModernSchemaSha256 = "ef70b61f99b6d2e5e3b46863822eab08dff6a45bedc7a08914e0e5b133f40203";
+constexpr std::string_view kPinnedModernSchemaSha256 = "2e3a8972df2154523045cd33e388f8856b3505cbcd7d38d048f3cd3cf6c5d937";
+
+// Vendored io.modelcontextprotocol/tasks extension schema (ext-tasks v0.2.3).
+constexpr std::string_view kTasksExtensionSchemaUpstreamUrl =
+  "https://raw.githubusercontent.com/modelcontextprotocol/ext-tasks/cc9aaac1047a9440b07486e38f37060bbebeef4c/schema/2026-07-28/schema.json";
+constexpr std::string_view kTasksExtensionSchemaUpstreamRef = "ext-tasks/2026-07-28";
+constexpr std::string_view kTasksExtensionSchemaSha256 = "bf30afb7ac251e3e22c037b7a685f60ef6603031b5484c0d08b1fa0bbe86d460";
 
 static auto makeInvalidResult(std::string message, std::string instanceLocation = {}, std::string evaluationPath = {}, std::string schemaLocation = {}) -> ValidationResult
 {
@@ -816,7 +825,7 @@ static auto methodDefinitionName(std::string_view methodName) -> std::string_vie
 
 static auto modernMethodDefinitionName(std::string_view methodName) -> std::string_view
 {
-  static const std::array<std::pair<std::string_view, std::string_view>, 22> kModernMethodDefinitions {{
+  static const std::array<std::pair<std::string_view, std::string_view>, 21> kModernMethodDefinitions {{
     std::pair<std::string_view, std::string_view> {"server/discover", "DiscoverRequest"},
     std::pair<std::string_view, std::string_view> {"tools/list", "ListToolsRequest"},
     std::pair<std::string_view, std::string_view> {"tools/call", "CallToolRequest"},
@@ -826,7 +835,6 @@ static auto modernMethodDefinitionName(std::string_view methodName) -> std::stri
     std::pair<std::string_view, std::string_view> {"prompts/list", "ListPromptsRequest"},
     std::pair<std::string_view, std::string_view> {"prompts/get", "GetPromptRequest"},
     std::pair<std::string_view, std::string_view> {"completion/complete", "CompleteRequest"},
-    std::pair<std::string_view, std::string_view> {"tasks/get", "GetTaskRequest"},
     std::pair<std::string_view, std::string_view> {"subscriptions/listen", "SubscriptionsListenRequest"},
     std::pair<std::string_view, std::string_view> {"roots/list", "ListRootsRequest"},
     std::pair<std::string_view, std::string_view> {"sampling/createMessage", "CreateMessageRequest"},
@@ -852,11 +860,12 @@ static auto modernMethodDefinitionName(std::string_view methodName) -> std::stri
   return {};
 }
 
-// Tasks extension (`io.modelcontextprotocol/tasks`) method definitions. The
-// pinned 2025-11-25 core schema predates the extension, so `tasks/update`
-// and the modern `notifications/tasks` notification validate against
-// embedded extension definitions mirroring the ext-tasks draft schema.
-static auto extensionMethodDefinitionName(std::string_view methodName) -> std::string_view
+// Tasks extension (`io.modelcontextprotocol/tasks`) method definitions in
+// the vendored ext-tasks schema. The core schemas carry no message of the
+// extension: under the 2026-07-28 revision every task message validates
+// here; under earlier revisions `tasks/get` and `tasks/cancel` keep their
+// 2025-11-25 core definitions and only the extension-only messages do.
+static auto extensionMethodDefinitionName(std::string_view methodName, bool modernSchema) -> std::string_view
 {
   if (methodName == "tasks/update")
   {
@@ -868,67 +877,104 @@ static auto extensionMethodDefinitionName(std::string_view methodName) -> std::s
     return "TaskStatusNotification";
   }
 
+  if (modernSchema && methodName == "tasks/get")
+  {
+    return "GetTaskRequest";
+  }
+
+  if (modernSchema && methodName == "tasks/cancel")
+  {
+    return "CancelTaskRequest";
+  }
+
   return {};
+}
+
+static auto replaceIntegerWithNumberInTypeArray(JsonValue &branch) -> void
+{
+  if (!branch.is_object() || !branch.contains("type") || !branch.at("type").is_array())
+  {
+    return;
+  }
+
+  for (JsonValue &typeEntry : branch.at("type").array_range())
+  {
+    if (typeEntry.is_string() && typeEntry.as<std::string>() == "integer")
+    {
+      typeEntry = "number";
+    }
+  }
+}
+
+static auto patchElicitResultContentTypes(JsonValue &definitions) -> void
+{
+  if (!definitions.contains("ElicitResult") || !definitions.at("ElicitResult").is_object())
+  {
+    return;
+  }
+
+  JsonValue &elicitResult = definitions.at("ElicitResult");
+  if (!elicitResult.contains("properties") || !elicitResult.at("properties").is_object())
+  {
+    return;
+  }
+
+  JsonValue &properties = elicitResult.at("properties");
+  if (!properties.contains("content") || !properties.at("content").is_object())
+  {
+    return;
+  }
+
+  JsonValue &content = properties.at("content");
+  if (!content.contains("additionalProperties") || !content.at("additionalProperties").is_object())
+  {
+    return;
+  }
+
+  JsonValue &additionalProperties = content.at("additionalProperties");
+  if (!additionalProperties.contains("anyOf") || !additionalProperties.at("anyOf").is_array())
+  {
+    return;
+  }
+
+  for (JsonValue &branch : additionalProperties.at("anyOf").array_range())
+  {
+    replaceIntegerWithNumberInTypeArray(branch);
+  }
+}
+
+/// Patches an upstream MCP schema generation discrepancy at load time without
+/// modifying vendored `schema.json` files: upstream `typescript-json-schema`
+/// ran with `--defaultNumberType integer`, emitting `"integer"` instead of
+/// `"number"` in `ElicitResult.content` (`2025-11-25`, `2026-07-28`, and
+/// `ext-tasks/2026-07-28`), contradicting `schema.ts` where
+/// `ElicitResult.content` allows `string | number | boolean | string[]`.
+static auto patchUpstreamElicitNumberTypes(JsonValue &document) -> void
+{
+  if (!document.is_object() || !document.contains("$defs") || !document.at("$defs").is_object())
+  {
+    return;
+  }
+
+  JsonValue &definitions = document.at("$defs");
+  patchElicitResultContentTypes(definitions);
 }
 
 static auto tasksExtensionSchemaDocument() -> const JsonValue &
 {
-  static const JsonValue document = JsonValue::parse(R"json(
-{
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$defs": {
-    "UpdateTaskRequest": {
-      "type": "object",
-      "properties": {
-        "id": {
-          "oneOf": [
-            { "type": "integer" },
-            { "type": "string" },
-            { "type": "null" }
-          ]
-        },
-        "jsonrpc": { "const": "2.0" },
-        "method": { "const": "tasks/update" },
-        "params": {
-          "type": "object",
-          "properties": {
-            "taskId": { "type": "string" },
-            "inputResponses": { "type": "object" }
-          },
-          "required": ["taskId", "inputResponses"]
-        }
-      },
-      "required": ["id", "jsonrpc", "method", "params"]
-    },
-    "TaskStatusNotification": {
-      "type": "object",
-      "properties": {
-        "jsonrpc": { "const": "2.0" },
-        "method": { "const": "notifications/tasks" },
-        "params": {
-          "type": "object",
-          "properties": {
-            "taskId": { "type": "string" },
-            "status": {
-              "enum": ["working", "input_required", "completed", "failed", "cancelled"]
-            },
-            "statusMessage": { "type": "string" },
-            "createdAt": { "type": "string" },
-            "lastUpdatedAt": { "type": "string" },
-            "ttlMs": { "type": ["integer", "null"] },
-            "pollIntervalMs": { "type": "integer" },
-            "inputRequests": { "type": "object" },
-            "result": { "type": "object" },
-            "error": { "type": "object" }
-          },
-          "required": ["taskId", "status", "createdAt", "lastUpdatedAt", "ttlMs"]
-        }
-      },
-      "required": ["jsonrpc", "method", "params"]
+  static const JsonValue document = []() -> JsonValue
+  {
+    try
+    {
+      JsonValue parsed = JsonValue::parse(std::string(detail::pinnedTasksExtensionSchemaJson()));
+      patchUpstreamElicitNumberTypes(parsed);
+      return parsed;
     }
-  }
-}
-)json");
+    catch (const std::exception &exception)
+    {
+      throw std::runtime_error(std::string("Failed to parse embedded tasks extension schema: ") + exception.what());
+    }
+  }();
   return document;
 }
 
@@ -948,7 +994,8 @@ static auto validateAgainstExtensionDefinition(const JsonValue &instance, std::s
   }
 
   std::string compileError;
-  const std::shared_ptr<JsonSchema> compiledSchema = CompiledSchemaCache::instance().getOrCompilePinned(document, "ext-tasks", definitionNameString, compileError);
+  const std::shared_ptr<JsonSchema> compiledSchema =
+    CompiledSchemaCache::instance().getOrCompilePinned(document, kTasksExtensionSchemaUpstreamRef, definitionNameString, compileError);
   if (compiledSchema == nullptr)
   {
     return makeInvalidResult(std::move(compileError));
@@ -998,12 +1045,12 @@ auto Validator::loadPinnedMcpSchema() -> Validator
   try
   {
     validator.schemaDocument_ = JsonValue::parse(std::string(detail::pinnedSchemaJson()));
+    patchUpstreamElicitNumberTypes(validator.schemaDocument_);
   }
   catch (const std::exception &exception)
   {
     throw std::runtime_error(std::string("Failed to parse embedded pinned MCP schema: ") + exception.what());
   }
-
   validator.metadata_.localPath = std::string(detail::pinnedSchemaSourcePath());
   validator.metadata_.upstreamSchemaUrl = std::string(kPinnedSchemaUpstreamUrl);
   validator.metadata_.upstreamRef = std::string(kPinnedSchemaUpstreamRef);
@@ -1023,16 +1070,27 @@ auto Validator::loadPinnedMcpSchemaForRevision(std::string_view protocolVersion)
   try
   {
     validator.schemaDocument_ = JsonValue::parse(std::string(detail::pinnedModernSchemaJson()));
+    patchUpstreamElicitNumberTypes(validator.schemaDocument_);
   }
   catch (const std::exception &exception)
   {
     throw std::runtime_error(std::string("Failed to parse embedded modern MCP schema: ") + exception.what());
   }
-
   validator.metadata_.localPath = std::string(detail::pinnedModernSchemaSourcePath());
   validator.metadata_.upstreamSchemaUrl = std::string(kPinnedModernSchemaUpstreamUrl);
   validator.metadata_.upstreamRef = std::string(kPinnedModernSchemaUpstreamRef);
   validator.metadata_.sha256 = std::string(kPinnedModernSchemaSha256);
+  return validator;
+}
+
+auto Validator::loadTasksExtensionSchema() -> Validator
+{
+  Validator validator;
+  validator.schemaDocument_ = tasksExtensionSchemaDocument();
+  validator.metadata_.localPath = std::string(detail::pinnedTasksExtensionSchemaSourcePath());
+  validator.metadata_.upstreamSchemaUrl = std::string(kTasksExtensionSchemaUpstreamUrl);
+  validator.metadata_.upstreamRef = std::string(kTasksExtensionSchemaUpstreamRef);
+  validator.metadata_.sha256 = std::string(kTasksExtensionSchemaSha256);
   return validator;
 }
 
@@ -1097,16 +1155,28 @@ auto Validator::validateMcpMethodMessage(const JsonValue &messageJson) const -> 
 
   const std::string methodName = messageJson.at("method").as<std::string>();
   const bool modernSchema = metadata_.upstreamRef == kPinnedModernSchemaUpstreamRef;
+  const std::string_view extensionDefinitionName = extensionMethodDefinitionName(methodName, modernSchema);
+  if (!extensionDefinitionName.empty())
+  {
+    // tasks.md "Task Update Requests": keys that are not outstanding,
+    // "including keys that were never issued", are ignored, so the shape of
+    // their values cannot refuse the request. The envelope is validated
+    // here; TaskReceiver validates the values of outstanding keys.
+    if (methodName == "tasks/update" && messageJson.contains("params") && messageJson.at("params").is_object() && messageJson.at("params").contains("inputResponses")
+        && messageJson.at("params").at("inputResponses").is_object() && !messageJson.at("params").at("inputResponses").empty())
+    {
+      JsonValue envelope = messageJson;
+      envelope["params"]["inputResponses"] = JsonValue::object();
+      return validateAgainstExtensionDefinition(envelope, extensionDefinitionName);
+    }
+
+    return validateAgainstExtensionDefinition(messageJson, extensionDefinitionName);
+  }
+
   const std::string_view definitionName = modernSchema ? modernMethodDefinitionName(methodName) : methodDefinitionName(methodName);
   if (!definitionName.empty())
   {
     return validateInstance(messageJson, definitionName);
-  }
-
-  const std::string_view extensionDefinitionName = extensionMethodDefinitionName(methodName);
-  if (!extensionDefinitionName.empty())
-  {
-    return validateAgainstExtensionDefinition(messageJson, extensionDefinitionName);
   }
 
   if (messageJson.contains("id"))

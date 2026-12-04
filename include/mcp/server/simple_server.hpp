@@ -1,10 +1,12 @@
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
 #include <vector>
 
+#include <jsoncons/json.hpp>
 #include <mcp/export.hpp>
 #include <mcp/jsonrpc/all.hpp>
 #include <mcp/lifecycle/session/tasks_capability.hpp>
@@ -51,6 +53,20 @@ public:
   auto enableTasks() -> SimpleServer &;
   /// Enable tasks with an explicit capability subset.
   auto enableTasks(lifecycle::session::TasksCapability capability) -> SimpleServer &;
+
+  /**
+   * @brief Opts in to an extension (F1-02): every built Server advertises
+   * @p identifier with @p settings in its capabilities. Extensions stay off
+   * unless enabled here.
+   * @throws std::invalid_argument for an invalid identifier or non-object
+   * settings; std::logic_error after build().
+   */
+  auto extension(std::string identifier, jsoncons::json settings = jsoncons::json::object()) -> SimpleServer &;
+
+  /// Runs @p configurer on every built Server after the registrations, e.g.
+  /// to register extension descriptors and method handlers. Hooks run in
+  /// the order they were added.
+  auto configure(std::function<void(Server &)> configurer) -> SimpleServer &;
 
   /// Materialize a fresh Server. Safe to call multiple times; seals further registrations.
   [[nodiscard]] auto build() -> std::shared_ptr<Server>;

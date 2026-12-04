@@ -1,6 +1,8 @@
 #pragma once
 
+#include <algorithm>
 #include <cctype>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -230,6 +232,23 @@ inline auto parseAbsoluteUrl(std::string_view rawUrl) -> std::optional<ParsedAbs
       return std::nullopt;  // Empty IPv6 address
     }
 
+    // Reject IPv6 zone identifiers (% / %25) and characters outside RFC 3986 IPv6address.
+    bool hasColon = false;
+    for (const char ch : ipv6Content)
+    {
+      if (ch == ':')
+      {
+        hasColon = true;
+      }
+      else if (std::isxdigit(static_cast<unsigned char>(ch)) == 0 && ch != '.')
+      {
+        return std::nullopt;
+      }
+    }
+    if (!hasColon)
+    {
+      return std::nullopt;
+    }
     // Check for port after the closing bracket
     if (bracketEnd + 1 < hostPort.size())
     {
@@ -312,32 +331,24 @@ inline auto parseAbsoluteUrl(std::string_view rawUrl) -> std::optional<ParsedAbs
     }
     else
     {
-      // Regular path case (starts with '/')
+      // Regular path case (starts with '/').
+      // Per RFC 3986 section 3, '#' terminates both path and query.
       pathQuery = remainder.substr(pathStart);
-
-      // Extract query if present
-      const std::size_t queryStart = pathQuery.find('?');
-      if (queryStart != std::string_view::npos)
-      {
-        // Find end of query (start of fragment)
-        std::size_t fragmentStart = pathQuery.find('#', queryStart);
-        if (fragmentStart == std::string_view::npos)
-        {
-          fragmentStart = pathQuery.size();
-        }
-
-        queryStr = std::string(pathQuery.substr(queryStart + 1, fragmentStart - queryStart - 1));
-        hasQueryFlag = true;
-
-        // Path is everything up to the query
-        pathQuery = pathQuery.substr(0, queryStart);
-      }
-
-      // Handle fragment (ignore it for path, but don't include in path)
       const std::size_t fragmentPos = pathQuery.find('#');
       if (fragmentPos != std::string_view::npos)
       {
         pathQuery = pathQuery.substr(0, fragmentPos);
+      }
+
+      // Extract query if present (guaranteed to precede any '#')
+      const std::size_t queryStart = pathQuery.find('?');
+      if (queryStart != std::string_view::npos)
+      {
+        queryStr = std::string(pathQuery.substr(queryStart + 1));
+        hasQueryFlag = true;
+
+        // Path is everything up to the query
+        pathQuery = pathQuery.substr(0, queryStart);
       }
     }
   }
@@ -365,6 +376,92 @@ inline auto parseAbsoluteUrl(std::string_view rawUrl) -> std::optional<ParsedAbs
   result.hasQuery = hasQueryFlag;
 
   return result;
+}
+
+/**
+ * True for a host that always names the local machine: "localhost", an IPv4 literal in
+ * 127.0.0.0/8 (four decimal octets without leading zeros) or the IPv6 literal "::1".
+ * Expects the host as parseAbsoluteUrl returns it: lowercased, IPv6 without brackets.
+ */
+inline auto isLoopbackHost(std::string_view host) -> bool
+{
+  if (host == "localhost" || host == "::1")
+  {
+    return true;
+  }
+
+  constexpr std::size_t kIpv4OctetCount = 4;
+  constexpr std::size_t kIpv4OctetDigitsMax = 3;
+  constexpr std::uint32_t kIpv4OctetMax = 255;
+  constexpr std::uint32_t kLoopbackFirstOctet = 127;
+  std::size_t octetIndex = 0;
+  std::size_t begin = 0;
+  while (true)
+  {
+    const std::size_t end = (std::min)(host.find('.', begin), host.size());
+    const std::string_view octet = host.substr(begin, end - begin);
+    if (octet.empty() || octet.size() > kIpv4OctetDigitsMax || (octet.size() > 1 && octet.front() == '0') || octetIndex == kIpv4OctetCount)
+    {
+      return false;
+    }
+
+    std::uint32_t value = 0;
+    for (const char digit : octet)
+    {
+      if (digit < '0' || digit > '9')
+      {
+        return false;
+      }
+      value = (value * kDecimalBase) + static_cast<std::uint32_t>(digit - '0');
+    }
+
+    if (value > kIpv4OctetMax || (octetIndex == 0 && value != kLoopbackFirstOctet))
+    {
+      return false;
+    }
+
+    ++octetIndex;
+    if (end == host.size())
+    {
+      return octetIndex == kIpv4OctetCount;
+    }
+
+    begin = end + 1;
+  }
+}
+
+/**
+ * True for "localhost" or any subdomain "*.localhost" (RFC 6761 section 6.3),
+ * ignoring ASCII case and trailing DNS root dots (e.g. "localhost.", "sub.localhost.").
+ */
+inline auto isLocalhostHostName(std::string_view host) -> bool
+{
+  while (!host.empty() && host.back() == '.')
+  {
+    host.remove_suffix(1);
+  }
+
+  constexpr std::string_view kLocalhost = "localhost";
+  if (host.size() < kLocalhost.size())
+  {
+    return false;
+  }
+
+  const std::size_t offset = host.size() - kLocalhost.size();
+  if (offset > 0 && host.at(offset - 1) != '.')
+  {
+    return false;
+  }
+
+  for (std::size_t i = 0; i < kLocalhost.size(); ++i)
+  {
+    if (detail::toLowerAscii(host.at(offset + i)) != kLocalhost.at(i))
+    {
+      return false;
+    }
+  }
+
+  return true;
 }
 
 }  // namespace mcp::detail

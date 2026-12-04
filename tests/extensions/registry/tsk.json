@@ -1,0 +1,845 @@
+{
+  "package": "TSK",
+  "scenarios": [
+    {
+      "id": "TSK-P-010",
+      "polarity": "positive",
+      "rows": [
+        "TSK-01"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_server",
+      "case": "TSK-01: server/discover advertises the tasks extension when enabled"
+    },
+    {
+      "id": "TSK-N-010",
+      "polarity": "negative",
+      "rows": [
+        "TSK-01"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_server",
+      "case": "TSK-01: a server that did not enable the extension neither advertises nor serves it"
+    },
+    {
+      "id": "TSK-P-020",
+      "polarity": "positive",
+      "rows": [
+        "TSK-02"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_client",
+      "case": "TSK-02: a client that declares the extension carries it on every request"
+    },
+    {
+      "id": "TSK-N-020",
+      "polarity": "negative",
+      "rows": [
+        "TSK-02"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_client",
+      "case": "TSK-02: without a declaration, or after withdrawing it, requests carry none"
+    },
+    {
+      "id": "TSK-P-030",
+      "polarity": "positive",
+      "rows": [
+        "TSK-03"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_server",
+      "case": "TSK-03: a declaring request to a task tool receives CreateTaskResult"
+    },
+    {
+      "id": "TSK-N-030",
+      "polarity": "negative",
+      "rows": [
+        "TSK-03"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_server",
+      "case": "TSK-03: without the declaration no CreateTaskResult is returned and no task is created"
+    },
+    {
+      "id": "TSK-P-040",
+      "polarity": "positive",
+      "rows": [
+        "TSK-04"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_server",
+      "case": "TSK-04: a task-only tool refuses an undeclared request with -32021 naming the extension"
+    },
+    {
+      "id": "TSK-P-041",
+      "polarity": "positive",
+      "rows": [
+        "TSK-04"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_client",
+      "case": "TSK-04: the client surfaces -32021 as MissingRequiredCapabilityError naming the extension"
+    },
+    {
+      "id": "TSK-N-040",
+      "polarity": "negative",
+      "rows": [
+        "TSK-04"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_server",
+      "case": "TSK-04: a declaring request to a task-only tool is not refused"
+    },
+    {
+      "id": "TSK-N-041",
+      "polarity": "negative",
+      "rows": [
+        "TSK-04"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_client",
+      "case": "TSK-04: a declaring client is not refused by a task-only tool"
+    },
+    {
+      "id": "TSK-P-050",
+      "polarity": "positive",
+      "rows": [
+        "TSK-05"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_client",
+      "case": "TSK-05: callToolOrTask returns the tool result or a typed task handle"
+    },
+    {
+      "id": "TSK-N-050",
+      "polarity": "negative",
+      "rows": [
+        "TSK-05"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_client",
+      "case": "TSK-05: resultType task is invalid without negotiation or on another method"
+    },
+    {
+      "id": "TSK-P-060",
+      "polarity": "positive",
+      "rows": [
+        "TSK-06"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_server",
+      "case": "TSK-06: the handler decides per request whether to answer with a task"
+    },
+    {
+      "id": "TSK-N-060",
+      "polarity": "negative",
+      "rows": [
+        "TSK-06"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_server",
+      "case": "TSK-06: a handler's task request runs inline when the request may not create a task"
+    },
+    {
+      "id": "TSK-P-070",
+      "polarity": "positive",
+      "rows": [
+        "TSK-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_server",
+      "case": "TSK-07: CreateTaskResult carries the task fields with ttlMs and pollIntervalMs"
+    },
+    {
+      "id": "TSK-N-070",
+      "polarity": "negative",
+      "rows": [
+        "TSK-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_server",
+      "case": "TSK-07: a task state without ttlMs or without its status payload is rejected"
+    },
+    {
+      "id": "TSK-P-080",
+      "polarity": "positive",
+      "rows": [
+        "TSK-08"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_server",
+      "case": "TSK-08: the task exists before CreateTaskResult is returned"
+    },
+    {
+      "id": "TSK-N-080",
+      "polarity": "negative",
+      "rows": [
+        "TSK-08"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_server",
+      "case": "TSK-08: resultType task appears only on CreateTaskResult"
+    },
+    {
+      "id": "TSK-P-090",
+      "polarity": "positive",
+      "rows": [
+        "TSK-09"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_server",
+      "case": "TSK-09: tasks/get returns the status variant with every outstanding input request"
+    },
+    {
+      "id": "TSK-P-091",
+      "polarity": "positive",
+      "rows": [
+        "TSK-09"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_client",
+      "case": "TSK-09: fetchTask returns the typed status variant"
+    },
+    {
+      "id": "TSK-N-090",
+      "polarity": "negative",
+      "rows": [
+        "TSK-09"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_server",
+      "case": "TSK-09: a working task carries no status payload and an unknown task is refused"
+    },
+    {
+      "id": "TSK-N-091",
+      "polarity": "negative",
+      "rows": [
+        "TSK-09"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_client",
+      "case": "TSK-09: fetchTask refuses an unknown task"
+    },
+    {
+      "id": "TSK-P-100",
+      "polarity": "positive",
+      "rows": [
+        "TSK-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_server",
+      "case": "TSK-10: a tool task honours its TTL and is gone after it elapsed"
+    },
+    {
+      "id": "TSK-N-100",
+      "polarity": "negative",
+      "rows": [
+        "TSK-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_server",
+      "case": "TSK-10: a task without TTL is kept"
+    },
+    {
+      "id": "TSK-P-110",
+      "polarity": "positive",
+      "rows": [
+        "TSK-11"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_server",
+      "case": "TSK-11: a JSON-RPC error fails the task with error and statusMessage"
+    },
+    {
+      "id": "TSK-N-110",
+      "polarity": "negative",
+      "rows": [
+        "TSK-11"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_server",
+      "case": "TSK-11: tool errors complete the task instead of failing it"
+    },
+    {
+      "id": "TSK-P-120",
+      "polarity": "positive",
+      "rows": [
+        "TSK-12"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_server",
+      "case": "TSK-12: task work asks the client for input and receives the answer"
+    },
+    {
+      "id": "TSK-N-120",
+      "polarity": "negative",
+      "rows": [
+        "TSK-12"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_server",
+      "case": "TSK-12: an inline context sends no input request"
+    },
+    {
+      "id": "TSK-P-130",
+      "polarity": "positive",
+      "rows": [
+        "TSK-13"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_server",
+      "case": "TSK-13: every input round uses keys new to the task"
+    },
+    {
+      "id": "TSK-P-131",
+      "polarity": "positive",
+      "rows": [
+        "TSK-13"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_client",
+      "case": "TSK-13: waitForTask answers each input key once through the client's handlers"
+    },
+    {
+      "id": "TSK-N-130",
+      "polarity": "negative",
+      "rows": [
+        "TSK-13"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_server",
+      "case": "TSK-13: reusing an input key in the same task is refused"
+    },
+    {
+      "id": "TSK-N-131",
+      "polarity": "negative",
+      "rows": [
+        "TSK-13"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_client",
+      "case": "TSK-13: a resumed handle never answers a key it answered before"
+    },
+    {
+      "id": "TSK-P-140",
+      "polarity": "positive",
+      "rows": [
+        "TSK-14"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_server",
+      "case": "TSK-14: input kinds the client declared are sent"
+    },
+    {
+      "id": "TSK-N-140",
+      "polarity": "negative",
+      "rows": [
+        "TSK-14"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_server",
+      "case": "TSK-14: undeclared input kinds are never sent and the error names a ClientCapabilities object"
+    },
+    {
+      "id": "TSK-P-150",
+      "polarity": "positive",
+      "rows": [
+        "TSK-15"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_server",
+      "case": "TSK-15: tasks/update acknowledges and accepts a partial answer"
+    },
+    {
+      "id": "TSK-P-151",
+      "polarity": "positive",
+      "rows": [
+        "TSK-15"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_client",
+      "case": "TSK-15: provideTaskInput delivers a partial answer and the task keeps waiting for the rest"
+    },
+    {
+      "id": "TSK-N-150",
+      "polarity": "negative",
+      "rows": [
+        "TSK-15"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_server",
+      "case": "TSK-15: stale or unknown keys are ignored and an unknown task is refused"
+    },
+    {
+      "id": "TSK-N-151",
+      "polarity": "negative",
+      "rows": [
+        "TSK-15"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_client",
+      "case": "TSK-15: provideTaskInput for an unknown task throws"
+    },
+    {
+      "id": "TSK-P-160",
+      "polarity": "positive",
+      "rows": [
+        "TSK-16"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_server",
+      "case": "TSK-16: tasks/cancel acknowledges, signals the work and is idempotent"
+    },
+    {
+      "id": "TSK-P-161",
+      "polarity": "positive",
+      "rows": [
+        "TSK-16"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_client",
+      "case": "TSK-16: requestTaskCancellation is acknowledged, also for a finished task"
+    },
+    {
+      "id": "TSK-N-160",
+      "polarity": "negative",
+      "rows": [
+        "TSK-16"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_server",
+      "case": "TSK-16: cancel of an unknown or foreign task is refused and legacy keeps -32602"
+    },
+    {
+      "id": "TSK-N-161",
+      "polarity": "negative",
+      "rows": [
+        "TSK-16"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_client",
+      "case": "TSK-16: requestTaskCancellation of an unknown task throws"
+    },
+    {
+      "id": "TSK-P-170",
+      "polarity": "positive",
+      "rows": [
+        "TSK-17"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_server",
+      "case": "TSK-17: tasks/cancel is what cancels a task: the work observes the signal"
+    },
+    {
+      "id": "TSK-N-170",
+      "polarity": "negative",
+      "rows": [
+        "TSK-17"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_server",
+      "case": "TSK-17: notifications/cancelled never cancels a task"
+    },
+    {
+      "id": "TSK-P-180",
+      "polarity": "positive",
+      "rows": [
+        "TSK-18"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_client",
+      "case": "TSK-18: notifications/tasks reach the client over Streamable HTTP for the subscribed task"
+    },
+    {
+      "id": "TSK-P-181",
+      "polarity": "positive",
+      "rows": [
+        "TSK-18"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_server",
+      "case": "TSK-18: the acknowledgment lists the caller's tasks and notifications/tasks follow every change"
+    },
+    {
+      "id": "TSK-N-180",
+      "polarity": "negative",
+      "rows": [
+        "TSK-18"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_client",
+      "case": "TSK-18: only acknowledged task ids are delivered to the client"
+    },
+    {
+      "id": "TSK-N-181",
+      "polarity": "negative",
+      "rows": [
+        "TSK-18"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_server",
+      "case": "TSK-18: tasks of another caller or unknown ids are left out of the acknowledgment"
+    },
+    {
+      "id": "TSK-P-190",
+      "polarity": "positive",
+      "rows": [
+        "TSK-19"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_client",
+      "case": "TSK-19: a declaring client's task subscription is acknowledged"
+    },
+    {
+      "id": "TSK-N-190",
+      "polarity": "negative",
+      "rows": [
+        "TSK-19"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_server",
+      "case": "TSK-19: a task subscription without the declaration is refused with -32021"
+    },
+    {
+      "id": "TSK-N-191",
+      "polarity": "negative",
+      "rows": [
+        "TSK-19"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_client",
+      "case": "TSK-19: a task subscription without the declaration fails at the caller with -32021"
+    },
+    {
+      "id": "TSK-P-200",
+      "polarity": "positive",
+      "rows": [
+        "TSK-20"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_server",
+      "case": "TSK-20: a task stream carries notifications/tasks for each status change"
+    },
+    {
+      "id": "TSK-N-200",
+      "polarity": "negative",
+      "rows": [
+        "TSK-20"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_server",
+      "case": "TSK-20: no progress or log notifications reach a task stream"
+    },
+    {
+      "id": "TSK-P-210",
+      "polarity": "positive",
+      "rows": [
+        "TSK-21"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_client",
+      "case": "TSK-21: the client's task requests pass the server's Mcp-Name check over Streamable HTTP"
+    },
+    {
+      "id": "TSK-N-210",
+      "polarity": "negative",
+      "rows": [
+        "TSK-21"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_wire",
+      "case": "TSK-21: task requests with a missing or mismatched Mcp-Name are refused with HTTP 400 and -32020"
+    },
+    {
+      "id": "TSK-P-220",
+      "polarity": "positive",
+      "rows": [
+        "TSK-22"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_server",
+      "case": "TSK-22: legacy (2025-11-25) sessions keep tasks/list and tasks/result"
+    },
+    {
+      "id": "TSK-N-220",
+      "polarity": "negative",
+      "rows": [
+        "TSK-22"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_server",
+      "case": "TSK-22: tasks/result and tasks/list do not exist for 2026-07-28 peers"
+    },
+    {
+      "id": "TSK-P-230",
+      "polarity": "positive",
+      "rows": [
+        "TSK-23"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_server",
+      "case": "TSK-23: task ids are long random identifiers bound to the creating caller"
+    },
+    {
+      "id": "TSK-N-230",
+      "polarity": "negative",
+      "rows": [
+        "TSK-23"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_server",
+      "case": "TSK-23: another caller cannot read, update or cancel the task"
+    },
+    {
+      "id": "TSK-P-240",
+      "polarity": "positive",
+      "rows": [
+        "TSK-24"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_client",
+      "case": "TSK-24: waitForTask polls at pollIntervalMs until terminal and the handle survives a restart"
+    },
+    {
+      "id": "TSK-N-240",
+      "polarity": "negative",
+      "rows": [
+        "TSK-24"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_client",
+      "case": "TSK-24: waitForTask gives up at its timeout, declined input sends nothing, and malformed handles are refused"
+    },
+    {
+      "id": "TSK-P-250",
+      "polarity": "positive",
+      "rows": [
+        "TSK-25"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_server",
+      "case": "TSK-25: multi round-trip input is resolved before the task is created"
+    },
+    {
+      "id": "TSK-N-250",
+      "polarity": "negative",
+      "rows": [
+        "TSK-25"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_server",
+      "case": "TSK-25: no task exists while the multi round-trip input is outstanding"
+    },
+    {
+      "id": "TSK-P-260",
+      "polarity": "positive",
+      "rows": [
+        "TSK-26"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_wire",
+      "case": "TSK-26: modern tasks/get, tasks/update and tasks/cancel parse through the message parser"
+    },
+    {
+      "id": "TSK-P-261",
+      "polarity": "positive",
+      "rows": [
+        "TSK-26"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_wire",
+      "case": "TSK-26: a modern tasks/get is served over Streamable HTTP"
+    },
+    {
+      "id": "TSK-N-260",
+      "polarity": "negative",
+      "rows": [
+        "TSK-26"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_wire",
+      "case": "TSK-26: task messages that violate the vendored ext-tasks schema are rejected"
+    },
+    {
+      "id": "TSK-P-270",
+      "polarity": "positive",
+      "rows": [
+        "TSK-27"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_server",
+      "case": "TSK-27: tools/list for a 2026-07-28 peer matches that revision's Tool schema"
+    },
+    {
+      "id": "TSK-N-270",
+      "polarity": "negative",
+      "rows": [
+        "TSK-27"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_server",
+      "case": "TSK-27: execution is omitted for 2026-07-28 peers and kept for legacy peers"
+    },
+    {
+      "id": "TSK-N-061",
+      "polarity": "negative",
+      "rows": [
+        "TSK-06"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_server",
+      "case": "TSK-06: a static task tool refuses invalid arguments before any task exists"
+    },
+    {
+      "id": "TSK-N-132",
+      "polarity": "negative",
+      "rows": [
+        "TSK-13"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_server",
+      "case": "TSK-13: a handler key containing ':' never collides with an SDK round prefix"
+    },
+    {
+      "id": "TSK-P-152",
+      "polarity": "positive",
+      "rows": [
+        "TSK-15"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_server",
+      "case": "TSK-15: tasks/update ignores keys that are not outstanding whatever their value"
+    },
+    {
+      "id": "TSK-N-152",
+      "polarity": "negative",
+      "rows": [
+        "TSK-15"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_server",
+      "case": "TSK-15: an outstanding key answered with something that is not an InputResponse is refused and applies nothing"
+    },
+    {
+      "id": "TSK-P-153",
+      "polarity": "positive",
+      "rows": [
+        "TSK-15"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_wire",
+      "case": "TSK-15: a tasks/update naming a never-issued key with any value is acknowledged over Streamable HTTP"
+    },
+    {
+      "id": "TSK-P-182",
+      "polarity": "positive",
+      "rows": [
+        "TSK-18"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_live_stream",
+      "case": "A paused streamed response resumes when read and delivers every event"
+    },
+    {
+      "id": "TSK-N-182",
+      "polarity": "negative",
+      "rows": [
+        "TSK-18"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_live_stream",
+      "case": "A live stream whose reader falls behind is closed at the configured buffer limits"
+    },
+    {
+      "id": "TSK-N-183",
+      "polarity": "negative",
+      "rows": [
+        "TSK-18"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_server",
+      "case": "TSK-18: a tasks/update that applies nothing notifies no subscriber"
+    },
+    {
+      "id": "TSK-N-184",
+      "polarity": "negative",
+      "rows": [
+        "TSK-18"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_live_stream",
+      "case": "A live stream older than maxSseStreamDuration takes no more messages"
+    },
+    {
+      "id": "TSK-N-185",
+      "polarity": "negative",
+      "rows": [
+        "TSK-18"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_live_stream",
+      "case": "The HTTP runtime ends a live response at maxSseStreamDuration"
+    },
+    {
+      "id": "TSK-N-186",
+      "polarity": "negative",
+      "rows": [
+        "TSK-18"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_live_stream",
+      "case": "A streamed response holds at most about its configured buffer while its reader is idle"
+    },
+    {
+      "id": "TSK-N-241",
+      "polarity": "negative",
+      "rows": [
+        "TSK-24"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_client",
+      "case": "TSK-24: a huge pollIntervalMs is capped and never waits past the deadline"
+    },
+    {
+      "id": "TSK-N-262",
+      "polarity": "negative",
+      "rows": [
+        "TSK-26"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_tasks_wire",
+      "case": "2026-07-28: a request refused by schema validation is answered with its own id"
+    },
+    {
+      "id": "TSK-P-183",
+      "polarity": "positive",
+      "rows": [
+        "TSK-18"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_live_stream",
+      "case": "A live stream takes a maximum-size message even when maxSseBufferedBytes is smaller"
+    },
+    {
+      "id": "TSK-P-184",
+      "polarity": "positive",
+      "rows": [
+        "TSK-18"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_live_stream",
+      "case": "maxSseBufferedMessages = 0 sets no event limit on a live stream and its byte limit still holds"
+    },
+    {
+      "id": "TSK-N-187",
+      "polarity": "negative",
+      "rows": [
+        "TSK-18"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_transport_http_live_stream",
+      "case": "Notifications a request emits while it is handled are capped by maxSseBufferedBytes"
+    }
+  ]
+}
