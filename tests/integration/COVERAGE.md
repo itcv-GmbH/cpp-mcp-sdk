@@ -241,8 +241,8 @@ coverage for another row.
 |--------------|---------------|-----------|
 | Python server extension advertisement in initialize result | Python (mcp 2.2.0) | python-sdk#3776, fix on main only, not in 2.2.0 or 2.3.0; plan deviation DEV-2 |
 | Python server Apps advertisement in initialize result | Python (mcp 2.2.0) | python-sdk#3776; plan deviation DEV-2 |
-| Python stateless server sees the legacy client extension declaration | Python (mcp 2.2.0) | python-sdk#3800 (open): with stateless_http=True later legacy requests never see the initialize capabilities; plan deviation DEV-2 |
-| Python stateless server sees the legacy Apps declaration | Python (mcp 2.2.0) | python-sdk#3800 (open); plan deviation DEV-2 |
+| Python stateless server sees the legacy client extension declaration | Python (mcp 2.2.0), unconfirmed | With stateless_http=True later legacy requests never see the initialize capabilities. No upstream issue covers this case and upstream may not intend to support it (a stateless server keeps nothing between requests). Related: python-sdk#3800 (open), which reports the 2026-07-28 per-request path; plan deviation DEV-2 |
+| Python stateless server sees the legacy Apps declaration | Python (mcp 2.2.0), unconfirmed | Same case; related to python-sdk#3800 (open), not identical; plan deviation DEV-2 |
 
 ### Test Mapping (extensions)
 

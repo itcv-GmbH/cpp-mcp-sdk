@@ -13,7 +13,8 @@ mcp 2.2.0 is broken on its side; each checks the raw wire first, so a failure na
 `cpp-client-legacy-server-advertisement` (2.2.0 omits `capabilities.extensions` from its
 initialize result, python-sdk#3776, fix unreleased) and `cpp-client-legacy-stateless-server`
 (a `stateless_http=True` server does not pass the initialize capabilities to later legacy
-requests, python-sdk#3800, open).
+requests; no upstream issue covers this case, python-sdk#3800 (open) is related but reports
+the 2026-07-28 per-request path).
 """
 
 from __future__ import annotations
@@ -172,7 +173,7 @@ def cpp_client_scenario(scenario: str, cpp_client: str, endpoint: str) -> None:
         text = raw.call_tool("python_app_tool", {})["content"][0]["text"]
         require(
             text == "python app tool: apps-ui",
-            "python-sdk#3800 (mcp 2.2.0): with stateless_http=True a legacy request does not see the "
+            "mcp 2.2.0 (related: python-sdk#3800): with stateless_http=True a legacy request does not see the "
             f"Apps declaration made at initialize; a raw call got {text!r}",
         )
         run_cpp_client(cpp_client, endpoint, "legacy", True, ["tool-text"])
