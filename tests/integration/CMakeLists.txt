@@ -527,8 +527,10 @@ mcp_add_reference_v2_ext_test(mcp_sdk_integration_reference_v2_ext_framework_cpp
 mcp_add_reference_v2_ext_test(mcp_sdk_integration_reference_v2_ext_framework_cpp_client_legacy
     ext_framework_interop.py cpp-client-legacy "${MCP_SDK_INTEGRATION_EXT_GATING_LABELS}" ${MCP_SDK_INTEGRATION_EXT_FIXTURE_ARGUMENTS})
 # Known gaps, Python side (plan deviation DEV-2): python-sdk#3776 (mcp 2.2.0 omits
-# capabilities.extensions from initialize) and python-sdk#3800 (a stateless_http=True server
-# does not pass the initialize capabilities to later legacy requests).
+# capabilities.extensions from initialize; fixed on main, unreleased) and a
+# stateless_http=True server that does not pass the initialize capabilities to later legacy
+# requests. No upstream issue covers the second case; python-sdk#3800 (open) is related but
+# reports the 2026-07-28 per-request path.
 mcp_add_reference_v2_ext_test(mcp_sdk_integration_reference_v2_ext_framework_cpp_client_legacy_server_advertisement
     ext_framework_interop.py cpp-client-legacy-server-advertisement "${MCP_SDK_INTEGRATION_EXT_GAP_LABELS}" ${MCP_SDK_INTEGRATION_EXT_FIXTURE_ARGUMENTS})
 mcp_add_reference_v2_ext_test(mcp_sdk_integration_reference_v2_ext_framework_cpp_client_legacy_stateless_server
@@ -543,7 +545,8 @@ mcp_add_reference_v2_ext_test(mcp_sdk_integration_reference_v2_ext_apps_cpp_clie
     ext_apps_interop.py cpp-client-modern "${MCP_SDK_INTEGRATION_EXT_GATING_LABELS}" ${MCP_SDK_INTEGRATION_EXT_FIXTURE_ARGUMENTS})
 mcp_add_reference_v2_ext_test(mcp_sdk_integration_reference_v2_ext_apps_cpp_client_legacy
     ext_apps_interop.py cpp-client-legacy "${MCP_SDK_INTEGRATION_EXT_GATING_LABELS}" ${MCP_SDK_INTEGRATION_EXT_FIXTURE_ARGUMENTS})
-# Known gaps, Python side: python-sdk#3776 and python-sdk#3800 (plan deviation DEV-2).
+# Known gaps, Python side: python-sdk#3776 and the legacy-on-stateless case described above
+# (plan deviation DEV-2).
 mcp_add_reference_v2_ext_test(mcp_sdk_integration_reference_v2_ext_apps_cpp_client_legacy_server_advertisement
     ext_apps_interop.py cpp-client-legacy-server-advertisement "${MCP_SDK_INTEGRATION_EXT_GAP_LABELS}" ${MCP_SDK_INTEGRATION_EXT_FIXTURE_ARGUMENTS})
 mcp_add_reference_v2_ext_test(mcp_sdk_integration_reference_v2_ext_apps_cpp_client_legacy_stateless_server

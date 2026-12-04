@@ -53,10 +53,14 @@ cmake --build build/ci --parallel
 # build/ci/examples/
 ```
 
-The examples that need no peer and end on their own (`minimal_example.cpp`, `bidirectional_sampling_elicitation/`, `http_listen_example/`, `http_client_auth/` and the four in-process extension examples) also run as tests when the test suite is built:
+Every example also runs as a test. The ones that need no peer and end on their own (`minimal_example.cpp`, `bidirectional_sampling_elicitation/`, `http_listen_example/`, `http_client_auth/` and the four in-process extension examples) are run directly; the server examples (`stdio_server/`, `simple_stdio_server/`, `dual_transport_server/`, `http_server_auth/`) are driven by `smoke_test_servers.py` (Python 3, not on Windows). They run when the test suite is built:
 
 ```bash
 ctest --test-dir build/ci -C Release -L examples --output-on-failure
 ```
+
+`consumer_find_package/` is part of that run: it is configured and built against the installed SDK and then executed.
+
+`oauth_client_credentials/`, `enterprise_managed_authorization/` and `jwt_resource_server/` run end to end against a Keycloak in Docker; see [`tests/idp_e2e/`](../tests/idp_e2e/README.md).
 
 For detailed instructions on running each example, see the individual `README.md` files inside each example directory.

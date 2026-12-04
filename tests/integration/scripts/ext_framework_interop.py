@@ -14,7 +14,8 @@ mcp 2.2.0 is broken on its side; each checks the raw wire first, so a failure na
   initialize result (python-sdk#3776, fix unreleased);
 - `cpp-client-legacy-stateless-server`: the declaration a legacy C++ client made at
   initialize must reach a `stateless_http=True` Python server's handlers; 2.2.0 does not pass
-  the initialize capabilities to later legacy stateless requests (python-sdk#3800, open).
+  the initialize capabilities to later legacy stateless requests. No upstream issue covers
+  this case; python-sdk#3800 (open) is related but reports the 2026-07-28 per-request path.
 """
 
 from __future__ import annotations
@@ -165,7 +166,7 @@ def cpp_client_scenario(scenario: str, cpp_client: str, endpoint: str) -> None:
         report = json.loads(raw.call_tool("probe_extension", {})["content"][0]["text"])
         require(
             report["declared"] and report["settings"] == {"side": "raw"},
-            "python-sdk#3800 (mcp 2.2.0): with stateless_http=True a legacy request does not see the "
+            "mcp 2.2.0 (related: python-sdk#3800): with stateless_http=True a legacy request does not see the "
             f"capabilities declared at initialize; a raw probe saw {report!r}",
         )
         run_cpp_client(cpp_client, endpoint, "legacy", ["client-declaration"])

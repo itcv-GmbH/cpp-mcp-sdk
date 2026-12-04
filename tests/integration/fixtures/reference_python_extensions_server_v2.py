@@ -108,7 +108,7 @@ def main() -> int:
     parser.add_argument(
         "--stateless",
         action="store_true",
-        help="serve with stateless_http=True; legacy requests then never see initialize (python-sdk#3800)",
+        help="serve with stateless_http=True; legacy requests then never see initialize (related: python-sdk#3800)",
     )
     args = parser.parse_args()
 

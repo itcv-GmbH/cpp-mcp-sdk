@@ -110,6 +110,12 @@ protocol revisions and known limits are in [docs/extensions.md](docs/extensions.
   Catch2 JUnit XML files produced by `ctest`, empty by default).
 - Build option `MCP_SDK_SANITIZER` (`address` for AddressSanitizer with UndefinedBehaviorSanitizer, `thread` for
   ThreadSanitizer), off by default.
+- Build option `MCP_SDK_IDP_E2E_TESTS` (off by default) and the `idp_e2e` tests: the `oauth_client_credentials`,
+  `enterprise_managed_authorization` and `jwt_resource_server` examples run end to end against a Keycloak in Docker
+  (`tests/idp_e2e/README.md`). The `consumer_find_package` example is built against the installed SDK and run under
+  `ctest -L examples`, and so are the server examples `stdio_server`, `simple_stdio_server`, `dual_transport_server`
+  and `http_server_auth`, driven by `examples/smoke_test_servers.py` (not on Windows). Every example now runs in CI.
+  `dual_transport_server` takes its HTTP port as an optional first argument.
 - Examples `tasks_extension`, `apps_extension`, `skills_extension`, `server_card`, `oauth_client_credentials`,
   `enterprise_managed_authorization` and `jwt_resource_server` (using separate bounded `boost::asio::thread_pool`
   pools joined on shutdown for JWT verification and JWKS refreshes); documentation in `docs/extensions.md`.
@@ -353,7 +359,8 @@ protocol revisions and known limits are in [docs/extensions.md](docs/extensions.
 ### Fixed
 
 - Examples: `http_listen_example` proposed `2026-07-28` in an `initialize` handshake and failed; it now uses
-  `2025-11-25`, the revision its session-based GET listen belongs to. `http_client_auth` decoded the hex digits
+  `2025-11-25`, the revision its session-based GET listen belongs to. It also waited exactly one second for the
+  client's answer and failed on a slow machine; it now continues when the answer arrives. `http_client_auth` decoded the hex digits
   `a` to `f` of a percent-encoded redirect wrongly and stopped with "HTTP endpoint URL must be a valid absolute URL".
   The examples that end on their own now run under `ctest` (label `examples`).
 - A `Router` that uses a shared timeout pool (`RouterOptions::timeoutPool`, `applySharedPools()`, and therefore every

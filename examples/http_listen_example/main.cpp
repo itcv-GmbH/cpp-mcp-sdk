@@ -1,4 +1,5 @@
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -46,7 +47,8 @@ constexpr std::string_view kClientInfoName = "example-http-listen-client";
 constexpr std::string_view kClientInfoVersion = "1.0.0";
 
 constexpr int kServerStartupDelayMs = 100;
-constexpr int kResponseWaitMs = 1000;
+// Upper bound for the client's answer; the example continues as soon as it arrives.
+constexpr int kResponseWaitMs = 30000;
 
 constexpr std::int64_t kRootsListRequestId = 100;
 
@@ -73,6 +75,7 @@ auto main() -> int
 
     // Track server-side state for responses
     std::mutex responseMutex;
+    std::condition_variable responseArrived;
     std::vector<mcp::jsonrpc::Response> serverReceivedResponses;
 
     // Set up request handler for initialize
@@ -129,11 +132,14 @@ auto main() -> int
 
     // Set up response handler to capture responses sent back by the client
     server.setResponseHandler(
-      [&responseMutex, &serverReceivedResponses](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Response &response) -> bool
+      [&responseMutex, &responseArrived, &serverReceivedResponses](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Response &response) -> bool
       {
-        const std::scoped_lock lock(responseMutex);
-        serverReceivedResponses.push_back(response);
-        std::cout << "[Server] Received response from client" << '\n';
+        {
+          const std::scoped_lock lock(responseMutex);
+          serverReceivedResponses.push_back(response);
+          std::cout << "[Server] Received response from client" << '\n';
+        }
+        responseArrived.notify_all();
         return true;
       });
 
@@ -216,18 +222,16 @@ auto main() -> int
     const bool enqueueSuccess = server.enqueueServerMessage(mcp::jsonrpc::Message {rootsListRequest});
     std::cout << "[Server] Enqueue result: " << (enqueueSuccess ? "success" : "failed") << '\n';
 
-    // Wait for the client to process the request and send response
-    std::this_thread::sleep_for(std::chrono::milliseconds(kResponseWaitMs));
-
     // ========================================================================
-    // Step 4: Verify the server received the response
+    // Step 4: Wait for the client's response (it arrives on another thread)
     // ========================================================================
     std::cout << "\n=== Verifying Response ===" << '\n';
 
     {
-      const std::scoped_lock lock(responseMutex);
-
-      if (serverReceivedResponses.empty())
+      std::unique_lock lock(responseMutex);
+      const bool received =
+        responseArrived.wait_for(lock, std::chrono::milliseconds(kResponseWaitMs), [&serverReceivedResponses]() -> bool { return !serverReceivedResponses.empty(); });
+      if (!received)
       {
         std::cerr << "[Server] No response received from client!" << '\n';
         return 1;

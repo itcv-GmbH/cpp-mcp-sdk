@@ -53,6 +53,7 @@ toolchain commands above for any build.
 | `MCP_SDK_ENABLE_SKILLS` | ON | Build the Skills extension (needs yaml-cpp; requires `MCP_SDK_ENABLE_TLS=ON` and `MCP_SDK_ENABLE_AUTH=ON`, else configuring fails) |
 | `MCP_SDK_CONFORMANCE_TESTS` | OFF | Build the official MCP conformance suite lane (needs Node.js and npm) |
 | `MCP_SDK_TS_INTEROP_TESTS` | OFF | Build interop tests against the TypeScript MCP SDK (needs Node.js and npm) |
+| `MCP_SDK_IDP_E2E_TESTS` | OFF | Run the OAuth examples end to end against a Keycloak identity provider (needs a running Keycloak, Python 3 and `openssl`; see `tests/idp_e2e/README.md`) |
 | `MCP_SDK_SANITIZER` | (none) | `address` (ASan + UBSan) or `thread` (TSan) instrumentation; on Linux run TSan tests under `setarch "$(uname -m)" -R` |
 | `MCP_SDK_CATCH2_JUNIT_DIR` | (empty) | Directory for per-executable Catch2 JUnit XML files produced by `ctest` (empty disables) |
 
