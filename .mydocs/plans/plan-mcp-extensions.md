@@ -680,11 +680,19 @@ A second review of `e3af66a..db2dc92` confirmed the first review's blocking find
 | Important 1: a `Router` destroyed from its own dedicated timeout worker destroyed that worker's thread pool on the worker (use-after-free on POSIX, hang on Windows) | fixed: the pools go to a helper thread. Without the fix the new test fails under Linux AddressSanitizer (heap-use-after-free, then a hang) |
 | Important 2: `Client::discover()` on a legacy-mode client was sent without the 2026-07-28 HTTP headers | fixed: the probe pushes the version in either mode and a failed probe restores the legacy header state |
 | Important 3: unbounded `-32022` retry in `discoverPeer()`, and a retry version that stayed after a fallback | fixed: one retry; a failed probe keeps no retry version; `setProtocolMode(kStateless)`, the stateless configuration and the legacy fallback reset the version |
-| Important 3, proposed restriction of the retry to versions from 2026-07-28 on | not done: `versioning.md` says the client "retries with a supported version", and two tests on `main` pin the retry with `2025-11-25`. Owner decision if wanted |
+| Important 3, proposed restriction of the retry to versions from 2026-07-28 on | done on 2026-12-04 by owner decision (section 16.5) |
 | Nit 1: a sampling entry of `inputRequests` was not checked against `CreateMessageRequest` | fixed |
 | Nit 2: a zero size limit meant "unlimited" to the SSE parser and "the 8 MiB default" to the Server Card fetcher | fixed at the two callers: zero accepts no payload |
 | Nit 3: the enterprise-managed flow resolves the token endpoint host before the identity assertion and again at connect | kept on purpose: the first resolution refuses a blocked target before the identity provider is contacted |
 | Nit 4: directory budget multiplication, `#ifdef _WIN32`, extra `notifications/tasks` | budget saturates; a `tasks/update` that answers the last outstanding request no longer notifies; `#ifdef _WIN32` stays, because the repository's clang-tidy configuration (`readability-use-concise-preprocessor-directives`) rejects `#if defined(_WIN32)` there |
+
+### 16.5 Owner decisions of 2026-12-04
+
+| Decision | Result |
+|---|---|
+| Remove `SessionOptions::threading` | removed with `SessionThreading`, `HandlerThreadingPolicy` and `Executor`; nothing in `src/` read them. Source-breaking for code that set the option |
+| Refresh the embedded `2025-11-25` schema | `schema.json` and `schema.ts` are upstream `c4c367f9`; the load-time `NumberSchema` patch is gone, the `ElicitResult.content` patch stays (still `integer` upstream) |
+| Restrict the `-32022` retry to stateless revisions | the retry selects only from revisions `>= 2026-07-28`. With one such revision in the SDK the retry cannot fire today; it takes effect with the next revision. The two tests that pinned a retry with `2025-11-25` now assert that no retry happens |
 
 ## Appendix A: Events (deferred)
 

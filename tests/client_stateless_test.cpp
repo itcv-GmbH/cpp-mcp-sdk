@@ -379,113 +379,7 @@ TEST_CASE("stateless client: typed server/discover returns versions, capabilitie
   REQUIRE(*client->selectedProtocolVersion() == mcp::sdk::kProtocolVersion20260728);
 }
 
-TEST_CASE("stateless client: -32022 on discover retries with a mutual version without corrupting lifecycle", "[client][stateless]")
-{
-  auto client = Client::create();
-  auto transport = std::make_shared<ScriptedTransport>(client);
-  client->setProtocolMode(ClientProtocolMode::kStateless);
-  std::atomic<int> discoverCalls {0};
-  transport->setResponder(
-    [&discoverCalls](const mcp::jsonrpc::Request &request) -> std::optional<mcp::jsonrpc::Response>
-    {
-      if (request.method == "server/discover")
-      {
-        ++discoverCalls;
-        if (discoverCalls.load() == 1)
-        {
-          // Modern server that does not support the requested version.
-          mcp::jsonrpc::JsonValue data = mcp::jsonrpc::JsonValue::object();
-          mcp::jsonrpc::JsonValue supported = mcp::jsonrpc::JsonValue::array();
-          supported.push_back(mcp::sdk::kProtocolVersion20251125);
-          data["supported"] = std::move(supported);
-          data["requested"] = mcp::sdk::kProtocolVersion20260728;
-          return makeErrorResponse(request.id, mcp::client::kUnsupportedProtocolVersionErrorCode, "Unsupported protocol version", std::move(data));
-        }
-
-        const mcp::jsonrpc::JsonValue meta = request.params.has_value() && (*request.params).contains("_meta") ? (*request.params)["_meta"] : mcp::jsonrpc::JsonValue::object();
-        return makeSuccessResponse(request.id, makeDiscoverResult(meta));
-      }
-
-      if (request.method == "tools/list")
-      {
-        mcp::jsonrpc::JsonValue result = mcp::jsonrpc::JsonValue::object();
-        result["resultType"] = mcp::sdk::kResultTypeComplete;
-        result["tools"] = mcp::jsonrpc::JsonValue::array();
-        result["ttlMs"] = std::int64_t {0};
-        result["cacheScope"] = "private";
-        return makeSuccessResponse(request.id, std::move(result));
-      }
-
-      return std::nullopt;
-    });
-
-  client->attachTransport(transport);
-  client->start();
-
-  // The probe retries with the mutual version; no exception, mode stays
-  // stateless, and the subsequent request carries the retried version.
-  const auto tools = client->listTools();
-  REQUIRE(tools.tools.empty());
-  REQUIRE(discoverCalls.load() == 2);
-  REQUIRE(client->activeProtocolMode() == ClientProtocolMode::kStateless);
-
-  const auto messages = transport->messages();
-  bool foundToolsList = false;
-  for (const auto &message : messages)
-  {
-    const auto method = requestMethod(message);
-    if (!method.has_value() || *method != "tools/list")
-    {
-      continue;
-    }
-
-    const auto *params = requestParams(message);
-    REQUIRE(params != nullptr);
-    REQUIRE((*params).contains("_meta"));
-    REQUIRE((*params)["_meta"][mcp::sdk::kMetaProtocolVersionKey].as<std::string>() == std::string(mcp::sdk::kProtocolVersion20251125));
-    foundToolsList = true;
-  }
-
-  REQUIRE(foundToolsList);
-}
-
-TEST_CASE("stateless client: a peer that names another version on every -32022 gets one retry only", "[client][stateless]")
-{
-  auto client = Client::create();
-  auto transport = std::make_shared<ScriptedTransport>(client);
-  client->setProtocolMode(ClientProtocolMode::kStateless);
-  std::atomic<int> discoverCalls {0};
-  transport->setResponder(
-    [&discoverCalls](const mcp::jsonrpc::Request &request) -> std::optional<mcp::jsonrpc::Response>
-    {
-      if (request.method != "server/discover")
-      {
-        return std::nullopt;
-      }
-
-      // Always names the version the client did not just request.
-      ++discoverCalls;
-      const std::string requested = (*request.params)["_meta"][mcp::sdk::kMetaProtocolVersionKey].as<std::string>();
-      mcp::jsonrpc::JsonValue data = mcp::jsonrpc::JsonValue::object();
-      mcp::jsonrpc::JsonValue supported = mcp::jsonrpc::JsonValue::array();
-      supported.push_back(requested == mcp::sdk::kProtocolVersion20260728 ? mcp::sdk::kProtocolVersion20251125 : mcp::sdk::kProtocolVersion20260728);
-      data["supported"] = std::move(supported);
-      return makeErrorResponse(request.id, mcp::client::kUnsupportedProtocolVersionErrorCode, "Unsupported protocol version", std::move(data));
-    });
-
-  client->attachTransport(transport);
-  client->start();
-
-  const int callsBefore = discoverCalls.load();
-  REQUIRE_THROWS_AS(client->discover(), mcp::client::UnsupportedProtocolVersionError);
-  REQUIRE(discoverCalls.load() - callsBefore == 2);
-  // The version the retry tried in vain is not kept.
-  REQUIRE(client->activeProtocolMode() == ClientProtocolMode::kStateless);
-  REQUIRE(*client->selectedProtocolVersion() == mcp::sdk::kProtocolVersion20260728);
-  client->stop();
-}
-
-TEST_CASE("stateless client: a failed probe does not leave its retry version behind", "[client][stateless]")
+TEST_CASE("stateless client: -32022 that names only a handshake revision is not retried", "[client][stateless]")
 {
   auto client = Client::create();
   auto transport = std::make_shared<ScriptedTransport>(client);
@@ -505,18 +399,14 @@ TEST_CASE("stateless client: a failed probe does not leave its retry version beh
         return makeSuccessResponse(request.id, makeDiscoverResult(meta));
       }
 
-      if (meta[mcp::sdk::kMetaProtocolVersionKey].as<std::string>() == mcp::sdk::kProtocolVersion20260728)
-      {
-        mcp::jsonrpc::JsonValue data = mcp::jsonrpc::JsonValue::object();
-        mcp::jsonrpc::JsonValue supported = mcp::jsonrpc::JsonValue::array();
-        supported.push_back(mcp::sdk::kProtocolVersion20251125);
-        data["supported"] = std::move(supported);
-        return makeErrorResponse(request.id, mcp::client::kUnsupportedProtocolVersionErrorCode, "Unsupported protocol version", std::move(data));
-      }
-
-      // The retry with the older version meets a peer without server/discover.
-      constexpr std::int32_t kMethodNotFound = -32601;
-      return makeErrorResponse(request.id, kMethodNotFound, "Method not found");
+      // 2025-11-25 has no per-request metadata, so a modern request must
+      // never be re-sent under that name.
+      mcp::jsonrpc::JsonValue data = mcp::jsonrpc::JsonValue::object();
+      mcp::jsonrpc::JsonValue supported = mcp::jsonrpc::JsonValue::array();
+      supported.push_back(mcp::sdk::kProtocolVersion20251125);
+      data["supported"] = std::move(supported);
+      data["requested"] = mcp::sdk::kProtocolVersion20260728;
+      return makeErrorResponse(request.id, mcp::client::kUnsupportedProtocolVersionErrorCode, "Unsupported protocol version", std::move(data));
     });
 
   const auto discoverVersions = [&transport]() -> std::vector<std::string>
@@ -537,20 +427,20 @@ TEST_CASE("stateless client: a failed probe does not leave its retry version beh
   client->attachTransport(transport);
   client->start();
 
-  REQUIRE_THROWS_AS(client->discover(), std::runtime_error);
+  const std::size_t callsBefore = discoverVersions().size();
+  REQUIRE_THROWS_AS(client->discover(), mcp::client::UnsupportedProtocolVersionError);
+
+  // One request, no retry, and the client is still a 2026-07-28 client.
   const std::vector<std::string> failedVersions = discoverVersions();
-  REQUIRE(failedVersions.size() >= 2);
-  REQUIRE(failedVersions.back() == mcp::sdk::kProtocolVersion20251125);
+  REQUIRE(failedVersions.size() == callsBefore + 1);
+  REQUIRE(std::all_of(failedVersions.begin(), failedVersions.end(), [](const std::string &version) -> bool { return version == mcp::sdk::kProtocolVersion20260728; }));
+  REQUIRE(client->activeProtocolMode() == ClientProtocolMode::kStateless);
+  REQUIRE(*client->selectedProtocolVersion() == mcp::sdk::kProtocolVersion20260728);
 
-  // Opting into stateless again starts from the stateless revision.
+  // The same client works once the peer speaks the stateless revision.
   peerIsModern.store(true);
-  client->setProtocolMode(ClientProtocolMode::kLegacy);
-  client->setProtocolMode(ClientProtocolMode::kStateless);
   static_cast<void>(client->discover());
-
-  const std::vector<std::string> allVersions = discoverVersions();
-  REQUIRE(allVersions.size() == failedVersions.size() + 1);
-  REQUIRE(allVersions.back() == mcp::sdk::kProtocolVersion20260728);
+  REQUIRE(discoverVersions().back() == mcp::sdk::kProtocolVersion20260728);
   REQUIRE(*client->selectedProtocolVersion() == mcp::sdk::kProtocolVersion20260728);
   client->stop();
 }

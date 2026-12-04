@@ -19,7 +19,7 @@
 //   - sampling semantic validation: unbalanced tool_use/tool_result ids
 //     (~1325-1331)
 //   - task status observer notification failure reporting (~1715-1722)
-//   - dispatchModernRequest transparent -32022 downgrade retry (~2896-2917)
+//   - dispatchModernRequest -32022 without a mutual stateless revision
 //   - cached pages for listTools/listPrompts/readResource (~2949-2955,
 //     ~3187-3191, ~3105-3109) and base64 blob content parsing (~699-703)
 //   - makeAuthContextFingerprint execution via connectHttp bearer token
@@ -1011,7 +1011,7 @@ TEST_CASE("Coverage client: sendRequestAsync callback exceptions go through the 
   }
 }
 
-TEST_CASE("Coverage client: stateless -32022 triggers the one-shot downgrade retry", "[coverage][client][modern]")
+TEST_CASE("Coverage client: stateless -32022 naming only a handshake revision is not retried", "[coverage][client][modern]")
 {
   auto client = std::make_shared<mcp::client::Client>(makeSession());
   client->setProtocolMode(mcp::client::ClientProtocolMode::kStateless);
@@ -1050,8 +1050,7 @@ TEST_CASE("Coverage client: stateless -32022 triggers the one-shot downgrade ret
 
       if (version == std::string(mcp::client::kStatelessProtocolVersion))
       {
-        // Soft -32022 with the server's supported list: the client retries
-        // once with a mutually supported revision instead of failing.
+        // -32022 whose supported list holds no stateless revision.
         mcp::jsonrpc::ErrorResponse error;
         error.id = request.id;
         error.error.code = mcp::client::kUnsupportedProtocolVersionErrorCode;
@@ -1082,12 +1081,11 @@ TEST_CASE("Coverage client: stateless -32022 triggers the one-shot downgrade ret
   client->attachTransport(transport);
   client->start();
 
-  const auto tools = client->listTools();
-  REQUIRE(tools.tools.empty());
+  // The server names only a handshake revision, which a stateless request
+  // cannot be re-sent under: the error reaches the caller after one attempt.
+  REQUIRE_THROWS_WITH(client->listTools(), Catch::Matchers::ContainsSubstring("-32022"));
 
-  // Two wire attempts with distinct ids; the retry self-describes with the
-  // downgraded revision, and the selection is retained afterwards.
-  std::vector<std::pair<std::string, std::string>> attempts;
+  std::vector<std::string> attempts;
   for (const auto &message : transport->messages())
   {
     const auto *request = std::get_if<mcp::jsonrpc::Request>(&message);
@@ -1096,18 +1094,11 @@ TEST_CASE("Coverage client: stateless -32022 triggers the one-shot downgrade ret
       continue;
     }
 
-    const std::string version =
-      request->params.has_value() && (*request->params).contains("_meta") && (*request->params)["_meta"].contains(std::string(mcp::sdk::kMetaProtocolVersionKey))
-      ? (*request->params)["_meta"][std::string(mcp::sdk::kMetaProtocolVersionKey)].as<std::string>()
-      : std::string();
-    attempts.emplace_back(std::to_string(std::get<std::int64_t>(request->id)), version);
+    attempts.push_back((*request->params)["_meta"][std::string(mcp::sdk::kMetaProtocolVersionKey)].as<std::string>());
   }
 
-  REQUIRE(attempts.size() == 2);
-  REQUIRE(attempts[0].second == std::string(mcp::client::kStatelessProtocolVersion));
-  REQUIRE(attempts[1].second == std::string(mcp::sdk::kProtocolVersion20251125));
-  REQUIRE(attempts[0].first != attempts[1].first);
-  REQUIRE(client->selectedProtocolVersion() == std::string_view(mcp::sdk::kProtocolVersion20251125));
+  REQUIRE(attempts == std::vector<std::string> {std::string(mcp::client::kStatelessProtocolVersion)});
+  REQUIRE(client->selectedProtocolVersion() == std::string_view(mcp::client::kStatelessProtocolVersion));
 }
 
 TEST_CASE("Coverage client: cacheable list/read pages are served from the result cache", "[coverage][client][caching]")

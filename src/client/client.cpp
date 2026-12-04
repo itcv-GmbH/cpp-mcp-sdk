@@ -906,13 +906,19 @@ static auto latestLegacySupportedVersion(const std::vector<std::string> &support
   return best;
 }
 
-static auto clientSupportedProtocolVersions() -> std::vector<std::string>
+// The revisions a stateless (2026-07-28 and later) exchange may select. The
+// handshake-based revisions are left out: they have no per-request metadata, so
+// a modern request or a -32022 retry must never be labelled with one. Revision
+// names are ISO dates, which order as text.
+static auto clientSupportedStatelessProtocolVersions() -> std::vector<std::string>
 {
   std::vector<std::string> versions;
-  versions.reserve(sdk::kSupportedProtocolVersions.size());
   for (const std::string_view version : sdk::kSupportedProtocolVersions)
   {
-    versions.emplace_back(version);
+    if (version >= kStatelessProtocolVersion)
+    {
+      versions.emplace_back(version);
+    }
   }
 
   return versions;
@@ -3123,7 +3129,7 @@ auto Client::adoptDiscoverResult(const jsonrpc::JsonValue &result) -> DiscoverRe
     const auto listedVersion = std::find(parsed.supportedVersions.begin(), parsed.supportedVersions.end(), activeProtocolVersion_);
     if (listedVersion == parsed.supportedVersions.end())
     {
-      const auto mutual = selectMutualProtocolVersion(parsed.supportedVersions, clientSupportedProtocolVersions());
+      const auto mutual = selectMutualProtocolVersion(parsed.supportedVersions, clientSupportedStatelessProtocolVersions());
       if (mutual.has_value())
       {
         activeProtocolVersion_ = *mutual;
@@ -3424,7 +3430,7 @@ auto Client::ensureProtocolModeResolvedOrThrow() -> void
 
 auto Client::extractRetryVersion(const jsonrpc::Response &response) -> std::optional<std::string>
 {
-  return selectMutualProtocolVersion(errorSupportedVersions(response), clientSupportedProtocolVersions());
+  return selectMutualProtocolVersion(errorSupportedVersions(response), clientSupportedStatelessProtocolVersions());
 }
 
 auto Client::syncHttpProtocolVersionHeader() -> void

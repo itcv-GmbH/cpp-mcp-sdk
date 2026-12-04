@@ -116,6 +116,12 @@ protocol revisions and known limits are in [docs/extensions.md](docs/extensions.
 
 ### Changed
 
+- Removed `SessionOptions::threading` with `SessionThreading`, `HandlerThreadingPolicy` and
+  `lifecycle::session::Executor` (headers `session_threading.hpp`, `handler_threading_policy.hpp`, `executor.hpp`).
+  The runtime never read them; handlers run where the router, client, server and transports put them. Delete the
+  assignment in code that set the option.
+- The embedded `2025-11-25` schema is the current upstream file (`c4c367f9`): `Task.ttl` may be `null`, and
+  `NumberSchema` `minimum`, `maximum` and `default` are numbers. `PinnedSchemaMetadata::sha256` changes accordingly.
 - `PinnedSchemaMetadata::upstreamSchemaUrl` of the two embedded MCP schemas names the upstream commit whose file
   the embedded copy is (same SHA-256), instead of a `main` branch URL that no longer matched it.
 - On `2026-07-28` connections, `tasks/cancel` for a task that already finished returns an empty acknowledgement
@@ -363,8 +369,11 @@ protocol revisions and known limits are in [docs/extensions.md](docs/extensions.
   `Mcp-Method` headers, so a Streamable HTTP server refused it (HTTP 400, `-32020`). The probe is now sent as a
   `2026-07-28` request in either mode; when it fails, a legacy client gets its previous header state back.
 - `server/discover` retried without limit when a peer answered every attempt with `-32022` and another supported
-  version. It now retries once. A version that a failed probe tried is no longer kept, and
-  `setProtocolMode(ClientProtocolMode::kStateless)` starts again from the `2026-07-28` revision.
+  version. It now retries once, and only with a stateless revision (`2026-07-28` or later): a `-32022` that names
+  only handshake revisions such as `2025-11-25` is reported (`UnsupportedProtocolVersionError` from `discover()`,
+  the `-32022` error from other requests) instead of re-sending a `2026-07-28`-shaped request under that name.
+  A version that a failed probe tried is no longer kept, and `setProtocolMode(ClientProtocolMode::kStateless)`
+  starts again from the `2026-07-28` revision.
 - Stateless request ids: a `2026-07-28` request that reused the JSON-RPC id of an earlier, finished request was
   refused with `-32600` (HTTP 400), because the router remembered every id and counted all stateless requests as
   one sender. An id is now refused only while an earlier request with that id is still in flight, and each stateless
