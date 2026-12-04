@@ -12,8 +12,10 @@ This SDK validates MCP messages and tool schemas against revision-pinned MCP JSO
 
 ## Upstream Sources
 
-- `https://raw.githubusercontent.com/modelcontextprotocol/specification/main/schema/2026-07-28/schema.json`
-- `https://raw.githubusercontent.com/modelcontextprotocol/specification/main/schema/2025-11-25/schema.json`
+Each URL names the upstream commit whose file is the local copy (same SHA-256):
+
+- `https://raw.githubusercontent.com/modelcontextprotocol/modelcontextprotocol/d1671b88867e0a533e684deadcda3d3db8a41bfa/schema/2026-07-28/schema.json`
+- `https://raw.githubusercontent.com/modelcontextprotocol/modelcontextprotocol/40f50ed5df37d9ee4cb90d40c9a9b3e5f91e3267/schema/2025-11-25/schema.json`
 - `https://raw.githubusercontent.com/modelcontextprotocol/ext-tasks/cc9aaac1047a9440b07486e38f37060bbebeef4c/schema/2026-07-28/schema.json`
 
 ## Runtime Usage

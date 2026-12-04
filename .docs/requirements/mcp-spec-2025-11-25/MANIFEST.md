@@ -38,7 +38,11 @@ This manifest lists the files mirrored into `.docs/requirements/mcp-spec-2025-11
 ## Schemas
 
 - `schema/schema.ts` <- https://raw.githubusercontent.com/modelcontextprotocol/specification/main/schema/2025-11-25/schema.ts
-- `schema/schema.json` <- https://raw.githubusercontent.com/modelcontextprotocol/specification/main/schema/2025-11-25/schema.json
+- `schema/schema.json` <- https://raw.githubusercontent.com/modelcontextprotocol/modelcontextprotocol/40f50ed5df37d9ee4cb90d40c9a9b3e5f91e3267/schema/2025-11-25/schema.json (sha256 `1ffe4c5577974012f5fa02af14ea88df4b7146679df1abaaad497c8d9230ca8a`)
+
+The repository was `modelcontextprotocol/specification` when the copy was taken. Upstream has changed this file twice
+since (`357adac4`, 2026-03-24: `Task.ttl` may be null; `c4c367f9`, 2026-07-27: `NumberSchema` `minimum`/`maximum`/`default`
+are numbers); the copy does not contain those changes.
 
 ## Index
 

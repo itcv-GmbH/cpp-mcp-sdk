@@ -116,6 +116,8 @@ protocol revisions and known limits are in [docs/extensions.md](docs/extensions.
 
 ### Changed
 
+- `PinnedSchemaMetadata::upstreamSchemaUrl` of the two embedded MCP schemas names the upstream commit whose file
+  the embedded copy is (same SHA-256), instead of a `main` branch URL that no longer matched it.
 - On `2026-07-28` connections, `tasks/cancel` for a task that already finished returns an empty acknowledgement
   instead of `-32602`. Sessions on `2025-11-25` keep `-32602`.
 - `notifications/tasks` are delivered to `subscriptions/listen` streams whenever the tasks extension is enabled. The

@@ -618,4 +618,16 @@ TEST_CASE("Modern pinned schema metadata matches the pinned mirror", "[schema][v
   REQUIRE(metadata.upstreamSchemaUrl.find("2026-07-28") != std::string::npos);
 }
 
+TEST_CASE("Pinned schema upstream URLs name a commit, not a branch", "[schema][validation][revision]")
+{
+  // A branch URL stops describing the embedded copy as soon as upstream edits the file.
+  const std::string modernUrl = mcp::schema::Validator::loadPinnedMcpSchemaForRevision("2026-07-28").metadata().upstreamSchemaUrl;
+  const std::string legacyUrl = mcp::schema::Validator::loadPinnedMcpSchemaForRevision("2025-11-25").metadata().upstreamSchemaUrl;
+
+  REQUIRE(modernUrl.find("/d1671b88867e0a533e684deadcda3d3db8a41bfa/schema/2026-07-28/schema.json") != std::string::npos);
+  REQUIRE(legacyUrl.find("/40f50ed5df37d9ee4cb90d40c9a9b3e5f91e3267/schema/2025-11-25/schema.json") != std::string::npos);
+  REQUIRE(modernUrl.find("/main/") == std::string::npos);
+  REQUIRE(legacyUrl.find("/main/") == std::string::npos);
+}
+
 // NOLINTEND(readability-function-cognitive-complexity)

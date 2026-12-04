@@ -33,11 +33,14 @@ namespace mcp::schema
 using JsonSchema = jsoncons::jsonschema::json_schema<JsonValue>;
 using WalkResult = jsoncons::jsonschema::walk_result;
 
-constexpr std::string_view kPinnedSchemaUpstreamUrl = "https://raw.githubusercontent.com/modelcontextprotocol/specification/main/schema/2025-11-25/schema.json";
+// The upstream commits whose schema.json files are the vendored copies (same SHA-256).
+constexpr std::string_view kPinnedSchemaUpstreamUrl =
+  "https://raw.githubusercontent.com/modelcontextprotocol/modelcontextprotocol/40f50ed5df37d9ee4cb90d40c9a9b3e5f91e3267/schema/2025-11-25/schema.json";
 constexpr std::string_view kPinnedSchemaUpstreamRef = "2025-11-25";
 constexpr std::string_view kPinnedSchemaSha256 = "1ffe4c5577974012f5fa02af14ea88df4b7146679df1abaaad497c8d9230ca8a";
 
-constexpr std::string_view kPinnedModernSchemaUpstreamUrl = "https://raw.githubusercontent.com/modelcontextprotocol/specification/main/schema/2026-07-28/schema.json";
+constexpr std::string_view kPinnedModernSchemaUpstreamUrl =
+  "https://raw.githubusercontent.com/modelcontextprotocol/modelcontextprotocol/d1671b88867e0a533e684deadcda3d3db8a41bfa/schema/2026-07-28/schema.json";
 constexpr std::string_view kPinnedModernSchemaUpstreamRef = "2026-07-28";
 constexpr std::string_view kPinnedModernSchemaSha256 = "2e3a8972df2154523045cd33e388f8856b3505cbcd7d38d048f3cd3cf6c5d937";
 
