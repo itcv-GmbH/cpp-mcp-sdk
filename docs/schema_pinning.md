@@ -7,7 +7,7 @@ This SDK validates MCP messages and tool schemas against revision-pinned MCP JSO
 | Revision | Local file | SHA-256 |
 |---|---|---|
 | `2026-07-28` | `.docs/requirements/mcp-spec-2026-07-28/schema/schema.json` | `2e3a8972df2154523045cd33e388f8856b3505cbcd7d38d048f3cd3cf6c5d937` |
-| `2025-11-25` | `.docs/requirements/mcp-spec-2025-11-25/schema/schema.json` | `1ffe4c5577974012f5fa02af14ea88df4b7146679df1abaaad497c8d9230ca8a` |
+| `2025-11-25` | `.docs/requirements/mcp-spec-2025-11-25/schema/schema.json` | `268a5f82ba70fd7e4b6dc4aa1e64f116f74b4d0edcb69dc046829c79dd4e97e7` |
 | `ext-tasks/2026-07-28` | `.docs/requirements/ext-specs/ext-tasks/schema/2026-07-28/schema.json` | `bf30afb7ac251e3e22c037b7a685f60ef6603031b5484c0d08b1fa0bbe86d460` |
 
 ## Upstream Sources
@@ -15,7 +15,7 @@ This SDK validates MCP messages and tool schemas against revision-pinned MCP JSO
 Each URL names the upstream commit whose file is the local copy (same SHA-256):
 
 - `https://raw.githubusercontent.com/modelcontextprotocol/modelcontextprotocol/d1671b88867e0a533e684deadcda3d3db8a41bfa/schema/2026-07-28/schema.json`
-- `https://raw.githubusercontent.com/modelcontextprotocol/modelcontextprotocol/40f50ed5df37d9ee4cb90d40c9a9b3e5f91e3267/schema/2025-11-25/schema.json`
+- `https://raw.githubusercontent.com/modelcontextprotocol/modelcontextprotocol/c4c367f9f58296a7053f5c78a52fd02bfbb56a49/schema/2025-11-25/schema.json`
 - `https://raw.githubusercontent.com/modelcontextprotocol/ext-tasks/cc9aaac1047a9440b07486e38f37060bbebeef4c/schema/2026-07-28/schema.json`
 
 ## Runtime Usage

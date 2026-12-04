@@ -35,9 +35,9 @@ using WalkResult = jsoncons::jsonschema::walk_result;
 
 // The upstream commits whose schema.json files are the vendored copies (same SHA-256).
 constexpr std::string_view kPinnedSchemaUpstreamUrl =
-  "https://raw.githubusercontent.com/modelcontextprotocol/modelcontextprotocol/40f50ed5df37d9ee4cb90d40c9a9b3e5f91e3267/schema/2025-11-25/schema.json";
+  "https://raw.githubusercontent.com/modelcontextprotocol/modelcontextprotocol/c4c367f9f58296a7053f5c78a52fd02bfbb56a49/schema/2025-11-25/schema.json";
 constexpr std::string_view kPinnedSchemaUpstreamRef = "2025-11-25";
-constexpr std::string_view kPinnedSchemaSha256 = "1ffe4c5577974012f5fa02af14ea88df4b7146679df1abaaad497c8d9230ca8a";
+constexpr std::string_view kPinnedSchemaSha256 = "268a5f82ba70fd7e4b6dc4aa1e64f116f74b4d0edcb69dc046829c79dd4e97e7";
 
 constexpr std::string_view kPinnedModernSchemaUpstreamUrl =
   "https://raw.githubusercontent.com/modelcontextprotocol/modelcontextprotocol/d1671b88867e0a533e684deadcda3d3db8a41bfa/schema/2026-07-28/schema.json";
@@ -943,43 +943,12 @@ static auto patchElicitResultContentTypes(JsonValue &definitions) -> void
   }
 }
 
-static auto patchNumberSchemaKeywordTypes(JsonValue &definitions) -> void
-{
-  if (!definitions.contains("NumberSchema") || !definitions.at("NumberSchema").is_object())
-  {
-    return;
-  }
-
-  JsonValue &numberSchema = definitions.at("NumberSchema");
-  if (!numberSchema.contains("properties") || !numberSchema.at("properties").is_object())
-  {
-    return;
-  }
-
-  JsonValue &properties = numberSchema.at("properties");
-  for (const std::string_view keyword : {std::string_view("minimum"), std::string_view("maximum"), std::string_view("default")})
-  {
-    const std::string key(keyword);
-    if (!properties.contains(key) || !properties.at(key).is_object())
-    {
-      continue;
-    }
-    JsonValue &keywordSchema = properties.at(key);
-    if (keywordSchema.contains("type") && keywordSchema.at("type").is_string() && keywordSchema.at("type").as<std::string>() == "integer")
-    {
-      keywordSchema["type"] = "number";
-    }
-  }
-}
-
 /// Patches an upstream MCP schema generation discrepancy at load time without
 /// modifying vendored `schema.json` files: upstream `typescript-json-schema`
 /// ran with `--defaultNumberType integer`, emitting `"integer"` instead of
 /// `"number"` in `ElicitResult.content` (`2025-11-25`, `2026-07-28`, and
-/// `ext-tasks/2026-07-28`) and in `2025-11-25`
-/// `NumberSchema.{minimum,maximum,default}`, contradicting `schema.ts` where
-/// `ElicitResult.content` allows `string | number | boolean | string[]` and
-/// `NumberSchema` bounds/defaults are `number`.
+/// `ext-tasks/2026-07-28`), contradicting `schema.ts` where
+/// `ElicitResult.content` allows `string | number | boolean | string[]`.
 static auto patchUpstreamElicitNumberTypes(JsonValue &document) -> void
 {
   if (!document.is_object() || !document.contains("$defs") || !document.at("$defs").is_object())
@@ -989,7 +958,6 @@ static auto patchUpstreamElicitNumberTypes(JsonValue &document) -> void
 
   JsonValue &definitions = document.at("$defs");
   patchElicitResultContentTypes(definitions);
-  patchNumberSchemaKeywordTypes(definitions);
 }
 
 static auto tasksExtensionSchemaDocument() -> const JsonValue &

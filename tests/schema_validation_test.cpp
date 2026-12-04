@@ -625,9 +625,31 @@ TEST_CASE("Pinned schema upstream URLs name a commit, not a branch", "[schema][v
   const std::string legacyUrl = mcp::schema::Validator::loadPinnedMcpSchemaForRevision("2025-11-25").metadata().upstreamSchemaUrl;
 
   REQUIRE(modernUrl.find("/d1671b88867e0a533e684deadcda3d3db8a41bfa/schema/2026-07-28/schema.json") != std::string::npos);
-  REQUIRE(legacyUrl.find("/40f50ed5df37d9ee4cb90d40c9a9b3e5f91e3267/schema/2025-11-25/schema.json") != std::string::npos);
+  REQUIRE(legacyUrl.find("/c4c367f9f58296a7053f5c78a52fd02bfbb56a49/schema/2025-11-25/schema.json") != std::string::npos);
   REQUIRE(modernUrl.find("/main/") == std::string::npos);
   REQUIRE(legacyUrl.find("/main/") == std::string::npos);
+}
+
+TEST_CASE("Legacy pinned schema carries the upstream corrections to Task.ttl and NumberSchema", "[schema][validation][revision]")
+{
+  const mcp::schema::Validator legacyValidator = mcp::schema::Validator::loadPinnedMcpSchema();
+  REQUIRE(legacyValidator.metadata().sha256 == "268a5f82ba70fd7e4b6dc4aa1e64f116f74b4d0edcb69dc046829c79dd4e97e7");
+
+  // A task without a time limit: `ttl` is required and may be null.
+  const mcp::schema::JsonValue unlimitedTask =
+    mcp::schema::JsonValue::parse(R"({"taskId":"task-1","status":"working","createdAt":"2026-01-01T00:00:00Z","lastUpdatedAt":"2026-01-01T00:00:00Z","ttl":null})");
+  REQUIRE(legacyValidator.validateInstance(unlimitedTask, "Task").valid);
+
+  const mcp::schema::JsonValue textTtlTask =
+    mcp::schema::JsonValue::parse(R"({"taskId":"task-1","status":"working","createdAt":"2026-01-01T00:00:00Z","lastUpdatedAt":"2026-01-01T00:00:00Z","ttl":"never"})");
+  REQUIRE_FALSE(legacyValidator.validateInstance(textTtlTask, "Task").valid);
+
+  // Bounds and default of a number field are numbers, not only integers.
+  const mcp::schema::JsonValue fractionalBounds = mcp::schema::JsonValue::parse(R"({"type":"number","minimum":0.5,"maximum":99.5,"default":1.25})");
+  REQUIRE(legacyValidator.validateInstance(fractionalBounds, "NumberSchema").valid);
+
+  const mcp::schema::JsonValue textBound = mcp::schema::JsonValue::parse(R"({"type":"number","minimum":"low"})");
+  REQUIRE_FALSE(legacyValidator.validateInstance(textBound, "NumberSchema").valid);
 }
 
 // NOLINTEND(readability-function-cognitive-complexity)

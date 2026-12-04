@@ -37,12 +37,14 @@ This manifest lists the files mirrored into `.docs/requirements/mcp-spec-2025-11
 
 ## Schemas
 
-- `schema/schema.ts` <- https://raw.githubusercontent.com/modelcontextprotocol/specification/main/schema/2025-11-25/schema.ts
-- `schema/schema.json` <- https://raw.githubusercontent.com/modelcontextprotocol/modelcontextprotocol/40f50ed5df37d9ee4cb90d40c9a9b3e5f91e3267/schema/2025-11-25/schema.json (sha256 `1ffe4c5577974012f5fa02af14ea88df4b7146679df1abaaad497c8d9230ca8a`)
+Refreshed on 2026-12-04 from `modelcontextprotocol/modelcontextprotocol` (formerly `modelcontextprotocol/specification`)
+at `c4c367f9f58296a7053f5c78a52fd02bfbb56a49`, the last commit that touched `schema/2025-11-25/schema.json`; `main`
+(`e1effa02`) has the same file. Against the previous copy (the original of 2025-11-25, `40f50ed5`), `schema.json`
+differs in two places: `Task.ttl` may be `null` (`357adac4`), and `NumberSchema` `minimum`, `maximum` and `default`
+are `number` instead of `integer` (`c4c367f9`).
 
-The repository was `modelcontextprotocol/specification` when the copy was taken. Upstream has changed this file twice
-since (`357adac4`, 2026-03-24: `Task.ttl` may be null; `c4c367f9`, 2026-07-27: `NumberSchema` `minimum`/`maximum`/`default`
-are numbers); the copy does not contain those changes.
+- `schema/schema.ts` <- https://raw.githubusercontent.com/modelcontextprotocol/modelcontextprotocol/c4c367f9f58296a7053f5c78a52fd02bfbb56a49/schema/2025-11-25/schema.ts (sha256 `e74b56e73b2e37bdb595f74ba22e428ad7f07aa3519355ba661d681298ed38ac`)
+- `schema/schema.json` <- https://raw.githubusercontent.com/modelcontextprotocol/modelcontextprotocol/c4c367f9f58296a7053f5c78a52fd02bfbb56a49/schema/2025-11-25/schema.json (sha256 `268a5f82ba70fd7e4b6dc4aa1e64f116f74b4d0edcb69dc046829c79dd4e97e7`)
 
 ## Index
 
