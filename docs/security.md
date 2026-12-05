@@ -251,9 +251,11 @@ configured `OAuthTokenVerifier` accepts:
   audience, or a result without a task isolation key: `401` with the same challenge plus `error="invalid_token"`.
   This applies to application verifiers as well as to the built-in one.
 - Missing required scopes: `403` with `error="insufficient_scope"` and the required scopes.
-- `OAuthServerAuthorizationOptions::tokenVerificationExecutor` runs verification on an application executor instead
-  of the HTTP I/O thread; set it when verification can block (the JWT verifier fetches keys over the network). The
-  I/O worker that received the request still waits for the result.
+- No HTTP I/O worker waits for a slow token verification. A verifier that implements `OAuthAsyncTokenVerifier` (the
+  built-in JWT verifier does) answers through a callback when it has to wait; any other verifier can be moved to
+  `OAuthServerAuthorizationOptions::tokenVerificationExecutor`. Either way the request is parked meanwhile, for at
+  most `HttpServerOptions::deferredRequestTimeout` (30 s, then `503`). A verifier that is neither asynchronous nor on
+  an executor runs on the I/O worker and must return quickly.
 - `protectedResourceMetadata.resource` must be an absolute `https` URL; it is the audience tokens are checked against.
 
 ### Built-in JWT verifier
@@ -282,14 +284,12 @@ security-relevant defaults:
 - JWKS outage rule: while the JWKS endpoint is unreachable, tokens signed by a key already in the cache keep verifying
   until the cached set reaches `maximumAge` (default 3600 s since the last successful retrieval). Tokens whose key is
   not cached are refused at once, and past `maximumAge` every token is refused until a retrieval succeeds.
-- Threads. What holds: verification runs on `tokenVerificationExecutor` when it is set. With
-  `JwksCacheOptions::refreshExecutor` set (on a pool separate from `tokenVerificationExecutor` so concurrent cache
-  misses cannot starve refreshes), no retrieval runs on the I/O or verification threads, and a request whose key is
-  cached within `maximumAge` never waits for a refresh. Every retrieval and every wait is bounded by `fetchTimeout`.
-  What does not hold: the server's I/O worker still waits for the verification result, so a request that needs a
-  retrieval (empty cache, unknown `kid`, set past `maximumAge`) holds that worker for up to `fetchTimeout` (10 s by
-  default). Without a refresh executor, a refresh of a stale set still runs inline and delays that request, bounded by
-  `fetchTimeout`.
+- Threads: the token is checked on the I/O worker that received the request, and that worker never waits for a key
+  retrieval. A request that needs one (empty cache, unfamiliar `kid`, set past `maximumAge`) is parked and continues
+  when the retrieval has ended; requests whose key is cached are answered meanwhile. Retrievals run on
+  `JwksCacheOptions::refreshExecutor`, or on a thread the cache starts for them. An unauthenticated caller can make
+  the server retrieve the keys by sending tokens with unfamiliar `kid` values, at most once per
+  `minimumFetchInterval` (30 s); such requests hold a connection, not a thread, until the retrieval ends.
 - Diagnostics name the failure and the claim, never the token, its segments or claim values.
 
 ## Extensions
@@ -407,7 +407,7 @@ down.
 - Require `Origin` for browser-facing HTTP deployments and configure allowlists.
 - Replace in-memory token storage with secure persistent storage.
 - Pin the authorization server issuer (`OAuthClientAuthentication::issuer`); a client secret requires it unless you opt in with `bindCredentialsOnFirstDiscovery`.
-- Serve protected resources over HTTPS and set `tokenVerificationExecutor` when the token verifier can block; give the JWT verifier's `JwksCache` a `refreshExecutor` so cached keys never wait for a refresh.
+- Serve protected resources over HTTPS. Use a token verifier that does not block the I/O workers: the built-in JWT verifier, your own `OAuthAsyncTokenVerifier`, or a blocking verifier behind `tokenVerificationExecutor`.
 - Prefer `AccessTokenProfile::kRfc9068` for the JWT verifier when the authorization server issues RFC 9068 tokens.
 - Keep the HTTP client's `connectTimeout`, and set `requestTimeout` for short exchanges you make with it.
 - Tune runtime limits to expected traffic and payload sizes.

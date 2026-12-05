@@ -73,11 +73,20 @@ protocol revisions and known limits are in [docs/extensions.md](docs/extensions.
   `OAuthHttpSecurityPolicy::allowPrivateAndLocalAddresses` (default `false`) and `dnsResolver`,
   `ResolveClientRegistrationRequest::securityPolicy` and `requestTimeout` (default `30 s`), and the default-off
   `allowLoopbackHttp` opt-in on `DiscoverySecurityPolicy` and `OAuthHttpSecurityPolicy`.
-- **Built-in JWT access-token verifier** (`mcp::auth::jwt::AccessTokenVerifier`, an `OAuthTokenVerifier`) with a
-  `JwksCache` (refresh, fetch throttle, bounded use of cached keys while the JWKS endpoint is unreachable) and an
-  optional RFC 9068 profile. `JwksCacheOptions::fetchTimeout` (default 10 s) bounds every key retrieval and every wait
-  for one; the optional `JwksCacheOptions::refreshExecutor` runs retrievals off the request path. Opt-in; application
-  verifiers keep working unchanged.
+- **Built-in JWT access-token verifier** (`mcp::auth::jwt::AccessTokenVerifier`, an `OAuthTokenVerifier` and
+  `OAuthAsyncTokenVerifier`) with a `JwksCache` (refresh, fetch throttle, bounded use of cached keys while the JWKS
+  endpoint is unreachable) and an optional RFC 9068 profile. `JwksCacheOptions::fetchTimeout` (default 10 s) bounds
+  every key retrieval; the optional `JwksCacheOptions::refreshExecutor` chooses where retrievals run. Opt-in;
+  application verifiers keep working unchanged.
+- **Token verification that does not hold an HTTP I/O worker.** A request whose bearer token cannot be verified at
+  once is parked: its connection stays open, the worker serves other requests, and the request continues on a worker
+  when the result is in. This applies to the built-in JWT verifier while it retrieves keys
+  (`JwksCache::resolveAsync()`; retrievals run on `refreshExecutor` or on a thread the cache starts), to application
+  verifiers that implement the new `auth::OAuthAsyncTokenVerifier`, and to any verifier behind
+  `tokenVerificationExecutor`. `StreamableHttpServerRunner` does this by itself. The pieces for other setups:
+  `HttpServerRuntime::setDeferrableRequestHandler()` (`HttpDeferrableRequestHandler`, `HttpResumeFunction`),
+  `StreamableHttpServer::handleRequestDeferrable()` and `HttpServerOptions::deferredRequestTimeout` (30 s, then
+  `503`).
 - **Limits, cancellation, and egress filtering**: `RuntimeLimits::maxSseBufferedBytes` (default 4 MiB) caps what one
   live SSE stream holds for a slow reader, on the server and on the client. `Client::kDefaultMaxConcurrentSubscriptions`
   (default `64`), `Client::setMaxConcurrentSubscriptions()`, and `Client::maxConcurrentSubscriptions()` bound concurrent
@@ -117,11 +126,16 @@ protocol revisions and known limits are in [docs/extensions.md](docs/extensions.
   and `http_server_auth`, driven by `examples/smoke_test_servers.py` (not on Windows). Every example now runs in CI.
   `dual_transport_server` takes its HTTP port as an optional first argument.
 - Examples `tasks_extension`, `apps_extension`, `skills_extension`, `server_card`, `oauth_client_credentials`,
-  `enterprise_managed_authorization` and `jwt_resource_server` (using separate bounded `boost::asio::thread_pool`
-  pools joined on shutdown for JWT verification and JWKS refreshes); documentation in `docs/extensions.md`.
+  `enterprise_managed_authorization` and `jwt_resource_server`; documentation in `docs/extensions.md`.
 
 ### Changed
 
+- `OAuthServerAuthorizationOptions::tokenVerificationExecutor`: behind `StreamableHttpServerRunner` the I/O worker
+  that received a request no longer waits for the verification task. The request is parked and handled when the
+  task has run, so everything the server does before authorization (origin, header and session checks, parsing the
+  body) runs once more at that point. A task the executor drops refuses the token. Without a response within
+  `HttpServerOptions::deferredRequestTimeout` (30 s) the request is answered `503`.
+  `StreamableHttpServer::handleRequest()` still waits on the calling thread.
 - Removed `SessionOptions::threading` with `SessionThreading`, `HandlerThreadingPolicy` and
   `lifecycle::session::Executor` (headers `session_threading.hpp`, `handler_threading_policy.hpp`, `executor.hpp`).
   The runtime never read them; handlers run where the router, client, server and transports put them. Delete the

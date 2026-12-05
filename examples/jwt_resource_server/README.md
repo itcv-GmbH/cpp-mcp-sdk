@@ -5,9 +5,9 @@ A protected MCP server that verifies JWT access tokens with the SDK's built-in v
 Built only when the SDK is configured with `MCP_SDK_ENABLE_TLS=ON` and `MCP_SDK_ENABLE_AUTH=ON`.
 
 This example demonstrates:
-- `JwksCache`: fetches the key set from `--jwks-uri` (HTTPS, no private addresses by default), caches it, refreshes it, and keeps using cached keys for a bounded time while the endpoint is unreachable. Each retrieval is bounded by `fetchTimeout` (10 s), and a `refreshExecutor` runs retrievals off the request path, so a request whose key is cached never waits for a refresh.
+- `JwksCache`: fetches the key set from `--jwks-uri` (HTTPS, no private addresses by default), caches it, refreshes it, and keeps using cached keys for a bounded time while the endpoint is unreachable. Each retrieval is bounded by `fetchTimeout` (10 s) and runs on a thread of the cache, never on an HTTP I/O thread.
 - `AccessTokenVerifier`: RS256 or ES256 signature, `iss` equal to `--issuer`, `aud` equal to the protected resource identifier, `exp`/`nbf`, `sub`, and the required scopes. `--rfc9068` adds the RFC 9068 rules (`typ` `at+jwt`, `client_id`, `iat`, `jti`).
-- Plugging it into the HTTP server through `OAuthServerAuthorizationOptions::tokenVerifier`, with `tokenVerificationExecutor` so verification does not run on the HTTP I/O threads. The I/O thread that received a request still waits for the result: a request that needs a key retrieval (first request, unknown `kid`) holds it for up to `fetchTimeout`.
+- Plugging it into the HTTP server through `OAuthServerAuthorizationOptions::tokenVerifier`. Tokens are checked on the HTTP I/O threads; a request that needs a key retrieval first (first request, unfamiliar `kid`) is parked until the keys are there and holds no thread meanwhile.
 - The challenges: no token gives `401` with `resource_metadata`; a token that fails verification gives `401` with `error="invalid_token"`; missing scopes give `403` with `error="insufficient_scope"`.
 
 ## Build

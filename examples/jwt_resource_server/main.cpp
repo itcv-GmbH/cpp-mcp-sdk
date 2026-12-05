@@ -17,7 +17,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
-#include <functional>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -28,8 +27,6 @@
 #include <utility>
 #include <vector>
 
-#include <boost/asio/post.hpp>
-#include <boost/asio/thread_pool.hpp>
 #include <mcp/auth/all.hpp>
 #include <mcp/auth/jwt/all.hpp>
 #include <mcp/server/all.hpp>
@@ -37,8 +34,6 @@
 #include <mcp/transport/all.hpp>
 
 static constexpr std::uint16_t kDefaultPort = 8443;
-static constexpr std::size_t kVerificationPoolThreads = 4;
-static constexpr std::size_t kRefreshPoolThreads = 2;
 
 /// `--name value` pairs; `--rfc9068` and `--insecure-loopback-jwks` take no value.
 struct Arguments
@@ -82,7 +77,7 @@ static auto parseArguments(const std::vector<std::string> &arguments) -> Argumen
   return parsed;
 }
 
-static auto makeVerifier(const Arguments &arguments, boost::asio::thread_pool &refreshPool) -> std::shared_ptr<mcp::auth::jwt::AccessTokenVerifier>
+static auto makeVerifier(const Arguments &arguments) -> std::shared_ptr<mcp::auth::jwt::AccessTokenVerifier>
 {
   mcp::auth::jwt::JwksCacheOptions keys;
   keys.jwksUri = arguments.values.at("jwks-uri");
@@ -92,10 +87,10 @@ static auto makeVerifier(const Arguments &arguments, boost::asio::thread_pool &r
     // running on this machine during development.
     keys.securityPolicy.allowLoopbackHttp = true;
   }
-  // Key retrievals run on a dedicated bounded pool (separate from verificationPool so
-  // concurrent cache misses cannot starve refreshes), never on the HTTP I/O or verification
-  // threads. Each retrieval, and each wait for one, is bounded by keys.fetchTimeout (10 s).
-  keys.refreshExecutor = [&refreshPool](std::function<void()> task) -> void { boost::asio::post(refreshPool, std::move(task)); };
+  // Key retrievals never run on the HTTP I/O threads: the cache runs them on a thread of its
+  // own (or on keys.refreshExecutor when the application sets one), and a request whose
+  // token needs one is parked meanwhile. Each retrieval is bounded by keys.fetchTimeout
+  // (10 s).
 
   mcp::auth::jwt::AccessTokenVerifierOptions options;
   options.issuer = arguments.values.at("issuer");
@@ -146,16 +141,10 @@ auto main(int argc, char *argv[]) -> int
     // The URL clients use for this endpoint; protected resource metadata requires https.
     const std::string resource = arguments.values.count("resource") != 0 ? arguments.values.at("resource") : "https://127.0.0.1:" + std::to_string(port) + "/mcp";
 
-    // Declared before authorization and runner so the server stops before the pools drain,
-    // and verificationPool drains before refreshPool.
-    boost::asio::thread_pool refreshPool(kRefreshPoolThreads);
-    boost::asio::thread_pool verificationPool(kVerificationPoolThreads);
-
     mcp::auth::OAuthServerAuthorizationOptions authorization;
-    authorization.tokenVerifier = makeVerifier(arguments, refreshPool);
-    // Verification runs on a bounded pool instead of the HTTP I/O threads; the I/O thread
-    // that received the request waits for the result.
-    authorization.tokenVerificationExecutor = [&verificationPool](std::function<void()> task) -> void { boost::asio::post(verificationPool, std::move(task)); };
+    // The verifier checks tokens on the HTTP I/O threads (signature and claims, no I/O) and
+    // parks a request whose key has to be fetched first, so no executor is needed here.
+    authorization.tokenVerifier = makeVerifier(arguments);
     // The token's "aud" must equal this identifier (unless options.audiences is set).
     authorization.protectedResourceMetadata.resource = resource;
     authorization.protectedResourceMetadata.authorizationServers = {arguments.values.at("issuer")};
@@ -185,8 +174,6 @@ auto main(int argc, char *argv[]) -> int
     std::string ignored;
     static_cast<void>(std::getline(std::cin, ignored));
     runner.stop();
-    verificationPool.join();
-    refreshPool.join();
     return 0;
   }
   catch (const std::exception &error)
