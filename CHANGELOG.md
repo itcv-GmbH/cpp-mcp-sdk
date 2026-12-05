@@ -372,6 +372,12 @@ protocol revisions and known limits are in [docs/extensions.md](docs/extensions.
 
 ### Fixed
 
+- `StreamableHttpServerRunner` ended a session on every HTTP `DELETE` that named it, also one the server refused
+  (`401` without a valid token, `403`, `405` with `allowDeleteSession = false`), and on every `404`, also one for
+  an unknown path. Knowing a session id was therefore enough to end the session without a token. The runner now
+  ends a session only when the transport no longer holds it: after an accepted `DELETE`, and after a `404` for an
+  unknown, expired or terminated session. A `GET` that resumes with an unknown `Last-Event-ID` stream still gets
+  `404` but no longer ends its session. New: `StreamableHttpServer::sessionState()`.
 - Examples: `http_listen_example` proposed `2026-07-28` in an `initialize` handshake and failed; it now uses
   `2025-11-25`, the revision its session-based GET listen belongs to. It also waited exactly one second for the
   client's answer and failed on a slow machine; it now continues when the answer arrives. `http_client_auth` decoded the hex digits

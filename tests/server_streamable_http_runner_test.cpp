@@ -2352,3 +2352,134 @@ TEST_CASE("StreamableHttpServerRunner leaves no pending transport state when off
     runner.stop();
   }
 }
+
+namespace
+{
+
+constexpr std::string_view kGoodToken = "good-token";
+
+/// Accepts kGoodToken only.
+class SingleTokenVerifier final : public mcp::auth::OAuthTokenVerifier
+{
+public:
+  auto verifyToken(const mcp::auth::OAuthTokenVerificationRequest &request) const -> mcp::auth::OAuthTokenVerificationResult override
+  {
+    mcp::auth::OAuthTokenVerificationResult result;
+    if (request.bearerToken == kGoodToken)
+    {
+      result.status = mcp::auth::OAuthTokenVerificationStatus::kValid;
+      result.audienceBound = true;
+      result.authorizationContext.taskIsolationKey = "user-1";
+    }
+
+    return result;
+  }
+};
+
+auto withBearer(mcp_http::ServerRequest request, std::string_view token) -> mcp_http::ServerRequest
+{
+  mcp_http::setHeader(request.headers, mcp_http::kHeaderAuthorization, "Bearer " + std::string(token));
+  return request;
+}
+
+auto makePingJson() -> std::string
+{
+  return R"({"jsonrpc":"2.0","id":7,"method":"ping"})";
+}
+
+}  // namespace
+
+TEST_CASE("StreamableHttpServerRunner keeps a session whose DELETE was refused for its token", "[server][streamable_http_runner][authorization]")
+{
+  mcp::server::StreamableHttpServerRunnerOptions options;
+  options.transportOptions.http.endpoint.bindAddress = "127.0.0.1";
+  options.transportOptions.http.endpoint.path = "/mcp";
+  options.transportOptions.http.requireSessionId = true;
+  mcp::auth::OAuthServerAuthorizationOptions authorization;
+  authorization.tokenVerifier = std::make_shared<SingleTokenVerifier>();
+  authorization.protectedResourceMetadata.resource = "https://mcp.example.com/mcp";
+  authorization.protectedResourceMetadata.authorizationServers = {"https://auth.example.com"};
+  options.transportOptions.http.authorization = std::move(authorization);
+
+  mcp::server::StreamableHttpServerRunner runner(createMinimalServer, std::move(options));
+  runner.start();
+
+  mcp_transport::http::HttpClientOptions clientOptions;
+  clientOptions.endpointUrl = "http://127.0.0.1:" + std::to_string(runner.localPort()) + "/mcp";
+  mcp_transport::http::HttpClientRuntime client(std::move(clientOptions));
+
+  const mcp_http::ServerResponse initResponse = client.execute(withBearer(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeInitializeRequestJson()), kGoodToken));
+  REQUIRE(initResponse.statusCode == 200);
+  const std::optional<std::string> sessionId = mcp_http::getHeader(initResponse.headers, mcp_http::kHeaderMcpSessionId);
+  REQUIRE(sessionId.has_value());
+  REQUIRE(client.execute(withBearer(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeInitializedNotificationJson(), *sessionId), kGoodToken)).statusCode == 202);
+
+  // Knowing the session id is not enough to end the session.
+  REQUIRE(client.execute(makeRequest(mcp_http::ServerRequestMethod::kDelete, "/mcp", std::nullopt, *sessionId)).statusCode == 401);
+  REQUIRE(client.execute(withBearer(makeRequest(mcp_http::ServerRequestMethod::kDelete, "/mcp", std::nullopt, *sessionId), "other-token")).statusCode == 401);
+  REQUIRE(client.execute(withBearer(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makePingJson(), *sessionId), kGoodToken)).statusCode == 200);
+
+  // An accepted DELETE still ends it.
+  REQUIRE(client.execute(withBearer(makeRequest(mcp_http::ServerRequestMethod::kDelete, "/mcp", std::nullopt, *sessionId), kGoodToken)).statusCode == 204);
+  REQUIRE(client.execute(withBearer(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makePingJson(), *sessionId), kGoodToken)).statusCode == 404);
+
+  runner.stop();
+}
+
+TEST_CASE("StreamableHttpServerRunner keeps a session after a DELETE the transport does not allow", "[server][streamable_http_runner]")
+{
+  mcp::server::StreamableHttpServerRunnerOptions options;
+  options.transportOptions.http.endpoint.bindAddress = "127.0.0.1";
+  options.transportOptions.http.endpoint.path = "/mcp";
+  options.transportOptions.http.requireSessionId = true;
+  options.transportOptions.allowDeleteSession = false;
+
+  mcp::server::StreamableHttpServerRunner runner(createMinimalServer, std::move(options));
+  runner.start();
+
+  mcp_transport::http::HttpClientOptions clientOptions;
+  clientOptions.endpointUrl = "http://127.0.0.1:" + std::to_string(runner.localPort()) + "/mcp";
+  mcp_transport::http::HttpClientRuntime client(std::move(clientOptions));
+
+  const mcp_http::ServerResponse initResponse = client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeInitializeRequestJson()));
+  REQUIRE(initResponse.statusCode == 200);
+  const std::optional<std::string> sessionId = mcp_http::getHeader(initResponse.headers, mcp_http::kHeaderMcpSessionId);
+  REQUIRE(sessionId.has_value());
+  REQUIRE(client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeInitializedNotificationJson(), *sessionId)).statusCode == 202);
+
+  REQUIRE(client.execute(makeRequest(mcp_http::ServerRequestMethod::kDelete, "/mcp", std::nullopt, *sessionId)).statusCode == 405);
+  REQUIRE(client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makePingJson(), *sessionId)).statusCode == 200);
+
+  runner.stop();
+}
+
+TEST_CASE("StreamableHttpServerRunner keeps a session named by a request to an unknown path", "[server][streamable_http_runner]")
+{
+  mcp::server::StreamableHttpServerRunnerOptions options;
+  options.transportOptions.http.endpoint.bindAddress = "127.0.0.1";
+  options.transportOptions.http.endpoint.path = "/mcp";
+  options.transportOptions.http.requireSessionId = true;
+
+  mcp::server::StreamableHttpServerRunner runner(createMinimalServer, std::move(options));
+  runner.start();
+
+  mcp_transport::http::HttpClientOptions clientOptions;
+  clientOptions.endpointUrl = "http://127.0.0.1:" + std::to_string(runner.localPort()) + "/mcp";
+  mcp_transport::http::HttpClientRuntime client(std::move(clientOptions));
+
+  const mcp_http::ServerResponse initResponse = client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeInitializeRequestJson()));
+  REQUIRE(initResponse.statusCode == 200);
+  const std::optional<std::string> sessionId = mcp_http::getHeader(initResponse.headers, mcp_http::kHeaderMcpSessionId);
+  REQUIRE(sessionId.has_value());
+  REQUIRE(client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makeInitializedNotificationJson(), *sessionId)).statusCode == 202);
+
+  // The 404 is about the path, not about the session.
+  REQUIRE(client.execute(makeRequest(mcp_http::ServerRequestMethod::kGet, "/elsewhere", std::nullopt, *sessionId)).statusCode == 404);
+  REQUIRE(client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makePingJson(), *sessionId)).statusCode == 200);
+
+  // A 404 for a session the transport no longer holds is unchanged: the session stays gone.
+  REQUIRE(client.execute(makeRequest(mcp_http::ServerRequestMethod::kDelete, "/mcp", std::nullopt, *sessionId)).statusCode == 204);
+  REQUIRE(client.execute(makeRequest(mcp_http::ServerRequestMethod::kPost, "/mcp", makePingJson(), *sessionId)).statusCode == 404);
+
+  runner.stop();
+}

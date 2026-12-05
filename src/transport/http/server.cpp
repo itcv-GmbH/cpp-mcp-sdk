@@ -3008,6 +3008,12 @@ auto StreamableHttpServer::setSessionState(std::string_view sessionId, SessionLo
   return true;
 }
 
+auto StreamableHttpServer::sessionState(std::string_view sessionId) const -> SessionLookupState
+{
+  const std::scoped_lock lock(impl_->mutex);
+  return impl_->sessionResolver(sessionId).state;
+}
+
 auto StreamableHttpServer::handleRequest(const ServerRequest &request) -> ServerResponse
 {
   AuthorizationPass pass;

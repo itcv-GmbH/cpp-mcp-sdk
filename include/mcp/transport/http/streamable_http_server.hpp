@@ -72,6 +72,10 @@ public:
                      std::optional<std::string> negotiatedProtocolVersion = std::string(kLatestProtocolVersion)) -> void;
   auto setSessionState(std::string_view sessionId, SessionLookupState state) -> bool;
 
+  /// The state of a session, kUnknown for one the transport does not hold (never created,
+  /// or removed by an accepted DELETE or removeSession()).
+  [[nodiscard]] auto sessionState(std::string_view sessionId) const -> SessionLookupState;
+
   /// Handles one HTTP request and returns its response. With authorization configured this
   /// waits on the calling thread for the token verifier.
   [[nodiscard]] auto handleRequest(const ServerRequest &request) -> ServerResponse;
