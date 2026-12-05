@@ -5,6 +5,7 @@
 #include <memory>
 
 #include <mcp/export.hpp>
+#include <mcp/transport/http/deferrable_request_handler.hpp>
 #include <mcp/transport/http/http_server_options.hpp>
 #include <mcp/transport/http/server_request.hpp>
 #include <mcp/transport/http/server_response.hpp>
@@ -25,7 +26,12 @@ public:
   HttpServerRuntime(HttpServerRuntime &&other) noexcept;
   auto operator=(HttpServerRuntime &&other) noexcept -> HttpServerRuntime &;
 
+  /// Installs a handler that answers every request before it returns; it runs on an I/O
+  /// worker. Replaces a handler set with setDeferrableRequestHandler().
   auto setRequestHandler(HttpRequestHandler handler) -> void;
+  /// Installs a handler that may answer a request later without holding an I/O worker.
+  /// Replaces a handler set with setRequestHandler().
+  auto setDeferrableRequestHandler(HttpDeferrableRequestHandler handler) -> void;
   auto start() -> void;
   auto stop() noexcept -> void;
   [[nodiscard]] auto isRunning() const noexcept -> bool;

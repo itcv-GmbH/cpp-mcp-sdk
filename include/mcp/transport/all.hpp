@@ -1,4 +1,5 @@
 #include <mcp/transport/http/client_tls_configuration.hpp>
+#include <mcp/transport/http/deferrable_request_handler.hpp>
 #include <mcp/transport/http/header.hpp>
 #include <mcp/transport/http/header_annotations.hpp>
 #include <mcp/transport/http/header_utils.hpp>

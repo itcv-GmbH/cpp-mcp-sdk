@@ -18,6 +18,7 @@ namespace mcp::transport::http
 {
 
 inline constexpr std::int64_t kDefaultHttpServerConnectionIoTimeoutMilliseconds = 30LL * 1000LL;
+inline constexpr std::int64_t kDefaultHttpServerDeferredRequestTimeoutMilliseconds = 30LL * 1000LL;
 
 struct HttpServerOptions
 {
@@ -46,6 +47,10 @@ struct HttpServerOptions
   /// Timeout applied independently to accepted-connection handshake, read, write, and shutdown operations.
   /// Set to a non-positive duration to disable stream deadlines.
   std::chrono::milliseconds connectionIoTimeout {kDefaultHttpServerConnectionIoTimeoutMilliseconds};
+  /// Longest a request whose handler deferred its response (HttpDeferrableRequestHandler; with
+  /// authorization configured: a bearer token whose verification is still running) waits for
+  /// that response before the server answers 503. A non-positive duration disables the limit.
+  std::chrono::milliseconds deferredRequestTimeout {kDefaultHttpServerDeferredRequestTimeoutMilliseconds};
 };
 
 }  // namespace mcp::transport::http

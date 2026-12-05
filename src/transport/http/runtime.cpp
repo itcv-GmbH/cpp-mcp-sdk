@@ -34,6 +34,7 @@
 
 #include "mcp/detail/url.hpp"
 #include "mcp/sdk/error_reporter.hpp"
+#include "mcp/transport/http/deferrable_request_handler.hpp"
 #include "mcp/transport/http/header_utils.hpp"
 #include "mcp/transport/http/http_client_address_blocked_error.hpp"
 #include "mcp/transport/http/http_client_runtime.hpp"
@@ -924,6 +925,48 @@ auto errorDrainTimeout(std::chrono::milliseconds connectionIoTimeout) -> std::ch
   return kMaxErrorDrainTimeout;
 }
 
+/// `limit` from now as a timer deadline; time_point::max() without a positive
+/// limit or when the limit does not fit the clock.
+auto timerDeadlineAfter(std::chrono::milliseconds limit) -> asio::steady_timer::time_point
+{
+  const asio::steady_timer::time_point now = asio::steady_timer::clock_type::now();
+  if (limit.count() <= 0 || limit >= std::chrono::duration_cast<std::chrono::milliseconds>(asio::steady_timer::time_point::max() - now))
+  {
+    return asio::steady_timer::time_point::max();
+  }
+
+  return now + limit;
+}
+
+/// Runs a request handler or the continuation of a deferred request. An
+/// exception is reported and becomes a 500 response.
+template<typename Call>
+auto guardedHandlerCall(const HttpServerOptions &options, Call &&call) -> decltype(call())
+{
+  try
+  {
+    return call();
+  }
+  catch (const std::exception &error)
+  {
+    reportCurrentException(options.errorReporter, "HttpServerRuntime");
+    http::ServerResponse errorResponse;
+    errorResponse.statusCode = static_cast<std::uint16_t>(beast_http::status::internal_server_error);
+    errorResponse.body = std::string("Internal server error: ") + error.what();
+    http::setHeader(errorResponse.headers, http::kHeaderContentType, "text/plain");
+    return errorResponse;
+  }
+  catch (...)
+  {
+    reportCurrentException(options.errorReporter, "HttpServerRuntime");
+    http::ServerResponse errorResponse;
+    errorResponse.statusCode = static_cast<std::uint16_t>(beast_http::status::internal_server_error);
+    errorResponse.body = "Internal server error";
+    http::setHeader(errorResponse.headers, http::kHeaderContentType, "text/plain");
+    return errorResponse;
+  }
+}
+
 /// Writes an open SSE response whose later events arrive through
 /// SseStreamResponse::live: `Transfer-Encoding: chunked`, status, headers and
 /// the initial body at once, then one chunk per batch of bytes the source
@@ -963,7 +1006,7 @@ protected:
     livePendingChunk_ = std::move(response.body);
     liveIdleTimer_.emplace(session.strand_);
     liveWriteTimer_.emplace(session.strand_);
-    liveDeadline_ = liveDeadlineAfter(session.options_.limits.maxSseStreamDuration);
+    liveDeadline_ = timerDeadlineAfter(session.options_.limits.maxSseStreamDuration);
     if (liveCancelled_)
     {
       endLiveResponse();
@@ -1189,7 +1232,7 @@ private:
       return;
     }
 
-    const asio::steady_timer::time_point deadline = liveDeadlineAfter(session.options_.connectionIoTimeout);
+    const asio::steady_timer::time_point deadline = timerDeadlineAfter(session.options_.connectionIoTimeout);
     if (deadline == asio::steady_timer::time_point::max())
     {
       return;
@@ -1249,19 +1292,6 @@ private:
     liveCompleted_ = true;
     derived().finish();
   }
-  /// Deadline of a live response opened now; time_point::max() without a
-  /// positive limit or when the limit does not fit the clock.
-  static auto liveDeadlineAfter(std::chrono::milliseconds limit) -> asio::steady_timer::time_point
-  {
-    const asio::steady_timer::time_point now = asio::steady_timer::clock_type::now();
-    if (limit.count() <= 0 || limit >= std::chrono::duration_cast<std::chrono::milliseconds>(asio::steady_timer::time_point::max() - now))
-    {
-      return asio::steady_timer::time_point::max();
-    }
-
-    return now + limit;
-  }
-
   std::shared_ptr<http::SseStreamSource> liveSource_;
   std::optional<asio::steady_timer> liveIdleTimer_;
   std::optional<asio::steady_timer> liveWriteTimer_;
@@ -1282,16 +1312,167 @@ private:
   bool liveCompleted_ = false;
 };
 
+/// The request handler of a session. A handler that answers every request
+/// before it returns (HttpServerRuntime::setRequestHandler) is called without
+/// a resume function, so no request pays for one it cannot use.
+struct SessionRequestHandler
+{
+  http::HttpDeferrableRequestHandler call;
+  bool defers = false;
+};
+
+/// Lets a session wait, without a thread, for a response its handler produces
+/// later (HttpDeferrableRequestHandler). Mixed into the session classes
+/// (CRTP); everything except calling the resume function runs on the session
+/// strand.
+///
+/// While the session waits, a timer wait stays pending on its strand. That
+/// wait keeps the session alive and the event loop busy, bounds the wait
+/// (HttpServerOptions::deferredRequestTimeout, answered with 503) and gives
+/// the session's cancel() (HttpServerRuntime::stop) something to abort. The
+/// first of resume, deadline and cancel settles the request; the others then
+/// do nothing.
+template<typename Derived>
+class DeferredResponseWaiter
+{
+public:
+  DeferredResponseWaiter() = default;
+  ~DeferredResponseWaiter() = default;
+  DeferredResponseWaiter(const DeferredResponseWaiter &) = delete;
+  DeferredResponseWaiter(DeferredResponseWaiter &&) = delete;
+  auto operator=(const DeferredResponseWaiter &) -> DeferredResponseWaiter & = delete;
+  auto operator=(DeferredResponseWaiter &&) -> DeferredResponseWaiter & = delete;
+
+protected:
+  /// The resume function of this session's request. It holds the session
+  /// weakly, so a handler that keeps it does not keep the connection, and the
+  /// io_context strongly: the session it locks for a moment on a foreign
+  /// thread, and a continuation it queues after the event loop ended, are
+  /// then destroyed no later than the context their socket belongs to.
+  auto makeResumeFunction(unsigned httpVersion) -> http::HttpResumeFunction
+  {
+    Derived &session = derived();
+    return [weakSession = session.weak_from_this(), ioContext = session.ioContext_.lock(), httpVersion](http::HttpResponseContinuation continuation) -> void
+    {
+      if (const std::shared_ptr<Derived> self = weakSession.lock())
+      {
+        asio::post(self->strand_, [self, httpVersion, continuation = std::move(continuation)]() mutable -> void { self->onDeferredResume(httpVersion, std::move(continuation)); });
+      }
+    };
+  }
+
+  /// Called once the handler returned no response.
+  auto awaitDeferredResponse(unsigned httpVersion) -> void
+  {
+    Derived &session = derived();
+    if (session.cancelled_)
+    {
+      session.finish();
+      return;
+    }
+
+    deferredPhase_ = DeferredPhase::kWaiting;
+    deferredHttpVersion_ = httpVersion;
+    deferredTimer_.emplace(session.strand_);
+    deferredTimer_->expires_at(timerDeadlineAfter(session.options_.deferredRequestTimeout));
+    deferredTimer_->async_wait(asio::bind_executor(session.strand_, [self = session.shared_from_this()](beast::error_code ec) -> void { self->onDeferredTimer(ec); }));
+  }
+
+  /// Part of the session's cancel(); runs on the strand.
+  auto cancelDeferredResponse() noexcept -> void
+  {
+    if (deferredPhase_ != DeferredPhase::kWaiting)
+    {
+      return;
+    }
+
+    deferredPhase_ = DeferredPhase::kSettled;
+    deferredCancelled_ = true;
+    deferredTimer_->cancel();
+  }
+
+private:
+  enum class DeferredPhase : std::uint8_t
+  {
+    kIdle,
+    kWaiting,
+    kSettled,
+  };
+
+  auto derived() noexcept -> Derived & { return static_cast<Derived &>(*this); }
+
+  auto onDeferredResume(unsigned httpVersion, http::HttpResponseContinuation continuation) -> void
+  {
+    if (deferredPhase_ != DeferredPhase::kWaiting)
+    {
+      return;
+    }
+
+    Derived &session = derived();
+    deferredPhase_ = DeferredPhase::kSettled;
+    deferredTimer_->cancel();
+    if (!continuation)
+    {
+      session.sendResponse(httpVersion, deferredFailureResponse(beast_http::status::internal_server_error, "Internal server error"));
+      return;
+    }
+
+    session.sendResponse(httpVersion, guardedHandlerCall(session.options_, continuation));
+  }
+
+  auto onDeferredTimer(beast::error_code ec) -> void
+  {
+    Derived &session = derived();
+    if (deferredCancelled_)
+    {
+      session.finish();
+      return;
+    }
+
+    if (ec || deferredPhase_ != DeferredPhase::kWaiting)
+    {
+      // Aborted by a resume, which sends the response.
+      return;
+    }
+
+    deferredPhase_ = DeferredPhase::kSettled;
+    reportError(session.options_.errorReporter, "HttpServerRuntime", "Deferred request was not resumed before deferredRequestTimeout");
+    session.sendResponse(deferredHttpVersion_, deferredFailureResponse(beast_http::status::service_unavailable, "Request processing timed out."));
+  }
+
+  static auto deferredFailureResponse(beast_http::status status, std::string_view message) -> http::ServerResponse
+  {
+    http::ServerResponse response;
+    response.statusCode = static_cast<std::uint16_t>(status);
+    response.body = std::string(message);
+    http::setHeader(response.headers, http::kHeaderContentType, "text/plain");
+    return response;
+  }
+
+  std::optional<asio::steady_timer> deferredTimer_;
+  DeferredPhase deferredPhase_ = DeferredPhase::kIdle;
+  bool deferredCancelled_ = false;
+  unsigned deferredHttpVersion_ = 11U;
+};
+
 class PlainSession
   : public Session
   , public LiveSseResponseWriter<PlainSession>
+  , public DeferredResponseWaiter<PlainSession>
   , public std::enable_shared_from_this<PlainSession>
 {
   friend class LiveSseResponseWriter<PlainSession>;
+  friend class DeferredResponseWaiter<PlainSession>;
 
 public:
-  PlainSession(tcp::socket socket, HttpServerOptions options, SessionRegistry &registry, std::function<void()> onDone, HttpRequestHandler requestHandler)
-    : stream_(std::move(socket))
+  PlainSession(std::weak_ptr<asio::io_context> ioContext,
+               tcp::socket socket,
+               HttpServerOptions options,
+               SessionRegistry &registry,
+               std::function<void()> onDone,
+               SessionRequestHandler requestHandler)
+    : ioContext_(std::move(ioContext))
+    , stream_(std::move(socket))
     , strand_(asio::make_strand(stream_.socket().get_executor()))
     , options_(std::move(options))
     , registry_(registry)
@@ -1315,6 +1496,7 @@ public:
                      {
                        self->cancelled_ = true;
                        self->cancelLiveResponse();
+                       self->cancelDeferredResponse();
                        beast::error_code ec;
                        self->stream_.socket().cancel(ec);
                      });
@@ -1375,7 +1557,18 @@ public:
 
     beast_http::request<beast_http::string_body> request = parser_->release();
     const unsigned httpVersion = request.version();
-    http::ServerResponse serverResponse = dispatchRequest(std::move(request));
+    std::optional<http::ServerResponse> serverResponse = dispatchRequest(std::move(request), httpVersion);
+    if (!serverResponse.has_value())
+    {
+      awaitDeferredResponse(httpVersion);
+      return;
+    }
+
+    sendResponse(httpVersion, std::move(*serverResponse));
+  }
+
+  auto sendResponse(unsigned httpVersion, http::ServerResponse serverResponse) -> void
+  {
     if (isLiveResponse(serverResponse))
     {
       startLiveResponse(httpVersion, std::move(serverResponse));
@@ -1450,7 +1643,7 @@ public:
   }
 
 private:
-  auto dispatchRequest(beast_http::request<beast_http::string_body> request) -> http::ServerResponse
+  auto dispatchRequest(beast_http::request<beast_http::string_body> request, unsigned httpVersion) -> std::optional<http::ServerResponse>
   {
     const std::optional<http::ServerRequestMethod> method = toServerRequestMethod(request.method());
     if (!method.has_value())
@@ -1460,12 +1653,7 @@ private:
       return methodNotAllowed;
     }
 
-    http::ServerRequest translated;
-    translated.method = *method;
-    translated.path = std::string(request.target());
-    translated.headers = toHeaderList(request.base());
-    translated.body = std::move(request.body());
-    if (!requestHandler_)
+    if (!requestHandler_.call)
     {
       http::ServerResponse unavailable;
       unavailable.statusCode = static_cast<std::uint16_t>(beast_http::status::service_unavailable);
@@ -1474,30 +1662,19 @@ private:
       return unavailable;
     }
 
-    try
-    {
-      return requestHandler_(translated);
-    }
-    catch (const std::exception &error)
-    {
-      reportCurrentException(options_.errorReporter, "HttpServerRuntime");
-      http::ServerResponse errorResponse;
-      errorResponse.statusCode = static_cast<std::uint16_t>(beast_http::status::internal_server_error);
-      errorResponse.body = std::string("Internal server error: ") + error.what();
-      http::setHeader(errorResponse.headers, http::kHeaderContentType, "text/plain");
-      return errorResponse;
-    }
-    catch (...)
-    {
-      reportCurrentException(options_.errorReporter, "HttpServerRuntime");
-      http::ServerResponse errorResponse;
-      errorResponse.statusCode = static_cast<std::uint16_t>(beast_http::status::internal_server_error);
-      errorResponse.body = "Internal server error";
-      http::setHeader(errorResponse.headers, http::kHeaderContentType, "text/plain");
-      return errorResponse;
-    }
+    const auto translated = std::make_shared<http::ServerRequest>();
+    translated->method = *method;
+    translated->path = std::string(request.target());
+    translated->headers = toHeaderList(request.base());
+    translated->body = std::move(request.body());
+    return guardedHandlerCall(options_,
+                              [this, &translated, httpVersion]() -> std::optional<http::ServerResponse>
+                              { return requestHandler_.call(translated, requestHandler_.defers ? makeResumeFunction(httpVersion) : http::HttpResumeFunction {}); });
   }
 
+  /// Weak: a handler queued in the context owns its session, so a session owning the context
+  /// would be a cycle. See DeferredResponseWaiter::makeResumeFunction.
+  std::weak_ptr<asio::io_context> ioContext_;
   beast::tcp_stream stream_;
   asio::strand<asio::any_io_executor> strand_;
   beast::flat_buffer buffer_;
@@ -1511,25 +1688,29 @@ private:
   SessionRegistry &registry_;
   std::optional<SessionRegistry::Position> position_;
   std::function<void()> onDone_;
-  HttpRequestHandler requestHandler_;
+  SessionRequestHandler requestHandler_;
 };
 
 #if MCP_SDK_ENABLE_TLS
 class TlsSession
   : public Session
   , public LiveSseResponseWriter<TlsSession>
+  , public DeferredResponseWaiter<TlsSession>
   , public std::enable_shared_from_this<TlsSession>
 {
   friend class LiveSseResponseWriter<TlsSession>;
+  friend class DeferredResponseWaiter<TlsSession>;
 
 public:
-  TlsSession(tcp::socket socket,
+  TlsSession(std::weak_ptr<asio::io_context> ioContext,
+             tcp::socket socket,
              std::shared_ptr<ssl::context> tlsContext,
              HttpServerOptions options,
              SessionRegistry &registry,
              std::function<void()> onDone,
-             HttpRequestHandler requestHandler)
-    : stream_(std::move(socket), *tlsContext)
+             SessionRequestHandler requestHandler)
+    : ioContext_(std::move(ioContext))
+    , stream_(std::move(socket), *tlsContext)
     , strand_(asio::make_strand(beast::get_lowest_layer(stream_).socket().get_executor()))
     , tlsContext_(std::move(tlsContext))
     , options_(std::move(options))
@@ -1554,6 +1735,7 @@ public:
                      {
                        self->cancelled_ = true;
                        self->cancelLiveResponse();
+                       self->cancelDeferredResponse();
                        // Cancel on the underlying TCP stream: aborts a pending
                        // handshake, read, or write; the corresponding handler
                        // observes operation_aborted.
@@ -1633,7 +1815,18 @@ public:
 
     beast_http::request<beast_http::string_body> request = parser_->release();
     const unsigned httpVersion = request.version();
-    http::ServerResponse serverResponse = dispatchRequest(std::move(request));
+    std::optional<http::ServerResponse> serverResponse = dispatchRequest(std::move(request), httpVersion);
+    if (!serverResponse.has_value())
+    {
+      awaitDeferredResponse(httpVersion);
+      return;
+    }
+
+    sendResponse(httpVersion, std::move(*serverResponse));
+  }
+
+  auto sendResponse(unsigned httpVersion, http::ServerResponse serverResponse) -> void
+  {
     if (isLiveResponse(serverResponse))
     {
       startLiveResponse(httpVersion, std::move(serverResponse));
@@ -1732,7 +1925,7 @@ public:
   }
 
 private:
-  auto dispatchRequest(beast_http::request<beast_http::string_body> request) -> http::ServerResponse
+  auto dispatchRequest(beast_http::request<beast_http::string_body> request, unsigned httpVersion) -> std::optional<http::ServerResponse>
   {
     const std::optional<http::ServerRequestMethod> method = toServerRequestMethod(request.method());
     if (!method.has_value())
@@ -1742,12 +1935,7 @@ private:
       return methodNotAllowed;
     }
 
-    http::ServerRequest translated;
-    translated.method = *method;
-    translated.path = std::string(request.target());
-    translated.headers = toHeaderList(request.base());
-    translated.body = std::move(request.body());
-    if (!requestHandler_)
+    if (!requestHandler_.call)
     {
       http::ServerResponse unavailable;
       unavailable.statusCode = static_cast<std::uint16_t>(beast_http::status::service_unavailable);
@@ -1756,30 +1944,19 @@ private:
       return unavailable;
     }
 
-    try
-    {
-      return requestHandler_(translated);
-    }
-    catch (const std::exception &error)
-    {
-      reportCurrentException(options_.errorReporter, "HttpServerRuntime");
-      http::ServerResponse errorResponse;
-      errorResponse.statusCode = static_cast<std::uint16_t>(beast_http::status::internal_server_error);
-      errorResponse.body = std::string("Internal server error: ") + error.what();
-      http::setHeader(errorResponse.headers, http::kHeaderContentType, "text/plain");
-      return errorResponse;
-    }
-    catch (...)
-    {
-      reportCurrentException(options_.errorReporter, "HttpServerRuntime");
-      http::ServerResponse errorResponse;
-      errorResponse.statusCode = static_cast<std::uint16_t>(beast_http::status::internal_server_error);
-      errorResponse.body = "Internal server error";
-      http::setHeader(errorResponse.headers, http::kHeaderContentType, "text/plain");
-      return errorResponse;
-    }
+    const auto translated = std::make_shared<http::ServerRequest>();
+    translated->method = *method;
+    translated->path = std::string(request.target());
+    translated->headers = toHeaderList(request.base());
+    translated->body = std::move(request.body());
+    return guardedHandlerCall(options_,
+                              [this, &translated, httpVersion]() -> std::optional<http::ServerResponse>
+                              { return requestHandler_.call(translated, requestHandler_.defers ? makeResumeFunction(httpVersion) : http::HttpResumeFunction {}); });
   }
 
+  /// Weak: a handler queued in the context owns its session, so a session owning the context
+  /// would be a cycle. See DeferredResponseWaiter::makeResumeFunction.
+  std::weak_ptr<asio::io_context> ioContext_;
   ssl::stream<beast::tcp_stream> stream_;
   asio::strand<asio::any_io_executor> strand_;
   std::shared_ptr<ssl::context> tlsContext_;
@@ -1794,7 +1971,7 @@ private:
   SessionRegistry &registry_;
   std::optional<SessionRegistry::Position> position_;
   std::function<void()> onDone_;
-  HttpRequestHandler requestHandler_;
+  SessionRequestHandler requestHandler_;
 };
 #endif
 
@@ -1809,8 +1986,22 @@ struct HttpServerRuntime::Impl
 
   auto setRequestHandler(HttpRequestHandler handler) -> void
   {
+    SessionRequestHandler adapted;
+    if (handler)
+    {
+      adapted.call = [handler = std::move(handler)](const std::shared_ptr<const http::ServerRequest> &request,
+                                                    const http::HttpResumeFunction &) -> std::optional<http::ServerResponse> { return handler(*request); };
+    }
+
     const std::scoped_lock lock(mutex_);
-    requestHandler_ = std::move(handler);
+    requestHandler_ = std::move(adapted);
+  }
+
+  auto setDeferrableRequestHandler(http::HttpDeferrableRequestHandler handler) -> void
+  {
+    const std::scoped_lock lock(mutex_);
+    requestHandler_.defers = static_cast<bool>(handler);
+    requestHandler_.call = std::move(handler);
   }
 
   auto start() -> void
@@ -2142,7 +2333,7 @@ struct HttpServerRuntime::Impl
                             }
 
                             // Snapshot the handler under mutex for thread safety
-                            HttpRequestHandler handler;
+                            SessionRequestHandler handler;
                             {
                               const std::scoped_lock lock(mutex_);
                               handler = requestHandler_;
@@ -2152,7 +2343,7 @@ struct HttpServerRuntime::Impl
                             {
 #if MCP_SDK_ENABLE_TLS
                               auto session = std::make_shared<TlsSession>(
-                                std::move(socket), tlsContext_, options_, sessions_, [this]() noexcept -> void { activeConnectionCount_.fetch_sub(1); }, handler);
+                                ioContext_, std::move(socket), tlsContext_, options_, sessions_, [this]() noexcept -> void { activeConnectionCount_.fetch_sub(1); }, handler);
                               session->setRegistryPosition(sessions_.registerSession(session));
                               session->start();
 #else
@@ -2166,8 +2357,8 @@ struct HttpServerRuntime::Impl
                             }
                             else
                             {
-                              auto session =
-                                std::make_shared<PlainSession>(std::move(socket), options_, sessions_, [this]() noexcept -> void { activeConnectionCount_.fetch_sub(1); }, handler);
+                              auto session = std::make_shared<PlainSession>(
+                                ioContext_, std::move(socket), options_, sessions_, [this]() noexcept -> void { activeConnectionCount_.fetch_sub(1); }, handler);
                               session->setRegistryPosition(sessions_.registerSession(session));
                               session->start();
                             }
@@ -2186,7 +2377,7 @@ struct HttpServerRuntime::Impl
   }
 
   HttpServerOptions options_;
-  HttpRequestHandler requestHandler_;
+  SessionRequestHandler requestHandler_;
   SessionRegistry sessions_;
   std::thread serverThread_;
   std::atomic<bool> stopRequested_ {false};
@@ -2615,6 +2806,11 @@ auto HttpServerRuntime::operator=(HttpServerRuntime &&other) noexcept -> HttpSer
 auto HttpServerRuntime::setRequestHandler(HttpRequestHandler handler) -> void
 {
   impl_->setRequestHandler(std::move(handler));
+}
+
+auto HttpServerRuntime::setDeferrableRequestHandler(HttpDeferrableRequestHandler handler) -> void
+{
+  impl_->setDeferrableRequestHandler(std::move(handler));
 }
 
 auto HttpServerRuntime::start() -> void
