@@ -13,6 +13,8 @@
 #include <variant>
 #include <vector>
 
+#include <boost/asio/post.hpp>
+#include <boost/asio/thread_pool.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <mcp/jsonrpc/all.hpp>
 #include <mcp/lifecycle/session.hpp>
@@ -2666,6 +2668,13 @@ TEST_CASE("Task worker dropping the last Server reference invokes no errorReport
     const mcp::jsonrpc::Response createResponse = dispatchRequest(*server, call);
     REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(createResponse));
     REQUIRE(sync->workerLocked.get_future().wait_for(std::chrono::seconds {10}) == std::future_status::ready);
+
+    // The create response was completed on the pool thread, and that handler holds a copy
+    // of the error reporter until the pool thread has let go of it. Wait until the pool is
+    // idle, or the copy can outlive the drop below (seen once under ThreadSanitizer on CI).
+    std::promise<void> poolIdle;
+    boost::asio::post(*completionPool, [&poolIdle]() -> void { poolIdle.set_value(); });
+    REQUIRE(poolIdle.get_future().wait_for(std::chrono::seconds {10}) == std::future_status::ready);
 
     // Drop the last external reference so the worker owns the final Server reference.
     server.reset();

@@ -1,0 +1,21 @@
+{
+  "package": "SKL",
+  "scenarios": [
+    {
+      "id": "SKL-N-820",
+      "polarity": "negative",
+      "rows": ["SKL-04", "SKL-07"],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_skills_server",
+      "case": "SKL-07: on Windows, registration refuses junctions and symbolic links inside a skill and never walks a junction"
+    },
+    {
+      "id": "SKL-N-821",
+      "polarity": "negative",
+      "rows": ["SKL-04", "SKL-07"],
+      "lane": "L1",
+      "test": "mcp_sdk_test_ext_skills_server",
+      "case": "SKL-07: on Windows, disk-backed reads refuse a directory swapped for a junction or symbolic link and a file swapped for a symbolic link"
+    }
+  ]
+}

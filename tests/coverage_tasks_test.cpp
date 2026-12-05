@@ -547,15 +547,18 @@ TEST_CASE("expiry sweep purges tasks past their ttl from every read path", "[cov
 {
   InMemoryTaskStore store;
 
+  // Long enough that the task is still there when it is first read, even when this thread
+  // is descheduled in between (with 5 ms it had already expired once on a CI runner).
+  static constexpr std::int64_t kTtlMilliseconds = 500;
   TaskCreateOptions options;
-  options.ttl = 5;  // 5 ms
+  options.ttl = kTtlMilliseconds;
   const TaskRecordResult created = store.createTask(std::move(options));
   REQUIRE(created.error == TaskStoreError::kNone);
   const std::string taskId = created.task.taskId;
 
   REQUIRE(store.getTask(taskId, std::nullopt).error == TaskStoreError::kNone);
 
-  const bool purged = deadlinePoll(std::chrono::milliseconds(200), [&store, taskId]() -> bool { return store.listTasks(std::nullopt).empty(); });
+  const bool purged = deadlinePoll(std::chrono::seconds(10), [&store, taskId]() -> bool { return store.listTasks(std::nullopt).empty(); });
   REQUIRE(purged);
 
   REQUIRE(store.getTask(taskId, std::nullopt).error == TaskStoreError::kNotFound);
@@ -809,7 +812,7 @@ TEST_CASE("waitForTaskInput unblocks with not-found when the task expires", "[co
   InMemoryTaskStore store;
 
   TaskCreateOptions options;
-  options.ttl = 30;  // 30 ms
+  options.ttl = 500;  // ms; long enough for the next call to find the task on a loaded machine
   options.authContext = "owner";
   const TaskRecordResult created = store.createTask(std::move(options));
   REQUIRE(created.error == TaskStoreError::kNone);

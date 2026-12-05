@@ -789,8 +789,11 @@ TEST_CASE("Router propagates transport exception to error.data on send failure",
   request.method = "tools/call";
   request.params = mcp::jsonrpc::JsonValue::object();
 
+  // The timeout must stay out of the way: with the 30 ms used elsewhere in this file, a
+  // descheduled thread let the timer answer before the send had failed (Windows Debug CI).
+  static constexpr std::chrono::seconds kNeverReachedTimeout {30};
   mcp::jsonrpc::OutboundRequestOptions options;
-  options.timeout = std::chrono::milliseconds(kRequestTimeoutMillis);
+  options.timeout = kNeverReachedTimeout;
 
   std::future<mcp::jsonrpc::Response> responseFuture = router.sendRequest(context, request, options);
   REQUIRE(responseFuture.wait_for(std::chrono::milliseconds(kResponseWaitMillis)) == std::future_status::ready);
