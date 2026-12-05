@@ -1,10 +1,10 @@
 # Plan: one concurrency and lifetime model for cpp-mcp-sdk
 
-Status: proposed, not adopted. Written 2026-12-06. Baseline: branch `refactor/split-large-sources` at `f9ef667` (two commits ahead of `main` at `ecd9423`). Every `file:line` anchor in this document refers to that commit.
+Status: adopted by the owner on 2026-12-06, starting with package T0 only (decision D1). T0 is **locally exercised** on branch `feat/concurrency-model` (created from `refactor/split-large-sources`); its record is Appendix D. Gate M0 is not declared: that is the owner's decision after the reviewer's report (section 14). No later package has started. Baseline: `refactor/split-large-sources` at `f9ef667` (two commits ahead of `main` at `ecd9423`). Every `file:line` anchor in sections 1 to 17 and in rows G-01 to G-73 refers to that commit; T0 item 7 has since moved the contents of `src/transport/http/runtime.cpp` to `http_client_runtime.cpp` and `http_server_runtime.cpp`.
 
-This file is committed (owner decision of 2026-12-06, D10), on `refactor/split-large-sources`, not pushed. The audit reports it rests on are saved uncommitted in `.docs/requirements/concurrency-audit-2026-12-06/`.
+This file is committed (owner decision of 2026-12-06, D10), not pushed. The audit reports it rests on are saved uncommitted in `.docs/requirements/concurrency-audit-2026-12-06/`.
 
-This document is a plan only. Nothing in it authorises starting work, pushing, merging, tagging or publishing. Those powers are listed in section 14.
+Adoption authorises package T0. Starting any later package, pushing, merging, tagging and publishing stay with the owner. Those powers are listed in section 14.
 
 ## 1. Scope
 
@@ -67,7 +67,7 @@ Claims demoted at adoption:
 - "Client teardown is safe from every client-owned thread" (`e2ebf4f`), "nothing calls into the client after `stop()` returns" (`0f46e69`), and the matching rows F1-10 of the extensions plan become **locally exercised** for the scenarios their tests cover and **missing** for every cell of the teardown matrix (section 9.2) they do not cover.
 - "The Client class provides thread-safe access to all its public methods" (`include/mcp/client/client.hpp:80-81`) becomes **partial**: row G-15 names an accessor that returns a reference into guarded state.
 - "`stop()` - Thread-safe, idempotent" for the client (`client.hpp:100`) becomes **partial**: `Client::stop()` throws `std::logic_error` on five thread roles (`src/client/client.cpp:407-426`).
-- Every row of Appendix A starts as **suspected**. A suspected row is not a defect until T0 records a failing test, and not refuted until T0 records the test that refutes it.
+- Every row of Appendix A starts as **suspected**. A suspected row is not a defect until T0 records a failing test, and not refuted until T0 records the test that refutes it. Appendix D holds the result for each row.
 
 ## 4. Evidence contract (frozen in T0)
 
@@ -342,7 +342,7 @@ These hold in every package and are encoded in shared test fixtures (the teardow
 
 | ID | Deliverable | Depends on | State |
 |---|---|---|---|
-| T0 | Truthing: registry, policy check and baseline, matrix harness, benchmark baseline, requalified gap rows, audit of the unaudited areas | none | missing |
+| T0 | Truthing: registry, policy check and baseline, matrix harness, benchmark baseline, requalified gap rows, audit of the unaudited areas | none | locally exercised (Appendix D); not acceptance-verified: no CI record exists, because the branch is not pushed |
 | H0 | The gap rows that need no new model, each with a falsifying regression | T0 | missing |
 | RT | `Runtime`, `AsyncScope`, `Completion`, `CancelSource`; two existing gates moved onto `AsyncScope` | T0 | missing |
 | RTR | Router core on a strand with completions | RT | missing |
@@ -351,7 +351,7 @@ These hold in every package and are encoded in shared test fixtures (the teardow
 | SRV | Server core, tasks, status-notification queue | RTR | missing |
 | HSV | HTTP server runtime, transport and runner with one registry | SRV | missing |
 | STD | stdio server runner, attach-mode transport, subprocess client transport | CLI, SRV | missing |
-| AUX | Auth helpers and whatever else T0's audit adds | RT | missing; sized in T0 |
+| AUX | Auth helpers and the other areas T0's audit added (section 8.11) | RT | missing |
 | REL | Docs, changelog, examples, API cleanup, release readiness | all | missing |
 
 CLI/HCL and SRV/HSV are two tracks with disjoint files once `src/transport/http/runtime.cpp` is split (T0 item 7).
@@ -474,7 +474,19 @@ Named behaviour changes: a request for a session that is `Closing` gets 404; aft
 
 **STD.** Files: `src/server/stdio_runner.cpp`, `src/transport/stdio.cpp`, `src/client/stdio_client_transport.cpp`, `src/detail/inbound_loop.cpp` and its header (deleted). Closes G-04, G-11 (rest), G-28; CM-10 on stdio. Acceptance: the CM-10 scenario over a real subprocess; `StdioServerRunner::stop()` returns while the peer keeps its end open and sends nothing (POSIX gating; Windows per DEV-1); `CombinedServerRunner::stop()` stops both transports.
 
-**AUX.** Scope and acceptance are written in T0 from its audit (T0 item 6). Until then AUX is a named placeholder, not an approved scope reduction.
+**AUX.** Written in T0 from its audits (`.docs/requirements/concurrency-audit-2026-12-06/auth-helpers.md`, `mrtr-subscriptions.md`, `stdio-ext-residue.md`). The scope below is the implementer's proposal; the owner approves it when AUX starts.
+
+- `src/auth/jwt_jwks_cache.cpp`, its header and its options: the `Worker` threads go and retrievals run on the runtime; waiters become completions with a cancellation slot; a retrieval gets its own deadline; the clock and the wait hook leave the cache mutex; the two helpers that take a lock by reference go. Closes G-48, G-49, G-50, G-51 and the auth half of G-47.
+- `src/auth/loopback_receiver.cpp`: handle and core, so destruction is a `stop()`; `stop()` completes the waiter; one promise per wait. Closes G-46, G-55.
+- `src/auth/resource_authorization_session.cpp`, `src/auth/oauth_token_endpoint.cpp`, `src/auth/enterprise_managed_authorization_provider.cpp`: stored closures capture a core; the single-flight waits become completion lists with cancellation. Closes G-52 and the auth half of G-53.
+- `src/auth/protected_resource_metadata.cpp`, `src/auth/oauth_client.cpp`, `src/auth/client_registration.cpp`: the DNS preflight and the HTTP exchange run with a deadline on the blocking executor or on the asynchronous HTTP client of HCL; one registration per issuer at a time. Closes G-54, G-57.
+- `src/schema/validator.cpp`: the compiled-schema cache outlives every thread that can use it. Closes G-71.
+- Header comments of the auth classes rewritten from the evidence (G-56), together with REL.
+- Stays as documented leaf-mutex code: the in-memory token storage and client credentials store, the sync-hook registry, the grant mutex of the enterprise provider, the mutexes of `CachingAccessTokenProvider` and `ResourceAuthorizationSession`, and the mutexes of the loopback receiver and the JWKS cache once they are no longer held across I/O.
+- Public API: every auth class except `LoopbackRedirectReceiver`, `OAuthTokenVerifier` and `OAuthServerAuthorizationOptions::tokenVerificationExecutor` appeared after `v0.2.5` and can change without a deprecation step. A `runtime` field on `JwksCacheOptions`, `LoopbackReceiverOptions` and `OAuthResourceAuthorizationOptions` is an addition that Appendix C does not list yet.
+- Not in AUX: the rows T0 added for subscriptions and MRTR close with CLI (G-36, G-37, G-41, G-43, G-45, G-60, G-69, G-70, G-80, G-81, G-82) and SRV (G-35, G-38, G-39, G-40, G-42); the stdio rows close with STD (G-58, G-59, G-61 to G-68, G-72, G-73, G-77).
+
+Acceptance: every scenario of the rows above passes; the allow-list entries with `removed_by` AUX (19 at T0) are gone or are listed leaf mutexes; no JWKS retrieval, token request or discovery request can outlast its deadline or a `stop()`.
 
 **REL.** Thread-safety sections of every touched public header rewritten from the evidence; `docs/api_overview.md`, `docs/quickstart_client.md`, a new `docs/concurrency.md` describing section 6 in user terms and a migration note for handler threading; `CHANGELOG.md`; examples updated only where they used removed APIs; the API cleanup of decision D7; the final allow-list. Acceptance: every statement in `docs/concurrency.md` cites a CM scenario; `check_version_consistency.py` passes for the version the owner chooses.
 
@@ -577,9 +589,9 @@ The implementer never does these alone:
 
 ## 15. Decisions
 
-Open unless marked decided. Each open row has the implementer's recommendation.
+All decided by the owner on 2026-12-06: every recommendation below was accepted as written.
 
-| # | Question | Recommendation |
+| # | Question | Decision |
 |---|---|---|
 | D1 | Adopt the plan | Yes, starting with T0 only |
 | D2 | Release shape | H0 goes into the next release (0.3.0 when the owner re-releases it). The model is the following minor |
@@ -628,7 +640,9 @@ The work is done when, for one named commit: every row CM-01 to CM-18 that is no
 
 ## Appendix A: gap inventory of 2026-12-06
 
-All rows are **suspected** from code reading; nothing was built or run. Source: R = read by the plan author; A1, A2, A3 = audit (HTTP client; HTTP server and runners; router, session, server, tasks). "Kind": D = defect with a described failure, P = plausible under a named condition, S = stale contract.
+Rows G-01 to G-34 were written from code reading before anything was built or run. Rows G-35 to G-82 were added during T0. Every row is a hypothesis; what T0's tests found for each one, including corrections to the text below, is in Appendix D, and where the two differ Appendix D governs. In the registry a row G-nn is `GAP-nn`.
+
+Source: R = read by the plan author; A1, A2, A3 = audits before the plan (HTTP client; HTTP server and runners; router, session, server, tasks); A4, A5, A6 = audits of T0 item 6 (MRTR and subscriptions; auth helpers; stdio, extensions and the rest); B = the benchmark run; M = the teardown matrix; T = a T0 test author. "Kind": D = defect with a described failure, P = plausible under a named condition, S = stale contract.
 
 | Row | Suspected gap | Where | Src | Kind | Closed by |
 |---|---|---|---|---|---|
@@ -666,26 +680,74 @@ All rows are **suspected** from code reading; nothing was built or run. Source: 
 | G-32 | `SseStreamChannel` and `RequestCancellation` decide re-entrancy by thread id; a callback that hands work to a second thread and waits for it can deadlock | `src/transport/http/sse_stream_channel.cpp:108-125`, `:191-205`; `include/mcp/transport/http/request_cancellation.hpp:163-205` | A1 | P | HCL, HSV |
 | G-33 | `Server::stop()` completes no inbound promise; only `~Router` does, so a transport thread parked on a handler future is released only by destruction | `src/jsonrpc/router.cpp:425-436`; `src/server/server.cpp:350-398` | A3 | D | RTR |
 | G-34 | A deferred-response resume function holds the `io_context` strongly; its last reference can be dropped on a foreign thread after `stop()` | `src/transport/http/runtime.cpp:1352-1362` | A1, A2 | P | HSV |
+| G-35 | A server never passes `notifications/cancelled` to its router: `Server::handleNotification` sends every one to the subscription registry and returns, so user handlers for the method never run and the router's inbound cancel mark is never set | `src/server/server.cpp:606-610`; `src/jsonrpc/router.cpp:753-791` | A4 | D | SRV |
+| G-36 | On a client built with the public constructor (not owned by a `shared_ptr`) `ClientSubscription::cancel()` does nothing; a `listen()` that times out leaves the subscription registered, its handler live and a `maxConcurrentSubscriptions` slot taken | `src/client/client_subscriptions.cpp:723-745`, `:756-760`, `:311`; `include/mcp/client/client.hpp:188` | A4 | D | CLI |
+| G-37 | `cancelSubscription` marks the subscription cancelled and then sends `notifications/cancelled` outside any try: a throwing send skips the router abort and the end report, and every later cancel returns early; the timeout path has the same hole | `src/client/client_subscriptions.cpp:525-528`, `:581-588`, `:396-416` | A4 | P | CLI |
+| G-38 | `Server::stop()` runs `closeAll` first, which writes to sinks synchronously; a sink whose peer stopped reading stalls the stop before tasks are cancelled and outbound requests aborted | `src/server/server.cpp:362-390`; `src/server/subscription.cpp:750-757`, `:786-801` | A4 | P | SRV |
+| G-39 | The subscription registry has no stopped state: a listen opened during or after `Server::stop()` stays open with no final response, and a registry destroyed with open entries never runs their completions | `src/server/subscription.cpp:825-836`; `src/server/server_subscriptions.cpp:73-148` | A4 | P | SRV |
+| G-40 | `close()` is not ordered against deliveries a notifier has already snapshotted, nor against the pending acknowledgment: a notification can follow the final response, and the final response can precede the acknowledgment | `src/server/subscription.cpp:619-668`, `:720-805`; `src/server/stdio_runner.cpp:136-150` | A4 | P | SRV |
+| G-41 | The client's per-subscription handler is copied under the lock and called unlocked; `cancel()` and `unregisterSubscriptionHandler` do not wait for an invocation in progress | `src/client/client_dispatch.cpp:739-749`; `src/client/client_subscriptions.cpp:602-614`, `:741-744` | A4 | P | CLI |
+| G-42 | `SubscriptionRegistry` decides drain re-entrancy by thread id; a sink that hands its write to a second thread which closes or activates the same key deadlocks (the pattern of G-32) | `src/server/subscription.cpp:370-378`, `:539-543`, `:731-757` | A4 | P | SRV |
+| G-43 | Dropping the last `ClientSubscription` does not cancel the subscription (defaulted destructor): stream, handler and slot stay until the server ends the stream or the client stops | `include/mcp/client/client_subscription.hpp:33` | A4 | P | CLI |
+| G-44 | Stale contracts: `client.hpp` says `cancelSubscription` does not unregister the handler (it does); the `SubscriptionRegistry` class comment lost text and ends in a fragment | `include/mcp/client/client.hpp:313-315`; `include/mcp/server/subscription_registry.hpp:42-44` | A4 | S | CLI, SRV |
+| G-45 | A synchronous MRTR round has no overall deadline (per-attempt timeouts only, plus the time of the user's input fetcher, for up to 5 attempts), and `MrtrRoundTrip::cancel()` has no caller | `src/client/client_dispatch.cpp:319-355`; `src/mrtr/round.cpp:299-305` | A4 | P | CLI |
+| G-46 | Destroying a running `LoopbackRedirectReceiver` without `stop()` destroys its state before the HTTP runtime's threads are joined; a callback in flight uses destroyed members | `src/auth/loopback_receiver.cpp:236`, `:505-515`, `:534` | A5 | D | AUX |
+| G-47 | JWT verification blocks under the HTTP transport mutex: a synchronous `handleRequest` and a second pass that verifies again run or await the JWKS retrieval while holding it, so every request of that server waits (extends G-01 and G-26) | `src/transport/http/server.cpp:386`; `streamable_http_server_authorization.cpp:590-596`, `:474-478`; `src/auth/jwt_jwks_cache.cpp:517-545` | A5 | D | HSV, AUX |
+| G-48 | A JWKS retrieval has no deadline of its own: while one never ends, no new retrieval starts, and waiters accumulate, cannot be cancelled and keep their HTTP completions alive | `src/auth/jwt_jwks_cache.cpp:147-149`, `:336-343`, `:451-476` | A5 | P | AUX |
+| G-49 | JWKS workers join each other: a callback on one retrieval thread releases the last cache owner while a second retrieval thread joins the first | `src/auth/jwt_jwks_cache.cpp:381-416`, `:230`, `:270-280` | A5 | P | AUX |
+| G-50 | `~JwksCache` destroys the refresh executor on the releasing thread; a pool shared by the token verification and refresh executors is then destroyed on its own worker (the auth counterpart of G-20) | `include/mcp/auth/jwt/jwks_cache.hpp:39-40`, `:86-88`; `streamable_http_server_authorization.cpp:527-541` | A5 | P | AUX |
+| G-51 | `JwksCache::resolve` on a refresh-executor thread waits for a retrieval queued on that same executor: the lookup stalls for `fetchTimeout` and is refused, or waits forever when the timeout is unbounded | `src/auth/jwt_jwks_cache.cpp:171-180`, `:517-526`, `:548` | A5 | P | AUX |
+| G-52 | Token-provider single-flight waits are untimed and cannot be cancelled; waiters include the stop DELETE and the router's cancel send; a leader that re-enters its provider waits on itself | `src/auth/oauth_token_endpoint.cpp:976-990`; `src/auth/resource_authorization_session.cpp:254-261`, `:395-403`; `src/transport/http/client.cpp:722-745` | A5 | P | AUX, HCL |
+| G-53 | Authorization I/O on a transport send cannot be cancelled: the built-in token executor and discovery fetcher use a private HTTP client with no cancel hook, so a transport stop waits for it (extends G-12) | `src/transport/http/client.cpp:714-753`, `:2158`; `src/auth/resource_authorization_session.cpp:86-87` | A5 | P | HCL, AUX |
+| G-54 | The DNS preflight of discovery, token and registration requests runs with no deadline, outside the request timeouts | `src/auth/protected_resource_metadata.cpp:564-570`, `:715-730`; `src/auth/oauth_client.cpp:848-854`; `src/auth/client_registration.cpp:274-279` | A5 | P | AUX |
+| G-55 | `LoopbackRedirectReceiver`: `stop()` does not wake `waitForAuthorizationCode`; `start()` after `stop()` replaces the promise a waiter is using; two waiters can share one future | `src/auth/loopback_receiver.cpp:226-227`, `:249-261`, `:296-361` | A5 | P | AUX |
+| G-56 | Stale contracts in the auth headers: where JWKS retrievals run, that HTTP verification holds no I/O worker, and that no failure path leaves the cache waiting | `include/mcp/auth/jwt/jwks_cache.hpp:20-23`; `include/mcp/auth/jwt/access_token_verifier.hpp:33-35`; `include/mcp/auth/oauth_server_authorization_options.hpp:22-24`; `src/auth/jwt_jwks_cache.cpp:147-149` | A5 | S | AUX, REL |
+| G-57 | Two concurrent dynamic client registrations for one issuer both register; the last save wins and one caller uses a client the store does not hold | `src/auth/client_registration.cpp:619-646` | A5 | P | AUX |
+| G-58 | The stdio client transport's `stop()` takes the write lock before it closes stdin or signals the child, so a send blocked on a full pipe keeps `stop()` waiting; writes from the reader thread on both sides can form a cross-process pipe cycle | `src/client/stdio_client_transport.cpp:141-178`, `:203-211`; `src/transport/stdio.cpp:547-548` | A6 | D | STD |
+| G-59 | The stdio reader and stderr threads end only at pipe end-of-file; the pipe ends are inherited by later children and grandchildren, which then withhold end-of-file from the joins, `waitForExit` and `shutdown` | `src/transport/stdio.cpp:418`, `:450-476`, `:499-503`, `:595-682`, `:799-815` | A6 | P | STD |
+| G-60 | `Client::stop()` joins the stdio reader before it aborts in-flight requests, so a reader parked on a router future is never woken | `src/client/client.cpp:492` vs `:498`; `src/client/stdio_client_transport.cpp:190` | A6 | D | CLI |
+| G-61 | No SIGPIPE protection: a send to a child that closed its stdin kills the host process | `src/transport/stdio.cpp:547-548`; `src/client/stdio_client_transport.cpp:201-212` | A6 | P | STD |
+| G-62 | `StdioSubprocess::Impl` can be destroyed with a joinable stderr thread (`std::terminate`): move-assignment over a live subprocess, a client restart after an early exit | `src/transport/stdio.cpp:427-504`, `:513-523`, `:649-663`; `src/client/stdio_client_transport.cpp:92` | A6 | D | STD |
+| G-63 | Attach mode writes frames from the reader and from the router's sender with no lock: interleaved output | `src/transport/stdio.cpp:195-213`, `:235`, `:283`, `:309`, `:767-774` | A6 | D | STD |
+| G-64 | The attach-mode sender stays installed in the router after `run()`/`attach()` returned and refers to the caller's stream | `src/transport/stdio.cpp:767`, `:774-775` | A6 | P | STD |
+| G-65 | An oversize inbound stdio line is dropped with no report, so the matching request waits forever when it has no timeout | `src/client/stdio_client_transport.cpp:296`, `:316-319`; `src/transport/stdio.cpp:562` | A6 | D | STD |
+| G-66 | `subprocess_` is written by `start()` under one lock and read by `stop()` and `send()` under others or none; a restart after a stop on the reader thread would run two readers | `src/client/stdio_client_transport.cpp:77-111`, `:121-136`, `:164-178`, `:203-204`, `:288-296` | A6 | P | STD |
+| G-67 | Stale contracts: `StdioSubprocess` query methods and `StdioTransport` static methods are documented as thread-safe | `include/mcp/transport/stdio_subprocess.hpp:22-24`; `include/mcp/transport/stdio_transport.hpp:29-33` | A6 | S | STD |
+| G-68 | The child's stderr is always captured, grows without bound, and nothing reads it (not a concurrency defect) | `src/client/stdio_client_transport.cpp:89`; `src/transport/stdio.cpp:456-461` | A6 | D | STD |
+| G-69 | `sendRequestAsync` drops its callback silently on `stop()`, when the task cannot be posted, and when the response future holds an exception | `src/client/client_dispatch.cpp:605-629`; `src/client/client.cpp:463`, `:498`, `:518` | A6 | D | CLI |
+| G-70 | The protocol-probe gate waits untimed on another thread's probe and decides re-entrancy by thread id (the pattern of G-32) | `src/client/client_protocol_mode.cpp:481-511` | A6 | P | CLI |
+| G-71 | The process-wide compiled-schema cache is a function-local static that is destroyed at exit while task worker threads may still validate | `src/schema/validator.cpp:554-558` | A6 | P | AUX |
+| G-72 | `CombinedServerRunner` gives one factory to both runners (concurrent `SimpleServer::build`), leaves HTTP running when the stdio half throws, and is destroyed under a running stdio loop | `src/server/combined_runner.cpp:38-45`, `:60-75`, `:135-164`; `src/server/simple_server.cpp:116`, `:358` | A6 | P | STD |
+| G-73 | An attach-mode response that fails framing validation is answered with a parse error for an unknown id; the request never gets its reply | `src/transport/stdio.cpp:227-235`, `:300-317` | A6 | P | STD |
+| G-74 | `HttpServerRuntime::stop()` takes about 2 s in most runs even when idle: the posted `sessions_.cancelAll()` handler is not drained and the stop path waits out its 2 s bound | `src/transport/http/runtime.cpp:2124-2134` | B, T | D | HSV |
+| G-75 | `Router::dispatchRequest` keeps using the router after its request handler returned; a handler that releases the last owner leaves it reading freed memory | `src/jsonrpc/router.cpp:658-660`, `:528` | M | D | RTR |
+| G-76 | `HttpServerRuntime` creates its `io_context` with a concurrency hint of `workerThreadCount` while 1 + N threads run it; with one worker a second connection's handler does not run while one handler is blocked (the cause is inferred) | `src/transport/http/runtime.cpp:2169-2192` | T | D | HSV |
+| G-77 | `~StdioServerRunner` neither stops nor waits for a `run()` that is still reading on another thread; the loop then uses the destroyed runner | `src/server/stdio_runner.cpp:187`, `:300`, `:329` | M | D | STD |
+| G-78 | Two concurrent stops race in `Router::stopOutboundRequests`: it empties the in-flight table under the lock and completes the promises after releasing it, so the second stop returns while the first is still completing | `src/jsonrpc/router.cpp:1023-1047` | M | P | RTR |
+| G-79 | A token-verification task that the executor kept still calls the user's verifier after the runner's `stop()` returned | `src/transport/http/streamable_http_server_authorization.cpp:527-541` | M | D | HSV |
+| G-80 | The client's token-provider wrapper calls the provider's `authorizationContext()` after `accessToken()` returned, even when that call stopped or dropped the client: a user callback starts after the stop | `src/client/client.cpp:107-108` | M | D | CLI |
+| G-81 | `Client::stop()` on the callback worker returns at once (`try_to_lock`) while another `stop()` is still running, so its guarantees do not hold when it returns (the mechanism is inferred) | `src/client/client.cpp:449-455` | M | P | CLI |
+| G-82 | `~Client`, direct or deferred to the reaper, can free the client while an application thread is still inside a blocking HTTP send on it (the inbound lambda captures raw `this`) | `src/client/client.cpp:357-370`; `src/client/client_lifetime.cpp:343-347` | M | D | CLI |
 
 Checked by the audits with no finding: lock-order inversion in the HTTP client and in the runner; lost wakeup in `SseStreamChannel`; double completion of outbound promises in the router (an exclusive pop under the lock guards every path).
 
 ## Appendix B: policy patterns and baseline
 
-Measured on 2026-12-06 over the 87 tracked files under `src/` at `f9ef667`, with the regular expressions below. The counts are the plan author's first measurement; T0 fixes the exact expressions in the check and regenerates the numbers.
+The first measurement was taken by the plan author on 2026-12-06 over the 87 tracked files under `src/` at `f9ef667`. T0 fixed the expressions in `tools/checks/check_concurrency_policy.py` (comments, string literals and `#include` names are blanked before matching) and regenerated the numbers after the split of item 7. The baseline column holds the check's numbers: 303 enforced matches in 119 allow-list entries (`tools/checks/concurrency_allowlist.json`; by closing package: CLI 29, HSV 23, SRV 21, AUX 19, STD 11, RTR 8, HCL 8). Where the first measurement differed it is given in brackets.
 
 | Pattern | Expression (sketch) | Baseline | Largest contributors | Target at M5 |
 |---|---|---|---|---|
-| Thread objects | `\bstd::thread\b` (not `::id`) | 30 | `runtime.cpp` 7, `server_internal.hpp` 5, `client_lifetime.cpp` 4, `jwt_jwks_cache.cpp` 3 | only under `src/runtime/` |
+| Thread objects | `\bstd::thread\b` (not `::id`) | 29 [30] | `server_internal.hpp` 5, `client_lifetime.cpp` 4, `http_server_runtime.cpp` 4, `jwt_jwks_cache.cpp` 3 | only under `src/runtime/` |
 | Detach | `\.detach\(\)` | 6 | `router.cpp` 2, `server.cpp` 2, `jwt_jwks_cache.cpp` 1, `client_lifetime.cpp` 1 | 0 (1 if DEV-1 is invoked) |
-| Thread pools | `\bthread_pool\b` | 33 | `router.cpp` 16, `streamable_http_runner.cpp` 7, `client.cpp` 5, `server.cpp` 4 | only under `src/runtime/` |
-| Mutex types | `\bstd::(recursive_\|shared_\|timed_)?mutex\b` | 70 | `streamable_http_server_impl.hpp` 7, `jwt_jwks_cache.cpp` 6, `streamable_http_runner.cpp` 6, `runtime.cpp` 6, `tasks.cpp` 6 | each remaining one listed as a leaf with what it guards |
+| Thread pools | `\bthread_pool\b` | 26 [33] | `router.cpp` 12, `streamable_http_runner.cpp` 7, `client.cpp` 4, `server.cpp` 3 | only under `src/runtime/` |
+| Mutex types | `\bstd::(recursive_\|shared_\|timed_)?mutex\b` | 70 | `streamable_http_server_impl.hpp` 7, `jwt_jwks_cache.cpp` 6, `streamable_http_runner.cpp` 6, `tasks.cpp` 6 | each remaining one listed as a leaf with what it guards |
 | Condition variables | `\bstd::condition_variable` | 7 | `tasks.cpp` 2 | `AsyncScope`, the task-input wait, and what AUX justifies |
-| Thread-local state | `\bthread_local\b` | 7 | `client_lifetime.cpp` 3 | 1 (`AsyncScope` frame chain) |
+| Thread-local state | `\bthread_local\b` | 6 [7] | `client_lifetime.cpp` 2 | 1 (`AsyncScope` frame chain) |
 | Thread identity | `this_thread::get_id\(\)` | 13 | `subscription.cpp` 3, `sse_stream_channel.cpp` 3, `client_protocol_mode.cpp` 2 | 0 |
 | Waiting on a future | `[Ff]uture…(get\|wait\|wait_for\|wait_until)\(` | 19 | `client_dispatch.cpp` 6, `server.cpp` 3 | only the public blocking wrappers and the legacy-handler adapter, each listed |
 | Lock passed by reference | `std::unique_lock<std::mutex>\s*&` | 13 | `streamable_http_server_impl.hpp` 5 | 0 outside `src/auth/` pending AUX |
 | Manual unlock | `\w*[lL]ock\w*\.unlock\(\)` | 19 | `client.cpp` 6, `streamable_http_server_post.cpp` 6 | 0 in `src/client/`, `src/jsonrpc/`, `src/transport/`, `src/server/` |
-| `[this` capture | `\[\s*this\b` | 95 | `server_core_handlers.cpp` 20, `runtime.cpp` 14, `client_inbound_handlers.cpp` 9, `streamable_http_runner.cpp` 9 | only lambdas invoked before the enclosing call returns, each file listed |
+| `[this` capture | `\[\s*this\b` | 95 | `server_core_handlers.cpp` 20, `client_inbound_handlers.cpp` 9, `streamable_http_runner.cpp` 9, `http_server_runtime.cpp` 9 | only lambdas invoked before the enclosing call returns, each file listed |
 
 `std::promise` (25 sites) is not banned: a promise set by a completion is the public edge of M3. The check reports it for information.
 
@@ -726,3 +788,204 @@ Contract changes without a signature change:
 | `Client::stop()` on an SDK-owned thread | `std::logic_error` on five thread roles | legal everywhere |
 | Dropping the last `shared_ptr<Client>` inside a callback | deferred to a reaper thread | immediate |
 | Threads owned by a client | 5 at construction, more on use | none |
+
+## Appendix D: T0 record (2026-12-06)
+
+**First-pass record, not current.** This appendix states what T0 claimed before review. The independent spot-check (`.mydocs/plans/concurrency-model/m0-spot-check.md`) returned MISMATCH, and a grounding sweep of every scenario (`m0-grounding-sweep.md`) found more of the same. The tests were corrected in `fb9d80f`; sections D.3, D.4 and the totals below do not yet reflect that and are rewritten in the next commit of this file.
+
+T0 was claimed as **locally exercised**. Nothing here is acceptance: the branch is not pushed, so no CI record exists for any lane, and gate M0 is the owner's to declare after reading the reviewer's report.
+
+### D.1 Commits (branch `feat/concurrency-model`, not pushed)
+
+| Commit | Content |
+|---|---|
+| `6910516` | Item 7: `runtime.cpp` split into `http_client_runtime.cpp`, `http_server_runtime.cpp` and `runtime_internal.hpp`. Pure move: the line comparison finds no line added or lost; 106 of 106 tests pass before and after |
+| `69bf20e` | Item 2: the policy check, its unit test (41 tests) and the allow-list; wired into `run_checks.py` and the lint job |
+| `5a761cd` | Items 1 and 9 (tooling): scenario states `prefix` and `planned` in the gate script, lanes L8 and L9 in the evidence tools, `tools/extensions/run_isolated_scenarios.py` |
+| `d3119df` | Items 1, 3, 4, 5: registry files `cm_*.json` and `gap_*.json`, 11 regression suites under `tests/concurrency/`, the teardown matrix, the benchmark, CMake options `MCP_SDK_CM_PREFIX_TESTS` and `MCP_SDK_BENCHMARKS` |
+
+No file under `src/` or `include/` changed apart from the move of item 7.
+
+Two edits that section 14 reserves for the owner were made inside these commits and are reported here for approval or reversal:
+
+- `6910516` changes one comment line in `.github/workflows/ci.yml` (the file name `runtime.cpp` became `http_server_runtime.cpp`).
+- The allow-list was generated after the split, so the entries of `runtime.cpp` appear under the two new file names (116 entries before the split, 119 after; 303 matches both times). No count was raised.
+
+### D.2 How a pre-fix test is kept
+
+- A scenario with `"state": "prefix"` asserts the behaviour the closing package delivers, and fails today. Its Catch2 case carries the tag `[cm-prefix]`. It is not part of any gating run: `ctest` runs it only when `MCP_SDK_CM_PREFIX_TESTS=ON`, under the label `cm_prefix`. The closing package removes the state and the tag in the commit that makes it pass.
+- A scenario with no state is active: it passes today and gates on every lane. Active scenarios are controls of a prefix scenario or the refutation of a row.
+- A scenario with `"state": "planned"` reserves an id for a test that a later package writes (all CM rows except CM-06 to CM-08).
+- `run_isolated_scenarios.py` runs one case per process with a timeout and records `pass`, `fail` or `crash` per scenario, so a hang or a crash in one case does not hide the others. With `--verify` it exits 1 when an active scenario fails or a prefix scenario passes.
+- A matrix cell has the status `pass`, `prefix`, `na` (with the reason) or `unimplemented`. A prefix cell may be marked `sanitizer` (only that sanitizer shows the defect) or `intermittent` (today's code decides the result by timing; such a cell is kept out of the gating run even when it passes most of the time).
+
+### D.3 Records
+
+Taken on `d3119df` with a clean tree: macOS 27.0.1 arm64 (Apple M3 Max, 16 cores), AppleClang 21, Release, plus an AddressSanitizer build and a ThreadSanitizer build. The Linux rows come from the same commit in an `ubuntu:24.04` container on that machine (arm64, GCC 14.2, Release, no sanitizer build), with the tree not clean. The files are saved uncommitted in `.docs/requirements/concurrency-audit-2026-12-06/evidence-d3119df/`.
+
+| Record | Result |
+|---|---|
+| Full suite at `f9ef667` (before T0) | 106 of 106 pass, 167 s |
+| Full suite at T0, without the `cm_prefix` and `benchmark` labels | 118 of 118 pass, 162 s |
+| Label `concurrency` under ASan, under TSan, and in the auth-off build | 12 of 12, 12 of 12, 10 of 10 pass |
+| `run_checks.py` | 7 of 7 checks pass |
+| Tooling unit tests | gate script 68, policy check 41, evidence writer 32, collector 10, isolated runner 34: all pass |
+| Registry scenarios, lane L1, one process each | 160 run: the 23 active pass; of the 137 prefix, 122 fail and 15 crash |
+| Registry scenarios, lane L6 | 5 prefix: 1 crashes under ASan (GAP-P-302), 4 abort under TSan (GAP-N-402, GAP-N-403, GAP-N-951, GAP-P-013) |
+| Teardown matrix, plain build | 556 cells run: 152 pass, 238 fail, 105 time out, 61 crash; no cell contradicts its table entry |
+| Teardown matrix, ASan build | 556 cells: 152 pass, 226 fail, 100 time out, 78 crash; no contradiction |
+| Teardown matrix, TSan build | 556 cells: 173 pass, 220 fail, 102 time out, 61 crash; no contradiction |
+| Matrix `pass` cells repeated under TSan (twice) and ASan (once) | 102 of 102 pass each time |
+| Planted violations | The policy check exits 1 on an added `std::thread`, on an allow-list entry raised without a code change, and on a raised entry compared with `--against`. The gate script exits 1 on a registry file with an unknown state, a scenario with no test case, and an unknown row |
+| Linux, GCC 14: build of the 12 test executables and the benchmark | no warning, no error |
+| Linux, GCC 14: active cases of the 12 executables, including the gating matrix case | all pass |
+| Linux, GCC 14: registry scenarios, lane L1, one process each | 160 run: the 23 active pass; of the 137 prefix, 121 fail, 12 crash, 1 times out and 3 pass |
+| Linux, GCC 14: teardown matrix, plain build | 556 cells: 168 pass, 239 fail, 103 time out, 46 crash; 4 prefix cells pass |
+
+The three prefix scenarios that pass on Linux without a sanitizer are GAP-N-103 (G-18), GAP-P-110 (G-75) and GAP-P-806 (G-71). The first two are uses of freed memory that crash on macOS and have no visible effect with glibc; the third depends on the order of destruction at process exit. The four matrix cells are `server-stdio` drop cells of G-77, also a use of freed memory; they are now marked `sanitizer: address` and fail under ASan on macOS in 3 of 3 runs. No sanitizer build was run on Linux, so for these rows the proof "fails before the fix" on Linux needs lane L6.
+
+The matrix has 1386 cells: 102 `pass`, 454 `prefix` (75 of them marked `intermittent`, 15 marked `sanitizer`), 830 `na`, none `unimplemented`.
+
+| Object | pass | prefix | na |
+|---|---|---|---|
+| router | 29 | 11 | 158 |
+| client over stdio | 20 | 66 | 112 |
+| client over HTTP, stateless | 12 | 66 | 120 |
+| client over HTTP, legacy | 13 | 85 | 100 |
+| server over stdio | 24 | 60 | 114 |
+| runner, stateful | 0 | 98 | 100 |
+| runner, stateless | 4 | 68 | 126 |
+
+The matrix runs on real threads against today's public API. The stepwise replay on the manual runtime (section 9.2) needs `Runtime::manual()` and starts with RT.
+
+Benchmark baseline (`mcp_sdk_bench_roundtrip`, full run, Release, loopback, one machine that was also used for other work; row CM-17 compares against a record from a fixed runner, which does not exist yet):
+
+| Transport | Method | Concurrent | Requests per second | p50 ms | p99 ms |
+|---|---|---|---|---|---|
+| stdio | `ping` | 1 | 30909 | 0.031 | 0.058 |
+| stdio | `ping` | 64 | 47185 | 1.277 | 1.949 |
+| stdio | `tools/call` | 1 | 22447 | 0.042 | 0.073 |
+| stdio | `tools/call` | 64 | 37064 | 1.696 | 2.135 |
+| HTTP | `ping` | 1 | 5520 | 0.178 | 0.294 |
+| HTTP | `ping` | 64 | 5780 | 10.979 | 22.198 |
+| HTTP | `tools/call` | 1 | 5452 | 0.181 | 0.236 |
+| HTTP | `tools/call` | 64 | 5645 | 11.330 | 13.970 |
+
+- HTTP does not scale with concurrency: the p50 at 64 is 64 times the p50 at 1. `Client::connectHttp` never clears `serializeExecutorCalls`, so every exchange takes one mutex (G-03).
+- Each HTTP request opens a new TCP connection (keep-alive is off). On macOS a full run exhausts the ephemeral ports, so the tool waits 31 s between HTTP scenarios.
+- Threads: an idle unconnected client owns 5; a started idle HTTP runner 22; an initialized HTTP client 6 more; an initialized stdio client 7 more. After everything is stopped and destroyed the count is back at 1.
+- Stopping the HTTP runner takes 2.0 s (G-74); the clients stop in 12 ms and 1 ms.
+
+### D.4 Result per gap row
+
+"Confirmed" means a test that asserts the wanted behaviour fails on today's code for the reason the row gives. Scenario ids are `GAP-` ids; (a) marks an active scenario that passes today, (s) one that shows the defect only under a sanitizer (lane L6). Rows G-77 to G-82 are shown by matrix cells and have no registry scenario yet; the closing package adds one.
+
+| Row | Result | Scenarios | Correction or limit |
+|---|---|---|---|
+| G-01 | confirmed | N-301, P-301, P-302 (s) | A dropped task hangs `handleRequest`; a task run late writes to the freed stack of the requesting thread. The closure also captures the verification request and the options by reference, so the fix must copy the request and hold the verifier, not only own the task |
+| G-02 | confirmed | P-501 | `stop()` stays in the I/O-thread join |
+| G-03 | confirmed | P-201, P-202, P-204, P-205; P-203, P-206, P-207, P-208 (a) | |
+| G-04 | confirmed | P-401, P-402, P-403, P-411 | |
+| G-05 | confirmed | P-101, P-102 | Also across two routers that share one injected completion pool |
+| G-06 | confirmed in part | P-502, P-503; N-501, P-504 (a) | Idle expiry and eviction of a session with a request in flight: confirmed. A DELETE during a request in flight: refuted on the Streamable HTTP JSON path |
+| G-07 | suspected (unreached) | P-505 (a) | An overlap before either initialize commits is handled by the over-capacity rollback; the described window could not be forced |
+| G-08 | confirmed | N-502, P-506 | |
+| G-09 | confirmed, platform-dependent | P-220 | With libc++ the reporter is lost only when its closure is larger than the small-object buffer. Other standard libraries were not run |
+| G-10 | confirmed in part | P-215, P-216, P-217; P-218 (a) | Within one run the listen loop is one-shot after an exception, a 404 or a 405. After `stop()` and `start()` it does restart, except after a 405. Whether a 405 should be remembered across a restart is an open owner decision; P-217 asserts that it is not |
+| G-11 | confirmed | N-401, P-406, P-407 | Three ways to `std::terminate` or a failed second join |
+| G-12 | confirmed in part | P-210; P-206, P-211 (a) | A peer that holds the session DELETE holds `stop()`: confirmed. Joining the listen thread is bounded while it is in an SDK read; it is unbounded only while user code runs on it |
+| G-13 | confirmed in part | P-309, P-310, P-311, P-312 | Confirmed: `stop()` on an I/O thread, the moved-from destructor, move-assignment. Unreached: the stop guard of the accept chain, a throw while workers are spawned, a restart after `run()` ended by itself |
+| G-14 | confirmed | P-507, P-508 | Segmentation fault |
+| G-15 | confirmed (ThreadSanitizer) | N-402 (s), N-403 (s) | Passes without a sanitizer |
+| G-16 | confirmed | N-101 | |
+| G-17 | confirmed | N-102 | The throw also comes from creating the reactor's descriptors |
+| G-18 | confirmed | N-103, P-104 | Needs no race (kind D): use after free at `router.cpp:1096` |
+| G-19 | suspected (unreached) | N-105 (planned, no test) | Every user call inside the window runs under the router mutex, so the interleaving cannot be forced; it needs a stress loop |
+| G-20 | confirmed | N-104 | Deterministic outside a handler. Inside a timeout handler the helper thread won the release in 300 of 300 runs |
+| G-21 | confirmed | P-410 | Found by an allocation-failure sweep |
+| G-22 | confirmed | P-408 | At receiver level; the stall of `Server::stop()` was not tested |
+| G-23 | confirmed | P-409 | Timeout path only |
+| G-24 | confirmed | P-509, P-510, P-511 | |
+| G-25 | confirmed | N-503 | |
+| G-26 | confirmed | N-301, P-303, P-304, P-305, P-306 | Four self-deadlocks |
+| G-27 | confirmed | N-302, P-307, P-308 | Also: the not-opened report for a 409 carries the id of the stream that is still open; the fix needs a report that cannot cancel that stream |
+| G-28 | confirmed | P-404, P-405 | POSIX only |
+| G-29 | confirmed | N-201, P-225 | |
+| G-30 | confirmed | P-105 | For the set of seen outbound ids; the growth of the other two sets cannot be observed through the public API |
+| G-31 | confirmed in part | N-601 to N-608, P-601; P-602 to P-606 (a) | Six of the seven stale statements confirmed. Refuted: the exception boundaries on pool work exist (written inline); `threadPoolWork` is dead code, not a stale contract |
+| G-32 | confirmed | P-230, P-231 | |
+| G-33 | confirmed | P-103 | |
+| G-34 | refuted as written | N-303 (a), N-304 (a) | Dropping the resume function or running a kept verification task on a foreign thread after `stop()` and destruction passes in the plain, ASan and TSan builds |
+| G-35 | confirmed | P-801 | The handler never runs; the router's cancel mark cannot be observed from outside |
+| G-36 | confirmed | N-701, P-701 | |
+| G-37 | confirmed | N-702, P-702 | |
+| G-38 | confirmed | P-802 | |
+| G-39 | confirmed | N-801, N-802, P-803 | |
+| G-40 | confirmed | N-803, N-804 | |
+| G-41 | confirmed in part | N-703, N-704; N-705 (a) | `cancel()` and unregistering return while the handler still runs: confirmed. An acknowledgment that arrives after the cancel is handled correctly |
+| G-42 | confirmed | P-804, P-805 | |
+| G-43 | confirmed | N-706, P-706 | |
+| G-44 | confirmed | N-707, N-805 | |
+| G-45 | confirmed in part | N-708; P-708 (a) | No overall deadline: confirmed. `stop()` does end a round |
+| G-46 | confirmed (ThreadSanitizer) | N-951 (s) | Seven data-race reports; passes without a sanitizer |
+| G-47 | confirmed | P-901, P-902, P-903, P-904 | |
+| G-48 | confirmed | P-905, P-906, P-907 | |
+| G-49 | confirmed | P-908 | `std::terminate` on macOS, where the join reports a deadlock; elsewhere a deadlock is expected, not run |
+| G-50 | confirmed | N-901 | For the token-verification task path |
+| G-51 | confirmed | P-909, P-910 | |
+| G-52 | confirmed | P-953, P-954, P-955 | |
+| G-53 | confirmed | P-956 | The session DELETE is first sent without a token |
+| G-54 | confirmed | P-957 | Through a resolver hook |
+| G-55 | confirmed | N-952, P-951, P-952 | The restart case is a use after free; the two-waiter case crashes with libc++ |
+| G-56 | confirmed | N-902, N-903, P-906 | The sentence in `jwks_cache.hpp` is incomplete rather than false |
+| G-57 | confirmed | N-953 | |
+| G-58 | confirmed | P-001, P-002 | |
+| G-59 | confirmed | P-003, P-004, P-005 | |
+| G-60 | confirmed | P-710 | |
+| G-61 | confirmed | P-006 | The process is killed by SIGPIPE. Forced with a child that closed its stdin |
+| G-62 | confirmed in part | N-001, P-007; P-008 (a) | Move-assignment and a client restart terminate the process. A child reaped by the host is not a trigger |
+| G-63 | confirmed | N-002 | |
+| G-64 | confirmed | N-003 | The stale sender still writes; the case with a destroyed stream was not run |
+| G-65 | confirmed | P-009 | |
+| G-66 | suspected (unreached) | none | The restart half cannot be reached through the public API. What remains is an unsynchronised `subprocess_` during `start()`, from reading only |
+| G-67 | confirmed | N-004, N-005 | Add `include/mcp/server/simple_server.hpp:30-31` ("safe for dual-transport runners"), which P-013 contradicts |
+| G-68 | confirmed | P-010 | 16 MiB of stderr adds about 37 MB of resident memory |
+| G-69 | confirmed in part | N-712, P-712, P-713 | The callback is lost on `stop()` and on a failed response. The clause about a task that cannot be posted was not reached |
+| G-70 | confirmed | N-711 | That the wait can be permanent is inferred |
+| G-71 | confirmed | P-806 | A task worker fails with "mutex lock failed" during exit, with libc++ on macOS |
+| G-72 | confirmed | P-011, P-012, P-013 (s) | The concurrent factory calls show only under ThreadSanitizer. The factory is also called twice inside `start()` |
+| G-73 | confirmed | P-014 | With a result string that is not UTF-8 |
+| G-74 | confirmed | P-313, P-314; P-315 (a) | A race that goes wrong in most cycles: about 2.0 s per stop. With a live connection the stop takes 0 ms |
+| G-75 | confirmed | P-110 | Use after free under ASan |
+| G-76 | confirmed | P-316; P-317 (a) | 5 of 5 runs with one worker; the same case passes with two. The cause is inferred |
+| G-77 | confirmed (matrix) | 38 `server-stdio` drop cells | |
+| G-78 | observed, intermittent (matrix) | `server-stdio/request-in-flight-with-timeout/two-origins-at-once/stop` and 2 exposed cells | Failed 3 of 20 runs in that cell, 0 of 60 in the router cells. The mechanism is from reading the code |
+| G-79 | confirmed (matrix) | 14 deferred-token-verification cells | |
+| G-80 | confirmed (matrix) | 26 token-provider cells | |
+| G-81 | observed, intermittent (matrix) | 4 client `two-origins-at-once/stop` cells | The mechanism is inferred |
+| G-82 | observed, intermittent (matrix) | `client-http-stateless/discover-probe-pending/external-thread/drop` | Crashes in 14 of 33 ASan runs. 8 further cells are exposed by reading only and never failed in 99 to 148 runs each |
+
+Totals: 66 rows confirmed (two of them, G-15 and G-46, only under ThreadSanitizer; three, G-77, G-79 and G-80, only by matrix cells); 9 confirmed in part, with the refuted or unreached clause named; 3 observed intermittently by matrix cells (G-78, G-81, G-82); 3 suspected because the interleaving could not be forced (G-07, G-19, G-66); 1 refuted as written (G-34).
+
+### D.5 Other deliverables
+
+- Item 6: three audit reports (`auth-helpers.md`, `mrtr-subscriptions.md`, `stdio-ext-residue.md`) in `.docs/requirements/concurrency-audit-2026-12-06/`, uncommitted like the first three. They added rows G-35 to G-73 and the scope of AUX (section 8.11).
+- Item 8: `.mydocs/plans/concurrency-model/removed-test-map.md` lists the tests bound to an API or behaviour this plan removes or changes: 42 rows (12 for removed APIs, 4 for APIs that become no-ops, 26 for changed contracts), 24 more that depend on HCL removing two `StreamableHttpClient` methods, and the registry scenarios that retire. Each row has its action (delete, rewrite, keep) and the CM scenario that replaces it.
+- Item 9: `.mydocs/plans/concurrency-model/lane-check-2026-12-06.md`. Lanes L1 to L6 have jobs that write evidence records. Blockers: L7 writes no evidence record; L8 and L9 have no job, and L9 has no fixed runner; no record exists for any commit of this branch.
+- The matrix lives in `tests/concurrency/teardown_matrix/` (three cell tables, one source per side, `run_cells.py`, a README), not in the single file that item 3 named.
+- The baseline of item 4 was recorded on `d3119df`, not on `f9ef667`; the product code of the two differs only by the move of item 7.
+
+### D.6 Not done, not verified
+
+- No push and no CI run. Every result above is from one machine: macOS natively, Linux in a container.
+- Windows: nothing was compiled or run. The subprocess cases of the regression suites are POSIX only (`/bin/sh`): on Windows a prefix case of that kind is skipped and an active one passes without testing anything.
+- The manual-runtime replay of the matrix, lane L8 (soak) and lane L9 on a fixed runner do not exist yet.
+- `src/ext/` and `src/mrtr/` were audited by reading; of their rows only those listed in D.4 have tests.
+- The three suspected rows have no failing test, and the unreached clauses of the rows confirmed in part have none either. They stay suspected and are not grounds for a fix until a test shows them.
+
+### D.7 Proposals for the owner (nothing here is adopted)
+
+1. H0 as written (section 8.4) stands for G-01, G-02, G-09, G-11, G-14, G-16, G-17, G-21 and G-31, with the wider G-01 fix of D.4. For G-13 only the null check after a move has a failing test; the stop guard of the accept chain and the join on a throw have none.
+2. Rows found in T0 that are small, need no new primitive and already have a failing test could join H0: G-18 (timer use after free), G-61 (SIGPIPE), G-62 (terminate on move-assignment and restart), G-65 (oversize line), G-73 (reply lost), G-74 (2 s stop), G-75 (router use after free), G-76 (concurrency hint).
+3. G-10: decide whether a 405 on the listen GET is remembered across `stop()` and `start()`.
+4. L9 needs a fixed runner before CM-17 can gate.
