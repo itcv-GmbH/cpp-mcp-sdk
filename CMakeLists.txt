@@ -288,6 +288,10 @@ target_include_directories(mcp_sdk
         $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/generated/include>
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
         $<INSTALL_INTERFACE:include>
+    # Headers shared between the library's own sources (src/<area>/<name>.hpp, included as
+    # "<area>/<name>.hpp"). They are not installed and not part of the API.
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 
 target_compile_features(mcp_sdk PUBLIC cxx_std_17)
