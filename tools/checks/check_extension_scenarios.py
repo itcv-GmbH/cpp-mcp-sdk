@@ -6,19 +6,30 @@ Inputs, relative to the repository root:
 - tests/extensions/registry/*.json: one file per package,
   {"package": "TSK", "scenarios": [{"id": "TSK-P-001", "polarity": "positive",
   "rows": ["TSK-01"], "lane": "L1", "test": "<ctest name>", "case": "<Catch2 title>"}]}
+  with an optional "state": absent (active: the test exists and must pass), "prefix"
+  (the test exists, asserts the fixed behaviour and does not pass yet) or "planned"
+  (the id is reserved; there is no test yet, so "test" and "case" are optional).
 - tests/extensions/rows.json: every requirement row, {"rows": [{"id": "TSK-01",
   "package": "TSK", "required": false, "polarity": "both"}]}
-- tests/**/*.cpp: Catch2 test cases carrying the scenario id as a tag, e.g. [TSK-P-001].
+- tests/**/*.cpp: Catch2 test cases carrying the scenario id as a tag, e.g. [TSK-P-001];
+  the case of a "prefix" scenario also carries [cm-prefix].
 
 Fails (exit 1, one line per problem) when:
 - a registry file or scenario is malformed, or a scenario id is malformed or duplicated;
-- an L1/L2 scenario's tag is not on a Catch2 test case, the case title differs from
-  the registry, or its CTest name is not declared under tests/;
+- an L1/L2 scenario that is not planned has its tag on no Catch2 test case, the case
+  title differs from the registry, or its CTest name is not declared under tests/;
+- the test case bound to a prefix scenario lacks [cm-prefix], the case of an active
+  scenario carries it, or a case carries it without any scenario id tag;
+- the tag of a planned scenario appears in tests/**/*.cpp;
 - a tag that looks like a scenario id appears in tests/**/*.cpp but in no registry file;
-- a required row has no positive or no negative scenario (a "negative-only" row needs
-  only a negative one);
-- with --evidence DIR --commit SHA: a registry scenario has no "pass" result in the
-  evidence records of that commit, or any non-pass result there.
+- a required row has no active positive or no active negative scenario (a
+  "negative-only" row needs only a negative one); prefix and planned scenarios do
+  not count;
+- with --evidence DIR --commit SHA: an active scenario has no "pass" result in the
+  evidence records of that commit, or any non-pass result there; a prefix scenario
+  has a "pass" result; a planned scenario has any result. With
+  --require-prefix-evidence, also when a prefix scenario has no "fail", "crash" or
+  "timeout" result for that commit.
 
 Only the standard library is used: the lint job runs it on a bare Python image.
 """
@@ -35,9 +46,13 @@ SCENARIO_ID_RE = re.compile(r"^(?P<pkg>[A-Z][A-Z0-9]{1,4})-(?P<pol>[PN])-(?P<num
 ROW_ID_RE = re.compile(r"^(?P<pkg>[A-Z][A-Z0-9]{1,4})-\d{2}$")
 # Deliberately looser than SCENARIO_ID_RE so that near-miss tags ([TSK-P-12]) are reported.
 TAG_CANDIDATE_RE = re.compile(r"\[([A-Z][A-Z0-9]{1,4}-[PN]-\d+)\]")
-LANE_RE = re.compile(r"^L[1-7]$")
+LANE_RE = re.compile(r"^L[1-9]$")
 COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
 CATCH2_LANES = {"L1", "L2"}
+STATES = ("prefix", "planned")
+PREFIX_TAG = "cm-prefix"
+# Results that show a prefix scenario's defect; "not-run" and "skipped" show nothing.
+PREFIX_FAILURE_RESULTS = {"fail", "crash", "timeout"}
 POLARITIES = {"P": "positive", "N": "negative"}
 ROW_POLARITIES = {"both", "negative-only"}
 CASE_MACROS = {
@@ -66,6 +81,7 @@ class Scenario(NamedTuple):
     test: str
     case: Optional[str]
     source: str
+    state: Optional[str] = None
 
 
 class Row(NamedTuple):
@@ -199,22 +215,28 @@ def parse_scenario(entry: object, package: str, where: str, problems: List[str])
         ok = False
     lane = entry.get("lane")
     if not isinstance(lane, str) or LANE_RE.match(lane) is None:
-        problems.append(f"{where}: {scenario_id} has malformed lane {lane!r} (expected L1..L7)")
+        problems.append(f"{where}: {scenario_id} has malformed lane {lane!r} (expected L1..L9)")
         ok = False
-    test = entry.get("test")
-    if not isinstance(test, str) or not test.strip():
+    state = entry.get("state")
+    if "state" in entry and state not in STATES:
+        problems.append(f'{where}: {scenario_id} has unknown state {state!r} (expected "prefix", "planned" or no "state")')
+        ok = False
+    planned = state == "planned"
+    # A planned scenario has no test yet: "test" and "case" are optional, and "" stands for no test.
+    test = entry.get("test", "" if planned else None)
+    if not (planned and "test" not in entry) and (not isinstance(test, str) or not test.strip()):
         problems.append(f'{where}: {scenario_id} needs a "test" name')
         ok = False
     case = entry.get("case")
     if case is not None and (not isinstance(case, str) or not case.strip()):
         problems.append(f'{where}: {scenario_id} has an empty or non-string "case"')
         ok = False
-    if lane in CATCH2_LANES and case is None:
+    if lane in CATCH2_LANES and case is None and not planned:
         problems.append(f'{where}: {scenario_id} is on lane {lane} and needs the Catch2 "case" title')
         ok = False
     if not ok:
         return None
-    return Scenario(scenario_id, polarity, tuple(rows), lane, test, case, where)
+    return Scenario(scenario_id, polarity, tuple(rows), lane, test, case, where, state)
 
 
 # --------------------------------------------------------------------------- C++ test scan
@@ -409,9 +431,17 @@ def check_registry(scenarios: List[Scenario], rows: Dict[str, Row], index: TestI
         for row in scenario.rows:
             if row not in rows:
                 problems.append(f"{scenario.source}: {scenario.id} names unknown requirement row {row!r}")
-        if scenario.lane not in CATCH2_LANES:
-            continue
         tagged = cases_by_tag.get(scenario.id, [])
+        if scenario.state == "planned":
+            raw = index.tag_locations.get(scenario.id)
+            if raw:
+                where = ", ".join(f"{path}:{line}" for path, line in raw)
+                problems.append(f"{scenario.id}: tag [{scenario.id}] is in tests ({where}); remove state planned once the test exists")
+            continue
+        if scenario.lane not in CATCH2_LANES:
+            if len(tagged) == 1:
+                problems.extend(prefix_tag_problems(scenario, tagged[0]))
+            continue
         if not tagged:
             raw = index.tag_locations.get(scenario.id)
             if raw:
@@ -422,13 +452,19 @@ def check_registry(scenarios: List[Scenario], rows: Dict[str, Row], index: TestI
         elif len(tagged) > 1:
             where = ", ".join(f"{case.path}:{case.line}" for case in tagged)
             problems.append(f"{scenario.id}: tag [{scenario.id}] is on {len(tagged)} test cases ({where}); a scenario binds one case")
-        elif tagged[0].title != scenario.case:
-            case = tagged[0]
-            problems.append(
-                f"{scenario.id}: registry case {scenario.case!r} differs from the tagged test case {case.title!r} ({case.path}:{case.line})"
-            )
+        else:
+            if tagged[0].title != scenario.case:
+                case = tagged[0]
+                problems.append(
+                    f"{scenario.id}: registry case {scenario.case!r} differs from the tagged test case {case.title!r} ({case.path}:{case.line})"
+                )
+            problems.extend(prefix_tag_problems(scenario, tagged[0]))
         if scenario.test not in index.ctest_tokens:
             problems.append(f"{scenario.id}: CTest name {scenario.test!r} is not declared in any tests/**/CMakeLists.txt")
+
+    for case in index.cases:
+        if PREFIX_TAG in case.tags and not any(TAG_CANDIDATE_RE.fullmatch(f"[{tag}]") for tag in case.tags):
+            problems.append(f"test case {case.title!r} ({case.path}:{case.line}) carries [{PREFIX_TAG}] but no scenario id tag")
 
     for tag in sorted(index.tag_locations):
         if tag in seen:
@@ -440,18 +476,34 @@ def check_registry(scenarios: List[Scenario], rows: Dict[str, Row], index: TestI
             problems.append(f"orphan tag [{tag}] in tests ({where}) has no registry entry")
 
     covered: Dict[str, Set[str]] = {}
+    pending: Dict[str, Set[str]] = {}
     for scenario in seen.values():
         for row in scenario.rows:
-            covered.setdefault(row, set()).add(scenario.polarity)
+            (covered if scenario.state is None else pending).setdefault(row, set()).add(scenario.polarity)
     for row in sorted(rows.values()):
         if not row.required:
             continue
         have = covered.get(row.id, set())
+        waiting = pending.get(row.id, set())
         if row.polarity == "both" and "positive" not in have:
-            problems.append(f"required row {row.id} has no positive scenario")
+            problems.append(f"required row {row.id} has no positive scenario" + _pending_note("positive", waiting))
         if "negative" not in have:
-            problems.append(f"required row {row.id} has no negative scenario")
+            problems.append(f"required row {row.id} has no negative scenario" + _pending_note("negative", waiting))
     return problems
+
+
+def _pending_note(polarity: str, waiting: Set[str]) -> str:
+    return f" (its {polarity} scenarios are prefix or planned, which do not count)" if polarity in waiting else ""
+
+
+def prefix_tag_problems(scenario: Scenario, case: TestCase) -> List[str]:
+    """[cm-prefix] is on the bound test case exactly when the scenario's state is prefix."""
+    has_tag = PREFIX_TAG in case.tags
+    if scenario.state == "prefix" and not has_tag:
+        return [f"{scenario.id}: state prefix needs the tag [{PREFIX_TAG}] on its test case ({case.path}:{case.line})"]
+    if scenario.state is None and has_tag:
+        return [f"{scenario.id}: test case carries [{PREFIX_TAG}] but the scenario has no state prefix ({case.path}:{case.line})"]
+    return []
 
 
 def lane_matches(record_lane: str, scenario_lane: str) -> bool:
@@ -485,10 +537,13 @@ def load_evidence(evidence_dir: Path, commit: str, problems: List[str], root: Op
     return records
 
 
-def check_evidence(scenarios: Iterable[Scenario], records: List[Tuple[str, dict]], commit: str) -> List[str]:
+def check_evidence(
+    scenarios: Iterable[Scenario], records: List[Tuple[str, dict]], commit: str, require_prefix_evidence: bool = False
+) -> List[str]:
     problems: List[str] = []
     registry = {scenario.id: scenario for scenario in scenarios}
     passes: Set[str] = set()
+    prefix_failures: Set[str] = set()
     for label, record in records:
         lane = record["lane"]
         for index, entry in enumerate(record["scenarios"]):
@@ -499,21 +554,36 @@ def check_evidence(scenarios: Iterable[Scenario], records: List[Tuple[str, dict]
             if scenario is None:
                 problems.append(f"{label}: scenario {entry['id']} is not in the registry")
                 continue
+            result = entry.get("result")
+            if scenario.state == "planned":
+                problems.append(f"{label}: {scenario.id} is planned and has no test, but the record reports {result!r}")
+                continue
             if not lane_matches(lane, scenario.lane):
                 problems.append(f"{label}: {scenario.id} belongs to lane {scenario.lane}, record lane is {lane}")
                 continue
-            result = entry.get("result")
+            if scenario.state == "prefix":
+                if result == "pass":
+                    problems.append(
+                        f"{label}: {scenario.id} passes before its fix: drop state prefix and the {PREFIX_TAG} tag, "
+                        "or the test does not reach the defect"
+                    )
+                elif result in PREFIX_FAILURE_RESULTS:
+                    prefix_failures.add(scenario.id)
+                continue
             if result == "pass":
                 passes.add(scenario.id)
             else:
                 problems.append(f"{label}: {scenario.id} result is {result!r} for commit {commit}")
     for scenario_id in sorted(registry):
-        if scenario_id not in passes:
+        state = registry[scenario_id].state
+        if state is None and scenario_id not in passes:
             problems.append(f"{scenario_id}: no pass result in the evidence for commit {commit}")
+        elif state == "prefix" and require_prefix_evidence and scenario_id not in prefix_failures:
+            problems.append(f"{scenario_id}: state prefix has no fail, crash or timeout result in the evidence for commit {commit}")
     return problems
 
 
-def run(root: Path, evidence: Optional[Path] = None, commit: Optional[str] = None) -> List[str]:
+def run(root: Path, evidence: Optional[Path] = None, commit: Optional[str] = None, require_prefix_evidence: bool = False) -> List[str]:
     root = root.resolve()
     problems: List[str] = []
     rows = load_rows(root / "tests" / "extensions" / "rows.json", problems, root)
@@ -524,7 +594,7 @@ def run(root: Path, evidence: Optional[Path] = None, commit: Optional[str] = Non
             problems.append(f"--commit must be a full 40-character lowercase commit SHA, got {commit!r}")
         else:
             records = load_evidence(evidence, commit, problems, root)
-            problems.extend(check_evidence(scenarios, records, commit))
+            problems.extend(check_evidence(scenarios, records, commit, require_prefix_evidence))
     return problems
 
 
@@ -533,11 +603,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent.parent, help="repository root")
     parser.add_argument("--evidence", type=Path, help="directory of evidence records (*.json, searched recursively)")
     parser.add_argument("--commit", help="commit under review (required with --evidence)")
+    parser.add_argument(
+        "--require-prefix-evidence",
+        action="store_true",
+        help='every prefix scenario needs a "fail", "crash" or "timeout" result for the commit',
+    )
     args = parser.parse_args(argv)
     if args.commit is not None and args.evidence is None:
         parser.error("--commit needs --evidence")
+    if args.require_prefix_evidence and args.evidence is None:
+        parser.error("--require-prefix-evidence needs --evidence")
 
-    problems = run(args.root.resolve(), args.evidence, args.commit)
+    problems = run(args.root.resolve(), args.evidence, args.commit, args.require_prefix_evidence)
     if problems:
         for problem in problems:
             print(problem)

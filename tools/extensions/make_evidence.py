@@ -13,7 +13,10 @@ Inputs:
 A scenario that names a "case" is resolved only from Catch2 per-case results; a passing
 case whose executable failed under CTest is recorded as "fail". A scenario without a
 "case" is resolved from CTest, or from conformance output when its test is
-"conformance:<leg>:<scenario>". Anything not found is recorded as "not-run".
+"conformance:<leg>:<scenario>". Anything not found is recorded as "not-run", except
+for scenarios whose registry state is "planned" (no test exists) or "prefix" (lanes
+leave [cm-prefix] cases out): planned scenarios are never recorded, and a prefix
+scenario is recorded only when the inputs hold a result for it.
 
 The record is written once: an existing output file is never overwritten.
 Nothing from test output is copied into the record.
@@ -35,7 +38,7 @@ sys.path.insert(0, str(ROOT / "tools" / "checks"))
 
 from check_extension_scenarios import COMMIT_RE, Scenario, lane_matches, load_registry, scan_tests  # noqa: E402
 
-LANE_RECORD_RE = re.compile(r"^L[1-7](?:-[a-z0-9][a-z0-9-]*)?$")
+LANE_RECORD_RE = re.compile(r"^L[1-9](?:-[a-z0-9][a-z0-9-]*)?$")
 CONFORMANCE_PREFIX = "conformance:"
 CONFORMANCE_DIR_RE = re.compile(r"^(?P<name>.+)-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z$")
 CONFORMANCE_LEGS = (("authorization-server-", "authorization-server"), ("server-", "server"))
@@ -234,9 +237,11 @@ def build_record(
         raise EvidenceError(f"lane must look like L1 or L1-unit-stateless, got {lane!r}")
     entries = []
     for scenario in sorted(scenarios, key=lambda item: item.id):
-        if not lane_matches(lane, scenario.lane):
+        if scenario.state == "planned" or not lane_matches(lane, scenario.lane):
             continue
         found = resolve(scenario, ctest, catch2, conformance, titles)
+        if scenario.state == "prefix" and found.result == "not-run":
+            continue
         entry = {"id": scenario.id, "result": found.result, "test": scenario.test, "duration_ms": found.duration_ms}
         if scenario.case is not None:
             entry["case"] = scenario.case

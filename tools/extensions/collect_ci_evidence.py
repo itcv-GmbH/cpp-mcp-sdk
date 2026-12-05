@@ -197,6 +197,9 @@ def collect_and_verify(
     unknown_gaps = sorted(gap_id for gap_id in gap_set if gap_id not in registry_by_id)
     if unknown_gaps:
         raise EvidenceError(f"unknown --known-gap scenario id(s): {', '.join(unknown_gaps)}")
+    stateful_gaps = sorted(gap_id for gap_id in gap_set if registry_by_id[gap_id].state is not None)
+    if stateful_gaps:
+        raise EvidenceError(f"--known-gap must name active scenarios; prefix or planned: {', '.join(stateful_gaps)}")
 
     metas = load_meta_files(meta_dir)
     titles = known_titles(root, scenarios)
@@ -275,8 +278,9 @@ def collect_and_verify(
             if all(result == "pass" for _, result in observed):
                 notices.append(f"known gap {gap_id} passed in every covering lane; remove it from --known-gap")
 
-    # Verify sanitizer/extra Catch2 lanes resolved all L1 scenarios to pass.
-    l1_scenarios = [s for s in sorted(scenarios, key=lambda item: item.id) if s.lane == "L1"]
+    # Verify sanitizer/extra Catch2 lanes resolved all active L1 scenarios to pass
+    # (prefix cases are left out of every lane; planned scenarios have no test).
+    l1_scenarios = [s for s in sorted(scenarios, key=lambda item: item.id) if s.lane == "L1" and s.state is None]
     for lane in verify_l1_catch2_lanes:
         if lane not in metas:
             problems.append(f"verify-l1-catch2-lane {lane}: lane metadata missing")

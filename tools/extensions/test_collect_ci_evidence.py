@@ -19,6 +19,7 @@ from collect_ci_evidence import (  # noqa: E402
     main,
     write_meta_file,
 )
+from make_evidence import EvidenceError  # noqa: E402
 
 COMMIT = "0123456789abcdef0123456789abcdef01234567"
 
@@ -305,6 +306,75 @@ class CollectCiEvidenceTests(unittest.TestCase):
             require_ctest_passes=[],
         )
         self.assertEqual(problems, [])
+
+    def _add_prefix_and_planned(self) -> None:
+        self.repo.write(
+            "tests/ext_tasks_prefix_test.cpp",
+            'TEST_CASE("task stuck", "[cm-prefix][TSK-P-002]") {}\n',
+        )
+        self.repo.write(
+            "tests/extensions/registry/tsk_cm.json",
+            json.dumps(
+                {
+                    "package": "TSK",
+                    "scenarios": [
+                        {"id": "TSK-P-002", "polarity": "positive", "rows": ["TSK-01"], "lane": "L1", "test": "mcp_sdk_test_ext_tasks", "case": "task stuck", "state": "prefix"},
+                        {"id": "TSK-N-002", "polarity": "negative", "rows": ["TSK-01"], "lane": "L1", "state": "planned"},
+                    ],
+                }
+            ),
+        )
+
+    def _collect_all_lanes(self, known_gaps=("TSK-P-801",)):
+        return collect_and_verify(
+            root=self.repo.root,
+            meta_dir=self.meta_dir,
+            out_dir=self.out_dir,
+            commit=COMMIT,
+            host="gitlab",
+            expected_lanes=["L1-unit-linux", "L2-auth-off", "L3-interop-python", "L6-sanitize-address"],
+            known_gaps=list(known_gaps),
+            verify_l1_catch2_lanes=["L6-sanitize-address"],
+            require_catch2_lanes=["L2-auth-off"],
+            require_ctest_passes=["L2-auth-off:mcp_sdk_test_auth_oauth_client_disabled"],
+        )
+
+    def test_prefix_and_planned_scenarios_without_results_pass_collect(self):
+        self._add_prefix_and_planned()
+        self._populate_green_lanes()
+        problems, notices, written = self._collect_all_lanes()
+        self.assertEqual(problems, [])
+        self.assertEqual(notices, [])
+        self.assertEqual(len(written), 4)
+        record = json.loads((self.out_dir / f"L1-unit-linux-{COMMIT}.json").read_text())
+        self.assertEqual({s["id"] for s in record["scenarios"]}, {"TSK-P-001", "TSK-N-001"})
+
+    def test_prefix_result_in_a_lane_junit_is_recorded_as_it_is(self):
+        self._add_prefix_and_planned()
+        self._populate_green_lanes()
+        stuck = '<testcase classname="mcp_sdk_test_ext_tasks.global" name="task stuck" time="0.01">{}</testcase>\n  </testsuite>'
+        for result, inner in (("fail", '<failure message="timed out"/>'), ("pass", "")):
+            with self.subTest(result=result):
+                self.repo.write(
+                    "build/ci/catch2-l1/mcp_sdk_test_ext_tasks.xml", CATCH2_L1_XML.replace("</testsuite>", stuck.format(inner))
+                )
+                for path in self.out_dir.glob("*.json"):
+                    path.unlink()
+                problems, _, _ = self._collect_all_lanes()
+                record = json.loads((self.out_dir / f"L1-unit-linux-{COMMIT}.json").read_text())
+                self.assertEqual({s["id"]: s["result"] for s in record["scenarios"]}["TSK-P-002"], result)
+                if result == "fail":
+                    self.assertEqual(problems, [])
+                else:
+                    self.assertEqual(len(problems), 1, problems)
+                    self.assertIn("TSK-P-002 passes before its fix", problems[0])
+
+    def test_known_gap_naming_a_prefix_scenario_is_refused(self):
+        self._add_prefix_and_planned()
+        self._populate_green_lanes()
+        with self.assertRaises(EvidenceError) as raised:
+            self._collect_all_lanes(known_gaps=("TSK-P-801", "TSK-P-002"))
+        self.assertIn("TSK-P-002", str(raised.exception))
 
     def test_detect_compiler_and_cli_write_meta(self):
         cmake_file = self.repo.write(

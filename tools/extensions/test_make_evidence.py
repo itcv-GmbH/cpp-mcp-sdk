@@ -71,9 +71,9 @@ CATCH2_APPS_XML = """<?xml version="1.0" encoding="UTF-8"?>
 """
 
 
-def scenario(scenario_id, test, case=None, lane="L1"):
+def scenario(scenario_id, test, case=None, lane="L1", state=None):
     polarity = "positive" if "-P-" in scenario_id else "negative"
-    return Scenario(scenario_id, polarity, ("TSK-01",), lane, test, case, "registry")
+    return Scenario(scenario_id, polarity, ("TSK-01",), lane, test, case, "registry", state)
 
 
 class TempDir:
@@ -265,6 +265,36 @@ class RecordTests(EvidenceTestBase):
             write_once(path, {"a": 2})
         self.assertEqual(json.loads(path.read_text()), {"a": 1})
 
+    def test_lanes_l8_and_l9_are_accepted(self):
+        for lane in ("L8", "L8-soak-tsan", "L9-bench"):
+            with self.subTest(lane=lane):
+                self.assertEqual(self.record([], lane=lane)["lane"], lane)
+        with self.assertRaises(EvidenceError):
+            self.record([], lane="L10")
+
+    def test_planned_scenario_is_never_recorded(self):
+        catch2 = {"mcp_sdk_test_ext_tasks": [("token case", Result("pass", 3))]}
+        record = self.record([scenario("TSK-P-001", "", lane="L1", state="planned")], catch2=catch2)
+        self.assertEqual(record["scenarios"], [])
+
+    def test_prefix_scenario_without_a_per_case_result_is_left_out(self):
+        for executable in ("pass", "fail"):
+            with self.subTest(executable=executable):
+                ctest = {"mcp_sdk_test_ext_tasks": Result(executable, 500)}
+                prefix = scenario("TSK-P-001", "mcp_sdk_test_ext_tasks", "token case", state="prefix")
+                self.assertEqual(self.record([prefix], ctest=ctest)["scenarios"], [])
+
+    def test_prefix_scenario_without_case_and_ctest_result_is_left_out(self):
+        self.assertEqual(self.record([scenario("TSK-P-001", "mcp_sdk_test_x", lane="L3", state="prefix")], lane="L3")["scenarios"], [])
+
+    def test_prefix_scenario_with_a_result_is_recorded_as_it_is(self):
+        for result in ("fail", "pass"):
+            with self.subTest(result=result):
+                catch2 = {"mcp_sdk_test_ext_tasks": [("token case", Result(result, 3))]}
+                prefix = scenario("TSK-P-001", "mcp_sdk_test_ext_tasks", "token case", state="prefix")
+                entries = self.record([prefix], catch2=catch2)["scenarios"]
+                self.assertEqual(entries, [{"id": "TSK-P-001", "result": result, "test": "mcp_sdk_test_ext_tasks", "duration_ms": 3, "case": "token case"}])
+
 
 class EndToEndTests(EvidenceTestBase):
     """make_evidence output is accepted or refused by the gate exactly as the results say."""
@@ -328,6 +358,31 @@ class EndToEndTests(EvidenceTestBase):
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(self.make(out, CTEST_XML), 2)
         self.assertFalse(out.exists())
+
+    def test_prefix_and_planned_scenarios_in_a_lane_record(self):
+        self.tmp.write(
+            "repo/tests/ext_tasks_test.cpp",
+            'TEST_CASE("token case", "[TSK-P-001]") {}\nTEST_CASE("cancel/second case", "[TSK-N-001]") {}\n'
+            'TEST_CASE("cancel", "[cm-prefix][TSK-P-002]") {}\nTEST_CASE("left out", "[cm-prefix][TSK-P-003]") {}\n',
+        )
+        stateful = {
+            "package": "TSK",
+            "scenarios": [
+                {"id": "TSK-P-002", "polarity": "positive", "rows": ["TSK-01"], "lane": "L1", "test": "mcp_sdk_test_ext_tasks", "case": "cancel", "state": "prefix"},
+                {"id": "TSK-P-003", "polarity": "positive", "rows": ["TSK-01"], "lane": "L1", "test": "mcp_sdk_test_ext_tasks", "case": "left out", "state": "prefix"},
+                {"id": "TSK-N-002", "polarity": "negative", "rows": ["TSK-01"], "lane": "L1", "state": "planned"},
+            ],
+        }
+        self.tmp.write("repo/tests/extensions/registry/tsk_more.json", json.dumps(stateful))
+        out = self.tmp.path / "evidence" / "l1.json"
+        self.assertEqual(self.make(out, CTEST_XML), 0)
+        results = {entry["id"]: entry["result"] for entry in json.loads(out.read_text())["scenarios"]}
+        self.assertEqual(results, {"TSK-P-001": "pass", "TSK-N-001": "pass", "TSK-P-002": "fail"})
+        self.assertEqual(run_gate(self.repo, out.parent, COMMIT), [])
+        self.assertEqual(
+            run_gate(self.repo, out.parent, COMMIT, True),
+            [f"TSK-P-003: state prefix has no fail, crash or timeout result in the evidence for commit {COMMIT}"],
+        )
 
 
 if __name__ == "__main__":

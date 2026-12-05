@@ -75,6 +75,7 @@ lint:codebase-checks:
     - python3 tools/checks/test_check_concurrency_policy.py
     - python3 tools/extensions/test_make_evidence.py
     - python3 tools/extensions/test_collect_ci_evidence.py
+    - python3 tools/extensions/test_run_isolated_scenarios.py
 
 # ---------------------------------------------------------------------------
 # Linux (Conan Center binaries where available; boost builds from source
