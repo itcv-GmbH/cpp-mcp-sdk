@@ -11,6 +11,7 @@
 #include <mcp/auth/auth_verifier.hpp>
 
 // OAuth server types
+#include <mcp/auth/oauth_async_token_verifier.hpp>
 #include <mcp/auth/oauth_authorization_context.hpp>
 #include <mcp/auth/oauth_authorization_request_context.hpp>
 #include <mcp/auth/oauth_protected_resource_metadata.hpp>

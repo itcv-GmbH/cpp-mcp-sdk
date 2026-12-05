@@ -1,4 +1,5 @@
 #include <cstddef>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -38,6 +39,10 @@ struct KeySet::Impl
 };
 
 struct JwksCache::Impl
+{
+};
+
+struct JwksCache::Worker
 {
 };
 
@@ -102,6 +107,14 @@ auto JwksCache::resolve(jose::JwsAlgorithm /*algorithm*/, const std::optional<st
   throwAuthDisabled();
 }
 
+auto JwksCache::resolveAsync(jose::JwsAlgorithm /*algorithm*/,
+                             const std::optional<std::string> & /*keyId*/,
+                             std::size_t /*maxCandidates*/,
+                             const std::function<KeyResolutionCallback()> & /*onWait*/) const -> std::optional<KeyResolution>
+{
+  throwAuthDisabled();
+}
+
 AccessTokenVerifier::AccessTokenVerifier(AccessTokenVerifierOptions /*options*/)
 {
   throwAuthDisabled();
@@ -112,6 +125,12 @@ AccessTokenVerifier::~AccessTokenVerifier() = default;
 auto AccessTokenVerifier::verifyToken(const OAuthTokenVerificationRequest & /*request*/) const -> OAuthTokenVerificationResult
 {
   return {};
+}
+
+auto AccessTokenVerifier::verifyTokenAsync(const OAuthTokenVerificationRequest & /*request*/, OAuthTokenVerificationCallback /*completion*/) const
+  -> std::optional<OAuthTokenVerificationResult>
+{
+  return OAuthTokenVerificationResult {};
 }
 
 auto AccessTokenVerifier::verify(std::string_view /*token*/, std::string_view /*expectedAudience*/, const OAuthScopeSet & /*requiredScopes*/) const -> VerificationOutcome

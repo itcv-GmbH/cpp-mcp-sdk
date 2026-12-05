@@ -284,6 +284,7 @@ mcp_add_test(mcp_sdk_test_schema_pinned_schema schema_pinned_schema_test.cpp)
 mcp_add_test(mcp_sdk_test_sdk_version sdk_version_test.cpp)
 mcp_add_test(mcp_sdk_test_security_crypto_random security_crypto_random_test.cpp)
 mcp_add_test(mcp_sdk_test_security_limits security_limits_test.cpp)
+mcp_add_test(mcp_sdk_test_transport_http_deferred transport_http_deferred_test.cpp)
 mcp_add_test(mcp_sdk_test_transport_http_runtime transport_http_runtime_test.cpp)
 target_compile_definitions(mcp_sdk_test_transport_http_runtime
     PRIVATE

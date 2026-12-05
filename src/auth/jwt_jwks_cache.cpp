@@ -11,8 +11,10 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include "mcp/auth/authorization_discovery_result.hpp"
 #include "mcp/auth/discovery_http_response.hpp"
@@ -225,6 +227,8 @@ struct JwksCache::Impl
   /// Publishes a finished retrieval and wakes the lookups waiting for it. Takes the lock.
   auto finish(std::optional<KeySet> retrieved) noexcept -> void
   {
+    std::vector<Waiter> answered;
+    std::vector<KeyResolution> answers;
     {
       const std::scoped_lock lock(mutex);
       if (retrieved.has_value())
@@ -243,9 +247,37 @@ struct JwksCache::Impl
 
       fetching = false;
       ++generation;
+
+      // Each waiting lookup gets what the cache answers after this one retrieval.
+      answered.swap(waiters);
+      try
+      {
+        answers.reserve(answered.size());
+        const TimePoint instant = now();
+        for (const Waiter &waiter : answered)
+        {
+          answers.push_back(answer(instant, waiter.algorithm, waiter.keyId, waiter.maxCandidates));
+        }
+      }
+      catch (...)
+      {
+        // A failing clock or allocation: the remaining lookups are refused as unavailable.
+      }
     }
 
     retrievalFinished.notify_all();
+
+    for (std::size_t index = 0; index < answered.size(); ++index)
+    {
+      try
+      {
+        answered[index].completion(index < answers.size() ? std::move(answers[index]) : KeyResolution {KeyResolutionStatus::kUnavailable, {}});
+      }
+      catch (...)  // NOLINT(bugprone-empty-catch)
+      {
+        // A callback's failure concerns its own lookup only.
+      }
+    }
   }
 
   [[nodiscard]] auto mayAttempt(TimePoint instant) const -> bool { return !lastAttempt.has_value() || elapsedAtLeast(*lastAttempt, instant, options.minimumFetchInterval); }
@@ -313,6 +345,15 @@ struct JwksCache::Impl
     return startedGeneration;
   }
 
+  /// A resolveAsync() lookup waiting for the retrieval in flight.
+  struct Waiter
+  {
+    jose::JwsAlgorithm algorithm;
+    std::optional<std::string> keyId;
+    std::size_t maxCandidates;
+    KeyResolutionCallback completion;
+  };
+
   JwksCacheOptions options;
   DiscoverySecurityPolicy policy;
   std::mutex mutex;
@@ -323,12 +364,72 @@ struct JwksCache::Impl
   /// Real time until which lookups wait for the retrieval in flight; none when the fetch
   /// timeout is too large for the clock.
   std::optional<std::chrono::steady_clock::time_point> waitLimit;
+  std::vector<Waiter> waiters;
   bool fetching = false;
   std::uint64_t generation = 0;
 };
 
+/// Runs one retrieval at a time on a thread of its own.
+struct JwksCache::Worker
+{
+  Worker() = default;
+  Worker(const Worker &) = delete;
+  Worker(Worker &&) = delete;
+  auto operator=(const Worker &) -> Worker & = delete;
+  auto operator=(Worker &&) -> Worker & = delete;
+
+  ~Worker()
+  {
+    if (!thread.joinable())
+    {
+      return;
+    }
+
+    if (thread.get_id() == std::this_thread::get_id())
+    {
+      // Destroyed by a lookup callback, against the contract: let the thread end on its own.
+      thread.detach();
+      return;
+    }
+
+    thread.join();
+  }
+
+  /// The previous retrieval has ended by now (the cache starts one at a time), but its
+  /// thread may still be running lookup callbacks. The new thread waits for it, so the
+  /// caller (an I/O thread) never does, and the destructor has one thread to join.
+  auto run(std::function<void()> task) -> void
+  {
+    const std::scoped_lock lock(mutex);
+    const auto previous = std::make_shared<std::thread>(std::move(thread));
+    try
+    {
+      thread = std::thread(
+        [previous, work = std::move(task)]() mutable -> void
+        {
+          if (previous->joinable())
+          {
+            previous->join();
+          }
+
+          work();
+        });
+    }
+    catch (...)
+    {
+      // No thread could be started: the previous one stays the one to join.
+      thread = std::move(*previous);
+      throw;
+    }
+  }
+
+  std::mutex mutex;
+  std::thread thread;
+};
+
 JwksCache::JwksCache(JwksCacheOptions options)
   : refreshExecutor_(std::move(options.refreshExecutor))  // owned here, not by Impl: see the member
+  , worker_(std::make_unique<Worker>())
 {
   validateOptions(options);
   options.refreshExecutor = nullptr;
@@ -336,6 +437,61 @@ JwksCache::JwksCache(JwksCacheOptions options)
 }
 
 JwksCache::~JwksCache() = default;
+
+auto JwksCache::resolveAsync(jose::JwsAlgorithm algorithm,
+                             const std::optional<std::string> &keyId,
+                             std::size_t maxCandidates,
+                             const std::function<KeyResolutionCallback()> &onWait) const -> std::optional<KeyResolution>
+{
+  Impl &state = *impl_;
+  std::unique_lock<std::mutex> lock(state.mutex);
+
+  const Impl::TimePoint instant = state.now();
+  KeyResolution cached = state.answer(instant, algorithm, keyId, maxCandidates);
+  if (state.fetching)
+  {
+    if (cached.status == KeyResolutionStatus::kFound)
+    {
+      return cached;
+    }
+
+    state.waiters.push_back(Impl::Waiter {algorithm, keyId, maxCandidates, onWait()});
+    return std::nullopt;
+  }
+
+  const bool retrievalDue = state.stale(instant) || cached.status == KeyResolutionStatus::kUnknownKey;
+  if (!retrievalDue || !state.mayAttempt(instant))
+  {
+    return cached;
+  }
+
+  // The refresh rules are those of resolve(): without a refresh executor a set past its
+  // refresh interval is refreshed before this lookup uses it; with one, a key that is still
+  // cached answers at once. The lookup is registered before the retrieval starts, so a
+  // retrieval that ends at once (an executor that runs or drops the task inline) answers it
+  // from retrieveInBackground().
+  const bool mustWait = cached.status != KeyResolutionStatus::kFound || !refreshExecutor_;
+  if (mustWait)
+  {
+    state.waiters.push_back(Impl::Waiter {algorithm, keyId, maxCandidates, onWait()});
+  }
+
+  if (refreshExecutor_)
+  {
+    Impl::retrieveInBackground(lock, impl_, instant, refreshExecutor_);
+  }
+  else
+  {
+    Impl::retrieveInBackground(lock, impl_, instant, [worker = worker_.get()](std::function<void()> task) -> void { worker->run(std::move(task)); });
+  }
+
+  if (mustWait)
+  {
+    return std::nullopt;
+  }
+
+  return cached;
+}
 
 auto JwksCache::resolve(jose::JwsAlgorithm algorithm, const std::optional<std::string> &keyId, std::size_t maxCandidates) const -> KeyResolution
 {

@@ -1,8 +1,8 @@
 # Plan: official MCP extensions in cpp-mcp-sdk
 
-Status: implemented on branch `feat/extensions`, pushed to GitLab and to the GitHub mirror; an external review was resolved on 2026-12-03 (section 16). GitLab CI produces the evidence records since pipeline 31694. Not merged, not tagged; `VERSION` is still 0.2.5. Owner decisions of 2026-12-02 are recorded in section 13. Research snapshot: 2026-12-02. SDK baseline: `main` at `17e06b1`.
+Status: implemented and merged to `main` (merge requests 6, 7 and 8; section 16). Not tagged; `VERSION` is still 0.2.5. Asynchronous authorization (section 16.7) is on branch `feat/async-authorization`. Owner decisions of 2026-12-02 are recorded in section 13. Research snapshot: 2026-12-02. SDK baseline: `main` at `17e06b1`.
 
-This file is committed on the branch `feat/extensions` (owner decision, replacing an earlier "do not commit"). The research reports stay uncommitted. `main` is mirrored to a public repository.
+This file is committed (owner decision, replacing an earlier "do not commit"). The research reports stay uncommitted. `main` is mirrored to a public repository.
 
 This document is a plan only. Nothing in it authorises starting work, merging, tagging or publishing. Those powers are listed in section 12.
 
@@ -333,7 +333,7 @@ Added by owner decision, written directly on OpenSSL (no JWT library; rationale 
 | JWV-09 | JWKS retrieval over HTTPS with certificate verification, through the existing discovery fetcher; response size limit; cache with a configured refresh interval and a configured maximum age; at most one refetch per interval for an unknown `kid`. While the JWKS endpoint is unreachable, tokens signed by a key already in the cache keep verifying until the cached set exceeds the maximum age; a token whose key is not in the cache is refused; past the maximum age every token is refused. (8414 §2; 8725 §3.8. Refetch convention from OIDC §10.1.1; cache, limits and throttle are SDK policy, not RFC.) |
 | JWV-10 | Opt-in strict mode for the RFC 9068 profile: `typ` must be `at+jwt` or `application/at+jwt` (media-type rules, so case-insensitive) and `iss`, `exp`, `aud`, `sub`, `client_id`, `iat`, `jti` must be present. (9068 §2.2, §4.) |
 | JWV-11 | `audienceBound` set only after the audience check passed; task isolation key derived from issuer and subject, stable for the same principal; the application can authorize the `sub` (8725 §3.8). |
-| JWV-12 | Verification runs on the existing executor hook, so a JWKS fetch never blocks the I/O threads. |
+| JWV-12 | A token verification that has to wait (a JWKS fetch, a verifier on the verification executor) never holds an HTTP I/O thread: the request is parked and continues when the result is in (section 16.7). |
 
 Unit tests, positive and negative for each row, in volume (owner request), with tests ported from established JWT libraries. Sources, in order of authority:
 
@@ -613,7 +613,7 @@ Not run on 2026-12-02: GCC 14 and MSVC builds, Linux, Node 24, and every GitLab 
 | DEV-1 | As planned: the C++ tasks client has no cross-implementation peer | No released reference server implements 2026-07-28 tasks | unchanged |
 | DEV-2 | Confirmed: on legacy sessions `mcp` 2.2.0 servers drop `capabilities.extensions`, and stateless servers do not see what a legacy client declared at `initialize`; four scenarios run non-gating under `reference_gap` | python-sdk #3776 (fixed on `main` 2026-10-27, not in 2.3.0). The stateless case has no upstream issue: #3800 (open) is related but reports the 2026-07-28 per-request path, and upstream may not intend legacy-on-stateless to work (checked 2026-12-04) | a Python release after 2.3.0 for the first two; for the other two an upstream answer, or drop the scenarios |
 | DEV-3 | As planned: Server Cards have no cross-implementation test | nothing released; conformance PR open | unchanged |
-| DEV-5 | **JWV-12 is not met as worded.** Verification runs on the configured executor, retrievals are bounded by `fetchTimeout`, and with a refresh executor a request whose key is cached never waits. But the HTTP server's I/O worker still waits for the verification result, so a request that needs a retrieval holds a worker for up to `fetchTimeout` (10 s default) | The server's authorization step is synchronous by design; making it asynchronous is a core redesign outside this plan | **Owner:** accept the reworded row ("verification on the configured executor; with a refresh executor retrievals run off the request path; a request needing a retrieval waits at most `fetchTimeout`") or commission the redesign |
+| DEV-5 | Closed on 2026-12-05 (section 16.7): the server's authorization step is asynchronous, so JWV-12 is met | The original row named the executor hook as the mechanism; the mechanism is now a parked request | none |
 | DEV-6 | Scenario registry is one file per package and lane under `tests/extensions/registry/`, not a single `scenario_registry.json` | Parallel packages could not share one file | none; the gate reads the directory |
 | DEV-7 | Conformance suite pinned to the published npm package 0.2.0-alpha.12 (commit `f44482b`), not `96a6f94` | `96a6f94` is unpublished; the Skills checks are identical | none |
 | DEV-8 | TypeScript peers are `@modelcontextprotocol/client` and `server` 2.4.0, `node` 2.1.2, `ext-tasks` 0.2.3; there is no `@modelcontextprotocol/sdk` 2.4.0 | the v2 SDK is split into packages | none |
@@ -705,6 +705,44 @@ A second review of `e3af66a..db2dc92` confirmed the first review's blocking find
 | `consumer_find_package` | built against the installed SDK and run under `ctest -L examples` |
 | Scenario registry | the `idp_e2e` tests are not registered as a lane in `tests/extensions/registry/`; they have their own CI job on both hosts |
 | DEV-2 wording | corrected: python-sdk#3800 is related to the two stateless gap scenarios, not the same case |
+
+### 16.7 Asynchronous authorization (owner decision of 2026-12-05, closes DEV-5)
+
+Branch `feat/async-authorization`, from `main` at `0ec054a`.
+
+**Problem.** The HTTP runtime called its request handler on an I/O worker and waited for the response. The server verified the bearer token inside that call, with its transport lock held. A verification that needed a JWKS retrieval therefore held one worker and the lock for up to `fetchTimeout` (10 s); with `tokenVerificationExecutor` the worker waited for the executor instead.
+
+**Design.**
+
+| Layer | Change |
+|---|---|
+| HTTP runtime | `setDeferrableRequestHandler()`: the handler returns a response, or nothing. For nothing the session keeps a timer wait pending (which keeps it alive, bounds the wait with `deferredRequestTimeout`, 30 s then `503`, and gives `stop()` something to cancel) and no thread waits. `resume(continuation)` may be called from any thread; the continuation runs on the session's strand and returns the response. The first of resume, deadline and stop wins |
+| Token verifiers | `OAuthAsyncTokenVerifier::verifyTokenAsync()` returns the result when it is known now, otherwise calls a completion later. The JWT verifier implements it on `JwksCache::resolveAsync()`, which registers the lookup with the retrieval in flight; retrievals run on `refreshExecutor` or on a thread the cache starts |
+| Streamable HTTP server | `handleRequestDeferrable()`. A request is handled in one pass unless its token cannot be verified at once. Then the first pass stops at the authorization step, which runs before anything is changed or called, and a second pass repeats the request with the verification result. The handlers were not rewritten into continuations |
+| Runner | uses the deferrable path; its per-request cleanup runs once the response exists |
+
+**Decisions taken while implementing.**
+
+| Question | Decision | Reason |
+|---|---|---|
+| Precedence when both an executor and an asynchronous verifier are configured | the executor | it is an explicit option |
+| Stale key set, no refresh executor | the request that finds it waits for the refresh (parked) | keeps the cache's documented rule "refreshed before use"; a withdrawn key is refused by that same request |
+| Second pass finds a different verification request (session or scope resolver changed) | verifies again, waiting on the worker | rare; avoids an unbounded chain of deferrals |
+| A deferred request that is never resumed | `503` after `deferredRequestTimeout` | a custom fetcher or verifier may never answer |
+| Executor drops the verification task | the token is refused at once | as before, where the dropped task broke its promise |
+
+**Not changed.** `StreamableHttpServer::handleRequest()`, `AccessTokenVerifier::verify()`/`verifyToken()` and `JwksCache::resolve()` still wait on the calling thread. A verifier that is neither asynchronous nor behind an executor still runs on the I/O worker with the transport lock held.
+
+**Observed while reading the runner, not changed.** The runner removes a session's server on every HTTP `DELETE` that carries a valid session id, whatever the response status was, so also after a `401`. This predates the branch.
+
+**Independent review (two reviewers, read-only, before the first push).** The runtime, server and runner part had no defect; two remarks were taken up (the scope resolver runs twice for a deferred request, now documented; a handler that cannot defer no longer pays for a resume function). The cache and verifier part had two defects, both fixed:
+
+| Finding | Fix | Test |
+|---|---|---|
+| A verification waiting for a retrieval shared ownership of the key cache, so the cache (and its refresh executor) could be destroyed on the retrieval thread | the verifier keeps the cache outside the state it shares with waiting verifications | JWV-P-412, which fails without the fix |
+| Starting a retrieval on the cache's own thread joined the previous thread on the calling I/O thread, under the transport lock, while that thread could still be running callbacks | the new thread joins the previous one | none of its own |
+
+**Tests.** JWV-P-406 to P-412 and JWV-N-406 to N-409 (`tests/extensions/registry/jwv_async.json`), and `tests/transport_http_deferred_test.cpp` for the runtime. JWV-P-410 parks six requests on a server with two event-loop threads and still gets the metadata document and a `401` answered.
 
 ## Appendix A: Events (deferred)
 

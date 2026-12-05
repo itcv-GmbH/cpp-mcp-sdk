@@ -14,6 +14,9 @@
 namespace mcp::auth::jwt
 {
 
+/// Receives the answer of a key lookup that had to wait for a retrieval.
+using KeyResolutionCallback = std::function<void(KeyResolution)>;
+
 /// Retrieves and caches an authorization server's JWK Set. Thread-safe. Without a
 /// `refreshExecutor`, retrievals run on the thread that calls resolve(); with an HTTP server
 /// this is the token verification executor when one is configured
@@ -54,13 +57,37 @@ public:
   /// kExpired or kUnknownKey.
   [[nodiscard]] auto resolve(jose::JwsAlgorithm algorithm, const std::optional<std::string> &keyId, std::size_t maxCandidates) const -> KeyResolution;
 
+  /// resolve() for a caller that must not wait, such as a server's I/O thread. The refresh
+  /// rules are the same, but no retrieval runs on the calling thread: it runs on
+  /// `refreshExecutor`, or without one on a thread the cache starts for it (one at a time;
+  /// the destructor joins it).
+  ///
+  /// - Returns the answer when the cache has one now.
+  /// - Otherwise returns std::nullopt: the lookup needs a retrieval that is due or in flight
+  ///   (no key set yet, an unfamiliar "kid", a set past its maximum age, and without a
+  ///   refresh executor also a set past its refresh interval). `onWait` is then called once,
+  ///   before this function returns, for the callback that receives the answer when the
+  ///   retrieval has ended. That callback runs exactly once, on the thread that ran the
+  ///   retrieval; it may run before this function returns.
+  ///
+  /// `onWait` and the callback must neither block nor call this cache, and the callback must
+  /// not destroy it. The wait ends with the retrieval: the built-in fetcher gives up after
+  /// `fetchTimeout`, a custom fetcher has to honour DiscoveryHttpRequest::timeout itself.
+  [[nodiscard]] auto resolveAsync(jose::JwsAlgorithm algorithm,
+                                  const std::optional<std::string> &keyId,
+                                  std::size_t maxCandidates,
+                                  const std::function<KeyResolutionCallback()> &onWait) const -> std::optional<KeyResolution>;
+
 private:
   struct Impl;
+  struct Worker;
   /// Shared with retrievals running on the refresh executor.
   std::shared_ptr<Impl> impl_;
   /// Kept out of Impl: a retrieval that outlives the cache releases Impl on an executor
   /// thread, which must not destroy the executor (a pool would join its own thread).
   std::function<void(std::function<void()>)> refreshExecutor_;
+  /// The thread of resolveAsync() retrievals when there is no refresh executor.
+  std::unique_ptr<Worker> worker_;
 };
 
 }  // namespace mcp::auth::jwt

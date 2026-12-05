@@ -263,18 +263,18 @@ Behaviour and limits:
 
 ## Built-in JWT access-token verifier
 
-`mcp::auth::jwt::AccessTokenVerifier` implements `OAuthTokenVerifier` for resource servers that receive JWT access tokens. It is opt-in: install it as `OAuthServerAuthorizationOptions::tokenVerifier`; application verifiers keep working unchanged. Requires `MCP_SDK_ENABLE_AUTH=ON` (with auth off constructors and key/parsing operations throw `OAuthClientError`, while `verificationFailureName()` stays `noexcept` and returns the full `snake_case` names, and `AccessTokenVerifier::verify()`/`verifyToken()` and `KeySet::size()`/`empty()` do not throw). Example: [`examples/jwt_resource_server/`](../examples/jwt_resource_server/).
+`mcp::auth::jwt::AccessTokenVerifier` implements `OAuthTokenVerifier` (and `OAuthAsyncTokenVerifier`) for resource servers that receive JWT access tokens. It is opt-in: install it as `OAuthServerAuthorizationOptions::tokenVerifier`; application verifiers keep working unchanged. Requires `MCP_SDK_ENABLE_AUTH=ON` (with auth off constructors and key/parsing operations throw `OAuthClientError`, while `verificationFailureName()` stays `noexcept` and returns the full `snake_case` names, and `AccessTokenVerifier::verify()`/`verifyToken()`/`verifyTokenAsync()` and `KeySet::size()`/`empty()` do not throw). Example: [`examples/jwt_resource_server/`](../examples/jwt_resource_server/).
 
 ```cpp
 mcp::auth::jwt::JwksCacheOptions keys;
 keys.jwksUri = "https://as.example.com/jwks";
-keys.refreshExecutor = [&refreshPool](std::function<void()> task) { boost::asio::post(refreshPool, std::move(task)); };  // optional; keep separate from verificationPool
+// keys.refreshExecutor = ...;                           // optional: run key retrievals on your own pool
 mcp::auth::jwt::AccessTokenVerifierOptions verifier;
 verifier.issuer = "https://as.example.com";              // compared exactly
 verifier.keys = std::make_shared<const mcp::auth::jwt::JwksCache>(keys);
 mcp::auth::OAuthServerAuthorizationOptions authorization;
 authorization.tokenVerifier = std::make_shared<mcp::auth::jwt::AccessTokenVerifier>(verifier);
-authorization.tokenVerificationExecutor = [&verificationPool](std::function<void()> task) { boost::asio::post(verificationPool, std::move(task)); };
+// No tokenVerificationExecutor needed: a request whose key must be fetched is parked, not blocked.
 authorization.protectedResourceMetadata.resource = "https://mcp.example.com/mcp";  // the accepted "aud"
 authorization.protectedResourceMetadata.authorizationServers = {"https://as.example.com"};
 ```
@@ -286,11 +286,13 @@ Behaviour and limits:
 - `ScopeClaimRequirement::kNotCarried` treats a token without a `scope` claim as holding the required scopes; a token that carries one is still checked.
 - `RequestContext::authContext` (the task isolation key) is a SHA-256 over issuer and subject. `subjectAuthorizer` can refuse a principal.
 - JWKS: fetched from the configured `jwksUri` (it is not discovered from authorization server metadata) through the discovery fetcher, HTTPS with certificate verification, same-origin redirects only, no private addresses. `JwksCache` rejects `jwksUri` values containing `#fragment` at construction with `std::invalid_argument`. Refreshed after `refreshInterval` (600 s); a fetch is attempted at most once per `minimumFetchInterval` (30 s), which also bounds refetches for unknown `kid` values; documents above 64 KiB or 64 keys are refused, and the size limit applies while the body is read. Keys that share a `kid` with another key of the same type are dropped.
-- Each retrieval is bounded by `fetchTimeout` (10 s): the GET's deadline (a custom fetcher receives it as `DiscoveryHttpRequest::timeout`), and the longest a lookup waits for a retrieval in flight. A retrieval that fails or runs past it, or a clock that throws, keeps the cached set and the outage rule below applies; no failure leaves the cache waiting.
+- Each retrieval is bounded by `fetchTimeout` (10 s): the GET's deadline (a custom fetcher receives it as `DiscoveryHttpRequest::timeout` and has to honour it), and the longest a blocking lookup waits for a retrieval in flight. A retrieval that fails or runs past it, or a clock that throws, keeps the cached set and the outage rule below applies; no failure leaves the cache waiting.
 - JWKS outage rule: while the endpoint is unreachable, tokens signed by a key already in the cache keep verifying until the cached set is `maximumAge` (3600 s) old, measured from its last successful retrieval. A token whose key is not cached is refused, and past `maximumAge` every token is refused until a retrieval succeeds.
 - Plain `http` for `jwksUri` is accepted only for a loopback host (`localhost`, `127.0.0.0/8`, `[::1]`) with `securityPolicy.allowLoopbackHttp`; `JwksCache` narrows `allowLoopbackHttp` to loopback `jwks_uri` hosts so a remote JWKS endpoint cannot redirect to plain loopback HTTP, and `securityPolicy.requireHttps = false` does not admit plain `http`. Use this only for an authorization server on the same machine.
-- Threads: verification runs on `tokenVerificationExecutor`, or on the HTTP I/O thread that received the request when none is set. With `JwksCacheOptions::refreshExecutor` set, no JWKS retrieval runs on the I/O or verification threads, and a request whose key is cached within `maximumAge` never waits for a refresh (a set past `refreshInterval` is refreshed in the background). Without it, a refresh of a stale set runs inline and delays that request, bounded by `fetchTimeout`. Every retrieval and every wait is bounded by `fetchTimeout`.
-- What is not offloaded: the HTTP I/O worker that received a request waits for the verification result even when `tokenVerificationExecutor` is set. A request that needs a retrieval (empty cache, unknown `kid`, set past `maximumAge`) therefore holds that worker for up to `fetchTimeout`, 10 s by default.
+- Threads with `StreamableHttpServerRunner` (or any `HttpServerRuntime` wired with `setDeferrableRequestHandler`): the token is checked on the HTTP I/O worker that received the request, and that worker never waits for the network. A request that needs a key retrieval first is parked: its connection stays open, the worker serves other requests, and the request continues on a worker when the retrieval has ended. That is the case for an empty cache, an unfamiliar `kid` and a set past `maximumAge`, and without a `refreshExecutor` also for the one request that finds the set past `refreshInterval` (the set is refreshed before it is used). With a `refreshExecutor`, a set past `refreshInterval` whose key is still cached answers at once and is refreshed in the background. Retrievals run on `JwksCacheOptions::refreshExecutor`, or without one on a thread the cache starts (one at a time; the cache's destructor joins it).
+- A parked request waits at most `HttpServerOptions::deferredRequestTimeout` (30 s; the retrieval's own `fetchTimeout` normally ends the wait first) and is then answered `503`. Parked requests count against `limits.maxConnections` but hold no thread.
+- With `tokenVerificationExecutor` set, verification runs on that executor instead, including a key retrieval when the cache has no `refreshExecutor`; the request is parked until the task has run.
+- `StreamableHttpServer::handleRequest()` and `AccessTokenVerifier::verify()`/`verifyToken()` cannot park anything: they wait on the calling thread for a retrieval, at most `fetchTimeout`.
 - Diagnostics (`AccessTokenVerifierOptions::diagnostics`) name the failure and claim, never the token or claim values.
 
 ## Events

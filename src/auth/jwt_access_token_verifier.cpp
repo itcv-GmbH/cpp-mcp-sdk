@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstddef>
 #include <exception>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -242,6 +243,21 @@ struct Header
   std::optional<std::string> keyId;
 };
 
+/// Where one verification pass gets its keys from.
+struct KeySource
+{
+  /// The cache to ask. Null in the second pass of an asynchronous verification, which must
+  /// not own or use the cache: it runs on the cache's retrieval thread.
+  const JwksCache *keys = nullptr;
+  /// Second pass of an asynchronous verification: the cache's answer after the retrieval.
+  const KeyResolution *resolved = nullptr;
+  /// First pass of an asynchronous verification (JwksCache::resolveAsync); null to wait for
+  /// the cache on the calling thread.
+  const std::function<KeyResolutionCallback()> *onWait = nullptr;
+  /// Set when the pass stopped at the key lookup; its refusal is then a placeholder.
+  bool waiting = false;
+};
+
 }  // namespace
 
 struct AccessTokenVerifier::Impl
@@ -294,15 +310,42 @@ struct AccessTokenVerifier::Impl
     return std::nullopt;
   }
 
-  [[nodiscard]] auto checkSignature(const jose::JwsCompactParts &parts, const Header &header, VerificationOutcome &outcome) const -> Checked
+  [[nodiscard]] auto checkSignature(const jose::JwsCompactParts &parts, const Header &header, VerificationOutcome &outcome, KeySource &source) const -> Checked
   {
-    const KeyResolution resolution = options.keys->resolve(header.algorithm, header.keyId, options.maxCandidateKeys);
-    if (Checked refused = keyResolutionRefusal(resolution.status))
+    KeyResolution looked;
+    const KeyResolution *resolution = source.resolved;
+    if (resolution == nullptr)
+    {
+      if (source.keys == nullptr)
+      {
+        return refusal(VerificationFailure::kKeySetUnavailable);
+      }
+
+      if (source.onWait != nullptr)
+      {
+        std::optional<KeyResolution> answered = source.keys->resolveAsync(header.algorithm, header.keyId, options.maxCandidateKeys, *source.onWait);
+        if (!answered.has_value())
+        {
+          source.waiting = true;
+          return refusal(VerificationFailure::kKeySetUnavailable);
+        }
+
+        looked = std::move(*answered);
+      }
+      else
+      {
+        looked = source.keys->resolve(header.algorithm, header.keyId, options.maxCandidateKeys);
+      }
+
+      resolution = &looked;
+    }
+
+    if (Checked refused = keyResolutionRefusal(resolution->status))
     {
       return refused;
     }
 
-    for (const jose::JwsPublicKey &key : resolution.keys)
+    for (const jose::JwsPublicKey &key : resolution->keys)
     {
       ++outcome.signatureAttempts;
       try
@@ -522,7 +565,7 @@ struct AccessTokenVerifier::Impl
     }
   }
 
-  auto run(std::string_view token, std::string_view expectedAudience, const OAuthScopeSet &requiredScopes, VerificationOutcome &outcome) const -> Checked
+  auto run(std::string_view token, std::string_view expectedAudience, const OAuthScopeSet &requiredScopes, VerificationOutcome &outcome, KeySource &source) const -> Checked
   {
     if (token.size() > options.maxTokenLength)
     {
@@ -558,7 +601,7 @@ struct AccessTokenVerifier::Impl
     }
 
     // The signature is checked before any claim is read (RFC 7515 section 5.2).
-    if (Checked refused = checkSignature(parts, header, outcome))
+    if (Checked refused = checkSignature(parts, header, outcome, source))
     {
       return refused;
     }
@@ -637,6 +680,43 @@ struct AccessTokenVerifier::Impl
     }
   }
 
+  /// One verification pass. Never throws. A pass that stopped at the key lookup
+  /// (`source.waiting`) is not a refusal and reports nothing.
+  auto verify(std::string_view token, std::string_view expectedAudience, const OAuthScopeSet &requiredScopes, KeySource &source) const -> VerificationOutcome
+  {
+    VerificationOutcome outcome;
+    Checked refused;
+    try
+    {
+      refused = run(token, expectedAudience, requiredScopes, outcome, source);
+    }
+    catch (...)
+    {
+      source.waiting = false;
+      refused = refusal(VerificationFailure::kVerificationError);
+    }
+
+    if (source.waiting)
+    {
+      return VerificationOutcome {};
+    }
+
+    if (refused.has_value())
+    {
+      outcome.failure = refused->failure;
+      outcome.claim = std::move(refused->claim);
+      if (refused->failure != VerificationFailure::kInsufficientScope)
+      {
+        // Fail closed: nothing of a refused token reaches the caller.
+        outcome.result = OAuthTokenVerificationResult {};
+        outcome.claims.reset();
+      }
+    }
+
+    report(outcome);
+    return outcome;
+  }
+
   AccessTokenVerifierOptions options;
 };
 
@@ -672,7 +752,11 @@ AccessTokenVerifier::AccessTokenVerifier(AccessTokenVerifierOptions options)
     throw std::invalid_argument("JWT access token verifier limits must be positive");
   }
 
-  impl_ = std::make_unique<const Impl>(std::move(options));
+  // The cache stays out of Impl: a verification that waits for a retrieval shares Impl with
+  // the cache's retrieval thread, which must never become the cache's last owner.
+  keys_ = std::move(options.keys);
+  options.keys.reset();
+  impl_ = std::make_shared<const Impl>(std::move(options));
 }
 
 AccessTokenVerifier::~AccessTokenVerifier() = default;
@@ -682,33 +766,45 @@ auto AccessTokenVerifier::verifyToken(const OAuthTokenVerificationRequest &reque
   return verify(request.bearerToken, request.expectedAudience, request.requiredScopes).result;
 }
 
+auto AccessTokenVerifier::verifyTokenAsync(const OAuthTokenVerificationRequest &request, OAuthTokenVerificationCallback completion) const
+  -> std::optional<OAuthTokenVerificationResult>
+{
+  // Built only when the key lookup has to wait: after the retrieval the token is verified
+  // again from the start with the keys the cache then answers.
+  struct WaitContext
+  {
+    const std::shared_ptr<const Impl> &impl;
+    const OAuthTokenVerificationRequest &request;
+    OAuthTokenVerificationCallback &completion;
+  };
+  WaitContext context {impl_, request, completion};
+  const std::function<KeyResolutionCallback()> onWait = [&context]() -> KeyResolutionCallback
+  {
+    return [impl = context.impl, request = context.request, completion = std::move(context.completion)](const KeyResolution &resolution) -> void
+    {
+      KeySource source;
+      source.resolved = &resolution;
+      completion(impl->verify(request.bearerToken, request.expectedAudience, request.requiredScopes, source).result);
+    };
+  };
+
+  KeySource source;
+  source.keys = keys_.get();
+  source.onWait = &onWait;
+  VerificationOutcome outcome = impl_->verify(request.bearerToken, request.expectedAudience, request.requiredScopes, source);
+  if (source.waiting)
+  {
+    return std::nullopt;
+  }
+
+  return std::move(outcome.result);
+}
+
 auto AccessTokenVerifier::verify(std::string_view token, std::string_view expectedAudience, const OAuthScopeSet &requiredScopes) const -> VerificationOutcome
 {
-  VerificationOutcome outcome;
-  Checked refused;
-  try
-  {
-    refused = impl_->run(token, expectedAudience, requiredScopes, outcome);
-  }
-  catch (...)
-  {
-    refused = refusal(VerificationFailure::kVerificationError);
-  }
-
-  if (refused.has_value())
-  {
-    outcome.failure = refused->failure;
-    outcome.claim = std::move(refused->claim);
-    if (refused->failure != VerificationFailure::kInsufficientScope)
-    {
-      // Fail closed: nothing of a refused token reaches the caller.
-      outcome.result = OAuthTokenVerificationResult {};
-      outcome.claims.reset();
-    }
-  }
-
-  impl_->report(outcome);
-  return outcome;
+  KeySource source;
+  source.keys = keys_.get();
+  return impl_->verify(token, expectedAudience, requiredScopes, source);
 }
 
 auto verificationFailureName(VerificationFailure failure) noexcept -> std::string_view

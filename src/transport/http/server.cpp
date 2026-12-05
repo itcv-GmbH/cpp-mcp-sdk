@@ -24,6 +24,7 @@
 #include <variant>
 #include <vector>
 
+#include "mcp/auth/oauth_async_token_verifier.hpp"
 #include "mcp/auth/oauth_authorization_request_context.hpp"
 #include "mcp/auth/oauth_protected_resource_metadata.hpp"
 #include "mcp/auth/oauth_scope_set.hpp"
@@ -46,6 +47,7 @@
 #include "mcp/jsonrpc/types.hpp"
 #include "mcp/sdk/meta.hpp"
 #include "mcp/security/crypto_random.hpp"
+#include "mcp/transport/http/deferrable_request_handler.hpp"
 #include "mcp/transport/http/header.hpp"
 #include "mcp/transport/http/header_utils.hpp"
 #include "mcp/transport/http/http_route.hpp"
@@ -85,11 +87,83 @@ static constexpr std::uint16_t kStatusNotFound = 404;
 static constexpr std::uint16_t kStatusMethodNotAllowed = 405;
 static constexpr std::uint16_t kStatusConflict = 409;
 static constexpr std::uint16_t kStatusInternalServerError = 500;
+static constexpr std::uint16_t kStatusServiceUnavailable = 503;
 static constexpr bool kTerminateStream = true;
 static constexpr bool kKeepStreamOpen = false;
 static constexpr std::string_view kBearerScheme = "Bearer";
 static constexpr std::string_view kWwwAuthenticateErrorInsufficientScope = "insufficient_scope";
 static constexpr std::string_view kWwwAuthenticateErrorInvalidToken = "invalid_token";
+
+/// The verification a deferred request waited for: what was verified and the
+/// result (std::nullopt: the verification failed, the token is refused).
+struct DeferredVerification
+{
+  auth::OAuthTokenVerificationRequest request;
+  std::optional<auth::OAuthTokenVerificationResult> result;
+};
+
+/// Runs a deferred request again once its verification is known.
+using DeferredRequestPass = std::function<ServerResponse(const ServerRequest &, const DeferredVerification &)>;
+
+/// How one pass over a request authorizes. A request is handled in one pass
+/// unless its bearer token cannot be verified at once: the first pass then
+/// stops at the authorization step without having changed anything, and a
+/// second pass repeats the request with the verification result.
+struct AuthorizationPass
+{
+  /// First pass of a request that may be deferred; all null for a pass that
+  /// waits for the verifier instead.
+  const std::shared_ptr<const ServerRequest> *request = nullptr;
+  const HttpResumeFunction *resume = nullptr;
+  const DeferredRequestPass *secondPass = nullptr;
+  /// Second pass: the verification the first pass started.
+  const DeferredVerification *verified = nullptr;
+  /// Set by the authorization step when it deferred the request. The response
+  /// it returned only unwinds the handlers and is discarded.
+  bool deferred = false;
+};
+
+/// Refuses the token when an executor drops its verification task unrun.
+struct PendingVerification
+{
+  explicit PendingVerification(auth::OAuthTokenVerificationCallback callback)
+    : completion(std::move(callback))
+  {
+  }
+
+  PendingVerification(const PendingVerification &) = delete;
+  PendingVerification(PendingVerification &&) = delete;
+  auto operator=(const PendingVerification &) -> PendingVerification & = delete;
+  auto operator=(PendingVerification &&) -> PendingVerification & = delete;
+
+  ~PendingVerification() { complete(std::nullopt); }
+
+  auto complete(std::optional<auth::OAuthTokenVerificationResult> result) noexcept -> void
+  {
+    if (std::exchange(completed, true))
+    {
+      return;
+    }
+
+    try
+    {
+      completion(std::move(result));
+    }
+    catch (...)  // NOLINT(bugprone-empty-catch)
+    {
+      // Nothing to resume; the request ends at the deferred request timeout.
+    }
+  }
+
+  auth::OAuthTokenVerificationCallback completion;
+  bool completed = false;
+};
+
+static auto sameVerificationRequest(const auth::OAuthTokenVerificationRequest &left, const auth::OAuthTokenVerificationRequest &right) -> bool
+{
+  return left.bearerToken == right.bearerToken && left.expectedAudience == right.expectedAudience && left.request.httpMethod == right.request.httpMethod
+    && left.request.httpPath == right.request.httpPath && left.request.sessionId == right.request.sessionId && left.requiredScopes.values == right.requiredScopes.values;
+}
 static constexpr std::string_view kWellKnownOAuthProtectedResourcePath = "/.well-known/oauth-protected-resource";
 static constexpr std::string_view kLegacyDefaultPostEndpointPath = "/rpc";
 static constexpr std::string_view kLegacyDefaultSseEndpointPath = "/events";
@@ -1046,6 +1120,7 @@ struct StreamableHttpServer::Impl
       throw std::invalid_argument("HTTP server authorization requires a token verifier");
     }
 
+    asyncTokenVerifier = std::dynamic_pointer_cast<const auth::OAuthAsyncTokenVerifier>(authorization.tokenVerifier);
     authorization.defaultRequiredScopes = sanitizeScopeSet(authorization.defaultRequiredScopes);
     authorization.protectedResourceMetadata.scopesSupported = sanitizeScopeSet(authorization.protectedResourceMetadata.scopesSupported);
 
@@ -1139,7 +1214,103 @@ struct StreamableHttpServer::Impl
     return response;
   }
 
-  auto authorizeRequest(const ServerRequest &request, RequestValidationResult &validation) const -> std::optional<ServerResponse>
+  /// Verifies on the calling thread, or waits on it for the verification
+  /// executor. std::nullopt when the verification failed.
+  static auto verifyBlocking(const auth::OAuthServerAuthorizationOptions &authorization, const auth::OAuthTokenVerificationRequest &verificationRequest)
+    -> std::optional<auth::OAuthTokenVerificationResult>
+  {
+    try
+    {
+      const auto runVerification = [&verificationRequest, &authorization]() -> auth::OAuthTokenVerificationResult
+      {
+        return authorization.tokenVerifier->verifyToken(verificationRequest);
+      };
+      if (!authorization.tokenVerificationExecutor)
+      {
+        return runVerification();
+      }
+
+      // The reference capture is safe because pending.get() cannot return
+      // before the executor has run the task (or dropped it, which throws
+      // through the packaged future).
+      std::packaged_task<auth::OAuthTokenVerificationResult()> task(runVerification);
+      std::future<auth::OAuthTokenVerificationResult> pending = task.get_future();
+      authorization.tokenVerificationExecutor([&task]() -> void { task(); });
+      return pending.get();
+    }
+    catch (...)
+    {
+      return std::nullopt;
+    }
+  }
+
+  /// Outcome of the first pass's verification: decided (the inner optional is
+  /// empty for a failed verification), or std::nullopt when the request was
+  /// deferred and continues through `pass.resume`.
+  using FirstPassVerification = std::optional<std::optional<auth::OAuthTokenVerificationResult>>;
+
+  /// Verifies without holding this thread: on the verification executor when
+  /// one is configured (an explicit choice, so it wins), otherwise through a
+  /// verifier that can wait on its own. Runs with the transport lock held;
+  /// nothing here calls back into the transport.
+  auto verifyWithoutWaiting(const auth::OAuthServerAuthorizationOptions &authorization,
+                            const auth::OAuthTokenVerificationRequest &verificationRequest,
+                            const AuthorizationPass &pass) const -> FirstPassVerification
+  {
+    if (!asyncTokenVerifier && !authorization.tokenVerificationExecutor)
+    {
+      return FirstPassVerification {verifyBlocking(authorization, verificationRequest)};
+    }
+
+    // Whatever thread learns the result only queues the second pass: it runs
+    // on an I/O worker of the request's connection.
+    auth::OAuthTokenVerificationCallback completion =
+      [request = *pass.request, resume = *pass.resume, secondPass = *pass.secondPass, verificationRequest](std::optional<auth::OAuthTokenVerificationResult> result) -> void
+    {
+      auto verified = std::make_shared<const DeferredVerification>(DeferredVerification {verificationRequest, std::move(result)});
+      resume([request, secondPass, verified = std::move(verified)]() -> ServerResponse { return secondPass(*request, *verified); });
+    };
+
+    try
+    {
+      if (!authorization.tokenVerificationExecutor)
+      {
+        std::optional<auth::OAuthTokenVerificationResult> immediate = asyncTokenVerifier->verifyTokenAsync(verificationRequest, std::move(completion));
+        if (immediate.has_value())
+        {
+          return FirstPassVerification {std::move(immediate)};
+        }
+
+        return std::nullopt;
+      }
+
+      auto pending = std::make_shared<PendingVerification>(std::move(completion));
+      authorization.tokenVerificationExecutor(
+        [verifier = authorization.tokenVerifier, verificationRequest, pending]() -> void
+        {
+          std::optional<auth::OAuthTokenVerificationResult> result;
+          try
+          {
+            result = verifier->verifyToken(verificationRequest);
+          }
+          catch (...)  // NOLINT(bugprone-empty-catch)
+          {
+            // A verifier that throws refuses the token.
+          }
+
+          pending->complete(std::move(result));
+        });
+      return std::nullopt;
+    }
+    catch (...)
+    {
+      // Refused at once. Should the verification still complete later, its
+      // resume finds the request answered and is ignored.
+      return FirstPassVerification {std::optional<auth::OAuthTokenVerificationResult> {}};
+    }
+  }
+
+  auto authorizeRequest(const ServerRequest &request, RequestValidationResult &validation, AuthorizationPass &pass) const -> std::optional<ServerResponse>
   {
     if (!options.http.authorization.has_value())
     {
@@ -1161,35 +1332,36 @@ struct StreamableHttpServer::Impl
     verificationRequest.request = makeAuthorizationRequestContext(request, validation.sessionId);
     verificationRequest.requiredScopes = requiredScopes;
 
-    auth::OAuthTokenVerificationResult verificationResult;
-    try
+    std::optional<auth::OAuthTokenVerificationResult> verified;
+    if (pass.verified != nullptr && sameVerificationRequest(pass.verified->request, verificationRequest))
     {
-      const auto runVerification = [&verificationRequest, &authorization]() -> auth::OAuthTokenVerificationResult
-      {
-        return authorization.tokenVerifier->verifyToken(verificationRequest);
-      };
-      if (authorization.tokenVerificationExecutor)
-      {
-        // Offloaded verification: the verifier runs on the caller-provided
-        // executor instead of inline on the I/O worker; the calling worker
-        // blocks on the packaged result. The reference capture is safe
-        // because pending.get() cannot return before the executor has run
-        // the task (or the task has thrown through the packaged future).
-        std::packaged_task<auth::OAuthTokenVerificationResult()> task(runVerification);
-        std::future<auth::OAuthTokenVerificationResult> pending = task.get_future();
-        authorization.tokenVerificationExecutor([&task]() -> void { task(); });
-        verificationResult = pending.get();
-      }
-      else
-      {
-        verificationResult = runVerification();
-      }
+      verified = pass.verified->result;
     }
-    catch (...)
+    else if (pass.resume != nullptr)
+    {
+      FirstPassVerification firstPass = verifyWithoutWaiting(authorization, verificationRequest, pass);
+      if (!firstPass.has_value())
+      {
+        pass.deferred = true;
+        return statusResponse(kStatusServiceUnavailable);
+      }
+
+      verified = std::move(*firstPass);
+    }
+    else
+    {
+      // A caller that cannot be resumed (handleRequest), or a second pass
+      // whose verification no longer matches the request (the session or the
+      // scope resolver changed in between): wait for the verifier here.
+      verified = verifyBlocking(authorization, verificationRequest);
+    }
+
+    if (!verified.has_value())
     {
       return unauthorizedResponse(requiredScopes, UnauthorizedChallengeKind::kInvalidToken);
     }
 
+    auth::OAuthTokenVerificationResult verificationResult = std::move(*verified);
     verificationResult.authorizationContext.grantedScopes = sanitizeScopeSet(verificationResult.authorizationContext.grantedScopes);
 
     if (verificationResult.status == auth::OAuthTokenVerificationStatus::kInvalidToken || !verificationResult.audienceBound
@@ -1775,7 +1947,8 @@ struct StreamableHttpServer::Impl
                         std::unique_lock<std::mutex> &lock,
                         const jsonrpc::Message &message,
                         const ModernRequestMetadata &metadata,
-                        const std::optional<std::string> &headerVersion) -> ServerResponse
+                        const std::optional<std::string> &headerVersion,
+                        AuthorizationPass &pass) -> ServerResponse
   {
     if (std::optional<ServerResponse> originRejection = rejectByOriginPolicy(request); originRejection.has_value())
     {
@@ -1838,7 +2011,7 @@ struct StreamableHttpServer::Impl
     validation.statusCode = detail::kHttpStatusOk;
     validation.effectiveProtocolVersion = *headerVersion;
 
-    const std::optional<ServerResponse> authorizationRejection = authorizeRequest(request, validation);
+    const std::optional<ServerResponse> authorizationRejection = authorizeRequest(request, validation, pass);
     if (authorizationRejection.has_value())
     {
       return *authorizationRejection;
@@ -2049,7 +2222,7 @@ struct StreamableHttpServer::Impl
   }
 
   // NOLINTNEXTLINE(readability-function-cognitive-complexity)
-  auto handlePost(const ServerRequest &request, std::unique_lock<std::mutex> &lock) -> ServerResponse
+  auto handlePost(const ServerRequest &request, std::unique_lock<std::mutex> &lock, AuthorizationPass &pass) -> ServerResponse
   {
     const auto contentType = getHeader(request.headers, kHeaderContentType);
     if (!contentType.has_value())
@@ -2096,7 +2269,7 @@ struct StreamableHttpServer::Impl
     const std::optional<std::string> headerVersion = modernRequestHeaderVersion(request);
     if (isModernEraRequest(request.headers, modernMetadata))
     {
-      return handleModernPost(request, lock, message, modernMetadata, headerVersion);
+      return handleModernPost(request, lock, message, modernMetadata, headerVersion, pass);
     }
 
     const RequestKind requestKind = isInitializeRequest(message) ? RequestKind::kInitialize : RequestKind::kOther;
@@ -2106,7 +2279,7 @@ struct StreamableHttpServer::Impl
       return rejectValidation(validation);
     }
 
-    const std::optional<ServerResponse> authorizationRejection = authorizeRequest(request, validation);
+    const std::optional<ServerResponse> authorizationRejection = authorizeRequest(request, validation, pass);
     if (authorizationRejection.has_value())
     {
       return *authorizationRejection;
@@ -2297,9 +2470,9 @@ struct StreamableHttpServer::Impl
     return response;
   }
 
-  auto handleLegacyPost(const ServerRequest &request, std::unique_lock<std::mutex> &lock) -> ServerResponse
+  auto handleLegacyPost(const ServerRequest &request, std::unique_lock<std::mutex> &lock, AuthorizationPass &pass) -> ServerResponse
   {
-    ServerResponse modernResponse = handlePost(request, lock);
+    ServerResponse modernResponse = handlePost(request, lock, pass);
     if (modernResponse.statusCode >= kStatusBadRequest)
     {
       return modernResponse;
@@ -2316,7 +2489,7 @@ struct StreamableHttpServer::Impl
     return accepted;
   }
 
-  auto handleLegacyGet(const ServerRequest &request) -> ServerResponse
+  auto handleLegacyGet(const ServerRequest &request, AuthorizationPass &pass) -> ServerResponse
   {
     RequestValidationResult validation = validate(request, RequestKind::kOther, options.http.requireSessionId);
     if (!validation.accepted)
@@ -2324,7 +2497,7 @@ struct StreamableHttpServer::Impl
       return rejectValidation(validation);
     }
 
-    const std::optional<ServerResponse> authorizationRejection = authorizeRequest(request, validation);
+    const std::optional<ServerResponse> authorizationRejection = authorizeRequest(request, validation, pass);
     if (authorizationRejection.has_value())
     {
       return *authorizationRejection;
@@ -2364,7 +2537,7 @@ struct StreamableHttpServer::Impl
     return legacySseResponse(events);
   }
 
-  auto handleGet(const ServerRequest &request) -> ServerResponse
+  auto handleGet(const ServerRequest &request, AuthorizationPass &pass) -> ServerResponse
   {
     if (!options.allowGetSse)
     {
@@ -2387,7 +2560,7 @@ struct StreamableHttpServer::Impl
       return rejectValidation(validation);
     }
 
-    const std::optional<ServerResponse> authorizationRejection = authorizeRequest(request, validation);
+    const std::optional<ServerResponse> authorizationRejection = authorizeRequest(request, validation, pass);
     if (authorizationRejection.has_value())
     {
       return *authorizationRejection;
@@ -2451,7 +2624,7 @@ struct StreamableHttpServer::Impl
     return sseResponse(stream, std::move(outboundEvents), stream.terminated);
   }
 
-  auto handleDelete(const ServerRequest &request) -> ServerResponse
+  auto handleDelete(const ServerRequest &request, AuthorizationPass &pass) -> ServerResponse
   {
     if (!options.allowDeleteSession)
     {
@@ -2474,7 +2647,7 @@ struct StreamableHttpServer::Impl
       return rejectValidation(validation);
     }
 
-    const std::optional<ServerResponse> authorizationRejection = authorizeRequest(request, validation);
+    const std::optional<ServerResponse> authorizationRejection = authorizeRequest(request, validation, pass);
     if (authorizationRejection.has_value())
     {
       return *authorizationRejection;
@@ -2524,7 +2697,7 @@ struct StreamableHttpServer::Impl
     }
   }
 
-  auto handleRoute(const HttpRoute &route, const ServerRequest &request, std::unique_lock<std::mutex> &lock) const -> ServerResponse
+  auto handleRoute(const HttpRoute &route, const ServerRequest &request, std::unique_lock<std::mutex> &lock, AuthorizationPass &pass) const -> ServerResponse
   {
     if (request.method == ServerRequestMethod::kOptions)
     {
@@ -2554,7 +2727,7 @@ struct StreamableHttpServer::Impl
       RequestValidationResult validation;
       validation.accepted = true;
       validation.statusCode = detail::kHttpStatusOk;
-      if (std::optional<ServerResponse> authorizationRejection = authorizeRequest(request, validation); authorizationRejection.has_value())
+      if (std::optional<ServerResponse> authorizationRejection = authorizeRequest(request, validation, pass); authorizationRejection.has_value())
       {
         return *authorizationRejection;
       }
@@ -2565,7 +2738,7 @@ struct StreamableHttpServer::Impl
     return handler(request);
   }
 
-  auto handleRequest(const ServerRequest &request) -> ServerResponse
+  auto handleRequest(const ServerRequest &request, AuthorizationPass &pass) -> ServerResponse
   {
     std::unique_lock<std::mutex> lock(mutex);
 
@@ -2577,19 +2750,19 @@ struct StreamableHttpServer::Impl
 
     if (const auto route = routes.find(pathWithoutQuery(request.path)); route != routes.end())
     {
-      return handleRoute(route->second, request, lock);
+      return handleRoute(route->second, request, lock, pass);
     }
 
     if (legacyCompatibility.enabled)
     {
       if (request.path == legacyCompatibility.sseEndpointPath)
       {
-        return request.method == ServerRequestMethod::kGet ? handleLegacyGet(request) : statusResponse(kStatusMethodNotAllowed);
+        return request.method == ServerRequestMethod::kGet ? handleLegacyGet(request, pass) : statusResponse(kStatusMethodNotAllowed);
       }
 
       if (request.path == legacyCompatibility.postEndpointPath)
       {
-        return request.method == ServerRequestMethod::kPost ? handleLegacyPost(request, lock) : statusResponse(kStatusMethodNotAllowed);
+        return request.method == ServerRequestMethod::kPost ? handleLegacyPost(request, lock, pass) : statusResponse(kStatusMethodNotAllowed);
       }
     }
 
@@ -2601,11 +2774,11 @@ struct StreamableHttpServer::Impl
     switch (request.method)
     {
       case ServerRequestMethod::kPost:
-        return handlePost(request, lock);
+        return handlePost(request, lock, pass);
       case ServerRequestMethod::kGet:
-        return handleGet(request);
+        return handleGet(request, pass);
       case ServerRequestMethod::kDelete:
-        return handleDelete(request);
+        return handleDelete(request, pass);
       case ServerRequestMethod::kOptions:
         return statusResponse(kStatusMethodNotAllowed);
     }
@@ -2742,6 +2915,8 @@ struct StreamableHttpServer::Impl
   std::string pathBasedMetadataPath = std::string(kWellKnownOAuthProtectedResourcePath);
   std::string protectedResourceMetadataBody;
   std::string challengeResourceMetadataUrl;
+  /// The token verifier, when it can verify without holding the calling thread.
+  std::shared_ptr<const auth::OAuthAsyncTokenVerifier> asyncTokenVerifier;
   LegacyCompatibilityConfiguration legacyCompatibility;
 
   StreamableHttpServerOptions options;
@@ -2835,7 +3010,37 @@ auto StreamableHttpServer::setSessionState(std::string_view sessionId, SessionLo
 
 auto StreamableHttpServer::handleRequest(const ServerRequest &request) -> ServerResponse
 {
-  return impl_->handleRequest(request);
+  AuthorizationPass pass;
+  return impl_->handleRequest(request, pass);
+}
+
+auto StreamableHttpServer::handleRequestDeferrable(const std::shared_ptr<const ServerRequest> &request, const HttpResumeFunction &resume) -> std::optional<ServerResponse>
+{
+  if (!request || !resume)
+  {
+    throw std::invalid_argument("handleRequestDeferrable requires a request and a resume function");
+  }
+
+  // The second pass waits for the verifier if it has to verify again, so it
+  // always ends with a response.
+  const DeferredRequestPass secondPass = [impl = impl_.get()](const ServerRequest &deferredRequest, const DeferredVerification &verified) -> ServerResponse
+  {
+    AuthorizationPass pass;
+    pass.verified = &verified;
+    return impl->handleRequest(deferredRequest, pass);
+  };
+
+  AuthorizationPass pass;
+  pass.request = &request;
+  pass.resume = &resume;
+  pass.secondPass = &secondPass;
+  ServerResponse response = impl_->handleRequest(*request, pass);
+  if (pass.deferred)
+  {
+    return std::nullopt;
+  }
+
+  return response;
 }
 
 auto StreamableHttpServer::enqueueServerMessage(const jsonrpc::Message &message, const std::optional<std::string> &sessionId) -> bool
