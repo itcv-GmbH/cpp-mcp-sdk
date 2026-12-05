@@ -116,6 +116,7 @@ clang-tidy runs automatically during build if installed. Resolve all warnings be
 - C++17, CMake 3.16+
 - `.cpp` source, `.hpp` headers
 - `#pragma once` for header guards
+- Headers shared only between the library's own sources live next to them as `src/<area>/<name>.hpp` and are included as `"<area>/<name>.hpp"` (`src/` is a private include directory). They are not installed; tests must not include them
 
 ### Formatting (clang-format)
 
@@ -191,7 +192,7 @@ static auto parseMessage(std::string_view json) -> jsonrpc::Message;
 
 ```
 include/mcp/        Public headers (organized by module)
-src/                Implementation files (mirrors include structure)
+src/                Implementation files (mirrors include structure) and private headers
 tests/              Catch2 test files
 examples/           Example applications
 cmake/              CMake modules (Options.cmake, Dependencies.cmake)

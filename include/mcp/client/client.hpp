@@ -538,8 +538,8 @@ private:
   auto claimProbeSlot(std::shared_ptr<transport::Transport> &transport, std::shared_ptr<std::promise<void>> &ownProbePromise) -> std::optional<ProbeGateOutcome>;
   auto resolveProtocolModeBeforeSend() -> ProbeGateOutcome;
   auto ensureProtocolModeResolvedOrThrow() -> void;
-  // discover() without unwrapping: an authorization failure is thrown wrapped
-  // (client.cpp), so the probe can tell it apart from a legacy answer.
+  // discover() without unwrapping: an authorization failure is thrown wrapped,
+  // so the probe can tell it apart from a legacy answer.
   auto discoverPeer(lifecycle::session::RequestOptions options) -> DiscoverResult;
   // One server/discover exchange with the active protocol version, sent as a
   // 2026-07-28 HTTP request whatever mode the client is in. Returns the
@@ -587,6 +587,15 @@ private:
   auto parseToolCallResponse(const jsonrpc::Response &response, bool modern) const -> ToolCallOutcome;
   auto isStatelessActive() const -> bool;
   auto defaultMrtrInputFetcher() const -> mrtr::MrtrRoundTrip::InputFetcher;
+  // Register the built-in inbound request and notification handlers on
+  // router_ (called by the constructor; client_inbound_handlers.cpp).
+  auto registerInboundHandlers() -> void;
+  auto registerPingHandler() -> void;
+  auto registerRootsHandler() -> void;
+  auto registerSamplingHandler() -> void;
+  auto registerElicitationHandler() -> void;
+  auto registerTaskHandlers() -> void;
+  auto registerElicitationCompleteHandler() -> void;
 
   // Teardown invariant: Client::stop() stops the transport, aborts in-flight
   // requests, stops and joins router_'s timeout worker, and joins every worker

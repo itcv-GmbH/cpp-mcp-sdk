@@ -81,6 +81,14 @@ set(MCP_SDK_SOURCES
     src/auth/loopback_receiver.cpp
     src/auth/protected_resource_metadata.cpp
     src/client/client.cpp
+    src/client/client_dispatch.cpp
+    src/client/client_inbound_handlers.cpp
+    src/client/client_lifetime.cpp
+    src/client/client_operations.cpp
+    src/client/client_protocol_mode.cpp
+    src/client/client_result_parsing.cpp
+    src/client/client_subscriptions.cpp
+    src/client/stdio_client_transport.cpp
     src/detail/inbound_loop.cpp
     src/ext/extension_registry.cpp
     src/lifecycle/session.cpp
@@ -94,6 +102,13 @@ set(MCP_SDK_SOURCES
     src/server/detail/list_handler_helpers.cpp
     src/server/detail/uri_template_matcher.cpp
     src/server/server.cpp
+    src/server/resource_content.cpp
+    src/server/server_core_handlers.cpp
+    src/server/server_prompts.cpp
+    src/server/server_resources.cpp
+    src/server/server_subscriptions.cpp
+    src/server/server_task_workers.cpp
+    src/server/server_tools.cpp
     src/server/simple_server.cpp
     src/server/subscription.cpp
     src/server/stdio_runner.cpp
@@ -103,6 +118,10 @@ set(MCP_SDK_SOURCES
     src/transport/http/client.cpp
     src/transport/http/runtime.cpp
     src/transport/http/server.cpp
+    src/transport/http/streamable_http_server_authorization.cpp
+    src/transport/http/streamable_http_server_legacy.cpp
+    src/transport/http/streamable_http_server_post.cpp
+    src/transport/http/streamable_http_server_streams.cpp
     src/transport/http/sse_stream_channel.cpp
     src/transport/stdio.cpp
     src/transport/streamable_http_client_transport.cpp

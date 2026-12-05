@@ -1,0 +1,225 @@
+#pragma once
+
+// Private to the mcp_sdk target: definitions shared by the sources that
+// implement mcp::server::Server (src/server/server*.cpp).
+
+#include <algorithm>
+#include <atomic>
+#include <condition_variable>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <set>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include "mcp/detail/thread_boundary.hpp"
+#include "mcp/jsonrpc/request_context.hpp"
+#include "mcp/sdk/error_reporter.hpp"
+#include "mcp/server/server.hpp"
+
+namespace mcp::server
+{
+
+struct Server::TaskWorkerState
+{
+  struct Entry
+  {
+    std::string taskId;
+    jsonrpc::RequestContext context;
+    std::thread thread;
+    bool finished = false;
+  };
+
+  std::mutex mutex;
+  std::condition_variable joinCv;
+  bool stopping = false;
+  bool destroyed = false;
+  std::atomic<bool> serverDestroyed {false};
+  ErrorReporter errorReporter;
+  std::vector<std::shared_ptr<Entry>> entries;
+  std::set<std::thread::id> joiningThreadIds;
+
+  auto reportError(const sdk::ErrorEvent &event) noexcept -> void
+  {
+    if (serverDestroyed.load(std::memory_order_acquire))
+    {
+      return;
+    }
+    ErrorReporter reporterCopy;
+    {
+      const std::scoped_lock lock(mutex);
+      if (destroyed)
+      {
+        return;
+      }
+      reporterCopy = errorReporter;
+    }
+    sdk::reportError(reporterCopy, event.component(), event.message());
+  }
+
+  auto reportCurrentException(std::string_view component) noexcept -> void
+  {
+    if (serverDestroyed.load(std::memory_order_acquire))
+    {
+      return;
+    }
+    ErrorReporter reporterCopy;
+    {
+      const std::scoped_lock lock(mutex);
+      if (destroyed)
+      {
+        return;
+      }
+      reporterCopy = errorReporter;
+    }
+    sdk::reportCurrentException(reporterCopy, component);
+  }
+
+  auto markDestroyed() noexcept -> void
+  {
+    ErrorReporter droppedReporter;
+    {
+      const std::scoped_lock lock(mutex);
+      destroyed = true;
+      serverDestroyed.store(true, std::memory_order_release);
+      droppedReporter = std::move(errorReporter);
+    }
+  }
+
+  [[nodiscard]] auto isWorkerThreadLocked(std::thread::id threadId) const -> bool
+  {
+    if (joiningThreadIds.count(threadId) != 0)
+    {
+      return true;
+    }
+    return std::any_of(
+      entries.begin(), entries.end(), [threadId](const std::shared_ptr<Entry> &entry) -> bool { return entry && entry->thread.joinable() && entry->thread.get_id() == threadId; });
+  }
+
+  auto reapFinishedLocked(std::vector<std::thread> &threadsToJoin) -> void
+  {
+    const std::thread::id currentId = std::this_thread::get_id();
+    for (auto it = entries.begin(); it != entries.end();)
+    {
+      const std::shared_ptr<Entry> &entry = *it;
+      if (entry && entry->finished && entry->thread.joinable() && entry->thread.get_id() != currentId)
+      {
+        threadsToJoin.push_back(std::move(entry->thread));
+        it = entries.erase(it);
+        continue;
+      }
+      ++it;
+    }
+  }
+
+  auto collectCancelTargetsLocked(std::vector<std::pair<jsonrpc::RequestContext, std::string>> &targets) const -> void
+  {
+    for (const std::shared_ptr<Entry> &entry : entries)
+    {
+      if (entry)
+      {
+        targets.emplace_back(entry->context, entry->taskId);
+      }
+    }
+  }
+
+  auto extractStopBatchLocked(std::vector<std::shared_ptr<Entry>> &workersToStop,
+                              std::vector<std::pair<jsonrpc::RequestContext, std::string>> &cancelTargets,
+                              std::vector<std::thread::id> &joinedIds) -> void
+  {
+    workersToStop.swap(entries);
+    for (const std::shared_ptr<Entry> &entry : workersToStop)
+    {
+      if (!entry)
+      {
+        continue;
+      }
+      if (entry->thread.joinable())
+      {
+        const std::thread::id workerId = entry->thread.get_id();
+        joiningThreadIds.insert(workerId);
+        joinedIds.push_back(workerId);
+      }
+      cancelTargets.emplace_back(entry->context, entry->taskId);
+    }
+  }
+
+  auto clearJoinedIdsLocked(const std::vector<std::thread::id> &joinedIds) -> void
+  {
+    for (const std::thread::id &workerId : joinedIds)
+    {
+      joiningThreadIds.erase(workerId);
+    }
+    joinCv.notify_all();
+  }
+
+  template<typename Work>
+  static auto spawn(const std::shared_ptr<TaskWorkerState> &state, std::string taskId, jsonrpc::RequestContext context, Work work) -> bool
+  {
+    if (!state)
+    {
+      return false;
+    }
+
+    std::vector<std::thread> threadsToReap;
+    bool spawned = false;
+
+    {
+      const std::scoped_lock lock(state->mutex);
+      state->reapFinishedLocked(threadsToReap);
+      if (!state->stopping)
+      {
+        auto entry = std::make_shared<Entry>();
+        entry->taskId = std::move(taskId);
+        entry->context = std::move(context);
+        auto boundaryReporter = [state](const sdk::ErrorEvent &event) -> void { state->reportError(event); };
+        entry->thread = std::thread(::mcp::detail::threadBoundary(
+          // NOLINTNEXTLINE(bugprone-exception-escape) - All exceptions are handled inside work and via threadBoundary.
+          [state, entry, workSlot = std::optional<Work>(std::in_place, std::move(work))]() mutable noexcept -> void
+          {
+            try
+            {
+              (*workSlot)();
+            }
+            catch (...)
+            {
+              state->reportCurrentException("ServerToolTask");
+            }
+            // Destroy captured handler state (which may hold the last Server
+            // reference) only after the worker epilogue has finished, and before
+            // marking the entry finished for reaping.
+            try
+            {
+              workSlot.reset();
+            }
+            catch (...)
+            {
+              state->reportCurrentException("ServerToolTask");
+            }
+            const std::scoped_lock doneLock(state->mutex);
+            entry->finished = true;
+          },
+          std::move(boundaryReporter),
+          "ServerToolTask"));
+        state->entries.push_back(std::move(entry));
+        spawned = true;
+      }
+    }
+
+    for (std::thread &finishedThread : threadsToReap)
+    {
+      if (finishedThread.joinable())
+      {
+        finishedThread.join();
+      }
+    }
+
+    return spawned;
+  }
+};
+
+}  // namespace mcp::server
