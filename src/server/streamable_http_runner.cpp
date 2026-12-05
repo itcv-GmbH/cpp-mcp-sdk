@@ -1201,20 +1201,26 @@ auto StreamableHttpServerRunner::start() -> void
     // Opportunistic eviction on each HTTP request
     impl_->evictStaleSessions();
 
-    // Session cleanup on HTTP DELETE and on HTTP 404
+    // A session the transport no longer serves loses its server here: after a DELETE the
+    // transport accepted, and after a 404 for an unknown, expired or terminated session.
+    // The transport is asked instead of the status being trusted, because a DELETE it
+    // refused (401, 403, 405) and a 404 for another reason (an unknown path) leave the
+    // session in use.
     if (answered.method != transport::http::ServerRequestMethod::kDelete && response.statusCode != transport::http::detail::kHttpStatusNotFound)
     {
       return;
     }
 
     const auto sessionIdHeader = transport::http::getHeader(answered.headers, transport::http::kHeaderMcpSessionId);
-    if (sessionIdHeader.has_value())
+    if (!sessionIdHeader.has_value())
     {
-      const std::string_view sessionId = transport::http::detail::trimAsciiWhitespace(*sessionIdHeader);
-      if (transport::http::isValidSessionId(sessionId))
-      {
-        impl_->removeServer(std::string(sessionId));
-      }
+      return;
+    }
+
+    const std::string_view sessionId = transport::http::detail::trimAsciiWhitespace(*sessionIdHeader);
+    if (transport::http::isValidSessionId(sessionId) && impl_->streamableServer.sessionState(sessionId) != transport::http::SessionLookupState::kActive)
+    {
+      impl_->removeServer(std::string(sessionId));
     }
   };
 

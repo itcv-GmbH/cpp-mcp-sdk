@@ -733,7 +733,7 @@ Branch `feat/async-authorization`, from `main` at `0ec054a`.
 
 **Not changed.** `StreamableHttpServer::handleRequest()`, `AccessTokenVerifier::verify()`/`verifyToken()` and `JwksCache::resolve()` still wait on the calling thread. A verifier that is neither asynchronous nor behind an executor still runs on the I/O worker with the transport lock held.
 
-**Observed while reading the runner, not changed.** The runner removes a session's server on every HTTP `DELETE` that carries a valid session id, whatever the response status was, so also after a `401`. This predates the branch.
+**Observed while reading the runner; fixed on 2026-12-05 (branch `fix/delete-after-refusal`).** The runner removed a session's server, and the transport's session with it, on every HTTP `DELETE` that carried a valid session id, whatever the response status was (so also after a `401` or `405`), and on every `404` (so also for an unknown path). It now asks the transport (`StreamableHttpServer::sessionState()`) and removes only a session the transport no longer holds as active. Three tests in `tests/server_streamable_http_runner_test.cpp` fail without the fix. This predates the extensions work.
 
 **Independent review (two reviewers, read-only, before the first push).** The runtime, server and runner part had no defect; two remarks were taken up (the scope resolver runs twice for a deferred request, now documented; a handler that cannot defer no longer pays for a resume function). The cache and verifier part had two defects, both fixed:
 
