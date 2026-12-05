@@ -129,11 +129,11 @@ Build it into the local Conan cache from a checkout
 (`https://github.com/itcv-GmbH/cpp-mcp-sdk`) with:
 
 ```bash
-conan create . --version=0.2.5 --build=missing
+conan create . --version=0.3.0 --build=missing
 # On Windows (MSVC), add: -s compiler.cppstd=17
 ```
 
-Consumers add `cpp-mcp-sdk/[>=0.2 <0.3]` to their requirements and link
+Consumers add `cpp-mcp-sdk/[>=0.3 <0.4]` to their requirements and link
 the target exported by the package's own installed CMake config:
 
 ```cmake

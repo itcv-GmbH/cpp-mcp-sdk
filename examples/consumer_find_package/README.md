@@ -25,14 +25,14 @@ Run from the repository root. First build the package into your local Conan cach
 from this checkout:
 
 ```bash
-conan create . --version=0.2.5 --build=missing
+conan create . --version=0.3.0 --build=missing
 ```
 
 Then give the example a consumer recipe — create `examples/consumer_find_package/conanfile.txt`:
 
 ```ini
 [requires]
-cpp-mcp-sdk/[>=0.2 <0.3]
+cpp-mcp-sdk/[>=0.3 <0.4]
 
 [generators]
 CMakeDeps

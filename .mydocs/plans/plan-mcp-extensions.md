@@ -1,6 +1,6 @@
 # Plan: official MCP extensions in cpp-mcp-sdk
 
-Status: implemented and merged to `main` (merge requests 6, 7 and 8; section 16). Not tagged; `VERSION` is still 0.2.5. Asynchronous authorization (section 16.7) is on branch `feat/async-authorization`. Owner decisions of 2026-12-02 are recorded in section 13. Research snapshot: 2026-12-02. SDK baseline: `main` at `17e06b1`.
+Status: implemented and merged to `main` (merge requests 6 to 11; section 16). `VERSION` is 0.3.0 since 2026-12-05. Owner decisions of 2026-12-02 are recorded in section 13. Research snapshot: 2026-12-02. SDK baseline: `main` at `17e06b1`.
 
 This file is committed (owner decision, replacing an earlier "do not commit"). The research reports stay uncommitted. `main` is mirrored to a public repository.
 
@@ -619,7 +619,7 @@ Not run on 2026-12-02: GCC 14 and MSVC builds, Linux, Node 24, and every GitLab 
 | DEV-8 | TypeScript peers are `@modelcontextprotocol/client` and `server` 2.4.0, `node` 2.1.2, `ext-tasks` 0.2.3; there is no `@modelcontextprotocol/sdk` 2.4.0 | the v2 SDK is split into packages | none |
 | DEV-9 | `tasks-status-notifications` (conformance) is not wired | the pinned suite only returns a skipped check for it | a suite release that implements it |
 | DEV-10 | APP-04 holds for every server that advertises Apps through `enableApps()`; a server that writes the capability by hand and never calls an Apps helper is not checked | core has no dependency on `ext/apps`; the check is installed by the helper | documented; none planned |
-| DEV-11 | Version files were not changed to 0.3.0 | version bump is an owner action (section 12) | owner |
+| DEV-11 | Closed on 2026-12-05: version files changed to 0.3.0 on the owner's instruction, after the merge | version bump is an owner action (section 12) | none |
 | DEV-12 | Closed on 2026-12-03: the GitHub workflow builds again (macos-15, bounded compile jobs, `compiler.cppstd=17` on Windows, auth-off with Skills off) and mirrors the TypeScript interop, conformance and sanitizer lanes as advisory jobs | the owner asked for it | none |
 
 ### 15.4 Findings outside the plan's scope

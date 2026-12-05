@@ -205,9 +205,9 @@ The repository carries its own Conan 2 recipe. Build the package into your local
 cache from a checkout of the release tag:
 
 ```bash
-git clone --branch v0.2.5 https://github.com/itcv-GmbH/cpp-mcp-sdk.git
+git clone --branch v0.3.0 https://github.com/itcv-GmbH/cpp-mcp-sdk.git
 cd cpp-mcp-sdk
-conan create . --version=0.2.5 --build=missing
+conan create . --version=0.3.0 --build=missing
 # On Windows (MSVC), add: -s compiler.cppstd=17
 ```
 
@@ -216,7 +216,7 @@ and link the target carried by the package's own installed CMake config:
 
 ```text
 # conanfile.txt / conanfile.py requires
-cpp-mcp-sdk/[>=0.2 <0.3]
+cpp-mcp-sdk/[>=0.3 <0.4]
 ```
 
 ```cmake
@@ -245,7 +245,7 @@ set(MCP_SDK_ENABLE_CLANG_TIDY OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(
   mcp_sdk
   GIT_REPOSITORY https://github.com/itcv-GmbH/cpp-mcp-sdk.git
-  GIT_TAG        v0.2.5  # or specific commit
+  GIT_TAG        v0.3.0  # or specific commit
 )
 
 FetchContent_MakeAvailable(mcp_sdk)

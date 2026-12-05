@@ -6,7 +6,7 @@ and no credentials. The package installs its own
 mcp_sdkConfig.cmake + mcp_sdkTargets.cmake under lib/cmake/mcp_sdk, which
 carry the real consumer target (mcp::mcp_sdk). Consumers therefore do:
 
-    conan require: cpp-mcp-sdk/[>=0.2 <0.3]
+    conan require: cpp-mcp-sdk/[>=0.3 <0.4]
     cmake:         find_package(mcp_sdk CONFIG REQUIRED)
                    target_link_libraries(app PRIVATE mcp::mcp_sdk)
 

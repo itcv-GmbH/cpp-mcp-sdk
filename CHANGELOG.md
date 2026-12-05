@@ -7,6 +7,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-05
+
 Every extension below is off until the application enables it. Identifiers, pinned specification commits,
 protocol revisions and known limits are in [docs/extensions.md](docs/extensions.md); examples are in
 [examples/](examples/README.md).

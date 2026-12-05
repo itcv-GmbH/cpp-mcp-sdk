@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Verify release version metadata is synchronized."""
 
-import re
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-VERSION_PATTERN = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
+import version_references  # noqa: E402
+
+VERSION_PATTERN = version_references.VERSION_PATTERN
 
 
 def main() -> int:
@@ -17,6 +19,15 @@ def main() -> int:
     errors = []
     if not VERSION_PATTERN.fullmatch(version):
         errors.append(f"VERSION must contain X.Y.Z, got: {version!r}")
+    else:
+        # Documentation repeats the version; every such place must name this one.
+        for name in version_references.REFERENCE_FILES:
+            text = (project_root / name).read_text(encoding="utf-8")
+            for number, line in version_references.stale_lines(text, version):
+                errors.append(f"{name}:{number} does not match VERSION {version}: {line.strip()}")
+
+        if not version_references.has_changelog_section(project_root, version):
+            errors.append(f"{version_references.CHANGELOG_FILE} has no '## [{version}]' section")
 
     # Conan is the only package-manager surface: the recipe takes its version
     # from CI/release tooling (--version=...) or from VERSION via CMake, so
