@@ -72,6 +72,7 @@ lint:codebase-checks:
   script:
     - python3 tools/checks/run_checks.py
     - python3 tools/checks/test_check_extension_scenarios.py
+    - python3 tools/checks/test_check_concurrency_policy.py
     - python3 tools/extensions/test_make_evidence.py
     - python3 tools/extensions/test_collect_ci_evidence.py
 
