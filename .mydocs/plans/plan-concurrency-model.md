@@ -1,6 +1,6 @@
 # Plan: one concurrency and lifetime model for cpp-mcp-sdk
 
-Status: adopted by the owner on 2026-12-06, starting with package T0 only (decision D1). T0 is **locally exercised** on branch `feat/concurrency-model` (created from `refactor/split-large-sources`); its record is Appendix D. Gate M0 is not declared: that is the owner's decision after the reviewer's report (section 14). No later package has started. Baseline: `refactor/split-large-sources` at `f9ef667` (two commits ahead of `main` at `ecd9423`). Every `file:line` anchor in sections 1 to 17 and in rows G-01 to G-73 refers to that commit; T0 item 7 has since moved the contents of `src/transport/http/runtime.cpp` to `http_client_runtime.cpp` and `http_server_runtime.cpp`.
+Status: adopted by the owner on 2026-12-06, starting with package T0 only (decision D1). T0 was carried out on branch `feat/concurrency-model` (created from `refactor/split-large-sources`); its record is Appendix D. The first independent spot-check of T0 returned a mismatch; the corrections and the state of T0 after them are in Appendix D.8 and D.10. Gate M0 is not declared: that is the owner's decision after the reviewers' reports (section 14), and twelve questions are waiting for the owner (Appendix D.9). No later package has started. Baseline: `refactor/split-large-sources` at `f9ef667` (two commits ahead of `main` at `ecd9423`). Every `file:line` anchor in sections 1 to 17 and in rows G-01 to G-73 refers to that commit; T0 item 7 has since moved the contents of `src/transport/http/runtime.cpp` to `http_client_runtime.cpp` and `http_server_runtime.cpp`.
 
 This file is committed (owner decision of 2026-12-06, D10), not pushed. The audit reports it rests on are saved uncommitted in `.docs/requirements/concurrency-audit-2026-12-06/`.
 
@@ -342,7 +342,7 @@ These hold in every package and are encoded in shared test fixtures (the teardow
 
 | ID | Deliverable | Depends on | State |
 |---|---|---|---|
-| T0 | Truthing: registry, policy check and baseline, matrix harness, benchmark baseline, requalified gap rows, audit of the unaudited areas | none | locally exercised (Appendix D); not acceptance-verified: no CI record exists, because the branch is not pushed |
+| T0 | Truthing: registry, policy check and baseline, matrix harness, benchmark baseline, requalified gap rows, audit of the unaudited areas | none | see Appendix D.8 and D.10; not acceptance-verified: no CI record exists, because the branch is not pushed |
 | H0 | The gap rows that need no new model, each with a falsifying regression | T0 | missing |
 | RT | `Runtime`, `AsyncScope`, `Completion`, `CancelSource`; two existing gates moved onto `AsyncScope` | T0 | missing |
 | RTR | Router core on a strand with completions | RT | missing |
@@ -589,7 +589,7 @@ The implementer never does these alone:
 
 ## 15. Decisions
 
-All decided by the owner on 2026-12-06: every recommendation below was accepted as written.
+D1 to D15 were decided by the owner on 2026-12-06: every recommendation below was accepted as written. T0 raised twelve further questions (Q1 to Q12, Appendix D.9); they are open.
 
 | # | Question | Decision |
 |---|---|---|
@@ -791,25 +791,28 @@ Contract changes without a signature change:
 
 ## Appendix D: T0 record (2026-12-06)
 
-**First-pass record, not current.** This appendix states what T0 claimed before review. The independent spot-check (`.mydocs/plans/concurrency-model/m0-spot-check.md`) returned MISMATCH, and a grounding sweep of every scenario (`m0-grounding-sweep.md`) found more of the same. The tests were corrected in `fb9d80f`; sections D.3, D.4 and the totals below do not yet reflect that and are rewritten in the next commit of this file.
+State of T0: see D.8 and D.10. Nothing here is acceptance: the branch is not pushed, so no CI record exists for any lane, and gate M0 is the owner's to declare after reading the reviewers' reports under `.mydocs/plans/concurrency-model/`.
 
-T0 was claimed as **locally exercised**. Nothing here is acceptance: the branch is not pushed, so no CI record exists for any lane, and gate M0 is the owner's to declare after reading the reviewer's report.
+The first version of this appendix (commit `ed1d518`) recorded what T0 claimed before review. The review contradicted it. This version records the corrected tests; D.8 says what was wrong and what was done.
 
 ### D.1 Commits (branch `feat/concurrency-model`, not pushed)
 
 | Commit | Content |
 |---|---|
 | `6910516` | Item 7: `runtime.cpp` split into `http_client_runtime.cpp`, `http_server_runtime.cpp` and `runtime_internal.hpp`. Pure move: the line comparison finds no line added or lost; 106 of 106 tests pass before and after |
-| `69bf20e` | Item 2: the policy check, its unit test (41 tests) and the allow-list; wired into `run_checks.py` and the lint job |
+| `69bf20e` | Item 2: the policy check, its unit test and the allow-list; wired into `run_checks.py` and the lint job |
 | `5a761cd` | Items 1 and 9 (tooling): scenario states `prefix` and `planned` in the gate script, lanes L8 and L9 in the evidence tools, `tools/extensions/run_isolated_scenarios.py` |
 | `d3119df` | Items 1, 3, 4, 5: registry files `cm_*.json` and `gap_*.json`, 11 regression suites under `tests/concurrency/`, the teardown matrix, the benchmark, CMake options `MCP_SDK_CM_PREFIX_TESTS` and `MCP_SDK_BENCHMARKS` |
+| `fb9d80f` | Corrections after the review (D.8): 4 scenarios deleted, 7 reworded, 2 turned into active controls, 3 active cases stopped from pinning a defect, the HTTP client matrix cells re-run without executor serialisation, three tooling gaps closed |
+| `ed1d518` | The first version of this appendix and the reviewers' reports, unedited |
+| the commit of this text | This appendix; one matrix cell marked `intermittent` |
 
 No file under `src/` or `include/` changed apart from the move of item 7.
 
-Two edits that section 14 reserves for the owner were made inside these commits and are reported here for approval or reversal:
+Edits that section 14 reserves for the owner, made inside these commits and reported here for approval or reversal:
 
 - `6910516` changes one comment line in `.github/workflows/ci.yml` (the file name `runtime.cpp` became `http_server_runtime.cpp`).
-- The allow-list was generated after the split, so the entries of `runtime.cpp` appear under the two new file names (116 entries before the split, 119 after; 303 matches both times). No count was raised.
+- The allow-list was generated after the split, so the entries of `runtime.cpp` appear under the two new file names (116 entries before the split, 119 after; 303 matches both times). No count was raised; the reviewer re-derived the totals from `8218cb1` and found them equal.
 
 ### D.2 How a pre-fix test is kept
 
@@ -817,48 +820,70 @@ Two edits that section 14 reserves for the owner were made inside these commits 
 - A scenario with no state is active: it passes today and gates on every lane. Active scenarios are controls of a prefix scenario or the refutation of a row.
 - A scenario with `"state": "planned"` reserves an id for a test that a later package writes (all CM rows except CM-06 to CM-08).
 - `run_isolated_scenarios.py` runs one case per process with a timeout and records `pass`, `fail` or `crash` per scenario, so a hang or a crash in one case does not hide the others. With `--verify` it exits 1 when an active scenario fails or a prefix scenario passes.
-- A matrix cell has the status `pass`, `prefix`, `na` (with the reason) or `unimplemented`. A prefix cell may be marked `sanitizer` (only that sanitizer shows the defect) or `intermittent` (today's code decides the result by timing; such a cell is kept out of the gating run even when it passes most of the time).
+- A matrix cell has the status `pass`, `prefix`, `na` (with the reason) or `unimplemented`. A prefix cell may be marked `sanitizer` (only that sanitizer shows the defect) or `intermittent` (today's code decides the result by timing; such a cell is kept out of the gating run even when it passes most of the time, and its text says how often it failed, including "0 of N").
+- **Grounding rule (added after the review).** Every assertion that fails today must rest on one of: memory safety; no hang while a test-held gate is closed; a documented public contract; a rule of section 6 or an invariant of section 7; the MCP specification. A case that fails only because it demands something else is not evidence of a defect. Where only an owner decision could ground a case, the case is listed in D.9 and its row is "open" in D.4.
 
 ### D.3 Records
 
-Taken on `d3119df` with a clean tree: macOS 27.0.1 arm64 (Apple M3 Max, 16 cores), AppleClang 21, Release, plus an AddressSanitizer build and a ThreadSanitizer build. The Linux rows come from the same commit in an `ubuntu:24.04` container on that machine (arm64, GCC 14.2, Release, no sanitizer build), with the tree not clean. The files are saved uncommitted in `.docs/requirements/concurrency-audit-2026-12-06/evidence-d3119df/`.
+Taken on `ed1d518` with a clean tree: macOS 27.0.1 arm64 (Apple M3 Max, 16 cores), AppleClang 21, Release, plus an AddressSanitizer build and a ThreadSanitizer build. The Linux rows come from the same commit in an `ubuntu:24.04` container on that machine (arm64, GCC 14.2, Release, no sanitizer build). The files are saved uncommitted in `.docs/requirements/concurrency-audit-2026-12-06/evidence-ed1d518/`; the records of the first pass are in `evidence-d3119df/`.
 
 | Record | Result |
 |---|---|
 | Full suite at `f9ef667` (before T0) | 106 of 106 pass, 167 s |
-| Full suite at T0, without the `cm_prefix` and `benchmark` labels | 118 of 118 pass, 162 s |
-| Label `concurrency` under ASan, under TSan, and in the auth-off build | 12 of 12, 12 of 12, 10 of 10 pass |
+| Full suite at `fb9d80f`, without the `cm_prefix` and `benchmark` labels | 118 of 118 pass, 119 s |
+| Label `concurrency` under ASan, under TSan, and in the auth-off build | 18 of 18, 18 of 18, 16 of 16 pass |
 | `run_checks.py` | 7 of 7 checks pass |
-| Tooling unit tests | gate script 68, policy check 41, evidence writer 32, collector 10, isolated runner 34: all pass |
-| Registry scenarios, lane L1, one process each | 160 run: the 23 active pass; of the 137 prefix, 122 fail and 15 crash |
+| Tooling unit tests | gate script 69, policy check 41, evidence writer 32, collector 10, isolated runner 34: all pass |
+| Registry scenarios, lane L1, one process each | 156 run: the 25 active pass; of the 131 prefix, 116 fail and 15 crash |
 | Registry scenarios, lane L6 | 5 prefix: 1 crashes under ASan (GAP-P-302), 4 abort under TSan (GAP-N-402, GAP-N-403, GAP-N-951, GAP-P-013) |
-| Teardown matrix, plain build | 556 cells run: 152 pass, 238 fail, 105 time out, 61 crash; no cell contradicts its table entry |
-| Teardown matrix, ASan build | 556 cells: 152 pass, 226 fail, 100 time out, 78 crash; no contradiction |
-| Teardown matrix, TSan build | 556 cells: 173 pass, 220 fail, 102 time out, 61 crash; no contradiction |
-| Matrix `pass` cells repeated under TSan (twice) and ASan (once) | 102 of 102 pass each time |
-| Planted violations | The policy check exits 1 on an added `std::thread`, on an allow-list entry raised without a code change, and on a raised entry compared with `--against`. The gate script exits 1 on a registry file with an unknown state, a scenario with no test case, and an unknown row |
+| Teardown matrix, plain build | 556 cells run: 168 pass, 225 fail, 100 time out, 63 crash; no cell contradicts its table entry |
+| Teardown matrix, ASan build | 556 cells: 173 pass, 207 fail, 101 time out, 75 crash; one contradiction: `client-http-stateless/legacy-handler-future-pending/external-thread/drop`, marked `sanitizer: address`, passed. It crashed in 33 of 35 single runs afterwards and is now also marked `intermittent` |
+| Teardown matrix, TSan build | 556 cells: 192 pass, 202 fail, 105 time out, 57 crash; no contradiction |
+| Gating matrix case (the 109 `pass` cells in one process) | passes in the plain, ASan and TSan builds |
+| Planted violations | The policy check exits 1 on an added `std::thread`, on an allow-list entry raised without a code change, and on a raised entry compared with `--against`. The gate script exits 1 on a registry file with an unknown state, a scenario with no test case, and an unknown row. The reviewer planted his own; what both checks missed is in D.8 |
 | Linux, GCC 14: build of the 12 test executables and the benchmark | no warning, no error |
 | Linux, GCC 14: active cases of the 12 executables, including the gating matrix case | all pass |
-| Linux, GCC 14: registry scenarios, lane L1, one process each | 160 run: the 23 active pass; of the 137 prefix, 121 fail, 12 crash, 1 times out and 3 pass |
-| Linux, GCC 14: teardown matrix, plain build | 556 cells: 168 pass, 239 fail, 103 time out, 46 crash; 4 prefix cells pass |
+| Linux, GCC 14: registry scenarios, lane L1, one process each | 156 run: the 25 active pass; of the 131 prefix, 114 fail, 13 crash, 1 times out and 3 pass |
+| Linux, GCC 14: teardown matrix, plain build | 556 cells: 183 pass, 218 fail, 102 time out, 53 crash; no contradiction |
 
-The three prefix scenarios that pass on Linux without a sanitizer are GAP-N-103 (G-18), GAP-P-110 (G-75) and GAP-P-806 (G-71). The first two are uses of freed memory that crash on macOS and have no visible effect with glibc; the third depends on the order of destruction at process exit. The four matrix cells are `server-stdio` drop cells of G-77, also a use of freed memory; they are now marked `sanitizer: address` and fail under ASan on macOS in 3 of 3 runs. No sanitizer build was run on Linux, so for these rows the proof "fails before the fix" on Linux needs lane L6.
+The three prefix scenarios that pass on Linux without a sanitizer are GAP-N-103 (G-18), GAP-P-110 (G-75) and GAP-P-806 (G-71). The first two are uses of freed memory that crash on macOS and have no visible effect with glibc; the third depends on the order of destruction at process exit. No sanitizer build was run on Linux, so for these rows the proof "fails before the fix" on Linux needs lane L6. GAP-N-103 also passes under TSan on macOS.
 
-The matrix has 1386 cells: 102 `pass`, 454 `prefix` (75 of them marked `intermittent`, 15 marked `sanitizer`), 830 `na`, none `unimplemented`.
+The matrix has 1386 cells: 109 `pass`, 447 `prefix` (88 of them marked `intermittent`, 15 marked `sanitizer`), 830 `na`, none `unimplemented`.
 
 | Object | pass | prefix | na |
 |---|---|---|---|
 | router | 29 | 11 | 158 |
 | client over stdio | 20 | 66 | 112 |
-| client over HTTP, stateless | 12 | 66 | 120 |
-| client over HTTP, legacy | 13 | 85 | 100 |
+| client over HTTP, stateless | 16 | 62 | 120 |
+| client over HTTP, legacy | 16 | 82 | 100 |
 | server over stdio | 24 | 60 | 114 |
 | runner, stateful | 0 | 98 | 100 |
 | runner, stateless | 4 | 68 | 126 |
 
-The matrix runs on real threads against today's public API. The stepwise replay on the manual runtime (section 9.2) needs `Runtime::manual()` and starts with RT.
+The matrix runs on real threads against today's public API. The stepwise replay on the manual runtime (section 9.2) needs `Runtime::manual()` and starts with RT. The HTTP client objects reach their peer through a user `RequestExecutor` with `serializeExecutorCalls` off, because decision D9 keeps serialisation for a user executor; G-03 is therefore shown by registry scenarios against a real peer, not by matrix cells.
 
-Benchmark baseline (`mcp_sdk_bench_roundtrip`, full run, Release, loopback, one machine that was also used for other work; row CM-17 compares against a record from a fixed runner, which does not exist yet):
+Prefix cells by the row their reason names (a cell can name two). "Never failed" cells are marked `intermittent` because reading the code shows the same race as in a sibling cell; they are not observations.
+
+| Row | Cells | Failed in at least one run | Never failed |
+|---|---|---|---|
+| G-02 | 10 | 10 | 0 |
+| G-04 | 20 | 20 | 0 |
+| G-13 | 110 | 109 | 1 |
+| G-28 | 12 | 12 | 0 |
+| G-33 | 23 | 23 | 0 |
+| G-60 | 2 | 2 | 0 |
+| G-74 | 40 | 40 (each stop takes 0 or 2000 ms) | 0 |
+| G-75 | 4 | 4 (ASan) | 0 |
+| G-77 | 38 | 38 (4 of them only under ASan) | 0 |
+| G-78 | 4 | 1 (3 of 20 runs) | 3 |
+| G-79 | 14 | 14 | 0 |
+| G-80 | 26 | 26 | 0 |
+| G-81 | 11 | 5 | 6 |
+| G-82 | 37 | 21 | 16 |
+| CM-07, no gap row: `Client::stop()` throws `std::logic_error` on a client-owned thread | 58 | 58 | 0 |
+| CM-08, no gap row: a drop on a client-owned thread is deferred to the reaper and returns before the client is gone | 61 | 59 | 2 |
+
+Benchmark baseline (`mcp_sdk_bench_roundtrip`, full run on `d3119df`, Release, loopback, one machine that was also used for other work; the product code has not changed since; row CM-17 compares against a record from a fixed runner, which does not exist yet):
 
 | Transport | Method | Concurrent | Requests per second | p50 ms | p99 ms |
 |---|---|---|---|---|---|
@@ -878,7 +903,7 @@ Benchmark baseline (`mcp_sdk_bench_roundtrip`, full run, Release, loopback, one 
 
 ### D.4 Result per gap row
 
-"Confirmed" means a test that asserts the wanted behaviour fails on today's code for the reason the row gives. Scenario ids are `GAP-` ids; (a) marks an active scenario that passes today, (s) one that shows the defect only under a sanitizer (lane L6). Rows G-77 to G-82 are shown by matrix cells and have no registry scenario yet; the closing package adds one.
+"Confirmed" means a test that asserts grounded behaviour (D.2) fails on today's code for the reason the row gives. "Open" means the only failing test demands a contract that nobody has decided; the question is in D.9 and the row is not a defect until it is answered. Scenario ids are `GAP-` ids; (a) marks an active scenario that passes today, (s) one that shows the defect only under a sanitizer (lane L6). Rows shown only by matrix cells have no registry scenario yet; the closing package adds one.
 
 | Row | Result | Scenarios | Correction or limit |
 |---|---|---|---|
@@ -887,11 +912,11 @@ Benchmark baseline (`mcp_sdk_bench_roundtrip`, full run, Release, loopback, one 
 | G-03 | confirmed | P-201, P-202, P-204, P-205; P-203, P-206, P-207, P-208 (a) | |
 | G-04 | confirmed | P-401, P-402, P-403, P-411 | |
 | G-05 | confirmed | P-101, P-102 | Also across two routers that share one injected completion pool |
-| G-06 | confirmed in part | P-502, P-503; N-501, P-504 (a) | Idle expiry and eviction of a session with a request in flight: confirmed. A DELETE during a request in flight: refuted on the Streamable HTTP JSON path |
+| G-06 | confirmed in part | P-502, P-503; N-501, P-504 (a) | Idle expiry and eviction of a session with a request in flight: confirmed. A DELETE during a request in flight: refuted on the Streamable HTTP JSON path (N-501 now requires that the late notification was really sent) |
 | G-07 | suspected (unreached) | P-505 (a) | An overlap before either initialize commits is handled by the over-capacity rollback; the described window could not be forced |
 | G-08 | confirmed | N-502, P-506 | |
 | G-09 | confirmed, platform-dependent | P-220 | With libc++ the reporter is lost only when its closure is larger than the small-object buffer. Other standard libraries were not run |
-| G-10 | confirmed in part | P-215, P-216, P-217; P-218 (a) | Within one run the listen loop is one-shot after an exception, a 404 or a 405. After `stop()` and `start()` it does restart, except after a 405. Whether a 405 should be remembered across a restart is an open owner decision; P-217 asserts that it is not |
+| G-10 | confirmed in part | P-215, P-216; P-218 (a) | Within one run the listen loop is not restarted after an exception or a 404. After `stop()` and `start()` it does restart. Staying off after a 405 is what the specification implies and is not a defect (Q1). The reviewer showed with a scratch test that the loop is also not restarted after `closeStreams()`; no registry scenario covers that |
 | G-11 | confirmed | N-401, P-406, P-407 | Three ways to `std::terminate` or a failed second join |
 | G-12 | confirmed in part | P-210; P-206, P-211 (a) | A peer that holds the session DELETE holds `stop()`: confirmed. Joining the listen thread is bounded while it is in an SDK read; it is unbounded only while user code runs on it |
 | G-13 | confirmed in part | P-309, P-310, P-311, P-312 | Confirmed: `stop()` on an I/O thread, the moved-from destructor, move-assignment. Unreached: the stop guard of the accept chain, a throw while workers are spawned, a restart after `run()` ended by itself |
@@ -899,21 +924,21 @@ Benchmark baseline (`mcp_sdk_bench_roundtrip`, full run, Release, loopback, one 
 | G-15 | confirmed (ThreadSanitizer) | N-402 (s), N-403 (s) | Passes without a sanitizer |
 | G-16 | confirmed | N-101 | |
 | G-17 | confirmed | N-102 | The throw also comes from creating the reactor's descriptors |
-| G-18 | confirmed | N-103, P-104 | Needs no race (kind D): use after free at `router.cpp:1096` |
+| G-18 | confirmed in part | N-103 | The use after free at `router.cpp:1096` needs no race (kind D). The clause "a request armed before `stopTimeoutWorker()` loses its timeout" is what `router.hpp:163-166` documents, not a defect |
 | G-19 | suspected (unreached) | N-105 (planned, no test) | Every user call inside the window runs under the router mutex, so the interleaving cannot be forced; it needs a stress loop |
-| G-20 | confirmed | N-104 | Deterministic outside a handler. Inside a timeout handler the helper thread won the release in 300 of 300 runs |
+| G-20 | open (Q2) | N-104 | The pool is destroyed on its own worker only after the test dropped the caller's references, which `router_options.hpp:26-30` forbids |
 | G-21 | confirmed | P-410 | Found by an allocation-failure sweep |
 | G-22 | confirmed | P-408 | At receiver level; the stall of `Server::stop()` was not tested |
-| G-23 | confirmed | P-409 | Timeout path only |
+| G-23 | open (Q9) | P-409 | The session is stuck after a timed-out initialize: observed. Whether a second initialize must then work, as the case demands, is undecided |
 | G-24 | confirmed | P-509, P-510, P-511 | |
-| G-25 | confirmed | N-503 | |
-| G-26 | confirmed | N-301, P-303, P-304, P-305, P-306 | Four self-deadlocks |
-| G-27 | confirmed | N-302, P-307, P-308 | Also: the not-opened report for a 409 carries the id of the stream that is still open; the fix needs a report that cannot cancel that stream |
+| G-25 | confirmed | N-503 | Rests on section 6.8 only; single-client mode documents no isolation |
+| G-26 | confirmed in part | N-301, P-303, P-304, P-305 | Three self-deadlocks (scope resolver, synchronous verifier, stream-opened handler). The fourth, an availability callback that calls `close()`, breaks the documented rule that such a callback only posts or notifies; not a defect |
+| G-27 | confirmed | N-302, P-308; P-307 (a) | Design note for HSV, pinned by no test: the not-opened report for a 409 carries the id of the stream that is still open; the fix needs a report that cannot cancel that stream |
 | G-28 | confirmed | P-404, P-405 | POSIX only |
 | G-29 | confirmed | N-201, P-225 | |
 | G-30 | confirmed | P-105 | For the set of seen outbound ids; the growth of the other two sets cannot be observed through the public API |
-| G-31 | confirmed in part | N-601 to N-608, P-601; P-602 to P-606 (a) | Six of the seven stale statements confirmed. Refuted: the exception boundaries on pool work exist (written inline); `threadPoolWork` is dead code, not a stale contract |
-| G-32 | confirmed | P-230, P-231 | |
+| G-31 | confirmed in part | N-601, P-601, N-602, N-604 to N-608; N-603, P-602 to P-606 (a) | Five of the seven statements are stale. The lock-order paragraph of `router.hpp` is a rule the code never breaks (N-603 guards it). The exception boundaries on pool work exist (written inline); `threadPoolWork` is dead code |
+| G-32 | open (Q3) | P-230, P-231 | Both cases contradict documented behaviour: replacing the availability callback and `clearHook` wait for an invocation in progress on another thread |
 | G-33 | confirmed | P-103 | |
 | G-34 | refuted as written | N-303 (a), N-304 (a) | Dropping the resume function or running a kept verification task on a foreign thread after `stop()` and destruction passes in the plain, ASan and TSan builds |
 | G-35 | confirmed | P-801 | The handler never runs; the router's cancel mark cannot be observed from outside |
@@ -922,55 +947,55 @@ Benchmark baseline (`mcp_sdk_bench_roundtrip`, full run, Release, loopback, one 
 | G-38 | confirmed | P-802 | |
 | G-39 | confirmed | N-801, N-802, P-803 | |
 | G-40 | confirmed | N-803, N-804 | |
-| G-41 | confirmed in part | N-703, N-704; N-705 (a) | `cancel()` and unregistering return while the handler still runs: confirmed. An acknowledgment that arrives after the cancel is handled correctly |
+| G-41 | open (Q4) | N-703, N-704; N-705 (a) | `cancel()` and unregistering return while the handler still runs: observed. No contract says they wait. An acknowledgment that arrives after the cancel is handled correctly |
 | G-42 | confirmed | P-804, P-805 | |
-| G-43 | confirmed | N-706, P-706 | |
+| G-43 | open (Q5) | N-706, P-706 | Dropping the last handle does not cancel: observed. No contract says it should |
 | G-44 | confirmed | N-707, N-805 | |
-| G-45 | confirmed in part | N-708; P-708 (a) | No overall deadline: confirmed. `stop()` does end a round |
+| G-45 | open (Q6) | N-708; P-708 (a) | No overall deadline for a round: observed. No contract asks for one. `stop()` does end a round |
 | G-46 | confirmed (ThreadSanitizer) | N-951 (s) | Seven data-race reports; passes without a sanitizer |
-| G-47 | confirmed | P-901, P-902, P-903, P-904 | |
-| G-48 | confirmed | P-905, P-906, P-907 | |
+| G-47 | confirmed | P-901 to P-904, N-903 | |
+| G-48 | confirmed in part | P-905, P-906; P-907 open (Q10) | An unbounded wait behind a retrieval that never ends: confirmed. P-907 demands a second retrieval while one overruns, against the documented single flight |
 | G-49 | confirmed | P-908 | `std::terminate` on macOS, where the join reports a deadlock; elsewhere a deadlock is expected, not run |
 | G-50 | confirmed | N-901 | For the token-verification task path |
-| G-51 | confirmed | P-909, P-910 | |
-| G-52 | confirmed | P-953, P-954, P-955 | |
+| G-51 | confirmed in part | P-910; P-909 open (Q11) | A lookup that waits without limit on its own executor: confirmed. P-909 demands admission when both executors share one thread; today's refusal after `fetchTimeout` is the documented result |
+| G-52 | confirmed | P-953, P-954, P-955 | The stuck acquisition now runs outside the transport under test, so the cases bound only the SDK's own wait |
 | G-53 | confirmed | P-956 | The session DELETE is first sent without a token |
-| G-54 | confirmed | P-957 | Through a resolver hook |
+| G-54 | suspected (no test possible) | none | A test cannot stall the system resolver. The first-pass case stalled the caller's own resolver hook and was deleted |
 | G-55 | confirmed | N-952, P-951, P-952 | The restart case is a use after free; the two-waiter case crashes with libc++ |
 | G-56 | confirmed | N-902, N-903, P-906 | The sentence in `jwks_cache.hpp` is incomplete rather than false |
-| G-57 | confirmed | N-953 | |
+| G-57 | confirmed | N-953 | Asserts the visible effect: a caller uses a client the store does not hold |
 | G-58 | confirmed | P-001, P-002 | |
 | G-59 | confirmed | P-003, P-004, P-005 | |
-| G-60 | confirmed | P-710 | |
+| G-60 | confirmed | P-710 | Through `stop()` not returning |
 | G-61 | confirmed | P-006 | The process is killed by SIGPIPE. Forced with a child that closed its stdin |
 | G-62 | confirmed in part | N-001, P-007; P-008 (a) | Move-assignment and a client restart terminate the process. A child reaped by the host is not a trigger |
 | G-63 | confirmed | N-002 | |
 | G-64 | confirmed | N-003 | The stale sender still writes; the case with a destroyed stream was not run |
 | G-65 | confirmed | P-009 | |
 | G-66 | suspected (unreached) | none | The restart half cannot be reached through the public API. What remains is an unsynchronised `subprocess_` during `start()`, from reading only |
-| G-67 | confirmed | N-004, N-005 | Add `include/mcp/server/simple_server.hpp:30-31` ("safe for dual-transport runners"), which P-013 contradicts |
-| G-68 | confirmed | P-010 | 16 MiB of stderr adds about 37 MB of resident memory |
-| G-69 | confirmed in part | N-712, P-712, P-713 | The callback is lost on `stop()` and on a failed response. The clause about a task that cannot be posted was not reached |
+| G-67 | confirmed | N-004, N-005 | Add `include/mcp/server/simple_server.hpp:30-31` ("safe for dual-transport runners"), which P-013 contradicts. STD decides whether the code or the sentence changes |
+| G-68 | open (Q7) | P-010 | 16 MiB of stderr adds about 37 MB of resident memory: observed. No contract sets a bound |
+| G-69 | confirmed in part | P-713; N-712, P-712 open (Q12) | The callback is lost when the response fails: confirmed. What happens to a pending callback on `stop()` is undecided; the clause about a task that cannot be posted was not reached |
 | G-70 | confirmed | N-711 | That the wait can be permanent is inferred |
-| G-71 | confirmed | P-806 | A task worker fails with "mutex lock failed" during exit, with libc++ on macOS |
-| G-72 | confirmed | P-011, P-012, P-013 (s) | The concurrent factory calls show only under ThreadSanitizer. The factory is also called twice inside `start()` |
+| G-71 | confirmed | P-806 | A task worker fails with "mutex lock failed" during exit, with libc++ on macOS; passes on Linux |
+| G-72 | confirmed in part | P-012, P-013 (s); P-011 open (Q8) | Destruction under a running stdio loop, and concurrent factory calls (ThreadSanitizer only): confirmed. Whether a failed `start()` must stop HTTP again is undecided |
 | G-73 | confirmed | P-014 | With a result string that is not UTF-8 |
-| G-74 | confirmed | P-313, P-314; P-315 (a) | A race that goes wrong in most cycles: about 2.0 s per stop. With a live connection the stop takes 0 ms |
-| G-75 | confirmed | P-110 | Use after free under ASan |
+| G-74 | confirmed | P-313, P-314; P-315 (a) | A race that goes wrong in most cycles: about 2.0 s per stop (the cases use a 1.5 s bound). With a live connection the stop takes 0 ms. Under TSan it goes wrong less often |
+| G-75 | confirmed | P-110 | Use after free under ASan; no visible effect on Linux without it |
 | G-76 | confirmed | P-316; P-317 (a) | 5 of 5 runs with one worker; the same case passes with two. The cause is inferred |
-| G-77 | confirmed (matrix) | 38 `server-stdio` drop cells | |
-| G-78 | observed, intermittent (matrix) | `server-stdio/request-in-flight-with-timeout/two-origins-at-once/stop` and 2 exposed cells | Failed 3 of 20 runs in that cell, 0 of 60 in the router cells. The mechanism is from reading the code |
-| G-79 | confirmed (matrix) | 14 deferred-token-verification cells | |
-| G-80 | confirmed (matrix) | 26 token-provider cells | |
-| G-81 | observed, intermittent (matrix) | 4 client `two-origins-at-once/stop` cells | The mechanism is inferred |
-| G-82 | observed, intermittent (matrix) | `client-http-stateless/discover-probe-pending/external-thread/drop` | Crashes in 14 of 33 ASan runs. 8 further cells are exposed by reading only and never failed in 99 to 148 runs each |
+| G-77 | confirmed (matrix) | 38 cells | |
+| G-78 | observed, intermittent (matrix) | 4 cells | Failed 3 of 20 runs in one cell; the other three never failed. The mechanism is from reading the code |
+| G-79 | confirmed (matrix) | 14 cells | |
+| G-80 | confirmed (matrix) | 26 cells | Only for a provider that does not override `accessTokenWithContext()`; the SDK's own providers override it |
+| G-81 | observed, intermittent (matrix) | 11 cells | 5 cells failed in some runs, 6 never. The mechanism is inferred |
+| G-82 | confirmed (matrix) | 37 cells | 21 cells failed, among them cells that crash in every ASan run and cells that fail in every plain run; 16 never failed |
 
-Totals: 66 rows confirmed (two of them, G-15 and G-46, only under ThreadSanitizer; three, G-77, G-79 and G-80, only by matrix cells); 9 confirmed in part, with the refuted or unreached clause named; 3 observed intermittently by matrix cells (G-78, G-81, G-82); 3 suspected because the interleaving could not be forced (G-07, G-19, G-66); 1 refuted as written (G-34).
+Totals: 56 rows confirmed (two of them, G-15 and G-46, only under ThreadSanitizer; four, G-77, G-79, G-80 and G-82, only by matrix cells); 12 confirmed in part, with the refuted, undecided or unreached clause named; 2 observed intermittently by matrix cells (G-78, G-81); 7 open until an owner decision (G-20, G-23, G-32, G-41, G-43, G-45, G-68); 4 suspected (G-07, G-19, G-54, G-66); 1 refuted as written (G-34).
 
 ### D.5 Other deliverables
 
 - Item 6: three audit reports (`auth-helpers.md`, `mrtr-subscriptions.md`, `stdio-ext-residue.md`) in `.docs/requirements/concurrency-audit-2026-12-06/`, uncommitted like the first three. They added rows G-35 to G-73 and the scope of AUX (section 8.11).
-- Item 8: `.mydocs/plans/concurrency-model/removed-test-map.md` lists the tests bound to an API or behaviour this plan removes or changes: 42 rows (12 for removed APIs, 4 for APIs that become no-ops, 26 for changed contracts), 24 more that depend on HCL removing two `StreamableHttpClient` methods, and the registry scenarios that retire. Each row has its action (delete, rewrite, keep) and the CM scenario that replaces it.
+- Item 8: `.mydocs/plans/concurrency-model/removed-test-map.md` lists the tests bound to an API or behaviour this plan removes or changes: 42 rows (12 for removed APIs, 4 for APIs that become no-ops, 26 for changed contracts), 24 more that depend on HCL removing two `StreamableHttpClient` methods, the registry scenarios that retire, and (group D, added after the review) the active scenarios of T0 itself that a later package retires. Each row has its action and the CM scenario that replaces it.
 - Item 9: `.mydocs/plans/concurrency-model/lane-check-2026-12-06.md`. Lanes L1 to L6 have jobs that write evidence records. Blockers: L7 writes no evidence record; L8 and L9 have no job, and L9 has no fixed runner; no record exists for any commit of this branch.
 - The matrix lives in `tests/concurrency/teardown_matrix/` (three cell tables, one source per side, `run_cells.py`, a README), not in the single file that item 3 named.
 - The baseline of item 4 was recorded on `d3119df`, not on `f9ef667`; the product code of the two differs only by the move of item 7.
@@ -978,14 +1003,79 @@ Totals: 66 rows confirmed (two of them, G-15 and G-46, only under ThreadSanitize
 ### D.6 Not done, not verified
 
 - No push and no CI run. Every result above is from one machine: macOS natively, Linux in a container.
+- The lint job's new comparison of the allow-list with the default branch was run only as a local simulation in a sandbox clone (no allow-list on the default branch: skipped; equal: passes; a raised entry with matching code: fails). It has not run on the CI host.
 - Windows: nothing was compiled or run. The subprocess cases of the regression suites are POSIX only (`/bin/sh`): on Windows a prefix case of that kind is skipped and an active one passes without testing anything.
+- No sanitizer build on Linux.
 - The manual-runtime replay of the matrix, lane L8 (soak) and lane L9 on a fixed runner do not exist yet.
 - `src/ext/` and `src/mrtr/` were audited by reading; of their rows only those listed in D.4 have tests.
-- The three suspected rows have no failing test, and the unreached clauses of the rows confirmed in part have none either. They stay suspected and are not grounds for a fix until a test shows them.
+- The suspected rows have no failing test, and the unreached clauses of the rows confirmed in part have none either. They are not grounds for a fix until a test shows them.
+- Known weak points the sweep named and nobody resolved: GAP-N-302 (no document says a refused stream record is freed when an exception escapes); GAP-P-305 and GAP-P-302 (immediate checks that would race if HSV posts the stream-opened handler, or stops calling the verifier for a request that is already answered); GAP-P-006 (requires a synchronous throw on a stdio write failure); GAP-P-805 (requires `activate()` to return `true` from the delegate thread); GAP-N-002 (a slow machine can let this prefix case pass by mistake); GAP-N-902 (a header reworded without the exact phrase would pass).
 
 ### D.7 Proposals for the owner (nothing here is adopted)
 
 1. H0 as written (section 8.4) stands for G-01, G-02, G-09, G-11, G-14, G-16, G-17, G-21 and G-31, with the wider G-01 fix of D.4. For G-13 only the null check after a move has a failing test; the stop guard of the accept chain and the join on a throw have none.
-2. Rows found in T0 that are small, need no new primitive and already have a failing test could join H0: G-18 (timer use after free), G-61 (SIGPIPE), G-62 (terminate on move-assignment and restart), G-65 (oversize line), G-73 (reply lost), G-74 (2 s stop), G-75 (router use after free), G-76 (concurrency hint).
-3. G-10: decide whether a 405 on the listen GET is remembered across `stop()` and `start()`.
-4. L9 needs a fixed runner before CM-17 can gate.
+2. Rows found in T0 that are small, need no new primitive and already have a grounded failing test could join H0: G-18 (timer use after free), G-61 (SIGPIPE), G-62 (terminate on move-assignment and restart), G-65 (oversize line), G-73 (reply lost), G-74 (2 s stop), G-75 (router use after free), G-76 (concurrency hint).
+3. L9 needs a fixed runner before CM-17 can gate.
+4. The questions of D.9.
+
+### D.8 Review of T0 and what it changed
+
+Section 13 asks for an independent spot-check at every gate and says that one mismatch reopens the affected rows and demotes every unsampled row of the package to partial.
+
+**Round 1** (`.mydocs/plans/concurrency-model/m0-spot-check.md`, unedited). The reviewer sampled 12 rows, ran each test, tried one unlisted variation per row and planted his own violations. Verdict: MISMATCH.
+
+| Finding | What was done |
+|---|---|
+| G-82 and G-81: this appendix gave fewer cells than the tables hold and called G-82 intermittent although some cells fail every run | The counts in D.3 are now computed from the tables; G-82 is "confirmed (matrix)" |
+| GAP-P-217 demanded a new listen GET after a restart although the server had answered 405 | Deleted. Q1 keeps the question |
+| The active GAP-N-304 asserted, as correct, that a kept verification task still calls the verifier after `stop()`, which is G-79 | The two assertions were removed |
+| GAP-N-501 never checked that the late notification was sent | It now requires it; the case still passes |
+| Policy check: `std::jthread`, `boost::thread`, `std::async` and `pthread_create` were not counted | Counted as thread creation now; no site exists today, so no entry was added |
+| Policy check: a raised entry passes the gating run when the matching code comes with it | The lint job now compares the allow-list with the default branch (`--against`); see D.6 for what was verified |
+| Policy check: the docstring claimed `->detach()` is matched | The docstring now says it is not, and why. A thread type hidden behind an alias in a public header is still missed (DEV-3) |
+| Gate script: on lane L6 a wrong case title passed | The title is compared on every lane whose tag is on a Catch2 case |
+| Gate script: a prefix scenario promoted to active with its tag removed, while the case still fails, passes the static check | Unchanged: only the evidence gate (`--evidence`, job `evidence:collect`) can see that |
+
+**Grounding sweep** (`m0-grounding-sweep.md`, four reports, unedited). Because round 1 found a prefix case that demanded unpromised behaviour and an active case that pinned a defect, four reviewers then read every registry scenario (162) and the matrix for those two classes and for bounds that a slow machine could decide. They flagged 32 scenarios and 56 matrix cells.
+
+| Group | Scenarios or cells | What was done |
+|---|---|---|
+| Contradicts a documented contract, or demands what nothing asks for; no decision could rescue it | GAP-P-104, GAP-P-306, GAP-P-957 | Deleted |
+| Fixable by asserting only what is grounded | GAP-P-312, GAP-P-710, GAP-N-902, GAP-N-903, GAP-P-954, GAP-P-955, GAP-N-953 | Reworded; each still fails today for its row |
+| Grounded part passes today | GAP-P-307, GAP-N-603 | Now active controls |
+| Active case pinned a detail that a fix of another row changes | GAP-P-603 | The assertion on the report's component name was removed |
+| Active cases that observe a contract the plan changes | GAP-P-604, GAP-P-605, GAP-P-606 | Kept; listed in group D of `removed-test-map.md` with the package that rewrites them |
+| Bound that a loaded runner could miss | GAP-P-313, GAP-P-314, GAP-P-315 | 1.5 s instead of 500 ms |
+| Needs an owner decision | GAP-N-104, GAP-P-230, GAP-P-231, GAP-N-703, GAP-N-704, GAP-P-706, GAP-N-706, GAP-N-708, GAP-P-010, GAP-P-011, GAP-P-409, GAP-P-907, GAP-P-909, GAP-P-712, GAP-N-712 | Untouched; their rows are "open" in D.4; questions in D.9 |
+| Matrix: 50 HTTP client cells named G-03, but the plan keeps serialisation for the user executor these objects use | | The objects now run with `serializeExecutorCalls` off. All 50 were re-run (5 plain, 3 ASan, 3 TSan each): 7 pass, 12 never failed but share a race with a sibling (`intermittent`, "0 of 71"), 31 fail for CM-07 or CM-08 |
+| Matrix: 4 cells named G-82 while the plain build shows the deferred drop of CM-08 | | Reasons corrected |
+| Matrix: 2 `server-stdio` pass cells pass only because G-04 parks the read loop | | Kept as pass, with the reason in the table and in group D of `removed-test-map.md` |
+
+Scenario counts: first pass 137 prefix and 23 active on lane L1; now 131 and 25.
+
+**Lesson, made a rule.** The test authors applied the target model to interfaces whose documentation promises something else, and nobody checked each failing assertion against a promise. D.2 now carries the grounding rule; a package that adds a prefix scenario names its grounding in the test.
+
+**State of T0.** Round 1 was a mismatch, so by section 13 the affected rows were reopened and the unsampled rows demoted. The sweep then covered every scenario for the classes round 1 found, and the corrections above were made and re-recorded (D.3). Round 2 of the spot-check, on the corrected commit and on rows round 1 did not sample, is recorded in D.10.
+
+### D.9 Questions for the owner
+
+Each question holds scenarios that stay prefix until it is answered. "Recommendation" is the implementer's; "then" says what happens to the scenarios under it.
+
+| # | Question | Row | Scenarios | Recommendation, and then |
+|---|---|---|---|---|
+| Q1 | After a 405 on the listen GET, should a restart of the transport try the GET again? | G-10 | none (GAP-P-217 deleted) | No: a 405 means the server offers no stream. Nothing to do |
+| Q2 | May a router hold the last reference to an injected timeout pool? | G-20 | GAP-N-104 | No: the header says the caller owns the pool, and D7 turns the field into a no-op. Delete the case; G-20 is not a defect |
+| Q3 | Should replacing the availability callback of an SSE stream, and `RequestCancellation::clearHook`, stop waiting for an invocation in progress on another thread? | G-32 | GAP-P-230, GAP-P-231 | No: the wait is documented and matches D8. Delete both. What remains of G-32 is replacing the thread-identity check, with no change in behaviour |
+| Q4 | Must `ClientSubscription::cancel()` and `unregisterSubscriptionHandler` wait for a handler call that is running? | G-41 | GAP-N-703, GAP-N-704 | No: only `Client::stop()` gives that guarantee. Delete both and say so in the header |
+| Q5 | Does dropping the last `ClientSubscription` cancel the subscription? | G-43 | GAP-P-706, GAP-N-706 | No: the handle exposes cancellation, and discarding it is valid use today. Delete both and say so in the header. (Yes would add the handle to section 6.5 and Appendix C.) |
+| Q6 | Does a multi-round-trip request get one deadline for the whole round, including the time of the user's input fetcher? | G-45 | GAP-N-708 | No new option in this plan: each attempt has its timeout, and `stop()` ends a round. Delete the case |
+| Q7 | What happens to the stderr of a stdio child: discard, forward, or keep a bounded tail? | G-68 | GAP-P-010 | Keep a bounded tail; one line in the STD scope. The case then stands |
+| Q8 | Must a `CombinedServerRunner::start()` that fails stop the HTTP half again? | G-72 | GAP-P-011 | Yes; one line in the STD acceptance. The case then stands |
+| Q9 | After an initialize that timed out: may the same client send a second initialize, or is the session failed for good? | G-23 | GAP-P-409 | Failed for good, with a clear error on every later request (the specification forbids cancelling initialize, so the first one may still be processed). Reword the case to "not stuck: later requests fail at once with that error, `stop()` returns" |
+| Q10 | May a JWKS lookup start a second retrieval while an earlier one overruns `fetchTimeout`? | G-48 | GAP-P-907 | No: keep the documented single flight; the bounded refusal is covered by P-905 and P-906. Delete the case |
+| Q11 | May the token-verification executor and the JWKS refresh executor share one thread? | G-51 | GAP-P-909 | Until AUX: no, and the header says so. Delete the case; P-910 keeps the no-hang check |
+| Q12 | On `stop()`, is a pending `sendRequestAsync` callback dropped without a call (today; pinned by `tests/client_test.cpp:540` and `:580`), or called once with a "stopped" error before `stop()` returns (invariant 4)? Section 6.5 step 1 and invariant 4 disagree | G-69 | GAP-P-712, GAP-N-712 | Called once with the error: a caller that waits for its callback otherwise waits forever. This changes behaviour that exists since 0.2.5, so it goes into Appendix C and the three existing tests are rewritten. The cases then stand |
+
+### D.10 Spot-check, round 2
+
+Not run yet.
