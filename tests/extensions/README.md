@@ -118,8 +118,8 @@ python3 tools/extensions/make_evidence.py --lane L1-unit-linux --exit-code "$rc"
 Pass the lane's real exit code; `make_evidence.py` records it and does not judge the run.
 The lane name starts with the registry lane (`L1-...` records satisfy `L1` scenarios). A
 filtered run (`-R`, `-E`, a subset of labels) is not a full lane unless the lane is defined by
-that filter. In GitLab CI, each lane job archives its JUnit XMLs and lane metadata, and the
-final `evidence:collect` stage runs `tools/extensions/collect_ci_evidence.py collect` to build
+that filter. In CI, each lane job archives its JUnit XMLs and lane metadata, and a
+final `evidence:collect` job runs `tools/extensions/collect_ci_evidence.py collect` to build
 and verify every lane's evidence record.
 
 ### Integration lanes (L3, L4)

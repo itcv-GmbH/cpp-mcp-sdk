@@ -201,11 +201,14 @@ For a server reached over HTTP, replace the stdio lines with `connectHttp()` and
 
 ### Using Conan (Recommended)
 
-`cpp-mcp-sdk` is published as a Conan 2 package to the itcv GmbH
-project-214 registry (the same remote that serves `ovtools`). Add the remote once:
+The repository carries its own Conan 2 recipe. Build the package into your local Conan
+cache from a checkout of the release tag:
 
 ```bash
-conan remote add ovtools https://gitlab.ordis.co.th/api/v4/projects/214/packages/conan
+git clone --branch v0.2.5 https://github.com/itcv-GmbH/cpp-mcp-sdk.git
+cd cpp-mcp-sdk
+conan create . --version=0.2.5 --build=missing
+# On Windows (MSVC), add: -s compiler.cppstd=17
 ```
 
 Require it (minimum-version range; pin higher in your graph if you like)
@@ -241,7 +244,7 @@ set(MCP_SDK_ENABLE_CLANG_TIDY OFF CACHE BOOL "" FORCE)
 
 FetchContent_Declare(
   mcp_sdk
-  GIT_REPOSITORY <repository-url>
+  GIT_REPOSITORY https://github.com/itcv-GmbH/cpp-mcp-sdk.git
   GIT_TAG        v0.2.5  # or specific commit
 )
 

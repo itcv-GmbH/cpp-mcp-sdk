@@ -21,17 +21,11 @@ dependency configs.
 
 ## Build
 
-Run from the repository root. First make the package available — either build it
-into your local Conan cache from this checkout:
+Run from the repository root. First build the package into your local Conan cache
+from this checkout:
 
 ```bash
 conan create . --version=0.2.5 --build=missing
-```
-
-or resolve the published package from the itcv GmbH project-214 registry:
-
-```bash
-conan remote add gitlab-itcv https://gitlab.ordis.co.th/api/v4/projects/214/packages/conan
 ```
 
 Then give the example a consumer recipe — create `examples/consumer_find_package/conanfile.txt`:
