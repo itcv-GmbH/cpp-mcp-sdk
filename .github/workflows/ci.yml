@@ -11,7 +11,7 @@ permissions:
   contents: read
 
 # Compile jobs are bounded by memory, not cores: one source,
-# src/transport/http/runtime.cpp, needs 2 to 3 GB with GCC and 1.6 GB with
+# src/transport/http/http_server_runtime.cpp, needs 2 to 3 GB with GCC and 1.6 GB with
 # AppleClang, every other source about 1 GB. A bare `--parallel` runs an
 # unbounded `make -j` under the Makefile generator and takes the runner down.
 # The Linux and Windows runners have 4 cores and 16 GB, the macOS arm64 runner

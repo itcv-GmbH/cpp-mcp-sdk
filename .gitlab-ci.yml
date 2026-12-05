@@ -42,7 +42,7 @@
 variables:
   CONAN_HOME: "$CI_PROJECT_DIR/.conan"
   # The number of compile jobs is bounded by memory, not by cores. One source,
-  # src/transport/http/runtime.cpp, needs 2.1 GB to compile (Release), 2.3 GB
+  # src/transport/http/http_server_runtime.cpp, needs 2.1 GB to compile (Release), 2.3 GB
   # (Debug), 2.6 GB (coverage) and 3.1 GB (AddressSanitizer); every other
   # source stays below 1.2 GB (measured with GCC 13/14 on 2026-12-03). 4 jobs
   # suit the macOS and Windows runners. The Linux build jobs ask for the 8 GB

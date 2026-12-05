@@ -116,7 +116,8 @@ set(MCP_SDK_SOURCES
     src/server/combined_runner.cpp
     src/schema/validator.cpp
     src/transport/http/client.cpp
-    src/transport/http/runtime.cpp
+    src/transport/http/http_client_runtime.cpp
+    src/transport/http/http_server_runtime.cpp
     src/transport/http/server.cpp
     src/transport/http/streamable_http_server_authorization.cpp
     src/transport/http/streamable_http_server_legacy.cpp
