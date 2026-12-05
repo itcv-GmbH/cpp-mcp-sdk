@@ -1,0 +1,901 @@
+// Regressions for the Streamable HTTP runner rows of the gap inventory
+// (.mydocs/plans/plan-concurrency-model.md, Appendix A): G-02, G-06, G-07,
+// G-08, G-14, G-24 and G-25. Each case drives a StreamableHttpServerRunner
+// through a raw HttpClientRuntime peer and asserts the behaviour the plan
+// wants after the fix (row CM-12 and the HSV acceptance list).
+
+#include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <exception>
+#include <functional>
+#include <future>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <utility>
+#include <variant>
+
+#include <catch2/catch_test_macros.hpp>
+#include <mcp/http/all.hpp>
+#include <mcp/jsonrpc/all.hpp>
+#include <mcp/sdk/meta.hpp>
+#include <mcp/sdk/version.hpp>
+#include <mcp/server.hpp>
+#include <mcp/server/all.hpp>
+#include <mcp/server/streamable_http_runner.hpp>
+#include <mcp/transport/all.hpp>
+
+#include "cm_support.hpp"
+
+namespace
+{
+
+namespace mcp_http = mcp::transport::http;
+using JsonValue = mcp::jsonrpc::JsonValue;
+
+/// Bound for anything that must happen.
+constexpr auto kMustHappen = std::chrono::milliseconds {5000};
+/// Last-resort bound for a handler that waits on the test; every case opens
+/// its gates long before.
+constexpr auto kHandlerBackstop = std::chrono::milliseconds {60000};
+/// Last-resort deadline of one HTTP exchange.
+constexpr auto kExchangeBackstop = std::chrono::milliseconds {30000};
+constexpr std::size_t kIoWorkerCount = 4;
+constexpr auto kIdleSessionTimeout = std::chrono::milliseconds {1000};
+constexpr auto kIdleMargin = std::chrono::milliseconds {150};
+constexpr std::uint16_t kHttpOk = 200;
+constexpr std::uint16_t kHttpAccepted = 202;
+constexpr std::uint16_t kHttpNoContent = 204;
+constexpr std::uint16_t kHttpNotFound = 404;
+
+constexpr std::string_view kLegacyVersion = mcp::sdk::kProtocolVersion20251125;
+constexpr std::string_view kModernVersion = mcp::sdk::kProtocolVersion20260728;
+constexpr std::string_view kAfterHoldMethod = "test/after-hold";
+constexpr std::string_view kSessionNoteMethod = "test/session-note";
+constexpr std::string_view kBroadcastMethod = "test/stateless-broadcast";
+constexpr std::string_view kUnknownSessionId = "unknown-session-0123456789abcdef";
+
+/// One-shot gate: open() releases every present and later wait.
+class Gate
+{
+public:
+  auto open() -> void
+  {
+    std::call_once(once_, [this]() -> void { promise_.set_value(); });
+  }
+
+  [[nodiscard]] auto waitFor(std::chrono::milliseconds limit) const -> bool { return future_.wait_for(limit) == std::future_status::ready; }
+
+private:
+  std::promise<void> promise_;
+  std::shared_future<void> future_ {promise_.get_future().share()};
+  std::once_flag once_;
+};
+
+/// What the servers built by the test factory report to the test. Shared by
+/// every server of one runner; handlers hold it by shared_ptr.
+struct Hooks
+{
+  Gate holdEntered;
+  Gate holdRelease;
+  std::atomic<bool> notifyAfterHold {false};
+
+  Gate askWaiting;
+  Gate askReturned;
+  std::atomic<bool> askReturnedError {false};
+  std::mutex askServerMutex;
+  std::weak_ptr<mcp::server::Server> askServer;
+
+  std::atomic<bool> broadcastSent {false};
+
+  std::atomic<int> factoryCalls {0};
+  std::atomic<int> blockedFactoryCall {0};
+  Gate factoryEntered;
+  Gate factoryRelease;
+
+  auto lockAskServer() -> std::shared_ptr<mcp::server::Server>
+  {
+    const std::scoped_lock lock(askServerMutex);
+    return askServer.lock();
+  }
+};
+
+/// Opens every gate a handler or the factory may wait on, so a case that
+/// fails half way still lets the runner stop. Declare it after the runner.
+class ReleaseOnExit
+{
+public:
+  explicit ReleaseOnExit(std::shared_ptr<Hooks> hooks)
+    : hooks_(std::move(hooks))
+  {
+  }
+
+  ~ReleaseOnExit()
+  {
+    hooks_->holdRelease.open();
+    hooks_->factoryRelease.open();
+  }
+
+  ReleaseOnExit(const ReleaseOnExit &) = delete;
+  ReleaseOnExit(ReleaseOnExit &&) = delete;
+  auto operator=(const ReleaseOnExit &) -> ReleaseOnExit & = delete;
+  auto operator=(ReleaseOnExit &&) -> ReleaseOnExit & = delete;
+
+private:
+  std::shared_ptr<Hooks> hooks_;
+};
+
+auto makeClientOptions(const std::string &url) -> mcp_http::HttpClientOptions
+{
+  mcp_http::HttpClientOptions options;
+  options.endpointUrl = url;
+  options.requestTimeout = kExchangeBackstop;
+  return options;
+}
+
+/// One HTTP exchange on its own thread and its own client, so the test can
+/// wait for it with a bound. The destructor aborts it if it is still open.
+class Exchange
+{
+public:
+  Exchange(const std::string &url, mcp_http::ServerRequest request)
+    : client_(makeClientOptions(url))
+    , worker_(
+        [this, request = std::move(request)]() -> void
+        {
+          try
+          {
+            promise_.set_value(client_.execute(request));
+          }
+          catch (...)
+          {
+            promise_.set_exception(std::current_exception());
+          }
+          done_.store(true);
+        })
+  {
+  }
+
+  ~Exchange()
+  {
+    while (!done_.load())
+    {
+      client_.cancelInFlight();
+      std::this_thread::sleep_for(std::chrono::milliseconds {10});
+    }
+    worker_.join();
+  }
+
+  Exchange(const Exchange &) = delete;
+  Exchange(Exchange &&) = delete;
+  auto operator=(const Exchange &) -> Exchange & = delete;
+  auto operator=(Exchange &&) -> Exchange & = delete;
+
+  [[nodiscard]] auto waitFor(std::chrono::milliseconds limit) const -> bool { return future_.wait_for(limit) == std::future_status::ready; }
+
+  /// The response; rethrows a failed exchange. Call once, after waitFor().
+  [[nodiscard]] auto get() -> mcp_http::ServerResponse { return future_.get(); }
+
+private:
+  mcp_http::HttpClientRuntime client_;
+  std::promise<mcp_http::ServerResponse> promise_;
+  std::future<mcp_http::ServerResponse> future_ {promise_.get_future()};
+  std::atomic<bool> done_ {false};
+  std::thread worker_;
+};
+
+auto execute(const std::string &url, const mcp_http::ServerRequest &request) -> mcp_http::ServerResponse
+{
+  const mcp_http::HttpClientRuntime client(makeClientOptions(url));
+  return client.execute(request);
+}
+
+auto endpointUrl(const mcp::server::StreamableHttpServerRunner &runner) -> std::string
+{
+  return "http://127.0.0.1:" + std::to_string(runner.localPort()) + "/mcp";
+}
+
+auto makeRunnerOptions(bool requireSessionId) -> mcp::server::StreamableHttpServerRunnerOptions
+{
+  mcp::server::StreamableHttpServerRunnerOptions options;
+  options.transportOptions.http.endpoint.bindAddress = "127.0.0.1";
+  options.transportOptions.http.endpoint.path = "/mcp";
+  options.transportOptions.http.requireSessionId = requireSessionId;
+  options.transportOptions.http.workerThreadCount = kIoWorkerCount;
+  return options;
+}
+
+// ---- Messages ---------------------------------------------------------------
+
+auto makeInitializeJson(std::int64_t id) -> std::string
+{
+  return R"({"jsonrpc":"2.0","id":)" + std::to_string(id) + R"(,"method":"initialize","params":{"protocolVersion":")" + std::string(kLegacyVersion)
+    + R"(","capabilities":{},"clientInfo":{"name":"gap-runner-test","version":"1.0.0"}}})";
+}
+
+auto makeInitializedJson() -> std::string
+{
+  return R"({"jsonrpc":"2.0","method":"notifications/initialized"})";
+}
+
+auto makePingJson(std::int64_t id) -> std::string
+{
+  return R"({"jsonrpc":"2.0","id":)" + std::to_string(id) + R"(,"method":"ping"})";
+}
+
+auto makeToolCallJson(std::int64_t id, std::string_view tool) -> std::string
+{
+  return R"({"jsonrpc":"2.0","id":)" + std::to_string(id) + R"(,"method":"tools/call","params":{"name":")" + std::string(tool) + R"(","arguments":{}}})";
+}
+
+auto makeModernRequestJson(std::int64_t id, std::string method, std::optional<std::string> toolName) -> std::string
+{
+  JsonValue meta = JsonValue::object();
+  meta[std::string(mcp::sdk::kMetaProtocolVersionKey)] = std::string(kModernVersion);
+  meta[std::string(mcp::sdk::kMetaClientCapabilitiesKey)] = JsonValue::object();
+
+  JsonValue params = JsonValue::object();
+  params["_meta"] = std::move(meta);
+  if (toolName.has_value())
+  {
+    params["name"] = *toolName;
+    params["arguments"] = JsonValue::object();
+  }
+
+  mcp::jsonrpc::Request request;
+  request.id = id;
+  request.method = std::move(method);
+  request.params = std::move(params);
+  return mcp::jsonrpc::serializeMessage(mcp::jsonrpc::Message {request});
+}
+
+/// A legacy POST; with @p sessionId it also carries the negotiated revision.
+auto makePost(std::string body, const std::optional<std::string> &sessionId = std::nullopt) -> mcp_http::ServerRequest
+{
+  mcp_http::ServerRequest request;
+  request.method = mcp_http::ServerRequestMethod::kPost;
+  request.path = "/mcp";
+  request.body = std::move(body);
+  mcp_http::setHeader(request.headers, mcp_http::kHeaderContentType, "application/json");
+  if (sessionId.has_value())
+  {
+    mcp_http::setHeader(request.headers, mcp_http::kHeaderMcpSessionId, *sessionId);
+    mcp_http::setHeader(request.headers, mcp_http::kHeaderMcpProtocolVersion, std::string(kLegacyVersion));
+  }
+  return request;
+}
+
+/// A stateless (2026-07-28) POST with its routing headers.
+auto makeModernPost(std::int64_t id, std::string method, std::optional<std::string> toolName = std::nullopt) -> mcp_http::ServerRequest
+{
+  mcp_http::ServerRequest request = makePost(makeModernRequestJson(id, method, toolName));
+  mcp_http::setHeader(request.headers, mcp_http::kHeaderMcpProtocolVersion, std::string(kModernVersion));
+  mcp_http::setHeader(request.headers, mcp_http::kHeaderMcpMethod, method);
+  if (toolName.has_value())
+  {
+    mcp_http::setHeader(request.headers, mcp_http::kHeaderMcpName, *toolName);
+  }
+  return request;
+}
+
+auto makeGet(const std::optional<std::string> &sessionId) -> mcp_http::ServerRequest
+{
+  mcp_http::ServerRequest request;
+  request.method = mcp_http::ServerRequestMethod::kGet;
+  request.path = "/mcp";
+  mcp_http::setHeader(request.headers, mcp_http::kHeaderAccept, "text/event-stream");
+  mcp_http::setHeader(request.headers, mcp_http::kHeaderMcpProtocolVersion, std::string(kLegacyVersion));
+  if (sessionId.has_value())
+  {
+    mcp_http::setHeader(request.headers, mcp_http::kHeaderMcpSessionId, *sessionId);
+  }
+  return request;
+}
+
+auto makeDelete(const std::string &sessionId) -> mcp_http::ServerRequest
+{
+  mcp_http::ServerRequest request;
+  request.method = mcp_http::ServerRequestMethod::kDelete;
+  request.path = "/mcp";
+  mcp_http::setHeader(request.headers, mcp_http::kHeaderMcpSessionId, sessionId);
+  mcp_http::setHeader(request.headers, mcp_http::kHeaderMcpProtocolVersion, std::string(kLegacyVersion));
+  return request;
+}
+
+auto describe(const mcp_http::ServerResponse &response) -> std::string
+{
+  return "HTTP " + std::to_string(response.statusCode) + " " + response.body;
+}
+
+auto sessionIdOf(const mcp_http::ServerResponse &response) -> std::optional<std::string>
+{
+  return mcp_http::getHeader(response.headers, mcp_http::kHeaderMcpSessionId);
+}
+
+auto parseBody(const mcp_http::ServerResponse &response) -> std::optional<mcp::jsonrpc::Message>
+{
+  try
+  {
+    return mcp::jsonrpc::parseMessage(response.body);
+  }
+  catch (const std::exception &)
+  {
+    return std::nullopt;
+  }
+}
+
+/// HTTP 200 carrying a JSON-RPC success for request @p id.
+auto isSuccessFor(const mcp_http::ServerResponse &response, std::int64_t id) -> bool
+{
+  const std::optional<mcp::jsonrpc::Message> message = parseBody(response);
+  return response.statusCode == kHttpOk && message.has_value() && std::holds_alternative<mcp::jsonrpc::SuccessResponse>(*message)
+    && std::get<mcp::jsonrpc::SuccessResponse>(*message).id == mcp::jsonrpc::RequestId {id};
+}
+
+/// HTTP 200 carrying a JSON-RPC answer (success or error) for request @p id.
+auto isAnswerFor(const mcp_http::ServerResponse &response, std::int64_t id) -> bool
+{
+  const std::optional<mcp::jsonrpc::Message> message = parseBody(response);
+  if (response.statusCode != kHttpOk || !message.has_value())
+  {
+    return false;
+  }
+  if (std::holds_alternative<mcp::jsonrpc::SuccessResponse>(*message))
+  {
+    return std::get<mcp::jsonrpc::SuccessResponse>(*message).id == mcp::jsonrpc::RequestId {id};
+  }
+  if (std::holds_alternative<mcp::jsonrpc::ErrorResponse>(*message))
+  {
+    const std::optional<mcp::jsonrpc::RequestId> &errorId = std::get<mcp::jsonrpc::ErrorResponse>(*message).id;
+    return errorId.has_value() && *errorId == mcp::jsonrpc::RequestId {id};
+  }
+  return false;
+}
+
+auto isErrorResponse(const mcp_http::ServerResponse &response) -> bool
+{
+  const std::optional<mcp::jsonrpc::Message> message = parseBody(response);
+  return message.has_value() && std::holds_alternative<mcp::jsonrpc::ErrorResponse>(*message);
+}
+
+/// True when an SSE body carries a notification with @p method.
+auto sseCarriesNotification(const std::string &body, std::string_view method) -> bool
+{
+  for (const mcp::http::sse::Event &event : mcp::http::sse::parseEvents(body))
+  {
+    if (event.data.empty())
+    {
+      continue;
+    }
+    try
+    {
+      const mcp::jsonrpc::Message message = mcp::jsonrpc::parseMessage(event.data);
+      if (std::holds_alternative<mcp::jsonrpc::Notification>(message) && std::get<mcp::jsonrpc::Notification>(message).method == method)
+      {
+        return true;
+      }
+    }
+    catch (const std::exception &)
+    {
+      continue;
+    }
+  }
+  return false;
+}
+
+/// Runs initialize and notifications/initialized; returns the session id.
+auto initializeSession(const std::string &url) -> std::string
+{
+  const mcp_http::ServerResponse initializeResponse = execute(url, makePost(makeInitializeJson(1)));
+  REQUIRE(initializeResponse.statusCode == kHttpOk);
+  const std::optional<std::string> sessionId = sessionIdOf(initializeResponse);
+  REQUIRE(sessionId.has_value());
+
+  const mcp_http::ServerResponse initializedResponse = execute(url, makePost(makeInitializedJson(), *sessionId));
+  REQUIRE(initializedResponse.statusCode == kHttpAccepted);
+  return *sessionId;
+}
+
+// ---- Servers ------------------------------------------------------------------
+
+auto makeToolDefinition(std::string name) -> mcp::server::ToolDefinition
+{
+  mcp::server::ToolDefinition definition;
+  definition.name = std::move(name);
+  definition.description = "gap regression tool";
+  definition.inputSchema = JsonValue::object();
+  definition.inputSchema["type"] = "object";
+  definition.inputSchema["properties"] = JsonValue::object();
+  return definition;
+}
+
+auto makeNotification(std::string_view method) -> mcp::jsonrpc::Notification
+{
+  mcp::jsonrpc::Notification notification;
+  notification.method = std::string(method);
+  notification.params = JsonValue::object();
+  return notification;
+}
+
+/// Tools:
+/// - hold: blocks inline (on the HTTP I/O thread) until holdRelease opens;
+///   with notifyAfterHold it then sends a notification to its session.
+/// - ask: sends a server-to-client request without a timeout and waits for
+///   the reply inline, like examples/bidirectional_sampling_elicitation.
+/// - notify: sends a notification to the calling session.
+/// - broadcast: sends a notification outside any request (empty context).
+auto makeServer(const std::shared_ptr<Hooks> &hooks) -> std::shared_ptr<mcp::server::Server>
+{
+  mcp::server::ServerConfiguration configuration;
+  configuration.capabilities =
+    mcp::lifecycle::session::ServerCapabilities(std::nullopt, std::nullopt, std::nullopt, std::nullopt, mcp::lifecycle::session::ToolsCapability {}, std::nullopt, std::nullopt);
+  auto server = mcp::server::Server::create(std::move(configuration));
+  const std::weak_ptr<mcp::server::Server> self = server;
+
+  server->registerTool(makeToolDefinition("hold"),
+                       [hooks, self](const mcp::server::ToolCallContext &context) -> mcp::server::CallToolResult
+                       {
+                         hooks->holdEntered.open();
+                         static_cast<void>(hooks->holdRelease.waitFor(kHandlerBackstop));
+                         if (hooks->notifyAfterHold.load())
+                         {
+                           if (const std::shared_ptr<mcp::server::Server> owner = self.lock())
+                           {
+                             owner->sendNotification(context.requestContext, makeNotification(kAfterHoldMethod));
+                           }
+                         }
+                         return mcp::server::CallToolResult::text("held");
+                       });
+
+  server->registerTool(makeToolDefinition("ask"),
+                       [hooks, self](const mcp::server::ToolCallContext &context) -> mcp::server::CallToolResult
+                       {
+                         const std::shared_ptr<mcp::server::Server> owner = self.lock();
+                         if (!owner)
+                         {
+                           return mcp::server::CallToolResult::errorText("server gone");
+                         }
+                         {
+                           const std::scoped_lock lock(hooks->askServerMutex);
+                           hooks->askServer = owner;
+                         }
+
+                         mcp::jsonrpc::Request question;
+                         question.id = std::string("server-question-1");
+                         question.method = "test/clientQuestion";
+                         question.params = JsonValue::object();
+                         std::future<mcp::jsonrpc::Response> reply = owner->sendRequest(context.requestContext, std::move(question));
+                         hooks->askWaiting.open();
+                         const mcp::jsonrpc::Response answer = reply.get();
+                         hooks->askReturnedError.store(std::holds_alternative<mcp::jsonrpc::ErrorResponse>(answer));
+                         hooks->askReturned.open();
+                         return mcp::server::CallToolResult::text("asked");
+                       });
+
+  server->registerTool(makeToolDefinition("notify"),
+                       [self](const mcp::server::ToolCallContext &context) -> mcp::server::CallToolResult
+                       {
+                         if (const std::shared_ptr<mcp::server::Server> owner = self.lock())
+                         {
+                           owner->sendNotification(context.requestContext, makeNotification(kSessionNoteMethod));
+                         }
+                         return mcp::server::CallToolResult::text("notified");
+                       });
+
+  server->registerTool(makeToolDefinition("broadcast"),
+                       [hooks, self](const mcp::server::ToolCallContext &) -> mcp::server::CallToolResult
+                       {
+                         if (const std::shared_ptr<mcp::server::Server> owner = self.lock())
+                         {
+                           owner->sendNotification(mcp::jsonrpc::RequestContext {}, makeNotification(kBroadcastMethod));
+                           hooks->broadcastSent.store(true);
+                         }
+                         return mcp::server::CallToolResult::text("broadcast");
+                       });
+
+  return server;
+}
+
+/// The factory counts its calls; call number `blockedFactoryCall` waits for
+/// factoryRelease. Call 1 is the server start() validates (the runner's
+/// spare), which serves the first session or the stateless requests.
+auto makeFactory(const std::shared_ptr<Hooks> &hooks) -> mcp::server::ServerFactory
+{
+  return [hooks]() -> std::shared_ptr<mcp::server::Server>
+  {
+    const int call = ++hooks->factoryCalls;
+    if (call == hooks->blockedFactoryCall.load())
+    {
+      hooks->factoryEntered.open();
+      static_cast<void>(hooks->factoryRelease.waitFor(kHandlerBackstop));
+    }
+    return makeServer(hooks);
+  };
+}
+
+// ---- Shared runs ------------------------------------------------------------------
+
+struct DeleteDuringPostRun
+{
+  std::uint16_t deleteStatus = 0;
+  bool postCompleted = false;
+  bool postAnswered = false;
+  std::uint16_t nextRequestStatus = 0;
+  std::size_t streamCount = 0;
+  std::size_t pendingSessionCount = 0;
+};
+
+/// A tools/call of the session is held in its handler; the session is
+/// deleted; the handler is released and sends a notification to its session
+/// before it returns. Then the next request with the id is sent.
+auto runDeleteDuringInFlightPost() -> DeleteDuringPostRun
+{
+  const auto hooks = std::make_shared<Hooks>();
+  hooks->notifyAfterHold.store(true);
+  mcp::server::StreamableHttpServerRunner runner(makeFactory(hooks), makeRunnerOptions(true));
+  runner.start();
+  const ReleaseOnExit release(hooks);
+  const std::string url = endpointUrl(runner);
+  const std::string sessionId = initializeSession(url);
+
+  DeleteDuringPostRun run;
+  Exchange held(url, makePost(makeToolCallJson(2, "hold"), sessionId));
+  REQUIRE(hooks->holdEntered.waitFor(kMustHappen));
+
+  Exchange deletion(url, makeDelete(sessionId));
+  REQUIRE(deletion.waitFor(kMustHappen));
+  run.deleteStatus = deletion.get().statusCode;
+
+  hooks->holdRelease.open();
+  run.postCompleted = held.waitFor(kMustHappen);
+  if (run.postCompleted)
+  {
+    run.postAnswered = isAnswerFor(held.get(), 2);
+  }
+
+  run.nextRequestStatus = execute(url, makePost(makePingJson(3), sessionId)).statusCode;
+  run.streamCount = runner.streamCount();
+  run.pendingSessionCount = runner.pendingSessionCount();
+  runner.stop();
+  return run;
+}
+
+struct BlockedFactoryRun
+{
+  bool answeredInTime = false;
+  std::uint16_t status = 0;
+};
+
+/// The first stateless request makes the runner build its shared stateless
+/// server with the user's factory, which blocks. The spare server from
+/// start() was taken by the session initialized first, so this is a real
+/// factory call. While it blocks, the request @p makeProbe builds is sent.
+auto probeWhileStatelessFactoryBlocked(const std::function<mcp_http::ServerRequest(const std::string &sessionId)> &makeProbe) -> BlockedFactoryRun
+{
+  const auto hooks = std::make_shared<Hooks>();
+  hooks->blockedFactoryCall.store(2);
+  mcp::server::StreamableHttpServerRunner runner(makeFactory(hooks), makeRunnerOptions(true));
+  runner.start();
+  const ReleaseOnExit release(hooks);
+  const std::string url = endpointUrl(runner);
+  const std::string sessionId = initializeSession(url);
+  REQUIRE(hooks->factoryCalls.load() == 1);
+
+  Exchange bootstrap(url, makeModernPost(10, "ping"));
+  REQUIRE(hooks->factoryEntered.waitFor(kMustHappen));
+
+  BlockedFactoryRun run;
+  Exchange probe(url, makeProbe(sessionId));
+  run.answeredInTime = probe.waitFor(kMustHappen);
+
+  hooks->factoryRelease.open();
+  REQUIRE(probe.waitFor(kMustHappen));
+  run.status = probe.get().statusCode;
+  REQUIRE(bootstrap.waitFor(kMustHappen));
+  runner.stop();
+  return run;
+}
+
+}  // namespace
+
+// ---- G-02 -----------------------------------------------------------------------
+
+TEST_CASE("http runner: stop() returns while a handler awaits a client reply without a timeout, and that reply future holds an error", "[concurrency][gap][cm-prefix][GAP-P-501]")
+{
+  const auto hooks = std::make_shared<Hooks>();
+  mcp::server::StreamableHttpServerRunner runner(makeFactory(hooks), makeRunnerOptions(true));
+  runner.start();
+  const std::string url = endpointUrl(runner);
+  const std::string sessionId = initializeSession(url);
+
+  // The handler runs inline on an HTTP I/O thread and waits there for the
+  // client's reply to its request; the client never replies.
+  Exchange asking(url, makePost(makeToolCallJson(2, "ask"), sessionId));
+  REQUIRE(hooks->askWaiting.waitFor(kMustHappen));
+
+  const auto stopped = std::make_shared<std::promise<void>>();
+  std::future<void> stoppedFuture = stopped->get_future();
+  std::thread stopper(
+    [&runner, stopped]() -> void
+    {
+      runner.stop();
+      stopped->set_value();
+    });
+
+  const bool stopReturnedInTime = stoppedFuture.wait_for(kMustHappen) == std::future_status::ready;
+  if (!stopReturnedInTime)
+  {
+    // stop() is joining the I/O thread the handler blocks. Abort the
+    // server's outbound requests by hand (what stop() does only after the
+    // join) so stop() can finish and the case fails normally.
+    if (const std::shared_ptr<mcp::server::Server> server = hooks->lockAskServer())
+    {
+      server->stop();
+    }
+    if (stoppedFuture.wait_for(kMustHappen) != std::future_status::ready)
+    {
+      stopper.detach();
+      cm_support::failAndAbandon("runner.stop() still blocked after the server's outbound requests were aborted by hand");
+    }
+  }
+  stopper.join();
+
+  CHECK(stopReturnedInTime);
+  REQUIRE(hooks->askReturned.waitFor(kMustHappen));
+  CHECK(hooks->askReturnedError.load());
+}
+
+// ---- G-06 -----------------------------------------------------------------------
+
+TEST_CASE("http runner: a request that runs longer than idleSessionTimeout keeps its session answering", "[concurrency][gap][cm-prefix][GAP-P-502]")
+{
+  const auto hooks = std::make_shared<Hooks>();
+  mcp::server::StreamableHttpServerRunnerOptions options = makeRunnerOptions(true);
+  options.idleSessionTimeout = kIdleSessionTimeout;
+  mcp::server::StreamableHttpServerRunner runner(makeFactory(hooks), std::move(options));
+  runner.start();
+  const ReleaseOnExit release(hooks);
+  const std::string url = endpointUrl(runner);
+  const std::string sessionId = initializeSession(url);
+
+  Exchange held(url, makePost(makeToolCallJson(2, "hold"), sessionId));
+  REQUIRE(hooks->holdEntered.waitFor(kMustHappen));
+
+  // The session's last activity is not later than the moment its request
+  // entered the handler, so once idleSessionTimeout has passed since then,
+  // every eviction check sees the session as idle (the condition is defined
+  // in time; the in-flight request is held by the gate, not by the wait).
+  std::this_thread::sleep_until(std::chrono::steady_clock::now() + kIdleSessionTimeout + kIdleMargin);
+
+  const mcp_http::ServerResponse duringRequest = execute(url, makePost(makePingJson(3), sessionId));
+  INFO("ping while the request is held: " << describe(duringRequest));
+  CHECK(isSuccessFor(duringRequest, 3));
+
+  hooks->holdRelease.open();
+  REQUIRE(held.waitFor(kMustHappen));
+  CHECK(isSuccessFor(held.get(), 2));
+
+  const mcp_http::ServerResponse afterRequest = execute(url, makePost(makePingJson(4), sessionId));
+  INFO("ping after the request completed: " << describe(afterRequest));
+  CHECK(isSuccessFor(afterRequest, 4));
+  runner.stop();
+}
+
+TEST_CASE("http runner: a session with a request in flight is not evicted to make room for a new session", "[concurrency][gap][cm-prefix][GAP-P-503]")
+{
+  const auto hooks = std::make_shared<Hooks>();
+  mcp::server::StreamableHttpServerRunnerOptions options = makeRunnerOptions(true);
+  options.maxSessionCount = 1;
+  mcp::server::StreamableHttpServerRunner runner(makeFactory(hooks), std::move(options));
+  runner.start();
+  const ReleaseOnExit release(hooks);
+  const std::string url = endpointUrl(runner);
+  const std::string sessionId = initializeSession(url);
+
+  Exchange held(url, makePost(makeToolCallJson(2, "hold"), sessionId));
+  REQUIRE(hooks->holdEntered.waitFor(kMustHappen));
+
+  // A second client asks for a session while the only slot's session is
+  // still serving a request. Whatever the answer (or none yet: a runner may
+  // also make it wait), it must not end the busy session.
+  Exchange newcomer(url, makePost(makeInitializeJson(1)));
+  static_cast<void>(newcomer.waitFor(kMustHappen));
+
+  const mcp_http::ServerResponse duringRequest = execute(url, makePost(makePingJson(3), sessionId));
+  INFO("ping while the request is held: " << describe(duringRequest));
+  CHECK(isSuccessFor(duringRequest, 3));
+
+  hooks->holdRelease.open();
+  REQUIRE(held.waitFor(kMustHappen));
+  CHECK(isSuccessFor(held.get(), 2));
+  static_cast<void>(newcomer.waitFor(kMustHappen));
+  runner.stop();
+}
+
+TEST_CASE("http runner: a POST in flight across a DELETE of its session completes, and the next request with that id gets 404", "[concurrency][gap][GAP-P-504]")
+{
+  const DeleteDuringPostRun run = runDeleteDuringInFlightPost();
+  REQUIRE(run.deleteStatus == kHttpNoContent);
+  CHECK(run.postCompleted);
+  CHECK(run.postAnswered);
+  CHECK(run.nextRequestStatus == kHttpNotFound);
+}
+
+TEST_CASE("http runner: a session deleted while its POST was in flight leaves no stream or queued message behind", "[concurrency][gap][GAP-N-501]")
+{
+  const DeleteDuringPostRun run = runDeleteDuringInFlightPost();
+  REQUIRE(run.deleteStatus == kHttpNoContent);
+  REQUIRE(run.postCompleted);
+  CHECK(run.streamCount == 0);
+  CHECK(run.pendingSessionCount == 0);
+}
+
+// ---- G-07 -----------------------------------------------------------------------
+
+TEST_CASE("http runner: two overlapping initialize requests with maxSessionCount 1 leave exactly one session and refuse the other", "[concurrency][gap][GAP-P-505]")
+{
+  const auto hooks = std::make_shared<Hooks>();
+  hooks->blockedFactoryCall.store(2);
+  mcp::server::StreamableHttpServerRunnerOptions options = makeRunnerOptions(true);
+  options.maxSessionCount = 1;
+  mcp::server::StreamableHttpServerRunner runner(makeFactory(hooks), std::move(options));
+  runner.start();
+  const ReleaseOnExit release(hooks);
+  const std::string url = endpointUrl(runner);
+
+  // A stateless request takes the spare server, so the next session needs a
+  // factory call: call 2 holds the first initialize after it was admitted.
+  static_cast<void>(execute(url, makeModernPost(10, "ping")));
+  REQUIRE(hooks->factoryCalls.load() == 1);
+
+  Exchange first(url, makePost(makeInitializeJson(1)));
+  REQUIRE(hooks->factoryEntered.waitFor(kMustHappen));
+
+  Exchange second(url, makePost(makeInitializeJson(1)));
+  REQUIRE(second.waitFor(kMustHappen));
+  const mcp_http::ServerResponse secondResponse = second.get();
+
+  hooks->factoryRelease.open();
+  REQUIRE(first.waitFor(kMustHappen));
+  const mcp_http::ServerResponse firstResponse = first.get();
+
+  const std::optional<std::string> firstId = sessionIdOf(firstResponse);
+  const std::optional<std::string> secondId = sessionIdOf(secondResponse);
+  REQUIRE(firstId.has_value() != secondId.has_value());
+
+  const std::string sessionId = firstId.has_value() ? *firstId : *secondId;
+  const mcp_http::ServerResponse &refused = firstId.has_value() ? secondResponse : firstResponse;
+  CHECK(isErrorResponse(refused));
+
+  REQUIRE(execute(url, makePost(makeInitializedJson(), sessionId)).statusCode == kHttpAccepted);
+  CHECK(isSuccessFor(execute(url, makePost(makePingJson(3), sessionId)), 3));
+  runner.stop();
+}
+
+// ---- G-08 -----------------------------------------------------------------------
+
+TEST_CASE("http runner: after stop() and start() a session id of the first run gets HTTP 404", "[concurrency][gap][cm-prefix][GAP-P-506]")
+{
+  const auto hooks = std::make_shared<Hooks>();
+  mcp::server::StreamableHttpServerRunner runner(makeFactory(hooks), makeRunnerOptions(true));
+  runner.start();
+  const std::string firstRunUrl = endpointUrl(runner);
+  const std::string sessionId = initializeSession(firstRunUrl);
+  REQUIRE(isSuccessFor(execute(firstRunUrl, makePost(makePingJson(2), sessionId)), 2));
+
+  runner.stop();
+  runner.start();
+  const std::string secondRunUrl = endpointUrl(runner);
+
+  const mcp_http::ServerResponse response = execute(secondRunUrl, makePost(makePingJson(3), sessionId));
+  INFO("request with the first run's session id: " << describe(response));
+  CHECK(response.statusCode == kHttpNotFound);
+  runner.stop();
+}
+
+TEST_CASE("http runner: stop() leaves no stream record or queued message of its sessions in the transport", "[concurrency][gap][cm-prefix][GAP-N-502]")
+{
+  const auto hooks = std::make_shared<Hooks>();
+  mcp::server::StreamableHttpServerRunner runner(makeFactory(hooks), makeRunnerOptions(true));
+  runner.start();
+  const std::string url = endpointUrl(runner);
+
+  // Session one keeps a GET stream record (kept for Last-Event-ID resumption);
+  // session two has a server notification queued with no stream to carry it.
+  const std::string listening = initializeSession(url);
+  REQUIRE(execute(url, makeGet(listening)).statusCode == kHttpOk);
+  const std::string queued = initializeSession(url);
+  REQUIRE(isSuccessFor(execute(url, makePost(makeToolCallJson(2, "notify"), queued)), 2));
+  REQUIRE(runner.streamCount() >= 1);
+  REQUIRE(runner.pendingSessionCount() >= 1);
+
+  runner.stop();
+
+  CHECK(runner.streamCount() == 0);
+  CHECK(runner.pendingSessionCount() == 0);
+}
+
+// ---- G-14 -----------------------------------------------------------------------
+
+TEST_CASE("http runner: a runner move-constructed from a started runner answers requests", "[concurrency][gap][cm-prefix][GAP-P-507]")
+{
+  const auto hooks = std::make_shared<Hooks>();
+  auto original = std::make_unique<mcp::server::StreamableHttpServerRunner>(makeFactory(hooks), makeRunnerOptions(true));
+  original->start();
+  const std::string url = endpointUrl(*original);
+
+  mcp::server::StreamableHttpServerRunner moved(std::move(*original));
+  REQUIRE(moved.isRunning());
+
+  const mcp_http::ServerResponse response = execute(url, makePost(makeInitializeJson(1)));
+  CHECK(response.statusCode == kHttpOk);
+  CHECK(sessionIdOf(response).has_value());
+
+  moved.stop();
+  original.reset();
+}
+
+TEST_CASE("http runner: destroying a moved-from runner leaves the moved-to runner running until its own stop()", "[concurrency][gap][cm-prefix][GAP-P-508]")
+{
+  const auto hooks = std::make_shared<Hooks>();
+  auto original = std::make_unique<mcp::server::StreamableHttpServerRunner>(makeFactory(hooks), makeRunnerOptions(true));
+  original->start();
+
+  mcp::server::StreamableHttpServerRunner moved(std::move(*original));
+  original.reset();
+
+  CHECK(moved.isRunning());
+  moved.stop();
+  CHECK_FALSE(moved.isRunning());
+}
+
+// ---- G-24 -----------------------------------------------------------------------
+
+TEST_CASE("http runner: a request of an existing session is answered while the user's server factory is blocked", "[concurrency][gap][cm-prefix][GAP-P-509]")
+{
+  const BlockedFactoryRun run = probeWhileStatelessFactoryBlocked([](const std::string &sessionId) -> mcp_http::ServerRequest { return makePost(makePingJson(3), sessionId); });
+  CHECK(run.answeredInTime);
+  CHECK(run.status == kHttpOk);
+}
+
+TEST_CASE("http runner: a DELETE is answered while the user's server factory is blocked", "[concurrency][gap][cm-prefix][GAP-P-510]")
+{
+  const BlockedFactoryRun run = probeWhileStatelessFactoryBlocked([](const std::string &sessionId) -> mcp_http::ServerRequest { return makeDelete(sessionId); });
+  CHECK(run.answeredInTime);
+  CHECK(run.status == kHttpNoContent);
+}
+
+TEST_CASE("http runner: a request with an unknown session id gets 404 while the user's server factory is blocked", "[concurrency][gap][cm-prefix][GAP-P-511]")
+{
+  const BlockedFactoryRun run =
+    probeWhileStatelessFactoryBlocked([](const std::string &) -> mcp_http::ServerRequest { return makePost(makePingJson(3), std::string(kUnknownSessionId)); });
+  CHECK(run.answeredInTime);
+  CHECK(run.status == kHttpNotFound);
+}
+
+// ---- G-25 -----------------------------------------------------------------------
+
+TEST_CASE("http runner: a message the stateless server sends outside any request does not reach a session-less legacy GET", "[concurrency][gap][cm-prefix][GAP-N-503]")
+{
+  const auto hooks = std::make_shared<Hooks>();
+  mcp::server::StreamableHttpServerRunner runner(makeFactory(hooks), makeRunnerOptions(false));
+  runner.start();
+  const std::string url = endpointUrl(runner);
+
+  // A stateless peer calls a tool of the shared stateless server, which sends
+  // a notification with no request context (no stream, no session).
+  const mcp_http::ServerResponse call = execute(url, makeModernPost(1, "tools/call", std::string("broadcast")));
+  REQUIRE(call.statusCode == kHttpOk);
+  REQUIRE(hooks->broadcastSent.load());
+
+  // An unrelated legacy peer without a session opens its GET stream.
+  const mcp_http::ServerResponse listen = execute(url, makeGet(std::nullopt));
+  REQUIRE(listen.statusCode == kHttpOk);
+  CHECK_FALSE(sseCarriesNotification(listen.body, kBroadcastMethod));
+  runner.stop();
+}

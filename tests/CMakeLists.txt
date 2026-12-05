@@ -394,6 +394,8 @@ mcp_add_ext_test(mcp_sdk_test_ext_tasks_wire ext_tasks_wire_test.cpp ext_tasks)
 mcp_add_ext_test(mcp_sdk_test_ext_tasks_server ext_tasks_server_test.cpp ext_tasks)
 mcp_add_ext_test(mcp_sdk_test_ext_tasks_client ext_tasks_client_test.cpp ext_tasks)
 
+include(concurrency/cm_tests.cmake)
+
 if(MCP_SDK_INTEGRATION_TESTS)
     add_subdirectory(integration)
 endif()

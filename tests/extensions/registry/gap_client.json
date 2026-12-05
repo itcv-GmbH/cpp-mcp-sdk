@@ -1,0 +1,22 @@
+{
+  "package": "GAP",
+  "scenarios": [
+    {"id": "GAP-P-701", "polarity": "positive", "rows": ["GAP-36"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_client", "case": "client: on a Client without a shared owner, ClientSubscription::cancel() sends notifications/cancelled for the listen", "state": "prefix"},
+    {"id": "GAP-N-701", "polarity": "negative", "rows": ["GAP-36"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_client", "case": "client: on a Client without a shared owner, a listen() that timed out keeps no slot and no handler", "state": "prefix"},
+    {"id": "GAP-P-702", "polarity": "positive", "rows": ["GAP-37"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_client", "case": "client: cancelSubscription whose notifications/cancelled send fails still resolves the listen future", "state": "prefix"},
+    {"id": "GAP-N-702", "polarity": "negative", "rows": ["GAP-37"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_client", "case": "client: a listen whose timeout cancel fails to send leaves no request in flight", "state": "prefix"},
+    {"id": "GAP-N-703", "polarity": "negative", "rows": ["GAP-41"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_client", "case": "client: ClientSubscription::cancel() does not return while the subscription handler runs on another thread", "state": "prefix"},
+    {"id": "GAP-N-704", "polarity": "negative", "rows": ["GAP-41"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_client", "case": "client: unregisterSubscriptionHandler does not return while the handler runs on another thread", "state": "prefix"},
+    {"id": "GAP-N-705", "polarity": "negative", "rows": ["GAP-41"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_client", "case": "client: an acknowledgment that arrives after listen() timed out reaches no handler"},
+    {"id": "GAP-P-706", "polarity": "positive", "rows": ["GAP-43"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_client", "case": "client: dropping the last ClientSubscription handle cancels its listen", "state": "prefix"},
+    {"id": "GAP-N-706", "polarity": "negative", "rows": ["GAP-43"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_client", "case": "client: after the last ClientSubscription handle is dropped, its stream reaches no handler", "state": "prefix"},
+    {"id": "GAP-N-707", "polarity": "negative", "rows": ["GAP-44"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_client", "case": "client: client.hpp no longer says cancelSubscription keeps the subscription handler, which it removes", "state": "prefix"},
+    {"id": "GAP-P-708", "polarity": "positive", "rows": ["GAP-45"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_client", "case": "client: stop() ends a synchronous MRTR round that waits for an attempt's reply"},
+    {"id": "GAP-N-708", "polarity": "negative", "rows": ["GAP-45"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_client", "case": "client: the caller's timeout bounds a whole MRTR round, not each attempt", "state": "prefix"},
+    {"id": "GAP-P-710", "polarity": "positive", "rows": ["GAP-60"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_client", "case": "client: stop() returns while a stdio handler waits for a reply only the reader could read", "state": "prefix"},
+    {"id": "GAP-N-711", "polarity": "negative", "rows": ["GAP-70"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_client", "case": "client: a request handed from the discover probe's send to another thread does not wait for the probe", "state": "prefix"},
+    {"id": "GAP-P-712", "polarity": "positive", "rows": ["GAP-69"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_client", "case": "client: a sendRequestAsync callback pending at stop() runs once with an error before stop() returns", "state": "prefix"},
+    {"id": "GAP-P-713", "polarity": "positive", "rows": ["GAP-69"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_client", "case": "client: sendRequestAsync whose send is refused with HTTP 403 calls its callback once with an error", "state": "prefix"},
+    {"id": "GAP-N-712", "polarity": "negative", "rows": ["GAP-69"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_client", "case": "client: sendRequestAsync on a stopped client does not drop the failure silently", "state": "prefix"}
+  ]
+}

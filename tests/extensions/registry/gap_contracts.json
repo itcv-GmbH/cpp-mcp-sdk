@@ -1,0 +1,154 @@
+{
+  "package": "GAP",
+  "scenarios": [
+    {
+      "id": "GAP-N-601",
+      "polarity": "negative",
+      "rows": [
+        "GAP-31"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_contracts",
+      "case": "contracts: client.hpp names no SessionOptions member that does not exist",
+      "state": "prefix"
+    },
+    {
+      "id": "GAP-P-601",
+      "polarity": "positive",
+      "rows": [
+        "GAP-31"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_contracts",
+      "case": "contracts: a runner without a shared completion pool runs as many request completions at once as its options document",
+      "state": "prefix"
+    },
+    {
+      "id": "GAP-N-602",
+      "polarity": "negative",
+      "rows": [
+        "GAP-31"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_contracts",
+      "case": "contracts: the runner options do not promise hardware_concurrency completion workers while the runner uses a fixed count",
+      "state": "prefix"
+    },
+    {
+      "id": "GAP-N-603",
+      "polarity": "negative",
+      "rows": [
+        "GAP-31"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_contracts",
+      "case": "contracts: router.hpp documents no lock order that no router code path takes",
+      "state": "prefix"
+    },
+    {
+      "id": "GAP-P-602",
+      "polarity": "positive",
+      "rows": [
+        "GAP-31"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_contracts",
+      "case": "contracts: a request handler failure on the router completion pool becomes a -32603 response and an error report"
+    },
+    {
+      "id": "GAP-P-603",
+      "polarity": "positive",
+      "rows": [
+        "GAP-31"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_contracts",
+      "case": "contracts: an exception on the router timeout pool is contained and the next timeout still fires"
+    },
+    {
+      "id": "GAP-N-604",
+      "polarity": "negative",
+      "rows": [
+        "GAP-31"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_contracts",
+      "case": "contracts: StreamableHttpServer::handleRequest refuses the token when the verification executor drops the task",
+      "state": "prefix"
+    },
+    {
+      "id": "GAP-N-605",
+      "polarity": "negative",
+      "rows": [
+        "GAP-31"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_contracts",
+      "case": "contracts: the verifyBlocking comment does not claim a dropped task throws through the packaged future",
+      "state": "prefix"
+    },
+    {
+      "id": "GAP-N-606",
+      "polarity": "negative",
+      "rows": [
+        "GAP-31"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_contracts",
+      "case": "contracts: Client::stop() on the stdio reader thread returns without throwing",
+      "state": "prefix"
+    },
+    {
+      "id": "GAP-N-607",
+      "polarity": "negative",
+      "rows": [
+        "GAP-31"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_contracts",
+      "case": "contracts: Client::stop() from an HTTP client's request handler returns without throwing",
+      "state": "prefix"
+    },
+    {
+      "id": "GAP-P-604",
+      "polarity": "positive",
+      "rows": [
+        "GAP-31"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_contracts",
+      "case": "contracts: a stdio client's request handler runs on the transport reader thread"
+    },
+    {
+      "id": "GAP-P-605",
+      "polarity": "positive",
+      "rows": [
+        "GAP-31"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_contracts",
+      "case": "contracts: an HTTP client's request handler for a request in a POST response runs on the caller's thread"
+    },
+    {
+      "id": "GAP-P-606",
+      "polarity": "positive",
+      "rows": [
+        "GAP-31"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_contracts",
+      "case": "contracts: an HTTP client's request handler for a request on the GET listen stream runs on the listen loop thread"
+    },
+    {
+      "id": "GAP-N-608",
+      "polarity": "negative",
+      "rows": [
+        "GAP-31"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_contracts",
+      "case": "contracts: the handler contracts do not promise the router/I/O thread to a handler that runs on the caller's thread",
+      "state": "prefix"
+    }
+  ]
+}

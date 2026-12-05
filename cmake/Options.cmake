@@ -30,6 +30,15 @@ option(MCP_SDK_ENABLE_CLANG_TIDY "Run clang-tidy during build" ON)
 # a Python interpreter on the test runner.
 set(MCP_SDK_CATCH2_JUNIT_DIR "" CACHE PATH "Directory for per-executable Catch2 JUnit XML files (empty disables)")
 
+# Concurrency-model plan (.mydocs/plans/plan-concurrency-model.md). Both are off
+# in normal builds.
+# MCP_SDK_CM_PREFIX_TESTS adds a CTest entry "<name>_prefix" per concurrency-model
+# test executable that runs only the cases tagged [cm-prefix]: cases that assert
+# behaviour a later package delivers and that do not pass yet.
+option(MCP_SDK_CM_PREFIX_TESTS "Add CTest entries for the pre-fix ([cm-prefix]) concurrency-model cases" OFF)
+# MCP_SDK_BENCHMARKS builds mcp_sdk_bench_roundtrip (lane L9 of that plan).
+option(MCP_SDK_BENCHMARKS "Build the round-trip benchmark" OFF)
+
 if(NOT MCP_SDK_ENABLE_AUTH AND NOT MCP_SDK_ENABLE_TLS)
     message(STATUS "Both MCP_SDK_ENABLE_AUTH and MCP_SDK_ENABLE_TLS are OFF")
 endif()

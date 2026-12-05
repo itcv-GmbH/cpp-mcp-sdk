@@ -1,0 +1,115 @@
+{
+  "package": "GAP",
+  "scenarios": [
+    {
+      "id": "GAP-N-951",
+      "polarity": "negative",
+      "rows": [
+        "GAP-46"
+      ],
+      "lane": "L6",
+      "test": "mcp_sdk_test_concurrency_gap_auth_flow",
+      "case": "loopback receiver: destroying a running receiver without stop() is ordered after the callback it answered",
+      "state": "prefix"
+    },
+    {
+      "id": "GAP-P-951",
+      "polarity": "positive",
+      "rows": [
+        "GAP-55"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_auth_flow",
+      "case": "loopback receiver: stop() wakes a parked waitForAuthorizationCode with a LoopbackReceiverError",
+      "state": "prefix"
+    },
+    {
+      "id": "GAP-P-952",
+      "polarity": "positive",
+      "rows": [
+        "GAP-55"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_auth_flow",
+      "case": "loopback receiver: a waiter parked before stop() ends with a LoopbackReceiverError, not with the restarted receiver's result",
+      "state": "prefix"
+    },
+    {
+      "id": "GAP-N-952",
+      "polarity": "negative",
+      "rows": [
+        "GAP-55"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_auth_flow",
+      "case": "loopback receiver: two waiters of one start never share its result future",
+      "state": "prefix"
+    },
+    {
+      "id": "GAP-P-953",
+      "polarity": "positive",
+      "rows": [
+        "GAP-52"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_auth_flow",
+      "case": "token provider: an accessToken() call from inside the provider's own acquisition returns instead of waiting on itself",
+      "state": "prefix"
+    },
+    {
+      "id": "GAP-P-954",
+      "polarity": "positive",
+      "rows": [
+        "GAP-52"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_auth_flow",
+      "case": "token provider: transport stop() returns while its session DELETE waits for another request's token acquisition",
+      "state": "prefix"
+    },
+    {
+      "id": "GAP-P-955",
+      "polarity": "positive",
+      "rows": [
+        "GAP-52"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_auth_flow",
+      "case": "token provider: transport stop() returns while its session DELETE waits for the discovery another request started",
+      "state": "prefix"
+    },
+    {
+      "id": "GAP-P-956",
+      "polarity": "positive",
+      "rows": [
+        "GAP-53"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_auth_flow",
+      "case": "auth I/O: transport stop() returns while its session DELETE's token request hangs in the built-in token executor",
+      "state": "prefix"
+    },
+    {
+      "id": "GAP-P-957",
+      "polarity": "positive",
+      "rows": [
+        "GAP-54"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_auth_flow",
+      "case": "discovery: a custom-fetcher retrieval ends at its requestTimeout while its DNS preflight is still running",
+      "state": "prefix"
+    },
+    {
+      "id": "GAP-N-953",
+      "polarity": "negative",
+      "rows": [
+        "GAP-57"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_auth_flow",
+      "case": "client registration: two concurrent dynamic registrations for one issuer send one registration request",
+      "state": "prefix"
+    }
+  ]
+}
