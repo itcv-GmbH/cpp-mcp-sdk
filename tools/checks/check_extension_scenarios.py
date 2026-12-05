@@ -439,7 +439,14 @@ def check_registry(scenarios: List[Scenario], rows: Dict[str, Row], index: TestI
                 problems.append(f"{scenario.id}: tag [{scenario.id}] is in tests ({where}); remove state planned once the test exists")
             continue
         if scenario.lane not in CATCH2_LANES:
+            # A scenario of another lane may still be a Catch2 case (the sanitizer lanes run the same suites):
+            # when its tag is on one case, the registry title and the [cm-prefix] rule hold for it too.
             if len(tagged) == 1:
+                if scenario.case is not None and tagged[0].title != scenario.case:
+                    case = tagged[0]
+                    problems.append(
+                        f"{scenario.id}: registry case {scenario.case!r} differs from the tagged test case {case.title!r} ({case.path}:{case.line})"
+                    )
                 problems.extend(prefix_tag_problems(scenario, tagged[0]))
             continue
         if not tagged:

@@ -1105,7 +1105,6 @@ TEST_CASE("client: stop() returns while a stdio handler waits for a reply only t
     std::promise<bool> entered;
     std::once_flag enteredOnce;
     std::atomic<bool> finished {false};
-    std::atomic<bool> endedWithError {false};
   };
   const auto parked = std::make_shared<ParkedHandler>();
   std::future<bool> pendingWhenEntered = parked->entered.get_future();
@@ -1122,13 +1121,20 @@ TEST_CASE("client: stop() returns while a stdio handler waits for a reply only t
                                         {
                                           return;
                                         }
-                                        // ping is allowed while initialize is pending; its reply can only be read by
-                                        // this thread, the stdio reader (G-04).
+                                        // ping is allowed while initialize is pending. Today its reply can only be read
+                                        // by this thread, the stdio reader (G-04).
                                         std::future<mcp::jsonrpc::Response> reply = owner->sendRequest("ping", JsonValue::object());
                                         const bool pending = reply.wait_for(std::chrono::seconds::zero()) != std::future_status::ready;
                                         std::call_once(parked->enteredOnce, [&parked, pending]() -> void { parked->entered.set_value(pending); });
-                                        const mcp::jsonrpc::Response response = reply.get();
-                                        parked->endedWithError.store(std::holds_alternative<mcp::jsonrpc::ErrorResponse>(response));
+                                        // The fixture answers ping. Once handlers leave the reader thread its reply may arrive
+                                        // before stop(); otherwise stop() completes the request with an error. Either is correct.
+                                        try
+                                        {
+                                          static_cast<void>(reply.get());
+                                        }
+                                        catch (...)  // NOLINT(bugprone-empty-catch) - only the handler's return is observed
+                                        {
+                                        }
                                         parked->finished.store(true);
                                       });
 
@@ -1140,8 +1146,10 @@ TEST_CASE("client: stop() returns while a stdio handler waits for a reply only t
   std::future<mcp::jsonrpc::Response> initialize = client->initialize();
 
   REQUIRE(pendingWhenEntered.wait_for(kMustHappen) == std::future_status::ready);
-  // The reader is parked on a request that was written and is not answered.
-  REQUIRE(pendingWhenEntered.get());
+  // Today the reader is parked on a request that was written and is not answered. After a fix
+  // the reply may already be there, which is fine: only stop() and the handler are asserted.
+  const bool replyPendingWhenParked = pendingWhenEntered.get();
+  CAPTURE(replyPendingWhenParked);
 
   if (!cm_support::completesWithin(kMustHappen, [client]() -> void { client->stop(); }))
   {
@@ -1149,9 +1157,8 @@ TEST_CASE("client: stop() returns while a stdio handler waits for a reply only t
       "GAP-P-710: Client::stop() did not return: it joins the stdio reader, which waits on a Router future that only the later abortAllInFlightRequests would complete");
   }
 
-  // The parked request ended with an error and the handler returned.
+  // plan 6.5: stop() returned within the bound, and nothing it waits for is still running: the handler returned.
   CHECK(parked->finished.load());
-  CHECK(parked->endedWithError.load());
 }
 
 // ---------------------------------------------------------------------------

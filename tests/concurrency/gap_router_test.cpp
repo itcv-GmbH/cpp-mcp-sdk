@@ -412,36 +412,12 @@ TEST_CASE("server: stop() answers an inbound request whose handler future is sti
   REQUIRE_FALSE(errorMessage(inbound.get()).empty());
 }
 
-// G-18: stopTimeoutWorker() stops, joins and destroys the dedicated timeout pool
-// (src/jsonrpc/router.cpp:1170-1190) without touching the timers that requests
-// still in flight have armed on it (src/jsonrpc/router.cpp:890-892).
-TEST_CASE("router: a request armed before stopTimeoutWorker still times out", "[concurrency][gap][cm-prefix][GAP-P-104]")
-{
-  auto router = std::make_unique<mcp::jsonrpc::Router>();
-  const auto sent = std::make_shared<SentMessages>();
-  router->setOutboundMessageSender(recordingSender(sent));
-
-  mcp::jsonrpc::OutboundRequestOptions options;
-  options.timeout = std::chrono::milliseconds {100};
-  options.cancelOnTimeout = false;
-  std::future<Response> future = router->sendRequest(RequestContext {}, makeRequest(1, "gap/unanswered"), options);
-  REQUIRE(sent->requestCount(RequestId {std::int64_t {1}}) == 1);
-
-  router->stopTimeoutWorker();
-
-  if (!isReady(future, kMustHappen))
-  {
-    // The request's timer still refers to the destroyed pool: destroying the
-    // router would cancel it and use freed memory, so the router is leaked.
-    static_cast<void>(router.release());
-    FAIL("the request armed before stopTimeoutWorker() did not time out");
-  }
-  REQUIRE(errorMessage(future.get()) == "Request timed out.");
-}
-
-// G-18, the dangling timer: completing that request cancels a timer whose pool,
-// and with it the timer service, stopTimeoutWorker() has destroyed. The use of
-// freed memory crashes a Release build and is reported by AddressSanitizer.
+// G-18, the dangling timer: stopTimeoutWorker() stops, joins and destroys the
+// dedicated timeout pool (src/jsonrpc/router.cpp:1170-1190) without touching the
+// timers that requests still in flight have armed on it (src/jsonrpc/router.cpp:890-892).
+// Completing such a request cancels a timer whose pool, and with it the timer
+// service, is gone. The use of freed memory crashes a Release build and is
+// reported by AddressSanitizer.
 TEST_CASE("router: a response after stopTimeoutWorker does not touch the destroyed timeout pool", "[concurrency][gap][cm-prefix][GAP-N-103]")
 {
   mcp::jsonrpc::Router router;

@@ -1091,31 +1091,44 @@ TEST_CASE("auth jwks: a lookup on the refresh executor's thread with an unbounde
   REQUIRE(resolution.status == jwt::KeyResolutionStatus::kFound);
 }
 
-// G-56: include/mcp/auth/jwt/jwks_cache.hpp:20-23 says that under an HTTP server a retrieval runs
-// on the token verification executor when one is configured. Without one, the server's
-// synchronous handleRequest runs the retrieval on its own calling thread, which holds the
-// transport mutex meanwhile (GAP-P-901).
-TEST_CASE("auth jwks: jwks_cache.hpp does not tie a server's key retrievals to its token verification executor", "[concurrency][gap][cm-prefix][GAP-N-902]")
+// G-56: include/mcp/auth/jwt/jwks_cache.hpp:20-23 says that without a refresh executor a
+// retrieval runs on the thread that calls resolve(), and that with an HTTP server this is the
+// token verification executor when one is configured. That is true, but it leaves out the
+// server's synchronous handleRequest without such an executor, which retrieves the keys on its
+// own calling thread with the transport mutex held (GAP-P-901). The header is complete once it
+// names that case too, or once it no longer ties a server's retrievals to the token
+// verification executor (plan Appendix D.4: the sentence is incomplete rather than false).
+TEST_CASE("auth jwks: jwks_cache.hpp does not tie a server's key retrievals to its token verification executor without naming the synchronous handleRequest",
+          "[concurrency][gap][cm-prefix][GAP-N-902]")
 {
   VerifierFixture fixture;
   fixture.build();
   const std::shared_ptr<mcp_http::StreamableHttpServer> server = serverWith(authorizationOptions(fixture.verifier));
 
   REQUIRE(server->handleRequest(bearerRequest(rsaToken(), 1)).statusCode == kStatusOk);
-  REQUIRE(fixture.endpoint.threads() == std::vector<std::thread::id> {std::this_thread::get_id()});
+  // Observation only: where today's code ran the retrieval. Plan 8.11 moves retrievals to the runtime.
+  const std::vector<std::thread::id> fetchThreads = fixture.endpoint.threads();
+  INFO("retrievals: " << fetchThreads.size()
+                      << "; the first ran on the thread that called handleRequest: " << (!fetchThreads.empty() && fetchThreads.front() == std::this_thread::get_id()));
 
   const std::string cacheHeader = normalizedSource("include/mcp/auth/jwt/jwks_cache.hpp");
   REQUIRE(contains(cacheHeader, "class MCP_SDK_EXPORT JwksCache"));
-  REQUIRE_FALSE(contains(cacheHeader, "with an HTTP server this is the token verification executor when one is configured"));
+  const bool tiesServerRetrievalsToExecutor = contains(cacheHeader, "with an HTTP server this is the token verification executor");
+  const bool namesHandleRequest = contains(cacheHeader, "handleRequest");
+  INFO("ties a server's retrievals to the token verification executor: " << tiesServerRetrievalsToExecutor << "; names handleRequest: " << namesHandleRequest);
+  // G-56, doc jwks_cache.hpp:20-23: a header that says where a server's retrievals run covers handleRequest too.
+  REQUIRE((!tiesServerRetrievalsToExecutor || namesHandleRequest));
 }
 
-// G-56: include/mcp/auth/jwt/access_token_verifier.hpp:33-35 says a request whose token needs a
-// key retrieval holds no I/O worker, and oauth_server_authorization_options.hpp:22-24 that such a
-// request is parked meanwhile. A second pass whose verification no longer matches its request
-// verifies again on the I/O worker that runs it, with the transport mutex held
-// (src/transport/http/streamable_http_server_authorization.cpp:590-596), and retrieves the keys there.
-TEST_CASE("auth jwks: the verifier and authorization option headers do not promise that a request needing a key retrieval holds no I/O worker",
-          "[concurrency][gap][cm-prefix][GAP-N-903]")
+// G-47 against the promise of include/mcp/auth/jwt/access_token_verifier.hpp:33-35 ("a request
+// whose token needs a retrieval holds no I/O worker") and oauth_server_authorization_options.hpp:22-24
+// ("the request is parked meanwhile"). A second pass whose verification no longer matches its
+// request verifies again with verifyBlocking on the I/O worker that runs it
+// (src/transport/http/streamable_http_server_authorization.cpp:590-596) and retrieves the keys
+// there, so that worker stays held for the whole retrieval. GAP-P-904 checks the transport mutex
+// (another request of the server); this case checks the worker that runs the second pass. A fix
+// that does not verify again at all also holds no worker, and passes.
+TEST_CASE("auth jwks: a second pass that verifies again does not hold the I/O worker that runs it while the keys are retrieved", "[concurrency][gap][cm-prefix][GAP-N-903]")
 {
   VerifierFixture fixture;
   fixture.build();
@@ -1124,21 +1137,35 @@ TEST_CASE("auth jwks: the verifier and authorization option headers do not promi
   const std::shared_ptr<mcp_http::StreamableHttpServer> server = serverWith(std::move(authorization));
   const ResumeLog resumes;
 
+  // First pass: the keys are retrieved on the cache's thread and the request is handed back.
   REQUIRE_FALSE(server->handleRequestDeferrable(deferrableRequest(rsaToken(), 1), resumes.function()).has_value());
   REQUIRE(resumes.await(1U));
-  fixture.clocks.advance(jwt::kDefaultJwksRefreshInterval + std::chrono::seconds(1));
-  // This thread runs the continuation, as an I/O worker of the connection would.
-  REQUIRE(resumes.run(0U).statusCode == kStatusOk);
-  const std::vector<std::thread::id> fetchThreads = fixture.endpoint.threads();
-  REQUIRE(fetchThreads.size() == 2U);
-  REQUIRE(fetchThreads.back() == std::this_thread::get_id());
 
-  const std::string verifierHeader = normalizedSource("include/mcp/auth/jwt/access_token_verifier.hpp");
-  const std::string optionsHeader = normalizedSource("include/mcp/auth/oauth_server_authorization_options.hpp");
-  REQUIRE(contains(verifierHeader, "class MCP_SDK_EXPORT AccessTokenVerifier"));
-  REQUIRE(contains(optionsHeader, "struct OAuthServerAuthorizationOptions"));
-  CHECK_FALSE(contains(verifierHeader, "a request whose token needs a retrieval holds no I/O worker"));
-  CHECK_FALSE(contains(optionsHeader, "answers at once when it can and through a callback when it has to wait; the request is parked meanwhile"));
+  // The key set passes its refresh interval, so verifying again needs a retrieval.
+  fixture.clocks.advance(jwt::kDefaultJwksRefreshInterval + std::chrono::seconds(1));
+  std::future<std::pair<std::uint16_t, std::thread::id>> secondPass;
+  const EndpointRelease release(fixture.endpoint);
+  fixture.endpoint.hold();
+  // A thread of the case runs the continuation, as an I/O worker of the connection would.
+  secondPass = std::async(std::launch::async,
+                          [resumes]() -> std::pair<std::uint16_t, std::thread::id>
+                          {
+                            const std::thread::id worker = std::this_thread::get_id();
+                            return {resumes.run(0U).statusCode, worker};
+                          });
+  // The endpoint stays held, so a worker that waits for the retrieval does not return here.
+  const bool workerFreeDuringRetrieval = isReady(secondPass, kMustHappen);
+  const std::size_t fetchesWhileHeld = fixture.endpoint.fetchCount();
+  fixture.endpoint.release();
+
+  REQUIRE(isReady(secondPass, kMustHappen));
+  const auto [status, worker] = secondPass.get();
+  const std::vector<std::thread::id> fetchThreads = fixture.endpoint.threads();
+  INFO("retrievals started while the endpoint was held: " << fetchesWhileHeld << "; the second pass answered " << status
+                                                          << "; a retrieval ran on the worker that ran the second pass: "
+                                                          << (fetchThreads.size() >= 2U && fetchThreads.back() == worker));
+  // doc access_token_verifier.hpp:33-35: a request whose token needs a retrieval holds no I/O worker.
+  REQUIRE(workerFreeDuringRetrieval);
 }
 
 // NOLINTEND(llvm-prefer-static-over-anonymous-namespace, readability-function-cognitive-complexity, cppcoreguidelines-avoid-magic-numbers,

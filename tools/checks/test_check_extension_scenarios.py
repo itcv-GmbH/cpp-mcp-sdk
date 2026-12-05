@@ -458,6 +458,11 @@ class PrefixBindingTests(GateTestBase):
         self.repo.write_registry("TSK", [scenario("TSK-P-001", ["TSK-01"], lane="L6", state="prefix")])
         self.assertEqual(self.repo.problems(), [])
 
+    def test_case_title_is_checked_on_another_lane_when_the_tag_is_on_a_case(self):
+        self.repo.write_registry("TSK", [scenario("TSK-P-001", ["TSK-01"], lane="L6", case="registered")])
+        self.repo.write_cases([("actual", "[TSK-P-001]")])
+        self.assertProblem("registry case 'registered' differs from the tagged test case 'actual'", self.repo.problems())
+
 
 class StateRowCoverageTests(GateTestBase):
     def test_prefix_and_planned_scenarios_do_not_close_a_required_row(self):

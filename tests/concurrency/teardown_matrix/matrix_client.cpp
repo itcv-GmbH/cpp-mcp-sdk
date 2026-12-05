@@ -13,9 +13,11 @@
 //   stateless mode. The peer is a scripted RequestExecutor, not a socket: it answers at once,
 //   or holds an exchange open until the client cancels it through ServerRequest::cancellation
 //   (as HttpClientRuntime does) or the cell releases it, and serves subscriptions/listen with a
-//   live SseStreamChannel. serializeExecutorCalls keeps its default (true), so a held exchange
-//   keeps every other exchange out of the executor (G-03), as a real silent server does.
-//   HttpClientRuntime's own I/O is not covered.
+//   live SseStreamChannel. serializeExecutorCalls is false: the plan keeps that serialisation for
+//   a user executor (plan 6.8, decision D9), so with the default a held exchange would keep every
+//   other exchange out of the executor and the cells would show the configuration, not a defect.
+//   The peer is safe for overlapping calls (PeerScript keeps its state under its mutex, each held
+//   exchange under its own). HttpClientRuntime's own I/O, and with it G-03, is not covered.
 // - client-http-legacy: the same wiring in legacy mode: initialize with MCP-Session-Id, the GET
 //   listen loop after notifications/initialized (answered 405 unless the state needs it), the
 //   DELETE of Client::stop().
@@ -1692,6 +1694,8 @@ auto buildClient(const std::shared_ptr<ClientRig> &rig) -> bool
   {
     rig->script->setGetPolicy(GetPolicy::kRetryThenHold);
   }
+  // Overlapping exchanges: a user executor keeps serialisation by decision D9 (see the header).
+  options.serializeExecutorCalls = false;
   const std::shared_ptr<PeerScript> script = rig->script;
   rig->client->connectHttp(std::move(options),
                            [script, counter](const http::ServerRequest &request) -> http::ServerResponse
@@ -1822,7 +1826,7 @@ auto heldBlurb(ClientRig &rig) -> std::string
       held += (held.empty() ? "" : ", ") + std::string(method);
     }
   }
-  return held.empty() ? std::string() : " (the peer holds " + held + "; serializeExecutorCalls keeps other exchanges out of the executor meanwhile)";
+  return held.empty() ? std::string() : " (the peer holds " + held + ")";
 }
 
 struct CellPlan

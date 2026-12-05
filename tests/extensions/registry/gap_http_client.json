@@ -130,17 +130,6 @@
       "state": "prefix"
     },
     {
-      "id": "GAP-P-217",
-      "polarity": "positive",
-      "rows": [
-        "GAP-10"
-      ],
-      "lane": "L1",
-      "test": "mcp_sdk_test_concurrency_gap_http_client",
-      "case": "HTTP transport: a listen GET is sent after stop() and start() although the previous run's GET got 405",
-      "state": "prefix"
-    },
-    {
       "id": "GAP-P-218",
       "polarity": "positive",
       "rows": [

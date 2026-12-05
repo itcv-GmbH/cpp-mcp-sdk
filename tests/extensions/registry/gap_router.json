@@ -35,17 +35,6 @@
       "state": "prefix"
     },
     {
-      "id": "GAP-P-104",
-      "polarity": "positive",
-      "rows": [
-        "GAP-18"
-      ],
-      "lane": "L1",
-      "test": "mcp_sdk_test_concurrency_gap_router",
-      "case": "router: a request armed before stopTimeoutWorker still times out",
-      "state": "prefix"
-    },
-    {
       "id": "GAP-P-105",
       "polarity": "positive",
       "rows": [

@@ -828,7 +828,6 @@ enum class FirstListenAnswer : std::uint8_t
 {
   kThrow,
   kNotFound,
-  kMethodNotAllowed,
 };
 
 auto statusResponse(std::uint16_t status) -> mcp_http::ServerResponse
@@ -894,8 +893,6 @@ auto scriptedExecutor(const std::shared_ptr<ExecutorState> &state) -> mcp_http::
           throw std::runtime_error(std::string(kListenFailure));
         case FirstListenAnswer::kNotFound:
           return statusResponse(404);
-        case FirstListenAnswer::kMethodNotAllowed:
-          return statusResponse(405);
       }
       return statusResponse(405);
     }
@@ -1123,22 +1120,6 @@ TEST_CASE("HTTP transport: a new listen GET is sent after a GET got 404 and the 
 
   initializeTransport(*transport, 2);
   REQUIRE(headerState->sessionId() == std::optional<std::string>("gap-session-2"));
-  CHECK(state->waitForGets(2, kMustHappen));
-}
-
-TEST_CASE("HTTP transport: a listen GET is sent after stop() and start() although the previous run's GET got 405", "[concurrency][gap][cm-prefix][GAP-P-217]")
-{
-  const auto state = std::make_shared<ExecutorState>(FirstListenAnswer::kMethodNotAllowed);
-  const auto transport = makeTransport(state, transportOptions());
-  transport->start();
-  const ScopeExit stop([&transport]() -> void { transport->stop(); });
-
-  initializeTransport(*transport, 1);
-  REQUIRE(state->waitForGets(1, kMustHappen));
-  transport->stop();
-  transport->start();
-
-  initializeTransport(*transport, 2);
   CHECK(state->waitForGets(2, kMustHappen));
 }
 

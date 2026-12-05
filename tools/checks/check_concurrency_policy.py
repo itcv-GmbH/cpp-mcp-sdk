@@ -8,8 +8,10 @@ character literals and #include header names are blanked before matching; line n
 those of the source file.
 
 Patterns (regular expressions, therefore heuristic; see PATTERNS for the exact expressions):
-  thread              std::thread objects (not std::thread::id or other std::thread:: members)
-  detach              .detach() / ->detach()
+  thread              thread creation: std::thread, std::jthread and boost::thread objects (not std::thread::id or
+                      other ::members), std::async(, pthread_create
+  detach              .detach() (a ->detach() call is not counted: today's two are methods of SDK classes, and a
+                      thread that is detached through a pointer is already counted where it is created)
   thread_pool         thread_pool (boost::asio::thread_pool)
   mutex               std::mutex, recursive_mutex, shared_mutex, timed_mutex, recursive_timed_mutex,
                       shared_timed_mutex (every mention, including template arguments)
@@ -92,7 +94,11 @@ class PolicyPattern(NamedTuple):
 _MUTEX = r"std\s*::\s*(?:recursive_timed_|shared_timed_|recursive_|shared_|timed_)?mutex\b"
 _FUTURE_CALL_SUFFIX = r"(?:\s*(?:\((?:[^()]|\([^()]*\))*\)|\[[^\[\]]*\]))*\s*\)?"
 PATTERNS = (
-    PolicyPattern("thread", re.compile(r"\bstd\s*::\s*thread\b(?!\s*::)"), True),
+    PolicyPattern(
+        "thread",
+        re.compile(r"\b(?:std|boost)\s*::\s*j?thread\b(?!\s*::)|\bstd\s*::\s*async\s*\(|\bpthread_create\b"),
+        True,
+    ),
     PolicyPattern("detach", re.compile(r"\.\s*detach\s*\(\s*\)"), True),
     PolicyPattern("thread_pool", re.compile(r"\bthread_pool\b"), True),
     PolicyPattern("mutex", re.compile(r"\b" + _MUTEX), True),

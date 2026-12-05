@@ -42,8 +42,7 @@
       ],
       "lane": "L1",
       "test": "mcp_sdk_test_concurrency_gap_contracts",
-      "case": "contracts: router.hpp documents no lock order that no router code path takes",
-      "state": "prefix"
+      "case": "contracts: no router code path takes the outbound mutex while it holds the inbound state mutex"
     },
     {
       "id": "GAP-P-602",

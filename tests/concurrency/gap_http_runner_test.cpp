@@ -84,6 +84,8 @@ struct Hooks
   Gate holdEntered;
   Gate holdRelease;
   std::atomic<bool> notifyAfterHold {false};
+  /// Set once the "hold" tool's notification call returned without throwing.
+  std::atomic<bool> afterHoldNotificationCalled {false};
 
   Gate askWaiting;
   Gate askReturned;
@@ -447,6 +449,7 @@ auto makeServer(const std::shared_ptr<Hooks> &hooks) -> std::shared_ptr<mcp::ser
                            if (const std::shared_ptr<mcp::server::Server> owner = self.lock())
                            {
                              owner->sendNotification(context.requestContext, makeNotification(kAfterHoldMethod));
+                             hooks->afterHoldNotificationCalled.store(true);
                            }
                          }
                          return mcp::server::CallToolResult::text("held");
@@ -528,6 +531,7 @@ struct DeleteDuringPostRun
   std::uint16_t nextRequestStatus = 0;
   std::size_t streamCount = 0;
   std::size_t pendingSessionCount = 0;
+  bool lateNotificationCalled = false;
 };
 
 /// A tools/call of the session is held in its handler; the session is
@@ -557,6 +561,7 @@ auto runDeleteDuringInFlightPost() -> DeleteDuringPostRun
   {
     run.postAnswered = isAnswerFor(held.get(), 2);
   }
+  run.lateNotificationCalled = hooks->afterHoldNotificationCalled.load();
 
   run.nextRequestStatus = execute(url, makePost(makePingJson(3), sessionId)).statusCode;
   run.streamCount = runner.streamCount();
@@ -731,6 +736,8 @@ TEST_CASE("http runner: a session deleted while its POST was in flight leaves no
   const DeleteDuringPostRun run = runDeleteDuringInFlightPost();
   REQUIRE(run.deleteStatus == kHttpNoContent);
   REQUIRE(run.postCompleted);
+  // Without this the two counts below would hold trivially: the handler did send to its deleted session.
+  REQUIRE(run.lateNotificationCalled);
   CHECK(run.streamCount == 0);
   CHECK(run.pendingSessionCount == 0);
 }

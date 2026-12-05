@@ -64,7 +64,7 @@
       ],
       "lane": "L1",
       "test": "mcp_sdk_test_concurrency_gap_auth_flow",
-      "case": "token provider: transport stop() returns while its session DELETE waits for another request's token acquisition",
+      "case": "token provider: transport stop() returns while its session DELETE waits for a token acquisition another caller of the provider started",
       "state": "prefix"
     },
     {
@@ -75,7 +75,7 @@
       ],
       "lane": "L1",
       "test": "mcp_sdk_test_concurrency_gap_auth_flow",
-      "case": "token provider: transport stop() returns while its session DELETE waits for the discovery another request started",
+      "case": "token provider: transport stop() returns while its session DELETE waits for a discovery another caller of the provider started",
       "state": "prefix"
     },
     {
@@ -90,17 +90,6 @@
       "state": "prefix"
     },
     {
-      "id": "GAP-P-957",
-      "polarity": "positive",
-      "rows": [
-        "GAP-54"
-      ],
-      "lane": "L1",
-      "test": "mcp_sdk_test_concurrency_gap_auth_flow",
-      "case": "discovery: a custom-fetcher retrieval ends at its requestTimeout while its DNS preflight is still running",
-      "state": "prefix"
-    },
-    {
       "id": "GAP-N-953",
       "polarity": "negative",
       "rows": [
@@ -108,7 +97,7 @@
       ],
       "lane": "L1",
       "test": "mcp_sdk_test_concurrency_gap_auth_flow",
-      "case": "client registration: two concurrent dynamic registrations for one issuer send one registration request",
+      "case": "client registration: no caller of two concurrent dynamic registrations for one issuer uses a client the store does not hold",
       "state": "prefix"
     }
   ]

@@ -112,9 +112,11 @@ class PatternTests(unittest.TestCase):
     def test_thread(self):
         self.check(
             "thread",
-            "std::thread worker;\nstd::vector<std::thread> workers;\nauto t = std::thread([] {});\n",
-            "std::thread::id id;\nstd::this_thread::sleep_for(d);\nauto n = std::thread::hardware_concurrency();\nstd::jthread_like x;\n",
-            3,
+            "std::thread worker;\nstd::vector<std::thread> workers;\nauto t = std::thread([] {});\nstd::jthread j(f);\nboost::thread b(f);\n"
+            "auto r = std::async(std::launch::async, f);\npthread_create(&id, nullptr, f, nullptr);\n",
+            "std::thread::id id;\nstd::this_thread::sleep_for(d);\nauto n = std::thread::hardware_concurrency();\nstd::jthread_like x;\n"
+            "boost::thread::id other;\nboost::thread_group group;\nasync(f);\nstd::async_like(f);\n",
+            7,
         )
 
     def test_detach(self):

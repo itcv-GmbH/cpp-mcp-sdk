@@ -73,6 +73,15 @@ lint:codebase-checks:
     - python3 tools/checks/run_checks.py
     - python3 tools/checks/test_check_extension_scenarios.py
     - python3 tools/checks/test_check_concurrency_policy.py
+    # An allow-list entry that is new or raised against the default branch needs
+    # the owner's approval ("approved_by"), also when the code that matches it
+    # comes in the same change. Skipped until the default branch has the file.
+    - git fetch --quiet --depth=1 origin "$CI_DEFAULT_BRANCH"
+    - >-
+      if git cat-file -e FETCH_HEAD:tools/checks/concurrency_allowlist.json 2>/dev/null; then
+      git show FETCH_HEAD:tools/checks/concurrency_allowlist.json > /tmp/concurrency_allowlist_base.json &&
+      python3 tools/checks/check_concurrency_policy.py --against /tmp/concurrency_allowlist_base.json;
+      else echo "concurrency policy - $CI_DEFAULT_BRANCH has no allow-list yet, the raise check is skipped"; fi
     - python3 tools/extensions/test_make_evidence.py
     - python3 tools/extensions/test_collect_ci_evidence.py
     - python3 tools/extensions/test_run_isolated_scenarios.py

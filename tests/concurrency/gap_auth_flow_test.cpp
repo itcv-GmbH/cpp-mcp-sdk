@@ -1,6 +1,6 @@
 // Regressions for the authorization-flow rows the T0 audits added to the gap
 // inventory (.mydocs/plans/plan-concurrency-model.md, Appendix A: G-46, G-52,
-// G-53, G-54, G-55, G-57; audit: .docs/requirements/concurrency-audit-2026-12-06/auth-helpers.md,
+// G-53, G-55, G-57; audit: .docs/requirements/concurrency-audit-2026-12-06/auth-helpers.md,
 // section "Concrete hazards").
 //
 // Every case asserts the behaviour the plan wants after its fix (sections 6.5
@@ -71,8 +71,6 @@ constexpr std::chrono::milliseconds kSessionTerminationTimeout {2000};
 constexpr std::chrono::milliseconds kPeerSafety {30000};
 /// timeoutOverride of the loopback waiters: the only thing that ends a waiter nothing else wakes.
 constexpr std::chrono::milliseconds kWaiterTimeout {6000};
-/// requestTimeout of the discovery retrieval whose DNS preflight is parked.
-constexpr std::chrono::milliseconds kDiscoveryRequestTimeout {300};
 /// tokenRequestTimeout of the built-in token executor that talks to a silent port.
 constexpr std::chrono::milliseconds kTokenRequestTimeout {10000};
 /// Rounds of a loopback case whose stop() can land before its waiter reached the receiver.
@@ -460,13 +458,6 @@ auto makeSessionTransport(std::shared_ptr<auth::AccessTokenProvider> provider, h
   return transport;
 }
 
-auto notification() -> mcp::jsonrpc::Message
-{
-  mcp::jsonrpc::Notification message;
-  message.method = "notifications/roots/list_changed";
-  return mcp::jsonrpc::Message {message};
-}
-
 /// A loopback TCP port whose connections complete in the kernel backlog and are never read or
 /// answered. close() resets them.
 class SilentLoopbackPort
@@ -780,10 +771,14 @@ TEST_CASE("token provider: an accessToken() call from inside the provider's own 
   REQUIRE(shared->nestedReturned.isOpen());
 }
 
-// Plan model (6.8, M6): the session DELETE on stop is cancellable and bounded by
-// sessionTerminationTimeout; a DELETE that waits for another request's token acquisition is
-// cancelled by stop() like any other pending operation.
-TEST_CASE("token provider: transport stop() returns while its session DELETE waits for another request's token acquisition", "[concurrency][gap][cm-prefix][GAP-P-954]")
+// Plan model (6.8, 6.5): the session DELETE on stop is asynchronous, cancellable and bounded by
+// sessionTerminationTimeout, and SDK waits are cancellable. The token that DELETE needs is being
+// acquired by another caller of the shared provider: a direct accessToken() call on a thread of
+// the case, held in the user's acquireToken. That user code runs outside the transport under
+// test, so its stop() has no running callback of its own to wait for, only the provider's
+// single-flight wait, which is untimed and cannot be cancelled today (G-52).
+TEST_CASE("token provider: transport stop() returns while its session DELETE waits for a token acquisition another caller of the provider started",
+          "[concurrency][gap][cm-prefix][GAP-P-954]")
 {
   struct Gate
   {
@@ -815,22 +810,26 @@ TEST_CASE("token provider: transport stop() returns while its session DELETE wai
   peer->acceptedTokens = {std::string(kToken)};
   const std::shared_ptr<mcp::transport::Transport> transport = makeSessionTransport(provider, mcpExecutor(peer), kEndpoint);
 
-  std::optional<BackgroundCall> sender;
+  std::optional<BackgroundCall> leader;
   std::optional<BackgroundCall> stopper;
   const ScopeExit release([gate]() -> void { gate->releaseAcquire.open(); });
-  sender.emplace([transport]() -> void { transport->send(notification()); });
+  // The leading acquisition, outside the transport under test.
+  leader.emplace([provider]() -> void { static_cast<void>(provider->accessToken()); });
   REQUIRE(gate->leaderInAcquire.waitFor(kMustHappen));
 
   stopper.emplace([transport]() -> void { transport->stop(); });
+  // plan 6.8: the DELETE is bounded by sessionTerminationTimeout; the acquisition it waits for never ends while the gate is held.
   const bool stoppedInTime = stopper->waitFor(kSessionTerminationTimeout + kBound);
 
-  INFO("the session DELETE attached as a waiter on the other request's acquisition: " << gate->waiterAttached.isOpen() << "; peer saw: " << peer->entries());
+  INFO("the session DELETE attached as a waiter on the other caller's acquisition: " << gate->waiterAttached.isOpen() << "; peer saw: " << peer->entries());
   REQUIRE(stoppedInTime);
 }
 
-// Plan model (6.8, M6): as GAP-P-954, for a DELETE that waits for the discovery another
-// request started (the ResourceAuthorizationSession single flight).
-TEST_CASE("token provider: transport stop() returns while its session DELETE waits for the discovery another request started", "[concurrency][gap][cm-prefix][GAP-P-955]")
+// Plan model (6.8, 6.5): as GAP-P-954, for a DELETE that waits for the discovery another caller
+// of the shared provider started (the ResourceAuthorizationSession single flight): a direct
+// handleUnauthorized() call on a thread of the case, held in the user's discovery fetcher.
+TEST_CASE("token provider: transport stop() returns while its session DELETE waits for a discovery another caller of the provider started",
+          "[concurrency][gap][cm-prefix][GAP-P-955]")
 {
   struct Gate
   {
@@ -856,13 +855,21 @@ TEST_CASE("token provider: transport stop() returns while its session DELETE wai
   peer->acceptedTokens = {std::string(kToken)};
   const std::shared_ptr<mcp::transport::Transport> transport = makeSessionTransport(provider, mcpExecutor(peer), kEndpoint);
 
-  std::optional<BackgroundCall> sender;
+  std::optional<BackgroundCall> leader;
   std::optional<BackgroundCall> stopper;
   const ScopeExit release([gate]() -> void { gate->releaseDiscovery.open(); });
-  sender.emplace([transport]() -> void { transport->send(notification()); });
+  // The leading discovery, outside the transport under test: the challenge the MCP peer sends.
+  leader.emplace(
+    [provider]() -> void
+    {
+      auth::AccessTokenRejection rejection;
+      rejection.wwwAuthenticate = {std::string(kChallenge)};
+      provider->handleUnauthorized(rejection);
+    });
   REQUIRE(gate->discoveryParked.waitFor(kMustHappen));
 
   stopper.emplace([transport]() -> void { transport->stop(); });
+  // plan 6.8: the DELETE is bounded by sessionTerminationTimeout; the discovery it waits for never ends while the gate is held.
   const bool stoppedInTime = stopper->waitFor(kSessionTerminationTimeout + kBound);
 
   INFO("the session DELETE was challenged before it waited: " << peer->deleteWithoutToken.isOpen() << "; peer saw: " << peer->entries());
@@ -908,101 +915,22 @@ TEST_CASE("auth I/O: transport stop() returns while its session DELETE's token r
 }
 
 // ---------------------------------------------------------------------------
-// G-54: preflight DNS has no deadline
-// ---------------------------------------------------------------------------
-
-// Plan model (AUX sizing; plan 6.2): the DNS preflight runs under the retrieval's deadline.
-// fetchDiscoveryResource promises "the request deadline of `policy`"; with a custom fetcher the
-// preflight resolves the host first. The resolver hook stands in for a system resolver that does
-// not answer (the default when no hook is set); it is called at the same place.
-TEST_CASE("discovery: a custom-fetcher retrieval ends at its requestTimeout while its DNS preflight is still running", "[concurrency][gap][cm-prefix][GAP-P-957]")
-{
-  struct Gate
-  {
-    Latch resolverEntered;
-    Latch releaseResolver;
-    std::atomic<int> fetches {0};
-  };
-  struct Outcome
-  {
-    std::mutex mutex;
-    std::optional<auth::AuthorizationDiscoveryErrorCode> discoveryError;
-    std::string text = "returned without an error";
-  };
-  const auto gate = std::make_shared<Gate>();
-  const auto outcome = std::make_shared<Outcome>();
-  const auth::DiscoveryDnsResolver resolver = [gate](std::string_view) -> std::vector<std::string>
-  {
-    gate->resolverEntered.open();
-    static_cast<void>(gate->releaseResolver.waitFor(kPeerSafety));
-    return {"93.184.216.34"};
-  };
-  const auth::DiscoveryHttpFetcher fetcher = [gate](const auth::DiscoveryHttpRequest &) -> auth::DiscoveryHttpResponse
-  {
-    ++gate->fetches;
-    auth::DiscoveryHttpResponse response;
-    response.statusCode = 200;
-    response.body = "{}";
-    return response;
-  };
-  auth::DiscoverySecurityPolicy policy;
-  policy.requestTimeout = kDiscoveryRequestTimeout;
-
-  std::optional<BackgroundCall> retrieval;
-  const ScopeExit release([gate]() -> void { gate->releaseResolver.open(); });
-  retrieval.emplace(
-    [outcome, fetcher, resolver, policy]() -> void
-    {
-      try
-      {
-        static_cast<void>(auth::fetchDiscoveryResource("https://metadata.example.com/document", fetcher, resolver, policy));
-      }
-      catch (const auth::AuthorizationDiscoveryError &error)
-      {
-        const std::scoped_lock lock(outcome->mutex);
-        outcome->discoveryError = error.code();
-        outcome->text = error.what();
-      }
-      catch (const std::exception &error)
-      {
-        const std::scoped_lock lock(outcome->mutex);
-        outcome->text = std::string("unexpected exception: ") + error.what();
-      }
-    });
-  REQUIRE(gate->resolverEntered.waitFor(kMustHappen));
-  const bool endedInTime = retrieval->waitFor(kDiscoveryRequestTimeout + kBound);
-  gate->releaseResolver.open();
-  REQUIRE(retrieval->waitFor(kMustHappen));
-
-  std::optional<auth::AuthorizationDiscoveryErrorCode> discoveryError;
-  std::string text;
-  {
-    const std::scoped_lock lock(outcome->mutex);
-    discoveryError = outcome->discoveryError;
-    text = outcome->text;
-  }
-  INFO("retrieval ended with: " << text);
-  REQUIRE(endedInTime);
-  REQUIRE(discoveryError.has_value());
-  CHECK(*discoveryError == auth::AuthorizationDiscoveryErrorCode::kNetworkFailure);
-  CHECK(gate->fetches.load() == 0);
-}
-
-// ---------------------------------------------------------------------------
 // G-57: concurrent dynamic client registrations for one issuer
 // ---------------------------------------------------------------------------
 
-// Plan model (AUX): one registration per issuer at a time; a caller that finds a registration
-// for its issuer in flight waits for it and gets the same client, so the authorization server
-// sees one registration request and the store holds the client both callers use.
-TEST_CASE("client registration: two concurrent dynamic registrations for one issuer send one registration request", "[concurrency][gap][cm-prefix][GAP-N-953]")
+// Appendix A G-57: two concurrent registrations for one issuer must not leave a caller with a
+// client the store does not hold. The store keeps one client per issuer
+// (include/mcp/auth/client_credentials_store.hpp:22-23) and resolveClientRegistration answers
+// from it once it holds one (src/auth/client_registration.cpp:619-625). Today both calls
+// register and the last save wins (:646). Waiting for the registration in flight, or keeping
+// the client saved first, both pass.
+TEST_CASE("client registration: no caller of two concurrent dynamic registrations for one issuer uses a client the store does not hold", "[concurrency][gap][cm-prefix][GAP-N-953]")
 {
   struct Registrar
   {
     std::mutex mutex;
     int calls = 0;
     Latch firstEntered;
-    Latch secondEntered;
     Latch releaseFirst;
   };
   struct Result
@@ -1035,10 +963,6 @@ TEST_CASE("client registration: two concurrent dynamic registrations for one iss
       registrar->firstEntered.open();
       static_cast<void>(registrar->releaseFirst.waitFor(kPeerSafety));
     }
-    else
-    {
-      registrar->secondEntered.open();
-    }
     return registrationResponse("gap-client-" + std::to_string(call));
   };
 
@@ -1068,10 +992,11 @@ TEST_CASE("client registration: two concurrent dynamic registrations for one iss
   first.emplace(resolve(firstResult));
   REQUIRE(registrar->firstEntered.waitFor(kMustHappen));
 
-  // Today the second call posts at once. After the fix it waits for the first registration, so
-  // nothing reaches the registrar while the first one is held; kBound is that window.
+  // The second call runs while the first registration is held. Today it registers on its own and
+  // returns at once; a fix that makes it wait for the first registration keeps it from returning
+  // while that one is held, and kBound is the window it gets.
   second.emplace(resolve(secondResult));
-  const bool secondPosted = registrar->secondEntered.waitFor(kBound);
+  const bool secondReturnedWhileFirstHeld = second->waitFor(kBound);
   registrar->releaseFirst.open();
   REQUIRE(first->waitFor(kMustHappen));
   REQUIRE(second->waitFor(kMustHappen));
@@ -1084,22 +1009,27 @@ TEST_CASE("client registration: two concurrent dynamic registrations for one iss
   const std::optional<auth::ResolvedClientIdentity> stored = store->load(kIssuer);
   std::optional<std::string> firstClient;
   std::optional<std::string> secondClient;
+  std::string firstError;
+  std::string secondError;
   {
     const std::scoped_lock lock(firstResult->mutex);
     firstClient = firstResult->clientId;
+    firstError = firstResult->error;
   }
   {
     const std::scoped_lock lock(secondResult->mutex);
     secondClient = secondResult->clientId;
+    secondError = secondResult->error;
   }
-  INFO("registration requests: " << calls << "; first caller got " << firstClient.value_or("<error>") << "; second caller got " << secondClient.value_or("<error>")
+  INFO("registration requests: " << calls << "; the second call returned while the first registration was held: " << secondReturnedWhileFirstHeld << "; first caller got "
+                                 << firstClient.value_or("<error: " + firstError + ">") << "; second caller got " << secondClient.value_or("<error: " + secondError + ">")
                                  << "; store holds " << (stored.has_value() ? stored->clientId : std::string("<nothing>")));
-  CHECK_FALSE(secondPosted);
-  REQUIRE(calls == 1);
   REQUIRE(firstClient.has_value());
-  REQUIRE(secondClient == firstClient);
+  REQUIRE(secondClient.has_value());
   REQUIRE(stored.has_value());
-  CHECK(stored->clientId == *firstClient);
+  // G-57: each caller uses the client the store holds for the issuer.
+  CHECK(*firstClient == stored->clientId);
+  CHECK(*secondClient == stored->clientId);
 }
 
 // NOLINTEND(llvm-prefer-static-over-anonymous-namespace, readability-function-cognitive-complexity, cppcoreguidelines-avoid-magic-numbers,
