@@ -122,7 +122,7 @@ the strictest `engines` entry is `node >=22` (`content-type` 3.1.1 under
 of life on 2026-04-30 and Node 22 ends on 2027-04-30. Node 24 is supported until
 2028-04-30 and is the version both upstreams build with: the suite's CI at the
 pin and the TypeScript SDK's release workflow use `node-version: 24` (the SDK
-also tests 20 and 22). GitLab CI installs the official `linux-x64` tarball and
+also tests 20 and 22). CI installs the official `linux-x64` tarball and
 verifies its SHA-256 before use.
 
 ## Extension scenarios

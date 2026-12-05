@@ -2,11 +2,11 @@
 
 `conan create . --version X.Y.Z` builds directly from the repository
 sources (exported via exports_sources); CI machines need no git checkout
-and no credentials. The published package installs its own
+and no credentials. The package installs its own
 mcp_sdkConfig.cmake + mcp_sdkTargets.cmake under lib/cmake/mcp_sdk, which
 carry the real consumer target (mcp::mcp_sdk). Consumers therefore do:
 
-    conan require: cpp-mcp-sdk/[>=0.2 <0.3]  (itcv GmbH project-214 registry)
+    conan require: cpp-mcp-sdk/[>=0.2 <0.3]
     cmake:         find_package(mcp_sdk CONFIG REQUIRED)
                    target_link_libraries(app PRIVATE mcp::mcp_sdk)
 

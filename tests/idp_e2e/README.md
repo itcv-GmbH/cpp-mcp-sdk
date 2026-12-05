@@ -42,8 +42,8 @@ For another port, pass it to `start_keycloak.sh` and configure with
 see each example's output.
 
 Keycloak must be reachable on a loopback URL: the examples accept plain http only there, and
-Keycloak names the URL it is called on as its issuer. The GitLab job runs Keycloak as a
-service container and forwards `127.0.0.1:8080` to it with `socat`.
+Keycloak names the URL it is called on as its issuer. A CI job that runs Keycloak as a
+service container forwards `127.0.0.1:8080` to it with `socat`.
 
 ## What Keycloak does and does not cover
 

@@ -87,15 +87,14 @@ The server emits `notifications/message` notifications for:
 
 ## Interop and conformance lanes
 
-Each lane is a CTest label behind a CMake option (default `OFF`) and a gating
-GitLab CI job on Linux (gcc-14). The jobs publish the `ctest --output-junit` file
-and the runners' JSON results as artifacts for six months.
+Each lane is a CTest label behind a CMake option (default `OFF`) and has a CI job
+on Linux (`.github/workflows/ci.yml`).
 
-| Lane | Option | Label | Directory | GitLab job |
+| Lane | Option | Label | Directory | GitHub Actions job |
 |---|---|---|---|---|
-| L3: Python reference SDKs (`mcp` 1.30.0 and 2.2.0) | `MCP_SDK_INTEGRATION_TESTS` | `integration` | `tests/integration` | `interop:linux:python-reference` |
-| L4: TypeScript SDK (`@modelcontextprotocol/client` and `/server` 2.4.0, `/node` 2.1.2, `/ext-tasks` 0.2.3) | `MCP_SDK_TS_INTEROP_TESTS` | `interop_ts` | `tests/interop_ts` | `interop:linux:typescript` |
-| L5: official conformance suite (`@modelcontextprotocol/conformance` 0.2.0-alpha.12) | `MCP_SDK_CONFORMANCE_TESTS` | `conformance_official` | `tests/conformance_official` | `conformance:linux:official` |
+| L3: Python reference SDKs (`mcp` 1.30.0 and 2.2.0) | `MCP_SDK_INTEGRATION_TESTS` | `integration` | `tests/integration` | `Integration Reference Tests` |
+| L4: TypeScript SDK (`@modelcontextprotocol/client` and `/server` 2.4.0, `/node` 2.1.2, `/ext-tasks` 0.2.3) | `MCP_SDK_TS_INTEROP_TESTS` | `interop_ts` | `tests/interop_ts` | `TypeScript Interop (L4)` |
+| L5: official conformance suite (`@modelcontextprotocol/conformance` 0.2.0-alpha.12) | `MCP_SDK_CONFORMANCE_TESTS` | `conformance_official` | `tests/conformance_official` | `Official Conformance (L5)` |
 
 L4 and L5 need Node.js 24 and npm (reasoning in
 `tests/conformance_official/README.md`). Their packages are pinned by
