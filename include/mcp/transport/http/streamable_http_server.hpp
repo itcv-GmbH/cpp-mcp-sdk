@@ -9,6 +9,7 @@
 
 #include <mcp/export.hpp>
 #include <mcp/jsonrpc/all.hpp>
+#include <mcp/transport/http/deferrable_request_handler.hpp>
 #include <mcp/transport/http/http_route.hpp>
 #include <mcp/transport/http/request_kind.hpp>
 #include <mcp/transport/http/request_validation_options.hpp>
@@ -71,7 +72,22 @@ public:
                      std::optional<std::string> negotiatedProtocolVersion = std::string(kLatestProtocolVersion)) -> void;
   auto setSessionState(std::string_view sessionId, SessionLookupState state) -> bool;
 
+  /// Handles one HTTP request and returns its response. With authorization configured this
+  /// waits on the calling thread for the token verifier.
   [[nodiscard]] auto handleRequest(const ServerRequest &request) -> ServerResponse;
+
+  /// handleRequest() for an HttpDeferrableRequestHandler (HttpServerRuntime::setDeferrableRequestHandler).
+  /// Returns std::nullopt when the request's bearer token cannot be verified at once: with a
+  /// `tokenVerificationExecutor`, or with a `tokenVerifier` that implements
+  /// auth::OAuthAsyncTokenVerifier and has to wait. The request was only checked up to that
+  /// point: nothing was changed and no request handler ran. Once the verification is known,
+  /// `resume` receives a continuation that handles the request from the start, with the
+  /// verification result, and returns its response; `requiredScopesResolver` therefore runs
+  /// twice for a deferred request and should return the same scopes both times.
+  ///
+  /// The continuation calls into this server: it must not run after the server is destroyed.
+  /// HttpServerRuntime runs continuations only while it is running.
+  [[nodiscard]] auto handleRequestDeferrable(const std::shared_ptr<const ServerRequest> &request, const HttpResumeFunction &resume) -> std::optional<ServerResponse>;
   [[nodiscard]] auto enqueueServerMessage(const jsonrpc::Message &message, const std::optional<std::string> &sessionId = std::nullopt) -> bool;
 
   /// Push a message onto a specific open request-scoped stream (stateless

@@ -4,6 +4,8 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <future>
@@ -16,6 +18,11 @@
 #include <utility>
 #include <vector>
 
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/ip/address_v4.hpp>
+#include <boost/asio/ip/tcp.hpp>
+#include <boost/beast/core.hpp>
+#include <boost/beast/http.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <mcp/auth/all.hpp>
 #include <mcp/auth/jwt/all.hpp>
@@ -222,6 +229,197 @@ auto noneOf(const std::vector<std::thread::id> &fetchThreads, const std::vector<
   }
 
   return true;
+}
+
+/// Stands in for the HTTP runtime behind handleRequestDeferrable(): keeps the continuations
+/// handed to the resume function and the threads that handed them over.
+class ResumeLog
+{
+public:
+  [[nodiscard]] auto function() const -> mcp_http::HttpResumeFunction
+  {
+    const std::shared_ptr<State> state = state_;
+    return [state](mcp_http::HttpResponseContinuation continuation) -> void
+    {
+      {
+        const std::scoped_lock lock(state->mutex);
+        state->continuations.push_back(std::move(continuation));
+        state->threads.push_back(std::this_thread::get_id());
+      }
+      state->arrived.notify_all();
+    };
+  }
+
+  /// Waits (at most five seconds) until `count` requests were resumed.
+  [[nodiscard]] auto await(std::size_t count) const -> bool
+  {
+    std::unique_lock<std::mutex> lock(state_->mutex);
+    return state_->arrived.wait_for(lock, std::chrono::seconds(5), [this, count]() -> bool { return state_->continuations.size() >= count; });
+  }
+
+  [[nodiscard]] auto count() const -> std::size_t
+  {
+    const std::scoped_lock lock(state_->mutex);
+    return state_->continuations.size();
+  }
+
+  [[nodiscard]] auto threads() const -> std::vector<std::thread::id>
+  {
+    const std::scoped_lock lock(state_->mutex);
+    return state_->threads;
+  }
+
+  /// Runs the continuation of the `index`-th resume, as an I/O worker would.
+  [[nodiscard]] auto run(std::size_t index) const -> mcp_http::ServerResponse
+  {
+    mcp_http::HttpResponseContinuation continuation;
+    {
+      const std::scoped_lock lock(state_->mutex);
+      continuation = state_->continuations.at(index);
+    }
+
+    return continuation();
+  }
+
+private:
+  struct State
+  {
+    std::mutex mutex;
+    std::condition_variable arrived;
+    std::vector<mcp_http::HttpResponseContinuation> continuations;
+    std::vector<std::thread::id> threads;
+  };
+
+  std::shared_ptr<State> state_ = std::make_shared<State>();
+};
+
+/// What handleRequestDeferrable() returned and on which thread it ran.
+struct DeferrableCall
+{
+  std::optional<mcp_http::ServerResponse> response;
+  std::thread::id thread;
+};
+
+/// Calls handleRequestDeferrable() on a thread of its own, so a call that waits for the
+/// endpoint fails the test instead of hanging it. std::nullopt when it did not return.
+auto callDeferrable(const std::shared_ptr<mcp_http::StreamableHttpServer> &server, mcp_http::ServerRequest request, const ResumeLog &resumes) -> std::optional<DeferrableCall>
+{
+  auto call = std::make_shared<DeferrableCall>();
+  const auto sharedRequest = std::make_shared<const mcp_http::ServerRequest>(std::move(request));
+  const mcp_http::HttpResumeFunction resume = resumes.function();
+  if (!finishesWithinFiveSeconds(
+        [server, call, sharedRequest, resume]() -> void
+        {
+          call->thread = std::this_thread::get_id();
+          call->response = server->handleRequestDeferrable(sharedRequest, resume);
+        }))
+  {
+    return std::nullopt;
+  }
+
+  return *call;
+}
+
+auto sharedServerWith(mcp::auth::OAuthServerAuthorizationOptions authorization, const std::shared_ptr<HandlerLog> &log) -> std::shared_ptr<mcp_http::StreamableHttpServer>
+{
+  return serverWith(std::move(authorization), log);
+}
+
+/// A token for a key the default JWKS document does not contain.
+auto unknownKeyToken() -> std::string
+{
+  return token(header(secondRsaKey(), "rsa-2"), claims(), secondRsaKey());
+}
+
+/// An application verifier that needs time: it answers through its callback on a thread of
+/// its own, or throws before it starts.
+class SlowApplicationVerifier final : public mcp::auth::OAuthAsyncTokenVerifier
+{
+public:
+  explicit SlowApplicationVerifier(bool throwsAtOnce)
+    : throwsAtOnce_(throwsAtOnce)
+  {
+  }
+
+  SlowApplicationVerifier(const SlowApplicationVerifier &) = delete;
+  SlowApplicationVerifier(SlowApplicationVerifier &&) = delete;
+  auto operator=(const SlowApplicationVerifier &) -> SlowApplicationVerifier & = delete;
+  auto operator=(SlowApplicationVerifier &&) -> SlowApplicationVerifier & = delete;
+
+  ~SlowApplicationVerifier() override
+  {
+    for (std::thread &worker : workers_)
+    {
+      worker.join();
+    }
+  }
+
+  auto verifyToken(const mcp::auth::OAuthTokenVerificationRequest & /*request*/) const -> mcp::auth::OAuthTokenVerificationResult override { return accepted(); }
+
+  auto verifyTokenAsync(const mcp::auth::OAuthTokenVerificationRequest & /*request*/, mcp::auth::OAuthTokenVerificationCallback completion) const
+    -> std::optional<mcp::auth::OAuthTokenVerificationResult> override
+  {
+    if (throwsAtOnce_)
+    {
+      throw std::runtime_error("introspection endpoint not configured");
+    }
+
+    const std::scoped_lock lock(mutex_);
+    workers_.emplace_back([completion = std::move(completion)]() -> void { completion(accepted()); });
+    return std::nullopt;
+  }
+
+private:
+  static auto accepted() -> mcp::auth::OAuthTokenVerificationResult
+  {
+    mcp::auth::OAuthTokenVerificationResult result;
+    result.status = mcp::auth::OAuthTokenVerificationStatus::kValid;
+    result.audienceBound = true;
+    result.authorizationContext.taskIsolationKey = "slow-principal";
+    result.authorizationContext.grantedScopes.values = {"mcp:read"};
+    return result;
+  }
+
+  bool throwsAtOnce_;
+  mutable std::mutex mutex_;
+  mutable std::vector<std::thread> workers_;
+};
+
+/// One HTTP exchange with a server on the loopback interface; status 0 when it failed.
+auto httpExchange(std::uint16_t port, boost::beast::http::verb verb, const std::string &target, const std::optional<std::string> &bearer, const std::string &body) -> unsigned
+{
+  namespace asio = boost::asio;
+  namespace beast = boost::beast;
+  try
+  {
+    asio::io_context ioContext {1};
+    beast::tcp_stream stream {ioContext};
+    stream.expires_after(std::chrono::seconds(20));
+    stream.connect({asio::ip::address_v4::loopback(), port});
+
+    beast::http::request<beast::http::string_body> request {verb, target, 11};
+    request.set(beast::http::field::host, "127.0.0.1");
+    if (bearer.has_value())
+    {
+      request.set(beast::http::field::authorization, "Bearer " + *bearer);
+    }
+    if (!body.empty())
+    {
+      request.set(beast::http::field::content_type, "application/json");
+      request.body() = body;
+    }
+    request.prepare_payload();
+    beast::http::write(stream, request);
+
+    beast::flat_buffer buffer;
+    beast::http::response<beast::http::string_body> response;
+    beast::http::read(stream, buffer, response);
+    return response.result_int();
+  }
+  catch (const std::exception &)
+  {
+    return 0U;
+  }
 }
 
 }  // namespace
@@ -473,6 +671,382 @@ TEST_CASE("JWV with a refresh executor never fetches keys on the request or veri
   REQUIRE(fixture.endpoint.threads() == refresher.threadIds());
   REQUIRE(noneOf(fixture.endpoint.threads(), executorLog->workers));
   REQUIRE(noneOf(fixture.endpoint.threads(), executorLog->callers));
+}
+
+// ------------------------------------------------------------------ deferred authorization
+
+TEST_CASE("JWV request whose key must be retrieved is deferred and continues after the retrieval", "[jwv][JWV-P-406][JWV-12]")
+{
+  VerifierFixture fixture;
+  fixture.build();
+  fixture.endpoint.hold();
+  const EndpointRelease release(fixture.endpoint);
+  auto log = std::make_shared<HandlerLog>();
+  const std::shared_ptr<mcp_http::StreamableHttpServer> server = sharedServerWith(authorizationOptions(fixture.verifier), log);
+  const ResumeLog resumes;
+
+  // The retrieval is stalled, and the call returns all the same.
+  const std::optional<DeferrableCall> call = callDeferrable(server, bearerRequest(rsaToken(), 60), resumes);
+  REQUIRE(call.has_value());
+  REQUIRE_FALSE(call->response.has_value());
+  REQUIRE(fixture.endpoint.awaitFetches(1U));
+  REQUIRE(noneOf(fixture.endpoint.threads(), {call->thread}));
+  REQUIRE(log->calls() == 0U);
+  REQUIRE(resumes.count() == 0U);
+
+  fixture.endpoint.release();
+  REQUIRE(resumes.await(1U));
+  // The thread that ran the retrieval hands the request back; it does not handle it.
+  REQUIRE(resumes.threads() == fixture.endpoint.threads());
+  REQUIRE(log->calls() == 0U);
+
+  const mcp_http::ServerResponse response = resumes.run(0U);
+  REQUIRE(response.statusCode == 200);
+  REQUIRE(log->calls() == 1U);
+  REQUIRE(log->authContexts.front().has_value());
+  REQUIRE(fixture.endpoint.fetchCount() == 1U);
+}
+
+TEST_CASE("JWV request whose key is cached is answered at once, also while a retrieval is stalled", "[jwv][JWV-P-407][JWV-12]")
+{
+  VerifierFixture fixture;
+  fixture.build();
+  const EndpointRelease release(fixture.endpoint);
+  auto log = std::make_shared<HandlerLog>();
+  const std::shared_ptr<mcp_http::StreamableHttpServer> server = sharedServerWith(authorizationOptions(fixture.verifier), log);
+  const ResumeLog resumes;
+
+  // The first request retrieves the keys and is deferred for it.
+  const std::optional<DeferrableCall> first = callDeferrable(server, bearerRequest(rsaToken(), 61), resumes);
+  REQUIRE(first.has_value());
+  REQUIRE_FALSE(first->response.has_value());
+  REQUIRE(resumes.await(1U));
+  REQUIRE(resumes.run(0U).statusCode == 200);
+
+  const std::optional<DeferrableCall> cached = callDeferrable(server, bearerRequest(rsaToken(), 62), resumes);
+  REQUIRE(cached.has_value());
+  REQUIRE(cached->response.has_value());
+  REQUIRE(cached->response->statusCode == 200);
+
+  // An unfamiliar "kid" starts a retrieval that stalls; the cached key keeps answering.
+  fixture.clocks.advance(std::chrono::seconds(31));
+  fixture.endpoint.hold();
+  const std::optional<DeferrableCall> unknown = callDeferrable(server, bearerRequest(unknownKeyToken(), 63), resumes);
+  REQUIRE(unknown.has_value());
+  REQUIRE_FALSE(unknown->response.has_value());
+  REQUIRE(fixture.endpoint.awaitFetches(2U));
+  const std::optional<DeferrableCall> during = callDeferrable(server, bearerRequest(rsaToken(), 64), resumes);
+  REQUIRE(during.has_value());
+  REQUIRE(during->response.has_value());
+  REQUIRE(during->response->statusCode == 200);
+
+  REQUIRE(resumes.count() == 1U);
+  REQUIRE(log->calls() == 3U);
+}
+
+TEST_CASE("JWV application verifier on the verification executor is asked once and holds no request thread", "[jwv][JWV-P-408][JWV-12]")
+{
+  ThreadExecutor verificationExecutor;
+  const auto verifier = std::make_shared<ApplicationVerifier>("application-token");
+  mcp::auth::OAuthServerAuthorizationOptions authorization = authorizationOptions(verifier);
+  authorization.tokenVerificationExecutor = verificationExecutor.function();
+  auto log = std::make_shared<HandlerLog>();
+  const std::shared_ptr<mcp_http::StreamableHttpServer> server = sharedServerWith(std::move(authorization), log);
+  const ResumeLog resumes;
+
+  const std::optional<DeferrableCall> call = callDeferrable(server, bearerRequest(std::string("application-token"), 65), resumes);
+  REQUIRE(call.has_value());
+  REQUIRE_FALSE(call->response.has_value());
+  REQUIRE(resumes.await(1U));
+  verificationExecutor.join();
+  REQUIRE(resumes.threads() == verificationExecutor.threadIds());
+  REQUIRE(noneOf(verificationExecutor.threadIds(), {call->thread}));
+
+  REQUIRE(resumes.run(0U).statusCode == 200);
+  REQUIRE(log->calls() == 1U);
+  // The second pass uses the result; it does not verify the token again.
+  REQUIRE(verifier->received() == std::vector<std::string> {"application-token"});
+}
+
+TEST_CASE("JWV application verifier that answers through its callback admits the request afterwards", "[jwv][JWV-P-409][JWV-12]")
+{
+  auto log = std::make_shared<HandlerLog>();
+  const std::shared_ptr<mcp_http::StreamableHttpServer> server = sharedServerWith(authorizationOptions(std::make_shared<SlowApplicationVerifier>(false)), log);
+  const ResumeLog resumes;
+
+  const std::optional<DeferrableCall> call = callDeferrable(server, bearerRequest(std::string("opaque"), 66), resumes);
+  REQUIRE(call.has_value());
+  REQUIRE_FALSE(call->response.has_value());
+  REQUIRE(resumes.await(1U));
+  REQUIRE(resumes.run(0U).statusCode == 200);
+  REQUIRE(log->authContexts == std::vector<std::optional<std::string>> {std::string("slow-principal")});
+}
+
+TEST_CASE("JWV HTTP server answers other requests while more token verifications wait than it has threads", "[jwv][JWV-P-410][JWV-12]")
+{
+  constexpr std::size_t kWaitingRequests = 6U;
+  VerifierFixture fixture;
+  fixture.build();
+  fixture.endpoint.hold();
+  const EndpointRelease release(fixture.endpoint);
+  auto log = std::make_shared<HandlerLog>();
+  const std::shared_ptr<mcp_http::StreamableHttpServer> server = sharedServerWith(authorizationOptions(fixture.verifier), log);
+
+  mcp_http::HttpServerOptions runtimeOptions;
+  runtimeOptions.endpoint.bindAddress = "127.0.0.1";
+  runtimeOptions.endpoint.bindLocalhostOnly = true;
+  runtimeOptions.endpoint.port = 0;
+  runtimeOptions.workerThreadCount = 1U;
+  mcp_http::HttpServerRuntime runtime(runtimeOptions);
+  runtime.setDeferrableRequestHandler(
+    [server](const std::shared_ptr<const mcp_http::ServerRequest> &request, const mcp_http::HttpResumeFunction &resume) -> std::optional<mcp_http::ServerResponse>
+    { return server->handleRequestDeferrable(request, resume); });
+  runtime.start();
+  const std::uint16_t port = runtime.localPort();
+
+  // Every one of these needs the keys, and the endpoint does not answer.
+  const std::string tokenText = rsaToken();
+  const std::string body = bearerRequest(std::nullopt, 67).body;
+  std::vector<std::future<unsigned>> waiting;
+  for (std::size_t index = 0; index < kWaitingRequests; ++index)
+  {
+    waiting.push_back(
+      std::async(std::launch::async, [port, tokenText, body]() -> unsigned { return httpExchange(port, boost::beast::http::verb::post, "/mcp", tokenText, body); }));
+  }
+  REQUIRE(fixture.endpoint.awaitFetches(1U));
+
+  // The metadata document and a request without credentials are still answered.
+  std::future<unsigned> metadata = std::async(
+    std::launch::async, [port]() -> unsigned { return httpExchange(port, boost::beast::http::verb::get, "/.well-known/oauth-protected-resource/mcp", std::nullopt, ""); });
+  std::future<unsigned> anonymous =
+    std::async(std::launch::async, [port, body]() -> unsigned { return httpExchange(port, boost::beast::http::verb::post, "/mcp", std::nullopt, body); });
+  REQUIRE(metadata.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+  REQUIRE(metadata.get() == 200U);
+  REQUIRE(anonymous.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+  REQUIRE(anonymous.get() == 401U);
+  for (std::future<unsigned> &request : waiting)
+  {
+    REQUIRE(request.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready);
+  }
+  REQUIRE(log->calls() == 0U);
+
+  fixture.endpoint.release();
+  for (std::future<unsigned> &request : waiting)
+  {
+    REQUIRE(request.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+    REQUIRE(request.get() == 200U);
+  }
+  REQUIRE(log->calls() == kWaitingRequests);
+  REQUIRE(fixture.endpoint.fetchCount() == 1U);
+  runtime.stop();
+}
+
+TEST_CASE("JWV deferred request with a token the retrieved keys do not verify is refused", "[jwv][JWV-N-406][JWV-12]")
+{
+  VerifierFixture fixture;
+  fixture.build();
+  fixture.endpoint.hold();
+  const EndpointRelease release(fixture.endpoint);
+  auto log = std::make_shared<HandlerLog>();
+  const std::shared_ptr<mcp_http::StreamableHttpServer> server = sharedServerWith(authorizationOptions(fixture.verifier), log);
+  const ResumeLog resumes;
+
+  // Two requests wait for the same retrieval; neither token is signed by a served key.
+  const std::optional<DeferrableCall> first = callDeferrable(server, bearerRequest(unknownKeyToken(), 70), resumes);
+  const std::optional<DeferrableCall> second = callDeferrable(server, bearerRequest(unknownKeyToken(), 71), resumes);
+  REQUIRE(first.has_value());
+  REQUIRE(second.has_value());
+  REQUIRE_FALSE(first->response.has_value());
+  REQUIRE_FALSE(second->response.has_value());
+
+  fixture.endpoint.release();
+  REQUIRE(resumes.await(2U));
+  for (std::size_t index = 0; index < 2U; ++index)
+  {
+    const mcp_http::ServerResponse response = resumes.run(index);
+    REQUIRE(response.statusCode == 401);
+    REQUIRE(contains(challengeOf(response), "error=\"invalid_token\""));
+  }
+  REQUIRE(log->calls() == 0U);
+  REQUIRE(fixture.endpoint.fetchCount() == 1U);
+}
+
+TEST_CASE("JWV deferred request is refused when the key endpoint is down", "[jwv][JWV-N-407][JWV-12]")
+{
+  VerifierFixture fixture;
+  fixture.build();
+  fixture.endpoint.setDown(true);
+  auto log = std::make_shared<HandlerLog>();
+  const std::shared_ptr<mcp_http::StreamableHttpServer> server = sharedServerWith(authorizationOptions(fixture.verifier), log);
+  const ResumeLog resumes;
+
+  const std::optional<DeferrableCall> call = callDeferrable(server, bearerRequest(rsaToken(), 72), resumes);
+  REQUIRE(call.has_value());
+  REQUIRE_FALSE(call->response.has_value());
+  REQUIRE(resumes.await(1U));
+  const mcp_http::ServerResponse response = resumes.run(0U);
+  REQUIRE(response.statusCode == 401);
+  REQUIRE(contains(challengeOf(response), "error=\"invalid_token\""));
+  REQUIRE(log->calls() == 0U);
+}
+
+TEST_CASE("JWV verification task the executor drops, and a verifier that throws, refuse the request", "[jwv][JWV-N-408][JWV-12]")
+{
+  auto log = std::make_shared<HandlerLog>();
+  const ResumeLog resumes;
+
+  // An executor that discards its tasks: the request is handed back at once and refused.
+  const auto verifier = std::make_shared<ApplicationVerifier>("application-token");
+  mcp::auth::OAuthServerAuthorizationOptions dropping = authorizationOptions(verifier);
+  dropping.tokenVerificationExecutor = [](const std::function<void()> & /*task*/) -> void {};
+  const std::shared_ptr<mcp_http::StreamableHttpServer> droppingServer = sharedServerWith(std::move(dropping), log);
+  const std::optional<DeferrableCall> dropped = callDeferrable(droppingServer, bearerRequest(std::string("application-token"), 73), resumes);
+  REQUIRE(dropped.has_value());
+  REQUIRE_FALSE(dropped->response.has_value());
+  REQUIRE(resumes.await(1U));
+  REQUIRE(resumes.run(0U).statusCode == 401);
+  REQUIRE(verifier->received().empty());
+
+  // A verifier that throws before it starts refuses the request without deferring it.
+  const std::shared_ptr<mcp_http::StreamableHttpServer> throwingServer = sharedServerWith(authorizationOptions(std::make_shared<SlowApplicationVerifier>(true)), log);
+  const std::optional<DeferrableCall> thrown = callDeferrable(throwingServer, bearerRequest(std::string("opaque"), 74), resumes);
+  REQUIRE(thrown.has_value());
+  REQUIRE(thrown->response.has_value());
+  REQUIRE(thrown->response->statusCode == 401);
+  REQUIRE(resumes.count() == 1U);
+  REQUIRE(log->calls() == 0U);
+}
+
+TEST_CASE("JWV request without a token, or with a malformed one, is refused without waiting for keys", "[jwv][JWV-N-409][JWV-12]")
+{
+  VerifierFixture fixture;
+  fixture.build();
+  fixture.endpoint.hold();
+  const EndpointRelease release(fixture.endpoint);
+  auto log = std::make_shared<HandlerLog>();
+  const std::shared_ptr<mcp_http::StreamableHttpServer> server = sharedServerWith(authorizationOptions(fixture.verifier), log);
+  const ResumeLog resumes;
+
+  for (const std::optional<std::string> &credentials : {std::optional<std::string> {}, std::optional<std::string> {"not.a.jwt"}, std::optional<std::string> {"a.b"}})
+  {
+    const std::optional<DeferrableCall> call = callDeferrable(server, bearerRequest(credentials, 75), resumes);
+    REQUIRE(call.has_value());
+    REQUIRE(call->response.has_value());
+    REQUIRE(call->response->statusCode == 401);
+  }
+
+  REQUIRE(fixture.endpoint.fetchCount() == 0U);
+  REQUIRE(resumes.count() == 0U);
+  REQUIRE(log->calls() == 0U);
+}
+
+TEST_CASE("JWV request that finds a key set past its refresh interval follows the cache's refresh rule", "[jwv][JWV-P-411][JWV-12]")
+{
+  // Without a refresh executor the set is refreshed before it is used: the request waits
+  // for the refresh, parked, and a key withdrawn meanwhile is refused.
+  {
+    VerifierFixture fixture;
+    fixture.build();
+    auto log = std::make_shared<HandlerLog>();
+    const std::shared_ptr<mcp_http::StreamableHttpServer> server = sharedServerWith(authorizationOptions(fixture.verifier), log);
+    const ResumeLog resumes;
+    REQUIRE(callDeferrable(server, bearerRequest(rsaToken(), 80), resumes).has_value());
+    REQUIRE(resumes.await(1U));
+    REQUIRE(resumes.run(0U).statusCode == 200);
+
+    fixture.endpoint.serve(jwks({ecKey().publicJwk(std::string(kEcKeyId))}));
+    fixture.clocks.advance(std::chrono::seconds(600));
+    const std::optional<DeferrableCall> stale = callDeferrable(server, bearerRequest(rsaToken(), 81), resumes);
+    REQUIRE(stale.has_value());
+    REQUIRE_FALSE(stale->response.has_value());
+    REQUIRE(resumes.await(2U));
+    REQUIRE(resumes.run(1U).statusCode == 401);
+    REQUIRE(fixture.endpoint.fetchCount() == 2U);
+  }
+
+  // With one, a key that is still cached answers at once and the refresh runs behind it.
+  {
+    ThreadExecutor refresher;
+    VerifierFixture fixture;
+    fixture.cacheOptions.refreshExecutor = refresher.function();
+    fixture.build();
+    auto log = std::make_shared<HandlerLog>();
+    const std::shared_ptr<mcp_http::StreamableHttpServer> server = sharedServerWith(authorizationOptions(fixture.verifier), log);
+    const ResumeLog resumes;
+    REQUIRE(callDeferrable(server, bearerRequest(rsaToken(), 82), resumes).has_value());
+    REQUIRE(resumes.await(1U));
+    REQUIRE(resumes.run(0U).statusCode == 200);
+
+    fixture.clocks.advance(std::chrono::seconds(600));
+    const std::optional<DeferrableCall> stale = callDeferrable(server, bearerRequest(rsaToken(), 83), resumes);
+    REQUIRE(stale.has_value());
+    REQUIRE(stale->response.has_value());
+    REQUIRE(stale->response->statusCode == 200);
+    refresher.join();
+    REQUIRE(fixture.endpoint.fetchCount() == 2U);
+    REQUIRE(resumes.count() == 1U);
+  }
+}
+
+TEST_CASE("JWV verification still waiting when its verifier is destroyed completes once and never owns the key cache", "[jwv][JWV-P-412][JWV-12]")
+{
+  // Reports the thread on which the cache lets go of its refresh executor, which is the
+  // thread that destroys the cache.
+  struct Probe
+  {
+    std::promise<std::thread::id> destroyedOn;
+    Probe() = default;
+    Probe(const Probe &) = delete;
+    Probe(Probe &&) = delete;
+    auto operator=(const Probe &) -> Probe & = delete;
+    auto operator=(Probe &&) -> Probe & = delete;
+    ~Probe() { destroyedOn.set_value(std::this_thread::get_id()); }
+  };
+  struct Completions
+  {
+    std::mutex mutex;
+    std::vector<std::optional<mcp::auth::OAuthTokenVerificationResult>> results;
+  };
+
+  ThreadExecutor refresher;
+  VerifierFixture fixture;
+  auto probe = std::make_shared<Probe>();
+  std::future<std::thread::id> cacheDestroyedOn = probe->destroyedOn.get_future();
+  fixture.cacheOptions.refreshExecutor = [probe, run = refresher.function()](std::function<void()> task) -> void { run(std::move(task)); };
+  probe.reset();
+  fixture.build();
+  // The verifier now owns the only reference to the cache, and the cache the only probe.
+  fixture.cacheOptions.refreshExecutor = nullptr;
+  fixture.options.keys.reset();
+  fixture.endpoint.hold();
+  const EndpointRelease release(fixture.endpoint);
+
+  auto completions = std::make_shared<Completions>();
+  mcp::auth::OAuthTokenVerificationRequest request;
+  request.bearerToken = rsaToken();
+  request.expectedAudience = std::string(kAudience);
+  const std::optional<mcp::auth::OAuthTokenVerificationResult> immediate =
+    fixture.verifier->verifyTokenAsync(request,
+                                       [completions](std::optional<mcp::auth::OAuthTokenVerificationResult> result) -> void
+                                       {
+                                         const std::scoped_lock lock(completions->mutex);
+                                         completions->results.push_back(std::move(result));
+                                       });
+  REQUIRE_FALSE(immediate.has_value());
+  REQUIRE(fixture.endpoint.awaitFetches(1U));
+
+  // The waiting verification must not keep the cache: it would end up destroying the cache,
+  // and with it the refresh executor, on the executor's own thread.
+  fixture.verifier.reset();
+  REQUIRE(cacheDestroyedOn.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+  REQUIRE(cacheDestroyedOn.get() == std::this_thread::get_id());
+
+  fixture.endpoint.release();
+  refresher.join();
+  const std::scoped_lock lock(completions->mutex);
+  REQUIRE(completions->results.size() == 1U);
+  REQUIRE(completions->results.front().has_value());
+  REQUIRE(completions->results.front()->status == mcp::auth::OAuthTokenVerificationStatus::kValid);
 }
 
 // NOLINTEND(llvm-prefer-static-over-anonymous-namespace, readability-function-cognitive-complexity, cppcoreguidelines-avoid-magic-numbers,

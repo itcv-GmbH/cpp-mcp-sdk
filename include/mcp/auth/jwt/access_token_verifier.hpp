@@ -1,10 +1,12 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <string_view>
 
 #include <mcp/auth/jwt/access_token_verifier_options.hpp>
 #include <mcp/auth/jwt/verification_outcome.hpp>
+#include <mcp/auth/oauth_async_token_verifier.hpp>
 #include <mcp/auth/oauth_scope_set.hpp>
 #include <mcp/auth/oauth_token_verification_request.hpp>
 #include <mcp/auth/oauth_token_verification_result.hpp>
@@ -28,8 +30,15 @@ namespace mcp::auth::jwt
 /// now < exp + leeway; "nbf", when present, needs now >= nbf - leeway; "sub" is required;
 /// the subject authorizer runs; finally the required scopes are compared with "scope".
 ///
-/// Thread-safe. Key retrievals run on the calling thread.
-class MCP_SDK_EXPORT AccessTokenVerifier final : public OAuthTokenVerifier
+/// Thread-safe. verifyToken() and verify() wait on the calling thread for a key retrieval
+/// the token needs. verifyTokenAsync() never does (JwksCache::resolveAsync), which is what
+/// the HTTP server uses: a request whose token needs a retrieval holds no I/O worker.
+///
+/// A verification that waits for a retrieval finishes on the thread that ran it, possibly
+/// after this verifier is destroyed when the cache has a `refreshExecutor`: `clock`,
+/// `subjectAuthorizer` and `diagnostics` must own the state they use. The cache itself is
+/// released by the verifier's destructor, on the destroying thread.
+class MCP_SDK_EXPORT AccessTokenVerifier final : public OAuthAsyncTokenVerifier
 {
 public:
   /// Throws std::invalid_argument for an empty issuer or audience entry, no algorithms, no
@@ -44,13 +53,21 @@ public:
   /// The OAuthTokenVerifier entry point used by the HTTP server. Never throws.
   [[nodiscard]] auto verifyToken(const OAuthTokenVerificationRequest &request) const -> OAuthTokenVerificationResult override;
 
+  /// The OAuthAsyncTokenVerifier entry point used by the HTTP server. Never throws. A
+  /// deferred result arrives on the thread that ran the key retrieval.
+  [[nodiscard]] auto verifyTokenAsync(const OAuthTokenVerificationRequest &request, OAuthTokenVerificationCallback completion) const
+    -> std::optional<OAuthTokenVerificationResult> override;
+
   /// Verifies `token` for a request that expects `expectedAudience` and `requiredScopes`, and
   /// reports why a token was refused. Never throws.
   [[nodiscard]] auto verify(std::string_view token, std::string_view expectedAudience, const OAuthScopeSet &requiredScopes) const -> VerificationOutcome;
 
 private:
   struct Impl;
-  std::unique_ptr<const Impl> impl_;
+  /// Shared with verifications that wait for a key retrieval.
+  std::shared_ptr<const Impl> impl_;
+  /// Not part of Impl, so no waiting verification can become the cache's last owner.
+  std::shared_ptr<const JwksCache> keys_;
 };
 
 }  // namespace mcp::auth::jwt

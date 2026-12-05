@@ -1195,45 +1195,69 @@ auto StreamableHttpServerRunner::start() -> void
   impl_->streamableServer.setStreamOpenedHandler([this](const std::string &streamId) -> void { impl_->onStreamOpened(streamId); });
   impl_->streamableServer.setStreamClosedHandler([this](const std::string &streamId) -> void { impl_->onStreamClosed(streamId); });
 
-  // Set up the runtime to delegate to the streamable server
-  impl_->runtime.setRequestHandler(
-    [this](const transport::http::ServerRequest &request) -> transport::http::ServerResponse
+  // What follows every answered HTTP request.
+  const auto afterResponse = [this](const transport::http::ServerRequest &answered, const transport::http::ServerResponse &response) -> void
+  {
+    // Opportunistic eviction on each HTTP request
+    impl_->evictStaleSessions();
+
+    // Session cleanup on HTTP DELETE and on HTTP 404
+    if (answered.method != transport::http::ServerRequestMethod::kDelete && response.statusCode != transport::http::detail::kHttpStatusNotFound)
     {
-      const auto response = impl_->streamableServer.handleRequest(request);
+      return;
+    }
 
-      // Opportunistic eviction on each HTTP request
-      impl_->evictStaleSessions();
-
-      // Handle session cleanup on HTTP DELETE
-      if (request.method == transport::http::ServerRequestMethod::kDelete)
+    const auto sessionIdHeader = transport::http::getHeader(answered.headers, transport::http::kHeaderMcpSessionId);
+    if (sessionIdHeader.has_value())
+    {
+      const std::string_view sessionId = transport::http::detail::trimAsciiWhitespace(*sessionIdHeader);
+      if (transport::http::isValidSessionId(sessionId))
       {
-        const auto sessionIdHeader = transport::http::getHeader(request.headers, transport::http::kHeaderMcpSessionId);
-        if (sessionIdHeader.has_value())
-        {
-          const std::string_view sessionId = transport::http::detail::trimAsciiWhitespace(*sessionIdHeader);
-          if (transport::http::isValidSessionId(sessionId))
-          {
-            impl_->removeServer(std::string(sessionId));
-          }
-        }
+        impl_->removeServer(std::string(sessionId));
       }
+    }
+  };
 
-      // Handle session cleanup on HTTP 404
-      if (response.statusCode == transport::http::detail::kHttpStatusNotFound)
+  // Set up the runtime to delegate to the streamable server.
+  if (!impl_->options.transportOptions.http.authorization.has_value())
+  {
+    impl_->runtime.setRequestHandler(
+      [this, afterResponse](const transport::http::ServerRequest &request) -> transport::http::ServerResponse
       {
-        const auto sessionIdHeader = transport::http::getHeader(request.headers, transport::http::kHeaderMcpSessionId);
-        if (sessionIdHeader.has_value())
+        transport::http::ServerResponse response = impl_->streamableServer.handleRequest(request);
+        afterResponse(request, response);
+        return response;
+      });
+  }
+  else
+  {
+    // A request whose bearer token cannot be verified at once is deferred: no
+    // I/O worker waits for the verifier, and the request continues on one
+    // when the result is in.
+    impl_->runtime.setDeferrableRequestHandler(
+      [this, afterResponse](const std::shared_ptr<const transport::http::ServerRequest> &request,
+                            const transport::http::HttpResumeFunction &resume) -> std::optional<transport::http::ServerResponse>
+      {
+        const transport::http::HttpResumeFunction resumeThenCleanUp = [request, resume, afterResponse](transport::http::HttpResponseContinuation continuation) -> void
         {
-          const std::string_view sessionId = transport::http::detail::trimAsciiWhitespace(*sessionIdHeader);
-          if (transport::http::isValidSessionId(sessionId))
-          {
-            impl_->removeServer(std::string(sessionId));
-          }
-        }
-      }
+          resume(
+            [request, afterResponse, continuation = std::move(continuation)]() -> transport::http::ServerResponse
+            {
+              transport::http::ServerResponse deferredResponse = continuation();
+              afterResponse(*request, deferredResponse);
+              return deferredResponse;
+            });
+        };
 
-      return response;
-    });
+        std::optional<transport::http::ServerResponse> response = impl_->streamableServer.handleRequestDeferrable(request, resumeThenCleanUp);
+        if (response.has_value())
+        {
+          afterResponse(*request, *response);
+        }
+
+        return response;
+      });
+  }
 
   // Start the runtime
   impl_->runtime.start();

@@ -1,0 +1,16 @@
+{
+  "package": "JWV",
+  "scenarios": [
+    {"id": "JWV-P-406", "polarity": "positive", "rows": ["JWV-12"], "lane": "L1", "test": "mcp_sdk_test_auth_oauth_client_jwt_server", "case": "JWV request whose key must be retrieved is deferred and continues after the retrieval"},
+    {"id": "JWV-P-407", "polarity": "positive", "rows": ["JWV-12"], "lane": "L1", "test": "mcp_sdk_test_auth_oauth_client_jwt_server", "case": "JWV request whose key is cached is answered at once, also while a retrieval is stalled"},
+    {"id": "JWV-P-408", "polarity": "positive", "rows": ["JWV-12"], "lane": "L1", "test": "mcp_sdk_test_auth_oauth_client_jwt_server", "case": "JWV application verifier on the verification executor is asked once and holds no request thread"},
+    {"id": "JWV-P-409", "polarity": "positive", "rows": ["JWV-12"], "lane": "L1", "test": "mcp_sdk_test_auth_oauth_client_jwt_server", "case": "JWV application verifier that answers through its callback admits the request afterwards"},
+    {"id": "JWV-P-410", "polarity": "positive", "rows": ["JWV-12"], "lane": "L1", "test": "mcp_sdk_test_auth_oauth_client_jwt_server", "case": "JWV HTTP server answers other requests while more token verifications wait than it has threads"},
+    {"id": "JWV-P-411", "polarity": "positive", "rows": ["JWV-12"], "lane": "L1", "test": "mcp_sdk_test_auth_oauth_client_jwt_server", "case": "JWV request that finds a key set past its refresh interval follows the cache's refresh rule"},
+    {"id": "JWV-P-412", "polarity": "positive", "rows": ["JWV-12"], "lane": "L1", "test": "mcp_sdk_test_auth_oauth_client_jwt_server", "case": "JWV verification still waiting when its verifier is destroyed completes once and never owns the key cache"},
+    {"id": "JWV-N-406", "polarity": "negative", "rows": ["JWV-12"], "lane": "L1", "test": "mcp_sdk_test_auth_oauth_client_jwt_server", "case": "JWV deferred request with a token the retrieved keys do not verify is refused"},
+    {"id": "JWV-N-407", "polarity": "negative", "rows": ["JWV-12"], "lane": "L1", "test": "mcp_sdk_test_auth_oauth_client_jwt_server", "case": "JWV deferred request is refused when the key endpoint is down"},
+    {"id": "JWV-N-408", "polarity": "negative", "rows": ["JWV-12"], "lane": "L1", "test": "mcp_sdk_test_auth_oauth_client_jwt_server", "case": "JWV verification task the executor drops, and a verifier that throws, refuse the request"},
+    {"id": "JWV-N-409", "polarity": "negative", "rows": ["JWV-12"], "lane": "L1", "test": "mcp_sdk_test_auth_oauth_client_jwt_server", "case": "JWV request without a token, or with a malformed one, is refused without waiting for keys"}
+  ]
+}
