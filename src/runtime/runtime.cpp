@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -211,6 +212,7 @@ struct Runtime::WorkerGroup
 {
   std::shared_ptr<State> state;
   std::vector<std::thread> threads;
+  std::vector<std::shared_ptr<std::atomic<bool>>> exitedFlags;
 
   auto joinAll() noexcept -> void
   {
@@ -229,6 +231,7 @@ struct Runtime::WorkerGroup
       }
     }
     threads.clear();
+    exitedFlags.clear();
   }
   class RetiredRegistry
   {
@@ -319,11 +322,36 @@ struct Runtime::WorkerGroup
 
     static auto preserveAtExitOnSelfThread(std::unique_ptr<WorkerGroup> group) noexcept -> void
     {
+      if (group == nullptr)
+      {
+        return;
+      }
+      if (group->state != nullptr)
+      {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds {250};
+        while (group->state->activeWorkers.load(std::memory_order_acquire) > 1 && std::chrono::steady_clock::now() < deadline)
+        {
+          std::this_thread::yield();
+        }
+      }
+      for (std::size_t idx = 0; idx < group->threads.size() && idx < group->exitedFlags.size(); ++idx)
+      {
+        if (group->exitedFlags[idx] != nullptr && group->exitedFlags[idx]->load(std::memory_order_acquire) && group->threads[idx].joinable())
+        {
+          try
+          {
+            group->threads[idx].join();
+          }
+          catch (...)
+          {
+            // Never throw during at-exit sibling worker join.
+          }
+        }
+      }
       // Reached only when std::exit() is called from inside one of the runtime's own worker
       // threads: static destruction runs on that worker thread, so calling std::thread::~thread()
-      // or pthread_join(self) / WaitForSingleObject(self) would terminate or deadlock. Keeping the
-      // group anchored in a static root pointer avoids std::terminate() and remains reachable for
-      // LeakSanitizer as the process exits immediately afterward.
+      // on the remaining self entry would terminate. Keeping it anchored in a static root pointer
+      // avoids std::terminate() and remains reachable as the process exits immediately afterward.
       static std::mutex anchorMutex;
       static std::vector<WorkerGroup *> anchoredAtExit;
       try
@@ -352,14 +380,20 @@ struct Runtime::WorkerGroup
   struct WorkerExitGuard
   {
     std::shared_ptr<State> ownedState;
+    std::shared_ptr<std::atomic<bool>> exitedFlag;
 
-    explicit WorkerExitGuard(std::shared_ptr<State> stateIn) noexcept
+    WorkerExitGuard(std::shared_ptr<State> stateIn, std::shared_ptr<std::atomic<bool>> exitedIn) noexcept
       : ownedState(std::move(stateIn))
+      , exitedFlag(std::move(exitedIn))
     {
     }
 
     ~WorkerExitGuard() noexcept
     {
+      if (exitedFlag != nullptr)
+      {
+        exitedFlag->store(true, std::memory_order_release);
+      }
       if (ownedState != nullptr && ownedState->activeWorkers.fetch_sub(1, std::memory_order_acq_rel) == 1 && ownedState->shutDown.load(std::memory_order_acquire))
       {
         ownedState->shutdownOwnedServices();
@@ -372,18 +406,23 @@ struct Runtime::WorkerGroup
     auto operator=(WorkerExitGuard &&) -> WorkerExitGuard & = delete;
   };
 
-  static auto spawnPoolWorkers(const std::shared_ptr<State> &state, ManagedIoContext &context, std::size_t count, const char *threadRoleLabel, std::vector<std::thread> &threadsOut)
-    -> void
+  static auto spawnPoolWorkers(const std::shared_ptr<State> &state,
+                               ManagedIoContext &context,
+                               std::size_t count,
+                               const char *threadRoleLabel,
+                               std::vector<std::thread> &threadsOut,
+                               std::vector<std::shared_ptr<std::atomic<bool>>> &exitedFlagsOut) -> void
   {
     for (std::size_t i = 0; i < count; ++i)
     {
+      auto exited = std::make_shared<std::atomic<bool>>(false);
       state->activeWorkers.fetch_add(1, std::memory_order_acq_rel);
       try
       {
         threadsOut.emplace_back(detail::threadBoundary(
-          [state, &context]() -> void
+          [state, &context, exited]() -> void
           {
-            const WorkerExitGuard exitGuard(state);
+            const WorkerExitGuard exitGuard(state, exited);
 
             while (!state->shutDown.load(std::memory_order_acquire))
             {
@@ -400,6 +439,7 @@ struct Runtime::WorkerGroup
           },
           state->errorReporter,
           threadRoleLabel));
+        exitedFlagsOut.push_back(std::move(exited));
       }
       catch (...)
       {
@@ -476,12 +516,13 @@ auto Runtime::create(RuntimeOptions options) -> std::shared_ptr<Runtime>
   auto workers = std::make_unique<WorkerGroup>();
   workers->state = state;
   workers->threads.reserve(ioThreads + handlerThreads + blockingThreads);
+  workers->exitedFlags.reserve(ioThreads + handlerThreads + blockingThreads);
 
   try
   {
-    WorkerGroup::spawnPoolWorkers(state, *state->ioContext, ioThreads, "Runtime::io", workers->threads);
-    WorkerGroup::spawnPoolWorkers(state, *state->handlerContext, handlerThreads, "Runtime::handler", workers->threads);
-    WorkerGroup::spawnPoolWorkers(state, *state->blockingContext, blockingThreads, "Runtime::blocking", workers->threads);
+    WorkerGroup::spawnPoolWorkers(state, *state->ioContext, ioThreads, "Runtime::io", workers->threads, workers->exitedFlags);
+    WorkerGroup::spawnPoolWorkers(state, *state->handlerContext, handlerThreads, "Runtime::handler", workers->threads, workers->exitedFlags);
+    WorkerGroup::spawnPoolWorkers(state, *state->blockingContext, blockingThreads, "Runtime::blocking", workers->threads, workers->exitedFlags);
   }
   catch (...)
   {
