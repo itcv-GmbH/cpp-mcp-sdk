@@ -20,7 +20,7 @@ namespace mcp::detail
  * - InboundLoop(LoopBody) may throw std::bad_alloc on memory allocation failure
  *
  * @subsection Destruction
- * - ~InboundLoop() default destructor
+ * - ~InboundLoop() stops the loop and joins its thread (see join())
  *
  * @subsection Lifecycle Operations
  * - start() may throw std::runtime_error if thread creation fails
@@ -45,8 +45,11 @@ namespace mcp::detail
  * @endcode
  *
  * @subsection Thread Safety
- * - stop(), join(), isRunning() are safe to call from any thread
- * - Multiple start/stop calls are handled safely
+ * - start(), stop(), join() and isRunning() may be called concurrently from any thread
+ *   other than the loop's own; start() and join() are serialised with each other
+ * - The loop's own thread cannot join itself: inside the loop body call only stop(),
+ *   isRunning() and, while the loop runs, start() (a no-op then); never join(), the
+ *   destructor, or a start() after stop()
  */
 class MCP_SDK_EXPORT InboundLoop
 {
@@ -65,15 +68,17 @@ public:
   auto operator=(InboundLoop &&) -> InboundLoop & = delete;
 
   /// Starts the inbound loop by spawning a thread that runs the loop body.
-  /// If already running, this is a no-op.
+  /// If already running, this is a no-op. If an earlier run has not been
+  /// joined yet, start() joins it first, waiting for its body to return.
   void start();
 
   /// Stops the inbound loop by clearing the run flag.
   /// Does not wait for the thread to finish - call join() for that.
   void stop();
 
-  /// Joins the thread, waiting for it to complete.
-  /// If the thread is not running, this is a no-op.
+  /// Joins the thread, waiting for the loop body to return.
+  /// If no thread was started or it was joined already, this is a no-op.
+  /// Concurrent calls each return once the body has returned.
   void join();
 
   /// Returns whether the loop is currently running.
