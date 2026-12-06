@@ -19,6 +19,7 @@
 #include <thread>
 #include <utility>
 #include <variant>
+#include <vector>
 
 #include <catch2/catch_test_macros.hpp>
 #include <mcp/http/all.hpp>
@@ -29,6 +30,8 @@
 #include <mcp/server/all.hpp>
 #include <mcp/server/streamable_http_runner.hpp>
 #include <mcp/transport/all.hpp>
+#include <mcp/util/in_memory_task_store.hpp>
+#include <mcp/util/task_status.hpp>
 
 #include "cm_support.hpp"
 
@@ -905,4 +908,126 @@ TEST_CASE("http runner: a message the stateless server sends outside any request
   REQUIRE(listen.statusCode == kHttpOk);
   CHECK_FALSE(sseCarriesNotification(listen.body, kBroadcastMethod));
   runner.stop();
+}
+
+// ---- G-02, follow-up: task workers, servers published during stop() ----------
+
+namespace
+{
+
+/// What the servers of the follow-up G-02 cases report to the test. Shared by
+/// every server of one runner; handlers hold it by shared_ptr.
+struct StopHooks
+{
+  /// The task store of every server the factory builds.
+  std::shared_ptr<mcp::util::InMemoryTaskStore> taskStore = std::make_shared<mcp::util::InMemoryTaskStore>();
+
+  Gate workerWaiting;
+  Gate workerReturned;
+  std::atomic<bool> workerReplyError {false};
+};
+
+/// Sends a request to the client without a timeout, opens @p waiting and
+/// waits for the reply. True when the reply is an error.
+auto askClientAndWait(const std::weak_ptr<mcp::server::Server> &self, const mcp::jsonrpc::RequestContext &context, std::string questionId, Gate &waiting) -> bool
+{
+  const std::shared_ptr<mcp::server::Server> owner = self.lock();
+  if (!owner)
+  {
+    waiting.open();
+    return true;
+  }
+
+  mcp::jsonrpc::Request question;
+  question.id = std::move(questionId);
+  question.method = "test/clientQuestion";
+  question.params = JsonValue::object();
+  std::future<mcp::jsonrpc::Response> reply = owner->sendRequest(context, std::move(question));
+  waiting.open();
+  return std::holds_alternative<mcp::jsonrpc::ErrorResponse>(reply.get());
+}
+
+/// Tools:
+/// - task-ask (task required): its task worker asks the client and waits for
+///   the reply.
+auto makeStopServer(const std::shared_ptr<StopHooks> &hooks) -> std::shared_ptr<mcp::server::Server>
+{
+  mcp::lifecycle::session::TasksCapability tasks;
+  tasks.toolsCall = true;
+  mcp::server::ServerConfiguration configuration;
+  configuration.capabilities =
+    mcp::lifecycle::session::ServerCapabilities(std::nullopt, std::nullopt, std::nullopt, std::nullopt, mcp::lifecycle::session::ToolsCapability {}, tasks, std::nullopt);
+  configuration.taskStore = hooks->taskStore;
+  auto server = mcp::server::Server::create(std::move(configuration));
+  const std::weak_ptr<mcp::server::Server> self = server;
+
+  mcp::server::ToolDefinition taskAsk = makeToolDefinition("task-ask");
+  taskAsk.execution = JsonValue::object();
+  (*taskAsk.execution)["taskSupport"] = "required";
+  server->registerTool(std::move(taskAsk),
+                       [hooks, self](const mcp::server::ToolCallContext &context) -> mcp::server::CallToolResult
+                       {
+                         hooks->workerReplyError.store(askClientAndWait(self, context.requestContext, "task-question", hooks->workerWaiting));
+                         hooks->workerReturned.open();
+                         return mcp::server::CallToolResult::text("asked");
+                       });
+
+  return server;
+}
+
+auto makeStopFactory(const std::shared_ptr<StopHooks> &hooks) -> mcp::server::ServerFactory
+{
+  return [hooks]() -> std::shared_ptr<mcp::server::Server> { return makeStopServer(hooks); };
+}
+
+auto makeTaskToolCallJson(std::int64_t id, std::string_view tool) -> std::string
+{
+  return R"({"jsonrpc":"2.0","id":)" + std::to_string(id) + R"(,"method":"tools/call","params":{"name":")" + std::string(tool) + R"(","arguments":{},"task":{"ttl":60000}}})";
+}
+
+/// The task id of a CreateTaskResult answer (legacy encoding).
+auto taskIdOf(const mcp_http::ServerResponse &response) -> std::optional<std::string>
+{
+  const std::optional<mcp::jsonrpc::Message> message = parseBody(response);
+  if (!message.has_value() || !std::holds_alternative<mcp::jsonrpc::SuccessResponse>(*message))
+  {
+    return std::nullopt;
+  }
+  const JsonValue &result = std::get<mcp::jsonrpc::SuccessResponse>(*message).result;
+  if (!result.contains("task") || !result["task"].contains("taskId"))
+  {
+    return std::nullopt;
+  }
+  return result["task"]["taskId"].as<std::string>();
+}
+
+}  // namespace
+
+TEST_CASE("http runner: stop() cancels the task of a task worker that awaits a client reply without a timeout", "[concurrency][gap][GAP-P-512]")
+{
+  const auto hooks = std::make_shared<StopHooks>();
+  mcp::server::StreamableHttpServerRunner runner(makeStopFactory(hooks), makeRunnerOptions(true));
+  runner.start();
+  const std::string url = endpointUrl(runner);
+  const std::string sessionId = initializeSession(url);
+
+  // The task's worker asks the client and waits; the client never replies.
+  const mcp_http::ServerResponse created = execute(url, makePost(makeTaskToolCallJson(2, "task-ask"), sessionId));
+  INFO("task-augmented tools/call: " << describe(created));
+  const std::optional<std::string> taskId = taskIdOf(created);
+  REQUIRE(taskId.has_value());
+  REQUIRE(hooks->workerWaiting.waitFor(kMustHappen));
+
+  if (!cm_support::completesWithin(kMustHappen, [&runner]() -> void { runner.stop(); }))
+  {
+    cm_support::failAndAbandon("runner.stop() did not return while a task worker awaited a client reply");
+  }
+
+  // A worker released by its aborted request finds its task already
+  // terminal: stopping the runner cancelled it.
+  REQUIRE(hooks->workerReturned.waitFor(kMustHappen));
+  CHECK(hooks->workerReplyError.load());
+  const mcp::util::TaskRecordResult record = hooks->taskStore->getTask(*taskId, std::nullopt);
+  REQUIRE(record.error == mcp::util::TaskStoreError::kNone);
+  CHECK(mcp::util::toString(record.task.status) == mcp::util::toString(mcp::util::TaskStatus::kCancelled));
 }

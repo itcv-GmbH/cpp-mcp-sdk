@@ -148,6 +148,16 @@
       "test": "mcp_sdk_test_concurrency_gap_http_runner",
       "case": "http runner: a message the stateless server sends outside any request does not reach a session-less legacy GET",
       "state": "prefix"
+    },
+    {
+      "id": "GAP-P-512",
+      "polarity": "positive",
+      "rows": [
+        "GAP-02"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_http_runner",
+      "case": "http runner: stop() cancels the task of a task worker that awaits a client reply without a timeout"
     }
   ]
 }

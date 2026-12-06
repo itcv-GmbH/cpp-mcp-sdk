@@ -339,12 +339,13 @@ struct StreamableHttpServerRunner::Impl
     }
   }
 
-  /// Completes the pending outbound requests of every server the runner
-  /// holds with an error and makes them refuse new ones, so a handler that
+  /// Cancels the tasks of every server the runner holds, then completes
+  /// their pending outbound requests with an error and makes them refuse new
+  /// ones (Server::cancelTasksThenStopOutboundRequests), so a handler that
   /// waits on a peer's reply on an HTTP I/O thread returns and the runtime
-  /// can join that thread. Servers keep serving otherwise; stopAllServers()
-  /// stops them afterwards.
-  auto stopOutboundRequestsOfAllServers() -> void
+  /// can join that thread. Servers keep serving otherwise, except that they
+  /// start no new task worker; stopAllServers() stops them afterwards.
+  auto cancelTasksThenStopOutboundRequestsOfAllServers() -> void
   {
     std::vector<std::shared_ptr<Server>> servers;
     {
@@ -367,7 +368,7 @@ struct StreamableHttpServerRunner::Impl
     {
       if (server)
       {
-        server->stopOutboundRequests();
+        server->cancelTasksThenStopOutboundRequests();
       }
     }
   }
@@ -1339,10 +1340,11 @@ auto StreamableHttpServerRunner::stop() noexcept -> void
   impl_->running.store(false);
 
   // A handler that waits on a peer's reply would keep its I/O thread, and
-  // the runtime's join below, blocked: end those waits first.
+  // the runtime's join below, blocked: end those waits first, after the
+  // tasks of the waiting task workers are cancelled.
   try
   {
-    impl_->stopOutboundRequestsOfAllServers();
+    impl_->cancelTasksThenStopOutboundRequestsOfAllServers();
   }
   catch (...)
   {

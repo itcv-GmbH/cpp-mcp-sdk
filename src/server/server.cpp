@@ -371,23 +371,7 @@ auto Server::stop() -> void
     }
   }
 
-  // Mark every in-flight task cancelled before anything a worker waits on is
-  // released: a worker that returns once its outbound request is aborted must
-  // find its task already terminal, or it would record a normal completion.
-  if (taskWorkers_)
-  {
-    std::vector<std::pair<jsonrpc::RequestContext, std::string>> cancelTargets;
-    {
-      const std::scoped_lock lock(taskWorkers_->mutex);
-      taskWorkers_->collectCancelTargetsLocked(cancelTargets);
-    }
-    cancelTaskWorkerTargets(cancelTargets);
-  }
-
-  // Abort any in-flight outbound requests (legacy elicitation/sampling round
-  // trips) and reject new ones before joining workers so workers awaiting
-  // Server::sendRequest().get() cannot deadlock shutdown.
-  stopOutboundRequests();
+  cancelTasksThenStopOutboundRequests();
 
   if (taskWorkers_)
   {
@@ -397,8 +381,26 @@ auto Server::stop() -> void
   session_->stop();
 }
 
-auto Server::stopOutboundRequests() -> void
+auto Server::cancelTasksThenStopOutboundRequests() -> void
 {
+  // Mark every in-flight task cancelled before anything a worker waits on is
+  // released: a worker that returns once its outbound request is aborted must
+  // find its task already terminal, or it would record a normal completion.
+  // New workers are refused in the same step, so none starts in between.
+  if (taskWorkers_)
+  {
+    std::vector<std::pair<jsonrpc::RequestContext, std::string>> cancelTargets;
+    {
+      const std::scoped_lock lock(taskWorkers_->mutex);
+      taskWorkers_->stopping = true;
+      taskWorkers_->collectCancelTargetsLocked(cancelTargets);
+    }
+    cancelTaskWorkerTargets(cancelTargets);
+  }
+
+  // Abort any in-flight outbound requests (legacy elicitation/sampling round
+  // trips) and reject new ones before joining workers so workers awaiting
+  // Server::sendRequest().get() cannot deadlock shutdown.
   router_.stopOutboundRequests("Server is shutting down.");
 }
 

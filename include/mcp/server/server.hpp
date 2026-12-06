@@ -192,7 +192,7 @@ public:
 
 private:
   friend class SimpleServer;
-  // The runner aborts its servers' outbound requests before it joins its HTTP I/O threads.
+  // The runner cancels its servers' tasks and ends their outbound requests before it joins its HTTP I/O threads.
   friend class StreamableHttpServerRunner;
   struct TaskStatusObserverState;
 
@@ -257,10 +257,12 @@ private:
   struct TaskWorkerState;
   auto cancelTaskWorkerTargets(const std::vector<std::pair<jsonrpc::RequestContext, std::string>> &targets) -> void;
   auto joinTaskWorkersOnStop() -> void;
-  /// Completes every pending outbound request (sendRequest) with an error
-  /// and refuses later ones; stop() does it too. Safe to repeat and to call
-  /// while handlers run.
-  auto stopOutboundRequests() -> void;
+  /// Refuses new task workers and cancels the tasks of the running ones,
+  /// then completes every pending outbound request (sendRequest) with an
+  /// error and refuses later ones, so a worker released by its aborted
+  /// request finds its task terminal. A step of stop(); safe to repeat and
+  /// to call while handlers run.
+  auto cancelTasksThenStopOutboundRequests() -> void;
 
   std::shared_ptr<Session> session_;
   ServerConfiguration configuration_;
