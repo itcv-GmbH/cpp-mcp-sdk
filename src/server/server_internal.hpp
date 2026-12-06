@@ -7,6 +7,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -18,10 +19,14 @@
 #include <vector>
 
 #include "mcp/detail/thread_boundary.hpp"
+#include "mcp/jsonrpc/error_factories.hpp"
 #include "mcp/jsonrpc/request_context.hpp"
+#include "mcp/jsonrpc/response_factories.hpp"
+#include "mcp/jsonrpc/types.hpp"
 #include "mcp/sdk/error_reporter.hpp"
 #include "mcp/server/server.hpp"
 #include "mcp/util/task_receiver.hpp"
+#include "mcp/util/task_status.hpp"
 
 namespace mcp::server
 {
@@ -164,14 +169,33 @@ struct Server::TaskWorkerState
     joinCv.notify_all();
   }
 
+  /// Why a task's worker never ran.
+  enum class UnstartedTask : std::uint8_t
+  {
+    kServerStopping,  ///< the server is stopping: the task is cancelled
+    kWorkerNotStarted,  ///< starting the worker failed: the task failed
+  };
+
+  static constexpr std::string_view kServerStoppingMessage = "Task cancelled because server is stopping.";
   /// Status message and error of a task whose worker could not be started.
   static constexpr std::string_view kWorkerNotStartedMessage = "The task's worker could not be started.";
 
-  /// Ends a task whose worker never ran: cancels it with @p statusMessage,
-  /// so it is terminal, and releases its cancellation entry.
-  static auto abandonUnstartedTask(util::TaskReceiver &taskReceiver, const jsonrpc::RequestContext &context, std::string_view taskId, std::string statusMessage) -> void
+  /// Ends a task whose worker never ran and releases its cancellation entry:
+  /// cancelled while the server stops; failed, with an internal error, when
+  /// its worker could not be started (it never ran because of a server-side
+  /// failure).
+  static auto endUnstartedTask(util::TaskReceiver &taskReceiver, const jsonrpc::RequestContext &context, std::string_view taskId, UnstartedTask reason) -> void
   {
-    static_cast<void>(taskReceiver.cancelTask(context, taskId, std::move(statusMessage)));
+    if (reason == UnstartedTask::kWorkerNotStarted)
+    {
+      const std::string message(kWorkerNotStartedMessage);
+      const jsonrpc::Response failure = jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, message), jsonrpc::RequestId {"task-" + std::string(taskId)});
+      static_cast<void>(taskReceiver.completeTaskWithResponse(context, taskId, failure, util::TaskStatus::kCompleted, message));
+    }
+    else
+    {
+      static_cast<void>(taskReceiver.cancelTask(context, taskId, std::string(kServerStoppingMessage)));
+    }
     taskReceiver.releaseCancellation(taskId);
   }
 

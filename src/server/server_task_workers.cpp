@@ -261,12 +261,12 @@ auto Server::launchToolTask(const jsonrpc::RequestContext &context,
   catch (...)
   {
     reportCurrentException(configuration_.sessionOptions.errorReporter, "Server::launchToolTask(task worker)");
-    TaskWorkerState::abandonUnstartedTask(*taskReceiver_, context, taskId, std::string(TaskWorkerState::kWorkerNotStartedMessage));
+    TaskWorkerState::endUnstartedTask(*taskReceiver_, context, taskId, TaskWorkerState::UnstartedTask::kWorkerNotStarted);
     return jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, std::string(TaskWorkerState::kWorkerNotStartedMessage)), requestId);
   }
   if (!spawned)
   {
-    TaskWorkerState::abandonUnstartedTask(*taskReceiver_, context, taskId, std::string("Task cancelled because server is stopping."));
+    TaskWorkerState::endUnstartedTask(*taskReceiver_, context, taskId, TaskWorkerState::UnstartedTask::kServerStopping);
   }
 
   jsonrpc::SuccessResponse response;
