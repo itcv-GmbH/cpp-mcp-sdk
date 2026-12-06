@@ -1608,23 +1608,41 @@ struct HttpServerRuntime::Impl
       // Start the async accept chain
       doAccept();
 
-      // Launch worker threads
+      // Launch worker threads. Should starting one throw, the ones already
+      // started must be joined before the error leaves this frame: destroying
+      // a joinable std::thread terminates the process. The armed accept chain
+      // keeps their run() busy, so the context is stopped first; handlers
+      // still queued (the accept, a connection a worker already took) are
+      // destroyed with the context.
       std::vector<std::thread> workers;
       workers.reserve(concurrencyHint);
-      for (std::size_t i = 0; i < concurrencyHint; ++i)
+      try
       {
-        workers.emplace_back(
-          [this]() noexcept -> void
-          {
-            try
+        for (std::size_t i = 0; i < concurrencyHint; ++i)
+        {
+          workers.emplace_back(
+            [this]() noexcept -> void
             {
-              ioContext_->run();
-            }
-            catch (...)
-            {
-              reportCurrentException(options_.errorReporter, "HttpServerRuntime");
-            }
-          });
+              try
+              {
+                ioContext_->run();
+              }
+              catch (...)
+              {
+                reportCurrentException(options_.errorReporter, "HttpServerRuntime");
+              }
+            });
+        }
+      }
+      catch (...)
+      {
+        ioContext_->stop();
+        for (auto &worker : workers)
+        {
+          worker.join();
+        }
+
+        throw;
       }
       workers_ = std::move(workers);
 
@@ -1770,41 +1788,77 @@ HttpServerRuntime::HttpServerRuntime(HttpServerOptions options)
 
 HttpServerRuntime::~HttpServerRuntime()
 {
-  impl_->stop();
+  if (impl_)
+  {
+    impl_->stop();
+  }
 }
 
 HttpServerRuntime::HttpServerRuntime(HttpServerRuntime &&other) noexcept = default;
 
-auto HttpServerRuntime::operator=(HttpServerRuntime &&other) noexcept -> HttpServerRuntime & = default;
+auto HttpServerRuntime::operator=(HttpServerRuntime &&other) noexcept -> HttpServerRuntime &
+{
+  if (this != &other)
+  {
+    // The replaced runtime's threads must be joined before its Impl is
+    // destroyed: destroying a joinable std::thread terminates the process.
+    if (impl_)
+    {
+      impl_->stop();
+    }
+
+    impl_ = std::move(other.impl_);
+  }
+
+  return *this;
+}
 
 auto HttpServerRuntime::setRequestHandler(HttpRequestHandler handler) -> void
 {
+  if (!impl_)
+  {
+    throw std::logic_error("HttpServerRuntime::setRequestHandler() called on a moved-from runtime");
+  }
+
   impl_->setRequestHandler(std::move(handler));
 }
 
 auto HttpServerRuntime::setDeferrableRequestHandler(HttpDeferrableRequestHandler handler) -> void
 {
+  if (!impl_)
+  {
+    throw std::logic_error("HttpServerRuntime::setDeferrableRequestHandler() called on a moved-from runtime");
+  }
+
   impl_->setDeferrableRequestHandler(std::move(handler));
 }
 
 auto HttpServerRuntime::start() -> void
 {
+  if (!impl_)
+  {
+    throw std::logic_error("HttpServerRuntime::start() called on a moved-from runtime");
+  }
+
   impl_->start();
 }
 
 auto HttpServerRuntime::stop() noexcept -> void
 {
-  impl_->stop();
+  if (impl_)
+  {
+    impl_->stop();
+  }
 }
 
 auto HttpServerRuntime::isRunning() const noexcept -> bool
 {
-  return impl_->isRunning();
+  return impl_ && impl_->isRunning();
 }
 
 auto HttpServerRuntime::localPort() const noexcept -> std::uint16_t
 {
-  return impl_->localPort();
+  return impl_ ? impl_->localPort() : std::uint16_t {0};
 }
 
 }  // namespace mcp::transport::http
