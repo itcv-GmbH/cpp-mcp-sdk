@@ -243,6 +243,12 @@ struct StreamableHttpServerRunner::Impl
 
   mutable std::mutex sessionMutex;
 
+  // Set (under sessionMutex) when stop() takes its snapshot of the servers
+  // in cancelTasksThenStopOutboundRequestsOfAllServers(); cleared by start().
+  // A server published while it is set gets the same treatment right after
+  // its publication, so no server misses it.
+  bool serversStopping = false;
+
   // Dedicated lazy pool for stopping evicted/deleted per-session servers off
   // the HTTP I/O threads so joining a session's task workers never stalls
   // unrelated sessions. Joined during stopAllServers() before transport teardown.
@@ -350,6 +356,7 @@ struct StreamableHttpServerRunner::Impl
     std::vector<std::shared_ptr<Server>> servers;
     {
       const std::scoped_lock lock(sessionMutex);
+      serversStopping = true;
       servers.reserve(sessionServers.size() + 3);
       for (const auto &pair : sessionServers)
       {
@@ -640,34 +647,45 @@ struct StreamableHttpServerRunner::Impl
     // simultaneous first requests). Constructing and starting under
     // sessionMutex is what guarantees that; the critical section covers only
     // the one-time bootstrap, never steady-state request handling.
-    const std::scoped_lock lock(sessionMutex);
-    if (statelessServer)
+    std::shared_ptr<Server> published;
+    bool publishedWhileStopping = false;
     {
-      return statelessServer;
+      const std::scoped_lock lock(sessionMutex);
+      if (statelessServer)
+      {
+        return statelessServer;
+      }
+
+      auto candidate = createServerWithSharedPools();
+      candidate->setOutboundMessageSender(
+        [handle = transportHandle](const jsonrpc::RequestContext &msgContext, const jsonrpc::Message &message) -> void
+        {
+          // Server-initiated messages are best-effort: a stream that is gone
+          // (terminated, expired, overflowed) or a closed runner drops them.
+          static_cast<void>(handle->use(
+            [&msgContext, &message](transport::http::StreamableHttpServer &server) -> bool
+            {
+              if (msgContext.streamId.has_value())
+              {
+                return server.enqueueServerMessageToStream(*msgContext.streamId, message);
+              }
+
+              return server.enqueueServerMessage(message, msgContext.sessionId);
+            }));
+        });
+
+      // Start BEFORE publishing so concurrent handlers never observe an unstarted server.
+      candidate->start();
+      statelessServer = std::move(candidate);
+      published = statelessServer;
+      publishedWhileStopping = serversStopping;
     }
 
-    auto candidate = createServerWithSharedPools();
-    candidate->setOutboundMessageSender(
-      [handle = transportHandle](const jsonrpc::RequestContext &msgContext, const jsonrpc::Message &message) -> void
-      {
-        // Server-initiated messages are best-effort: a stream that is gone
-        // (terminated, expired, overflowed) or a closed runner drops them.
-        static_cast<void>(handle->use(
-          [&msgContext, &message](transport::http::StreamableHttpServer &server) -> bool
-          {
-            if (msgContext.streamId.has_value())
-            {
-              return server.enqueueServerMessageToStream(*msgContext.streamId, message);
-            }
-
-            return server.enqueueServerMessage(message, msgContext.sessionId);
-          }));
-      });
-
-    // Start BEFORE publishing so concurrent handlers never observe an unstarted server.
-    candidate->start();
-    statelessServer = std::move(candidate);
-    return statelessServer;
+    if (publishedWhileStopping)
+    {
+      published->cancelTasksThenStopOutboundRequests();
+    }
+    return published;
   }
 
   /// The server for the next session, single or stateless instance: the one
@@ -967,6 +985,7 @@ struct StreamableHttpServerRunner::Impl
         // If concurrent creates pushed us over max, roll our insert back.
         bool committed = false;
         bool overCapacity = false;
+        bool publishedWhileStopping = false;
         {
           const std::scoped_lock lock(sessionMutex);
           auto [it, inserted] = sessionServers.try_emplace(*routingSessionId, SessionEntry {server, outboundGate, std::chrono::steady_clock::now()});
@@ -977,6 +996,12 @@ struct StreamableHttpServerRunner::Impl
             overCapacity = true;
             committed = false;
           }
+          publishedWhileStopping = committed && serversStopping;
+        }
+
+        if (publishedWhileStopping)
+        {
+          server->cancelTasksThenStopOutboundRequests();
         }
 
         if (!committed)
@@ -1019,6 +1044,7 @@ struct StreamableHttpServerRunner::Impl
         // Start BEFORE publishing so concurrent handlers never observe an unstarted server.
         candidate->start();
 
+        bool publishedWhileStopping = false;
         {
           const std::scoped_lock lock(sessionMutex);
           if (singleServer)
@@ -1030,6 +1056,7 @@ struct StreamableHttpServerRunner::Impl
           {
             singleServer = candidate;
             server = candidate;
+            publishedWhileStopping = serversStopping;
           }
         }
 
@@ -1043,6 +1070,10 @@ struct StreamableHttpServerRunner::Impl
           {
             ::detail::suppressException();
           }
+        }
+        else if (publishedWhileStopping)
+        {
+          candidate->cancelTasksThenStopOutboundRequests();
         }
       }
 
@@ -1212,6 +1243,10 @@ auto StreamableHttpServerRunner::start() -> void
   {
     const std::scoped_lock lock(impl_->stopPoolMutex);
     impl_->stopPoolShutDown = false;
+  }
+  {
+    const std::scoped_lock lock(impl_->sessionMutex);
+    impl_->serversStopping = false;
   }
   // A server that would refuse to start (Server::validateStart) stops the
   // runner's start before it accepts connections; the reason reaches the

@@ -158,6 +158,16 @@
       "lane": "L1",
       "test": "mcp_sdk_test_concurrency_gap_http_runner",
       "case": "http runner: stop() cancels the task of a task worker that awaits a client reply without a timeout"
+    },
+    {
+      "id": "GAP-P-513",
+      "polarity": "positive",
+      "rows": [
+        "GAP-02"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_http_runner",
+      "case": "http runner: stop() also ends the outbound requests of a server published after it took its snapshot"
     }
   ]
 }

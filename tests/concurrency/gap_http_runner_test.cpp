@@ -22,6 +22,10 @@
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
+#include <mcp/auth/oauth_server_authorization_options.hpp>
+#include <mcp/auth/oauth_token_verification_request.hpp>
+#include <mcp/auth/oauth_token_verification_result.hpp>
+#include <mcp/auth/oauth_token_verifier.hpp>
 #include <mcp/http/all.hpp>
 #include <mcp/jsonrpc/all.hpp>
 #include <mcp/sdk/meta.hpp>
@@ -925,11 +929,99 @@ struct StopHooks
   Gate workerWaiting;
   Gate workerReturned;
   std::atomic<bool> workerReplyError {false};
+
+  Gate sessionAskWaiting;
+  Gate sessionAskReturned;
+  Gate statelessAskReturned;
+  std::atomic<bool> statelessAskError {false};
+
+  /// The bearer token kHoldToken waits in the verifier until verifierRelease opens.
+  Gate verifierEntered;
+  Gate verifierRelease;
+
+  std::mutex serversMutex;
+  std::vector<std::weak_ptr<mcp::server::Server>> servers;
+
+  /// Stops every server the factory built, which ends their outbound
+  /// requests: lets a case whose runner.stop() blocked finish and fail.
+  auto stopEveryServer() -> void
+  {
+    std::vector<std::shared_ptr<mcp::server::Server>> alive;
+    {
+      const std::scoped_lock lock(serversMutex);
+      for (const std::weak_ptr<mcp::server::Server> &server : servers)
+      {
+        if (std::shared_ptr<mcp::server::Server> locked = server.lock())
+        {
+          alive.push_back(std::move(locked));
+        }
+      }
+    }
+    for (const std::shared_ptr<mcp::server::Server> &server : alive)
+    {
+      server->stop();
+    }
+  }
 };
 
-/// Sends a request to the client without a timeout, opens @p waiting and
-/// waits for the reply. True when the reply is an error.
-auto askClientAndWait(const std::weak_ptr<mcp::server::Server> &self, const mcp::jsonrpc::RequestContext &context, std::string questionId, Gate &waiting) -> bool
+constexpr std::string_view kGoodToken = "good-token";
+constexpr std::string_view kHoldToken = "hold-token";
+
+/// Accepts every token; kHoldToken first waits for verifierRelease. Without
+/// a verification executor the runner calls it inline on the HTTP I/O thread
+/// of the request, before the request reaches the runner's servers.
+class HoldingVerifier final : public mcp::auth::OAuthTokenVerifier
+{
+public:
+  explicit HoldingVerifier(std::shared_ptr<StopHooks> hooks)
+    : hooks_(std::move(hooks))
+  {
+  }
+
+  auto verifyToken(const mcp::auth::OAuthTokenVerificationRequest &request) const -> mcp::auth::OAuthTokenVerificationResult override
+  {
+    if (request.bearerToken == kHoldToken)
+    {
+      hooks_->verifierEntered.open();
+      static_cast<void>(hooks_->verifierRelease.waitFor(kHandlerBackstop));
+    }
+
+    mcp::auth::OAuthTokenVerificationResult result;
+    result.status = mcp::auth::OAuthTokenVerificationStatus::kValid;
+    result.audienceBound = true;
+    result.authorizationContext.taskIsolationKey = "principal-a";
+    return result;
+  }
+
+private:
+  std::shared_ptr<StopHooks> hooks_;
+};
+
+/// Opens the verifier gate, so a case that fails half way still lets the
+/// runner stop. Declare it after the runner.
+class ReleaseVerifierOnExit
+{
+public:
+  explicit ReleaseVerifierOnExit(std::shared_ptr<StopHooks> hooks)
+    : hooks_(std::move(hooks))
+  {
+  }
+
+  ~ReleaseVerifierOnExit() { hooks_->verifierRelease.open(); }
+
+  ReleaseVerifierOnExit(const ReleaseVerifierOnExit &) = delete;
+  ReleaseVerifierOnExit(ReleaseVerifierOnExit &&) = delete;
+  auto operator=(const ReleaseVerifierOnExit &) -> ReleaseVerifierOnExit & = delete;
+  auto operator=(ReleaseVerifierOnExit &&) -> ReleaseVerifierOnExit & = delete;
+
+private:
+  std::shared_ptr<StopHooks> hooks_;
+};
+
+/// Sends a @p method request without a timeout, opens @p waiting and waits
+/// for the reply. True when the reply is an error.
+auto askClientAndWait(const std::weak_ptr<mcp::server::Server> &self, const mcp::jsonrpc::RequestContext &context, std::string method, std::string questionId, Gate &waiting)
+  -> bool
 {
   const std::shared_ptr<mcp::server::Server> owner = self.lock();
   if (!owner)
@@ -940,7 +1032,7 @@ auto askClientAndWait(const std::weak_ptr<mcp::server::Server> &self, const mcp:
 
   mcp::jsonrpc::Request question;
   question.id = std::move(questionId);
-  question.method = "test/clientQuestion";
+  question.method = std::move(method);
   question.params = JsonValue::object();
   std::future<mcp::jsonrpc::Response> reply = owner->sendRequest(context, std::move(question));
   waiting.open();
@@ -950,6 +1042,13 @@ auto askClientAndWait(const std::weak_ptr<mcp::server::Server> &self, const mcp:
 /// Tools:
 /// - task-ask (task required): its task worker asks the client and waits for
 ///   the reply.
+/// - session-ask: asks the client of its session and waits for the reply
+///   inline (on the HTTP I/O thread).
+/// - stateless-ask: pings a peer through a context without a revision and
+///   waits for the reply inline. Server::sendRequest refuses a 2026-07-28
+///   context, and a server session that never ran initialize may send only
+///   ping; the shared stateless server may still reach a session-less legacy
+///   peer this way.
 auto makeStopServer(const std::shared_ptr<StopHooks> &hooks) -> std::shared_ptr<mcp::server::Server>
 {
   mcp::lifecycle::session::TasksCapability tasks;
@@ -959,6 +1058,10 @@ auto makeStopServer(const std::shared_ptr<StopHooks> &hooks) -> std::shared_ptr<
     mcp::lifecycle::session::ServerCapabilities(std::nullopt, std::nullopt, std::nullopt, std::nullopt, mcp::lifecycle::session::ToolsCapability {}, tasks, std::nullopt);
   configuration.taskStore = hooks->taskStore;
   auto server = mcp::server::Server::create(std::move(configuration));
+  {
+    const std::scoped_lock lock(hooks->serversMutex);
+    hooks->servers.push_back(server);
+  }
   const std::weak_ptr<mcp::server::Server> self = server;
 
   mcp::server::ToolDefinition taskAsk = makeToolDefinition("task-ask");
@@ -967,8 +1070,25 @@ auto makeStopServer(const std::shared_ptr<StopHooks> &hooks) -> std::shared_ptr<
   server->registerTool(std::move(taskAsk),
                        [hooks, self](const mcp::server::ToolCallContext &context) -> mcp::server::CallToolResult
                        {
-                         hooks->workerReplyError.store(askClientAndWait(self, context.requestContext, "task-question", hooks->workerWaiting));
+                         hooks->workerReplyError.store(askClientAndWait(self, context.requestContext, "test/clientQuestion", "task-question", hooks->workerWaiting));
                          hooks->workerReturned.open();
+                         return mcp::server::CallToolResult::text("asked");
+                       });
+
+  server->registerTool(makeToolDefinition("session-ask"),
+                       [hooks, self](const mcp::server::ToolCallContext &context) -> mcp::server::CallToolResult
+                       {
+                         static_cast<void>(askClientAndWait(self, context.requestContext, "test/clientQuestion", "session-question", hooks->sessionAskWaiting));
+                         hooks->sessionAskReturned.open();
+                         return mcp::server::CallToolResult::text("asked");
+                       });
+
+  server->registerTool(makeToolDefinition("stateless-ask"),
+                       [hooks, self](const mcp::server::ToolCallContext & /*context*/) -> mcp::server::CallToolResult
+                       {
+                         Gate waiting;
+                         hooks->statelessAskError.store(askClientAndWait(self, mcp::jsonrpc::RequestContext {}, "ping", "stateless-question", waiting));
+                         hooks->statelessAskReturned.open();
                          return mcp::server::CallToolResult::text("asked");
                        });
 
@@ -1001,6 +1121,37 @@ auto taskIdOf(const mcp_http::ServerResponse &response) -> std::optional<std::st
   return result["task"]["taskId"].as<std::string>();
 }
 
+auto withBearer(mcp_http::ServerRequest request, std::string_view token) -> mcp_http::ServerRequest
+{
+  mcp_http::setHeader(request.headers, mcp_http::kHeaderAuthorization, "Bearer " + std::string(token));
+  return request;
+}
+
+/// Session runner whose requests need a bearer token (HoldingVerifier).
+auto makeAuthorizedRunnerOptions(const std::shared_ptr<StopHooks> &hooks) -> mcp::server::StreamableHttpServerRunnerOptions
+{
+  mcp::server::StreamableHttpServerRunnerOptions options = makeRunnerOptions(true);
+  mcp::auth::OAuthServerAuthorizationOptions authorization;
+  authorization.tokenVerifier = std::make_shared<HoldingVerifier>(hooks);
+  authorization.protectedResourceMetadata.resource = "https://mcp.example.com/mcp";
+  authorization.protectedResourceMetadata.authorizationServers = {"https://auth.example.com"};
+  options.transportOptions.http.authorization = std::move(authorization);
+  return options;
+}
+
+/// initializeSession() with kGoodToken.
+auto initializeAuthorizedSession(const std::string &url) -> std::string
+{
+  const mcp_http::ServerResponse initializeResponse = execute(url, withBearer(makePost(makeInitializeJson(1)), kGoodToken));
+  REQUIRE(initializeResponse.statusCode == kHttpOk);
+  const std::optional<std::string> sessionId = sessionIdOf(initializeResponse);
+  REQUIRE(sessionId.has_value());
+
+  const mcp_http::ServerResponse initializedResponse = execute(url, withBearer(makePost(makeInitializedJson(), *sessionId), kGoodToken));
+  REQUIRE(initializedResponse.statusCode == kHttpAccepted);
+  return *sessionId;
+}
+
 }  // namespace
 
 TEST_CASE("http runner: stop() cancels the task of a task worker that awaits a client reply without a timeout", "[concurrency][gap][GAP-P-512]")
@@ -1030,4 +1181,60 @@ TEST_CASE("http runner: stop() cancels the task of a task worker that awaits a c
   const mcp::util::TaskRecordResult record = hooks->taskStore->getTask(*taskId, std::nullopt);
   REQUIRE(record.error == mcp::util::TaskStoreError::kNone);
   CHECK(mcp::util::toString(record.task.status) == mcp::util::toString(mcp::util::TaskStatus::kCancelled));
+}
+
+TEST_CASE("http runner: stop() also ends the outbound requests of a server published after it took its snapshot", "[concurrency][gap][GAP-P-513]")
+{
+  const auto hooks = std::make_shared<StopHooks>();
+  mcp::server::StreamableHttpServerRunner runner(makeStopFactory(hooks), makeAuthorizedRunnerOptions(hooks));
+  runner.start();
+  const ReleaseVerifierOnExit release(hooks);
+  const std::string url = endpointUrl(runner);
+  // The session takes the server start() built; no stateless server exists yet.
+  const std::string sessionId = initializeAuthorizedSession(url);
+
+  // A handler of the session waits for a client reply on an I/O thread.
+  // stop() ends that wait when it takes its snapshot of the servers.
+  Exchange sessionAsk(url, withBearer(makePost(makeToolCallJson(2, "session-ask"), sessionId), kGoodToken));
+  REQUIRE(hooks->sessionAskWaiting.waitFor(kMustHappen));
+
+  // The first stateless request waits in the verifier, before the runner
+  // builds and publishes the stateless server.
+  Exchange statelessAsk(url, withBearer(makeModernPost(3, "tools/call", std::string("stateless-ask")), kHoldToken));
+  REQUIRE(hooks->verifierEntered.waitFor(kMustHappen));
+
+  // No REQUIRE between the thread start and its join.
+  const auto stopped = std::make_shared<std::promise<void>>();
+  std::future<void> stoppedFuture = stopped->get_future();
+  std::thread stopper(
+    [&runner, stopped]() -> void
+    {
+      runner.stop();
+      stopped->set_value();
+    });
+
+  // Once the session's handler has returned, stop() has taken its snapshot.
+  // Then the stateless request goes on: the runner publishes the stateless
+  // server, whose handler pings a peer and waits for the reply.
+  const bool snapshotTaken = hooks->sessionAskReturned.waitFor(kMustHappen);
+  hooks->verifierRelease.open();
+
+  const bool stopReturnedInTime = stoppedFuture.wait_for(kMustHappen) == std::future_status::ready;
+  if (!stopReturnedInTime)
+  {
+    // stop() is joining the I/O thread the stateless handler blocks. Stop
+    // every server by hand so stop() can finish and the case fails normally.
+    hooks->stopEveryServer();
+    if (stoppedFuture.wait_for(kMustHappen) != std::future_status::ready)
+    {
+      stopper.detach();
+      cm_support::failAndAbandon("runner.stop() still blocked after every server was stopped by hand");
+    }
+  }
+  stopper.join();
+
+  CHECK(snapshotTaken);
+  CHECK(stopReturnedInTime);
+  REQUIRE(hooks->statelessAskReturned.waitFor(kMustHappen));
+  CHECK(hooks->statelessAskError.load());
 }
