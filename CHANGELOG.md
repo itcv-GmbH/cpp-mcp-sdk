@@ -25,7 +25,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `std::bad_alloc`) is answered with an internal error (or a future holding `std::bad_alloc` if constructing that error
   response itself runs out of memory) and its task is recorded `failed`, instead of terminating the process or leaving
   the task `working` (on legacy sessions with `emitTaskStatusNotifications` enabled, recording that failure still emits
-  `notifications/tasks/status` for the unreturned task id; if a tool is unregistered mid-call and more than 16 further
+  `notifications/tasks/status` for the unreturned task id; if a tool is unregistered mid-call and 16 or more further
   `unregisterTool` calls evict its retired definition before an unspawned call unwinds, or under multi-allocation
   sustained OOM, destroying an already-constructed nested `jsoncons::json` value still triggers `jsoncons`'s `noexcept`
   destructor allocation). `Server::registerTool` keeps its internal tool tables consistent on `std::bad_alloc`, both
