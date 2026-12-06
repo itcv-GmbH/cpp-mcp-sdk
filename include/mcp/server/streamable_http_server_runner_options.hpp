@@ -26,8 +26,8 @@ struct StreamableHttpServerRunnerOptions
   std::optional<std::size_t> maxSessionCount;
 
   /// Optional shared completion pool used by all per-session Routers.
-  /// When not set, the runner creates a default pool with
-  /// std::thread::hardware_concurrency() workers.
+  /// When not set, the runner creates a default pool with a fixed count of
+  /// 4 worker threads, independent of the machine's core count.
   std::shared_ptr<boost::asio::thread_pool> sharedCompletionPool;
 
   /// Optional shared timeout pool used by all per-session Routers.
