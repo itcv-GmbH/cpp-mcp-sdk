@@ -17,6 +17,7 @@
 #endif
 
 #include <boost/asio/post.hpp>
+#include <boost/asio/prefer.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/strand.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -453,5 +454,150 @@ TEST_CASE("runtime: shutdown racing concurrent Completion posts on executor and 
     }
     REQUIRE(zeroCount == 0);
     REQUIRE(multiCount == 0);
+  }
+}
+
+TEST_CASE("runtime: worker and external shutdown race with retired runtimes does not deadlock", "[concurrency][cm]")
+{
+  for (int round = 0; round < 10; ++round)
+  {
+    // Populate RetiredRegistry with finished worker groups so reapFinished() has real work.
+    for (int prev = 0; prev < 3; ++prev)
+    {
+      mcp::runtime::RuntimeOptions prevOpts;
+      prevOpts.ioThreads = 1;
+      prevOpts.handlerThreads = 1;
+      prevOpts.blockingThreads = 1;
+      auto prevRt = mcp::runtime::Runtime::create(prevOpts);
+      std::promise<void> retired;
+      auto retiredFuture = retired.get_future();
+      boost::asio::post(prevRt->ioExecutor(),
+                        [rt = prevRt, &retired]() mutable -> void
+                        {
+                          rt->shutdown();
+                          rt.reset();
+                          retired.set_value();
+                        });
+      REQUIRE(retiredFuture.wait_for(std::chrono::seconds {5}) == std::future_status::ready);
+    }
+
+    mcp::runtime::RuntimeOptions opts;
+    opts.ioThreads = 2;
+    opts.handlerThreads = 1;
+    opts.blockingThreads = 1;
+    auto rt = mcp::runtime::Runtime::create(opts);
+
+    std::atomic<bool> workerStarted {false};
+    boost::asio::post(rt->ioExecutor(),
+                      [rt, &workerStarted]() -> void
+                      {
+                        workerStarted.store(true, std::memory_order_release);
+                        rt->shutdown();
+                      });
+    while (!workerStarted.load(std::memory_order_acquire))
+    {
+      std::this_thread::yield();
+    }
+    rt->shutdown();
+    REQUIRE(rt->isShutdown());
+  }
+}
+
+TEST_CASE("runtime: holding prefer(fork) across shutdown and sharing const prefer(fork) across threads are safe", "[concurrency][cm]")
+{
+  {
+    mcp::runtime::RuntimeOptions opts;
+    opts.ioThreads = 1;
+    opts.handlerThreads = 1;
+    opts.blockingThreads = 1;
+    auto rt = mcp::runtime::Runtime::create(opts);
+    const auto forkedExec = boost::asio::prefer(rt->ioExecutor(), boost::asio::execution::relationship_t::fork);
+    rt->shutdown();
+    REQUIRE(rt->isShutdown());
+    static_cast<void>(forkedExec);
+  }
+
+  for (int round = 0; round < 10; ++round)
+  {
+    mcp::runtime::RuntimeOptions opts;
+    opts.ioThreads = 2;
+    opts.handlerThreads = 1;
+    opts.blockingThreads = 1;
+    auto rt = mcp::runtime::Runtime::create(opts);
+    const auto forkedExec = boost::asio::prefer(rt->ioExecutor(), boost::asio::execution::relationship_t::fork);
+    std::atomic<bool> go {false};
+    std::thread t1(
+      [&forkedExec, &go]() -> void
+      {
+        while (!go.load(std::memory_order_acquire))
+        {
+          std::this_thread::yield();
+        }
+        forkedExec.execute([]() -> void {});
+      });
+    std::thread t2(
+      [&forkedExec, &go]() -> void
+      {
+        while (!go.load(std::memory_order_acquire))
+        {
+          std::this_thread::yield();
+        }
+        forkedExec.execute([]() -> void {});
+      });
+    go.store(true, std::memory_order_release);
+    t1.join();
+    t2.join();
+    rt->shutdown();
+    REQUIRE(rt->isShutdown());
+  }
+}
+
+TEST_CASE("runtime: steady_timer on ioExecutor and strand racing shutdown has no UAF or data race", "[concurrency][cm]")
+{
+  for (int round = 0; round < 10; ++round)
+  {
+    mcp::runtime::RuntimeOptions opts;
+    opts.ioThreads = 2;
+    opts.handlerThreads = 1;
+    opts.blockingThreads = 1;
+    auto rt = mcp::runtime::Runtime::create(opts);
+    auto ioExec = rt->ioExecutor();
+    auto strand = boost::asio::make_strand(rt->ioExecutor());
+
+    std::atomic<bool> stopLoop {false};
+    std::vector<std::thread> workers;
+    workers.reserve(4);
+    for (int t = 0; t < 2; ++t)
+    {
+      workers.emplace_back(
+        [&ioExec, &stopLoop]() -> void
+        {
+          while (!stopLoop.load(std::memory_order_acquire))
+          {
+            auto timer = std::make_shared<boost::asio::steady_timer>(ioExec, std::chrono::milliseconds {100});
+            timer->async_wait([timer](const boost::system::error_code &) -> void {});
+            timer->cancel();
+          }
+        });
+      workers.emplace_back(
+        [&strand, &stopLoop]() -> void
+        {
+          while (!stopLoop.load(std::memory_order_acquire))
+          {
+            auto timer = std::make_shared<boost::asio::steady_timer>(strand, std::chrono::milliseconds {100});
+            timer->async_wait([timer](const boost::system::error_code &) -> void {});
+            timer->cancel();
+          }
+        });
+    }
+
+    std::this_thread::sleep_for(std::chrono::milliseconds {3});
+    rt->shutdown();
+    stopLoop.store(true, std::memory_order_release);
+    for (auto &w : workers)
+    {
+      w.join();
+    }
+    REQUIRE(rt->isShutdown());
   }
 }

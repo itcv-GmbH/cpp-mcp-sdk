@@ -925,7 +925,7 @@ TEST_CASE("Router stop and destruction after Runtime::shutdown complete cleanly 
 
       REQUIRE(cb1Done.wait_for(std::chrono::seconds {5}) == std::future_status::ready);
       router->waitForActiveCallbacks();
-      REQUIRE(cb2Runs.load() == 0);
+      REQUIRE(cb2Runs.load() == 1);
     }
 
     rt->shutdown();
@@ -1093,5 +1093,100 @@ TEST_CASE("Router stop and destruction after Runtime::shutdown complete cleanly 
       REQUIRE(dropped == 0);
       REQUIRE(duplicates == 0);
     }
+  }
+}
+
+TEST_CASE("router: sendRequest(callback) delivers stop errors when stop() is called from callbackStrand or manual runtime", "[concurrency][cm]")
+{
+  SECTION("threaded runtime: stop from onProgress delivers stop error to all in-flight callbacks")
+  {
+    mcp::runtime::RuntimeOptions rtOpts;
+    rtOpts.ioThreads = 2;
+    rtOpts.handlerThreads = 2;
+    rtOpts.blockingThreads = 1;
+    auto rt = mcp::runtime::Runtime::create(rtOpts);
+
+    mcp::jsonrpc::RouterOptions rOpts;
+    rOpts.runtime = rt;
+    mcp::jsonrpc::Router router(rOpts);
+    router.setOutboundMessageSender([](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Message &) -> void {});
+
+    std::atomic<int> cb0 {0};
+    std::atomic<int> cb1 {0};
+    std::promise<void> stopFinished;
+    auto stopFuture = stopFinished.get_future();
+
+    mcp::jsonrpc::OutboundRequestOptions opts0;
+    opts0.onProgress = [&router, &stopFinished](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::ProgressUpdate &) -> void
+    {
+      router.stop("self-stop-from-progress");
+      stopFinished.set_value();
+    };
+
+    const mcp::jsonrpc::RequestContext ctx;
+    mcp::jsonrpc::Request r0;
+    r0.id = std::int64_t {1};
+    r0.method = "tools/call";
+    r0.params = mcp::jsonrpc::JsonValue::object();
+    (*r0.params)["_meta"] = mcp::jsonrpc::JsonValue::object();
+    (*r0.params)["_meta"]["progressToken"] = "tok-r2";
+    mcp::jsonrpc::Request r1;
+    r1.id = std::int64_t {2};
+    r1.method = "ping";
+
+    router.sendRequest(ctx, std::move(r0), opts0, [&cb0](mcp::jsonrpc::Response) -> void { cb0.fetch_add(1, std::memory_order_acq_rel); });
+    router.sendRequest(ctx, std::move(r1), {}, [&cb1](mcp::jsonrpc::Response) -> void { cb1.fetch_add(1, std::memory_order_acq_rel); });
+
+    mcp::jsonrpc::Notification progress;
+    progress.method = "notifications/progress";
+    progress.params = mcp::jsonrpc::JsonValue::object();
+    (*progress.params)["progressToken"] = "tok-r2";
+    (*progress.params)["progress"] = 0.5;
+    router.dispatchNotification(ctx, progress);
+
+    REQUIRE(stopFuture.wait_for(std::chrono::seconds {5}) == std::future_status::ready);
+    router.waitForActiveCallbacks();
+    CHECK(cb0.load(std::memory_order_acquire) == 1);
+    CHECK(cb1.load(std::memory_order_acquire) == 1);
+  }
+
+  SECTION("manual runtime: stop from onProgress delivers stop error to all in-flight callbacks")
+  {
+    auto rt = mcp::runtime::Runtime::manual();
+    mcp::jsonrpc::RouterOptions rOpts;
+    rOpts.runtime = rt;
+    mcp::jsonrpc::Router router(rOpts);
+    router.setOutboundMessageSender([](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Message &) -> void {});
+
+    std::atomic<int> cb0 {0};
+    std::atomic<int> cb1 {0};
+    mcp::jsonrpc::OutboundRequestOptions opts0;
+    opts0.onProgress = [&router](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::ProgressUpdate &) -> void { router.stop("manual-self-stop"); };
+
+    const mcp::jsonrpc::RequestContext ctx;
+    mcp::jsonrpc::Request r0;
+    r0.id = std::int64_t {1};
+    r0.method = "tools/call";
+    r0.params = mcp::jsonrpc::JsonValue::object();
+    (*r0.params)["_meta"] = mcp::jsonrpc::JsonValue::object();
+    (*r0.params)["_meta"]["progressToken"] = "tok-manual";
+    mcp::jsonrpc::Request r1;
+    r1.id = std::int64_t {2};
+    r1.method = "ping";
+
+    router.sendRequest(ctx, std::move(r0), opts0, [&cb0](mcp::jsonrpc::Response) -> void { cb0.fetch_add(1, std::memory_order_acq_rel); });
+    router.sendRequest(ctx, std::move(r1), {}, [&cb1](mcp::jsonrpc::Response) -> void { cb1.fetch_add(1, std::memory_order_acq_rel); });
+    static_cast<void>(rt->poll());
+
+    mcp::jsonrpc::Notification progress;
+    progress.method = "notifications/progress";
+    progress.params = mcp::jsonrpc::JsonValue::object();
+    (*progress.params)["progressToken"] = "tok-manual";
+    (*progress.params)["progress"] = 0.5;
+    router.dispatchNotification(ctx, progress);
+    static_cast<void>(rt->poll());
+
+    CHECK(cb0.load(std::memory_order_acquire) == 1);
+    CHECK(cb1.load(std::memory_order_acquire) == 1);
   }
 }

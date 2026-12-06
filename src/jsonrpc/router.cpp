@@ -1041,10 +1041,7 @@ public:
       [self = shared_from_this(), requestId, userCallback = std::move(callback)](::mcp::detail::Completion<Response>::Result result) mutable -> void
       {
         const auto invocation = self->activeCallbacksScope_.tryEnter();
-        if (!invocation.has_value() && !self->runtime_->isShutdown() && !runtime::RuntimeIoAccess::isHandlerStopped(*self->runtime_))
-        {
-          return;
-        }
+        static_cast<void>(invocation);
         Response delivered = std::holds_alternative<Response>(result)
           ? std::move(std::get<Response>(result))
           : detail::makeInternalErrorResponse(requestId, std::get<::mcp::detail::Completion<Response>::Error>(result).message);

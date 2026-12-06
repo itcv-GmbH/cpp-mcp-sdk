@@ -18,6 +18,7 @@
 
 #include <boost/asio/any_io_executor.hpp>
 #include <boost/asio/detail/scheduler.hpp>
+#include <boost/asio/detail/strand_executor_service.hpp>
 #include <boost/asio/execution.hpp>
 #include <boost/asio/execution_context.hpp>
 #include <boost/asio/executor_work_guard.hpp>
@@ -39,12 +40,13 @@ namespace
 {
 
 constexpr std::size_t kMinDefaultHandlerThreads = 4;
+constexpr std::chrono::milliseconds kSubmissionFenceDrainTimeout {50};
 
 class ManagedIoContext final : public boost::asio::io_context
 {
 public:
   ManagedIoContext() = default;
-  auto shutdownServicesOnce() noexcept -> void
+  auto shutdownStrandsAndDrain() noexcept -> void
   {
     if (servicesShutDown_.exchange(true, std::memory_order_acq_rel))
     {
@@ -52,11 +54,20 @@ public:
     }
     try
     {
-      this->boost::asio::execution_context::shutdown();
+      if (boost::asio::has_service<boost::asio::detail::strand_executor_service>(*this))
+      {
+        boost::asio::use_service<boost::asio::detail::strand_executor_service>(*this).shutdown();
+      }
+      this->restart();
+      constexpr std::size_t kMaxShutdownDrainOps = 16384;
+      for (std::size_t drained = 0; drained < kMaxShutdownDrainOps && this->poll_one() > 0; ++drained)
+      {
+      }
+      this->stop();
     }
     catch (...)
     {
-      // Service shutdown during runtime teardown must not throw.
+      // Service shutdown and drain during runtime teardown must not throw.
     }
   }
 
@@ -171,21 +182,20 @@ struct Runtime::State
     const auto activeShutdownFrame = serviceShutdownActiveFrames.tryEnter();
     static_cast<void>(activeShutdownFrame);
     submissionFence.close();
-    submissionFence.join();
+    static_cast<void>(submissionFence.join(kSubmissionFenceDrainTimeout));
 
     if (ioContext != nullptr)
     {
-      ioContext->shutdownServicesOnce();
+      ioContext->shutdownStrandsAndDrain();
     }
     if (handlerContext != nullptr)
     {
-      handlerContext->shutdownServicesOnce();
+      handlerContext->shutdownStrandsAndDrain();
     }
     if (blockingContext != nullptr)
     {
-      blockingContext->shutdownServicesOnce();
+      blockingContext->shutdownStrandsAndDrain();
     }
-
     servicesShutDownDone.store(true, std::memory_order_release);
     std::optional<detail::AsyncScope::Lease> gateLease;
     {
@@ -239,10 +249,10 @@ struct Runtime::State
       , blockingNever_(other.blockingNever_)
       , continuation_(other.continuation_)
     {
-      if (other.holdsFence_ && other.fenceHops_ > 0 && state_ != nullptr)
+      if (other.holdsFence_.load(std::memory_order_acquire) && other.fenceHops_ > 0 && state_ != nullptr)
       {
         state_->submissionFence.duplicateRaw();
-        holdsFence_ = true;
+        holdsFence_.store(true, std::memory_order_release);
         fenceHops_ = static_cast<std::uint8_t>(other.fenceHops_ - 1);
       }
     }
@@ -256,10 +266,11 @@ struct Runtime::State
         poolKind_ = other.poolKind_;
         blockingNever_ = other.blockingNever_;
         continuation_ = other.continuation_;
-        if (other.holdsFence_ && other.fenceHops_ > 0 && state_ != nullptr)
+        fenceHops_ = 0;
+        if (other.holdsFence_.load(std::memory_order_acquire) && other.fenceHops_ > 0 && state_ != nullptr)
         {
           state_->submissionFence.duplicateRaw();
-          holdsFence_ = true;
+          holdsFence_.store(true, std::memory_order_release);
           fenceHops_ = static_cast<std::uint8_t>(other.fenceHops_ - 1);
         }
       }
@@ -271,10 +282,9 @@ struct Runtime::State
       , poolKind_(other.poolKind_)
       , blockingNever_(other.blockingNever_)
       , continuation_(other.continuation_)
-      , holdsFence_(other.holdsFence_)
+      , holdsFence_(other.holdsFence_.exchange(false, std::memory_order_acq_rel))
       , fenceHops_(other.fenceHops_)
     {
-      other.holdsFence_ = false;
       other.fenceHops_ = 0;
     }
 
@@ -287,9 +297,8 @@ struct Runtime::State
         poolKind_ = other.poolKind_;
         blockingNever_ = other.blockingNever_;
         continuation_ = other.continuation_;
-        holdsFence_ = other.holdsFence_;
+        holdsFence_.store(other.holdsFence_.exchange(false, std::memory_order_acq_rel), std::memory_order_release);
         fenceHops_ = other.fenceHops_;
-        other.holdsFence_ = false;
         other.fenceHops_ = 0;
       }
       return *this;
@@ -369,22 +378,30 @@ struct Runtime::State
         return;
       }
 
+      auto wrapped = [state = state_, workFn = std::forward<Function>(function)]() mutable -> void
+      {
+        if (state != nullptr && state->shutDown.load(std::memory_order_acquire))
+        {
+          return;
+        }
+        workFn();
+      };
       const auto inner = contextPtr()->get_executor();
       if (blockingNever_ && continuation_)
       {
-        boost::asio::require(inner, boost::asio::execution::blocking_t::never, boost::asio::execution::relationship_t::continuation).execute(std::forward<Function>(function));
+        boost::asio::require(inner, boost::asio::execution::blocking_t::never, boost::asio::execution::relationship_t::continuation).execute(std::move(wrapped));
       }
       else if (blockingNever_)
       {
-        boost::asio::require(inner, boost::asio::execution::blocking_t::never).execute(std::forward<Function>(function));
+        boost::asio::require(inner, boost::asio::execution::blocking_t::never).execute(std::move(wrapped));
       }
       else if (continuation_)
       {
-        boost::asio::require(inner, boost::asio::execution::relationship_t::continuation).execute(std::forward<Function>(function));
+        boost::asio::require(inner, boost::asio::execution::relationship_t::continuation).execute(std::move(wrapped));
       }
       else
       {
-        inner.execute(std::forward<Function>(function));
+        inner.execute(std::move(wrapped));
       }
     }
 
@@ -411,20 +428,15 @@ struct Runtime::State
 
     auto releaseFence() const noexcept -> void
     {
-      if (holdsFence_)
+      if (holdsFence_.exchange(false, std::memory_order_acq_rel) && state_ != nullptr)
       {
-        holdsFence_ = false;
-        fenceHops_ = 0;
-        if (state_ != nullptr)
-        {
-          state_->submissionFence.releaseRaw();
-        }
+        state_->submissionFence.releaseRaw();
       }
     }
 
     [[nodiscard]] auto withRelationship(bool continuation) const noexcept -> OwnedExecutor
     {
-      if (!holdsFence_ && state_ != nullptr && !state_->servicesShutDownDone.load(std::memory_order_acquire))
+      if (!holdsFence_.load(std::memory_order_acquire) && state_ != nullptr && !state_->servicesShutDownDone.load(std::memory_order_acquire))
       {
         if (state_->submissionFence.tryAcquireRaw())
         {
@@ -442,8 +454,8 @@ struct Runtime::State
     OwnedPoolKind poolKind_ = OwnedPoolKind::kIo;
     bool blockingNever_ = false;
     bool continuation_ = false;
-    mutable bool holdsFence_ = false;
-    mutable std::uint8_t fenceHops_ = 0;
+    mutable std::atomic<bool> holdsFence_ {false};
+    std::uint8_t fenceHops_ = 0;
   };
 
   static_assert(sizeof(OwnedExecutor) <= sizeof(std::shared_ptr<void>) + sizeof(void *), "OwnedExecutor must fit inside boost::asio::any_io_executor small-object buffer");
@@ -687,38 +699,29 @@ struct Runtime::WorkerGroup
       }
     }
 
-    auto retire(std::unique_ptr<WorkerGroup> group) noexcept -> void
+    [[nodiscard]] auto enqueueRetired(std::unique_ptr<WorkerGroup> group) noexcept -> std::unique_ptr<WorkerGroup>
     {
       if (group == nullptr)
       {
-        return;
+        return nullptr;
       }
       if (atExitDrained_.load(std::memory_order_acquire))
       {
-        preserveAtExitOnSelfThread(std::move(group));
-        return;
+        return group;
       }
-      reapFinished();
-      bool mustPreserveAtExit = false;
       try
       {
         const std::scoped_lock lock(mutex_);
         if (atExitDrained_.load(std::memory_order_acquire))
         {
-          mustPreserveAtExit = true;
+          return group;
         }
-        else
-        {
-          retired_.push_back(std::move(group));
-        }
+        retired_.push_back(std::move(group));
+        return nullptr;
       }
       catch (...)
       {
-        mustPreserveAtExit = true;
-      }
-      if (mustPreserveAtExit)
-      {
-        preserveAtExitOnSelfThread(std::move(group));
+        return group;
       }
     }
 
@@ -810,6 +813,7 @@ struct Runtime::WorkerGroup
       // threads: static destruction runs on that worker thread, so calling std::thread::~thread()
       // on the remaining self entry would terminate. Keeping it anchored in anchoredAtExit_
       // avoids std::terminate() and remains reachable as the process exits immediately afterward.
+      const auto stateToComplete = group->state;
       try
       {
         const std::scoped_lock lock(mutex_);
@@ -819,6 +823,10 @@ struct Runtime::WorkerGroup
       {
         const WorkerGroup *const leaked = group.release();
         (void)leaked;
+      }
+      if (stateToComplete != nullptr)
+      {
+        stateToComplete->completeExternalJoinGate();
       }
     }
 
@@ -1058,21 +1066,35 @@ auto Runtime::shutdown() noexcept -> void
   }
 
   std::unique_ptr<WorkerGroup> localWorkers;
-  {
-    const std::scoped_lock lock(state->stopMutex);
-    localWorkers = std::move(workers_);
-  }
-
   if (state->runningInOwnedThread())
   {
-    if (localWorkers != nullptr)
+    std::unique_ptr<WorkerGroup> preserveAtExit;
+    auto *const registry = WorkerGroup::retiredRegistryFor(*state);
     {
-      if (auto *registry = WorkerGroup::retiredRegistryFor(*state); registry != nullptr)
+      const std::scoped_lock lock(state->stopMutex);
+      localWorkers = std::move(workers_);
+      if (localWorkers != nullptr && registry != nullptr)
       {
-        registry->retire(std::move(localWorkers));
+        preserveAtExit = registry->enqueueRetired(std::move(localWorkers));
+      }
+    }
+    if (registry != nullptr)
+    {
+      if (preserveAtExit != nullptr)
+      {
+        registry->preserveAtExitOnSelfThread(std::move(preserveAtExit));
+      }
+      else
+      {
+        registry->reapFinished();
       }
     }
     return;
+  }
+
+  {
+    const std::scoped_lock lock(state->stopMutex);
+    localWorkers = std::move(workers_);
   }
 
   if (localWorkers != nullptr)
