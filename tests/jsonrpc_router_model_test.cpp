@@ -26,7 +26,7 @@
 #include <mcp/runtime/runtime.hpp>
 #include <mcp/server/all.hpp>
 
-#if defined(MCP_SDK_ENABLE_SKILLS)
+#if MCP_SDK_ENABLE_SKILLS
 #  include <mcp/ext/skills/skill_catalog.hpp>
 #  include <mcp/ext/skills/skills_server.hpp>
 #endif
@@ -660,20 +660,20 @@ TEST_CASE("router: no SDK-registered handler runs on the blocking executor", "[c
     mcp::lifecycle::session::ResourcesCapability resourcesCap;
     mcp::lifecycle::session::PromptsCapability promptsCap;
     serverConfig.capabilities = mcp::lifecycle::session::ServerCapabilities(std::nullopt, std::nullopt, promptsCap, resourcesCap, toolsCap, std::nullopt, std::nullopt);
-#if defined(MCP_SDK_ENABLE_SKILLS)
+#if MCP_SDK_ENABLE_SKILLS
     mcp::ext::skills::SkillsServer skillsServer(mcp::ext::skills::SkillCatalog {});
     skillsServer.declare(serverConfig.capabilities);
 #endif
     auto server = mcp::server::Server::create(std::move(serverConfig));
 
-#if defined(MCP_SDK_ENABLE_SKILLS)
+#if MCP_SDK_ENABLE_SKILLS
     skillsServer.attach(*server);
 #endif
 
     Request init = makeRequest(1, "initialize");
     (*init.params)["protocolVersion"] = "2025-11-25";
     (*init.params)["capabilities"] = JsonValue::object();
-#if defined(MCP_SDK_ENABLE_SKILLS)
+#if MCP_SDK_ENABLE_SKILLS
     (*init.params)["capabilities"]["extensions"] = JsonValue::object();
     (*init.params)["capabilities"]["extensions"]["io.modelcontextprotocol/skills"] = JsonValue::object();
 #endif
@@ -691,7 +691,7 @@ TEST_CASE("router: no SDK-registered handler runs on the blocking executor", "[c
       const Response resp = server->handleRequest(RequestContext {}, makeRequest(++nextId, method)).get();
       REQUIRE(std::holds_alternative<SuccessResponse>(resp));
     }
-#if defined(MCP_SDK_ENABLE_SKILLS)
+#if MCP_SDK_ENABLE_SKILLS
     const Response skillsResp = server->handleRequest(RequestContext {}, makeRequest(50, "skills/list")).get();
     REQUIRE(std::holds_alternative<SuccessResponse>(skillsResp));
 #endif
