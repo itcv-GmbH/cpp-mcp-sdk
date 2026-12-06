@@ -181,10 +181,8 @@ with `cells_server.json`) is filled independently and touches nothing else. It m
 - A bare `mcp::jsonrpc::Router` with default (dedicated, lazily created) pools, an outbound sender
   standing in for a silent peer, and an error reporter; all three plus every handler and progress
   callback increment the counter.
-- `stop`: today's Router has no `stop()`. The matrix calls `stopOutboundRequests()` then
-  `stopTimeoutWorker()`, the calls its owners make (`Server::stop` calls the first, `Client::stop`
-  calls `abortAllInFlightRequests` and the second). `drop`: the last `std::shared_ptr<Router>` is
-  released and `~Router` runs.
+- `stop`: calls `Router::stop()`. `drop`: the last `std::shared_ptr<Router>` is released and
+  `~Router` runs.
 - States: `request-in-flight` sends a request the peer never answers (no timeout);
   `request-in-flight-with-timeout` arms `kArmedTimeout`; `legacy-handler-future-pending` dispatches an
   inbound request whose handler returns a future the test completes after the stop. Subscriptions,
@@ -192,10 +190,11 @@ with `cells_server.json`) is filled independently and touches nothing else. It m
 - Origins run where they run in production, on a test-owned transport thread that calls
   `dispatchRequest` / `dispatchNotification`: `request-handler` (handler of `cm/stop`),
   `notification-handler` (handler of the `cm/stop` notification), `progress-callback` (the
-  `onProgress` of an outbound request, fired by a `notifications/progress`). `two-origins-at-once` is
+  `onProgress` of an outbound request, fired by a `notifications/progress`), `response-callback`
+  (the callback overload of `sendRequest`, fired by `dispatchResponse`). `two-origins-at-once` is
   the external thread and the notification handler, released together by a `Rendezvous`; with `drop`
-  each releases one of two owners. `response-callback`, `subscription-callback`,
-  `token-provider-or-verifier` and `task-work-function` are `na`.
+  each releases one of two owners. `subscription-callback`, `token-provider-or-verifier` and
+  `task-work-function` are `na`.
 - After a `stop` the peer answers late, after the quiesce window (an answer would cancel a timer that
   survived the stop): the silent request gets its response, the progress request a late
   `notifications/progress` and its response.

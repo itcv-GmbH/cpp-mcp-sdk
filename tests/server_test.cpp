@@ -2611,7 +2611,6 @@ TEST_CASE("Task worker dropping the last Server reference invokes no errorReport
     auto exitSignal = std::make_shared<ExitSignal>();
     auto exitFuture = exitSignal->destroyed.get_future();
 
-    auto completionPool = std::make_shared<boost::asio::thread_pool>(1);
     mcp::lifecycle::session::ToolsCapability toolsCapability;
     mcp::lifecycle::session::TasksCapability tasksCapability;
     tasksCapability.cancel = true;
@@ -2623,8 +2622,6 @@ TEST_CASE("Task worker dropping the last Server reference invokes no errorReport
     mcp::server::ServerConfiguration config;
     config.capabilities = mcp::lifecycle::session::ServerCapabilities(std::nullopt, std::nullopt, std::nullopt, std::nullopt, toolsCapability, tasksCapability, std::nullopt);
     config.taskStore = spyStore;
-    config.routerOptionsOverride = mcp::jsonrpc::RouterOptions {};
-    config.routerOptionsOverride->completionPool = completionPool;
     config.sessionOptions.errorReporter = [serverDestroyed, postDestroyErrors, reporterToken = std::move(reporterToken)](const mcp::sdk::ErrorEvent &) -> void
     {
       if (serverDestroyed->load())
@@ -2669,20 +2666,12 @@ TEST_CASE("Task worker dropping the last Server reference invokes no errorReport
     REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(createResponse));
     REQUIRE(sync->workerLocked.get_future().wait_for(std::chrono::seconds {10}) == std::future_status::ready);
 
-    // The create response was completed on the pool thread, and that handler holds a copy
-    // of the error reporter until the pool thread has let go of it. Wait until the pool is
-    // idle, or the copy can outlive the drop below (seen once under ThreadSanitizer on CI).
-    std::promise<void> poolIdle;
-    boost::asio::post(*completionPool, [&poolIdle]() -> void { poolIdle.set_value(); });
-    REQUIRE(poolIdle.get_future().wait_for(std::chrono::seconds {10}) == std::future_status::ready);
-
     // Drop the last external reference so the worker owns the final Server reference.
     server.reset();
     sync->releaseMainDrop();
 
     // Wait for the worker closure (and its full epilogue) to finish.
     REQUIRE(exitFuture.wait_for(std::chrono::seconds {10}) == std::future_status::ready);
-    completionPool->join();
     REQUIRE(reporterExpiredAtDrop->load());
     REQUIRE(postDestroyErrors->load() == 0);
     REQUIRE(postDestroyWrites->load() == 0);
@@ -2938,7 +2927,6 @@ TEST_CASE("ToolTaskContext mutators after worker drops the last Server reference
   auto exitSignal = std::make_shared<ExitSignal>();
   auto exitFuture = exitSignal->destroyed.get_future();
 
-  auto completionPool = std::make_shared<boost::asio::thread_pool>(1);
   mcp::lifecycle::session::ToolsCapability toolsCapability;
   mcp::lifecycle::session::TasksCapability tasksCapability;
   tasksCapability.cancel = true;
@@ -2946,8 +2934,6 @@ TEST_CASE("ToolTaskContext mutators after worker drops the last Server reference
   mcp::server::ServerConfiguration config;
   config.capabilities = mcp::lifecycle::session::ServerCapabilities(std::nullopt, std::nullopt, std::nullopt, std::nullopt, toolsCapability, tasksCapability, std::nullopt);
   config.taskStore = spyStore;
-  config.routerOptionsOverride = mcp::jsonrpc::RouterOptions {};
-  config.routerOptionsOverride->completionPool = completionPool;
 
   auto server = mcp::server::Server::create(std::move(config));
   std::weak_ptr<mcp::server::Server> weakServer = server;
@@ -2996,7 +2982,6 @@ TEST_CASE("ToolTaskContext mutators after worker drops the last Server reference
   sync->releaseMainDrop();
 
   REQUIRE(exitFuture.wait_for(std::chrono::seconds {10}) == std::future_status::ready);
-  completionPool->join();
   REQUIRE_FALSE(statusMsgResult->load());
   REQUIRE_FALSE(ttlResult->load());
   REQUIRE_FALSE(pollResult->load());

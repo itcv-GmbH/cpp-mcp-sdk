@@ -8,14 +8,12 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <utility>
 #include <vector>
 
 #include "mcp/server/server.hpp"
 
 #include <boost/asio/post.hpp>
-#include <boost/asio/thread_pool.hpp>
 
 #include "mcp/ext/extension_descriptor.hpp"
 #include "mcp/ext/extension_registry.hpp"
@@ -95,6 +93,23 @@ auto Server::create(ServerConfiguration configuration) -> std::shared_ptr<Server
   return std::make_shared<Server>(std::move(session), std::move(configuration));
 }
 
+static auto resolveServerRuntime(const ServerConfiguration &configuration) -> std::shared_ptr<runtime::Runtime>
+{
+  if (configuration.runtime != nullptr)
+  {
+    return configuration.runtime;
+  }
+  if (configuration.sessionOptions.runtime != nullptr)
+  {
+    return configuration.sessionOptions.runtime;
+  }
+  if (configuration.routerOptionsOverride.has_value() && configuration.routerOptionsOverride->runtime != nullptr)
+  {
+    return configuration.routerOptionsOverride->runtime;
+  }
+  return runtime::Runtime::shared();
+}
+
 Server::Server(std::shared_ptr<lifecycle::Session> session)
   : Server(std::move(session), ServerConfiguration {})
 {
@@ -108,34 +123,28 @@ Server::Server(std::shared_ptr<lifecycle::Session> session, ServerConfiguration 
       {
         jsonrpc::RouterOptions opts;
         opts.errorReporter = configuration_.sessionOptions.errorReporter;
-
-        // Merge any routerOptionsOverride (e.g., shared thread pools from the runner)
+        opts.runtime = resolveServerRuntime(configuration_);
         if (configuration_.routerOptionsOverride.has_value())
         {
-          const auto &override = *configuration_.routerOptionsOverride;
-          if (override.completionPool)
+          const auto &overrideOpts = *configuration_.routerOptionsOverride;
+          opts.maxConcurrentInFlightRequests = overrideOpts.maxConcurrentInFlightRequests;
+          if (overrideOpts.errorReporter)
           {
-            opts.completionPool = override.completionPool;
+            opts.errorReporter = overrideOpts.errorReporter;
           }
-          if (override.timeoutPool)
+          if (overrideOpts.runtime != nullptr)
           {
-            opts.timeoutPool = override.timeoutPool;
+            opts.runtime = overrideOpts.runtime;
           }
         }
-
         return opts;
       }())
+  , runtime_(resolveServerRuntime(configuration_))
 {
   if (!session_)
   {
     throw std::invalid_argument("Server requires a non-null session");
   }
-
-  if (configuration_.routerOptionsOverride.has_value() && configuration_.routerOptionsOverride->completionPool)
-  {
-    completionPool_ = configuration_.routerOptionsOverride->completionPool;
-  }
-
   session_->setRole(lifecycle::session::SessionRole::kServer);
 
   if (!configuration_.serverInfo.has_value())
@@ -333,6 +342,7 @@ Server::~Server() noexcept
   {
     taskReceiver_->setErrorReporter(nullptr);
   }
+  router_.stop("Server destroyed before response was received.");
 }
 
 auto Server::start() -> void
@@ -378,6 +388,7 @@ auto Server::stop() -> void
     joinTaskWorkersOnStop();
   }
 
+  static_cast<void>(router_.abortAllInboundRequests("Server is shutting down."));
   session_->stop();
 }
 
@@ -416,19 +427,49 @@ auto Server::registerRequestHandler(std::string method, jsonrpc::RequestHandler 
     throw std::invalid_argument("Core request handlers are managed by Server");
   }
 
-  const std::string methodName = method;
-  router_.registerRequestHandler(std::move(method),
-                                 [this, methodName, handler = std::move(handler)](  // NOLINT(bugprone-exception-escape)
-                                   const jsonrpc::RequestContext &context,
-                                   const jsonrpc::Request &request) -> std::future<jsonrpc::Response>  // NOLINT(bugprone-exception-escape)
-                                 {
-                                   if (!isMethodServed(context, methodName))
-                                   {
-                                     return detail::makeReadyResponseFuture(detail::makeMethodNotFoundResponse(request.id, methodName));
-                                   }
+  registerAsyncRequestHandler(std::move(method), router_.adaptRequestHandler(std::move(handler)));
+}
 
-                                   return decorateModernHandlerResponse(handler(context, request), request);
-                                 });
+auto Server::registerRequestHandler(std::string method, jsonrpc::AsyncRequestHandler handler) -> void
+{
+  registerAsyncRequestHandler(std::move(method), std::move(handler));
+}
+
+auto Server::registerAsyncRequestHandler(std::string method, jsonrpc::AsyncRequestHandler handler) -> void
+{
+  if (handler == nullptr)
+  {
+    throw std::invalid_argument("Request handler must not be null");
+  }
+  if (isCoreRequestMethod(method))
+  {
+    throw std::invalid_argument("Core request handlers are managed by Server");
+  }
+  const std::string methodName = method;
+  const std::optional<lifecycle::session::Implementation> serverInfo = configuration_.serverInfo;
+  router_.registerAsyncRequestHandler(
+    std::move(method),
+    [this, methodName, serverInfo, handler = std::move(handler)](const jsonrpc::RequestContext &context, const jsonrpc::Request &request, jsonrpc::Responder responder) -> void
+    {
+      if (!isMethodServed(context, methodName))
+      {
+        static_cast<void>(responder.respond(detail::makeMethodNotFoundResponse(request.id, methodName)));
+        return;
+      }
+      if (!detail::isModernRequest(request.params))
+      {
+        handler(context, request, std::move(responder));
+        return;
+      }
+      const auto sharedResp = std::make_shared<jsonrpc::Responder>(std::move(responder));
+      jsonrpc::Responder decoratingResponder(request.id,
+                                             [sharedResp, serverInfo](jsonrpc::Response response) -> void
+                                             {
+                                               detail::decorateModernResponse(response, serverInfo);
+                                               static_cast<void>(sharedResp->respond(std::move(response)));
+                                             });
+      handler(context, request, std::move(decoratingResponder));
+    });
 }
 
 auto Server::registerNotificationHandler(std::string method, jsonrpc::NotificationHandler handler) -> void
@@ -444,12 +485,6 @@ auto Server::registerNotificationHandler(std::string method, jsonrpc::Notificati
   }
 
   router_.registerNotificationHandler(std::move(method), std::move(handler));
-}
-
-auto Server::applySharedThreadPools(std::shared_ptr<boost::asio::thread_pool> completionPool, std::shared_ptr<boost::asio::thread_pool> timeoutPool) -> void
-{
-  completionPool_ = completionPool;
-  router_.applySharedPools(std::move(completionPool), std::move(timeoutPool));
 }
 
 auto Server::setOutboundMessageSender(jsonrpc::OutboundMessageSender sender) -> void
@@ -547,62 +582,13 @@ auto Server::handleModernRequest(const jsonrpc::RequestContext &context, const j
   return router_.dispatchRequest(modernContext, request);
 }
 
-auto Server::decorateModernHandlerResponse(std::future<jsonrpc::Response> handlerFuture, const jsonrpc::Request &request) -> std::future<jsonrpc::Response>
+auto Server::respondModernDecorated(jsonrpc::Response response, const jsonrpc::Request &request, jsonrpc::Responder responder) const -> void
 {
-  if (!handlerFuture.valid() || !detail::isModernRequest(request.params))
+  if (detail::isModernRequest(request.params))
   {
-    return handlerFuture;
-  }
-
-  if (handlerFuture.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
-  {
-    jsonrpc::Response response = handlerFuture.get();
     detail::decorateModernResponse(response, configuration_.serverInfo);
-    return detail::makeReadyResponseFuture(std::move(response));
   }
-
-  // Async custom handler: decorate when it completes, on the shared pool.
-  const auto responsePromise = std::make_shared<std::promise<jsonrpc::Response>>();
-  std::future<jsonrpc::Response> decoratedFuture = responsePromise->get_future();
-  const std::optional<lifecycle::session::Implementation> serverInfo = configuration_.serverInfo;
-  const jsonrpc::RequestId requestId = request.id;
-  std::shared_ptr<boost::asio::thread_pool> pool;
-  {
-    const std::scoped_lock lock(utilityMutex_);
-    pool = completionPool_;
-  }
-
-  auto work = [responsePromise, serverInfo, requestId, handlerFuture = std::move(handlerFuture)]() mutable noexcept -> void
-  {
-    try
-    {
-      jsonrpc::Response response = handlerFuture.get();
-      detail::decorateModernResponse(response, serverInfo);
-      responsePromise->set_value(std::move(response));
-    }
-    catch (...)
-    {
-      try
-      {
-        responsePromise->set_value(jsonrpc::Response {jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "Request handler threw an exception."), requestId)});
-      }
-      catch (...)
-      {
-        // Promise already satisfied; drop the decorated response.
-      }
-    }
-  };
-
-  if (pool)
-  {
-    boost::asio::post(*pool, std::move(work));
-  }
-  else
-  {
-    std::thread(std::move(work)).detach();
-  }
-
-  return decoratedFuture;
+  static_cast<void>(responder.respond(std::move(response)));
 }
 
 auto Server::handleNotification(const jsonrpc::RequestContext &context, const jsonrpc::Notification &notification) -> void

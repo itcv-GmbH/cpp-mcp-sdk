@@ -607,7 +607,7 @@ auto Runtime::runOne() -> std::size_t
   {
     state_->ioContext->restart();
   }
-  const std::size_t executed = state_->ioContext->run_one();
+  const std::size_t executed = state_->ioContext->poll_one();
   if (state_->shutDown.load(std::memory_order_acquire) && !state_->runningInOwnedThread())
   {
     state_->shutdownOwnedServices();

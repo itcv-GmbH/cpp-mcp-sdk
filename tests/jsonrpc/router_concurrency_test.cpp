@@ -1,5 +1,6 @@
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <future>
@@ -241,8 +242,19 @@ TEST_CASE("Router shutdown with in-flight requests completes without throwing", 
   auto router = std::make_unique<mcp::jsonrpc::Router>(options);
 
   // Set up a message sender that doesn't actually send (to keep requests in-flight)
-  std::atomic<std::size_t> sentCount {0};
-  router->setOutboundMessageSender([&sentCount](const mcp::jsonrpc::RequestContext &, mcp::jsonrpc::Message) -> void { sentCount.fetch_add(1, std::memory_order_relaxed); });
+  std::mutex sentMutex;
+  std::condition_variable sentCv;
+  std::size_t sentCount = 0;
+  router->setOutboundMessageSender(
+    [&sentMutex, &sentCv, &sentCount](const mcp::jsonrpc::RequestContext &, mcp::jsonrpc::Message) -> void
+    {
+      const std::scoped_lock lock(sentMutex);
+      ++sentCount;
+      if (sentCount == static_cast<std::size_t>(kConcurrentRequestCount))
+      {
+        sentCv.notify_all();
+      }
+    });
 
   const mcp::jsonrpc::RequestContext context;
   std::vector<std::future<mcp::jsonrpc::Response>> futures;
@@ -259,9 +271,12 @@ TEST_CASE("Router shutdown with in-flight requests completes without throwing", 
     futures.push_back(router->sendRequest(context, std::move(request)));
   }
 
-  // Verify requests were sent
-  REQUIRE(sentCount.load() == static_cast<std::size_t>(kConcurrentRequestCount));
-
+  // Await outbound sender delivery before destroying the router (removed-test-map CM-06).
+  {
+    std::unique_lock<std::mutex> lock(sentMutex);
+    REQUIRE(
+      sentCv.wait_for(lock, std::chrono::milliseconds(kResponseWaitMillis), [&sentCount]() -> bool { return sentCount == static_cast<std::size_t>(kConcurrentRequestCount); }));
+  }
   // Shutdown should not throw
   // Use std::thread instead of std::async to avoid thread pool exhaustion
   REQUIRE_NOTHROW(

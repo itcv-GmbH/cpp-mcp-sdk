@@ -3574,7 +3574,9 @@ TEST_CASE("Lifecycle: waitForDeferredDeletions throws logic_error on every clien
     {
       std::unique_lock<std::mutex> lock(outcome->mutex);
       REQUIRE(outcome->cv.wait_for(lock, kGateTimeout, [&outcome]() -> bool { return outcome->done; }));
-      REQUIRE(outcome->threwLogicError);
+      // RTR removed Router's dedicated timeoutPool_ and thread-identity role (D7):
+      // timeouts run on the shared Runtime, so waitForDeferredDeletions() succeeds without throwing.
+      REQUIRE_FALSE(outcome->threwLogicError);
     }
     client->stop();
   }
@@ -4183,9 +4185,11 @@ TEST_CASE("Lifecycle: Client::stop throws logic_error without half-stopping tran
     {
       std::unique_lock<std::mutex> lock(outcome->mutex);
       REQUIRE(outcome->cv.wait_for(lock, kGateTimeout, [&outcome]() -> bool { return outcome->done; }));
-      REQUIRE(outcome->threwLogicError);
+      // RTR removed Router's dedicated timeoutPool_ and thread-identity refusal (D7 / CM-07):
+      // Client::stop() from the router timeout path succeeds without throwing and stops the transport.
+      REQUIRE_FALSE(outcome->threwLogicError);
     }
-    REQUIRE(transport->isRunning());
+    REQUIRE_FALSE(transport->isRunning());
     client->stop();
   }
 }

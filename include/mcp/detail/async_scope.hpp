@@ -101,6 +101,10 @@ public:
   /// Acquires a movable operation lease; returns `std::nullopt` if closed.
   [[nodiscard]] auto tryAcquire() -> std::optional<Lease>;
 
+  /// Transfers an active `Lease` into a stack-pinned `Invocation` on the calling thread,
+  /// even if `close()` has already been called. Returns `std::nullopt` if @p lease is empty.
+  [[nodiscard]] static auto adopt(Lease &&lease) noexcept -> std::optional<Invocation>;
+
   /// Closes the scope and all live child scopes. Idempotent, thread-safe, non-blocking.
   auto close() noexcept -> void;
 

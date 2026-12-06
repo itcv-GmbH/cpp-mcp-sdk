@@ -701,6 +701,16 @@ auto Client::registerRequestHandler(std::string method, jsonrpc::RequestHandler 
   router_.registerRequestHandler(std::move(method), std::move(handler));
 }
 
+auto Client::registerRequestHandler(std::string method, jsonrpc::AsyncRequestHandler handler) -> void
+{
+  registerAsyncRequestHandler(std::move(method), std::move(handler));
+}
+
+auto Client::registerAsyncRequestHandler(std::string method, jsonrpc::AsyncRequestHandler handler) -> void
+{
+  router_.registerAsyncRequestHandler(std::move(method), std::move(handler));
+}
+
 auto Client::registerNotificationHandler(std::string method, jsonrpc::NotificationHandler handler) -> void
 {
   router_.registerNotificationHandler(std::move(method), std::move(handler));

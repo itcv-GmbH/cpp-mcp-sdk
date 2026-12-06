@@ -113,8 +113,10 @@ TEST_CASE("cancel source: AsioSignalBridge cancels a strand-bound timer", "[conc
     }
   };
 
+  std::promise<void> timerArmedPromise;
+  auto timerArmedFuture = timerArmedPromise.get_future();
   boost::asio::post(strand,
-                    [strand, token = source.token(), &timerResultPromise]() -> void
+                    [strand, token = source.token(), &timerArmedPromise, &timerResultPromise]() -> void
                     {
                       auto op = std::make_shared<OpState>(strand, token);
                       op->timer.expires_after(std::chrono::seconds {60});
@@ -124,9 +126,10 @@ TEST_CASE("cancel source: AsioSignalBridge cancels a strand-bound timer", "[conc
                                                                                  op->bridge.release();
                                                                                  timerResultPromise.set_value(ec);
                                                                                }));
+                      timerArmedPromise.set_value();
                     });
 
-  std::this_thread::sleep_for(std::chrono::milliseconds {20});
+  REQUIRE(timerArmedFuture.wait_for(std::chrono::seconds {5}) == std::future_status::ready);
   source.cancel();
 
   REQUIRE(timerResultFuture.wait_for(std::chrono::seconds {5}) == std::future_status::ready);

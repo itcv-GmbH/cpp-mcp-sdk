@@ -165,6 +165,13 @@ TEST_CASE("runtime: runOne on a manual runtime runs exactly one callable", "[con
   CHECK(runtime->runOne() == 1);
   CHECK(counter == 111);
   CHECK(runtime->runOne() == 0);
+
+  boost::asio::steady_timer unexpiredTimer(runtime->ioExecutor(), std::chrono::seconds {60});
+  unexpiredTimer.async_wait([&](const boost::system::error_code &) -> void { counter += 1000; });
+  CHECK(runtime->runOne() == 0);
+  unexpiredTimer.cancel();
+  CHECK(runtime->runOne() == 1);
+  CHECK(counter == 1111);
 }
 
 TEST_CASE("runtime: a scripted sequence on a manual runtime is reproducible", "[concurrency][cm][CM-P-008]")
@@ -288,7 +295,7 @@ TEST_CASE("runtime: nothing runs on a manual runtime until the caller drives it"
   boost::asio::post(runtime->handlerExecutor(), [&]() -> void { ran.fetch_add(1, std::memory_order_acq_rel); });
   boost::asio::post(strand, [&]() -> void { ran.fetch_add(1, std::memory_order_acq_rel); });
 
-  std::this_thread::sleep_for(std::chrono::milliseconds {25});
+  std::this_thread::yield();
   CHECK(ran.load(std::memory_order_acquire) == 0);
 
   CHECK(runtime->poll() == 3);

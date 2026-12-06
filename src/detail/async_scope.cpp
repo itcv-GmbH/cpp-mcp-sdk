@@ -181,6 +181,16 @@ auto AsyncScope::Lease::release() noexcept -> void
   }
 }
 
+auto AsyncScope::adopt(Lease &&lease) noexcept -> std::optional<Invocation>
+{
+  Lease owned = std::move(lease);
+  if (owned.state_ == nullptr)
+  {
+    return std::nullopt;
+  }
+  return std::optional<Invocation>(std::in_place, ConstructTag {}, std::move(owned.state_));
+}
+
 AsyncScope::AsyncScope()
   : state_(std::make_shared<State>())
 {

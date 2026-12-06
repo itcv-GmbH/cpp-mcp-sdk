@@ -75,6 +75,7 @@ endif()
 set(MCP_SDK_SOURCES
     src/jsonrpc/messages.cpp
     src/jsonrpc/meta.cpp
+    src/jsonrpc/responder.cpp
     src/jsonrpc/response_factories.cpp
     src/jsonrpc/router.cpp
     src/auth/client_registration.cpp

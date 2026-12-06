@@ -454,10 +454,11 @@ Session::Session(SessionOptions options)
   : options_(std::move(options))
   , configuredServerInfo_(std::string(kDefaultServerName), std::string(kSdkVersion))
   , router_(
-      [errorReporter = options_.errorReporter]() -> jsonrpc::RouterOptions
+      [errorReporter = options_.errorReporter, runtimePtr = options_.runtime]() -> jsonrpc::RouterOptions
       {
         jsonrpc::RouterOptions opts;
         opts.errorReporter = errorReporter;
+        opts.runtime = runtimePtr;
         return opts;
       }())
 {
@@ -467,6 +468,17 @@ auto Session::registerRequestHandler(std::string method, jsonrpc::RequestHandler
 {
   const std::scoped_lock lock(mutex_);
   router_.registerRequestHandler(std::move(method), std::move(handler));
+}
+
+auto Session::registerRequestHandler(std::string method, jsonrpc::AsyncRequestHandler handler) -> void
+{
+  registerAsyncRequestHandler(std::move(method), std::move(handler));
+}
+
+auto Session::registerAsyncRequestHandler(std::string method, jsonrpc::AsyncRequestHandler handler) -> void
+{
+  const std::scoped_lock lock(mutex_);
+  router_.registerAsyncRequestHandler(std::move(method), std::move(handler));
 }
 
 auto Session::registerNotificationHandler(std::string method, jsonrpc::NotificationHandler handler) -> void

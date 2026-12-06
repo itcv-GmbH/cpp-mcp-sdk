@@ -186,16 +186,6 @@ struct StreamableHttpServerRunner::Impl
       // NOLINTNEXTLINE(cppcoreguidelines-owning-memory)
       completionPool = std::make_shared<boost::asio::thread_pool>(kDefaultSharedCompletionWorkerCount);
     }
-
-    if (options.sharedTimeoutPool)
-    {
-      timeoutPool = options.sharedTimeoutPool;
-    }
-    else
-    {
-      // NOLINTNEXTLINE(cppcoreguidelines-owning-memory)
-      timeoutPool = std::make_shared<boost::asio::thread_pool>(1);
-    }
   }
 
   // Callbacks that servers or registries keep (sinks, outbound senders) may
@@ -251,7 +241,6 @@ struct StreamableHttpServerRunner::Impl
 
   // Shared thread pools — O(1) thread count regardless of session count
   std::shared_ptr<boost::asio::thread_pool> completionPool;
-  std::shared_ptr<boost::asio::thread_pool> timeoutPool;
 
   mutable std::mutex sessionMutex;
 
@@ -715,15 +704,7 @@ struct StreamableHttpServerRunner::Impl
     return buildServer();
   }
 
-  auto buildServer() const -> std::shared_ptr<Server>
-  {
-    auto server = serverFactory();
-    // Prefer construction-time injection via applySharedThreadPools before start().
-    // Router lazily allocates dedicated pools only on first use, so this swap does
-    // not create/destroy temporary worker threads when called before dispatch.
-    server->applySharedThreadPools(completionPool, timeoutPool);
-    return server;
-  }
+  auto buildServer() const -> std::shared_ptr<Server> { return serverFactory(); }
 
   // Subscriptions: opens a modern `subscriptions/listen` stream without
   // blocking the request thread (the Router's completion workers block on

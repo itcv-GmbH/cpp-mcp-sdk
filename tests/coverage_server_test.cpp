@@ -456,9 +456,20 @@ TEST_CASE("coverage: routerOptionsOverride pools merge; async modern handler dec
   // server.cpp:166-177 (merge) + 187-190 (completionPool_) + 464-498 pool-post branch.
   auto pool = std::make_shared<boost::asio::thread_pool>(2);
   mcp::jsonrpc::RouterOptions routerOptions;
+#if defined(_MSC_VER)
+#  pragma warning(push)
+#  pragma warning(disable : 4996)
+#else
+#  pragma GCC diagnostic push
+#  pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
   routerOptions.completionPool = pool;
   routerOptions.timeoutPool = std::make_shared<boost::asio::thread_pool>(1);
-
+#if defined(_MSC_VER)
+#  pragma warning(pop)
+#else
+#  pragma GCC diagnostic pop
+#endif
   mcp::server::ServerConfiguration configuration;
   configuration.routerOptionsOverride = routerOptions;
   configuration.serverInfo = mcp::lifecycle::session::Implementation("pool-server", "1.2.3");

@@ -59,7 +59,10 @@ public:
 
     [[nodiscard]] static auto stopped(std::string detail = "stopped") -> Error { return Error {CompletionStatus::kStopped, std::move(detail), nullptr}; }
 
-    [[nodiscard]] static auto failed(std::string detail, std::exception_ptr ep = nullptr) -> Error { return Error {CompletionStatus::kError, std::move(detail), std::move(ep)}; }
+    [[nodiscard]] static auto failed(std::string detail, std::exception_ptr exceptionPtr = nullptr) -> Error
+    {
+      return Error {CompletionStatus::kError, std::move(detail), std::move(exceptionPtr)};
+    }
   };
 
   using Result = std::variant<ValueType, Error>;
@@ -116,6 +119,17 @@ public:
   auto complete(U value) -> void
   {
     deliver(Result {std::in_place_index<0>, std::move(value)});
+  }
+
+  template<typename U = T, std::enable_if_t<!std::is_void_v<U>, int> = 0>
+  auto tryComplete(U value) -> bool
+  {
+    if (state_ == nullptr || state_->invoked.exchange(true, std::memory_order_acq_rel))
+    {
+      return false;
+    }
+    state_->schedule(Result {std::in_place_index<0>, std::move(value)}, SharedState::DeliveryOrigin::kExplicit);
+    return true;
   }
 
   template<typename U = T, std::enable_if_t<std::is_void_v<U>, int> = 0>
@@ -240,7 +254,7 @@ private:
     {
       if (invoked.exchange(true, std::memory_order_acq_rel))
       {
-#if !defined(NDEBUG)
+#ifndef NDEBUG
         std::abort();
 #else
         return;
@@ -263,7 +277,7 @@ private:
   {
     if (state_ == nullptr)
     {
-#if !defined(NDEBUG)
+#ifndef NDEBUG
       if (!movedFrom_)
       {
         std::abort();

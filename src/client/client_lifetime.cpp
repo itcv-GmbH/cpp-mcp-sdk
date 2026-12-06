@@ -309,7 +309,7 @@ private:
 
 auto Client::waitForDeferredDeletions() -> void
 {
-  if (currentOwnedClientFrame() != nullptr || jsonrpc::Router::isCurrentThreadAnyTimeoutWorker())
+  if (currentOwnedClientFrame() != nullptr)
   {
     throw std::logic_error("Client::waitForDeferredDeletions() cannot be called from a client- or router-owned thread");
   }
@@ -340,7 +340,7 @@ auto Client::create(lifecycle::session::SessionOptions options) -> std::shared_p
                                    // client->mutex_ (zero deadlock risk even if called while
                                    // tearing down callbacks, and covers every client-owned
                                    // thread including the stdio reader and router timer).
-                                   if (isCurrentThreadOwnedBy(client) || client->router_.isCurrentThreadTimeoutWorker())
+                                   if (isCurrentThreadOwnedBy(client))
                                    {
                                      reaper->enqueue(client);
                                      return;
@@ -361,6 +361,7 @@ Client::~Client() noexcept
   {
     suppressException();
   }
+  router_.stop("Client destroyed before response was received.");
 }
 
 auto Client::postManagedTask(std::function<void()> task) -> bool

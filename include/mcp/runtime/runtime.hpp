@@ -65,7 +65,7 @@ public:
   /// @throws std::logic_error if called on a non-manual runtime.
   auto poll() -> std::size_t;
 
-  /// Manual runtime only: executes at most one ready or scheduled handler.
+  /// Manual runtime only: executes at most one currently ready handler without blocking.
   /// @throws std::logic_error if called on a non-manual runtime.
   auto runOne() -> std::size_t;
 

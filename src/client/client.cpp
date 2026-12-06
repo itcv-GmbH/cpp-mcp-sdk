@@ -201,10 +201,14 @@ Client::Client(std::shared_ptr<lifecycle::Session> session, sdk::ErrorReporter e
   : session_(std::move(session))
   , errorReporter_(std::move(errorReporter))
   , router_(
-      [errorReporter = errorReporter_]() -> jsonrpc::RouterOptions
+      [sessionPtr = session_, errorReporter = errorReporter_]() -> jsonrpc::RouterOptions
       {
         jsonrpc::RouterOptions opts;
         opts.errorReporter = errorReporter;
+        if (sessionPtr != nullptr)
+        {
+          opts.runtime = sessionPtr->runtime();
+        }
         return opts;
       }())
   , callbackDispatchPool_(std::make_unique<boost::asio::thread_pool>(kClientCallbackWorkerCount))
@@ -420,10 +424,6 @@ auto Client::stop() -> void
   {
     throw std::logic_error("Client::stop() cannot be called from a transport inbound handler thread");
   }
-  if (router_.isCurrentThreadTimeoutWorker())
-  {
-    throw std::logic_error("Client::stop() cannot be called from the router timeout worker thread");
-  }
 
   const bool calledFromCallbackWorker = hasThreadRoleFor(this, ClientThreadRole::kCallbackWorker);
 
@@ -493,11 +493,9 @@ auto Client::stop() -> void
     }
 
     // Abort any in-flight outbound router requests so workers blocked on router
-    // futures wake at once, then stop and join router_'s timeout worker so no
-    // timeout handler can call back into this Client after stop() returns.
+    // futures wake at once and cancel all armed timeout timers on the protocol strand.
     abortAllInFlightRequests("Client stopped before response was received.");
-    router_.stopTimeoutWorker();
-
+    router_.waitForActiveCallbacks();
     const std::exception_ptr stopFailure = std::make_exception_ptr(std::runtime_error("subscriptions/listen stopped because the client is stopping"));
     for (const std::shared_ptr<ActiveSubscription> &subscription : drained.active)
     {

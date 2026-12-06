@@ -424,6 +424,8 @@ public:
   auto sendNotification(std::string method, std::optional<jsonrpc::JsonValue> params = std::nullopt) -> void;
 
   auto registerRequestHandler(std::string method, jsonrpc::RequestHandler handler) -> void;
+  auto registerRequestHandler(std::string method, jsonrpc::AsyncRequestHandler handler) -> void;
+  auto registerAsyncRequestHandler(std::string method, jsonrpc::AsyncRequestHandler handler) -> void;
   auto registerNotificationHandler(std::string method, jsonrpc::NotificationHandler handler) -> void;
 
   auto handleRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> std::future<jsonrpc::Response>;

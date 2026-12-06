@@ -63,15 +63,16 @@ TEST_CASE("async scope: join from outside returns only after the last invocation
       const auto invocation = scope.tryEnter();
       REQUIRE(invocation.has_value());
       static_cast<void>(entered.arriveAndWait());
-      static_cast<void>(releaseWorker.arriveAndWait());
-      std::this_thread::sleep_for(std::chrono::milliseconds {25});
+      static_cast<void>(releaseWorker.wait());
       workerFinished.store(true, std::memory_order_release);
     });
 
-  REQUIRE(entered.arriveAndWait());
+  REQUIRE(entered.wait());
 
   std::promise<void> joinStartedPromise;
   auto joinStarted = joinStartedPromise.get_future();
+  std::promise<void> joinFinishedPromise;
+  auto joinFinished = joinFinishedPromise.get_future();
   std::thread joiner(
     [&]() -> void
     {
@@ -79,13 +80,15 @@ TEST_CASE("async scope: join from outside returns only after the last invocation
       joinStartedPromise.set_value();
       scope.join();
       joinObservedFinished.store(workerFinished.load(std::memory_order_acquire), std::memory_order_release);
+      joinFinishedPromise.set_value();
     });
 
   REQUIRE(joinStarted.wait_for(std::chrono::seconds {2}) == std::future_status::ready);
-  std::this_thread::sleep_for(std::chrono::milliseconds {15});
+  CHECK(joinFinished.wait_for(std::chrono::milliseconds {0}) == std::future_status::timeout);
   CHECK_FALSE(workerFinished.load(std::memory_order_acquire));
 
   static_cast<void>(releaseWorker.arriveAndWait());
+  REQUIRE(joinFinished.wait_for(std::chrono::seconds {5}) == std::future_status::ready);
   joiner.join();
   worker.join();
 
@@ -125,6 +128,7 @@ TEST_CASE("async scope: two callbacks that join concurrently both return", "[con
 
   Latch bothEntered(2);
   Latch bothReturnedFromJoin(2);
+  Latch outsideReadyToRelease(1);
   std::atomic<bool> callbackOneReturnedJoin {false};
   std::atomic<bool> callbackTwoReturnedJoin {false};
   std::atomic<int> callbacksCompletelyExited {0};
@@ -140,7 +144,7 @@ TEST_CASE("async scope: two callbacks that join concurrently both return", "[con
       scope.join();
       callbackOneReturnedJoin.store(true, std::memory_order_release);
       static_cast<void>(bothReturnedFromJoin.arriveAndWait());
-      std::this_thread::sleep_for(std::chrono::milliseconds {20});
+      static_cast<void>(outsideReadyToRelease.wait());
       callbacksCompletelyExited.fetch_add(1, std::memory_order_acq_rel);
     });
 
@@ -154,17 +158,25 @@ TEST_CASE("async scope: two callbacks that join concurrently both return", "[con
       scope.join();
       callbackTwoReturnedJoin.store(true, std::memory_order_release);
       static_cast<void>(bothReturnedFromJoin.arriveAndWait());
-      std::this_thread::sleep_for(std::chrono::milliseconds {20});
+      static_cast<void>(outsideReadyToRelease.wait());
       callbacksCompletelyExited.fetch_add(1, std::memory_order_acq_rel);
     });
 
+  std::promise<void> outsideJoinDonePromise;
+  auto outsideJoinDone = outsideJoinDonePromise.get_future();
   std::thread outsideJoiner(
     [&]() -> void
     {
       static_cast<void>(bothEntered.wait());
       scope.join();
       outsideJoinObservedExited.store(callbacksCompletelyExited.load(std::memory_order_acquire), std::memory_order_release);
+      outsideJoinDonePromise.set_value();
     });
+
+  REQUIRE(bothReturnedFromJoin.wait());
+  CHECK(outsideJoinDone.wait_for(std::chrono::milliseconds {0}) == std::future_status::timeout);
+  static_cast<void>(outsideReadyToRelease.arriveAndWait());
+  REQUIRE(outsideJoinDone.wait_for(std::chrono::seconds {5}) == std::future_status::ready);
 
   workerOne.join();
   workerTwo.join();
@@ -225,4 +237,26 @@ TEST_CASE("async scope: timed join and onEmpty notifications", "[concurrency][cm
   // Registering onEmpty on an already-closed, empty scope runs immediately.
   scope.onEmpty([&]() -> void { onEmptyCount.fetch_add(1, std::memory_order_acq_rel); });
   CHECK(onEmptyCount.load(std::memory_order_acquire) == 2);
+}
+
+TEST_CASE("async scope: adopt transfers an active lease into a stack invocation after close without self-deadlock", "[concurrency][cm]")
+{
+  mcp::detail::AsyncScope scope;
+  auto lease = scope.tryAcquire();
+  REQUIRE(lease.has_value());
+
+  scope.close();
+
+  mcp::detail::AsyncScope::Lease emptyLease;
+  CHECK_FALSE(mcp::detail::AsyncScope::adopt(std::move(emptyLease)).has_value());
+
+  {
+    const auto invocation = mcp::detail::AsyncScope::adopt(std::move(*lease));
+    REQUIRE(invocation.has_value());
+    CHECK_FALSE(static_cast<bool>(*lease));
+    // Self-join inside an adopted invocation returns without deadlocking.
+    scope.join();
+  }
+
+  CHECK(scope.join(std::chrono::milliseconds {200}));
 }

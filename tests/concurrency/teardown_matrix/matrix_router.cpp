@@ -42,6 +42,7 @@ using cm_matrix::Clock;
 
 constexpr std::int64_t kSilentRequestId = 1;
 constexpr std::int64_t kProgressRequestId = 2;
+constexpr std::int64_t kCallbackRequestId = 3;
 constexpr std::int64_t kPendingInboundRequestId = 11;
 constexpr std::int64_t kOriginInboundRequestId = 12;
 constexpr std::string_view kSilentMethod = "cm/silent";
@@ -104,11 +105,9 @@ auto isReady(const std::shared_future<jsonrpc::Response> &future) -> bool
   return future.wait_for(std::chrono::seconds {0}) == std::future_status::ready;
 }
 
-/// Today's closest equivalent of Router::stop() (see the file comment).
 auto stopRouter(jsonrpc::Router &router) -> void
 {
-  router.stopOutboundRequests("teardown matrix: stop");
-  router.stopTimeoutWorker();
+  router.stop("teardown matrix: stop");
 }
 
 enum class HandleSlot
@@ -265,10 +264,6 @@ auto routerApplicability(const Cell &cell) -> std::optional<std::string>
   {
     return "a bare Router has no task store and no task workers; tasks belong to Server";
   }
-  if (cell.origin == cm_matrix::kOriginResponseCallback)
-  {
-    return "today's Router::sendRequest returns a std::future and takes no response callback; the callback overload arrives with package RTR (plan 6.6)";
-  }
   if (cell.origin == cm_matrix::kOriginSubscriptionCallback)
   {
     return "a bare Router has no subscription event or stream-end callback";
@@ -341,6 +336,17 @@ auto runRouterCell(const Cell &cell) -> CellOutcome
     progressRequest = rig->router->sendRequest(context, makeProgressRequest(), requestOptions).share();
     probe.expectReadyAtStop("outbound request whose progress callback stops", *progressRequest);
   }
+  if (cell.origin == cm_matrix::kOriginResponseCallback)
+  {
+    rig->router->sendRequest(context,
+                             makeRequest(kCallbackRequestId, kSilentMethod),
+                             jsonrpc::OutboundRequestOptions {},
+                             [counter, rig](const jsonrpc::Response &) -> void
+                             {
+                               counter->hit("response callback");
+                               fireStop(*rig, cm_matrix::kOriginResponseCallback, HandleSlot::kPrimary);
+                             });
+  }
 
   if (twoOrigins)
   {
@@ -391,6 +397,10 @@ auto runRouterCell(const Cell &cell) -> CellOutcome
         else if (origin == cm_matrix::kOriginProgressCallback)
         {
           router->dispatchNotification(context, makeProgressNotification(kFirstProgress));
+        }
+        else if (origin == cm_matrix::kOriginResponseCallback)
+        {
+          static_cast<void>(router->dispatchResponse(context, makeSuccess(kCallbackRequestId)));
         }
         else
         {

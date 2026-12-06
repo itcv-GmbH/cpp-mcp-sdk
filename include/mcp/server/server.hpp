@@ -7,6 +7,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -79,14 +80,21 @@ public:
   auto validateStart() const -> void;
 
   auto registerRequestHandler(std::string method, jsonrpc::RequestHandler handler) -> void;
+  auto registerRequestHandler(std::string method, jsonrpc::AsyncRequestHandler handler) -> void;
+  auto registerAsyncRequestHandler(std::string method, jsonrpc::AsyncRequestHandler handler) -> void;
   auto registerNotificationHandler(std::string method, jsonrpc::NotificationHandler handler) -> void;
 
   auto setOutboundMessageSender(jsonrpc::OutboundMessageSender sender) -> void;
 
-  /// Apply shared thread pools to the embedded Router.
-  /// Used by StreamableHttpServerRunner to share a single pool across all
-  /// per-session Servers instead of creating one pool per Router.
-  auto applySharedThreadPools(std::shared_ptr<boost::asio::thread_pool> completionPool, std::shared_ptr<boost::asio::thread_pool> timeoutPool) -> void;
+  [[deprecated("Ignored; configure ServerConfiguration::runtime instead")]]
+  // NOLINTNEXTLINE(readability-convert-member-functions-to-static)
+  auto applySharedThreadPools(const std::shared_ptr<boost::asio::thread_pool> &completionPool, const std::shared_ptr<boost::asio::thread_pool> &timeoutPool) -> void
+  {
+    if (static_cast<bool>(completionPool) != static_cast<bool>(timeoutPool))
+    {
+      throw std::invalid_argument("applySharedPools requires both completionPool and timeoutPool, or neither");
+    }
+  }
 
   auto handleRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> std::future<jsonrpc::Response>;
   auto handleNotification(const jsonrpc::RequestContext &context, const jsonrpc::Notification &notification) -> void;
@@ -200,7 +208,7 @@ private:
   auto registerCoreHandlers() -> void;
   auto handleModernRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request, const detail::ModernRequestMeta &meta) -> std::future<jsonrpc::Response>;
   auto handleDiscoverRequest(const jsonrpc::Request &request) -> jsonrpc::Response;
-  auto decorateModernHandlerResponse(std::future<jsonrpc::Response> handlerFuture, const jsonrpc::Request &request) -> std::future<jsonrpc::Response>;
+  auto respondModernDecorated(jsonrpc::Response response, const jsonrpc::Request &request, jsonrpc::Responder responder) const -> void;
   auto handleToolsListRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response;
   auto handleToolsCallRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response;
   /// Tasks extension (2026-07-28): creates the task of a tools/call answered
@@ -281,9 +289,7 @@ private:
   std::shared_ptr<util::TaskReceiver> taskReceiver_;
   LogLevel logLevel_ = LogLevel::kDebug;
 
-  /// Shared completion pool used to decorate async handler responses in
-  /// stateless mode; set from RouterOptions override or applySharedThreadPools.
-  std::shared_ptr<boost::asio::thread_pool> completionPool_;
+  std::shared_ptr<runtime::Runtime> runtime_;
 
   /// Modern `subscriptions/listen` bookkeeping (streaming change
   /// notifications for 2026-07-28+ peers).

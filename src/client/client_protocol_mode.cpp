@@ -375,12 +375,13 @@ auto Client::sendDiscoverRequest(const lifecycle::session::RequestOptions &optio
   outboundOptions.cancelOnTimeout = options.cancelOnTimeout;
   const jsonrpc::RequestId requestId = request.id;
   auto responseFuture = router_.sendRequest(jsonrpc::RequestContext(), std::move(request), std::move(outboundOptions));
+  jsonrpc::Response response = responseFuture.get();
   if (std::exception_ptr failure = takeAuthorizationFailure(requestId); failure != nullptr)
   {
     throw AuthorizationFailure(std::move(failure));
   }
 
-  return {std::move(requestedVersion), responseFuture.get()};
+  return {std::move(requestedVersion), std::move(response)};
 }
 
 auto Client::adoptDiscoverResult(const jsonrpc::JsonValue &result) -> DiscoverResult

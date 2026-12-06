@@ -1,49 +1,49 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <exception>
 #include <functional>
 #include <future>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <type_traits>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
 
 #include "mcp/jsonrpc/router.hpp"
 
+#include <boost/asio/any_io_executor.hpp>
 #include <boost/asio/post.hpp>
 #include <boost/asio/steady_timer.hpp>
-#include <boost/asio/thread_pool.hpp>
+#include <boost/asio/strand.hpp>
+#include <boost/system/error_code.hpp>
+#include <jsoncons/json.hpp>
 
-#include "mcp/detail/thread_boundary.hpp"
+#include "mcp/detail/async_scope.hpp"
+#include "mcp/detail/cancel_source.hpp"
+#include "mcp/detail/completion.hpp"
 #include "mcp/jsonrpc/error_factories.hpp"
-#include "mcp/jsonrpc/handler_types.hpp"
+#include "mcp/jsonrpc/message.hpp"
 #include "mcp/jsonrpc/notification.hpp"
-#include "mcp/jsonrpc/outbound_request_options.hpp"
-#include "mcp/jsonrpc/progress_update.hpp"
-#include "mcp/jsonrpc/request_context.hpp"
 #include "mcp/jsonrpc/response.hpp"
 #include "mcp/jsonrpc/response_factories.hpp"
-#include "mcp/jsonrpc/router_enums.hpp"
-#include "mcp/jsonrpc/router_options.hpp"
-#include "mcp/jsonrpc/success_response.hpp"
 #include "mcp/jsonrpc/types.hpp"
+#include "mcp/runtime/runtime.hpp"
 #include "mcp/sdk/error_reporter.hpp"
 #include "mcp/sdk/version.hpp"
 #include "mcp/util/cancellation.hpp"
-#include "mcp/util/cancellation/cancelled_notification.hpp"
 #include "mcp/util/progress.hpp"
-#include "mcp/util/progress/progress_notification.hpp"
 
 namespace mcp::jsonrpc
 {
+
 namespace detail
 {
 
@@ -53,80 +53,89 @@ static constexpr const char *kDefaultSender = "__default_sender__";
 static constexpr std::string_view kStreamSenderPrefix = " stream:";
 static constexpr std::size_t kIntegralRequestIdHashSeed = 0x9e3779b97f4a7c15ULL;
 static constexpr std::size_t kStringRequestIdHashSeed = 0x85ebca6bULL;
-static constexpr std::size_t kInboundCompletionWorkerCount = 4;
+static constexpr std::size_t kMaxRememberedIds = 65536;
+static constexpr std::size_t kMaxRememberedSenders = 4096;
 
-// Noexcept custom deleter for thread_pool that spawns a detached thread to perform deletion.
-// This ensures:
-// 1) The deleter itself is noexcept - no exceptions can escape shared_ptr destruction.
-// 2) Each deletion is isolated in its own thread - no starvation from blocking deletes.
-// 3) On thread creation failure, we leak the pool (acceptable tradeoff vs terminating).
-// 4) Uses threadBoundary for exception safety and error reporting.
-// 5) The deletion thread is detached so destructor returns immediately.
-static void deleteThreadPoolWithReporter(boost::asio::thread_pool *pool, const ErrorReporter &errorReporter) noexcept
+struct RequestIdHash
 {
-  try
+  auto operator()(const RequestId &requestId) const noexcept -> std::size_t
   {
-    // NOLINTNEXTLINE(cppcoreguidelines-owning-memory)
-    std::thread deletionThread(::mcp::detail::threadBoundary(
-      [pool]() noexcept -> void
-      {
-        try
-        {
-          // Stop the pool first to prevent new work, but don't join workers
-          pool->stop();
-          // NOLINTNEXTLINE(cppcoreguidelines-owning-memory)
-          delete pool;
-        }
-        catch (...)
-        {
-          // Suppress exceptions during deletion
-        }
-      },
-      errorReporter,
-      "RouterDeletion"));
-    deletionThread.detach();
+    if (std::holds_alternative<std::int64_t>(requestId))
+    {
+      return std::hash<std::int64_t> {}(std::get<std::int64_t>(requestId)) ^ kIntegralRequestIdHashSeed;
+    }
+    return std::hash<std::string> {}(std::get<std::string>(requestId)) ^ kStringRequestIdHashSeed;
   }
-  // NOLINTNEXTLINE(bugprone-empty-catch)
-  catch (...)
-  {
-    // Thread creation failed - leak the pool to avoid std::terminate.
-    // This only happens under extreme memory pressure.
-  }
-}
+};
 
-// ~thread_pool() joins its workers, so it must never run on one of them: on
-// POSIX the self-join fails and the pool is freed under the running worker, on
-// Windows it waits for itself forever. The pools are handed to a helper thread,
-// whose join returns once the worker has left its handler.
-static void destroyThreadPoolsOffThread(std::vector<std::shared_ptr<boost::asio::thread_pool>> pools, const ErrorReporter &errorReporter)
+struct RequestIdEqual
 {
-  if (pools.empty())
+  auto operator()(const RequestId &left, const RequestId &right) const noexcept -> bool { return left == right; }
+};
+
+class BoundedRequestIdSet
+{
+public:
+  explicit BoundedRequestIdSet(std::size_t capacity = kMaxRememberedIds) noexcept
+    : capacity_(capacity)
   {
-    return;
   }
 
-  // A raw pointer, so that a failed thread start leaks the pools instead of
-  // destroying them here.
-  // NOLINTNEXTLINE(cppcoreguidelines-owning-memory)
-  const auto *handedOver = new std::vector<std::shared_ptr<boost::asio::thread_pool>>(std::move(pools));
-  try
+  [[nodiscard]] auto contains(const RequestId &id) const -> bool { return entries_.find(id) != entries_.end(); }
+
+  auto insert(const RequestId &id) -> bool
   {
-    std::thread deletionThread(::mcp::detail::threadBoundary(
-      [handedOver]() noexcept -> void
+    if (entries_.find(id) != entries_.end())
+    {
+      return false;
+    }
+    while (entries_.size() >= capacity_ && !order_.empty())
+    {
+      entries_.erase(order_.front());
+      order_.pop_front();
+    }
+    entries_.insert(id);
+    order_.push_back(id);
+    return true;
+  }
+
+  auto erase(const RequestId &id) -> bool { return entries_.erase(id) > 0; }
+
+  auto clear() noexcept -> void
+  {
+    entries_.clear();
+    order_.clear();
+  }
+
+private:
+  std::size_t capacity_;
+  std::unordered_set<RequestId, RequestIdHash, RequestIdEqual> entries_;
+  std::deque<RequestId> order_;
+};
+
+class BoundedSenderRequestIdMap
+{
+public:
+  auto insert(const std::string &sender, const RequestId &id) -> bool
+  {
+    auto it = bySender_.find(sender);
+    if (it == bySender_.end())
+    {
+      while (bySender_.size() >= kMaxRememberedSenders && !senderOrder_.empty())
       {
-        // NOLINTNEXTLINE(cppcoreguidelines-owning-memory)
-        delete handedOver;
-      },
-      errorReporter,
-      "RouterTimeoutPoolDeletion"));
-    deletionThread.detach();
+        bySender_.erase(senderOrder_.front());
+        senderOrder_.pop_front();
+      }
+      it = bySender_.emplace(sender, BoundedRequestIdSet {}).first;
+      senderOrder_.push_back(sender);
+    }
+    return it->second.insert(id);
   }
-  // NOLINTNEXTLINE(bugprone-empty-catch)
-  catch (...)
-  {
-    // Thread creation failed: leak the pools.
-  }
-}
+
+private:
+  std::unordered_map<std::string, BoundedRequestIdSet> bySender_;
+  std::deque<std::string> senderOrder_;
+};
 
 static auto senderKey(const RequestContext &context) -> std::string
 {
@@ -134,21 +143,14 @@ static auto senderKey(const RequestContext &context) -> std::string
   {
     return *context.sessionId;
   }
-
-  // Stateless Streamable HTTP: every request travels on its own
-  // request-scoped response stream, so concurrent clients of one shared
-  // stateless server never share a request-id scope.
   if (context.streamId.has_value())
   {
     return std::string(kStreamSenderPrefix) + *context.streamId;
   }
-
   return kDefaultSender;
 }
 
-/// True for requests dispatched under a stateless (2026-07-28+) revision.
-/// Revisions are YYYY-MM-DD strings, so the comparison is chronological.
-static auto isStatelessRequestContext(const RequestContext &context) -> bool
+static auto isStatelessRequestContext(const RequestContext &context) noexcept -> bool
 {
   return context.protocolVersion.size() == sdk::kProtocolVersion20260728.size() && context.protocolVersion >= sdk::kProtocolVersion20260728;
 }
@@ -159,16 +161,7 @@ static auto requestIdToString(const RequestId &requestId) -> std::string
   {
     return std::to_string(std::get<std::int64_t>(requestId));
   }
-
   return std::get<std::string>(requestId);
-}
-
-template<typename T>
-static auto makeReadyFuture(T value) -> std::future<T>
-{
-  std::promise<T> promise;
-  promise.set_value(std::move(value));
-  return promise.get_future();
 }
 
 static auto parseProgressNotification(const Notification &notification) -> std::optional<ProgressUpdate>
@@ -188,23 +181,16 @@ static auto parseProgressNotification(const Notification &notification) -> std::
   return update;
 }
 
-static auto responseId(const Response &response) -> std::optional<RequestId>
+static auto extractResponseId(const Response &response) -> std::optional<RequestId>
 {
-  return std::visit(
-    [](const auto &typedResponse) -> std::optional<RequestId>
-    {
-      using ResponseType = std::decay_t<decltype(typedResponse)>;
-      if constexpr (std::is_same_v<ResponseType, SuccessResponse>)
-      {
-        return typedResponse.id;
-      }
-
-      return typedResponse.id;
-    },
-    response);
+  if (std::holds_alternative<SuccessResponse>(response))
+  {
+    return std::get<SuccessResponse>(response).id;
+  }
+  return std::get<ErrorResponse>(response).id;
 }
 
-static auto makeInternalErrorResponse(const RequestId &requestId, std::string message, std::optional<std::string> data) -> Response
+static auto makeInternalErrorResponse(const RequestId &requestId, std::string message, const std::optional<std::string> &data = std::nullopt) -> Response
 {
   std::optional<JsonValue> jsonData = std::nullopt;
   if (data.has_value())
@@ -222,7 +208,7 @@ static auto setPromiseValueNoThrow(std::promise<Response> &promise, Response res
   }
   catch (...)
   {
-    // Promise was already satisfied or has no shared state.
+    // Promise already satisfied or no shared state.
   }
 }
 
@@ -234,503 +220,358 @@ static auto setPromiseCurrentExceptionNoThrow(std::promise<Response> &promise) n
   }
   catch (...)
   {
-    // Promise was already satisfied or has no shared state.
+    // Promise already satisfied or no shared state.
   }
 }
 
-static auto invokeProgressCallback(const ProgressCallback &progressCallback,
-                                   const RequestContext &context,
-                                   const std::optional<ProgressUpdate> &progressUpdate,
-                                   const ErrorReporter &errorReporter) -> void
+static auto outOfMemoryExceptionPtr() noexcept -> const std::exception_ptr &
 {
-  if (!progressCallback || !progressUpdate.has_value())
-  {
-    return;
-  }
+  static const std::exception_ptr instance = std::make_exception_ptr(std::bad_alloc {});
+  return instance;
+}
 
+static auto invokeSenderSafely(const OutboundMessageSender &sender, const RequestContext &context, Message message) -> std::optional<std::string>
+{
+  if (!sender)
+  {
+    return std::string("no outbound message sender configured");
+  }
   try
   {
-    progressCallback(context, *progressUpdate);
+    sender(context, std::move(message));
+    return std::nullopt;
+  }
+  catch (const std::exception &ex)
+  {
+    return std::string(ex.what());
   }
   catch (...)
   {
-    reportCurrentException(errorReporter, "Router::dispatchNotification(progress)");
+    return std::string("unknown exception");
   }
 }
-
-static auto invokeNotificationHandler(const NotificationHandler &methodHandler, const RequestContext &context, const Notification &notification, const ErrorReporter &errorReporter)
-  -> void
-{
-  if (!methodHandler)
-  {
-    return;
-  }
-
-  try
-  {
-    methodHandler(context, notification);
-  }
-  catch (...)
-  {
-    reportCurrentException(errorReporter, "Router::dispatchNotification(handler)");
-  }
-}
-
-struct RouterTimeoutThreadFrame
-{
-  const Router *router = nullptr;
-  RouterTimeoutThreadFrame *previous = nullptr;
-};
-
-static auto currentTimeoutThreadFrame() noexcept -> RouterTimeoutThreadFrame *&
-{
-  thread_local RouterTimeoutThreadFrame *head = nullptr;
-  return head;
-}
-
-class RouterTimeoutThreadGuard
-{
-public:
-  explicit RouterTimeoutThreadGuard(const Router &router) noexcept
-    : frame_ {&router, currentTimeoutThreadFrame()}
-  {
-    currentTimeoutThreadFrame() = &frame_;
-  }
-
-  ~RouterTimeoutThreadGuard() noexcept { currentTimeoutThreadFrame() = frame_.previous; }
-
-  RouterTimeoutThreadGuard(const RouterTimeoutThreadGuard &) = delete;
-  auto operator=(const RouterTimeoutThreadGuard &) -> RouterTimeoutThreadGuard & = delete;
-  RouterTimeoutThreadGuard(RouterTimeoutThreadGuard &&) = delete;
-  auto operator=(RouterTimeoutThreadGuard &&) -> RouterTimeoutThreadGuard & = delete;
-
-private:
-  RouterTimeoutThreadFrame frame_;
-};
 
 }  // namespace detail
 
-auto Router::RequestIdHash::operator()(const RequestId &requestId) const noexcept -> std::size_t
+class Router::Core : public std::enable_shared_from_this<Router::Core>
 {
-  if (std::holds_alternative<std::int64_t>(requestId))
+public:
+  using Strand = boost::asio::strand<boost::asio::any_io_executor>;
+
+  explicit Core(RouterOptions options)
+    : runtime_(options.runtime != nullptr ? std::move(options.runtime) : runtime::Runtime::shared())
+    , protocolStrand_(boost::asio::make_strand(runtime_->ioExecutor()))
+    , callbackStrand_(boost::asio::make_strand(runtime_->handlerExecutor()))
+    , maxConcurrentInFlightRequests_(options.maxConcurrentInFlightRequests)
+    , errorReporter_(std::move(options.errorReporter))
   {
-    return std::hash<std::int64_t> {}(std::get<std::int64_t>(requestId)) ^ detail::kIntegralRequestIdHashSeed;
+    static_cast<void>(detail::outOfMemoryExceptionPtr());
   }
 
-  return std::hash<std::string> {}(std::get<std::string>(requestId)) ^ detail::kStringRequestIdHashSeed;
-}
+  ~Core() noexcept = default;
 
-auto Router::RequestIdEqual::operator()(const RequestId &left, const RequestId &right) const noexcept -> bool
-{
-  return left == right;
-}
+  Core(const Core &) = delete;
+  auto operator=(const Core &) -> Core & = delete;
+  Core(Core &&) = delete;
+  auto operator=(Core &&) -> Core & = delete;
 
-Router::Router(RouterOptions options)
-  : inboundState_(std::make_shared<Router::InboundState>())
-  , options_(std::move(options))
-  , timeoutHandlerScope_(std::make_shared<::mcp::detail::AsyncScope>())
-{
-  // Prefer externally-provided shared pools. Dedicated pools are allocated lazily
-  // on first use so applySharedPools() can inject shared pools after construction
-  // without creating and immediately destroying temporary worker threads.
-  if (options_.timeoutPool)
+  template<typename ReturnType, typename Callable>
+  auto invokeOnProtocolStrandSync(Callable &&callable, ReturnType fallbackOnDrop) -> ReturnType
   {
-    timeoutPool_ = options_.timeoutPool;
-  }
-
-  if (options_.completionPool)
-  {
-    inboundState_->completionPool = options_.completionPool;
-  }
-}
-
-Router::~Router() noexcept
-{
-  try
-  {
-    std::vector<std::pair<RequestId, std::shared_ptr<std::promise<Response>>>> pendingInboundPromises;
-
+    if (runtime_->isManual() || protocolStrand_.running_in_this_thread())
     {
-      const std::scoped_lock lock(inboundState_->mutex);
-      inboundState_->shuttingDown = true;
-
-      for (auto &entry : inboundState_->inboundResponsePromisesBySender)
-      {
-        for (auto &promiseEntry : entry.second)
-        {
-          pendingInboundPromises.emplace_back(promiseEntry.first, std::move(promiseEntry.second));
-        }
-      }
-
-      inboundState_->inboundResponsePromisesBySender.clear();
-      inboundState_->inboundRequestsBySender.clear();
-      inboundState_->inboundRequestIdsByProgressTokenBySender.clear();
+      return std::forward<Callable>(callable)();
     }
 
-    std::vector<std::shared_ptr<InFlightRequestState>> inFlightRequests;
+    ::mcp::detail::AsyncScope sync;
+    auto lease = sync.tryAcquire();
+    sync.close();
+    if (!lease.has_value())
     {
-      const std::scoped_lock lock(mutex_);
-      outboundStopped_ = true;
-      inFlightRequests.reserve(inFlightRequests_.size());
-      for (const auto &entry : inFlightRequests_)
-      {
-        inFlightRequests.push_back(entry.second);
-      }
-
-      inFlightRequests_.clear();
-      requestIdsByProgressToken_.clear();
-      pendingTaskCancellationByRequestId_.clear();
+      return fallbackOnDrop;
     }
 
-    for (const auto &requestState : inFlightRequests)
-    {
-      if (requestState->timeoutTimer)
-      {
-        requestState->timeoutTimer->cancel();
-        requestState->timeoutTimer.reset();
-      }
-
-      detail::setPromiseValueNoThrow(requestState->promise,
-                                     detail::makeInternalErrorResponse(requestState->request.id, "Router shutdown before response was received.", std::nullopt));
-    }
-
-    inFlightRequests.clear();
-
-    for (const auto &promiseEntry : pendingInboundPromises)
-    {
-      if (!promiseEntry.second)
-      {
-        continue;
-      }
-
-      detail::setPromiseValueNoThrow(*promiseEntry.second,
-                                     detail::makeInternalErrorResponse(promiseEntry.first, "Router shutdown before request handler completed.", std::nullopt));
-    }
-
-    // Clear completion pool from inboundState to allow handler lambdas to finish
-    // without keeping the pool alive. The pool itself will be leaked if handlers
-    // don't complete, but this allows the destructor to return immediately.
-    {
-      const std::scoped_lock lock(inboundState_->mutex);
-      inboundState_->completionPool = nullptr;
-    }
-
-    // Stop and join dedicated timeoutPool_ (if owned), and wait for the handlers
-    // that run on a shared one, so no timeout handler can touch Router state
-    // after destruction begins. A handler that destroys its own router is the
-    // one handler that cannot be waited for.
-    timeoutHandlerScope_->close();
-    timeoutHandlerScope_->join();
-    stopTimeoutWorker();
-    if (isCurrentThreadTimeoutWorker())
-    {
-      // This thread belongs to one of the pools below (stopTimeoutWorker() only
-      // retired it), so their destructors must run elsewhere.
-      std::vector<std::shared_ptr<boost::asio::thread_pool>> ownThreadPools;
-      {
-        const std::scoped_lock lock(mutex_);
-        ownThreadPools.swap(retiredTimeoutPools_);
-        if (timeoutPool_)
-        {
-          ownThreadPools.push_back(std::move(timeoutPool_));
-        }
-      }
-      detail::destroyThreadPoolsOffThread(std::move(ownThreadPools), options_.errorReporter);
-    }
-    {
-      const std::scoped_lock lock(mutex_);
-      timeoutPool_.reset();
-    }
-    // The pool is kept alive by inboundState_ which handlers capture,
-    // and will be cleaned up when handlers eventually complete.
-    // This means the pool may be leaked if handlers never complete,
-    // but the router destructor returns promptly as required.
-  }
-  catch (const std::exception &error)
-  {
-    static_cast<void>(error);
-  }
-}
-
-auto Router::setOutboundMessageSender(OutboundMessageSender sender) -> void
-{
-  const std::scoped_lock lock(mutex_);
-  outboundMessageSender_ = std::move(sender);
-}
-
-auto Router::applySharedPools(std::shared_ptr<boost::asio::thread_pool> completionPool, std::shared_ptr<boost::asio::thread_pool> timeoutPool) -> void
-{
-  // Both pools should be provided together. Partial replacement leaves asymmetric
-  // ownership and is rejected to avoid mixing shared/dedicated lifetimes.
-  if (static_cast<bool>(completionPool) != static_cast<bool>(timeoutPool))
-  {
-    throw std::invalid_argument("applySharedPools requires both completionPool and timeoutPool, or neither");
-  }
-
-  if (!timeoutPool)
-  {
-    return;
-  }
-
-  {
-    const std::scoped_lock lock(mutex_);
-    // Mark both as externally owned so ~Router / stopTimeoutWorker do not stop() them.
-    options_.timeoutPool = timeoutPool;
-    options_.completionPool = completionPool;
-    timeoutPool_ = std::move(timeoutPool);
-  }
-
-  {
-    const std::scoped_lock lock(inboundState_->mutex);
-    inboundState_->completionPool = std::move(completionPool);
-  }
-}
-
-auto Router::ensureTimeoutPoolLocked() -> void
-{
-  if (timeoutPool_)
-  {
-    return;
-  }
-
-  // Dedicated 1-thread timeout pool (created only when no shared pool was injected).
-  timeoutPool_ = std::make_shared<boost::asio::thread_pool>(1);
-}
-auto Router::ensureCompletionPool() -> void
-{
-  {
-    const std::scoped_lock lock(inboundState_->mutex);
-    if (inboundState_->completionPool || inboundState_->shuttingDown)
-    {
-      return;
-    }
-  }
-
-  // Dedicated 4-thread completion pool with custom deleter that destroys the pool
-  // on a non-pool thread (avoids deadlock if ~thread_pool runs on a worker).
-  // NOLINTNEXTLINE(cppcoreguidelines-owning-memory)
-  auto *rawPool = new boost::asio::thread_pool(detail::kInboundCompletionWorkerCount);
-  const ErrorReporter errorReporter = options_.errorReporter;
-  auto dedicatedPool = std::shared_ptr<boost::asio::thread_pool>(
-    rawPool, [errorReporter](boost::asio::thread_pool *pool) noexcept -> void { detail::deleteThreadPoolWithReporter(pool, errorReporter); });
-
-  {
-    const std::scoped_lock lock(inboundState_->mutex);
-    if (!inboundState_->completionPool && !inboundState_->shuttingDown)
-    {
-      inboundState_->completionPool = std::move(dedicatedPool);
-    }
-  }
-}
-
-auto Router::registerRequestHandler(std::string method, RequestHandler handler) -> void
-{
-  RequestHandler previous;
-  {
-    const std::scoped_lock lock(mutex_);
-    auto &slot = requestHandlers_[std::move(method)];
-    previous = std::move(slot);
-    slot = std::move(handler);
-  }
-}
-
-auto Router::registerNotificationHandler(std::string method, NotificationHandler handler) -> void
-{
-  NotificationHandler previous;
-  {
-    const std::scoped_lock lock(mutex_);
-    auto &slot = notificationHandlers_[std::move(method)];
-    previous = std::move(slot);
-    slot = std::move(handler);
-  }
-}
-
-auto Router::unregisterHandler(const std::string &method) -> bool
-{
-  RequestHandler removedRequest;
-  NotificationHandler removedNotification;
-  bool removedRequestHandler = false;
-  bool removedNotificationHandler = false;
-  {
-    const std::scoped_lock lock(mutex_);
-    if (const auto requestIt = requestHandlers_.find(method); requestIt != requestHandlers_.end())
-    {
-      removedRequest = std::move(requestIt->second);
-      requestHandlers_.erase(requestIt);
-      removedRequestHandler = true;
-    }
-    if (const auto notificationIt = notificationHandlers_.find(method); notificationIt != notificationHandlers_.end())
-    {
-      removedNotification = std::move(notificationIt->second);
-      notificationHandlers_.erase(notificationIt);
-      removedNotificationHandler = true;
-    }
-  }
-
-  return removedRequestHandler || removedNotificationHandler;
-}
-
-auto Router::dispatchRequest(const RequestContext &context, const Request &request) -> std::future<Response>
-{
-  RequestHandler handler;
-  const std::string sender = detail::senderKey(context);
-  const auto responsePromise = std::make_shared<std::promise<Response>>();
-  std::future<Response> responseFuture = responsePromise->get_future();
-
-  {
-    const std::scoped_lock lock(mutex_);
-
-    // Legacy revisions: an id MUST NOT have been used before within the
-    // session, so seen ids are kept for the session's lifetime. 2026-07-28
-    // only forbids ids still awaiting a response (basic/index "Requests");
-    // stateless requests are checked against in-flight ids below and leave
-    // nothing behind once answered.
-    if (!detail::isStatelessRequestContext(context))
-    {
-      auto &senderIds = seenRequestIdsBySender_[sender];
-      const bool isNewId = senderIds.insert(request.id).second;
-      if (!isNewId)
-      {
-        return detail::makeReadyFuture(Response {makeErrorResponse(makeInvalidRequestError(std::nullopt, "Duplicate request id for sender within session."), request.id)});
-      }
-    }
-
-    const auto requestHandlerIt = requestHandlers_.find(request.method);
-    if (requestHandlerIt == requestHandlers_.end())
-    {
-      return detail::makeReadyFuture(Response {makeErrorResponse(makeMethodNotFoundError(), request.id)});
-    }
-
-    handler = requestHandlerIt->second;
-  }
-
-  const InboundRequestActivationResult inboundActivation = markInboundRequestActive(context, request, responsePromise);
-  if (inboundActivation != InboundRequestActivationResult::kAccepted)
-  {
-    if (inboundActivation == InboundRequestActivationResult::kShuttingDown)
-    {
-      return detail::makeReadyFuture(Response {makeErrorResponse(makeInternalError(std::nullopt, "Router is shutting down."), request.id)});
-    }
-
-    if (inboundActivation == InboundRequestActivationResult::kDuplicateProgressToken)
-    {
-      return detail::makeReadyFuture(Response {makeErrorResponse(makeInvalidRequestError(std::nullopt, "Duplicate progress token for active inbound request."), request.id)});
-    }
-
-    if (inboundActivation == InboundRequestActivationResult::kDuplicateRequestId)
-    {
-      return detail::makeReadyFuture(
-        Response {makeErrorResponse(makeInvalidRequestError(std::nullopt, "Duplicate request id for an in-flight request of this sender."), request.id)});
-    }
-
-    return detail::makeReadyFuture(
-      Response {makeErrorResponse(makeInvalidRequestError(std::nullopt, "Exceeded configured max concurrent in-flight inbound requests."), request.id)});
-  }
-
-  try
-  {
-    std::future<Response> handlerFuture = handler(context, request);
-
-    ensureCompletionPool();
-
-    // Check if we have a completion pool
-    std::shared_ptr<boost::asio::thread_pool> completionPool;
-    {
-      const std::scoped_lock lock(inboundState_->mutex);
-      completionPool = inboundState_->completionPool;
-    }
-
-    if (!completionPool)
-    {
-      completeInboundRequest(context, request.id);
-      detail::setPromiseValueNoThrow(*responsePromise, Response {makeErrorResponse(makeInternalError(std::nullopt, "Router is shutting down."), request.id)});
-      return responseFuture;
-    }
-
-    const std::shared_ptr<Router::InboundState> inboundState = inboundState_;
-
-    // Wrap the post in try/catch because copying the lambda captures (e.g., context)
-    // can throw std::bad_alloc, and we must not let exceptions escape.
-    const RequestId localRequestId = request.id;
+    std::optional<ReturnType> resultValue;
+    std::exception_ptr failure;
     try
     {
-      // Create shared_ptr to context BEFORE the lambda to avoid copying context (which can throw).
-      // Capturing shared_ptr by value is noexcept, and we mark the handler noexcept.
-      const std::shared_ptr<RequestContext> contextPtr = std::make_shared<RequestContext>(context);
-      // Construct lambda separately to ensure exception is caught by outer try/catch
-      // NOLINTNEXTLINE(cppcoreguidelines-avoid-capturing-lambda-coroutines) - Intentional capture of error reporter
-      auto completionHandler = [inboundState,
-                                contextPtr,
-                                requestId = localRequestId,
-                                responsePromise = responsePromise,
-                                handlerFuture = std::move(handlerFuture),
-                                errorReporter = options_.errorReporter]() mutable noexcept -> void
-      {
-        // Wrap entire handler in try/catch to prevent any exceptions from escaping.
-        // The noexcept specifier ensures no exceptions escape to the caller.
-        try
-        {
-          try
-          {
-            Response response = handlerFuture.get();
-#ifdef _MSC_VER
-#  pragma warning(push)
-#  pragma warning(disable : 4573)  // MSVC false positive: static method doesn't need 'this'
-#endif
-            Router::completeInboundRequest(inboundState, *contextPtr, requestId);
-#ifdef _MSC_VER
-#  pragma warning(pop)
-#endif
-            detail::setPromiseValueNoThrow(*responsePromise, std::move(response));
-          }
-          catch (...)
-          {
-#ifdef _MSC_VER
-#  pragma warning(push)
-#  pragma warning(disable : 4573)  // MSVC false positive: static method doesn't need 'this'
-#endif
-            Router::completeInboundRequest(inboundState, *contextPtr, requestId);
-#ifdef _MSC_VER
-#  pragma warning(pop)
-#endif
-            detail::setPromiseValueNoThrow(*responsePromise, Response {makeErrorResponse(makeInternalError(std::nullopt, "Request handler threw an exception."), requestId)});
-            reportCurrentException(errorReporter, "Router::dispatchRequest");
-          }
-        }
-        // NOLINTNEXTLINE(bugprone-empty-catch, bugprone-exception-escape)
-        catch (...)
-        {
-          // Suppress any exceptions - must not escape the handler
-        }
-      };
-      boost::asio::post(*completionPool, std::move(completionHandler));
+      boost::asio::post(protocolStrand_,
+                        [self = shared_from_this(), stepLease = std::move(*lease), workFn = std::forward<Callable>(callable), &resultValue, &failure]() mutable noexcept -> void
+                        {
+                          static_cast<void>(self);
+                          try
+                          {
+                            resultValue.emplace(workFn());
+                          }
+                          catch (...)
+                          {
+                            failure = std::current_exception();
+                          }
+                          stepLease.release();
+                        });
     }
     catch (...)
     {
-      // If posting fails (e.g., lambda construction throws), complete the request
-      // with an error rather than letting the exception escape.
+      return fallbackOnDrop;
+    }
+
+    sync.join();
+    if (failure != nullptr)
+    {
+      std::rethrow_exception(failure);
+    }
+    return resultValue.has_value() ? std::move(*resultValue) : std::move(fallbackOnDrop);
+  }
+
+  auto setOutboundMessageSender(OutboundMessageSender sender) -> void
+  {
+    OutboundMessageSender replaced;
+    static_cast<void>(invokeOnProtocolStrandSync<bool>(
+      [self = shared_from_this(), senderIn = std::move(sender), &replaced]() mutable -> bool
+      {
+        replaced = std::move(self->outboundMessageSender_);
+        self->outboundMessageSender_ = std::move(senderIn);
+        return true;
+      },
+      /*fallbackOnDrop=*/false));
+  }
+
+  auto adaptLegacyHandler(RequestHandler legacyHandler) -> AsyncRequestHandler
+  {
+    if (legacyHandler == nullptr)
+    {
+      return nullptr;
+    }
+
+    const std::weak_ptr<Core> weakSelf = weak_from_this();
+    return [weakSelf, handler = std::move(legacyHandler)](const RequestContext &context, const Request &request, Responder responder) -> void
+    {
+      const std::shared_ptr<Core> self = weakSelf.lock();
+      const ErrorReporter reporter = self != nullptr ? self->snapshotErrorReporter() : ErrorReporter {};
+      const RequestId requestId = request.id;
+
+      std::future<Response> handlerFuture;
       try
       {
-        Router::completeInboundRequest(inboundState, context, localRequestId);
+        handlerFuture = handler(context, request);
       }
       catch (...)
       {
-        // senderKey allocation failed under sustained OOM; erase by requestId across senders.
-        const std::scoped_lock lock(inboundState->mutex);
-        for (auto it = inboundState->inboundResponsePromisesBySender.begin(); it != inboundState->inboundResponsePromisesBySender.end();)
-        {
-          it->second.erase(localRequestId);
-          it = it->second.empty() ? inboundState->inboundResponsePromisesBySender.erase(it) : std::next(it);
-        }
-        for (auto it = inboundState->inboundRequestsBySender.begin(); it != inboundState->inboundRequestsBySender.end();)
-        {
-          it->second.erase(localRequestId);
-          it = it->second.empty() ? inboundState->inboundRequestsBySender.erase(it) : std::next(it);
-        }
+        static_cast<void>(responder.respond(detail::makeInternalErrorResponse(requestId, "Request handler threw an exception.")));
+        reportCurrentException(reporter, "Router::dispatchRequest(sync handler)");
+        return;
       }
+
+      if (!handlerFuture.valid())
+      {
+        static_cast<void>(responder.respond(detail::makeInternalErrorResponse(requestId, "Request handler returned an invalid future.")));
+        return;
+      }
+
+      if (handlerFuture.wait_for(std::chrono::seconds {0}) == std::future_status::ready)
+      {
+        consumeLegacyFutureIntoResponder(std::move(handlerFuture), requestId, reporter, std::move(responder));
+        return;
+      }
+
+      if (self == nullptr || self->runtime_->isShutdown())
+      {
+        static_cast<void>(responder.respond(detail::makeInternalErrorResponse(requestId, "Router is shutting down.")));
+        return;
+      }
+
+      // DEV-2: await pending std::future on the blocking executor without holding a scope frame,
+      // so Router::stop() completes the inbound request immediately without blocking on an
+      // unfulfilled user future.
       try
       {
-        detail::setPromiseValueNoThrow(*responsePromise, Response {makeErrorResponse(makeInternalError(std::nullopt, "Failed to post completion handler."), localRequestId)});
+        const bool manualRuntime = self->runtime_->isManual();
+        boost::asio::post(self->runtime_->blockingExecutor(),
+                          [weakSelf, manualRuntime, futureIn = std::move(handlerFuture), requestId, reporter, resp = std::move(responder)]() mutable noexcept -> void
+                          {
+                            if (manualRuntime)
+                            {
+                              const auto locked = weakSelf.lock();
+                              if (locked == nullptr || locked->scope_.isClosed())
+                              {
+                                return;
+                              }
+                            }
+                            consumeLegacyFutureIntoResponder(std::move(futureIn), requestId, reporter, std::move(resp));
+                          });
+      }
+      catch (...)
+      {
+        static_cast<void>(responder.respond(detail::makeInternalErrorResponse(requestId, "Failed to post completion handler.")));
+      }
+    };
+  }
+
+  static auto consumeLegacyFutureIntoResponder(std::future<Response> handlerFuture, const RequestId &requestId, const ErrorReporter &reporter, Responder responder) noexcept -> void
+  {
+    try
+    {
+      Response response = handlerFuture.get();
+      static_cast<void>(responder.respond(std::move(response)));
+    }
+    catch (...)
+    {
+      try
+      {
+        static_cast<void>(responder.respond(detail::makeInternalErrorResponse(requestId, "Request handler threw an exception.")));
+      }
+      catch (...)
+      {
+        // Suppress OOM in fallback error synthesis; ~Responder handles drop fallback.
+      }
+      reportCurrentException(reporter, "Router::dispatchRequest");
+    }
+  }
+
+  auto registerAsyncHandler(std::string method, AsyncRequestHandler handler) -> void
+  {
+    AsyncRequestHandler replaced;
+    static_cast<void>(invokeOnProtocolStrandSync<bool>(
+      [self = shared_from_this(), &method, &handler, &replaced]() -> bool
+      {
+        auto &slot = self->requestHandlers_[std::move(method)];
+        replaced = std::move(slot);
+        slot = std::move(handler);
+        return true;
+      },
+      /*fallbackOnDrop=*/false));
+  }
+
+  auto registerNotificationHandler(std::string method, NotificationHandler handler) -> void
+  {
+    NotificationHandler replaced;
+    static_cast<void>(invokeOnProtocolStrandSync<bool>(
+      [self = shared_from_this(), methodIn = std::move(method), handlerIn = std::move(handler), &replaced]() mutable -> bool
+      {
+        auto &slot = self->notificationHandlers_[std::move(methodIn)];
+        replaced = std::move(slot);
+        slot = std::move(handlerIn);
+        return true;
+      },
+      /*fallbackOnDrop=*/false));
+  }
+
+  auto unregisterHandler(const std::string &method) -> bool
+  {
+    AsyncRequestHandler removedRequest;
+    NotificationHandler removedNotification;
+    const bool result = invokeOnProtocolStrandSync<bool>(
+      [self = shared_from_this(), &method, &removedRequest, &removedNotification]() -> bool
+      {
+        bool anyRemoved = false;
+        if (const auto reqIt = self->requestHandlers_.find(method); reqIt != self->requestHandlers_.end())
+        {
+          removedRequest = std::move(reqIt->second);
+          self->requestHandlers_.erase(reqIt);
+          anyRemoved = true;
+        }
+        if (const auto notifIt = self->notificationHandlers_.find(method); notifIt != self->notificationHandlers_.end())
+        {
+          removedNotification = std::move(notifIt->second);
+          self->notificationHandlers_.erase(notifIt);
+          anyRemoved = true;
+        }
+        return anyRemoved;
+      },
+      /*fallbackOnDrop=*/false);
+    return result;
+  }
+
+  static auto makePromiseCompletion(const std::shared_ptr<std::promise<Response>> &promise, const RequestId &requestId, std::string dropMessage)
+    -> ::mcp::detail::Completion<Response>
+  {
+    return ::mcp::detail::Completion<Response>(
+      [promise, requestId, dropMsg = std::move(dropMessage)](::mcp::detail::Completion<Response>::Result result) mutable -> void
+      {
+        if (std::holds_alternative<Response>(result))
+        {
+          detail::setPromiseValueNoThrow(*promise, std::move(std::get<Response>(result)));
+          return;
+        }
+        const auto &errorInfo = std::get<::mcp::detail::Completion<Response>::Error>(result);
+        if (errorInfo.exception != nullptr)
+        {
+          try
+          {
+            promise->set_exception(errorInfo.exception);
+          }
+          catch (...)
+          {
+            // Promise already satisfied.
+          }
+          return;
+        }
+        const std::string &msg = !errorInfo.message.empty() && errorInfo.message != "dropped" ? errorInfo.message : dropMsg;
+        try
+        {
+          detail::setPromiseValueNoThrow(*promise, detail::makeInternalErrorResponse(requestId, msg));
+        }
+        catch (...)
+        {
+          try
+          {
+            promise->set_exception(detail::outOfMemoryExceptionPtr());
+          }
+          catch (...)
+          {
+            // Promise already satisfied.
+          }
+        }
+      });
+  }
+
+  auto dispatchRequest(const RequestContext &context, const Request &request) -> std::future<Response>
+  {
+    const auto responsePromise = std::make_shared<std::promise<Response>>();
+    std::future<Response> responseFuture = responsePromise->get_future();
+
+    try
+    {
+      ::mcp::detail::Completion<Response> completion = makePromiseCompletion(responsePromise, request.id, "Router shutdown before request handler completed.");
+
+      if (runtime_->isManual())
+      {
+        dispatchInbound(context, request, std::move(completion));
+        return responseFuture;
+      }
+
+      auto ticket = invokeOnProtocolStrandSync<InboundTicket>([self = shared_from_this(), &context, &request, comp = std::move(completion)]() mutable -> InboundTicket
+                                                              { return self->admitInboundOnStrand(context, request, std::move(comp)); },
+                                                              InboundTicket {});
+
+      if (!ticket.admitted)
+      {
+        return responseFuture;
+      }
+
+      const auto invocation = scope_.tryEnter();
+      ticket.lease.release();
+      if (!invocation.has_value())
+      {
+        static_cast<void>(ticket.responder.respond(detail::makeInternalErrorResponse(request.id, "Router is shutting down.")));
+        return responseFuture;
+      }
+
+      try
+      {
+        ticket.handler(context, request, std::move(ticket.responder));
+      }
+      catch (...)
+      {
+        static_cast<void>(ticket.responder.respond(detail::makeInternalErrorResponse(request.id, "Request handler threw an exception.")));
+        reportCurrentException(snapshotErrorReporter(), "Router::dispatchRequest(sync handler)");
+      }
+    }
+    catch (...)
+    {
+      try
+      {
+        detail::setPromiseValueNoThrow(*responsePromise, detail::makeInternalErrorResponse(request.id, "Failed to dispatch inbound request."));
       }
       catch (...)
       {
@@ -740,432 +581,1283 @@ auto Router::dispatchRequest(const RequestContext &context, const Request &reque
 
     return responseFuture;
   }
-  catch (...)
+
+  auto dispatchInbound(const RequestContext &context, const Request &request, ::mcp::detail::Completion<Response> completion) -> void
   {
-    try
-    {
-      completeInboundRequest(context, request.id);
-    }
-    catch (...)
-    {
-      const std::scoped_lock lock(inboundState_->mutex);
-      for (auto it = inboundState_->inboundResponsePromisesBySender.begin(); it != inboundState_->inboundResponsePromisesBySender.end();)
-      {
-        it->second.erase(request.id);
-        it = it->second.empty() ? inboundState_->inboundResponsePromisesBySender.erase(it) : std::next(it);
-      }
-      for (auto it = inboundState_->inboundRequestsBySender.begin(); it != inboundState_->inboundRequestsBySender.end();)
-      {
-        it->second.erase(request.id);
-        it = it->second.empty() ? inboundState_->inboundRequestsBySender.erase(it) : std::next(it);
-      }
-    }
-    try
-    {
-      detail::setPromiseValueNoThrow(*responsePromise, Response {makeErrorResponse(makeInternalError(std::nullopt, "Request handler threw an exception."), request.id)});
-    }
-    catch (...)
-    {
-      detail::setPromiseCurrentExceptionNoThrow(*responsePromise);
-    }
-    reportCurrentException(options_.errorReporter, "Router::dispatchRequest(sync handler)");
-    return responseFuture;
+    boost::asio::post(protocolStrand_,
+                      [self = shared_from_this(), context, request, comp = std::move(completion)]() mutable -> void
+                      { self->admitAndScheduleInboundOnStrand(context, request, std::move(comp)); });
   }
-}
 
-auto Router::dispatchNotification(const RequestContext &context, const Notification &notification) -> void
-{
-  const std::optional<ProgressUpdate> progressUpdate = detail::parseProgressNotification(notification);
-  const std::optional<util::cancellation::CancelledNotification> cancelledNotification = util::cancellation::parseCancelledNotification(notification);
-
-  ProgressCallback progressCallback;
-  if (progressUpdate.has_value())
+  // NOLINTNEXTLINE(readability-function-cognitive-complexity)
+  auto dispatchNotification(const RequestContext &context, const Notification &notification) -> void
   {
-    const std::scoped_lock lock(mutex_);
+    const std::optional<ProgressUpdate> progressUpdate = detail::parseProgressNotification(notification);
+    const std::optional<util::cancellation::CancelledNotification> cancelledNotification = util::cancellation::parseCancelledNotification(notification);
 
-    const auto requestIdByTokenIt = requestIdsByProgressToken_.find(progressUpdate->progressToken);
-    if (requestIdByTokenIt != requestIdsByProgressToken_.end())
+    struct NotificationDispatchPlan
     {
-      const auto inFlightRequestIt = inFlightRequests_.find(requestIdByTokenIt->second);
-      if (inFlightRequestIt != inFlightRequests_.end())
+      ProgressCallback progressCallback;
+      NotificationHandler methodHandler;
+      ErrorReporter reporter;
+      bool allowed = false;
+    };
+
+    auto plan = invokeOnProtocolStrandSync<NotificationDispatchPlan>(
+      [self = shared_from_this(), &context, &notification, &progressUpdate, &cancelledNotification]() -> NotificationDispatchPlan
       {
-        const std::shared_ptr<InFlightRequestState> requestState = inFlightRequestIt->second;
-        const bool monotonic = !requestState->lastObservedProgress.has_value() || progressUpdate->progress > *requestState->lastObservedProgress;
-        if (monotonic)
+        NotificationDispatchPlan out;
+        if (self->inboundStopped_ || self->scope_.isClosed())
         {
-          requestState->lastObservedProgress = progressUpdate->progress;
-          progressCallback = requestState->progressCallback;
+          return out;
         }
-      }
-    }
-  }
+        out.allowed = true;
+        out.reporter = self->errorReporter_;
 
-  if (cancelledNotification.has_value())
-  {
-    const std::scoped_lock lock(inboundState_->mutex);
-    const std::string sender = detail::senderKey(context);
-    const auto senderRequestsIt = inboundState_->inboundRequestsBySender.find(sender);
-    if (senderRequestsIt != inboundState_->inboundRequestsBySender.end())
+        if (progressUpdate.has_value())
+        {
+          const auto idIt = self->requestIdsByProgressToken_.find(progressUpdate->progressToken);
+          if (idIt != self->requestIdsByProgressToken_.end())
+          {
+            const auto reqIt = self->inFlightRequests_.find(idIt->second);
+            if (reqIt != self->inFlightRequests_.end())
+            {
+              const auto &reqState = reqIt->second;
+              const bool monotonic = !reqState->lastObservedProgress.has_value() || progressUpdate->progress > *reqState->lastObservedProgress;
+              if (monotonic)
+              {
+                reqState->lastObservedProgress = progressUpdate->progress;
+                out.progressCallback = reqState->progressCallback;
+              }
+            }
+          }
+        }
+
+        if (cancelledNotification.has_value())
+        {
+          const std::string sender = detail::senderKey(context);
+          const auto senderIt = self->inboundRequestsBySender_.find(sender);
+          if (senderIt != self->inboundRequestsBySender_.end())
+          {
+            const auto reqIt = senderIt->second.find(cancelledNotification->requestId);
+            if (reqIt != senderIt->second.end() && reqIt->second.method != "initialize" && !reqIt->second.taskAugmented)
+            {
+              reqIt->second.cancelled = true;
+            }
+          }
+        }
+
+        if (const auto handlerIt = self->notificationHandlers_.find(notification.method); handlerIt != self->notificationHandlers_.end())
+        {
+          out.methodHandler = handlerIt->second;
+        }
+        return out;
+      },
+      NotificationDispatchPlan {});
+
+    if (!plan.allowed || (!plan.progressCallback && !plan.methodHandler))
     {
-      const auto inboundRequestIt = senderRequestsIt->second.find(cancelledNotification->requestId);
-      if (inboundRequestIt != senderRequestsIt->second.end() && inboundRequestIt->second.method != "initialize" && !inboundRequestIt->second.taskAugmented)
-      {
-        inboundRequestIt->second.cancelled = true;
-      }
+      return;
     }
-  }
 
-  NotificationHandler methodHandler;
-  {
-    const std::scoped_lock lock(mutex_);
-    const auto notificationHandlerIt = notificationHandlers_.find(notification.method);
-    if (notificationHandlerIt != notificationHandlers_.end())
+    if (runtime_->isManual())
     {
-      methodHandler = notificationHandlerIt->second;
-    }
-  }
-
-  detail::invokeProgressCallback(progressCallback, context, progressUpdate, options_.errorReporter);
-  detail::invokeNotificationHandler(methodHandler, context, notification, options_.errorReporter);
-}
-
-auto Router::addInFlightRequest(const std::shared_ptr<InFlightRequestState> &inFlightRequest) -> std::optional<Response>
-{
-  const std::scoped_lock lock(mutex_);
-
-  if (outboundStopped_)
-  {
-    return detail::makeInternalErrorResponse(inFlightRequest->request.id, outboundStopReason_, std::nullopt);
-  }
-
-  if (inFlightRequests_.size() >= options_.maxConcurrentInFlightRequests)
-  {
-    return Response {makeErrorResponse(makeInvalidRequestError(std::nullopt, "Exceeded configured max concurrent in-flight outbound requests."), inFlightRequest->request.id)};
-  }
-
-  if (seenOutboundRequestIds_.find(inFlightRequest->request.id) != seenOutboundRequestIds_.end())
-  {
-    return Response {makeErrorResponse(makeInvalidRequestError(std::nullopt, "Duplicate outbound request id within session."), inFlightRequest->request.id)};
-  }
-
-  if (inFlightRequest->progressToken.has_value() && requestIdsByProgressToken_.find(*inFlightRequest->progressToken) != requestIdsByProgressToken_.end())
-  {
-    return Response {makeErrorResponse(makeInvalidRequestError(std::nullopt, "Duplicate progress token for active outbound request."), inFlightRequest->request.id)};
-  }
-
-  seenOutboundRequestIds_.insert(inFlightRequest->request.id);
-  inFlightRequests_[inFlightRequest->request.id] = inFlightRequest;
-  if (inFlightRequest->progressToken.has_value())
-  {
-    requestIdsByProgressToken_[*inFlightRequest->progressToken] = inFlightRequest->request.id;
-  }
-
-  return std::nullopt;
-}
-
-auto Router::popInFlightRequest(const RequestId &requestId, MarkIgnoredResponseId markIgnoredResponseId) -> std::shared_ptr<InFlightRequestState>
-{
-  const std::scoped_lock lock(mutex_);
-
-  const auto inFlightIt = inFlightRequests_.find(requestId);
-  if (inFlightIt == inFlightRequests_.end())
-  {
-    return nullptr;
-  }
-
-  std::shared_ptr<InFlightRequestState> inFlightRequest = inFlightIt->second;
-  inFlightRequests_.erase(inFlightIt);
-
-  if (markIgnoredResponseId == MarkIgnoredResponseId::kYes)
-  {
-    ignoredResponseIds_.insert(requestId);
-  }
-
-  if (inFlightRequest->progressToken.has_value())
-  {
-    requestIdsByProgressToken_.erase(*inFlightRequest->progressToken);
-  }
-
-  return inFlightRequest;
-}
-
-auto Router::armRequestTimeout(const std::shared_ptr<InFlightRequestState> &inFlightRequest, std::chrono::milliseconds timeout) -> void
-{
-  if (timeout.count() <= 0)
-  {
-    return;
-  }
-
-  const std::scoped_lock lock(mutex_);
-  if (outboundStopped_)
-  {
-    return;
-  }
-  ensureTimeoutPoolLocked();
-  if (timeoutPool_ == nullptr)
-  {
-    return;
-  }
-
-  const auto inFlightIt = inFlightRequests_.find(inFlightRequest->request.id);
-  if (inFlightIt == inFlightRequests_.end())
-  {
-    return;
-  }
-
-  const auto timeoutTimer = std::make_shared<boost::asio::steady_timer>(timeoutPool_->get_executor());
-  timeoutTimer->expires_after(timeout);
-  inFlightIt->second->timeoutTimer = timeoutTimer;
-
-  timeoutTimer->async_wait(
-    [this, scope = timeoutHandlerScope_, requestId = inFlightRequest->request.id, errorReporter = options_.errorReporter](const auto &errorCode) -> void
-    {
-      // A wait that the destructor cancelled can be delivered after the router
-      // is gone; the scope, not `this`, says whether it still exists.
-      const auto invocation = scope->tryEnter();
-      if (!invocation.has_value())
+      auto guard = scope_.tryAcquire();
+      if (!guard.has_value())
       {
         return;
       }
 
-      const detail::RouterTimeoutThreadGuard timeoutGuard(*this);
+      boost::asio::post(callbackStrand_,
+                        [self = shared_from_this(),
+                         lease = std::move(*guard),
+                         progressCallback = std::move(plan.progressCallback),
+                         methodHandler = std::move(plan.methodHandler),
+                         reporter = std::move(plan.reporter),
+                         context,
+                         notification,
+                         progressUpdate]() mutable -> void
+                        {
+                          const auto invocation = self->scope_.tryEnter();
+                          lease.release();
+                          if (!invocation.has_value())
+                          {
+                            return;
+                          }
+                          runNotificationCallbacks(context, notification, progressUpdate, progressCallback, methodHandler, reporter);
+                        });
+      return;
+    }
+
+    const auto invocation = scope_.tryEnter();
+    if (!invocation.has_value())
+    {
+      return;
+    }
+    runNotificationCallbacks(context, notification, progressUpdate, plan.progressCallback, plan.methodHandler, plan.reporter);
+  }
+
+  auto sendRequestFuture(const RequestContext &context, Request request, OutboundRequestOptions options) -> std::future<Response>
+  {
+    const auto responsePromise = std::make_shared<std::promise<Response>>();
+    std::future<Response> responseFuture = responsePromise->get_future();
+
+    try
+    {
+      ::mcp::detail::Completion<Response> completion = makePromiseCompletion(responsePromise, request.id, "Router shutdown before response was received.");
+
+      if (runtime_->isManual())
+      {
+        asyncSendRequest(context, std::move(request), std::move(options), std::move(completion));
+        return responseFuture;
+      }
+
+      const RequestId requestId = request.id;
+      auto ticket = invokeOnProtocolStrandSync<OutboundTicket>(
+        [self = shared_from_this(), &context, req = std::move(request), opts = std::move(options), comp = std::move(completion)]() mutable -> OutboundTicket
+        { return self->admitOutboundOnStrand(context, std::move(req), std::move(opts), std::move(comp)); },
+        OutboundTicket {});
+
+      if (!ticket.admitted)
+      {
+        return responseFuture;
+      }
+
+      const auto invocation = scope_.tryEnter();
+      ticket.lease.release();
+      if (!invocation.has_value() || ticket.cancelToken.isCancelled())
+      {
+        return responseFuture;
+      }
+
+      const std::optional<std::string> sendError = detail::invokeSenderSafely(ticket.sender, context, std::move(ticket.outboundMessage));
+      if (sendError.has_value() && !ticket.cancelToken.isCancelled())
+      {
+        static_cast<void>(invokeOnProtocolStrandSync<bool>(
+          [self = shared_from_this(), &requestId, &sendError]() -> bool
+          {
+            self->failUnsentOnStrand(requestId, "Failed to send outbound request.", *sendError, RemoveSeenId::kNo);
+            return true;
+          },
+          /*fallbackOnDrop=*/false));
+      }
+    }
+    catch (...)
+    {
       try
       {
-        if (!errorCode)
-        {
-          handleRequestTimeout(requestId);
-        }
+        detail::setPromiseValueNoThrow(*responsePromise, detail::makeInternalErrorResponse(request.id, "Failed to send outbound request."));
       }
       catch (...)
       {
-        reportCurrentException(errorReporter, "Router::timeout callback");
-      }
-    });
-}
-
-auto Router::handleRequestTimeout(const RequestId &requestId) -> void
-{
-  const std::shared_ptr<InFlightRequestState> timedOutRequest = popInFlightRequest(requestId, MarkIgnoredResponseId::kYes);
-  if (timedOutRequest == nullptr)
-  {
-    return;
-  }
-
-  timedOutRequest->timeoutTimer.reset();
-
-  if (timedOutRequest->cancelOnTimeout && timedOutRequest->request.method != "initialize" && timedOutRequest->taskAugmented && !timedOutRequest->taskId.has_value())
-  {
-    // Publish the pending task-cancellation context BEFORE completing the
-    // response promise: a peer that races a late CreateTaskResult against
-    // the timeout must find the entry as soon as the future is observable.
-    const std::scoped_lock lock(mutex_);
-    pendingTaskCancellationByRequestId_[requestId] = timedOutRequest->context;
-  }
-
-  detail::setPromiseValueNoThrow(timedOutRequest->promise, detail::makeInternalErrorResponse(requestId, "Request timed out.", std::nullopt));
-
-  if (!timedOutRequest->cancelOnTimeout || timedOutRequest->request.method == "initialize")
-  {
-    return;
-  }
-
-  if (timedOutRequest->taskAugmented)
-  {
-    if (timedOutRequest->taskId.has_value())
-    {
-      Request cancelRequest = util::cancellation::makeTasksCancelRequest(RequestId {std::string("cancel:") + detail::requestIdToString(requestId)}, *timedOutRequest->taskId);
-      auto cancelError = dispatchOutboundMessage(timedOutRequest->context, Message {std::move(cancelRequest)});
-      if (cancelError.has_value())
-      {
-        reportError(options_.errorReporter, "Router::handleRequestTimeout", "Failed to send task cancellation: " + *cancelError);
+        detail::setPromiseCurrentExceptionNoThrow(*responsePromise);
       }
     }
 
-    return;
-  }
-
-  Notification cancelNotification = util::cancellation::makeCancelledNotification(requestId, std::string("Request timed out."));
-  auto cancelError = dispatchOutboundMessage(timedOutRequest->context, Message {std::move(cancelNotification)});
-  if (cancelError.has_value())
-  {
-    reportError(options_.errorReporter, "Router::handleRequestTimeout", "Failed to send cancellation notification: " + *cancelError);
-  }
-}
-
-auto Router::sendRequest(const RequestContext &context, Request request, OutboundRequestOptions options) -> std::future<Response>
-{
-  const auto inFlightRequest = std::make_shared<InFlightRequestState>();
-  inFlightRequest->context = context;
-  inFlightRequest->request = std::move(request);
-  inFlightRequest->cancelOnTimeout = options.cancelOnTimeout;
-  inFlightRequest->progressCallback = std::move(options.onProgress);
-  inFlightRequest->progressToken = util::progress::extractProgressToken(inFlightRequest->request);
-  inFlightRequest->taskAugmented = util::cancellation::isTaskAugmentedRequest(inFlightRequest->request);
-
-  std::future<Response> responseFuture = inFlightRequest->promise.get_future();
-
-  const std::optional<Response> addResult = addInFlightRequest(inFlightRequest);
-  if (addResult.has_value())
-  {
-    detail::setPromiseValueNoThrow(inFlightRequest->promise, *addResult);
     return responseFuture;
   }
 
-  // Arming the timeout can throw, for example when the timeout pool's first
-  // timer cannot create the pool's reactor for lack of a file descriptor.
-  // Such a request is not sent. Like a request whose send fails, it is
-  // reported through the returned future instead of an exception, and its
-  // registration (in-flight entry, progress token) is removed so that it stops
-  // counting against maxConcurrentInFlightRequests.
-  try
+  auto sendRequestCallback(const RequestContext &context, Request request, OutboundRequestOptions options, ResponseCallback callback) -> void
   {
-    armRequestTimeout(inFlightRequest, options.timeout);
-  }
-  catch (const std::exception &error)
-  {
-    failUnsentRequest(inFlightRequest->request.id, "Failed to arm outbound request timeout.", std::string(error.what()));
-    return responseFuture;
-  }
-
-  auto sendError = dispatchOutboundMessage(context, Message {inFlightRequest->request});
-  if (sendError.has_value())
-  {
-    failUnsentRequest(inFlightRequest->request.id, "Failed to send outbound request.", std::move(sendError));
-  }
-
-  return responseFuture;
-}
-
-auto Router::failUnsentRequest(const RequestId &requestId, std::string message, std::optional<std::string> data) -> void
-{
-  const std::shared_ptr<InFlightRequestState> failedRequest = popInFlightRequest(requestId, MarkIgnoredResponseId::kNo);
-  if (failedRequest == nullptr)
-  {
-    return;
-  }
-
-  if (failedRequest->timeoutTimer)
-  {
-    failedRequest->timeoutTimer->cancel();
-    failedRequest->timeoutTimer.reset();
-  }
-
-  detail::setPromiseValueNoThrow(failedRequest->promise, detail::makeInternalErrorResponse(requestId, std::move(message), std::move(data)));
-}
-
-auto Router::sendNotification(const RequestContext &context, Notification notification) const -> void
-{
-  static_cast<void>(dispatchOutboundMessage(context, Message {std::move(notification)}));
-}
-
-auto Router::stopOutboundRequests(std::string_view reason) -> void
-{
-  const std::string effectiveReason = reason.empty() ? std::string("Router stopped before response was received.") : std::string(reason);
-  std::vector<std::shared_ptr<InFlightRequestState>> inFlightRequests;
-  {
-    const std::scoped_lock lock(mutex_);
-    outboundStopped_ = true;
-    outboundStopReason_ = effectiveReason;
-    inFlightRequests.reserve(inFlightRequests_.size());
-    for (const auto &entry : inFlightRequests_)
+    if (!callback)
     {
-      inFlightRequests.push_back(entry.second);
+      asyncSendRequest(context, std::move(request), std::move(options), ::mcp::detail::Completion<Response>([](const ::mcp::detail::Completion<Response>::Result &) -> void {}));
+      return;
     }
 
-    inFlightRequests_.clear();
-    requestIdsByProgressToken_.clear();
-    pendingTaskCancellationByRequestId_.clear();
-  }
-
-  for (const auto &requestState : inFlightRequests)
-  {
-    if (requestState->timeoutTimer)
+    const RequestId requestId = request.id;
+    auto callbackLease = scope_.tryAcquire();
+    if (!callbackLease.has_value())
     {
-      requestState->timeoutTimer->cancel();
-      requestState->timeoutTimer.reset();
-    }
-
-    detail::setPromiseValueNoThrow(requestState->promise, detail::makeInternalErrorResponse(requestState->request.id, effectiveReason, std::nullopt));
-  }
-}
-
-auto Router::dispatchResponse(const RequestContext &context, const Response &response) -> bool
-{
-  static_cast<void>(context);
-
-  const std::optional<RequestId> responseId = detail::responseId(response);
-  if (!responseId.has_value())
-  {
-    return false;
-  }
-
-  const std::shared_ptr<InFlightRequestState> inFlightRequest = popInFlightRequest(*responseId, MarkIgnoredResponseId::kNo);
-  if (inFlightRequest == nullptr)
-  {
-    std::optional<RequestContext> pendingTaskCancellationContext;
-    {
-      const std::scoped_lock lock(mutex_);
-      if (ignoredResponseIds_.erase(*responseId) > 0)
+      const auto stopReason = invokeOnProtocolStrandSync<std::string>([self = shared_from_this()]() -> std::string { return self->outboundStopReason_; },
+                                                                      std::string("Router stopped before response was received."));
+      Response rejected = detail::makeInternalErrorResponse(requestId, stopReason);
+      const ErrorReporter reporter = snapshotErrorReporter();
+      if (runtime_->isShutdown())
       {
-        const auto pendingTaskCancellationIt = pendingTaskCancellationByRequestId_.find(*responseId);
-        if (pendingTaskCancellationIt != pendingTaskCancellationByRequestId_.end())
+        try
         {
-          pendingTaskCancellationContext = pendingTaskCancellationIt->second;
-          pendingTaskCancellationByRequestId_.erase(pendingTaskCancellationIt);
+          callback(std::move(rejected));
         }
+        catch (...)
+        {
+          reportCurrentException(reporter, "Router::sendRequest(callback)");
+        }
+        return;
       }
+      boost::asio::post(callbackStrand_,
+                        [userCallback = std::move(callback), resp = std::move(rejected), reporter]() mutable noexcept -> void
+                        {
+                          try
+                          {
+                            userCallback(std::move(resp));
+                          }
+                          catch (...)
+                          {
+                            reportCurrentException(reporter, "Router::sendRequest(callback)");
+                          }
+                        });
+      return;
     }
 
-    if (pendingTaskCancellationContext.has_value())
+    const auto sharedLease = std::make_shared<::mcp::detail::AsyncScope::Lease>(std::move(*callbackLease));
+    ::mcp::detail::Completion<Response> completion(
+      callbackStrand_,
+      [self = shared_from_this(), sharedLease, requestId, userCallback = std::move(callback)](::mcp::detail::Completion<Response>::Result result) mutable -> void
+      {
+        const auto invocation = ::mcp::detail::AsyncScope::adopt(std::move(*sharedLease));
+        if (!invocation.has_value())
+        {
+          return;
+        }
+        Response delivered = std::holds_alternative<Response>(result)
+          ? std::move(std::get<Response>(result))
+          : detail::makeInternalErrorResponse(requestId, std::get<::mcp::detail::Completion<Response>::Error>(result).message);
+        try
+        {
+          userCallback(std::move(delivered));
+        }
+        catch (...)
+        {
+          reportCurrentException(self->snapshotErrorReporter(), "Router::sendRequest(callback)");
+        }
+      });
+
+    asyncSendRequest(context, std::move(request), std::move(options), std::move(completion));
+  }
+
+  auto asyncSendRequest(const RequestContext &context, Request request, OutboundRequestOptions options, ::mcp::detail::Completion<Response> completion) -> void
+  {
+    if (runtime_->isManual())
+    {
+      boost::asio::post(protocolStrand_,
+                        [self = shared_from_this(), context, req = std::move(request), opts = std::move(options), comp = std::move(completion)]() mutable -> void
+                        { self->admitAndScheduleOutboundOnStrand(context, std::move(req), std::move(opts), std::move(comp)); });
+      return;
+    }
+
+    const auto sharedComp = std::make_shared<::mcp::detail::Completion<Response>>(std::move(completion));
+    const RequestId requestId = request.id;
+    const bool ran = invokeOnProtocolStrandSync<bool>(
+      [self = shared_from_this(), &context, req = std::move(request), opts = std::move(options), sharedComp]() mutable -> bool
+      {
+        self->admitAndScheduleOutboundOnStrand(context, std::move(req), std::move(opts), std::move(*sharedComp));
+        return true;
+      },
+      /*fallbackOnDrop=*/false);
+    if (!ran && *sharedComp)
+    {
+      sharedComp->complete(detail::makeInternalErrorResponse(requestId, "Router stopped before response was received."));
+    }
+  }
+
+  auto sendNotification(const RequestContext &context, Notification notification) -> void
+  {
+    const auto invocation = scope_.tryEnter();
+    if (!invocation.has_value())
+    {
+      return;
+    }
+    const auto sender = invokeOnProtocolStrandSync<OutboundMessageSender>(
+      [self = shared_from_this()]() -> OutboundMessageSender
+      {
+        if (self->outboundStopped_ || self->scope_.isClosed())
+        {
+          return {};
+        }
+        return self->outboundMessageSender_;
+      },
+      OutboundMessageSender {});
+
+    if (sender)
+    {
+      static_cast<void>(detail::invokeSenderSafely(sender, context, Message {std::move(notification)}));
+    }
+  }
+
+  auto dispatchResponse(const RequestContext &context, const Response &response) -> bool
+  {
+    static_cast<void>(context);
+    const std::optional<RequestId> responseId = detail::extractResponseId(response);
+    if (!responseId.has_value())
+    {
+      return false;
+    }
+
+    struct ResponseAction
+    {
+      bool matched = false;
+      std::optional<RequestContext> lateTaskCancelContext;
+      OutboundMessageSender sender;
+      ErrorReporter reporter;
+    };
+
+    const auto action = invokeOnProtocolStrandSync<ResponseAction>(
+      [self = shared_from_this(), &responseId, &response]() -> ResponseAction
+      {
+        ResponseAction out;
+        const auto inFlight = self->popInFlightOnStrand(*responseId, MarkIgnoredResponseId::kNo);
+        if (inFlight != nullptr)
+        {
+          Core::cancelTimerOnStrand(*inFlight);
+          if (inFlight->completion)
+          {
+            inFlight->completion.complete(response);
+          }
+          out.matched = true;
+          return out;
+        }
+
+        if (self->ignoredResponseIds_.erase(*responseId))
+        {
+          const auto pendingIt = self->pendingTaskCancellationByRequestId_.find(*responseId);
+          if (pendingIt != self->pendingTaskCancellationByRequestId_.end())
+          {
+            out.lateTaskCancelContext = pendingIt->second;
+            self->pendingTaskCancellationByRequestId_.erase(pendingIt);
+            out.sender = self->outboundMessageSender_;
+            out.reporter = self->errorReporter_;
+          }
+        }
+        return out;
+      },
+      ResponseAction {});
+
+    if (!action.matched && action.lateTaskCancelContext.has_value())
     {
       const std::optional<std::string> taskId = util::cancellation::extractCreateTaskResultTaskId(response);
       if (taskId.has_value())
       {
-        Request cancelRequest = util::cancellation::makeTasksCancelRequest(RequestId {std::string("cancel:") + detail::requestIdToString(*responseId)}, *taskId);
-        auto cancelError = dispatchOutboundMessage(*pendingTaskCancellationContext, Message {std::move(cancelRequest)});
-        if (cancelError.has_value())
+        const auto invocation = scope_.tryEnter();
+        if (invocation.has_value())
         {
-          reportError(options_.errorReporter, "Router::dispatchResponse", "Failed to send late task cancellation: " + *cancelError);
+          Request cancelRequest = util::cancellation::makeTasksCancelRequest(RequestId {std::string("cancel:") + detail::requestIdToString(*responseId)}, *taskId);
+          const auto cancelError = detail::invokeSenderSafely(action.sender, *action.lateTaskCancelContext, Message {std::move(cancelRequest)});
+          if (cancelError.has_value())
+          {
+            reportError(action.reporter, "Router::dispatchResponse", "Failed to send late task cancellation: " + *cancelError);
+          }
         }
       }
     }
 
-    return false;
+    return action.matched;
   }
 
-  if (inFlightRequest->timeoutTimer)
+  auto stop(std::string_view reason) noexcept -> void
   {
-    inFlightRequest->timeoutTimer->cancel();
-    inFlightRequest->timeoutTimer.reset();
+    const std::string effectiveReason = reason.empty() ? std::string("Router stopped before response was received.") : std::string(reason);
+
+    try
+    {
+      scope_.close();
+      const bool ranStopOutbound = invokeOnProtocolStrandSync<bool>(
+        [self = shared_from_this(), &effectiveReason]() -> bool
+        {
+          self->inboundStopped_ = true;
+          self->stopOutboundOnStrand(effectiveReason);
+          return true;
+        },
+        /*fallbackOnDrop=*/false);
+
+      if (!ranStopOutbound && runtime_->isShutdown() && !protocolStrand_.running_in_this_thread())
+      {
+        inboundStopped_ = true;
+        stopOutboundOnStrand(effectiveReason);
+      }
+
+      if (runtime_->isManual() && !runtime_->isShutdown())
+      {
+        static_cast<void>(runtime_->poll());
+      }
+    }
+    catch (...)
+    {
+      // stop() is noexcept.
+    }
+
+    scope_.join();
+
+    try
+    {
+      const std::string inboundStopReason("Router shutdown before request handler completed.");
+      const bool ranSweepInbound = invokeOnProtocolStrandSync<bool>(
+        [self = shared_from_this(), &inboundStopReason]() -> bool
+        {
+          static_cast<void>(self->sweepInboundOnStrand(inboundStopReason));
+          return true;
+        },
+        /*fallbackOnDrop=*/false);
+
+      if (!ranSweepInbound && runtime_->isShutdown() && !protocolStrand_.running_in_this_thread())
+      {
+        static_cast<void>(sweepInboundOnStrand(inboundStopReason));
+      }
+
+      if (runtime_->isManual() && !runtime_->isShutdown())
+      {
+        static_cast<void>(runtime_->poll());
+      }
+    }
+    catch (...)
+    {
+      // stop() is noexcept.
+    }
   }
 
-  detail::setPromiseValueNoThrow(inFlightRequest->promise, response);
-  return true;
-}
-
-auto Router::abortInFlightRequest(const RequestId &requestId, std::string_view reason) -> bool
-{
-  const std::shared_ptr<InFlightRequestState> inFlightRequest = popInFlightRequest(requestId, MarkIgnoredResponseId::kNo);
-  if (inFlightRequest == nullptr)
+  auto destroy() noexcept -> void
   {
-    return false;
+    stop("Router destroyed before response was received.");
+
+    std::unordered_map<std::string, AsyncRequestHandler> releasedRequestHandlers;
+    std::unordered_map<std::string, NotificationHandler> releasedNotificationHandlers;
+    OutboundMessageSender releasedSender;
+    ErrorReporter releasedReporter;
+
+    try
+    {
+      const bool ranOnStrand = invokeOnProtocolStrandSync<bool>(
+        [self = shared_from_this(), &releasedRequestHandlers, &releasedNotificationHandlers, &releasedSender, &releasedReporter]() -> bool
+        {
+          releasedRequestHandlers = std::move(self->requestHandlers_);
+          releasedNotificationHandlers = std::move(self->notificationHandlers_);
+          releasedSender = std::move(self->outboundMessageSender_);
+          releasedReporter = std::move(self->errorReporter_);
+          return true;
+        },
+        /*fallbackOnDrop=*/false);
+
+      if (!ranOnStrand && runtime_->isShutdown() && !protocolStrand_.running_in_this_thread())
+      {
+        releasedRequestHandlers = std::move(requestHandlers_);
+        releasedNotificationHandlers = std::move(notificationHandlers_);
+        releasedSender = std::move(outboundMessageSender_);
+        releasedReporter = std::move(errorReporter_);
+      }
+    }
+    catch (...)
+    {
+      // ~Router() is noexcept.
+    }
   }
 
-  if (inFlightRequest->timeoutTimer)
+  auto stopOutboundRequests(std::string_view reason) -> void
   {
-    inFlightRequest->timeoutTimer->cancel();
-    inFlightRequest->timeoutTimer.reset();
+    const std::string effectiveReason = reason.empty() ? std::string("Router stopped before response was received.") : std::string(reason);
+
+    static_cast<void>(invokeOnProtocolStrandSync<bool>(
+      [self = shared_from_this(), &effectiveReason]() -> bool
+      {
+        self->stopOutboundOnStrand(effectiveReason);
+        return true;
+      },
+      /*fallbackOnDrop=*/false));
   }
 
-  detail::setPromiseValueNoThrow(inFlightRequest->promise, detail::makeInternalErrorResponse(requestId, std::string(reason), std::nullopt));
-  return true;
-}
-
-auto Router::abortAllInFlightRequests(std::string_view reason) -> std::size_t
-{
-  std::vector<std::shared_ptr<InFlightRequestState>> aborted;
+  auto abortInFlightRequest(const RequestId &requestId, std::string_view reason) -> bool
   {
-    const std::scoped_lock lock(mutex_);
+    const std::string reasonStr(reason);
+    return invokeOnProtocolStrandSync<bool>(
+      [self = shared_from_this(), &requestId, &reasonStr]() -> bool
+      {
+        const auto inFlight = self->popInFlightOnStrand(requestId, MarkIgnoredResponseId::kNo);
+        if (inFlight == nullptr)
+        {
+          return false;
+        }
+        inFlight->cancelSource.cancel();
+        Core::cancelTimerOnStrand(*inFlight);
+        if (inFlight->completion)
+        {
+          inFlight->completion.complete(detail::makeInternalErrorResponse(requestId, reasonStr));
+        }
+        return true;
+      },
+      /*fallbackOnDrop=*/false);
+  }
+
+  auto abortAllInFlightRequests(std::string_view reason) -> std::size_t
+  {
+    const std::string reasonStr(reason);
+    return invokeOnProtocolStrandSync<std::size_t>(
+      [self = shared_from_this(), &reasonStr]() -> std::size_t
+      {
+        std::vector<std::shared_ptr<InFlightRequestState>> aborted;
+        aborted.reserve(self->inFlightRequests_.size());
+        for (auto &entry : self->inFlightRequests_)
+        {
+          aborted.push_back(std::move(entry.second));
+        }
+        self->inFlightRequests_.clear();
+        self->requestIdsByProgressToken_.clear();
+
+        for (const auto &reqState : aborted)
+        {
+          reqState->cancelSource.cancel();
+          Core::cancelTimerOnStrand(*reqState);
+          if (reqState->completion)
+          {
+            reqState->completion.complete(detail::makeInternalErrorResponse(reqState->request.id, reasonStr));
+          }
+        }
+        return aborted.size();
+      },
+      /*fallbackOnDrop=*/0U);
+  }
+
+  auto abortAllInboundRequests(std::string_view reason) -> std::size_t
+  {
+    const std::string effectiveReason = reason.empty() ? std::string("Router stopped before request handler completed.") : std::string(reason);
+    return invokeOnProtocolStrandSync<std::size_t>([self = shared_from_this(), &effectiveReason]() -> std::size_t { return self->sweepInboundOnStrand(effectiveReason); },
+                                                   /*fallbackOnDrop=*/0U);
+  }
+
+  auto waitForActiveCallbacks() noexcept -> void
+  {
+    if (runtime_->isManual() && !runtime_->isShutdown())
+    {
+      try
+      {
+        static_cast<void>(runtime_->poll());
+      }
+      catch (...)
+      {
+        // waitForActiveCallbacks() is noexcept.
+      }
+    }
+    scope_.join();
+  }
+
+  auto emitProgress(const RequestContext &context, const RequestId &progressToken, double progress, std::optional<double> total, std::optional<std::string> message) -> bool
+  {
+    struct ProgressDecision
+    {
+      bool allowed = false;
+      OutboundMessageSender sender;
+    };
+
+    const auto decision = invokeOnProtocolStrandSync<ProgressDecision>(
+      [self = shared_from_this(), &context, &progressToken, progress]() -> ProgressDecision
+      {
+        ProgressDecision out;
+        if (self->inboundStopped_ || self->outboundStopped_ || self->scope_.isClosed())
+        {
+          return out;
+        }
+        const std::string senderKeyStr = detail::senderKey(context);
+        const auto senderTokensIt = self->inboundRequestIdsByProgressTokenBySender_.find(senderKeyStr);
+        if (senderTokensIt == self->inboundRequestIdsByProgressTokenBySender_.end())
+        {
+          return out;
+        }
+        const auto reqByTokenIt = senderTokensIt->second.find(progressToken);
+        if (reqByTokenIt == senderTokensIt->second.end())
+        {
+          return out;
+        }
+        const auto senderReqsIt = self->inboundRequestsBySender_.find(senderKeyStr);
+        if (senderReqsIt == self->inboundRequestsBySender_.end())
+        {
+          return out;
+        }
+        const auto reqIt = senderReqsIt->second.find(reqByTokenIt->second);
+        if (reqIt == senderReqsIt->second.end() || reqIt->second.cancelled)
+        {
+          return out;
+        }
+        const auto slot = reqIt->second.slot.lock();
+        if (slot == nullptr || !static_cast<bool>(slot->completion))
+        {
+          self->eraseInboundProgressTokenOnStrand(senderKeyStr, progressToken);
+          senderReqsIt->second.erase(reqIt);
+          if (senderReqsIt->second.empty())
+          {
+            self->inboundRequestsBySender_.erase(senderReqsIt);
+          }
+          return out;
+        }
+        if (reqIt->second.lastEmittedProgress.has_value() && progress <= *reqIt->second.lastEmittedProgress)
+        {
+          return out;
+        }
+        reqIt->second.lastEmittedProgress = progress;
+        out.allowed = true;
+        out.sender = self->outboundMessageSender_;
+        return out;
+      },
+      ProgressDecision {});
+
+    if (!decision.allowed)
+    {
+      return false;
+    }
+
+    const auto invocation = scope_.tryEnter();
+    if (!invocation.has_value())
+    {
+      return false;
+    }
+
+    Notification progressNotification = util::progress::makeProgressNotification(progressToken, progress, total, std::move(message));
+    const auto sendError = detail::invokeSenderSafely(decision.sender, context, Message {std::move(progressNotification)});
+    return !sendError.has_value();
+  }
+
+private:
+  enum class RemoveSeenId : std::uint8_t
+  {
+    kNo,
+    kYes,
+  };
+
+  struct OutboundTicket
+  {
+    bool admitted = false;
+    ::mcp::detail::AsyncScope::Lease lease;
+    OutboundMessageSender sender;
+    Message outboundMessage {Notification {}};
+    ::mcp::detail::CancelToken cancelToken;
+  };
+
+  struct InboundTicket
+  {
+    bool admitted = false;
+    ::mcp::detail::AsyncScope::Lease lease;
+    AsyncRequestHandler handler;
+    Responder responder;
+  };
+
+  struct InFlightRequestState
+  {
+    RequestContext context;
+    Request request;
+    bool cancelOnTimeout = true;
+    ProgressCallback progressCallback;
+    std::optional<RequestId> progressToken;
+    bool taskAugmented = false;
+    std::optional<std::string> taskId;
+    std::optional<double> lastObservedProgress;
+    ::mcp::detail::CancelSource cancelSource;
+    std::shared_ptr<boost::asio::steady_timer> timeoutTimer;
+    ::mcp::detail::Completion<Response> completion;
+  };
+
+  struct InboundSlot
+  {
+    explicit InboundSlot(::mcp::detail::Completion<Response> completionIn) noexcept
+      : completion(std::move(completionIn))
+    {
+    }
+
+    ::mcp::detail::Completion<Response> completion;
+  };
+
+  struct InboundRequestState
+  {
+    std::string method;
+    bool taskAugmented = false;
+    std::optional<RequestId> progressToken;
+    std::optional<double> lastEmittedProgress;
+    bool cancelled = false;
+    std::weak_ptr<InboundSlot> slot;
+  };
+
+  using RequestMap = std::unordered_map<RequestId, std::shared_ptr<InFlightRequestState>, detail::RequestIdHash, detail::RequestIdEqual>;
+  using ProgressTokenMap = std::unordered_map<RequestId, RequestId, detail::RequestIdHash, detail::RequestIdEqual>;
+  using PendingTaskCancellationMap = std::unordered_map<RequestId, RequestContext, detail::RequestIdHash, detail::RequestIdEqual>;
+  using InboundRequestMap = std::unordered_map<RequestId, InboundRequestState, detail::RequestIdHash, detail::RequestIdEqual>;
+
+  static auto runNotificationCallbacks(const RequestContext &context,
+                                       const Notification &notification,
+                                       const std::optional<ProgressUpdate> &progressUpdate,
+                                       const ProgressCallback &progressCallback,
+                                       const NotificationHandler &methodHandler,
+                                       const ErrorReporter &reporter) noexcept -> void
+  {
+    if (progressCallback && progressUpdate.has_value())
+    {
+      try
+      {
+        progressCallback(context, *progressUpdate);
+      }
+      catch (...)
+      {
+        reportCurrentException(reporter, "Router::dispatchNotification(progress)");
+      }
+    }
+    if (methodHandler)
+    {
+      try
+      {
+        methodHandler(context, notification);
+      }
+      catch (...)
+      {
+        reportCurrentException(reporter, "Router::dispatchNotification(handler)");
+      }
+    }
+  }
+
+  auto snapshotErrorReporter() -> ErrorReporter
+  {
+    return invokeOnProtocolStrandSync<ErrorReporter>([self = shared_from_this()]() -> ErrorReporter { return self->errorReporter_; }, ErrorReporter {});
+  }
+
+  static auto cancelTimerOnStrand(InFlightRequestState &state) noexcept -> void
+  {
+    if (state.timeoutTimer != nullptr)
+    {
+      try
+      {
+        state.timeoutTimer->cancel();
+      }
+      catch (...)
+      {
+        // Ignore timer cancel errors during shutdown.
+      }
+      state.timeoutTimer.reset();
+    }
+  }
+
+  auto rememberPendingTaskCancellationOnStrand(const RequestId &requestId, const RequestContext &context) -> void
+  {
+    if (pendingTaskCancellationByRequestId_.find(requestId) != pendingTaskCancellationByRequestId_.end())
+    {
+      return;
+    }
+    while (pendingTaskCancellationByRequestId_.size() >= detail::kMaxRememberedIds && !pendingTaskCancellationOrder_.empty())
+    {
+      pendingTaskCancellationByRequestId_.erase(pendingTaskCancellationOrder_.front());
+      pendingTaskCancellationOrder_.pop_front();
+    }
+    pendingTaskCancellationByRequestId_.emplace(requestId, context);
+    pendingTaskCancellationOrder_.push_back(requestId);
+  }
+
+  auto admitOutboundOnStrand(const RequestContext &context, Request request, OutboundRequestOptions options, ::mcp::detail::Completion<Response> completion) -> OutboundTicket
+  {
+    OutboundTicket ticket;
+
+    if (outboundStopped_ || scope_.isClosed())
+    {
+      completion.complete(detail::makeInternalErrorResponse(request.id, outboundStopReason_));
+      return ticket;
+    }
+
+    if (inFlightRequests_.size() >= maxConcurrentInFlightRequests_)
+    {
+      completion.complete(Response {
+        makeErrorResponse(makeInvalidRequestError(std::nullopt, "Exceeded configured max concurrent in-flight outbound requests."), request.id),
+      });
+      return ticket;
+    }
+
+    const bool stateless = detail::isStatelessRequestContext(context);
+    if (stateless)
+    {
+      if (inFlightRequests_.find(request.id) != inFlightRequests_.end())
+      {
+        completion.complete(Response {
+          makeErrorResponse(makeInvalidRequestError(std::nullopt, "Duplicate outbound request id for an in-flight request."), request.id),
+        });
+        return ticket;
+      }
+    }
+    else if (seenOutboundRequestIds_.contains(request.id))
+    {
+      completion.complete(Response {
+        makeErrorResponse(makeInvalidRequestError(std::nullopt, "Duplicate outbound request id within session."), request.id),
+      });
+      return ticket;
+    }
+
+    const std::optional<RequestId> progressToken = util::progress::extractProgressToken(request);
+    if (progressToken.has_value() && requestIdsByProgressToken_.find(*progressToken) != requestIdsByProgressToken_.end())
+    {
+      completion.complete(Response {
+        makeErrorResponse(makeInvalidRequestError(std::nullopt, "Duplicate progress token for active outbound request."), request.id),
+      });
+      return ticket;
+    }
+
+    auto lease = scope_.tryAcquire();
+    if (!lease.has_value())
+    {
+      completion.complete(detail::makeInternalErrorResponse(request.id, outboundStopReason_));
+      return ticket;
+    }
+
+    const auto state = std::make_shared<InFlightRequestState>();
+    state->context = context;
+    state->request = std::move(request);
+    state->cancelOnTimeout = options.cancelOnTimeout;
+    state->progressCallback = std::move(options.onProgress);
+    state->progressToken = progressToken;
+    state->taskAugmented = util::cancellation::isTaskAugmentedRequest(state->request);
+    state->completion = std::move(completion);
+
+    const bool insertedSeenId = !stateless && seenOutboundRequestIds_.insert(state->request.id);
+    inFlightRequests_[state->request.id] = state;
+    if (state->progressToken.has_value())
+    {
+      requestIdsByProgressToken_[*state->progressToken] = state->request.id;
+    }
+
+    if (options.timeout.count() > 0)
+    {
+      try
+      {
+        const auto timer = std::make_shared<boost::asio::steady_timer>(protocolStrand_);
+        timer->expires_after(options.timeout);
+        state->timeoutTimer = timer;
+        const RequestId requestId = state->request.id;
+        timer->async_wait(
+          [weakSelf = weak_from_this(), requestId](const boost::system::error_code &errorCode) -> void
+          {
+            if (errorCode)
+            {
+              return;
+            }
+            if (const auto self = weakSelf.lock())
+            {
+              self->handleTimeoutOnStrand(requestId);
+            }
+          });
+      }
+      catch (const std::exception &ex)
+      {
+        failUnsentOnStrand(state->request.id, "Failed to arm outbound request timeout.", std::string(ex.what()), insertedSeenId ? RemoveSeenId::kYes : RemoveSeenId::kNo);
+        return ticket;
+      }
+    }
+
+    ticket.admitted = true;
+    ticket.lease = std::move(*lease);
+    ticket.sender = outboundMessageSender_;
+    ticket.outboundMessage = Message {state->request};
+    ticket.cancelToken = state->cancelSource.token();
+    return ticket;
+  }
+
+  auto admitAndScheduleOutboundOnStrand(const RequestContext &context, Request request, OutboundRequestOptions options, ::mcp::detail::Completion<Response> completion) -> void
+  {
+    const RequestId requestId = request.id;
+    OutboundTicket ticket = admitOutboundOnStrand(context, std::move(request), std::move(options), std::move(completion));
+    if (!ticket.admitted)
+    {
+      return;
+    }
+
+    try
+    {
+      boost::asio::post(runtime_->handlerExecutor(),
+                        [self = shared_from_this(),
+                         sendLease = std::move(ticket.lease),
+                         sender = std::move(ticket.sender),
+                         sendContext = context,
+                         msg = std::move(ticket.outboundMessage),
+                         requestId,
+                         cancelToken = ticket.cancelToken]() mutable -> void
+                        {
+                          const auto invocation = self->scope_.tryEnter();
+                          sendLease.release();
+                          if (!invocation.has_value() || cancelToken.isCancelled())
+                          {
+                            return;
+                          }
+                          const std::optional<std::string> sendError = detail::invokeSenderSafely(sender, sendContext, std::move(msg));
+                          if (sendError.has_value() && !cancelToken.isCancelled())
+                          {
+                            boost::asio::post(self->protocolStrand_,
+                                              [self, requestId, sendErr = *sendError]() mutable -> void
+                                              { self->failUnsentOnStrand(requestId, "Failed to send outbound request.", std::move(sendErr), RemoveSeenId::kNo); });
+                          }
+                        });
+    }
+    catch (const std::exception &ex)
+    {
+      failUnsentOnStrand(requestId, "Failed to send outbound request.", std::string(ex.what()), RemoveSeenId::kNo);
+    }
+    catch (...)
+    {
+      failUnsentOnStrand(requestId, "Failed to send outbound request.", std::string("unknown exception"), RemoveSeenId::kNo);
+    }
+  }
+
+  auto failUnsentOnStrand(const RequestId &requestId, std::string message, const std::optional<std::string> &data, RemoveSeenId removeSeenId) -> void
+  {
+    const auto failed = popInFlightOnStrand(requestId, MarkIgnoredResponseId::kNo);
+    if (removeSeenId == RemoveSeenId::kYes)
+    {
+      seenOutboundRequestIds_.erase(requestId);
+    }
+    if (failed == nullptr)
+    {
+      return;
+    }
+    failed->cancelSource.cancel();
+    cancelTimerOnStrand(*failed);
+    if (failed->completion)
+    {
+      failed->completion.complete(detail::makeInternalErrorResponse(requestId, std::move(message), data));
+    }
+  }
+
+  auto popInFlightOnStrand(const RequestId &requestId, MarkIgnoredResponseId markIgnored) -> std::shared_ptr<InFlightRequestState>
+  {
+    const auto it = inFlightRequests_.find(requestId);
+    if (it == inFlightRequests_.end())
+    {
+      return nullptr;
+    }
+    std::shared_ptr<InFlightRequestState> state = std::move(it->second);
+    inFlightRequests_.erase(it);
+    if (markIgnored == MarkIgnoredResponseId::kYes)
+    {
+      ignoredResponseIds_.insert(requestId);
+    }
+    if (state->progressToken.has_value())
+    {
+      requestIdsByProgressToken_.erase(*state->progressToken);
+    }
+    return state;
+  }
+
+  auto handleTimeoutOnStrand(const RequestId &requestId) -> void
+  {
+    const auto timedOut = popInFlightOnStrand(requestId, MarkIgnoredResponseId::kYes);
+    if (timedOut == nullptr)
+    {
+      return;
+    }
+
+    timedOut->cancelSource.cancel();
+    timedOut->timeoutTimer.reset();
+
+    if (timedOut->cancelOnTimeout && timedOut->request.method != "initialize" && timedOut->taskAugmented && !timedOut->taskId.has_value())
+    {
+      rememberPendingTaskCancellationOnStrand(requestId, timedOut->context);
+    }
+
+    if (timedOut->completion)
+    {
+      timedOut->completion.complete(detail::makeInternalErrorResponse(requestId, "Request timed out."));
+    }
+
+    if (!timedOut->cancelOnTimeout || timedOut->request.method == "initialize")
+    {
+      return;
+    }
+
+    const OutboundMessageSender sender = outboundMessageSender_;
+    const ErrorReporter reporter = errorReporter_;
+    auto cancelLease = scope_.tryAcquire();
+    if (!cancelLease.has_value())
+    {
+      return;
+    }
+
+    std::optional<Message> cancelMessage;
+    const char *errorPrefix = "Failed to send cancellation notification: ";
+    if (timedOut->taskAugmented)
+    {
+      if (!timedOut->taskId.has_value())
+      {
+        return;
+      }
+      errorPrefix = "Failed to send task cancellation: ";
+      cancelMessage.emplace(util::cancellation::makeTasksCancelRequest(RequestId {std::string("cancel:") + detail::requestIdToString(requestId)}, *timedOut->taskId));
+    }
+    else
+    {
+      cancelMessage.emplace(util::cancellation::makeCancelledNotification(requestId, std::string("Request timed out.")));
+    }
+
+    boost::asio::post(
+      runtime_->handlerExecutor(),
+      [self = shared_from_this(), lease = std::move(*cancelLease), sender, reporter, sendContext = timedOut->context, msg = std::move(*cancelMessage), errorPrefix]() mutable
+        -> void
+      {
+        const auto invocation = self->scope_.tryEnter();
+        lease.release();
+        if (!invocation.has_value())
+        {
+          return;
+        }
+        const auto cancelError = detail::invokeSenderSafely(sender, sendContext, std::move(msg));
+        if (cancelError.has_value())
+        {
+          reportError(reporter, "Router::handleRequestTimeout", std::string(errorPrefix) + *cancelError);
+        }
+      });
+  }
+
+  auto admitInboundOnStrand(const RequestContext &context, const Request &request, ::mcp::detail::Completion<Response> completion) -> InboundTicket
+  {
+    InboundTicket ticket;
+    const std::string sender = detail::senderKey(context);
+
+    if (!detail::isStatelessRequestContext(context) && !seenRequestIdsBySender_.insert(sender, request.id))
+    {
+      completion.complete(Response {
+        makeErrorResponse(makeInvalidRequestError(std::nullopt, "Duplicate request id for sender within session."), request.id),
+      });
+      return ticket;
+    }
+
+    const auto handlerIt = requestHandlers_.find(request.method);
+    if (handlerIt == requestHandlers_.end() || !handlerIt->second)
+    {
+      completion.complete(Response {makeErrorResponse(makeMethodNotFoundError(), request.id)});
+      return ticket;
+    }
+    AsyncRequestHandler handler = handlerIt->second;
+
+    if (inboundStopped_ || scope_.isClosed())
+    {
+      completion.complete(detail::makeInternalErrorResponse(request.id, "Router is shutting down."));
+      return ticket;
+    }
+    pruneCompletedInboundOnStrand();
+
+    std::size_t activeInbound = 0;
+    for (const auto &entry : inboundRequestsBySender_)
+    {
+      activeInbound += entry.second.size();
+    }
+    if (activeInbound >= maxConcurrentInFlightRequests_)
+    {
+      completion.complete(Response {
+        makeErrorResponse(makeInvalidRequestError(std::nullopt, "Exceeded configured max concurrent in-flight inbound requests."), request.id),
+      });
+      return ticket;
+    }
+
+    auto &senderRequests = inboundRequestsBySender_[sender];
+    if (senderRequests.find(request.id) != senderRequests.end())
+    {
+      completion.complete(Response {
+        makeErrorResponse(makeInvalidRequestError(std::nullopt, "Duplicate request id for an in-flight request of this sender."), request.id),
+      });
+      return ticket;
+    }
+
+    const std::optional<RequestId> progressToken = util::progress::extractProgressToken(request);
+    if (progressToken.has_value())
+    {
+      auto &tokensMap = inboundRequestIdsByProgressTokenBySender_[sender];
+      if (tokensMap.find(*progressToken) != tokensMap.end())
+      {
+        if (senderRequests.empty())
+        {
+          inboundRequestsBySender_.erase(sender);
+        }
+        completion.complete(Response {
+          makeErrorResponse(makeInvalidRequestError(std::nullopt, "Duplicate progress token for active inbound request."), request.id),
+        });
+        return ticket;
+      }
+    }
+
+    auto lease = scope_.tryAcquire();
+    if (!lease.has_value())
+    {
+      if (senderRequests.empty())
+      {
+        inboundRequestsBySender_.erase(sender);
+      }
+      completion.complete(detail::makeInternalErrorResponse(request.id, "Router is shutting down."));
+      return ticket;
+    }
+
+    const auto slot = std::make_shared<InboundSlot>(std::move(completion));
+    const RequestId requestId = request.id;
+    Responder responder(requestId,
+                        [self = shared_from_this(), slot, sender, requestId](Response response) -> void
+                        {
+                          if (self->runtime_->isManual())
+                          {
+                            try
+                            {
+                              boost::asio::post(self->protocolStrand_,
+                                                [self, slot, sender, requestId, resp = std::move(response)]() mutable -> void
+                                                {
+                                                  static_cast<void>(slot->completion.tryComplete(std::move(resp)));
+                                                  self->eraseInboundEntryOnStrand(sender, requestId);
+                                                });
+                              return;
+                            }
+                            catch (...)
+                            {
+                              static_cast<void>(slot->completion.tryComplete(detail::makeInternalErrorResponse(requestId, "Failed to schedule inbound response.")));
+                              return;
+                            }
+                          }
+
+                          static_cast<void>(slot->completion.tryComplete(std::move(response)));
+                          try
+                          {
+                            boost::asio::post(self->protocolStrand_, [self, sender, requestId]() -> void { self->eraseInboundEntryOnStrand(sender, requestId); });
+                          }
+                          catch (...)
+                          {
+                            // Entry will be lazily pruned on protocolStrand_ via pruneCompletedInboundOnStrand().
+                          }
+                        });
+
+    try
+    {
+      if (progressToken.has_value())
+      {
+        inboundRequestIdsByProgressTokenBySender_[sender][*progressToken] = requestId;
+      }
+      InboundRequestState reqState;
+      reqState.method = request.method;
+      reqState.taskAugmented = util::cancellation::isTaskAugmentedRequest(request);
+      reqState.progressToken = progressToken;
+      reqState.slot = slot;
+      senderRequests.emplace(requestId, std::move(reqState));
+    }
+    catch (...)
+    {
+      if (progressToken.has_value())
+      {
+        eraseInboundProgressTokenOnStrand(sender, *progressToken);
+      }
+      if (senderRequests.empty())
+      {
+        inboundRequestsBySender_.erase(sender);
+      }
+      throw;
+    }
+
+    ticket.admitted = true;
+    ticket.lease = std::move(*lease);
+    ticket.handler = std::move(handler);
+    ticket.responder = std::move(responder);
+    return ticket;
+  }
+
+  auto admitAndScheduleInboundOnStrand(const RequestContext &context, const Request &request, ::mcp::detail::Completion<Response> completion) -> void
+  {
+    InboundTicket ticket = admitInboundOnStrand(context, request, std::move(completion));
+    if (!ticket.admitted)
+    {
+      return;
+    }
+
+    const ErrorReporter reporter = errorReporter_;
+    try
+    {
+      boost::asio::post(runtime_->handlerExecutor(),
+                        [self = shared_from_this(),
+                         handlerLease = std::move(ticket.lease),
+                         handler = std::move(ticket.handler),
+                         reporter,
+                         context,
+                         request,
+                         resp = std::move(ticket.responder)]() mutable -> void
+                        {
+                          const auto invocation = self->scope_.tryEnter();
+                          handlerLease.release();
+                          if (!invocation.has_value())
+                          {
+                            static_cast<void>(resp.respond(detail::makeInternalErrorResponse(request.id, "Router is shutting down.")));
+                            return;
+                          }
+                          try
+                          {
+                            handler(context, request, std::move(resp));
+                          }
+                          catch (...)
+                          {
+                            static_cast<void>(resp.respond(detail::makeInternalErrorResponse(request.id, "Request handler threw an exception.")));
+                            reportCurrentException(reporter, "Router::dispatchRequest(sync handler)");
+                          }
+                        });
+    }
+    catch (...)
+    {
+      static_cast<void>(ticket.responder.respond(detail::makeInternalErrorResponse(request.id, "Failed to post request handler.")));
+      eraseInboundEntryOnStrand(detail::senderKey(context), request.id);
+    }
+  }
+
+  auto eraseInboundProgressTokenOnStrand(const std::string &sender, const RequestId &progressToken) -> void
+  {
+    const auto mapIt = inboundRequestIdsByProgressTokenBySender_.find(sender);
+    if (mapIt == inboundRequestIdsByProgressTokenBySender_.end())
+    {
+      return;
+    }
+    mapIt->second.erase(progressToken);
+    if (mapIt->second.empty())
+    {
+      inboundRequestIdsByProgressTokenBySender_.erase(mapIt);
+    }
+  }
+
+  auto pruneCompletedInboundOnStrand() -> void
+  {
+    for (auto senderIt = inboundRequestsBySender_.begin(); senderIt != inboundRequestsBySender_.end();)
+    {
+      for (auto reqIt = senderIt->second.begin(); reqIt != senderIt->second.end();)
+      {
+        const auto slot = reqIt->second.slot.lock();
+        if (slot == nullptr || !static_cast<bool>(slot->completion))
+        {
+          if (reqIt->second.progressToken.has_value())
+          {
+            eraseInboundProgressTokenOnStrand(senderIt->first, *reqIt->second.progressToken);
+          }
+          reqIt = senderIt->second.erase(reqIt);
+        }
+        else
+        {
+          ++reqIt;
+        }
+      }
+      if (senderIt->second.empty())
+      {
+        senderIt = inboundRequestsBySender_.erase(senderIt);
+      }
+      else
+      {
+        ++senderIt;
+      }
+    }
+  }
+
+  auto eraseInboundEntryOnStrand(const std::string &sender, const RequestId &requestId) -> void
+  {
+    const auto senderIt = inboundRequestsBySender_.find(sender);
+    if (senderIt == inboundRequestsBySender_.end())
+    {
+      return;
+    }
+    const auto reqIt = senderIt->second.find(requestId);
+    if (reqIt == senderIt->second.end())
+    {
+      return;
+    }
+    const std::optional<RequestId> progressToken = reqIt->second.progressToken;
+    senderIt->second.erase(reqIt);
+    if (senderIt->second.empty())
+    {
+      inboundRequestsBySender_.erase(senderIt);
+    }
+    if (progressToken.has_value())
+    {
+      eraseInboundProgressTokenOnStrand(sender, *progressToken);
+    }
+  }
+
+  auto stopOutboundOnStrand(const std::string &reason) -> void
+  {
+    outboundStopped_ = true;
+    outboundStopReason_ = reason;
+
+    std::vector<std::shared_ptr<InFlightRequestState>> aborted;
     aborted.reserve(inFlightRequests_.size());
     for (auto &entry : inFlightRequests_)
     {
@@ -1173,86 +1865,247 @@ auto Router::abortAllInFlightRequests(std::string_view reason) -> std::size_t
     }
     inFlightRequests_.clear();
     requestIdsByProgressToken_.clear();
-  }
 
-  for (const auto &requestState : aborted)
-  {
-    if (requestState->timeoutTimer)
+    for (const auto &reqState : aborted)
     {
-      requestState->timeoutTimer->cancel();
-      requestState->timeoutTimer.reset();
-    }
-
-    detail::setPromiseValueNoThrow(requestState->promise, detail::makeInternalErrorResponse(requestState->request.id, std::string(reason), std::nullopt));
-  }
-
-  return aborted.size();
-}
-
-auto Router::stopTimeoutWorker() noexcept -> void
-{
-  if (isCurrentThreadTimeoutWorker())
-  {
-    try
-    {
-      const std::scoped_lock lock(mutex_);
-      if (timeoutPool_ && !options_.timeoutPool)
+      reqState->cancelSource.cancel();
+      cancelTimerOnStrand(*reqState);
+      if (reqState->completion)
       {
-        timeoutPool_->stop();
-        retiredTimeoutPools_.push_back(std::move(timeoutPool_));
-      }
-    }
-    catch (...)
-    {
-      // noexcept guarantee
-    }
-    return;
-  }
-
-  try
-  {
-    const std::scoped_lock stopLock(timeoutStopMutex_);
-    std::vector<std::shared_ptr<boost::asio::thread_pool>> poolsToStop;
-    {
-      const std::scoped_lock lock(mutex_);
-      poolsToStop.swap(retiredTimeoutPools_);
-      if (timeoutPool_ && !options_.timeoutPool)
-      {
-        poolsToStop.push_back(std::move(timeoutPool_));
-      }
-    }
-
-    for (const auto &pool : poolsToStop)
-    {
-      if (pool != nullptr)
-      {
-        pool->stop();
-        pool->join();
+        reqState->completion.complete(detail::makeInternalErrorResponse(reqState->request.id, reason));
       }
     }
   }
-  catch (...)
-  {
-    // noexcept guarantee
-  }
-}
 
-auto Router::isCurrentThreadTimeoutWorker() const noexcept -> bool
-{
-  for (const detail::RouterTimeoutThreadFrame *frame = detail::currentTimeoutThreadFrame(); frame != nullptr; frame = frame->previous)
+  auto sweepInboundOnStrand(const std::string &reason) -> std::size_t
   {
-    if (frame->router == this)
+    std::vector<std::pair<RequestId, std::shared_ptr<InboundSlot>>> pending;
+    for (auto &senderEntry : inboundRequestsBySender_)
     {
-      return true;
+      for (auto &reqEntry : senderEntry.second)
+      {
+        if (auto slot = reqEntry.second.slot.lock())
+        {
+          pending.emplace_back(reqEntry.first, std::move(slot));
+        }
+      }
     }
+    inboundRequestsBySender_.clear();
+    inboundRequestIdsByProgressTokenBySender_.clear();
+
+    std::size_t completedCount = 0;
+    for (auto &item : pending)
+    {
+      if (item.second->completion.tryComplete(detail::makeInternalErrorResponse(item.first, reason)))
+      {
+        ++completedCount;
+      }
+    }
+    return completedCount;
   }
-  return false;
+
+  std::shared_ptr<runtime::Runtime> runtime_;
+  Strand protocolStrand_;
+  Strand callbackStrand_;
+  ::mcp::detail::AsyncScope scope_;
+
+  std::size_t maxConcurrentInFlightRequests_;
+  ErrorReporter errorReporter_;
+  OutboundMessageSender outboundMessageSender_;
+
+  std::unordered_map<std::string, AsyncRequestHandler> requestHandlers_;
+  std::unordered_map<std::string, NotificationHandler> notificationHandlers_;
+
+  RequestMap inFlightRequests_;
+  detail::BoundedRequestIdSet seenOutboundRequestIds_;
+  detail::BoundedRequestIdSet ignoredResponseIds_;
+  PendingTaskCancellationMap pendingTaskCancellationByRequestId_;
+  std::deque<RequestId> pendingTaskCancellationOrder_;
+  ProgressTokenMap requestIdsByProgressToken_;
+
+  std::unordered_map<std::string, InboundRequestMap> inboundRequestsBySender_;
+  std::unordered_map<std::string, ProgressTokenMap> inboundRequestIdsByProgressTokenBySender_;
+  detail::BoundedSenderRequestIdMap seenRequestIdsBySender_;
+
+  bool outboundStopped_ = false;
+  bool inboundStopped_ = false;
+  std::string outboundStopReason_ = "Router stopped before response was received.";
+};
+
+Router::Router(RouterOptions options)
+  : core_(std::make_shared<Core>(std::move(options)))
+{
 }
 
-auto Router::isCurrentThreadAnyTimeoutWorker() noexcept -> bool
+Router::~Router() noexcept
 {
-  return detail::currentTimeoutThreadFrame() != nullptr;
+  if (core_ != nullptr)
+  {
+    core_->destroy();
+  }
 }
+
+auto Router::setOutboundMessageSender(OutboundMessageSender sender) -> void
+{
+  const std::shared_ptr<Core> core = core_;
+  if (core != nullptr)
+  {
+    core->setOutboundMessageSender(std::move(sender));
+  }
+}
+
+auto Router::registerRequestHandler(std::string method, RequestHandler handler) -> void
+{
+  const std::shared_ptr<Core> core = core_;
+  if (core != nullptr)
+  {
+    core->registerAsyncHandler(std::move(method), core->adaptLegacyHandler(std::move(handler)));
+  }
+}
+
+auto Router::registerRequestHandler(std::string method, AsyncRequestHandler handler) -> void
+{
+  registerAsyncRequestHandler(std::move(method), std::move(handler));
+}
+
+auto Router::registerAsyncRequestHandler(std::string method, AsyncRequestHandler handler) -> void
+{
+  const std::shared_ptr<Core> core = core_;
+  if (core != nullptr)
+  {
+    core->registerAsyncHandler(std::move(method), std::move(handler));
+  }
+}
+
+auto Router::adaptRequestHandler(RequestHandler handler) const -> AsyncRequestHandler
+{
+  const std::shared_ptr<Core> core = core_;
+  return core != nullptr ? core->adaptLegacyHandler(std::move(handler)) : AsyncRequestHandler {};
+}
+
+auto Router::registerNotificationHandler(std::string method, NotificationHandler handler) -> void
+{
+  const std::shared_ptr<Core> core = core_;
+  if (core != nullptr)
+  {
+    core->registerNotificationHandler(std::move(method), std::move(handler));
+  }
+}
+
+auto Router::unregisterHandler(const std::string &method) -> bool
+{
+  const std::shared_ptr<Core> core = core_;
+  return core != nullptr && core->unregisterHandler(method);
+}
+
+auto Router::dispatchRequest(const RequestContext &context, const Request &request) -> std::future<Response>
+{
+  const std::shared_ptr<Core> core = core_;
+  return core->dispatchRequest(context, request);
+}
+
+auto Router::dispatchInbound(const RequestContext &context, const Request &request, ::mcp::detail::Completion<Response> completion) -> void
+{
+  const std::shared_ptr<Core> core = core_;
+  if (core != nullptr)
+  {
+    core->dispatchInbound(context, request, std::move(completion));
+  }
+}
+
+auto Router::dispatchNotification(const RequestContext &context, const Notification &notification) -> void
+{
+  const std::shared_ptr<Core> core = core_;
+  if (core != nullptr)
+  {
+    core->dispatchNotification(context, notification);
+  }
+}
+
+auto Router::sendRequest(const RequestContext &context, Request request, OutboundRequestOptions options) -> std::future<Response>
+{
+  const std::shared_ptr<Core> core = core_;
+  return core->sendRequestFuture(context, std::move(request), std::move(options));
+}
+
+auto Router::sendRequest(const RequestContext &context, Request request, OutboundRequestOptions options, ResponseCallback callback) -> void
+{
+  const std::shared_ptr<Core> core = core_;
+  if (core != nullptr)
+  {
+    core->sendRequestCallback(context, std::move(request), std::move(options), std::move(callback));
+  }
+}
+
+auto Router::asyncSendRequest(const RequestContext &context, Request request, OutboundRequestOptions options, ::mcp::detail::Completion<Response> completion) -> void
+{
+  const std::shared_ptr<Core> core = core_;
+  if (core != nullptr)
+  {
+    core->asyncSendRequest(context, std::move(request), std::move(options), std::move(completion));
+  }
+}
+
+auto Router::sendNotification(const RequestContext &context, Notification notification) const -> void
+{
+  const std::shared_ptr<Core> core = core_;
+  if (core != nullptr)
+  {
+    core->sendNotification(context, std::move(notification));
+  }
+}
+
+auto Router::dispatchResponse(const RequestContext &context, const Response &response) -> bool
+{
+  const std::shared_ptr<Core> core = core_;
+  return core != nullptr && core->dispatchResponse(context, response);
+}
+
+auto Router::stop(std::string_view reason) noexcept -> void
+{
+  const std::shared_ptr<Core> core = core_;
+  if (core != nullptr)
+  {
+    core->stop(reason);
+  }
+}
+
+auto Router::stopOutboundRequests(std::string_view reason) -> void
+{
+  const std::shared_ptr<Core> core = core_;
+  if (core != nullptr)
+  {
+    core->stopOutboundRequests(reason);
+  }
+}
+
+auto Router::abortInFlightRequest(const RequestId &requestId, std::string_view reason) -> bool
+{
+  const std::shared_ptr<Core> core = core_;
+  return core != nullptr && core->abortInFlightRequest(requestId, reason);
+}
+
+auto Router::abortAllInFlightRequests(std::string_view reason) -> std::size_t
+{
+  const std::shared_ptr<Core> core = core_;
+  return core != nullptr ? core->abortAllInFlightRequests(reason) : 0U;
+}
+
+auto Router::abortAllInboundRequests(std::string_view reason) -> std::size_t
+{
+  const std::shared_ptr<Core> core = core_;
+  return core != nullptr ? core->abortAllInboundRequests(reason) : 0U;
+}
+
+auto Router::waitForActiveCallbacks() noexcept -> void
+{
+  const std::shared_ptr<Core> core = core_;
+  if (core != nullptr)
+  {
+    core->waitForActiveCallbacks();
+  }
+}
+
 auto Router::emitProgress(const RequestContext &context, const Request &request, double progress, std::optional<double> total, std::optional<std::string> message) -> bool
 {
   const std::optional<RequestId> progressToken = util::progress::extractProgressToken(request);
@@ -1260,189 +2113,13 @@ auto Router::emitProgress(const RequestContext &context, const Request &request,
   {
     return false;
   }
-
   return emitProgress(context, *progressToken, progress, total, std::move(message));
 }
 
 auto Router::emitProgress(const RequestContext &context, const RequestId &progressToken, double progress, std::optional<double> total, std::optional<std::string> message) -> bool
 {
-  {
-    const std::scoped_lock lock(inboundState_->mutex);
-    const std::string sender = detail::senderKey(context);
-    const auto senderProgressIt = inboundState_->inboundRequestIdsByProgressTokenBySender.find(sender);
-    if (senderProgressIt == inboundState_->inboundRequestIdsByProgressTokenBySender.end())
-    {
-      return false;
-    }
-
-    const auto requestByTokenIt = senderProgressIt->second.find(progressToken);
-    if (requestByTokenIt == senderProgressIt->second.end())
-    {
-      return false;
-    }
-
-    const auto senderRequestsIt = inboundState_->inboundRequestsBySender.find(sender);
-    if (senderRequestsIt == inboundState_->inboundRequestsBySender.end())
-    {
-      return false;
-    }
-
-    const auto requestIt = senderRequestsIt->second.find(requestByTokenIt->second);
-    if (requestIt == senderRequestsIt->second.end())
-    {
-      return false;
-    }
-
-    if (requestIt->second.cancelled)
-    {
-      return false;
-    }
-
-    if (requestIt->second.lastEmittedProgress.has_value() && progress <= *requestIt->second.lastEmittedProgress)
-    {
-      return false;
-    }
-
-    requestIt->second.lastEmittedProgress = progress;
-  }
-
-  Notification progressNotification = util::progress::makeProgressNotification(progressToken, progress, total, std::move(message));
-  const auto progressError = dispatchOutboundMessage(context, Message {std::move(progressNotification)});
-  return !progressError.has_value();
-}
-
-auto Router::markInboundRequestActive(const RequestContext &context, const Request &request, const std::shared_ptr<std::promise<Response>> &responsePromise)
-  -> InboundRequestActivationResult
-{
-  ensureCompletionPool();
-
-  const std::scoped_lock lock(inboundState_->mutex);
-  if (inboundState_->shuttingDown || inboundState_->completionPool == nullptr)
-  {
-    return InboundRequestActivationResult::kShuttingDown;
-  }
-
-  const std::string sender = detail::senderKey(context);
-
-  std::size_t activeInboundRequests = 0;
-  for (const auto &entry : inboundState_->inboundRequestsBySender)
-  {
-    activeInboundRequests += entry.second.size();
-  }
-
-  if (activeInboundRequests >= options_.maxConcurrentInFlightRequests)
-  {
-    return InboundRequestActivationResult::kLimitExceeded;
-  }
-
-  InboundRequestState requestState;
-  requestState.method = request.method;
-  requestState.taskAugmented = util::cancellation::isTaskAugmentedRequest(request);
-  requestState.progressToken = util::progress::extractProgressToken(request);
-
-  auto &senderRequests = inboundState_->inboundRequestsBySender[sender];
-  if (senderRequests.find(request.id) != senderRequests.end())
-  {
-    return InboundRequestActivationResult::kDuplicateRequestId;
-  }
-
-  senderRequests[request.id] = requestState;
-
-  if (requestState.progressToken.has_value())
-  {
-    auto &requestIdsByToken = inboundState_->inboundRequestIdsByProgressTokenBySender[sender];
-    if (requestIdsByToken.find(*requestState.progressToken) != requestIdsByToken.end())
-    {
-      senderRequests.erase(request.id);
-      return InboundRequestActivationResult::kDuplicateProgressToken;
-    }
-
-    requestIdsByToken[*requestState.progressToken] = request.id;
-  }
-
-  inboundState_->inboundResponsePromisesBySender[sender][request.id] = responsePromise;
-
-  return InboundRequestActivationResult::kAccepted;
-}
-
-auto Router::completeInboundRequest(const RequestContext &context, const RequestId &requestId) -> void
-{
-  completeInboundRequest(inboundState_, context, requestId);
-}
-
-auto Router::completeInboundRequest(const std::shared_ptr<InboundState> &inboundState, const RequestContext &context, const RequestId &requestId) -> void
-{
-  const std::scoped_lock lock(inboundState->mutex);
-  const std::string sender = detail::senderKey(context);
-
-  const auto senderPromisesIt = inboundState->inboundResponsePromisesBySender.find(sender);
-  if (senderPromisesIt != inboundState->inboundResponsePromisesBySender.end())
-  {
-    senderPromisesIt->second.erase(requestId);
-    if (senderPromisesIt->second.empty())
-    {
-      inboundState->inboundResponsePromisesBySender.erase(senderPromisesIt);
-    }
-  }
-
-  const auto senderRequestsIt = inboundState->inboundRequestsBySender.find(sender);
-  if (senderRequestsIt == inboundState->inboundRequestsBySender.end())
-  {
-    return;
-  }
-
-  const auto requestIt = senderRequestsIt->second.find(requestId);
-  if (requestIt == senderRequestsIt->second.end())
-  {
-    return;
-  }
-
-  if (requestIt->second.progressToken.has_value())
-  {
-    const auto senderTokensIt = inboundState->inboundRequestIdsByProgressTokenBySender.find(sender);
-    if (senderTokensIt != inboundState->inboundRequestIdsByProgressTokenBySender.end())
-    {
-      senderTokensIt->second.erase(*requestIt->second.progressToken);
-      if (senderTokensIt->second.empty())
-      {
-        inboundState->inboundRequestIdsByProgressTokenBySender.erase(senderTokensIt);
-      }
-    }
-  }
-
-  senderRequestsIt->second.erase(requestIt);
-  if (senderRequestsIt->second.empty())
-  {
-    inboundState->inboundRequestsBySender.erase(senderRequestsIt);
-  }
-}
-
-auto Router::dispatchOutboundMessage(const RequestContext &context, Message message) const -> std::optional<std::string>
-{
-  OutboundMessageSender sender;
-  {
-    const std::scoped_lock lock(mutex_);
-    sender = outboundMessageSender_;
-  }
-
-  if (!sender)
-  {
-    return "no outbound message sender configured";
-  }
-
-  try
-  {
-    sender(context, std::move(message));
-    return std::nullopt;
-  }
-  catch (const std::exception &ex)
-  {
-    return ex.what();
-  }
-  catch (...)
-  {
-    return "unknown exception";
-  }
+  const std::shared_ptr<Core> core = core_;
+  return core != nullptr && core->emitProgress(context, progressToken, progress, total, std::move(message));
 }
 
 }  // namespace mcp::jsonrpc

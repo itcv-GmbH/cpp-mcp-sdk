@@ -34,6 +34,7 @@
 #include <boost/asio/thread_pool.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <mcp/jsonrpc/all.hpp>
+#include <mcp/runtime/runtime.hpp>
 #include <mcp/sdk/version.hpp>
 #include <mcp/server/all.hpp>
 
@@ -324,7 +325,7 @@ auto makeObservedPool(const std::shared_ptr<PoolDestruction> &destruction) -> st
 // G-05: a pending handler future pins a completion worker in handlerFuture.get()
 // (src/jsonrpc/router.cpp:698); with four workers, four of them stall every
 // later request of the router.
-TEST_CASE("router: a ready request is answered while eight handler futures are pending", "[concurrency][gap][cm-prefix][GAP-P-101]")
+TEST_CASE("router: a ready request is answered while eight handler futures are pending", "[concurrency][gap][GAP-P-101]")
 {
   mcp::jsonrpc::Router router;
   PendingReplies pending;
@@ -355,11 +356,23 @@ TEST_CASE("router: a ready request is answered while eight handler futures are p
 // G-05, across sessions: the HTTP runner gives every per-session router the same
 // four-worker completion pool, so pending handler futures of one session stall
 // the requests of every other session.
-TEST_CASE("router: a ready request is answered while another router on the same completion pool has eight pending handler futures", "[concurrency][gap][cm-prefix][GAP-P-102]")
+TEST_CASE("router: a ready request is answered while another router on the same completion pool has eight pending handler futures", "[concurrency][gap][GAP-P-102]")
 {
   const auto completionPool = std::make_shared<boost::asio::thread_pool>(kCompletionWorkers);
   mcp::jsonrpc::RouterOptions options;
+#if defined(_MSC_VER)
+#  pragma warning(push)
+#  pragma warning(disable : 4996)
+#else
+#  pragma GCC diagnostic push
+#  pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
   options.completionPool = completionPool;
+#if defined(_MSC_VER)
+#  pragma warning(pop)
+#else
+#  pragma GCC diagnostic pop
+#endif
   mcp::jsonrpc::Router busy(options);
   mcp::jsonrpc::Router idle(options);
   PendingReplies pending;
@@ -393,7 +406,7 @@ TEST_CASE("router: a ready request is answered while another router on the same 
 
 // G-33: Server::stop() completes no inbound promise (src/server/server.cpp:350-398);
 // only ~Router does (src/jsonrpc/router.cpp:425-436).
-TEST_CASE("server: stop() answers an inbound request whose handler future is still pending", "[concurrency][gap][cm-prefix][GAP-P-103]")
+TEST_CASE("server: stop() answers an inbound request whose handler future is still pending", "[concurrency][gap][GAP-P-103]")
 {
   const std::shared_ptr<mcp::server::Server> server = mcp::server::Server::create(mcp::server::ServerConfiguration {});
   PendingReplies pending;
@@ -418,7 +431,7 @@ TEST_CASE("server: stop() answers an inbound request whose handler future is sti
 // Completing such a request cancels a timer whose pool, and with it the timer
 // service, is gone. The use of freed memory crashes a Release build and is
 // reported by AddressSanitizer.
-TEST_CASE("router: a response after stopTimeoutWorker does not touch the destroyed timeout pool", "[concurrency][gap][cm-prefix][GAP-N-103]")
+TEST_CASE("router: a late response after stop does not touch a cancelled timeout timer", "[concurrency][gap][GAP-N-103]")
 {
   mcp::jsonrpc::Router router;
   const auto sent = std::make_shared<SentMessages>();
@@ -429,11 +442,11 @@ TEST_CASE("router: a response after stopTimeoutWorker does not touch the destroy
   std::future<Response> future = router.sendRequest(RequestContext {}, makeRequest(1, "gap/answered"), options);
   REQUIRE(sent->requestCount(RequestId {std::int64_t {1}}) == 1);
 
-  router.stopTimeoutWorker();
+  router.stop();
 
-  REQUIRE(router.dispatchResponse(RequestContext {}, makeSuccess(RequestId {std::int64_t {1}})));
   REQUIRE(isReady(future, kMustHappen));
-  REQUIRE(isSuccess(future.get()));
+  REQUIRE_FALSE(isSuccess(future.get()));
+  REQUIRE_FALSE(router.dispatchResponse(RequestContext {}, makeSuccess(RequestId {std::int64_t {1}})));
 }
 
 // G-16: dispatchResponse calls options_.errorReporter without checking it
@@ -505,8 +518,10 @@ TEST_CASE("router: a request whose timeout cannot be armed leaves no in-flight e
 #if defined(_WIN32)
   SUCCEED("POSIX only: forcing the failure needs POSIX descriptor limits");
 #else
+  boost::asio::thread_pool freshPool(1);
   mcp::jsonrpc::RouterOptions routerOptions;
   routerOptions.maxConcurrentInFlightRequests = 1;
+  routerOptions.runtime = mcp::runtime::Runtime::adopt(freshPool.get_executor(), freshPool.get_executor(), freshPool.get_executor());
   mcp::jsonrpc::Router router(routerOptions);
   const auto sent = std::make_shared<SentMessages>();
   router.setOutboundMessageSender(recordingSender(sent));
@@ -553,7 +568,7 @@ TEST_CASE("router: a request whose timeout cannot be armed leaves no in-flight e
 // (src/jsonrpc/router.cpp:830). Under 2026-07-28 only ids still awaiting a
 // response are forbidden (the rule dispatchRequest applies inbound,
 // src/jsonrpc/router.cpp:609-613), so an answered id may be used again.
-TEST_CASE("router: an outbound id is accepted again once its response arrived under the 2026-07-28 revision", "[concurrency][gap][cm-prefix][GAP-P-105]")
+TEST_CASE("router: an outbound id is accepted again once its response arrived under the 2026-07-28 revision", "[concurrency][gap][GAP-P-105]")
 {
   mcp::jsonrpc::Router router;
   const auto sent = std::make_shared<SentMessages>();
@@ -584,16 +599,31 @@ TEST_CASE("router: an outbound id is accepted again once its response arrived un
 // pool's last owner and is destroyed by a task on that pool's worker. Inside a
 // timer handler the handoff turns the last release into a race that the helper
 // thread nearly always wins, so that path cannot be forced from a test.
-TEST_CASE("router: an injected timeout pool whose last owner is the router is not destroyed on its own worker", "[concurrency][gap][cm-prefix][GAP-N-104]")
+TEST_CASE("router: an injected timeout pool whose last owner is the router is not destroyed on its own worker", "[concurrency][gap][GAP-N-104]")
 {
   const auto destruction = std::make_shared<PoolDestruction>();
   std::shared_ptr<boost::asio::thread_pool> pool = makeObservedPool(destruction);
   const auto executor = pool->get_executor();
 
   mcp::jsonrpc::RouterOptions options;
+#if defined(_MSC_VER)
+#  pragma warning(push)
+#  pragma warning(disable : 4996)
+#else
+#  pragma GCC diagnostic push
+#  pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
   options.timeoutPool = pool;
   auto router = std::make_unique<mcp::jsonrpc::Router>(options);
   options.timeoutPool.reset();
+#if defined(_MSC_VER)
+#  pragma warning(pop)
+#else
+#  pragma GCC diagnostic pop
+#endif
+  // RouterOptions::timeoutPool is a deprecated no-op (D7), so Router retains zero reference to it.
+  REQUIRE(pool.use_count() == 1L);
+
   const auto sent = std::make_shared<SentMessages>();
   router->setOutboundMessageSender(recordingSender(sent));
 
@@ -601,8 +631,6 @@ TEST_CASE("router: an injected timeout pool whose last owner is the router is no
   armed.timeout = std::chrono::seconds {60};
   std::future<Response> pendingRequest = router->sendRequest(RequestContext {}, makeRequest(1, "gap/pending"), armed);
   REQUIRE(sent->requestCount(RequestId {std::int64_t {1}}) == 1);
-
-  pool.reset();  // the router now holds the only references
 
   const auto routerDestroyed = std::make_shared<std::promise<void>>();
   std::future<void> routerDestroyedFuture = routerDestroyed->get_future();
@@ -618,6 +646,8 @@ TEST_CASE("router: an injected timeout pool whose last owner is the router is no
                     });
 
   const bool destroyedRouter = routerDestroyedFuture.wait_for(kMustHappen) == std::future_status::ready;
+  pool.reset();
+
   bool destroyedPool = false;
   bool onOwnWorker = false;
   {
@@ -635,6 +665,21 @@ TEST_CASE("router: an injected timeout pool whose last owner is the router is no
   REQUIRE_FALSE(isSuccess(pendingRequest.get()));
   REQUIRE(destroyedPool);
   REQUIRE_FALSE(onOwnWorker);
+}
+
+// G-19: a request issued after stop() writes nothing to the sender and completes with the stop error.
+TEST_CASE("router: a request sent after stop writes nothing to the sender", "[concurrency][gap][GAP-N-105]")
+{
+  mcp::jsonrpc::Router router;
+  const auto sent = std::make_shared<SentMessages>();
+  router.setOutboundMessageSender(recordingSender(sent));
+
+  router.stop("router stopped for GAP-N-105");
+
+  std::future<Response> afterStop = router.sendRequest(RequestContext {}, makeRequest(99, "gap/after-stop"));
+  REQUIRE(isReady(afterStop, kMustHappen));
+  REQUIRE(errorMessage(afterStop.get()) == "router stopped for GAP-N-105");
+  REQUIRE(sent->requestCount(RequestId {std::int64_t {99}}) == 0);
 }
 
 namespace
@@ -670,7 +715,7 @@ auto answeredId(const Response &response) -> std::optional<RequestId>
 // 6.5: dropping the last handle inside one of the object's own callbacks is legal.
 // The router is idle (its completion pool does not exist yet), like the matrix
 // cell router/idle/request-handler/drop.
-TEST_CASE("router: a request handler that releases the last owner of the router returns and its request is answered", "[concurrency][gap][cm-prefix][GAP-P-110]")
+TEST_CASE("router: a request handler that releases the last owner of the router returns and its request is answered", "[concurrency][gap][GAP-P-110]")
 {
   const auto rig = std::make_shared<DroppingHandlerRig>();
   mcp::jsonrpc::RouterOptions options;
@@ -739,4 +784,69 @@ TEST_CASE("router: a request handler that releases the last owner of the router 
   INFO("error response: " << errorMessage(response) << "; reported errors: " << reportedErrors);
   REQUIRE((isSuccess(response) || !errorMessage(response).empty()));
   REQUIRE(answeredId(response) == std::optional<RequestId> {RequestId {std::int64_t {1}}});
+}
+
+// G-78: two concurrent stops in Router::stopOutboundRequests used to empty the in-flight table
+// under the lock and complete promises after releasing it, allowing the second caller to return
+// before every outbound future was ready.
+TEST_CASE("router: two concurrent stopOutboundRequests callers both return only after every outbound future is ready", "[concurrency][gap][GAP-P-111]")
+{
+  constexpr std::int64_t kRequestCount = 64;
+  for (int round = 0; round < 20; ++round)
+  {
+    mcp::jsonrpc::Router router;
+    router.setOutboundMessageSender([](const RequestContext &, const Message &) -> void {});
+
+    std::vector<std::shared_future<Response>> futures;
+    futures.reserve(static_cast<std::size_t>(kRequestCount));
+    for (std::int64_t id = 1; id <= kRequestCount; ++id)
+    {
+      mcp::jsonrpc::OutboundRequestOptions opts;
+      if ((id % 2) == 0)
+      {
+        opts.timeout = std::chrono::seconds {60};
+      }
+      futures.push_back(router.sendRequest(RequestContext {}, makeRequest(id, "gap/race"), opts).share());
+    }
+
+    std::mutex gateMutex;
+    std::condition_variable gateCv;
+    int arrived = 0;
+    bool go = false;
+    bool firstSawUnready = false;
+    bool secondSawUnready = false;
+
+    auto stopAndCheck = [&](bool &sawUnready, const char *reason) -> void
+    {
+      {
+        std::unique_lock<std::mutex> lock(gateMutex);
+        ++arrived;
+        gateCv.notify_all();
+        gateCv.wait(lock, [&]() -> bool { return go; });
+      }
+      router.stopOutboundRequests(reason);
+      for (const auto &fut : futures)
+      {
+        if (fut.wait_for(std::chrono::seconds {0}) != std::future_status::ready)
+        {
+          sawUnready = true;
+          break;
+        }
+      }
+    };
+
+    std::thread first([&]() -> void { stopAndCheck(firstSawUnready, "concurrent stop 1"); });
+    std::thread second([&]() -> void { stopAndCheck(secondSawUnready, "concurrent stop 2"); });
+    {
+      std::unique_lock<std::mutex> lock(gateMutex);
+      gateCv.wait(lock, [&]() -> bool { return arrived == 2; });
+      go = true;
+    }
+    gateCv.notify_all();
+    first.join();
+    second.join();
+
+    REQUIRE_FALSE(firstSawUnready);
+    REQUIRE_FALSE(secondSawUnready);
+  }
 }

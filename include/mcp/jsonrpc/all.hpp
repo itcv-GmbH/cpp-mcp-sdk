@@ -1,5 +1,6 @@
 #pragma once
 
+#include <mcp/jsonrpc/async_request_handler.hpp>
 #include <mcp/jsonrpc/encode_options.hpp>
 #include <mcp/jsonrpc/error_factories.hpp>
 #include <mcp/jsonrpc/error_response.hpp>
@@ -14,6 +15,7 @@
 #include <mcp/jsonrpc/progress_update.hpp>
 #include <mcp/jsonrpc/request.hpp>
 #include <mcp/jsonrpc/request_context.hpp>
+#include <mcp/jsonrpc/responder.hpp>
 #include <mcp/jsonrpc/response.hpp>
 #include <mcp/jsonrpc/response_factories.hpp>
 #include <mcp/jsonrpc/router.hpp>

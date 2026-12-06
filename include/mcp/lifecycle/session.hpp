@@ -138,8 +138,12 @@ class MCP_SDK_EXPORT Session : public std::enable_shared_from_this<Session>
 public:
   explicit Session(session::SessionOptions options = {});
 
+  [[nodiscard]] auto runtime() const noexcept -> const std::shared_ptr<runtime::Runtime> & { return options_.runtime; }
+
   // Handler registration
   auto registerRequestHandler(std::string method, jsonrpc::RequestHandler handler) -> void;
+  auto registerRequestHandler(std::string method, jsonrpc::AsyncRequestHandler handler) -> void;
+  auto registerAsyncRequestHandler(std::string method, jsonrpc::AsyncRequestHandler handler) -> void;
   auto registerNotificationHandler(std::string method, jsonrpc::NotificationHandler handler) -> void;
 
   // Message sending
