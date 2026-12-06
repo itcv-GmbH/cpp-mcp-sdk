@@ -18,19 +18,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Moved HTTP servers**: a moved `StreamableHttpServerRunner` keeps serving; a moved-from runner or
   `HttpServerRuntime` can be queried and destroyed; move-assigning over a running runner or runtime stops it first.
   Each of these used to crash or terminate the process.
-- **`HttpServerRuntime::start()`** throws `std::system_error` when a worker thread cannot be created, instead of
-  terminating the process.
-- **Tasks**: a task-augmented `tools/call` whose worker cannot be started is answered with an internal error and its
-  task is recorded `failed`, instead of terminating the process or leaving the task `working`. A task whose creation
-  is reported as failed no longer stays `working` in the task store.
-- **`Router`**: without an error reporter, a `tasks/cancel` that cannot be sent no longer throws
-  `std::bad_function_call`. When the timeout of a request cannot be armed, `sendRequest()` completes the returned
+- **`HttpServerRuntime::start()`** throws (`std::system_error` or `std::bad_alloc`) when the server thread or a worker
+  thread cannot be created, instead of terminating the process or leaving `isRunning()` set or a listening socket bound.
+- **Tasks**: a task-augmented `tools/call` or a `2026-07-28` `CallToolResult::runAsTask` call whose worker cannot be
+  started is answered with an internal error and its task is recorded `failed`, instead of terminating the process or
+  leaving the task `working` (on legacy sessions with `emitTaskStatusNotifications` enabled, recording that failure
+  still emits `notifications/tasks/status` for the unreturned task id). A task whose creation is reported as failed no
+  longer stays `working` in the task store.
+- **`Router`**: without an error reporter, a `tasks/cancel` or `notifications/cancelled` that cannot be sent no longer
+  throws `std::bad_function_call`. When the timeout of a request cannot be armed, `sendRequest()` completes the returned
   future with an internal error instead of throwing, and the request no longer counts against
-  `maxConcurrentInFlightRequests`.
-- **Streamable HTTP client transport**: listen-loop failures reach `errorReporter` also when the reporter is too
-  large for the small-object buffer of `std::function`.
-- **`detail::InboundLoop`**: `start()` after the loop body returned, and `join()` from two threads at once, no
-  longer terminate the process.
+  `maxConcurrentInFlightRequests` (its request id remains consumed in the session's duplicate-id set).
+- **Streamable HTTP client transport**: listen-loop failures reach `errorReporter` also when moving the options into the
+  client empties `options.errorReporter` (always on libstdc++ and MSVC; on libc++ when the reporter exceeds the
+  small-object buffer of `std::function`).
+- **`detail::InboundLoop`**: `start()` after the loop body returned no longer terminates the process; a `start()` whose
+  thread creation throws leaves `isRunning()` false so a later `start()` can run; and `join()` from two threads at once
+  no longer races or fails with `std::system_error`.
 
 ### Changed
 
