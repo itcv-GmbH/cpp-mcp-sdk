@@ -16,7 +16,7 @@ Inputs, relative to the repository root:
 
 Fails (exit 1, one line per problem) when:
 - a registry file or scenario is malformed, or a scenario id is malformed or duplicated;
-- an L1/L2 scenario that is not planned has its tag on no Catch2 test case, the case
+- an L1/L2/L6 scenario that is not planned has its tag on no Catch2 test case, the case
   title differs from the registry, or its CTest name is not declared under tests/;
 - the test case bound to a prefix scenario lacks [cm-prefix], the case of an active
   scenario carries it, or a case carries it without any scenario id tag;
@@ -48,7 +48,8 @@ ROW_ID_RE = re.compile(r"^(?P<pkg>[A-Z][A-Z0-9]{1,4})-\d{2}$")
 TAG_CANDIDATE_RE = re.compile(r"\[([A-Z][A-Z0-9]{1,4}-[PN]-\d+)\]")
 LANE_RE = re.compile(r"^L[1-9]$")
 COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
-CATCH2_LANES = {"L1", "L2"}
+# Lanes whose scenarios are Catch2 cases: the unit lanes and the sanitizer lane, which runs the same suites.
+CATCH2_LANES = {"L1", "L2", "L6"}
 STATES = ("prefix", "planned")
 PREFIX_TAG = "cm-prefix"
 # Results that show a prefix scenario's defect; "not-run" and "skipped" show nothing.

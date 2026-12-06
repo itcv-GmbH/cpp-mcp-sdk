@@ -447,7 +447,7 @@ class PrefixBindingTests(GateTestBase):
 
     def test_cm_prefix_rule_covers_a_tagged_case_on_other_lanes(self):
         self.repo.write_registry(
-            "TSK", [scenario("TSK-P-001", ["TSK-01"], lane="L6", state="prefix"), scenario("TSK-N-001", ["TSK-01"], lane="L6")]
+            "TSK", [scenario("TSK-P-001", ["TSK-01"], lane="L5", state="prefix"), scenario("TSK-N-001", ["TSK-01"], lane="L5")]
         )
         self.repo.write_cases([("a", "[TSK-P-001]"), ("b", "[cm-prefix][TSK-N-001]")])
         problems = self.repo.problems()
@@ -455,13 +455,25 @@ class PrefixBindingTests(GateTestBase):
         self.assertProblem("TSK-N-001: test case carries [cm-prefix] but the scenario has no state prefix", problems)
 
     def test_prefix_scenario_on_another_lane_needs_no_tagged_case(self):
-        self.repo.write_registry("TSK", [scenario("TSK-P-001", ["TSK-01"], lane="L6", state="prefix")])
+        self.repo.write_registry("TSK", [scenario("TSK-P-001", ["TSK-01"], lane="L5", state="prefix")])
         self.assertEqual(self.repo.problems(), [])
 
     def test_case_title_is_checked_on_another_lane_when_the_tag_is_on_a_case(self):
-        self.repo.write_registry("TSK", [scenario("TSK-P-001", ["TSK-01"], lane="L6", case="registered")])
+        self.repo.write_registry("TSK", [scenario("TSK-P-001", ["TSK-01"], lane="L5", case="registered")])
         self.repo.write_cases([("actual", "[TSK-P-001]")])
         self.assertProblem("registry case 'registered' differs from the tagged test case 'actual'", self.repo.problems())
+
+    def test_sanitizer_lane_scenario_is_bound_like_a_unit_lane_scenario(self):
+        self.repo.write_registry("TSK", [scenario("TSK-P-001", ["TSK-01"], lane="L6", state="prefix")])
+        self.assertProblem('TSK-P-001 is on lane L6 and needs the Catch2 "case" title', self.repo.problems())
+        title = "case TSK-P-001"
+        self.repo.write_registry("TSK", [scenario("TSK-P-001", ["TSK-01"], lane="L6", state="prefix", case=title)])
+        self.assertProblem("TSK-P-001: no Catch2 test case in tests/**/*.cpp carries the tag [TSK-P-001]", self.repo.problems())
+        self.repo.write_cases([(title, "[cm-prefix][TSK-P-001]"), ("second", "[cm-prefix][TSK-P-001]")])
+        self.assertProblem("tag [TSK-P-001] is on 2 test cases", self.repo.problems())
+        self.repo.write_registry("TSK", [scenario("TSK-P-001", ["TSK-01"], lane="L6", state="prefix", case=title, test="mcp_sdk_test_ext_typo")])
+        self.repo.write_cases([(title, "[cm-prefix][TSK-P-001]")])
+        self.assertProblem("CTest name 'mcp_sdk_test_ext_typo' is not declared", self.repo.problems())
 
 
 class StateRowCoverageTests(GateTestBase):

@@ -8,8 +8,9 @@ character literals and #include header names are blanked before matching; line n
 those of the source file.
 
 Patterns (regular expressions, therefore heuristic; see PATTERNS for the exact expressions):
-  thread              thread creation: std::thread, std::jthread and boost::thread objects (not std::thread::id or
-                      other ::members), std::async(, pthread_create
+  thread              thread creation: std::thread, std::jthread, boost::thread and boost::thread_group objects (not
+                      std::thread::id or other ::members), std::async( and an unqualified async(, pthread_create,
+                      _beginthread, _beginthreadex, CreateThread
   detach              .detach() (a ->detach() call is not counted: today's two are methods of SDK classes, and a
                       thread that is detached through a pointer is already counted where it is created)
   thread_pool         thread_pool (boost::asio::thread_pool)
@@ -96,7 +97,11 @@ _FUTURE_CALL_SUFFIX = r"(?:\s*(?:\((?:[^()]|\([^()]*\))*\)|\[[^\[\]]*\]))*\s*\)?
 PATTERNS = (
     PolicyPattern(
         "thread",
-        re.compile(r"\b(?:std|boost)\s*::\s*j?thread\b(?!\s*::)|\bstd\s*::\s*async\s*\(|\bpthread_create\b"),
+        re.compile(
+            r"\b(?:std|boost)\s*::\s*j?thread(?:_group)?\b(?!\s*::)"
+            r"|(?:\bstd\s*::\s*|(?<![\w.>:]))async\s*\("
+            r"|\b(?:pthread_create|_beginthreadex|_beginthread|CreateThread)\b"
+        ),
         True,
     ),
     PolicyPattern("detach", re.compile(r"\.\s*detach\s*\(\s*\)"), True),
