@@ -26,6 +26,7 @@
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/address_v4.hpp>
 #include <boost/asio/ip/tcp.hpp>
+#include <boost/asio/strand.hpp>
 #include <boost/beast/core.hpp>
 #include <boost/beast/http.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -35,6 +36,92 @@
 #include <mcp/transport/all.hpp>
 
 #include "cm_support.hpp"
+
+// Allocation failure injection for G-13 (serverThread_ and worker-thread spawn
+// failures in HttpServerRuntime::start()). Not under AddressSanitizer (which
+// owns the global allocation functions) or Windows DLL builds.
+#if defined(__has_feature)
+#  if __has_feature(address_sanitizer)
+#    define MCP_GAP_NO_ALLOCATION_INJECTION 1
+#  endif
+#endif
+#if defined(__SANITIZE_ADDRESS__) && !defined(MCP_GAP_NO_ALLOCATION_INJECTION)
+#  define MCP_GAP_NO_ALLOCATION_INJECTION 1
+#endif
+#if defined(_WIN32) && defined(MCP_SDK_SHARED) && !defined(MCP_GAP_NO_ALLOCATION_INJECTION)
+#  define MCP_GAP_NO_ALLOCATION_INJECTION 1
+#endif
+
+#ifndef MCP_GAP_NO_ALLOCATION_INJECTION
+#  include <cstdlib>
+#  include <new>
+
+namespace gap_http_allocation
+{
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables) - per-thread injection switch
+thread_local long failAfter = 0;
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables) - per-thread allocation counter
+thread_local long allocations = 0;
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables) - cross-thread arming for run() on serverThread_
+std::atomic<long> foreignFailAfter {0};
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables) - caller thread excluded from foreign arming
+std::thread::id callerThreadId;
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables) - arms only the first foreign thread (serverThread_)
+std::atomic<bool> armNextForeignThread {false};
+}  // namespace gap_http_allocation
+
+auto operator new(std::size_t size) -> void *
+{
+  ++gap_http_allocation::allocations;
+  long &failAfter = gap_http_allocation::failAfter;
+  if (failAfter == 0 && gap_http_allocation::armNextForeignThread.load(std::memory_order_acquire) && std::this_thread::get_id() != gap_http_allocation::callerThreadId)
+  {
+    if (gap_http_allocation::armNextForeignThread.exchange(false, std::memory_order_acq_rel))
+    {
+      failAfter = gap_http_allocation::foreignFailAfter.load(std::memory_order_relaxed);
+    }
+  }
+  if (failAfter > 0)
+  {
+    --failAfter;
+    if (failAfter == 0)
+    {
+      throw std::bad_alloc();
+    }
+  }
+  void *memory = std::malloc(size == 0 ? 1 : size);  // NOLINT(cppcoreguidelines-no-malloc, hicpp-no-malloc)
+  if (memory == nullptr)
+  {
+    throw std::bad_alloc();
+  }
+  return memory;
+}
+
+auto operator new[](std::size_t size) -> void *
+{
+  return ::operator new(size);
+}
+
+auto operator delete(void *memory) noexcept -> void
+{
+  std::free(memory);  // NOLINT(cppcoreguidelines-no-malloc, hicpp-no-malloc)
+}
+
+auto operator delete[](void *memory) noexcept -> void
+{
+  std::free(memory);  // NOLINT(cppcoreguidelines-no-malloc, hicpp-no-malloc)
+}
+
+auto operator delete(void *memory, std::size_t /*size*/) noexcept -> void
+{
+  std::free(memory);  // NOLINT(cppcoreguidelines-no-malloc, hicpp-no-malloc)
+}
+
+auto operator delete[](void *memory, std::size_t /*size*/) noexcept -> void
+{
+  std::free(memory);  // NOLINT(cppcoreguidelines-no-malloc, hicpp-no-malloc)
+}
+#endif
 
 // NOLINTBEGIN(llvm-prefer-static-over-anonymous-namespace, cppcoreguidelines-avoid-magic-numbers, readability-magic-numbers,
 // readability-function-cognitive-complexity)
@@ -1135,6 +1222,107 @@ TEST_CASE("http runtime: a verification task kept past stop and destruction runs
   // Whether the verifier still runs for a task its executor kept is row G-79, not this case: nothing is asserted about it here.
   CHECK_FALSE(handlerRan->load());
   CHECK_FALSE(reply.get().status == 200U);
+}
+
+// --- G-13: failed serverThread_ and worker-thread creation in start() ------------------------------
+
+TEST_CASE("http runtime: start throws without terminating or leaving a bound port when a server or worker thread cannot be created", "[concurrency][gap][GAP-P-318]")
+{
+#ifdef MCP_GAP_NO_ALLOCATION_INJECTION
+  SUCCEED("not under AddressSanitizer or Windows DLL builds: the case needs the replaced global operator new");
+#else
+  mcp_http::HttpServerOptions options = runtimeOptions();
+  options.workerThreadCount = 4U;
+  mcp_http::HttpServerRuntime runtime(options);
+  runtime.setRequestHandler([](const mcp_http::ServerRequest &) -> mcp_http::ServerResponse { return textResponse(200, "ok"); });
+
+  // Part 1: failure on the caller thread while creating serverThread_ or its startup promise.
+  int callerThrowCount = 0;
+  for (long failAt = 1; failAt <= 6; ++failAt)
+  {
+    bool threw = false;
+    gap_http_allocation::failAfter = failAt;
+    try
+    {
+      runtime.start();
+    }
+    catch (const std::exception &)
+    {
+      threw = true;
+    }
+    gap_http_allocation::failAfter = 0;
+
+    if (threw)
+    {
+      ++callerThrowCount;
+      INFO("caller failAt=" << failAt);
+      CHECK_FALSE(runtime.isRunning());
+      CHECK(runtime.localPort() == 0U);
+    }
+    else
+    {
+      runtime.stop();
+    }
+  }
+  CHECK(callerThrowCount >= 1);
+
+  // Part 2: failure on serverThread_ after io_context + acceptor + acceptStrand
+  // are constructed (Boost.Asio 1.90's strand_executor_service::create_implementation
+  // leaves strand_impl::service_ null if `new detail::mutex` throws before line 78,
+  // so the sweep starts right after the strand's construction allocations).
+  const long beforeCalibration = gap_http_allocation::allocations;
+  {
+    const auto calibrationContext = std::make_shared<asio::io_context>(4);
+    asio::ip::tcp::acceptor calibrationAcceptor(*calibrationContext);
+    const auto calibrationStrand = asio::make_strand(calibrationContext->get_executor());
+    static_cast<void>(calibrationAcceptor);
+    static_cast<void>(calibrationStrand);
+  }
+  const long afterStrandAllocations = gap_http_allocation::allocations - beforeCalibration;
+
+  int workerSpawnThrowCount = 0;
+  gap_http_allocation::callerThreadId = std::this_thread::get_id();
+  for (long failAt = afterStrandAllocations + 1; failAt <= afterStrandAllocations + 24; ++failAt)
+  {
+    bool threw = false;
+    gap_http_allocation::foreignFailAfter.store(failAt, std::memory_order_relaxed);
+    gap_http_allocation::armNextForeignThread.store(true, std::memory_order_release);
+    try
+    {
+      runtime.start();
+    }
+    catch (const std::exception &)
+    {
+      threw = true;
+    }
+    gap_http_allocation::armNextForeignThread.store(false, std::memory_order_release);
+    gap_http_allocation::foreignFailAfter.store(0, std::memory_order_relaxed);
+
+    if (threw)
+    {
+      ++workerSpawnThrowCount;
+      INFO("serverThread failAt=" << failAt);
+      CHECK_FALSE(runtime.isRunning());
+      CHECK(runtime.localPort() == 0U);
+    }
+    else
+    {
+      runtime.stop();
+    }
+  }
+  CHECK(workerSpawnThrowCount >= 4);
+
+  // After all failed starts, the same runtime starts cleanly and serves requests.
+  runtime.start();
+  REQUIRE(runtime.isRunning());
+  REQUIRE(runtime.localPort() != 0U);
+  const Reply reply = postAsync(runtime.localPort()).get();
+  CHECK(reply.answered);
+  CHECK(reply.status == 200U);
+  CHECK(reply.body == "ok");
+  runtime.stop();
+  CHECK_FALSE(runtime.isRunning());
+#endif
 }
 
 // NOLINTEND(llvm-prefer-static-over-anonymous-namespace, cppcoreguidelines-avoid-magic-numbers, readability-magic-numbers,

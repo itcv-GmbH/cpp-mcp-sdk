@@ -39,6 +39,7 @@
 #include <mcp/detail/inbound_loop.hpp>
 #include <mcp/jsonrpc/all.hpp>
 #include <mcp/lifecycle/session.hpp>
+#include <mcp/sdk/meta.hpp>
 #include <mcp/sdk/version.hpp>
 #include <mcp/server/all.hpp>
 #include <mcp/server/combined_runner.hpp>
@@ -63,6 +64,9 @@
 #if defined(__SANITIZE_ADDRESS__) && !defined(MCP_GAP_NO_ALLOCATION_INJECTION)
 #  define MCP_GAP_NO_ALLOCATION_INJECTION 1
 #endif
+#if defined(_WIN32) && defined(MCP_SDK_SHARED) && !defined(MCP_GAP_NO_ALLOCATION_INJECTION)
+#  define MCP_GAP_NO_ALLOCATION_INJECTION 1
+#endif
 
 #ifndef MCP_GAP_NO_ALLOCATION_INJECTION
 #  include <cstdlib>
@@ -72,16 +76,27 @@ namespace gap_allocation
 {
 // NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables) - per-thread injection switch
 thread_local long failAfter = 0;
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables) - consecutive failures once failAfter reaches zero
+thread_local long failBurst = 1;
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables) - per-thread allocation counter
+thread_local long allocations = 0;
 }  // namespace gap_allocation
 
 auto operator new(std::size_t size) -> void *
 {
+  ++gap_allocation::allocations;
   long &failAfter = gap_allocation::failAfter;
   if (failAfter > 0)
   {
     --failAfter;
     if (failAfter == 0)
     {
+      long &burst = gap_allocation::failBurst;
+      if (burst > 1)
+      {
+        --burst;
+        failAfter = 1;
+      }
       throw std::bad_alloc();
     }
   }
@@ -1154,6 +1169,41 @@ TEST_CASE("inbound loop: start() after the body returned runs the body again ins
   loop.start();
   loop.join();
   REQUIRE(runs->load() == 2);
+
+#ifndef MCP_GAP_NO_ALLOCATION_INJECTION
+  // When thread creation throws inside start(), isRunning() stays false and a
+  // subsequent start() still launches the loop body.
+  int startThrowCount = 0;
+  for (long failAt = 1; failAt <= 4; ++failAt)
+  {
+    bool threw = false;
+    gap_allocation::failBurst = 1;
+    gap_allocation::failAfter = failAt;
+    try
+    {
+      loop.start();
+    }
+    catch (const std::exception &)
+    {
+      threw = true;
+    }
+    gap_allocation::failAfter = 0;
+    if (threw)
+    {
+      ++startThrowCount;
+      REQUIRE_FALSE(loop.isRunning());
+    }
+    else
+    {
+      loop.join();
+    }
+  }
+  REQUIRE(startThrowCount >= 1);
+  const int runsBeforeRetry = runs->load();
+  loop.start();
+  loop.join();
+  REQUIRE(runs->load() == runsBeforeRetry + 1);
+#endif
 }
 
 TEST_CASE("inbound loop: a body that destroys its own loop finishes instead of terminating", "[concurrency][gap][cm-prefix][GAP-P-407]")
@@ -1415,6 +1465,8 @@ TEST_CASE("server: a task tools/call whose worker cannot be started is answered 
       mcp::util::TaskRecordResult created = inner->createTask(std::move(options));
       if (std::this_thread::get_id() == armedThread)
       {
+        gap_allocation::allocations = 0;
+        gap_allocation::failBurst = armBurst.load();
         gap_allocation::failAfter = armWith.load();
       }
       return created;
@@ -1455,6 +1507,7 @@ TEST_CASE("server: a task tools/call whose worker cannot be started is answered 
     std::shared_ptr<mcp::util::InMemoryTaskStore> inner;
     std::thread::id armedThread = std::this_thread::get_id();
     std::atomic<long> armWith {0};
+    std::atomic<long> armBurst {1};
   };
 
   mcp::util::InMemoryTaskStoreOptions storeOptions;
@@ -1505,12 +1558,21 @@ TEST_CASE("server: a task tools/call whose worker cannot be started is answered 
     (*request.params)["arguments"] = mcp::jsonrpc::JsonValue::object();
     (*request.params)["task"] = mcp::jsonrpc::JsonValue::object();
     (*request.params)["task"]["ttl"] = 60000;
-    mcp::jsonrpc::Response response = server->handleRequest(mcp::jsonrpc::RequestContext {}, request).get();
+    std::future<mcp::jsonrpc::Response> responseFuture = server->handleRequest(mcp::jsonrpc::RequestContext {}, request);
     // The countdown ends with the answer: it must not reach the allocations of
     // this function's own cleanup (destroying `request` allocates).
     store->armWith.store(0);
+    store->armBurst.store(1);
     gap_allocation::failAfter = 0;
-    return response;
+    gap_allocation::failBurst = 1;
+    try
+    {
+      return responseFuture.get();
+    }
+    catch (const std::bad_alloc &)
+    {
+      return mcp::jsonrpc::makeErrorResponse(mcp::jsonrpc::makeInternalError(std::nullopt, "bad_alloc"), id);
+    }
   };
 
   // Row G-83: whatever the answer was, no task may stay "working" once no
@@ -1542,6 +1604,22 @@ TEST_CASE("server: a task tools/call whose worker cannot be started is answered 
     REQUIRE(waitUntil(kMustHappen, noTaskStillWorking));
   }
 
+  // Sustained OOM across cleanup paths on the legacy route: neither
+  // endUnstartedTask nor Router::dispatchRequest may terminate or leave a task working.
+  for (long failAt = 1; failAt <= 8; ++failAt)
+  {
+    store->armBurst.store(5);
+    store->armWith.store(failAt);
+    const mcp::jsonrpc::Response response = callTaskTool(nextId++);
+    store->armWith.store(0);
+    store->armBurst.store(1);
+    gap_allocation::failAfter = 0;
+    gap_allocation::failBurst = 1;
+    REQUIRE(std::holds_alternative<mcp::jsonrpc::ErrorResponse>(response));
+    REQUIRE(waitUntil(kMustHappen, workersIdle));
+    REQUIRE(waitUntil(kMustHappen, noTaskStillWorking));
+  }
+
   // The server still runs task tools.
   const mcp::jsonrpc::Response created = callTaskTool(nextId++);
   REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(created));
@@ -1554,6 +1632,139 @@ TEST_CASE("server: a task tools/call whose worker cannot be started is answered 
   REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(result));
   REQUIRE(firstText(std::get<mcp::jsonrpc::SuccessResponse>(result).result) == "done");
   server->stop();
+
+  // Modern 2026-07-28 CallToolResult::runAsTask path with nested _meta JSON
+  // (exercises Server::launchToolTask and TaskWorkerState::reapFinishedLocked).
+  const auto modernStore = std::make_shared<ArmingTaskStore>(std::make_shared<mcp::util::InMemoryTaskStore>(storeOptions));
+  mcp::server::ServerConfiguration modernConfig;
+  mcp::lifecycle::session::ServerCapabilities modernCapabilities(std::nullopt, std::nullopt, std::nullopt, std::nullopt, toolsCapability, std::nullopt, std::nullopt);
+  modernCapabilities.setExtension(std::string(mcp::sdk::kExtensionTasksId), mcp::jsonrpc::JsonValue::object());
+  modernConfig.capabilities = std::move(modernCapabilities);
+  modernConfig.taskStore = modernStore;
+  const std::shared_ptr<mcp::server::Server> modernServer = mcp::server::Server::create(std::move(modernConfig));
+
+  const auto modernProbe = std::make_shared<int>(0);
+  mcp::server::ToolDefinition modernDef;
+  modernDef.name = "modern-quick";
+  modernDef.inputSchema = mcp::jsonrpc::JsonValue::object();
+  modernDef.inputSchema["type"] = "object";
+  modernDef.inputSchema["properties"] = mcp::jsonrpc::JsonValue::object();
+  modernServer->registerTool(std::move(modernDef),
+                             [modernProbe](const mcp::server::ToolCallContext &) -> mcp::server::CallToolResult
+                             {
+                               return mcp::server::CallToolResult::runAsTask(
+                                 [modernProbe](mcp::server::ToolTaskContext &) -> mcp::server::CallToolResult
+                                 {
+                                   mcp::server::CallToolResult taskResult;
+                                   taskResult.content.push_back(makeTextContent("modern-done"));
+                                   return taskResult;
+                                 });
+                             });
+  const long modernBaseline = modernProbe.use_count();
+  const auto modernWorkersIdle = [&modernProbe, modernBaseline]() -> bool { return modernProbe.use_count() == modernBaseline; };
+  const auto noModernTaskStillWorking = [&modernStore]() -> bool
+  {
+    const std::vector<mcp::util::Task> tasks = modernStore->inner->listTasks(std::nullopt);
+    return std::none_of(tasks.begin(), tasks.end(), [](const mcp::util::Task &task) -> bool { return task.status == mcp::util::TaskStatus::kWorking; });
+  };
+
+  modernServer->setOutboundMessageSender([](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Message &) -> void {});
+  modernServer->start();
+
+  const auto makeModernMeta = []() -> mcp::jsonrpc::JsonValue
+  {
+    mcp::jsonrpc::JsonValue capabilitiesValue = mcp::jsonrpc::JsonValue::object();
+    capabilitiesValue["extensions"] = mcp::jsonrpc::JsonValue::object();
+    capabilitiesValue["extensions"][std::string(mcp::sdk::kExtensionTasksId)] = mcp::jsonrpc::JsonValue::object();
+    mcp::jsonrpc::JsonValue meta = mcp::jsonrpc::JsonValue::object();
+    meta[std::string(mcp::sdk::kMetaProtocolVersionKey)] = std::string(mcp::sdk::kProtocolVersion20260728);
+    meta[std::string(mcp::sdk::kMetaClientCapabilitiesKey)] = std::move(capabilitiesValue);
+    return meta;
+  };
+
+  long lastCallAllocations = 0;
+  const auto callModernTaskTool = [&modernServer, &modernStore, &makeModernMeta, &lastCallAllocations](std::int64_t id) -> mcp::jsonrpc::Response
+  {
+    mcp::jsonrpc::Request request;
+    request.id = id;
+    request.method = "tools/call";
+    mcp::jsonrpc::JsonValue params = mcp::jsonrpc::JsonValue::object();
+    params["name"] = "modern-quick";
+    params["arguments"] = mcp::jsonrpc::JsonValue::object();
+    params["_meta"] = makeModernMeta();
+    request.params = std::move(params);
+    std::future<mcp::jsonrpc::Response> responseFuture = modernServer->handleRequest(mcp::jsonrpc::RequestContext {}, request);
+    lastCallAllocations = gap_allocation::allocations;
+    modernStore->armWith.store(0);
+    modernStore->armBurst.store(1);
+    gap_allocation::failAfter = 0;
+    gap_allocation::failBurst = 1;
+    try
+    {
+      return responseFuture.get();
+    }
+    catch (const std::bad_alloc &)
+    {
+      return mcp::jsonrpc::makeErrorResponse(mcp::jsonrpc::makeInternalError(std::nullopt, "bad_alloc"), id);
+    }
+  };
+
+  // Seed a finished, unjoined modern worker so reapFinishedLocked runs on the sweep below.
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(callModernTaskTool(nextId++)));
+  REQUIRE(waitUntil(kMustHappen, modernWorkersIdle));
+
+  // Measure the unarmed allocation span from createTask to handleRequest return,
+  // minus third-party jsoncons::~sorted_json_object() noexcept flatten_and_destroy()
+  // allocations when Server::handleRequest destroys its local modernContext and meta.
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(callModernTaskTool(nextId++)));
+  REQUIRE(waitUntil(kMustHappen, modernWorkersIdle));
+  const long totalModernAllocations = lastCallAllocations;
+
+  long tailJsonDestructorAllocations = 0;
+  {
+    mcp::jsonrpc::JsonValue metaForTail = makeModernMeta();
+    std::optional<mcp::jsonrpc::JsonValue> metaCapabilities = metaForTail[std::string(mcp::sdk::kMetaClientCapabilitiesKey)];
+    mcp::jsonrpc::RequestContext contextForTail;
+    contextForTail.clientCapabilities = metaCapabilities;
+    contextForTail.requestMeta = metaForTail;
+    const long beforeTailDestroy = gap_allocation::allocations;
+    contextForTail = mcp::jsonrpc::RequestContext {};
+    metaCapabilities.reset();
+    tailJsonDestructorAllocations = gap_allocation::allocations - beforeTailDestroy;
+  }
+  const long modernSweepLimit = std::max<long>(1, totalModernAllocations - tailJsonDestructorAllocations);
+
+  for (long failAt = 1; failAt <= modernSweepLimit; ++failAt)
+  {
+    modernStore->armBurst.store(1);
+    modernStore->armWith.store(failAt);
+    const mcp::jsonrpc::Response response = callModernTaskTool(nextId++);
+    INFO("modern allocation " << failAt << " of " << modernSweepLimit);
+    static_cast<void>(response);
+    REQUIRE(waitUntil(kMustHappen, modernWorkersIdle));
+    REQUIRE(waitUntil(kMustHappen, noModernTaskStillWorking));
+  }
+
+  for (long failAt = 1; failAt <= 4; ++failAt)
+  {
+    modernStore->armBurst.store(5);
+    modernStore->armWith.store(failAt);
+    const mcp::jsonrpc::Response response = callModernTaskTool(nextId++);
+    REQUIRE(std::holds_alternative<mcp::jsonrpc::ErrorResponse>(response));
+    REQUIRE(waitUntil(kMustHappen, modernWorkersIdle));
+    REQUIRE(waitUntil(kMustHappen, noModernTaskStillWorking));
+  }
+
+  const mcp::jsonrpc::Response modernCreated = callModernTaskTool(nextId++);
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(modernCreated));
+  REQUIRE(waitUntil(kMustHappen, modernWorkersIdle));
+  const std::string modernTaskId = std::get<mcp::jsonrpc::SuccessResponse>(modernCreated).result.at("taskId").as<std::string>();
+  const mcp::util::TaskRecordResult storedModern = modernStore->inner->getTask(modernTaskId, std::nullopt);
+  REQUIRE(storedModern.error == mcp::util::TaskStoreError::kNone);
+  REQUIRE(storedModern.task.status == mcp::util::TaskStatus::kCompleted);
+  REQUIRE(storedModern.task.result.has_value());
+  REQUIRE(firstText(*storedModern.task.result) == "modern-done");
+  modernServer->stop();
 #endif
 }
 
