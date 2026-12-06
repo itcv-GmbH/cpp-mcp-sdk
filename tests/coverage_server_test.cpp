@@ -451,11 +451,19 @@ TEST_CASE("coverage: Server constructed directly from a Session serves ping", "[
   assertSuccess(dispatchRequest(server, ping));
 }
 
-TEST_CASE("coverage: routerOptionsOverride pools merge; async modern handler decorates on the shared pool", "[coverage][server][dispatch]")
+TEST_CASE("coverage: routerOptionsOverride deprecated pool fields are ignored while async modern handler still decorates", "[coverage][server][dispatch]")
 {
-  // server.cpp:166-177 (merge) + 187-190 (completionPool_) + 464-498 pool-post branch.
-  auto pool = std::make_shared<boost::asio::thread_pool>(2);
-  mcp::jsonrpc::RouterOptions routerOptions;
+  auto completionPool = std::make_shared<boost::asio::thread_pool>(2);
+  auto timeoutPool = std::make_shared<boost::asio::thread_pool>(1);
+  // Stop both pools up front to prove neither Router nor Server schedules work onto them.
+  completionPool->stop();
+  completionPool->join();
+  timeoutPool->stop();
+  timeoutPool->join();
+
+  mcp::server::ServerConfiguration configuration;
+  {
+    mcp::jsonrpc::RouterOptions routerOptions;
 #if defined(_MSC_VER)
 #  pragma warning(push)
 #  pragma warning(disable : 4996)
@@ -463,23 +471,25 @@ TEST_CASE("coverage: routerOptionsOverride pools merge; async modern handler dec
 #  pragma GCC diagnostic push
 #  pragma GCC diagnostic ignored "-Wdeprecated-declarations"
 #endif
-  routerOptions.completionPool = pool;
-  routerOptions.timeoutPool = std::make_shared<boost::asio::thread_pool>(1);
+    routerOptions.completionPool = completionPool;
+    routerOptions.timeoutPool = timeoutPool;
+    configuration.routerOptionsOverride = routerOptions;
 #if defined(_MSC_VER)
 #  pragma warning(pop)
 #else
 #  pragma GCC diagnostic pop
 #endif
-  mcp::server::ServerConfiguration configuration;
-  configuration.routerOptionsOverride = routerOptions;
+  }
   configuration.serverInfo = mcp::lifecycle::session::Implementation("pool-server", "1.2.3");
   auto server = mcp::server::Server::create(std::move(configuration));
+  // Neither Router nor Server retains references to the deprecated pool fields.
+  REQUIRE(completionPool.use_count() == 1L);
+  REQUIRE(timeoutPool.use_count() == 1L);
   completeInitialization(*server);
 
   auto pending = std::make_shared<std::promise<mcp::jsonrpc::Response>>();
   server->registerRequestHandler(
     "cov/pending", [pending](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Request &) -> std::future<mcp::jsonrpc::Response> { return pending->get_future(); });
-
   const mcp::jsonrpc::Request request = makeModernRequest(10, "cov/pending");
   std::future<mcp::jsonrpc::Response> outer = server->handleRequest(mcp::jsonrpc::RequestContext {}, request);
   REQUIRE(outer.wait_for(std::chrono::seconds(0)) != std::future_status::ready);

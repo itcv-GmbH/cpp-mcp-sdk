@@ -591,6 +591,59 @@ TEST_CASE("router: an outbound id is accepted again once its response arrived un
   REQUIRE(router.dispatchResponse(context, makeSuccess(reusedId)));
   REQUIRE(second.wait_for(kMustHappen) == std::future_status::ready);
   REQUIRE(isSuccess(second.get()));
+
+  // G-30 FIFO order hygiene: erasing an id (e.g. via failed timeout arming or late ignored
+  // response) must also remove its FIFO order node so re-inserting that id is not prematurely
+  // evicted when the 65536-entry bound fills.
+#if !defined(_WIN32)
+  {
+    boost::asio::thread_pool singlePool(1);
+    mcp::jsonrpc::RouterOptions opts;
+    opts.runtime = mcp::runtime::Runtime::adopt(singlePool.get_executor(), singlePool.get_executor(), singlePool.get_executor());
+    mcp::jsonrpc::Router legacyRouter(opts);
+    legacyRouter.setOutboundMessageSender([](const RequestContext &, const Message &) -> void {});
+    const RequestContext legacyCtx;
+
+    // Force id 1 to be inserted into seenOutboundRequestIds_ and then erased via arming failure.
+    {
+      DescriptorExhaustion exhaustion;
+      REQUIRE(exhaustion.exhausted());
+      mcp::jsonrpc::OutboundRequestOptions armed;
+      armed.timeout = std::chrono::seconds {30};
+      auto failedFirst = legacyRouter.sendRequest(legacyCtx, makeRequest(1, "gap/arm-fail"), armed);
+      REQUIRE(isReady(failedFirst, kMustHappen));
+      REQUIRE_FALSE(isSuccess(failedFirst.get()));
+    }
+
+    // Fill 65535 distinct legacy ids (2..65536), then re-insert id 1 as the 65536th entry,
+    // then insert id 65537 (which must evict id 2 — the oldest live entry — NOT id 1!).
+    for (std::int64_t id = 2; id <= 65536; ++id)
+    {
+      auto f = legacyRouter.sendRequest(legacyCtx, makeRequest(id, "gap/fill"));
+      REQUIRE(legacyRouter.dispatchResponse(legacyCtx, makeSuccess(RequestId {id})));
+      REQUIRE(isReady(f, kMustHappen));
+    }
+    {
+      auto reinsertOne = legacyRouter.sendRequest(legacyCtx, makeRequest(1, "gap/reinsert-1"));
+      REQUIRE(legacyRouter.dispatchResponse(legacyCtx, makeSuccess(RequestId {std::int64_t {1}})));
+      REQUIRE(isReady(reinsertOne, kMustHappen));
+      REQUIRE(isSuccess(reinsertOne.get()));
+    }
+    {
+      auto evictOldest = legacyRouter.sendRequest(legacyCtx, makeRequest(65537, "gap/evict-2"));
+      REQUIRE(legacyRouter.dispatchResponse(legacyCtx, makeSuccess(RequestId {std::int64_t {65537}})));
+      REQUIRE(isReady(evictOldest, kMustHappen));
+      REQUIRE(isSuccess(evictOldest.get()));
+    }
+    // Id 1 is the second-newest entry and MUST still be rejected as a duplicate in legacy mode!
+    auto duplicateOne = legacyRouter.sendRequest(legacyCtx, makeRequest(1, "gap/dup-1"));
+    REQUIRE(isReady(duplicateOne, kMustHappen));
+    REQUIRE_FALSE(isSuccess(duplicateOne.get()));
+
+    singlePool.stop();
+    singlePool.join();
+  }
+#endif
 }
 
 // G-20: a router keeps its injected timeout pool in options_ until its members

@@ -2,8 +2,8 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
-#include <memory>
 #include <mutex>
 #include <optional>
 #include <utility>
@@ -20,6 +20,7 @@ struct AsyncScope::State : std::enable_shared_from_this<AsyncScope::State>
   std::condition_variable condition;
   std::size_t activeCount = 0;
   std::size_t joinedFrameCount = 0;
+  std::uint64_t satisfiedEpoch = 0;
   bool closed = false;
   std::vector<std::weak_ptr<State>> children;
   std::vector<std::function<void()>> onEmptyCallbacks;
@@ -40,6 +41,10 @@ struct AsyncScope::State : std::enable_shared_from_this<AsyncScope::State>
         --joinedFrameCount;
       }
       --activeCount;
+      if (joinedFrameCount > 0 && activeCount <= joinedFrameCount)
+      {
+        ++satisfiedEpoch;
+      }
       if (activeCount == 0 && closed && !onEmptyCallbacks.empty())
       {
         callbacksToRun.swap(onEmptyCallbacks);
@@ -62,37 +67,28 @@ struct AsyncScope::State : std::enable_shared_from_this<AsyncScope::State>
     }
   }
 
+  // NOLINTNEXTLINE(misc-no-recursion)
   auto closeCascade() noexcept -> void
   {
-    std::vector<std::shared_ptr<State>> worklist;
+    std::vector<std::weak_ptr<State>> localChildren;
     std::vector<std::function<void()>> callbacksToRun;
-    worklist.push_back(shared_from_this());
-
-    while (!worklist.empty())
     {
-      const std::shared_ptr<State> current = std::move(worklist.back());
-      worklist.pop_back();
+      const std::scoped_lock lock(mutex);
+      closed = true;
+      localChildren = std::move(children);
+      if (activeCount == 0 && !onEmptyCallbacks.empty())
       {
-        const std::scoped_lock lock(current->mutex);
-        current->closed = true;
-        for (const auto &weakChild : current->children)
-        {
-          if (auto child = weakChild.lock())
-          {
-            worklist.push_back(std::move(child));
-          }
-        }
-        current->children.clear();
-        if (current->activeCount == 0 && !current->onEmptyCallbacks.empty())
-        {
-          for (auto &callback : current->onEmptyCallbacks)
-          {
-            callbacksToRun.push_back(std::move(callback));
-          }
-          current->onEmptyCallbacks.clear();
-        }
+        callbacksToRun.swap(onEmptyCallbacks);
       }
-      current->condition.notify_all();
+    }
+    condition.notify_all();
+
+    for (const auto &weakChild : localChildren)
+    {
+      if (const auto child = weakChild.lock())
+      {
+        child->closeCascade();
+      }
     }
 
     for (const auto &callback : callbacksToRun)
@@ -110,6 +106,49 @@ struct AsyncScope::State : std::enable_shared_from_this<AsyncScope::State>
       }
     }
   }
+
+  auto markCurrentThreadJoiningLocked() noexcept -> std::size_t
+  {
+    std::size_t selfFrames = 0;
+    std::size_t newlyMarked = 0;
+    for (Frame *cursor = currentThreadTopFrame(); cursor != nullptr; cursor = cursor->previous)
+    {
+      if (cursor->state == this)
+      {
+        ++selfFrames;
+        if (cursor->joinDepth++ == 0)
+        {
+          ++joinedFrameCount;
+          ++newlyMarked;
+        }
+      }
+    }
+    if (selfFrames > 0 && activeCount <= joinedFrameCount)
+    {
+      ++satisfiedEpoch;
+      condition.notify_all();
+    }
+    else if (newlyMarked > 0)
+    {
+      condition.notify_all();
+    }
+    return selfFrames;
+  }
+
+  auto unmarkCurrentThreadJoiningLocked() noexcept -> void
+  {
+    for (Frame *cursor = currentThreadTopFrame(); cursor != nullptr; cursor = cursor->previous)
+    {
+      if (cursor->state == this && cursor->joinDepth > 0)
+      {
+        --cursor->joinDepth;
+        if (cursor->joinDepth == 0 && joinedFrameCount > 0)
+        {
+          --joinedFrameCount;
+        }
+      }
+    }
+  }
 };
 
 AsyncScope::Invocation::Invocation(ConstructTag /*tag*/, std::shared_ptr<State> state) noexcept
@@ -118,7 +157,7 @@ AsyncScope::Invocation::Invocation(ConstructTag /*tag*/, std::shared_ptr<State> 
   Frame *&top = State::currentThreadTopFrame();
   frame_.state = state_.get();
   frame_.previous = top;
-  frame_.markedJoining = false;
+  frame_.joinDepth = 0;
   top = &frame_;
 }
 
@@ -143,7 +182,7 @@ AsyncScope::Invocation::~Invocation() noexcept
 
   if (state_ != nullptr)
   {
-    state_->releaseOne(frame_.markedJoining);
+    state_->releaseOne(frame_.joinDepth > 0);
   }
 }
 
@@ -268,7 +307,7 @@ auto AsyncScope::tryEnter() -> std::optional<Invocation>
   return std::optional<Invocation>(std::in_place, ConstructTag {}, state_);
 }
 
-auto AsyncScope::tryAcquire() -> std::optional<Lease>
+auto AsyncScope::tryAcquire() noexcept -> std::optional<Lease>
 {
   if (state_ == nullptr)
   {
@@ -304,6 +343,23 @@ auto AsyncScope::isClosed() const noexcept -> bool
   return state_->closed;
 }
 
+auto AsyncScope::isCurrentThreadActive() const noexcept -> bool
+{
+  if (state_ == nullptr)
+  {
+    return false;
+  }
+  const State *const rawState = state_.get();
+  for (const Frame *cursor = State::currentThreadTopFrame(); cursor != nullptr; cursor = cursor->previous)
+  {
+    if (cursor->state == rawState)
+    {
+      return true;
+    }
+  }
+  return false;
+}
+
 auto AsyncScope::join() noexcept -> void
 {
   if (state_ == nullptr)
@@ -312,37 +368,23 @@ auto AsyncScope::join() noexcept -> void
   }
 
   State *const rawState = state_.get();
-  std::size_t selfFrames = 0;
-  std::size_t newlyMarked = 0;
-
   std::unique_lock lock(rawState->mutex);
-  for (Frame *cursor = State::currentThreadTopFrame(); cursor != nullptr; cursor = cursor->previous)
-  {
-    if (cursor->state == rawState)
-    {
-      ++selfFrames;
-      if (!cursor->markedJoining)
-      {
-        cursor->markedJoining = true;
-        ++rawState->joinedFrameCount;
-        ++newlyMarked;
-      }
-    }
-  }
-
-  if (newlyMarked > 0)
-  {
-    rawState->condition.notify_all();
-  }
+  const std::uint64_t waitEpoch = rawState->satisfiedEpoch;
+  const std::size_t selfFrames = rawState->markCurrentThreadJoiningLocked();
 
   if (selfFrames == 0)
   {
     rawState->condition.wait(lock, [rawState]() -> bool { return rawState->activeCount == 0; });
+    return;
   }
-  else
+
+  rawState->condition.wait(lock, [rawState, waitEpoch]() -> bool { return rawState->satisfiedEpoch > waitEpoch || rawState->activeCount <= rawState->joinedFrameCount; });
+  if (rawState->satisfiedEpoch == waitEpoch && rawState->activeCount <= rawState->joinedFrameCount)
   {
-    rawState->condition.wait(lock, [rawState]() -> bool { return rawState->activeCount <= rawState->joinedFrameCount; });
+    ++rawState->satisfiedEpoch;
+    rawState->condition.notify_all();
   }
+  rawState->unmarkCurrentThreadJoiningLocked();
 }
 
 auto AsyncScope::join(std::chrono::milliseconds timeout) noexcept -> bool
@@ -353,58 +395,23 @@ auto AsyncScope::join(std::chrono::milliseconds timeout) noexcept -> bool
   }
 
   State *const rawState = state_.get();
-  std::vector<Frame *> newlyMarkedFrames;
-  std::size_t selfFrames = 0;
-
-  for (Frame *cursor = State::currentThreadTopFrame(); cursor != nullptr; cursor = cursor->previous)
-  {
-    if (cursor->state == rawState)
-    {
-      ++selfFrames;
-      if (!cursor->markedJoining)
-      {
-        newlyMarkedFrames.push_back(cursor);
-      }
-    }
-  }
-
   std::unique_lock lock(rawState->mutex);
-  for (Frame *frame : newlyMarkedFrames)
-  {
-    frame->markedJoining = true;
-    ++rawState->joinedFrameCount;
-  }
+  const std::uint64_t waitEpoch = rawState->satisfiedEpoch;
+  const std::size_t selfFrames = rawState->markCurrentThreadJoiningLocked();
 
-  if (!newlyMarkedFrames.empty())
-  {
-    rawState->condition.notify_all();
-  }
-
-  bool joined = false;
   if (selfFrames == 0)
   {
-    joined = rawState->condition.wait_for(lock, timeout, [rawState]() -> bool { return rawState->activeCount == 0; });
-  }
-  else
-  {
-    joined = rawState->condition.wait_for(lock, timeout, [rawState]() -> bool { return rawState->activeCount <= rawState->joinedFrameCount; });
+    return rawState->condition.wait_for(lock, timeout, [rawState]() -> bool { return rawState->activeCount == 0; });
   }
 
-  if (!joined && !newlyMarkedFrames.empty())
+  const bool joined = rawState->condition.wait_for(
+    lock, timeout, [rawState, waitEpoch]() -> bool { return rawState->satisfiedEpoch > waitEpoch || rawState->activeCount <= rawState->joinedFrameCount; });
+  if (joined && rawState->satisfiedEpoch == waitEpoch && rawState->activeCount <= rawState->joinedFrameCount)
   {
-    for (Frame *frame : newlyMarkedFrames)
-    {
-      if (frame->markedJoining)
-      {
-        frame->markedJoining = false;
-        if (rawState->joinedFrameCount > 0)
-        {
-          --rawState->joinedFrameCount;
-        }
-      }
-    }
+    ++rawState->satisfiedEpoch;
+    rawState->condition.notify_all();
   }
-
+  rawState->unmarkCurrentThreadJoiningLocked();
   return joined;
 }
 

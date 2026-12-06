@@ -44,8 +44,9 @@ struct StreamableHttpServerRunnerOptions
   /// std::invalid_argument.
   std::vector<transport::http::HttpRoute> routes;
 
-  /// Execution runtime option for sessions managed by this runner (defaulting to
-  /// `transportOptions.http.runtime` or `runtime::Runtime::shared()`).
+  /// Execution runtime option reserved for upcoming Streamable HTTP runner integration
+  /// (not yet wired in `StreamableHttpServerRunner`; configure `ServerConfiguration::runtime`
+  /// on per-session servers until runner migration completes).
   std::shared_ptr<runtime::Runtime> runtime;
 };
 

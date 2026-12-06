@@ -7,6 +7,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -383,7 +384,13 @@ TEST_CASE("Router forwards active progress notifications and stops after complet
   mcp::jsonrpc::Router router;
   router.setOutboundMessageSender([](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Message &) -> void {});
 
+  const std::thread::id callerThreadId = std::this_thread::get_id();
+  std::mutex stateMutex;
   std::vector<mcp::jsonrpc::ProgressUpdate> updates;
+  std::vector<std::string> callbackEvents;
+  std::vector<std::thread::id> callbackThreads;
+  std::promise<mcp::jsonrpc::Response> responsePromise;
+  std::future<mcp::jsonrpc::Response> responseFuture = responsePromise.get_future();
 
   const mcp::jsonrpc::RequestContext context;
   mcp::jsonrpc::Request request;
@@ -394,9 +401,26 @@ TEST_CASE("Router forwards active progress notifications and stops after complet
   (*request.params)["_meta"]["progressToken"] = "tok-1";
 
   mcp::jsonrpc::OutboundRequestOptions options;
-  options.onProgress = [&updates](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::ProgressUpdate &update) -> void { updates.push_back(update); };
+  options.onProgress = [&](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::ProgressUpdate &update) -> void
+  {
+    const std::scoped_lock lock(stateMutex);
+    updates.push_back(update);
+    callbackEvents.emplace_back("progress");
+    callbackThreads.push_back(std::this_thread::get_id());
+  };
 
-  std::future<mcp::jsonrpc::Response> responseFuture = router.sendRequest(context, request, options);
+  router.sendRequest(context,
+                     request,
+                     options,
+                     [&](mcp::jsonrpc::Response resp) -> void
+                     {
+                       {
+                         const std::scoped_lock lock(stateMutex);
+                         callbackEvents.emplace_back("response");
+                         callbackThreads.push_back(std::this_thread::get_id());
+                       }
+                       responsePromise.set_value(std::move(resp));
+                     });
 
   mcp::jsonrpc::Notification progressNotification;
   progressNotification.method = "notifications/progress";
@@ -407,9 +431,10 @@ TEST_CASE("Router forwards active progress notifications and stops after complet
   (*progressNotification.params)["message"] = "25%";
 
   router.dispatchNotification(context, progressNotification);
-  REQUIRE(updates.size() == 1);
-  REQUIRE(std::holds_alternative<std::string>(updates[0].progressToken));
-  REQUIRE(std::get<std::string>(updates[0].progressToken) == "tok-1");
+
+  mcp::jsonrpc::Notification nonMonotonicProgress = progressNotification;
+  (*nonMonotonicProgress.params)["progress"] = 0.1;
+  router.dispatchNotification(context, nonMonotonicProgress);
 
   mcp::jsonrpc::SuccessResponse success;
   success.id = kProgressRequestId;
@@ -419,15 +444,21 @@ TEST_CASE("Router forwards active progress notifications and stops after complet
   mcp::jsonrpc::Notification lateProgressNotification = progressNotification;
   (*lateProgressNotification.params)["progress"] = kProgressLate;
   router.dispatchNotification(context, lateProgressNotification);
-  REQUIRE(updates.size() == 1);
 
-  mcp::jsonrpc::Notification nonMonotonicProgress = progressNotification;
-  (*nonMonotonicProgress.params)["progress"] = 0.1;
-  router.dispatchNotification(context, nonMonotonicProgress);
-  REQUIRE(updates.size() == 1);
-
+  REQUIRE(responseFuture.wait_for(std::chrono::seconds {5}) == std::future_status::ready);
   const mcp::jsonrpc::Response finalResponse = responseFuture.get();
   REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(finalResponse));
+
+  router.waitForActiveCallbacks();
+
+  const std::scoped_lock lock(stateMutex);
+  REQUIRE(updates.size() == 1);
+  REQUIRE(std::holds_alternative<std::string>(updates[0].progressToken));
+  REQUIRE(std::get<std::string>(updates[0].progressToken) == "tok-1");
+  REQUIRE(callbackEvents == std::vector<std::string> {"progress", "response"});
+  REQUIRE(callbackThreads.size() == 2);
+  CHECK(callbackThreads[0] != callerThreadId);
+  CHECK(callbackThreads[1] != callerThreadId);
 }
 
 TEST_CASE("Router routes progress notifications by token without leaks", "[jsonrpc][router]")
@@ -435,8 +466,11 @@ TEST_CASE("Router routes progress notifications by token without leaks", "[jsonr
   mcp::jsonrpc::Router router;
   router.setOutboundMessageSender([](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Message &) -> void {});
 
+  const std::thread::id callerThreadId = std::this_thread::get_id();
+  std::mutex stateMutex;
   std::vector<mcp::jsonrpc::ProgressUpdate> updatesA;
   std::vector<mcp::jsonrpc::ProgressUpdate> updatesB;
+  std::atomic<bool> anyOnCallerThread {false};
 
   const mcp::jsonrpc::RequestContext context;
 
@@ -455,10 +489,26 @@ TEST_CASE("Router routes progress notifications by token without leaks", "[jsonr
   (*requestB.params)["_meta"]["progressToken"] = "tok-b";
 
   mcp::jsonrpc::OutboundRequestOptions optionsA;
-  optionsA.onProgress = [&updatesA](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::ProgressUpdate &update) -> void { updatesA.push_back(update); };
+  optionsA.onProgress = [&](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::ProgressUpdate &update) -> void
+  {
+    if (std::this_thread::get_id() == callerThreadId)
+    {
+      anyOnCallerThread.store(true, std::memory_order_release);
+    }
+    const std::scoped_lock lock(stateMutex);
+    updatesA.push_back(update);
+  };
 
   mcp::jsonrpc::OutboundRequestOptions optionsB;
-  optionsB.onProgress = [&updatesB](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::ProgressUpdate &update) -> void { updatesB.push_back(update); };
+  optionsB.onProgress = [&](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::ProgressUpdate &update) -> void
+  {
+    if (std::this_thread::get_id() == callerThreadId)
+    {
+      anyOnCallerThread.store(true, std::memory_order_release);
+    }
+    const std::scoped_lock lock(stateMutex);
+    updatesB.push_back(update);
+  };
 
   std::future<mcp::jsonrpc::Response> futureA = router.sendRequest(context, requestA, optionsA);
   std::future<mcp::jsonrpc::Response> futureB = router.sendRequest(context, requestB, optionsB);
@@ -469,32 +519,34 @@ TEST_CASE("Router routes progress notifications by token without leaks", "[jsonr
   (*tokenAProgress.params)["progressToken"] = "123";
   (*tokenAProgress.params)["progress"] = kProgressQuarter;
   router.dispatchNotification(context, tokenAProgress);
+  router.waitForActiveCallbacks();
 
-  REQUIRE(updatesA.size() == 1);
-  REQUIRE(updatesB.empty());
+  {
+    const std::scoped_lock lock(stateMutex);
+    REQUIRE(updatesA.size() == 1);
+    REQUIRE(updatesB.empty());
+  }
 
   mcp::jsonrpc::Notification tokenBProgress = tokenAProgress;
   (*tokenBProgress.params)["progressToken"] = "tok-b";
   (*tokenBProgress.params)["progress"] = kProgressHalf;
   router.dispatchNotification(context, tokenBProgress);
 
-  REQUIRE(updatesA.size() == 1);
-  REQUIRE(updatesB.size() == 1);
-
   mcp::jsonrpc::Notification wrongTypeTokenProgress = tokenAProgress;
   (*wrongTypeTokenProgress.params)["progressToken"] = 123;
   (*wrongTypeTokenProgress.params)["progress"] = kProgressLate;
   router.dispatchNotification(context, wrongTypeTokenProgress);
 
-  REQUIRE(updatesA.size() == 1);
-  REQUIRE(updatesB.size() == 1);
-
   mcp::jsonrpc::Notification unknownTokenProgress = tokenAProgress;
   (*unknownTokenProgress.params)["progressToken"] = "tok-unknown";
   router.dispatchNotification(context, unknownTokenProgress);
+  router.waitForActiveCallbacks();
 
-  REQUIRE(updatesA.size() == 1);
-  REQUIRE(updatesB.size() == 1);
+  {
+    const std::scoped_lock lock(stateMutex);
+    REQUIRE(updatesA.size() == 1);
+    REQUIRE(updatesB.size() == 1);
+  }
 
   mcp::jsonrpc::SuccessResponse responseA;
   responseA.id = kProgressRequestIdA;
@@ -505,15 +557,16 @@ TEST_CASE("Router routes progress notifications by token without leaks", "[jsonr
   (*lateTokenAProgress.params)["progress"] = 0.9;
   router.dispatchNotification(context, lateTokenAProgress);
 
-  REQUIRE(updatesA.size() == 1);
-  REQUIRE(updatesB.size() == 1);
-
   mcp::jsonrpc::Notification laterTokenBProgress = tokenBProgress;
   (*laterTokenBProgress.params)["progress"] = kProgressLate;
   router.dispatchNotification(context, laterTokenBProgress);
+  router.waitForActiveCallbacks();
 
-  REQUIRE(updatesA.size() == 1);
-  REQUIRE(updatesB.size() == 2);
+  {
+    const std::scoped_lock lock(stateMutex);
+    REQUIRE(updatesA.size() == 1);
+    REQUIRE(updatesB.size() == 2);
+  }
 
   mcp::jsonrpc::SuccessResponse responseB;
   responseB.id = kProgressRequestIdB;
@@ -523,9 +576,14 @@ TEST_CASE("Router routes progress notifications by token without leaks", "[jsonr
   mcp::jsonrpc::Notification lateTokenBProgress = tokenBProgress;
   (*lateTokenBProgress.params)["progress"] = 1.0;
   router.dispatchNotification(context, lateTokenBProgress);
+  router.waitForActiveCallbacks();
 
-  REQUIRE(updatesA.size() == 1);
-  REQUIRE(updatesB.size() == 2);
+  {
+    const std::scoped_lock lock(stateMutex);
+    REQUIRE(updatesA.size() == 1);
+    REQUIRE(updatesB.size() == 2);
+  }
+  CHECK_FALSE(anyOnCallerThread.load(std::memory_order_acquire));
 
   REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(futureA.get()));
   REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(futureB.get()));

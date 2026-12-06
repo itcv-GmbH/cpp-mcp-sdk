@@ -2,10 +2,11 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <exception>
 #include <functional>
 #include <future>
+#include <iterator>
+#include <list>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -13,9 +14,7 @@
 #include <string_view>
 #include <type_traits>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
-#include <variant>
 #include <vector>
 
 #include "mcp/jsonrpc/router.hpp"
@@ -97,12 +96,30 @@ public:
       entries_.erase(order_.front());
       order_.pop_front();
     }
-    entries_.insert(id);
     order_.push_back(id);
+    try
+    {
+      entries_.emplace(id, std::prev(order_.end()));
+    }
+    catch (...)
+    {
+      order_.pop_back();
+      throw;
+    }
     return true;
   }
 
-  auto erase(const RequestId &id) -> bool { return entries_.erase(id) > 0; }
+  auto erase(const RequestId &id) -> bool
+  {
+    const auto it = entries_.find(id);
+    if (it == entries_.end())
+    {
+      return false;
+    }
+    order_.erase(it->second);
+    entries_.erase(it);
+    return true;
+  }
 
   auto clear() noexcept -> void
   {
@@ -112,8 +129,65 @@ public:
 
 private:
   std::size_t capacity_;
-  std::unordered_set<RequestId, RequestIdHash, RequestIdEqual> entries_;
-  std::deque<RequestId> order_;
+  std::list<RequestId> order_;
+  std::unordered_map<RequestId, std::list<RequestId>::iterator, RequestIdHash, RequestIdEqual> entries_;
+};
+
+template<typename Value>
+class BoundedRequestIdMap
+{
+public:
+  explicit BoundedRequestIdMap(std::size_t capacity = kMaxRememberedIds) noexcept
+    : capacity_(capacity)
+  {
+  }
+
+  auto insert(const RequestId &id, Value value) -> void
+  {
+    if (entries_.find(id) != entries_.end())
+    {
+      return;
+    }
+    while (entries_.size() >= capacity_ && !order_.empty())
+    {
+      entries_.erase(order_.front());
+      order_.pop_front();
+    }
+    order_.push_back(id);
+    try
+    {
+      entries_.emplace(id, Entry {std::move(value), std::prev(order_.end())});
+    }
+    catch (...)
+    {
+      order_.pop_back();
+      throw;
+    }
+  }
+
+  auto pop(const RequestId &id) -> std::optional<Value>
+  {
+    const auto it = entries_.find(id);
+    if (it == entries_.end())
+    {
+      return std::nullopt;
+    }
+    std::optional<Value> extracted(std::move(it->second.value));
+    order_.erase(it->second.orderIt);
+    entries_.erase(it);
+    return extracted;
+  }
+
+private:
+  struct Entry
+  {
+    Value value;
+    std::list<RequestId>::iterator orderIt;
+  };
+
+  std::size_t capacity_;
+  std::list<RequestId> order_;
+  std::unordered_map<RequestId, Entry, RequestIdHash, RequestIdEqual> entries_;
 };
 
 class BoundedSenderRequestIdMap
@@ -129,17 +203,30 @@ public:
         bySender_.erase(senderOrder_.front());
         senderOrder_.pop_front();
       }
-      it = bySender_.emplace(sender, BoundedRequestIdSet {}).first;
       senderOrder_.push_back(sender);
+      try
+      {
+        it = bySender_.emplace(sender, SenderEntry {BoundedRequestIdSet {}, std::prev(senderOrder_.end())}).first;
+      }
+      catch (...)
+      {
+        senderOrder_.pop_back();
+        throw;
+      }
     }
-    return it->second.insert(id);
+    return it->second.ids.insert(id);
   }
 
 private:
-  std::unordered_map<std::string, BoundedRequestIdSet> bySender_;
-  std::deque<std::string> senderOrder_;
-};
+  struct SenderEntry
+  {
+    BoundedRequestIdSet ids;
+    std::list<std::string>::iterator orderIt;
+  };
 
+  std::list<std::string> senderOrder_;
+  std::unordered_map<std::string, SenderEntry> bySender_;
+};
 static auto senderKey(const RequestContext &context) -> std::string
 {
   if (context.sessionId.has_value())
@@ -787,12 +874,59 @@ public:
       return;
     }
 
-    const auto invocation = scope_.tryEnter();
-    if (!invocation.has_value())
+    if (plan.progressCallback && progressUpdate.has_value() && !scope_.isClosed())
     {
-      return;
+      if (auto guard = handlerQueuedScope_.tryAcquire(); guard.has_value())
+      {
+        try
+        {
+          boost::asio::post(callbackStrand_,
+                            [self = shared_from_this(),
+                             lease = std::move(*guard),
+                             progressCallback = std::move(plan.progressCallback),
+                             reporter = plan.reporter,
+                             context,
+                             update = *progressUpdate]() mutable -> void
+                            {
+                              const auto invocation = self->scope_.tryEnter();
+                              lease.release();
+                              if (!invocation.has_value())
+                              {
+                                return;
+                              }
+                              try
+                              {
+                                progressCallback(context, update);
+                              }
+                              catch (...)
+                              {
+                                reportCurrentException(reporter, "Router::dispatchNotification(progress)");
+                              }
+                            });
+        }
+        catch (...)
+        {
+          // Runtime rejected post during shutdown.
+        }
+      }
     }
-    runNotificationCallbacks(context, notification, progressUpdate, plan.progressCallback, plan.methodHandler, plan.reporter);
+
+    if (plan.methodHandler)
+    {
+      const auto invocation = scope_.tryEnter();
+      if (!invocation.has_value())
+      {
+        return;
+      }
+      try
+      {
+        plan.methodHandler(context, notification);
+      }
+      catch (...)
+      {
+        reportCurrentException(plan.reporter, "Router::dispatchNotification(handler)");
+      }
+    }
   }
 
   auto sendRequestFuture(const RequestContext &context, Request request, OutboundRequestOptions options) -> std::future<Response>
@@ -865,13 +999,14 @@ public:
     }
 
     const RequestId requestId = request.id;
-    if (scope_.isClosed())
+    auto admissionLease = outboundAdmissionScope_.tryAcquire();
+    if (!admissionLease.has_value())
     {
       const auto stopReason = invokeOnProtocolStrandSync<std::string>([self = shared_from_this()]() -> std::string { return self->outboundStopReason_; },
                                                                       std::string("Router stopped before response was received."));
       Response rejected = detail::makeInternalErrorResponse(requestId, stopReason);
       const ErrorReporter reporter = snapshotErrorReporter();
-      auto postStopLease = handlerQueuedScope_.tryAcquire();
+      auto postStopLease = postStopCallbackScope_.tryAcquire();
       if (runtime_->isShutdown() || runtime::RuntimeIoAccess::isHandlerStopped(*runtime_) || !postStopLease.has_value())
       {
         postStopLease.reset();
@@ -906,7 +1041,7 @@ public:
       [self = shared_from_this(), requestId, userCallback = std::move(callback)](::mcp::detail::Completion<Response>::Result result) mutable -> void
       {
         const auto invocation = self->activeCallbacksScope_.tryEnter();
-        if (!invocation.has_value())
+        if (!invocation.has_value() && !self->runtime_->isShutdown() && !runtime::RuntimeIoAccess::isHandlerStopped(*self->runtime_))
         {
           return;
         }
@@ -922,24 +1057,36 @@ public:
           reportCurrentException(self->snapshotErrorReporter(), "Router::sendRequest(callback)");
         }
       });
-    asyncSendRequest(context, std::move(request), std::move(options), std::move(completion));
+    asyncSendRequestWithLease(context, std::move(request), std::move(options), std::move(completion), std::move(*admissionLease));
   }
 
   auto asyncSendRequest(const RequestContext &context, Request request, OutboundRequestOptions options, ::mcp::detail::Completion<Response> completion) -> void
   {
+    asyncSendRequestWithLease(context, std::move(request), std::move(options), std::move(completion), ::mcp::detail::AsyncScope::Lease {});
+  }
+
+  auto asyncSendRequestWithLease(const RequestContext &context,
+                                 Request request,
+                                 OutboundRequestOptions options,
+                                 ::mcp::detail::Completion<Response> completion,
+                                 ::mcp::detail::AsyncScope::Lease admissionLease) -> void
+  {
     if (runtime_->isManual())
     {
-      boost::asio::post(protocolStrand_,
-                        [self = shared_from_this(), context, req = std::move(request), opts = std::move(options), comp = std::move(completion)]() mutable -> void
-                        {
-                          const auto strandInv = self->protocolActivity_.tryEnter();
-                          if (!strandInv.has_value())
-                          {
-                            comp.complete(detail::makeInternalErrorResponse(req.id, "Router stopped before response was received."));
-                            return;
-                          }
-                          self->admitAndScheduleOutboundOnStrand(context, std::move(req), std::move(opts), std::move(comp));
-                        });
+      boost::asio::post(
+        protocolStrand_,
+        [self = shared_from_this(), lease = std::move(admissionLease), context, req = std::move(request), opts = std::move(options), comp = std::move(completion)]() mutable -> void
+        {
+          const auto strandInv = self->protocolActivity_.tryEnter();
+          if (!strandInv.has_value())
+          {
+            comp.complete(detail::makeInternalErrorResponse(req.id, "Router stopped before response was received."));
+            lease.release();
+            return;
+          }
+          self->admitAndScheduleOutboundOnStrand(context, std::move(req), std::move(opts), std::move(comp));
+          lease.release();
+        });
       return;
     }
 
@@ -954,8 +1101,9 @@ public:
       /*fallbackOnDrop=*/false);
     if (!ran && *sharedComp)
     {
-      sharedComp->complete(detail::makeInternalErrorResponse(requestId, "Router stopped before response was received."));
+      sharedComp->complete(detail::makeInternalErrorResponse(requestId, outboundStopReason_));
     }
+    admissionLease.release();
   }
 
   auto sendNotification(const RequestContext &context, Notification notification) -> void
@@ -1015,11 +1163,9 @@ public:
 
         if (self->ignoredResponseIds_.erase(*responseId))
         {
-          const auto pendingIt = self->pendingTaskCancellationByRequestId_.find(*responseId);
-          if (pendingIt != self->pendingTaskCancellationByRequestId_.end())
+          out.lateTaskCancelContext = self->pendingTaskCancellationByRequestId_.pop(*responseId);
+          if (out.lateTaskCancelContext.has_value())
           {
-            out.lateTaskCancelContext = pendingIt->second;
-            self->pendingTaskCancellationByRequestId_.erase(pendingIt);
             out.sender = self->outboundMessageSender_;
             out.reporter = self->errorReporter_;
           }
@@ -1048,6 +1194,42 @@ public:
     }
 
     return action.matched;
+  }
+
+  auto waitScopeOnIoExecutor(::mcp::detail::AsyncScope &targetScope) noexcept -> void
+  {
+    if (runtime_->isManual())
+    {
+      if (!runtime_->isShutdown())
+      {
+        try
+        {
+          static_cast<void>(runtime_->poll());
+        }
+        catch (...)
+        {
+          // noexcept drain.
+        }
+      }
+      return;
+    }
+
+    const bool onIoThread = runtime::RuntimeIoAccess::runningInIoThread(*runtime_);
+    while (!runtime::RuntimeIoAccess::isIoStopped(*runtime_))
+    {
+      if (targetScope.join(std::chrono::milliseconds {0}))
+      {
+        return;
+      }
+      if (onIoThread && runtime::RuntimeIoAccess::pollIoOneOnCurrentThread(*runtime_))
+      {
+        continue;
+      }
+      if (targetScope.join(std::chrono::milliseconds {1}))
+      {
+        return;
+      }
+    }
   }
 
   auto waitScopeOnHandlerExecutor(::mcp::detail::AsyncScope &targetScope) noexcept -> void
@@ -1125,10 +1307,32 @@ public:
 
   auto stop(std::string_view reason) noexcept -> void
   {
-    scope_.close();
+    const std::string effectiveStopReason = reason.empty() ? std::string("Router stopped before response was received.") : std::string(reason);
     try
     {
-      stopOutboundAndDrain(reason, MarkInboundStopped::kYes);
+      static_cast<void>(invokeOnProtocolStrandSync<bool>(
+        [self = shared_from_this(), &effectiveStopReason]() -> bool
+        {
+          if (!self->outboundStopped_)
+          {
+            self->outboundStopReason_ = effectiveStopReason;
+          }
+          return true;
+        },
+        /*fallbackOnDrop=*/false));
+    }
+    catch (...)
+    {
+      // stop() is noexcept.
+    }
+
+    scope_.close();
+    outboundAdmissionScope_.close();
+    waitScopeOnIoExecutor(outboundAdmissionScope_);
+
+    try
+    {
+      stopOutboundAndDrain(effectiveStopReason, MarkInboundStopped::kYes);
     }
     catch (...)
     {
@@ -1152,7 +1356,7 @@ public:
         },
         /*fallbackOnDrop=*/false);
 
-      if (!ranSweepInbound && runtime_->isShutdown() && !protocolStrand_.running_in_this_thread())
+      if (!ranSweepInbound && (runtime_->isShutdown() || runtime::RuntimeIoAccess::isIoStopped(*runtime_)) && !protocolStrand_.running_in_this_thread())
       {
         protocolActivity_.close();
         protocolActivity_.join();
@@ -1173,7 +1377,9 @@ public:
   auto destroy() noexcept -> void
   {
     stop("Router destroyed before response was received.");
+    postStopCallbackScope_.close();
     handlerQueuedScope_.close();
+    waitScopeOnHandlerExecutor(postStopCallbackScope_);
     waitScopeOnHandlerExecutor(handlerQueuedScope_);
     drainCallbackStrand();
     callbackBarrierScope_.close();
@@ -1198,7 +1404,7 @@ public:
         },
         /*fallbackOnDrop=*/false);
 
-      if (!ranOnStrand && runtime_->isShutdown() && !protocolStrand_.running_in_this_thread())
+      if (!ranOnStrand && (runtime_->isShutdown() || runtime::RuntimeIoAccess::isIoStopped(*runtime_)) && !protocolStrand_.running_in_this_thread())
       {
         protocolActivity_.close();
         protocolActivity_.join();
@@ -1427,9 +1633,8 @@ private:
 
   using RequestMap = std::unordered_map<RequestId, std::shared_ptr<InFlightRequestState>, detail::RequestIdHash, detail::RequestIdEqual>;
   using ProgressTokenMap = std::unordered_map<RequestId, RequestId, detail::RequestIdHash, detail::RequestIdEqual>;
-  using PendingTaskCancellationMap = std::unordered_map<RequestId, RequestContext, detail::RequestIdHash, detail::RequestIdEqual>;
+  using PendingTaskCancellationMap = detail::BoundedRequestIdMap<RequestContext>;
   using InboundRequestMap = std::unordered_map<RequestId, InboundRequestState, detail::RequestIdHash, detail::RequestIdEqual>;
-
   static auto runNotificationCallbacks(const RequestContext &context,
                                        const Notification &notification,
                                        const std::optional<ProgressUpdate> &progressUpdate,
@@ -1484,17 +1689,7 @@ private:
 
   auto rememberPendingTaskCancellationOnStrand(const RequestId &requestId, const RequestContext &context) -> void
   {
-    if (pendingTaskCancellationByRequestId_.find(requestId) != pendingTaskCancellationByRequestId_.end())
-    {
-      return;
-    }
-    while (pendingTaskCancellationByRequestId_.size() >= detail::kMaxRememberedIds && !pendingTaskCancellationOrder_.empty())
-    {
-      pendingTaskCancellationByRequestId_.erase(pendingTaskCancellationOrder_.front());
-      pendingTaskCancellationOrder_.pop_front();
-    }
-    pendingTaskCancellationByRequestId_.emplace(requestId, context);
-    pendingTaskCancellationOrder_.push_back(requestId);
+    pendingTaskCancellationByRequestId_.insert(requestId, context);
   }
 
   auto admitOutboundOnStrand(const RequestContext &context, Request request, OutboundRequestOptions options, ::mcp::detail::Completion<Response> completion) -> OutboundTicket
@@ -2064,7 +2259,7 @@ private:
       },
       /*fallbackOnDrop=*/false);
 
-    if (!ranExtract && runtime_->isShutdown() && !protocolStrand_.running_in_this_thread())
+    if (!ranExtract && (runtime_->isShutdown() || runtime::RuntimeIoAccess::isIoStopped(*runtime_)) && !protocolStrand_.running_in_this_thread())
     {
       protocolActivity_.close();
       protocolActivity_.join();
@@ -2149,6 +2344,8 @@ private:
   Strand callbackStrand_;
   ::mcp::detail::AsyncScope protocolActivity_;
   ::mcp::detail::AsyncScope scope_;
+  ::mcp::detail::AsyncScope outboundAdmissionScope_;
+  ::mcp::detail::AsyncScope postStopCallbackScope_;
   ::mcp::detail::AsyncScope activeCallbacksScope_;
   ::mcp::detail::AsyncScope handlerQueuedScope_;
   ::mcp::detail::AsyncScope callbackBarrierScope_;
@@ -2164,7 +2361,6 @@ private:
   detail::BoundedRequestIdSet seenOutboundRequestIds_;
   detail::BoundedRequestIdSet ignoredResponseIds_;
   PendingTaskCancellationMap pendingTaskCancellationByRequestId_;
-  std::deque<RequestId> pendingTaskCancellationOrder_;
   ProgressTokenMap requestIdsByProgressToken_;
 
   std::unordered_map<std::string, InboundRequestMap> inboundRequestsBySender_;

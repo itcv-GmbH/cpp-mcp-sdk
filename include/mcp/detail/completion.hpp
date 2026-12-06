@@ -222,7 +222,7 @@ private:
       kDestructor,
     };
 
-    auto schedule(Result result, DeliveryOrigin origin) noexcept -> void
+    auto schedule(Result result, DeliveryOrigin /*origin*/) noexcept -> void
     {
       if (!executor)
       {
@@ -235,14 +235,7 @@ private:
         auto guard = std::make_shared<DeliveryGuard>(this->shared_from_this());
         auto boxed = std::make_shared<Result>(std::move(result));
         DeliveryTask task {std::move(guard), std::move(boxed)};
-        if (origin == DeliveryOrigin::kDestructor)
-        {
-          boost::asio::post(executor, std::move(task));
-        }
-        else
-        {
-          boost::asio::dispatch(executor, std::move(task));
-        }
+        boost::asio::post(executor, std::move(task));
       }
       catch (...)
       {

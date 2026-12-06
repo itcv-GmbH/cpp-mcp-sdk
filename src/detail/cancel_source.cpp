@@ -4,7 +4,6 @@
 #include <functional>
 #include <memory>
 #include <mutex>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -66,47 +65,40 @@ struct CancelSource::SlotState
 
 struct CancelSource::State : std::enable_shared_from_this<CancelSource::State>
 {
+  using SlotEntry = std::pair<std::uint64_t, std::shared_ptr<SlotState>>;
+
   std::mutex mutex;
   std::atomic<bool> cancelled {false};
   std::uint64_t nextId = 1;
-  std::unordered_map<std::uint64_t, std::shared_ptr<SlotState>> slots;
+  std::vector<SlotEntry> slots;
   std::vector<std::weak_ptr<State>> children;
 
+  // NOLINTNEXTLINE(misc-no-recursion)
   auto cancelCascade() noexcept -> void
   {
-    std::vector<std::shared_ptr<State>> worklist;
-    std::vector<std::shared_ptr<SlotState>> slotsToSchedule;
-    worklist.push_back(shared_from_this());
-
-    while (!worklist.empty())
+    std::vector<SlotEntry> localSlots;
+    std::vector<std::weak_ptr<State>> localChildren;
     {
-      const std::shared_ptr<State> current = std::move(worklist.back());
-      worklist.pop_back();
+      const std::scoped_lock lock(mutex);
+      if (cancelled.exchange(true, std::memory_order_acq_rel))
       {
-        const std::scoped_lock lock(current->mutex);
-        if (current->cancelled.exchange(true, std::memory_order_acq_rel))
-        {
-          continue;
-        }
-        for (auto &entry : current->slots)
-        {
-          slotsToSchedule.push_back(std::move(entry.second));
-        }
-        current->slots.clear();
-        for (const auto &weakChild : current->children)
-        {
-          if (auto child = weakChild.lock())
-          {
-            worklist.push_back(std::move(child));
-          }
-        }
-        current->children.clear();
+        return;
       }
+      localSlots = std::move(slots);
+      localChildren = std::move(children);
     }
 
-    for (const auto &slot : slotsToSchedule)
+    for (const auto &entry : localSlots)
     {
-      SlotState::postCallback(slot);
+      SlotState::postCallback(entry.second);
+    }
+
+    for (const auto &weakChild : localChildren)
+    {
+      if (const auto child = weakChild.lock())
+      {
+        child->cancelCascade();
+      }
     }
   }
 };
@@ -155,7 +147,7 @@ auto CancelSource::Registration::release() noexcept -> void
   if (const auto state = state_.lock())
   {
     const std::scoped_lock lock(state->mutex);
-    const auto slotIt = state->slots.find(slotId_);
+    const auto slotIt = std::find_if(state->slots.begin(), state->slots.end(), [id = slotId_](const State::SlotEntry &entry) -> bool { return entry.first == id; });
     if (slotIt != state->slots.end())
     {
       state->slots.erase(slotIt);
@@ -200,7 +192,7 @@ auto CancelSource::Token::subscribe(Strand strand, Callback callback) const -> R
     else
     {
       slotId = state_->nextId++;
-      state_->slots.emplace(slotId, slot);
+      state_->slots.emplace_back(slotId, slot);
     }
   }
 

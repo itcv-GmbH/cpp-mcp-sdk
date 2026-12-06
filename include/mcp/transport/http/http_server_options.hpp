@@ -53,8 +53,9 @@ struct HttpServerOptions
   /// authorization configured: a bearer token whose verification is still running) waits for
   /// that response before the server answers 503. A non-positive duration disables the limit.
   std::chrono::milliseconds deferredRequestTimeout {kDefaultHttpServerDeferredRequestTimeoutMilliseconds};
-  /// Execution runtime option for HTTP server execution (defaulting to `runtime::Runtime::shared()`,
-  /// or a private runtime sized by `workerThreadCount` when explicitly configured).
+  /// Execution runtime option reserved for upcoming HTTP server runtime integration
+  /// (not yet wired in `HttpServerRuntime`; `workerThreadCount` governs the server pool
+  /// until HTTP server migration completes).
   std::shared_ptr<runtime::Runtime> runtime;
 };
 

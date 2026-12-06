@@ -71,10 +71,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
-- Request handlers dispatched via `Router::dispatchInbound()` run on `Runtime::handlerExecutor()`, and asynchronous
-  `Router` response callbacks run in order on a callback strand over `Runtime::handlerExecutor()` (synchronous
-  `Router::dispatchRequest()` and `Router::dispatchNotification()` continue to invoke handlers inline on threaded runtimes
-  and on the runtime's strand on `Runtime::manual()`).
+- Request handlers dispatched via `Router::dispatchInbound()` run on `Runtime::handlerExecutor()`, and `Router`
+  progress callbacks and asynchronous response callbacks run in order on a callback strand over
+  `Runtime::handlerExecutor()` (synchronous `Router::dispatchRequest()` and `Router::dispatchNotification()` method
+  handlers continue to run inline on threaded runtimes and on the runtime's strand on `Runtime::manual()`).
 - A moved-from `HttpServerRuntime` or `StreamableHttpServerRunner` throws `std::logic_error` from `start()`, from the
   handler setters and from `options()`.
 - Documentation: the default of `sharedCompletionPool` is a fixed pool of 4 workers; `client.hpp` no longer names a

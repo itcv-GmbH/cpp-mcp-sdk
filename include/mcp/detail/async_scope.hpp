@@ -2,7 +2,7 @@
 
 #include <chrono>
 #include <cstddef>
-#include <functional>
+#include <cstdint>
 #include <memory>
 #include <optional>
 
@@ -35,7 +35,7 @@ private:
   {
     State *state = nullptr;
     Frame *previous = nullptr;
-    bool markedJoining = false;
+    std::uint32_t joinDepth = 0;
   };
   struct ConstructTag
   {
@@ -99,8 +99,7 @@ public:
   [[nodiscard]] auto tryEnter() -> std::optional<Invocation>;
 
   /// Acquires a movable operation lease; returns `std::nullopt` if closed.
-  [[nodiscard]] auto tryAcquire() -> std::optional<Lease>;
-
+  [[nodiscard]] auto tryAcquire() noexcept -> std::optional<Lease>;
   /// Transfers an active `Lease` into a stack-pinned `Invocation` on the calling thread,
   /// even if `close()` has already been called. Returns `std::nullopt` if @p lease is empty.
   [[nodiscard]] static auto adopt(Lease &&lease) noexcept -> std::optional<Invocation>;
@@ -111,6 +110,8 @@ public:
   /// True if `close()` has been called on this scope (or an ancestor).
   [[nodiscard]] auto isClosed() const noexcept -> bool;
 
+  /// True if the calling thread currently holds an active `Invocation` frame in this scope.
+  [[nodiscard]] auto isCurrentThreadActive() const noexcept -> bool;
   /// Blocks until all remaining work in this scope belongs only to stack frames currently
   /// joining this scope (from outside: until active count reaches zero).
   auto join() noexcept -> void;

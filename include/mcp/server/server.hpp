@@ -86,16 +86,16 @@ public:
 
   auto setOutboundMessageSender(jsonrpc::OutboundMessageSender sender) -> void;
 
-  [[deprecated("Ignored; configure ServerConfiguration::runtime instead")]]
-  // NOLINTNEXTLINE(readability-convert-member-functions-to-static)
-  auto applySharedThreadPools(const std::shared_ptr<boost::asio::thread_pool> &completionPool, const std::shared_ptr<boost::asio::thread_pool> &timeoutPool) -> void
+  /// Apply shared thread pools to the embedded Router (ignored once `Runtime`
+  /// drives router execution; configure `ServerConfiguration::runtime` instead).
+  // NOLINTNEXTLINE(readability-convert-member-functions-to-static,performance-unnecessary-value-param)
+  auto applySharedThreadPools(std::shared_ptr<boost::asio::thread_pool> completionPool, std::shared_ptr<boost::asio::thread_pool> timeoutPool) -> void
   {
     if (static_cast<bool>(completionPool) != static_cast<bool>(timeoutPool))
     {
       throw std::invalid_argument("applySharedPools requires both completionPool and timeoutPool, or neither");
     }
   }
-
   auto handleRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> std::future<jsonrpc::Response>;
   auto handleNotification(const jsonrpc::RequestContext &context, const jsonrpc::Notification &notification) -> void;
   auto handleResponse(const jsonrpc::RequestContext &context, const jsonrpc::Response &response) -> bool;

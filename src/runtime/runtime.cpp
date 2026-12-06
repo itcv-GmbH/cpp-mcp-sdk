@@ -17,6 +17,7 @@
 #include "mcp/runtime/runtime.hpp"
 
 #include <boost/asio/any_io_executor.hpp>
+#include <boost/asio/detail/scheduler.hpp>
 #include <boost/asio/execution.hpp>
 #include <boost/asio/execution_context.hpp>
 #include <boost/asio/executor_work_guard.hpp>
@@ -24,8 +25,10 @@
 #include <boost/asio/prefer.hpp>
 #include <boost/asio/query.hpp>
 #include <boost/asio/require.hpp>
+#include <boost/system/error_code.hpp>
 #include <mcp/sdk/error_reporter.hpp>
 
+#include "mcp/detail/async_scope.hpp"
 #include "mcp/detail/thread_boundary.hpp"
 #include "runtime/runtime_io_access.hpp"
 
@@ -88,8 +91,19 @@ struct Runtime::State
   boost::asio::any_io_executor adoptedBlocking;
 
   std::atomic<bool> shutDown {false};
+  std::atomic<bool> servicesShutDownDone {false};
   std::atomic<std::size_t> activeWorkers {0};
   std::mutex stopMutex;
+  bool shuttingDownServices = false;
+
+  detail::AsyncScope submissionFence;
+  detail::AsyncScope serviceShutdownGate;
+  detail::AsyncScope serviceShutdownActiveFrames;
+  std::optional<detail::AsyncScope::Lease> serviceShutdownPendingLease;
+  detail::AsyncScope externalJoinGate;
+  std::optional<detail::AsyncScope::Lease> externalJoinPendingLease;
+  detail::AsyncScope adoptedIoFrames;
+  detail::AsyncScope adoptedHandlerFrames;
 
   [[nodiscard]] auto runningInOwnedThread() const noexcept -> bool
   {
@@ -125,8 +139,41 @@ struct Runtime::State
     }
   }
 
-  auto shutdownOwnedServices() const noexcept -> void
+  auto shutdownOwnedServices() noexcept -> void
   {
+    if (servicesShutDownDone.load(std::memory_order_acquire) || serviceShutdownActiveFrames.isCurrentThreadActive())
+    {
+      return;
+    }
+    bool waitExisting = false;
+    {
+      const std::scoped_lock lock(stopMutex);
+      if (servicesShutDownDone.load(std::memory_order_acquire))
+      {
+        return;
+      }
+      if (shuttingDownServices)
+      {
+        waitExisting = true;
+      }
+      else
+      {
+        shuttingDownServices = true;
+      }
+    }
+    if (waitExisting)
+    {
+      if (!runningInOwnedThread())
+      {
+        serviceShutdownGate.join();
+      }
+      return;
+    }
+    const auto activeShutdownFrame = serviceShutdownActiveFrames.tryEnter();
+    static_cast<void>(activeShutdownFrame);
+    submissionFence.close();
+    submissionFence.join();
+
     if (ioContext != nullptr)
     {
       ioContext->shutdownServicesOnce();
@@ -139,15 +186,81 @@ struct Runtime::State
     {
       blockingContext->shutdownServicesOnce();
     }
+
+    servicesShutDownDone.store(true, std::memory_order_release);
+    std::optional<detail::AsyncScope::Lease> gateLease;
+    {
+      const std::scoped_lock lock(stopMutex);
+      gateLease = std::move(serviceShutdownPendingLease);
+    }
+    gateLease.reset();
   }
 
-  template<typename InnerExecutor>
+  auto completeExternalJoinGate() noexcept -> void
+  {
+    std::optional<detail::AsyncScope::Lease> joinLease;
+    {
+      const std::scoped_lock lock(stopMutex);
+      joinLease = std::move(externalJoinPendingLease);
+    }
+    joinLease.reset();
+  }
+
+  template<typename Property>
+  static constexpr bool kIsSubmissionRelationshipProperty = std::is_convertible_v<std::decay_t<Property>, boost::asio::execution::relationship_t::fork_t>
+    || std::is_convertible_v<std::decay_t<Property>, boost::asio::execution::relationship_t::continuation_t>
+    || std::is_same_v<std::decay_t<Property>, boost::asio::execution::prefer_only<boost::asio::execution::relationship_t::fork_t>>
+    || std::is_same_v<std::decay_t<Property>, boost::asio::execution::prefer_only<boost::asio::execution::relationship_t::continuation_t>>;
+
+  struct NoopSubmissionFenceSlot
+  {
+    // NOLINTNEXTLINE(readability-convert-member-functions-to-static)
+    auto release() const noexcept -> void {}
+  };
+
+  struct ActiveSubmissionFenceSlot
+  {
+    mutable detail::AsyncScope::Lease lease;
+
+    ActiveSubmissionFenceSlot() noexcept = default;
+    explicit ActiveSubmissionFenceSlot(detail::AsyncScope::Lease leaseIn) noexcept
+      : lease(std::move(leaseIn))
+    {
+    }
+
+    // Copies (for example, executors stored inside queued strand invokers) do not acquire a
+    // second submission-fence lease; the caller's temporary executor on the stack holds the
+    // lease for the full synchronous duration of post/defer/enqueue.
+    ActiveSubmissionFenceSlot(const ActiveSubmissionFenceSlot & /*other*/) noexcept {}
+
+    auto operator=(const ActiveSubmissionFenceSlot &other) noexcept -> ActiveSubmissionFenceSlot &
+    {
+      if (this != &other)
+      {
+        lease.release();
+      }
+      return *this;
+    }
+
+    ActiveSubmissionFenceSlot(ActiveSubmissionFenceSlot &&) noexcept = default;
+    auto operator=(ActiveSubmissionFenceSlot &&) noexcept -> ActiveSubmissionFenceSlot & = default;
+    ~ActiveSubmissionFenceSlot() noexcept = default;
+
+    auto release() const noexcept -> void { lease.release(); }
+  };
+
+  template<bool HoldsFence>
+  using SubmissionFenceSlot = std::conditional_t<HoldsFence, ActiveSubmissionFenceSlot, NoopSubmissionFenceSlot>;
+
+  template<typename InnerExecutor, bool HoldsFence = false>
   class ExecutorWrapper
   {
   public:
-    ExecutorWrapper(InnerExecutor inner, std::shared_ptr<State> state) noexcept
+    ExecutorWrapper(InnerExecutor inner, std::shared_ptr<State> state, detail::AsyncScope *activeScope = nullptr, SubmissionFenceSlot<HoldsFence> fence = {}) noexcept
       : inner_(std::move(inner))
       , state_(std::move(state))
+      , activeScope_(activeScope)
+      , fence_(std::move(fence))
     {
     }
 
@@ -167,40 +280,103 @@ struct Runtime::State
     template<typename Property>
     auto require(const Property &property) const noexcept(boost::asio::is_nothrow_require<const InnerExecutor &, Property>::value)
       -> std::enable_if_t<boost::asio::can_require<const InnerExecutor &, Property>::value,
-                          ExecutorWrapper<std::decay_t<boost::asio::require_result_t<const InnerExecutor &, Property>>>>
+                          ExecutorWrapper<std::decay_t<boost::asio::require_result_t<const InnerExecutor &, Property>>, HoldsFence || kIsSubmissionRelationshipProperty<Property>>>
     {
       using NextInner = std::decay_t<boost::asio::require_result_t<const InnerExecutor &, Property>>;
-      return ExecutorWrapper<NextInner>(boost::asio::require(inner_, property), state_);
+      if constexpr (kIsSubmissionRelationshipProperty<Property> && !HoldsFence)
+      {
+        if (state_ != nullptr && state_->mode != Mode::kAdopted && !state_->servicesShutDownDone.load(std::memory_order_acquire))
+        {
+          if (auto acquired = state_->submissionFence.tryAcquire(); acquired.has_value())
+          {
+            return ExecutorWrapper<NextInner, true>(boost::asio::require(inner_, property), state_, activeScope_, ActiveSubmissionFenceSlot(std::move(*acquired)));
+          }
+          if (!state_->runningInOwnedThread() && !state_->serviceShutdownActiveFrames.isCurrentThreadActive())
+          {
+            state_->serviceShutdownGate.join();
+          }
+        }
+        return ExecutorWrapper<NextInner, true>(boost::asio::require(inner_, property), state_, activeScope_);
+      }
+      else
+      {
+        return ExecutorWrapper<NextInner, HoldsFence>(boost::asio::require(inner_, property), state_, activeScope_, fence_);
+      }
     }
 
     template<typename Property>
     auto prefer(const Property &property) const noexcept(boost::asio::is_nothrow_prefer<const InnerExecutor &, Property>::value)
       -> std::enable_if_t<boost::asio::can_prefer<const InnerExecutor &, Property>::value,
-                          ExecutorWrapper<std::decay_t<boost::asio::prefer_result_t<const InnerExecutor &, Property>>>>
+                          ExecutorWrapper<std::decay_t<boost::asio::prefer_result_t<const InnerExecutor &, Property>>, HoldsFence || kIsSubmissionRelationshipProperty<Property>>>
     {
       using NextInner = std::decay_t<boost::asio::prefer_result_t<const InnerExecutor &, Property>>;
-      return ExecutorWrapper<NextInner>(boost::asio::prefer(inner_, property), state_);
+      if constexpr (kIsSubmissionRelationshipProperty<Property> && !HoldsFence)
+      {
+        if (state_ != nullptr && state_->mode != Mode::kAdopted && !state_->servicesShutDownDone.load(std::memory_order_acquire))
+        {
+          if (auto acquired = state_->submissionFence.tryAcquire(); acquired.has_value())
+          {
+            return ExecutorWrapper<NextInner, true>(boost::asio::prefer(inner_, property), state_, activeScope_, ActiveSubmissionFenceSlot(std::move(*acquired)));
+          }
+          if (!state_->runningInOwnedThread() && !state_->serviceShutdownActiveFrames.isCurrentThreadActive())
+          {
+            state_->serviceShutdownGate.join();
+          }
+        }
+        return ExecutorWrapper<NextInner, true>(boost::asio::prefer(inner_, property), state_, activeScope_);
+      }
+      else
+      {
+        return ExecutorWrapper<NextInner, HoldsFence>(boost::asio::prefer(inner_, property), state_, activeScope_, fence_);
+      }
     }
 
     template<typename Function>
     auto execute(Function &&function) const -> void
     {
+      struct FenceReleaseGuard
+      {
+        const SubmissionFenceSlot<HoldsFence> &slot;
+        ~FenceReleaseGuard() noexcept { slot.release(); }
+        FenceReleaseGuard(const FenceReleaseGuard &) = delete;
+        auto operator=(const FenceReleaseGuard &) -> FenceReleaseGuard & = delete;
+        FenceReleaseGuard(FenceReleaseGuard &&) = delete;
+        auto operator=(FenceReleaseGuard &&) -> FenceReleaseGuard & = delete;
+      } const releaseGuard {fence_};
+
       if (state_ != nullptr && state_->shutDown.load(std::memory_order_acquire))
       {
+        fence_.release();
         const auto dropped = std::forward<Function>(function);
         static_cast<void>(dropped);
+        return;
+      }
+      if (activeScope_ != nullptr)
+      {
+        detail::AsyncScope *const scopePtr = activeScope_;
+        std::shared_ptr<State> stateKeepAlive = state_;
+        inner_.execute(
+          [keepAlive = std::move(stateKeepAlive), scopePtr, workFn = std::forward<Function>(function)]() mutable -> void
+          {
+            static_cast<void>(keepAlive);
+            const auto inv = scopePtr->tryEnter();
+            static_cast<void>(inv);
+            workFn();
+          });
         return;
       }
       inner_.execute(std::forward<Function>(function));
     }
 
-    auto operator==(const ExecutorWrapper &rhs) const noexcept -> bool { return state_ == rhs.state_ && inner_ == rhs.inner_; }
+    auto operator==(const ExecutorWrapper &rhs) const noexcept -> bool { return state_ == rhs.state_ && activeScope_ == rhs.activeScope_ && inner_ == rhs.inner_; }
 
     auto operator!=(const ExecutorWrapper &rhs) const noexcept -> bool { return !(*this == rhs); }
 
   private:
     InnerExecutor inner_;
     std::shared_ptr<State> state_;
+    detail::AsyncScope *activeScope_ = nullptr;
+    SubmissionFenceSlot<HoldsFence> fence_;
   };
 };
 struct Runtime::WorkerGroup
@@ -257,6 +433,7 @@ struct Runtime::WorkerGroup
           if (group->state != nullptr)
           {
             group->state->shutdownOwnedServices();
+            group->state->completeExternalJoinGate();
           }
         }
       }
@@ -311,7 +488,33 @@ struct Runtime::WorkerGroup
         if (group->state != nullptr)
         {
           group->state->shutdownOwnedServices();
+          group->state->completeExternalJoinGate();
         }
+      }
+    }
+
+    auto joinForState(const std::shared_ptr<State> &targetState) noexcept -> void
+    {
+      if (targetState == nullptr)
+      {
+        return;
+      }
+      std::unique_ptr<WorkerGroup> matchingGroup;
+      {
+        const std::scoped_lock lock(mutex_);
+        const auto it = std::find_if(
+          retired_.begin(), retired_.end(), [&targetState](const std::unique_ptr<WorkerGroup> &entry) -> bool { return entry != nullptr && entry->state == targetState; });
+        if (it != retired_.end())
+        {
+          matchingGroup = std::move(*it);
+          retired_.erase(it);
+        }
+      }
+      if (matchingGroup != nullptr)
+      {
+        matchingGroup->joinAll();
+        targetState->shutdownOwnedServices();
+        targetState->completeExternalJoinGate();
       }
     }
 
@@ -389,9 +592,9 @@ struct Runtime::WorkerGroup
       {
         exitedFlag->store(true, std::memory_order_release);
       }
-      if (ownedState != nullptr && ownedState->activeWorkers.fetch_sub(1, std::memory_order_acq_rel) == 1 && ownedState->shutDown.load(std::memory_order_acquire))
+      if (ownedState != nullptr)
       {
-        ownedState->shutdownOwnedServices();
+        ownedState->activeWorkers.fetch_sub(1, std::memory_order_acq_rel);
       }
     }
 
@@ -503,6 +706,10 @@ auto Runtime::create(RuntimeOptions options) -> std::shared_ptr<Runtime>
   state->ioContext = std::make_unique<ManagedIoContext>();
   state->handlerContext = std::make_unique<ManagedIoContext>();
   state->blockingContext = std::make_unique<ManagedIoContext>();
+  state->serviceShutdownPendingLease = state->serviceShutdownGate.tryAcquire();
+  state->serviceShutdownGate.close();
+  state->externalJoinPendingLease = state->externalJoinGate.tryAcquire();
+  state->externalJoinGate.close();
 
   state->ioWorkGuard.emplace(boost::asio::make_work_guard(state->ioContext->get_executor()));
   state->handlerWorkGuard.emplace(boost::asio::make_work_guard(state->handlerContext->get_executor()));
@@ -524,6 +731,7 @@ auto Runtime::create(RuntimeOptions options) -> std::shared_ptr<Runtime>
     state->stopOwnedContexts();
     workers->joinAll();
     state->shutdownOwnedServices();
+    state->completeExternalJoinGate();
     throw;
   }
 
@@ -544,6 +752,8 @@ auto Runtime::manual() -> std::shared_ptr<Runtime>
   auto state = std::make_shared<State>();
   state->mode = State::Mode::kManual;
   state->ioContext = std::make_unique<ManagedIoContext>();
+  state->serviceShutdownPendingLease = state->serviceShutdownGate.tryAcquire();
+  state->serviceShutdownGate.close();
   return std::shared_ptr<Runtime>(new Runtime(std::move(state), nullptr));
 }
 
@@ -556,6 +766,7 @@ auto Runtime::adopt(boost::asio::any_io_executor ioExec, boost::asio::any_io_exe
 
   auto state = std::make_shared<State>();
   state->mode = State::Mode::kAdopted;
+  state->servicesShutDownDone.store(true, std::memory_order_release);
   state->adoptedIo = std::move(ioExec);
   state->adoptedHandlers = std::move(handlerExec);
   state->adoptedBlocking = std::move(blockingExec);
@@ -566,7 +777,7 @@ auto Runtime::ioExecutor() const -> boost::asio::any_io_executor
 {
   if (state_->mode == State::Mode::kAdopted)
   {
-    return State::ExecutorWrapper<boost::asio::any_io_executor>(state_->adoptedIo, state_);
+    return State::ExecutorWrapper<boost::asio::any_io_executor>(state_->adoptedIo, state_, &state_->adoptedIoFrames);
   }
   return State::ExecutorWrapper<boost::asio::io_context::executor_type>(state_->ioContext->get_executor(), state_);
 }
@@ -575,7 +786,7 @@ auto Runtime::handlerExecutor() const -> boost::asio::any_io_executor
 {
   if (state_->mode == State::Mode::kAdopted)
   {
-    return State::ExecutorWrapper<boost::asio::any_io_executor>(state_->adoptedHandlers, state_);
+    return State::ExecutorWrapper<boost::asio::any_io_executor>(state_->adoptedHandlers, state_, &state_->adoptedHandlerFrames);
   }
   if (state_->mode == State::Mode::kManual)
   {
@@ -653,40 +864,58 @@ auto Runtime::runOne() -> std::size_t
 
 auto Runtime::shutdown() noexcept -> void
 {
-  if (state_ == nullptr)
+  const std::shared_ptr<State> state = state_;
+  if (state == nullptr)
   {
     return;
   }
 
-  state_->stopOwnedContexts();
+  state->stopOwnedContexts();
 
-  if (state_->mode == State::Mode::kManual)
+  if (state->mode == State::Mode::kManual)
   {
-    if (!state_->runningInOwnedThread())
+    if (!state->runningInOwnedThread())
     {
-      state_->shutdownOwnedServices();
+      state->shutdownOwnedServices();
     }
     return;
   }
 
-  if (state_->mode == State::Mode::kAdopted)
+  if (state->mode == State::Mode::kAdopted)
   {
     return;
   }
 
-  if (workers_ != nullptr)
+  std::unique_ptr<WorkerGroup> localWorkers;
   {
-    auto localWorkers = std::move(workers_);
-    if (state_->runningInOwnedThread())
+    const std::scoped_lock lock(state->stopMutex);
+    localWorkers = std::move(workers_);
+  }
+
+  if (state->runningInOwnedThread())
+  {
+    if (localWorkers != nullptr)
     {
       WorkerGroup::retiredRegistry().retire(std::move(localWorkers));
     }
-    else
-    {
-      localWorkers->joinAll();
-      state_->shutdownOwnedServices();
-    }
+    return;
   }
+
+  if (localWorkers != nullptr)
+  {
+    localWorkers->joinAll();
+    state->shutdownOwnedServices();
+    state->completeExternalJoinGate();
+    return;
+  }
+
+  if (state->serviceShutdownActiveFrames.isCurrentThreadActive())
+  {
+    return;
+  }
+  WorkerGroup::retiredRegistry().joinForState(state);
+  state->externalJoinGate.join();
+  state->shutdownOwnedServices();
 }
 
 auto Runtime::reportError(std::string_view component, std::string_view detail) const noexcept -> void
@@ -696,6 +925,92 @@ auto Runtime::reportError(std::string_view component, std::string_view detail) c
     sdk::reportError(state_->errorReporter, component, detail);
   }
 }
+
+static auto isExecutorRunningInCurrentThread(const boost::asio::any_io_executor &exec, const detail::AsyncScope &activeFrames) noexcept -> bool
+{
+  if (activeFrames.isCurrentThreadActive())
+  {
+    return true;
+  }
+  if (!exec)
+  {
+    return false;
+  }
+  if (const auto *ioExec = exec.target<boost::asio::io_context::executor_type>(); ioExec != nullptr)
+  {
+    return ioExec->running_in_this_thread();
+  }
+  auto &ctx = boost::asio::query(exec, boost::asio::execution::context);
+  if (boost::asio::has_service<boost::asio::detail::scheduler>(ctx))
+  {
+    return boost::asio::use_service<boost::asio::detail::scheduler>(ctx).can_dispatch();
+  }
+  return false;
+}
+
+static auto pollAdoptedExecutorOneOnCurrentThread(const Runtime &runtime, const boost::asio::any_io_executor &exec, std::string_view component) noexcept -> bool
+{
+  if (!exec)
+  {
+    return false;
+  }
+  if (const auto *ioExec = exec.target<boost::asio::io_context::executor_type>(); ioExec != nullptr)
+  {
+    auto &ioCtx = ioExec->context();
+    if (ioCtx.stopped() || !ioExec->running_in_this_thread())
+    {
+      return false;
+    }
+    try
+    {
+      return ioCtx.poll_one() > 0;
+    }
+    catch (...)
+    {
+      runtime.reportError(component, "Exception escaped handler while pumping io_context");
+      return true;
+    }
+  }
+  auto &ctx = boost::asio::query(exec, boost::asio::execution::context);
+  if (boost::asio::has_service<boost::asio::detail::scheduler>(ctx))
+  {
+    auto &sched = boost::asio::use_service<boost::asio::detail::scheduler>(ctx);
+    if (!sched.can_dispatch() || sched.stopped())
+    {
+      return false;
+    }
+    try
+    {
+      boost::system::error_code errorCode;
+      return sched.poll_one(errorCode) > 0;
+    }
+    catch (...)
+    {
+      runtime.reportError(component, "Exception escaped handler while pumping scheduler");
+      return true;
+    }
+  }
+  return false;
+}
+
+static auto isAdoptedExecutorStopped(const boost::asio::any_io_executor &exec) noexcept -> bool
+{
+  if (!exec)
+  {
+    return true;
+  }
+  if (const auto *ioExec = exec.target<boost::asio::io_context::executor_type>(); ioExec != nullptr)
+  {
+    return ioExec->context().stopped();
+  }
+  auto &ctx = boost::asio::query(exec, boost::asio::execution::context);
+  if (boost::asio::has_service<boost::asio::detail::scheduler>(ctx))
+  {
+    return boost::asio::use_service<boost::asio::detail::scheduler>(ctx).stopped();
+  }
+  return false;
+}
+
 auto RuntimeIoAccess::runningInIoThread(const Runtime &runtime) noexcept -> bool
 {
   if (runtime.state_ == nullptr)
@@ -708,10 +1023,7 @@ auto RuntimeIoAccess::runningInIoThread(const Runtime &runtime) noexcept -> bool
   }
   if (runtime.state_->mode == Runtime::State::Mode::kAdopted)
   {
-    if (const auto *ioExec = runtime.state_->adoptedIo.target<boost::asio::io_context::executor_type>(); ioExec != nullptr)
-    {
-      return ioExec->running_in_this_thread();
-    }
+    return isExecutorRunningInCurrentThread(runtime.state_->adoptedIo, runtime.state_->adoptedIoFrames);
   }
   return false;
 }
@@ -722,27 +1034,27 @@ auto RuntimeIoAccess::pollIoOneOnCurrentThread(Runtime &runtime) noexcept -> boo
   {
     return false;
   }
-  boost::asio::io_context *ctx = runtime.state_->ioContext.get();
-  if (ctx == nullptr && runtime.state_->mode == Runtime::State::Mode::kAdopted)
+  if (boost::asio::io_context *ctx = runtime.state_->ioContext.get(); ctx != nullptr)
   {
-    if (const auto *ioExec = runtime.state_->adoptedIo.target<boost::asio::io_context::executor_type>(); ioExec != nullptr && ioExec->running_in_this_thread())
+    if (ctx->stopped() || !ctx->get_executor().running_in_this_thread())
     {
-      ctx = &ioExec->context();
+      return false;
+    }
+    try
+    {
+      return ctx->poll_one() > 0;
+    }
+    catch (...)
+    {
+      runtime.reportError("Runtime::ioPoll", "Exception escaped handler while pumping io_context");
+      return true;
     }
   }
-  if (ctx == nullptr || ctx->stopped() || !ctx->get_executor().running_in_this_thread())
+  if (runtime.state_->mode == Runtime::State::Mode::kAdopted)
   {
-    return false;
+    return pollAdoptedExecutorOneOnCurrentThread(runtime, runtime.state_->adoptedIo, "Runtime::ioPoll");
   }
-  try
-  {
-    return ctx->poll_one() > 0;
-  }
-  catch (...)
-  {
-    runtime.reportError("Runtime::ioPoll", "Exception escaped handler while pumping io_context");
-    return true;
-  }
+  return false;
 }
 
 auto RuntimeIoAccess::isIoStopped(const Runtime &runtime) noexcept -> bool
@@ -757,10 +1069,7 @@ auto RuntimeIoAccess::isIoStopped(const Runtime &runtime) noexcept -> bool
   }
   if (runtime.state_->mode == Runtime::State::Mode::kAdopted)
   {
-    if (const auto *ioExec = runtime.state_->adoptedIo.target<boost::asio::io_context::executor_type>(); ioExec != nullptr)
-    {
-      return ioExec->context().stopped();
-    }
+    return isAdoptedExecutorStopped(runtime.state_->adoptedIo);
   }
   return false;
 }
@@ -781,10 +1090,7 @@ auto RuntimeIoAccess::runningInHandlerThread(const Runtime &runtime) noexcept ->
   }
   if (runtime.state_->mode == Runtime::State::Mode::kAdopted)
   {
-    if (const auto *handlerExec = runtime.state_->adoptedHandlers.target<boost::asio::io_context::executor_type>(); handlerExec != nullptr)
-    {
-      return handlerExec->running_in_this_thread();
-    }
+    return isExecutorRunningInCurrentThread(runtime.state_->adoptedHandlers, runtime.state_->adoptedHandlerFrames);
   }
   return false;
 }
@@ -796,26 +1102,27 @@ auto RuntimeIoAccess::pollHandlerOneOnCurrentThread(Runtime &runtime) noexcept -
     return false;
   }
   boost::asio::io_context *ctx = runtime.state_->mode == Runtime::State::Mode::kManual ? runtime.state_->ioContext.get() : runtime.state_->handlerContext.get();
-  if (ctx == nullptr && runtime.state_->mode == Runtime::State::Mode::kAdopted)
+  if (ctx != nullptr)
   {
-    if (const auto *handlerExec = runtime.state_->adoptedHandlers.target<boost::asio::io_context::executor_type>(); handlerExec != nullptr && handlerExec->running_in_this_thread())
+    if (ctx->stopped() || !ctx->get_executor().running_in_this_thread())
     {
-      ctx = &handlerExec->context();
+      return false;
+    }
+    try
+    {
+      return ctx->poll_one() > 0;
+    }
+    catch (...)
+    {
+      runtime.reportError("Runtime::handlerPoll", "Exception escaped handler while pumping handler io_context");
+      return true;
     }
   }
-  if (ctx == nullptr || ctx->stopped() || !ctx->get_executor().running_in_this_thread())
+  if (runtime.state_->mode == Runtime::State::Mode::kAdopted)
   {
-    return false;
+    return pollAdoptedExecutorOneOnCurrentThread(runtime, runtime.state_->adoptedHandlers, "Runtime::handlerPoll");
   }
-  try
-  {
-    return ctx->poll_one() > 0;
-  }
-  catch (...)
-  {
-    runtime.reportError("Runtime::handlerPoll", "Exception escaped handler while pumping handler io_context");
-    return true;
-  }
+  return false;
 }
 
 auto RuntimeIoAccess::isHandlerStopped(const Runtime &runtime) noexcept -> bool
@@ -831,10 +1138,7 @@ auto RuntimeIoAccess::isHandlerStopped(const Runtime &runtime) noexcept -> bool
   }
   if (runtime.state_->mode == Runtime::State::Mode::kAdopted)
   {
-    if (const auto *handlerExec = runtime.state_->adoptedHandlers.target<boost::asio::io_context::executor_type>(); handlerExec != nullptr)
-    {
-      return handlerExec->context().stopped();
-    }
+    return isAdoptedExecutorStopped(runtime.state_->adoptedHandlers);
   }
   return false;
 }

@@ -1,5 +1,6 @@
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <future>
 #include <thread>
 
@@ -11,6 +12,80 @@
 #include <mcp/detail/cancel_source.hpp>
 #include <mcp/runtime/runtime.hpp>
 
+#if defined(__has_feature)
+#  if __has_feature(address_sanitizer)
+#    define MCP_DETAIL_NO_ALLOCATION_INJECTION 1
+#  endif
+#endif
+#if defined(__SANITIZE_ADDRESS__) && !defined(MCP_DETAIL_NO_ALLOCATION_INJECTION)
+#  define MCP_DETAIL_NO_ALLOCATION_INJECTION 1
+#endif
+#if defined(_WIN32) && defined(MCP_SDK_SHARED) && !defined(MCP_DETAIL_NO_ALLOCATION_INJECTION)
+#  define MCP_DETAIL_NO_ALLOCATION_INJECTION 1
+#endif
+
+#ifndef MCP_DETAIL_NO_ALLOCATION_INJECTION
+#  include <cstdlib>
+#  include <new>
+
+namespace cancel_test_alloc
+{
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
+thread_local long failAfter = 0;
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
+thread_local long failBurst = 1;
+}  // namespace cancel_test_alloc
+
+auto operator new(std::size_t size) -> void *
+{
+  long &failAfter = cancel_test_alloc::failAfter;
+  if (failAfter > 0)
+  {
+    --failAfter;
+    if (failAfter == 0)
+    {
+      long &burst = cancel_test_alloc::failBurst;
+      if (burst > 1)
+      {
+        --burst;
+        failAfter = 1;
+      }
+      throw std::bad_alloc();
+    }
+  }
+  void *memory = std::malloc(size == 0 ? 1 : size);  // NOLINT(cppcoreguidelines-no-malloc, hicpp-no-malloc)
+  if (memory == nullptr)
+  {
+    throw std::bad_alloc();
+  }
+  return memory;
+}
+
+auto operator new[](std::size_t size) -> void *
+{
+  return ::operator new(size);
+}
+
+auto operator delete(void *memory) noexcept -> void
+{
+  std::free(memory);  // NOLINT(cppcoreguidelines-no-malloc, hicpp-no-malloc)
+}
+
+auto operator delete[](void *memory) noexcept -> void
+{
+  std::free(memory);  // NOLINT(cppcoreguidelines-no-malloc, hicpp-no-malloc)
+}
+
+auto operator delete(void *memory, std::size_t /*size*/) noexcept -> void
+{
+  std::free(memory);  // NOLINT(cppcoreguidelines-no-malloc, hicpp-no-malloc)
+}
+
+auto operator delete[](void *memory, std::size_t /*size*/) noexcept -> void
+{
+  std::free(memory);  // NOLINT(cppcoreguidelines-no-malloc, hicpp-no-malloc)
+}
+#endif
 TEST_CASE("cancel source: a registration runs on its strand, never on the requesting thread", "[concurrency][cm][CM-P-013]")
 {
   auto runtime = mcp::runtime::Runtime::create();
@@ -135,4 +210,28 @@ TEST_CASE("cancel source: AsioSignalBridge cancels a strand-bound timer", "[conc
   REQUIRE(timerResultFuture.wait_for(std::chrono::seconds {5}) == std::future_status::ready);
   const auto ec = timerResultFuture.get();
   CHECK(ec == boost::asio::error::operation_aborted);
+}
+
+TEST_CASE("cancel source: noexcept cancel() cascade does not terminate under sustained OOM", "[concurrency][cm]")
+{
+#ifdef MCP_DETAIL_NO_ALLOCATION_INJECTION
+  SUCCEED("Skipped under AddressSanitizer / shared CRT");
+#else
+  auto runtime = mcp::runtime::Runtime::manual();
+  auto strand = boost::asio::make_strand(runtime->ioExecutor());
+
+  mcp::detail::CancelSource root;
+  mcp::detail::CancelSource child = root.createChild();
+  auto reg = child.token().subscribe(strand, []() -> void {});
+
+  cancel_test_alloc::failBurst = 64;
+  cancel_test_alloc::failAfter = 1;
+  root.cancel();
+  cancel_test_alloc::failAfter = 0;
+  cancel_test_alloc::failBurst = 1;
+
+  CHECK(root.isCancelled());
+  CHECK(child.isCancelled());
+  reg.release();
+#endif
 }

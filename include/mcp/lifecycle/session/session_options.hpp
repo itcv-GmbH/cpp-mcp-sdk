@@ -27,7 +27,9 @@ struct SessionOptions
   /// Error reporter callback for background execution context failures.
   /// If not set, errors are silently suppressed.
   ErrorReporter errorReporter;
-  /// Execution runtime used by this session. When empty, `runtime::Runtime::shared()` is used.
+  /// Execution runtime used by client/server JSON-RPC routers (client/server task and
+  /// subscription pools follow once core migration completes). When empty,
+  /// `runtime::Runtime::shared()` is used.
   std::shared_ptr<runtime::Runtime> runtime;
 };
 

@@ -820,27 +820,29 @@ TEST_CASE("Router stop and destruction after Runtime::shutdown complete cleanly 
     router->setOutboundMessageSender([](const RequestContext &, const Message &) -> void {});
 
     auto pending = router->sendRequest(RequestContext {}, makeRequest(10, "slow"));
-    std::atomic<int> queuedCallbackRuns {0};
+    auto queuedCallbackRuns = std::make_shared<std::atomic<int>>(0);
     std::promise<void> donePromise;
     auto done = donePromise.get_future();
 
-    boost::asio::post(
-      rt->handlerExecutor(),
-      [rt, router = std::move(router), &queuedCallbackRuns, &donePromise]() mutable -> void
-      {
-        router->sendRequest(
-          RequestContext {}, makeRequest(11, "queued-cb"), OutboundRequestOptions {}, [&queuedCallbackRuns](const Response &) -> void { queuedCallbackRuns.fetch_add(1); });
-        REQUIRE(router->dispatchResponse(RequestContext {}, makeSuccess(RequestId {std::int64_t {11}})));
-        rt->shutdown();
-        router->stop("stopped after runtime shutdown on handler thread");
-        router.reset();
-        donePromise.set_value();
-      });
+    boost::asio::post(rt->handlerExecutor(),
+                      [rt, router = std::move(router), queuedCallbackRuns, &donePromise]() mutable -> void
+                      {
+                        router->sendRequest(RequestContext {},
+                                            makeRequest(11, "queued-cb"),
+                                            OutboundRequestOptions {},
+                                            [queuedCallbackRuns](const Response &) -> void { queuedCallbackRuns->fetch_add(1, std::memory_order_acq_rel); });
+                        REQUIRE(router->dispatchResponse(RequestContext {}, makeSuccess(RequestId {std::int64_t {11}})));
+                        rt->shutdown();
+                        router->stop("stopped after runtime shutdown on handler thread");
+                        router.reset();
+                        donePromise.set_value();
+                      });
 
     REQUIRE(done.wait_for(std::chrono::seconds {5}) == std::future_status::ready);
     REQUIRE(pending.wait_for(std::chrono::seconds {5}) == std::future_status::ready);
     REQUIRE(std::holds_alternative<ErrorResponse>(pending.get()));
-    REQUIRE(queuedCallbackRuns.load() == 0);
+    REQUIRE(queuedCallbackRuns->load(std::memory_order_acquire) == 0);
+    rt->shutdown();
   }
 
   // 1b) 1-handler-thread Router::stop() from inside a request handler AND from inside a response callback
@@ -964,5 +966,132 @@ TEST_CASE("Router stop and destruction after Runtime::shutdown complete cleanly 
     ioThread.join();
     handlerThread.join();
     blockingThread.join();
+  }
+  // 3) Runtime::adopt() over a 1-thread boost::asio::thread_pool: self-stop inside handler and ~Router() after pool.stop().
+  {
+    boost::asio::thread_pool pool(1);
+    auto rt = mcp::runtime::Runtime::adopt(pool.get_executor(), pool.get_executor(), pool.get_executor());
+    RouterOptions opts;
+    opts.runtime = rt;
+    auto router = std::make_shared<Router>(opts);
+    router->setOutboundMessageSender([](const RequestContext &, const Message &) -> void {});
+    router->registerAsyncRequestHandler("cm/pool-self-stop",
+                                        [router](const RequestContext &, const Request &req, Responder responder) -> void
+                                        {
+                                          router->stop("self-stop on adopted 1-thread thread_pool");
+                                          static_cast<void>(responder.respond(makeSuccess(req.id, 1)));
+                                        });
+
+    std::promise<Response> done;
+    auto doneFuture = done.get_future();
+    router->dispatchInbound(
+      RequestContext {},
+      makeRequest(30, "cm/pool-self-stop"),
+      mcp::detail::Completion<Response>([&done](mcp::detail::Completion<Response>::Result res) -> void { done.set_value(std::get<Response>(std::move(res))); }));
+    REQUIRE(doneFuture.wait_for(kBound) == std::future_status::ready);
+    router.reset();
+    pool.stop();
+    pool.join();
+  }
+  {
+    boost::asio::thread_pool pool(1);
+    auto rt = mcp::runtime::Runtime::adopt(pool.get_executor(), pool.get_executor(), pool.get_executor());
+    RouterOptions opts;
+    opts.runtime = rt;
+    auto router = std::make_unique<Router>(opts);
+    router->setOutboundMessageSender([](const RequestContext &, const Message &) -> void {});
+    auto pending = router->sendRequest(RequestContext {}, makeRequest(31, "cm/pool-stopped"));
+
+    pool.stop();
+    pool.join();
+
+    router.reset();
+    REQUIRE(pending.wait_for(kBound) == std::future_status::ready);
+    REQUIRE(std::holds_alternative<ErrorResponse>(pending.get()));
+  }
+  // 4) sendRequest(..., ResponseCallback) racing Router::stop() delivers every callback once (0 dropped, 0 duplicates).
+  {
+    for (int round = 0; round < 30; ++round)
+    {
+      Router router;
+      router.setOutboundMessageSender([](const RequestContext &, const Message &) -> void {});
+
+      constexpr int kSenders = 4;
+      constexpr int kPerSender = 25;
+      constexpr int kTotal = kSenders * kPerSender;
+      auto counts = std::make_shared<std::vector<std::atomic<int>>>(kTotal);
+
+      std::mutex m;
+      std::condition_variable cv;
+      int arrived = 0;
+      bool go = false;
+
+      std::vector<std::thread> senders;
+      for (int s = 0; s < kSenders; ++s)
+      {
+        senders.emplace_back(
+          [&, s]() -> void
+          {
+            {
+              std::unique_lock<std::mutex> lock(m);
+              ++arrived;
+              cv.notify_all();
+              cv.wait(lock, [&]() -> bool { return go; });
+            }
+            for (int i = 0; i < kPerSender; ++i)
+            {
+              const int idx = (s * kPerSender) + i;
+              router.sendRequest(RequestContext {},
+                                 makeRequest(idx + 1, "cm/race-cb"),
+                                 OutboundRequestOptions {},
+                                 [counts, idx](Response) -> void { (*counts)[static_cast<std::size_t>(idx)].fetch_add(1, std::memory_order_acq_rel); });
+            }
+          });
+      }
+
+      std::thread stopper(
+        [&]() -> void
+        {
+          {
+            std::unique_lock<std::mutex> lock(m);
+            ++arrived;
+            cv.notify_all();
+            cv.wait(lock, [&]() -> bool { return go; });
+          }
+          std::this_thread::yield();
+          router.stop("race stop");
+        });
+
+      {
+        std::unique_lock<std::mutex> lock(m);
+        cv.wait(lock, [&]() -> bool { return arrived == kSenders + 1; });
+        go = true;
+      }
+      cv.notify_all();
+
+      for (auto &th : senders)
+      {
+        th.join();
+      }
+      stopper.join();
+      router.waitForActiveCallbacks();
+
+      int dropped = 0;
+      int duplicates = 0;
+      for (int i = 0; i < kTotal; ++i)
+      {
+        const int c = (*counts)[static_cast<std::size_t>(i)].load(std::memory_order_acquire);
+        if (c == 0)
+        {
+          ++dropped;
+        }
+        else if (c > 1)
+        {
+          ++duplicates;
+        }
+      }
+      REQUIRE(dropped == 0);
+      REQUIRE(duplicates == 0);
+    }
   }
 }

@@ -1,8 +1,10 @@
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -300,4 +302,156 @@ TEST_CASE("runtime: nothing runs on a manual runtime until the caller drives it"
 
   CHECK(runtime->poll() == 3);
   CHECK(ran.load(std::memory_order_acquire) == 3);
+}
+
+TEST_CASE("runtime: concurrent external shutdown calls serialize cleanly and wait for worker exit", "[concurrency][cm]")
+{
+  for (int round = 0; round < 30; ++round)
+  {
+    mcp::runtime::RuntimeOptions opts;
+    opts.ioThreads = 2;
+    opts.handlerThreads = 2;
+    opts.blockingThreads = 2;
+    auto rt = mcp::runtime::Runtime::create(opts);
+
+    boost::asio::post(rt->handlerExecutor(), []() -> void {});
+
+    std::mutex m;
+    std::condition_variable cv;
+    int arrived = 0;
+    bool go = false;
+
+    auto callShutdown = [&]() -> void
+    {
+      {
+        std::unique_lock<std::mutex> lock(m);
+        ++arrived;
+        cv.notify_all();
+        cv.wait(lock, [&]() -> bool { return go; });
+      }
+      rt->shutdown();
+    };
+
+    std::thread t1(callShutdown);
+    std::thread t2(callShutdown);
+    {
+      std::unique_lock<std::mutex> lock(m);
+      cv.wait(lock, [&]() -> bool { return arrived == 2; });
+      go = true;
+    }
+    cv.notify_all();
+    t1.join();
+    t2.join();
+    REQUIRE(rt->isShutdown());
+  }
+
+  // Owned-thread shutdown followed immediately by external shutdown joins the retired workers.
+  auto rt = mcp::runtime::Runtime::create();
+  std::promise<void> ownedShutdownReturned;
+  auto ownedShutdownFuture = ownedShutdownReturned.get_future();
+  boost::asio::post(rt->handlerExecutor(),
+                    [rt, &ownedShutdownReturned]() -> void
+                    {
+                      rt->shutdown();
+                      ownedShutdownReturned.set_value();
+                    });
+  REQUIRE(ownedShutdownFuture.wait_for(std::chrono::seconds {5}) == std::future_status::ready);
+  rt->shutdown();
+  REQUIRE(rt->isShutdown());
+}
+
+TEST_CASE("runtime: shutdown racing concurrent Completion posts on executor and strand delivers each once without race", "[concurrency][cm]")
+{
+  for (int round = 0; round < 20; ++round)
+  {
+    mcp::runtime::RuntimeOptions opts;
+    opts.ioThreads = 2;
+    opts.handlerThreads = 2;
+    opts.blockingThreads = 1;
+    auto rt = mcp::runtime::Runtime::create(opts);
+    auto strand = boost::asio::make_strand(rt->ioExecutor());
+
+    constexpr int kThreads = 4;
+    constexpr int kPerThread = 40;
+    constexpr int kTotal = kThreads * kPerThread;
+    auto counts = std::make_shared<std::vector<std::atomic<int>>>(kTotal);
+
+    std::mutex m;
+    std::condition_variable cv;
+    int arrived = 0;
+    bool go = false;
+
+    std::vector<std::thread> posters;
+    for (int t = 0; t < kThreads; ++t)
+    {
+      posters.emplace_back(
+        [&, t]() -> void
+        {
+          {
+            std::unique_lock<std::mutex> lock(m);
+            ++arrived;
+            cv.notify_all();
+            cv.wait(lock, [&]() -> bool { return go; });
+          }
+          for (int i = 0; i < kPerThread; ++i)
+          {
+            const int idx = (t * kPerThread) + i;
+            mcp::detail::Completion<int> comp(
+              strand, [counts, idx](mcp::detail::Completion<int>::Result) -> void { (*counts)[static_cast<std::size_t>(idx)].fetch_add(1, std::memory_order_acq_rel); });
+            if ((i % 2) == 0)
+            {
+              boost::asio::post(rt->ioExecutor(), [c = std::move(comp)]() mutable -> void { c.complete(1); });
+            }
+            else
+            {
+              boost::asio::post(strand, [c = std::move(comp)]() mutable -> void { c.complete(2); });
+            }
+          }
+        });
+    }
+
+    std::thread stopper(
+      [&]() -> void
+      {
+        {
+          std::unique_lock<std::mutex> lock(m);
+          ++arrived;
+          cv.notify_all();
+          cv.wait(lock, [&]() -> bool { return go; });
+        }
+        std::this_thread::yield();
+        rt->shutdown();
+      });
+
+    {
+      std::unique_lock<std::mutex> lock(m);
+      cv.wait(lock, [&]() -> bool { return arrived == kThreads + 1; });
+      go = true;
+    }
+    cv.notify_all();
+
+    for (auto &th : posters)
+    {
+      th.join();
+    }
+    stopper.join();
+    rt.reset();
+
+    int zeroCount = 0;
+    int multiCount = 0;
+    for (int i = 0; i < kTotal; ++i)
+    {
+      const int v = (*counts)[static_cast<std::size_t>(i)].load(std::memory_order_acquire);
+      if (v == 0)
+      {
+        ++zeroCount;
+      }
+      else if (v > 1)
+      {
+        ++multiCount;
+      }
+    }
+    REQUIRE(zeroCount == 0);
+    REQUIRE(multiCount == 0);
+  }
 }

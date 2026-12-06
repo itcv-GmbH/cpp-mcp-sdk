@@ -18,6 +18,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <mcp/jsonrpc/all.hpp>
 #include <mcp/lifecycle/session.hpp>
+#include <mcp/runtime/runtime.hpp>
 #include <mcp/sdk/errors.hpp>
 #include <mcp/sdk/version.hpp>
 #include <mcp/server.hpp>
@@ -2619,7 +2620,9 @@ TEST_CASE("Task worker dropping the last Server reference invokes no errorReport
     std::weak_ptr<int> weakReporterToken = reporterToken;
     const auto reporterExpiredAtDrop = std::make_shared<std::atomic<bool>>(false);
 
+    auto runtime = mcp::runtime::Runtime::create();
     mcp::server::ServerConfiguration config;
+    config.runtime = runtime;
     config.capabilities = mcp::lifecycle::session::ServerCapabilities(std::nullopt, std::nullopt, std::nullopt, std::nullopt, toolsCapability, tasksCapability, std::nullopt);
     config.taskStore = spyStore;
     config.sessionOptions.errorReporter = [serverDestroyed, postDestroyErrors, reporterToken = std::move(reporterToken)](const mcp::sdk::ErrorEvent &) -> void
@@ -2670,8 +2673,9 @@ TEST_CASE("Task worker dropping the last Server reference invokes no errorReport
     server.reset();
     sync->releaseMainDrop();
 
-    // Wait for the worker closure (and its full epilogue) to finish.
+    // Wait for the worker closure (and its full epilogue) to finish, then drain the runtime.
     REQUIRE(exitFuture.wait_for(std::chrono::seconds {10}) == std::future_status::ready);
+    runtime->shutdown();
     REQUIRE(reporterExpiredAtDrop->load());
     REQUIRE(postDestroyErrors->load() == 0);
     REQUIRE(postDestroyWrites->load() == 0);
@@ -2931,7 +2935,9 @@ TEST_CASE("ToolTaskContext mutators after worker drops the last Server reference
   mcp::lifecycle::session::TasksCapability tasksCapability;
   tasksCapability.cancel = true;
 
+  auto runtime = mcp::runtime::Runtime::create();
   mcp::server::ServerConfiguration config;
+  config.runtime = runtime;
   config.capabilities = mcp::lifecycle::session::ServerCapabilities(std::nullopt, std::nullopt, std::nullopt, std::nullopt, toolsCapability, tasksCapability, std::nullopt);
   config.taskStore = spyStore;
 
@@ -2982,6 +2988,7 @@ TEST_CASE("ToolTaskContext mutators after worker drops the last Server reference
   sync->releaseMainDrop();
 
   REQUIRE(exitFuture.wait_for(std::chrono::seconds {10}) == std::future_status::ready);
+  runtime->shutdown();
   REQUIRE_FALSE(statusMsgResult->load());
   REQUIRE_FALSE(ttlResult->load());
   REQUIRE_FALSE(pollResult->load());

@@ -39,10 +39,10 @@ namespace mcp::jsonrpc
  *   `std::future` handlers are awaited on `Runtime::blockingExecutor()`); synchronous
  *   `dispatchRequest()` invokes the handler inline on the calling thread on threaded runtimes and
  *   on `Runtime::handlerExecutor()` on `Runtime::manual()`.
- * - Asynchronous response callbacks execute in order on a callback strand over
- *   `Runtime::handlerExecutor()`; `dispatchNotification()` runs inline on the calling thread on
- *   threaded runtimes and on the callback strand on `Runtime::manual()`.
- * - `stop()` and `~Router()` are safe to call from any thread, including inside a router callback.
+ * - Progress callbacks and asynchronous response callbacks execute in order on a callback strand
+ *   over `Runtime::handlerExecutor()`; `dispatchNotification()` runs notification method handlers
+ *   inline on the calling thread on threaded runtimes and on the callback strand on
+ *   `Runtime::manual()`.
  */
 class MCP_SDK_EXPORT Router
 {
@@ -60,8 +60,8 @@ public:
   auto setOutboundMessageSender(OutboundMessageSender sender) -> void;
 
   [[deprecated("Ignored; configure RouterOptions::runtime instead")]]
-  // NOLINTNEXTLINE(readability-convert-member-functions-to-static)
-  auto applySharedPools(const std::shared_ptr<boost::asio::thread_pool> &completionPool, const std::shared_ptr<boost::asio::thread_pool> &timeoutPool) -> void
+  // NOLINTNEXTLINE(readability-convert-member-functions-to-static,performance-unnecessary-value-param)
+  auto applySharedPools(std::shared_ptr<boost::asio::thread_pool> completionPool, std::shared_ptr<boost::asio::thread_pool> timeoutPool) -> void
   {
     if (static_cast<bool>(completionPool) != static_cast<bool>(timeoutPool))
     {

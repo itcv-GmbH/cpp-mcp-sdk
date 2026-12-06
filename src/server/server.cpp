@@ -145,6 +145,23 @@ Server::Server(std::shared_ptr<lifecycle::Session> session, ServerConfiguration 
   {
     throw std::invalid_argument("Server requires a non-null session");
   }
+  if (configuration_.routerOptionsOverride.has_value())
+  {
+#ifdef _MSC_VER
+#  pragma warning(push)
+#  pragma warning(disable : 4996)
+#else
+#  pragma GCC diagnostic push
+#  pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
+    configuration_.routerOptionsOverride->completionPool.reset();
+    configuration_.routerOptionsOverride->timeoutPool.reset();
+#ifdef _MSC_VER
+#  pragma warning(pop)
+#else
+#  pragma GCC diagnostic pop
+#endif
+  }
   session_->setRole(lifecycle::session::SessionRole::kServer);
 
   if (!configuration_.serverInfo.has_value())
@@ -389,6 +406,7 @@ auto Server::stop() -> void
   }
 
   static_cast<void>(router_.abortAllInboundRequests("Server is shutting down."));
+  router_.waitForActiveCallbacks();
   session_->stop();
 }
 

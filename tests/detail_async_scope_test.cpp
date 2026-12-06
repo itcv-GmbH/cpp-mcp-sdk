@@ -1,6 +1,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <future>
 #include <mutex>
 #include <thread>
@@ -8,6 +9,80 @@
 #include <catch2/catch_test_macros.hpp>
 #include <mcp/detail/async_scope.hpp>
 
+#if defined(__has_feature)
+#  if __has_feature(address_sanitizer)
+#    define MCP_DETAIL_NO_ALLOCATION_INJECTION 1
+#  endif
+#endif
+#if defined(__SANITIZE_ADDRESS__) && !defined(MCP_DETAIL_NO_ALLOCATION_INJECTION)
+#  define MCP_DETAIL_NO_ALLOCATION_INJECTION 1
+#endif
+#if defined(_WIN32) && defined(MCP_SDK_SHARED) && !defined(MCP_DETAIL_NO_ALLOCATION_INJECTION)
+#  define MCP_DETAIL_NO_ALLOCATION_INJECTION 1
+#endif
+
+#ifndef MCP_DETAIL_NO_ALLOCATION_INJECTION
+#  include <cstdlib>
+#  include <new>
+
+namespace scope_test_alloc
+{
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
+thread_local long failAfter = 0;
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
+thread_local long failBurst = 1;
+}  // namespace scope_test_alloc
+
+auto operator new(std::size_t size) -> void *
+{
+  long &failAfter = scope_test_alloc::failAfter;
+  if (failAfter > 0)
+  {
+    --failAfter;
+    if (failAfter == 0)
+    {
+      long &burst = scope_test_alloc::failBurst;
+      if (burst > 1)
+      {
+        --burst;
+        failAfter = 1;
+      }
+      throw std::bad_alloc();
+    }
+  }
+  void *memory = std::malloc(size == 0 ? 1 : size);  // NOLINT(cppcoreguidelines-no-malloc, hicpp-no-malloc)
+  if (memory == nullptr)
+  {
+    throw std::bad_alloc();
+  }
+  return memory;
+}
+
+auto operator new[](std::size_t size) -> void *
+{
+  return ::operator new(size);
+}
+
+auto operator delete(void *memory) noexcept -> void
+{
+  std::free(memory);  // NOLINT(cppcoreguidelines-no-malloc, hicpp-no-malloc)
+}
+
+auto operator delete[](void *memory) noexcept -> void
+{
+  std::free(memory);  // NOLINT(cppcoreguidelines-no-malloc, hicpp-no-malloc)
+}
+
+auto operator delete(void *memory, std::size_t /*size*/) noexcept -> void
+{
+  std::free(memory);  // NOLINT(cppcoreguidelines-no-malloc, hicpp-no-malloc)
+}
+
+auto operator delete[](void *memory, std::size_t /*size*/) noexcept -> void
+{
+  std::free(memory);  // NOLINT(cppcoreguidelines-no-malloc, hicpp-no-malloc)
+}
+#endif
 namespace
 {
 
@@ -259,4 +334,107 @@ TEST_CASE("async scope: adopt transfers an active lease into a stack invocation 
   }
 
   CHECK(scope.join(std::chrono::milliseconds {200}));
+}
+
+TEST_CASE("async scope: returning from join unmarks caller frames so a later callback join waits for active work", "[concurrency][cm]")
+{
+  mcp::detail::AsyncScope scope;
+
+  std::mutex mutex;
+  std::condition_variable cv;
+  bool aReturnedFromEarlyJoin = false;
+  bool bReturnedFromJoin = false;
+  bool releaseA = false;
+  std::atomic<bool> aFinished {false};
+  std::atomic<bool> aStillActiveWhenBReturned {false};
+
+  std::thread threadA(
+    [&]() -> void
+    {
+      const auto invA = scope.tryEnter();
+      REQUIRE(invA.has_value());
+      // Early join (both untimed and timed) returns immediately as sole active frame,
+      // then unmarks frame A so A is not treated as still joining once it resumes work.
+      scope.join();
+      REQUIRE(scope.join(std::chrono::milliseconds {50}));
+      {
+        const std::scoped_lock lock(mutex);
+        aReturnedFromEarlyJoin = true;
+      }
+      cv.notify_all();
+
+      {
+        std::unique_lock<std::mutex> lock(mutex);
+        cv.wait(lock, [&]() -> bool { return releaseA; });
+      }
+      aFinished.store(true, std::memory_order_release);
+    });
+
+  {
+    std::unique_lock<std::mutex> lock(mutex);
+    REQUIRE(cv.wait_for(lock, std::chrono::seconds {5}, [&]() -> bool { return aReturnedFromEarlyJoin; }));
+  }
+
+  std::thread threadB(
+    [&]() -> void
+    {
+      const auto invB = scope.tryEnter();
+      REQUIRE(invB.has_value());
+      scope.close();
+      scope.join();
+      if (!aFinished.load(std::memory_order_acquire))
+      {
+        aStillActiveWhenBReturned.store(true, std::memory_order_release);
+      }
+      {
+        const std::scoped_lock lock(mutex);
+        bReturnedFromJoin = true;
+      }
+      cv.notify_all();
+    });
+
+  bool bReturnedPrematurely = false;
+  {
+    std::unique_lock<std::mutex> lock(mutex);
+    bReturnedPrematurely = cv.wait_for(lock, std::chrono::milliseconds {40}, [&]() -> bool { return bReturnedFromJoin; });
+    releaseA = true;
+  }
+  cv.notify_all();
+
+  threadA.join();
+  threadB.join();
+
+  REQUIRE_FALSE(bReturnedPrematurely);
+  REQUIRE_FALSE(aStillActiveWhenBReturned.load());
+}
+
+TEST_CASE("async scope: noexcept join(timeout) and close() do not allocate or terminate under OOM", "[concurrency][cm]")
+{
+#ifdef MCP_DETAIL_NO_ALLOCATION_INJECTION
+  SUCCEED("Skipped under AddressSanitizer / shared CRT");
+#else
+  mcp::detail::AsyncScope root;
+  mcp::detail::AsyncScope child = root.createChild();
+  mcp::detail::AsyncScope grandchild = child.createChild();
+  int onEmptyRan = 0;
+  grandchild.onEmpty([&onEmptyRan]() -> void { ++onEmptyRan; });
+
+  {
+    const auto inv = root.tryEnter();
+    REQUIRE(inv.has_value());
+
+    scope_test_alloc::failBurst = 64;
+    scope_test_alloc::failAfter = 1;
+    const bool selfJoined = root.join(std::chrono::milliseconds {5});
+    root.close();
+    scope_test_alloc::failAfter = 0;
+    scope_test_alloc::failBurst = 1;
+
+    CHECK(selfJoined);
+    CHECK(root.isClosed());
+    CHECK(child.isClosed());
+    CHECK(grandchild.isClosed());
+    CHECK(onEmptyRan == 1);
+  }
+#endif
 }
