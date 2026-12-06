@@ -47,9 +47,9 @@ namespace mcp::detail
  * @subsection Thread Safety
  * - start(), stop(), join() and isRunning() may be called concurrently from any thread
  *   other than the loop's own; start() and join() are serialised with each other
- * - The loop's own thread cannot join itself: inside the loop body call only stop(),
- *   isRunning() and, while the loop runs, start() (a no-op then); never join(), the
- *   destructor, or a start() after stop()
+ * - The loop's own thread cannot join itself: inside the loop body call only stop()
+ *   and isRunning(); never start(), join() or the destructor. A start() from the body
+ *   can meet a join() that another thread began after a stop(), and then neither returns
  */
 class MCP_SDK_EXPORT InboundLoop
 {

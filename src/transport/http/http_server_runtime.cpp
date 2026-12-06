@@ -1611,9 +1611,11 @@ struct HttpServerRuntime::Impl
       // Launch worker threads. Should starting one throw, the ones already
       // started must be joined before the error leaves this frame: destroying
       // a joinable std::thread terminates the process. The armed accept chain
-      // keeps their run() busy, so the context is stopped first; handlers
-      // still queued (the accept, a connection a worker already took) are
-      // destroyed with the context.
+      // keeps their run() busy, so the context is stopped first. A worker that
+      // is already inside a request handler finishes that handler before its
+      // join returns. A connection a worker had accepted is not served any
+      // further: its queued handlers never run, and they keep the stopped
+      // context alive.
       std::vector<std::thread> workers;
       workers.reserve(concurrencyHint);
       try
