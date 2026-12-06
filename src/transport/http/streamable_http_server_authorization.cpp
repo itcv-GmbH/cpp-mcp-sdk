@@ -471,19 +471,20 @@ auto StreamableHttpServer::Impl::verifyBlocking(const auth::OAuthServerAuthoriza
 {
   try
   {
-    const auto runVerification = [&verificationRequest, &authorization]() -> auth::OAuthTokenVerificationResult
-    { return authorization.tokenVerifier->verifyToken(verificationRequest); };
     if (!authorization.tokenVerificationExecutor)
     {
-      return runVerification();
+      return authorization.tokenVerifier->verifyToken(verificationRequest);
     }
 
-    // The reference capture is safe because pending.get() cannot return
-    // before the executor has run the task (or dropped it, which throws
-    // through the packaged future).
-    std::packaged_task<auth::OAuthTokenVerificationResult()> task(runVerification);
-    std::future<auth::OAuthTokenVerificationResult> pending = task.get_future();
-    authorization.tokenVerificationExecutor([&task]() -> void { task(); });
+    // Only the closure handed to the executor owns the task, and the task
+    // owns a copy of the request and a share of the verifier. An executor
+    // that destroys the closure unrun breaks the promise, so pending.get()
+    // throws and the token is refused; one that runs it after this call
+    // returned (it threw, for example) touches nothing on this stack.
+    auto task = std::make_shared<std::packaged_task<auth::OAuthTokenVerificationResult()>>(
+      [verifier = authorization.tokenVerifier, verificationRequest]() -> auth::OAuthTokenVerificationResult { return verifier->verifyToken(verificationRequest); });
+    std::future<auth::OAuthTokenVerificationResult> pending = task->get_future();
+    authorization.tokenVerificationExecutor([task = std::move(task)]() -> void { (*task)(); });
     return pending.get();
   }
   catch (...)
