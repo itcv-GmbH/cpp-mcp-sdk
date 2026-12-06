@@ -7,6 +7,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Execution runtime (`mcp::runtime::Runtime`, `RuntimeOptions`)**: shared, owned-pool (`Runtime::create`), single-threaded
+  stepwise (`Runtime::manual`), and executor-adopting (`Runtime::adopt`) runtimes separating I/O, request-handler, and
+  blocking hook execution, plus `runtime` configuration fields on `SessionOptions`, `ServerConfiguration`, and
+  `RouterOptions` (and reserved `runtime` fields on HTTP/runner options for upcoming transport integration).
+- **Asynchronous JSON-RPC routing (`jsonrpc::AsyncRequestHandler`, `jsonrpc::Responder`)**: non-blocking request handlers
+  with move-only, exactly-once `Responder` completion, `Router::registerAsyncRequestHandler()`, `Router::dispatchInbound()`,
+  callback-based `Router::sendRequest(…, callback)`, `Router::stop()`, `Router::abortAllInboundRequests()`, and
+  `Router::waitForActiveCallbacks()`.
+
 ### Fixed
 
 - **HTTP server authorization**: when `tokenVerificationExecutor` drops a verification task,
@@ -32,10 +43,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `registerTool` and `unregisterTool` report `notifications/tools/list_changed` send failures via `errorReporter`
   instead of throwing after mutating the registry, and a task whose creation is reported as failed no longer stays
   `working` in the task store.
-- **`Router`**: without an error reporter, a `tasks/cancel` or `notifications/cancelled` that cannot be sent no longer
-  throws `std::bad_function_call`. When the timeout of a request cannot be armed, `sendRequest()` completes the returned
-  future with an internal error instead of throwing, and the request no longer counts against
-  `maxConcurrentInFlightRequests` (its request id remains consumed in the session's duplicate-id set).
+- **`Router`**: moved onto a strand-confined core over `Runtime` with zero private thread pools, detached threads, or
+  locks. Pending legacy `std::future` handlers await on `Runtime::blockingExecutor()` without stalling ready or async
+  requests on the same or sibling routers; `Router::stop()` and `Server::stop()` immediately fail pending inbound requests
+  instead of waiting for `~Router()`; concurrent `stopOutboundRequests()` calls wait until all stopped promises are
+  completed; in-flight `OutboundMessageSender` calls finish before `stopOutboundRequests()` completes their futures and
+  post-stop `sendRequest()` calls never invoke the sender; dropping the last `Router` owner inside a handler is memory-safe;
+  `2026-07-28` stateless outbound and inbound request ids can be reused once answered while legacy duplicate-id sets are
+  bounded; without an error reporter, an unsent `tasks/cancel` or `notifications/cancelled` no longer throws
+  `std::bad_function_call`; and when a request timeout cannot be armed, `sendRequest()` completes the future with an
+  internal error without leaking an in-flight slot.
 - **Streamable HTTP client transport**: listen-loop failures reach `errorReporter` also when moving the options into the
   client empties `options.errorReporter` (always on libstdc++ and MSVC; on libc++ when the reporter exceeds the
   small-object buffer of `std::function`).
@@ -43,8 +60,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   thread creation throws leaves `isRunning()` false so a later `start()` can run; and `join()` from two threads at once
   no longer races or fails with `std::system_error`.
 
+### Deprecated
+- `RouterOptions::completionPool`, `RouterOptions::timeoutPool`, and `Router::applySharedPools()` are deprecated no-ops;
+  configure `RouterOptions::runtime` instead.
+
+### Removed
+
+- Unreleased `Router::stopTimeoutWorker()`, `Router::isCurrentThreadTimeoutWorker()`, and
+  `Router::isCurrentThreadAnyTimeoutWorker()` (superseded by `Router::stop()` and strand-bound `Runtime` timers).
+
 ### Changed
 
+- Request handlers dispatched via `Router::dispatchInbound()` run on `Runtime::handlerExecutor()`, and asynchronous
+  `Router` response callbacks run in order on a callback strand over `Runtime::handlerExecutor()` (synchronous
+  `Router::dispatchRequest()` and `Router::dispatchNotification()` continue to invoke handlers inline on threaded runtimes
+  and on the runtime's strand on `Runtime::manual()`).
 - A moved-from `HttpServerRuntime` or `StreamableHttpServerRunner` throws `std::logic_error` from `start()`, from the
   handler setters and from `options()`.
 - Documentation: the default of `sharedCompletionPool` is a fixed pool of 4 workers; `client.hpp` no longer names a
