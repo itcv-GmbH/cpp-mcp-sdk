@@ -1169,19 +1169,40 @@ StreamableHttpServerRunner::StreamableHttpServerRunner(ServerFactory serverFacto
 
 StreamableHttpServerRunner::~StreamableHttpServerRunner()
 {
-  if (impl_->running.load())
+  // A moved-from runner owns no state.
+  if (!impl_)
   {
-    stop();
+    return;
   }
+  stop();
   impl_->stopAllServers();
 }
 
 StreamableHttpServerRunner::StreamableHttpServerRunner(StreamableHttpServerRunner &&other) noexcept = default;
 
-auto StreamableHttpServerRunner::operator=(StreamableHttpServerRunner &&other) noexcept -> StreamableHttpServerRunner & = default;
+auto StreamableHttpServerRunner::operator=(StreamableHttpServerRunner &&other) noexcept -> StreamableHttpServerRunner &
+{
+  if (this != &other)
+  {
+    // The replaced state shuts down as the destructor would shut it down:
+    // its I/O threads use it until its runtime is stopped.
+    if (impl_)
+    {
+      stop();
+      impl_->stopAllServers();
+    }
+    impl_ = std::move(other.impl_);
+  }
+  return *this;
+}
 
 auto StreamableHttpServerRunner::start() -> void
 {
+  if (!impl_)
+  {
+    throw std::logic_error(std::string(kName) + "::start: the runner was moved from");
+  }
+
   if (impl_->running.load())
   {
     return;
@@ -1212,27 +1233,32 @@ auto StreamableHttpServerRunner::start() -> void
     impl_->spareServer = std::move(probe);
   }
 
+  // The callbacks capture the state, not this runner object: a move hands
+  // the state, which owns the transport and the runtime that hold them, to
+  // another runner object.
+  Impl *const impl = impl_.get();
+
   // Set up handlers on the streamable server
-  impl_->streamableServer.setRequestHandler([this](const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> transport::http::StreamableRequestResult
-                                            { return impl_->handleRequest(context, request); });
+  impl->streamableServer.setRequestHandler([impl](const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> transport::http::StreamableRequestResult
+                                           { return impl->handleRequest(context, request); });
 
-  impl_->streamableServer.setNotificationHandler([this](const jsonrpc::RequestContext &context, const jsonrpc::Notification &notification) -> bool
-                                                 { return impl_->handleNotification(context, notification); });
+  impl->streamableServer.setNotificationHandler([impl](const jsonrpc::RequestContext &context, const jsonrpc::Notification &notification) -> bool
+                                                { return impl->handleNotification(context, notification); });
 
-  impl_->streamableServer.setResponseHandler([this](const jsonrpc::RequestContext &context, const jsonrpc::Response &response) -> bool
-                                             { return impl_->handleResponse(context, response); });
+  impl->streamableServer.setResponseHandler([impl](const jsonrpc::RequestContext &context, const jsonrpc::Response &response) -> bool
+                                            { return impl->handleResponse(context, response); });
 
   // Subscriptions: activate listen-stream registry entries once the transport
   // has created the request-scoped stream and queued the acknowledgment, and
   // cancel them as soon as their stream's reader goes away.
-  impl_->streamableServer.setStreamOpenedHandler([this](const std::string &streamId) -> void { impl_->onStreamOpened(streamId); });
-  impl_->streamableServer.setStreamClosedHandler([this](const std::string &streamId) -> void { impl_->onStreamClosed(streamId); });
+  impl->streamableServer.setStreamOpenedHandler([impl](const std::string &streamId) -> void { impl->onStreamOpened(streamId); });
+  impl->streamableServer.setStreamClosedHandler([impl](const std::string &streamId) -> void { impl->onStreamClosed(streamId); });
 
   // What follows every answered HTTP request.
-  const auto afterResponse = [this](const transport::http::ServerRequest &answered, const transport::http::ServerResponse &response) -> void
+  const auto afterResponse = [impl](const transport::http::ServerRequest &answered, const transport::http::ServerResponse &response) -> void
   {
     // Opportunistic eviction on each HTTP request
-    impl_->evictStaleSessions();
+    impl->evictStaleSessions();
 
     // A session the transport no longer serves loses its server here: after a DELETE the
     // transport accepted, and after a 404 for an unknown, expired or terminated session.
@@ -1251,19 +1277,19 @@ auto StreamableHttpServerRunner::start() -> void
     }
 
     const std::string_view sessionId = transport::http::detail::trimAsciiWhitespace(*sessionIdHeader);
-    if (transport::http::isValidSessionId(sessionId) && impl_->streamableServer.sessionState(sessionId) != transport::http::SessionLookupState::kActive)
+    if (transport::http::isValidSessionId(sessionId) && impl->streamableServer.sessionState(sessionId) != transport::http::SessionLookupState::kActive)
     {
-      impl_->removeServer(std::string(sessionId));
+      impl->removeServer(std::string(sessionId));
     }
   };
 
   // Set up the runtime to delegate to the streamable server.
-  if (!impl_->options.transportOptions.http.authorization.has_value())
+  if (!impl->options.transportOptions.http.authorization.has_value())
   {
-    impl_->runtime.setRequestHandler(
-      [this, afterResponse](const transport::http::ServerRequest &request) -> transport::http::ServerResponse
+    impl->runtime.setRequestHandler(
+      [impl, afterResponse](const transport::http::ServerRequest &request) -> transport::http::ServerResponse
       {
-        transport::http::ServerResponse response = impl_->streamableServer.handleRequest(request);
+        transport::http::ServerResponse response = impl->streamableServer.handleRequest(request);
         afterResponse(request, response);
         return response;
       });
@@ -1273,8 +1299,8 @@ auto StreamableHttpServerRunner::start() -> void
     // A request whose bearer token cannot be verified at once is deferred: no
     // I/O worker waits for the verifier, and the request continues on one
     // when the result is in.
-    impl_->runtime.setDeferrableRequestHandler(
-      [this, afterResponse](const std::shared_ptr<const transport::http::ServerRequest> &request,
+    impl->runtime.setDeferrableRequestHandler(
+      [impl, afterResponse](const std::shared_ptr<const transport::http::ServerRequest> &request,
                             const transport::http::HttpResumeFunction &resume) -> std::optional<transport::http::ServerResponse>
       {
         const transport::http::HttpResumeFunction resumeThenCleanUp = [request, resume, afterResponse](transport::http::HttpResponseContinuation continuation) -> void
@@ -1288,7 +1314,7 @@ auto StreamableHttpServerRunner::start() -> void
             });
         };
 
-        std::optional<transport::http::ServerResponse> response = impl_->streamableServer.handleRequestDeferrable(request, resumeThenCleanUp);
+        std::optional<transport::http::ServerResponse> response = impl->streamableServer.handleRequestDeferrable(request, resumeThenCleanUp);
         if (response.has_value())
         {
           afterResponse(*request, *response);
@@ -1299,13 +1325,13 @@ auto StreamableHttpServerRunner::start() -> void
   }
 
   // Start the runtime
-  impl_->runtime.start();
+  impl->runtime.start();
   impl_->running.store(true);
 }
 
 auto StreamableHttpServerRunner::stop() noexcept -> void
 {
-  if (!impl_->running.load())
+  if (!impl_ || !impl_->running.load())
   {
     return;
   }
@@ -1332,26 +1358,30 @@ auto StreamableHttpServerRunner::stop() noexcept -> void
 
 auto StreamableHttpServerRunner::isRunning() const noexcept -> bool
 {
-  return impl_->running.load();
+  return impl_ != nullptr && impl_->running.load();
 }
 
 auto StreamableHttpServerRunner::localPort() const noexcept -> std::uint16_t
 {
-  return impl_->runtime.localPort();
+  return impl_ != nullptr ? impl_->runtime.localPort() : std::uint16_t {0};
 }
 
 auto StreamableHttpServerRunner::streamCount() const -> std::size_t
 {
-  return impl_->streamableServer.streamCount();
+  return impl_ != nullptr ? impl_->streamableServer.streamCount() : 0U;
 }
 
 auto StreamableHttpServerRunner::pendingSessionCount() const -> std::size_t
 {
-  return impl_->streamableServer.pendingSessionCount();
+  return impl_ != nullptr ? impl_->streamableServer.pendingSessionCount() : 0U;
 }
 
 auto StreamableHttpServerRunner::options() const -> const StreamableHttpServerRunnerOptions &
 {
+  if (!impl_)
+  {
+    throw std::logic_error(std::string(kName) + "::options: the runner was moved from");
+  }
   return impl_->options;
 }
 
