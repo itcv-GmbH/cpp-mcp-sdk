@@ -988,27 +988,46 @@ auto Router::sendRequest(const RequestContext &context, Request request, Outboun
     return responseFuture;
   }
 
-  armRequestTimeout(inFlightRequest, options.timeout);
-
-  const auto sendError = dispatchOutboundMessage(context, Message {inFlightRequest->request});
-  if (!sendError.has_value())
+  // Arming the timeout can throw, for example when the timeout pool's first
+  // timer cannot create the pool's reactor for lack of a file descriptor.
+  // Such a request is not sent. Like a request whose send fails, it is
+  // reported through the returned future instead of an exception, and its
+  // registration (in-flight entry, progress token) is removed so that it stops
+  // counting against maxConcurrentInFlightRequests.
+  try
   {
+    armRequestTimeout(inFlightRequest, options.timeout);
+  }
+  catch (const std::exception &error)
+  {
+    failUnsentRequest(inFlightRequest->request.id, "Failed to arm outbound request timeout.", std::string(error.what()));
     return responseFuture;
   }
 
-  const std::shared_ptr<InFlightRequestState> failedRequest = popInFlightRequest(inFlightRequest->request.id, MarkIgnoredResponseId::kNo);
-  if (failedRequest != nullptr)
+  auto sendError = dispatchOutboundMessage(context, Message {inFlightRequest->request});
+  if (sendError.has_value())
   {
-    if (failedRequest->timeoutTimer)
-    {
-      failedRequest->timeoutTimer->cancel();
-      failedRequest->timeoutTimer.reset();
-    }
-
-    detail::setPromiseValueNoThrow(failedRequest->promise, detail::makeInternalErrorResponse(failedRequest->request.id, "Failed to send outbound request.", sendError));
+    failUnsentRequest(inFlightRequest->request.id, "Failed to send outbound request.", std::move(sendError));
   }
 
   return responseFuture;
+}
+
+auto Router::failUnsentRequest(const RequestId &requestId, std::string message, std::optional<std::string> data) -> void
+{
+  const std::shared_ptr<InFlightRequestState> failedRequest = popInFlightRequest(requestId, MarkIgnoredResponseId::kNo);
+  if (failedRequest == nullptr)
+  {
+    return;
+  }
+
+  if (failedRequest->timeoutTimer)
+  {
+    failedRequest->timeoutTimer->cancel();
+    failedRequest->timeoutTimer.reset();
+  }
+
+  detail::setPromiseValueNoThrow(failedRequest->promise, detail::makeInternalErrorResponse(requestId, std::move(message), std::move(data)));
 }
 
 auto Router::sendNotification(const RequestContext &context, Notification notification) const -> void

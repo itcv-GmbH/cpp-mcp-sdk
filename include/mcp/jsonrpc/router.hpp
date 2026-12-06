@@ -89,7 +89,8 @@ namespace mcp::jsonrpc
  * - dispatchResponse() returns bool; does not throw directly
  *
  * @subsection Request Operations
- * - sendRequest() may throw std::runtime_error on transport or serialization failure
+ * - sendRequest() reports a request whose timeout cannot be armed or whose send fails
+ *   through the returned future (an internal error response) and does not throw for it
  * - sendNotification() returns void; does not throw directly
  *
  * @subsection Progress Operations
@@ -241,6 +242,10 @@ private:
   auto popInFlightRequest(const RequestId &requestId, MarkIgnoredResponseId markIgnoredResponseId) -> std::shared_ptr<InFlightRequestState>;
   auto armRequestTimeout(const std::shared_ptr<InFlightRequestState> &inFlightRequest, std::chrono::milliseconds timeout) -> void;
   auto handleRequestTimeout(const RequestId &requestId) -> void;
+  /// Removes a request that was registered but not sent (its timeout could not
+  /// be armed, or its send failed) and completes its future with an internal
+  /// error carrying @p message and @p data.
+  auto failUnsentRequest(const RequestId &requestId, std::string message, std::optional<std::string> data) -> void;
   static auto completeInboundRequest(const std::shared_ptr<InboundState> &inboundState, const RequestContext &context, const RequestId &requestId) -> void;
 
   auto markInboundRequestActive(const RequestContext &context, const Request &request, const std::shared_ptr<std::promise<Response>> &responsePromise)
