@@ -104,7 +104,12 @@ auto Server::registerTool(ToolDefinition definition, ToolHandler handler) -> voi
   {
     const std::scoped_lock lock(toolsMutex_);
     detail::throwIfDuplicateExists(tools_, definition.name, [](const RegisteredTool &registeredTool) -> std::string_view { return registeredTool.definition.name; }, "Tool");
+    auto sharedDefinition = std::make_shared<const ToolDefinition>(definition);
     tools_.push_back(RegisteredTool {std::move(definition), std::move(handler)});
+    if (taskWorkers_)
+    {
+      taskWorkers_->toolDefinitions[tools_.back().definition.name] = std::move(sharedDefinition);
+    }
   }
 
   static_cast<void>(notifyToolsListChanged());
@@ -120,6 +125,10 @@ auto Server::unregisterTool(std::string_view name) -> bool
 
     if (iter != tools_.end())
     {
+      if (taskWorkers_)
+      {
+        taskWorkers_->toolDefinitions.erase(iter->definition.name);
+      }
       tools_.erase(iter);
       removed = true;
     }
@@ -455,7 +464,7 @@ auto Server::handleToolsCallRequest(const jsonrpc::RequestContext &context, cons
     arguments = params["arguments"];
   }
 
-  std::optional<ToolDefinition> definition;
+  std::shared_ptr<const ToolDefinition> definition;
   ToolHandler handler;
   {
     const std::scoped_lock lock(toolsMutex_);
@@ -466,7 +475,17 @@ auto Server::handleToolsCallRequest(const jsonrpc::RequestContext &context, cons
       return detail::makeInvalidParamsResponse(request.id, "Unknown tool: " + toolName);
     }
 
-    definition = toolIter->definition;
+    if (taskWorkers_)
+    {
+      if (const auto defIt = taskWorkers_->toolDefinitions.find(toolName); defIt != taskWorkers_->toolDefinitions.end())
+      {
+        definition = defIt->second;
+      }
+    }
+    if (!definition)
+    {
+      definition = std::make_shared<const ToolDefinition>(toolIter->definition);
+    }
     handler = toolIter->handler;
   }
 
@@ -494,7 +513,7 @@ auto Server::handleToolsCallRequest(const jsonrpc::RequestContext &context, cons
     }
   }
 
-  if (!definition.has_value() || handler == nullptr)
+  if (definition == nullptr || handler == nullptr)
   {
     return jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "Tool registration is incomplete"), request.id);
   }
@@ -599,7 +618,6 @@ auto Server::handleToolsCallRequest(const jsonrpc::RequestContext &context, cons
   try
   {
     taskReceiver_->trackCancellation(createdTaskId);
-    ToolDefinition definitionCopy = *definition;
     ToolHandler handlerCopy = handler;
     jsonrpc::JsonValue argumentsCopy = std::move(arguments);
     jsonrpc::RequestContext backgroundContext = context;
@@ -611,7 +629,7 @@ auto Server::handleToolsCallRequest(const jsonrpc::RequestContext &context, cons
       context,
       [taskId = createdTaskId,
        toolName,
-       definitionCopy = std::move(definitionCopy),
+       definition,
        handlerCopy = std::move(handlerCopy),
        argumentsCopy = std::move(argumentsCopy),
        backgroundContext = std::move(backgroundContext),
@@ -621,7 +639,7 @@ auto Server::handleToolsCallRequest(const jsonrpc::RequestContext &context, cons
         try
         {
           const jsonrpc::Response toolResponse = detail::executeToolCall(
-            backgroundContext, jsonrpc::RequestId {std::string("task-") + taskId}, toolName, definitionCopy, handlerCopy, std::move(argumentsCopy), std::nullopt, std::nullopt);
+            backgroundContext, jsonrpc::RequestId {std::string("task-") + taskId}, toolName, *definition, handlerCopy, std::move(argumentsCopy), std::nullopt, std::nullopt);
 
           if (!workersState->serverDestroyed.load(std::memory_order_acquire))
           {

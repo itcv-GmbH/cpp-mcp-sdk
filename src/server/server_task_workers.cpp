@@ -173,6 +173,20 @@ auto Server::launchToolTask(const jsonrpc::RequestContext &context,
     return jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "Task receiver is unavailable"), requestId);
   }
 
+  std::shared_ptr<const ToolDefinition> definitionShared;
+  if (taskWorkers_)
+  {
+    const std::scoped_lock lock(toolsMutex_);
+    if (const auto defIt = taskWorkers_->toolDefinitions.find(toolName); defIt != taskWorkers_->toolDefinitions.end())
+    {
+      definitionShared = defIt->second;
+    }
+  }
+  if (!definitionShared)
+  {
+    definitionShared = std::make_shared<const ToolDefinition>(definition);
+  }
+
   util::TaskCreateOptions createOptions;
   createOptions.ttl = launch.options.ttlMs.has_value() ? launch.options.ttlMs : configuration_.defaultTaskTtl;
   createOptions.pollInterval = launch.options.pollIntervalMs;
@@ -200,7 +214,6 @@ auto Server::launchToolTask(const jsonrpc::RequestContext &context,
 
     std::string workerTaskId = taskId;
     std::string workerToolName = toolName;
-    ToolDefinition definitionCopy = definition;
     jsonrpc::RequestContext backgroundContext = context;
     const std::shared_ptr<util::TaskReceiver> taskReceiver = taskReceiver_;
     const std::shared_ptr<TaskWorkerState> workersState = taskWorkers_;
@@ -210,7 +223,7 @@ auto Server::launchToolTask(const jsonrpc::RequestContext &context,
       context,
       [taskId = std::move(workerTaskId),
        toolName = std::move(workerToolName),
-       definitionCopy = std::move(definitionCopy),
+       definitionShared = std::move(definitionShared),
        arguments = std::move(arguments),
        backgroundContext = std::move(backgroundContext),
        taskReceiver,
@@ -231,7 +244,7 @@ auto Server::launchToolTask(const jsonrpc::RequestContext &context,
             {
               throw ToolCallError(jsonrpc::makeInternalError(std::nullopt, "Task work returned input_required; use ToolTaskContext::requestInput"));
             }
-            toolResponse = detail::makeToolCallResponse(backgroundContext, jsonrpc::RequestId {std::string("task-") + taskId}, toolName, definitionCopy, std::move(result));
+            toolResponse = detail::makeToolCallResponse(backgroundContext, jsonrpc::RequestId {std::string("task-") + taskId}, toolName, *definitionShared, std::move(result));
             // The inlined result is the 2026-07-28 CallToolResult (tasks.md
             // "CompletedTask": the original request's result structure), whose
             // resultType is required; a direct response gets it on the way out.

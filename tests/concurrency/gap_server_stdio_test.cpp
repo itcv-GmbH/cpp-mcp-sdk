@@ -1529,6 +1529,8 @@ TEST_CASE("server: a task tools/call whose worker cannot be started is answered 
   definition.inputSchema = mcp::jsonrpc::JsonValue::object();
   definition.inputSchema["type"] = "object";
   definition.inputSchema["properties"] = mcp::jsonrpc::JsonValue::object();
+  definition.inputSchema["properties"]["x"] = mcp::jsonrpc::JsonValue::object();
+  definition.inputSchema["properties"]["x"]["type"] = "string";
   definition.execution = mcp::jsonrpc::JsonValue::object();
   (*definition.execution)["taskSupport"] = "optional";
   server->registerTool(std::move(definition),
@@ -1649,6 +1651,8 @@ TEST_CASE("server: a task tools/call whose worker cannot be started is answered 
   modernDef.inputSchema = mcp::jsonrpc::JsonValue::object();
   modernDef.inputSchema["type"] = "object";
   modernDef.inputSchema["properties"] = mcp::jsonrpc::JsonValue::object();
+  modernDef.inputSchema["properties"]["x"] = mcp::jsonrpc::JsonValue::object();
+  modernDef.inputSchema["properties"]["x"]["type"] = "string";
   modernServer->registerTool(std::move(modernDef),
                              [modernProbe](const mcp::server::ToolCallContext &) -> mcp::server::CallToolResult
                              {
@@ -1659,6 +1663,23 @@ TEST_CASE("server: a task tools/call whose worker cannot be started is answered 
                                    taskResult.content.push_back(makeTextContent("modern-done"));
                                    return taskResult;
                                  });
+                             });
+
+  mcp::server::ToolDefinition modernStaticDef;
+  modernStaticDef.name = "modern-static";
+  modernStaticDef.inputSchema = mcp::jsonrpc::JsonValue::object();
+  modernStaticDef.inputSchema["type"] = "object";
+  modernStaticDef.inputSchema["properties"] = mcp::jsonrpc::JsonValue::object();
+  modernStaticDef.inputSchema["properties"]["x"] = mcp::jsonrpc::JsonValue::object();
+  modernStaticDef.inputSchema["properties"]["x"]["type"] = "string";
+  modernStaticDef.execution = mcp::jsonrpc::JsonValue::object();
+  (*modernStaticDef.execution)["taskSupport"] = "optional";
+  modernServer->registerTool(std::move(modernStaticDef),
+                             [modernProbe](const mcp::server::ToolCallContext &) -> mcp::server::CallToolResult
+                             {
+                               mcp::server::CallToolResult taskResult;
+                               taskResult.content.push_back(makeTextContent("modern-static-done"));
+                               return taskResult;
                              });
   const long modernBaseline = modernProbe.use_count();
   const auto modernWorkersIdle = [&modernProbe, modernBaseline]() -> bool { return modernProbe.use_count() == modernBaseline; };
@@ -1755,6 +1776,44 @@ TEST_CASE("server: a task tools/call whose worker cannot be started is answered 
     REQUIRE(waitUntil(kMustHappen, noModernTaskStillWorking));
   }
 
+  const auto callModernStaticTaskTool = [&modernServer, &modernStore, &makeModernMeta, &lastCallAllocations](std::int64_t id) -> mcp::jsonrpc::Response
+  {
+    mcp::jsonrpc::Request request;
+    request.id = id;
+    request.method = "tools/call";
+    mcp::jsonrpc::JsonValue params = mcp::jsonrpc::JsonValue::object();
+    params["name"] = "modern-static";
+    params["arguments"] = mcp::jsonrpc::JsonValue::object();
+    params["_meta"] = makeModernMeta();
+    request.params = std::move(params);
+    std::future<mcp::jsonrpc::Response> responseFuture = modernServer->handleRequest(mcp::jsonrpc::RequestContext {}, request);
+    lastCallAllocations = gap_allocation::allocations;
+    modernStore->armWith.store(0);
+    modernStore->armBurst.store(1);
+    gap_allocation::failAfter = 0;
+    gap_allocation::failBurst = 1;
+    try
+    {
+      return responseFuture.get();
+    }
+    catch (const std::bad_alloc &)
+    {
+      return mcp::jsonrpc::makeErrorResponse(mcp::jsonrpc::makeInternalError(std::nullopt, "bad_alloc"), id);
+    }
+  };
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(callModernStaticTaskTool(nextId++)));
+  REQUIRE(waitUntil(kMustHappen, modernWorkersIdle));
+  const long modernStaticSweepLimit = std::max<long>(1, lastCallAllocations - tailJsonDestructorAllocations);
+  for (long failAt = 1; failAt <= modernStaticSweepLimit; ++failAt)
+  {
+    modernStore->armBurst.store(1);
+    modernStore->armWith.store(failAt);
+    const mcp::jsonrpc::Response response = callModernStaticTaskTool(nextId++);
+    INFO("modern-static allocation " << failAt << " of " << modernStaticSweepLimit);
+    static_cast<void>(response);
+    REQUIRE(waitUntil(kMustHappen, modernWorkersIdle));
+    REQUIRE(waitUntil(kMustHappen, noModernTaskStillWorking));
+  }
   const mcp::jsonrpc::Response modernCreated = callModernTaskTool(nextId++);
   REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(modernCreated));
   REQUIRE(waitUntil(kMustHappen, modernWorkersIdle));

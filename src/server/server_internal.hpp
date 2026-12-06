@@ -15,6 +15,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -49,6 +50,7 @@ struct Server::TaskWorkerState
   ErrorReporter errorReporter;
   std::vector<std::shared_ptr<Entry>> entries;
   std::set<std::thread::id> joiningThreadIds;
+  std::unordered_map<std::string, std::shared_ptr<const ToolDefinition>> toolDefinitions;
 
   auto reportError(const sdk::ErrorEvent &event) noexcept -> void
   {
