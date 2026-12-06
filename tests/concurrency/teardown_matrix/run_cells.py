@@ -48,6 +48,9 @@ REPO_ROOT = HERE.parents[2]
 TABLE_FILES = ("cells_router.json", "cells_client.json", "cells_server.json")
 EXECUTABLE = "mcp_sdk_test_concurrency_teardown_matrix"
 ABANDON_EXIT_CODE = 86  # cm_support::kAbandonExitCode
+SANITIZER_OPTION_VARS = ("ASAN_OPTIONS", "TSAN_OPTIONS", "UBSAN_OPTIONS")
+QUIET_SIGNAL_EXIT_BASE = 128
+QUIET_SIGNAL_EXIT_MAX = 128 + 31
 CANONICAL_KEYS = ("id", "status", "reason", "observed", "sanitizer", "intermittent")
 DETAIL_LIMIT = 600
 
@@ -209,8 +212,18 @@ def classify(cell_id: str, returncode: Optional[int], stdout: str, stderr: str, 
     return "fail", f"exit {returncode}: " + cell_line.group(3)
 
 
+def prepare_env(base_env: Dict[str, str], cell_id: str, platform: str = sys.platform) -> Dict[str, str]:
+    env = dict(base_env, MCP_CM_MATRIX_CELL=cell_id)
+    if platform == "darwin":
+        for var in SANITIZER_OPTION_VARS:
+            existing = env.get(var, "").strip()
+            if "abort_on_error" not in existing:
+                env[var] = f"{existing}:abort_on_error=0" if existing else "abort_on_error=0"
+    return env
+
+
 def run_cell(executable: Path, cell_id: str, timeout: float) -> CellResult:
-    env = dict(os.environ, MCP_CM_MATRIX_CELL=cell_id)
+    env = prepare_env(dict(os.environ), cell_id)
     extra = {"start_new_session": True} if os.name == "posix" else {}
     started = time.monotonic()
     process = subprocess.Popen(
@@ -233,6 +246,13 @@ def run_cell(executable: Path, cell_id: str, timeout: float) -> CellResult:
             process.kill()
         stdout, stderr = process.communicate()
         returncode = None
+    if (
+        returncode is not None
+        and sys.platform == "darwin"
+        and env.get("MCP_SDK_ALLOW_MACOS_CRASH_REPORTER") != "1"
+        and QUIET_SIGNAL_EXIT_BASE < returncode <= QUIET_SIGNAL_EXIT_MAX
+    ):
+        returncode = -(returncode - QUIET_SIGNAL_EXIT_BASE)
     duration_ms = int((time.monotonic() - started) * 1000)
     result, detail = classify(cell_id, returncode, stdout, stderr, timeout)
     return CellResult(cell_id, result, duration_ms, shorten(detail))

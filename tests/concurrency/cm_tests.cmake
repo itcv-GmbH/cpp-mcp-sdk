@@ -121,7 +121,7 @@ set_tests_properties(mcp_sdk_test_concurrency_teardown_matrix PROPERTIES TIMEOUT
 
 # Round-trip benchmark (plan lane L9).
 if(MCP_SDK_BENCHMARKS)
-    add_executable(mcp_sdk_bench_roundtrip perf/roundtrip_bench.cpp)
+    add_executable(mcp_sdk_bench_roundtrip perf/roundtrip_bench.cpp $<$<BOOL:${APPLE}>:$<TARGET_OBJECTS:mcp_test_macos_quiet_crash_signals>>)
     target_link_libraries(mcp_sdk_bench_roundtrip PRIVATE mcp::sdk)
     target_compile_definitions(mcp_sdk_bench_roundtrip PRIVATE ${_mcp_cm_test_definitions} MCP_BENCH_BUILD_TYPE="$<CONFIG>")
     add_dependencies(mcp_sdk_bench_roundtrip mcp_sdk_test_stdio_subprocess_server mcp_sdk_test_matrix_stdio_server)
