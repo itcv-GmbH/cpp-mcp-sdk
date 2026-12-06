@@ -954,7 +954,7 @@ auto Router::handleRequestTimeout(const RequestId &requestId) -> void
       auto cancelError = dispatchOutboundMessage(timedOutRequest->context, Message {std::move(cancelRequest)});
       if (cancelError.has_value())
       {
-        options_.errorReporter(mcp::sdk::ErrorEvent {"Router::handleRequestTimeout", "Failed to send task cancellation: " + *cancelError});
+        reportError(options_.errorReporter, "Router::handleRequestTimeout", "Failed to send task cancellation: " + *cancelError);
       }
     }
 
@@ -965,7 +965,7 @@ auto Router::handleRequestTimeout(const RequestId &requestId) -> void
   auto cancelError = dispatchOutboundMessage(timedOutRequest->context, Message {std::move(cancelNotification)});
   if (cancelError.has_value())
   {
-    options_.errorReporter(mcp::sdk::ErrorEvent {"Router::handleRequestTimeout", "Failed to send cancellation notification: " + *cancelError});
+    reportError(options_.errorReporter, "Router::handleRequestTimeout", "Failed to send cancellation notification: " + *cancelError);
   }
 }
 
@@ -1083,7 +1083,7 @@ auto Router::dispatchResponse(const RequestContext &context, const Response &res
         auto cancelError = dispatchOutboundMessage(*pendingTaskCancellationContext, Message {std::move(cancelRequest)});
         if (cancelError.has_value())
         {
-          options_.errorReporter(mcp::sdk::ErrorEvent {"Router::dispatchResponse", "Failed to send late task cancellation: " + *cancelError});
+          reportError(options_.errorReporter, "Router::dispatchResponse", "Failed to send late task cancellation: " + *cancelError);
         }
       }
     }
