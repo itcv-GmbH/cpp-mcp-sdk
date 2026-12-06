@@ -41,10 +41,10 @@ public:
   StreamableHttpClientTransport(http::StreamableHttpClientOptions options,
                                 http::StreamableHttpClient::RequestExecutor requestExecutor,
                                 std::function<void(const jsonrpc::Message &)> inboundMessageHandler)
-    : options_(withLiveMessageHandler(std::move(options), inboundMessageHandler))
-    , client_(std::move(options_), wrapExecutor(std::move(requestExecutor)))
+    : errorReporter_(options.errorReporter)
+    , enableGetListen_(options.enableGetListen)
+    , client_(withLiveMessageHandler(std::move(options), inboundMessageHandler), wrapExecutor(std::move(requestExecutor)))
     , inboundMessageHandler_(std::move(inboundMessageHandler))
-    , enableGetListen_(options_.enableGetListen)
   {
   }
 
@@ -232,7 +232,7 @@ private:
 
     // Create the InboundLoop with the listen loop body.
     auto loopBody = [this]() -> void { runListenLoop(); };
-    inboundLoop_ = std::make_unique<detail::InboundLoop>(std::move(loopBody), options_.errorReporter);
+    inboundLoop_ = std::make_unique<detail::InboundLoop>(std::move(loopBody), errorReporter_);
     inboundLoop_->start();
   }
 
@@ -301,7 +301,7 @@ private:
         // Error containment: listen loop failures should not crash the process
         // Keep POST send operational even if listen loop fails
         // Report the exception through the error reporter if configured
-        reportCurrentException(options_.errorReporter, "StreamableHttpClientTransport");
+        reportCurrentException(errorReporter_, "StreamableHttpClientTransport");
         break;
       }
     }
@@ -326,7 +326,10 @@ private:
     }
   }
 
-  http::StreamableHttpClientOptions options_;
+  // Read from the options before they are moved into client_, so both are
+  // declared (and initialised) before it.
+  ErrorReporter errorReporter_;
+  std::atomic<bool> enableGetListen_ {false};
   mutable std::mutex mutex_;
   bool running_ = false;
   http::StreamableHttpClient client_;
@@ -334,7 +337,6 @@ private:
 
   // GET listen loop state
   std::atomic<bool> listenLoopRunning_ {false};
-  std::atomic<bool> enableGetListen_ {false};
   bool listenLoopStarted_ = false;
   std::unique_ptr<detail::InboundLoop> inboundLoop_;
 };
