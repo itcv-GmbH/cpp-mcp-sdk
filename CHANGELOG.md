@@ -7,6 +7,39 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- **HTTP server authorization**: when `tokenVerificationExecutor` drops a verification task,
+  `StreamableHttpServer::handleRequest()` refuses the token (401) instead of waiting forever, and a task the executor
+  runs late no longer writes to freed memory.
+- **`StreamableHttpServerRunner::stop()`** no longer hangs when a handler waits, without a timeout, for a reply from
+  the client. It cancels the in-flight tasks first, so they end `cancelled`, then fails the pending server-to-client
+  requests with "Server is shutting down."; a server created while `stop()` runs is covered as well.
+- **Moved HTTP servers**: a moved `StreamableHttpServerRunner` keeps serving; a moved-from runner or
+  `HttpServerRuntime` can be queried and destroyed; move-assigning over a running runner or runtime stops it first.
+  Each of these used to crash or terminate the process.
+- **`HttpServerRuntime::start()`** throws `std::system_error` when a worker thread cannot be created, instead of
+  terminating the process.
+- **Tasks**: a task-augmented `tools/call` whose worker cannot be started is answered with an internal error and its
+  task is recorded `failed`, instead of terminating the process or leaving the task `working`. A task whose creation
+  is reported as failed no longer stays `working` in the task store.
+- **`Router`**: without an error reporter, a `tasks/cancel` that cannot be sent no longer throws
+  `std::bad_function_call`. When the timeout of a request cannot be armed, `sendRequest()` completes the returned
+  future with an internal error instead of throwing, and the request no longer counts against
+  `maxConcurrentInFlightRequests`.
+- **Streamable HTTP client transport**: listen-loop failures reach `errorReporter` also when the reporter is too
+  large for the small-object buffer of `std::function`.
+- **`detail::InboundLoop`**: `start()` after the loop body returned, and `join()` from two threads at once, no
+  longer terminate the process.
+
+### Changed
+
+- A moved-from `HttpServerRuntime` or `StreamableHttpServerRunner` throws `std::logic_error` from `start()`, from the
+  handler setters and from `options()`.
+- Documentation: the default of `sharedCompletionPool` is a fixed pool of 4 workers; `client.hpp` no longer names a
+  `SessionOptions::threading` option, which never existed; the body of a `detail::InboundLoop` may call only `stop()`
+  and `isRunning()` on its own loop.
+
 ## [0.3.0] - 2026-12-05
 
 Every extension below is off until the application enables it. Identifiers, pinned specification commits,

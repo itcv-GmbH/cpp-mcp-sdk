@@ -1,6 +1,6 @@
 # Plan: one concurrency and lifetime model for cpp-mcp-sdk
 
-Status: adopted by the owner on 2026-12-06, starting with package T0 only (decision D1). T0 was carried out on branch `feat/concurrency-model` (created from `refactor/split-large-sources`); its record is Appendix D. The independent reviews of T0 found errors in what it first claimed; the corrections and the state of T0 after them are in Appendix D.8, D.10 and D.11: T0 is **partial**. Gate M0 is not declared: that is the owner's decision after the reviewers' reports (section 14), and fourteen questions are waiting for the owner (Appendix D.9). No later package has started. Baseline: `refactor/split-large-sources` at `f9ef667` (two commits ahead of `main` at `ecd9423`). Every `file:line` anchor in sections 1 to 17 and in rows G-01 to G-73 refers to that commit; T0 item 7 has since moved the contents of `src/transport/http/runtime.cpp` to `http_client_runtime.cpp` and `http_server_runtime.cpp`.
+Status: adopted by the owner on 2026-12-06; on 2026-12-06 the owner clarified that adoption authorises implementing the packages, not T0 alone. T0 was carried out on branch `feat/concurrency-model` (created from `refactor/split-large-sources`; record in Appendix D, state **partial**). Package H0 is implemented on branch `fix/concurrency-h0` (created from `feat/concurrency-model` at `dea87dd`; record in Appendix E). Gates M0 and M1 are not declared: declaring gates, pushing, merging, tagging and publishing remain with the owner (section 14). Baseline: `refactor/split-large-sources` at `f9ef667` (two commits ahead of `main` at `ecd9423`). Every `file:line` anchor in sections 1 to 17 and in rows G-01 to G-73 refers to that commit; T0 item 7 has since moved the contents of `src/transport/http/runtime.cpp` to `http_client_runtime.cpp` and `http_server_runtime.cpp`.
 
 This file is committed (owner decision of 2026-12-06, D10), not pushed. The audit reports it rests on are saved uncommitted in `.docs/requirements/concurrency-audit-2026-12-06/`.
 
@@ -343,7 +343,7 @@ These hold in every package and are encoded in shared test fixtures (the teardow
 | ID | Deliverable | Depends on | State |
 |---|---|---|---|
 | T0 | Truthing: registry, policy check and baseline, matrix harness, benchmark baseline, requalified gap rows, audit of the unaudited areas | none | partial (Appendix D.10); not acceptance-verified: no CI record exists, because the branch is not pushed |
-| H0 | The gap rows that need no new model, each with a falsifying regression | T0 | missing |
+| H0 | The gap rows that need no new model, each with a falsifying regression | T0 | locally exercised on `fix/concurrency-h0` (Appendix E); not acceptance-verified: no CI record exists, because the branch is not pushed |
 | RT | `Runtime`, `AsyncScope`, `Completion`, `CancelSource`; two existing gates moved onto `AsyncScope` | T0 | missing |
 | RTR | Router core on a strand with completions | RT | missing |
 | CLI | Client core, session snapshots, `Transport::asyncSend` | RTR | missing |
@@ -640,9 +640,9 @@ The work is done when, for one named commit: every row CM-01 to CM-18 that is no
 
 ## Appendix A: gap inventory of 2026-12-06
 
-Rows G-01 to G-34 were written from code reading before anything was built or run. Rows G-35 to G-82 were added during T0. Every row is a hypothesis; what T0's tests found for each one, including corrections to the text below, is in Appendix D, and where the two differ Appendix D governs. In the registry a row G-nn is `GAP-nn`.
+Rows G-01 to G-34 were written from code reading before anything was built or run. Rows G-35 to G-82 were added during T0; row G-83 was added during H0. Every row is a hypothesis; what T0's tests found for each one, including corrections to the text below, is in Appendix D, and what H0 fixed is in Appendix E; where those differ from the text below, Appendices D and E govern. In the registry a row G-nn is `GAP-nn`.
 
-Source: R = read by the plan author; A1, A2, A3 = audits before the plan (HTTP client; HTTP server and runners; router, session, server, tasks); A4, A5, A6 = audits of T0 item 6 (MRTR and subscriptions; auth helpers; stdio, extensions and the rest); B = the benchmark run; M = the teardown matrix; T = a T0 test author. "Kind": D = defect with a described failure, P = plausible under a named condition, S = stale contract.
+Source: R = read by the plan author; A1, A2, A3 = audits before the plan (HTTP client; HTTP server and runners; router, session, server, tasks); A4, A5, A6 = audits of T0 item 6 (MRTR and subscriptions; auth helpers; stdio, extensions and the rest); B = the benchmark run; M = the teardown matrix; T = a T0 test author; H = an H0 implementer. "Kind": D = defect with a described failure, P = plausible under a named condition, S = stale contract.
 
 | Row | Suspected gap | Where | Src | Kind | Closed by |
 |---|---|---|---|---|---|
@@ -728,6 +728,7 @@ Source: R = read by the plan author; A1, A2, A3 = audits before the plan (HTTP c
 | G-80 | The client's token-provider wrapper calls the provider's `authorizationContext()` after `accessToken()` returned, even when that call stopped or dropped the client: a user callback starts after the stop | `src/client/client.cpp:107-108` | M | D | CLI |
 | G-81 | `Client::stop()` on the callback worker returns at once (`try_to_lock`) while another `stop()` is still running, so its guarantees do not hold when it returns (the mechanism is inferred) | `src/client/client.cpp:449-455` | M | P | CLI |
 | G-82 | `~Client`, direct or deferred to the reaper, can free the client while an application thread is still inside a blocking HTTP send on it (the inbound lambda captures raw `this`) | `src/client/client.cpp:357-370`; `src/client/client_lifetime.cpp:343-347` | M | D | CLI |
+| G-83 | `TaskReceiver::createTask` copies the created `Task` after the store inserted it; an allocation failure in that copy makes the caller answer `-32602` ("Task creation rejected") while the task stays `working` in the store with no worker | `src/util/tasks.cpp:1655-1657` | H | D | H0 |
 
 Checked by the audits with no finding: lock-order inversion in the HTTP client and in the runner; lost wakeup in `SseStreamChannel`; double completion of outbound promises in the router (an exclusive pop under the lock guards every path).
 
@@ -1114,3 +1115,63 @@ What would lift the demotion: a spot-check round without a mismatch on rows not 
 - Two grounding questions came up again: G-50 rests on a case that drops every reference to a user-supplied pool, an outcome the header documents (now "open", Q14); GAP-P-905 passes a fetcher that ignores its documented duty (now under Q10).
 
 No test changed in this step. The lesson for later packages: a row closes clause by clause; "confirmed" is said of a row only when every claim in its text has a failing test.
+
+## Appendix E: H0 record (2026-12-06)
+
+Branch `fix/concurrency-h0`, created from `feat/concurrency-model` at `dea87dd` so that the T0 regression suites and checks come with it (under decision D3, merging H0 independently to `main` will cherry-pick the product commits plus their regressions, or follow `feat/concurrency-model` once the owner decides). Nothing is pushed.
+
+### E.1 Rows fixed and clauses deferred
+
+Every code fix below changes no public signature, adds no thread, pool, `.detach()` or thread-identity check, and ships with regressions that failed at `dea87dd` and pass now (`state: "prefix"` and `[cm-prefix]` removed).
+
+| Row | Status after H0 | Scenarios activated | Product change and remaining clauses |
+|---|---|---|---|
+| G-01 | closed (H0 share; G-26 lock stays for HSV) | GAP-P-301, GAP-P-302, GAP-N-604, GAP-N-605 | `verifyBlocking` (`streamable_http_server_authorization.cpp`): the `packaged_task`, a copy of the verification request and a `shared_ptr` to the verifier live in one `shared_ptr` owned solely by the executor closure. Dropping the closure breaks the promise (401 `invalid_token`); running it late touches no stack frame. GAP-N-301 stays `prefix` under G-26 (transport mutex held across the wait) |
+| G-02 | closed | GAP-P-501, plus new GAP-P-512, GAP-P-513 | `StreamableHttpServerRunner::stop()` calls private `Server::cancelTasksThenStopOutboundRequests()` on every held server before `runtime.stop()`, and sets `Impl::serversStopping` under `sessionMutex` so any server published during the stop window gets the same call before its handler can wait on a peer reply |
+| G-09 | closed | GAP-P-220 | `StreamableHttpClientTransport` stores `errorReporter_` and `enableGetListen_` before moving `options` into `StreamableHttpClient` |
+| G-11 | partial (H0 share; self-destroy stays for STD) | GAP-N-401, GAP-P-406 | `detail::InboundLoop` serialises `start()` and `join()` with one leaf `std::mutex lifecycleMutex_` and joins a finished run before starting a new one. GAP-P-407 (a body that destroys its own loop) stays `prefix`: detecting a self-join without `AsyncScope`'s frame chain requires a thread-identity check, which section 13 forbids adding temporarily; `InboundLoop` is deleted in STD |
+| G-13 | partial (H0 share; I/O-thread `stop()` stays for HSV) | GAP-P-310, GAP-P-311 | `HttpServerRuntime` tolerates a moved-from husk in its destructor, `stop()`, `isRunning()` and `localPort()`; move-assignment stops a running target first; a failed worker-thread spawn stops the `io_context` and joins already-started workers instead of terminating. `start()` and the handler setters throw `std::logic_error` on a moved-from runtime. Not done in H0: the accept-chain stop guard (unreached by any test in T0) and `stop()` from an I/O thread (GAP-P-309, GAP-P-312, HSV) |
+| G-14 | closed | GAP-P-507, GAP-P-508 | `StreamableHttpServerRunner` callbacks capture `Impl *` instead of the outer handle; move-assignment, the destructor and `stop()` tolerate a moved-from husk and guard `stopAllServers()` with `catch (...)`; `start()` and `options()` throw `std::logic_error` on a moved-from runner |
+| G-16 | closed | GAP-N-101 | `Router::dispatchResponse` and `handleRequestTimeout` route all three direct `options_.errorReporter(...)` calls through the null-safe, exception-containing `reportError()` helper |
+| G-17 | closed | GAP-N-102 | When `armRequestTimeout` throws in `Router::sendRequest`, `failUnsentRequest` removes the in-flight entry and progress token and returns a ready future carrying internal error `"Failed to arm outbound request timeout."` instead of throwing |
+| G-21 | closed | GAP-P-410 | `TaskWorkerState::spawn` reserves before moving finished workers, joins them before anything that can throw, inserts the new worker slot before starting the thread and rolls it back if `std::thread` throws; on failure the callers (`server_tools.cpp`, `server_task_workers.cpp`) record the task `failed`, release its cancellation entry and answer `-32603`. GAP-P-410 was also corrected so its allocation countdown disarms before destroying the test's own `Request` |
+| G-83 | closed | GAP-P-410 | Found during the G-21 sweep: `TaskReceiver::createTask` (`src/util/tasks.cpp`) copied `createResult.task` after `store_->createTask` had inserted it; an allocation failure at sweep steps 1–2 left the task `working` with no worker. Fixed by moving `createResult.task`; GAP-P-410 now asserts no task stays `working` |
+| G-31 (part) | 3 statements closed in H0; rest in CLI/HSV/REL | GAP-N-601, GAP-P-601, GAP-N-602 (plus N-604, N-605 via G-01) | Corrected `client.hpp` (`SessionOptions::threading` removed) and `streamable_http_server_runner_options.hpp` (`sharedCompletionPool` documents the fixed 4-worker default). GAP-N-606, N-607 and N-608 describe target-model behaviour changes and stay `prefix` for CLI/REL |
+
+Totals: 18 `prefix` scenarios promoted to active + 2 new active regressions added (`GAP-P-512`, `GAP-P-513`) = 20 regressions gating H0. Active scenarios on lane L1: 25 → 45; `prefix` scenarios on L1: 131 → 114, and on L6: 5 → 4 (`GAP-P-302` moved to L1 active).
+
+### E.2 Allow-list and owner-reserved items
+
+- `tools/checks/concurrency_allowlist.json`: total enforced matches dropped **303 → 296** (`src/server/streamable_http_runner.cpp` `this_capture` **9 → 1**, from G-14).
+- One new entry was added (119 → 120 entries): `src/detail/inbound_loop.cpp` `mutex` **0 → 1**, for `lifecycleMutex_` in G-11, `removed_by: "STD"`. Section 14 reserves adding an allow-list entry for the owner; it is flagged in the entry's `justification` without an `approved_by` string so the `--against` check still surfaces it for explicit owner sign-off.
+- `Server` (`include/mcp/server/server.hpp`) gained one private non-virtual method `cancelTasksThenStopOutboundRequests()` and `friend class StreamableHttpServerRunner;`. No public or protected signature and no object layout changed.
+
+### E.3 Code review of H0
+
+`.mydocs/plans/concurrency-model/m1-code-review.md` (unedited). Before running the gate spot-check, a reviewer read all twelve initial product commits and returned **1 blocking, 1 should-fix, 5 notes**:
+
+- **Blocking (`streamable_http_runner.cpp` / `server.cpp`):** stopping outbound requests before cancelling task workers let a task worker woken by `"Server is shutting down."` finish normally and record its task `completed` instead of `cancelled`. Fixed in `765f1a0` (`cancelTasksThenStopOutboundRequests`), pinned by `GAP-P-512` (failed before with `"completed" == "cancelled"`, passes after).
+- **Should-fix (`streamable_http_runner.cpp`):** a server published after `stop()` took its snapshot was never told to stop its outbound requests. Fixed in `43ccf20` (`Impl::serversStopping`), pinned by `GAP-P-513` (failed before by hanging `stop()`, passes after).
+- **Notes:** unstarted worker tasks recorded `failed` instead of `cancelled` (`e250e4d`); `stopAllServers()` guarded with `catch (...)` in `noexcept` `stop()`, move-assignment and destructor (`dc33399`); two overstated comments in `inbound_loop.hpp` and `http_server_runtime.cpp` corrected (`31d46c5`). On legacy sessions with `emitTaskStatusNotifications = true`, failing an unstarted task still emits `notifications/tasks/status` for a task id the caller never received; noted in `CHANGELOG.md` scope and left for SRV.
+
+### E.4 Records
+
+Saved uncommitted in `.docs/requirements/concurrency-audit-2026-12-06/evidence-h0-31d46c5/` (taken at `31d46c5`, product/test tree identical to HEAD; only plan/changelog commits follow):
+
+| Check | Result |
+|---|---|
+| macOS Release build (`build/cm`), ASan+UBSan (`build/cm-asan`), TSan (`build/cm-tsan`), auth-off (`build/cm-authoff`) | 0 warnings, 0 errors in all four |
+| macOS Release full gating suite (`ctest -LE "cm_prefix\|benchmark"`) | 118 of 118 pass (138.9 s) |
+| macOS ASan+UBSan full gating suite | 118 of 118 pass (135.9 s in round 1, 118/118 again after follow-ups) |
+| macOS TSan full gating suite | 117 of 118 pass; `mcp_sdk_test_transport_threading` aborts intermittently on a pre-existing Boost.Asio `config_get<int>` / `socket_ops::get_last_error` stack-reuse report on macOS arm64 (reproduced 6 of 12 runs on the untouched transport baseline `h0/a` at `0b6782a`, 10 of 12 on H0; zero frames in H0 files) |
+| macOS auth-off lane (`mcp_sdk_test_auth_oauth_client_disabled` + `-E "authorization\|mcp_sdk_test_auth_oauth_client"`, matching `.gitlab-ci.yml` L2) | 1 of 1 and 96 of 96 pass |
+| `run_checks.py` and the 5 Python tooling unit-test suites | 7 of 7 checks pass; 70, 41, 32, 10 and 34 unit tests pass |
+| macOS isolated scenarios (`L1-cm-isolated-macos`, `--verify`) | 159 run: all 45 active pass; all 114 `prefix` fail (104) or crash (10); `--verify` exits 0 |
+| macOS L6 TSan isolated scenarios (`--verify`) | 4 `prefix` run: all 4 abort as expected; `--verify` exits 0 |
+| Linux GCC 14 (`ubuntu:24.04` container): full build of all targets | 0 warnings, 0 errors |
+| Linux GCC 14: full gating suite (`ctest -LE "cm_prefix\|benchmark"`) | 118 of 118 pass (113.6 s) |
+| Linux GCC 14: isolated scenarios (`L1-cm-isolated-linux-gcc14`) | 159 run: all 45 active pass; 110 `prefix` fail (103) or crash (7); 4 `prefix` pass without ASan/timing (`GAP-N-103`, `GAP-P-110`, `GAP-P-806` as in T0, plus `GAP-P-316` once under load — fails in 6.6 s when run alone) |
+
+### E.5 Spot-check for gate M1
+
+Recorded in E.6 after the independent M1 reviewer runs.
