@@ -44,8 +44,16 @@ public:
     }
 
     running_.store(true);
-    // NOLINTNEXTLINE(cppcoreguidelines-owning-memory)
-    thread_ = std::thread(threadBoundary([this]() -> void { runLoop(); }, errorReporter_, "InboundLoop"));
+    try
+    {
+      // NOLINTNEXTLINE(cppcoreguidelines-owning-memory)
+      thread_ = std::thread(threadBoundary([this]() -> void { runLoop(); }, errorReporter_, "InboundLoop"));
+    }
+    catch (...)
+    {
+      running_.store(false);
+      throw;
+    }
   }
 
   void stop() { running_.store(false); }

@@ -184,26 +184,60 @@ struct Server::TaskWorkerState
   /// cancelled while the server stops; failed, with an internal error, when
   /// its worker could not be started (it never ran because of a server-side
   /// failure).
-  static auto endUnstartedTask(util::TaskReceiver &taskReceiver, const jsonrpc::RequestContext &context, std::string_view taskId, UnstartedTask reason) -> void
+  static auto endUnstartedTask(util::TaskReceiver &taskReceiver,
+                               const std::shared_ptr<util::TaskStore> &taskStore,
+                               const jsonrpc::RequestContext &context,
+                               std::string_view taskId,
+                               UnstartedTask reason) noexcept -> void
   {
-    if (reason == UnstartedTask::kWorkerNotStarted)
+    try
     {
-      const std::string message(kWorkerNotStartedMessage);
-      const jsonrpc::Response failure = jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, message), jsonrpc::RequestId {"task-" + std::string(taskId)});
-      static_cast<void>(taskReceiver.completeTaskWithResponse(context, taskId, failure, util::TaskStatus::kCompleted, message));
+      if (reason == UnstartedTask::kWorkerNotStarted)
+      {
+        const std::string message(kWorkerNotStartedMessage);
+        const jsonrpc::Response failure = jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, message), jsonrpc::RequestId {"task-" + std::string(taskId)});
+        static_cast<void>(taskReceiver.completeTaskWithResponse(context, taskId, failure, util::TaskStatus::kCompleted, message));
+      }
+      else
+      {
+        static_cast<void>(taskReceiver.cancelTask(context, taskId, std::string(kServerStoppingMessage)));
+      }
     }
-    else
+    catch (...)
     {
-      static_cast<void>(taskReceiver.cancelTask(context, taskId, std::string(kServerStoppingMessage)));
+      // Under sustained OOM, building ErrorResponse allocates JsonValue::object();
+      // transition the task directly in the store using an SSO-only error message.
+      if (taskStore)
+      {
+        try
+        {
+          const util::TaskStatus fallbackStatus = reason == UnstartedTask::kWorkerNotStarted ? util::TaskStatus::kFailed : util::TaskStatus::kCancelled;
+          JsonRpcError fallbackError;
+          fallbackError.code = static_cast<std::int32_t>(JsonRpcErrorCode::kInternalError);
+          fallbackError.message = "Internal error";
+          static_cast<void>(taskStore->setTaskError(taskId, fallbackStatus, std::nullopt, std::move(fallbackError), context.authContext));
+        }
+        catch (...)
+        {
+          // Custom TaskStore threw or task already terminal.
+        }
+      }
     }
-    taskReceiver.releaseCancellation(taskId);
+    try
+    {
+      taskReceiver.releaseCancellation(taskId);
+    }
+    catch (...)
+    {
+      // Contained in noexcept cleanup.
+    }
   }
 
   /// Starts @p work on a new worker thread. Returns false, without running
   /// it, while the server stops. Throws when the worker cannot be started
   /// (std::bad_alloc, std::system_error); the state is then as before.
   template<typename Work>
-  static auto spawn(const std::shared_ptr<TaskWorkerState> &state, std::string taskId, jsonrpc::RequestContext context, Work work) -> bool
+  static auto spawn(const std::shared_ptr<TaskWorkerState> &state, std::string_view taskId, const jsonrpc::RequestContext &context, Work work) -> bool
   {
     if (!state)
     {
@@ -223,8 +257,15 @@ struct Server::TaskWorkerState
     }
 
     const auto entry = std::make_shared<Entry>();
-    entry->taskId = std::move(taskId);
-    entry->context = std::move(context);
+    entry->taskId = std::string(taskId);
+    // Retain only the scalar routing fields read by cancelTask / status
+    // observers; jsoncons::json destructors in RequestContext allocate inside
+    // noexcept flatten_and_destroy() when nested objects are present.
+    entry->context.protocolVersion = context.protocolVersion;
+    entry->context.sessionId = context.sessionId;
+    entry->context.authContext = context.authContext;
+    entry->context.logLevel = context.logLevel;
+    entry->context.streamId = context.streamId;
     auto boundaryReporter = [state](const sdk::ErrorEvent &event) -> void { state->reportError(event); };
     auto body = ::mcp::detail::threadBoundary(
       // NOLINTNEXTLINE(bugprone-exception-escape) - All exceptions are handled inside work and via threadBoundary.

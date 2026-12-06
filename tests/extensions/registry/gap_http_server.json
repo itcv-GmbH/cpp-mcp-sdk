@@ -20,6 +20,7 @@
     {"id": "GAP-P-316", "polarity": "positive", "rows": ["GAP-76"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_http_server", "case": "http runtime: with one worker a second connection is answered while another connection's handler is parked", "state": "prefix"},
     {"id": "GAP-P-317", "polarity": "positive", "rows": ["GAP-76"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_http_server", "case": "http runtime: with two workers a second connection is answered while another connection's handler is parked"},
     {"id": "GAP-N-303", "polarity": "negative", "rows": ["GAP-34"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_http_server", "case": "http runtime: a resume function kept past stop and destruction runs nothing when called and dropped on another thread"},
-    {"id": "GAP-N-304", "polarity": "negative", "rows": ["GAP-34"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_http_server", "case": "http runtime: a verification task kept past stop and destruction runs no request handler when it completes on another thread"}
+    {"id": "GAP-N-304", "polarity": "negative", "rows": ["GAP-34"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_http_server", "case": "http runtime: a verification task kept past stop and destruction runs no request handler when it completes on another thread"},
+    {"id": "GAP-P-318", "polarity": "positive", "rows": ["GAP-13"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_http_server", "case": "http runtime: start throws without terminating or leaving a bound port when a server or worker thread cannot be created"}
   ]
 }

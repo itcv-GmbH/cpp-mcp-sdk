@@ -1180,7 +1180,22 @@ auto InMemoryTaskStore::setTaskError(std::string_view taskId,
   const std::scoped_lock lock(impl_->mutex);
   impl_->purgeExpiredLocked();
 
-  const auto taskIter = impl_->tasks.find(std::string(taskId));
+  auto taskIter = impl_->tasks.end();
+  try
+  {
+    taskIter = impl_->tasks.find(std::string(taskId));
+  }
+  catch (const std::bad_alloc &)
+  {
+    for (auto it = impl_->tasks.begin(); it != impl_->tasks.end(); ++it)
+    {
+      if (it->first == taskId)
+      {
+        taskIter = it;
+        break;
+      }
+    }
+  }
   if (taskIter == impl_->tasks.end())
   {
     TaskRecordResult result;
@@ -1213,7 +1228,14 @@ auto InMemoryTaskStore::setTaskError(std::string_view taskId,
 
   taskIter->second.task.status = terminalStatus;
   taskIter->second.task.statusMessage = std::move(statusMessage);
-  taskIter->second.task.lastUpdatedAt = detail::toIso8601Utc(impl_->nowSystem());
+  try
+  {
+    taskIter->second.task.lastUpdatedAt = detail::toIso8601Utc(impl_->nowSystem());
+  }
+  catch (const std::bad_alloc &)
+  {
+    // Keep the existing timestamp when formatting allocates under OOM.
+  }
   taskIter->second.errorPayload = std::move(error);
   taskIter->second.result.reset();
   taskIter->second.inputRequests.reset();
@@ -1221,11 +1243,12 @@ auto InMemoryTaskStore::setTaskError(std::string_view taskId,
   taskIter->second.requestState.reset();
 
   ++taskIter->second.revision;
+  const std::uint64_t updatedRevision = taskIter->second.revision;
+  impl_->condition.notify_all();
   TaskRecordResult mutationResult;
   mutationResult.error = TaskStoreError::kNone;
   mutationResult.task = Impl::toPublicTask(taskIter->second);
-  mutationResult.revision = taskIter->second.revision;
-  impl_->condition.notify_all();
+  mutationResult.revision = updatedRevision;
   return mutationResult;
 }
 
@@ -1690,7 +1713,21 @@ auto TaskReceiver::trackCancellation(std::string_view taskId) -> void
 auto TaskReceiver::releaseCancellation(std::string_view taskId) -> void
 {
   const std::scoped_lock lock(cancellationMutex_);
-  cancellations_.erase(std::string(taskId));
+  try
+  {
+    cancellations_.erase(std::string(taskId));
+  }
+  catch (const std::bad_alloc &)
+  {
+    for (auto it = cancellations_.begin(); it != cancellations_.end(); ++it)
+    {
+      if (it->first == taskId)
+      {
+        cancellations_.erase(it);
+        break;
+      }
+    }
+  }
 }
 
 auto TaskReceiver::isCancellationRequested(std::string_view taskId) const -> bool

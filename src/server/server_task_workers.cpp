@@ -198,18 +198,29 @@ auto Server::launchToolTask(const jsonrpc::RequestContext &context,
   {
     taskReceiver_->trackCancellation(taskId);
 
+    std::string workerTaskId = taskId;
+    std::string workerToolName = toolName;
+    ToolDefinition definitionCopy = definition;
+    jsonrpc::RequestContext backgroundContext = context;
     const std::shared_ptr<util::TaskReceiver> taskReceiver = taskReceiver_;
     const std::shared_ptr<TaskWorkerState> workersState = taskWorkers_;
     spawned = TaskWorkerState::spawn(
       taskWorkers_,
       taskId,
       context,
-      [taskId, toolName, definition, arguments = std::move(arguments), context, taskReceiver, workersState, launch = std::move(launch)]() mutable -> void
+      [taskId = std::move(workerTaskId),
+       toolName = std::move(workerToolName),
+       definitionCopy = std::move(definitionCopy),
+       arguments = std::move(arguments),
+       backgroundContext = std::move(backgroundContext),
+       taskReceiver,
+       workersState,
+       launch = std::move(launch)]() mutable -> void
       {
         try
         {
           ToolTaskContext taskContext(
-            taskId, context, toolName, std::move(arguments), taskReceiver, std::shared_ptr<const std::atomic<bool>>(workersState, &workersState->serverDestroyed));
+            taskId, backgroundContext, toolName, std::move(arguments), taskReceiver, std::shared_ptr<const std::atomic<bool>>(workersState, &workersState->serverDestroyed));
           jsonrpc::Response toolResponse;
           std::optional<std::string> statusMessage;
           try
@@ -220,7 +231,7 @@ auto Server::launchToolTask(const jsonrpc::RequestContext &context,
             {
               throw ToolCallError(jsonrpc::makeInternalError(std::nullopt, "Task work returned input_required; use ToolTaskContext::requestInput"));
             }
-            toolResponse = detail::makeToolCallResponse(context, jsonrpc::RequestId {std::string("task-") + taskId}, toolName, definition, std::move(result));
+            toolResponse = detail::makeToolCallResponse(backgroundContext, jsonrpc::RequestId {std::string("task-") + taskId}, toolName, definitionCopy, std::move(result));
             // The inlined result is the 2026-07-28 CallToolResult (tasks.md
             // "CompletedTask": the original request's result structure), whose
             // resultType is required; a direct response gets it on the way out.
@@ -248,7 +259,7 @@ auto Server::launchToolTask(const jsonrpc::RequestContext &context,
           // worker self-destruction already ran ~Server().
           if (!workersState->serverDestroyed.load(std::memory_order_acquire))
           {
-            static_cast<void>(taskReceiver->completeTaskWithResponse(context, taskId, toolResponse, util::TaskStatus::kCompleted, std::move(statusMessage)));
+            static_cast<void>(taskReceiver->completeTaskWithResponse(backgroundContext, taskId, toolResponse, util::TaskStatus::kCompleted, std::move(statusMessage)));
           }
         }
         catch (...)
@@ -261,12 +272,12 @@ auto Server::launchToolTask(const jsonrpc::RequestContext &context,
   catch (...)
   {
     reportCurrentException(configuration_.sessionOptions.errorReporter, "Server::launchToolTask(task worker)");
-    TaskWorkerState::endUnstartedTask(*taskReceiver_, context, taskId, TaskWorkerState::UnstartedTask::kWorkerNotStarted);
+    TaskWorkerState::endUnstartedTask(*taskReceiver_, configuration_.taskStore, context, taskId, TaskWorkerState::UnstartedTask::kWorkerNotStarted);
     return jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, std::string(TaskWorkerState::kWorkerNotStartedMessage)), requestId);
   }
   if (!spawned)
   {
-    TaskWorkerState::endUnstartedTask(*taskReceiver_, context, taskId, TaskWorkerState::UnstartedTask::kServerStopping);
+    TaskWorkerState::endUnstartedTask(*taskReceiver_, configuration_.taskStore, context, taskId, TaskWorkerState::UnstartedTask::kServerStopping);
   }
 
   jsonrpc::SuccessResponse response;

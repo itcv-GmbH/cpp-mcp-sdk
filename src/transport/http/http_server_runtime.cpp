@@ -20,6 +20,7 @@
 #include "mcp/transport/http/http_server_runtime.hpp"
 
 #include <boost/asio/error.hpp>
+#include <boost/asio/executor_work_guard.hpp>
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/address_v4.hpp>
 #include <boost/asio/ip/tcp.hpp>
@@ -1379,33 +1380,34 @@ struct HttpServerRuntime::Impl
       serverThread_.join();
     }
 
-    running_.store(true);
-    stopRequested_.store(false);
-
     std::promise<std::uint16_t> startupPromise;
     auto startupFuture = startupPromise.get_future();
-    // Wrap the thread entrypoint in a noexcept boundary with exception reporting
-    serverThread_ = std::thread(
-      [this, startupPromise = std::move(startupPromise)]() mutable noexcept -> void
-      {
-        try
-        {
-          run(std::move(startupPromise));
-        }
-        catch (...)
-        {
-          reportCurrentException(options_.errorReporter, "HttpServerRuntime");
-        }
-      });
 
+    running_.store(true);
+    stopRequested_.store(false);
     try
     {
+      // Wrap the thread entrypoint in a noexcept boundary with exception reporting
+      serverThread_ = std::thread(
+        [this, startupPromise = std::move(startupPromise)]() mutable noexcept -> void
+        {
+          try
+          {
+            run(std::move(startupPromise));
+          }
+          catch (...)
+          {
+            reportCurrentException(options_.errorReporter, "HttpServerRuntime");
+          }
+        });
+
       localPort_.store(startupFuture.get());
     }
     catch (...)
     {
       running_.store(false);
       stopRequested_.store(true);
+      localPort_.store(0);
       if (serverThread_.joinable())
       {
         serverThread_.join();
@@ -1605,17 +1607,12 @@ struct HttpServerRuntime::Impl
 
       tlsContext_ = tlsContext;
 
-      // Start the async accept chain
-      doAccept();
-
-      // Launch worker threads. Should starting one throw, the ones already
-      // started must be joined before the error leaves this frame: destroying
-      // a joinable std::thread terminates the process. The armed accept chain
-      // keeps their run() busy, so the context is stopped first. A worker that
-      // is already inside a request handler finishes that handler before its
-      // join returns. A connection a worker had accepted is not served any
-      // further: its queued handlers never run, and they keep the stopped
-      // context alive.
+      // Hold a work guard while spawning workers and arm the accept chain only
+      // once every worker thread exists: if starting one throws, no session has
+      // been accepted and no worker is inside a request handler, so stopping
+      // the context and joining the started workers returns immediately without
+      // leaving queued session handlers holding the stopped context alive.
+      auto startupWork = asio::make_work_guard(ioContext_->get_executor());
       std::vector<std::thread> workers;
       workers.reserve(concurrencyHint);
       try
@@ -1635,9 +1632,11 @@ struct HttpServerRuntime::Impl
               }
             });
         }
+        doAccept();
       }
       catch (...)
       {
+        startupWork.reset();
         ioContext_->stop();
         for (auto &worker : workers)
         {
@@ -1646,16 +1645,14 @@ struct HttpServerRuntime::Impl
 
         throw;
       }
+      startupWork.reset();
       workers_ = std::move(workers);
 
       // The startup barrier is released LAST: start() returns (and releases
       // lifecycleMutex_) the instant this fires, so a stop() on the caller
       // thread must find every Impl mutation already done — the armed accept
       // chain's strand copies and the workers_ move would otherwise
-      // race stop()'s unlocked reads of those members. The accept chain
-      // stays pending until an io thread runs the loop, and the worker
-      // threads above are already spinning, so arming before the barrier is
-      // race-free and services backlog connections immediately.
+      // race stop()'s unlocked reads of those members.
       startupPromise.set_value(localPort_.load());
       startupSignaled = true;
 
@@ -1666,7 +1663,18 @@ struct HttpServerRuntime::Impl
     {
       if (!startupSignaled)
       {
-        startupPromise.set_exception(std::current_exception());
+        const std::exception_ptr startupException = std::current_exception();
+        localPort_.store(0);
+        if (acceptor_)
+        {
+          beast::error_code closeError;
+          acceptor_->close(closeError);
+        }
+        tlsContext_.reset();
+        acceptor_.reset();
+        acceptStrand_.reset();
+        ioContext_.reset();
+        startupPromise.set_exception(startupException);
       }
       reportCurrentException(options_.errorReporter, "HttpServerRuntime");
     }

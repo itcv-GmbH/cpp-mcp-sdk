@@ -541,6 +541,7 @@ auto Server::handleToolsCallRequest(const jsonrpc::RequestContext &context, cons
       context, request.id, toolName, *definition, handler, arguments, std::move(retryInputResponses), std::move(retryRequestState), taskCreationAllowed ? &launch : nullptr);
     if (launch.has_value())
     {
+      response = jsonrpc::SuccessResponse {};
       return launchToolTask(context, request.id, toolName, *definition, std::move(arguments), std::move(*launch));
     }
     return response;
@@ -647,12 +648,12 @@ auto Server::handleToolsCallRequest(const jsonrpc::RequestContext &context, cons
   catch (...)
   {
     reportCurrentException(configuration_.sessionOptions.errorReporter, "Server::tools/call(task worker)");
-    TaskWorkerState::endUnstartedTask(*taskReceiver_, context, createdTaskId, TaskWorkerState::UnstartedTask::kWorkerNotStarted);
+    TaskWorkerState::endUnstartedTask(*taskReceiver_, configuration_.taskStore, context, createdTaskId, TaskWorkerState::UnstartedTask::kWorkerNotStarted);
     return jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, std::string(TaskWorkerState::kWorkerNotStartedMessage)), request.id);
   }
   if (!spawned)
   {
-    TaskWorkerState::endUnstartedTask(*taskReceiver_, context, createdTaskId, TaskWorkerState::UnstartedTask::kServerStopping);
+    TaskWorkerState::endUnstartedTask(*taskReceiver_, configuration_.taskStore, context, createdTaskId, TaskWorkerState::UnstartedTask::kServerStopping);
   }
 
   jsonrpc::SuccessResponse response;

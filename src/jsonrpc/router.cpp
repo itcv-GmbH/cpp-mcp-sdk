@@ -221,9 +221,20 @@ static auto setPromiseValueNoThrow(std::promise<Response> &promise, Response res
   {
     promise.set_value(std::move(response));
   }
-  catch (const std::future_error &error)
+  catch (...)
   {
-    static_cast<void>(error);
+    // Promise was already satisfied or has no shared state.
+  }
+}
+
+static auto setPromiseCurrentExceptionNoThrow(std::promise<Response> &promise) noexcept -> void
+{
+  try
+  {
+    promise.set_exception(std::current_exception());
+  }
+  catch (...)
+  {
     // Promise was already satisfied or has no shared state.
   }
 }
@@ -732,16 +743,65 @@ auto Router::dispatchRequest(const RequestContext &context, const Request &reque
     {
       // If posting fails (e.g., lambda construction throws), complete the request
       // with an error rather than letting the exception escape.
-      Router::completeInboundRequest(inboundState, context, localRequestId);
-      detail::setPromiseValueNoThrow(*responsePromise, Response {makeErrorResponse(makeInternalError(std::nullopt, "Failed to post completion handler."), localRequestId)});
+      try
+      {
+        Router::completeInboundRequest(inboundState, context, localRequestId);
+      }
+      catch (...)
+      {
+        // senderKey allocation failed under sustained OOM; erase by requestId across senders.
+        const std::scoped_lock lock(inboundState->mutex);
+        for (auto it = inboundState->inboundResponsePromisesBySender.begin(); it != inboundState->inboundResponsePromisesBySender.end();)
+        {
+          it->second.erase(localRequestId);
+          it = it->second.empty() ? inboundState->inboundResponsePromisesBySender.erase(it) : std::next(it);
+        }
+        for (auto it = inboundState->inboundRequestsBySender.begin(); it != inboundState->inboundRequestsBySender.end();)
+        {
+          it->second.erase(localRequestId);
+          it = it->second.empty() ? inboundState->inboundRequestsBySender.erase(it) : std::next(it);
+        }
+      }
+      try
+      {
+        detail::setPromiseValueNoThrow(*responsePromise, Response {makeErrorResponse(makeInternalError(std::nullopt, "Failed to post completion handler."), localRequestId)});
+      }
+      catch (...)
+      {
+        detail::setPromiseCurrentExceptionNoThrow(*responsePromise);
+      }
     }
 
     return responseFuture;
   }
   catch (...)
   {
-    completeInboundRequest(context, request.id);
-    detail::setPromiseValueNoThrow(*responsePromise, Response {makeErrorResponse(makeInternalError(std::nullopt, "Request handler threw an exception."), request.id)});
+    try
+    {
+      completeInboundRequest(context, request.id);
+    }
+    catch (...)
+    {
+      const std::scoped_lock lock(inboundState_->mutex);
+      for (auto it = inboundState_->inboundResponsePromisesBySender.begin(); it != inboundState_->inboundResponsePromisesBySender.end();)
+      {
+        it->second.erase(request.id);
+        it = it->second.empty() ? inboundState_->inboundResponsePromisesBySender.erase(it) : std::next(it);
+      }
+      for (auto it = inboundState_->inboundRequestsBySender.begin(); it != inboundState_->inboundRequestsBySender.end();)
+      {
+        it->second.erase(request.id);
+        it = it->second.empty() ? inboundState_->inboundRequestsBySender.erase(it) : std::next(it);
+      }
+    }
+    try
+    {
+      detail::setPromiseValueNoThrow(*responsePromise, Response {makeErrorResponse(makeInternalError(std::nullopt, "Request handler threw an exception."), request.id)});
+    }
+    catch (...)
+    {
+      detail::setPromiseCurrentExceptionNoThrow(*responsePromise);
+    }
     reportCurrentException(options_.errorReporter, "Router::dispatchRequest(sync handler)");
     return responseFuture;
   }
