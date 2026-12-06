@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
+#include <cstddef>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -20,6 +21,7 @@
 #include "mcp/jsonrpc/request_context.hpp"
 #include "mcp/sdk/error_reporter.hpp"
 #include "mcp/server/server.hpp"
+#include "mcp/util/task_receiver.hpp"
 
 namespace mcp::server
 {
@@ -103,12 +105,17 @@ struct Server::TaskWorkerState
   auto reapFinishedLocked(std::vector<std::thread> &threadsToJoin) -> void
   {
     const std::thread::id currentId = std::this_thread::get_id();
+    const auto isReapable = [currentId](const std::shared_ptr<Entry> &entry) -> bool
+    { return entry && entry->finished && entry->thread.joinable() && entry->thread.get_id() != currentId; };
+
+    // Capacity first: once a joinable thread has moved in, nothing here may
+    // throw (a vector of joinable threads that unwinds calls std::terminate).
+    threadsToJoin.reserve(threadsToJoin.size() + static_cast<std::size_t>(std::count_if(entries.begin(), entries.end(), isReapable)));
     for (auto it = entries.begin(); it != entries.end();)
     {
-      const std::shared_ptr<Entry> &entry = *it;
-      if (entry && entry->finished && entry->thread.joinable() && entry->thread.get_id() != currentId)
+      if (isReapable(*it))
       {
-        threadsToJoin.push_back(std::move(entry->thread));
+        threadsToJoin.push_back(std::move((*it)->thread));
         it = entries.erase(it);
         continue;
       }
@@ -157,6 +164,20 @@ struct Server::TaskWorkerState
     joinCv.notify_all();
   }
 
+  /// Status message and error of a task whose worker could not be started.
+  static constexpr std::string_view kWorkerNotStartedMessage = "The task's worker could not be started.";
+
+  /// Ends a task whose worker never ran: cancels it with @p statusMessage,
+  /// so it is terminal, and releases its cancellation entry.
+  static auto abandonUnstartedTask(util::TaskReceiver &taskReceiver, const jsonrpc::RequestContext &context, std::string_view taskId, std::string statusMessage) -> void
+  {
+    static_cast<void>(taskReceiver.cancelTask(context, taskId, std::move(statusMessage)));
+    taskReceiver.releaseCancellation(taskId);
+  }
+
+  /// Starts @p work on a new worker thread. Returns false, without running
+  /// it, while the server stops. Throws when the worker cannot be started
+  /// (std::bad_alloc, std::system_error); the state is then as before.
   template<typename Work>
   static auto spawn(const std::shared_ptr<TaskWorkerState> &state, std::string taskId, jsonrpc::RequestContext context, Work work) -> bool
   {
@@ -165,60 +186,71 @@ struct Server::TaskWorkerState
       return false;
     }
 
-    std::vector<std::thread> threadsToReap;
-    bool spawned = false;
-
+    // Join the finished workers before anything below that can throw, so
+    // no joinable thread is held across it.
+    std::vector<std::thread> finishedThreads;
     {
       const std::scoped_lock lock(state->mutex);
-      state->reapFinishedLocked(threadsToReap);
-      if (!state->stopping)
-      {
-        auto entry = std::make_shared<Entry>();
-        entry->taskId = std::move(taskId);
-        entry->context = std::move(context);
-        auto boundaryReporter = [state](const sdk::ErrorEvent &event) -> void { state->reportError(event); };
-        entry->thread = std::thread(::mcp::detail::threadBoundary(
-          // NOLINTNEXTLINE(bugprone-exception-escape) - All exceptions are handled inside work and via threadBoundary.
-          [state, entry, workSlot = std::optional<Work>(std::in_place, std::move(work))]() mutable noexcept -> void
-          {
-            try
-            {
-              (*workSlot)();
-            }
-            catch (...)
-            {
-              state->reportCurrentException("ServerToolTask");
-            }
-            // Destroy captured handler state (which may hold the last Server
-            // reference) only after the worker epilogue has finished, and before
-            // marking the entry finished for reaping.
-            try
-            {
-              workSlot.reset();
-            }
-            catch (...)
-            {
-              state->reportCurrentException("ServerToolTask");
-            }
-            const std::scoped_lock doneLock(state->mutex);
-            entry->finished = true;
-          },
-          std::move(boundaryReporter),
-          "ServerToolTask"));
-        state->entries.push_back(std::move(entry));
-        spawned = true;
-      }
+      state->reapFinishedLocked(finishedThreads);
     }
-
-    for (std::thread &finishedThread : threadsToReap)
+    for (std::thread &finishedThread : finishedThreads)
     {
-      if (finishedThread.joinable())
-      {
-        finishedThread.join();
-      }
+      finishedThread.join();
     }
 
-    return spawned;
+    const auto entry = std::make_shared<Entry>();
+    entry->taskId = std::move(taskId);
+    entry->context = std::move(context);
+    auto boundaryReporter = [state](const sdk::ErrorEvent &event) -> void { state->reportError(event); };
+    auto body = ::mcp::detail::threadBoundary(
+      // NOLINTNEXTLINE(bugprone-exception-escape) - All exceptions are handled inside work and via threadBoundary.
+      [state, entry, workSlot = std::optional<Work>(std::in_place, std::move(work))]() mutable noexcept -> void
+      {
+        try
+        {
+          (*workSlot)();
+        }
+        catch (...)
+        {
+          state->reportCurrentException("ServerToolTask");
+        }
+        // Destroy captured handler state (which may hold the last Server
+        // reference) only after the worker epilogue has finished, and before
+        // marking the entry finished for reaping.
+        try
+        {
+          workSlot.reset();
+        }
+        catch (...)
+        {
+          state->reportCurrentException("ServerToolTask");
+        }
+        const std::scoped_lock doneLock(state->mutex);
+        entry->finished = true;
+      },
+      std::move(boundaryReporter),
+      "ServerToolTask");
+
+    const std::scoped_lock lock(state->mutex);
+    if (state->stopping)
+    {
+      return false;
+    }
+
+    // Listed before its thread starts, so a start that throws only has to
+    // unlist it again. The worker marks itself finished under the lock,
+    // so not before its thread handle is stored.
+    state->entries.push_back(entry);
+    try
+    {
+      entry->thread = std::thread(std::move(body));
+    }
+    catch (...)
+    {
+      state->entries.pop_back();
+      throw;
+    }
+    return true;
   }
 };
 

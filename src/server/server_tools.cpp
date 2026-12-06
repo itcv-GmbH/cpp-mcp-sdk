@@ -591,59 +591,68 @@ auto Server::handleToolsCallRequest(const jsonrpc::RequestContext &context, cons
     return detail::makeInvalidParamsResponse(request.id, std::string("Task creation rejected: ") + error.what());
   }
 
-  std::string taskId = createTaskResult.task.taskId;
-  taskReceiver_->trackCancellation(taskId);
-  ToolDefinition definitionCopy = *definition;
-  ToolHandler handlerCopy = handler;
-  jsonrpc::JsonValue argumentsCopy = std::move(arguments);
-  jsonrpc::RequestContext backgroundContext = context;
-  const std::shared_ptr<util::TaskReceiver> taskReceiver = taskReceiver_;
-  const std::shared_ptr<TaskWorkerState> workersState = taskWorkers_;
-  const std::string trackedTaskId = taskId;
-  const jsonrpc::RequestContext trackedContext = backgroundContext;
-  const bool spawned = TaskWorkerState::spawn(
-    taskWorkers_,
-    trackedTaskId,
-    trackedContext,
-    [taskId = std::move(taskId),
-     toolName,
-     definitionCopy = std::move(definitionCopy),
-     handlerCopy = std::move(handlerCopy),
-     argumentsCopy = std::move(argumentsCopy),
-     backgroundContext = std::move(backgroundContext),
-     taskReceiver,
-     workersState]() mutable -> void
-    {
-      try
+  // The task exists from here on: if its worker does not start, the task is
+  // ended and its cancellation entry released.
+  const std::string &createdTaskId = createTaskResult.task.taskId;
+  bool spawned = false;
+  try
+  {
+    taskReceiver_->trackCancellation(createdTaskId);
+    ToolDefinition definitionCopy = *definition;
+    ToolHandler handlerCopy = handler;
+    jsonrpc::JsonValue argumentsCopy = std::move(arguments);
+    jsonrpc::RequestContext backgroundContext = context;
+    const std::shared_ptr<util::TaskReceiver> taskReceiver = taskReceiver_;
+    const std::shared_ptr<TaskWorkerState> workersState = taskWorkers_;
+    spawned = TaskWorkerState::spawn(
+      taskWorkers_,
+      createdTaskId,
+      context,
+      [taskId = createdTaskId,
+       toolName,
+       definitionCopy = std::move(definitionCopy),
+       handlerCopy = std::move(handlerCopy),
+       argumentsCopy = std::move(argumentsCopy),
+       backgroundContext = std::move(backgroundContext),
+       taskReceiver,
+       workersState]() mutable -> void
       {
-        const jsonrpc::Response toolResponse = detail::executeToolCall(
-          backgroundContext, jsonrpc::RequestId {std::string("task-") + taskId}, toolName, definitionCopy, handlerCopy, std::move(argumentsCopy), std::nullopt, std::nullopt);
-
-        if (!workersState->serverDestroyed.load(std::memory_order_acquire))
+        try
         {
-          util::TaskStatus successStatus = util::TaskStatus::kCompleted;
-          if (std::holds_alternative<jsonrpc::SuccessResponse>(toolResponse))
-          {
-            const auto &success = std::get<jsonrpc::SuccessResponse>(toolResponse);
-            if (success.result.contains("isError") && success.result["isError"].is_bool() && success.result["isError"].as<bool>())
-            {
-              successStatus = util::TaskStatus::kFailed;
-            }
-          }
+          const jsonrpc::Response toolResponse = detail::executeToolCall(
+            backgroundContext, jsonrpc::RequestId {std::string("task-") + taskId}, toolName, definitionCopy, handlerCopy, std::move(argumentsCopy), std::nullopt, std::nullopt);
 
-          static_cast<void>(taskReceiver->completeTaskWithResponse(backgroundContext, taskId, toolResponse, successStatus));
+          if (!workersState->serverDestroyed.load(std::memory_order_acquire))
+          {
+            util::TaskStatus successStatus = util::TaskStatus::kCompleted;
+            if (std::holds_alternative<jsonrpc::SuccessResponse>(toolResponse))
+            {
+              const auto &success = std::get<jsonrpc::SuccessResponse>(toolResponse);
+              if (success.result.contains("isError") && success.result["isError"].is_bool() && success.result["isError"].as<bool>())
+              {
+                successStatus = util::TaskStatus::kFailed;
+              }
+            }
+
+            static_cast<void>(taskReceiver->completeTaskWithResponse(backgroundContext, taskId, toolResponse, successStatus));
+          }
         }
-      }
-      catch (...)
-      {
-        workersState->reportCurrentException("ServerToolTask");
-      }
-      taskReceiver->releaseCancellation(taskId);
-    });
+        catch (...)
+        {
+          workersState->reportCurrentException("ServerToolTask");
+        }
+        taskReceiver->releaseCancellation(taskId);
+      });
+  }
+  catch (...)
+  {
+    reportCurrentException(configuration_.sessionOptions.errorReporter, "Server::tools/call(task worker)");
+    TaskWorkerState::abandonUnstartedTask(*taskReceiver_, context, createdTaskId, std::string(TaskWorkerState::kWorkerNotStartedMessage));
+    return jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, std::string(TaskWorkerState::kWorkerNotStartedMessage)), request.id);
+  }
   if (!spawned)
   {
-    static_cast<void>(taskReceiver->cancelTask(trackedContext, trackedTaskId, std::string("Task cancelled because server is stopping.")));
-    taskReceiver->releaseCancellation(trackedTaskId);
+    TaskWorkerState::abandonUnstartedTask(*taskReceiver_, context, createdTaskId, std::string("Task cancelled because server is stopping."));
   }
 
   jsonrpc::SuccessResponse response;

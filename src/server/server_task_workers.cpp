@@ -190,72 +190,83 @@ auto Server::launchToolTask(const jsonrpc::RequestContext &context,
     return detail::makeInvalidParamsResponse(requestId, std::string("Task creation rejected: ") + error.what());
   }
 
-  const std::string taskId = createTaskResult.task.taskId;
-  taskReceiver_->trackCancellation(taskId);
+  // The task exists from here on: if its worker does not start, the task is
+  // ended and its cancellation entry released.
+  const std::string &taskId = createTaskResult.task.taskId;
+  bool spawned = false;
+  try
+  {
+    taskReceiver_->trackCancellation(taskId);
 
-  const std::shared_ptr<util::TaskReceiver> taskReceiver = taskReceiver_;
-  const std::shared_ptr<TaskWorkerState> workersState = taskWorkers_;
-  const bool spawned = TaskWorkerState::spawn(
-    taskWorkers_,
-    taskId,
-    context,
-    [taskId, toolName, definition, arguments = std::move(arguments), context, taskReceiver, workersState, launch = std::move(launch)]() mutable -> void
-    {
-      try
+    const std::shared_ptr<util::TaskReceiver> taskReceiver = taskReceiver_;
+    const std::shared_ptr<TaskWorkerState> workersState = taskWorkers_;
+    spawned = TaskWorkerState::spawn(
+      taskWorkers_,
+      taskId,
+      context,
+      [taskId, toolName, definition, arguments = std::move(arguments), context, taskReceiver, workersState, launch = std::move(launch)]() mutable -> void
       {
-        ToolTaskContext taskContext(
-          taskId, context, toolName, std::move(arguments), taskReceiver, std::shared_ptr<const std::atomic<bool>>(workersState, &workersState->serverDestroyed));
-        jsonrpc::Response toolResponse;
-        std::optional<std::string> statusMessage;
         try
         {
-          CallToolResult result = detail::invokeToolTaskWork(launch.work, taskContext);
-          result.task.reset();
-          if (result.inputRequired.has_value())
+          ToolTaskContext taskContext(
+            taskId, context, toolName, std::move(arguments), taskReceiver, std::shared_ptr<const std::atomic<bool>>(workersState, &workersState->serverDestroyed));
+          jsonrpc::Response toolResponse;
+          std::optional<std::string> statusMessage;
+          try
           {
-            throw ToolCallError(jsonrpc::makeInternalError(std::nullopt, "Task work returned input_required; use ToolTaskContext::requestInput"));
+            CallToolResult result = detail::invokeToolTaskWork(launch.work, taskContext);
+            result.task.reset();
+            if (result.inputRequired.has_value())
+            {
+              throw ToolCallError(jsonrpc::makeInternalError(std::nullopt, "Task work returned input_required; use ToolTaskContext::requestInput"));
+            }
+            toolResponse = detail::makeToolCallResponse(context, jsonrpc::RequestId {std::string("task-") + taskId}, toolName, definition, std::move(result));
+            // The inlined result is the 2026-07-28 CallToolResult (tasks.md
+            // "CompletedTask": the original request's result structure), whose
+            // resultType is required; a direct response gets it on the way out.
+            if (auto *success = std::get_if<jsonrpc::SuccessResponse>(&toolResponse); success != nullptr && !success->result.contains(mcp::sdk::kResultTypeKey))
+            {
+              success->result[mcp::sdk::kResultTypeKey] = std::string(mcp::sdk::kResultTypeComplete);
+            }
           }
-          toolResponse = detail::makeToolCallResponse(context, jsonrpc::RequestId {std::string("task-") + taskId}, toolName, definition, std::move(result));
-          // The inlined result is the 2026-07-28 CallToolResult (tasks.md
-          // "CompletedTask": the original request's result structure), whose
-          // resultType is required; a direct response gets it on the way out.
-          if (auto *success = std::get_if<jsonrpc::SuccessResponse>(&toolResponse); success != nullptr && !success->result.contains(mcp::sdk::kResultTypeKey))
+          catch (const ToolCallError &error)
           {
-            success->result[mcp::sdk::kResultTypeKey] = std::string(mcp::sdk::kResultTypeComplete);
+            // A JSON-RPC error fails the task; failed SHOULD carry a
+            // statusMessage (tasks.md "Task Execution Errors").
+            statusMessage = error.statusMessage().value_or(error.error().message);
+            toolResponse = jsonrpc::makeErrorResponse(error.error(), jsonrpc::RequestId {std::string("task-") + taskId});
+          }
+
+          if (std::holds_alternative<jsonrpc::ErrorResponse>(toolResponse) && !statusMessage.has_value())
+          {
+            statusMessage = std::get<jsonrpc::ErrorResponse>(toolResponse).error.message;
+          }
+
+          // `completed` covers every result, `isError: true` included;
+          // an ErrorResponse moves the task to `failed`. A task that
+          // was cancelled meanwhile stays cancelled. Skip writing after
+          // worker self-destruction already ran ~Server().
+          if (!workersState->serverDestroyed.load(std::memory_order_acquire))
+          {
+            static_cast<void>(taskReceiver->completeTaskWithResponse(context, taskId, toolResponse, util::TaskStatus::kCompleted, std::move(statusMessage)));
           }
         }
-        catch (const ToolCallError &error)
+        catch (...)
         {
-          // A JSON-RPC error fails the task; failed SHOULD carry a
-          // statusMessage (tasks.md "Task Execution Errors").
-          statusMessage = error.statusMessage().value_or(error.error().message);
-          toolResponse = jsonrpc::makeErrorResponse(error.error(), jsonrpc::RequestId {std::string("task-") + taskId});
+          workersState->reportCurrentException("ServerToolTask");
         }
-
-        if (std::holds_alternative<jsonrpc::ErrorResponse>(toolResponse) && !statusMessage.has_value())
-        {
-          statusMessage = std::get<jsonrpc::ErrorResponse>(toolResponse).error.message;
-        }
-
-        // `completed` covers every result, `isError: true` included;
-        // an ErrorResponse moves the task to `failed`. A task that
-        // was cancelled meanwhile stays cancelled. Skip writing after
-        // worker self-destruction already ran ~Server().
-        if (!workersState->serverDestroyed.load(std::memory_order_acquire))
-        {
-          static_cast<void>(taskReceiver->completeTaskWithResponse(context, taskId, toolResponse, util::TaskStatus::kCompleted, std::move(statusMessage)));
-        }
-      }
-      catch (...)
-      {
-        workersState->reportCurrentException("ServerToolTask");
-      }
-      taskReceiver->releaseCancellation(taskId);
-    });
+        taskReceiver->releaseCancellation(taskId);
+      });
+  }
+  catch (...)
+  {
+    reportCurrentException(configuration_.sessionOptions.errorReporter, "Server::launchToolTask(task worker)");
+    TaskWorkerState::abandonUnstartedTask(*taskReceiver_, context, taskId, std::string(TaskWorkerState::kWorkerNotStartedMessage));
+    return jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, std::string(TaskWorkerState::kWorkerNotStartedMessage)), requestId);
+  }
   if (!spawned)
   {
-    static_cast<void>(taskReceiver->cancelTask(context, taskId, std::string("Task cancelled because server is stopping.")));
-    taskReceiver->releaseCancellation(taskId);
+    TaskWorkerState::abandonUnstartedTask(*taskReceiver_, context, taskId, std::string("Task cancelled because server is stopping."));
   }
 
   jsonrpc::SuccessResponse response;
