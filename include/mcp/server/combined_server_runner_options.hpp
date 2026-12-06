@@ -19,8 +19,8 @@ struct CombinedServerRunnerOptions
   std::istream *stdioInput = nullptr;
   std::ostream *stdioOutput = nullptr;
   std::ostream *stdioError = nullptr;
-  /// Execution runtime shared across enabled runners. When empty, per-runner options or
-  /// `runtime::Runtime::shared()` is used.
+  /// Execution runtime option for enabled runners (defaulting to per-runner options or
+  /// `runtime::Runtime::shared()`).
   std::shared_ptr<runtime::Runtime> runtime;
 };
 

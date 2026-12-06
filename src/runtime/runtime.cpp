@@ -27,6 +27,7 @@
 #include <mcp/sdk/error_reporter.hpp>
 
 #include "mcp/detail/thread_boundary.hpp"
+#include "runtime/runtime_io_access.hpp"
 
 namespace mcp::runtime
 {
@@ -39,13 +40,7 @@ constexpr std::size_t kMinDefaultHandlerThreads = 4;
 class ManagedIoContext final : public boost::asio::io_context
 {
 public:
-  explicit ManagedIoContext(int concurrencyHint)
-    : boost::asio::io_context(concurrencyHint)
-  {
-  }
-
   ManagedIoContext() = default;
-
   auto shutdownServicesOnce() noexcept -> void
   {
     if (servicesShutDown_.exchange(true, std::memory_order_acq_rel))
@@ -505,9 +500,9 @@ auto Runtime::create(RuntimeOptions options) -> std::shared_ptr<Runtime>
   auto state = std::make_shared<State>();
   state->mode = State::Mode::kOwnedPools;
   state->errorReporter = std::move(options.errorReporter);
-  state->ioContext = std::make_unique<ManagedIoContext>(static_cast<int>(ioThreads));
-  state->handlerContext = std::make_unique<ManagedIoContext>(static_cast<int>(handlerThreads));
-  state->blockingContext = std::make_unique<ManagedIoContext>(static_cast<int>(blockingThreads));
+  state->ioContext = std::make_unique<ManagedIoContext>();
+  state->handlerContext = std::make_unique<ManagedIoContext>();
+  state->blockingContext = std::make_unique<ManagedIoContext>();
 
   state->ioWorkGuard.emplace(boost::asio::make_work_guard(state->ioContext->get_executor()));
   state->handlerWorkGuard.emplace(boost::asio::make_work_guard(state->handlerContext->get_executor()));
@@ -548,7 +543,7 @@ auto Runtime::manual() -> std::shared_ptr<Runtime>
 {
   auto state = std::make_shared<State>();
   state->mode = State::Mode::kManual;
-  state->ioContext = std::make_unique<ManagedIoContext>(1);
+  state->ioContext = std::make_unique<ManagedIoContext>();
   return std::shared_ptr<Runtime>(new Runtime(std::move(state), nullptr));
 }
 
@@ -700,6 +695,148 @@ auto Runtime::reportError(std::string_view component, std::string_view detail) c
   {
     sdk::reportError(state_->errorReporter, component, detail);
   }
+}
+auto RuntimeIoAccess::runningInIoThread(const Runtime &runtime) noexcept -> bool
+{
+  if (runtime.state_ == nullptr)
+  {
+    return false;
+  }
+  if (runtime.state_->ioContext != nullptr)
+  {
+    return runtime.state_->ioContext->get_executor().running_in_this_thread();
+  }
+  if (runtime.state_->mode == Runtime::State::Mode::kAdopted)
+  {
+    if (const auto *ioExec = runtime.state_->adoptedIo.target<boost::asio::io_context::executor_type>(); ioExec != nullptr)
+    {
+      return ioExec->running_in_this_thread();
+    }
+  }
+  return false;
+}
+
+auto RuntimeIoAccess::pollIoOneOnCurrentThread(Runtime &runtime) noexcept -> bool
+{
+  if (runtime.state_ == nullptr || runtime.state_->shutDown.load(std::memory_order_acquire))
+  {
+    return false;
+  }
+  boost::asio::io_context *ctx = runtime.state_->ioContext.get();
+  if (ctx == nullptr && runtime.state_->mode == Runtime::State::Mode::kAdopted)
+  {
+    if (const auto *ioExec = runtime.state_->adoptedIo.target<boost::asio::io_context::executor_type>(); ioExec != nullptr && ioExec->running_in_this_thread())
+    {
+      ctx = &ioExec->context();
+    }
+  }
+  if (ctx == nullptr || ctx->stopped() || !ctx->get_executor().running_in_this_thread())
+  {
+    return false;
+  }
+  try
+  {
+    return ctx->poll_one() > 0;
+  }
+  catch (...)
+  {
+    runtime.reportError("Runtime::ioPoll", "Exception escaped handler while pumping io_context");
+    return true;
+  }
+}
+
+auto RuntimeIoAccess::isIoStopped(const Runtime &runtime) noexcept -> bool
+{
+  if (runtime.state_ == nullptr || runtime.state_->shutDown.load(std::memory_order_acquire))
+  {
+    return true;
+  }
+  if (runtime.state_->ioContext != nullptr)
+  {
+    return runtime.state_->ioContext->stopped();
+  }
+  if (runtime.state_->mode == Runtime::State::Mode::kAdopted)
+  {
+    if (const auto *ioExec = runtime.state_->adoptedIo.target<boost::asio::io_context::executor_type>(); ioExec != nullptr)
+    {
+      return ioExec->context().stopped();
+    }
+  }
+  return false;
+}
+
+auto RuntimeIoAccess::runningInHandlerThread(const Runtime &runtime) noexcept -> bool
+{
+  if (runtime.state_ == nullptr)
+  {
+    return false;
+  }
+  if (runtime.state_->mode == Runtime::State::Mode::kManual && runtime.state_->ioContext != nullptr)
+  {
+    return runtime.state_->ioContext->get_executor().running_in_this_thread();
+  }
+  if (runtime.state_->handlerContext != nullptr)
+  {
+    return runtime.state_->handlerContext->get_executor().running_in_this_thread();
+  }
+  if (runtime.state_->mode == Runtime::State::Mode::kAdopted)
+  {
+    if (const auto *handlerExec = runtime.state_->adoptedHandlers.target<boost::asio::io_context::executor_type>(); handlerExec != nullptr)
+    {
+      return handlerExec->running_in_this_thread();
+    }
+  }
+  return false;
+}
+
+auto RuntimeIoAccess::pollHandlerOneOnCurrentThread(Runtime &runtime) noexcept -> bool
+{
+  if (runtime.state_ == nullptr || runtime.state_->shutDown.load(std::memory_order_acquire))
+  {
+    return false;
+  }
+  boost::asio::io_context *ctx = runtime.state_->mode == Runtime::State::Mode::kManual ? runtime.state_->ioContext.get() : runtime.state_->handlerContext.get();
+  if (ctx == nullptr && runtime.state_->mode == Runtime::State::Mode::kAdopted)
+  {
+    if (const auto *handlerExec = runtime.state_->adoptedHandlers.target<boost::asio::io_context::executor_type>(); handlerExec != nullptr && handlerExec->running_in_this_thread())
+    {
+      ctx = &handlerExec->context();
+    }
+  }
+  if (ctx == nullptr || ctx->stopped() || !ctx->get_executor().running_in_this_thread())
+  {
+    return false;
+  }
+  try
+  {
+    return ctx->poll_one() > 0;
+  }
+  catch (...)
+  {
+    runtime.reportError("Runtime::handlerPoll", "Exception escaped handler while pumping handler io_context");
+    return true;
+  }
+}
+
+auto RuntimeIoAccess::isHandlerStopped(const Runtime &runtime) noexcept -> bool
+{
+  if (runtime.state_ == nullptr || runtime.state_->shutDown.load(std::memory_order_acquire))
+  {
+    return true;
+  }
+  const boost::asio::io_context *ctx = runtime.state_->mode == Runtime::State::Mode::kManual ? runtime.state_->ioContext.get() : runtime.state_->handlerContext.get();
+  if (ctx != nullptr)
+  {
+    return ctx->stopped();
+  }
+  if (runtime.state_->mode == Runtime::State::Mode::kAdopted)
+  {
+    if (const auto *handlerExec = runtime.state_->adoptedHandlers.target<boost::asio::io_context::executor_type>(); handlerExec != nullptr)
+    {
+      return handlerExec->context().stopped();
+    }
+  }
+  return false;
 }
 
 }  // namespace mcp::runtime

@@ -1,3 +1,4 @@
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -20,6 +21,7 @@
 #include "mcp/jsonrpc/router.hpp"
 
 #include <boost/asio/any_io_executor.hpp>
+#include <boost/asio/dispatch.hpp>
 #include <boost/asio/post.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/strand.hpp>
@@ -40,6 +42,7 @@
 #include "mcp/sdk/version.hpp"
 #include "mcp/util/cancellation.hpp"
 #include "mcp/util/progress.hpp"
+#include "runtime/runtime_io_access.hpp"
 
 namespace mcp::jsonrpc
 {
@@ -275,52 +278,136 @@ public:
   Core(Core &&) = delete;
   auto operator=(Core &&) -> Core & = delete;
 
+  enum class SyncCallPhase : std::uint8_t
+  {
+    kQueued = 0,
+    kRunning = 1,
+    kDone = 2,
+    kAbandoned = 3,
+  };
+
+  struct SyncCallStateBase
+  {
+    ::mcp::detail::AsyncScope sync;
+    std::atomic<std::uint8_t> phase {static_cast<std::uint8_t>(SyncCallPhase::kQueued)};
+    std::exception_ptr failure;
+  };
+
+  template<typename ReturnType>
+  struct SyncCallState : SyncCallStateBase
+  {
+    std::optional<ReturnType> resultValue;
+  };
+
+  auto waitStepForSyncCall(SyncCallStateBase &callState, bool onIoThread) noexcept -> bool
+  {
+    constexpr std::chrono::milliseconds kIoThreadWaitSlice {1};
+    constexpr std::chrono::milliseconds kExternalWaitSlice {2};
+
+    if (!onIoThread)
+    {
+      return callState.sync.join(kExternalWaitSlice);
+    }
+    if (runtime::RuntimeIoAccess::pollIoOneOnCurrentThread(*runtime_))
+    {
+      return callState.phase.load(std::memory_order_acquire) == static_cast<std::uint8_t>(SyncCallPhase::kDone);
+    }
+    return callState.sync.join(kIoThreadWaitSlice);
+  }
+
+  auto waitForSyncCall(SyncCallStateBase &callState, bool onIoThread) noexcept -> bool
+  {
+    for (;;)
+    {
+      if (callState.phase.load(std::memory_order_acquire) == static_cast<std::uint8_t>(SyncCallPhase::kDone))
+      {
+        callState.sync.join();
+        return true;
+      }
+      if (waitStepForSyncCall(callState, onIoThread))
+      {
+        callState.sync.join();
+        return callState.phase.load(std::memory_order_acquire) == static_cast<std::uint8_t>(SyncCallPhase::kDone);
+      }
+      if (runtime::RuntimeIoAccess::isIoStopped(*runtime_))
+      {
+        auto expected = static_cast<std::uint8_t>(SyncCallPhase::kQueued);
+        if (callState.phase.compare_exchange_strong(expected, static_cast<std::uint8_t>(SyncCallPhase::kAbandoned), std::memory_order_acq_rel))
+        {
+          return false;
+        }
+      }
+    }
+  }
+
   template<typename ReturnType, typename Callable>
   auto invokeOnProtocolStrandSync(Callable &&callable, ReturnType fallbackOnDrop) -> ReturnType
   {
     if (runtime_->isManual() || protocolStrand_.running_in_this_thread())
     {
-      return std::forward<Callable>(callable)();
+      const auto strandInv = protocolActivity_.tryEnter();
+      return strandInv.has_value() ? std::forward<Callable>(callable)() : std::move(fallbackOnDrop);
+    }
+    if (runtime_->isShutdown())
+    {
+      return fallbackOnDrop;
     }
 
-    ::mcp::detail::AsyncScope sync;
-    auto lease = sync.tryAcquire();
-    sync.close();
+    const auto callState = std::make_shared<SyncCallState<ReturnType>>();
+    auto lease = callState->sync.tryAcquire();
+    callState->sync.close();
     if (!lease.has_value())
     {
       return fallbackOnDrop;
     }
 
-    std::optional<ReturnType> resultValue;
-    std::exception_ptr failure;
+    const bool onIoThread = runtime::RuntimeIoAccess::runningInIoThread(*runtime_);
+    auto strandStep = [self = shared_from_this(), callState, stepLease = std::move(*lease), workFn = std::forward<Callable>(callable)]() mutable noexcept -> void
+    {
+      const auto strandInv = self->protocolActivity_.tryEnter();
+      auto expected = static_cast<std::uint8_t>(SyncCallPhase::kQueued);
+      if (!strandInv.has_value() || !callState->phase.compare_exchange_strong(expected, static_cast<std::uint8_t>(SyncCallPhase::kRunning), std::memory_order_acq_rel))
+      {
+        stepLease.release();
+        return;
+      }
+      try
+      {
+        callState->resultValue.emplace(workFn());
+      }
+      catch (...)
+      {
+        callState->failure = std::current_exception();
+      }
+      callState->phase.store(static_cast<std::uint8_t>(SyncCallPhase::kDone), std::memory_order_release);
+      stepLease.release();
+    };
+
     try
     {
-      boost::asio::post(protocolStrand_,
-                        [self = shared_from_this(), stepLease = std::move(*lease), workFn = std::forward<Callable>(callable), &resultValue, &failure]() mutable noexcept -> void
-                        {
-                          static_cast<void>(self);
-                          try
-                          {
-                            resultValue.emplace(workFn());
-                          }
-                          catch (...)
-                          {
-                            failure = std::current_exception();
-                          }
-                          stepLease.release();
-                        });
+      if (onIoThread)
+      {
+        boost::asio::dispatch(protocolStrand_, std::move(strandStep));
+      }
+      else
+      {
+        boost::asio::post(protocolStrand_, std::move(strandStep));
+      }
     }
     catch (...)
     {
       return fallbackOnDrop;
     }
 
-    sync.join();
-    if (failure != nullptr)
+    if (!waitForSyncCall(*callState, onIoThread))
     {
-      std::rethrow_exception(failure);
+      return fallbackOnDrop;
     }
-    return resultValue.has_value() ? std::move(*resultValue) : std::move(fallbackOnDrop);
+    if (callState->failure != nullptr)
+    {
+      std::rethrow_exception(callState->failure);
+    }
+    return callState->resultValue.has_value() ? std::move(*callState->resultValue) : std::move(fallbackOnDrop);
   }
 
   auto setOutboundMessageSender(OutboundMessageSender sender) -> void
@@ -586,7 +673,15 @@ public:
   {
     boost::asio::post(protocolStrand_,
                       [self = shared_from_this(), context, request, comp = std::move(completion)]() mutable -> void
-                      { self->admitAndScheduleInboundOnStrand(context, request, std::move(comp)); });
+                      {
+                        const auto strandInv = self->protocolActivity_.tryEnter();
+                        if (!strandInv.has_value())
+                        {
+                          comp.complete(detail::makeInternalErrorResponse(request.id, "Router shutdown before request handler completed."));
+                          return;
+                        }
+                        self->admitAndScheduleInboundOnStrand(context, request, std::move(comp));
+                      });
   }
 
   // NOLINTNEXTLINE(readability-function-cognitive-complexity)
@@ -662,12 +757,15 @@ public:
 
     if (runtime_->isManual())
     {
-      auto guard = scope_.tryAcquire();
+      if (scope_.isClosed())
+      {
+        return;
+      }
+      auto guard = handlerQueuedScope_.tryAcquire();
       if (!guard.has_value())
       {
         return;
       }
-
       boost::asio::post(callbackStrand_,
                         [self = shared_from_this(),
                          lease = std::move(*guard),
@@ -767,15 +865,16 @@ public:
     }
 
     const RequestId requestId = request.id;
-    auto callbackLease = scope_.tryAcquire();
-    if (!callbackLease.has_value())
+    if (scope_.isClosed())
     {
       const auto stopReason = invokeOnProtocolStrandSync<std::string>([self = shared_from_this()]() -> std::string { return self->outboundStopReason_; },
                                                                       std::string("Router stopped before response was received."));
       Response rejected = detail::makeInternalErrorResponse(requestId, stopReason);
       const ErrorReporter reporter = snapshotErrorReporter();
-      if (runtime_->isShutdown())
+      auto postStopLease = handlerQueuedScope_.tryAcquire();
+      if (runtime_->isShutdown() || runtime::RuntimeIoAccess::isHandlerStopped(*runtime_) || !postStopLease.has_value())
       {
+        postStopLease.reset();
         try
         {
           callback(std::move(rejected));
@@ -787,7 +886,7 @@ public:
         return;
       }
       boost::asio::post(callbackStrand_,
-                        [userCallback = std::move(callback), resp = std::move(rejected), reporter]() mutable noexcept -> void
+                        [lease = std::move(*postStopLease), userCallback = std::move(callback), resp = std::move(rejected), reporter]() mutable noexcept -> void
                         {
                           try
                           {
@@ -797,16 +896,16 @@ public:
                           {
                             reportCurrentException(reporter, "Router::sendRequest(callback)");
                           }
+                          lease.release();
                         });
       return;
     }
 
-    const auto sharedLease = std::make_shared<::mcp::detail::AsyncScope::Lease>(std::move(*callbackLease));
     ::mcp::detail::Completion<Response> completion(
       callbackStrand_,
-      [self = shared_from_this(), sharedLease, requestId, userCallback = std::move(callback)](::mcp::detail::Completion<Response>::Result result) mutable -> void
+      [self = shared_from_this(), requestId, userCallback = std::move(callback)](::mcp::detail::Completion<Response>::Result result) mutable -> void
       {
-        const auto invocation = ::mcp::detail::AsyncScope::adopt(std::move(*sharedLease));
+        const auto invocation = self->activeCallbacksScope_.tryEnter();
         if (!invocation.has_value())
         {
           return;
@@ -823,7 +922,6 @@ public:
           reportCurrentException(self->snapshotErrorReporter(), "Router::sendRequest(callback)");
         }
       });
-
     asyncSendRequest(context, std::move(request), std::move(options), std::move(completion));
   }
 
@@ -833,7 +931,15 @@ public:
     {
       boost::asio::post(protocolStrand_,
                         [self = shared_from_this(), context, req = std::move(request), opts = std::move(options), comp = std::move(completion)]() mutable -> void
-                        { self->admitAndScheduleOutboundOnStrand(context, std::move(req), std::move(opts), std::move(comp)); });
+                        {
+                          const auto strandInv = self->protocolActivity_.tryEnter();
+                          if (!strandInv.has_value())
+                          {
+                            comp.complete(detail::makeInternalErrorResponse(req.id, "Router stopped before response was received."));
+                            return;
+                          }
+                          self->admitAndScheduleOutboundOnStrand(context, std::move(req), std::move(opts), std::move(comp));
+                        });
       return;
     }
 
@@ -944,24 +1050,96 @@ public:
     return action.matched;
   }
 
-  auto stop(std::string_view reason) noexcept -> void
+  auto waitScopeOnHandlerExecutor(::mcp::detail::AsyncScope &targetScope) noexcept -> void
   {
+    if (runtime_->isManual())
+    {
+      if (!runtime_->isShutdown())
+      {
+        try
+        {
+          static_cast<void>(runtime_->poll());
+        }
+        catch (...)
+        {
+          // noexcept drain.
+        }
+      }
+      return;
+    }
+
+    const bool onHandlerThread = runtime::RuntimeIoAccess::runningInHandlerThread(*runtime_);
+    while (!runtime::RuntimeIoAccess::isHandlerStopped(*runtime_))
+    {
+      if (targetScope.join(std::chrono::milliseconds {0}))
+      {
+        return;
+      }
+      if (onHandlerThread && runtime::RuntimeIoAccess::pollHandlerOneOnCurrentThread(*runtime_))
+      {
+        continue;
+      }
+      if (targetScope.join(std::chrono::milliseconds {1}))
+      {
+        return;
+      }
+    }
+  }
+
+  auto drainCallbackStrand() noexcept -> void
+  {
+    if (runtime_->isManual())
+    {
+      if (!runtime_->isShutdown())
+      {
+        try
+        {
+          static_cast<void>(runtime_->poll());
+        }
+        catch (...)
+        {
+          // noexcept drain.
+        }
+      }
+      return;
+    }
+    if (callbackStrand_.running_in_this_thread() || runtime::RuntimeIoAccess::isHandlerStopped(*runtime_))
+    {
+      return;
+    }
+    auto barrierLease = callbackBarrierScope_.tryAcquire();
+    if (!barrierLease.has_value())
+    {
+      return;
+    }
     try
     {
-      scope_.close();
-      stopOutboundAndDrain(reason, MarkInboundStopped::kYes);
+      boost::asio::post(callbackStrand_, [lease = std::move(*barrierLease)]() mutable noexcept -> void { lease.release(); });
+    }
+    catch (...)
+    {
+      return;
+    }
+    waitScopeOnHandlerExecutor(callbackBarrierScope_);
+  }
 
-      if (runtime_->isManual() && !runtime_->isShutdown())
-      {
-        static_cast<void>(runtime_->poll());
-      }
+  auto stop(std::string_view reason) noexcept -> void
+  {
+    scope_.close();
+    try
+    {
+      stopOutboundAndDrain(reason, MarkInboundStopped::kYes);
     }
     catch (...)
     {
       // stop() is noexcept.
     }
 
+    waitScopeOnHandlerExecutor(handlerQueuedScope_);
+    drainCallbackStrand();
+    activeCallbacksScope_.close();
     scope_.join();
+    activeCallbacksScope_.join();
 
     try
     {
@@ -976,6 +1154,8 @@ public:
 
       if (!ranSweepInbound && runtime_->isShutdown() && !protocolStrand_.running_in_this_thread())
       {
+        protocolActivity_.close();
+        protocolActivity_.join();
         static_cast<void>(sweepInboundOnStrand(inboundStopReason));
       }
 
@@ -993,6 +1173,10 @@ public:
   auto destroy() noexcept -> void
   {
     stop("Router destroyed before response was received.");
+    handlerQueuedScope_.close();
+    waitScopeOnHandlerExecutor(handlerQueuedScope_);
+    drainCallbackStrand();
+    callbackBarrierScope_.close();
 
     std::unordered_map<std::string, AsyncRequestHandler> releasedRequestHandlers;
     std::unordered_map<std::string, NotificationHandler> releasedNotificationHandlers;
@@ -1016,6 +1200,8 @@ public:
 
       if (!ranOnStrand && runtime_->isShutdown() && !protocolStrand_.running_in_this_thread())
       {
+        protocolActivity_.close();
+        protocolActivity_.join();
         releasedRequestHandlers = std::move(requestHandlers_);
         releasedNotificationHandlers = std::move(notificationHandlers_);
         releasedSender = std::move(outboundMessageSender_);
@@ -1085,18 +1271,10 @@ public:
 
   auto waitForActiveCallbacks() noexcept -> void
   {
-    if (runtime_->isManual() && !runtime_->isShutdown())
-    {
-      try
-      {
-        static_cast<void>(runtime_->poll());
-      }
-      catch (...)
-      {
-        // waitForActiveCallbacks() is noexcept.
-      }
-    }
+    waitScopeOnHandlerExecutor(handlerQueuedScope_);
+    drainCallbackStrand();
     scope_.join();
+    activeCallbacksScope_.join();
   }
 
   auto emitProgress(const RequestContext &context, const RequestId &progressToken, double progress, std::optional<double> total, std::optional<std::string> message) -> bool
@@ -1365,7 +1543,7 @@ private:
       return ticket;
     }
 
-    auto lease = scope_.tryAcquire();
+    auto lease = handlerQueuedScope_.tryAcquire();
     if (!lease.has_value())
     {
       completion.complete(detail::makeInternalErrorResponse(request.id, outboundStopReason_));
@@ -1388,40 +1566,48 @@ private:
       requestIdsByProgressToken_[*state->progressToken] = state->request.id;
     }
 
-    if (options.timeout.count() > 0)
+    if (options.timeout.count() > 0 && !armOutboundTimeoutOnStrand(state, options.timeout, insertedSeenId ? RemoveSeenId::kYes : RemoveSeenId::kNo))
     {
-      try
-      {
-        const auto timer = std::make_shared<boost::asio::steady_timer>(protocolStrand_);
-        timer->expires_after(options.timeout);
-        state->timeoutTimer = timer;
-        const RequestId requestId = state->request.id;
-        timer->async_wait(
-          [weakSelf = weak_from_this(), requestId](const boost::system::error_code &errorCode) -> void
-          {
-            if (errorCode)
-            {
-              return;
-            }
-            if (const auto self = weakSelf.lock())
-            {
-              self->handleTimeoutOnStrand(requestId);
-            }
-          });
-      }
-      catch (const std::exception &ex)
-      {
-        failUnsentOnStrand(state->request.id, "Failed to arm outbound request timeout.", std::string(ex.what()), insertedSeenId ? RemoveSeenId::kYes : RemoveSeenId::kNo);
-        return ticket;
-      }
+      return ticket;
     }
-
     ticket.admitted = true;
     ticket.lease = std::move(*lease);
     ticket.sender = outboundMessageSender_;
     ticket.outboundMessage = Message {state->request};
     ticket.cancelToken = state->cancelSource.token();
     return ticket;
+  }
+
+  auto armOutboundTimeoutOnStrand(const std::shared_ptr<InFlightRequestState> &state, std::chrono::milliseconds timeout, RemoveSeenId removeSeenId) -> bool
+  {
+    try
+    {
+      const auto timer = std::make_shared<boost::asio::steady_timer>(protocolStrand_);
+      timer->expires_after(timeout);
+      state->timeoutTimer = timer;
+      const RequestId requestId = state->request.id;
+      timer->async_wait(
+        [weakSelf = weak_from_this(), requestId](const boost::system::error_code &errorCode) -> void
+        {
+          if (errorCode)
+          {
+            return;
+          }
+          if (const auto self = weakSelf.lock())
+          {
+            if (const auto strandInv = self->protocolActivity_.tryEnter(); strandInv.has_value())
+            {
+              self->handleTimeoutOnStrand(requestId);
+            }
+          }
+        });
+      return true;
+    }
+    catch (const std::exception &ex)
+    {
+      failUnsentOnStrand(state->request.id, "Failed to arm outbound request timeout.", std::string(ex.what()), removeSeenId);
+      return false;
+    }
   }
 
   auto admitAndScheduleOutboundOnStrand(const RequestContext &context, Request request, OutboundRequestOptions options, ::mcp::detail::Completion<Response> completion) -> void
@@ -1456,7 +1642,12 @@ private:
                           {
                             boost::asio::post(self->protocolStrand_,
                                               [self, requestId, sendErr = *sendError]() mutable -> void
-                                              { self->failUnsentOnStrand(requestId, "Failed to send outbound request.", std::move(sendErr), RemoveSeenId::kNo); });
+                                              {
+                                                if (const auto strandInv = self->protocolActivity_.tryEnter(); strandInv.has_value())
+                                                {
+                                                  self->failUnsentOnStrand(requestId, "Failed to send outbound request.", std::move(sendErr), RemoveSeenId::kNo);
+                                                }
+                                              });
                           }
                         });
     }
@@ -1531,7 +1722,11 @@ private:
 
     const OutboundMessageSender sender = outboundMessageSender_;
     const ErrorReporter reporter = errorReporter_;
-    auto cancelLease = scope_.tryAcquire();
+    if (scope_.isClosed())
+    {
+      return;
+    }
+    auto cancelLease = handlerQueuedScope_.tryAcquire();
     if (!cancelLease.has_value())
     {
       return;
@@ -1640,7 +1835,7 @@ private:
       }
     }
 
-    auto lease = scope_.tryAcquire();
+    auto lease = handlerQueuedScope_.tryAcquire();
     if (!lease.has_value())
     {
       if (senderRequests.empty())
@@ -1702,7 +1897,10 @@ private:
                               [self, slot, sender, requestId, resp = std::move(response)]() mutable -> void
                               {
                                 static_cast<void>(slot->completion.tryComplete(std::move(resp)));
-                                self->eraseInboundEntryOnStrand(sender, requestId);
+                                if (const auto strandInv = self->protocolActivity_.tryEnter(); strandInv.has_value())
+                                {
+                                  self->eraseInboundEntryOnStrand(sender, requestId);
+                                }
                               });
             return;
           }
@@ -1716,7 +1914,14 @@ private:
         static_cast<void>(slot->completion.tryComplete(std::move(response)));
         try
         {
-          boost::asio::post(self->protocolStrand_, [self, sender, requestId]() -> void { self->eraseInboundEntryOnStrand(sender, requestId); });
+          boost::asio::post(self->protocolStrand_,
+                            [self, sender, requestId]() -> void
+                            {
+                              if (const auto strandInv = self->protocolActivity_.tryEnter(); strandInv.has_value())
+                              {
+                                self->eraseInboundEntryOnStrand(sender, requestId);
+                              }
+                            });
         }
         catch (...)
         {
@@ -1861,6 +2066,8 @@ private:
 
     if (!ranExtract && runtime_->isShutdown() && !protocolStrand_.running_in_this_thread())
     {
+      protocolActivity_.close();
+      protocolActivity_.join();
       if (markInboundStopped == MarkInboundStopped::kYes)
       {
         inboundStopped_ = true;
@@ -1940,9 +2147,12 @@ private:
   std::shared_ptr<runtime::Runtime> runtime_;
   Strand protocolStrand_;
   Strand callbackStrand_;
+  ::mcp::detail::AsyncScope protocolActivity_;
   ::mcp::detail::AsyncScope scope_;
+  ::mcp::detail::AsyncScope activeCallbacksScope_;
+  ::mcp::detail::AsyncScope handlerQueuedScope_;
+  ::mcp::detail::AsyncScope callbackBarrierScope_;
   ::mcp::detail::AsyncScope outboundSendScope_;
-
   std::size_t maxConcurrentInFlightRequests_;
   ErrorReporter errorReporter_;
   OutboundMessageSender outboundMessageSender_;

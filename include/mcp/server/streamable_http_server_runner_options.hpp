@@ -31,8 +31,8 @@ struct StreamableHttpServerRunnerOptions
   /// 4 worker threads, independent of the machine's core count.
   std::shared_ptr<boost::asio::thread_pool> sharedCompletionPool;
 
-  /// Optional shared timeout pool used by all per-session Routers.
-  /// When not set, the runner creates a default single-thread pool.
+  /// Retained for source compatibility; ignored (per-session Router timers run on the runtime's
+  /// protocol strand).
   std::shared_ptr<boost::asio::thread_pool> sharedTimeoutPool;
 
   /// Extra `GET` routes served next to the MCP endpoint (for example an
@@ -44,8 +44,8 @@ struct StreamableHttpServerRunnerOptions
   /// std::invalid_argument.
   std::vector<transport::http::HttpRoute> routes;
 
-  /// Execution runtime shared across sessions managed by this runner. When empty,
-  /// `transportOptions.http.runtime` or `runtime::Runtime::shared()` is used.
+  /// Execution runtime option for sessions managed by this runner (defaulting to
+  /// `transportOptions.http.runtime` or `runtime::Runtime::shared()`).
   std::shared_ptr<runtime::Runtime> runtime;
 };
 

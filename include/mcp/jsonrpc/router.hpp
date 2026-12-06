@@ -35,10 +35,13 @@ namespace mcp::jsonrpc
  * `Router` is a handle over a shared strand-confined protocol core:
  * - Routing tables, request correlation, outbound timers, and promise fulfilment execute on a
  *   protocol strand over `Runtime::ioExecutor()`.
- * - Request handlers execute on `Runtime::handlerExecutor()` (pending legacy `std::future`
- *   handlers are awaited on `Runtime::blockingExecutor()`).
- * - Notification handlers, progress callbacks, and asynchronous response callbacks execute in order
- *   on a callback strand over `Runtime::handlerExecutor()`.
+ * - `dispatchInbound()` invokes request handlers on `Runtime::handlerExecutor()` (pending legacy
+ *   `std::future` handlers are awaited on `Runtime::blockingExecutor()`); synchronous
+ *   `dispatchRequest()` invokes the handler inline on the calling thread on threaded runtimes and
+ *   on `Runtime::handlerExecutor()` on `Runtime::manual()`.
+ * - Asynchronous response callbacks execute in order on a callback strand over
+ *   `Runtime::handlerExecutor()`; `dispatchNotification()` runs inline on the calling thread on
+ *   threaded runtimes and on the callback strand on `Runtime::manual()`.
  * - `stop()` and `~Router()` are safe to call from any thread, including inside a router callback.
  */
 class MCP_SDK_EXPORT Router

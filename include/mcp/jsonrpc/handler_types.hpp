@@ -23,10 +23,11 @@ namespace mcp::jsonrpc
  * implementation provided by the user.
  *
  * @par Callback Threading Rules:
- * - Invoked on the runtime's handler executor
+ * - Invoked on the runtime's handler executor when dispatched via `Router::dispatchInbound()`, or
+ *   inline on the calling thread when dispatched via synchronous `Router::dispatchRequest()` on a
+ *   threaded runtime
  * - A ready returned future completes immediately; a pending future is awaited on the blocking executor
  * - Exceptions are caught and converted to JSON-RPC error responses with code -32603
- *
  * @section Exceptions
  *
  * Exceptions thrown by the handler are caught by dispatchRequest() and converted
@@ -45,9 +46,9 @@ using RequestHandler = std::function<std::future<Response>(const RequestContext 
  * implementation provided by the user.
  *
  * @par Callback Threading Rules:
- * - Invoked in wire order on the router's callback strand over the handler executor
+ * - Invoked on the calling thread by `Router::dispatchNotification()` on threaded runtimes, and in
+ *   order on the router's callback strand on `Runtime::manual()`
  * - Exceptions are caught and reported via the error reporter
- *
  * @section Exceptions
  *
  * Exceptions thrown by the handler are caught by dispatchNotification() and reported

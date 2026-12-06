@@ -718,3 +718,251 @@ TEST_CASE("router: no SDK-registered handler runs on the blocking executor", "[c
 
   REQUIRE(blockingPosts->load() == 0U);
 }
+
+TEST_CASE("Router methods invoked on a 1-I/O-thread Runtime::ioExecutor() never deadlock [cm-router-single-io-thread]", "[jsonrpc][router][concurrency]")
+{
+  mcp::runtime::RuntimeOptions rtOpts;
+  rtOpts.ioThreads = 1;
+  rtOpts.handlerThreads = 1;
+  rtOpts.blockingThreads = 1;
+  auto rt = mcp::runtime::Runtime::create(rtOpts);
+
+  RouterOptions opts;
+  opts.runtime = rt;
+  auto router = std::make_shared<Router>(opts);
+
+  std::promise<void> ioOpsDonePromise;
+  auto ioOpsDone = ioOpsDonePromise.get_future();
+  std::promise<void> callbacksDonePromise;
+  auto callbacksDone = callbacksDonePromise.get_future();
+  auto callbackCount = std::make_shared<std::atomic<int>>(0);
+  auto notifCount = std::make_shared<std::atomic<int>>(0);
+
+  boost::asio::post(rt->ioExecutor(),
+                    [router, callbackCount, notifCount, &ioOpsDonePromise, &callbacksDonePromise]() -> void
+                    {
+                      router->setOutboundMessageSender([](const RequestContext &, const Message &) -> void {});
+                      router->registerRequestHandler("ping",
+                                                     [](const RequestContext &, const Request &req, Responder responder) -> void
+                                                     {
+                                                       JsonValue out = JsonValue::object();
+                                                       out["ok"] = true;
+                                                       static_cast<void>(responder.respond(Response {mcp::jsonrpc::makeSuccessResponse(req.id, std::move(out))}));
+                                                     });
+                      router->registerNotificationHandler("notifications/test", [notifCount](const RequestContext &, const Notification &) -> void { notifCount->fetch_add(1); });
+
+                      router->sendRequest(RequestContext {},
+                                          makeRequest(1, "ping"),
+                                          OutboundRequestOptions {},
+                                          [callbackCount, &callbacksDonePromise](const Response &resp) -> void
+                                          {
+                                            if (std::holds_alternative<SuccessResponse>(resp) && callbackCount->fetch_add(1) + 1 == 2)
+                                            {
+                                              callbacksDonePromise.set_value();
+                                            }
+                                          });
+                      REQUIRE(router->dispatchResponse(RequestContext {}, Response {mcp::jsonrpc::makeSuccessResponse(RequestId {std::int64_t {1}}, JsonValue::object())}));
+
+                      router->sendRequest(RequestContext {},
+                                          makeRequest(2, "ping"),
+                                          OutboundRequestOptions {},
+                                          [callbackCount, &callbacksDonePromise](const Response &resp) -> void
+                                          {
+                                            if (std::holds_alternative<ErrorResponse>(resp) && callbackCount->fetch_add(1) + 1 == 2)
+                                            {
+                                              callbacksDonePromise.set_value();
+                                            }
+                                          });
+                      REQUIRE(router->abortInFlightRequest(RequestId {std::int64_t {2}}, "aborted from io thread"));
+
+                      Notification notif;
+                      notif.method = "notifications/test";
+                      router->dispatchNotification(RequestContext {}, notif);
+
+                      ioOpsDonePromise.set_value();
+                    });
+
+  REQUIRE(ioOpsDone.wait_for(std::chrono::seconds {5}) == std::future_status::ready);
+  REQUIRE(callbacksDone.wait_for(std::chrono::seconds {5}) == std::future_status::ready);
+  REQUIRE(callbackCount->load() == 2);
+  REQUIRE(notifCount->load() == 1);
+
+  auto pendingAtStop = router->sendRequest(RequestContext {}, makeRequest(3, "ping"));
+  std::promise<void> ioStopDonePromise;
+  auto ioStopDone = ioStopDonePromise.get_future();
+  boost::asio::post(rt->ioExecutor(),
+                    [router, &ioStopDonePromise]() -> void
+                    {
+                      router->stop("stopped from single io thread");
+                      ioStopDonePromise.set_value();
+                    });
+
+  REQUIRE(ioStopDone.wait_for(std::chrono::seconds {5}) == std::future_status::ready);
+  REQUIRE(pendingAtStop.wait_for(std::chrono::seconds {5}) == std::future_status::ready);
+  REQUIRE(std::holds_alternative<ErrorResponse>(pendingAtStop.get()));
+  router.reset();
+  rt->shutdown();
+}
+
+TEST_CASE("Router stop and destruction after Runtime::shutdown complete cleanly on owned and adopted runtimes [cm-router-post-runtime-shutdown]", "[jsonrpc][router][concurrency]")
+{
+  // 1) Runtime::shutdown() called on a 1-handler-thread worker while callback/handler tasks are queued,
+  //    followed by Router::stop() and ~Router().
+  {
+    mcp::runtime::RuntimeOptions rtOpts;
+    rtOpts.ioThreads = 1;
+    rtOpts.handlerThreads = 1;
+    rtOpts.blockingThreads = 1;
+    auto rt = mcp::runtime::Runtime::create(rtOpts);
+    RouterOptions opts;
+    opts.runtime = rt;
+    auto router = std::make_shared<Router>(opts);
+    router->setOutboundMessageSender([](const RequestContext &, const Message &) -> void {});
+
+    auto pending = router->sendRequest(RequestContext {}, makeRequest(10, "slow"));
+    std::atomic<int> queuedCallbackRuns {0};
+    std::promise<void> donePromise;
+    auto done = donePromise.get_future();
+
+    boost::asio::post(
+      rt->handlerExecutor(),
+      [rt, router = std::move(router), &queuedCallbackRuns, &donePromise]() mutable -> void
+      {
+        router->sendRequest(
+          RequestContext {}, makeRequest(11, "queued-cb"), OutboundRequestOptions {}, [&queuedCallbackRuns](const Response &) -> void { queuedCallbackRuns.fetch_add(1); });
+        REQUIRE(router->dispatchResponse(RequestContext {}, makeSuccess(RequestId {std::int64_t {11}})));
+        rt->shutdown();
+        router->stop("stopped after runtime shutdown on handler thread");
+        router.reset();
+        donePromise.set_value();
+      });
+
+    REQUIRE(done.wait_for(std::chrono::seconds {5}) == std::future_status::ready);
+    REQUIRE(pending.wait_for(std::chrono::seconds {5}) == std::future_status::ready);
+    REQUIRE(std::holds_alternative<ErrorResponse>(pending.get()));
+    REQUIRE(queuedCallbackRuns.load() == 0);
+  }
+
+  // 1b) 1-handler-thread Router::stop() from inside a request handler AND from inside a response callback
+  //     when sibling inbound handlers and response callbacks are already queued.
+  {
+    mcp::runtime::RuntimeOptions rtOpts;
+    rtOpts.ioThreads = 1;
+    rtOpts.handlerThreads = 1;
+    rtOpts.blockingThreads = 1;
+    auto rt = mcp::runtime::Runtime::create(rtOpts);
+
+    {
+      RouterOptions opts;
+      opts.runtime = rt;
+      auto router = std::make_shared<Router>(opts);
+      router->setOutboundMessageSender([](const RequestContext &, const Message &) -> void {});
+      std::promise<void> firstEnteredPromise;
+      auto firstEntered = firstEnteredPromise.get_future();
+      std::promise<void> releaseFirstPromise;
+      auto releaseFirst = releaseFirstPromise.get_future();
+
+      router->registerAsyncRequestHandler("stop-here",
+                                          [router, &firstEnteredPromise, &releaseFirst](const RequestContext &, const Request &req, Responder responder) -> void
+                                          {
+                                            if (req.id == RequestId {std::int64_t {1}})
+                                            {
+                                              firstEnteredPromise.set_value();
+                                              releaseFirst.wait();
+                                              router->stop("stopped from single handler thread");
+                                            }
+                                            static_cast<void>(responder.respond(makeSuccess(req.id)));
+                                          });
+
+      std::promise<Response> r1Promise;
+      std::promise<Response> r2Promise;
+      auto r1 = r1Promise.get_future();
+      auto r2 = r2Promise.get_future();
+      router->dispatchInbound(
+        RequestContext {}, makeRequest(1, "stop-here"), mcp::detail::Completion<Response>([&r1Promise](auto res) -> void { r1Promise.set_value(std::get<Response>(res)); }));
+      REQUIRE(firstEntered.wait_for(std::chrono::seconds {5}) == std::future_status::ready);
+
+      router->dispatchInbound(
+        RequestContext {}, makeRequest(2, "stop-here"), mcp::detail::Completion<Response>([&r2Promise](auto res) -> void { r2Promise.set_value(std::get<Response>(res)); }));
+      releaseFirstPromise.set_value();
+
+      REQUIRE(r1.wait_for(std::chrono::seconds {5}) == std::future_status::ready);
+      REQUIRE(r2.wait_for(std::chrono::seconds {5}) == std::future_status::ready);
+      REQUIRE(std::holds_alternative<ErrorResponse>(r2.get()));
+    }
+
+    {
+      RouterOptions opts;
+      opts.runtime = rt;
+      auto router = std::make_shared<Router>(opts);
+      router->setOutboundMessageSender([](const RequestContext &, const Message &) -> void {});
+      std::promise<void> cb1EnteredPromise;
+      auto cb1Entered = cb1EnteredPromise.get_future();
+      std::promise<void> releaseCb1Promise;
+      auto releaseCb1 = releaseCb1Promise.get_future();
+      std::atomic<int> cb2Runs {0};
+      std::promise<void> cb1DonePromise;
+      auto cb1Done = cb1DonePromise.get_future();
+
+      router->sendRequest(RequestContext {},
+                          makeRequest(1, "cb1"),
+                          OutboundRequestOptions {},
+                          [router, &cb1EnteredPromise, &releaseCb1, &cb1DonePromise](const Response &) -> void
+                          {
+                            cb1EnteredPromise.set_value();
+                            releaseCb1.wait();
+                            router->stop("stopped from callbackStrand with sibling queued");
+                            cb1DonePromise.set_value();
+                          });
+      router->sendRequest(RequestContext {}, makeRequest(2, "cb2"), OutboundRequestOptions {}, [&cb2Runs](const Response &) -> void { cb2Runs.fetch_add(1); });
+
+      REQUIRE(router->dispatchResponse(RequestContext {}, makeSuccess(RequestId {std::int64_t {1}})));
+      REQUIRE(cb1Entered.wait_for(std::chrono::seconds {5}) == std::future_status::ready);
+      REQUIRE(router->dispatchResponse(RequestContext {}, makeSuccess(RequestId {std::int64_t {2}})));
+      releaseCb1Promise.set_value();
+
+      REQUIRE(cb1Done.wait_for(std::chrono::seconds {5}) == std::future_status::ready);
+      router->waitForActiveCallbacks();
+      REQUIRE(cb2Runs.load() == 0);
+    }
+
+    rt->shutdown();
+  }
+  // 2) Runtime::adopt() shut down while user io_context threads remain live.
+  {
+    boost::asio::io_context ioCtx;
+    boost::asio::io_context handlerCtx;
+    boost::asio::io_context blockingCtx;
+    auto ioGuard = boost::asio::make_work_guard(ioCtx);
+    auto handlerGuard = boost::asio::make_work_guard(handlerCtx);
+    auto blockingGuard = boost::asio::make_work_guard(blockingCtx);
+
+    std::thread ioThread([&ioCtx]() -> void { ioCtx.run(); });
+    std::thread handlerThread([&handlerCtx]() -> void { handlerCtx.run(); });
+    std::thread blockingThread([&blockingCtx]() -> void { blockingCtx.run(); });
+
+    auto rt = mcp::runtime::Runtime::adopt(ioCtx.get_executor(), handlerCtx.get_executor(), blockingCtx.get_executor());
+    RouterOptions opts;
+    opts.runtime = rt;
+    auto router = std::make_unique<Router>(opts);
+    router->setOutboundMessageSender([](const RequestContext &, const Message &) -> void {});
+    auto pending = router->sendRequest(RequestContext {}, makeRequest(20, "adopted-slow"));
+
+    rt->shutdown();
+    router->stop("stopped after adopted runtime shutdown");
+    router.reset();
+
+    REQUIRE(pending.wait_for(std::chrono::seconds {5}) == std::future_status::ready);
+    REQUIRE(std::holds_alternative<ErrorResponse>(pending.get()));
+
+    ioGuard.reset();
+    handlerGuard.reset();
+    blockingGuard.reset();
+    ioCtx.stop();
+    handlerCtx.stop();
+    blockingCtx.stop();
+    ioThread.join();
+    handlerThread.join();
+    blockingThread.join();
+  }
+}

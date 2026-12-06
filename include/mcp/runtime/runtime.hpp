@@ -77,9 +77,10 @@ public:
   auto reportError(std::string_view component, std::string_view detail) const noexcept -> void;
 
 private:
+  friend struct RuntimeIoAccess;
+
   struct State;
   struct WorkerGroup;
-
   Runtime(std::shared_ptr<State> state, std::unique_ptr<WorkerGroup> workers) noexcept;
 
   std::shared_ptr<State> state_;

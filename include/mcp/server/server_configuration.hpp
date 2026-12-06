@@ -64,7 +64,8 @@ struct ServerConfiguration
   /// Deterministic tools/list ordering; see ToolListOrdering.
   std::optional<ToolListOrdering> toolListOrdering;
 
-  /// Execution runtime used by this server. When empty, `sessionOptions.runtime` or
+  /// Execution runtime used by this server's JSON-RPC router (and task/subscription scheduling
+  /// once server core migration completes). When empty, `sessionOptions.runtime` or
   /// `runtime::Runtime::shared()` is used.
   std::shared_ptr<runtime::Runtime> runtime;
 };

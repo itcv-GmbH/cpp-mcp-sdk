@@ -13,7 +13,7 @@ struct StdioServerRunnerOptions
 {
   transport::StdioServerOptions transportOptions;
   ErrorReporter errorReporter;
-  /// Execution runtime used by this runner. When empty, `runtime::Runtime::shared()` is used.
+  /// Execution runtime option for this runner (defaulting to `runtime::Runtime::shared()`).
   std::shared_ptr<runtime::Runtime> runtime;
 };
 

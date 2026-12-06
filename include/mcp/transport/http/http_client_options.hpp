@@ -82,7 +82,7 @@ struct HttpClientOptions
   /// if every candidate is rejected, execute() throws HttpClientAddressBlockedError.
   HttpClientAddressFilter addressFilter;
 
-  /// Execution runtime used by this HTTP client. When empty, `runtime::Runtime::shared()` is used.
+  /// Execution runtime option for HTTP client execution (defaulting to `runtime::Runtime::shared()`).
   std::shared_ptr<runtime::Runtime> runtime;
 };
 
