@@ -1,0 +1,89 @@
+#pragma once
+
+#include <cstddef>
+#include <memory>
+#include <string_view>
+
+#include <boost/asio/any_io_executor.hpp>
+#include <mcp/export.hpp>
+#include <mcp/runtime/runtime_options.hpp>
+
+namespace mcp::runtime
+{
+
+/**
+ * @brief Owns or adopts the execution contexts used by MCP clients, servers, and transports.
+ *
+ * A `Runtime` exposes three executors:
+ * - `ioExecutor()`: protocol strands, timers, and non-blocking transport I/O.
+ * - `handlerExecutor()`: user request handlers, callback strands, and task work.
+ * - `blockingExecutor()`: synchronous user hooks that may block a thread.
+ *
+ * On a manual runtime (`Runtime::manual()`), no worker threads exist; nothing executes until the
+ * caller drives it via `poll()` or `runOne()`. Blocking public methods (such as `future.get()` or
+ * synchronous typed client calls) must not be called from the driving thread of a manual runtime.
+ */
+class MCP_SDK_EXPORT Runtime
+{
+public:
+  /// Creates a private multi-threaded runtime configured by @p options.
+  [[nodiscard]] static auto create(RuntimeOptions options = {}) -> std::shared_ptr<Runtime>;
+
+  /// Returns the process-wide default runtime, created lazily on first use and shut down at exit.
+  [[nodiscard]] static auto shared() -> std::shared_ptr<Runtime>;
+
+  /// Creates a deterministic single-threaded runtime with no background threads.
+  [[nodiscard]] static auto manual() -> std::shared_ptr<Runtime>;
+
+  /// Wraps caller-supplied executors without taking ownership of their threads.
+  [[nodiscard]] static auto adopt(boost::asio::any_io_executor ioExec, boost::asio::any_io_executor handlerExec, boost::asio::any_io_executor blockingExec)
+    -> std::shared_ptr<Runtime>;
+
+  ~Runtime() noexcept;
+
+  Runtime(const Runtime &) = delete;
+  auto operator=(const Runtime &) -> Runtime & = delete;
+  Runtime(Runtime &&) = delete;
+  auto operator=(Runtime &&) -> Runtime & = delete;
+
+  /// Executor for protocol strands, timers, and socket I/O.
+  [[nodiscard]] auto ioExecutor() const -> boost::asio::any_io_executor;
+
+  /// Executor for user handlers, callback strands, and task work.
+  [[nodiscard]] auto handlerExecutor() const -> boost::asio::any_io_executor;
+
+  /// Executor for synchronous user-supplied hooks that may block.
+  [[nodiscard]] auto blockingExecutor() const -> boost::asio::any_io_executor;
+
+  /// True if this runtime was created with `Runtime::manual()`.
+  [[nodiscard]] auto isManual() const noexcept -> bool;
+
+  /// True once `shutdown()` has been requested on this runtime.
+  [[nodiscard]] auto isShutdown() const noexcept -> bool;
+
+  /// Manual runtime only: executes all currently ready handlers without blocking.
+  /// @throws std::logic_error if called on a non-manual runtime.
+  auto poll() -> std::size_t;
+
+  /// Manual runtime only: executes at most one ready or scheduled handler.
+  /// @throws std::logic_error if called on a non-manual runtime.
+  auto runOne() -> std::size_t;
+
+  /// Stops owned execution contexts, joins owned threads (when called from outside),
+  /// and causes unexecuted or subsequently posted work to be destroyed without running.
+  auto shutdown() noexcept -> void;
+
+  /// Reports a background failure through the configured ErrorReporter, if any.
+  auto reportError(std::string_view component, std::string_view detail) const noexcept -> void;
+
+private:
+  struct State;
+  struct WorkerGroup;
+
+  Runtime(std::shared_ptr<State> state, std::unique_ptr<WorkerGroup> workers) noexcept;
+
+  std::shared_ptr<State> state_;
+  std::unique_ptr<WorkerGroup> workers_;
+};
+
+}  // namespace mcp::runtime

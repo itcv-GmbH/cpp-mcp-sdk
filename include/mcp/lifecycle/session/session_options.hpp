@@ -1,8 +1,10 @@
 #pragma once
 
+#include <memory>
 #include <string>
 #include <vector>
 
+#include <mcp/runtime/runtime.hpp>
 #include <mcp/sdk/error_reporter.hpp>
 #include <mcp/sdk/version.hpp>
 
@@ -25,6 +27,8 @@ struct SessionOptions
   /// Error reporter callback for background execution context failures.
   /// If not set, errors are silently suppressed.
   ErrorReporter errorReporter;
+  /// Execution runtime used by this session. When empty, `runtime::Runtime::shared()` is used.
+  std::shared_ptr<runtime::Runtime> runtime;
 };
 
 }  // namespace mcp::lifecycle::session

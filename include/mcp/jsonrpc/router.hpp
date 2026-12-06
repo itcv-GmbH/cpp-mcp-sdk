@@ -12,6 +12,7 @@
 
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/thread_pool.hpp>
+#include <mcp/detail/async_scope.hpp>
 #include <mcp/export.hpp>
 #include <mcp/jsonrpc/handler_types.hpp>
 #include <mcp/jsonrpc/message_functions.hpp>
@@ -284,8 +285,7 @@ private:
   /// Counts the timeout handlers that are running. The destructor closes it and
   /// waits for them: a shared timeout pool is not joined, so its handlers could
   /// otherwise still be using the router.
-  struct TimeoutHandlerGate;
-  std::shared_ptr<TimeoutHandlerGate> timeoutHandlerGate_;
+  std::shared_ptr<::mcp::detail::AsyncScope> timeoutHandlerScope_;
 };
 
 }  // namespace mcp::jsonrpc

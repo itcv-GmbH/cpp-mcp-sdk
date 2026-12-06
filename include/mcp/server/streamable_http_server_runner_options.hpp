@@ -7,6 +7,7 @@
 #include <vector>
 
 #include <boost/asio/thread_pool.hpp>
+#include <mcp/runtime/runtime.hpp>
 #include <mcp/transport/all.hpp>
 
 namespace mcp::server
@@ -42,6 +43,10 @@ struct StreamableHttpServerRunnerOptions
   /// or colliding routes make the runner constructor throw
   /// std::invalid_argument.
   std::vector<transport::http::HttpRoute> routes;
+
+  /// Execution runtime shared across sessions managed by this runner. When empty,
+  /// `transportOptions.http.runtime` or `runtime::Runtime::shared()` is used.
+  std::shared_ptr<runtime::Runtime> runtime;
 };
 
 }  // namespace mcp::server

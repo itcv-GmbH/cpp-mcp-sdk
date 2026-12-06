@@ -90,6 +90,9 @@ set(MCP_SDK_SOURCES
     src/client/client_subscriptions.cpp
     src/client/stdio_client_transport.cpp
     src/detail/inbound_loop.cpp
+    src/detail/async_scope.cpp
+    src/detail/cancel_source.cpp
+    src/runtime/runtime.cpp
     src/ext/extension_registry.cpp
     src/lifecycle/session.cpp
     src/detail/initialize_codec.cpp

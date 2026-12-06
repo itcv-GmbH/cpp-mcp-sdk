@@ -2,11 +2,13 @@
 
 #include <chrono>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
 
 #include <mcp/auth/oauth_server_authorization_options.hpp>
+#include <mcp/runtime/runtime.hpp>
 #include <mcp/sdk/error_reporter.hpp>
 #include <mcp/sdk/version.hpp>
 #include <mcp/security/limits.hpp>
@@ -51,6 +53,9 @@ struct HttpServerOptions
   /// authorization configured: a bearer token whose verification is still running) waits for
   /// that response before the server answers 503. A non-positive duration disables the limit.
   std::chrono::milliseconds deferredRequestTimeout {kDefaultHttpServerDeferredRequestTimeoutMilliseconds};
+  /// Execution runtime used by this HTTP server. When empty, `runtime::Runtime::shared()` is used
+  /// (or a private runtime sized by `workerThreadCount` when explicitly configured).
+  std::shared_ptr<runtime::Runtime> runtime;
 };
 
 }  // namespace mcp::transport::http

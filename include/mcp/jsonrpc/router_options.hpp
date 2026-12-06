@@ -4,6 +4,7 @@
 #include <memory>
 
 #include <boost/asio/thread_pool.hpp>
+#include <mcp/runtime/runtime.hpp>
 #include <mcp/sdk/error_reporter.hpp>
 #include <mcp/security/limits.hpp>
 
@@ -19,6 +20,9 @@ struct RouterOptions
   /// Error reporter callback for background execution context failures.
   /// If not set, errors are silently suppressed.
   ::mcp::ErrorReporter errorReporter;
+
+  /// Execution runtime used by this router. When empty, `runtime::Runtime::shared()` is used.
+  std::shared_ptr<runtime::Runtime> runtime;
 
   /// Optional shared completion thread pool for inbound request handler futures.
   /// When provided, every Router using these options shares this pool instead of

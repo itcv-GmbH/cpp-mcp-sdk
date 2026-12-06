@@ -10,6 +10,7 @@
 #include <vector>
 
 #include <mcp/auth/access_token_provider.hpp>
+#include <mcp/runtime/runtime.hpp>
 #include <mcp/sdk/error_reporter.hpp>
 #include <mcp/security/limits.hpp>
 #include <mcp/transport/http/client_tls_configuration.hpp>
@@ -80,6 +81,9 @@ struct HttpClientOptions
   /// before opening a TCP socket. Candidates rejected by this filter are never connected to;
   /// if every candidate is rejected, execute() throws HttpClientAddressBlockedError.
   HttpClientAddressFilter addressFilter;
+
+  /// Execution runtime used by this HTTP client. When empty, `runtime::Runtime::shared()` is used.
+  std::shared_ptr<runtime::Runtime> runtime;
 };
 
 }  // namespace mcp::transport::http

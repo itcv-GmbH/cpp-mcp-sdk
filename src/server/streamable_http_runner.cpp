@@ -8,7 +8,6 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <shared_mutex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -21,6 +20,7 @@
 
 #include <boost/asio/post.hpp>
 
+#include "mcp/detail/async_scope.hpp"
 #include "mcp/jsonrpc/error_factories.hpp"
 #include "mcp/jsonrpc/error_response.hpp"
 #include "mcp/jsonrpc/message.hpp"
@@ -78,18 +78,24 @@ public:
   template<typename Function>
   auto use(Function &&function) -> bool
   {
-    const std::shared_lock lock(mutex_);
-    return server_ != nullptr && std::forward<Function>(function)(*server_);
+    const auto invocation = scope_.tryEnter();
+    if (!invocation.has_value())
+    {
+      return false;
+    }
+    return std::forward<Function>(function)(*server_);
   }
+
+  [[nodiscard]] auto createChildScope() -> ::mcp::detail::AsyncScope { return scope_.createChild(); }
 
   auto close() -> void
   {
-    const std::unique_lock lock(mutex_);
-    server_ = nullptr;
+    scope_.close();
+    scope_.join();
   }
 
 private:
-  std::shared_mutex mutex_;
+  ::mcp::detail::AsyncScope scope_;
   transport::http::StreamableHttpServer *server_;
 };
 
@@ -100,28 +106,34 @@ class SessionOutboundGate
 {
 public:
   explicit SessionOutboundGate(std::shared_ptr<TransportHandle> transport)
-    : transport_(std::move(transport))
+    : scope_(transport != nullptr ? transport->createChildScope() : ::mcp::detail::AsyncScope {})
+    , transport_(std::move(transport))
   {
+    if (transport_ == nullptr)
+    {
+      scope_.close();
+    }
   }
 
   template<typename Function>
   auto use(Function &&function) -> bool
   {
-    const std::shared_lock lock(mutex_);
-    return transport_ && transport_->use(std::forward<Function>(function));
+    const auto invocation = scope_.tryEnter();
+    if (!invocation.has_value() || transport_ == nullptr)
+    {
+      return false;
+    }
+    return transport_->use(std::forward<Function>(function));
   }
 
   auto close() -> void
   {
-    std::shared_ptr<TransportHandle> droppedTransport;
-    {
-      const std::unique_lock lock(mutex_);
-      droppedTransport = std::move(transport_);
-    }
+    scope_.close();
+    scope_.join();
   }
 
 private:
-  std::shared_mutex mutex_;
+  ::mcp::detail::AsyncScope scope_;
   std::shared_ptr<TransportHandle> transport_;
 };
 

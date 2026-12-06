@@ -1,0 +1,664 @@
+#include <algorithm>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <exception>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <stdexcept>
+#include <string_view>
+#include <thread>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
+#include "mcp/runtime/runtime.hpp"
+
+#include <boost/asio/any_io_executor.hpp>
+#include <boost/asio/execution.hpp>
+#include <boost/asio/execution_context.hpp>
+#include <boost/asio/executor_work_guard.hpp>
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/prefer.hpp>
+#include <boost/asio/query.hpp>
+#include <boost/asio/require.hpp>
+#include <mcp/sdk/error_reporter.hpp>
+
+#include "mcp/detail/thread_boundary.hpp"
+
+namespace mcp::runtime
+{
+
+namespace
+{
+
+constexpr std::size_t kMinDefaultHandlerThreads = 4;
+
+class ManagedIoContext final : public boost::asio::io_context
+{
+public:
+  explicit ManagedIoContext(int concurrencyHint)
+    : boost::asio::io_context(concurrencyHint)
+  {
+  }
+
+  ManagedIoContext() = default;
+
+  auto shutdownServicesOnce() noexcept -> void
+  {
+    if (servicesShutDown_.exchange(true, std::memory_order_acq_rel))
+    {
+      return;
+    }
+    try
+    {
+      this->boost::asio::execution_context::shutdown();
+    }
+    catch (...)
+    {
+      // Service shutdown during runtime teardown must not throw.
+    }
+  }
+
+private:
+  std::atomic<bool> servicesShutDown_ {false};
+};
+
+}  // namespace
+
+struct Runtime::State
+{
+  enum class Mode : std::uint8_t
+  {
+    kOwnedPools,
+    kManual,
+    kAdopted,
+  };
+
+  Mode mode = Mode::kOwnedPools;
+  ErrorReporter errorReporter;
+
+  std::unique_ptr<ManagedIoContext> ioContext;
+  std::unique_ptr<ManagedIoContext> handlerContext;
+  std::unique_ptr<ManagedIoContext> blockingContext;
+
+  std::optional<boost::asio::executor_work_guard<boost::asio::io_context::executor_type>> ioWorkGuard;
+  std::optional<boost::asio::executor_work_guard<boost::asio::io_context::executor_type>> handlerWorkGuard;
+  std::optional<boost::asio::executor_work_guard<boost::asio::io_context::executor_type>> blockingWorkGuard;
+
+  boost::asio::any_io_executor adoptedIo;
+  boost::asio::any_io_executor adoptedHandlers;
+  boost::asio::any_io_executor adoptedBlocking;
+
+  std::atomic<bool> shutDown {false};
+  std::atomic<std::size_t> activeWorkers {0};
+  std::mutex stopMutex;
+
+  [[nodiscard]] auto runningInOwnedThread() const noexcept -> bool
+  {
+    if (ioContext != nullptr && ioContext->get_executor().running_in_this_thread())
+    {
+      return true;
+    }
+    if (handlerContext != nullptr && handlerContext->get_executor().running_in_this_thread())
+    {
+      return true;
+    }
+    return blockingContext != nullptr && blockingContext->get_executor().running_in_this_thread();
+  }
+
+  auto stopOwnedContexts() noexcept -> void
+  {
+    const std::scoped_lock lock(stopMutex);
+    shutDown.store(true, std::memory_order_release);
+    ioWorkGuard.reset();
+    handlerWorkGuard.reset();
+    blockingWorkGuard.reset();
+    if (ioContext != nullptr)
+    {
+      ioContext->stop();
+    }
+    if (handlerContext != nullptr)
+    {
+      handlerContext->stop();
+    }
+    if (blockingContext != nullptr)
+    {
+      blockingContext->stop();
+    }
+  }
+
+  auto shutdownOwnedServices() const noexcept -> void
+  {
+    if (ioContext != nullptr)
+    {
+      ioContext->shutdownServicesOnce();
+    }
+    if (handlerContext != nullptr)
+    {
+      handlerContext->shutdownServicesOnce();
+    }
+    if (blockingContext != nullptr)
+    {
+      blockingContext->shutdownServicesOnce();
+    }
+  }
+
+  template<typename InnerExecutor>
+  class ExecutorWrapper
+  {
+  public:
+    ExecutorWrapper(InnerExecutor inner, std::shared_ptr<State> state) noexcept
+      : inner_(std::move(inner))
+      , state_(std::move(state))
+    {
+    }
+
+    ExecutorWrapper(const ExecutorWrapper &) noexcept = default;
+    auto operator=(const ExecutorWrapper &) noexcept -> ExecutorWrapper & = default;
+    ExecutorWrapper(ExecutorWrapper &&) noexcept = default;
+    auto operator=(ExecutorWrapper &&) noexcept -> ExecutorWrapper & = default;
+    ~ExecutorWrapper() noexcept = default;
+
+    template<typename Property>
+    auto query(const Property &property) const noexcept(boost::asio::is_nothrow_query<const InnerExecutor &, Property>::value)
+      -> std::enable_if_t<boost::asio::can_query<const InnerExecutor &, Property>::value, boost::asio::query_result_t<const InnerExecutor &, Property>>
+    {
+      return boost::asio::query(inner_, property);
+    }
+
+    template<typename Property>
+    auto require(const Property &property) const noexcept(boost::asio::is_nothrow_require<const InnerExecutor &, Property>::value)
+      -> std::enable_if_t<boost::asio::can_require<const InnerExecutor &, Property>::value,
+                          ExecutorWrapper<std::decay_t<boost::asio::require_result_t<const InnerExecutor &, Property>>>>
+    {
+      using NextInner = std::decay_t<boost::asio::require_result_t<const InnerExecutor &, Property>>;
+      return ExecutorWrapper<NextInner>(boost::asio::require(inner_, property), state_);
+    }
+
+    template<typename Property>
+    auto prefer(const Property &property) const noexcept(boost::asio::is_nothrow_prefer<const InnerExecutor &, Property>::value)
+      -> std::enable_if_t<boost::asio::can_prefer<const InnerExecutor &, Property>::value,
+                          ExecutorWrapper<std::decay_t<boost::asio::prefer_result_t<const InnerExecutor &, Property>>>>
+    {
+      using NextInner = std::decay_t<boost::asio::prefer_result_t<const InnerExecutor &, Property>>;
+      return ExecutorWrapper<NextInner>(boost::asio::prefer(inner_, property), state_);
+    }
+
+    template<typename Function>
+    auto execute(Function &&function) const -> void
+    {
+      if (state_ != nullptr && state_->shutDown.load(std::memory_order_acquire))
+      {
+        const auto dropped = std::forward<Function>(function);
+        static_cast<void>(dropped);
+        return;
+      }
+      inner_.execute(std::forward<Function>(function));
+    }
+
+    auto operator==(const ExecutorWrapper &rhs) const noexcept -> bool { return state_ == rhs.state_ && inner_ == rhs.inner_; }
+
+    auto operator!=(const ExecutorWrapper &rhs) const noexcept -> bool { return !(*this == rhs); }
+
+  private:
+    InnerExecutor inner_;
+    std::shared_ptr<State> state_;
+  };
+};
+struct Runtime::WorkerGroup
+{
+  std::shared_ptr<State> state;
+  std::vector<std::thread> threads;
+
+  auto joinAll() noexcept -> void
+  {
+    for (auto &worker : threads)
+    {
+      if (worker.joinable())
+      {
+        try
+        {
+          worker.join();
+        }
+        catch (...)
+        {
+          // Never throw during worker join.
+        }
+      }
+    }
+    threads.clear();
+  }
+  class RetiredRegistry
+  {
+  public:
+    RetiredRegistry() = default;
+
+    ~RetiredRegistry() noexcept
+    {
+      std::vector<std::unique_ptr<WorkerGroup>> groups;
+      {
+        const std::scoped_lock lock(mutex_);
+        groups.swap(retired_);
+      }
+
+      for (auto &group : groups)
+      {
+        if (group == nullptr)
+        {
+          continue;
+        }
+        if (group->state != nullptr && group->state->runningInOwnedThread())
+        {
+          preserveAtExitOnSelfThread(std::move(group));
+        }
+        else
+        {
+          group->joinAll();
+          if (group->state != nullptr)
+          {
+            group->state->shutdownOwnedServices();
+          }
+        }
+      }
+    }
+
+    RetiredRegistry(const RetiredRegistry &) = delete;
+    auto operator=(const RetiredRegistry &) -> RetiredRegistry & = delete;
+    RetiredRegistry(RetiredRegistry &&) = delete;
+    auto operator=(RetiredRegistry &&) -> RetiredRegistry & = delete;
+
+    auto retire(std::unique_ptr<WorkerGroup> group) noexcept -> void
+    {
+      reapFinished();
+      if (group == nullptr)
+      {
+        return;
+      }
+      try
+      {
+        const std::scoped_lock lock(mutex_);
+        retired_.push_back(std::move(group));
+      }
+      catch (...)
+      {
+        preserveAtExitOnSelfThread(std::move(group));
+      }
+    }
+
+    auto reapFinished() noexcept -> void
+    {
+      std::vector<std::unique_ptr<WorkerGroup>> readyToJoin;
+      {
+        const std::scoped_lock lock(mutex_);
+        auto it = retired_.begin();
+        while (it != retired_.end())
+        {
+          if (*it != nullptr && (*it)->state != nullptr && (*it)->state->activeWorkers.load(std::memory_order_acquire) == 0)
+          {
+            readyToJoin.push_back(std::move(*it));
+            it = retired_.erase(it);
+          }
+          else
+          {
+            ++it;
+          }
+        }
+      }
+
+      for (auto &group : readyToJoin)
+      {
+        group->joinAll();
+        if (group->state != nullptr)
+        {
+          group->state->shutdownOwnedServices();
+        }
+      }
+    }
+
+    static auto preserveAtExitOnSelfThread(std::unique_ptr<WorkerGroup> group) noexcept -> void
+    {
+      // Reached only when std::exit() is called from inside one of the runtime's own worker
+      // threads: static destruction runs on that worker thread, so calling std::thread::~thread()
+      // or pthread_join(self) / WaitForSingleObject(self) would terminate or deadlock. Keeping the
+      // group anchored in a static root pointer avoids std::terminate() and remains reachable for
+      // LeakSanitizer as the process exits immediately afterward.
+      static std::mutex anchorMutex;
+      static std::vector<WorkerGroup *> anchoredAtExit;
+      try
+      {
+        const std::scoped_lock lock(anchorMutex);
+        anchoredAtExit.push_back(group.release());
+      }
+      catch (...)
+      {
+        const WorkerGroup *const leaked = group.release();
+        (void)leaked;
+      }
+    }
+
+  private:
+    std::mutex mutex_;
+    std::vector<std::unique_ptr<WorkerGroup>> retired_;
+  };
+
+  static auto retiredRegistry() -> RetiredRegistry &
+  {
+    static RetiredRegistry registry;
+    return registry;
+  }
+
+  struct WorkerExitGuard
+  {
+    std::shared_ptr<State> ownedState;
+
+    explicit WorkerExitGuard(std::shared_ptr<State> stateIn) noexcept
+      : ownedState(std::move(stateIn))
+    {
+    }
+
+    ~WorkerExitGuard() noexcept
+    {
+      if (ownedState != nullptr && ownedState->activeWorkers.fetch_sub(1, std::memory_order_acq_rel) == 1 && ownedState->shutDown.load(std::memory_order_acquire))
+      {
+        ownedState->shutdownOwnedServices();
+      }
+    }
+
+    WorkerExitGuard(const WorkerExitGuard &) = delete;
+    auto operator=(const WorkerExitGuard &) -> WorkerExitGuard & = delete;
+    WorkerExitGuard(WorkerExitGuard &&) = delete;
+    auto operator=(WorkerExitGuard &&) -> WorkerExitGuard & = delete;
+  };
+
+  static auto spawnPoolWorkers(const std::shared_ptr<State> &state, ManagedIoContext &context, std::size_t count, const char *threadRoleLabel, std::vector<std::thread> &threadsOut)
+    -> void
+  {
+    for (std::size_t i = 0; i < count; ++i)
+    {
+      state->activeWorkers.fetch_add(1, std::memory_order_acq_rel);
+      try
+      {
+        threadsOut.emplace_back(detail::threadBoundary(
+          [state, &context]() -> void
+          {
+            const WorkerExitGuard exitGuard(state);
+
+            while (!state->shutDown.load(std::memory_order_acquire))
+            {
+              try
+              {
+                static_cast<void>(context.run());
+                break;
+              }
+              catch (...)
+              {
+                sdk::reportCurrentException(state->errorReporter, "Runtime::worker");
+              }
+            }
+          },
+          state->errorReporter,
+          threadRoleLabel));
+      }
+      catch (...)
+      {
+        state->activeWorkers.fetch_sub(1, std::memory_order_acq_rel);
+        throw;
+      }
+    }
+  }
+
+  class SharedRuntimeHolder
+  {
+  public:
+    SharedRuntimeHolder()
+      : runtime_(Runtime::create())
+    {
+    }
+
+    ~SharedRuntimeHolder() noexcept
+    {
+      if (runtime_ != nullptr)
+      {
+        runtime_->shutdown();
+        runtime_.reset();
+      }
+    }
+
+    SharedRuntimeHolder(const SharedRuntimeHolder &) = delete;
+    auto operator=(const SharedRuntimeHolder &) -> SharedRuntimeHolder & = delete;
+    SharedRuntimeHolder(SharedRuntimeHolder &&) = delete;
+    auto operator=(SharedRuntimeHolder &&) -> SharedRuntimeHolder & = delete;
+
+    [[nodiscard]] auto get() const noexcept -> std::shared_ptr<Runtime> { return runtime_; }
+
+  private:
+    std::shared_ptr<Runtime> runtime_;
+  };
+};
+
+Runtime::Runtime(std::shared_ptr<State> state, std::unique_ptr<WorkerGroup> workers) noexcept
+  : state_(std::move(state))
+  , workers_(std::move(workers))
+{
+}
+
+Runtime::~Runtime() noexcept
+{
+  shutdown();
+}
+
+auto Runtime::create(RuntimeOptions options) -> std::shared_ptr<Runtime>
+{
+  WorkerGroup::retiredRegistry().reapFinished();
+
+  const std::size_t ioThreads = std::max<std::size_t>(1, options.ioThreads);
+  std::size_t handlerThreads = options.handlerThreads;
+  if (handlerThreads == 0)
+  {
+    const auto hardwareCount = static_cast<std::size_t>(std::thread::hardware_concurrency());
+    handlerThreads = std::max<std::size_t>(kMinDefaultHandlerThreads, hardwareCount);
+  }
+  const std::size_t blockingThreads = std::max<std::size_t>(1, options.blockingThreads);
+
+  auto state = std::make_shared<State>();
+  state->mode = State::Mode::kOwnedPools;
+  state->errorReporter = std::move(options.errorReporter);
+  state->ioContext = std::make_unique<ManagedIoContext>(static_cast<int>(ioThreads));
+  state->handlerContext = std::make_unique<ManagedIoContext>(static_cast<int>(handlerThreads));
+  state->blockingContext = std::make_unique<ManagedIoContext>(static_cast<int>(blockingThreads));
+
+  state->ioWorkGuard.emplace(boost::asio::make_work_guard(state->ioContext->get_executor()));
+  state->handlerWorkGuard.emplace(boost::asio::make_work_guard(state->handlerContext->get_executor()));
+  state->blockingWorkGuard.emplace(boost::asio::make_work_guard(state->blockingContext->get_executor()));
+
+  auto workers = std::make_unique<WorkerGroup>();
+  workers->state = state;
+  workers->threads.reserve(ioThreads + handlerThreads + blockingThreads);
+
+  try
+  {
+    WorkerGroup::spawnPoolWorkers(state, *state->ioContext, ioThreads, "Runtime::io", workers->threads);
+    WorkerGroup::spawnPoolWorkers(state, *state->handlerContext, handlerThreads, "Runtime::handler", workers->threads);
+    WorkerGroup::spawnPoolWorkers(state, *state->blockingContext, blockingThreads, "Runtime::blocking", workers->threads);
+  }
+  catch (...)
+  {
+    state->stopOwnedContexts();
+    workers->joinAll();
+    state->shutdownOwnedServices();
+    throw;
+  }
+
+  return std::shared_ptr<Runtime>(new Runtime(std::move(state), std::move(workers)));
+}
+
+auto Runtime::shared() -> std::shared_ptr<Runtime>
+{
+  // Ensure RetiredRegistry is constructed before SharedRuntimeHolder so its destructor
+  // runs AFTER ~SharedRuntimeHolder() at process exit (C++ reverse static destruction order).
+  static_cast<void>(WorkerGroup::retiredRegistry());
+  static const WorkerGroup::SharedRuntimeHolder holder;
+  return holder.get();
+}
+
+auto Runtime::manual() -> std::shared_ptr<Runtime>
+{
+  auto state = std::make_shared<State>();
+  state->mode = State::Mode::kManual;
+  state->ioContext = std::make_unique<ManagedIoContext>(1);
+  return std::shared_ptr<Runtime>(new Runtime(std::move(state), nullptr));
+}
+
+auto Runtime::adopt(boost::asio::any_io_executor ioExec, boost::asio::any_io_executor handlerExec, boost::asio::any_io_executor blockingExec) -> std::shared_ptr<Runtime>
+{
+  if (!ioExec || !handlerExec || !blockingExec)
+  {
+    throw std::invalid_argument("Runtime::adopt requires non-empty executors");
+  }
+
+  auto state = std::make_shared<State>();
+  state->mode = State::Mode::kAdopted;
+  state->adoptedIo = std::move(ioExec);
+  state->adoptedHandlers = std::move(handlerExec);
+  state->adoptedBlocking = std::move(blockingExec);
+  return std::shared_ptr<Runtime>(new Runtime(std::move(state), nullptr));
+}
+
+auto Runtime::ioExecutor() const -> boost::asio::any_io_executor
+{
+  if (state_->mode == State::Mode::kAdopted)
+  {
+    return State::ExecutorWrapper<boost::asio::any_io_executor>(state_->adoptedIo, state_);
+  }
+  return State::ExecutorWrapper<boost::asio::io_context::executor_type>(state_->ioContext->get_executor(), state_);
+}
+
+auto Runtime::handlerExecutor() const -> boost::asio::any_io_executor
+{
+  if (state_->mode == State::Mode::kAdopted)
+  {
+    return State::ExecutorWrapper<boost::asio::any_io_executor>(state_->adoptedHandlers, state_);
+  }
+  if (state_->mode == State::Mode::kManual)
+  {
+    return State::ExecutorWrapper<boost::asio::io_context::executor_type>(state_->ioContext->get_executor(), state_);
+  }
+  return State::ExecutorWrapper<boost::asio::io_context::executor_type>(state_->handlerContext->get_executor(), state_);
+}
+
+auto Runtime::blockingExecutor() const -> boost::asio::any_io_executor
+{
+  if (state_->mode == State::Mode::kAdopted)
+  {
+    return State::ExecutorWrapper<boost::asio::any_io_executor>(state_->adoptedBlocking, state_);
+  }
+  if (state_->mode == State::Mode::kManual)
+  {
+    return State::ExecutorWrapper<boost::asio::io_context::executor_type>(state_->ioContext->get_executor(), state_);
+  }
+  return State::ExecutorWrapper<boost::asio::io_context::executor_type>(state_->blockingContext->get_executor(), state_);
+}
+
+auto Runtime::isManual() const noexcept -> bool
+{
+  return state_ != nullptr && state_->mode == State::Mode::kManual;
+}
+
+auto Runtime::isShutdown() const noexcept -> bool
+{
+  return state_ == nullptr || state_->shutDown.load(std::memory_order_acquire);
+}
+
+auto Runtime::poll() -> std::size_t
+{
+  if (state_ == nullptr || state_->mode != State::Mode::kManual)
+  {
+    throw std::logic_error("Runtime::poll() is only valid on a manual runtime");
+  }
+  if (state_->shutDown.load(std::memory_order_acquire))
+  {
+    return 0;
+  }
+  if (state_->ioContext->stopped())
+  {
+    state_->ioContext->restart();
+  }
+  const std::size_t executed = state_->ioContext->poll();
+  if (state_->shutDown.load(std::memory_order_acquire) && !state_->runningInOwnedThread())
+  {
+    state_->shutdownOwnedServices();
+  }
+  return executed;
+}
+
+auto Runtime::runOne() -> std::size_t
+{
+  if (state_ == nullptr || state_->mode != State::Mode::kManual)
+  {
+    throw std::logic_error("Runtime::runOne() is only valid on a manual runtime");
+  }
+  if (state_->shutDown.load(std::memory_order_acquire))
+  {
+    return 0;
+  }
+  if (state_->ioContext->stopped())
+  {
+    state_->ioContext->restart();
+  }
+  const std::size_t executed = state_->ioContext->run_one();
+  if (state_->shutDown.load(std::memory_order_acquire) && !state_->runningInOwnedThread())
+  {
+    state_->shutdownOwnedServices();
+  }
+  return executed;
+}
+
+auto Runtime::shutdown() noexcept -> void
+{
+  if (state_ == nullptr)
+  {
+    return;
+  }
+
+  state_->stopOwnedContexts();
+
+  if (state_->mode == State::Mode::kManual)
+  {
+    if (!state_->runningInOwnedThread())
+    {
+      state_->shutdownOwnedServices();
+    }
+    return;
+  }
+
+  if (state_->mode == State::Mode::kAdopted)
+  {
+    return;
+  }
+
+  if (workers_ != nullptr)
+  {
+    auto localWorkers = std::move(workers_);
+    if (state_->runningInOwnedThread())
+    {
+      WorkerGroup::retiredRegistry().retire(std::move(localWorkers));
+    }
+    else
+    {
+      localWorkers->joinAll();
+      state_->shutdownOwnedServices();
+    }
+  }
+}
+
+auto Runtime::reportError(std::string_view component, std::string_view detail) const noexcept -> void
+{
+  if (state_ != nullptr)
+  {
+    sdk::reportError(state_->errorReporter, component, detail);
+  }
+}
+
+}  // namespace mcp::runtime

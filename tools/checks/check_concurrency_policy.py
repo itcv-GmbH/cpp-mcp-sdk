@@ -65,6 +65,8 @@ SOURCE_SUFFIXES = (".cpp", ".hpp")
 # First match wins; a path ending in "/" is a directory prefix, anything else an exact file.
 REMOVED_BY_TABLE = (
     ("src/runtime/", "keep"),
+    ("src/detail/async_scope.cpp", "keep"),
+    ("src/detail/cancel_source.cpp", "keep"),
     ("src/jsonrpc/", "RTR"),
     ("src/client/stdio_client_transport.cpp", "STD"),
     ("src/client/", "CLI"),

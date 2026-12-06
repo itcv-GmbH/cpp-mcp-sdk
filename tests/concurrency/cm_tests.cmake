@@ -91,6 +91,16 @@ if(MCP_SDK_ENABLE_AUTH)
     target_compile_definitions(mcp_sdk_test_concurrency_gap_auth_jwks PRIVATE MCP_TEST_JWT_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data/jwt")
 endif()
 
+# Package RT: runtime and detail primitives (plan section 8.5; registry package CM).
+mcp_add_cm_test(mcp_sdk_test_detail_async_scope detail_async_scope_test.cpp)
+mcp_add_cm_test(mcp_sdk_test_detail_completion detail_completion_test.cpp)
+mcp_add_cm_test(mcp_sdk_test_detail_cancel_source detail_cancel_source_test.cpp)
+mcp_add_cm_test(mcp_sdk_test_runtime runtime_test.cpp)
+target_compile_definitions(mcp_sdk_test_runtime
+    PRIVATE
+        MCP_TEST_RUNTIME_SELF_PATH="$<TARGET_FILE:mcp_sdk_test_runtime>"
+)
+
 # Teardown matrix (plan section 9.2; registry package CM).
 mcp_add_cm_test(mcp_sdk_test_concurrency_teardown_matrix
     concurrency/teardown_matrix/matrix_test.cpp
