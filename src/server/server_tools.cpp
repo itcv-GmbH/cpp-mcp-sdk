@@ -105,14 +105,22 @@ auto Server::registerTool(ToolDefinition definition, ToolHandler handler) -> voi
     const std::scoped_lock lock(toolsMutex_);
     detail::throwIfDuplicateExists(tools_, definition.name, [](const RegisteredTool &registeredTool) -> std::string_view { return registeredTool.definition.name; }, "Tool");
     auto sharedDefinition = std::make_shared<const ToolDefinition>(definition);
-    tools_.push_back(RegisteredTool {std::move(definition), std::move(handler)});
+    tools_.reserve(tools_.size() + 1);
     if (taskWorkers_)
     {
-      taskWorkers_->toolDefinitions[tools_.back().definition.name] = std::move(sharedDefinition);
+      taskWorkers_->toolDefinitions.insert_or_assign(sharedDefinition->name, std::move(sharedDefinition));
     }
+    tools_.push_back(RegisteredTool {std::move(definition), std::move(handler)});
   }
 
-  static_cast<void>(notifyToolsListChanged());
+  try
+  {
+    static_cast<void>(notifyToolsListChanged());
+  }
+  catch (...)
+  {
+    sdk::reportCurrentException(configuration_.sessionOptions.errorReporter, "Server::registerTool(notify)");
+  }
 }
 
 auto Server::unregisterTool(std::string_view name) -> bool
@@ -127,7 +135,23 @@ auto Server::unregisterTool(std::string_view name) -> bool
     {
       if (taskWorkers_)
       {
-        taskWorkers_->toolDefinitions.erase(iter->definition.name);
+        if (const auto defIt = taskWorkers_->toolDefinitions.find(iter->definition.name); defIt != taskWorkers_->toolDefinitions.end())
+        {
+          std::shared_ptr<const ToolDefinition> retired = std::move(defIt->second);
+          taskWorkers_->toolDefinitions.erase(defIt);
+          try
+          {
+            while (taskWorkers_->retiredToolDefinitions.size() >= TaskWorkerState::kMaxRetiredToolDefinitions)
+            {
+              taskWorkers_->retiredToolDefinitions.pop_front();
+            }
+            taskWorkers_->retiredToolDefinitions.push_back(std::move(retired));
+          }
+          catch (...)
+          {
+            // Best-effort retention under OOM; unregisterTool must not fail.
+          }
+        }
       }
       tools_.erase(iter);
       removed = true;
@@ -136,7 +160,14 @@ auto Server::unregisterTool(std::string_view name) -> bool
 
   if (removed)
   {
-    static_cast<void>(notifyToolsListChanged());
+    try
+    {
+      static_cast<void>(notifyToolsListChanged());
+    }
+    catch (...)
+    {
+      sdk::reportCurrentException(configuration_.sessionOptions.errorReporter, "Server::unregisterTool(notify)");
+    }
   }
 
   return removed;
@@ -549,7 +580,7 @@ auto Server::handleToolsCallRequest(const jsonrpc::RequestContext &context, cons
       ToolTaskLaunch launch;
       launch.work = [handler](ToolTaskContext &task) -> CallToolResult { return runToolHandlerInTask(handler, task); };
       launch.options.ttlMs = configuration_.defaultTaskTtl;
-      return launchToolTask(context, request.id, toolName, *definition, std::move(arguments), std::move(launch));
+      return TaskWorkerState::launchModernToolTask(*this, context, request.id, toolName, std::move(definition), std::move(arguments), std::move(launch));
     }
 
     // Handler-directed: the handler may answer this request with a task
@@ -561,7 +592,7 @@ auto Server::handleToolsCallRequest(const jsonrpc::RequestContext &context, cons
     if (launch.has_value())
     {
       response = jsonrpc::SuccessResponse {};
-      return launchToolTask(context, request.id, toolName, *definition, std::move(arguments), std::move(*launch));
+      return TaskWorkerState::launchModernToolTask(*this, context, request.id, toolName, std::move(definition), std::move(arguments), std::move(*launch));
     }
     return response;
   }
@@ -629,7 +660,7 @@ auto Server::handleToolsCallRequest(const jsonrpc::RequestContext &context, cons
       context,
       [taskId = createdTaskId,
        toolName,
-       definition,
+       definition = std::move(definition),
        handlerCopy = std::move(handlerCopy),
        argumentsCopy = std::move(argumentsCopy),
        backgroundContext = std::move(backgroundContext),

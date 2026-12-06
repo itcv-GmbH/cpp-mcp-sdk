@@ -161,43 +161,29 @@ auto Server::joinTaskWorkersOnStop() -> void
   }
 }
 
-auto Server::launchToolTask(const jsonrpc::RequestContext &context,
-                            const jsonrpc::RequestId &requestId,
-                            const std::string &toolName,
-                            const ToolDefinition &definition,
-                            jsonrpc::JsonValue arguments,
-                            ToolTaskLaunch launch) -> jsonrpc::Response
+auto Server::TaskWorkerState::launchModernToolTask(Server &server,
+                                                   const jsonrpc::RequestContext &context,
+                                                   const jsonrpc::RequestId &requestId,
+                                                   const std::string &toolName,
+                                                   std::shared_ptr<const ToolDefinition> definitionShared,
+                                                   jsonrpc::JsonValue arguments,
+                                                   ToolTaskLaunch launch) -> jsonrpc::Response
 {
-  if (!taskReceiver_)
+  if (!server.taskReceiver_ || !definitionShared)
   {
     return jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "Task receiver is unavailable"), requestId);
   }
 
-  std::shared_ptr<const ToolDefinition> definitionShared;
-  if (taskWorkers_)
-  {
-    const std::scoped_lock lock(toolsMutex_);
-    if (const auto defIt = taskWorkers_->toolDefinitions.find(toolName); defIt != taskWorkers_->toolDefinitions.end())
-    {
-      definitionShared = defIt->second;
-    }
-  }
-  if (!definitionShared)
-  {
-    definitionShared = std::make_shared<const ToolDefinition>(definition);
-  }
-
   util::TaskCreateOptions createOptions;
-  createOptions.ttl = launch.options.ttlMs.has_value() ? launch.options.ttlMs : configuration_.defaultTaskTtl;
+  createOptions.ttl = launch.options.ttlMs.has_value() ? launch.options.ttlMs : server.configuration_.defaultTaskTtl;
   createOptions.pollInterval = launch.options.pollIntervalMs;
   createOptions.statusMessage = launch.options.statusMessage;
-
   // The task is durably created before the CreateTaskResult is returned
   // (tasks.md "Task Creation").
   util::CreateTaskResult createTaskResult;
   try
   {
-    createTaskResult = taskReceiver_->createTask(context, std::move(createOptions));
+    createTaskResult = server.taskReceiver_->createTask(context, std::move(createOptions));
   }
   catch (const std::exception &error)
   {
@@ -210,15 +196,15 @@ auto Server::launchToolTask(const jsonrpc::RequestContext &context,
   bool spawned = false;
   try
   {
-    taskReceiver_->trackCancellation(taskId);
+    server.taskReceiver_->trackCancellation(taskId);
 
     std::string workerTaskId = taskId;
     std::string workerToolName = toolName;
     jsonrpc::RequestContext backgroundContext = context;
-    const std::shared_ptr<util::TaskReceiver> taskReceiver = taskReceiver_;
-    const std::shared_ptr<TaskWorkerState> workersState = taskWorkers_;
+    const std::shared_ptr<util::TaskReceiver> taskReceiver = server.taskReceiver_;
+    const std::shared_ptr<TaskWorkerState> workersState = server.taskWorkers_;
     spawned = TaskWorkerState::spawn(
-      taskWorkers_,
+      server.taskWorkers_,
       taskId,
       context,
       [taskId = std::move(workerTaskId),
@@ -284,19 +270,29 @@ auto Server::launchToolTask(const jsonrpc::RequestContext &context,
   }
   catch (...)
   {
-    reportCurrentException(configuration_.sessionOptions.errorReporter, "Server::launchToolTask(task worker)");
-    TaskWorkerState::endUnstartedTask(*taskReceiver_, configuration_.taskStore, context, taskId, TaskWorkerState::UnstartedTask::kWorkerNotStarted);
+    sdk::reportCurrentException(server.configuration_.sessionOptions.errorReporter, "Server::launchToolTask(task worker)");
+    TaskWorkerState::endUnstartedTask(*server.taskReceiver_, server.configuration_.taskStore, context, taskId, TaskWorkerState::UnstartedTask::kWorkerNotStarted);
     return jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, std::string(TaskWorkerState::kWorkerNotStartedMessage)), requestId);
   }
   if (!spawned)
   {
-    TaskWorkerState::endUnstartedTask(*taskReceiver_, configuration_.taskStore, context, taskId, TaskWorkerState::UnstartedTask::kServerStopping);
+    TaskWorkerState::endUnstartedTask(*server.taskReceiver_, server.configuration_.taskStore, context, taskId, TaskWorkerState::UnstartedTask::kServerStopping);
   }
 
   jsonrpc::SuccessResponse response;
   response.id = requestId;
   response.result = util::createTaskResultToJsonModern(createTaskResult);
   return response;
+}
+
+auto Server::launchToolTask(const jsonrpc::RequestContext &context,
+                            const jsonrpc::RequestId &requestId,
+                            const std::string &toolName,
+                            const ToolDefinition &definition,
+                            jsonrpc::JsonValue arguments,
+                            ToolTaskLaunch launch) -> jsonrpc::Response
+{
+  return TaskWorkerState::launchModernToolTask(*this, context, requestId, toolName, std::make_shared<const ToolDefinition>(definition), std::move(arguments), std::move(launch));
 }
 
 auto Server::handleTasksGetRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response

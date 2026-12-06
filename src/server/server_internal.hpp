@@ -8,6 +8,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -50,7 +51,17 @@ struct Server::TaskWorkerState
   ErrorReporter errorReporter;
   std::vector<std::shared_ptr<Entry>> entries;
   std::set<std::thread::id> joiningThreadIds;
+  static constexpr std::size_t kMaxRetiredToolDefinitions = 16;
   std::unordered_map<std::string, std::shared_ptr<const ToolDefinition>> toolDefinitions;
+  std::deque<std::shared_ptr<const ToolDefinition>> retiredToolDefinitions;
+
+  static auto launchModernToolTask(Server &server,
+                                   const jsonrpc::RequestContext &context,
+                                   const jsonrpc::RequestId &requestId,
+                                   const std::string &toolName,
+                                   std::shared_ptr<const ToolDefinition> definitionShared,
+                                   jsonrpc::JsonValue arguments,
+                                   ToolTaskLaunch launch) -> jsonrpc::Response;
 
   auto reportError(const sdk::ErrorEvent &event) noexcept -> void
   {

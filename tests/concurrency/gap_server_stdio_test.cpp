@@ -1823,6 +1823,180 @@ TEST_CASE("server: a task tools/call whose worker cannot be started is answered 
   REQUIRE(storedModern.task.status == mcp::util::TaskStatus::kCompleted);
   REQUIRE(storedModern.task.result.has_value());
   REQUIRE(firstText(*storedModern.task.result) == "modern-done");
+
+  // Round-3 regressions:
+  // (a) Concurrent mid-call tool replacement preserves the (definition, handler) snapshot
+  //     instead of validating v1's output against v2's outputSchema.
+  {
+    auto makeRequiredOutSchema = [](const std::string &prop) -> mcp::jsonrpc::JsonValue
+    {
+      mcp::jsonrpc::JsonValue schema = mcp::jsonrpc::JsonValue::object();
+      schema["type"] = "object";
+      schema["properties"] = mcp::jsonrpc::JsonValue::object();
+      schema["properties"][prop] = mcp::jsonrpc::JsonValue::object();
+      schema["properties"][prop]["type"] = "string";
+      mcp::jsonrpc::JsonValue req = mcp::jsonrpc::JsonValue::array();
+      req.push_back(prop);
+      schema["required"] = std::move(req);
+      return schema;
+    };
+
+    std::promise<void> handlerEntered;
+    std::promise<void> proceedAfterSwap;
+    std::shared_future<void> proceedFuture = proceedAfterSwap.get_future().share();
+
+    mcp::server::ToolDefinition v1Def;
+    v1Def.name = "hot-swap";
+    v1Def.inputSchema = mcp::jsonrpc::JsonValue::object();
+    v1Def.inputSchema["type"] = "object";
+    v1Def.inputSchema["properties"] = mcp::jsonrpc::JsonValue::object();
+    v1Def.outputSchema = makeRequiredOutSchema("v1");
+    modernServer->registerTool(std::move(v1Def),
+                               [&handlerEntered, proceedFuture](const mcp::server::ToolCallContext &) -> mcp::server::CallToolResult
+                               {
+                                 handlerEntered.set_value();
+                                 proceedFuture.wait();
+                                 return mcp::server::CallToolResult::runAsTask(
+                                   [](mcp::server::ToolTaskContext &) -> mcp::server::CallToolResult
+                                   {
+                                     mcp::server::CallToolResult out;
+                                     mcp::jsonrpc::JsonValue item = mcp::jsonrpc::JsonValue::object();
+                                     item["type"] = "text";
+                                     item["text"] = "v1-ok";
+                                     out.content.push_back(std::move(item));
+                                     mcp::jsonrpc::JsonValue structured = mcp::jsonrpc::JsonValue::object();
+                                     structured["v1"] = "v1-ok";
+                                     out.structuredContent = std::move(structured);
+                                     return out;
+                                   });
+                               });
+
+    std::thread swapper(
+      [&]() -> void
+      {
+        handlerEntered.get_future().wait();
+        REQUIRE(modernServer->unregisterTool("hot-swap"));
+        mcp::server::ToolDefinition v2Def;
+        v2Def.name = "hot-swap";
+        v2Def.inputSchema = mcp::jsonrpc::JsonValue::object();
+        v2Def.inputSchema["type"] = "object";
+        v2Def.inputSchema["properties"] = mcp::jsonrpc::JsonValue::object();
+        v2Def.outputSchema = makeRequiredOutSchema("v2");
+        modernServer->registerTool(std::move(v2Def), [](const mcp::server::ToolCallContext &) -> mcp::server::CallToolResult { return mcp::server::CallToolResult {}; });
+        proceedAfterSwap.set_value();
+      });
+
+    mcp::jsonrpc::Request swapReq;
+    swapReq.id = nextId++;
+    swapReq.method = "tools/call";
+    mcp::jsonrpc::JsonValue swapParams = mcp::jsonrpc::JsonValue::object();
+    swapParams["name"] = "hot-swap";
+    swapParams["arguments"] = mcp::jsonrpc::JsonValue::object();
+    swapParams["_meta"] = makeModernMeta();
+    swapReq.params = std::move(swapParams);
+    const mcp::jsonrpc::Response swapCreated = modernServer->handleRequest(mcp::jsonrpc::RequestContext {}, swapReq).get();
+    swapper.join();
+    REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(swapCreated));
+    REQUIRE(waitUntil(kMustHappen, noModernTaskStillWorking));
+    const std::string swapTaskId = std::get<mcp::jsonrpc::SuccessResponse>(swapCreated).result.at("taskId").as<std::string>();
+    const mcp::util::TaskRecordResult storedSwap = modernStore->inner->getTask(swapTaskId, std::nullopt);
+    REQUIRE(storedSwap.error == mcp::util::TaskStoreError::kNone);
+    REQUIRE(storedSwap.task.status == mcp::util::TaskStatus::kCompleted);
+    REQUIRE(storedSwap.task.result.has_value());
+    REQUIRE_FALSE((storedSwap.task.result->contains("isError") && storedSwap.task.result->at("isError").as<bool>()));
+    REQUIRE(firstText(*storedSwap.task.result) == "v1-ok");
+    static_cast<void>(modernServer->unregisterTool("hot-swap"));
+  }
+
+  // (b) registerTool OOM strong guarantee + mid-call unregisterTool under single-shot OOM (burst=1).
+  {
+    auto makeDepth2Schema = []() -> mcp::jsonrpc::JsonValue
+    {
+      mcp::jsonrpc::JsonValue schema = mcp::jsonrpc::JsonValue::object();
+      schema["type"] = "object";
+      schema["properties"] = mcp::jsonrpc::JsonValue::object();
+      schema["properties"]["x"] = mcp::jsonrpc::JsonValue::object();
+      schema["properties"]["x"]["type"] = "string";
+      return schema;
+    };
+    const std::size_t baselineTools = modernServer->toolDefinitions().size();
+    for (long regFail = 1; regFail <= 60; ++regFail)
+    {
+      mcp::server::ToolDefinition candidate;
+      candidate.name = "reg-oom-" + std::to_string(regFail);
+      candidate.inputSchema = mcp::jsonrpc::JsonValue::object();
+      candidate.inputSchema["type"] = "object";
+      candidate.inputSchema["properties"] = mcp::jsonrpc::JsonValue::object();
+      bool threw = false;
+      gap_allocation::failBurst = 1;
+      gap_allocation::failAfter = regFail;
+      try
+      {
+        modernServer->registerTool(std::move(candidate), [](const mcp::server::ToolCallContext &) -> mcp::server::CallToolResult { return mcp::server::CallToolResult {}; });
+      }
+      catch (const std::bad_alloc &)
+      {
+        threw = true;
+      }
+      gap_allocation::failAfter = 0;
+      if (threw)
+      {
+        REQUIRE(modernServer->toolDefinitions().size() == baselineTools);
+      }
+      else
+      {
+        REQUIRE(modernServer->unregisterTool("reg-oom-" + std::to_string(regFail)));
+        break;
+      }
+    }
+
+    const auto registerAndCallSelfUnreg = [&](std::int64_t id, long armAt) -> void
+    {
+      static_cast<void>(modernServer->unregisterTool("self-unreg"));
+      mcp::server::ToolDefinition selfUnreg;
+      selfUnreg.name = "self-unreg";
+      selfUnreg.inputSchema = makeDepth2Schema();
+      modernServer->registerTool(
+        std::move(selfUnreg),
+        [srv = modernServer.get()](const mcp::server::ToolCallContext &) -> mcp::server::CallToolResult
+        {
+          static_cast<void>(srv->unregisterTool("self-unreg"));
+          return mcp::server::CallToolResult::runAsTask([](mcp::server::ToolTaskContext &) -> mcp::server::CallToolResult { return mcp::server::CallToolResult {}; });
+        });
+
+      mcp::jsonrpc::Request unregReq;
+      unregReq.id = id;
+      unregReq.method = "tools/call";
+      mcp::jsonrpc::JsonValue unregParams = mcp::jsonrpc::JsonValue::object();
+      unregParams["name"] = "self-unreg";
+      unregParams["arguments"] = mcp::jsonrpc::JsonValue::object();
+      unregParams["_meta"] = makeModernMeta();
+      unregReq.params = std::move(unregParams);
+      modernStore->armBurst.store(1);
+      modernStore->armWith.store(armAt);
+      std::future<mcp::jsonrpc::Response> fut = modernServer->handleRequest(mcp::jsonrpc::RequestContext {}, unregReq);
+      lastCallAllocations = gap_allocation::allocations;
+      modernStore->armWith.store(0);
+      gap_allocation::failAfter = 0;
+      try
+      {
+        static_cast<void>(fut.get());
+      }
+      catch (const std::bad_alloc &)
+      {
+      }
+      REQUIRE(waitUntil(kMustHappen, modernWorkersIdle));
+      REQUIRE(waitUntil(kMustHappen, noModernTaskStillWorking));
+      static_cast<void>(modernServer->unregisterTool("self-unreg"));
+    };
+
+    registerAndCallSelfUnreg(nextId++, 0);
+    const long unregSweepLimit = std::max<long>(1, lastCallAllocations - tailJsonDestructorAllocations);
+    for (long failAt = 1; failAt <= unregSweepLimit; ++failAt)
+    {
+      registerAndCallSelfUnreg(nextId++, failAt);
+    }
+  }
   modernServer->stop();
 #endif
 }
