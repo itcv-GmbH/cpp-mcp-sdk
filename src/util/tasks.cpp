@@ -1641,7 +1641,7 @@ auto TaskReceiver::createTask(const jsonrpc::RequestContext &context, TaskCreate
   }
   options.authContext = authContextForRequest(context);
 
-  const TaskRecordResult createResult = store_->createTask(std::move(options));
+  TaskRecordResult createResult = store_->createTask(std::move(options));
   if (createResult.error != TaskStoreError::kNone)
   {
     if (createResult.errorMessage.has_value())
@@ -1652,8 +1652,10 @@ auto TaskReceiver::createTask(const jsonrpc::RequestContext &context, TaskCreate
     throw std::runtime_error(detail::taskStoreErrorMessage(createResult.error));
   }
 
+  // The store holds the task from here on: nothing below may allocate (and
+  // throw), or the caller would see a failure while the task stays working.
   CreateTaskResult response;
-  response.task = createResult.task;
+  response.task = std::move(createResult.task);
   return response;
 }
 
