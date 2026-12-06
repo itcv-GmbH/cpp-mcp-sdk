@@ -20,11 +20,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   Each of these used to crash or terminate the process.
 - **`HttpServerRuntime::start()`** throws (`std::system_error` or `std::bad_alloc`) when the server thread or a worker
   thread cannot be created, instead of terminating the process or leaving `isRunning()` set or a listening socket bound.
-- **Tasks**: a task-augmented `tools/call` or a `2026-07-28` `CallToolResult::runAsTask` call whose worker cannot be
-  started is answered with an internal error and its task is recorded `failed`, instead of terminating the process or
-  leaving the task `working` (on legacy sessions with `emitTaskStatusNotifications` enabled, recording that failure
-  still emits `notifications/tasks/status` for the unreturned task id). A task whose creation is reported as failed no
-  longer stays `working` in the task store.
+- **Tasks**: a task-augmented `tools/call` or a `2026-07-28` task-backed `tools/call` (`execution.taskSupport` or
+  `CallToolResult::runAsTask`) whose worker cannot be started under a single-shot failure (`std::system_error` or
+  `std::bad_alloc`) is answered with an internal error (or a future holding `std::bad_alloc` if constructing that error
+  response itself runs out of memory) and its task is recorded `failed`, instead of terminating the process or leaving
+  the task `working` (on legacy sessions with `emitTaskStatusNotifications` enabled, recording that failure still emits
+  `notifications/tasks/status` for the unreturned task id; under multi-allocation sustained OOM, destroying an
+  already-constructed nested `jsoncons::json` value still triggers `jsoncons`'s `noexcept` destructor allocation). A
+  task whose creation is reported as failed no longer stays `working` in the task store.
 - **`Router`**: without an error reporter, a `tasks/cancel` or `notifications/cancelled` that cannot be sent no longer
   throws `std::bad_function_call`. When the timeout of a request cannot be armed, `sendRequest()` completes the returned
   future with an internal error instead of throwing, and the request no longer counts against
