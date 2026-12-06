@@ -1207,7 +1207,14 @@ StreamableHttpServerRunner::~StreamableHttpServerRunner()
     return;
   }
   stop();
-  impl_->stopAllServers();
+  try
+  {
+    impl_->stopAllServers();
+  }
+  catch (...)
+  {
+    ::detail::suppressException();
+  }
 }
 
 StreamableHttpServerRunner::StreamableHttpServerRunner(StreamableHttpServerRunner &&other) noexcept = default;
@@ -1221,7 +1228,14 @@ auto StreamableHttpServerRunner::operator=(StreamableHttpServerRunner &&other) n
     if (impl_)
     {
       stop();
-      impl_->stopAllServers();
+      try
+      {
+        impl_->stopAllServers();
+      }
+      catch (...)
+      {
+        ::detail::suppressException();
+      }
     }
     impl_ = std::move(other.impl_);
   }
@@ -1389,8 +1403,16 @@ auto StreamableHttpServerRunner::stop() noexcept -> void
   // Stop the runtime
   impl_->runtime.stop();
 
-  // Stop all server instances
-  impl_->stopAllServers();
+  // Stop all server instances (stop() is noexcept: an exception, e.g. an
+  // allocation failure, would otherwise terminate the process)
+  try
+  {
+    impl_->stopAllServers();
+  }
+  catch (...)
+  {
+    ::detail::suppressException();
+  }
 }
 
 auto StreamableHttpServerRunner::isRunning() const noexcept -> bool
