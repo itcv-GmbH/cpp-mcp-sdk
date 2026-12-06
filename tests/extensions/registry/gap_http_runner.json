@@ -9,8 +9,7 @@
       ],
       "lane": "L1",
       "test": "mcp_sdk_test_concurrency_gap_http_runner",
-      "case": "http runner: stop() returns while a handler awaits a client reply without a timeout, and that reply future holds an error",
-      "state": "prefix"
+      "case": "http runner: stop() returns while a handler awaits a client reply without a timeout, and that reply future holds an error"
     },
     {
       "id": "GAP-P-502",
@@ -94,8 +93,7 @@
       ],
       "lane": "L1",
       "test": "mcp_sdk_test_concurrency_gap_http_runner",
-      "case": "http runner: a runner move-constructed from a started runner answers requests",
-      "state": "prefix"
+      "case": "http runner: a runner move-constructed from a started runner answers requests"
     },
     {
       "id": "GAP-P-508",
@@ -105,8 +103,7 @@
       ],
       "lane": "L1",
       "test": "mcp_sdk_test_concurrency_gap_http_runner",
-      "case": "http runner: destroying a moved-from runner leaves the moved-to runner running until its own stop()",
-      "state": "prefix"
+      "case": "http runner: destroying a moved-from runner leaves the moved-to runner running until its own stop()"
     },
     {
       "id": "GAP-P-509",

@@ -610,7 +610,7 @@ auto probeWhileStatelessFactoryBlocked(const std::function<mcp_http::ServerReque
 
 // ---- G-02 -----------------------------------------------------------------------
 
-TEST_CASE("http runner: stop() returns while a handler awaits a client reply without a timeout, and that reply future holds an error", "[concurrency][gap][cm-prefix][GAP-P-501]")
+TEST_CASE("http runner: stop() returns while a handler awaits a client reply without a timeout, and that reply future holds an error", "[concurrency][gap][GAP-P-501]")
 {
   const auto hooks = std::make_shared<Hooks>();
   mcp::server::StreamableHttpServerRunner runner(makeFactory(hooks), makeRunnerOptions(true));
@@ -829,7 +829,7 @@ TEST_CASE("http runner: stop() leaves no stream record or queued message of its 
 
 // ---- G-14 -----------------------------------------------------------------------
 
-TEST_CASE("http runner: a runner move-constructed from a started runner answers requests", "[concurrency][gap][cm-prefix][GAP-P-507]")
+TEST_CASE("http runner: a runner move-constructed from a started runner answers requests", "[concurrency][gap][GAP-P-507]")
 {
   const auto hooks = std::make_shared<Hooks>();
   auto original = std::make_unique<mcp::server::StreamableHttpServerRunner>(makeFactory(hooks), makeRunnerOptions(true));
@@ -847,7 +847,7 @@ TEST_CASE("http runner: a runner move-constructed from a started runner answers 
   original.reset();
 }
 
-TEST_CASE("http runner: destroying a moved-from runner leaves the moved-to runner running until its own stop()", "[concurrency][gap][cm-prefix][GAP-P-508]")
+TEST_CASE("http runner: destroying a moved-from runner leaves the moved-to runner running until its own stop()", "[concurrency][gap][GAP-P-508]")
 {
   const auto hooks = std::make_shared<Hooks>();
   auto original = std::make_unique<mcp::server::StreamableHttpServerRunner>(makeFactory(hooks), makeRunnerOptions(true));

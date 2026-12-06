@@ -9,8 +9,7 @@
       ],
       "lane": "L1",
       "test": "mcp_sdk_test_concurrency_gap_contracts",
-      "case": "contracts: client.hpp names no SessionOptions member that does not exist",
-      "state": "prefix"
+      "case": "contracts: client.hpp names no SessionOptions member that does not exist"
     },
     {
       "id": "GAP-P-601",
@@ -20,8 +19,7 @@
       ],
       "lane": "L1",
       "test": "mcp_sdk_test_concurrency_gap_contracts",
-      "case": "contracts: a runner without a shared completion pool runs as many request completions at once as its options document",
-      "state": "prefix"
+      "case": "contracts: a runner without a shared completion pool runs as many request completions at once as its options document"
     },
     {
       "id": "GAP-N-602",
@@ -31,8 +29,7 @@
       ],
       "lane": "L1",
       "test": "mcp_sdk_test_concurrency_gap_contracts",
-      "case": "contracts: the runner options do not promise hardware_concurrency completion workers while the runner uses a fixed count",
-      "state": "prefix"
+      "case": "contracts: the runner options do not promise hardware_concurrency completion workers while the runner uses a fixed count"
     },
     {
       "id": "GAP-N-603",
@@ -72,8 +69,7 @@
       ],
       "lane": "L1",
       "test": "mcp_sdk_test_concurrency_gap_contracts",
-      "case": "contracts: StreamableHttpServer::handleRequest refuses the token when the verification executor drops the task",
-      "state": "prefix"
+      "case": "contracts: StreamableHttpServer::handleRequest refuses the token when the verification executor drops the task"
     },
     {
       "id": "GAP-N-605",
@@ -83,8 +79,7 @@
       ],
       "lane": "L1",
       "test": "mcp_sdk_test_concurrency_gap_contracts",
-      "case": "contracts: the verifyBlocking comment does not claim a dropped task throws through the packaged future",
-      "state": "prefix"
+      "case": "contracts: the verifyBlocking comment does not claim a dropped task throws through the packaged future"
     },
     {
       "id": "GAP-N-606",

@@ -147,8 +147,7 @@
       ],
       "lane": "L1",
       "test": "mcp_sdk_test_concurrency_gap_http_client",
-      "case": "HTTP transport: the options' error reporter is called when the listen loop fails",
-      "state": "prefix"
+      "case": "HTTP transport: the options' error reporter is called when the listen loop fails"
     },
     {
       "id": "GAP-P-225",

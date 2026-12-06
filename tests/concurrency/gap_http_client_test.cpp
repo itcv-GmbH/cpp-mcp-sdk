@@ -1143,7 +1143,7 @@ TEST_CASE("HTTP transport: a listen GET is sent after stop() and start() when th
 // G-09: options_ is read after being moved from
 // ---------------------------------------------------------------------------
 
-TEST_CASE("HTTP transport: the options' error reporter is called when the listen loop fails", "[concurrency][gap][cm-prefix][GAP-P-220]")
+TEST_CASE("HTTP transport: the options' error reporter is called when the listen loop fails", "[concurrency][gap][GAP-P-220]")
 {
   struct ReporterLog
   {

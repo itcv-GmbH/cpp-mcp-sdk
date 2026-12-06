@@ -449,7 +449,7 @@ private:
 
 // --- G-01: verifyBlocking -------------------------------------------------------------------
 
-TEST_CASE("http server: handleRequest refuses the token when the verification executor drops the task", "[concurrency][gap][cm-prefix][GAP-P-301]")
+TEST_CASE("http server: handleRequest refuses the token when the verification executor drops the task", "[concurrency][gap][GAP-P-301]")
 {
   mcp_http::StreamableHttpServerOptions options;
   options.http.authorization = authorizationOptions(std::make_shared<RecordingVerifier>());
@@ -471,7 +471,7 @@ TEST_CASE("http server: handleRequest refuses the token when the verification ex
   CHECK(wwwAuthenticate(*response).find("error=\"invalid_token\"") != std::string::npos);
 }
 
-TEST_CASE("http server: a verification task the executor kept after throwing still verifies the request's token when it runs later", "[concurrency][gap][cm-prefix][GAP-P-302]")
+TEST_CASE("http server: a verification task the executor kept after throwing still verifies the request's token when it runs later", "[concurrency][gap][GAP-P-302]")
 {
   auto verifier = std::make_shared<RecordingVerifier>();
   auto kept = std::make_shared<KeptTasks>();
@@ -802,7 +802,7 @@ TEST_CASE("http runtime: stop() called from a request handler while another hand
   CHECK(stopperReply.wait_for(kClientTimeout + kWait) == std::future_status::ready);
 }
 
-TEST_CASE("http runtime: destroying a moved-from runtime is harmless and the moved-to runtime serves", "[concurrency][gap][cm-prefix][GAP-P-310]")
+TEST_CASE("http runtime: destroying a moved-from runtime is harmless and the moved-to runtime serves", "[concurrency][gap][GAP-P-310]")
 {
   auto movedFrom = std::make_unique<mcp_http::HttpServerRuntime>(runtimeOptions());
   movedFrom->setRequestHandler([](const mcp_http::ServerRequest &) -> mcp_http::ServerResponse { return textResponse(200, "moved"); });
@@ -818,7 +818,7 @@ TEST_CASE("http runtime: destroying a moved-from runtime is harmless and the mov
   CHECK(reply.body == "moved");
 }
 
-TEST_CASE("http runtime: move-assigning over a running runtime stops it before replacing it", "[concurrency][gap][cm-prefix][GAP-P-311]")
+TEST_CASE("http runtime: move-assigning over a running runtime stops it before replacing it", "[concurrency][gap][GAP-P-311]")
 {
   mcp_http::HttpServerRuntime target(runtimeOptions());
   target.setRequestHandler([](const mcp_http::ServerRequest &) -> mcp_http::ServerResponse { return textResponse(200, "old"); });

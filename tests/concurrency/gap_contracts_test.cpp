@@ -1044,7 +1044,7 @@ struct ProbeWithThreading
 // ---------------------------------------------------------------------------
 // Claim 1: include/mcp/client/client.hpp names SessionOptions::threading.
 
-TEST_CASE("contracts: client.hpp names no SessionOptions member that does not exist", "[concurrency][gap][cm-prefix][GAP-N-601]")
+TEST_CASE("contracts: client.hpp names no SessionOptions member that does not exist", "[concurrency][gap][GAP-N-601]")
 {
   // The probe finds a member called `threading` where there is one.
   STATIC_REQUIRE(HasThreadingMember<ProbeWithThreading>::value);
@@ -1058,7 +1058,7 @@ TEST_CASE("contracts: client.hpp names no SessionOptions member that does not ex
 // ---------------------------------------------------------------------------
 // Claim 2: the runner option documents hardware_concurrency default completion workers.
 
-TEST_CASE("contracts: a runner without a shared completion pool runs as many request completions at once as its options document", "[concurrency][gap][cm-prefix][GAP-P-601]")
+TEST_CASE("contracts: a runner without a shared completion pool runs as many request completions at once as its options document", "[concurrency][gap][GAP-P-601]")
 {
   const std::optional<std::string> documentation = docCommentAbove(requireSource("include/mcp/server/streamable_http_server_runner_options.hpp"), "sharedCompletionPool;");
   REQUIRE(documentation.has_value());
@@ -1123,7 +1123,7 @@ TEST_CASE("contracts: a runner without a shared completion pool runs as many req
   CHECK(allAnswered);
 }
 
-TEST_CASE("contracts: the runner options do not promise hardware_concurrency completion workers while the runner uses a fixed count", "[concurrency][gap][cm-prefix][GAP-N-602]")
+TEST_CASE("contracts: the runner options do not promise hardware_concurrency completion workers while the runner uses a fixed count", "[concurrency][gap][GAP-N-602]")
 {
   const std::optional<std::string> documentation = docCommentAbove(requireSource("include/mcp/server/streamable_http_server_runner_options.hpp"), "sharedCompletionPool;");
   REQUIRE(documentation.has_value());
@@ -1256,7 +1256,7 @@ TEST_CASE("contracts: an exception on the router timeout pool is contained and t
 // Claim 5: "A task the executor drops refuses the token" (oauth_server_authorization_options.hpp)
 // and "dropped it, which throws through the packaged future" (streamable_http_server_authorization.cpp).
 
-TEST_CASE("contracts: StreamableHttpServer::handleRequest refuses the token when the verification executor drops the task", "[concurrency][gap][cm-prefix][GAP-N-604]")
+TEST_CASE("contracts: StreamableHttpServer::handleRequest refuses the token when the verification executor drops the task", "[concurrency][gap][GAP-N-604]")
 {
   mcp::auth::OAuthServerAuthorizationOptions authorization;
   authorization.tokenVerifier = std::make_shared<AcceptingVerifier>();
@@ -1295,7 +1295,7 @@ TEST_CASE("contracts: StreamableHttpServer::handleRequest refuses the token when
   CHECK(answeredStatus.get() == 401);
 }
 
-TEST_CASE("contracts: the verifyBlocking comment does not claim a dropped task throws through the packaged future", "[concurrency][gap][cm-prefix][GAP-N-605]")
+TEST_CASE("contracts: the verifyBlocking comment does not claim a dropped task throws through the packaged future", "[concurrency][gap][GAP-N-605]")
 {
   const std::string source = requireSource("src/transport/http/streamable_http_server_authorization.cpp");
   const bool statementPresent = normalizedProse(source).find("which throws through the packaged future") != std::string::npos;

@@ -64,8 +64,7 @@
       ],
       "lane": "L1",
       "test": "mcp_sdk_test_concurrency_gap_router",
-      "case": "router: a late task result whose cancel cannot be sent does not throw without an error reporter",
-      "state": "prefix"
+      "case": "router: a late task result whose cancel cannot be sent does not throw without an error reporter"
     },
     {
       "id": "GAP-N-102",
@@ -75,8 +74,7 @@
       ],
       "lane": "L1",
       "test": "mcp_sdk_test_concurrency_gap_router",
-      "case": "router: a request whose timeout cannot be armed leaves no in-flight entry behind",
-      "state": "prefix"
+      "case": "router: a request whose timeout cannot be armed leaves no in-flight entry behind"
     },
     {
       "id": "GAP-N-103",

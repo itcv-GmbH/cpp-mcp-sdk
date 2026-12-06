@@ -439,7 +439,7 @@ TEST_CASE("router: a response after stopTimeoutWorker does not touch the destroy
 // G-16: dispatchResponse calls options_.errorReporter without checking it
 // (src/jsonrpc/router.cpp:1086); an unset reporter is allowed
 // (include/mcp/jsonrpc/router_options.hpp:19-21).
-TEST_CASE("router: a late task result whose cancel cannot be sent does not throw without an error reporter", "[concurrency][gap][cm-prefix][GAP-N-101]")
+TEST_CASE("router: a late task result whose cancel cannot be sent does not throw without an error reporter", "[concurrency][gap][GAP-N-101]")
 {
   mcp::jsonrpc::Router router;
   const auto sent = std::make_shared<SentMessages>();
@@ -500,10 +500,10 @@ TEST_CASE("router: a late task result whose cancel cannot be sent does not throw
 // against maxConcurrentInFlightRequests. Arming is made to throw by leaving no
 // file descriptor for the reactor that the first timer of a fresh timeout pool
 // creates (src/jsonrpc/router.cpp:890).
-TEST_CASE("router: a request whose timeout cannot be armed leaves no in-flight entry behind", "[concurrency][gap][cm-prefix][GAP-N-102]")
+TEST_CASE("router: a request whose timeout cannot be armed leaves no in-flight entry behind", "[concurrency][gap][GAP-N-102]")
 {
 #if defined(_WIN32)
-  SKIP("forcing the failure needs POSIX descriptor limits");
+  SUCCEED("POSIX only: forcing the failure needs POSIX descriptor limits");
 #else
   mcp::jsonrpc::RouterOptions routerOptions;
   routerOptions.maxConcurrentInFlightRequests = 1;

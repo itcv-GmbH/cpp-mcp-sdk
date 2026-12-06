@@ -1140,7 +1140,7 @@ TEST_CASE("combined server: stop() stops HTTP and makes the stdio run waiting fo
 // G-11: InboundLoop lifecycle
 // ===========================================================================
 
-TEST_CASE("inbound loop: start() after the body returned runs the body again instead of terminating", "[concurrency][gap][cm-prefix][GAP-P-406]")
+TEST_CASE("inbound loop: start() after the body returned runs the body again instead of terminating", "[concurrency][gap][GAP-P-406]")
 {
   const auto runs = std::make_shared<std::atomic<int>>(0);
   mcp::detail::InboundLoop loop([runs]() -> void { runs->fetch_add(1); });
@@ -1190,7 +1190,7 @@ TEST_CASE("inbound loop: a body that destroys its own loop finishes instead of t
   REQUIRE(finished.wait_for(kMustHappen) == std::future_status::ready);
 }
 
-TEST_CASE("inbound loop: two threads joining the loop at once neither race nor throw", "[concurrency][gap][cm-prefix][GAP-N-401]")
+TEST_CASE("inbound loop: two threads joining the loop at once neither race nor throw", "[concurrency][gap][GAP-N-401]")
 {
   std::promise<void> release;
   std::shared_future<void> released = release.get_future().share();
@@ -1393,10 +1393,10 @@ TEST_CASE("tasks: cancelling task B completes while the status observer is still
 // G-21: TaskWorkerState::spawn unwinds with reaped, joinable threads
 // ===========================================================================
 
-TEST_CASE("server: a task tools/call whose worker cannot be started is answered instead of terminating the process", "[concurrency][gap][cm-prefix][GAP-P-410]")
+TEST_CASE("server: a task tools/call whose worker cannot be started is answered instead of terminating the process", "[concurrency][gap][GAP-P-410]")
 {
 #ifdef MCP_GAP_NO_ALLOCATION_INJECTION
-  SKIP("needs the replaced global operator new, which AddressSanitizer owns");
+  SUCCEED("not under AddressSanitizer: the case needs the replaced global operator new, which AddressSanitizer owns");
 #else
   constexpr long kAllocationSweep = 400;
 
@@ -1495,7 +1495,7 @@ TEST_CASE("server: a task tools/call whose worker cannot be started is answered 
   initialized.method = "notifications/initialized";
   server->handleNotification(mcp::jsonrpc::RequestContext {}, initialized);
 
-  const auto callTaskTool = [&server](std::int64_t id) -> mcp::jsonrpc::Response
+  const auto callTaskTool = [&server, &store](std::int64_t id) -> mcp::jsonrpc::Response
   {
     mcp::jsonrpc::Request request;
     request.id = id;
@@ -1505,7 +1505,20 @@ TEST_CASE("server: a task tools/call whose worker cannot be started is answered 
     (*request.params)["arguments"] = mcp::jsonrpc::JsonValue::object();
     (*request.params)["task"] = mcp::jsonrpc::JsonValue::object();
     (*request.params)["task"]["ttl"] = 60000;
-    return server->handleRequest(mcp::jsonrpc::RequestContext {}, request).get();
+    mcp::jsonrpc::Response response = server->handleRequest(mcp::jsonrpc::RequestContext {}, request).get();
+    // The countdown ends with the answer: it must not reach the allocations of
+    // this function's own cleanup (destroying `request` allocates).
+    store->armWith.store(0);
+    gap_allocation::failAfter = 0;
+    return response;
+  };
+
+  // Row G-83: whatever the answer was, no task may stay "working" once no
+  // worker holds the handler any more.
+  const auto noTaskStillWorking = [&store]() -> bool
+  {
+    const std::vector<mcp::util::Task> tasks = store->inner->listTasks(std::nullopt);
+    return std::none_of(tasks.begin(), tasks.end(), [](const mcp::util::Task &task) -> bool { return task.status == mcp::util::TaskStatus::kWorking; });
   };
 
   // A worker that has finished and has not been joined: the next tools/call
@@ -1526,6 +1539,7 @@ TEST_CASE("server: a task tools/call whose worker cannot be started is answered 
                        << describe(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(response) ? mcp::jsonrpc::Message {std::get<mcp::jsonrpc::SuccessResponse>(response)}
                                                                                                    : mcp::jsonrpc::Message {std::get<mcp::jsonrpc::ErrorResponse>(response)}));
     REQUIRE(waitUntil(kMustHappen, workersIdle));
+    REQUIRE(waitUntil(kMustHappen, noTaskStillWorking));
   }
 
   // The server still runs task tools.

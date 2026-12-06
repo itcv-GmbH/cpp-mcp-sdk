@@ -203,6 +203,7 @@
     {"id": "GAP-79", "package": "GAP", "required": false, "polarity": "both"},
     {"id": "GAP-80", "package": "GAP", "required": false, "polarity": "both"},
     {"id": "GAP-81", "package": "GAP", "required": false, "polarity": "both"},
-    {"id": "GAP-82", "package": "GAP", "required": false, "polarity": "both"}
+    {"id": "GAP-82", "package": "GAP", "required": false, "polarity": "both"},
+    {"id": "GAP-83", "package": "GAP", "required": false, "polarity": "both"}
   ]
 }
