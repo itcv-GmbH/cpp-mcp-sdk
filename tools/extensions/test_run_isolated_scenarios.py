@@ -62,7 +62,7 @@ if tag == "[TSK-P-002]":
         handle.write(str(child.pid))
     time.sleep(120)
 if tag == "[TSK-P-003]":
-    os.kill(os.getpid(), signal.SIGSEGV)
+    os.kill(os.getpid(), signal.SIGTERM)
 if tag in ("[TSK-P-004]", "[TSK-N-004]"):
     print("No test cases matched '" + tag + "'")
     print("=" * 79)
@@ -94,7 +94,7 @@ REGISTRY = {
         entry("TSK-P-001"),  # passes
         entry("TSK-N-001"),  # fails, printing credentials
         entry("TSK-P-002", "prefix"),  # hangs, with a child process
-        entry("TSK-P-003", "prefix"),  # SIGSEGV
+        entry("TSK-P-003", "prefix"),  # SIGTERM
         entry("TSK-P-004"),  # no test case carries the tag
         entry("TSK-N-004", "prefix"),  # no test case carries the tag
         entry("TSK-N-003", "prefix"),  # passes
@@ -215,7 +215,7 @@ class FullRunTests(unittest.TestCase):
         self.assertEqual(self.entries["TSK-N-001"]["exit_code"], 1)
         self.assertEqual(self.entries["TSK-P-004"]["exit_code"], 2)
         self.assertEqual(self.entries["TSK-P-006"]["exit_code"], 4)
-        self.assertEqual(self.entries["TSK-P-003"]["signal"], "SIGSEGV")
+        self.assertEqual(self.entries["TSK-P-003"]["signal"], "SIGTERM")
         self.assertEqual(self.entries["TSK-P-002"]["signal"], "SIGKILL")
         self.assertGreaterEqual(self.entries["TSK-P-002"]["duration_ms"], 1900)
         missing = self.entries["TSK-N-002"]
@@ -453,6 +453,22 @@ class CTestDiscoveryTests(unittest.TestCase):
             self.assertEqual(locate(build, "mcp_sdk_test_b", ctest), CTestEntry(build / "tests" / "mcp_sdk_test_b", build / "tests"))
             self.assertEqual(locate(build, "mcp_sdk_test_x", {}), CTestEntry(None, build))
 
+
+
+class DarwinQuietCrashTests(unittest.TestCase):
+    def test_prepare_env_sets_abort_on_error_zero_on_darwin_without_clobbering_explicit_choice(self):
+        env = runner.prepare_env(
+            {"ASAN_OPTIONS": "detect_leaks=0", "TSAN_OPTIONS": "abort_on_error=1", "BAZEL_TEST": "1"},
+            platform="darwin",
+        )
+        self.assertNotIn("BAZEL_TEST", env)
+        self.assertEqual(env["ASAN_OPTIONS"], "detect_leaks=0:abort_on_error=0")
+        self.assertEqual(env["TSAN_OPTIONS"], "abort_on_error=1")
+        self.assertEqual(env["UBSAN_OPTIONS"], "abort_on_error=0")
+
+    def test_prepare_env_leaves_sanitizer_options_untouched_off_darwin(self):
+        env = runner.prepare_env({"PATH": "/usr/bin"}, platform="linux")
+        self.assertNotIn("ASAN_OPTIONS", env)
 
 class RedactionTests(unittest.TestCase):
     def test_credentials_are_replaced(self):

@@ -19,7 +19,7 @@ set(_mcp_cm_test_definitions
 )
 
 function(mcp_add_cm_test TEST_NAME)
-    add_executable(${TEST_NAME} ${ARGN})
+    add_executable(${TEST_NAME} ${ARGN} $<$<BOOL:${APPLE}>:$<TARGET_OBJECTS:mcp_test_macos_quiet_crash_signals>>)
     target_link_libraries(${TEST_NAME}
         PRIVATE
             Catch2::Catch2WithMain

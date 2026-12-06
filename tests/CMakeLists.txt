@@ -34,9 +34,13 @@ if(MCP_SDK_CATCH2_JUNIT_DIR)
     file(MAKE_DIRECTORY "${_mcp_catch2_junit_dir}")
 endif()
 
+if(APPLE)
+    add_library(mcp_test_macos_quiet_crash_signals OBJECT support/macos_quiet_crash_signals.cpp)
+endif()
+
 # Helper function to define a test executable
 function(mcp_add_test TEST_NAME SOURCE_FILE)
-    add_executable(${TEST_NAME} ${SOURCE_FILE})
+    add_executable(${TEST_NAME} ${SOURCE_FILE} $<$<BOOL:${APPLE}>:$<TARGET_OBJECTS:mcp_test_macos_quiet_crash_signals>>)
     target_link_libraries(${TEST_NAME}
         PRIVATE
             Catch2::Catch2WithMain
@@ -71,7 +75,7 @@ endfunction()
 
 # Helper function for tests without Catch2 (e.g., smoke tests)
 function(mcp_add_test_no_catch2 TEST_NAME SOURCE_FILE)
-    add_executable(${TEST_NAME} ${SOURCE_FILE})
+    add_executable(${TEST_NAME} ${SOURCE_FILE} $<$<BOOL:${APPLE}>:$<TARGET_OBJECTS:mcp_test_macos_quiet_crash_signals>>)
     target_link_libraries(${TEST_NAME}
         PRIVATE
             mcp::sdk

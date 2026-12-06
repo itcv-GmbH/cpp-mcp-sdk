@@ -75,6 +75,9 @@ from make_evidence import LANE_RECORD_RE, EvidenceError, detect_host, head_commi
 STATE_SELECTIONS = {"all": (None, "prefix"), "active": (None,), "prefix": ("prefix",)}
 SOURCE_DIRS = ("src", "include", "tests")
 STRIPPED_ENV = ("BAZEL_TEST", "XML_OUTPUT_FILE")
+SANITIZER_OPTION_VARS = ("ASAN_OPTIONS", "TSAN_OPTIONS", "UBSAN_OPTIONS")
+QUIET_SIGNAL_EXIT_BASE = 128
+QUIET_SIGNAL_EXIT_MAX = 128 + 31
 DETAIL_LINES = 20
 DETAIL_LINE_CHARS = 400
 OUTPUT_TAIL_BLOCKS = 64
@@ -254,6 +257,15 @@ class OutputTail:
         return data.decode("utf-8", errors="replace")
 
 
+def prepare_env(base_env: Dict[str, str], platform: str = sys.platform) -> Dict[str, str]:
+    env = {key: value for key, value in base_env.items() if key not in STRIPPED_ENV}
+    if platform == "darwin":
+        for var in SANITIZER_OPTION_VARS:
+            existing = env.get(var, "").strip()
+            if "abort_on_error" not in existing:
+                env[var] = f"{existing}:abort_on_error=0" if existing else "abort_on_error=0"
+    return env
+
 def run_case(scenario: Scenario, located: CTestEntry, timeout: float, env: Dict[str, str]) -> dict:
     entry: dict = {"id": scenario.id, "result": "not-run", "test": scenario.test}
     if scenario.case is not None:
@@ -285,6 +297,13 @@ def run_case(scenario: Scenario, located: CTestEntry, timeout: float, env: Dict[
     returncode = proc.wait()
     duration_ms = int(round((time.monotonic() - started) * 1000))
     output = tail.text()
+    if (
+        sys.platform == "darwin"
+        and env.get("MCP_SDK_ALLOW_MACOS_CRASH_REPORTER") != "1"
+        and not timed_out
+        and QUIET_SIGNAL_EXIT_BASE < returncode <= QUIET_SIGNAL_EXIT_MAX
+    ):
+        returncode = -(returncode - QUIET_SIGNAL_EXIT_BASE)
     entry["result"] = classify(returncode, timed_out, output)
     entry["duration_ms"] = duration_ms
     if returncode < 0:
@@ -297,7 +316,7 @@ def run_case(scenario: Scenario, located: CTestEntry, timeout: float, env: Dict[
 
 def run_scenarios(scenarios: Sequence[Scenario], build_dir: Path, timeout: float, jobs: int) -> List[dict]:
     ctest = ctest_entries(build_dir)
-    env = {key: value for key, value in os.environ.items() if key not in STRIPPED_ENV}
+    env = prepare_env(dict(os.environ))
     entries: List[dict] = []
     with ThreadPoolExecutor(max_workers=jobs) as pool:
         futures = [pool.submit(run_case, scenario, locate(build_dir, scenario.test, ctest), timeout, env) for scenario in scenarios]
