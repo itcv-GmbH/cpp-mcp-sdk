@@ -724,8 +724,9 @@ public:
       }
 
       const auto invocation = scope_.tryEnter();
+      const auto sendInvocation = outboundSendScope_.tryEnter();
       ticket.lease.release();
-      if (!invocation.has_value() || ticket.cancelToken.isCancelled())
+      if (!invocation.has_value() || !sendInvocation.has_value() || ticket.cancelToken.isCancelled())
       {
         return responseFuture;
       }
@@ -854,7 +855,8 @@ public:
   auto sendNotification(const RequestContext &context, Notification notification) -> void
   {
     const auto invocation = scope_.tryEnter();
-    if (!invocation.has_value())
+    const auto sendInvocation = outboundSendScope_.tryEnter();
+    if (!invocation.has_value() || !sendInvocation.has_value())
     {
       return;
     }
@@ -900,10 +902,7 @@ public:
         if (inFlight != nullptr)
         {
           Core::cancelTimerOnStrand(*inFlight);
-          if (inFlight->completion)
-          {
-            inFlight->completion.complete(response);
-          }
+          static_cast<void>(inFlight->completion.tryComplete(response));
           out.matched = true;
           return out;
         }
@@ -929,7 +928,8 @@ public:
       if (taskId.has_value())
       {
         const auto invocation = scope_.tryEnter();
-        if (invocation.has_value())
+        const auto sendInvocation = outboundSendScope_.tryEnter();
+        if (invocation.has_value() && sendInvocation.has_value())
         {
           Request cancelRequest = util::cancellation::makeTasksCancelRequest(RequestId {std::string("cancel:") + detail::requestIdToString(*responseId)}, *taskId);
           const auto cancelError = detail::invokeSenderSafely(action.sender, *action.lateTaskCancelContext, Message {std::move(cancelRequest)});
@@ -946,25 +946,10 @@ public:
 
   auto stop(std::string_view reason) noexcept -> void
   {
-    const std::string effectiveReason = reason.empty() ? std::string("Router stopped before response was received.") : std::string(reason);
-
     try
     {
       scope_.close();
-      const bool ranStopOutbound = invokeOnProtocolStrandSync<bool>(
-        [self = shared_from_this(), &effectiveReason]() -> bool
-        {
-          self->inboundStopped_ = true;
-          self->stopOutboundOnStrand(effectiveReason);
-          return true;
-        },
-        /*fallbackOnDrop=*/false);
-
-      if (!ranStopOutbound && runtime_->isShutdown() && !protocolStrand_.running_in_this_thread())
-      {
-        inboundStopped_ = true;
-        stopOutboundOnStrand(effectiveReason);
-      }
+      stopOutboundAndDrain(reason, MarkInboundStopped::kYes);
 
       if (runtime_->isManual() && !runtime_->isShutdown())
       {
@@ -1013,16 +998,18 @@ public:
     std::unordered_map<std::string, NotificationHandler> releasedNotificationHandlers;
     OutboundMessageSender releasedSender;
     ErrorReporter releasedReporter;
+    std::shared_ptr<StoppedOutboundBatch> releasedStoppedBatch;
 
     try
     {
       const bool ranOnStrand = invokeOnProtocolStrandSync<bool>(
-        [self = shared_from_this(), &releasedRequestHandlers, &releasedNotificationHandlers, &releasedSender, &releasedReporter]() -> bool
+        [self = shared_from_this(), &releasedRequestHandlers, &releasedNotificationHandlers, &releasedSender, &releasedReporter, &releasedStoppedBatch]() -> bool
         {
           releasedRequestHandlers = std::move(self->requestHandlers_);
           releasedNotificationHandlers = std::move(self->notificationHandlers_);
           releasedSender = std::move(self->outboundMessageSender_);
           releasedReporter = std::move(self->errorReporter_);
+          releasedStoppedBatch = std::move(self->stoppedOutboundBatch_);
           return true;
         },
         /*fallbackOnDrop=*/false);
@@ -1033,6 +1020,7 @@ public:
         releasedNotificationHandlers = std::move(notificationHandlers_);
         releasedSender = std::move(outboundMessageSender_);
         releasedReporter = std::move(errorReporter_);
+        releasedStoppedBatch = std::move(stoppedOutboundBatch_);
       }
     }
     catch (...)
@@ -1041,18 +1029,7 @@ public:
     }
   }
 
-  auto stopOutboundRequests(std::string_view reason) -> void
-  {
-    const std::string effectiveReason = reason.empty() ? std::string("Router stopped before response was received.") : std::string(reason);
-
-    static_cast<void>(invokeOnProtocolStrandSync<bool>(
-      [self = shared_from_this(), &effectiveReason]() -> bool
-      {
-        self->stopOutboundOnStrand(effectiveReason);
-        return true;
-      },
-      /*fallbackOnDrop=*/false));
-  }
+  auto stopOutboundRequests(std::string_view reason) -> void { stopOutboundAndDrain(reason, MarkInboundStopped::kNo); }
 
   auto abortInFlightRequest(const RequestId &requestId, std::string_view reason) -> bool
   {
@@ -1067,10 +1044,7 @@ public:
         }
         inFlight->cancelSource.cancel();
         Core::cancelTimerOnStrand(*inFlight);
-        if (inFlight->completion)
-        {
-          inFlight->completion.complete(detail::makeInternalErrorResponse(requestId, reasonStr));
-        }
+        static_cast<void>(inFlight->completion.tryComplete(detail::makeInternalErrorResponse(requestId, reasonStr)));
         return true;
       },
       /*fallbackOnDrop=*/false);
@@ -1095,10 +1069,7 @@ public:
         {
           reqState->cancelSource.cancel();
           Core::cancelTimerOnStrand(*reqState);
-          if (reqState->completion)
-          {
-            reqState->completion.complete(detail::makeInternalErrorResponse(reqState->request.id, reasonStr));
-          }
+          static_cast<void>(reqState->completion.tryComplete(detail::makeInternalErrorResponse(reqState->request.id, reasonStr)));
         }
         return aborted.size();
       },
@@ -1193,7 +1164,8 @@ public:
     }
 
     const auto invocation = scope_.tryEnter();
-    if (!invocation.has_value())
+    const auto sendInvocation = outboundSendScope_.tryEnter();
+    if (!invocation.has_value() || !sendInvocation.has_value())
     {
       return false;
     }
@@ -1205,6 +1177,12 @@ public:
 
 private:
   enum class RemoveSeenId : std::uint8_t
+  {
+    kNo,
+    kYes,
+  };
+
+  enum class MarkInboundStopped : std::uint8_t
   {
     kNo,
     kYes,
@@ -1250,6 +1228,13 @@ private:
     }
 
     ::mcp::detail::Completion<Response> completion;
+  };
+
+  struct StoppedOutboundBatch
+  {
+    std::string reason;
+    std::vector<std::pair<RequestId, ::mcp::detail::Completion<Response>>> entries;
+    ::mcp::detail::AsyncScope completionScope;
   };
 
   struct InboundRequestState
@@ -1460,8 +1445,9 @@ private:
                          cancelToken = ticket.cancelToken]() mutable -> void
                         {
                           const auto invocation = self->scope_.tryEnter();
+                          const auto sendInvocation = self->outboundSendScope_.tryEnter();
                           sendLease.release();
-                          if (!invocation.has_value() || cancelToken.isCancelled())
+                          if (!invocation.has_value() || !sendInvocation.has_value() || cancelToken.isCancelled())
                           {
                             return;
                           }
@@ -1497,10 +1483,7 @@ private:
     }
     failed->cancelSource.cancel();
     cancelTimerOnStrand(*failed);
-    if (failed->completion)
-    {
-      failed->completion.complete(detail::makeInternalErrorResponse(requestId, std::move(message), data));
-    }
+    static_cast<void>(failed->completion.tryComplete(detail::makeInternalErrorResponse(requestId, std::move(message), data)));
   }
 
   auto popInFlightOnStrand(const RequestId &requestId, MarkIgnoredResponseId markIgnored) -> std::shared_ptr<InFlightRequestState>
@@ -1539,10 +1522,7 @@ private:
       rememberPendingTaskCancellationOnStrand(requestId, timedOut->context);
     }
 
-    if (timedOut->completion)
-    {
-      timedOut->completion.complete(detail::makeInternalErrorResponse(requestId, "Request timed out."));
-    }
+    static_cast<void>(timedOut->completion.tryComplete(detail::makeInternalErrorResponse(requestId, "Request timed out.")));
 
     if (!timedOut->cancelOnTimeout || timedOut->request.method == "initialize")
     {
@@ -1579,8 +1559,9 @@ private:
         -> void
       {
         const auto invocation = self->scope_.tryEnter();
+        const auto sendInvocation = self->outboundSendScope_.tryEnter();
         lease.release();
-        if (!invocation.has_value())
+        if (!invocation.has_value() || !sendInvocation.has_value())
         {
           return;
         }
@@ -1672,38 +1653,7 @@ private:
 
     const auto slot = std::make_shared<InboundSlot>(std::move(completion));
     const RequestId requestId = request.id;
-    Responder responder(requestId,
-                        [self = shared_from_this(), slot, sender, requestId](Response response) -> void
-                        {
-                          if (self->runtime_->isManual())
-                          {
-                            try
-                            {
-                              boost::asio::post(self->protocolStrand_,
-                                                [self, slot, sender, requestId, resp = std::move(response)]() mutable -> void
-                                                {
-                                                  static_cast<void>(slot->completion.tryComplete(std::move(resp)));
-                                                  self->eraseInboundEntryOnStrand(sender, requestId);
-                                                });
-                              return;
-                            }
-                            catch (...)
-                            {
-                              static_cast<void>(slot->completion.tryComplete(detail::makeInternalErrorResponse(requestId, "Failed to schedule inbound response.")));
-                              return;
-                            }
-                          }
-
-                          static_cast<void>(slot->completion.tryComplete(std::move(response)));
-                          try
-                          {
-                            boost::asio::post(self->protocolStrand_, [self, sender, requestId]() -> void { self->eraseInboundEntryOnStrand(sender, requestId); });
-                          }
-                          catch (...)
-                          {
-                            // Entry will be lazily pruned on protocolStrand_ via pruneCompletedInboundOnStrand().
-                          }
-                        });
+    Responder responder = makeInboundResponderOnStrand(slot, sender, requestId);
 
     try
     {
@@ -1736,6 +1686,44 @@ private:
     ticket.handler = std::move(handler);
     ticket.responder = std::move(responder);
     return ticket;
+  }
+
+  auto makeInboundResponderOnStrand(const std::shared_ptr<InboundSlot> &slot, const std::string &sender, const RequestId &requestId) -> Responder
+  {
+    return {
+      requestId,
+      [self = shared_from_this(), slot, sender, requestId](Response response) -> void
+      {
+        if (self->runtime_->isManual())
+        {
+          try
+          {
+            boost::asio::post(self->protocolStrand_,
+                              [self, slot, sender, requestId, resp = std::move(response)]() mutable -> void
+                              {
+                                static_cast<void>(slot->completion.tryComplete(std::move(resp)));
+                                self->eraseInboundEntryOnStrand(sender, requestId);
+                              });
+            return;
+          }
+          catch (...)
+          {
+            static_cast<void>(slot->completion.tryComplete(detail::makeInternalErrorResponse(requestId, "Failed to schedule inbound response.")));
+            return;
+          }
+        }
+
+        static_cast<void>(slot->completion.tryComplete(std::move(response)));
+        try
+        {
+          boost::asio::post(self->protocolStrand_, [self, sender, requestId]() -> void { self->eraseInboundEntryOnStrand(sender, requestId); });
+        }
+        catch (...)
+        {
+          // Entry will be lazily pruned on protocolStrand_ via pruneCompletedInboundOnStrand().
+        }
+      },
+    };
   }
 
   auto admitAndScheduleInboundOnStrand(const RequestContext &context, const Request &request, ::mcp::detail::Completion<Response> completion) -> void
@@ -1852,37 +1840,82 @@ private:
     }
   }
 
-  auto stopOutboundOnStrand(const std::string &reason) -> void
+  auto stopOutboundAndDrain(std::string_view reason, MarkInboundStopped markInboundStopped) -> void
   {
-    outboundStopped_ = true;
-    outboundStopReason_ = reason;
+    const std::string effectiveReason = reason.empty() ? std::string("Router stopped before response was received.") : std::string(reason);
 
-    std::vector<std::shared_ptr<InFlightRequestState>> aborted;
-    aborted.reserve(inFlightRequests_.size());
-    for (auto &entry : inFlightRequests_)
+    outboundSendScope_.close();
+
+    std::shared_ptr<StoppedOutboundBatch> batch;
+    const bool ranExtract = invokeOnProtocolStrandSync<bool>(
+      [self = shared_from_this(), &effectiveReason, markInboundStopped, &batch]() -> bool
+      {
+        if (markInboundStopped == MarkInboundStopped::kYes)
+        {
+          self->inboundStopped_ = true;
+        }
+        batch = self->extractStoppedOutboundOnStrand(effectiveReason);
+        return true;
+      },
+      /*fallbackOnDrop=*/false);
+
+    if (!ranExtract && runtime_->isShutdown() && !protocolStrand_.running_in_this_thread())
     {
-      aborted.push_back(std::move(entry.second));
+      if (markInboundStopped == MarkInboundStopped::kYes)
+      {
+        inboundStopped_ = true;
+      }
+      batch = extractStoppedOutboundOnStrand(effectiveReason);
+    }
+
+    outboundSendScope_.join();
+
+    if (batch != nullptr)
+    {
+      auto completionInv = batch->completionScope.tryEnter();
+      if (completionInv.has_value())
+      {
+        for (auto &entry : batch->entries)
+        {
+          static_cast<void>(entry.second.tryComplete(detail::makeInternalErrorResponse(entry.first, batch->reason)));
+        }
+        batch->completionScope.close();
+        completionInv.reset();
+      }
+      batch->completionScope.join();
+    }
+  }
+
+  auto extractStoppedOutboundOnStrand(const std::string &reason) -> std::shared_ptr<StoppedOutboundBatch>
+  {
+    outboundStopReason_ = reason;
+    if (outboundStopped_)
+    {
+      return stoppedOutboundBatch_;
+    }
+
+    outboundStopped_ = true;
+    auto batch = std::make_shared<StoppedOutboundBatch>();
+    batch->reason = reason;
+    batch->entries.reserve(inFlightRequests_.size());
+    for (const auto &entry : inFlightRequests_)
+    {
+      entry.second->cancelSource.cancel();
+      cancelTimerOnStrand(*entry.second);
+      batch->entries.emplace_back(entry.second->request.id, std::move(entry.second->completion));
     }
     inFlightRequests_.clear();
     requestIdsByProgressToken_.clear();
-
-    for (const auto &reqState : aborted)
-    {
-      reqState->cancelSource.cancel();
-      cancelTimerOnStrand(*reqState);
-      if (reqState->completion)
-      {
-        reqState->completion.complete(detail::makeInternalErrorResponse(reqState->request.id, reason));
-      }
-    }
+    stoppedOutboundBatch_ = batch;
+    return batch;
   }
 
   auto sweepInboundOnStrand(const std::string &reason) -> std::size_t
   {
     std::vector<std::pair<RequestId, std::shared_ptr<InboundSlot>>> pending;
-    for (auto &senderEntry : inboundRequestsBySender_)
+    for (const auto &senderEntry : inboundRequestsBySender_)
     {
-      for (auto &reqEntry : senderEntry.second)
+      for (const auto &reqEntry : senderEntry.second)
       {
         if (auto slot = reqEntry.second.slot.lock())
         {
@@ -1894,7 +1927,7 @@ private:
     inboundRequestIdsByProgressTokenBySender_.clear();
 
     std::size_t completedCount = 0;
-    for (auto &item : pending)
+    for (const auto &item : pending)
     {
       if (item.second->completion.tryComplete(detail::makeInternalErrorResponse(item.first, reason)))
       {
@@ -1908,6 +1941,7 @@ private:
   Strand protocolStrand_;
   Strand callbackStrand_;
   ::mcp::detail::AsyncScope scope_;
+  ::mcp::detail::AsyncScope outboundSendScope_;
 
   std::size_t maxConcurrentInFlightRequests_;
   ErrorReporter errorReporter_;
@@ -1930,6 +1964,7 @@ private:
   bool outboundStopped_ = false;
   bool inboundStopped_ = false;
   std::string outboundStopReason_ = "Router stopped before response was received.";
+  std::shared_ptr<StoppedOutboundBatch> stoppedOutboundBatch_;
 };
 
 Router::Router(RouterOptions options)

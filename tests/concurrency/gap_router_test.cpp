@@ -6,6 +6,7 @@
 // [cm-prefix] does not pass on the code it was written against.
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
@@ -667,19 +668,159 @@ TEST_CASE("router: an injected timeout pool whose last owner is the router is no
   REQUIRE_FALSE(onOwnWorker);
 }
 
-// G-19: a request issued after stop() writes nothing to the sender and completes with the stop error.
+// G-19: a request issued after or concurrently with stop() / stopOutboundRequests()
+// never writes to the sender after stop returns or after its future is completed.
 TEST_CASE("router: a request sent after stop writes nothing to the sender", "[concurrency][gap][GAP-N-105]")
 {
-  mcp::jsonrpc::Router router;
-  const auto sent = std::make_shared<SentMessages>();
-  router.setOutboundMessageSender(recordingSender(sent));
+  {
+    mcp::jsonrpc::Router router;
+    const auto sent = std::make_shared<SentMessages>();
+    router.setOutboundMessageSender(recordingSender(sent));
 
-  router.stop("router stopped for GAP-N-105");
+    router.stop("router stopped for GAP-N-105");
 
-  std::future<Response> afterStop = router.sendRequest(RequestContext {}, makeRequest(99, "gap/after-stop"));
-  REQUIRE(isReady(afterStop, kMustHappen));
-  REQUIRE(errorMessage(afterStop.get()) == "router stopped for GAP-N-105");
-  REQUIRE(sent->requestCount(RequestId {std::int64_t {99}}) == 0);
+    std::future<Response> afterStop = router.sendRequest(RequestContext {}, makeRequest(99, "gap/after-stop"));
+    REQUIRE(isReady(afterStop, kMustHappen));
+    REQUIRE(errorMessage(afterStop.get()) == "router stopped for GAP-N-105");
+    REQUIRE(sent->requestCount(RequestId {std::int64_t {99}}) == 0);
+  }
+
+  // Deterministic handoff: while an in-flight sendRequest is inside OutboundMessageSender,
+  // stopOutboundRequests() must wait for that sender call to finish rather than completing
+  // the future and returning while the sender is still writing.
+  {
+    struct InFlightSendGate
+    {
+      std::mutex mutex;
+      std::condition_variable cv;
+      bool senderEntered = false;
+      bool allowSenderExit = false;
+      bool stopReturned = false;
+      bool stopReturnedDuringSend = false;
+    };
+    const auto gate = std::make_shared<InFlightSendGate>();
+    mcp::jsonrpc::Router router;
+    router.setOutboundMessageSender(
+      [gate](const RequestContext &, const Message &) -> void
+      {
+        std::unique_lock<std::mutex> lock(gate->mutex);
+        gate->senderEntered = true;
+        gate->cv.notify_all();
+        gate->cv.wait(lock, [&gate]() -> bool { return gate->allowSenderExit; });
+        gate->stopReturnedDuringSend = gate->stopReturned;
+      });
+
+    std::future<Response> sendResultFuture;
+    std::thread senderThread([&router, &sendResultFuture]() -> void { sendResultFuture = router.sendRequest(RequestContext {}, makeRequest(1, "gap/in-flight-send")); });
+
+    {
+      std::unique_lock<std::mutex> lock(gate->mutex);
+      REQUIRE(gate->cv.wait_for(lock, kMustHappen, [&gate]() -> bool { return gate->senderEntered; }));
+    }
+
+    std::thread stopperThread(
+      [&router, gate]() -> void
+      {
+        router.stopOutboundRequests("router stopped for GAP-N-105");
+        const std::scoped_lock lock(gate->mutex);
+        gate->stopReturned = true;
+        gate->cv.notify_all();
+      });
+
+    bool prematureStopReturn = false;
+    {
+      std::unique_lock<std::mutex> lock(gate->mutex);
+      prematureStopReturn = gate->cv.wait_for(lock, std::chrono::milliseconds {25}, [&gate]() -> bool { return gate->stopReturned; });
+      gate->allowSenderExit = true;
+    }
+    gate->cv.notify_all();
+
+    senderThread.join();
+    stopperThread.join();
+
+    REQUIRE_FALSE(prematureStopReturn);
+    {
+      const std::scoped_lock lock(gate->mutex);
+      REQUIRE_FALSE(gate->stopReturnedDuringSend);
+    }
+    REQUIRE(sendResultFuture.valid());
+    REQUIRE(isReady(sendResultFuture, std::chrono::milliseconds {0}));
+    REQUIRE(errorMessage(sendResultFuture.get()) == "router stopped for GAP-N-105");
+  }
+
+  // Concurrent multi-sender stress: 4 sender threads race against stopOutboundRequests().
+  for (int round = 0; round < 32; ++round)
+  {
+    mcp::jsonrpc::Router router;
+    std::atomic<bool> stopReturned {false};
+    std::atomic<std::size_t> postStopWrites {0};
+    router.setOutboundMessageSender(
+      [&stopReturned, &postStopWrites](const RequestContext &, const Message &) -> void
+      {
+        std::this_thread::yield();
+        if (stopReturned.load(std::memory_order_acquire))
+        {
+          postStopWrites.fetch_add(1, std::memory_order_relaxed);
+        }
+      });
+
+    std::mutex startMutex;
+    std::condition_variable startCv;
+    std::size_t readyThreads = 0;
+    bool start = false;
+    constexpr std::size_t kSenderThreads = 4;
+    constexpr std::int64_t kPerThread = 24;
+
+    std::vector<std::thread> senders;
+    senders.reserve(kSenderThreads);
+    for (std::size_t t = 0; t < kSenderThreads; ++t)
+    {
+      senders.emplace_back(
+        [&, t]() -> void
+        {
+          {
+            std::unique_lock<std::mutex> lock(startMutex);
+            ++readyThreads;
+            startCv.notify_all();
+            startCv.wait(lock, [&]() -> bool { return start; });
+          }
+          const std::int64_t base = static_cast<std::int64_t>(t + 1) * 1000;
+          for (std::int64_t i = 0; i < kPerThread; ++i)
+          {
+            std::future<Response> fut = router.sendRequest(RequestContext {}, makeRequest(base + i, "gap/stress"));
+            static_cast<void>(fut);
+          }
+        });
+    }
+
+    std::thread stopper(
+      [&]() -> void
+      {
+        {
+          std::unique_lock<std::mutex> lock(startMutex);
+          ++readyThreads;
+          startCv.notify_all();
+          startCv.wait(lock, [&]() -> bool { return start; });
+        }
+        std::this_thread::yield();
+        router.stopOutboundRequests("router stopped for GAP-N-105");
+        stopReturned.store(true, std::memory_order_release);
+      });
+
+    {
+      std::unique_lock<std::mutex> lock(startMutex);
+      startCv.wait(lock, [&]() -> bool { return readyThreads == kSenderThreads + 1; });
+      start = true;
+    }
+    startCv.notify_all();
+
+    for (auto &th : senders)
+    {
+      th.join();
+    }
+    stopper.join();
+    REQUIRE(postStopWrites.load(std::memory_order_acquire) == 0U);
+  }
 }
 
 namespace
