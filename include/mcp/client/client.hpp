@@ -107,8 +107,8 @@ namespace mcp::client
  * 3. Configuration methods may be called at any time.
  *
  * @par Callback Threading Rules:
- * Note: SessionOptions::threading is defined but not currently utilized by the runtime.
- * Actual callback threading behavior:
+ * No client or session option selects the thread a callback runs on.
+ * Callback threading behavior:
  *
  * - Handler callbacks (RootsProvider, SamplingCreateMessageHandler, FormElicitationHandler,
  *   UrlElicitationHandler, UrlElicitationCompletionHandler): Invoked directly on the router/I/O
