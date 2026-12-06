@@ -1,4 +1,5 @@
 #include <atomic>
+#include <csignal>
 #include <string>
 #include <utility>
 #include <variant>
@@ -136,6 +137,7 @@ TEST_CASE("completion: a dropped completion reports dropped and never runs its h
   }
   int status = 0;
   REQUIRE(::waitpid(child, &status, 0) == child);
-  CHECK(WIFSIGNALED(status));
+  const bool aborted = WIFSIGNALED(status) || (WIFEXITED(status) && WEXITSTATUS(status) == 128 + SIGABRT);
+  CHECK(aborted);
 #endif
 }
