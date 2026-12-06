@@ -100,6 +100,13 @@ public:
 
   /// Acquires a movable operation lease; returns `std::nullopt` if closed.
   [[nodiscard]] auto tryAcquire() noexcept -> std::optional<Lease>;
+
+  /// Low-overhead raw lease acquisition for callers that already own this `AsyncScope`'s lifetime.
+  /// Every `true` return must be paired with exactly one `releaseRaw()` call.
+  [[nodiscard]] auto tryAcquireRaw() noexcept -> bool;
+  auto duplicateRaw() noexcept -> void;
+  auto releaseRaw() noexcept -> void;
+
   /// Transfers an active `Lease` into a stack-pinned `Invocation` on the calling thread,
   /// even if `close()` has already been called. Returns `std::nullopt` if @p lease is empty.
   [[nodiscard]] static auto adopt(Lease &&lease) noexcept -> std::optional<Invocation>;

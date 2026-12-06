@@ -309,22 +309,46 @@ auto AsyncScope::tryEnter() -> std::optional<Invocation>
 
 auto AsyncScope::tryAcquire() noexcept -> std::optional<Lease>
 {
-  if (state_ == nullptr)
+  if (!tryAcquireRaw())
   {
     return std::nullopt;
-  }
-
-  {
-    const std::scoped_lock lock(state_->mutex);
-    if (state_->closed)
-    {
-      return std::nullopt;
-    }
-    ++state_->activeCount;
   }
   return Lease(state_);
 }
 
+auto AsyncScope::tryAcquireRaw() noexcept -> bool
+{
+  if (state_ == nullptr)
+  {
+    return false;
+  }
+
+  const std::scoped_lock lock(state_->mutex);
+  if (state_->closed)
+  {
+    return false;
+  }
+  ++state_->activeCount;
+  return true;
+}
+
+auto AsyncScope::duplicateRaw() noexcept -> void
+{
+  if (state_ == nullptr)
+  {
+    return;
+  }
+  const std::scoped_lock lock(state_->mutex);
+  ++state_->activeCount;
+}
+
+auto AsyncScope::releaseRaw() noexcept -> void
+{
+  if (state_ != nullptr)
+  {
+    state_->releaseOne(/*wasMarkedJoining=*/false);
+  }
+}
 auto AsyncScope::close() noexcept -> void
 {
   if (state_ != nullptr)

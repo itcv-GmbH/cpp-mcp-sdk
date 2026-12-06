@@ -65,7 +65,6 @@ private:
 };
 
 }  // namespace
-
 struct Runtime::State
 {
   enum class Mode : std::uint8_t
@@ -104,7 +103,7 @@ struct Runtime::State
   std::optional<detail::AsyncScope::Lease> externalJoinPendingLease;
   detail::AsyncScope adoptedIoFrames;
   detail::AsyncScope adoptedHandlerFrames;
-
+  std::shared_ptr<void> retiredRegistry;
   [[nodiscard]] auto runningInOwnedThread() const noexcept -> bool
   {
     if (ioContext != nullptr && ioContext->get_executor().running_in_this_thread())
@@ -206,69 +205,259 @@ struct Runtime::State
     joinLease.reset();
   }
 
-  template<typename Property>
-  static constexpr bool kIsSubmissionRelationshipProperty = std::is_convertible_v<std::decay_t<Property>, boost::asio::execution::relationship_t::fork_t>
-    || std::is_convertible_v<std::decay_t<Property>, boost::asio::execution::relationship_t::continuation_t>
-    || std::is_same_v<std::decay_t<Property>, boost::asio::execution::prefer_only<boost::asio::execution::relationship_t::fork_t>>
-    || std::is_same_v<std::decay_t<Property>, boost::asio::execution::prefer_only<boost::asio::execution::relationship_t::continuation_t>>;
-
-  struct NoopSubmissionFenceSlot
+  enum class OwnedPoolKind : std::uint8_t
   {
-    // NOLINTNEXTLINE(readability-convert-member-functions-to-static)
-    auto release() const noexcept -> void {}
+    kIo,
+    kHandler,
+    kBlocking,
   };
 
-  struct ActiveSubmissionFenceSlot
+  // Compact 24-byte executor for owned/manual runtimes so it fits inside
+  // boost::asio::any_io_executor's small-object buffer (sizeof(shared_ptr<void>) + sizeof(void*))
+  // and never heap-allocates during prefer()/require() inside strand_executor_service::post().
+  class OwnedExecutor
   {
-    mutable detail::AsyncScope::Lease lease;
-
-    ActiveSubmissionFenceSlot() noexcept = default;
-    explicit ActiveSubmissionFenceSlot(detail::AsyncScope::Lease leaseIn) noexcept
-      : lease(std::move(leaseIn))
+  public:
+    OwnedExecutor(
+      std::shared_ptr<State> state, OwnedPoolKind poolKind, bool blockingNever = false, bool continuation = false, bool holdsFence = false, std::uint8_t fenceHops = 0) noexcept
+      : state_(std::move(state))
+      , poolKind_(poolKind)
+      , blockingNever_(blockingNever)
+      , continuation_(continuation)
+      , holdsFence_(holdsFence)
+      , fenceHops_(fenceHops)
     {
     }
 
-    // Copies (for example, executors stored inside queued strand invokers) do not acquire a
-    // second submission-fence lease; the caller's temporary executor on the stack holds the
-    // lease for the full synchronous duration of post/defer/enqueue.
-    ActiveSubmissionFenceSlot(const ActiveSubmissionFenceSlot & /*other*/) noexcept {}
+    // Transfer the submission-fence lease across the single copy made by strand::prefer()
+    // (fenceHops_ == 1 -> 0), so the temporary strand holds the fence across enqueue(), while
+    // subsequent copies (such as executors stored inside queued strand invokers) never acquire
+    // or steal a fence lease.
+    OwnedExecutor(const OwnedExecutor &other) noexcept
+      : state_(other.state_)
+      , poolKind_(other.poolKind_)
+      , blockingNever_(other.blockingNever_)
+      , continuation_(other.continuation_)
+    {
+      if (other.holdsFence_ && other.fenceHops_ > 0 && state_ != nullptr)
+      {
+        state_->submissionFence.duplicateRaw();
+        holdsFence_ = true;
+        fenceHops_ = static_cast<std::uint8_t>(other.fenceHops_ - 1);
+      }
+    }
 
-    auto operator=(const ActiveSubmissionFenceSlot &other) noexcept -> ActiveSubmissionFenceSlot &
+    auto operator=(const OwnedExecutor &other) noexcept -> OwnedExecutor &
     {
       if (this != &other)
       {
-        lease.release();
+        releaseFence();
+        state_ = other.state_;
+        poolKind_ = other.poolKind_;
+        blockingNever_ = other.blockingNever_;
+        continuation_ = other.continuation_;
+        if (other.holdsFence_ && other.fenceHops_ > 0 && state_ != nullptr)
+        {
+          state_->submissionFence.duplicateRaw();
+          holdsFence_ = true;
+          fenceHops_ = static_cast<std::uint8_t>(other.fenceHops_ - 1);
+        }
       }
       return *this;
     }
 
-    ActiveSubmissionFenceSlot(ActiveSubmissionFenceSlot &&) noexcept = default;
-    auto operator=(ActiveSubmissionFenceSlot &&) noexcept -> ActiveSubmissionFenceSlot & = default;
-    ~ActiveSubmissionFenceSlot() noexcept = default;
+    OwnedExecutor(OwnedExecutor &&other) noexcept
+      : state_(std::move(other.state_))
+      , poolKind_(other.poolKind_)
+      , blockingNever_(other.blockingNever_)
+      , continuation_(other.continuation_)
+      , holdsFence_(other.holdsFence_)
+      , fenceHops_(other.fenceHops_)
+    {
+      other.holdsFence_ = false;
+      other.fenceHops_ = 0;
+    }
 
-    auto release() const noexcept -> void { lease.release(); }
+    auto operator=(OwnedExecutor &&other) noexcept -> OwnedExecutor &
+    {
+      if (this != &other)
+      {
+        releaseFence();
+        state_ = std::move(other.state_);
+        poolKind_ = other.poolKind_;
+        blockingNever_ = other.blockingNever_;
+        continuation_ = other.continuation_;
+        holdsFence_ = other.holdsFence_;
+        fenceHops_ = other.fenceHops_;
+        other.holdsFence_ = false;
+        other.fenceHops_ = 0;
+      }
+      return *this;
+    }
+
+    ~OwnedExecutor() noexcept { releaseFence(); }
+
+    [[nodiscard]] auto query(boost::asio::execution::context_t /*prop*/) const noexcept -> boost::asio::execution_context & { return *contextPtr(); }
+
+    [[nodiscard]] auto query(boost::asio::execution::blocking_t /*prop*/) const noexcept -> boost::asio::execution::blocking_t
+    {
+      return blockingNever_ ? boost::asio::execution::blocking_t(boost::asio::execution::blocking_t::never)
+                            : boost::asio::execution::blocking_t(boost::asio::execution::blocking_t::possibly);
+    }
+
+    [[nodiscard]] auto query(boost::asio::execution::relationship_t /*prop*/) const noexcept -> boost::asio::execution::relationship_t
+    {
+      return continuation_ ? boost::asio::execution::relationship_t(boost::asio::execution::relationship_t::continuation)
+                           : boost::asio::execution::relationship_t(boost::asio::execution::relationship_t::fork);
+    }
+
+    [[nodiscard]] static auto query(boost::asio::execution::outstanding_work_t /*prop*/) noexcept -> boost::asio::execution::outstanding_work_t
+    {
+      return boost::asio::execution::outstanding_work_t::untracked;
+    }
+
+    [[nodiscard]] auto require(boost::asio::execution::blocking_t::never_t /*prop*/) const noexcept -> OwnedExecutor
+    {
+      return {state_, poolKind_, /*blockingNever=*/true, continuation_, /*holdsFence=*/false};
+    }
+
+    [[nodiscard]] auto require(boost::asio::execution::blocking_t::possibly_t /*prop*/) const noexcept -> OwnedExecutor
+    {
+      return {state_, poolKind_, /*blockingNever=*/false, continuation_, /*holdsFence=*/false};
+    }
+
+    [[nodiscard]] auto require(boost::asio::execution::relationship_t::fork_t /*prop*/) const noexcept -> OwnedExecutor { return withRelationship(/*continuation=*/false); }
+
+    [[nodiscard]] auto require(boost::asio::execution::relationship_t::continuation_t /*prop*/) const noexcept -> OwnedExecutor { return withRelationship(/*continuation=*/true); }
+
+    [[nodiscard]] auto require(boost::asio::execution::outstanding_work_t::untracked_t /*prop*/) const noexcept -> OwnedExecutor
+    {
+      return {state_, poolKind_, blockingNever_, continuation_, /*holdsFence=*/false};
+    }
+    [[nodiscard]] auto prefer(boost::asio::execution::blocking_t::never_t prop) const noexcept -> OwnedExecutor { return require(prop); }
+    [[nodiscard]] auto prefer(boost::asio::execution::blocking_t::possibly_t prop) const noexcept -> OwnedExecutor { return require(prop); }
+    [[nodiscard]] auto prefer(boost::asio::execution::relationship_t::fork_t prop) const noexcept -> OwnedExecutor { return require(prop); }
+    [[nodiscard]] auto prefer(boost::asio::execution::relationship_t::continuation_t prop) const noexcept -> OwnedExecutor { return require(prop); }
+    [[nodiscard]] auto prefer(boost::asio::execution::prefer_only<boost::asio::execution::relationship_t::fork_t> /*prop*/) const noexcept -> OwnedExecutor
+    {
+      return withRelationship(/*continuation=*/false);
+    }
+    [[nodiscard]] auto prefer(boost::asio::execution::prefer_only<boost::asio::execution::relationship_t::continuation_t> /*prop*/) const noexcept -> OwnedExecutor
+    {
+      return withRelationship(/*continuation=*/true);
+    }
+    [[nodiscard]] auto prefer(boost::asio::execution::outstanding_work_t::untracked_t prop) const noexcept -> OwnedExecutor { return require(prop); }
+
+    template<typename Function>
+    auto execute(Function &&function) const -> void
+    {
+      struct FenceReleaseGuard
+      {
+        const OwnedExecutor &owner;
+        ~FenceReleaseGuard() noexcept { owner.releaseFence(); }
+        FenceReleaseGuard(const FenceReleaseGuard &) = delete;
+        auto operator=(const FenceReleaseGuard &) -> FenceReleaseGuard & = delete;
+        FenceReleaseGuard(FenceReleaseGuard &&) = delete;
+        auto operator=(FenceReleaseGuard &&) -> FenceReleaseGuard & = delete;
+      } const releaseGuard {*this};
+
+      if (state_ != nullptr && state_->shutDown.load(std::memory_order_acquire))
+      {
+        releaseFence();
+        const auto dropped = std::forward<Function>(function);
+        static_cast<void>(dropped);
+        return;
+      }
+
+      const auto inner = contextPtr()->get_executor();
+      if (blockingNever_ && continuation_)
+      {
+        boost::asio::require(inner, boost::asio::execution::blocking_t::never, boost::asio::execution::relationship_t::continuation).execute(std::forward<Function>(function));
+      }
+      else if (blockingNever_)
+      {
+        boost::asio::require(inner, boost::asio::execution::blocking_t::never).execute(std::forward<Function>(function));
+      }
+      else if (continuation_)
+      {
+        boost::asio::require(inner, boost::asio::execution::relationship_t::continuation).execute(std::forward<Function>(function));
+      }
+      else
+      {
+        inner.execute(std::forward<Function>(function));
+      }
+    }
+
+    auto operator==(const OwnedExecutor &rhs) const noexcept -> bool
+    {
+      return state_ == rhs.state_ && poolKind_ == rhs.poolKind_ && blockingNever_ == rhs.blockingNever_ && continuation_ == rhs.continuation_;
+    }
+
+    auto operator!=(const OwnedExecutor &rhs) const noexcept -> bool { return !(*this == rhs); }
+
+  private:
+    [[nodiscard]] auto contextPtr() const noexcept -> ManagedIoContext *
+    {
+      if (state_->mode == Mode::kManual || poolKind_ == OwnedPoolKind::kIo)
+      {
+        return state_->ioContext.get();
+      }
+      if (poolKind_ == OwnedPoolKind::kHandler)
+      {
+        return state_->handlerContext.get();
+      }
+      return state_->blockingContext.get();
+    }
+
+    auto releaseFence() const noexcept -> void
+    {
+      if (holdsFence_)
+      {
+        holdsFence_ = false;
+        fenceHops_ = 0;
+        if (state_ != nullptr)
+        {
+          state_->submissionFence.releaseRaw();
+        }
+      }
+    }
+
+    [[nodiscard]] auto withRelationship(bool continuation) const noexcept -> OwnedExecutor
+    {
+      if (!holdsFence_ && state_ != nullptr && !state_->servicesShutDownDone.load(std::memory_order_acquire))
+      {
+        if (state_->submissionFence.tryAcquireRaw())
+        {
+          return {state_, poolKind_, blockingNever_, continuation, /*holdsFence=*/true, /*fenceHops=*/1};
+        }
+        if (!state_->runningInOwnedThread() && !state_->serviceShutdownActiveFrames.isCurrentThreadActive())
+        {
+          state_->serviceShutdownGate.join();
+        }
+      }
+      return {state_, poolKind_, blockingNever_, continuation, /*holdsFence=*/false, /*fenceHops=*/0};
+    }
+
+    std::shared_ptr<State> state_;
+    OwnedPoolKind poolKind_ = OwnedPoolKind::kIo;
+    bool blockingNever_ = false;
+    bool continuation_ = false;
+    mutable bool holdsFence_ = false;
+    mutable std::uint8_t fenceHops_ = 0;
   };
 
-  template<bool HoldsFence>
-  using SubmissionFenceSlot = std::conditional_t<HoldsFence, ActiveSubmissionFenceSlot, NoopSubmissionFenceSlot>;
+  static_assert(sizeof(OwnedExecutor) <= sizeof(std::shared_ptr<void>) + sizeof(void *), "OwnedExecutor must fit inside boost::asio::any_io_executor small-object buffer");
 
-  template<typename InnerExecutor, bool HoldsFence = false>
-  class ExecutorWrapper
+  template<typename InnerExecutor>
+  class AdoptedExecutorWrapper
   {
   public:
-    ExecutorWrapper(InnerExecutor inner, std::shared_ptr<State> state, detail::AsyncScope *activeScope = nullptr, SubmissionFenceSlot<HoldsFence> fence = {}) noexcept
+    AdoptedExecutorWrapper(InnerExecutor inner, std::shared_ptr<State> state, detail::AsyncScope *activeScope = nullptr) noexcept
       : inner_(std::move(inner))
       , state_(std::move(state))
       , activeScope_(activeScope)
-      , fence_(std::move(fence))
     {
     }
-
-    ExecutorWrapper(const ExecutorWrapper &) noexcept = default;
-    auto operator=(const ExecutorWrapper &) noexcept -> ExecutorWrapper & = default;
-    ExecutorWrapper(ExecutorWrapper &&) noexcept = default;
-    auto operator=(ExecutorWrapper &&) noexcept -> ExecutorWrapper & = default;
-    ~ExecutorWrapper() noexcept = default;
 
     template<typename Property>
     auto query(const Property &property) const noexcept(boost::asio::is_nothrow_query<const InnerExecutor &, Property>::value)
@@ -280,73 +469,26 @@ struct Runtime::State
     template<typename Property>
     auto require(const Property &property) const noexcept(boost::asio::is_nothrow_require<const InnerExecutor &, Property>::value)
       -> std::enable_if_t<boost::asio::can_require<const InnerExecutor &, Property>::value,
-                          ExecutorWrapper<std::decay_t<boost::asio::require_result_t<const InnerExecutor &, Property>>, HoldsFence || kIsSubmissionRelationshipProperty<Property>>>
+                          AdoptedExecutorWrapper<std::decay_t<boost::asio::require_result_t<const InnerExecutor &, Property>>>>
     {
       using NextInner = std::decay_t<boost::asio::require_result_t<const InnerExecutor &, Property>>;
-      if constexpr (kIsSubmissionRelationshipProperty<Property> && !HoldsFence)
-      {
-        if (state_ != nullptr && state_->mode != Mode::kAdopted && !state_->servicesShutDownDone.load(std::memory_order_acquire))
-        {
-          if (auto acquired = state_->submissionFence.tryAcquire(); acquired.has_value())
-          {
-            return ExecutorWrapper<NextInner, true>(boost::asio::require(inner_, property), state_, activeScope_, ActiveSubmissionFenceSlot(std::move(*acquired)));
-          }
-          if (!state_->runningInOwnedThread() && !state_->serviceShutdownActiveFrames.isCurrentThreadActive())
-          {
-            state_->serviceShutdownGate.join();
-          }
-        }
-        return ExecutorWrapper<NextInner, true>(boost::asio::require(inner_, property), state_, activeScope_);
-      }
-      else
-      {
-        return ExecutorWrapper<NextInner, HoldsFence>(boost::asio::require(inner_, property), state_, activeScope_, fence_);
-      }
+      return AdoptedExecutorWrapper<NextInner>(boost::asio::require(inner_, property), state_, activeScope_);
     }
 
     template<typename Property>
     auto prefer(const Property &property) const noexcept(boost::asio::is_nothrow_prefer<const InnerExecutor &, Property>::value)
       -> std::enable_if_t<boost::asio::can_prefer<const InnerExecutor &, Property>::value,
-                          ExecutorWrapper<std::decay_t<boost::asio::prefer_result_t<const InnerExecutor &, Property>>, HoldsFence || kIsSubmissionRelationshipProperty<Property>>>
+                          AdoptedExecutorWrapper<std::decay_t<boost::asio::prefer_result_t<const InnerExecutor &, Property>>>>
     {
       using NextInner = std::decay_t<boost::asio::prefer_result_t<const InnerExecutor &, Property>>;
-      if constexpr (kIsSubmissionRelationshipProperty<Property> && !HoldsFence)
-      {
-        if (state_ != nullptr && state_->mode != Mode::kAdopted && !state_->servicesShutDownDone.load(std::memory_order_acquire))
-        {
-          if (auto acquired = state_->submissionFence.tryAcquire(); acquired.has_value())
-          {
-            return ExecutorWrapper<NextInner, true>(boost::asio::prefer(inner_, property), state_, activeScope_, ActiveSubmissionFenceSlot(std::move(*acquired)));
-          }
-          if (!state_->runningInOwnedThread() && !state_->serviceShutdownActiveFrames.isCurrentThreadActive())
-          {
-            state_->serviceShutdownGate.join();
-          }
-        }
-        return ExecutorWrapper<NextInner, true>(boost::asio::prefer(inner_, property), state_, activeScope_);
-      }
-      else
-      {
-        return ExecutorWrapper<NextInner, HoldsFence>(boost::asio::prefer(inner_, property), state_, activeScope_, fence_);
-      }
+      return AdoptedExecutorWrapper<NextInner>(boost::asio::prefer(inner_, property), state_, activeScope_);
     }
 
     template<typename Function>
     auto execute(Function &&function) const -> void
     {
-      struct FenceReleaseGuard
-      {
-        const SubmissionFenceSlot<HoldsFence> &slot;
-        ~FenceReleaseGuard() noexcept { slot.release(); }
-        FenceReleaseGuard(const FenceReleaseGuard &) = delete;
-        auto operator=(const FenceReleaseGuard &) -> FenceReleaseGuard & = delete;
-        FenceReleaseGuard(FenceReleaseGuard &&) = delete;
-        auto operator=(FenceReleaseGuard &&) -> FenceReleaseGuard & = delete;
-      } const releaseGuard {fence_};
-
       if (state_ != nullptr && state_->shutDown.load(std::memory_order_acquire))
       {
-        fence_.release();
         const auto dropped = std::forward<Function>(function);
         static_cast<void>(dropped);
         return;
@@ -368,15 +510,14 @@ struct Runtime::State
       inner_.execute(std::forward<Function>(function));
     }
 
-    auto operator==(const ExecutorWrapper &rhs) const noexcept -> bool { return state_ == rhs.state_ && activeScope_ == rhs.activeScope_ && inner_ == rhs.inner_; }
+    auto operator==(const AdoptedExecutorWrapper &rhs) const noexcept -> bool { return state_ == rhs.state_ && activeScope_ == rhs.activeScope_ && inner_ == rhs.inner_; }
 
-    auto operator!=(const ExecutorWrapper &rhs) const noexcept -> bool { return !(*this == rhs); }
+    auto operator!=(const AdoptedExecutorWrapper &rhs) const noexcept -> bool { return !(*this == rhs); }
 
   private:
     InnerExecutor inner_;
     std::shared_ptr<State> state_;
     detail::AsyncScope *activeScope_ = nullptr;
-    SubmissionFenceSlot<HoldsFence> fence_;
   };
 };
 struct Runtime::WorkerGroup
@@ -404,177 +545,6 @@ struct Runtime::WorkerGroup
     threads.clear();
     exitedFlags.clear();
   }
-  class RetiredRegistry
-  {
-  public:
-    RetiredRegistry() = default;
-
-    ~RetiredRegistry() noexcept
-    {
-      std::vector<std::unique_ptr<WorkerGroup>> groups;
-      {
-        const std::scoped_lock lock(mutex_);
-        groups.swap(retired_);
-      }
-
-      for (auto &group : groups)
-      {
-        if (group == nullptr)
-        {
-          continue;
-        }
-        if (group->state != nullptr && group->state->runningInOwnedThread())
-        {
-          preserveAtExitOnSelfThread(std::move(group));
-        }
-        else
-        {
-          group->joinAll();
-          if (group->state != nullptr)
-          {
-            group->state->shutdownOwnedServices();
-            group->state->completeExternalJoinGate();
-          }
-        }
-      }
-    }
-
-    RetiredRegistry(const RetiredRegistry &) = delete;
-    auto operator=(const RetiredRegistry &) -> RetiredRegistry & = delete;
-    RetiredRegistry(RetiredRegistry &&) = delete;
-    auto operator=(RetiredRegistry &&) -> RetiredRegistry & = delete;
-
-    auto retire(std::unique_ptr<WorkerGroup> group) noexcept -> void
-    {
-      reapFinished();
-      if (group == nullptr)
-      {
-        return;
-      }
-      try
-      {
-        const std::scoped_lock lock(mutex_);
-        retired_.push_back(std::move(group));
-      }
-      catch (...)
-      {
-        preserveAtExitOnSelfThread(std::move(group));
-      }
-    }
-
-    auto reapFinished() noexcept -> void
-    {
-      std::vector<std::unique_ptr<WorkerGroup>> readyToJoin;
-      {
-        const std::scoped_lock lock(mutex_);
-        auto it = retired_.begin();
-        while (it != retired_.end())
-        {
-          if (*it != nullptr && (*it)->state != nullptr && (*it)->state->activeWorkers.load(std::memory_order_acquire) == 0)
-          {
-            readyToJoin.push_back(std::move(*it));
-            it = retired_.erase(it);
-          }
-          else
-          {
-            ++it;
-          }
-        }
-      }
-
-      for (auto &group : readyToJoin)
-      {
-        group->joinAll();
-        if (group->state != nullptr)
-        {
-          group->state->shutdownOwnedServices();
-          group->state->completeExternalJoinGate();
-        }
-      }
-    }
-
-    auto joinForState(const std::shared_ptr<State> &targetState) noexcept -> void
-    {
-      if (targetState == nullptr)
-      {
-        return;
-      }
-      std::unique_ptr<WorkerGroup> matchingGroup;
-      {
-        const std::scoped_lock lock(mutex_);
-        const auto it = std::find_if(
-          retired_.begin(), retired_.end(), [&targetState](const std::unique_ptr<WorkerGroup> &entry) -> bool { return entry != nullptr && entry->state == targetState; });
-        if (it != retired_.end())
-        {
-          matchingGroup = std::move(*it);
-          retired_.erase(it);
-        }
-      }
-      if (matchingGroup != nullptr)
-      {
-        matchingGroup->joinAll();
-        targetState->shutdownOwnedServices();
-        targetState->completeExternalJoinGate();
-      }
-    }
-
-    static auto preserveAtExitOnSelfThread(std::unique_ptr<WorkerGroup> group) noexcept -> void
-    {
-      if (group == nullptr)
-      {
-        return;
-      }
-      if (group->state != nullptr)
-      {
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds {250};
-        while (group->state->activeWorkers.load(std::memory_order_acquire) > 1 && std::chrono::steady_clock::now() < deadline)
-        {
-          std::this_thread::yield();
-        }
-      }
-      for (std::size_t idx = 0; idx < group->threads.size() && idx < group->exitedFlags.size(); ++idx)
-      {
-        if (group->exitedFlags[idx] != nullptr && group->exitedFlags[idx]->load(std::memory_order_acquire) && group->threads[idx].joinable())
-        {
-          try
-          {
-            group->threads[idx].join();
-          }
-          catch (...)
-          {
-            // Never throw during at-exit sibling worker join.
-          }
-        }
-      }
-      // Reached only when std::exit() is called from inside one of the runtime's own worker
-      // threads: static destruction runs on that worker thread, so calling std::thread::~thread()
-      // on the remaining self entry would terminate. Keeping it anchored in a static root pointer
-      // avoids std::terminate() and remains reachable as the process exits immediately afterward.
-      static std::mutex anchorMutex;
-      static std::vector<WorkerGroup *> anchoredAtExit;
-      try
-      {
-        const std::scoped_lock lock(anchorMutex);
-        anchoredAtExit.push_back(group.release());
-      }
-      catch (...)
-      {
-        const WorkerGroup *const leaked = group.release();
-        (void)leaked;
-      }
-    }
-
-  private:
-    std::mutex mutex_;
-    std::vector<std::unique_ptr<WorkerGroup>> retired_;
-  };
-
-  static auto retiredRegistry() -> RetiredRegistry &
-  {
-    static RetiredRegistry registry;
-    return registry;
-  }
-
   struct WorkerExitGuard
   {
     std::shared_ptr<State> ownedState;
@@ -674,8 +644,218 @@ struct Runtime::WorkerGroup
   private:
     std::shared_ptr<Runtime> runtime_;
   };
-};
+  class RetiredRegistry
+  {
+  public:
+    RetiredRegistry() = default;
 
+    ~RetiredRegistry() noexcept { drainAtExit(); }
+
+    RetiredRegistry(const RetiredRegistry &) = delete;
+    auto operator=(const RetiredRegistry &) -> RetiredRegistry & = delete;
+    RetiredRegistry(RetiredRegistry &&) = delete;
+    auto operator=(RetiredRegistry &&) -> RetiredRegistry & = delete;
+
+    auto drainAtExit() noexcept -> void
+    {
+      std::vector<std::unique_ptr<WorkerGroup>> groups;
+      {
+        const std::scoped_lock lock(mutex_);
+        atExitDrained_.store(true, std::memory_order_release);
+        groups.swap(retired_);
+      }
+
+      for (auto &group : groups)
+      {
+        if (group == nullptr)
+        {
+          continue;
+        }
+        if (group->state != nullptr && group->state->runningInOwnedThread())
+        {
+          preserveAtExitOnSelfThread(std::move(group));
+        }
+        else
+        {
+          group->joinAll();
+          if (group->state != nullptr)
+          {
+            group->state->shutdownOwnedServices();
+            group->state->completeExternalJoinGate();
+          }
+        }
+      }
+    }
+
+    auto retire(std::unique_ptr<WorkerGroup> group) noexcept -> void
+    {
+      if (group == nullptr)
+      {
+        return;
+      }
+      if (atExitDrained_.load(std::memory_order_acquire))
+      {
+        preserveAtExitOnSelfThread(std::move(group));
+        return;
+      }
+      reapFinished();
+      bool mustPreserveAtExit = false;
+      try
+      {
+        const std::scoped_lock lock(mutex_);
+        if (atExitDrained_.load(std::memory_order_acquire))
+        {
+          mustPreserveAtExit = true;
+        }
+        else
+        {
+          retired_.push_back(std::move(group));
+        }
+      }
+      catch (...)
+      {
+        mustPreserveAtExit = true;
+      }
+      if (mustPreserveAtExit)
+      {
+        preserveAtExitOnSelfThread(std::move(group));
+      }
+    }
+
+    auto reapFinished() noexcept -> void
+    {
+      std::vector<std::unique_ptr<WorkerGroup>> readyToJoin;
+      {
+        const std::scoped_lock lock(mutex_);
+        auto it = retired_.begin();
+        while (it != retired_.end())
+        {
+          if (*it != nullptr && (*it)->state != nullptr && (*it)->state->activeWorkers.load(std::memory_order_acquire) == 0)
+          {
+            readyToJoin.push_back(std::move(*it));
+            it = retired_.erase(it);
+          }
+          else
+          {
+            ++it;
+          }
+        }
+      }
+
+      for (auto &group : readyToJoin)
+      {
+        group->joinAll();
+        if (group->state != nullptr)
+        {
+          group->state->shutdownOwnedServices();
+          group->state->completeExternalJoinGate();
+        }
+      }
+    }
+
+    auto joinForState(const std::shared_ptr<State> &targetState) noexcept -> void
+    {
+      if (targetState == nullptr)
+      {
+        return;
+      }
+      std::unique_ptr<WorkerGroup> matchingGroup;
+      {
+        const std::scoped_lock lock(mutex_);
+        const auto it = std::find_if(
+          retired_.begin(), retired_.end(), [&targetState](const std::unique_ptr<WorkerGroup> &entry) -> bool { return entry != nullptr && entry->state == targetState; });
+        if (it != retired_.end())
+        {
+          matchingGroup = std::move(*it);
+          retired_.erase(it);
+        }
+      }
+      if (matchingGroup != nullptr)
+      {
+        matchingGroup->joinAll();
+        targetState->shutdownOwnedServices();
+        targetState->completeExternalJoinGate();
+      }
+    }
+
+    auto preserveAtExitOnSelfThread(std::unique_ptr<WorkerGroup> group) noexcept -> void
+    {
+      if (group == nullptr)
+      {
+        return;
+      }
+      if (group->state != nullptr)
+      {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds {250};
+        while (group->state->activeWorkers.load(std::memory_order_acquire) > 1 && std::chrono::steady_clock::now() < deadline)
+        {
+          std::this_thread::yield();
+        }
+      }
+      for (std::size_t idx = 0; idx < group->threads.size() && idx < group->exitedFlags.size(); ++idx)
+      {
+        if (group->exitedFlags[idx] != nullptr && group->exitedFlags[idx]->load(std::memory_order_acquire) && group->threads[idx].joinable())
+        {
+          try
+          {
+            group->threads[idx].join();
+          }
+          catch (...)
+          {
+            // Never throw during at-exit sibling worker join.
+          }
+        }
+      }
+      // Reached only when std::exit() is called from inside one of the runtime's own worker
+      // threads: static destruction runs on that worker thread, so calling std::thread::~thread()
+      // on the remaining self entry would terminate. Keeping it anchored in anchoredAtExit_
+      // avoids std::terminate() and remains reachable as the process exits immediately afterward.
+      try
+      {
+        const std::scoped_lock lock(mutex_);
+        anchoredAtExit_.push_back(group.release());
+      }
+      catch (...)
+      {
+        const WorkerGroup *const leaked = group.release();
+        (void)leaked;
+      }
+    }
+
+  private:
+    std::mutex mutex_;
+    std::atomic<bool> atExitDrained_ {false};
+    std::vector<std::unique_ptr<WorkerGroup>> retired_;
+    std::vector<WorkerGroup *> anchoredAtExit_;
+  };
+
+  struct RetiredRegistryHolder
+  {
+    std::shared_ptr<RetiredRegistry> registry = std::make_shared<RetiredRegistry>();
+
+    RetiredRegistryHolder() = default;
+    ~RetiredRegistryHolder() noexcept
+    {
+      if (registry != nullptr)
+      {
+        registry->drainAtExit();
+      }
+    }
+
+    RetiredRegistryHolder(const RetiredRegistryHolder &) = delete;
+    auto operator=(const RetiredRegistryHolder &) -> RetiredRegistryHolder & = delete;
+    RetiredRegistryHolder(RetiredRegistryHolder &&) = delete;
+    auto operator=(RetiredRegistryHolder &&) -> RetiredRegistryHolder & = delete;
+  };
+
+  static auto retiredRegistryShared() -> std::shared_ptr<RetiredRegistry>
+  {
+    static const RetiredRegistryHolder holder;
+    return holder.registry;
+  }
+
+  static auto retiredRegistryFor(const State &state) noexcept -> RetiredRegistry * { return static_cast<RetiredRegistry *>(state.retiredRegistry.get()); }
+};
 Runtime::Runtime(std::shared_ptr<State> state, std::unique_ptr<WorkerGroup> workers) noexcept
   : state_(std::move(state))
   , workers_(std::move(workers))
@@ -689,7 +869,8 @@ Runtime::~Runtime() noexcept
 
 auto Runtime::create(RuntimeOptions options) -> std::shared_ptr<Runtime>
 {
-  WorkerGroup::retiredRegistry().reapFinished();
+  auto registry = WorkerGroup::retiredRegistryShared();
+  registry->reapFinished();
 
   const std::size_t ioThreads = std::max<std::size_t>(1, options.ioThreads);
   std::size_t handlerThreads = options.handlerThreads;
@@ -702,6 +883,7 @@ auto Runtime::create(RuntimeOptions options) -> std::shared_ptr<Runtime>
 
   auto state = std::make_shared<State>();
   state->mode = State::Mode::kOwnedPools;
+  state->retiredRegistry = std::move(registry);
   state->errorReporter = std::move(options.errorReporter);
   state->ioContext = std::make_unique<ManagedIoContext>();
   state->handlerContext = std::make_unique<ManagedIoContext>();
@@ -740,9 +922,6 @@ auto Runtime::create(RuntimeOptions options) -> std::shared_ptr<Runtime>
 
 auto Runtime::shared() -> std::shared_ptr<Runtime>
 {
-  // Ensure RetiredRegistry is constructed before SharedRuntimeHolder so its destructor
-  // runs AFTER ~SharedRuntimeHolder() at process exit (C++ reverse static destruction order).
-  static_cast<void>(WorkerGroup::retiredRegistry());
   static const WorkerGroup::SharedRuntimeHolder holder;
   return holder.get();
 }
@@ -777,35 +956,27 @@ auto Runtime::ioExecutor() const -> boost::asio::any_io_executor
 {
   if (state_->mode == State::Mode::kAdopted)
   {
-    return State::ExecutorWrapper<boost::asio::any_io_executor>(state_->adoptedIo, state_, &state_->adoptedIoFrames);
+    return State::AdoptedExecutorWrapper<boost::asio::any_io_executor>(state_->adoptedIo, state_, &state_->adoptedIoFrames);
   }
-  return State::ExecutorWrapper<boost::asio::io_context::executor_type>(state_->ioContext->get_executor(), state_);
+  return State::OwnedExecutor(state_, State::OwnedPoolKind::kIo);
 }
 
 auto Runtime::handlerExecutor() const -> boost::asio::any_io_executor
 {
   if (state_->mode == State::Mode::kAdopted)
   {
-    return State::ExecutorWrapper<boost::asio::any_io_executor>(state_->adoptedHandlers, state_, &state_->adoptedHandlerFrames);
+    return State::AdoptedExecutorWrapper<boost::asio::any_io_executor>(state_->adoptedHandlers, state_, &state_->adoptedHandlerFrames);
   }
-  if (state_->mode == State::Mode::kManual)
-  {
-    return State::ExecutorWrapper<boost::asio::io_context::executor_type>(state_->ioContext->get_executor(), state_);
-  }
-  return State::ExecutorWrapper<boost::asio::io_context::executor_type>(state_->handlerContext->get_executor(), state_);
+  return State::OwnedExecutor(state_, State::OwnedPoolKind::kHandler);
 }
 
 auto Runtime::blockingExecutor() const -> boost::asio::any_io_executor
 {
   if (state_->mode == State::Mode::kAdopted)
   {
-    return State::ExecutorWrapper<boost::asio::any_io_executor>(state_->adoptedBlocking, state_);
+    return State::AdoptedExecutorWrapper<boost::asio::any_io_executor>(state_->adoptedBlocking, state_);
   }
-  if (state_->mode == State::Mode::kManual)
-  {
-    return State::ExecutorWrapper<boost::asio::io_context::executor_type>(state_->ioContext->get_executor(), state_);
-  }
-  return State::ExecutorWrapper<boost::asio::io_context::executor_type>(state_->blockingContext->get_executor(), state_);
+  return State::OwnedExecutor(state_, State::OwnedPoolKind::kBlocking);
 }
 
 auto Runtime::isManual() const noexcept -> bool
@@ -896,7 +1067,10 @@ auto Runtime::shutdown() noexcept -> void
   {
     if (localWorkers != nullptr)
     {
-      WorkerGroup::retiredRegistry().retire(std::move(localWorkers));
+      if (auto *registry = WorkerGroup::retiredRegistryFor(*state); registry != nullptr)
+      {
+        registry->retire(std::move(localWorkers));
+      }
     }
     return;
   }
@@ -913,7 +1087,10 @@ auto Runtime::shutdown() noexcept -> void
   {
     return;
   }
-  WorkerGroup::retiredRegistry().joinForState(state);
+  if (auto *registry = WorkerGroup::retiredRegistryFor(*state); registry != nullptr)
+  {
+    registry->joinForState(state);
+  }
   state->externalJoinGate.join();
   state->shutdownOwnedServices();
 }

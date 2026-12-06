@@ -59,7 +59,7 @@
     {"file": "src/lifecycle/session.cpp", "pattern": "future_wait", "allowed": 1, "justification": "baseline at T0", "removed_by": "CLI"},
     {"file": "src/lifecycle/session.cpp", "pattern": "manual_unlock", "allowed": 1, "justification": "baseline at T0", "removed_by": "CLI"},
     {"file": "src/lifecycle/session.cpp", "pattern": "mutex", "allowed": 1, "justification": "baseline at T0", "removed_by": "CLI"},
-    {"file": "src/runtime/runtime.cpp", "pattern": "mutex", "allowed": 3, "justification": "added by RT (Appendix B target): leaf mutexes serialising Runtime::State stop and retired worker reaping. New entry, owner approval pending", "removed_by": "keep"},
+    {"file": "src/runtime/runtime.cpp", "pattern": "mutex", "allowed": 2, "justification": "added by RT (Appendix B target): leaf mutexes serialising Runtime::State stop and retired worker reaping. New entry, owner approval pending", "removed_by": "keep"},
     {"file": "src/runtime/runtime.cpp", "pattern": "thread", "allowed": 2, "justification": "added by RT (Appendix B target, CM-01): sole thread owner for Runtime worker pools. New entry, owner approval pending", "removed_by": "keep"},
     {"file": "src/schema/validator.cpp", "pattern": "mutex", "allowed": 1, "justification": "baseline at T0", "removed_by": "AUX"},
     {"file": "src/server/server.cpp", "pattern": "detach", "allowed": 1, "justification": "baseline at T0", "removed_by": "SRV"},
