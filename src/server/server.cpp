@@ -387,7 +387,7 @@ auto Server::stop() -> void
   // Abort any in-flight outbound requests (legacy elicitation/sampling round
   // trips) and reject new ones before joining workers so workers awaiting
   // Server::sendRequest().get() cannot deadlock shutdown.
-  router_.stopOutboundRequests("Server is shutting down.");
+  stopOutboundRequests();
 
   if (taskWorkers_)
   {
@@ -396,6 +396,12 @@ auto Server::stop() -> void
 
   session_->stop();
 }
+
+auto Server::stopOutboundRequests() -> void
+{
+  router_.stopOutboundRequests("Server is shutting down.");
+}
+
 auto Server::registerRequestHandler(std::string method, jsonrpc::RequestHandler handler) -> void
 {
   if (handler == nullptr)

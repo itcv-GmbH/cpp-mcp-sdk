@@ -192,6 +192,8 @@ public:
 
 private:
   friend class SimpleServer;
+  // The runner aborts its servers' outbound requests before it joins its HTTP I/O threads.
+  friend class StreamableHttpServerRunner;
   struct TaskStatusObserverState;
 
   auto configureSessionInitialization() -> void;
@@ -255,6 +257,10 @@ private:
   struct TaskWorkerState;
   auto cancelTaskWorkerTargets(const std::vector<std::pair<jsonrpc::RequestContext, std::string>> &targets) -> void;
   auto joinTaskWorkersOnStop() -> void;
+  /// Completes every pending outbound request (sendRequest) with an error
+  /// and refuses later ones; stop() does it too. Safe to repeat and to call
+  /// while handlers run.
+  auto stopOutboundRequests() -> void;
 
   std::shared_ptr<Session> session_;
   ServerConfiguration configuration_;

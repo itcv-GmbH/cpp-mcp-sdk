@@ -339,6 +339,39 @@ struct StreamableHttpServerRunner::Impl
     }
   }
 
+  /// Completes the pending outbound requests of every server the runner
+  /// holds with an error and makes them refuse new ones, so a handler that
+  /// waits on a peer's reply on an HTTP I/O thread returns and the runtime
+  /// can join that thread. Servers keep serving otherwise; stopAllServers()
+  /// stops them afterwards.
+  auto stopOutboundRequestsOfAllServers() -> void
+  {
+    std::vector<std::shared_ptr<Server>> servers;
+    {
+      const std::scoped_lock lock(sessionMutex);
+      servers.reserve(sessionServers.size() + 3);
+      for (const auto &pair : sessionServers)
+      {
+        servers.push_back(pair.second.server);
+      }
+      servers.push_back(singleServer);
+      servers.push_back(statelessServer);
+    }
+
+    {
+      const std::scoped_lock lock(spareMutex);
+      servers.push_back(spareServer);
+    }
+
+    for (const std::shared_ptr<Server> &server : servers)
+    {
+      if (server)
+      {
+        server->stopOutboundRequests();
+      }
+    }
+  }
+
   auto stopAllServers() -> void
   {
     std::vector<std::shared_ptr<Server>> serversToStop;
@@ -1278,6 +1311,17 @@ auto StreamableHttpServerRunner::stop() noexcept -> void
   }
 
   impl_->running.store(false);
+
+  // A handler that waits on a peer's reply would keep its I/O thread, and
+  // the runtime's join below, blocked: end those waits first.
+  try
+  {
+    impl_->stopOutboundRequestsOfAllServers();
+  }
+  catch (...)
+  {
+    ::detail::suppressException();
+  }
 
   // Stop the runtime
   impl_->runtime.stop();
