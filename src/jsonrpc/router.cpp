@@ -444,10 +444,76 @@ public:
     }
   }
 
+  class AtomicFlagReset
+  {
+  public:
+    explicit AtomicFlagReset(std::atomic<bool> *flag) noexcept
+      : flag_(flag)
+    {
+    }
+    ~AtomicFlagReset() noexcept { flag_->store(false, std::memory_order_seq_cst); }
+    AtomicFlagReset(const AtomicFlagReset &) = delete;
+    auto operator=(const AtomicFlagReset &) -> AtomicFlagReset & = delete;
+    AtomicFlagReset(AtomicFlagReset &&) = delete;
+    auto operator=(AtomicFlagReset &&) -> AtomicFlagReset & = delete;
+
+  private:
+    std::atomic<bool> *flag_;
+  };
+
+  /// A manual runtime has no thread of its own: protocol state is touched by whichever threads call
+  /// poll() and the public methods. This is the mutual exclusion those threads share.
+  template<typename Fn>
+  auto runSerializedManualProtocol(Fn &&callable) -> decltype(std::forward<Fn>(callable)())
+  {
+    if (manualProtocolScope_.isCurrentThreadActive())
+    {
+      return std::forward<Fn>(callable)();
+    }
+    while (manualProtocolActive_.exchange(true, std::memory_order_seq_cst))
+    {
+      manualProtocolScope_.join();
+    }
+    const AtomicFlagReset reset(&manualProtocolActive_);
+    const auto inv = manualProtocolScope_.tryEnter();
+    static_cast<void>(inv);
+    return std::forward<Fn>(callable)();
+  }
+
+  /// Runs @p body with protocol state held, from a handler posted to protocolStrand_.
+  template<typename Fn>
+  auto withProtocolStateOnStrand(const Fn &body) -> void
+  {
+    Core *const self = this;
+    const auto guarded = [self, &body]() -> void
+    {
+      if (const auto strandInv = self->protocolActivity_.tryEnter(); strandInv.has_value())
+      {
+        body();
+      }
+    };
+    if (runtime_->isManual())
+    {
+      runSerializedManualProtocol(guarded);
+      return;
+    }
+    guarded();
+  }
+
   template<typename ReturnType, typename Callable>
   auto invokeOnProtocolStrandSync(Callable &&callable, ReturnType fallbackOnDrop) -> ReturnType
   {
-    if (runtime_->isManual() || protocolStrand_.running_in_this_thread())
+    if (runtime_->isManual())
+    {
+      Core *const self = this;
+      return runSerializedManualProtocol(
+        [self, &callable, &fallbackOnDrop]() -> ReturnType
+        {
+          const auto strandInv = self->protocolActivity_.tryEnter();
+          return strandInv.has_value() ? std::forward<Callable>(callable)(self) : std::move(fallbackOnDrop);
+        });
+    }
+    if (protocolStrand_.running_in_this_thread())
     {
       const auto strandInv = protocolActivity_.tryEnter();
       return strandInv.has_value() ? std::forward<Callable>(callable)(this) : std::move(fallbackOnDrop);
@@ -1167,6 +1233,7 @@ public:
         return true;
       },
       /*fallbackOnDrop=*/false);
+    admissionLease.release();
     if (!ran && *sharedComp)
     {
       const bool deliverInline = runtime_->isShutdown() || runtime::RuntimeIoAccess::isHandlerStopped(*runtime_);
@@ -1180,7 +1247,6 @@ public:
         sharedComp->complete(std::move(errResp));
       }
     }
-    admissionLease.release();
   }
 
   auto sendNotification(const RequestContext &context, Notification notification) -> void
@@ -1478,6 +1544,17 @@ public:
     const auto selfPin = weak_from_this().lock();
     const auto drainInvocation = protocolOpsDrainScope_.tryEnter();
     static_cast<void>(drainInvocation);
+    if (runtime_->isManual())
+    {
+      Core *const self = this;
+      runSerializedManualProtocol([self]() noexcept -> void { self->pumpPendingProtocolOpsLoop(); });
+      return;
+    }
+    pumpPendingProtocolOpsLoop();
+  }
+
+  auto pumpPendingProtocolOpsLoop() noexcept -> void
+  {
     while (true)
     {
       PendingProtocolOp *reversed = pendingProtocolOps_.exchange(nullptr, std::memory_order_acq_rel);
@@ -1691,29 +1768,41 @@ public:
     schedulePendingResponseCallbackPump();
   }
 
+  auto drainCallbackStrandManual() noexcept -> void
+  {
+    while (!runtime_->isShutdown())
+    {
+      std::size_t ran = 0U;
+      try
+      {
+        ran = runtime_->poll();
+      }
+      catch (...)
+      {
+        // noexcept drain.
+      }
+      if (responseCallbackPumpScope_.isCurrentThreadActive())
+      {
+        break;
+      }
+      responseCallbackPumpScope_.join();
+      const bool idle = ran == 0U && !callbackPumpActive_.load(std::memory_order_seq_cst) && pendingResponseCallbacks_.load(std::memory_order_seq_cst) == nullptr;
+      if (idle)
+      {
+        break;
+      }
+    }
+    if (runtime_->isShutdown() || runtime::RuntimeIoAccess::isHandlerStopped(*runtime_))
+    {
+      drainPendingResponseCallbacksInline();
+    }
+  }
+
   auto drainCallbackStrand() noexcept -> void
   {
     if (runtime_->isManual())
     {
-      if (!runtime_->isShutdown())
-      {
-        try
-        {
-          static_cast<void>(runtime_->poll());
-        }
-        catch (...)
-        {
-          // noexcept drain.
-        }
-        if (!responseCallbackPumpScope_.isCurrentThreadActive())
-        {
-          responseCallbackPumpScope_.join();
-        }
-      }
-      if (runtime_->isShutdown() || runtime::RuntimeIoAccess::isHandlerStopped(*runtime_))
-      {
-        drainPendingResponseCallbacksInline();
-      }
+      drainCallbackStrandManual();
       return;
     }
     if (callbackStrand_.running_in_this_thread() || responseCallbackPumpScope_.isCurrentThreadActive())
@@ -1757,17 +1846,15 @@ public:
       return;
     }
     const bool insideAnyCallback = allCallbacksScope_.isCurrentThreadActive();
-    waitScopeOnHandlerExecutor(handlerQueuedScope_);
-    if (!insideAnyCallback)
-    {
-      drainCallbackStrand();
-    }
-    activeCallbacksScope_.close();
     if (insideAnyCallback)
     {
+      activeCallbacksScope_.close();
       allCallbacksScope_.join();
       return;
     }
+    waitScopeOnHandlerExecutor(handlerQueuedScope_);
+    drainCallbackStrand();
+    activeCallbacksScope_.close();
     scope_.join();
     activeCallbacksScope_.join();
     allCallbacksScope_.join();
@@ -1796,7 +1883,10 @@ public:
 
     scope_.close();
     outboundAdmissionScope_.close();
-    waitScopeOnIoExecutor(outboundAdmissionScope_);
+    if (!isCurrentThreadHoldingProtocolGate())
+    {
+      waitScopeOnIoExecutor(outboundAdmissionScope_);
+    }
 
     try
     {
@@ -1853,7 +1943,7 @@ public:
       // stop() is noexcept.
     }
     drainProtocolOpsOnStop();
-    if (!holdingProtocolGate && (runtime_->isShutdown() || runtime::RuntimeIoAccess::isHandlerStopped(*runtime_)))
+    if (!holdingProtocolGate && !allCallbacksScope_.isCurrentThreadActive() && (runtime_->isShutdown() || runtime::RuntimeIoAccess::isHandlerStopped(*runtime_)))
     {
       drainPendingResponseCallbacksInline();
     }
@@ -1865,17 +1955,14 @@ public:
     postStopCallbackScope_.close();
     handlerQueuedScope_.close();
     const bool holdingProtocolGate = isCurrentThreadHoldingProtocolGate();
-    if (!holdingProtocolGate)
+    if (!holdingProtocolGate && !allCallbacksScope_.isCurrentThreadActive())
     {
-      if (!callbackStrand_.running_in_this_thread() && !responseCallbackPumpScope_.isCurrentThreadActive() && !allCallbacksScope_.isCurrentThreadActive())
+      if (!callbackStrand_.running_in_this_thread() && !responseCallbackPumpScope_.isCurrentThreadActive())
       {
         waitScopeOnHandlerExecutor(postStopCallbackScope_);
       }
       waitScopeOnHandlerExecutor(handlerQueuedScope_);
-      if (!allCallbacksScope_.isCurrentThreadActive())
-      {
-        drainCallbackStrand();
-      }
+      drainCallbackStrand();
     }
     callbackBarrierScope_.close();
     std::unordered_map<std::string, AsyncRequestHandler> releasedRequestHandlers;
@@ -1915,8 +2002,8 @@ public:
   auto stopOutboundRequests(std::string_view reason) -> void
   {
     stopOutboundAndDrain(reason, MarkInboundStopped::kNo);
-    if (!isCurrentThreadHoldingProtocolGate() && (runtime_->isShutdown() || runtime::RuntimeIoAccess::isHandlerStopped(*runtime_)) && !callbackStrand_.running_in_this_thread()
-        && !responseCallbackPumpScope_.isCurrentThreadActive())
+    if (!isCurrentThreadHoldingProtocolGate() && !allCallbacksScope_.isCurrentThreadActive() && (runtime_->isShutdown() || runtime::RuntimeIoAccess::isHandlerStopped(*runtime_))
+        && !callbackStrand_.running_in_this_thread() && !responseCallbackPumpScope_.isCurrentThreadActive())
     {
       drainPendingResponseCallbacksInline();
     }
@@ -2306,10 +2393,7 @@ private:
           }
           if (const auto self = weakSelf.lock())
           {
-            if (const auto strandInv = self->protocolActivity_.tryEnter(); strandInv.has_value())
-            {
-              self->handleTimeoutOnStrand(requestId);
-            }
+            self->withProtocolStateOnStrand([&self, &requestId]() -> void { self->handleTimeoutOnStrand(requestId); });
           }
         });
       return true;
@@ -2356,10 +2440,9 @@ private:
                                               {
                                                 if (const auto core = weakSelf.lock())
                                                 {
-                                                  if (const auto strandInv = core->protocolActivity_.tryEnter(); strandInv.has_value())
-                                                  {
-                                                    core->failUnsentOnStrand(requestId, "Failed to send outbound request.", std::move(sendErr), RemoveSeenId::kNo);
-                                                  }
+                                                  core->withProtocolStateOnStrand(
+                                                    [&core, &requestId, &sendErr]() -> void
+                                                    { core->failUnsentOnStrand(requestId, "Failed to send outbound request.", std::move(sendErr), RemoveSeenId::kNo); });
                                                 }
                                               });
                           }
@@ -2620,10 +2703,7 @@ private:
                                 static_cast<void>(slot->completion.tryComplete(std::move(resp)));
                                 if (const auto core = weakSelf.lock())
                                 {
-                                  if (const auto strandInv = core->protocolActivity_.tryEnter(); strandInv.has_value())
-                                  {
-                                    core->eraseInboundEntryOnStrand(sender, requestId);
-                                  }
+                                  core->withProtocolStateOnStrand([&core, &sender, &requestId]() -> void { core->eraseInboundEntryOnStrand(sender, requestId); });
                                 }
                               });
             return;
@@ -2643,10 +2723,7 @@ private:
                             {
                               if (const auto core = weakSelf.lock())
                               {
-                                if (const auto strandInv = core->protocolActivity_.tryEnter(); strandInv.has_value())
-                                {
-                                  core->eraseInboundEntryOnStrand(sender, requestId);
-                                }
+                                core->withProtocolStateOnStrand([&core, &sender, &requestId]() -> void { core->eraseInboundEntryOnStrand(sender, requestId); });
                               }
                             });
         }
@@ -2842,8 +2919,9 @@ private:
 
   [[nodiscard]] auto isCurrentThreadHoldingProtocolGate() const noexcept -> bool
   {
-    return protocolStrand_.running_in_this_thread() || protocolOpsDrainScope_.isCurrentThreadActive() || postShutdownOutboundActive_.isCurrentThreadActive()
-      || postShutdownInboundActive_.isCurrentThreadActive() || outboundSendScope_.isCurrentThreadActive() || batchCompletionActive_.isCurrentThreadActive();
+    return protocolStrand_.running_in_this_thread() || manualProtocolScope_.isCurrentThreadActive() || protocolOpsDrainScope_.isCurrentThreadActive()
+      || postShutdownOutboundActive_.isCurrentThreadActive() || postShutdownInboundActive_.isCurrentThreadActive() || outboundSendScope_.isCurrentThreadActive()
+      || batchCompletionActive_.isCurrentThreadActive();
   }
 
   auto completeStoppedOutboundBatch(const std::shared_ptr<StoppedOutboundBatch> &batch) noexcept -> void
@@ -2940,6 +3018,8 @@ private:
   ::mcp::detail::AsyncScope activeCallbacksScope_;
   ::mcp::detail::AsyncScope allCallbacksScope_;
   ::mcp::detail::AsyncScope handlerQueuedScope_;
+  ::mcp::detail::AsyncScope manualProtocolScope_;
+  std::atomic<bool> manualProtocolActive_ {false};
   ::mcp::detail::AsyncScope callbackBarrierScope_;
   ::mcp::detail::AsyncScope batchCompletionActive_;
   struct PendingResponseCallback
