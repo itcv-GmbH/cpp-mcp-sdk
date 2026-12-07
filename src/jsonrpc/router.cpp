@@ -870,7 +870,7 @@ public:
 
     if (runtime_->isManual())
     {
-      if (scope_.isClosed())
+      if (scope_.isClosed() || runtime_->isShutdown())
       {
         return;
       }
@@ -1346,7 +1346,7 @@ public:
   {
     while (true)
     {
-      PendingResponseCallback *reversed = pendingResponseCallbacks_.exchange(nullptr, std::memory_order_acq_rel);
+      PendingResponseCallback *reversed = pendingResponseCallbacks_.exchange(nullptr, std::memory_order_seq_cst);
       if (reversed == nullptr)
       {
         return;
@@ -1396,21 +1396,46 @@ public:
       }
       return;
     }
-    while (callbackPumpActive_.exchange(true, std::memory_order_acq_rel))
+    while (callbackPumpActive_.exchange(true, std::memory_order_seq_cst))
     {
       responseCallbackPumpScope_.join();
     }
-    const auto pumpInvocation = responseCallbackPumpScope_.tryEnter();
-    static_cast<void>(pumpInvocation);
-    try
     {
-      std::forward<Fn>(callable)();
+      const auto pumpInvocation = responseCallbackPumpScope_.tryEnter();
+      static_cast<void>(pumpInvocation);
+      try
+      {
+        std::forward<Fn>(callable)();
+      }
+      catch (...)
+      {
+        // caller catches and reports.
+      }
     }
-    catch (...)
+    callbackPumpActive_.store(false, std::memory_order_seq_cst);
+  }
+
+  auto tryPumpPendingResponseCallbacksNonBlocking() noexcept -> void
+  {
+    const auto selfPin = weak_from_this().lock();
+    if (responseCallbackPumpScope_.isCurrentThreadActive())
     {
-      // caller catches and reports.
+      drainPendingResponseCallbacksLoop();
+      return;
     }
-    callbackPumpActive_.store(false, std::memory_order_release);
+    while (pendingResponseCallbacks_.load(std::memory_order_seq_cst) != nullptr)
+    {
+      if (callbackPumpActive_.exchange(true, std::memory_order_seq_cst))
+      {
+        return;
+      }
+      {
+        const auto pumpInvocation = responseCallbackPumpScope_.tryEnter();
+        static_cast<void>(pumpInvocation);
+        drainPendingResponseCallbacksLoop();
+      }
+      callbackPumpActive_.store(false, std::memory_order_seq_cst);
+    }
   }
 
   auto pumpPendingResponseCallbacks() noexcept -> void
@@ -1422,7 +1447,7 @@ public:
       return;
     }
     Core *const self = this;
-    while (pendingResponseCallbacks_.load(std::memory_order_acquire) != nullptr)
+    while (pendingResponseCallbacks_.load(std::memory_order_seq_cst) != nullptr)
     {
       runSerializedCallback([self]() noexcept -> void { self->drainPendingResponseCallbacksLoop(); });
     }
@@ -1526,7 +1551,7 @@ public:
     {
       return;
     }
-    const bool canJoinProtocolOps = !protocolOpsDrainScope_.isCurrentThreadActive() && !responseCallbackPumpScope_.isCurrentThreadActive();
+    const bool canJoinProtocolOps = !protocolOpsDrainScope_.isCurrentThreadActive();
     if (canJoinProtocolOps)
     {
       protocolOpsDrainScope_.join();
@@ -1600,9 +1625,9 @@ public:
       auto node = std::make_unique<PendingResponseCallback>();
       node->deliver = std::move(deliver);
       PendingResponseCallback *const raw = node.release();
-      PendingResponseCallback *head = pendingResponseCallbacks_.load(std::memory_order_relaxed);
+      PendingResponseCallback *head = pendingResponseCallbacks_.load(std::memory_order_seq_cst);
       raw->next = head;
-      while (!pendingResponseCallbacks_.compare_exchange_weak(head, raw, std::memory_order_acq_rel, std::memory_order_relaxed))
+      while (!pendingResponseCallbacks_.compare_exchange_weak(head, raw, std::memory_order_seq_cst, std::memory_order_seq_cst))
       {
         raw->next = head;
       }
@@ -1618,7 +1643,7 @@ public:
   {
     if (runtime_->isShutdown() || runtime::RuntimeIoAccess::isHandlerStopped(*runtime_))
     {
-      drainPendingResponseCallbacksInline();
+      tryPumpPendingResponseCallbacksNonBlocking();
       return;
     }
 
@@ -1635,7 +1660,7 @@ public:
     }
     catch (...)
     {
-      pumpPendingResponseCallbacks();
+      tryPumpPendingResponseCallbacksNonBlocking();
     }
   }
 
@@ -1680,7 +1705,7 @@ public:
       }
       return;
     }
-    if (callbackStrand_.running_in_this_thread())
+    if (callbackStrand_.running_in_this_thread() || responseCallbackPumpScope_.isCurrentThreadActive())
     {
       return;
     }
@@ -1703,6 +1728,10 @@ public:
       return;
     }
     waitScopeOnHandlerExecutor(callbackBarrierScope_);
+    if (!responseCallbackPumpScope_.isCurrentThreadActive())
+    {
+      responseCallbackPumpScope_.join();
+    }
     if (runtime_->isShutdown() || runtime::RuntimeIoAccess::isHandlerStopped(*runtime_))
     {
       drainPendingResponseCallbacksInline();
@@ -1909,6 +1938,10 @@ public:
   {
     if (runtime_->isShutdown())
     {
+      return;
+    }
+    if (runtime_->isShutdown() || runtime::RuntimeIoAccess::isHandlerStopped(*runtime_))
+    {
       drainPendingResponseCallbacksInline();
     }
     waitScopeOnHandlerExecutor(handlerQueuedScope_);
@@ -1916,13 +1949,14 @@ public:
     {
       waitScopeOnHandlerExecutor(callbackQueuedScope_);
     }
-    drainCallbackStrand();
     scope_.join();
-    if (runtime_->isShutdown())
+    drainCallbackStrand();
+    activeCallbacksScope_.join();
+    scope_.join();
+    if (runtime_->isShutdown() || runtime::RuntimeIoAccess::isHandlerStopped(*runtime_))
     {
       drainPendingResponseCallbacksInline();
     }
-    activeCallbacksScope_.join();
   }
 
   auto emitProgress(const RequestContext &context, const RequestId &progressToken, double progress, std::optional<double> total, std::optional<std::string> message) -> bool
@@ -2636,7 +2670,11 @@ private:
     catch (...)
     {
       static_cast<void>(ticket.responder.respond(detail::makeInternalErrorResponse(request.id, "Failed to post request handler.")));
-      eraseInboundEntryOnStrand(detail::senderKey(context), request.id);
+      const auto cleanupInv = protocolActivity_.tryEnter();
+      if (cleanupInv.has_value())
+      {
+        eraseInboundEntryOnStrand(detail::senderKey(context), request.id);
+      }
     }
   }
 
@@ -2731,18 +2769,20 @@ private:
     {
       if (!postShutdownOutboundClaimed_.exchange(true, std::memory_order_acq_rel))
       {
-        const auto activeOutbound = postShutdownOutboundActive_.tryEnter();
-        static_cast<void>(activeOutbound);
-        protocolActivity_.close();
-        protocolActivity_.join();
-        if (markInboundStopped == MarkInboundStopped::kYes)
         {
-          inboundStopped_ = true;
+          const auto activeOutbound = postShutdownOutboundActive_.tryEnter();
+          static_cast<void>(activeOutbound);
+          protocolActivity_.close();
+          protocolActivity_.join();
+          if (markInboundStopped == MarkInboundStopped::kYes)
+          {
+            inboundStopped_ = true;
+          }
+          batch = extractStoppedOutboundOnStrand(effectiveReason);
+          outboundSendScope_.join();
+          completeStoppedOutboundBatch(batch);
+          postShutdownOutboundPendingLease_.reset();
         }
-        batch = extractStoppedOutboundOnStrand(effectiveReason);
-        outboundSendScope_.join();
-        completeStoppedOutboundBatch(batch);
-        postShutdownOutboundPendingLease_.reset();
         return;
       }
       if (!postShutdownOutboundActive_.isCurrentThreadActive())
