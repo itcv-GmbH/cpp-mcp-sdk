@@ -1190,3 +1190,161 @@ TEST_CASE("router: sendRequest(callback) delivers stop errors when stop() is cal
     CHECK(cb1.load(std::memory_order_acquire) == 1);
   }
 }
+
+TEST_CASE("router: callbackStrand self-stop, waitForActiveCallbacks, and destroy do not deadlock with queued progress or post-stop callbacks", "[concurrency][cm]")
+{
+  SECTION("ResponseCallback calls stop() and waitForActiveCallbacks() with queued onProgress")
+  {
+    mcp::runtime::RuntimeOptions opts;
+    opts.ioThreads = 2;
+    opts.handlerThreads = 4;
+    opts.blockingThreads = 1;
+    auto rt = mcp::runtime::Runtime::create(opts);
+    mcp::jsonrpc::RouterOptions rOpts;
+    rOpts.runtime = rt;
+    mcp::jsonrpc::Router router(rOpts);
+    router.setOutboundMessageSender([](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Message &) -> void {});
+
+    std::promise<void> inCb;
+    std::promise<void> releaseCb;
+    auto releaseFuture = releaseCb.get_future().share();
+    std::atomic<int> progressRuns {0};
+    std::atomic<bool> stopFinished {false};
+
+    mcp::jsonrpc::OutboundRequestOptions outOpts;
+    outOpts.onProgress = [&progressRuns](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::ProgressUpdate &) -> void
+    { progressRuns.fetch_add(1, std::memory_order_acq_rel); };
+
+    const mcp::jsonrpc::RequestContext ctx;
+    mcp::jsonrpc::Request req1;
+    req1.id = std::int64_t {1};
+    req1.method = "ping";
+    mcp::jsonrpc::Request req2;
+    req2.id = std::int64_t {2};
+    req2.method = "tools/call";
+    req2.params = mcp::jsonrpc::JsonValue::object();
+    (*req2.params)["_meta"] = mcp::jsonrpc::JsonValue::object();
+    (*req2.params)["_meta"]["progressToken"] = "tok-r3-progress";
+
+    router.sendRequest(ctx,
+                       std::move(req1),
+                       {},
+                       [&](mcp::jsonrpc::Response) -> void
+                       {
+                         inCb.set_value();
+                         releaseFuture.wait();
+                         router.waitForActiveCallbacks();
+                         router.stop("self-stop-with-queued-progress");
+                         stopFinished.store(true, std::memory_order_release);
+                       });
+    router.sendRequest(ctx, std::move(req2), outOpts, [](mcp::jsonrpc::Response) -> void {});
+
+    mcp::jsonrpc::SuccessResponse resp1;
+    resp1.id = std::int64_t {1};
+    resp1.result = mcp::jsonrpc::JsonValue::object();
+    REQUIRE(router.dispatchResponse(ctx, mcp::jsonrpc::Response {resp1}));
+    REQUIRE(inCb.get_future().wait_for(std::chrono::seconds {5}) == std::future_status::ready);
+
+    mcp::jsonrpc::Notification progress;
+    progress.method = "notifications/progress";
+    progress.params = mcp::jsonrpc::JsonValue::object();
+    (*progress.params)["progressToken"] = "tok-r3-progress";
+    (*progress.params)["progress"] = 0.5;
+    router.dispatchNotification(ctx, progress);
+
+    releaseCb.set_value();
+    router.waitForActiveCallbacks();
+    CHECK(stopFinished.load(std::memory_order_acquire));
+    CHECK(progressRuns.load(std::memory_order_acquire) == 0);
+    rt->shutdown();
+  }
+
+  SECTION("ResponseCallback destroys router with queued post-stop sendRequest callback")
+  {
+    mcp::runtime::RuntimeOptions opts;
+    opts.ioThreads = 2;
+    opts.handlerThreads = 4;
+    opts.blockingThreads = 1;
+    auto rt = mcp::runtime::Runtime::create(opts);
+    mcp::jsonrpc::RouterOptions rOpts;
+    rOpts.runtime = rt;
+    auto router = std::make_shared<mcp::jsonrpc::Router>(rOpts);
+    router->setOutboundMessageSender([](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Message &) -> void {});
+
+    std::promise<void> inCb;
+    std::promise<void> postStopDone;
+    std::atomic<bool> dtorReturned {false};
+
+    const mcp::jsonrpc::RequestContext ctx;
+    mcp::jsonrpc::Request req1;
+    req1.id = std::int64_t {1};
+    req1.method = "ping";
+
+    router->sendRequest(ctx,
+                        std::move(req1),
+                        {},
+                        [&router, &inCb, &postStopDone, &dtorReturned, ctx](mcp::jsonrpc::Response) -> void
+                        {
+                          inCb.set_value();
+                          router->stop("self-stop-before-destroy");
+                          mcp::jsonrpc::Request reqPost;
+                          reqPost.id = std::int64_t {2};
+                          reqPost.method = "ping";
+                          router->sendRequest(ctx, std::move(reqPost), {}, [&postStopDone](mcp::jsonrpc::Response) -> void { postStopDone.set_value(); });
+                          router.reset();
+                          dtorReturned.store(true, std::memory_order_release);
+                        });
+
+    mcp::jsonrpc::SuccessResponse resp1;
+    resp1.id = std::int64_t {1};
+    resp1.result = mcp::jsonrpc::JsonValue::object();
+    REQUIRE(router->dispatchResponse(ctx, mcp::jsonrpc::Response {resp1}));
+    REQUIRE(inCb.get_future().wait_for(std::chrono::seconds {5}) == std::future_status::ready);
+    REQUIRE(postStopDone.get_future().wait_for(std::chrono::seconds {5}) == std::future_status::ready);
+    CHECK(dtorReturned.load(std::memory_order_acquire));
+    rt->shutdown();
+  }
+}
+
+TEST_CASE("router: concurrent asyncSendRequest, Router::stop, and Runtime::shutdown have no UAF or data race", "[concurrency][cm]")
+{
+  for (int round = 0; round < 10; ++round)
+  {
+    mcp::runtime::RuntimeOptions opts;
+    opts.ioThreads = 2;
+    opts.handlerThreads = 2;
+    opts.blockingThreads = 1;
+    auto rt = mcp::runtime::Runtime::create(opts);
+    mcp::jsonrpc::RouterOptions rOpts;
+    rOpts.runtime = rt;
+    mcp::jsonrpc::Router router(rOpts);
+    router.setOutboundMessageSender([](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Message &) -> void {});
+
+    std::atomic<bool> stopLoop {false};
+    std::atomic<int> nextId {1};
+    std::thread sender(
+      [&]() -> void
+      {
+        const mcp::jsonrpc::RequestContext ctx;
+        while (!stopLoop.load(std::memory_order_acquire))
+        {
+          mcp::jsonrpc::Request req;
+          req.id = static_cast<std::int64_t>(nextId.fetch_add(1, std::memory_order_relaxed));
+          req.method = "ping";
+          mcp::detail::Completion<mcp::jsonrpc::Response> comp(rt->handlerExecutor(), [](mcp::detail::Completion<mcp::jsonrpc::Response>::Result) -> void {});
+          router.asyncSendRequest(ctx, std::move(req), {}, std::move(comp));
+        }
+      });
+    std::thread stopper(
+      [&]() -> void
+      {
+        std::this_thread::sleep_for(std::chrono::milliseconds {1});
+        router.stop(std::string(80, 'x'));
+      });
+    std::this_thread::sleep_for(std::chrono::milliseconds {1});
+    rt->shutdown();
+    stopLoop.store(true, std::memory_order_release);
+    sender.join();
+    stopper.join();
+  }
+}

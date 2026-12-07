@@ -224,7 +224,8 @@ private:
 
     auto schedule(Result result, DeliveryOrigin /*origin*/) noexcept -> void
     {
-      if (!executor)
+      auto localExecutor = std::move(executor);
+      if (!localExecutor)
       {
         invokeHandlerOnce(std::move(result));
         return;
@@ -235,7 +236,7 @@ private:
         auto guard = std::make_shared<DeliveryGuard>(this->shared_from_this());
         auto boxed = std::make_shared<Result>(std::move(result));
         DeliveryTask task {std::move(guard), std::move(boxed)};
-        boost::asio::post(executor, std::move(task));
+        boost::asio::post(localExecutor, std::move(task));
       }
       catch (...)
       {

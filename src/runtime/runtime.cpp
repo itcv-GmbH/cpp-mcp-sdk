@@ -18,7 +18,6 @@
 
 #include <boost/asio/any_io_executor.hpp>
 #include <boost/asio/detail/scheduler.hpp>
-#include <boost/asio/detail/strand_executor_service.hpp>
 #include <boost/asio/execution.hpp>
 #include <boost/asio/execution_context.hpp>
 #include <boost/asio/executor_work_guard.hpp>
@@ -40,39 +39,34 @@ namespace
 {
 
 constexpr std::size_t kMinDefaultHandlerThreads = 4;
-constexpr std::chrono::milliseconds kSubmissionFenceDrainTimeout {50};
-
 class ManagedIoContext final : public boost::asio::io_context
 {
 public:
   ManagedIoContext() = default;
-  auto shutdownStrandsAndDrain() noexcept -> void
+  auto drainOnShutdown() noexcept -> void
   {
-    if (servicesShutDown_.exchange(true, std::memory_order_acq_rel))
+    if (drained_.exchange(true, std::memory_order_acq_rel))
     {
       return;
     }
     try
     {
-      if (boost::asio::has_service<boost::asio::detail::strand_executor_service>(*this))
-      {
-        boost::asio::use_service<boost::asio::detail::strand_executor_service>(*this).shutdown();
-      }
       this->restart();
-      constexpr std::size_t kMaxShutdownDrainOps = 16384;
-      for (std::size_t drained = 0; drained < kMaxShutdownDrainOps && this->poll_one() > 0; ++drained)
+      bool sentinelReached = false;
+      boost::asio::require(this->get_executor(), boost::asio::execution::blocking_t::never).execute([&sentinelReached]() noexcept -> void { sentinelReached = true; });
+      while (!sentinelReached && this->poll_one() > 0)
       {
       }
       this->stop();
     }
     catch (...)
     {
-      // Service shutdown and drain during runtime teardown must not throw.
+      // Draining queued work during runtime teardown must not throw.
     }
   }
 
 private:
-  std::atomic<bool> servicesShutDown_ {false};
+  std::atomic<bool> drained_ {false};
 };
 
 }  // namespace
@@ -106,7 +100,6 @@ struct Runtime::State
   std::mutex stopMutex;
   bool shuttingDownServices = false;
 
-  detail::AsyncScope submissionFence;
   detail::AsyncScope serviceShutdownGate;
   detail::AsyncScope serviceShutdownActiveFrames;
   std::optional<detail::AsyncScope::Lease> serviceShutdownPendingLease;
@@ -181,20 +174,17 @@ struct Runtime::State
     }
     const auto activeShutdownFrame = serviceShutdownActiveFrames.tryEnter();
     static_cast<void>(activeShutdownFrame);
-    submissionFence.close();
-    static_cast<void>(submissionFence.join(kSubmissionFenceDrainTimeout));
-
     if (ioContext != nullptr)
     {
-      ioContext->shutdownStrandsAndDrain();
+      ioContext->drainOnShutdown();
     }
     if (handlerContext != nullptr)
     {
-      handlerContext->shutdownStrandsAndDrain();
+      handlerContext->drainOnShutdown();
     }
     if (blockingContext != nullptr)
     {
-      blockingContext->shutdownStrandsAndDrain();
+      blockingContext->drainOnShutdown();
     }
     servicesShutDownDone.store(true, std::memory_order_release);
     std::optional<detail::AsyncScope::Lease> gateLease;
@@ -228,83 +218,19 @@ struct Runtime::State
   class OwnedExecutor
   {
   public:
-    OwnedExecutor(
-      std::shared_ptr<State> state, OwnedPoolKind poolKind, bool blockingNever = false, bool continuation = false, bool holdsFence = false, std::uint8_t fenceHops = 0) noexcept
+    OwnedExecutor(std::shared_ptr<State> state, OwnedPoolKind poolKind, bool blockingNever = false, bool continuation = false) noexcept
       : state_(std::move(state))
       , poolKind_(poolKind)
       , blockingNever_(blockingNever)
       , continuation_(continuation)
-      , holdsFence_(holdsFence)
-      , fenceHops_(fenceHops)
     {
     }
 
-    // Transfer the submission-fence lease across the single copy made by strand::prefer()
-    // (fenceHops_ == 1 -> 0), so the temporary strand holds the fence across enqueue(), while
-    // subsequent copies (such as executors stored inside queued strand invokers) never acquire
-    // or steal a fence lease.
-    OwnedExecutor(const OwnedExecutor &other) noexcept
-      : state_(other.state_)
-      , poolKind_(other.poolKind_)
-      , blockingNever_(other.blockingNever_)
-      , continuation_(other.continuation_)
-    {
-      if (other.holdsFence_.load(std::memory_order_acquire) && other.fenceHops_ > 0 && state_ != nullptr)
-      {
-        state_->submissionFence.duplicateRaw();
-        holdsFence_.store(true, std::memory_order_release);
-        fenceHops_ = static_cast<std::uint8_t>(other.fenceHops_ - 1);
-      }
-    }
-
-    auto operator=(const OwnedExecutor &other) noexcept -> OwnedExecutor &
-    {
-      if (this != &other)
-      {
-        releaseFence();
-        state_ = other.state_;
-        poolKind_ = other.poolKind_;
-        blockingNever_ = other.blockingNever_;
-        continuation_ = other.continuation_;
-        fenceHops_ = 0;
-        if (other.holdsFence_.load(std::memory_order_acquire) && other.fenceHops_ > 0 && state_ != nullptr)
-        {
-          state_->submissionFence.duplicateRaw();
-          holdsFence_.store(true, std::memory_order_release);
-          fenceHops_ = static_cast<std::uint8_t>(other.fenceHops_ - 1);
-        }
-      }
-      return *this;
-    }
-
-    OwnedExecutor(OwnedExecutor &&other) noexcept
-      : state_(std::move(other.state_))
-      , poolKind_(other.poolKind_)
-      , blockingNever_(other.blockingNever_)
-      , continuation_(other.continuation_)
-      , holdsFence_(other.holdsFence_.exchange(false, std::memory_order_acq_rel))
-      , fenceHops_(other.fenceHops_)
-    {
-      other.fenceHops_ = 0;
-    }
-
-    auto operator=(OwnedExecutor &&other) noexcept -> OwnedExecutor &
-    {
-      if (this != &other)
-      {
-        releaseFence();
-        state_ = std::move(other.state_);
-        poolKind_ = other.poolKind_;
-        blockingNever_ = other.blockingNever_;
-        continuation_ = other.continuation_;
-        holdsFence_.store(other.holdsFence_.exchange(false, std::memory_order_acq_rel), std::memory_order_release);
-        fenceHops_ = other.fenceHops_;
-        other.fenceHops_ = 0;
-      }
-      return *this;
-    }
-
-    ~OwnedExecutor() noexcept { releaseFence(); }
+    OwnedExecutor(const OwnedExecutor &) noexcept = default;
+    auto operator=(const OwnedExecutor &) noexcept -> OwnedExecutor & = default;
+    OwnedExecutor(OwnedExecutor &&) noexcept = default;
+    auto operator=(OwnedExecutor &&) noexcept -> OwnedExecutor & = default;
+    ~OwnedExecutor() noexcept = default;
 
     [[nodiscard]] auto query(boost::asio::execution::context_t /*prop*/) const noexcept -> boost::asio::execution_context & { return *contextPtr(); }
 
@@ -327,21 +253,27 @@ struct Runtime::State
 
     [[nodiscard]] auto require(boost::asio::execution::blocking_t::never_t /*prop*/) const noexcept -> OwnedExecutor
     {
-      return {state_, poolKind_, /*blockingNever=*/true, continuation_, /*holdsFence=*/false};
+      return {state_, poolKind_, /*blockingNever=*/true, continuation_};
     }
 
     [[nodiscard]] auto require(boost::asio::execution::blocking_t::possibly_t /*prop*/) const noexcept -> OwnedExecutor
     {
-      return {state_, poolKind_, /*blockingNever=*/false, continuation_, /*holdsFence=*/false};
+      return {state_, poolKind_, /*blockingNever=*/false, continuation_};
     }
 
-    [[nodiscard]] auto require(boost::asio::execution::relationship_t::fork_t /*prop*/) const noexcept -> OwnedExecutor { return withRelationship(/*continuation=*/false); }
+    [[nodiscard]] auto require(boost::asio::execution::relationship_t::fork_t /*prop*/) const noexcept -> OwnedExecutor
+    {
+      return {state_, poolKind_, blockingNever_, /*continuation=*/false};
+    }
 
-    [[nodiscard]] auto require(boost::asio::execution::relationship_t::continuation_t /*prop*/) const noexcept -> OwnedExecutor { return withRelationship(/*continuation=*/true); }
+    [[nodiscard]] auto require(boost::asio::execution::relationship_t::continuation_t /*prop*/) const noexcept -> OwnedExecutor
+    {
+      return {state_, poolKind_, blockingNever_, /*continuation=*/true};
+    }
 
     [[nodiscard]] auto require(boost::asio::execution::outstanding_work_t::untracked_t /*prop*/) const noexcept -> OwnedExecutor
     {
-      return {state_, poolKind_, blockingNever_, continuation_, /*holdsFence=*/false};
+      return {state_, poolKind_, blockingNever_, continuation_};
     }
     [[nodiscard]] auto prefer(boost::asio::execution::blocking_t::never_t prop) const noexcept -> OwnedExecutor { return require(prop); }
     [[nodiscard]] auto prefer(boost::asio::execution::blocking_t::possibly_t prop) const noexcept -> OwnedExecutor { return require(prop); }
@@ -349,38 +281,28 @@ struct Runtime::State
     [[nodiscard]] auto prefer(boost::asio::execution::relationship_t::continuation_t prop) const noexcept -> OwnedExecutor { return require(prop); }
     [[nodiscard]] auto prefer(boost::asio::execution::prefer_only<boost::asio::execution::relationship_t::fork_t> /*prop*/) const noexcept -> OwnedExecutor
     {
-      return withRelationship(/*continuation=*/false);
+      return {state_, poolKind_, blockingNever_, /*continuation=*/false};
     }
     [[nodiscard]] auto prefer(boost::asio::execution::prefer_only<boost::asio::execution::relationship_t::continuation_t> /*prop*/) const noexcept -> OwnedExecutor
     {
-      return withRelationship(/*continuation=*/true);
+      return {state_, poolKind_, blockingNever_, /*continuation=*/true};
     }
     [[nodiscard]] auto prefer(boost::asio::execution::outstanding_work_t::untracked_t prop) const noexcept -> OwnedExecutor { return require(prop); }
 
     template<typename Function>
     auto execute(Function &&function) const -> void
     {
-      struct FenceReleaseGuard
-      {
-        const OwnedExecutor &owner;
-        ~FenceReleaseGuard() noexcept { owner.releaseFence(); }
-        FenceReleaseGuard(const FenceReleaseGuard &) = delete;
-        auto operator=(const FenceReleaseGuard &) -> FenceReleaseGuard & = delete;
-        FenceReleaseGuard(FenceReleaseGuard &&) = delete;
-        auto operator=(FenceReleaseGuard &&) -> FenceReleaseGuard & = delete;
-      } const releaseGuard {*this};
-
       if (state_ != nullptr && state_->shutDown.load(std::memory_order_acquire))
       {
-        releaseFence();
         const auto dropped = std::forward<Function>(function);
         static_cast<void>(dropped);
         return;
       }
 
-      auto wrapped = [state = state_, workFn = std::forward<Function>(function)]() mutable -> void
+      auto wrapped = [weakState = std::weak_ptr<State>(state_), workFn = std::forward<Function>(function)]() mutable -> void
       {
-        if (state != nullptr && state->shutDown.load(std::memory_order_acquire))
+        const auto state = weakState.lock();
+        if (!state || state->shutDown.load(std::memory_order_acquire))
         {
           return;
         }
@@ -426,36 +348,10 @@ struct Runtime::State
       return state_->blockingContext.get();
     }
 
-    auto releaseFence() const noexcept -> void
-    {
-      if (holdsFence_.exchange(false, std::memory_order_acq_rel) && state_ != nullptr)
-      {
-        state_->submissionFence.releaseRaw();
-      }
-    }
-
-    [[nodiscard]] auto withRelationship(bool continuation) const noexcept -> OwnedExecutor
-    {
-      if (!holdsFence_.load(std::memory_order_acquire) && state_ != nullptr && !state_->servicesShutDownDone.load(std::memory_order_acquire))
-      {
-        if (state_->submissionFence.tryAcquireRaw())
-        {
-          return {state_, poolKind_, blockingNever_, continuation, /*holdsFence=*/true, /*fenceHops=*/1};
-        }
-        if (!state_->runningInOwnedThread() && !state_->serviceShutdownActiveFrames.isCurrentThreadActive())
-        {
-          state_->serviceShutdownGate.join();
-        }
-      }
-      return {state_, poolKind_, blockingNever_, continuation, /*holdsFence=*/false, /*fenceHops=*/0};
-    }
-
     std::shared_ptr<State> state_;
     OwnedPoolKind poolKind_ = OwnedPoolKind::kIo;
     bool blockingNever_ = false;
     bool continuation_ = false;
-    mutable std::atomic<bool> holdsFence_ {false};
-    std::uint8_t fenceHops_ = 0;
   };
 
   static_assert(sizeof(OwnedExecutor) <= sizeof(std::shared_ptr<void>) + sizeof(void *), "OwnedExecutor must fit inside boost::asio::any_io_executor small-object buffer");

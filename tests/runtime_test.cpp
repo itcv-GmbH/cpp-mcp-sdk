@@ -223,64 +223,65 @@ TEST_CASE("runtime: the last reference to a private runtime is dropped on one of
 
 TEST_CASE("runtime: a callable posted after shutdown is destroyed unrun and its completion reports dropped", "[concurrency][cm][CM-N-012]")
 {
-  auto runtime = mcp::runtime::Runtime::create();
-  auto strand = boost::asio::make_strand(runtime->ioExecutor());
-
-  runtime->shutdown();
-  CHECK(runtime->isShutdown());
-
   std::atomic<bool> callableRan {false};
   std::atomic<int> completionCalls {0};
   std::atomic<bool> reportedDropped {false};
-
-  {
-    mcp::detail::Completion<int> completion(
-      runtime->handlerExecutor(),
-      [&](mcp::detail::Completion<int>::Result result) -> void
-      {
-        completionCalls.fetch_add(1, std::memory_order_acq_rel);
-        if (std::holds_alternative<mcp::detail::Completion<int>::Error>(result) && std::get<mcp::detail::Completion<int>::Error>(result).isDropped())
-        {
-          reportedDropped.store(true, std::memory_order_release);
-        }
-      });
-
-    boost::asio::post(runtime->ioExecutor(),
-                      [comp = std::move(completion), &callableRan]() mutable -> void
-                      {
-                        callableRan.store(true, std::memory_order_release);
-                        comp.complete(99);
-                      });
-  }
-
-  CHECK_FALSE(callableRan.load(std::memory_order_acquire));
-  CHECK(completionCalls.load(std::memory_order_acquire) == 1);
-  CHECK(reportedDropped.load(std::memory_order_acquire));
-
-  // Posting onto a strand created before shutdown must also destroy the callable unrun and report
-  // dropped.
   std::atomic<bool> strandCallableRan {false};
   std::atomic<int> strandCompletionCalls {0};
   std::atomic<bool> strandReportedDropped {false};
 
   {
-    mcp::detail::Completion<void> strandCompletion(
-      strand,
-      [&](mcp::detail::Completion<void>::Result result) -> void
-      {
-        strandCompletionCalls.fetch_add(1, std::memory_order_acq_rel);
-        if (std::holds_alternative<mcp::detail::Completion<void>::Error>(result) && std::get<mcp::detail::Completion<void>::Error>(result).isDropped())
-        {
-          strandReportedDropped.store(true, std::memory_order_release);
-        }
-      });
+    auto runtime = mcp::runtime::Runtime::create();
+    auto strand = boost::asio::make_strand(runtime->ioExecutor());
 
-    boost::asio::post(strand,
-                      [comp = std::move(strandCompletion), &strandCallableRan]() mutable -> void
-                      {
-                        strandCallableRan.store(true, std::memory_order_release);
-                        comp.complete();
-                      });
+    runtime->shutdown();
+    CHECK(runtime->isShutdown());
+
+    {
+      mcp::detail::Completion<int> completion(
+        runtime->handlerExecutor(),
+        [&](mcp::detail::Completion<int>::Result result) -> void
+        {
+          completionCalls.fetch_add(1, std::memory_order_acq_rel);
+          if (std::holds_alternative<mcp::detail::Completion<int>::Error>(result) && std::get<mcp::detail::Completion<int>::Error>(result).isDropped())
+          {
+            reportedDropped.store(true, std::memory_order_release);
+          }
+        });
+
+      boost::asio::post(runtime->ioExecutor(),
+                        [comp = std::move(completion), &callableRan]() mutable -> void
+                        {
+                          callableRan.store(true, std::memory_order_release);
+                          comp.complete(99);
+                        });
+    }
+
+    CHECK_FALSE(callableRan.load(std::memory_order_acquire));
+    CHECK(completionCalls.load(std::memory_order_acquire) == 1);
+    CHECK(reportedDropped.load(std::memory_order_acquire));
+
+    // Posting onto a strand created before shutdown must never run the callable, and its completion
+    // reports dropped once the strand is released.
+    {
+      mcp::detail::Completion<void> strandCompletion(
+        runtime->handlerExecutor(),
+        [&](mcp::detail::Completion<void>::Result result) -> void
+        {
+          strandCompletionCalls.fetch_add(1, std::memory_order_acq_rel);
+          if (std::holds_alternative<mcp::detail::Completion<void>::Error>(result) && std::get<mcp::detail::Completion<void>::Error>(result).isDropped())
+          {
+            strandReportedDropped.store(true, std::memory_order_release);
+          }
+        });
+
+      boost::asio::post(strand,
+                        [comp = std::move(strandCompletion), &strandCallableRan]() mutable -> void
+                        {
+                          strandCallableRan.store(true, std::memory_order_release);
+                          comp.complete();
+                        });
+    }
   }
 
   CHECK_FALSE(strandCallableRan.load(std::memory_order_acquire));
@@ -365,28 +366,56 @@ TEST_CASE("runtime: shutdown racing concurrent Completion posts on executor and 
 {
   for (int round = 0; round < 20; ++round)
   {
-    mcp::runtime::RuntimeOptions opts;
-    opts.ioThreads = 2;
-    opts.handlerThreads = 2;
-    opts.blockingThreads = 1;
-    auto rt = mcp::runtime::Runtime::create(opts);
-    auto strand = boost::asio::make_strand(rt->ioExecutor());
-
     constexpr int kThreads = 4;
     constexpr int kPerThread = 40;
     constexpr int kTotal = kThreads * kPerThread;
     auto counts = std::make_shared<std::vector<std::atomic<int>>>(kTotal);
 
-    std::mutex m;
-    std::condition_variable cv;
-    int arrived = 0;
-    bool go = false;
-
-    std::vector<std::thread> posters;
-    for (int t = 0; t < kThreads; ++t)
     {
-      posters.emplace_back(
-        [&, t]() -> void
+      mcp::runtime::RuntimeOptions opts;
+      opts.ioThreads = 2;
+      opts.handlerThreads = 2;
+      opts.blockingThreads = 1;
+      auto rt = mcp::runtime::Runtime::create(opts);
+      auto strand = boost::asio::make_strand(rt->ioExecutor());
+      auto callbackStrand = boost::asio::make_strand(rt->handlerExecutor());
+
+      std::mutex m;
+      std::condition_variable cv;
+      int arrived = 0;
+      bool go = false;
+
+      std::vector<std::thread> posters;
+      for (int t = 0; t < kThreads; ++t)
+      {
+        posters.emplace_back(
+          [&, t]() -> void
+          {
+            {
+              std::unique_lock<std::mutex> lock(m);
+              ++arrived;
+              cv.notify_all();
+              cv.wait(lock, [&]() -> bool { return go; });
+            }
+            for (int i = 0; i < kPerThread; ++i)
+            {
+              const int idx = (t * kPerThread) + i;
+              mcp::detail::Completion<int> comp(
+                callbackStrand, [counts, idx](mcp::detail::Completion<int>::Result) -> void { (*counts)[static_cast<std::size_t>(idx)].fetch_add(1, std::memory_order_acq_rel); });
+              if ((i % 2) == 0)
+              {
+                boost::asio::post(rt->ioExecutor(), [c = std::move(comp)]() mutable -> void { c.complete(1); });
+              }
+              else
+              {
+                boost::asio::post(strand, [c = std::move(comp)]() mutable -> void { c.complete(2); });
+              }
+            }
+          });
+      }
+
+      std::thread stopper(
+        [&]() -> void
         {
           {
             std::unique_lock<std::mutex> lock(m);
@@ -394,49 +423,23 @@ TEST_CASE("runtime: shutdown racing concurrent Completion posts on executor and 
             cv.notify_all();
             cv.wait(lock, [&]() -> bool { return go; });
           }
-          for (int i = 0; i < kPerThread; ++i)
-          {
-            const int idx = (t * kPerThread) + i;
-            mcp::detail::Completion<int> comp(
-              strand, [counts, idx](mcp::detail::Completion<int>::Result) -> void { (*counts)[static_cast<std::size_t>(idx)].fetch_add(1, std::memory_order_acq_rel); });
-            if ((i % 2) == 0)
-            {
-              boost::asio::post(rt->ioExecutor(), [c = std::move(comp)]() mutable -> void { c.complete(1); });
-            }
-            else
-            {
-              boost::asio::post(strand, [c = std::move(comp)]() mutable -> void { c.complete(2); });
-            }
-          }
+          std::this_thread::yield();
+          rt->shutdown();
         });
-    }
 
-    std::thread stopper(
-      [&]() -> void
       {
-        {
-          std::unique_lock<std::mutex> lock(m);
-          ++arrived;
-          cv.notify_all();
-          cv.wait(lock, [&]() -> bool { return go; });
-        }
-        std::this_thread::yield();
-        rt->shutdown();
-      });
+        std::unique_lock<std::mutex> lock(m);
+        cv.wait(lock, [&]() -> bool { return arrived == kThreads + 1; });
+        go = true;
+      }
+      cv.notify_all();
 
-    {
-      std::unique_lock<std::mutex> lock(m);
-      cv.wait(lock, [&]() -> bool { return arrived == kThreads + 1; });
-      go = true;
+      for (auto &th : posters)
+      {
+        th.join();
+      }
+      stopper.join();
     }
-    cv.notify_all();
-
-    for (auto &th : posters)
-    {
-      th.join();
-    }
-    stopper.join();
-    rt.reset();
 
     int zeroCount = 0;
     int multiCount = 0;
@@ -599,5 +602,127 @@ TEST_CASE("runtime: steady_timer on ioExecutor and strand racing shutdown has no
       w.join();
     }
     REQUIRE(rt->isShutdown());
+  }
+}
+
+TEST_CASE("runtime: concurrent strand post/dispatch/execute racing shutdown has no data race", "[concurrency][cm]")
+{
+  for (int round = 0; round < 10; ++round)
+  {
+    mcp::runtime::RuntimeOptions opts;
+    opts.ioThreads = 2;
+    opts.handlerThreads = 1;
+    opts.blockingThreads = 1;
+    auto rt = mcp::runtime::Runtime::create(opts);
+    auto strand = boost::asio::make_strand(rt->ioExecutor());
+
+    std::atomic<bool> stopLoop {false};
+    std::vector<std::thread> workers;
+    workers.reserve(3);
+    workers.emplace_back(
+      [&strand, &stopLoop]() -> void
+      {
+        while (!stopLoop.load(std::memory_order_acquire))
+        {
+          boost::asio::post(strand, []() -> void {});
+        }
+      });
+    workers.emplace_back(
+      [&strand, &stopLoop]() -> void
+      {
+        while (!stopLoop.load(std::memory_order_acquire))
+        {
+          boost::asio::dispatch(strand, []() -> void {});
+        }
+      });
+    workers.emplace_back(
+      [&strand, &stopLoop]() -> void
+      {
+        while (!stopLoop.load(std::memory_order_acquire))
+        {
+          strand.execute([]() -> void {});
+        }
+      });
+
+    std::this_thread::sleep_for(std::chrono::milliseconds {2});
+    rt->shutdown();
+    stopLoop.store(true, std::memory_order_release);
+    for (auto &w : workers)
+    {
+      w.join();
+    }
+    REQUIRE(rt->isShutdown());
+  }
+}
+
+TEST_CASE("runtime: shutdown drains more than 16384 queued completions without leaking Runtime state", "[concurrency][cm]")
+{
+  constexpr int kCount = 17000;
+
+  SECTION("manual runtime")
+  {
+    std::atomic<int> dropped {0};
+    auto rt = mcp::runtime::Runtime::manual();
+    const std::weak_ptr<mcp::runtime::Runtime> weakRt = rt;
+    auto exec = rt->ioExecutor();
+    for (int i = 0; i < kCount; ++i)
+    {
+      mcp::detail::Completion<int> comp(exec,
+                                        [&dropped](mcp::detail::Completion<int>::Result res) -> void
+                                        {
+                                          if (std::holds_alternative<mcp::detail::Completion<int>::Error>(res) && std::get<mcp::detail::Completion<int>::Error>(res).isDropped())
+                                          {
+                                            dropped.fetch_add(1, std::memory_order_acq_rel);
+                                          }
+                                        });
+      boost::asio::post(exec, [c = std::move(comp)]() mutable -> void { c.complete(1); });
+    }
+    exec = boost::asio::any_io_executor {};
+    rt->shutdown();
+    CHECK(dropped.load(std::memory_order_acquire) == kCount);
+    rt.reset();
+    CHECK(weakRt.expired());
+  }
+
+  SECTION("threaded runtime")
+  {
+    std::atomic<int> dropped {0};
+    mcp::runtime::RuntimeOptions opts;
+    opts.ioThreads = 1;
+    opts.handlerThreads = 1;
+    opts.blockingThreads = 1;
+    auto rt = mcp::runtime::Runtime::create(opts);
+    const std::weak_ptr<mcp::runtime::Runtime> weakRt = rt;
+    auto exec = rt->ioExecutor();
+
+    std::promise<void> entered;
+    std::promise<void> releaseBlocker;
+    auto releaseFuture = releaseBlocker.get_future().share();
+    boost::asio::post(exec,
+                      [&entered, releaseFuture]() -> void
+                      {
+                        entered.set_value();
+                        releaseFuture.wait();
+                      });
+    REQUIRE(entered.get_future().wait_for(std::chrono::seconds {5}) == std::future_status::ready);
+
+    for (int i = 0; i < kCount; ++i)
+    {
+      mcp::detail::Completion<int> comp(exec,
+                                        [&dropped](mcp::detail::Completion<int>::Result res) -> void
+                                        {
+                                          if (std::holds_alternative<mcp::detail::Completion<int>::Error>(res) && std::get<mcp::detail::Completion<int>::Error>(res).isDropped())
+                                          {
+                                            dropped.fetch_add(1, std::memory_order_acq_rel);
+                                          }
+                                        });
+      boost::asio::post(exec, [c = std::move(comp)]() mutable -> void { c.complete(1); });
+    }
+    exec = boost::asio::any_io_executor {};
+    releaseBlocker.set_value();
+    rt->shutdown();
+    CHECK(dropped.load(std::memory_order_acquire) == kCount);
+    rt.reset();
+    CHECK(weakRt.expired());
   }
 }
