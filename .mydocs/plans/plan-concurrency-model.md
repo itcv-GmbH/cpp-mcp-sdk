@@ -1203,7 +1203,7 @@ Saved uncommitted in `.docs/requirements/concurrency-audit-2026-12-06/evidence-h
 
 ## Appendix F: M2 record — RT + RTR (2026-12-07)
 
-Branch `rt/work`, stacked directly atop `fix/concurrency-h0` (`3ffb0eb`). Commits `75ec9af..dfae204` implement packages **RT** and **RTR** jointly per section 10 (*"RT closes with RTR"*). Nothing is pushed.
+Branch `rt/work`, stacked directly atop `fix/concurrency-h0` (`3ffb0eb`). Commits `75ec9af..ad57218` implement packages **RT** and **RTR** jointly per section 10 (*"RT closes with RTR"*). Commits `465c559..d205347` replace the router core (section F.5); sections F.1 to F.4 describe the state before that and are kept as the record of rounds 1 to 11. Nothing is pushed.
 
 ### F.1 Packages, closed rows and scenarios activated
 
@@ -1281,3 +1281,91 @@ Saved uncommitted in `.docs/requirements/concurrency-audit-2026-12-06/evidence-m
 **Round 9** (`.mydocs/plans/concurrency-model/m2-spot-check-round9.md`, unedited), on `ff06f2c` (code `a08552a`). Respecting Option 1, the reviewer verified `7/7` `run_checks.py`, `264/264` Python tooling tests, `24/24` RT+RTR suites across Release / ASan+UBSan / TSan, Round-8 (`33/36`, confirming `r8-0a` is a script bug), Round-7 (`33/33`), Round-6 (`30/30`), and full `evidence-m2-a08552a/` parity, then exposed **5 executed blocking Option-1 defects** (`R9-1`..`R9-5`) and **1 parity finding** (`R9-6`): **R9-1** five remaining AB-BA deadlocks between `responseCallbackPumpScope_` / `callbackStrand_` and `postShutdownOutboundGate_`, `postShutdownInboundGate_`, `StoppedOutboundBatch::completionScope`, and `protocolStrand_`; **R9-2** premature `Router::stop()` return + ASan `heap-use-after-free` from `1b53647`'s `canJoinProtocolOps` bypass; **R9-3** `Core::inboundRequestsBySender_` SIGSEGV / UAF / TSan data race in `admitAndScheduleInboundOnStrand()` `catch(...)` calling `eraseInboundEntryOnStrand()` outside `protocolActivity_`; **R9-4** live owned `Router::waitForActiveCallbacks()` premature return + ASan `stack-use-after-scope` for queued `onProgress` behind `cb1`; **R9-5** `Runtime::manual()` `dispatchNotification()` firing callbacks inline after `rt->shutdown()`; **R9-6** missing regression tests for `R8-2`..`R8-4`. All five code fixes landed in `1f813a6` and `7b890ec`, with regression tests for `R8-2`, `R8-3`, `R9-1b`, `R9-1e`, `R9-2`, `R9-4`, and `R9-5` in `7b890ec` (and `R8-4` + `R9-3` in `dfae204`), and `evidence-m2-7b890ec/` was captured.
 
 **Round 10** (`.mydocs/plans/concurrency-model/m2-spot-check-round10.md`, unedited), on `268925b` (code `7b890ec`). Respecting Option 1, the reviewer verified `7/7` `run_checks.py`, `264/264` Python tooling tests, `24/24` RT+RTR suites across Release / ASan+UBSan / TSan, Round-9 (`36/36` `run_r9.py`, `9/9` `run_r9_w2.py`, `12/15` `run_r9_verify.py` excluding broken `v1`), Round-8 (`33/36`), Round-7 (`33/33`), and full `evidence-m2-7b890ec/` parity, then exposed **3 executed blocking Option-1 defects** (`R10-1`..`R10-3`) and **1 parity mismatch** (`R10-4`): **R10-1** nine AB-BA deadlocks from incomplete Level-2 → Level-1 guards in `stopOutboundRequests()`, `Core::stop()`, `waitForActiveCallbacks()` (omitting `StoppedOutboundBatch::completionScope` and `outboundSendScope_`), and cross-scope `scope_` ↔ `callbackStrand_` / `activeCallbacksScope_` (`[r10-4e]`); **R10-2** live `Runtime::manual()` premature `Router::stop()` / `~Router()` return + ASan `heap-use-after-free` because `drainCallbackStrand()` skipped `responseCallbackPumpScope_.join()`; **R10-3** recursive re-entrancy and O(N) stack growth in `tryPumpPendingResponseCallbacksNonBlocking()` / `pumpPendingResponseCallbacks()` when `responseCallbackPumpScope_.isCurrentThreadActive()`; **R10-4** missing regression tests for `R8-4` and `R9-3`. All four were fixed at root cause in `dfae204`: **R10-1** unified all six Level-2 protocol gates behind `isCurrentThreadHoldingProtocolGate()` across `stop()`, `destroy()`, `stopOutboundRequests()`, and `waitForActiveCallbacks()`, unified Level-1 callbacks/handlers under `allCallbacksScope_` for mutual-join deadlock freedom, and removed dead `callbackQueuedScope_`; **R10-2** joined `responseCallbackPumpScope_` after `runtime_->poll()` in `drainCallbackStrand()`; **R10-3** returned immediately from `tryPumpPendingResponseCallbacksNonBlocking()` and `pumpPendingResponseCallbacks()` when `responseCallbackPumpScope_.isCurrentThreadActive()` (non-re-entrant, O(1) stack depth); **R10-4** added regression tests for `R8-4`, `R9-3`, `R10-1d`, `R10-2`, and `R10-3` in `tests/jsonrpc_router_model_test.cpp`. All `51/51` `run_r10.py`, `36/36` `run_r9.py`, `9/9` `run_r9_w2.py`, `24/24` RT+RTR suites, and fresh `evidence-m2-dfae204/` records pass cleanly above.
+
+**Round 11** (`.mydocs/plans/concurrency-model/m2-spot-check-round11.md`, unedited), on `3a14354` (code `dfae204`). Verdict: **MISMATCH** with five executed defects (`R11-1`..`R11-5`): four deadlocks or uses after free between the callback gates and the protocol gates, and one data race on protocol state that `poll()` and a public method touched on a manual runtime. `ad57218` fixed them with regression tests; `24/24` RT+RTR suites, `39/39` `run_r11.py`, `51/51` `run_r10.py`, `36/36` `run_r9.py`, `9/9` `run_r9_w2.py` and `33/33` `run_r7.py` passed. No evidence directory was taken at `ad57218`: the owner chose the simplification in F.5 instead of a twelfth round.
+
+### F.5 Router simplification (2026-12-08)
+
+Decision D16, deviation DEV-4. Commits: `465c559` (router core, tests, headers, changelog, allow-list), `8207b1d` (one test), `d205347` (unused runtime accessors removed; this commit also carries the plan edits for section 6.6, DEV-4 and D16).
+
+**Why the strand-confined core did not converge.** The public router methods are synchronous: `dispatchResponse()` returns whether a request matched, `stop()` returns when everything is done. With the state confined to a strand, each such method had to wait for the strand from any thread: from the strand itself, from inside a callback, on a manual runtime, and after the runtime had stopped. Each case got a gate of its own, and two gates could wait for each other. At `ad57218` the core had 17 `AsyncScope` members, two strands and four atomic flags, and every round found another pair.
+
+**Model at `465c559`.** The comment above `Router::Core` in `src/jsonrpc/router.cpp` states the same rules.
+
+| Rule | What it replaces |
+|---|---|
+| One mutex guards all protocol state. Nothing runs under it: no user code, no completion, no post, no wait. User objects are held by shared pointer and released after unlocking | the protocol strand, the synchronous strand calls, the pending protocol-op queue, the manual-runtime exclusion |
+| One `AsyncScope` is the only thing the core waits on, in one function (`quiesce()`). A thread holds a frame while it runs user code or delivers a completion | 17 scopes joined in a fixed order |
+| Work enters its frame first and reads the stop flags second; `stop()` sets the flags first and waits second | closing each gate separately |
+| One ordered queue for response and progress callbacks, owned by the core. When the handler executor no longer runs, the waiting thread drains it | the callback strand, the lock-free pending list and its pump |
+| Work posted to an executor carries weak references only | leases held by queued handlers and sends |
+| A request that is refused completes inside the call that made it | admission on the strand |
+
+Two threads that stop the router from inside a handler or callback cannot wait for each other: both wait in `AsyncScope::join()` of the same scope, and `join()` does not wait for frames of threads that are joining it.
+
+`src/jsonrpc/router.cpp` went from 3263 to 2107 lines.
+
+**Behaviour that changed against `ad57218`.** All of it concerns API that is unreleased or internal (`mcp::detail::Completion`).
+- A refused `dispatchInbound()` or `asyncSendRequest()` completes its `Completion` before the call returns. Before, the completion ran on the protocol strand.
+- `abortAllInboundRequests()` no longer starts the handlers of requests it has failed.
+- `stopOutboundRequests()` waits like `waitForActiveCallbacks()`.
+- On a manual runtime a request is admitted when the call is made, not at the next `poll()`. The sender and the handler still run in `poll()`.
+- The handler and sender setters take effect after `Runtime::shutdown()`. Before, they were dropped silently.
+
+**Known limit.** A thread that keeps calling `sendRequest(..., callback)` on a stopped router keeps `stop()` waiting: each refused request queues a callback, and `stop()` returns only after the queued callbacks have run. The strand version had the same limit.
+
+**Allow-list.** 272 enforced matches across 117 entries. The one new entry is `src/jsonrpc/router.cpp` `mutex: 1` (D16). `src/runtime/runtime_io_access.hpp` now declares three functions (`isIoStopped`, `isHandlerStopped`, `runningInHandlerThread`); `runningInIoThread` and the two functions that pumped an executor from inside a wait are gone.
+
+**Records.** Saved uncommitted in `.docs/requirements/concurrency-audit-2026-12-06/evidence-m2-d205347/` (taken at `d20534752de5ff02d344e537a27f5215bc6eceda`, `dirty: false`; only this plan update commit follows). They supersede F.3.
+
+| Check | Result |
+|---|---|
+| macOS Release (`build/cm`), ASan+UBSan (`build/cm-asan`), TSan (`build/cm-tsan`), auth-off (`build/cm-authoff`) | 0 warnings, 0 errors in all four |
+| macOS Release full gating suite (`ctest -LE "cm_prefix"`) | 124 of 124 pass (152 s) |
+| macOS ASan+UBSan full gating suite | 124 of 124 pass (114 s) |
+| macOS TSan full gating suite | 124 of 124 pass (94 s, 0 TSan warnings) |
+| macOS auth-off lane (`-LE "cm_prefix" -E "^mcp_sdk_test_conformance_authorization$\|^mcp_sdk_test_auth_oauth_client$"`) | 103 of 103 pass (139 s) |
+| `run_checks.py` and the 8 Python tooling unit-test suites | 7 of 7 checks pass; 264 unit tests pass |
+| Pre-RTR falsification (`pre-rtr-falsification.log`, copied from `evidence-m2-dfae204/`) | unchanged: the 9 activated `GAP` router scenarios fail or crash before RTR |
+| macOS isolated scenarios (`L1-cm-isolated-macos`, `--verify`) | 186 run: all 79 active pass; all 107 `prefix` fail (101) or crash (6); `--verify` exits 0. Same result per scenario as at `dfae204` |
+| macOS L6 TSan isolated scenarios (`L6-cm-isolated-tsan-macos`, `--verify`) | 4 `prefix` run, all 4 fail as expected; `--verify` exits 0 |
+| L8 200× TSan soak (`soak-tsan-rt-rtr-200x.log`, the 8 RT+RTR suites) | 1600 of 1600 runs pass (758 s, 0 TSan warnings; 1648 s at `dfae204`) |
+| L9 full benchmark (`bench-macos-d20534752de5ff02d344e537a27f5215bc6eceda.json`) | 8 scenarios, 0 failed requests, 0 background errors. See the table below |
+| Linux GCC 14 (`ubuntu:24.04` container): full build and full gating suite | 0 errors; 124 of 124 pass (116 s) |
+| Linux GCC 14: isolated scenarios (`L1-cm-isolated-linux-gcc14`) | 186 run: all 79 active pass; 106 `prefix` fail (100) or crash (6); 1 `prefix` passes on libstdc++ (`GAP-P-806`, as before) |
+
+Benchmark at 64 concurrent requests, against `dfae204` on the same machine:
+
+| Scenario | req/s at `dfae204` | req/s at `d205347` | p50 ms at `dfae204` | p50 ms at `d205347` |
+|---|---|---|---|---|
+| stdio `ping` | 32804 | 97470 | 1.857 | 0.663 |
+| stdio `tools/call` | 26764 | 55726 | 2.330 | 1.157 |
+| HTTP `ping` | 5479 | 6508 | 11.472 | 9.726 |
+| HTTP `tools/call` | 5241 | 5886 | 11.959 | 10.778 |
+
+**Two tests outside the router changed or failed during this work.**
+- `tests/server_test.cpp` ("Server tools/call task augmentation returns deferred result and enforces auth binding") read the outbound messages right after `tasks/result` returned. The task worker stores the result first and sends `notifications/tasks/status` second, so the check raced the worker. It failed once under ASan now that `dispatchRequest()` no longer hops through a strand. `8207b1d` makes the test wait for the notification.
+- `mcp_sdk_test_runtime_limits` ("Task store enforces ttl and per-auth-context concurrency limits") failed once in 5 repeats of the Release suite at `--parallel 8`: its first task has a ttl of 10 ms and had expired before the second was created. The test does not use the router. It is not changed here.
+
+**Reviewer reproducers of rounds 3 to 11**, run at `d205347` on Release, ASan+UBSan and TSan. Every result is the same on all three builds.
+
+| Suite | Runs passed at `ad57218` | Runs passed at `d205347` |
+|---|---|---|
+| `run_r3.py`, `run_r3_deep.py`, `run_r4_verify.py`, `run_r6.py` | 54, 18, 9, 30 (all) | 54, 18, 9, 30 (all) |
+| `run_r7.py` | 33 of 33 | 24 of 33 |
+| `run_r8.py` | 33 of 36 | 24 of 36 |
+| `run_r9.py`, `run_r9_w2.py`, `run_r9_verify.py` | 36 of 36, 9 of 9, 12 of 15 | 33 of 36, 6 of 9, 9 of 15 |
+| `run_r10.py` | 51 of 51 | 36 of 51 |
+| `run_r11.py` | 39 of 39 | 39 of 39 |
+
+The 48 failing runs are 16 tags on three builds:
+- **Twelve tags no longer describe a state the router can be in**: `r7-2a`, `r7-2b`, `r7-2c`, `r8-1b`, `r8-1c`, `r8-4a`, `r9-7`, `w3`, `v5`, `r10-2a`, `r10-3a`, `r10-3b`. Each hands `dispatchInbound()` a `Completion` without an executor for a request the router refuses (unknown method, or a handler executor that throws on post), and that completion blocks until the test's own thread releases it after `dispatchInbound()` has returned. The strand version ran the completion on the I/O thread. Now the refusal completes inside the call, so the test thread waits for itself. The defects these tests were written for sat in the gates that no longer exist.
+- **Two tags inject a fault where no code runs any more**: `r10-5a` and `r10-5b` make the handler executor throw only when it is posted to from the I/O thread, where admission used to run. All requests complete (1680 of 1680 and 1000 of 1000); the tests fail on their own requirement that at least one throw was injected.
+- **Two tags failed before**: `r8-0a` and `v1` (defects of the scripts, recorded in rounds 9 and 10).
+
+Coverage that replaces the twelve tags, in `tests/jsonrpc_router_model_test.cpp`:
+- "a completion that another thread delivers is waited for by stop, and two stopping deliveries do not wait for each other": `stop()` waits for a completion that `dispatchResponse()` is delivering on another thread; a completion and a response callback that both stop the router return, while the runtime runs and after its shutdown, with `stop()` and with `stopOutboundRequests()`.
+- "R7-1/R7-3": a second `stop()` waits for the completions the first one is delivering.
+- "(e) R9-3": the handler executor throws on the thread that calls `dispatchInbound()`; all 16 requests complete and no handler runs.
+
+**Spot-check.** Round 12 reviews `d205347` and this section; its report is added below when it exists.
