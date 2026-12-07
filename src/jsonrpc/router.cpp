@@ -891,7 +891,6 @@ public:
                             lease.release();
                             return;
                           }
-                          lease.release();
                           self->runSerializedCallback(
                             [&]() -> void
                             {
@@ -902,6 +901,9 @@ public:
                               }
                               runNotificationCallbacks(context, notification, progressUpdate, progressCallback, methodHandler, reporter);
                             });
+                          progressCallback = nullptr;
+                          methodHandler = nullptr;
+                          lease.release();
                         });
       return;
     }
@@ -926,7 +928,6 @@ public:
                                 lease.release();
                                 return;
                               }
-                              lease.release();
                               self->runSerializedCallback(
                                 [&]() -> void
                                 {
@@ -944,6 +945,8 @@ public:
                                     reportCurrentException(reporter, "Router::dispatchNotification(progress)");
                                   }
                                 });
+                              progressCallback = nullptr;
+                              lease.release();
                             });
         }
         catch (...)
@@ -1524,12 +1527,13 @@ public:
 
   auto drainProtocolOpsOnStop() noexcept -> void
   {
-    if (!protocolOpsDrainScope_.isCurrentThreadActive())
+    const bool canJoinProtocolOps = !protocolOpsDrainScope_.isCurrentThreadActive() && !responseCallbackPumpScope_.isCurrentThreadActive();
+    if (canJoinProtocolOps)
     {
       protocolOpsDrainScope_.join();
     }
     failPendingProtocolOpsInline();
-    if (!protocolOpsDrainScope_.isCurrentThreadActive())
+    if (canJoinProtocolOps)
     {
       protocolOpsDrainScope_.join();
     }
@@ -1732,7 +1736,7 @@ public:
       drainProtocolOpsOnStop();
     }
     waitScopeOnHandlerExecutor(handlerQueuedScope_);
-    if (!callbackStrand_.running_in_this_thread())
+    if (!callbackStrand_.running_in_this_thread() && !responseCallbackPumpScope_.isCurrentThreadActive())
     {
       waitScopeOnHandlerExecutor(callbackQueuedScope_);
     }
@@ -1798,7 +1802,7 @@ public:
     postStopCallbackScope_.close();
     callbackQueuedScope_.close();
     handlerQueuedScope_.close();
-    if (!callbackStrand_.running_in_this_thread())
+    if (!callbackStrand_.running_in_this_thread() && !responseCallbackPumpScope_.isCurrentThreadActive())
     {
       waitScopeOnHandlerExecutor(postStopCallbackScope_);
       waitScopeOnHandlerExecutor(callbackQueuedScope_);
@@ -1898,7 +1902,7 @@ public:
   auto waitForActiveCallbacks() noexcept -> void
   {
     waitScopeOnHandlerExecutor(handlerQueuedScope_);
-    if (!callbackStrand_.running_in_this_thread())
+    if (!callbackStrand_.running_in_this_thread() && !responseCallbackPumpScope_.isCurrentThreadActive())
     {
       waitScopeOnHandlerExecutor(callbackQueuedScope_);
     }

@@ -1169,6 +1169,10 @@ auto RuntimeIoAccess::isIoStopped(const Runtime &runtime) noexcept -> bool
   {
     return true;
   }
+  if (runtime.state_->mode == Runtime::State::Mode::kManual)
+  {
+    return false;
+  }
   if (runtime.state_->ioContext != nullptr)
   {
     return runtime.state_->ioContext->stopped();
@@ -1237,7 +1241,11 @@ auto RuntimeIoAccess::isHandlerStopped(const Runtime &runtime) noexcept -> bool
   {
     return true;
   }
-  const boost::asio::io_context *ctx = runtime.state_->mode == Runtime::State::Mode::kManual ? runtime.state_->ioContext.get() : runtime.state_->handlerContext.get();
+  if (runtime.state_->mode == Runtime::State::Mode::kManual)
+  {
+    return false;
+  }
+  const boost::asio::io_context *ctx = runtime.state_->handlerContext.get();
   if (ctx != nullptr)
   {
     return ctx->stopped();
