@@ -369,6 +369,12 @@ public:
       std::unique_ptr<PendingResponseCallback> current(cursor);
       cursor = current->next;
     }
+    PendingProtocolOp *opCursor = pendingProtocolOps_.exchange(nullptr, std::memory_order_acq_rel);
+    while (opCursor != nullptr)
+    {
+      std::unique_ptr<PendingProtocolOp> current(opCursor);
+      opCursor = current->next;
+    }
   }
 
   Core(const Core &) = delete;
@@ -775,22 +781,15 @@ public:
 
   auto dispatchInbound(const RequestContext &context, const Request &request, ::mcp::detail::Completion<Response> completion) -> void
   {
-    boost::asio::post(protocolStrand_,
-                      [weakSelf = weak_from_this(), context, request, comp = std::move(completion)]() mutable -> void
+    const auto sharedComp = std::make_shared<::mcp::detail::Completion<Response>>(std::move(completion));
+    const RequestId requestId = request.id;
+    enqueueProtocolOp([context, request, sharedComp](Core &self) mutable -> void { self.admitAndScheduleInboundOnStrand(context, request, std::move(*sharedComp)); },
+                      [sharedComp, requestId]() mutable noexcept -> void
                       {
-                        const auto self = weakSelf.lock();
-                        if (!self)
+                        if (*sharedComp)
                         {
-                          comp.complete(detail::makeInternalErrorResponse(request.id, "Router shutdown before request handler completed."));
-                          return;
+                          static_cast<void>(sharedComp->tryCompleteInline(detail::makeInternalErrorResponse(requestId, "Router shutdown before request handler completed.")));
                         }
-                        const auto strandInv = self->protocolActivity_.tryEnter();
-                        if (!strandInv.has_value())
-                        {
-                          comp.complete(detail::makeInternalErrorResponse(request.id, "Router shutdown before request handler completed."));
-                          return;
-                        }
-                        self->admitAndScheduleInboundOnStrand(context, request, std::move(comp));
                       });
   }
 
@@ -892,6 +891,8 @@ public:
                             lease.release();
                             return;
                           }
+                          const auto pumpInvocation = self->responseCallbackPumpScope_.tryEnter();
+                          static_cast<void>(pumpInvocation);
                           const auto invocation = self->scope_.tryEnter();
                           lease.release();
                           if (!invocation.has_value())
@@ -923,6 +924,8 @@ public:
                                 lease.release();
                                 return;
                               }
+                              const auto pumpInvocation = self->responseCallbackPumpScope_.tryEnter();
+                              static_cast<void>(pumpInvocation);
                               const auto invocation = self->scope_.tryEnter();
                               lease.release();
                               if (!invocation.has_value())
@@ -1032,9 +1035,8 @@ public:
     Response rejected = detail::makeInternalErrorResponse(requestId, stopReason);
     const ErrorReporter reporter = snapshotErrorReporter();
     auto postStopLease = postStopCallbackScope_.tryAcquire();
-    if (runtime_->isShutdown() || runtime::RuntimeIoAccess::isHandlerStopped(*runtime_) || !postStopLease.has_value())
+    if (!postStopLease.has_value())
     {
-      postStopLease.reset();
       try
       {
         callback(std::move(rejected));
@@ -1112,11 +1114,6 @@ public:
             reportCurrentException(liveSelf != nullptr ? liveSelf->snapshotErrorReporter(fallbackReporter) : fallbackReporter, "Router::sendRequest(callback)");
           }
         };
-        if (self->runtime_->isShutdown() || runtime::RuntimeIoAccess::isHandlerStopped(*self->runtime_))
-        {
-          deliver();
-          return;
-        }
         self->enqueueResponseCallback(std::move(deliver));
       });
     asyncSendRequestWithLease(context, std::move(request), std::move(options), std::move(completion), std::move(*admissionLease));
@@ -1135,27 +1132,22 @@ public:
   {
     if (runtime_->isManual())
     {
-      boost::asio::post(
-        protocolStrand_,
-        [weakSelf = weak_from_this(), lease = std::move(admissionLease), context, req = std::move(request), opts = std::move(options), comp = std::move(completion)]() mutable
-          -> void
+      const auto sharedComp = std::make_shared<::mcp::detail::Completion<Response>>(std::move(completion));
+      const auto sharedLease = std::make_shared<::mcp::detail::AsyncScope::Lease>(std::move(admissionLease));
+      const RequestId requestId = request.id;
+      enqueueProtocolOp(
+        [sharedLease, context, req = std::move(request), opts = std::move(options), sharedComp](Core &self) mutable -> void
         {
-          const auto self = weakSelf.lock();
-          if (!self)
+          self.admitAndScheduleOutboundOnStrand(context, std::move(req), std::move(opts), std::move(*sharedComp));
+          sharedLease->release();
+        },
+        [sharedLease, sharedComp, requestId]() mutable noexcept -> void
+        {
+          if (*sharedComp)
           {
-            comp.complete(detail::makeInternalErrorResponse(req.id, "Router stopped before response was received."));
-            lease.release();
-            return;
+            static_cast<void>(sharedComp->tryCompleteInline(detail::makeInternalErrorResponse(requestId, "Router stopped before response was received.")));
           }
-          const auto strandInv = self->protocolActivity_.tryEnter();
-          if (!strandInv.has_value())
-          {
-            comp.complete(detail::makeInternalErrorResponse(req.id, "Router stopped before response was received."));
-            lease.release();
-            return;
-          }
-          self->admitAndScheduleOutboundOnStrand(context, std::move(req), std::move(opts), std::move(comp));
-          lease.release();
+          sharedLease->release();
         });
       return;
     }
@@ -1347,12 +1339,8 @@ public:
     }
   }
 
-  auto pumpPendingResponseCallbacks() noexcept -> void
+  auto drainPendingResponseCallbacksLoop() noexcept -> void
   {
-    const auto selfPin = weak_from_this().lock();
-    const auto pumpInvocation = responseCallbackPumpScope_.tryEnter();
-    static_cast<void>(pumpInvocation);
-
     while (true)
     {
       PendingResponseCallback *reversed = pendingResponseCallbacks_.exchange(nullptr, std::memory_order_acq_rel);
@@ -1389,6 +1377,44 @@ public:
     }
   }
 
+  auto pumpPendingResponseCallbacks() noexcept -> void
+  {
+    const auto selfPin = weak_from_this().lock();
+    if (responseCallbackPumpScope_.isCurrentThreadActive())
+    {
+      drainPendingResponseCallbacksLoop();
+      return;
+    }
+    while (true)
+    {
+      if (pendingResponseCallbacks_.load(std::memory_order_acquire) == nullptr)
+      {
+        return;
+      }
+      if (!callbackStrand_.running_in_this_thread())
+      {
+        responseCallbackPumpScope_.join();
+      }
+      if (!callbackPumpActive_.exchange(true, std::memory_order_acq_rel))
+      {
+        if (!callbackStrand_.running_in_this_thread())
+        {
+          responseCallbackPumpScope_.join();
+        }
+        const auto pumpInvocation = responseCallbackPumpScope_.tryEnter();
+        static_cast<void>(pumpInvocation);
+        drainPendingResponseCallbacksLoop();
+        callbackPumpActive_.store(false, std::memory_order_release);
+        if (pendingResponseCallbacks_.load(std::memory_order_acquire) == nullptr)
+        {
+          return;
+        }
+        continue;
+      }
+      responseCallbackPumpScope_.join();
+    }
+  }
+
   auto drainPendingResponseCallbacksInline() noexcept -> void
   {
     if (!callbackStrand_.running_in_this_thread() && !responseCallbackPumpScope_.isCurrentThreadActive())
@@ -1402,6 +1428,137 @@ public:
     }
   }
 
+  auto pumpPendingProtocolOpsOnStrand() noexcept -> void
+  {
+    const auto selfPin = weak_from_this().lock();
+    while (true)
+    {
+      PendingProtocolOp *reversed = pendingProtocolOps_.exchange(nullptr, std::memory_order_acq_rel);
+      if (reversed == nullptr)
+      {
+        return;
+      }
+      PendingProtocolOp *fifo = nullptr;
+      while (reversed != nullptr)
+      {
+        PendingProtocolOp *const next = reversed->next;
+        reversed->next = fifo;
+        fifo = reversed;
+        reversed = next;
+      }
+      while (fifo != nullptr)
+      {
+        std::unique_ptr<PendingProtocolOp> current(fifo);
+        fifo = current->next;
+        current->next = nullptr;
+        const auto strandInv = protocolActivity_.tryEnter();
+        if (strandInv.has_value() && current->run)
+        {
+          try
+          {
+            current->run(*this);
+          }
+          catch (...)
+          {
+            // noexcept strand pump.
+          }
+        }
+        else if (current->failOnStop)
+        {
+          current->failOnStop();
+        }
+        current.reset();
+      }
+    }
+  }
+
+  auto failPendingProtocolOpsInline() noexcept -> void
+  {
+    const auto selfPin = weak_from_this().lock();
+    while (true)
+    {
+      PendingProtocolOp *reversed = pendingProtocolOps_.exchange(nullptr, std::memory_order_acq_rel);
+      if (reversed == nullptr)
+      {
+        return;
+      }
+      PendingProtocolOp *fifo = nullptr;
+      while (reversed != nullptr)
+      {
+        PendingProtocolOp *const next = reversed->next;
+        reversed->next = fifo;
+        fifo = reversed;
+        reversed = next;
+      }
+      while (fifo != nullptr)
+      {
+        std::unique_ptr<PendingProtocolOp> current(fifo);
+        fifo = current->next;
+        current->next = nullptr;
+        if (current->failOnStop)
+        {
+          current->failOnStop();
+        }
+        current.reset();
+      }
+    }
+  }
+
+  auto enqueueProtocolOp(std::function<void(Core &)> run, std::function<void()> failOnStop) noexcept -> void
+  {
+    if (runtime_->isShutdown() || runtime::RuntimeIoAccess::isIoStopped(*runtime_))
+    {
+      if (failOnStop)
+      {
+        failOnStop();
+      }
+      return;
+    }
+    try
+    {
+      auto node = std::make_unique<PendingProtocolOp>();
+      node->run = std::move(run);
+      node->failOnStop = std::move(failOnStop);
+      PendingProtocolOp *const raw = node.release();
+      PendingProtocolOp *head = pendingProtocolOps_.load(std::memory_order_relaxed);
+      raw->next = head;
+      while (!pendingProtocolOps_.compare_exchange_weak(head, raw, std::memory_order_acq_rel, std::memory_order_relaxed))
+      {
+        raw->next = head;
+      }
+    }
+    catch (...)
+    {
+      if (failOnStop)
+      {
+        failOnStop();
+      }
+      return;
+    }
+
+    if (runtime_->isShutdown() || runtime::RuntimeIoAccess::isIoStopped(*runtime_))
+    {
+      failPendingProtocolOpsInline();
+      return;
+    }
+
+    try
+    {
+      boost::asio::post(protocolStrand_,
+                        [weakSelf = weak_from_this()]() mutable noexcept -> void
+                        {
+                          if (const auto self = weakSelf.lock())
+                          {
+                            self->pumpPendingProtocolOpsOnStrand();
+                          }
+                        });
+    }
+    catch (...)
+    {
+      failPendingProtocolOpsInline();
+    }
+  }
+
   auto enqueueResponseCallback(std::function<void()> deliver) noexcept -> void
   {
     try
@@ -1410,10 +1567,11 @@ public:
       node->deliver = std::move(deliver);
       PendingResponseCallback *const raw = node.release();
       PendingResponseCallback *head = pendingResponseCallbacks_.load(std::memory_order_relaxed);
-      do
+      raw->next = head;
+      while (!pendingResponseCallbacks_.compare_exchange_weak(head, raw, std::memory_order_acq_rel, std::memory_order_relaxed))
       {
         raw->next = head;
-      } while (!pendingResponseCallbacks_.compare_exchange_weak(head, raw, std::memory_order_acq_rel, std::memory_order_relaxed));
+      }
     }
     catch (...)
     {
@@ -1538,6 +1696,10 @@ public:
       // stop() is noexcept.
     }
 
+    if (runtime_->isShutdown() || runtime::RuntimeIoAccess::isIoStopped(*runtime_))
+    {
+      failPendingProtocolOpsInline();
+    }
     waitScopeOnHandlerExecutor(handlerQueuedScope_);
     if (!callbackStrand_.running_in_this_thread())
     {
@@ -1589,6 +1751,14 @@ public:
     {
       // stop() is noexcept.
     }
+    if (runtime_->isShutdown() || runtime::RuntimeIoAccess::isIoStopped(*runtime_))
+    {
+      failPendingProtocolOpsInline();
+    }
+    if (runtime_->isShutdown() || runtime::RuntimeIoAccess::isHandlerStopped(*runtime_))
+    {
+      drainPendingResponseCallbacksInline();
+    }
   }
 
   auto destroy() noexcept -> void
@@ -1612,6 +1782,7 @@ public:
     ErrorReporter releasedReporter;
     std::shared_ptr<StoppedOutboundBatch> releasedStoppedBatch;
 
+    destroyed_.store(true, std::memory_order_release);
     try
     {
       const bool ranOnStrand = invokeOnProtocolStrandSync<bool>(
@@ -1894,7 +2065,16 @@ private:
 
   auto snapshotErrorReporter(ErrorReporter fallback = {}) -> ErrorReporter
   {
-    return invokeOnProtocolStrandSync<ErrorReporter>([](Core *self) -> ErrorReporter { return self->errorReporter_; }, std::move(fallback));
+    if (destroyed_.load(std::memory_order_acquire))
+    {
+      return fallback;
+    }
+    ErrorReporter effectiveFallback = errorReporter_ ? errorReporter_ : std::move(fallback);
+    if (runtime_->isShutdown() || runtime::RuntimeIoAccess::isIoStopped(*runtime_))
+    {
+      return effectiveFallback;
+    }
+    return invokeOnProtocolStrandSync<ErrorReporter>([](Core *self) -> ErrorReporter { return self->errorReporter_; }, std::move(effectiveFallback));
   }
 
   static auto cancelTimerOnStrand(InFlightRequestState &state) noexcept -> void
@@ -2623,6 +2803,15 @@ private:
   };
   std::atomic<PendingResponseCallback *> pendingResponseCallbacks_ {nullptr};
   ::mcp::detail::AsyncScope responseCallbackPumpScope_;
+  std::atomic<bool> callbackPumpActive_ {false};
+  struct PendingProtocolOp
+  {
+    std::function<void(Core &)> run;
+    std::function<void()> failOnStop;
+    PendingProtocolOp *next = nullptr;
+  };
+  std::atomic<PendingProtocolOp *> pendingProtocolOps_ {nullptr};
+  std::atomic<bool> destroyed_ {false};
   ::mcp::detail::AsyncScope postShutdownOutboundGate_;
   ::mcp::detail::AsyncScope postShutdownOutboundActive_;
   std::optional<::mcp::detail::AsyncScope::Lease> postShutdownOutboundPendingLease_;
