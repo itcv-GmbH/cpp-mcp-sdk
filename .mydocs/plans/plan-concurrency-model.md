@@ -1201,17 +1201,17 @@ Saved uncommitted in `.docs/requirements/concurrency-audit-2026-12-06/evidence-h
 
 ## Appendix F: M2 record — RT + RTR (2026-12-07)
 
-Branch `rt/work`, stacked directly atop `fix/concurrency-h0` (`3ffb0eb`). Commits `75ec9af..53b12c9` implement packages **RT** and **RTR** jointly per section 10 (*"RT closes with RTR"*). Nothing is pushed.
+Branch `rt/work`, stacked directly atop `fix/concurrency-h0` (`3ffb0eb`). Commits `75ec9af..ec3201a` implement packages **RT** and **RTR** jointly per section 10 (*"RT closes with RTR"*). Nothing is pushed.
 
 ### F.1 Packages, closed rows and scenarios activated
 
-**RT (`75ec9af`, hardened in `d44a607`, `477f6c2`, `8b49995`, `d6f03ee`, `53b12c9`):**
+**RT (`75ec9af`, hardened in `d44a607`, `477f6c2`, `8b49995`, `d6f03ee`, `53b12c9`, `ec3201a`):**
 - Public `mcp::runtime::Runtime` (`create`, `shared`, `manual`, `adopt`, `ioExecutor`, `handlerExecutor`, `blockingExecutor`, `isManual`, `isShutdown`, `poll`, `runOne`, `shutdown`) and `mcp::runtime::RuntimeOptions` (`ioThreads = 2`, `handlerThreads = 0` -> `max(4, hardware_concurrency)`, `blockingThreads = 8`, `errorReporter`), plus `runtime` fields on `SessionOptions`, `ServerConfiguration`, `RouterOptions`, `HttpClientOptions`, `HttpServerOptions`, `StreamableHttpServerRunnerOptions`, `StdioServerRunnerOptions` and `CombinedServerRunnerOptions` (`SessionOptions::runtime` and `ServerConfiguration::runtime` wire into `Client` and `Server` routers in M2; client/server task pools and HTTP/stdio transport and runner wiring follow in M3/M4, noted on all six option headers).
 - Installed internal primitives under `include/mcp/detail/` (`AsyncScope`, `Completion<T>`, `CancelSource` / `CancelToken`).
 - Vertical slice (`75ec9af`): `Router::TimeoutHandlerGate` and `StreamableHttpServerRunner`'s `TransportHandle` / `SessionOutboundGate` moved onto `AsyncScope` (`TimeoutHandlerGate` was then removed altogether in RTR `3bb1a63`).
 - Activates **15** `CM` scenarios (`CM-P-001..003`, `CM-N-004`, `CM-P-005`, `CM-N-006`, `CM-P-007..011`, `CM-N-012`, `CM-P-013`, `CM-N-015`, `CM-N-016`; `CM-P-014` stays `planned` until CLI/SRV/HSV serve a client and server over an adopted `io_context`). Harness note: `CM-N-006`'s child-process debug `std::abort()` check runs only in `!NDEBUG` builds and is compiled out under `-DNDEBUG`.
 
-**RTR (`3bb1a63`, `872db19`, `374a69c`, `4ba4035`, `8b49995`, `d6f03ee`):**
+**RTR (`3bb1a63`, `872db19`, `374a69c`, `4ba4035`, `8b49995`, `d6f03ee`, `ec3201a`):**
 - Strand-confined `Router::Core` over `protocolStrand_` (`Runtime::ioExecutor()`) and `callbackStrand_` (`Runtime::handlerExecutor()`), coordinated via `AsyncScope`, `Completion<Response>`, `CancelSource`, and `boost::asio::steady_timer` bound to `protocolStrand_`. `src/jsonrpc/` now contains **zero** `thread_pool`, `std::thread`, `.detach()`, `std::mutex`, `std::condition_variable`, `thread_local`, or `[this]` captures.
 - Public API changes per Appendix C and decision D7: added `jsonrpc::Responder`, `jsonrpc::AsyncRequestHandler`, `Router::registerRequestHandler(method, AsyncRequestHandler)`, `Router::registerAsyncRequestHandler`, `Router::adaptRequestHandler`, `Router::dispatchInbound`, `Router::sendRequest(…, ResponseCallback)`, `Router::asyncSendRequest`, `Router::stop`, `Router::abortAllInboundRequests`, `Router::waitForActiveCallbacks`; removed 0.3.0-only `Router::stopTimeoutWorker()`, `Router::isCurrentThreadTimeoutWorker()`, `Router::isCurrentThreadAnyTimeoutWorker()`; deprecated as ignored no-ops (`[[deprecated]]`) `Router::applySharedPools()`, `RouterOptions::completionPool`, and `RouterOptions::timeoutPool`. `Server::applySharedThreadPools()` (a 0.2.5 public API) keeps its non-deprecated signature as an ignored no-op pending owner sign-off in M4. All SDK-registered request handlers in `Client` and `Server` use `AsyncRequestHandler` with zero posts to `Runtime::blockingExecutor()` (`CM-N-038`).
 - Activates **9** `CM` scenarios (`CM-P-030..033`, `CM-N-034..038`, where `CM-P-032` also carries `"F1-10"` to replace retired `F1-P-973`) and **9** `GAP` router scenarios (`L1` active scenarios: `46 -> 79`, `L1` `prefix`: `114 -> 107`, `L1` `planned`: `75 -> 50`; `L6` `prefix`: `4`). Every closed gap row's regression failed or crashed on `fix/concurrency-h0` (`pre-rtr-falsification.log`):
@@ -1240,24 +1240,26 @@ Branch `rt/work`, stacked directly atop `fix/concurrency-h0` (`3ffb0eb`). Commit
 
 ### F.3 Records
 
-Saved uncommitted in `.docs/requirements/concurrency-audit-2026-12-06/evidence-m2-53b12c9/` (taken at `53b12c913bbd318d3fe2711fea3787d734535388`, `dirty: false`; only this plan update commit follows):
+Saved uncommitted in `.docs/requirements/concurrency-audit-2026-12-06/evidence-m2-ec3201a/` (taken at `ec3201aa0f35d402b80d83eee37ba5eeb920a964`, `dirty: false`; only this plan update commit follows):
 
 | Check | Result |
 |---|---|
 | macOS Release (`build/cm`), ASan+UBSan (`build/cm-asan`), TSan (`build/cm-tsan`), auth-off (`build/cm-authoff`) | 0 warnings, 0 errors in all four |
-| macOS Release full gating suite (`ctest -LE "cm_prefix\|benchmark"`) | 123 of 123 pass (294 s) |
-| macOS ASan+UBSan full gating suite | 123 of 123 pass (239 s) |
-| macOS TSan full gating suite | 123 of 123 pass (97 s) |
-| macOS auth-off lane (`mcp_sdk_test_auth_oauth_client_disabled` + `-E "authorization\|mcp_sdk_test_auth_oauth_client"`) | 1 of 1 and 101 of 101 pass (263 s) |
+| macOS Release full gating suite (`ctest -LE "cm_prefix"`, includes quick benchmark smoke) | 124 of 124 pass (269 s) |
+| macOS ASan+UBSan full gating suite (`ctest -LE "cm_prefix"`, includes quick benchmark smoke) | 124 of 124 pass (170 s) |
+| macOS TSan full gating suite (`ctest -LE "cm_prefix"`, includes quick benchmark smoke) | 124 of 124 pass (99 s, 0 TSan warnings) |
+| macOS auth-off lane (`-LE "cm_prefix\|benchmark" -E "^mcp_sdk_test_conformance_authorization\|^mcp_sdk_test_auth_oauth_client$"`, includes `mcp_sdk_test_auth_oauth_client_disabled`) | 102 of 102 pass (209 s) |
 | `run_checks.py` and the 8 Python tooling unit-test suites | 7 of 7 checks pass; 41, 70, 4, 18, 53, 10, 32 and 36 unit tests pass (264 total) |
 | Pre-RTR falsification (`pre-rtr-falsification.log` against `fix/concurrency-h0`) | All 9 activated `GAP` router scenarios (`GAP-P-101..103`, `GAP-P-105`, `GAP-P-110`, `GAP-P-111`, `GAP-N-103..105`) fail or crash before RTR |
 | macOS isolated scenarios (`L1-cm-isolated-macos`, `--verify`, `dirty: false`) | 186 run: all 79 active pass; all 107 `prefix` fail (101) or crash (6); `--verify` exits 0 |
 | macOS L6 TSan isolated scenarios (`L6-cm-isolated-tsan-macos`, `--verify`, `dirty: false`) | 4 `prefix` run: all 4 fail (`abort_on_error=0`, exit code 66) as expected; `--verify` exits 0 |
-| L8 200× TSan soak (`soak-tsan-rt-rtr-200x.log` across all 8 RT+RTR suites) | 8 of 8 suites × 200 iterations = 1600 of 1600 runs pass (1651.3 s) |
-| L9 full benchmark (`bench-macos-53b12c913bbd318d3fe2711fea3787d734535388.json`) | 8 scenarios complete with 0 failed requests and 0 background errors (HTTP `ping` @ 64: `4961 req/s`, `p50 12.372 ms`; HTTP `tools/call` @ 64: `5274 req/s`, `p50 12.053 ms`; stdio `ping` @ 64: `34131 req/s`, `p50 1.855 ms`; stdio `tools/call` @ 64: `27632 req/s`, `p50 2.216 ms`; process-shared `Runtime::shared()` initializes 26 workers on first router creation while legacy `Client`/runner pools remain until M3/M4) |
-| Linux GCC 14 (`ubuntu:24.04` container): full build + full gating suite (`ctest -LE "cm_prefix\|benchmark"`) | 0 warnings, 0 errors; 123 of 123 pass (250 s) |
+| L8 200× TSan soak (`soak-tsan-rt-rtr-200x.log` across all 8 RT+RTR suites) | 8 of 8 suites × 200 iterations = 1600 of 1600 runs pass (1690.5 s, 0 TSan warnings) |
+| L9 full benchmark (`bench-macos-ec3201aa0f35d402b80d83eee37ba5eeb920a964.json`) | 8 scenarios complete with 0 failed requests and 0 background errors (HTTP `ping` @ 64: `6181 req/s`, `p50 10.420 ms`; HTTP `tools/call` @ 64: `6619 req/s`, `p50 9.234 ms`; stdio `ping` @ 64: `38903 req/s`, `p50 1.615 ms`; stdio `tools/call` @ 64: `30141 req/s`, `p50 2.084 ms`; process-shared `Runtime::shared()` initializes 26 workers on first router creation while legacy `Client`/runner pools remain until M3/M4) |
+| Linux GCC 14 (`ubuntu:24.04` container): full build + full gating suite (`ctest -LE "cm_prefix"`, includes quick benchmark smoke) | 0 warnings, 0 errors; 124 of 124 pass (241 s) |
 | Linux GCC 14: isolated scenarios (`L1-cm-isolated-linux-gcc14`, `dirty: false`) | 186 run: all 79 active pass; 106 `prefix` fail (101) or crash (5); 1 `prefix` passes on Linux/libstdc++ (`GAP-P-806`, libc++-specific exit bug) |
 
 ### F.4 Spot-check for gate M2
 
 **Round 1** (`.mydocs/plans/concurrency-model/m2-spot-check.md`, unedited), on `7ef1e9b`. The reviewer audited all 14 M2 rows (`CM-01`, `CM-06..09`, `CM-14`, `G-05`, `G-18..20`, `G-30`, `G-33`, `G-75`, `G-78`), verified fails-before on `3ffb0eb` and `297/297` 3× passes-after across Release / ASan+UBSan / TSan, plus unlisted adversarial variations and OOM checks, allow-list, headers, `CHANGELOG.md`, `removed-test-map.md`, and `evidence-m2-8b49995/`. Verdict: **MISMATCH** (10 findings: 6 executed product defects, 1 read-only product defect, 3 plan/header/test-map parity mismatches). All 10 findings were fixed in `d6f03ee`, followed by `53b12c9` (eliminating a `RetiredRegistry` vs `DeferredClientReaper` static-teardown order crash and fitting `OwnedExecutor` inside `boost::asio::any_io_executor`'s 24-byte SBO buffer so `prefer(fork)` never heap-allocates inside `strand_executor_service::post()`), and Appendix F was updated above.
+
+**Round 2** (`.mydocs/plans/concurrency-model/m2-spot-check-round2.md`, unedited), on `22b9ddd`. The reviewer verified all 10 Round-1 fixes, both `53b12c9` fixes, all repository checks, allow-list ratchets, header/changelog/test-map parity, `evidence-m2-53b12c9/`, and `297/297` 3× passes across Release / ASan+UBSan / TSan, then ran fresh unlisted adversarial testing. Verdict: **MISMATCH** (5 executed product defects: R2-1 `OwnedExecutor::execute` data race on mutable `forkMode_`/`holdsFence_` and double-release of `submissionFence`; R2-2 `Runtime::shutdown()` destroying `io_context` before `submissionFence` drained concurrent `steady_timer`/strand `query(execution::context)` users; R2-3 permanent deadlock when `Runtime::shutdown()` ran concurrently with an external caller while an `OwnedExecutor` worker was already active; R2-4 permanent deadlock when `Router::stop()` ran inside a `callbackStrand_` self-stop callback after `sendRequest(…, cb)` had queued `dispatchCallback` on the same strand; R2-5 `Router` dropping a `ResponseCallback` on `callbackStrand_` self-stop instead of delivering the cancelled response in violation of Invariant 4). All 5 defects were fixed with regression tests in `ec3201a`, all Round-2 adversarial reproducers pass across Release / ASan+UBSan / TSan, and fresh `evidence-m2-ec3201a/` records were captured above.
