@@ -743,6 +743,10 @@ public:
 
       if (!ticket.admitted)
       {
+        if (ticket.rejectedResponse.has_value() && ticket.rejectedCompletion)
+        {
+          ticket.rejectedCompletion.complete(std::move(*ticket.rejectedResponse));
+        }
         return responseFuture;
       }
 
@@ -870,45 +874,31 @@ public:
       {
         return;
       }
-      auto guard = callbackQueuedScope_.tryAcquire();
-      if (!guard.has_value())
-      {
-        return;
-      }
-      boost::asio::post(callbackStrand_,
-                        [weakSelf = weak_from_this(),
-                         lease = std::move(*guard),
-                         progressCallback = std::move(plan.progressCallback),
-                         methodHandler = std::move(plan.methodHandler),
-                         reporter = std::move(plan.reporter),
-                         context,
-                         notification,
-                         progressUpdate]() mutable -> void
-                        {
-                          const auto self = weakSelf.lock();
-                          if (!self)
-                          {
-                            lease.release();
-                            return;
-                          }
-                          self->runSerializedCallback(
-                            [&]() -> void
-                            {
-                              const auto invocation = self->scope_.tryEnter();
-                              if (!invocation.has_value())
-                              {
-                                return;
-                              }
-                              runNotificationCallbacks(context, notification, progressUpdate, progressCallback, methodHandler, reporter);
-                            });
-                          progressCallback = nullptr;
-                          methodHandler = nullptr;
-                          lease.release();
-                        });
+      enqueueResponseCallback(
+        [weakSelf = weak_from_this(),
+         progressCallback = std::move(plan.progressCallback),
+         methodHandler = std::move(plan.methodHandler),
+         reporter = std::move(plan.reporter),
+         context,
+         notification,
+         progressUpdate]() mutable noexcept -> void
+        {
+          const auto self = weakSelf.lock();
+          if (!self)
+          {
+            return;
+          }
+          const auto invocation = self->scope_.tryEnter();
+          if (!invocation.has_value())
+          {
+            return;
+          }
+          runNotificationCallbacks(context, notification, progressUpdate, progressCallback, methodHandler, reporter);
+        });
       return;
     }
 
-    if (plan.progressCallback && progressUpdate.has_value() && !scope_.isClosed())
+    if (plan.progressCallback && progressUpdate.has_value())
     {
       if (auto guard = callbackQueuedScope_.tryAcquire(); guard.has_value())
       {
@@ -953,6 +943,10 @@ public:
         {
           // Runtime rejected post during shutdown.
         }
+      }
+      if (pushed)
+      {
+        schedulePendingResponseCallbackPump();
       }
     }
 
@@ -1145,7 +1139,20 @@ public:
       enqueueProtocolOp(
         [sharedLease, context, req = std::move(request), opts = std::move(options), sharedComp](Core &self) mutable -> void
         {
-          self.admitAndScheduleOutboundOnStrand(context, std::move(req), std::move(opts), std::move(*sharedComp));
+          const RequestId reqId = req.id;
+          bool ranOnStrand = false;
+          {
+            const auto strandInv = self.protocolActivity_.tryEnter();
+            if (strandInv.has_value())
+            {
+              self.admitAndScheduleOutboundOnStrand(context, std::move(req), std::move(opts), std::move(*sharedComp));
+              ranOnStrand = true;
+            }
+          }
+          if (!ranOnStrand && *sharedComp)
+          {
+            static_cast<void>(sharedComp->tryCompleteInline(detail::makeInternalErrorResponse(reqId, "Router stopped before response was received.")));
+          }
           sharedLease->release();
         },
         [sharedLease, sharedComp, requestId]() mutable noexcept -> void
@@ -1470,8 +1477,7 @@ public:
         std::unique_ptr<PendingProtocolOp> current(fifo);
         fifo = current->next;
         current->next = nullptr;
-        const auto strandInv = protocolActivity_.tryEnter();
-        if (strandInv.has_value() && current->run)
+        if (current->run)
         {
           try
           {
@@ -1527,6 +1533,10 @@ public:
 
   auto drainProtocolOpsOnStop() noexcept -> void
   {
+    if (!runtime_->isShutdown() && !runtime::RuntimeIoAccess::isIoStopped(*runtime_))
+    {
+      return;
+    }
     const bool canJoinProtocolOps = !protocolOpsDrainScope_.isCurrentThreadActive() && !responseCallbackPumpScope_.isCurrentThreadActive();
     if (canJoinProtocolOps)
     {
@@ -1594,7 +1604,7 @@ public:
     }
   }
 
-  auto enqueueResponseCallback(std::function<void()> deliver) noexcept -> void
+  auto pushPendingResponseCallback(std::function<void()> &deliver) noexcept -> bool
   {
     try
     {
@@ -1607,23 +1617,16 @@ public:
       {
         raw->next = head;
       }
+      return true;
     }
     catch (...)
     {
-      if (deliver)
-      {
-        try
-        {
-          deliver();
-        }
-        catch (...)
-        {
-          // noexcept fallback.
-        }
-      }
-      return;
+      return false;
     }
+  }
 
+  auto schedulePendingResponseCallbackPump() noexcept -> void
+  {
     if (runtime_->isShutdown() || runtime::RuntimeIoAccess::isHandlerStopped(*runtime_))
     {
       drainPendingResponseCallbacksInline();
@@ -1645,6 +1648,26 @@ public:
     {
       pumpPendingResponseCallbacks();
     }
+  }
+
+  auto enqueueResponseCallback(std::function<void()> deliver) noexcept -> void
+  {
+    if (!pushPendingResponseCallback(deliver))
+    {
+      if (deliver)
+      {
+        try
+        {
+          deliver();
+        }
+        catch (...)
+        {
+          // noexcept fallback.
+        }
+      }
+      return;
+    }
+    schedulePendingResponseCallbackPump();
   }
 
   auto drainCallbackStrand() noexcept -> void
@@ -1731,10 +1754,7 @@ public:
       // stop() is noexcept.
     }
 
-    if (runtime_->isShutdown() || runtime::RuntimeIoAccess::isIoStopped(*runtime_))
-    {
-      drainProtocolOpsOnStop();
-    }
+    drainProtocolOpsOnStop();
     waitScopeOnHandlerExecutor(handlerQueuedScope_);
     if (!callbackStrand_.running_in_this_thread() && !responseCallbackPumpScope_.isCurrentThreadActive())
     {
@@ -1786,10 +1806,7 @@ public:
     {
       // stop() is noexcept.
     }
-    if (runtime_->isShutdown() || runtime::RuntimeIoAccess::isIoStopped(*runtime_))
-    {
-      drainProtocolOpsOnStop();
-    }
+    drainProtocolOpsOnStop();
     if (runtime_->isShutdown() || runtime::RuntimeIoAccess::isHandlerStopped(*runtime_))
     {
       drainPendingResponseCallbacksInline();
@@ -1901,6 +1918,10 @@ public:
 
   auto waitForActiveCallbacks() noexcept -> void
   {
+    if (runtime_->isShutdown())
+    {
+      drainPendingResponseCallbacksInline();
+    }
     waitScopeOnHandlerExecutor(handlerQueuedScope_);
     if (!callbackStrand_.running_in_this_thread() && !responseCallbackPumpScope_.isCurrentThreadActive())
     {
@@ -1908,6 +1929,10 @@ public:
     }
     drainCallbackStrand();
     scope_.join();
+    if (runtime_->isShutdown())
+    {
+      drainPendingResponseCallbacksInline();
+    }
     activeCallbacksScope_.join();
   }
 
@@ -2015,6 +2040,8 @@ private:
     ::mcp::detail::AsyncScope::Lease lease;
     AsyncRequestHandler handler;
     Responder responder;
+    std::optional<Response> rejectedResponse;
+    ::mcp::detail::Completion<Response> rejectedCompletion;
   };
 
   struct InFlightRequestState
@@ -2398,23 +2425,26 @@ private:
 
     if (!detail::isStatelessRequestContext(context) && !seenRequestIdsBySender_.insert(sender, request.id))
     {
-      completion.complete(Response {
+      ticket.rejectedResponse = Response {
         makeErrorResponse(makeInvalidRequestError(std::nullopt, "Duplicate request id for sender within session."), request.id),
-      });
+      };
+      ticket.rejectedCompletion = std::move(completion);
       return ticket;
     }
 
     const auto handlerIt = requestHandlers_.find(request.method);
     if (handlerIt == requestHandlers_.end() || !handlerIt->second)
     {
-      completion.complete(Response {makeErrorResponse(makeMethodNotFoundError(), request.id)});
+      ticket.rejectedResponse = Response {makeErrorResponse(makeMethodNotFoundError(), request.id)};
+      ticket.rejectedCompletion = std::move(completion);
       return ticket;
     }
     AsyncRequestHandler handler = handlerIt->second;
 
     if (inboundStopped_ || scope_.isClosed())
     {
-      completion.complete(detail::makeInternalErrorResponse(request.id, "Router is shutting down."));
+      ticket.rejectedResponse = detail::makeInternalErrorResponse(request.id, "Router is shutting down.");
+      ticket.rejectedCompletion = std::move(completion);
       return ticket;
     }
     pruneCompletedInboundOnStrand();
@@ -2426,18 +2456,20 @@ private:
     }
     if (activeInbound >= maxConcurrentInFlightRequests_)
     {
-      completion.complete(Response {
+      ticket.rejectedResponse = Response {
         makeErrorResponse(makeInvalidRequestError(std::nullopt, "Exceeded configured max concurrent in-flight inbound requests."), request.id),
-      });
+      };
+      ticket.rejectedCompletion = std::move(completion);
       return ticket;
     }
 
     auto &senderRequests = inboundRequestsBySender_[sender];
     if (senderRequests.find(request.id) != senderRequests.end())
     {
-      completion.complete(Response {
+      ticket.rejectedResponse = Response {
         makeErrorResponse(makeInvalidRequestError(std::nullopt, "Duplicate request id for an in-flight request of this sender."), request.id),
-      });
+      };
+      ticket.rejectedCompletion = std::move(completion);
       return ticket;
     }
 
@@ -2451,9 +2483,10 @@ private:
         {
           inboundRequestsBySender_.erase(sender);
         }
-        completion.complete(Response {
+        ticket.rejectedResponse = Response {
           makeErrorResponse(makeInvalidRequestError(std::nullopt, "Duplicate progress token for active inbound request."), request.id),
-        });
+        };
+        ticket.rejectedCompletion = std::move(completion);
         return ticket;
       }
     }
@@ -2465,7 +2498,8 @@ private:
       {
         inboundRequestsBySender_.erase(sender);
       }
-      completion.complete(detail::makeInternalErrorResponse(request.id, "Router is shutting down."));
+      ticket.rejectedResponse = detail::makeInternalErrorResponse(request.id, "Router is shutting down.");
+      ticket.rejectedCompletion = std::move(completion);
       return ticket;
     }
 
@@ -2562,12 +2596,24 @@ private:
 
   auto admitAndScheduleInboundOnStrand(const RequestContext &context, const Request &request, ::mcp::detail::Completion<Response> completion) -> void
   {
-    InboundTicket ticket = admitInboundOnStrand(context, request, std::move(completion));
+    InboundTicket ticket;
+    {
+      const auto strandInv = protocolActivity_.tryEnter();
+      if (!strandInv.has_value())
+      {
+        static_cast<void>(completion.tryCompleteInline(detail::makeInternalErrorResponse(request.id, "Router shutdown before request handler completed.")));
+        return;
+      }
+      ticket = admitInboundOnStrand(context, request, std::move(completion));
+    }
     if (!ticket.admitted)
     {
+      if (ticket.rejectedResponse.has_value() && ticket.rejectedCompletion)
+      {
+        ticket.rejectedCompletion.complete(std::move(*ticket.rejectedResponse));
+      }
       return;
     }
-
     const ErrorReporter reporter = errorReporter_;
     try
     {
