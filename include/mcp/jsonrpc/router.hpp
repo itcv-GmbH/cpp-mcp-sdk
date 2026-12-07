@@ -32,17 +32,24 @@ namespace mcp::jsonrpc
  *
  * @par Thread-Safety Classification: Thread-safe
  *
- * `Router` is a handle over a shared strand-confined protocol core:
- * - Routing tables, request correlation, outbound timers, and promise fulfilment execute on a
- *   protocol strand over `Runtime::ioExecutor()`.
+ * `Router` is a handle over a shared protocol core:
+ * - Routing tables and request correlation are guarded by one internal lock. The lock is never
+ *   held while user code runs, so every method may be called from any thread, including from a
+ *   handler or callback of the same router.
+ * - Outbound request timeouts run on `Runtime::ioExecutor()`.
  * - `dispatchInbound()` invokes request handlers on `Runtime::handlerExecutor()` (pending legacy
  *   `std::future` handlers are awaited on `Runtime::blockingExecutor()`); synchronous
  *   `dispatchRequest()` invokes the handler inline on the calling thread on threaded runtimes and
  *   on `Runtime::handlerExecutor()` on `Runtime::manual()`.
- * - Progress callbacks and asynchronous response callbacks execute in order on a callback strand
- *   over `Runtime::handlerExecutor()`; `dispatchNotification()` runs notification method handlers
- *   inline on the calling thread on threaded runtimes and on the callback strand on
+ * - Progress callbacks and asynchronous response callbacks execute one at a time, in order, on
+ *   `Runtime::handlerExecutor()`; `dispatchNotification()` runs notification method handlers
+ *   inline on the calling thread on threaded runtimes and in that same order on
  *   `Runtime::manual()`.
+ * - Once the handler executor no longer runs (after `Runtime::shutdown()`), callbacks that are
+ *   still queued run on the thread that calls `stop()`, `stopOutboundRequests()`,
+ *   `waitForActiveCallbacks()` or the destructor.
+ * - On `Runtime::manual()` nothing runs until the runtime is polled; `stop()`,
+ *   `stopOutboundRequests()` and `waitForActiveCallbacks()` poll it themselves.
  */
 class MCP_SDK_EXPORT Router
 {
@@ -77,22 +84,30 @@ public:
   auto unregisterHandler(const std::string &method) -> bool;
 
   auto dispatchRequest(const RequestContext &context, const Request &request) -> std::future<Response>;
+  /// Dispatches @p request to its handler on the handler executor. A request that is refused
+  /// completes @p completion before this call returns.
   auto dispatchInbound(const RequestContext &context, const Request &request, ::mcp::detail::Completion<Response> completion) -> void;
   auto dispatchNotification(const RequestContext &context, const Notification &notification) -> void;
 
   auto sendRequest(const RequestContext &context, Request request, OutboundRequestOptions options = {}) -> std::future<Response>;
   auto sendRequest(const RequestContext &context, Request request, OutboundRequestOptions options, ResponseCallback callback) -> void;
+  /// Sends @p request through the outbound sender on the handler executor. A request that is
+  /// refused completes @p completion before this call returns.
   auto asyncSendRequest(const RequestContext &context, Request request, OutboundRequestOptions options, ::mcp::detail::Completion<Response> completion) -> void;
 
   auto sendNotification(const RequestContext &context, Notification notification) const -> void;
   auto dispatchResponse(const RequestContext &context, const Response &response) -> bool;
 
-  /// Closes the router, completes all pending outbound and inbound requests with @p reason,
-  /// and waits for active callbacks (except frames on the calling stack) to finish.
+  /// Closes the router, completes all pending outbound requests with @p reason, waits for active
+  /// handlers, senders and callbacks to finish, and then fails the inbound requests that are still
+  /// unanswered. Frames on the calling stack, and callbacks queued behind a callback on the calling
+  /// stack, are not waited for. Two threads that call this from inside a handler or callback do not
+  /// wait for each other.
   auto stop(std::string_view reason = "Router stopped before response was received.") noexcept -> void;
 
-  /// Aborts all currently in-flight outbound requests with an internal error carrying @p reason
-  /// and rejects subsequent outbound requests with the same error.
+  /// Aborts all currently in-flight outbound requests with an internal error carrying @p reason,
+  /// rejects subsequent outbound requests with the same error, and waits like
+  /// `waitForActiveCallbacks()`, so no outbound sender call is still running when it returns.
   auto stopOutboundRequests(std::string_view reason = "Router stopped before response was received.") -> void;
 
   /// Aborts one in-flight outbound request immediately, cancelling its timeout timer and completing
@@ -104,11 +119,13 @@ public:
   auto abortAllInFlightRequests(std::string_view reason) -> std::size_t;
 
   /// Completes every currently pending inbound request immediately with an internal error carrying
-  /// @p reason without permanently closing the router to future dispatches.
+  /// @p reason without permanently closing the router to future dispatches. Handlers of these
+  /// requests that have not started yet do not run.
   auto abortAllInboundRequests(std::string_view reason = "Router stopped before request handler completed.") -> std::size_t;
 
-  /// Waits until all currently active router callbacks (except frames on the calling stack) finish,
-  /// without permanently closing the router.
+  /// Waits until all currently active router handlers, senders and callbacks finish and the queued
+  /// callbacks have run, without permanently closing the router. The exceptions listed for
+  /// `stop()` apply.
   auto waitForActiveCallbacks() noexcept -> void;
 
   auto emitProgress(

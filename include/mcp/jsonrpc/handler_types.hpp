@@ -47,7 +47,7 @@ using RequestHandler = std::function<std::future<Response>(const RequestContext 
  *
  * @par Callback Threading Rules:
  * - Invoked on the calling thread by `Router::dispatchNotification()` on threaded runtimes, and in
- *   order on the router's callback strand on `Runtime::manual()`
+ *   order with the router's callbacks on the handler executor on `Runtime::manual()`
  * - Exceptions are caught and reported via the error reporter
  * @section Exceptions
  *
@@ -67,7 +67,9 @@ using NotificationHandler = std::function<void(const RequestContext &, const Not
  * implementation provided by the user.
  *
  * @par Callback Threading Rules:
- * - Invoked off the protocol strand so blocking transports never stall timers or routing
+ * - Invoked on the handler executor, or on the calling thread for `Router::sendNotification()`,
+ *   `Router::emitProgress()` and the future-returning `Router::sendRequest()` on a threaded runtime;
+ *   never while the router holds its internal lock
  * - Must be set before dispatching outbound messages
  *
  * @section Exceptions

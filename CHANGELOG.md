@@ -43,8 +43,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `registerTool` and `unregisterTool` report `notifications/tools/list_changed` send failures via `errorReporter`
   instead of throwing after mutating the registry, and a task whose creation is reported as failed no longer stays
   `working` in the task store.
-- **`Router`**: moved onto a strand-confined core over `Runtime` with zero private thread pools, detached threads, or
-  locks. Pending legacy `std::future` handlers await on `Runtime::blockingExecutor()` without stalling ready or async
+- **`Router`**: moved onto `Runtime` with zero private thread pools or detached threads; its state is guarded by one
+  internal lock that is never held while user code runs. Pending legacy `std::future` handlers await on
+  `Runtime::blockingExecutor()` without stalling ready or async
   requests on the same or sibling routers; `Router::stop()` and `Server::stop()` immediately fail pending inbound requests
   instead of waiting for `~Router()`; concurrent `stopOutboundRequests()` calls wait until all stopped promises are
   completed; in-flight `OutboundMessageSender` calls finish before `stopOutboundRequests()` completes their futures and
@@ -67,14 +68,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Removed
 
 - Unreleased `Router::stopTimeoutWorker()`, `Router::isCurrentThreadTimeoutWorker()`, and
-  `Router::isCurrentThreadAnyTimeoutWorker()` (superseded by `Router::stop()` and strand-bound `Runtime` timers).
+  `Router::isCurrentThreadAnyTimeoutWorker()` (superseded by `Router::stop()` and `Runtime` timers).
 
 ### Changed
 
 - Request handlers dispatched via `Router::dispatchInbound()` run on `Runtime::handlerExecutor()`, and `Router`
-  progress callbacks and asynchronous response callbacks run in order on a callback strand over
+  progress callbacks and asynchronous response callbacks run one at a time, in order, on
   `Runtime::handlerExecutor()` (synchronous `Router::dispatchRequest()` and `Router::dispatchNotification()` method
-  handlers continue to run inline on threaded runtimes and on the runtime's strand on `Runtime::manual()`).
+  handlers continue to run inline on threaded runtimes and when polled on `Runtime::manual()`). Once the handler
+  executor has stopped, callbacks still queued run on the thread that calls `Router::stop()`,
+  `Router::stopOutboundRequests()` or `Router::waitForActiveCallbacks()`.
 - A moved-from `HttpServerRuntime` or `StreamableHttpServerRunner` throws `std::logic_error` from `start()`, from the
   handler setters and from `options()`.
 - Documentation: the default of `sharedCompletionPool` is a fixed pool of 4 workers; `client.hpp` no longer names a

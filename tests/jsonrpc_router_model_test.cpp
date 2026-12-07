@@ -1813,7 +1813,7 @@ TEST_CASE("router: stop after Runtime::shutdown delivers in-flight callbacks bef
     CHECK(reports.load(std::memory_order_acquire) == 2);
   }
 
-  SECTION("R7-1/R7-3: protocolOps drain gate and immutable errorReporter")
+  SECTION("R7-1/R7-3: a second stop waits for the first stop's deliveries, and errorReporter is immutable")
   {
     {
       auto rt = mcp::runtime::Runtime::manual();
@@ -1842,8 +1842,10 @@ TEST_CASE("router: stop after Runtime::shutdown delivers in-flight callbacks bef
       mcp::detail::Completion<mcp::jsonrpc::Response> c2(
         boost::asio::any_io_executor {}, [&comp2Done](mcp::detail::Completion<mcp::jsonrpc::Response>::Result) -> void { comp2Done.fetch_add(1, std::memory_order_acq_rel); });
 
-      router->dispatchInbound(ctx, req1, std::move(c1));
-      router->dispatchInbound(ctx, req2, std::move(c2));
+      // Two outbound requests stay in flight: the sender only runs when the runtime is polled.
+      // stop() then fails both, running these completions on the stopping thread.
+      router->asyncSendRequest(ctx, req1, {}, std::move(c1));
+      router->asyncSendRequest(ctx, req2, {}, std::move(c2));
       rt->shutdown();
 
       std::thread s1([&router]() -> void { router->stop("s1"); });
@@ -2493,7 +2495,7 @@ TEST_CASE("router: stop after Runtime::shutdown delivers in-flight callbacks bef
       rt->shutdown();
     }
 
-    // (e) R9-3: throwing handlerExecutor in admitAndScheduleInboundOnStrand() catch(...) racing stop() is race-free.
+    // (e) R9-3: a handlerExecutor that throws while dispatchInbound() posts the handler, racing stop(), is race-free.
     {
       for (int round = 0; round < 5; ++round)
       {
@@ -2504,27 +2506,21 @@ TEST_CASE("router: stop after Runtime::shutdown delivers in-flight callbacks bef
         auto handlerGuard = boost::asio::make_work_guard(handlerCtx);
         auto blockingGuard = boost::asio::make_work_guard(blockingCtx);
         auto shouldThrow = std::make_shared<std::atomic<bool>>(false);
-        auto throwOnThread = std::make_shared<std::atomic<std::thread::id>>();
-        std::thread ioWorker(
-          [&]() -> void
-          {
-            throwOnThread->store(std::this_thread::get_id(), std::memory_order_release);
-            ioCtx.run();
-          });
+        // The handler is posted on the thread that calls dispatchInbound(): only that post throws.
+        auto throwOnThread = std::make_shared<std::atomic<std::thread::id>>(std::this_thread::get_id());
+        std::thread ioWorker([&]() -> void { ioCtx.run(); });
         std::thread handlerWorker([&]() -> void { handlerCtx.run(); });
         std::thread blockingWorker([&]() -> void { blockingCtx.run(); });
-        while (throwOnThread->load(std::memory_order_acquire) == std::thread::id {})
-        {
-          std::this_thread::yield();
-        }
         auto rt = mcp::runtime::Runtime::adopt(
           ioCtx.get_executor(), boost::asio::any_io_executor(ThrowingExec {handlerCtx.get_executor(), shouldThrow, throwOnThread}), blockingCtx.get_executor());
         mcp::jsonrpc::RouterOptions rOpts;
         rOpts.runtime = rt;
         auto router = std::make_shared<mcp::jsonrpc::Router>(rOpts);
+        std::atomic<int> handlerCalls {0};
         router->registerAsyncRequestHandler("echo",
-                                            [](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Request &req, mcp::jsonrpc::Responder resp) -> void
+                                            [&handlerCalls](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Request &req, mcp::jsonrpc::Responder resp) -> void
                                             {
+                                              handlerCalls.fetch_add(1, std::memory_order_acq_rel);
                                               mcp::jsonrpc::SuccessResponse ok;
                                               ok.id = req.id;
                                               ok.result = mcp::jsonrpc::JsonValue::object();
@@ -2551,6 +2547,7 @@ TEST_CASE("router: stop after Runtime::shutdown delivers in-flight callbacks bef
           std::this_thread::sleep_for(std::chrono::milliseconds {2});
         }
         CHECK(completed.load(std::memory_order_acquire) == 16);
+        CHECK(handlerCalls.load(std::memory_order_acquire) == 0);
         router.reset();
         rt->shutdown();
         ioGuard.reset();
@@ -2704,6 +2701,146 @@ TEST_CASE("router: stop after Runtime::shutdown delivers in-flight callbacks bef
       CHECK(lateAfterStop.load(std::memory_order_acquire) == 0);
       router.reset();
       rt->shutdown();
+    }
+  }
+
+  SECTION("a completion that another thread delivers is waited for by stop, and two stopping deliveries do not wait for each other")
+  {
+    const RequestContext ctx {};
+
+    // (a) stop() does not return while another thread is still inside a completion the router delivers.
+    {
+      mcp::runtime::RuntimeOptions rtOpts;
+      rtOpts.ioThreads = 1;
+      rtOpts.handlerThreads = 1;
+      rtOpts.blockingThreads = 1;
+      auto rt = mcp::runtime::Runtime::create(rtOpts);
+      RouterOptions rOpts;
+      rOpts.runtime = rt;
+      Router router(rOpts);
+      router.setOutboundMessageSender([](const RequestContext &, const Message &) -> void {});
+
+      std::promise<void> inCompletion;
+      std::promise<void> release;
+      auto releaseFut = release.get_future().share();
+      std::atomic<bool> completionDone {false};
+      std::atomic<bool> doneAtStopReturn {false};
+
+      router.asyncSendRequest(ctx,
+                              makeRequest(1, "ping"),
+                              {},
+                              mcp::detail::Completion<Response>(
+                                [&inCompletion, releaseFut, &completionDone](mcp::detail::Completion<Response>::Result) -> void
+                                {
+                                  inCompletion.set_value();
+                                  releaseFut.wait();
+                                  completionDone.store(true, std::memory_order_release);
+                                }));
+      std::thread responder([&router, &ctx]() -> void { static_cast<void>(router.dispatchResponse(ctx, makeSuccess(RequestId {std::int64_t {1}}))); });
+      REQUIRE(inCompletion.get_future().wait_for(kBound) == std::future_status::ready);
+
+      std::thread stopper(
+        [&router, &completionDone, &doneAtStopReturn]() -> void
+        {
+          router.stop("stop-during-delivery");
+          doneAtStopReturn.store(completionDone.load(std::memory_order_acquire), std::memory_order_release);
+        });
+      std::this_thread::sleep_for(std::chrono::milliseconds {20});
+      release.set_value();
+      stopper.join();
+      responder.join();
+      CHECK(doneAtStopReturn.load(std::memory_order_acquire));
+      rt->shutdown();
+    }
+
+    // (b) A completion on one thread and a response callback on the handler thread both stop the
+    //     router: neither stop waits for the other, while the runtime runs and after its shutdown.
+    for (const bool shutdownFirst : {false, true})
+    {
+      for (const bool completionStopsOutboundOnly : {false, true})
+      {
+        mcp::runtime::RuntimeOptions rtOpts;
+        rtOpts.ioThreads = 1;
+        rtOpts.handlerThreads = 1;
+        rtOpts.blockingThreads = 1;
+        auto rt = mcp::runtime::Runtime::create(rtOpts);
+        RouterOptions rOpts;
+        rOpts.runtime = rt;
+        auto router = std::make_shared<Router>(rOpts);
+        std::atomic<int> sent {0};
+        router->setOutboundMessageSender([&sent](const RequestContext &, const Message &) -> void { sent.fetch_add(1, std::memory_order_acq_rel); });
+
+        std::promise<void> inCallback;
+        std::promise<void> inCompletion;
+        std::promise<void> go;
+        auto goFut = go.get_future().share();
+        std::atomic<bool> callbackDone {false};
+        std::atomic<bool> completionDone {false};
+
+        router->sendRequest(ctx,
+                            makeRequest(1, "ping"),
+                            OutboundRequestOptions {},
+                            [&router, &inCallback, goFut, &callbackDone](Response) -> void
+                            {
+                              inCallback.set_value();
+                              goFut.wait();
+                              router->stop("from-callback");
+                              callbackDone.store(true, std::memory_order_release);
+                            });
+        router->asyncSendRequest(ctx,
+                                 makeRequest(2, "ping"),
+                                 {},
+                                 mcp::detail::Completion<Response>(
+                                   [&router, &inCompletion, goFut, &completionDone, completionStopsOutboundOnly](mcp::detail::Completion<Response>::Result) -> void
+                                   {
+                                     inCompletion.set_value();
+                                     goFut.wait();
+                                     if (completionStopsOutboundOnly)
+                                     {
+                                       router->stopOutboundRequests("from-completion");
+                                     }
+                                     else
+                                     {
+                                       router->stop("from-completion");
+                                     }
+                                     completionDone.store(true, std::memory_order_release);
+                                   }));
+        while (sent.load(std::memory_order_acquire) < 2)
+        {
+          std::this_thread::yield();
+        }
+
+        REQUIRE(router->dispatchResponse(ctx, makeSuccess(RequestId {std::int64_t {1}})));
+        REQUIRE(inCallback.get_future().wait_for(kBound) == std::future_status::ready);
+        std::thread responder([&router, &ctx]() -> void { static_cast<void>(router->dispatchResponse(ctx, makeSuccess(RequestId {std::int64_t {2}}))); });
+        REQUIRE(inCompletion.get_future().wait_for(kBound) == std::future_status::ready);
+
+        std::thread shutdownThread;
+        if (shutdownFirst)
+        {
+          shutdownThread = std::thread([&rt]() -> void { rt->shutdown(); });
+          while (!rt->isShutdown())
+          {
+            std::this_thread::yield();
+          }
+        }
+        go.set_value();
+        responder.join();
+        if (shutdownThread.joinable())
+        {
+          shutdownThread.join();
+        }
+        const auto deadline = std::chrono::steady_clock::now() + kBound;
+        while (!callbackDone.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline)
+        {
+          std::this_thread::sleep_for(std::chrono::milliseconds {1});
+        }
+        CHECK(callbackDone.load(std::memory_order_acquire));
+        CHECK(completionDone.load(std::memory_order_acquire));
+        router->stop("cleanup");
+        router.reset();
+        rt->shutdown();
+      }
     }
   }
 }
