@@ -105,7 +105,6 @@ struct Runtime::State
   std::optional<detail::AsyncScope::Lease> serviceShutdownPendingLease;
   detail::AsyncScope externalJoinGate;
   std::optional<detail::AsyncScope::Lease> externalJoinPendingLease;
-  detail::AsyncScope adoptedIoFrames;
   detail::AsyncScope adoptedHandlerFrames;
   std::shared_ptr<void> retiredRegistry;
   [[nodiscard]] auto runningInOwnedThread() const noexcept -> bool
@@ -871,7 +870,7 @@ auto Runtime::ioExecutor() const -> boost::asio::any_io_executor
 {
   if (state_->mode == State::Mode::kAdopted)
   {
-    return State::AdoptedExecutorWrapper<boost::asio::any_io_executor>(state_->adoptedIo, state_, &state_->adoptedIoFrames);
+    return State::AdoptedExecutorWrapper<boost::asio::any_io_executor>(state_->adoptedIo, state_);
   }
   return State::OwnedExecutor(state_, State::OwnedPoolKind::kIo);
 }
@@ -1054,51 +1053,6 @@ static auto isExecutorRunningInCurrentThread(const boost::asio::any_io_executor 
   return false;
 }
 
-static auto pollAdoptedExecutorOneOnCurrentThread(const Runtime &runtime, const boost::asio::any_io_executor &exec, std::string_view component) noexcept -> bool
-{
-  if (!exec)
-  {
-    return false;
-  }
-  if (const auto *ioExec = exec.target<boost::asio::io_context::executor_type>(); ioExec != nullptr)
-  {
-    auto &ioCtx = ioExec->context();
-    if (ioCtx.stopped() || !ioExec->running_in_this_thread())
-    {
-      return false;
-    }
-    try
-    {
-      return ioCtx.poll_one() > 0;
-    }
-    catch (...)
-    {
-      runtime.reportError(component, "Exception escaped handler while pumping io_context");
-      return true;
-    }
-  }
-  auto &ctx = boost::asio::query(exec, boost::asio::execution::context);
-  if (boost::asio::has_service<boost::asio::detail::scheduler>(ctx))
-  {
-    auto &sched = boost::asio::use_service<boost::asio::detail::scheduler>(ctx);
-    if (!sched.can_dispatch() || sched.stopped())
-    {
-      return false;
-    }
-    try
-    {
-      boost::system::error_code errorCode;
-      return sched.poll_one(errorCode) > 0;
-    }
-    catch (...)
-    {
-      runtime.reportError(component, "Exception escaped handler while pumping scheduler");
-      return true;
-    }
-  }
-  return false;
-}
-
 static auto isAdoptedExecutorStopped(const boost::asio::any_io_executor &exec) noexcept -> bool
 {
   if (!exec)
@@ -1113,52 +1067,6 @@ static auto isAdoptedExecutorStopped(const boost::asio::any_io_executor &exec) n
   if (boost::asio::has_service<boost::asio::detail::scheduler>(ctx))
   {
     return boost::asio::use_service<boost::asio::detail::scheduler>(ctx).stopped();
-  }
-  return false;
-}
-
-auto RuntimeIoAccess::runningInIoThread(const Runtime &runtime) noexcept -> bool
-{
-  if (runtime.state_ == nullptr)
-  {
-    return false;
-  }
-  if (runtime.state_->ioContext != nullptr)
-  {
-    return runtime.state_->ioContext->get_executor().running_in_this_thread();
-  }
-  if (runtime.state_->mode == Runtime::State::Mode::kAdopted)
-  {
-    return isExecutorRunningInCurrentThread(runtime.state_->adoptedIo, runtime.state_->adoptedIoFrames);
-  }
-  return false;
-}
-
-auto RuntimeIoAccess::pollIoOneOnCurrentThread(Runtime &runtime) noexcept -> bool
-{
-  if (runtime.state_ == nullptr || runtime.state_->shutDown.load(std::memory_order_acquire))
-  {
-    return false;
-  }
-  if (boost::asio::io_context *ctx = runtime.state_->ioContext.get(); ctx != nullptr)
-  {
-    if (ctx->stopped() || !ctx->get_executor().running_in_this_thread())
-    {
-      return false;
-    }
-    try
-    {
-      return ctx->poll_one() > 0;
-    }
-    catch (...)
-    {
-      runtime.reportError("Runtime::ioPoll", "Exception escaped handler while pumping io_context");
-      return true;
-    }
-  }
-  if (runtime.state_->mode == Runtime::State::Mode::kAdopted)
-  {
-    return pollAdoptedExecutorOneOnCurrentThread(runtime, runtime.state_->adoptedIo, "Runtime::ioPoll");
   }
   return false;
 }
@@ -1201,36 +1109,6 @@ auto RuntimeIoAccess::runningInHandlerThread(const Runtime &runtime) noexcept ->
   if (runtime.state_->mode == Runtime::State::Mode::kAdopted)
   {
     return isExecutorRunningInCurrentThread(runtime.state_->adoptedHandlers, runtime.state_->adoptedHandlerFrames);
-  }
-  return false;
-}
-
-auto RuntimeIoAccess::pollHandlerOneOnCurrentThread(Runtime &runtime) noexcept -> bool
-{
-  if (runtime.state_ == nullptr || runtime.state_->shutDown.load(std::memory_order_acquire))
-  {
-    return false;
-  }
-  boost::asio::io_context *ctx = runtime.state_->mode == Runtime::State::Mode::kManual ? runtime.state_->ioContext.get() : runtime.state_->handlerContext.get();
-  if (ctx != nullptr)
-  {
-    if (ctx->stopped() || !ctx->get_executor().running_in_this_thread())
-    {
-      return false;
-    }
-    try
-    {
-      return ctx->poll_one() > 0;
-    }
-    catch (...)
-    {
-      runtime.reportError("Runtime::handlerPoll", "Exception escaped handler while pumping handler io_context");
-      return true;
-    }
-  }
-  if (runtime.state_->mode == Runtime::State::Mode::kAdopted)
-  {
-    return pollAdoptedExecutorOneOnCurrentThread(runtime, runtime.state_->adoptedHandlers, "Runtime::handlerPoll");
   }
   return false;
 }

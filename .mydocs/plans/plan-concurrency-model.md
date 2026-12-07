@@ -236,8 +236,8 @@ Consequences that are part of the contract:
 
 ### 6.6 Router
 
-- `RouterCore` on the protocol strand. Internal API: `asyncSendRequest(context, request, options, Completion<Response>)`, `sendNotification`, `dispatchInbound`.
-- Outbound: the timer is a `steady_timer` on the I/O executor bound to the strand. A timeout cancels the operation through its slot, then sends `notifications/cancelled` as a separate asynchronous send. It never queues behind the request it cancels (row G-03).
+- `Router::Core` keeps its state behind one leaf mutex (decision D16, deviation DEV-4; the first version put it on the protocol strand, see Appendix F.5). Nothing runs under the mutex: no user code, no completion, no post, no wait. The core waits in one place, on one `AsyncScope`. Response and progress callbacks run from one ordered queue that the core owns. Internal API: `asyncSendRequest(context, request, options, Completion<Response>)`, `sendNotification`, `dispatchInbound`.
+- Outbound: the timer is a `steady_timer` on the I/O executor. A timeout cancels the operation through its slot, then sends `notifications/cancelled` as a separate asynchronous send. It never queues behind the request it cancels (row G-03).
 - A request registered after `close()` is refused before anything is written (row G-19).
 - Inbound: new `AsyncRequestHandler = std::function<void(const RequestContext &, const Request &, Responder)>`; `Responder` is move-only and exactly-once. The existing `RequestHandler` (returns `std::future<Response>`) stays and is adapted: a ready future completes at once; a pending one is waited for on the blocking executor. All SDK-registered handlers use the async form.
 - Public surface kept: `sendRequest` and `dispatchRequest` returning futures. Added: `sendRequest(context, request, options, callback)`.
@@ -544,6 +544,7 @@ A deviation is not an approved reduction in scope. Each one names its unlock pat
 | DEV-1 (pre-registered, not yet invoked) | On Windows, a stdin read that cannot be interrupted is abandoned at stop: the reader thread keeps only shared state and ends with the process | No verified way yet to cancel a synchronous console or pipe read from another thread | CM-01 and CM-07 for the stdio server on Windows | STD establishes whether `CancelIoEx`/`CancelSynchronousIo` works; if it does, DEV-1 is never invoked |
 | DEV-2 | A legacy `RequestHandler` whose future is not ready holds one blocking-executor thread | `std::future` has no continuation; the signature is public since before 0.2.5 | CM-02 for user-supplied legacy handlers only | The owner removes the future-returning handler type (decision D7) |
 | DEV-3 | The policy check is pattern-based | A semantic check needs a clang plugin | CM-01, CM-02, CM-04, CM-05, CM-18 are proved by the pattern record plus sanitizer lanes, not by a proof | A clang-tidy check, if the owner wants one |
+| DEV-4 | The router keeps its protocol state behind one leaf mutex instead of on a strand. Rule M7 holds in substance: fulfilling a future never needs the handler executor | Eleven spot-check rounds ended in MISMATCH, and from round 5 on most findings were teardown defects in the router. Its synchronous public methods had to wait for the strand from every thread, and each case needed a gate of its own (Appendix F.5) | CM-04 and M7 for `src/jsonrpc/` | None planned. The policy record (`mutex: 1`, no `lock_ref_param`, no `manual_unlock`) and the TSan lane prove the leaf-lock rule for the router. CLI and SRV decide in their own packages whether they follow this model |
 
 Rows under a deviation can reach **locally exercised** at most until the unlock.
 
@@ -608,6 +609,7 @@ D1 to D15 were decided by the owner on 2026-12-06: every recommendation below wa
 | D13 | Independent spot-check | A separate reviewer agent reporting to the owner, as in the extensions plan |
 | D14 | Consumer dry-run before the tag | Recommended this time: the handler threading contract changes. The earlier decision (none) was made for an additive release |
 | D15 | `boost::asio::any_io_executor` in the public `Runtime` API | Accept. Public headers already expose `boost::asio::thread_pool` |
+| D16 | The router after eleven failed M2 spot-checks | **Decided by the owner on 2026-12-08:** simplify the router instead of running a twelfth round on the strand-confined core. One state lock, one activity gate, one ordered callback queue (deviation DEV-4, Appendix F.5) |
 
 Set by the implementer unless the owner objects:
 
