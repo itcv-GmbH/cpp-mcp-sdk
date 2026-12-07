@@ -361,7 +361,15 @@ public:
     postShutdownInboundPendingLease_ = postShutdownInboundGate_.tryAcquire();
     postShutdownInboundGate_.close();
   }
-  ~Core() noexcept = default;
+  ~Core() noexcept
+  {
+    PendingResponseCallback *cursor = pendingResponseCallbacks_.exchange(nullptr, std::memory_order_acq_rel);
+    while (cursor != nullptr)
+    {
+      std::unique_ptr<PendingResponseCallback> current(cursor);
+      cursor = current->next;
+    }
+  }
 
   Core(const Core &) = delete;
   auto operator=(const Core &) -> Core & = delete;
@@ -1017,6 +1025,42 @@ public:
     return responseFuture;
   }
 
+  auto deliverPostStopCallback(const RequestId &requestId, ResponseCallback callback) -> void
+  {
+    const auto stopReason =
+      invokeOnProtocolStrandSync<std::string>([](Core *self) -> std::string { return self->outboundStopReason_; }, std::string("Router stopped before response was received."));
+    Response rejected = detail::makeInternalErrorResponse(requestId, stopReason);
+    const ErrorReporter reporter = snapshotErrorReporter();
+    auto postStopLease = postStopCallbackScope_.tryAcquire();
+    if (runtime_->isShutdown() || runtime::RuntimeIoAccess::isHandlerStopped(*runtime_) || !postStopLease.has_value())
+    {
+      postStopLease.reset();
+      try
+      {
+        callback(std::move(rejected));
+      }
+      catch (...)
+      {
+        reportCurrentException(reporter, "Router::sendRequest(callback)");
+      }
+      return;
+    }
+    auto leasePtr = std::make_shared<::mcp::detail::AsyncScope::Lease>(std::move(*postStopLease));
+    enqueueResponseCallback(
+      [leasePtr = std::move(leasePtr), userCallback = std::move(callback), resp = std::move(rejected), reporter]() mutable noexcept -> void
+      {
+        try
+        {
+          userCallback(std::move(resp));
+        }
+        catch (...)
+        {
+          reportCurrentException(reporter, "Router::sendRequest(callback)");
+        }
+        leasePtr->release();
+      });
+  }
+
   auto sendRequestCallback(const RequestContext &context, Request request, OutboundRequestOptions options, ResponseCallback callback) -> void
   {
     if (!callback)
@@ -1029,89 +1073,51 @@ public:
     auto admissionLease = outboundAdmissionScope_.tryAcquire();
     if (!admissionLease.has_value())
     {
-      const auto stopReason =
-        invokeOnProtocolStrandSync<std::string>([](Core *self) -> std::string { return self->outboundStopReason_; }, std::string("Router stopped before response was received."));
-      Response rejected = detail::makeInternalErrorResponse(requestId, stopReason);
-      const ErrorReporter reporter = snapshotErrorReporter();
-      auto postStopLease = postStopCallbackScope_.tryAcquire();
-      if (runtime_->isShutdown() || runtime::RuntimeIoAccess::isHandlerStopped(*runtime_) || !postStopLease.has_value())
-      {
-        postStopLease.reset();
-        try
-        {
-          callback(std::move(rejected));
-        }
-        catch (...)
-        {
-          reportCurrentException(reporter, "Router::sendRequest(callback)");
-        }
-        return;
-      }
-      struct PostStopDelivery
-      {
-        ::mcp::detail::AsyncScope::Lease lease;
-        ResponseCallback userCallback;
-        Response resp;
-        ErrorReporter reporter;
-        bool delivered = false;
-
-        PostStopDelivery(::mcp::detail::AsyncScope::Lease leaseIn, ResponseCallback cbIn, Response respIn, ErrorReporter reporterIn) noexcept
-          : lease(std::move(leaseIn))
-          , userCallback(std::move(cbIn))
-          , resp(std::move(respIn))
-          , reporter(std::move(reporterIn))
-        {
-        }
-
-        auto deliver() noexcept -> void
-        {
-          if (delivered)
-          {
-            return;
-          }
-          delivered = true;
-          try
-          {
-            userCallback(std::move(resp));
-          }
-          catch (...)
-          {
-            reportCurrentException(reporter, "Router::sendRequest(callback)");
-          }
-          lease.release();
-        }
-
-        ~PostStopDelivery() noexcept { deliver(); }
-
-        PostStopDelivery(const PostStopDelivery &) = delete;
-        auto operator=(const PostStopDelivery &) -> PostStopDelivery & = delete;
-        PostStopDelivery(PostStopDelivery &&) = delete;
-        auto operator=(PostStopDelivery &&) -> PostStopDelivery & = delete;
-      };
-      auto delivery = std::make_shared<PostStopDelivery>(std::move(*postStopLease), std::move(callback), std::move(rejected), reporter);
-      boost::asio::post(callbackStrand_, [delivery = std::move(delivery)]() mutable noexcept -> void { delivery->deliver(); });
+      deliverPostStopCallback(requestId, std::move(callback));
       return;
     }
 
     const ErrorReporter fallbackReporter = snapshotErrorReporter();
     ::mcp::detail::Completion<Response> completion(
-      callbackStrand_,
+      boost::asio::any_io_executor {},
       [weakSelf = weak_from_this(), requestId, userCallback = std::move(callback), fallbackReporter](::mcp::detail::Completion<Response>::Result result) mutable -> void
       {
-        const auto self = weakSelf.lock();
-        const auto invocation = (self != nullptr) ? self->activeCallbacksScope_.tryEnter() : std::optional<::mcp::detail::AsyncScope::Invocation> {};
-        static_cast<void>(invocation);
         Response delivered = std::holds_alternative<Response>(result)
           ? std::move(std::get<Response>(result))
           : detail::makeInternalErrorResponse(requestId, std::get<::mcp::detail::Completion<Response>::Error>(result).message);
-        try
+        const auto self = weakSelf.lock();
+        if (!self)
         {
-          userCallback(std::move(delivered));
+          try
+          {
+            userCallback(std::move(delivered));
+          }
+          catch (...)
+          {
+            reportCurrentException(fallbackReporter, "Router::sendRequest(callback)");
+          }
+          return;
         }
-        catch (...)
+        auto deliver = [weakSelf, userCallback = std::move(userCallback), delivered = std::move(delivered), fallbackReporter]() mutable noexcept -> void
         {
-          reportCurrentException(self != nullptr ? self->snapshotErrorReporter() : fallbackReporter, "Router::sendRequest(callback)");
+          const auto liveSelf = weakSelf.lock();
+          const auto invocation = (liveSelf != nullptr) ? liveSelf->activeCallbacksScope_.tryEnter() : std::optional<::mcp::detail::AsyncScope::Invocation> {};
+          static_cast<void>(invocation);
+          try
+          {
+            userCallback(std::move(delivered));
+          }
+          catch (...)
+          {
+            reportCurrentException(liveSelf != nullptr ? liveSelf->snapshotErrorReporter(fallbackReporter) : fallbackReporter, "Router::sendRequest(callback)");
+          }
+        };
+        if (self->runtime_->isShutdown() || runtime::RuntimeIoAccess::isHandlerStopped(*self->runtime_))
+        {
+          deliver();
+          return;
         }
+        self->enqueueResponseCallback(std::move(deliver));
       });
     asyncSendRequestWithLease(context, std::move(request), std::move(options), std::move(completion), std::move(*admissionLease));
   }
@@ -1341,6 +1347,113 @@ public:
     }
   }
 
+  auto pumpPendingResponseCallbacks() noexcept -> void
+  {
+    const auto selfPin = weak_from_this().lock();
+    const auto pumpInvocation = responseCallbackPumpScope_.tryEnter();
+    static_cast<void>(pumpInvocation);
+
+    while (true)
+    {
+      PendingResponseCallback *reversed = pendingResponseCallbacks_.exchange(nullptr, std::memory_order_acq_rel);
+      if (reversed == nullptr)
+      {
+        return;
+      }
+      PendingResponseCallback *fifo = nullptr;
+      while (reversed != nullptr)
+      {
+        PendingResponseCallback *const next = reversed->next;
+        reversed->next = fifo;
+        fifo = reversed;
+        reversed = next;
+      }
+      while (fifo != nullptr)
+      {
+        std::unique_ptr<PendingResponseCallback> current(fifo);
+        fifo = current->next;
+        current->next = nullptr;
+        if (current->deliver)
+        {
+          try
+          {
+            current->deliver();
+          }
+          catch (...)
+          {
+            // deliver() catches and reports user callback exceptions.
+          }
+        }
+        current.reset();
+      }
+    }
+  }
+
+  auto drainPendingResponseCallbacksInline() noexcept -> void
+  {
+    if (!callbackStrand_.running_in_this_thread() && !responseCallbackPumpScope_.isCurrentThreadActive())
+    {
+      responseCallbackPumpScope_.join();
+    }
+    pumpPendingResponseCallbacks();
+    if (!callbackStrand_.running_in_this_thread() && !responseCallbackPumpScope_.isCurrentThreadActive())
+    {
+      responseCallbackPumpScope_.join();
+    }
+  }
+
+  auto enqueueResponseCallback(std::function<void()> deliver) noexcept -> void
+  {
+    try
+    {
+      auto node = std::make_unique<PendingResponseCallback>();
+      node->deliver = std::move(deliver);
+      PendingResponseCallback *const raw = node.release();
+      PendingResponseCallback *head = pendingResponseCallbacks_.load(std::memory_order_relaxed);
+      do
+      {
+        raw->next = head;
+      } while (!pendingResponseCallbacks_.compare_exchange_weak(head, raw, std::memory_order_acq_rel, std::memory_order_relaxed));
+    }
+    catch (...)
+    {
+      if (deliver)
+      {
+        try
+        {
+          deliver();
+        }
+        catch (...)
+        {
+          // noexcept fallback.
+        }
+      }
+      return;
+    }
+
+    if (runtime_->isShutdown() || runtime::RuntimeIoAccess::isHandlerStopped(*runtime_))
+    {
+      drainPendingResponseCallbacksInline();
+      return;
+    }
+
+    try
+    {
+      boost::asio::post(callbackStrand_,
+                        [weakSelf = weak_from_this()]() mutable noexcept -> void
+                        {
+                          if (const auto self = weakSelf.lock())
+                          {
+                            self->pumpPendingResponseCallbacks();
+                          }
+                        });
+    }
+    catch (...)
+    {
+      pumpPendingResponseCallbacks();
+    }
+  }
+
   auto drainCallbackStrand() noexcept -> void
   {
     if (runtime_->isManual())
@@ -1356,10 +1469,19 @@ public:
           // noexcept drain.
         }
       }
+      if (runtime_->isShutdown() || runtime::RuntimeIoAccess::isHandlerStopped(*runtime_))
+      {
+        drainPendingResponseCallbacksInline();
+      }
       return;
     }
-    if (callbackStrand_.running_in_this_thread() || runtime::RuntimeIoAccess::isHandlerStopped(*runtime_))
+    if (callbackStrand_.running_in_this_thread())
     {
+      return;
+    }
+    if (runtime_->isShutdown() || runtime::RuntimeIoAccess::isHandlerStopped(*runtime_))
+    {
+      drainPendingResponseCallbacksInline();
       return;
     }
     auto barrierLease = callbackBarrierScope_.tryAcquire();
@@ -1376,6 +1498,10 @@ public:
       return;
     }
     waitScopeOnHandlerExecutor(callbackBarrierScope_);
+    if (runtime_->isShutdown() || runtime::RuntimeIoAccess::isHandlerStopped(*runtime_))
+    {
+      drainPendingResponseCallbacksInline();
+    }
   }
 
   auto stop(std::string_view reason) noexcept -> void
@@ -1766,9 +1892,9 @@ private:
     }
   }
 
-  auto snapshotErrorReporter() -> ErrorReporter
+  auto snapshotErrorReporter(ErrorReporter fallback = {}) -> ErrorReporter
   {
-    return invokeOnProtocolStrandSync<ErrorReporter>([](Core *self) -> ErrorReporter { return self->errorReporter_; }, ErrorReporter {});
+    return invokeOnProtocolStrandSync<ErrorReporter>([](Core *self) -> ErrorReporter { return self->errorReporter_; }, std::move(fallback));
   }
 
   static auto cancelTimerOnStrand(InFlightRequestState &state) noexcept -> void
@@ -2490,6 +2616,13 @@ private:
   ::mcp::detail::AsyncScope activeCallbacksScope_;
   ::mcp::detail::AsyncScope handlerQueuedScope_;
   ::mcp::detail::AsyncScope callbackBarrierScope_;
+  struct PendingResponseCallback
+  {
+    std::function<void()> deliver;
+    PendingResponseCallback *next = nullptr;
+  };
+  std::atomic<PendingResponseCallback *> pendingResponseCallbacks_ {nullptr};
+  ::mcp::detail::AsyncScope responseCallbackPumpScope_;
   ::mcp::detail::AsyncScope postShutdownOutboundGate_;
   ::mcp::detail::AsyncScope postShutdownOutboundActive_;
   std::optional<::mcp::detail::AsyncScope::Lease> postShutdownOutboundPendingLease_;

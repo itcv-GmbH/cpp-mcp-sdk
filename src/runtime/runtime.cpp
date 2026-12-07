@@ -297,8 +297,7 @@ struct Runtime::State
     template<typename Function>
     auto execute(Function &&function) const -> void
     {
-      const auto fence = (state_ != nullptr) ? state_->executeFence.tryEnter() : std::optional<detail::AsyncScope::Invocation> {};
-      if (state_ == nullptr || !fence.has_value() || state_->shutDown.load(std::memory_order_acquire))
+      if (state_ == nullptr)
       {
         const auto dropped = std::forward<Function>(function);
         static_cast<void>(dropped);
@@ -313,22 +312,29 @@ struct Runtime::State
         }
         workFn();
       };
-      const auto inner = contextPtr()->get_executor();
-      if (blockingNever_ && continuation_)
       {
-        boost::asio::require(inner, boost::asio::execution::blocking_t::never, boost::asio::execution::relationship_t::continuation).execute(std::move(wrapped));
-      }
-      else if (blockingNever_)
-      {
-        boost::asio::require(inner, boost::asio::execution::blocking_t::never).execute(std::move(wrapped));
-      }
-      else if (continuation_)
-      {
-        boost::asio::require(inner, boost::asio::execution::relationship_t::continuation).execute(std::move(wrapped));
-      }
-      else
-      {
-        inner.execute(std::move(wrapped));
+        const auto fence = state_->executeFence.tryEnter();
+        if (!fence.has_value() || state_->shutDown.load(std::memory_order_acquire))
+        {
+          return;
+        }
+        const auto inner = contextPtr()->get_executor();
+        if (blockingNever_ && continuation_)
+        {
+          boost::asio::require(inner, boost::asio::execution::blocking_t::never, boost::asio::execution::relationship_t::continuation).execute(std::move(wrapped));
+        }
+        else if (blockingNever_)
+        {
+          boost::asio::require(inner, boost::asio::execution::blocking_t::never).execute(std::move(wrapped));
+        }
+        else if (continuation_)
+        {
+          boost::asio::require(inner, boost::asio::execution::relationship_t::continuation).execute(std::move(wrapped));
+        }
+        else
+        {
+          inner.execute(std::move(wrapped));
+        }
       }
     }
 

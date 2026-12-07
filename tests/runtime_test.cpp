@@ -794,3 +794,52 @@ TEST_CASE("runtime: concurrent shutdown and concurrent execute drain all queued 
     CHECK(weakRt.expired());
   }
 }
+
+TEST_CASE("runtime: dropped post calling shutdown does not deadlock executeFence", "[concurrency][cm]")
+{
+  for (int round = 0; round < 10; ++round)
+  {
+    mcp::runtime::RuntimeOptions opts;
+    opts.ioThreads = 1;
+    opts.handlerThreads = 1;
+    opts.blockingThreads = 1;
+    auto rt = mcp::runtime::Runtime::create(opts);
+    auto exec = rt->ioExecutor();
+
+    std::promise<void> workerEntered;
+    std::promise<void> releaseWorker;
+    auto releaseFuture = releaseWorker.get_future().share();
+    boost::asio::post(exec,
+                      [&workerEntered, releaseFuture]() -> void
+                      {
+                        workerEntered.set_value();
+                        releaseFuture.wait();
+                      });
+    REQUIRE(workerEntered.get_future().wait_for(std::chrono::seconds {5}) == std::future_status::ready);
+
+    std::atomic<bool> stopPosters {false};
+    std::atomic<int> dropCalls {0};
+    std::thread poster(
+      [&]() -> void
+      {
+        while (!stopPosters.load(std::memory_order_acquire))
+        {
+          mcp::detail::Completion<int> comp(boost::asio::any_io_executor {},
+                                            [rt, &dropCalls](mcp::detail::Completion<int>::Result) -> void
+                                            {
+                                              dropCalls.fetch_add(1, std::memory_order_acq_rel);
+                                              rt->shutdown();
+                                            });
+          boost::asio::post(exec, [c = std::move(comp)]() mutable -> void { c.complete(1); });
+        }
+      });
+
+    std::thread shutdownThread([&]() -> void { rt->shutdown(); });
+    std::this_thread::sleep_for(std::chrono::milliseconds {5});
+    releaseWorker.set_value();
+    shutdownThread.join();
+    stopPosters.store(true, std::memory_order_release);
+    poster.join();
+    CHECK(dropCalls.load(std::memory_order_acquire) >= 0);
+  }
+}

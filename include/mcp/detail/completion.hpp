@@ -235,7 +235,7 @@ private:
 
     auto schedule(Result result, DeliveryOrigin /*origin*/) noexcept -> void
     {
-      auto localExecutor = std::move(executor);
+      const auto localExecutor = std::move(executor);
       if (!localExecutor)
       {
         invokeHandlerOnce(std::move(result));
