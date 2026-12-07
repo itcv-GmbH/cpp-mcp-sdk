@@ -1930,4 +1930,306 @@ TEST_CASE("router: stop after Runtime::shutdown delivers in-flight callbacks bef
     rt->shutdown();
     router.reset();
   }
+
+  SECTION("R8-2/R9-1/R9-2: acyclic callback-to-protocol lock order prevents AB-BA deadlocks and premature stop return")
+  {
+    // (a) Owned runtime post-shutdown: cb1->stop() waits for in-progress rejected inbound Completion (R9-2)
+    //     while concurrent stop() from another thread draining outbound batch does not deadlock (R9-1b).
+    {
+      mcp::runtime::RuntimeOptions rtOpts;
+      rtOpts.ioThreads = 1;
+      rtOpts.handlerThreads = 1;
+      rtOpts.blockingThreads = 1;
+      auto rt = mcp::runtime::Runtime::create(rtOpts);
+      mcp::jsonrpc::RouterOptions rOpts;
+      rOpts.runtime = rt;
+      auto router = std::make_shared<mcp::jsonrpc::Router>(rOpts);
+      std::atomic<int> sentCount {0};
+      router->setOutboundMessageSender([&sentCount](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Message &) -> void
+                                       { sentCount.fetch_add(1, std::memory_order_acq_rel); });
+      const mcp::jsonrpc::RequestContext ctx {};
+
+      std::promise<void> inCb1;
+      std::promise<void> goCb1Stop;
+      auto goCb1StopFut = goCb1Stop.get_future().share();
+      std::promise<void> inComp2;
+      std::atomic<bool> comp2Finished {false};
+      std::atomic<bool> finishedAtStopReturn {false};
+      std::atomic<int> cb2Count {0};
+
+      mcp::jsonrpc::Request req1;
+      req1.id = std::int64_t {1};
+      req1.method = "ping";
+      router->sendRequest(ctx,
+                          std::move(req1),
+                          {},
+                          [&](mcp::jsonrpc::Response) -> void
+                          {
+                            inCb1.set_value();
+                            goCb1StopFut.wait();
+                            router->stop("from-cb1");
+                            finishedAtStopReturn.store(comp2Finished.load(std::memory_order_acquire), std::memory_order_release);
+                          });
+      mcp::jsonrpc::Request req2;
+      req2.id = std::int64_t {2};
+      req2.method = "ping";
+      router->sendRequest(ctx, std::move(req2), {}, [&](mcp::jsonrpc::Response) -> void { cb2Count.fetch_add(1, std::memory_order_acq_rel); });
+
+      while (sentCount.load(std::memory_order_acquire) < 2)
+      {
+        std::this_thread::yield();
+      }
+      mcp::jsonrpc::SuccessResponse ok1;
+      ok1.id = std::int64_t {1};
+      ok1.result = mcp::jsonrpc::JsonValue::object();
+      REQUIRE(router->dispatchResponse(ctx, mcp::jsonrpc::Response {ok1}));
+      REQUIRE(inCb1.get_future().wait_for(std::chrono::seconds {3}) == std::future_status::ready);
+
+      mcp::jsonrpc::Request unknownReq;
+      unknownReq.id = std::int64_t {3};
+      unknownReq.method = "unknown_r9_2";
+      mcp::detail::Completion<mcp::jsonrpc::Response> c2(boost::asio::any_io_executor {},
+                                                         [&](mcp::detail::Completion<mcp::jsonrpc::Response>::Result) -> void
+                                                         {
+                                                           inComp2.set_value();
+                                                           std::this_thread::sleep_for(std::chrono::milliseconds {40});
+                                                           comp2Finished.store(true, std::memory_order_release);
+                                                         });
+      router->dispatchInbound(ctx, unknownReq, std::move(c2));
+      REQUIRE(inComp2.get_future().wait_for(std::chrono::seconds {3}) == std::future_status::ready);
+
+      std::thread shutThread([&]() -> void { rt->shutdown(); });
+      while (!rt->isShutdown())
+      {
+        std::this_thread::yield();
+      }
+      std::thread stopThread([&]() -> void { router->stop("external-stop"); });
+      std::this_thread::sleep_for(std::chrono::milliseconds {15});
+      goCb1Stop.set_value();
+      stopThread.join();
+      shutThread.join();
+
+      CHECK(finishedAtStopReturn.load(std::memory_order_acquire));
+      CHECK(comp2Finished.load(std::memory_order_acquire));
+      CHECK(cb2Count.load(std::memory_order_acquire) == 1);
+      router.reset();
+    }
+
+    // (b) Live owned runtime: rejected inbound Completion calling waitForActiveCallbacks()
+    //     while cb1 calls stop() does not deadlock (R9-1e / R8-2).
+    {
+      mcp::runtime::RuntimeOptions rtOpts;
+      rtOpts.ioThreads = 1;
+      rtOpts.handlerThreads = 1;
+      rtOpts.blockingThreads = 1;
+      auto rt = mcp::runtime::Runtime::create(rtOpts);
+      mcp::jsonrpc::RouterOptions rOpts;
+      rOpts.runtime = rt;
+      auto router = std::make_shared<mcp::jsonrpc::Router>(rOpts);
+      std::atomic<int> sentCount {0};
+      router->setOutboundMessageSender([&sentCount](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Message &) -> void
+                                       { sentCount.fetch_add(1, std::memory_order_acq_rel); });
+      const mcp::jsonrpc::RequestContext ctx {};
+
+      std::promise<void> inCb1;
+      std::promise<void> inComp2;
+      auto inComp2Fut = inComp2.get_future();
+      std::atomic<bool> cb1StopDone {false};
+      std::atomic<bool> comp2Done {false};
+
+      mcp::jsonrpc::Request req1;
+      req1.id = std::int64_t {1};
+      req1.method = "ping";
+      router->sendRequest(ctx,
+                          std::move(req1),
+                          {},
+                          [&](mcp::jsonrpc::Response) -> void
+                          {
+                            inCb1.set_value();
+                            REQUIRE(inComp2Fut.wait_for(std::chrono::seconds {2}) == std::future_status::ready);
+                            router->stop("from-cb1-live");
+                            cb1StopDone.store(true, std::memory_order_release);
+                          });
+      while (sentCount.load(std::memory_order_acquire) < 1)
+      {
+        std::this_thread::yield();
+      }
+      mcp::jsonrpc::SuccessResponse ok1;
+      ok1.id = std::int64_t {1};
+      ok1.result = mcp::jsonrpc::JsonValue::object();
+      REQUIRE(router->dispatchResponse(ctx, mcp::jsonrpc::Response {ok1}));
+      REQUIRE(inCb1.get_future().wait_for(std::chrono::seconds {2}) == std::future_status::ready);
+
+      mcp::jsonrpc::Request unknownReq;
+      unknownReq.id = std::int64_t {2};
+      unknownReq.method = "unknown_live";
+      mcp::detail::Completion<mcp::jsonrpc::Response> c2(boost::asio::any_io_executor {},
+                                                         [&](mcp::detail::Completion<mcp::jsonrpc::Response>::Result) -> void
+                                                         {
+                                                           inComp2.set_value();
+                                                           router->waitForActiveCallbacks();
+                                                           comp2Done.store(true, std::memory_order_release);
+                                                         });
+      router->dispatchInbound(ctx, unknownReq, std::move(c2));
+
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds {3};
+      while ((!cb1StopDone.load(std::memory_order_acquire) || !comp2Done.load(std::memory_order_acquire)) && std::chrono::steady_clock::now() < deadline)
+      {
+        std::this_thread::sleep_for(std::chrono::milliseconds {5});
+      }
+      REQUIRE(cb1StopDone.load(std::memory_order_acquire));
+      REQUIRE(comp2Done.load(std::memory_order_acquire));
+      router->stop("cleanup");
+      router.reset();
+      rt->shutdown();
+    }
+  }
+
+  SECTION("R8-3/R8-4/R9-4/R9-5: waitForActiveCallbacks drains queued onProgress and manual post-shutdown notifications are dropped")
+  {
+    // (a) Live owned runtime: waitForActiveCallbacks() waits for onProgress queued behind cb1 by an in-flight handler (R8-3/R9-4).
+    {
+      mcp::runtime::RuntimeOptions rtOpts;
+      rtOpts.ioThreads = 1;
+      rtOpts.handlerThreads = 2;
+      rtOpts.blockingThreads = 1;
+      auto rt = mcp::runtime::Runtime::create(rtOpts);
+      mcp::jsonrpc::RouterOptions rOpts;
+      rOpts.runtime = rt;
+      auto router = std::make_shared<mcp::jsonrpc::Router>(rOpts);
+      std::atomic<int> sent {0};
+      router->setOutboundMessageSender([&sent](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Message &) -> void { sent.fetch_add(1, std::memory_order_acq_rel); });
+      const mcp::jsonrpc::RequestContext ctx {};
+
+      std::atomic<bool> waitReturned {false};
+      std::atomic<int> lateProg {0};
+      std::atomic<int> progRuns {0};
+      std::promise<void> slowEntered;
+      std::promise<void> releaseSlow;
+      auto releaseSlowFut = releaseSlow.get_future().share();
+      std::promise<void> cb1Entered;
+      auto cb1EnteredFut = cb1Entered.get_future();
+
+      router->registerAsyncRequestHandler("slow",
+                                          [&](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Request &req, mcp::jsonrpc::Responder resp) -> void
+                                          {
+                                            slowEntered.set_value();
+                                            releaseSlowFut.wait();
+                                            mcp::jsonrpc::SuccessResponse ok1;
+                                            ok1.id = std::int64_t {1};
+                                            ok1.result = mcp::jsonrpc::JsonValue::object();
+                                            static_cast<void>(router->dispatchResponse(ctx, mcp::jsonrpc::Response {ok1}));
+                                            REQUIRE(cb1EnteredFut.wait_for(std::chrono::seconds {2}) == std::future_status::ready);
+                                            mcp::jsonrpc::Notification progressNotif;
+                                            progressNotif.method = "notifications/progress";
+                                            mcp::jsonrpc::JsonValue progressParams(jsoncons::json_object_arg);
+                                            progressParams.insert_or_assign("progressToken", "pt_r9_4");
+                                            progressParams.insert_or_assign("progress", 1.0);
+                                            progressNotif.params = std::move(progressParams);
+                                            router->dispatchNotification(ctx, progressNotif);
+                                            mcp::jsonrpc::SuccessResponse okSlow;
+                                            okSlow.id = req.id;
+                                            okSlow.result = mcp::jsonrpc::JsonValue::object();
+                                            static_cast<void>(resp.respond(mcp::jsonrpc::Response {std::move(okSlow)}));
+                                          });
+
+      mcp::jsonrpc::Request req1;
+      req1.id = std::int64_t {1};
+      req1.method = "ping";
+      router->sendRequest(ctx,
+                          std::move(req1),
+                          {},
+                          [&](mcp::jsonrpc::Response) -> void
+                          {
+                            cb1Entered.set_value();
+                            std::this_thread::sleep_for(std::chrono::milliseconds {25});
+                          });
+
+      mcp::jsonrpc::Request req2;
+      req2.id = std::int64_t {2};
+      req2.method = "ping";
+      mcp::jsonrpc::JsonValue req2Params(jsoncons::json_object_arg);
+      mcp::jsonrpc::JsonValue req2Meta(jsoncons::json_object_arg);
+      req2Meta.insert_or_assign("progressToken", "pt_r9_4");
+      req2Params.insert_or_assign("_meta", std::move(req2Meta));
+      req2.params = std::move(req2Params);
+      mcp::jsonrpc::OutboundRequestOptions progOpts;
+      progOpts.onProgress = [&](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::ProgressUpdate &) -> void
+      {
+        std::this_thread::sleep_for(std::chrono::milliseconds {15});
+        if (waitReturned.load(std::memory_order_acquire))
+        {
+          lateProg.fetch_add(1, std::memory_order_acq_rel);
+        }
+        progRuns.fetch_add(1, std::memory_order_acq_rel);
+      };
+      router->sendRequest(ctx, std::move(req2), std::move(progOpts), [](mcp::jsonrpc::Response) -> void {});
+
+      while (sent.load(std::memory_order_acquire) < 2)
+      {
+        std::this_thread::yield();
+      }
+
+      mcp::jsonrpc::Request slowReq;
+      slowReq.id = std::int64_t {3};
+      slowReq.method = "slow";
+      router->dispatchInbound(ctx, slowReq, mcp::detail::Completion<mcp::jsonrpc::Response>([](mcp::detail::Completion<mcp::jsonrpc::Response>::Result) -> void {}));
+      REQUIRE(slowEntered.get_future().wait_for(std::chrono::seconds {2}) == std::future_status::ready);
+
+      std::thread releaseThread(
+        [&]() -> void
+        {
+          std::this_thread::sleep_for(std::chrono::milliseconds {10});
+          releaseSlow.set_value();
+        });
+      router->waitForActiveCallbacks();
+      waitReturned.store(true, std::memory_order_release);
+      releaseThread.join();
+
+      CHECK(lateProg.load(std::memory_order_acquire) == 0);
+      CHECK(progRuns.load(std::memory_order_acquire) == 1);
+      router->stop("done");
+      router.reset();
+      rt->shutdown();
+    }
+
+    // (b) Manual runtime: dispatchNotification() after rt->shutdown() invokes neither progress nor method handler (R9-5).
+    {
+      auto rt = mcp::runtime::Runtime::manual();
+      mcp::jsonrpc::RouterOptions rOpts;
+      rOpts.runtime = rt;
+      auto router = std::make_shared<mcp::jsonrpc::Router>(rOpts);
+      router->setOutboundMessageSender([](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Message &) -> void {});
+      const mcp::jsonrpc::RequestContext ctx {};
+      std::atomic<int> progRuns {0};
+      std::atomic<int> methodRuns {0};
+      router->registerNotificationHandler(
+        "notifications/progress", [&](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Notification &) -> void { methodRuns.fetch_add(1, std::memory_order_acq_rel); });
+      mcp::jsonrpc::Request req1;
+      req1.id = std::int64_t {1};
+      req1.method = "ping";
+      mcp::jsonrpc::JsonValue req1Params(jsoncons::json_object_arg);
+      mcp::jsonrpc::JsonValue req1Meta(jsoncons::json_object_arg);
+      req1Meta.insert_or_assign("progressToken", "pt_r9_5");
+      req1Params.insert_or_assign("_meta", std::move(req1Meta));
+      req1.params = std::move(req1Params);
+      mcp::jsonrpc::OutboundRequestOptions opts;
+      opts.onProgress = [&](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::ProgressUpdate &) -> void { progRuns.fetch_add(1, std::memory_order_acq_rel); };
+      router->sendRequest(ctx, std::move(req1), std::move(opts), [](mcp::jsonrpc::Response) -> void {});
+      static_cast<void>(rt->poll());
+      rt->shutdown();
+
+      mcp::jsonrpc::Notification progressNotif;
+      progressNotif.method = "notifications/progress";
+      mcp::jsonrpc::JsonValue progressParams(jsoncons::json_object_arg);
+      progressParams.insert_or_assign("progressToken", "pt_r9_5");
+      progressParams.insert_or_assign("progress", 1.0);
+      progressNotif.params = std::move(progressParams);
+      router->dispatchNotification(ctx, progressNotif);
+      CHECK(progRuns.load(std::memory_order_acquire) == 0);
+      CHECK(methodRuns.load(std::memory_order_acquire) == 0);
+      router->stop("done");
+      router.reset();
+    }
+  }
 }

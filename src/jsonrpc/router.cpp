@@ -1880,7 +1880,15 @@ public:
     }
   }
 
-  auto stopOutboundRequests(std::string_view reason) -> void { stopOutboundAndDrain(reason, MarkInboundStopped::kNo); }
+  auto stopOutboundRequests(std::string_view reason) -> void
+  {
+    stopOutboundAndDrain(reason, MarkInboundStopped::kNo);
+    if ((runtime_->isShutdown() || runtime::RuntimeIoAccess::isHandlerStopped(*runtime_)) && !callbackStrand_.running_in_this_thread()
+        && !responseCallbackPumpScope_.isCurrentThreadActive())
+    {
+      drainPendingResponseCallbacksInline();
+    }
+  }
 
   auto abortInFlightRequest(const RequestId &requestId, std::string_view reason) -> bool
   {
@@ -1936,7 +1944,8 @@ public:
 
   auto waitForActiveCallbacks() noexcept -> void
   {
-    if (runtime_->isShutdown())
+    if (protocolStrand_.running_in_this_thread() || protocolOpsDrainScope_.isCurrentThreadActive() || postShutdownOutboundActive_.isCurrentThreadActive()
+        || postShutdownInboundActive_.isCurrentThreadActive())
     {
       return;
     }
