@@ -767,21 +767,31 @@ TEST_CASE("Server tools/call task augmentation returns deferred result and enfor
   const mcp::jsonrpc::Response deniedGetResponse = dispatchRequest(*server, deniedGet, authB);
   assertErrorCode(deniedGetResponse, mcp::JsonRpcErrorCode::kInvalidParams);
 
+  // The worker stores the result first and reports the status second, so tasks/result can return
+  // before the notification is sent.
   bool sawStatusNotification = false;
+  const auto statusDeadline = std::chrono::steady_clock::now() + std::chrono::seconds {5};
+  while (!sawStatusNotification && std::chrono::steady_clock::now() < statusDeadline)
   {
-    const std::scoped_lock lock(messagesMutex);
-    for (const auto &message : outboundMessages)
     {
-      if (!std::holds_alternative<mcp::jsonrpc::Notification>(message))
+      const std::scoped_lock lock(messagesMutex);
+      for (const auto &message : outboundMessages)
       {
-        continue;
-      }
+        if (!std::holds_alternative<mcp::jsonrpc::Notification>(message))
+        {
+          continue;
+        }
 
-      const auto &notification = std::get<mcp::jsonrpc::Notification>(message);
-      if (notification.method == "notifications/tasks/status" && notification.params.has_value() && (*notification.params)["taskId"].as<std::string>() == taskId)
-      {
-        sawStatusNotification = true;
+        const auto &notification = std::get<mcp::jsonrpc::Notification>(message);
+        if (notification.method == "notifications/tasks/status" && notification.params.has_value() && (*notification.params)["taskId"].as<std::string>() == taskId)
+        {
+          sawStatusNotification = true;
+        }
       }
+    }
+    if (!sawStatusNotification)
+    {
+      std::this_thread::sleep_for(std::chrono::milliseconds {1});
     }
   }
 
