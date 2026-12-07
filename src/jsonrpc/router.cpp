@@ -900,48 +900,37 @@ public:
 
     if (plan.progressCallback && progressUpdate.has_value())
     {
-      if (auto guard = callbackQueuedScope_.tryAcquire(); guard.has_value())
+      bool pushed = false;
       {
-        try
+        const auto admission = scope_.tryEnter();
+        if (admission.has_value() && !runtime_->isShutdown())
         {
-          boost::asio::post(callbackStrand_,
-                            [weakSelf = weak_from_this(),
-                             lease = std::move(*guard),
-                             progressCallback = std::move(plan.progressCallback),
-                             reporter = plan.reporter,
-                             context,
-                             update = *progressUpdate]() mutable -> void
-                            {
-                              const auto self = weakSelf.lock();
-                              if (!self)
-                              {
-                                lease.release();
-                                return;
-                              }
-                              self->runSerializedCallback(
-                                [&]() -> void
-                                {
-                                  const auto invocation = self->scope_.tryEnter();
-                                  if (!invocation.has_value())
-                                  {
-                                    return;
-                                  }
-                                  try
-                                  {
-                                    progressCallback(context, update);
-                                  }
-                                  catch (...)
-                                  {
-                                    reportCurrentException(reporter, "Router::dispatchNotification(progress)");
-                                  }
-                                });
-                              progressCallback = nullptr;
-                              lease.release();
-                            });
-        }
-        catch (...)
-        {
-          // Runtime rejected post during shutdown.
+          std::function<void()> deliver = [weakSelf = weak_from_this(),
+                                           progressCallback = std::move(plan.progressCallback),
+                                           reporter = plan.reporter,
+                                           context,
+                                           update = *progressUpdate]() mutable noexcept -> void
+          {
+            const auto self = weakSelf.lock();
+            if (!self)
+            {
+              return;
+            }
+            const auto invocation = self->scope_.tryEnter();
+            if (!invocation.has_value())
+            {
+              return;
+            }
+            try
+            {
+              progressCallback(context, update);
+            }
+            catch (...)
+            {
+              reportCurrentException(reporter, "Router::dispatchNotification(progress)");
+            }
+          };
+          pushed = pushPendingResponseCallback(deliver);
         }
       }
       if (pushed)
