@@ -99,7 +99,7 @@ struct Runtime::State
   std::atomic<std::size_t> activeWorkers {0};
   std::mutex stopMutex;
   bool shuttingDownServices = false;
-
+  detail::AsyncScope executeFence;
   detail::AsyncScope serviceShutdownGate;
   detail::AsyncScope serviceShutdownActiveFrames;
   std::optional<detail::AsyncScope::Lease> serviceShutdownPendingLease;
@@ -124,7 +124,10 @@ struct Runtime::State
   auto stopOwnedContexts() noexcept -> void
   {
     const std::scoped_lock lock(stopMutex);
-    shutDown.store(true, std::memory_order_release);
+    if (shutDown.exchange(true, std::memory_order_acq_rel))
+    {
+      return;
+    }
     ioWorkGuard.reset();
     handlerWorkGuard.reset();
     blockingWorkGuard.reset();
@@ -174,6 +177,8 @@ struct Runtime::State
     }
     const auto activeShutdownFrame = serviceShutdownActiveFrames.tryEnter();
     static_cast<void>(activeShutdownFrame);
+    executeFence.close();
+    executeFence.join();
     if (ioContext != nullptr)
     {
       ioContext->drainOnShutdown();
@@ -292,13 +297,13 @@ struct Runtime::State
     template<typename Function>
     auto execute(Function &&function) const -> void
     {
-      if (state_ != nullptr && state_->shutDown.load(std::memory_order_acquire))
+      const auto fence = (state_ != nullptr) ? state_->executeFence.tryEnter() : std::optional<detail::AsyncScope::Invocation> {};
+      if (state_ == nullptr || !fence.has_value() || state_->shutDown.load(std::memory_order_acquire))
       {
         const auto dropped = std::forward<Function>(function);
         static_cast<void>(dropped);
         return;
       }
-
       auto wrapped = [weakState = std::weak_ptr<State>(state_), workFn = std::forward<Function>(function)]() mutable -> void
       {
         const auto state = weakState.lock();

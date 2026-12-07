@@ -358,6 +358,8 @@ public:
     static_cast<void>(detail::outOfMemoryExceptionPtr());
     postShutdownOutboundPendingLease_ = postShutdownOutboundGate_.tryAcquire();
     postShutdownOutboundGate_.close();
+    postShutdownInboundPendingLease_ = postShutdownInboundGate_.tryAcquire();
+    postShutdownInboundGate_.close();
   }
   ~Core() noexcept = default;
 
@@ -434,7 +436,7 @@ public:
     if (runtime_->isManual() || protocolStrand_.running_in_this_thread())
     {
       const auto strandInv = protocolActivity_.tryEnter();
-      return strandInv.has_value() ? std::forward<Callable>(callable)() : std::move(fallbackOnDrop);
+      return strandInv.has_value() ? std::forward<Callable>(callable)(this) : std::move(fallbackOnDrop);
     }
     if (runtime_->isShutdown())
     {
@@ -467,7 +469,7 @@ public:
       }
       try
       {
-        callState->resultValue.emplace(workFn());
+        callState->resultValue.emplace(workFn(self.get()));
       }
       catch (...)
       {
@@ -508,7 +510,7 @@ public:
   {
     OutboundMessageSender replaced;
     static_cast<void>(invokeOnProtocolStrandSync<bool>(
-      [self = shared_from_this(), senderIn = std::move(sender), &replaced]() mutable -> bool
+      [senderIn = std::move(sender), &replaced](Core *self) mutable -> bool
       {
         replaced = std::move(self->outboundMessageSender_);
         self->outboundMessageSender_ = std::move(senderIn);
@@ -613,7 +615,7 @@ public:
   {
     AsyncRequestHandler replaced;
     static_cast<void>(invokeOnProtocolStrandSync<bool>(
-      [self = shared_from_this(), &method, &handler, &replaced]() -> bool
+      [&method, &handler, &replaced](Core *self) -> bool
       {
         auto &slot = self->requestHandlers_[std::move(method)];
         replaced = std::move(slot);
@@ -627,7 +629,7 @@ public:
   {
     NotificationHandler replaced;
     static_cast<void>(invokeOnProtocolStrandSync<bool>(
-      [self = shared_from_this(), methodIn = std::move(method), handlerIn = std::move(handler), &replaced]() mutable -> bool
+      [methodIn = std::move(method), handlerIn = std::move(handler), &replaced](Core *self) mutable -> bool
       {
         auto &slot = self->notificationHandlers_[std::move(methodIn)];
         replaced = std::move(slot);
@@ -642,7 +644,7 @@ public:
     AsyncRequestHandler removedRequest;
     NotificationHandler removedNotification;
     const bool result = invokeOnProtocolStrandSync<bool>(
-      [self = shared_from_this(), &method, &removedRequest, &removedNotification]() -> bool
+      [&method, &removedRequest, &removedNotification](Core *self) -> bool
       {
         bool anyRemoved = false;
         if (const auto reqIt = self->requestHandlers_.find(method); reqIt != self->requestHandlers_.end())
@@ -721,7 +723,7 @@ public:
         return responseFuture;
       }
 
-      auto ticket = invokeOnProtocolStrandSync<InboundTicket>([self = shared_from_this(), &context, &request, comp = std::move(completion)]() mutable -> InboundTicket
+      auto ticket = invokeOnProtocolStrandSync<InboundTicket>([&context, &request, comp = std::move(completion)](Core *self) mutable -> InboundTicket
                                                               { return self->admitInboundOnStrand(context, request, std::move(comp)); },
                                                               InboundTicket {});
 
@@ -799,7 +801,7 @@ public:
     };
 
     auto plan = invokeOnProtocolStrandSync<NotificationDispatchPlan>(
-      [self = shared_from_this(), &context, &notification, &progressUpdate, &cancelledNotification]() -> NotificationDispatchPlan
+      [&context, &notification, &progressUpdate, &cancelledNotification](Core *self) -> NotificationDispatchPlan
       {
         NotificationDispatchPlan out;
         if (self->inboundStopped_ || self->scope_.isClosed())
@@ -971,7 +973,7 @@ public:
 
       const RequestId requestId = request.id;
       auto ticket = invokeOnProtocolStrandSync<OutboundTicket>(
-        [self = shared_from_this(), &context, req = std::move(request), opts = std::move(options), comp = std::move(completion)]() mutable -> OutboundTicket
+        [&context, req = std::move(request), opts = std::move(options), comp = std::move(completion)](Core *self) mutable -> OutboundTicket
         { return self->admitOutboundOnStrand(context, std::move(req), std::move(opts), std::move(comp)); },
         OutboundTicket {});
 
@@ -992,7 +994,7 @@ public:
       if (sendError.has_value() && !ticket.cancelToken.isCancelled())
       {
         static_cast<void>(invokeOnProtocolStrandSync<bool>(
-          [self = shared_from_this(), &requestId, &sendError]() -> bool
+          [&requestId, &sendError](Core *self) -> bool
           {
             self->failUnsentOnStrand(requestId, "Failed to send outbound request.", *sendError, RemoveSeenId::kNo);
             return true;
@@ -1027,8 +1029,8 @@ public:
     auto admissionLease = outboundAdmissionScope_.tryAcquire();
     if (!admissionLease.has_value())
     {
-      const auto stopReason = invokeOnProtocolStrandSync<std::string>([self = shared_from_this()]() -> std::string { return self->outboundStopReason_; },
-                                                                      std::string("Router stopped before response was received."));
+      const auto stopReason =
+        invokeOnProtocolStrandSync<std::string>([](Core *self) -> std::string { return self->outboundStopReason_; }, std::string("Router stopped before response was received."));
       Response rejected = detail::makeInternalErrorResponse(requestId, stopReason);
       const ErrorReporter reporter = snapshotErrorReporter();
       auto postStopLease = postStopCallbackScope_.tryAcquire();
@@ -1045,19 +1047,49 @@ public:
         }
         return;
       }
-      boost::asio::post(callbackStrand_,
-                        [lease = std::move(*postStopLease), userCallback = std::move(callback), resp = std::move(rejected), reporter]() mutable noexcept -> void
-                        {
-                          try
-                          {
-                            userCallback(std::move(resp));
-                          }
-                          catch (...)
-                          {
-                            reportCurrentException(reporter, "Router::sendRequest(callback)");
-                          }
-                          lease.release();
-                        });
+      struct PostStopDelivery
+      {
+        ::mcp::detail::AsyncScope::Lease lease;
+        ResponseCallback userCallback;
+        Response resp;
+        ErrorReporter reporter;
+        bool delivered = false;
+
+        PostStopDelivery(::mcp::detail::AsyncScope::Lease leaseIn, ResponseCallback cbIn, Response respIn, ErrorReporter reporterIn) noexcept
+          : lease(std::move(leaseIn))
+          , userCallback(std::move(cbIn))
+          , resp(std::move(respIn))
+          , reporter(std::move(reporterIn))
+        {
+        }
+
+        auto deliver() noexcept -> void
+        {
+          if (delivered)
+          {
+            return;
+          }
+          delivered = true;
+          try
+          {
+            userCallback(std::move(resp));
+          }
+          catch (...)
+          {
+            reportCurrentException(reporter, "Router::sendRequest(callback)");
+          }
+          lease.release();
+        }
+
+        ~PostStopDelivery() noexcept { deliver(); }
+
+        PostStopDelivery(const PostStopDelivery &) = delete;
+        auto operator=(const PostStopDelivery &) -> PostStopDelivery & = delete;
+        PostStopDelivery(PostStopDelivery &&) = delete;
+        auto operator=(PostStopDelivery &&) -> PostStopDelivery & = delete;
+      };
+      auto delivery = std::make_shared<PostStopDelivery>(std::move(*postStopLease), std::move(callback), std::move(rejected), reporter);
+      boost::asio::post(callbackStrand_, [delivery = std::move(delivery)]() mutable noexcept -> void { delivery->deliver(); });
       return;
     }
 
@@ -1125,7 +1157,7 @@ public:
     const auto sharedComp = std::make_shared<::mcp::detail::Completion<Response>>(std::move(completion));
     const RequestId requestId = request.id;
     const bool ran = invokeOnProtocolStrandSync<bool>(
-      [self = shared_from_this(), &context, req = std::move(request), opts = std::move(options), sharedComp]() mutable -> bool
+      [&context, req = std::move(request), opts = std::move(options), sharedComp](Core *self) mutable -> bool
       {
         self->admitAndScheduleOutboundOnStrand(context, std::move(req), std::move(opts), std::move(*sharedComp));
         return true;
@@ -1133,7 +1165,16 @@ public:
       /*fallbackOnDrop=*/false);
     if (!ran && *sharedComp)
     {
-      sharedComp->complete(detail::makeInternalErrorResponse(requestId, "Router stopped before response was received."));
+      const bool deliverInline = runtime_->isShutdown() || runtime::RuntimeIoAccess::isHandlerStopped(*runtime_);
+      auto errResp = detail::makeInternalErrorResponse(requestId, "Router stopped before response was received.");
+      if (deliverInline)
+      {
+        static_cast<void>(sharedComp->tryCompleteInline(std::move(errResp)));
+      }
+      else
+      {
+        sharedComp->complete(std::move(errResp));
+      }
     }
     admissionLease.release();
   }
@@ -1147,7 +1188,7 @@ public:
       return;
     }
     const auto sender = invokeOnProtocolStrandSync<OutboundMessageSender>(
-      [self = shared_from_this()]() -> OutboundMessageSender
+      [](Core *self) -> OutboundMessageSender
       {
         if (self->outboundStopped_ || self->scope_.isClosed())
         {
@@ -1181,7 +1222,7 @@ public:
     };
 
     const auto action = invokeOnProtocolStrandSync<ResponseAction>(
-      [self = shared_from_this(), &responseId, &response]() -> ResponseAction
+      [&responseId, &response](Core *self) -> ResponseAction
       {
         ResponseAction out;
         const auto inFlight = self->popInFlightOnStrand(*responseId, MarkIgnoredResponseId::kNo);
@@ -1343,7 +1384,7 @@ public:
     try
     {
       static_cast<void>(invokeOnProtocolStrandSync<bool>(
-        [self = shared_from_this(), &effectiveStopReason]() -> bool
+        [&effectiveStopReason](Core *self) -> bool
         {
           if (!self->outboundStopped_)
           {
@@ -1385,7 +1426,7 @@ public:
     {
       const std::string inboundStopReason("Router shutdown before request handler completed.");
       const bool ranSweepInbound = invokeOnProtocolStrandSync<bool>(
-        [self = shared_from_this(), &inboundStopReason]() -> bool
+        [&inboundStopReason](Core *self) -> bool
         {
           static_cast<void>(self->sweepInboundOnStrand(inboundStopReason));
           return true;
@@ -1394,15 +1435,22 @@ public:
 
       if (!ranSweepInbound && (runtime_->isShutdown() || runtime::RuntimeIoAccess::isIoStopped(*runtime_)) && !protocolStrand_.running_in_this_thread())
       {
-        if (postShutdownOutboundClaimed_.load(std::memory_order_acquire))
+        if (postShutdownOutboundClaimed_.load(std::memory_order_acquire) && !postShutdownOutboundActive_.isCurrentThreadActive())
         {
           postShutdownOutboundGate_.join();
         }
         if (!postShutdownInboundClaimed_.exchange(true, std::memory_order_acq_rel))
         {
+          const auto activeInbound = postShutdownInboundActive_.tryEnter();
+          static_cast<void>(activeInbound);
           protocolActivity_.close();
           protocolActivity_.join();
           static_cast<void>(sweepInboundOnStrand(inboundStopReason));
+          postShutdownInboundPendingLease_.reset();
+        }
+        else if (!postShutdownInboundActive_.isCurrentThreadActive())
+        {
+          postShutdownInboundGate_.join();
         }
       }
 
@@ -1441,7 +1489,7 @@ public:
     try
     {
       const bool ranOnStrand = invokeOnProtocolStrandSync<bool>(
-        [self = shared_from_this(), &releasedRequestHandlers, &releasedNotificationHandlers, &releasedSender, &releasedReporter, &releasedStoppedBatch]() -> bool
+        [&releasedRequestHandlers, &releasedNotificationHandlers, &releasedSender, &releasedReporter, &releasedStoppedBatch](Core *self) -> bool
         {
           releasedRequestHandlers = std::move(self->requestHandlers_);
           releasedNotificationHandlers = std::move(self->notificationHandlers_);
@@ -1475,7 +1523,7 @@ public:
   {
     const std::string reasonStr(reason);
     return invokeOnProtocolStrandSync<bool>(
-      [self = shared_from_this(), &requestId, &reasonStr]() -> bool
+      [&requestId, &reasonStr](Core *self) -> bool
       {
         const auto inFlight = self->popInFlightOnStrand(requestId, MarkIgnoredResponseId::kNo);
         if (inFlight == nullptr)
@@ -1494,7 +1542,7 @@ public:
   {
     const std::string reasonStr(reason);
     return invokeOnProtocolStrandSync<std::size_t>(
-      [self = shared_from_this(), &reasonStr]() -> std::size_t
+      [&reasonStr](Core *self) -> std::size_t
       {
         std::vector<std::shared_ptr<InFlightRequestState>> aborted;
         aborted.reserve(self->inFlightRequests_.size());
@@ -1519,7 +1567,7 @@ public:
   auto abortAllInboundRequests(std::string_view reason) -> std::size_t
   {
     const std::string effectiveReason = reason.empty() ? std::string("Router stopped before request handler completed.") : std::string(reason);
-    return invokeOnProtocolStrandSync<std::size_t>([self = shared_from_this(), &effectiveReason]() -> std::size_t { return self->sweepInboundOnStrand(effectiveReason); },
+    return invokeOnProtocolStrandSync<std::size_t>([&effectiveReason](Core *self) -> std::size_t { return self->sweepInboundOnStrand(effectiveReason); },
                                                    /*fallbackOnDrop=*/0U);
   }
 
@@ -1544,7 +1592,7 @@ public:
     };
 
     const auto decision = invokeOnProtocolStrandSync<ProgressDecision>(
-      [self = shared_from_this(), &context, &progressToken, progress]() -> ProgressDecision
+      [&context, &progressToken, progress](Core *self) -> ProgressDecision
       {
         ProgressDecision out;
         if (self->inboundStopped_ || self->outboundStopped_ || self->scope_.isClosed())
@@ -1720,7 +1768,7 @@ private:
 
   auto snapshotErrorReporter() -> ErrorReporter
   {
-    return invokeOnProtocolStrandSync<ErrorReporter>([self = shared_from_this()]() -> ErrorReporter { return self->errorReporter_; }, ErrorReporter {});
+    return invokeOnProtocolStrandSync<ErrorReporter>([](Core *self) -> ErrorReporter { return self->errorReporter_; }, ErrorReporter {});
   }
 
   static auto cancelTimerOnStrand(InFlightRequestState &state) noexcept -> void
@@ -2309,7 +2357,7 @@ private:
 
     std::shared_ptr<StoppedOutboundBatch> batch;
     const bool ranExtract = invokeOnProtocolStrandSync<bool>(
-      [self = shared_from_this(), &effectiveReason, markInboundStopped, &batch]() -> bool
+      [&effectiveReason, markInboundStopped, &batch](Core *self) -> bool
       {
         if (markInboundStopped == MarkInboundStopped::kYes)
         {
@@ -2323,6 +2371,8 @@ private:
     {
       if (!postShutdownOutboundClaimed_.exchange(true, std::memory_order_acq_rel))
       {
+        const auto activeOutbound = postShutdownOutboundActive_.tryEnter();
+        static_cast<void>(activeOutbound);
         protocolActivity_.close();
         protocolActivity_.join();
         if (markInboundStopped == MarkInboundStopped::kYes)
@@ -2335,7 +2385,10 @@ private:
         postShutdownOutboundPendingLease_.reset();
         return;
       }
-      postShutdownOutboundGate_.join();
+      if (!postShutdownOutboundActive_.isCurrentThreadActive())
+      {
+        postShutdownOutboundGate_.join();
+      }
       outboundSendScope_.join();
       return;
     }
@@ -2344,18 +2397,27 @@ private:
     completeStoppedOutboundBatch(batch);
   }
 
-  static auto completeStoppedOutboundBatch(const std::shared_ptr<StoppedOutboundBatch> &batch) noexcept -> void
+  auto completeStoppedOutboundBatch(const std::shared_ptr<StoppedOutboundBatch> &batch) const noexcept -> void
   {
     if (batch == nullptr)
     {
       return;
     }
+    const bool deliverInline = runtime_->isShutdown() || runtime::RuntimeIoAccess::isHandlerStopped(*runtime_);
     auto completionInv = batch->completionScope.tryEnter();
     if (completionInv.has_value())
     {
       for (auto &entry : batch->entries)
       {
-        static_cast<void>(entry.second.tryComplete(detail::makeInternalErrorResponse(entry.first, batch->reason)));
+        auto errResp = detail::makeInternalErrorResponse(entry.first, batch->reason);
+        if (deliverInline)
+        {
+          static_cast<void>(entry.second.tryCompleteInline(std::move(errResp)));
+        }
+        else
+        {
+          static_cast<void>(entry.second.tryComplete(std::move(errResp)));
+        }
       }
       batch->completionScope.close();
       completionInv.reset();
@@ -2403,10 +2465,13 @@ private:
     inboundRequestsBySender_.clear();
     inboundRequestIdsByProgressTokenBySender_.clear();
 
+    const bool deliverInline = runtime_->isShutdown() || runtime::RuntimeIoAccess::isHandlerStopped(*runtime_);
     std::size_t completedCount = 0;
     for (const auto &item : pending)
     {
-      if (item.second->completion.tryComplete(detail::makeInternalErrorResponse(item.first, reason)))
+      auto errResp = detail::makeInternalErrorResponse(item.first, reason);
+      const bool done = deliverInline ? item.second->completion.tryCompleteInline(std::move(errResp)) : item.second->completion.tryComplete(std::move(errResp));
+      if (done)
       {
         ++completedCount;
       }
@@ -2426,7 +2491,11 @@ private:
   ::mcp::detail::AsyncScope handlerQueuedScope_;
   ::mcp::detail::AsyncScope callbackBarrierScope_;
   ::mcp::detail::AsyncScope postShutdownOutboundGate_;
+  ::mcp::detail::AsyncScope postShutdownOutboundActive_;
   std::optional<::mcp::detail::AsyncScope::Lease> postShutdownOutboundPendingLease_;
+  ::mcp::detail::AsyncScope postShutdownInboundGate_;
+  ::mcp::detail::AsyncScope postShutdownInboundActive_;
+  std::optional<::mcp::detail::AsyncScope::Lease> postShutdownInboundPendingLease_;
   std::atomic<bool> postShutdownOutboundClaimed_ {false};
   std::atomic<bool> postShutdownInboundClaimed_ {false};
   ::mcp::detail::AsyncScope outboundSendScope_;

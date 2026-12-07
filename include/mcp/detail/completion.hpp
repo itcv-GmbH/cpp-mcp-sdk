@@ -132,6 +132,17 @@ public:
     return true;
   }
 
+  template<typename U = T, std::enable_if_t<!std::is_void_v<U>, int> = 0>
+  auto tryCompleteInline(U value) noexcept -> bool
+  {
+    if (state_ == nullptr || state_->invoked.exchange(true, std::memory_order_acq_rel))
+    {
+      return false;
+    }
+    state_->executor = boost::asio::any_io_executor {};
+    state_->invokeHandlerOnce(Result {std::in_place_index<0>, std::move(value)});
+    return true;
+  }
   template<typename U = T, std::enable_if_t<std::is_void_v<U>, int> = 0>
   auto complete() -> void
   {

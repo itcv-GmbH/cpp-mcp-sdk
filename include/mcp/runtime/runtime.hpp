@@ -70,7 +70,13 @@ public:
   auto runOne() -> std::size_t;
 
   /// Stops owned execution contexts, joins owned threads (when called from outside),
-  /// and causes unexecuted or subsequently posted work to be destroyed without running.
+  /// and drains operations submitted directly to `ioExecutor()`, `handlerExecutor()`, or
+  /// `blockingExecutor()` so unexecuted and subsequently posted work is destroyed without running.
+  ///
+  /// Boost.Asio's `execution_context::shutdown()` runs only when the runtime and all live
+  /// executors/strands/timers referencing it are destroyed, so concurrent `strand` and
+  /// `steady_timer` operations never race `shutdown()`. Callers must cancel timers and avoid
+  /// self-referential `strand` capture cycles before `shutdown()`.
   auto shutdown() noexcept -> void;
 
   /// Reports a background failure through the configured ErrorReporter, if any.

@@ -726,3 +726,71 @@ TEST_CASE("runtime: shutdown drains more than 16384 queued completions without l
     CHECK(weakRt.expired());
   }
 }
+
+TEST_CASE("runtime: concurrent shutdown and concurrent execute drain all queued completions without leaking Runtime state", "[concurrency][cm]")
+{
+  for (int round = 0; round < 10; ++round)
+  {
+    std::atomic<int> dropped {0};
+    constexpr int kCount = 2000;
+    std::weak_ptr<mcp::runtime::Runtime> weakRt;
+    {
+      mcp::runtime::RuntimeOptions opts;
+      opts.ioThreads = 1;
+      opts.handlerThreads = 1;
+      opts.blockingThreads = 1;
+      auto rt = mcp::runtime::Runtime::create(opts);
+      weakRt = rt;
+      auto exec = rt->ioExecutor();
+
+      std::promise<void> entered;
+      std::promise<void> releaseBlocker;
+      auto releaseFuture = releaseBlocker.get_future().share();
+      boost::asio::post(exec,
+                        [&entered, releaseFuture]() -> void
+                        {
+                          entered.set_value();
+                          releaseFuture.wait();
+                        });
+      REQUIRE(entered.get_future().wait_for(std::chrono::seconds {5}) == std::future_status::ready);
+
+      for (int i = 0; i < kCount; ++i)
+      {
+        mcp::detail::Completion<int> comp(exec,
+                                          [&dropped](mcp::detail::Completion<int>::Result res) -> void
+                                          {
+                                            if (std::holds_alternative<mcp::detail::Completion<int>::Error>(res) && std::get<mcp::detail::Completion<int>::Error>(res).isDropped())
+                                            {
+                                              dropped.fetch_add(1, std::memory_order_acq_rel);
+                                            }
+                                          });
+        boost::asio::post(exec, [c = std::move(comp)]() mutable -> void { c.complete(1); });
+      }
+
+      std::atomic<bool> stopPosters {false};
+      std::atomic<int> extraPosted {0};
+      std::atomic<int> extraCompleted {0};
+      std::thread poster(
+        [&]() -> void
+        {
+          while (!stopPosters.load(std::memory_order_acquire))
+          {
+            extraPosted.fetch_add(1, std::memory_order_acq_rel);
+            mcp::detail::Completion<int> comp(exec, [&extraCompleted](mcp::detail::Completion<int>::Result) -> void { extraCompleted.fetch_add(1, std::memory_order_acq_rel); });
+            boost::asio::post(exec, [c = std::move(comp)]() mutable -> void { c.complete(1); });
+          }
+        });
+      std::thread s1([&]() -> void { rt->shutdown(); });
+      std::thread s2([&]() -> void { rt->shutdown(); });
+      releaseBlocker.set_value();
+      s1.join();
+      s2.join();
+      stopPosters.store(true, std::memory_order_release);
+      poster.join();
+      exec = boost::asio::any_io_executor {};
+      CHECK(dropped.load(std::memory_order_acquire) == kCount);
+      CHECK(extraCompleted.load(std::memory_order_acquire) == extraPosted.load(std::memory_order_acquire));
+    }
+    CHECK(weakRt.expired());
+  }
+}
