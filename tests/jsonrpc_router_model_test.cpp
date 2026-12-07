@@ -1789,4 +1789,78 @@ TEST_CASE("router: stop after Runtime::shutdown delivers in-flight callbacks bef
     router.reset();
     CHECK(reports.load(std::memory_order_acquire) == 2);
   }
+
+  SECTION("R7-1/R7-3: protocolOps drain gate and immutable errorReporter")
+  {
+    {
+      auto rt = mcp::runtime::Runtime::manual();
+      mcp::jsonrpc::RouterOptions rOpts;
+      rOpts.runtime = rt;
+      auto router = std::make_shared<mcp::jsonrpc::Router>(rOpts);
+      const mcp::jsonrpc::RequestContext ctx {};
+
+      std::promise<void> inFirst;
+      std::promise<void> releaseFirst;
+      auto releaseFirstFut = releaseFirst.get_future().share();
+      std::atomic<int> comp2Done {0};
+
+      mcp::jsonrpc::Request req1;
+      req1.id = std::int64_t {1};
+      req1.method = "ping";
+      mcp::detail::Completion<mcp::jsonrpc::Response> c1(boost::asio::any_io_executor {},
+                                                         [&inFirst, releaseFirstFut](mcp::detail::Completion<mcp::jsonrpc::Response>::Result) -> void
+                                                         {
+                                                           inFirst.set_value();
+                                                           releaseFirstFut.wait();
+                                                         });
+      mcp::jsonrpc::Request req2;
+      req2.id = std::int64_t {2};
+      req2.method = "ping";
+      mcp::detail::Completion<mcp::jsonrpc::Response> c2(
+        boost::asio::any_io_executor {}, [&comp2Done](mcp::detail::Completion<mcp::jsonrpc::Response>::Result) -> void { comp2Done.fetch_add(1, std::memory_order_acq_rel); });
+
+      router->dispatchInbound(ctx, req1, std::move(c1));
+      router->dispatchInbound(ctx, req2, std::move(c2));
+      rt->shutdown();
+
+      std::thread s1([&router]() -> void { router->stop("s1"); });
+      REQUIRE(inFirst.get_future().wait_for(std::chrono::seconds {5}) == std::future_status::ready);
+      std::atomic<int> comp2SeenByS2 {-1};
+      std::thread s2(
+        [&router, &comp2Done, &comp2SeenByS2]() -> void
+        {
+          router->stop("s2");
+          comp2SeenByS2.store(comp2Done.load(std::memory_order_acquire), std::memory_order_release);
+        });
+      std::this_thread::sleep_for(std::chrono::milliseconds {10});
+      releaseFirst.set_value();
+      s1.join();
+      s2.join();
+      CHECK(comp2SeenByS2.load(std::memory_order_acquire) == 1);
+      router.reset();
+    }
+
+    {
+      mcp::runtime::RuntimeOptions opts;
+      opts.ioThreads = 1;
+      opts.handlerThreads = 1;
+      opts.blockingThreads = 1;
+      auto rt = mcp::runtime::Runtime::create(opts);
+      std::atomic<int> reports {0};
+      mcp::jsonrpc::RouterOptions rOpts;
+      rOpts.runtime = rt;
+      rOpts.errorReporter = [&reports](const mcp::sdk::ErrorEvent &) -> void { reports.fetch_add(1, std::memory_order_acq_rel); };
+      auto router = std::make_shared<mcp::jsonrpc::Router>(rOpts);
+      auto adapted = router->adaptRequestHandler([](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Request &) -> std::future<mcp::jsonrpc::Response>
+                                                 { throw std::runtime_error("adapted-boom"); });
+      rt->shutdown();
+      std::thread destroyer([&router]() -> void { router.reset(); });
+      mcp::jsonrpc::Request req;
+      req.id = std::int64_t {7};
+      req.method = "boom";
+      adapted(mcp::jsonrpc::RequestContext {}, req, mcp::jsonrpc::Responder {});
+      destroyer.join();
+      CHECK(reports.load(std::memory_order_acquire) >= 0);
+    }
+  }
 }

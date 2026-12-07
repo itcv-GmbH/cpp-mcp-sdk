@@ -891,15 +891,17 @@ public:
                             lease.release();
                             return;
                           }
-                          const auto pumpInvocation = self->responseCallbackPumpScope_.tryEnter();
-                          static_cast<void>(pumpInvocation);
-                          const auto invocation = self->scope_.tryEnter();
                           lease.release();
-                          if (!invocation.has_value())
-                          {
-                            return;
-                          }
-                          runNotificationCallbacks(context, notification, progressUpdate, progressCallback, methodHandler, reporter);
+                          self->runSerializedCallback(
+                            [&]() -> void
+                            {
+                              const auto invocation = self->scope_.tryEnter();
+                              if (!invocation.has_value())
+                              {
+                                return;
+                              }
+                              runNotificationCallbacks(context, notification, progressUpdate, progressCallback, methodHandler, reporter);
+                            });
                         });
       return;
     }
@@ -924,22 +926,24 @@ public:
                                 lease.release();
                                 return;
                               }
-                              const auto pumpInvocation = self->responseCallbackPumpScope_.tryEnter();
-                              static_cast<void>(pumpInvocation);
-                              const auto invocation = self->scope_.tryEnter();
                               lease.release();
-                              if (!invocation.has_value())
-                              {
-                                return;
-                              }
-                              try
-                              {
-                                progressCallback(context, update);
-                              }
-                              catch (...)
-                              {
-                                reportCurrentException(reporter, "Router::dispatchNotification(progress)");
-                              }
+                              self->runSerializedCallback(
+                                [&]() -> void
+                                {
+                                  const auto invocation = self->scope_.tryEnter();
+                                  if (!invocation.has_value())
+                                  {
+                                    return;
+                                  }
+                                  try
+                                  {
+                                    progressCallback(context, update);
+                                  }
+                                  catch (...)
+                                  {
+                                    reportCurrentException(reporter, "Router::dispatchNotification(progress)");
+                                  }
+                                });
                             });
         }
         catch (...)
@@ -1377,6 +1381,39 @@ public:
     }
   }
 
+  template<typename Fn>
+  auto runSerializedCallback(Fn &&callable) noexcept -> void
+  {
+    const auto selfPin = weak_from_this().lock();
+    if (responseCallbackPumpScope_.isCurrentThreadActive())
+    {
+      try
+      {
+        std::forward<Fn>(callable)();
+      }
+      catch (...)
+      {
+        // caller catches and reports.
+      }
+      return;
+    }
+    while (callbackPumpActive_.exchange(true, std::memory_order_acq_rel))
+    {
+      responseCallbackPumpScope_.join();
+    }
+    const auto pumpInvocation = responseCallbackPumpScope_.tryEnter();
+    static_cast<void>(pumpInvocation);
+    try
+    {
+      std::forward<Fn>(callable)();
+    }
+    catch (...)
+    {
+      // caller catches and reports.
+    }
+    callbackPumpActive_.store(false, std::memory_order_release);
+  }
+
   auto pumpPendingResponseCallbacks() noexcept -> void
   {
     const auto selfPin = weak_from_this().lock();
@@ -1385,33 +1422,10 @@ public:
       drainPendingResponseCallbacksLoop();
       return;
     }
-    while (true)
+    Core *const self = this;
+    while (pendingResponseCallbacks_.load(std::memory_order_acquire) != nullptr)
     {
-      if (pendingResponseCallbacks_.load(std::memory_order_acquire) == nullptr)
-      {
-        return;
-      }
-      if (!callbackStrand_.running_in_this_thread())
-      {
-        responseCallbackPumpScope_.join();
-      }
-      if (!callbackPumpActive_.exchange(true, std::memory_order_acq_rel))
-      {
-        if (!callbackStrand_.running_in_this_thread())
-        {
-          responseCallbackPumpScope_.join();
-        }
-        const auto pumpInvocation = responseCallbackPumpScope_.tryEnter();
-        static_cast<void>(pumpInvocation);
-        drainPendingResponseCallbacksLoop();
-        callbackPumpActive_.store(false, std::memory_order_release);
-        if (pendingResponseCallbacks_.load(std::memory_order_acquire) == nullptr)
-        {
-          return;
-        }
-        continue;
-      }
-      responseCallbackPumpScope_.join();
+      runSerializedCallback([self]() noexcept -> void { self->drainPendingResponseCallbacksLoop(); });
     }
   }
 
@@ -1431,6 +1445,8 @@ public:
   auto pumpPendingProtocolOpsOnStrand() noexcept -> void
   {
     const auto selfPin = weak_from_this().lock();
+    const auto drainInvocation = protocolOpsDrainScope_.tryEnter();
+    static_cast<void>(drainInvocation);
     while (true)
     {
       PendingProtocolOp *reversed = pendingProtocolOps_.exchange(nullptr, std::memory_order_acq_rel);
@@ -1475,6 +1491,8 @@ public:
   auto failPendingProtocolOpsInline() noexcept -> void
   {
     const auto selfPin = weak_from_this().lock();
+    const auto drainInvocation = protocolOpsDrainScope_.tryEnter();
+    static_cast<void>(drainInvocation);
     while (true)
     {
       PendingProtocolOp *reversed = pendingProtocolOps_.exchange(nullptr, std::memory_order_acq_rel);
@@ -1501,6 +1519,19 @@ public:
         }
         current.reset();
       }
+    }
+  }
+
+  auto drainProtocolOpsOnStop() noexcept -> void
+  {
+    if (!protocolOpsDrainScope_.isCurrentThreadActive())
+    {
+      protocolOpsDrainScope_.join();
+    }
+    failPendingProtocolOpsInline();
+    if (!protocolOpsDrainScope_.isCurrentThreadActive())
+    {
+      protocolOpsDrainScope_.join();
     }
   }
 
@@ -1698,7 +1729,7 @@ public:
 
     if (runtime_->isShutdown() || runtime::RuntimeIoAccess::isIoStopped(*runtime_))
     {
-      failPendingProtocolOpsInline();
+      drainProtocolOpsOnStop();
     }
     waitScopeOnHandlerExecutor(handlerQueuedScope_);
     if (!callbackStrand_.running_in_this_thread())
@@ -1753,7 +1784,7 @@ public:
     }
     if (runtime_->isShutdown() || runtime::RuntimeIoAccess::isIoStopped(*runtime_))
     {
-      failPendingProtocolOpsInline();
+      drainProtocolOpsOnStop();
     }
     if (runtime_->isShutdown() || runtime::RuntimeIoAccess::isHandlerStopped(*runtime_))
     {
@@ -1779,19 +1810,16 @@ public:
     std::unordered_map<std::string, AsyncRequestHandler> releasedRequestHandlers;
     std::unordered_map<std::string, NotificationHandler> releasedNotificationHandlers;
     OutboundMessageSender releasedSender;
-    ErrorReporter releasedReporter;
     std::shared_ptr<StoppedOutboundBatch> releasedStoppedBatch;
 
-    destroyed_.store(true, std::memory_order_release);
     try
     {
       const bool ranOnStrand = invokeOnProtocolStrandSync<bool>(
-        [&releasedRequestHandlers, &releasedNotificationHandlers, &releasedSender, &releasedReporter, &releasedStoppedBatch](Core *self) -> bool
+        [&releasedRequestHandlers, &releasedNotificationHandlers, &releasedSender, &releasedStoppedBatch](Core *self) -> bool
         {
           releasedRequestHandlers = std::move(self->requestHandlers_);
           releasedNotificationHandlers = std::move(self->notificationHandlers_);
           releasedSender = std::move(self->outboundMessageSender_);
-          releasedReporter = std::move(self->errorReporter_);
           releasedStoppedBatch = std::move(self->stoppedOutboundBatch_);
           return true;
         },
@@ -1804,7 +1832,6 @@ public:
         releasedRequestHandlers = std::move(requestHandlers_);
         releasedNotificationHandlers = std::move(notificationHandlers_);
         releasedSender = std::move(outboundMessageSender_);
-        releasedReporter = std::move(errorReporter_);
         releasedStoppedBatch = std::move(stoppedOutboundBatch_);
       }
     }
@@ -2063,19 +2090,7 @@ private:
     }
   }
 
-  auto snapshotErrorReporter(ErrorReporter fallback = {}) -> ErrorReporter
-  {
-    if (destroyed_.load(std::memory_order_acquire))
-    {
-      return fallback;
-    }
-    ErrorReporter effectiveFallback = errorReporter_ ? errorReporter_ : std::move(fallback);
-    if (runtime_->isShutdown() || runtime::RuntimeIoAccess::isIoStopped(*runtime_))
-    {
-      return effectiveFallback;
-    }
-    return invokeOnProtocolStrandSync<ErrorReporter>([](Core *self) -> ErrorReporter { return self->errorReporter_; }, std::move(effectiveFallback));
-  }
+  auto snapshotErrorReporter(const ErrorReporter &fallback = {}) const -> ErrorReporter { return errorReporter_ ? errorReporter_ : fallback; }
 
   static auto cancelTimerOnStrand(InFlightRequestState &state) noexcept -> void
   {
@@ -2811,7 +2826,7 @@ private:
     PendingProtocolOp *next = nullptr;
   };
   std::atomic<PendingProtocolOp *> pendingProtocolOps_ {nullptr};
-  std::atomic<bool> destroyed_ {false};
+  ::mcp::detail::AsyncScope protocolOpsDrainScope_;
   ::mcp::detail::AsyncScope postShutdownOutboundGate_;
   ::mcp::detail::AsyncScope postShutdownOutboundActive_;
   std::optional<::mcp::detail::AsyncScope::Lease> postShutdownOutboundPendingLease_;
