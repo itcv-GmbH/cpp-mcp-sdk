@@ -751,13 +751,14 @@ public:
       }
 
       const auto invocation = scope_.tryEnter();
+      const auto allCallbackInv = allCallbacksScope_.tryEnter();
+      static_cast<void>(allCallbackInv);
       ticket.lease.release();
       if (!invocation.has_value())
       {
         static_cast<void>(ticket.responder.respond(detail::makeInternalErrorResponse(request.id, "Router is shutting down.")));
         return responseFuture;
       }
-
       try
       {
         ticket.handler(context, request, std::move(ticket.responder));
@@ -942,6 +943,8 @@ public:
     if (plan.methodHandler)
     {
       const auto invocation = scope_.tryEnter();
+      const auto allCallbackInv = allCallbacksScope_.tryEnter();
+      static_cast<void>(allCallbackInv);
       if (!invocation.has_value())
       {
         return;
@@ -1402,7 +1405,9 @@ public:
     }
     {
       const auto pumpInvocation = responseCallbackPumpScope_.tryEnter();
+      const auto allCallbackInv = allCallbacksScope_.tryEnter();
       static_cast<void>(pumpInvocation);
+      static_cast<void>(allCallbackInv);
       try
       {
         std::forward<Fn>(callable)();
@@ -1420,7 +1425,8 @@ public:
     const auto selfPin = weak_from_this().lock();
     if (responseCallbackPumpScope_.isCurrentThreadActive())
     {
-      drainPendingResponseCallbacksLoop();
+      // Outer drainPendingResponseCallbacksLoop() on this thread will drain any
+      // newly queued items when the current callback returns (strictly non-re-entrant).
       return;
     }
     while (pendingResponseCallbacks_.load(std::memory_order_seq_cst) != nullptr)
@@ -1431,7 +1437,9 @@ public:
       }
       {
         const auto pumpInvocation = responseCallbackPumpScope_.tryEnter();
+        const auto allCallbackInv = allCallbacksScope_.tryEnter();
         static_cast<void>(pumpInvocation);
+        static_cast<void>(allCallbackInv);
         drainPendingResponseCallbacksLoop();
       }
       callbackPumpActive_.store(false, std::memory_order_seq_cst);
@@ -1443,7 +1451,6 @@ public:
     const auto selfPin = weak_from_this().lock();
     if (responseCallbackPumpScope_.isCurrentThreadActive())
     {
-      drainPendingResponseCallbacksLoop();
       return;
     }
     Core *const self = this;
@@ -1698,6 +1705,10 @@ public:
         {
           // noexcept drain.
         }
+        if (!responseCallbackPumpScope_.isCurrentThreadActive())
+        {
+          responseCallbackPumpScope_.join();
+        }
       }
       if (runtime_->isShutdown() || runtime::RuntimeIoAccess::isHandlerStopped(*runtime_))
       {
@@ -1738,6 +1749,30 @@ public:
     }
   }
 
+  auto drainCallbacksOnStop(bool holdingProtocolGate) noexcept -> void
+  {
+    if (holdingProtocolGate)
+    {
+      activeCallbacksScope_.close();
+      return;
+    }
+    const bool insideAnyCallback = allCallbacksScope_.isCurrentThreadActive();
+    waitScopeOnHandlerExecutor(handlerQueuedScope_);
+    if (!insideAnyCallback)
+    {
+      drainCallbackStrand();
+    }
+    activeCallbacksScope_.close();
+    if (insideAnyCallback)
+    {
+      allCallbacksScope_.join();
+      return;
+    }
+    scope_.join();
+    activeCallbacksScope_.join();
+    allCallbacksScope_.join();
+  }
+
   auto stop(std::string_view reason) noexcept -> void
   {
     const std::string effectiveStopReason = reason.empty() ? std::string("Router stopped before response was received.") : std::string(reason);
@@ -1773,15 +1808,8 @@ public:
     }
 
     drainProtocolOpsOnStop();
-    waitScopeOnHandlerExecutor(handlerQueuedScope_);
-    if (!callbackStrand_.running_in_this_thread() && !responseCallbackPumpScope_.isCurrentThreadActive())
-    {
-      waitScopeOnHandlerExecutor(callbackQueuedScope_);
-    }
-    drainCallbackStrand();
-    activeCallbacksScope_.close();
-    scope_.join();
-    activeCallbacksScope_.join();
+    const bool holdingProtocolGate = isCurrentThreadHoldingProtocolGate();
+    drainCallbacksOnStop(holdingProtocolGate);
 
     try
     {
@@ -1825,7 +1853,7 @@ public:
       // stop() is noexcept.
     }
     drainProtocolOpsOnStop();
-    if (runtime_->isShutdown() || runtime::RuntimeIoAccess::isHandlerStopped(*runtime_))
+    if (!holdingProtocolGate && (runtime_->isShutdown() || runtime::RuntimeIoAccess::isHandlerStopped(*runtime_)))
     {
       drainPendingResponseCallbacksInline();
     }
@@ -1835,17 +1863,21 @@ public:
   {
     stop("Router destroyed before response was received.");
     postStopCallbackScope_.close();
-    callbackQueuedScope_.close();
     handlerQueuedScope_.close();
-    if (!callbackStrand_.running_in_this_thread() && !responseCallbackPumpScope_.isCurrentThreadActive())
+    const bool holdingProtocolGate = isCurrentThreadHoldingProtocolGate();
+    if (!holdingProtocolGate)
     {
-      waitScopeOnHandlerExecutor(postStopCallbackScope_);
-      waitScopeOnHandlerExecutor(callbackQueuedScope_);
+      if (!callbackStrand_.running_in_this_thread() && !responseCallbackPumpScope_.isCurrentThreadActive() && !allCallbacksScope_.isCurrentThreadActive())
+      {
+        waitScopeOnHandlerExecutor(postStopCallbackScope_);
+      }
+      waitScopeOnHandlerExecutor(handlerQueuedScope_);
+      if (!allCallbacksScope_.isCurrentThreadActive())
+      {
+        drainCallbackStrand();
+      }
     }
-    waitScopeOnHandlerExecutor(handlerQueuedScope_);
-    drainCallbackStrand();
     callbackBarrierScope_.close();
-
     std::unordered_map<std::string, AsyncRequestHandler> releasedRequestHandlers;
     std::unordered_map<std::string, NotificationHandler> releasedNotificationHandlers;
     OutboundMessageSender releasedSender;
@@ -1883,7 +1915,7 @@ public:
   auto stopOutboundRequests(std::string_view reason) -> void
   {
     stopOutboundAndDrain(reason, MarkInboundStopped::kNo);
-    if ((runtime_->isShutdown() || runtime::RuntimeIoAccess::isHandlerStopped(*runtime_)) && !callbackStrand_.running_in_this_thread()
+    if (!isCurrentThreadHoldingProtocolGate() && (runtime_->isShutdown() || runtime::RuntimeIoAccess::isHandlerStopped(*runtime_)) && !callbackStrand_.running_in_this_thread()
         && !responseCallbackPumpScope_.isCurrentThreadActive())
     {
       drainPendingResponseCallbacksInline();
@@ -1944,9 +1976,13 @@ public:
 
   auto waitForActiveCallbacks() noexcept -> void
   {
-    if (protocolStrand_.running_in_this_thread() || protocolOpsDrainScope_.isCurrentThreadActive() || postShutdownOutboundActive_.isCurrentThreadActive()
-        || postShutdownInboundActive_.isCurrentThreadActive())
+    if (isCurrentThreadHoldingProtocolGate())
     {
+      return;
+    }
+    if (allCallbacksScope_.isCurrentThreadActive())
+    {
+      allCallbacksScope_.join();
       return;
     }
     if (runtime_->isShutdown() || runtime::RuntimeIoAccess::isHandlerStopped(*runtime_))
@@ -1954,20 +1990,16 @@ public:
       drainPendingResponseCallbacksInline();
     }
     waitScopeOnHandlerExecutor(handlerQueuedScope_);
-    if (!callbackStrand_.running_in_this_thread() && !responseCallbackPumpScope_.isCurrentThreadActive())
-    {
-      waitScopeOnHandlerExecutor(callbackQueuedScope_);
-    }
     scope_.join();
     drainCallbackStrand();
     activeCallbacksScope_.join();
     scope_.join();
+    allCallbacksScope_.join();
     if (runtime_->isShutdown() || runtime::RuntimeIoAccess::isHandlerStopped(*runtime_))
     {
       drainPendingResponseCallbacksInline();
     }
   }
-
   auto emitProgress(const RequestContext &context, const RequestId &progressToken, double progress, std::optional<double> total, std::optional<std::string> message) -> bool
   {
     struct ProgressDecision
@@ -2659,6 +2691,8 @@ private:
                          resp = std::move(ticket.responder)]() mutable -> void
                         {
                           const auto invocation = self->scope_.tryEnter();
+                          const auto allCallbackInv = self->allCallbacksScope_.tryEnter();
+                          static_cast<void>(allCallbackInv);
                           handlerLease.release();
                           if (!invocation.has_value())
                           {
@@ -2806,7 +2840,13 @@ private:
     completeStoppedOutboundBatch(batch);
   }
 
-  auto completeStoppedOutboundBatch(const std::shared_ptr<StoppedOutboundBatch> &batch) const noexcept -> void
+  [[nodiscard]] auto isCurrentThreadHoldingProtocolGate() const noexcept -> bool
+  {
+    return protocolStrand_.running_in_this_thread() || protocolOpsDrainScope_.isCurrentThreadActive() || postShutdownOutboundActive_.isCurrentThreadActive()
+      || postShutdownInboundActive_.isCurrentThreadActive() || outboundSendScope_.isCurrentThreadActive() || batchCompletionActive_.isCurrentThreadActive();
+  }
+
+  auto completeStoppedOutboundBatch(const std::shared_ptr<StoppedOutboundBatch> &batch) noexcept -> void
   {
     if (batch == nullptr)
     {
@@ -2816,6 +2856,8 @@ private:
     auto completionInv = batch->completionScope.tryEnter();
     if (completionInv.has_value())
     {
+      const auto activeBatch = batchCompletionActive_.tryEnter();
+      static_cast<void>(activeBatch);
       for (auto &entry : batch->entries)
       {
         auto errResp = detail::makeInternalErrorResponse(entry.first, batch->reason);
@@ -2895,10 +2937,11 @@ private:
   ::mcp::detail::AsyncScope scope_;
   ::mcp::detail::AsyncScope outboundAdmissionScope_;
   ::mcp::detail::AsyncScope postStopCallbackScope_;
-  ::mcp::detail::AsyncScope callbackQueuedScope_;
   ::mcp::detail::AsyncScope activeCallbacksScope_;
+  ::mcp::detail::AsyncScope allCallbacksScope_;
   ::mcp::detail::AsyncScope handlerQueuedScope_;
   ::mcp::detail::AsyncScope callbackBarrierScope_;
+  ::mcp::detail::AsyncScope batchCompletionActive_;
   struct PendingResponseCallback
   {
     std::function<void()> deliver;
