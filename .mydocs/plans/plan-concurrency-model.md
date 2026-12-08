@@ -432,9 +432,9 @@ Files: `include/mcp/client/client.hpp`; all of `src/client/` except `stdio_clien
 
 Closes: G-15 (client side), G-23; CM-07, CM-08 for the client on a scripted transport.
 
-Acceptance, positive: the client rows of the teardown matrix on `Runtime::manual()` with a scripted transport; `sendRequestAsync` with 1000 outstanding requests uses no thread per request; the version-mismatch retry and an MRTR round complete on a manual runtime without a blocking call; a request issued during the `server/discover` probe is sent after it, once.
+Acceptance, positive: the client cells of stop and drop on `Runtime::manual()` with a scripted transport, step by step (CM-P-060; changed at M3, Appendix G.4: a table in `client_model_test.cpp`, not a fourth object of the matrix binary); `sendRequestAsync` with 1000 outstanding requests uses no thread per request; an MRTR round completes on a manual runtime that another thread polls (CM-P-063; changed at M3: the typed methods block their caller by design, section 6.7, so "without a blocking call" had no caller); a request issued during the `server/discover` probe is sent after it, once. The version-mismatch retry on a manual runtime (CM-P-062) stays `planned`: the retry is a completion chain, but it runs only when a `-32022` names another stateless revision the client supports, and the SDK knows one.
 
-Acceptance, negative: `stop()` from each callback kind throws nothing; after it, the callback counter stays fixed while the runtime is drained; a user-written `Transport` that only implements `send()` still works and its blocking send occupies a blocking-executor thread, not an I/O thread.
+Acceptance, negative: `stop()` from each callback kind throws nothing; after it, the callback counter stays fixed while the runtime is drained; a user-written `Transport` that only implements `send()` still works and its blocking send never occupies an I/O thread (CM-P-066; changed at M3: the send runs on the caller's thread or on a handler thread, where application code runs anyway, not on the blocking executor).
 
 Removed: the list in 6.7.
 
