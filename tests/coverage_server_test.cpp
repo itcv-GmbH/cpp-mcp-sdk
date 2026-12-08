@@ -397,7 +397,11 @@ public:
 
   auto release() -> void
   {
-    stop_.store(true);
+    {
+      // Under the mutex, so a handler between its predicate check and its wait cannot miss this.
+      const std::scoped_lock lock(mutex_);
+      stop_.store(true);
+    }
     released_.notify_all();
   }
 
