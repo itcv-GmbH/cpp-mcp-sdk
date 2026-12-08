@@ -1,7 +1,9 @@
 #pragma once
 
+#include <functional>
 #include <memory>
 
+#include <mcp/detail/completion.hpp>
 #include <mcp/export.hpp>
 #include <mcp/transport/http/http_client_options.hpp>
 #include <mcp/transport/http/server_request.hpp>
@@ -23,7 +25,16 @@ public:
   HttpClientRuntime(HttpClientRuntime &&other) noexcept;
   auto operator=(HttpClientRuntime &&other) noexcept -> HttpClientRuntime &;
 
+  /// Runs one exchange and blocks the calling thread until it has ended. The exchange itself
+  /// runs on the I/O executor of `HttpClientOptions::runtime` (the shared runtime when unset).
+  /// Not for a thread of that executor, and not for the thread that drives a manual runtime.
   [[nodiscard]] auto execute(const http::ServerRequest &request) const -> http::ServerResponse;
+
+  /// Starts one exchange and returns at once. @p completion gets the response, or the failure
+  /// with the exception execute() would have thrown, on a thread of the runtime's I/O executor;
+  /// it must not block. The application's `dnsResolver` and `addressFilter` run on the
+  /// runtime's blocking executor. `request.cancellation` ends the exchange from any thread.
+  auto asyncExecute(http::ServerRequest request, ::mcp::detail::Completion<http::ServerResponse> completion) const -> void;
 
   /// Aborts every exchange currently in flight on this runtime (resolve,
   /// connect, TLS handshake, request write, header read, or whole-body read).
