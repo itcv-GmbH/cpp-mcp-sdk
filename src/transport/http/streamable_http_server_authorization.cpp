@@ -524,7 +524,7 @@ auto StreamableHttpServer::Impl::verifyWithoutWaiting(const auth::OAuthServerAut
       return std::nullopt;
     }
 
-    auto pending = std::make_shared<PendingVerification>(std::move(completion));
+    const auto pending = std::make_shared<PendingVerification>(std::move(completion));
     authorization.tokenVerificationExecutor(
       [verifier = authorization.tokenVerifier, verificationRequest, pending]() -> void
       {
