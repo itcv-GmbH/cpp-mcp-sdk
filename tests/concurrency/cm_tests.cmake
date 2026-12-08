@@ -107,6 +107,9 @@ mcp_add_cm_test(mcp_sdk_test_jsonrpc_router_model jsonrpc_router_model_test.cpp)
 # Package CLI: client core (plan section 8.7; registry package CM).
 mcp_add_cm_test(mcp_sdk_test_client_model concurrency/client_model_test.cpp)
 
+# Package HCL: HTTP client transport (plan section 8.8; registry package CM).
+mcp_add_cm_test(mcp_sdk_test_http_client_model concurrency/http_client_model_test.cpp)
+
 # Teardown matrix (plan section 9.2; registry package CM).
 mcp_add_cm_test(mcp_sdk_test_concurrency_teardown_matrix
     concurrency/teardown_matrix/matrix_test.cpp

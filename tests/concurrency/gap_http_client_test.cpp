@@ -12,14 +12,11 @@
 // off; they show that the option's default is what the prefix cases trip on.
 
 #include <algorithm>
-#include <array>
 #include <atomic>
-#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
 #include <exception>
 #include <functional>
 #include <future>
@@ -34,11 +31,6 @@
 #include <variant>
 #include <vector>
 
-#include <boost/asio/buffer.hpp>
-#include <boost/asio/io_context.hpp>
-#include <boost/asio/ip/address_v4.hpp>
-#include <boost/asio/ip/tcp.hpp>
-#include <boost/asio/write.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <mcp/client/client.hpp>
 #include <mcp/jsonrpc/all.hpp>
@@ -57,6 +49,7 @@
 #include <mcp/transport/streamable_http_client_transport.hpp>
 #include <mcp/transport/transport.hpp>
 
+#include "cm_http_peer.hpp"
 #include "cm_support.hpp"
 
 // NOLINTBEGIN(llvm-prefer-static-over-anonymous-namespace, readability-function-cognitive-complexity, cppcoreguidelines-avoid-magic-numbers,
@@ -65,8 +58,26 @@
 namespace
 {
 
-namespace asio = boost::asio;
 namespace mcp_http = mcp::transport::http;
+using cm_http::answerDefault;
+using cm_http::chunk;
+using cm_http::eventually;
+using cm_http::initializeResult;
+using cm_http::jsonRpcResultBody;
+using cm_http::kLastChunk;
+using cm_http::kOpenEventStreamHead;
+using cm_http::kPeerSafety;
+using cm_http::Latch;
+using cm_http::notificationMessage;
+using cm_http::PeerRequest;
+using cm_http::rawJsonRpcResult;
+using cm_http::rawResponse;
+using cm_http::requestMessage;
+using cm_http::resultFor;
+using cm_http::RpcFields;
+using cm_http::rpcFieldsOf;
+using cm_http::ScopeExit;
+using cm_http::ScriptedPeer;
 using mcp::jsonrpc::JsonValue;
 
 /// Bound for an effect that must happen.
@@ -77,87 +88,9 @@ constexpr std::chrono::milliseconds kBound {2000};
 constexpr std::chrono::milliseconds kSessionTerminationTimeout {2000};
 /// Timeout of the requests that time out.
 constexpr std::chrono::milliseconds kRequestTimeout {300};
-/// Safety net of every wait inside a scripted peer or executor; the cases release them long before.
-constexpr std::chrono::milliseconds kPeerSafety {30000};
 
 constexpr std::string_view kListenFailure = "gap: the listen GET failed";
 constexpr std::string_view kUnusedEndpoint = "http://127.0.0.1:9/mcp";
-
-/// One-shot latch with bounded waits.
-class Latch
-{
-public:
-  auto open() -> void
-  {
-    {
-      const std::scoped_lock lock(mutex_);
-      open_ = true;
-    }
-    cv_.notify_all();
-  }
-
-  [[nodiscard]] auto isOpen() const -> bool
-  {
-    const std::scoped_lock lock(mutex_);
-    return open_;
-  }
-
-  [[nodiscard]] auto waitFor(std::chrono::milliseconds limit) const -> bool
-  {
-    std::unique_lock lock(mutex_);
-    return cv_.wait_for(lock, limit, [this]() -> bool { return open_; });
-  }
-
-private:
-  mutable std::mutex mutex_;
-  mutable std::condition_variable cv_;
-  bool open_ = false;
-};
-
-/// Runs its function when the scope ends, also while a failed REQUIRE unwinds.
-class ScopeExit
-{
-public:
-  explicit ScopeExit(std::function<void()> onExit)
-    : onExit_(std::move(onExit))
-  {
-  }
-
-  ~ScopeExit()
-  {
-    try
-    {
-      onExit_();
-    }
-    catch (...)  // NOLINT(bugprone-empty-catch) - cleanup must not throw from a destructor
-    {
-    }
-  }
-
-  ScopeExit(const ScopeExit &) = delete;
-  ScopeExit(ScopeExit &&) = delete;
-  auto operator=(const ScopeExit &) -> ScopeExit & = delete;
-  auto operator=(ScopeExit &&) -> ScopeExit & = delete;
-
-private:
-  std::function<void()> onExit_;
-};
-
-/// Waits until `predicate` holds, checking it every millisecond, for at most `limit`.
-template<typename Predicate>
-[[nodiscard]] auto eventually(Predicate predicate, std::chrono::milliseconds limit = kMustHappen) -> bool
-{
-  const auto deadline = std::chrono::steady_clock::now() + limit;
-  while (!predicate())
-  {
-    if (std::chrono::steady_clock::now() >= deadline)
-    {
-      return false;
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-  }
-  return true;
-}
 
 /// Runs `call` through cm_support::completesWithin(). When it is still running after `limit`, runs `release` (which must
 /// make it return), waits for it to return and fails the case; when even that does not end it, abandons the process.
@@ -183,386 +116,6 @@ auto requireReturnsWithin(std::chrono::milliseconds limit, Call call, const Rele
     cm_support::failAndAbandon(reason);
   }
   FAIL(what);
-}
-
-// ---------------------------------------------------------------------------
-// JSON-RPC helpers
-// ---------------------------------------------------------------------------
-
-struct RpcFields
-{
-  std::string method;
-  std::optional<JsonValue> id;
-};
-
-auto rpcFieldsOf(const std::string &body) -> RpcFields
-{
-  RpcFields fields;
-  if (body.empty())
-  {
-    return fields;
-  }
-
-  try
-  {
-    const JsonValue document = JsonValue::parse(body);
-    if (!document.is_object())
-    {
-      return fields;
-    }
-    if (document.contains("method") && document.at("method").is_string())
-    {
-      fields.method = document.at("method").as<std::string>();
-    }
-    if (document.contains("id"))
-    {
-      fields.id = document.at("id");
-    }
-  }
-  catch (const std::exception &)  // NOLINT(bugprone-empty-catch) - a body that is not JSON has no JSON-RPC fields
-  {
-  }
-  return fields;
-}
-
-auto jsonRpcResultBody(const JsonValue &id, JsonValue result) -> std::string
-{
-  JsonValue document = JsonValue::object();
-  document["jsonrpc"] = "2.0";
-  document["id"] = id;
-  document["result"] = std::move(result);
-  return document.to_string();
-}
-
-auto initializeResult() -> JsonValue
-{
-  JsonValue result = JsonValue::object();
-  result["protocolVersion"] = std::string(mcp::sdk::kProtocolVersion20251125);
-  result["capabilities"] = JsonValue::object();
-  result["serverInfo"] = JsonValue::object();
-  result["serverInfo"]["name"] = "gap-peer";
-  result["serverInfo"]["version"] = "1.0.0";
-  return result;
-}
-
-/// Result of a non-initialize request: an empty list for the list methods.
-auto resultFor(std::string_view method) -> JsonValue
-{
-  JsonValue result = JsonValue::object();
-  if (method == "tools/list")
-  {
-    result["tools"] = JsonValue::array();
-  }
-  else if (method == "prompts/list")
-  {
-    result["prompts"] = JsonValue::array();
-  }
-  return result;
-}
-
-auto requestMessage(std::int64_t id, std::string method) -> mcp::jsonrpc::Message
-{
-  mcp::jsonrpc::Request request;
-  request.id = id;
-  request.method = std::move(method);
-  request.params = JsonValue::object();
-  return mcp::jsonrpc::Message {std::move(request)};
-}
-
-auto notificationMessage(std::string method) -> mcp::jsonrpc::Message
-{
-  mcp::jsonrpc::Notification notification;
-  notification.method = std::move(method);
-  return mcp::jsonrpc::Message {std::move(notification)};
-}
-
-// ---------------------------------------------------------------------------
-// ScriptedPeer: a loopback HTTP/1.1 peer driven by the case
-// ---------------------------------------------------------------------------
-
-struct PeerRequest
-{
-  std::string method;
-  std::string target;
-  std::string body;
-  std::string rpcMethod;
-  std::optional<JsonValue> rpcId;
-
-  [[nodiscard]] auto isPost(std::string_view jsonRpcMethod) const -> bool { return method == "POST" && rpcMethod == jsonRpcMethod; }
-};
-
-auto equalsIgnoreCase(std::string_view left, std::string_view right) -> bool
-{
-  if (left.size() != right.size())
-  {
-    return false;
-  }
-  for (std::size_t index = 0; index < left.size(); ++index)
-  {
-    if (std::tolower(static_cast<unsigned char>(left[index])) != std::tolower(static_cast<unsigned char>(right[index])))
-    {
-      return false;
-    }
-  }
-  return true;
-}
-
-auto trimmed(std::string_view text) -> std::string_view
-{
-  while (!text.empty() && (text.front() == ' ' || text.front() == '\t'))
-  {
-    text.remove_prefix(1);
-  }
-  while (!text.empty() && (text.back() == ' ' || text.back() == '\t'))
-  {
-    text.remove_suffix(1);
-  }
-  return text;
-}
-
-/// Fills method and target from the request head; returns its Content-Length.
-auto parseRequestHead(std::string_view head, PeerRequest &request) -> std::size_t
-{
-  const std::size_t lineEnd = std::min(head.find("\r\n"), head.size());
-  const std::string_view requestLine = head.substr(0, lineEnd);
-  const std::size_t firstSpace = requestLine.find(' ');
-  const std::size_t secondSpace = requestLine.find(' ', firstSpace + 1);
-  request.method = std::string(requestLine.substr(0, firstSpace));
-  request.target = std::string(requestLine.substr(firstSpace + 1, secondSpace - firstSpace - 1));
-
-  std::size_t contentLength = 0;
-  std::size_t cursor = lineEnd + 2;
-  while (cursor < head.size())
-  {
-    const std::size_t next = std::min(head.find("\r\n", cursor), head.size());
-    const std::string_view line = head.substr(cursor, next - cursor);
-    const std::size_t colon = line.find(':');
-    if (colon != std::string_view::npos && equalsIgnoreCase(trimmed(line.substr(0, colon)), "content-length"))
-    {
-      contentLength = static_cast<std::size_t>(std::stoull(std::string(trimmed(line.substr(colon + 1)))));
-    }
-    cursor = next + 2;
-  }
-  return contentLength;
-}
-
-auto rawResponse(unsigned status, std::string_view reason, std::string_view headers = {}, std::string_view body = {}) -> std::string
-{
-  std::string out = "HTTP/1.1 " + std::to_string(status) + " " + std::string(reason) + "\r\n";
-  out += headers;
-  out += "Content-Length: " + std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n";
-  out += body;
-  return out;
-}
-
-auto rawJsonRpcResult(const PeerRequest &request, JsonValue result, std::string_view extraHeaders = {}) -> std::string
-{
-  return rawResponse(
-    200, "OK", "Content-Type: application/json\r\n" + std::string(extraHeaders), jsonRpcResultBody(request.rpcId.value_or(JsonValue::object()), std::move(result)));
-}
-
-/// Head of an SSE response that stays open (chunked framing, no Content-Length).
-constexpr std::string_view kOpenEventStreamHead = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\n\r\n";
-constexpr std::string_view kLastChunk = "0\r\n\r\n";
-
-auto chunk(std::string_view data) -> std::string
-{
-  std::array<char, 32> size {};
-  const int written = std::snprintf(size.data(), size.size(), "%zx", data.size());
-  return std::string(size.data(), static_cast<std::size_t>(written)) + "\r\n" + std::string(data) + "\r\n";
-}
-
-class ScriptedPeer
-{
-public:
-  using Writer = std::function<void(std::string_view)>;
-  /// Answers one request on the connection's own thread; may block on the case's latches. The
-  /// connection is closed when it returns.
-  using Script = std::function<void(const PeerRequest &, const Writer &)>;
-
-  explicit ScriptedPeer(Script script)
-    : script_(std::move(script))
-    , acceptor_(io_, asio::ip::tcp::endpoint(asio::ip::address_v4::loopback(), 0))
-    , port_(acceptor_.local_endpoint().port())
-  {
-    acceptThread_ = std::thread([this]() -> void { acceptLoop(); });
-  }
-
-  ~ScriptedPeer() { stop(); }
-
-  ScriptedPeer(const ScriptedPeer &) = delete;
-  ScriptedPeer(ScriptedPeer &&) = delete;
-  auto operator=(const ScriptedPeer &) -> ScriptedPeer & = delete;
-  auto operator=(ScriptedPeer &&) -> ScriptedPeer & = delete;
-
-  [[nodiscard]] auto endpointUrl() const -> std::string { return "http://127.0.0.1:" + std::to_string(port_) + "/mcp"; }
-
-  auto stop() -> void
-  {
-    if (stopping_.exchange(true))
-    {
-      return;
-    }
-
-    {
-      // Wakes the blocking accept().
-      boost::system::error_code ignored;
-      asio::ip::tcp::socket waker(io_);
-      waker.connect(asio::ip::tcp::endpoint(asio::ip::address_v4::loopback(), port_), ignored);
-      acceptThread_.join();
-    }
-
-    std::vector<std::thread> threads;
-    {
-      const std::scoped_lock lock(mutex_);
-      for (const std::shared_ptr<Connection> &connection : connections_)
-      {
-        const std::scoped_lock connectionLock(connection->mutex);
-        if (!connection->closed)
-        {
-          boost::system::error_code ignored;
-          connection->socket.shutdown(asio::ip::tcp::socket::shutdown_both, ignored);
-        }
-      }
-      threads = std::move(threads_);
-    }
-    for (std::thread &thread : threads)
-    {
-      thread.join();
-    }
-  }
-
-private:
-  struct Connection
-  {
-    explicit Connection(asio::io_context &io)
-      : socket(io)
-    {
-    }
-
-    asio::ip::tcp::socket socket;
-    std::mutex mutex;
-    bool closed = false;
-  };
-
-  auto acceptLoop() -> void
-  {
-    while (true)
-    {
-      auto connection = std::make_shared<Connection>(io_);
-      boost::system::error_code error;
-      acceptor_.accept(connection->socket, error);
-      if (stopping_.load() || error)
-      {
-        return;
-      }
-
-      const std::scoped_lock lock(mutex_);
-      connections_.push_back(connection);
-      threads_.emplace_back([this, connection]() -> void { serve(*connection); });
-    }
-  }
-
-  auto serve(Connection &connection) -> void
-  {
-    const ScopeExit close(
-      [&connection]() -> void
-      {
-        const std::scoped_lock lock(connection.mutex);
-        boost::system::error_code ignored;
-        connection.socket.shutdown(asio::ip::tcp::socket::shutdown_both, ignored);
-        connection.socket.close(ignored);
-        connection.closed = true;
-      });
-
-    std::string received;
-    std::array<char, 4096> scratch {};
-    const auto readMore = [&connection, &received, &scratch]() -> bool
-    {
-      boost::system::error_code error;
-      const std::size_t bytes = connection.socket.read_some(asio::buffer(scratch), error);
-      if (error)
-      {
-        return false;
-      }
-      received.append(scratch.data(), bytes);
-      return true;
-    };
-
-    std::size_t headEnd = std::string::npos;
-    while ((headEnd = received.find("\r\n\r\n")) == std::string::npos)
-    {
-      if (!readMore())
-      {
-        return;
-      }
-    }
-
-    PeerRequest request;
-    const std::size_t contentLength = parseRequestHead(std::string_view(received).substr(0, headEnd), request);
-    const std::size_t total = headEnd + 4 + contentLength;
-    while (received.size() < total)
-    {
-      if (!readMore())
-      {
-        return;
-      }
-    }
-    request.body = received.substr(headEnd + 4, contentLength);
-    RpcFields fields = rpcFieldsOf(request.body);
-    request.rpcMethod = std::move(fields.method);
-    request.rpcId = std::move(fields.id);
-
-    const Writer write = [&connection](std::string_view bytes) -> void
-    {
-      boost::system::error_code ignored;
-      asio::write(connection.socket, asio::buffer(bytes.data(), bytes.size()), ignored);
-    };
-    try
-    {
-      script_(request, write);
-    }
-    catch (...)  // NOLINT(bugprone-empty-catch) - a script failure only ends this connection
-    {
-    }
-  }
-
-  Script script_;
-  asio::io_context io_;
-  asio::ip::tcp::acceptor acceptor_;
-  std::uint16_t port_ = 0;
-  std::atomic<bool> stopping_ {false};
-  std::mutex mutex_;
-  std::vector<std::shared_ptr<Connection>> connections_;
-  std::vector<std::thread> threads_;
-  std::thread acceptThread_;
-};
-
-/// Answers what every client case needs: initialize (with a session), notifications (202), other requests (their
-/// result), the session DELETE (200) and GET (405).
-auto answerDefault(const PeerRequest &request, const ScriptedPeer::Writer &write) -> void
-{
-  if (request.isPost("initialize"))
-  {
-    write(rawJsonRpcResult(request, initializeResult(), "Mcp-Session-Id: gap-session\r\n"));
-    return;
-  }
-  if (request.method == "POST" && !request.rpcId.has_value())
-  {
-    write(rawResponse(202, "Accepted"));
-    return;
-  }
-  if (request.method == "POST")
-  {
-    write(rawJsonRpcResult(request, resultFor(request.rpcMethod)));
-    return;
-  }
-  if (request.method == "DELETE")
-  {
-    write(rawResponse(200, "OK"));
-    return;
-  }
-  write(rawResponse(405, "Method Not Allowed"));
 }
 
 // ---------------------------------------------------------------------------

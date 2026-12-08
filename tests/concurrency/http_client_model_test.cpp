@@ -1,0 +1,1022 @@
+// Acceptance tests for package HCL: the HTTP client transport
+// (.mydocs/plans/plan-concurrency-model.md, sections 6.8 and 8.8;
+// registry tests/extensions/registry/cm_planned.json, scenarios CM-P-100..CM-N-109).
+//
+// The client cases run Client::connectHttp(HttpClientOptions), the wiring an application uses,
+// against ScriptedPeer, a loopback HTTP/1.1 peer whose every answer the case controls. The
+// transport cases run makeStreamableHttpClientTransport() over an HttpClientRuntime against
+// the same peer.
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <future>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <utility>
+#include <variant>
+#include <vector>
+
+#include <boost/asio/post.hpp>
+#include <catch2/catch_test_macros.hpp>
+#include <mcp/client/client.hpp>
+#include <mcp/jsonrpc/all.hpp>
+#include <mcp/lifecycle/session/request_options.hpp>
+#include <mcp/lifecycle/session/session_options.hpp>
+#include <mcp/runtime/runtime.hpp>
+#include <mcp/runtime/runtime_options.hpp>
+#include <mcp/sdk/error_reporter.hpp>
+#include <mcp/transport/http/header_utils.hpp>
+#include <mcp/transport/http/http_client_options.hpp>
+#include <mcp/transport/http/http_client_runtime.hpp>
+#include <mcp/transport/http/server_request.hpp>
+#include <mcp/transport/http/server_response.hpp>
+#include <mcp/transport/http/sse_stream_source.hpp>
+#include <mcp/transport/http/streamable_http_client.hpp>
+#include <mcp/transport/http/streamable_http_client_options.hpp>
+#include <mcp/transport/streamable_http_client_transport.hpp>
+#include <mcp/transport/transport.hpp>
+
+#include "cm_http_peer.hpp"
+#include "cm_support.hpp"
+
+// NOLINTBEGIN(llvm-prefer-static-over-anonymous-namespace, readability-function-cognitive-complexity, cppcoreguidelines-avoid-magic-numbers,
+// readability-magic-numbers)
+
+namespace
+{
+
+namespace mcp_http = mcp::transport::http;
+using cm_http::answerDefault;
+using cm_http::chunk;
+using cm_http::eventually;
+using cm_http::initializeResult;
+using cm_http::jsonRpcResultBody;
+using cm_http::kLastChunk;
+using cm_http::kOpenEventStreamHead;
+using cm_http::kPeerSafety;
+using cm_http::Latch;
+using cm_http::notificationMessage;
+using cm_http::PeerRequest;
+using cm_http::rawJsonRpcResult;
+using cm_http::rawResponse;
+using cm_http::requestMessage;
+using cm_http::resultFor;
+using cm_http::RpcFields;
+using cm_http::rpcFieldsOf;
+using cm_http::ScopeExit;
+using cm_http::ScriptedPeer;
+using mcp::client::Client;
+using mcp::jsonrpc::JsonValue;
+using mcp::jsonrpc::Response;
+using mcp::lifecycle::session::RequestOptions;
+
+/// Bound for an effect that must happen.
+constexpr std::chrono::milliseconds kMustHappen {5000};
+/// Margin the plan allows on top of a configured wait (plan section 8.8).
+constexpr std::chrono::milliseconds kBound {2000};
+/// Timeout of the requests that time out.
+constexpr std::chrono::milliseconds kRequestTimeout {300};
+
+/// A client over Client::connectHttp(HttpClientOptions), started.
+auto connectClient(const std::string &endpointUrl,
+                   const std::function<void(mcp_http::HttpClientOptions &)> &adjust = {},
+                   mcp::lifecycle::session::SessionOptions sessionOptions = {}) -> std::shared_ptr<Client>
+{
+  auto client = Client::create(std::move(sessionOptions));
+  mcp_http::HttpClientOptions options;
+  options.endpointUrl = endpointUrl;
+  if (adjust)
+  {
+    adjust(options);
+  }
+  client->connectHttp(options);
+  client->start();
+  return client;
+}
+
+[[nodiscard]] auto initializeClient(Client &client) -> bool
+{
+  std::future<Response> initialized = client.initialize();
+  return initialized.wait_for(kMustHappen) == std::future_status::ready && std::holds_alternative<mcp::jsonrpc::SuccessResponse>(initialized.get());
+}
+
+[[nodiscard]] auto isReadyWithin(const std::future<Response> &response, std::chrono::milliseconds limit) -> bool
+{
+  return response.wait_for(limit) == std::future_status::ready;
+}
+
+/// A runtime with as many threads as the case names.
+auto makeRuntime(std::size_t ioThreads, std::size_t handlerThreads, std::size_t blockingThreads) -> std::shared_ptr<mcp::runtime::Runtime>
+{
+  mcp::runtime::RuntimeOptions options;
+  options.ioThreads = ioThreads;
+  options.handlerThreads = handlerThreads;
+  options.blockingThreads = blockingThreads;
+  return mcp::runtime::Runtime::create(options);
+}
+
+/// Runs `call` on a thread of its own. When it is still running after `limit`, runs `release` (which must make it
+/// return), waits for it to return and fails the case; when even that does not end it, abandons the process.
+template<typename Call, typename Release>
+auto requireReturnsWithin(std::chrono::milliseconds limit, Call call, const Release &release, std::string_view what) -> void
+{
+  const auto returned = std::make_shared<Latch>();
+  const bool inTime = cm_support::completesWithin(limit,
+                                                  [call = std::move(call), returned]() mutable -> void
+                                                  {
+                                                    const ScopeExit markReturned([returned]() -> void { returned->open(); });
+                                                    call();
+                                                  });
+  if (inTime)
+  {
+    return;
+  }
+
+  release();
+  if (!returned->waitFor(kMustHappen))
+  {
+    const std::string reason = std::string(what) + "; it did not return after its peer was released either";
+    cm_support::failAndAbandon(reason);
+  }
+  FAIL(what);
+}
+
+/// The failures a transport or a client reported.
+struct Reports
+{
+  [[nodiscard]] auto count() const -> std::size_t
+  {
+    const std::scoped_lock lock(mutex);
+    return messages.size();
+  }
+
+  [[nodiscard]] auto reporter() -> mcp::ErrorReporter
+  {
+    return [this](const mcp::ErrorEvent &event) -> void
+    {
+      const std::scoped_lock lock(mutex);
+      messages.push_back(std::string(event.component()) + ": " + std::string(event.message()));
+    };
+  }
+
+  mutable std::mutex mutex;
+  std::vector<std::string> messages;
+};
+
+// ---------------------------------------------------------------------------
+// Transport fixture: makeStreamableHttpClientTransport() over an HttpClientRuntime
+// ---------------------------------------------------------------------------
+
+enum class GetAnswer : std::uint8_t
+{
+  /// The connection is closed without an answer: the exchange fails.
+  kFail,
+  /// 404: the server has ended the session.
+  kNotFound,
+  /// The exchange stays open until the case releases it.
+  kHold,
+  /// 405: the server offers no GET stream. Ends the listen loop for good.
+  kNotOffered,
+};
+
+/// What a peer of the transport cases saw, and how it answers the GETs of the listen stream.
+struct ListenPeerState
+{
+  explicit ListenPeerState(std::function<GetAnswer(std::size_t)> answerIn)
+    : answer(std::move(answerIn))
+  {
+  }
+
+  [[nodiscard]] auto getCount() const -> std::size_t
+  {
+    const std::scoped_lock lock(mutex);
+    return gets;
+  }
+
+  [[nodiscard]] auto waitForGets(std::size_t count, std::chrono::milliseconds limit) const -> bool
+  {
+    std::unique_lock lock(mutex);
+    return changed.wait_for(lock, limit, [this, count]() -> bool { return gets >= count; });
+  }
+
+  /// Says how the GET with this number (from 1) is answered.
+  const std::function<GetAnswer(std::size_t)> answer;
+  mutable std::mutex mutex;
+  mutable std::condition_variable changed;
+  std::size_t gets = 0;
+  Latch releaseHeld;
+};
+
+auto listenPeerScript(const std::shared_ptr<ListenPeerState> &state) -> ScriptedPeer::Script
+{
+  return [state](const PeerRequest &request, const ScriptedPeer::Writer &write) -> void
+  {
+    if (request.method != "GET")
+    {
+      answerDefault(request, write);
+      return;
+    }
+
+    std::size_t index = 0;
+    {
+      const std::scoped_lock lock(state->mutex);
+      index = ++state->gets;
+    }
+    state->changed.notify_all();
+
+    switch (state->answer(index))
+    {
+      case GetAnswer::kFail:
+        return;
+      case GetAnswer::kNotFound:
+        write(rawResponse(404, "Not Found"));
+        return;
+      case GetAnswer::kHold:
+        static_cast<void>(state->releaseHeld.waitFor(kPeerSafety));
+        return;
+      case GetAnswer::kNotOffered:
+        break;
+    }
+    write(rawResponse(405, "Method Not Allowed"));
+  };
+}
+
+constexpr std::uint32_t kListenRetryMilliseconds = 50;
+
+auto makePeerTransport(const ScriptedPeer &peer, const std::shared_ptr<Reports> &reports, std::uint32_t retryMilliseconds = kListenRetryMilliseconds)
+  -> std::shared_ptr<mcp::transport::Transport>
+{
+  mcp_http::HttpClientOptions exchangeOptions;
+  exchangeOptions.endpointUrl = peer.endpointUrl();
+  const auto exchanges = std::make_shared<mcp_http::HttpClientRuntime>(std::move(exchangeOptions));
+
+  mcp_http::StreamableHttpClientOptions options;
+  options.endpointUrl = peer.endpointUrl();
+  options.defaultRetryMilliseconds = retryMilliseconds;
+  options.errorReporter = reports->reporter();
+  return mcp::transport::makeStreamableHttpClientTransport(
+    std::move(options),
+    [exchanges](const mcp_http::ServerRequest &request) -> mcp_http::ServerResponse { return exchanges->execute(request); },
+    [](const mcp::jsonrpc::Message &) -> void {});
+}
+
+/// The initialize handshake as a client sends it; notifications/initialized starts the GET listen loop.
+auto initializeTransport(mcp::transport::Transport &transport, std::int64_t id) -> void
+{
+  transport.send(requestMessage(id, "initialize"));
+  transport.send(notificationMessage("notifications/initialized"));
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// CM-09: one cancellation reaches everything; a cancel never waits behind its victim
+// ---------------------------------------------------------------------------
+
+TEST_CASE("http client: a timed-out request is cancelled on the wire while its exchange is still open", "[concurrency][cm][CM-P-100]")
+{
+  struct PeerState
+  {
+    Latch victimParked;
+    Latch releaseVictim;
+    Latch cancelArrived;
+    std::atomic<bool> cancelArrivedWhileVictimOpen {false};
+    std::mutex mutex;
+    std::optional<JsonValue> victimId;
+    std::optional<JsonValue> cancelledId;
+  };
+  const auto state = std::make_shared<PeerState>();
+  ScriptedPeer peer(
+    [state](const PeerRequest &request, const ScriptedPeer::Writer &write) -> void
+    {
+      if (request.isPost("tools/list"))
+      {
+        {
+          const std::scoped_lock lock(state->mutex);
+          state->victimId = request.rpcId;
+        }
+        state->victimParked.open();
+        static_cast<void>(state->releaseVictim.waitFor(kPeerSafety));
+        write(rawJsonRpcResult(request, resultFor(request.rpcMethod)));
+        return;
+      }
+
+      if (request.isPost("notifications/cancelled"))
+      {
+        const JsonValue document = JsonValue::parse(request.body);
+        {
+          const std::scoped_lock lock(state->mutex);
+          state->cancelledId = document.at("params").at("requestId");
+        }
+        state->cancelArrivedWhileVictimOpen.store(!state->releaseVictim.isOpen());
+        state->cancelArrived.open();
+      }
+      answerDefault(request, write);
+    });
+
+  const std::shared_ptr<Client> client = connectClient(peer.endpointUrl());
+  REQUIRE(initializeClient(*client));
+  const ScopeExit cleanup(
+    [&state, &client]() -> void
+    {
+      state->releaseVictim.open();
+      client->stop();
+    });
+
+  RequestOptions options;
+  options.timeout = kRequestTimeout;
+  const auto handedOver = std::chrono::steady_clock::now();
+  const std::future<Response> response = client->sendRequest("tools/list", JsonValue::object(), options);
+  const auto sendRequestTook = std::chrono::steady_clock::now() - handedOver;
+
+  REQUIRE(state->victimParked.waitFor(kMustHappen));
+  const bool ready = isReadyWithin(response, kRequestTimeout + kBound);
+  const bool cancelArrived = state->cancelArrived.waitFor(kRequestTimeout + kBound);
+
+  // sendRequest() hands the request over and returns: it does not wait for the exchange.
+  CHECK(sendRequestTook < kRequestTimeout);
+  CHECK(ready);
+  REQUIRE(cancelArrived);
+  CHECK(state->cancelArrivedWhileVictimOpen.load());
+  CHECK_FALSE(state->releaseVictim.isOpen());
+  const std::scoped_lock lock(state->mutex);
+  REQUIRE(state->victimId.has_value());
+  REQUIRE(state->cancelledId.has_value());
+  CHECK(*state->cancelledId == *state->victimId);
+}
+
+TEST_CASE("http client: no byte of a late response reaches a handler after its request was cancelled", "[concurrency][cm][CM-N-106]")
+{
+  struct PeerState
+  {
+    Latch victimParked;
+    Latch releaseVictim;
+    Latch lateAnswerRead;
+  };
+  const auto state = std::make_shared<PeerState>();
+  ScriptedPeer peer(
+    [state](const PeerRequest &request, const ScriptedPeer::Writer &write) -> void
+    {
+      if (request.isPost("tools/list"))
+      {
+        state->victimParked.open();
+        static_cast<void>(state->releaseVictim.waitFor(kPeerSafety));
+        // The answer the request no longer waits for. The client closes its end once it has read it.
+        write(rawJsonRpcResult(request, resultFor(request.rpcMethod)));
+        if (write.clientClosedWithin(kMustHappen))
+        {
+          state->lateAnswerRead.open();
+        }
+        return;
+      }
+      answerDefault(request, write);
+    });
+
+  const std::shared_ptr<Client> client = connectClient(peer.endpointUrl());
+  REQUIRE(initializeClient(*client));
+  const ScopeExit cleanup(
+    [&state, &client]() -> void
+    {
+      state->releaseVictim.open();
+      client->stop();
+    });
+
+  struct Calls
+  {
+    std::atomic<int> count {0};
+    std::atomic<bool> firstWasError {false};
+  };
+  const auto calls = std::make_shared<Calls>();
+  RequestOptions options;
+  options.timeout = kRequestTimeout;
+  client->sendRequestAsync(
+    "tools/list",
+    JsonValue::object(),
+    [calls](const Response &response) -> void
+    {
+      if (calls->count.fetch_add(1) == 0)
+      {
+        calls->firstWasError.store(std::holds_alternative<mcp::jsonrpc::ErrorResponse>(response));
+      }
+    },
+    options);
+
+  REQUIRE(state->victimParked.waitFor(kMustHappen));
+  REQUIRE(eventually([&calls]() -> bool { return calls->count.load() == 1; }, kRequestTimeout + kBound));
+  CHECK(calls->firstWasError.load());
+
+  state->releaseVictim.open();
+  REQUIRE(state->lateAnswerRead.waitFor(kMustHappen));
+
+  // Response callbacks run in the order of arrival: one for the late answer would run before this one.
+  const auto followUp = std::make_shared<std::promise<void>>();
+  std::future<void> followUpDone = followUp->get_future();
+  client->sendRequestAsync("prompts/list", JsonValue::object(), [followUp](const Response &) -> void { followUp->set_value(); });
+  REQUIRE(followUpDone.wait_for(kMustHappen) == std::future_status::ready);
+  CHECK(calls->count.load() == 1);
+}
+
+// ---------------------------------------------------------------------------
+// CM-11: HTTP client exchanges are concurrent by default
+// ---------------------------------------------------------------------------
+
+TEST_CASE("http client: the peer answers the second POST first and the second future is ready first", "[concurrency][cm][CM-P-101]")
+{
+  struct PeerState
+  {
+    Latch firstParked;
+    Latch releaseFirst;
+    std::atomic<bool> secondArrivedWhileFirstOpen {false};
+  };
+  const auto state = std::make_shared<PeerState>();
+  ScriptedPeer peer(
+    [state](const PeerRequest &request, const ScriptedPeer::Writer &write) -> void
+    {
+      if (request.isPost("tools/list"))
+      {
+        state->firstParked.open();
+        static_cast<void>(state->releaseFirst.waitFor(kPeerSafety));
+      }
+      else if (request.isPost("prompts/list"))
+      {
+        state->secondArrivedWhileFirstOpen.store(!state->releaseFirst.isOpen());
+      }
+      answerDefault(request, write);
+    });
+
+  const std::shared_ptr<Client> client = connectClient(peer.endpointUrl());
+  REQUIRE(initializeClient(*client));
+  const ScopeExit cleanup(
+    [&state, &client]() -> void
+    {
+      state->releaseFirst.open();
+      client->stop();
+    });
+
+  std::future<Response> first = client->sendRequest("tools/list", JsonValue::object());
+  REQUIRE(state->firstParked.waitFor(kMustHappen));
+  std::future<Response> second = client->sendRequest("prompts/list", JsonValue::object());
+
+  const bool secondReady = isReadyWithin(second, kBound);
+  const bool firstStillOpen = !isReadyWithin(first, std::chrono::milliseconds {0});
+  state->releaseFirst.open();
+  const bool firstReady = isReadyWithin(first, kMustHappen);
+
+  CHECK(secondReady);
+  CHECK(firstStillOpen);
+  CHECK(state->secondArrivedWhileFirstOpen.load());
+  REQUIRE(firstReady);
+  CHECK(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(first.get()));
+  if (secondReady)
+  {
+    CHECK(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(second.get()));
+  }
+}
+
+TEST_CASE("http client: a GET stream the server keeps open does not delay a POST", "[concurrency][cm][CM-P-102]")
+{
+  const auto state = std::make_shared<ListenPeerState>([](std::size_t index) -> GetAnswer { return index == 1 ? GetAnswer::kHold : GetAnswer::kNotOffered; });
+  ScriptedPeer peer(listenPeerScript(state));
+
+  const std::shared_ptr<Client> client = connectClient(peer.endpointUrl());
+  REQUIRE(initializeClient(*client));
+  const ScopeExit cleanup(
+    [&state, &client]() -> void
+    {
+      state->releaseHeld.open();
+      client->stop();
+    });
+  REQUIRE(state->waitForGets(1, kMustHappen));
+
+  const std::future<Response> response = client->sendRequest("tools/list", JsonValue::object());
+  const bool ready = isReadyWithin(response, kBound);
+
+  CHECK(ready);
+  CHECK_FALSE(state->releaseHeld.isOpen());
+  CHECK(state->getCount() == 1);
+}
+
+TEST_CASE("http client: no exchange waits for another exchange on the built-in path", "[concurrency][cm][CM-N-108]")
+{
+  constexpr std::size_t kRequests = 8;
+
+  struct PeerState
+  {
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::size_t parked = 0;
+    Latch release;
+  };
+  const auto state = std::make_shared<PeerState>();
+  ScriptedPeer peer(
+    [state](const PeerRequest &request, const ScriptedPeer::Writer &write) -> void
+    {
+      if (request.isPost("tools/list"))
+      {
+        {
+          const std::scoped_lock lock(state->mutex);
+          ++state->parked;
+        }
+        state->changed.notify_all();
+        static_cast<void>(state->release.waitFor(kPeerSafety));
+      }
+      answerDefault(request, write);
+    });
+
+  // One thread per executor: an exchange that held a thread, or the client's attention, would hold the next one back.
+  mcp::lifecycle::session::SessionOptions sessionOptions;
+  sessionOptions.runtime = makeRuntime(1, 1, 1);
+  const std::shared_ptr<Client> client = connectClient(peer.endpointUrl(), {}, sessionOptions);
+  REQUIRE(initializeClient(*client));
+  const ScopeExit cleanup(
+    [&state, &client]() -> void
+    {
+      state->release.open();
+      client->stop();
+    });
+
+  std::vector<std::future<Response>> responses;
+  responses.reserve(kRequests);
+  for (std::size_t index = 0; index < kRequests; ++index)
+  {
+    responses.push_back(client->sendRequest("tools/list", JsonValue::object()));
+  }
+
+  bool allOpenAtOnce = false;
+  {
+    std::unique_lock lock(state->mutex);
+    allOpenAtOnce = state->changed.wait_for(lock, kMustHappen, [&state]() -> bool { return state->parked == kRequests; });
+  }
+  CHECK(allOpenAtOnce);
+  CHECK_FALSE(state->release.isOpen());
+
+  state->release.open();
+  for (std::future<Response> &response : responses)
+  {
+    REQUIRE(isReadyWithin(response, kMustHappen));
+    CHECK(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(response.get()));
+  }
+}
+
+TEST_CASE("http client: the initialize handshake completes on a manual runtime that its caller polls", "[concurrency][cm]")
+{
+  struct PeerState
+  {
+    std::mutex mutex;
+    std::vector<std::string> posts;
+  };
+  const auto state = std::make_shared<PeerState>();
+  ScriptedPeer peer(
+    [state](const PeerRequest &request, const ScriptedPeer::Writer &write) -> void
+    {
+      if (request.method == "POST")
+      {
+        const std::scoped_lock lock(state->mutex);
+        state->posts.push_back(request.rpcMethod);
+      }
+      answerDefault(request, write);
+    });
+
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = mcp::runtime::Runtime::manual();
+  mcp::lifecycle::session::SessionOptions sessionOptions;
+  sessionOptions.runtime = runtime;
+  const std::shared_ptr<Client> client = connectClient(peer.endpointUrl(), {}, sessionOptions);
+
+  // Nothing runs unless a thread polls: a step of the handshake that waited for another step would never end.
+  const auto initialized = std::make_shared<std::future<Response>>(client->initialize());
+  const bool polled = cm_support::completesWithin(kMustHappen + kBound,
+                                                  [runtime, initialized]() -> void
+                                                  {
+                                                    const auto deadline = std::chrono::steady_clock::now() + kMustHappen;
+                                                    while (!isReadyWithin(*initialized, std::chrono::milliseconds(0)) && std::chrono::steady_clock::now() < deadline)
+                                                    {
+                                                      if (runtime->poll() == 0U)
+                                                      {
+                                                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                                                      }
+                                                    }
+                                                  });
+  if (!polled)
+  {
+    cm_support::failAndAbandon("Runtime::poll() did not return while the client initialized over HTTP");
+  }
+  REQUIRE(isReadyWithin(*initialized, std::chrono::milliseconds(0)));
+  CHECK(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(initialized->get()));
+  {
+    // The request is answered after the notification has reached the peer.
+    const std::scoped_lock lock(state->mutex);
+    CHECK(state->posts == std::vector<std::string> {"initialize", "notifications/initialized"});
+  }
+
+  requireReturnsWithin(kMustHappen, [client]() -> void { client->stop(); }, []() -> void {}, "Client::stop() did not return on a manual runtime");
+}
+
+// ---------------------------------------------------------------------------
+// The GET listen loop
+// ---------------------------------------------------------------------------
+
+TEST_CASE("http client: the GET listen loop restarts after an error, after re-initialisation and after stop and start", "[concurrency][cm][CM-P-103]")
+{
+  const auto reports = std::make_shared<Reports>();
+
+  SECTION("after a GET that failed")
+  {
+    const auto state = std::make_shared<ListenPeerState>([](std::size_t index) -> GetAnswer { return index == 1 ? GetAnswer::kFail : GetAnswer::kNotOffered; });
+    ScriptedPeer peer(listenPeerScript(state));
+    const std::shared_ptr<mcp::transport::Transport> transport = makePeerTransport(peer, reports);
+    transport->start();
+    const ScopeExit cleanup([&transport]() -> void { transport->stop(); });
+
+    initializeTransport(*transport, 1);
+
+    const bool retried = state->waitForGets(2, std::chrono::milliseconds {kListenRetryMilliseconds} + kBound);
+    CHECK(retried);
+    // The failure was reported, once.
+    CHECK(eventually([&reports]() -> bool { return reports->count() == 1; }, kBound));
+  }
+
+  SECTION("after the server ended the session and the client initialized again")
+  {
+    const auto state = std::make_shared<ListenPeerState>([](std::size_t index) -> GetAnswer { return index == 1 ? GetAnswer::kNotFound : GetAnswer::kNotOffered; });
+    ScriptedPeer peer(listenPeerScript(state));
+    const std::shared_ptr<mcp::transport::Transport> transport = makePeerTransport(peer, reports);
+    transport->start();
+    const ScopeExit cleanup([&transport]() -> void { transport->stop(); });
+
+    initializeTransport(*transport, 1);
+    REQUIRE(state->waitForGets(1, kMustHappen));
+
+    // The first initialized notification started the loop; the 404 ended it. The next one starts it again. The
+    // loop ends on another thread, so the handshake is repeated until its GET arrives.
+    bool restarted = false;
+    for (std::int64_t id = 2; id < 50 && !restarted; ++id)
+    {
+      initializeTransport(*transport, id);
+      restarted = state->waitForGets(2, std::chrono::milliseconds {100});
+    }
+    CHECK(restarted);
+  }
+
+  SECTION("after stop() and start()")
+  {
+    const auto state = std::make_shared<ListenPeerState>([](std::size_t index) -> GetAnswer { return index == 1 ? GetAnswer::kHold : GetAnswer::kNotOffered; });
+    ScriptedPeer peer(listenPeerScript(state));
+    const std::shared_ptr<mcp::transport::Transport> transport = makePeerTransport(peer, reports);
+    transport->start();
+    const ScopeExit cleanup(
+      [&state, &transport]() -> void
+      {
+        state->releaseHeld.open();
+        transport->stop();
+      });
+
+    initializeTransport(*transport, 1);
+    REQUIRE(state->waitForGets(1, kMustHappen));
+
+    requireReturnsWithin(
+      mcp_http::detail::kDefaultSessionTerminationTimeout + kBound,
+      [transport]() -> void { transport->stop(); },
+      [&state]() -> void { state->releaseHeld.open(); },
+      "stop() did not return while the server kept the GET of the listen stream open");
+    CHECK_FALSE(state->releaseHeld.isOpen());
+
+    transport->start();
+    initializeTransport(*transport, 2);
+    CHECK(state->waitForGets(2, kMustHappen));
+  }
+}
+
+TEST_CASE("http client: no listen attempt starts after stop returned", "[concurrency][cm][CM-N-109]")
+{
+  constexpr std::uint32_t kRetryMilliseconds = 300;
+
+  // Every GET fails: the loop would try again after each retry delay.
+  const auto state = std::make_shared<ListenPeerState>([](std::size_t) -> GetAnswer { return GetAnswer::kFail; });
+  ScriptedPeer peer(listenPeerScript(state));
+  const auto reports = std::make_shared<Reports>();
+  const std::shared_ptr<mcp::transport::Transport> transport = makePeerTransport(peer, reports, kRetryMilliseconds);
+  transport->start();
+
+  initializeTransport(*transport, 1);
+  REQUIRE(state->waitForGets(1, kMustHappen));
+  // The failure has been reported: the next attempt is due after the retry delay.
+  REQUIRE(eventually([&reports]() -> bool { return reports->count() >= 1; }));
+
+  transport->stop();
+  const std::size_t getsAtStop = state->getCount();
+  const std::size_t reportsAtStop = reports->count();
+
+  std::this_thread::sleep_for(std::chrono::milliseconds {2 * kRetryMilliseconds});
+  CHECK(state->getCount() == getsAtStop);
+  CHECK(reports->count() == reportsAtStop);
+  CHECK_FALSE(transport->isRunning());
+}
+
+// ---------------------------------------------------------------------------
+// CM-07: stop() is bounded
+// ---------------------------------------------------------------------------
+
+TEST_CASE("http client: stop returns within the session termination timeout when the peer never answers the DELETE", "[concurrency][cm][CM-P-104]")
+{
+  struct PeerState
+  {
+    Latch deleteArrived;
+    Latch releaseDelete;
+    bool holdDelete = false;
+  };
+  const auto state = std::make_shared<PeerState>();
+  const auto script = [state](const PeerRequest &request, const ScriptedPeer::Writer &write) -> void
+  {
+    if (request.method == "DELETE")
+    {
+      state->deleteArrived.open();
+      if (state->holdDelete)
+      {
+        static_cast<void>(state->releaseDelete.waitFor(kPeerSafety));
+      }
+    }
+    answerDefault(request, write);
+  };
+
+  SECTION("a DELETE that is never answered is given up after the timeout")
+  {
+    constexpr std::chrono::milliseconds kTermination {400};
+    state->holdDelete = true;
+    ScriptedPeer peer(script);
+    const std::shared_ptr<Client> client =
+      connectClient(peer.endpointUrl(), [kTermination](mcp_http::HttpClientOptions &options) -> void { options.sessionTerminationTimeout = kTermination; });
+    REQUIRE(initializeClient(*client));
+    const ScopeExit releaseDelete([&state]() -> void { state->releaseDelete.open(); });
+
+    const auto started = std::chrono::steady_clock::now();
+    requireReturnsWithin(
+      kTermination + kBound,
+      [client]() -> void { client->stop(); },
+      [&state]() -> void { state->releaseDelete.open(); },
+      "stop() did not return within sessionTerminationTimeout plus the bound while the peer held the session DELETE");
+    const auto took = std::chrono::steady_clock::now() - started;
+
+    CHECK(state->deleteArrived.isOpen());
+    CHECK_FALSE(state->releaseDelete.isOpen());
+    // The server got its time to answer.
+    CHECK(took >= kTermination);
+  }
+
+  SECTION("a DELETE that is answered ends stop() at once")
+  {
+    constexpr std::chrono::milliseconds kTermination {10000};
+    ScriptedPeer peer(script);
+    const std::shared_ptr<Client> client =
+      connectClient(peer.endpointUrl(), [kTermination](mcp_http::HttpClientOptions &options) -> void { options.sessionTerminationTimeout = kTermination; });
+    REQUIRE(initializeClient(*client));
+
+    const auto started = std::chrono::steady_clock::now();
+    requireReturnsWithin(kBound, [client]() -> void { client->stop(); }, []() -> void {}, "stop() waited although the peer had answered the session DELETE");
+    const auto took = std::chrono::steady_clock::now() - started;
+
+    CHECK(state->deleteArrived.isOpen());
+    CHECK(took < kTermination);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// CM-02: a live stream holds no thread and no more memory than its limit
+// ---------------------------------------------------------------------------
+
+TEST_CASE("http client: a live SSE stream with a slow consumer stays within the buffer limit", "[concurrency][cm][CM-P-105]")
+{
+  constexpr std::size_t kEvents = 10000;
+  constexpr std::size_t kPadding = 4000;
+  constexpr std::size_t kBufferLimit = static_cast<std::size_t>(256) * 1024;
+  /// What the two socket buffers of a loopback connection can hold at most (they grow on demand).
+  constexpr std::size_t kSocketBuffers = static_cast<std::size_t>(16) * 1024 * 1024;
+
+  struct PeerState
+  {
+    std::atomic<std::size_t> bytesWritten {0};
+    std::atomic<std::size_t> bytesInAll {0};
+    std::atomic<bool> finished {false};
+  };
+  const auto state = std::make_shared<PeerState>();
+  ScriptedPeer peer(
+    [state](const PeerRequest &request, const ScriptedPeer::Writer &write) -> void
+    {
+      if (request.method != "POST")
+      {
+        answerDefault(request, write);
+        return;
+      }
+
+      const std::string padding(kPadding, 'x');
+      std::size_t total = 0;
+      for (std::size_t index = 0; index < kEvents; ++index)
+      {
+        total += chunk("data: " + std::to_string(index) + ":" + padding + "\n\n").size();
+      }
+      state->bytesInAll.store(total);
+
+      if (!write(kOpenEventStreamHead))
+      {
+        return;
+      }
+      for (std::size_t index = 0; index < kEvents; ++index)
+      {
+        const std::string event = chunk("data: " + std::to_string(index) + ":" + padding + "\n\n");
+        if (!write(event))
+        {
+          return;
+        }
+        state->bytesWritten.fetch_add(event.size());
+      }
+      write(kLastChunk);
+      state->finished.store(true);
+    });
+
+  mcp_http::HttpClientOptions options;
+  options.endpointUrl = peer.endpointUrl();
+  options.limits.maxSseBufferedBytes = kBufferLimit;
+  const mcp_http::HttpClientRuntime client(std::move(options));
+
+  mcp_http::ServerRequest request;
+  request.method = mcp_http::ServerRequestMethod::kPost;
+  request.path = "/mcp";
+  request.body = "{}";
+  request.streamResponse = true;
+  mcp_http::ServerResponse response = client.execute(request);
+  REQUIRE(response.statusCode == 200);
+  REQUIRE(response.sse.has_value());
+  const std::shared_ptr<mcp_http::SseStreamSource> live = response.sse->live;
+  REQUIRE(live != nullptr);
+  REQUIRE(eventually([&state]() -> bool { return state->bytesInAll.load() > 0; }));
+  const std::size_t bytesInAll = state->bytesInAll.load();
+  REQUIRE(bytesInAll > 2 * (kBufferLimit + kSocketBuffers));
+
+  // The consumer reads nothing. The peer gets no further than what the client's buffer and the socket buffers hold.
+  std::size_t stalledAt = 0;
+  const bool stalled = eventually(
+    [&state, &stalledAt]() -> bool
+    {
+      const std::size_t before = state->bytesWritten.load();
+      std::this_thread::sleep_for(std::chrono::milliseconds {300});
+      stalledAt = state->bytesWritten.load();
+      return stalledAt == before && stalledAt > 0;
+    },
+    std::chrono::milliseconds {20000});
+  CHECK(stalled);
+  CHECK_FALSE(state->finished.load());
+  CHECK(stalledAt <= kBufferLimit + kSocketBuffers);
+
+  // Now it reads: every event arrives, in order.
+  std::string pending = std::move(response.body);
+  std::size_t next = 0;
+  bool inOrder = true;
+  const auto consume = [&pending, &next, &inOrder]() -> void
+  {
+    std::size_t end = 0;
+    while ((end = pending.find("\n\n")) != std::string::npos)
+    {
+      const std::string_view event = std::string_view(pending).substr(0, end);
+      const std::string expected = "data: " + std::to_string(next) + ":";
+      inOrder = inOrder && event.substr(0, expected.size()) == expected && event.size() == expected.size() + kPadding;
+      ++next;
+      pending.erase(0, end + 2);
+    }
+  };
+  consume();
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds {120};
+  bool ended = false;
+  while (!ended && std::chrono::steady_clock::now() < deadline)
+  {
+    const std::optional<std::string> bytes = live->read(std::chrono::milliseconds {1000});
+    if (!bytes.has_value())
+    {
+      ended = true;
+      break;
+    }
+    pending += *bytes;
+    consume();
+  }
+
+  CHECK(ended);
+  CHECK(inOrder);
+  CHECK(next == kEvents);
+  CHECK(pending.empty());
+  CHECK(state->finished.load());
+}
+
+// ---------------------------------------------------------------------------
+// CM-16: serializeExecutorCalls for a RequestExecutor of the application
+// ---------------------------------------------------------------------------
+
+TEST_CASE("http client: a user RequestExecutor with serializeExecutorCalls is never called concurrently", "[concurrency][cm][CM-N-107]")
+{
+  constexpr int kRequests = 6;
+
+  struct ExecutorState
+  {
+    std::atomic<int> inside {0};
+    std::atomic<int> mostInside {0};
+    std::atomic<int> listCalls {0};
+    Latch firstListEntered;
+    Latch releaseFirstList;
+  };
+  const auto state = std::make_shared<ExecutorState>();
+  const mcp_http::StreamableHttpClient::RequestExecutor executor = [state](const mcp_http::ServerRequest &request) -> mcp_http::ServerResponse
+  {
+    const int inside = state->inside.fetch_add(1) + 1;
+    int most = state->mostInside.load();
+    while (inside > most && !state->mostInside.compare_exchange_weak(most, inside))
+    {
+    }
+    const ScopeExit leave([&state]() -> void { state->inside.fetch_sub(1); });
+
+    mcp_http::ServerResponse response;
+    if (request.method == mcp_http::ServerRequestMethod::kGet)
+    {
+      response.statusCode = 405;
+      return response;
+    }
+    if (request.method == mcp_http::ServerRequestMethod::kDelete)
+    {
+      response.statusCode = 200;
+      return response;
+    }
+
+    const RpcFields fields = rpcFieldsOf(request.body);
+    if (!fields.id.has_value())
+    {
+      response.statusCode = 202;
+      return response;
+    }
+    if (fields.method == "tools/list" && state->listCalls.fetch_add(1) == 0)
+    {
+      state->firstListEntered.open();
+      static_cast<void>(state->releaseFirstList.waitFor(kPeerSafety));
+    }
+
+    response.statusCode = 200;
+    mcp_http::setHeader(response.headers, mcp_http::kHeaderContentType, "application/json");
+    if (fields.method == "initialize")
+    {
+      mcp_http::setHeader(response.headers, mcp_http::kHeaderMcpSessionId, "executor-session");
+      response.body = jsonRpcResultBody(*fields.id, initializeResult());
+    }
+    else
+    {
+      response.body = jsonRpcResultBody(*fields.id, resultFor(fields.method));
+    }
+    return response;
+  };
+
+  // Two threads for the hooks of the application: one is in the executor, the other must stay free.
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = makeRuntime(1, 2, 2);
+  mcp::lifecycle::session::SessionOptions sessionOptions;
+  sessionOptions.runtime = runtime;
+  const std::shared_ptr<Client> client = Client::create(sessionOptions);
+  mcp_http::StreamableHttpClientOptions options;
+  options.endpointUrl = "http://127.0.0.1:9/mcp";
+  REQUIRE(options.serializeExecutorCalls);
+  client->connectHttp(std::move(options), executor);
+  client->start();
+  REQUIRE(initializeClient(*client));
+  const ScopeExit cleanup(
+    [&state, &client]() -> void
+    {
+      state->releaseFirstList.open();
+      client->stop();
+    });
+
+  const auto answered = std::make_shared<std::atomic<int>>(0);
+  for (int index = 0; index < kRequests; ++index)
+  {
+    client->sendRequestAsync("tools/list", JsonValue::object(), [answered](const Response &) -> void { answered->fetch_add(1); });
+  }
+  REQUIRE(state->firstListEntered.waitFor(kMustHappen));
+
+  // One call is in the executor and the others wait for it. They hold no thread while they wait.
+  const auto probe = std::make_shared<std::promise<void>>();
+  std::future<void> probeRan = probe->get_future();
+  boost::asio::post(runtime->blockingExecutor(), [probe]() -> void { probe->set_value(); });
+  const bool blockingExecutorFree = probeRan.wait_for(kBound) == std::future_status::ready;
+  const int listCallsWhileHeld = state->listCalls.load();
+
+  state->releaseFirstList.open();
+  const bool allAnswered = eventually([&answered]() -> bool { return answered->load() == kRequests; });
+
+  CHECK(blockingExecutorFree);
+  CHECK(listCallsWhileHeld == 1);
+  REQUIRE(allAnswered);
+  CHECK(state->listCalls.load() == kRequests);
+  CHECK(state->mostInside.load() == 1);
+}
+
+// NOLINTEND(llvm-prefer-static-over-anonymous-namespace, readability-function-cognitive-complexity, cppcoreguidelines-avoid-magic-numbers,
+// readability-magic-numbers)
