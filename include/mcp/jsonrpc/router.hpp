@@ -103,6 +103,11 @@ public:
   /// Sends @p request through the outbound sender on the handler executor. A request that is
   /// refused completes @p completion before this call returns.
   auto asyncSendRequest(const RequestContext &context, Request request, OutboundRequestOptions options, ::mcp::detail::Completion<Response> completion) -> void;
+  /// Sends @p request like the future-returning `sendRequest()`: the outbound sender runs on the
+  /// calling thread, inside this call (on `Runtime::manual()`: when the runtime is polled).
+  /// @p completion receives the response; a request that is refused completes it before this call
+  /// returns.
+  auto sendRequestInline(const RequestContext &context, Request request, OutboundRequestOptions options, ::mcp::detail::Completion<Response> completion) -> void;
 
   auto sendNotification(const RequestContext &context, Notification notification) const -> void;
   auto dispatchResponse(const RequestContext &context, const Response &response) -> bool;
@@ -139,6 +144,13 @@ public:
   /// callbacks have run, without permanently closing the router. The exceptions listed for
   /// `stop()` apply.
   auto waitForActiveCallbacks() noexcept -> void;
+
+  /// Runs @p callback in the ordered callback queue of this router: one at a time, behind the
+  /// response and progress callbacks queued before it, on `Runtime::handlerExecutor()`, under the
+  /// rules the class comment gives for those callbacks. `stop()`, `stopOutboundRequests()` and
+  /// `waitForActiveCallbacks()` wait for it. A callback queued after `stop()` still runs. What it
+  /// throws goes to the error reporter.
+  auto queueCallback(std::function<void()> callback) -> void;
 
   auto emitProgress(
     const RequestContext &context, const Request &request, double progress, std::optional<double> total = std::nullopt, std::optional<std::string> message = std::nullopt) -> bool;

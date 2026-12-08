@@ -815,26 +815,12 @@ public:
     try
     {
       ResponseCompletion completion = makePromiseCompletion(responsePromise, requestId, "Router shutdown before response was received.");
-
-      if (runtime_->isManual())
-      {
-        asyncSendRequest(context, std::move(request), std::move(options), std::move(completion));
-        return responseFuture;
-      }
-      if (isRuntimeGone())
+      if (!runtime_->isManual() && isRuntimeGone())
       {
         // The dropped completion answers with the shutdown message above.
         return responseFuture;
       }
-
-      const auto frame = activity_.tryEnter();
-      OutboundAdmission admission = admitOutbound(context, std::move(request), std::move(options), completion);
-      if (admission.rejection.has_value())
-      {
-        static_cast<void>(completeWith(completion, std::move(*admission.rejection)));
-        return responseFuture;
-      }
-      sendAdmitted(admission.state);
+      sendRequestInline(context, std::move(request), std::move(options), std::move(completion));
     }
     catch (...)
     {
@@ -849,6 +835,43 @@ public:
     }
 
     return responseFuture;
+  }
+
+  /// Sends like the future-returning sendRequest(): the sender runs on the calling thread, inside
+  /// this call. A manual runtime runs nothing outside poll(), so there the send is posted.
+  auto sendRequestInline(const RequestContext &context, Request request, OutboundRequestOptions options, ResponseCompletion completion) -> void
+  {
+    if (runtime_->isManual())
+    {
+      asyncSendRequest(context, std::move(request), std::move(options), std::move(completion));
+      return;
+    }
+
+    const RequestId requestId = request.id;
+    const auto frame = activity_.tryEnter();
+    OutboundAdmission admission;
+    try
+    {
+      if (isRuntimeGone())
+      {
+        admission.rejection = detail::makeInternalErrorResponse(requestId, kDefaultOutboundStopReason);
+      }
+      else
+      {
+        admission = admitOutbound(context, std::move(request), std::move(options), completion);
+      }
+    }
+    catch (...)
+    {
+      static_cast<void>(completeWith(completion, detail::makeInternalErrorResponse(requestId, "Failed to send outbound request.")));
+      return;
+    }
+    if (admission.rejection.has_value())
+    {
+      static_cast<void>(completeWith(completion, std::move(*admission.rejection)));
+      return;
+    }
+    sendAdmitted(admission.state);
   }
 
   auto sendRequestCallback(const RequestContext &context, Request request, OutboundRequestOptions options, ResponseCallback callback) -> void
@@ -1077,6 +1100,27 @@ public:
   }
 
   auto waitForActiveCallbacks() noexcept -> void { quiesce(); }
+
+  /// Puts @p callback into the ordered callback queue, behind what is queued already.
+  auto queueCallback(std::function<void()> callback) -> void
+  {
+    if (!callback)
+    {
+      return;
+    }
+    enqueueCallback(
+      [userCallback = std::move(callback)](Core &core) -> void
+      {
+        try
+        {
+          userCallback();
+        }
+        catch (...)
+        {
+          reportCurrentException(core.errorReporter_, "Router::queueCallback");
+        }
+      });
+  }
 
   auto emitProgress(const RequestContext &context, const RequestId &progressToken, double progress, std::optional<double> total, std::optional<std::string> message) -> bool
   {
@@ -2043,6 +2087,15 @@ auto Router::asyncSendRequest(const RequestContext &context, Request request, Ou
   }
 }
 
+auto Router::sendRequestInline(const RequestContext &context, Request request, OutboundRequestOptions options, ::mcp::detail::Completion<Response> completion) -> void
+{
+  const std::shared_ptr<Core> core = core_;
+  if (core != nullptr)
+  {
+    core->sendRequestInline(context, std::move(request), std::move(options), std::move(completion));
+  }
+}
+
 auto Router::sendNotification(const RequestContext &context, Notification notification) const -> void
 {
   const std::shared_ptr<Core> core = core_;
@@ -2100,6 +2153,15 @@ auto Router::waitForActiveCallbacks() noexcept -> void
   if (core != nullptr)
   {
     core->waitForActiveCallbacks();
+  }
+}
+
+auto Router::queueCallback(std::function<void()> callback) -> void
+{
+  const std::shared_ptr<Core> core = core_;
+  if (core != nullptr)
+  {
+    core->queueCallback(std::move(callback));
   }
 }
 

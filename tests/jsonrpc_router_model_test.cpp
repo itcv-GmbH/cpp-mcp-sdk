@@ -11,6 +11,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
@@ -3067,4 +3068,176 @@ TEST_CASE("router: a Responder that outlives the router does not keep the runtim
 
   static_cast<void>(kept.respond(makeSuccess(RequestId {std::int64_t {1}})));
   CHECK(completions.load(std::memory_order_acquire) == 1);
+}
+
+TEST_CASE("router: sendRequestInline calls the sender inside the call and delivers one completion", "[concurrency][cm]")
+{
+  using Result = mcp::detail::Completion<Response>::Result;
+  const RequestContext ctx {};
+
+  SECTION("threaded runtime")
+  {
+    mcp::runtime::RuntimeOptions rtOpts;
+    rtOpts.ioThreads = 1;
+    rtOpts.handlerThreads = 1;
+    rtOpts.blockingThreads = 1;
+    auto rt = mcp::runtime::Runtime::create(rtOpts);
+    RouterOptions rOpts;
+    rOpts.runtime = rt;
+    Router router(rOpts);
+
+    std::atomic<int> sent {0};
+    std::atomic<bool> sentOnCallingThread {false};
+    router.setOutboundMessageSender(
+      [&sent, &sentOnCallingThread, caller = std::this_thread::get_id()](const RequestContext &, const Message &) -> void
+      {
+        sentOnCallingThread.store(std::this_thread::get_id() == caller, std::memory_order_release);
+        sent.fetch_add(1, std::memory_order_acq_rel);
+      });
+
+    std::atomic<int> completions {0};
+    std::atomic<bool> answeredWithSuccess {false};
+    router.sendRequestInline(ctx,
+                             makeRequest(1, "ping"),
+                             {},
+                             mcp::detail::Completion<Response>(
+                               [&completions, &answeredWithSuccess](const Result &result) -> void
+                               {
+                                 answeredWithSuccess.store(std::holds_alternative<Response>(result) && std::holds_alternative<SuccessResponse>(std::get<Response>(result)),
+                                                           std::memory_order_release);
+                                 completions.fetch_add(1, std::memory_order_acq_rel);
+                               }));
+    CHECK(sent.load(std::memory_order_acquire) == 1);
+    CHECK(sentOnCallingThread.load(std::memory_order_acquire));
+    CHECK(completions.load(std::memory_order_acquire) == 0);
+
+    REQUIRE(router.dispatchResponse(ctx, makeSuccess(RequestId {std::int64_t {1}})));
+    CHECK(completions.load(std::memory_order_acquire) == 1);
+    CHECK(answeredWithSuccess.load(std::memory_order_acquire));
+
+    // A stopped router refuses the request inside the call and writes nothing.
+    router.stop("stopped for the test");
+    std::atomic<int> refusals {0};
+    std::string refusal;
+    router.sendRequestInline(ctx,
+                             makeRequest(2, "ping"),
+                             {},
+                             mcp::detail::Completion<Response>(
+                               [&refusals, &refusal](const Result &result) -> void
+                               {
+                                 if (std::holds_alternative<Response>(result))
+                                 {
+                                   refusal = errorMessageOf(std::get<Response>(result));
+                                 }
+                                 refusals.fetch_add(1, std::memory_order_acq_rel);
+                               }));
+    CHECK(refusals.load(std::memory_order_acquire) == 1);
+    CHECK(refusal == "stopped for the test");
+    CHECK(sent.load(std::memory_order_acquire) == 1);
+    CHECK(completions.load(std::memory_order_acquire) == 1);
+    rt->shutdown();
+  }
+
+  SECTION("manual runtime: the send waits for poll()")
+  {
+    auto rt = mcp::runtime::Runtime::manual();
+    RouterOptions rOpts;
+    rOpts.runtime = rt;
+    Router router(rOpts);
+
+    std::atomic<int> sent {0};
+    router.setOutboundMessageSender([&sent](const RequestContext &, const Message &) -> void { sent.fetch_add(1, std::memory_order_acq_rel); });
+    std::atomic<int> completions {0};
+    router.sendRequestInline(
+      ctx, makeRequest(1, "ping"), {}, mcp::detail::Completion<Response>([&completions](const Result &) -> void { completions.fetch_add(1, std::memory_order_acq_rel); }));
+    CHECK(sent.load(std::memory_order_acquire) == 0);
+    static_cast<void>(rt->poll());
+    CHECK(sent.load(std::memory_order_acquire) == 1);
+
+    REQUIRE(router.dispatchResponse(ctx, makeSuccess(RequestId {std::int64_t {1}})));
+    static_cast<void>(rt->poll());
+    CHECK(completions.load(std::memory_order_acquire) == 1);
+    router.stop("done");
+    rt->shutdown();
+  }
+}
+
+TEST_CASE("router: queueCallback runs callbacks in order, one at a time, and stop waits for them", "[concurrency][cm]")
+{
+  const RequestContext ctx {};
+  mcp::runtime::RuntimeOptions rtOpts;
+  rtOpts.ioThreads = 1;
+  rtOpts.handlerThreads = 2;
+  rtOpts.blockingThreads = 1;
+  auto rt = mcp::runtime::Runtime::create(rtOpts);
+  std::atomic<int> reports {0};
+  RouterOptions rOpts;
+  rOpts.runtime = rt;
+  rOpts.errorReporter = [&reports](const mcp::sdk::ErrorEvent &) -> void { reports.fetch_add(1, std::memory_order_acq_rel); };
+  Router router(rOpts);
+  router.setOutboundMessageSender([](const RequestContext &, const Message &) -> void {});
+
+  std::mutex orderMutex;
+  std::vector<int> order;
+  std::atomic<int> active {0};
+  std::atomic<bool> overlapped {false};
+  const auto record = [&orderMutex, &order, &active, &overlapped](int value) -> void
+  {
+    if (active.fetch_add(1, std::memory_order_acq_rel) != 0)
+    {
+      overlapped.store(true, std::memory_order_release);
+    }
+    {
+      const std::scoped_lock lock(orderMutex);
+      order.push_back(value);
+    }
+    active.fetch_sub(1, std::memory_order_acq_rel);
+  };
+
+  std::promise<void> firstEntered;
+  std::promise<void> releaseFirst;
+  auto releaseFut = releaseFirst.get_future().share();
+  router.queueCallback(
+    [&firstEntered, releaseFut, &record]() -> void
+    {
+      firstEntered.set_value();
+      releaseFut.wait();
+      record(1);
+    });
+  // A response callback and a second generic callback queue behind the first.
+  router.sendRequest(ctx, makeRequest(1, "ping"), {}, [&record](const Response &) -> void { record(2); });
+  REQUIRE(router.dispatchResponse(ctx, makeSuccess(RequestId {std::int64_t {1}})));
+  router.queueCallback([&record]() -> void { record(3); });
+  REQUIRE(firstEntered.get_future().wait_for(kBound) == std::future_status::ready);
+
+  std::size_t ranAtStopReturn = 0;
+  std::thread stopper(
+    [&router, &orderMutex, &order, &ranAtStopReturn]() -> void
+    {
+      router.stop("stop-with-queued-callbacks");
+      const std::scoped_lock lock(orderMutex);
+      ranAtStopReturn = order.size();
+    });
+  std::this_thread::sleep_for(std::chrono::milliseconds {20});
+  releaseFirst.set_value();
+  stopper.join();
+  CHECK(ranAtStopReturn == 3);
+  {
+    const std::scoped_lock lock(orderMutex);
+    CHECK(order == std::vector<int> {1, 2, 3});
+  }
+  CHECK_FALSE(overlapped.load(std::memory_order_acquire));
+
+  // A callback queued after stop() still runs; what it throws goes to the error reporter.
+  std::promise<void> late;
+  router.queueCallback(
+    [&late]() -> void
+    {
+      late.set_value();
+      throw std::runtime_error("queued-callback-boom");
+    });
+  CHECK(late.get_future().wait_for(kBound) == std::future_status::ready);
+  router.waitForActiveCallbacks();
+  CHECK(reports.load(std::memory_order_acquire) == 1);
+  rt->shutdown();
 }
