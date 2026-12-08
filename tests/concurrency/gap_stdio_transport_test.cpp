@@ -88,9 +88,22 @@ constexpr std::chrono::milliseconds kOverlapWindow = 1000ms;
 constexpr std::size_t kLargerThanAnyPipe = std::size_t {4} * 1024U * 1024U;
 /// Inbound size limit of the G-65 client; the child's reply is twice as large.
 constexpr std::size_t kSmallMessageLimit = 4096U;
-/// What the G-68 child writes to stderr, and how much of it may stay resident.
+/// What the G-68 child writes to stderr, and how much of it may stay resident. A plain build
+/// grows by about 4 MiB whatever the volume (thread stacks, allocator arenas); a sanitizer adds
+/// 14 to 19 MiB of its own for the same run, so the size is asserted without one.
 constexpr std::size_t kStderrVolume = std::size_t {16} * 1024U * 1024U;
 constexpr std::size_t kResidentAllowance = std::size_t {8} * 1024U * 1024U;
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+constexpr bool kResidentSizeIsMeaningful = false;
+#elif defined(__has_feature)
+#  if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+constexpr bool kResidentSizeIsMeaningful = false;
+#  else
+constexpr bool kResidentSizeIsMeaningful = true;
+#  endif
+#else
+constexpr bool kResidentSizeIsMeaningful = true;
+#endif
 
 template<typename Condition>
 auto waitUntil(std::chrono::milliseconds limit, Condition condition) -> bool
@@ -561,7 +574,7 @@ private:
 // and the reader thread need
 // ===========================================================================
 
-TEST_CASE("stdio client: stop() returns while a send is blocked on a child that stopped reading stdin", "[concurrency][gap][cm-prefix][GAP-P-001]")
+TEST_CASE("stdio client: stop() returns while a send is blocked on a child that stopped reading stdin", "[concurrency][gap][GAP-P-001]")
 {
 #ifdef _WIN32
   SKIP("POSIX shell child");
@@ -638,7 +651,7 @@ cat >/dev/null)"));
 // G-59: end of file on the child's pipes is withheld by other processes
 // ===========================================================================
 
-TEST_CASE("stdio subprocess: closing stdin ends the child while a sibling spawned later is alive", "[concurrency][gap][cm-prefix][GAP-P-003]")
+TEST_CASE("stdio subprocess: closing stdin ends the child while a sibling spawned later is alive", "[concurrency][gap][GAP-P-003]")
 {
 #ifdef _WIN32
   SKIP("POSIX descriptors");
@@ -664,7 +677,7 @@ TEST_CASE("stdio subprocess: closing stdin ends the child while a sibling spawne
 #endif
 }
 
-TEST_CASE("stdio subprocess: waitForExit() returns within its timeout while a grandchild holds the stderr pipe", "[concurrency][gap][cm-prefix][GAP-P-004]")
+TEST_CASE("stdio subprocess: waitForExit() returns within its timeout while a grandchild holds the stderr pipe", "[concurrency][gap][GAP-P-004]")
 {
 #ifdef _WIN32
   SKIP("POSIX shell child");
@@ -686,7 +699,7 @@ TEST_CASE("stdio subprocess: waitForExit() returns within its timeout while a gr
 #endif
 }
 
-TEST_CASE("stdio client: stop() returns while a grandchild of the child keeps stdout and stderr open", "[concurrency][gap][cm-prefix][GAP-P-005]")
+TEST_CASE("stdio client: stop() returns while a grandchild of the child keeps stdout and stderr open", "[concurrency][gap][GAP-P-005]")
 {
 #ifdef _WIN32
   SKIP("POSIX shell child");
@@ -712,7 +725,7 @@ TEST_CASE("stdio client: stop() returns while a grandchild of the child keeps st
 // G-61: a write to a child without a reader raises SIGPIPE
 // ===========================================================================
 
-TEST_CASE("stdio client: a send to a child that closed its stdin fails with an error instead of ending the process", "[concurrency][gap][cm-prefix][GAP-P-006]")
+TEST_CASE("stdio client: a send to a child that closed its stdin fails with an error instead of ending the process", "[concurrency][gap][GAP-P-006]")
 {
 #ifdef _WIN32
   SKIP("POSIX signals");
@@ -751,7 +764,7 @@ TEST_CASE("stdio client: a send to a child that closed its stdin fails with an e
 // G-62: StdioSubprocess::Impl destroyed with a joinable stderr thread
 // ===========================================================================
 
-TEST_CASE("stdio subprocess: move-assigning over a running capture-mode subprocess ends the replaced child", "[concurrency][gap][cm-prefix][GAP-P-007]")
+TEST_CASE("stdio subprocess: move-assigning over a running capture-mode subprocess ends the replaced child", "[concurrency][gap][GAP-P-007]")
 {
 #ifdef _WIN32
   SKIP("POSIX shell child");
@@ -773,7 +786,7 @@ TEST_CASE("stdio subprocess: move-assigning over a running capture-mode subproce
 #endif
 }
 
-TEST_CASE("stdio client: start() again after the child exited before initialize leaves the process running", "[concurrency][gap][cm-prefix][GAP-N-001]")
+TEST_CASE("stdio client: start() again after the child exited before initialize leaves the process running", "[concurrency][gap][GAP-N-001]")
 {
 #ifdef _WIN32
   SKIP("POSIX shell child");
@@ -938,7 +951,7 @@ TEST_CASE("stdio attach: a response that fails framing validation still answers 
 // G-65: an oversize inbound line is dropped without a report
 // ===========================================================================
 
-TEST_CASE("stdio client: a request whose reply exceeds the inbound size limit ends with an error", "[concurrency][gap][cm-prefix][GAP-P-009]")
+TEST_CASE("stdio client: a request whose reply exceeds the inbound size limit ends with an error", "[concurrency][gap][GAP-P-009]")
 {
 #ifdef _WIN32
   SKIP("POSIX shell child");
@@ -985,7 +998,7 @@ cat >/dev/null)");
 // G-67: thread-safety statements of the stdio headers
 // ===========================================================================
 
-TEST_CASE("stdio subprocess header: isRunning() is not documented as a thread-safe query", "[concurrency][gap][cm-prefix][GAP-N-004]")
+TEST_CASE("stdio subprocess header: isRunning() is not documented as a thread-safe query", "[concurrency][gap][GAP-N-004]")
 {
 #ifdef _WIN32
   SKIP("POSIX shell child");
@@ -1042,7 +1055,7 @@ TEST_CASE("stdio transport header: run(), attach() and routeIncomingLine() are n
 // G-68: the client keeps the child's whole stderr in memory
 // ===========================================================================
 
-TEST_CASE("stdio client: the child's stderr output is not kept in memory", "[concurrency][gap][cm-prefix][GAP-P-010]")
+TEST_CASE("stdio client: the child's stderr output is not kept in memory", "[concurrency][gap][GAP-P-010]")
 {
 #ifdef _WIN32
   SKIP("POSIX shell child");
@@ -1071,7 +1084,10 @@ cat >/dev/null)"));
   REQUIRE(before > 0U);
   REQUIRE(written);
   INFO("resident before: " << before << " bytes, after: " << after << " bytes");
-  REQUIRE(after < before + kResidentAllowance);
+  if (kResidentSizeIsMeaningful)
+  {
+    REQUIRE(after < before + kResidentAllowance);
+  }
 #endif
 }
 

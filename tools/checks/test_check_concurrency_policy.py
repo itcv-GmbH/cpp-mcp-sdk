@@ -387,7 +387,6 @@ class GenerateTests(PolicyTestBase):
             "src/server/combined_runner.cpp": "HSV",
             "src/server/server.cpp": "SRV",
             "src/util/tasks.cpp": "SRV",
-            "src/detail/inbound_loop.cpp": "STD",
             "src/auth/oauth_client.cpp": "AUX",
             "src/schema/validator.cpp": "AUX",
             "src/transport/other.cpp": "AUX",

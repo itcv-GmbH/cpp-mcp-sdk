@@ -90,9 +90,9 @@ set(MCP_SDK_SOURCES
     src/client/client_result_parsing.cpp
     src/client/client_subscriptions.cpp
     src/client/stdio_client_transport.cpp
-    src/detail/inbound_loop.cpp
     src/detail/async_scope.cpp
     src/detail/cancel_source.cpp
+    src/runtime/reader_thread.cpp
     src/runtime/runtime.cpp
     src/ext/extension_registry.cpp
     src/lifecycle/session.cpp
@@ -129,6 +129,7 @@ set(MCP_SDK_SOURCES
     src/transport/http/streamable_http_server_streams.cpp
     src/transport/http/sse_stream_channel.cpp
     src/transport/stdio.cpp
+    src/transport/posix_io.cpp
     src/transport/streamable_http_client_transport.cpp
     src/util/tasks.cpp
     src/sdk/version.cpp

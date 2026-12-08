@@ -77,9 +77,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Listen-loop failures reach `errorReporter` also when moving the options into the client empties
     `options.errorReporter` (always on libstdc++ and MSVC; on libc++ when the reporter exceeds the small-object buffer
     of `std::function`).
-- **`detail::InboundLoop`**: `start()` after the loop body returned no longer terminates the process; a `start()` whose
-  thread creation throws leaves `isRunning()` false so a later `start()` can run; and `join()` from two threads at once
-  no longer races or fails with `std::system_error`.
+- **Stdio client transport and `StdioSubprocess`** (POSIX systems unless noted):
+  - `Client::stop()` and `StdioSubprocess::shutdown()` no longer wait for the end of the child's output, which a
+    process the child started can hold open for as long as it lives; `waitForExit()` keeps its timeout then.
+  - `Client::stop()` returns while a send waits for a child that has stopped reading its stdin.
+  - A write to a child that has closed its stdin fails with an error; before, SIGPIPE ended the host process.
+  - A child started later no longer inherits the pipes of an earlier one, so closing a child's stdin ends it also
+    while a later child lives.
+  - Move-assigning over a `StdioSubprocess` that runs, and `Client::start()` after the child of a stdio client
+    exited early, no longer call `std::terminate` (all platforms): the replaced child is shut down.
+  - A message of the child that exceeds `limits.maxMessageSizeBytes` was dropped without a word, and the request it
+    answered waited forever. Now it is reported, the transport counts as closed, and every request in flight ends
+    with an error that names the limit (all platforms).
+  - The child's stderr output was kept whole, without bound. `StdioSubprocess::capturedStderr()` now returns the
+    last 64 KiB (all platforms).
+  - `stdio_subprocess.hpp` no longer calls `isRunning()` and `exitCode()` thread-safe, which they were not, and
+    says which calls may run at the same time.
 - **Client subscriptions**: when the cancellation of a `subscriptions/listen` stream cannot be sent
   (`Client::cancelSubscription()`, `ClientSubscription::cancel()`, or a listen that timed out), the stream still ends
   on the client's side: the future of `dispatchSubscriptionListen()` resolves, the handler is removed, the slot is
@@ -101,6 +114,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `Router::isCurrentThreadAnyTimeoutWorker()` (superseded by `Router::stop()` and `Runtime` timers).
 - Unreleased `Client::waitForDeferredDeletions()`: a `Client` is destroyed by the thread that drops its last
   `std::shared_ptr<Client>`, and no reaper thread exists.
+- `mcp::detail::InboundLoop` and its header `mcp/detail/inbound_loop.hpp`: no transport of the SDK starts a thread
+  of its own for the peer's messages any more.
 
 ### Changed
 
@@ -170,9 +185,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `execute()` of a response that is read whole still runs on the calling thread alone.
 - A moved-from `HttpServerRuntime` or `StreamableHttpServerRunner` throws `std::logic_error` from `start()`, from the
   handler setters and from `options()`.
+- Stdio client transport: the thread that reads the child's output hands every message to the runtime's I/O
+  executor and runs nothing else. A send writes on the calling thread what the child takes at once and fails there
+  when that fails; what a child with a full pipe does not take is written by `Runtime::blockingExecutor()`, and a
+  failure then fails the request (for a notification or a response it goes to the error reporter). On Windows a
+  send still waits for the child on the calling thread.
+- `StdioSubprocess` on POSIX systems starts no thread for the child's stderr: with
+  `StdioClientStderrMode::kCapture` it is taken in by the thread that is inside `readLine()`, `waitForExit()` or
+  `shutdown()`. A child that writes more than a pipe holds while nobody is in one of them waits until somebody is.
 - Documentation: the default of `sharedCompletionPool` is a fixed pool of 4 workers; `client.hpp` no longer names a
-  `SessionOptions::threading` option, which never existed; the body of a `detail::InboundLoop` may call only `stop()`
-  and `isRunning()` on its own loop.
+  `SessionOptions::threading` option, which never existed.
 
 ## [0.3.0] - 2026-12-05
 

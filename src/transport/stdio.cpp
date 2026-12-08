@@ -1,4 +1,6 @@
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstddef>
@@ -43,6 +45,9 @@
 #  include <boost/process/io.hpp>
 #  include <boost/process/pipe.hpp>
 #  include <boost/process/start_dir.hpp>
+#  ifndef _WIN32
+#    include <boost/process/posix.hpp>
+#  endif
 #else
 #  include <boost/process/v1/args.hpp>
 #  include <boost/process/v1/child.hpp>  // NOLINT(misc-include-cleaner)
@@ -51,6 +56,9 @@
 #  include <boost/process/v1/io.hpp>
 #  include <boost/process/v1/pipe.hpp>
 #  include <boost/process/v1/start_dir.hpp>
+#  ifndef _WIN32
+#    include <boost/process/v1/posix.hpp>
+#  endif
 #endif
 
 #include "mcp/jsonrpc/encode_options.hpp"
@@ -77,10 +85,13 @@
 
 #ifndef _WIN32
 #  include <signal.h>  // NOLINT(hicpp-deprecated-headers,modernize-deprecated-headers)
+#  include <unistd.h>
 #endif
 
 #include "mcp/jsonrpc/router.hpp"
 #include "mcp/sdk/error_reporter.hpp"
+#include "transport/posix_io.hpp"
+#include "transport/stdio_subprocess_access.hpp"
 
 namespace mcp::transport
 {
@@ -422,8 +433,74 @@ auto signalProcess(ProcessType &process, int signalNumber) -> void
 }
 #endif
 
+/// How much of a child's stderr output is kept: the end of it.
+constexpr std::size_t kStderrTailBytes = std::size_t {64} * 1024U;
+
+/// The last kStderrTailBytes bytes a child wrote to stderr.
+class StderrTail final
+{
+public:
+  auto append(std::string_view bytes) -> void
+  {
+    const std::scoped_lock lock(mutex_);
+    appendLocked(bytes);
+  }
+
+#ifndef _WIN32
+  /// Takes in what the child wrote to @p source, without waiting. True once the child's stderr
+  /// has ended.
+  auto drain(const detail::posix_io::Descriptor &source) -> bool
+  {
+    const std::scoped_lock lock(mutex_);
+    std::array<char, kChunkBytes> chunk {};
+    // Bounded, so that a child that floods stderr does not keep its reader from stdout.
+    for (std::size_t round = 0; round < kChunksPerDrain; ++round)
+    {
+      const detail::posix_io::IoResult result = detail::posix_io::readSome(source, chunk.data(), chunk.size());
+      if (result.status != detail::posix_io::IoStatus::kDone)
+      {
+        return result.status == detail::posix_io::IoStatus::kEnded;
+      }
+      appendLocked(std::string_view(chunk.data(), result.bytes));
+    }
+    return false;
+  }
+#endif
+
+  [[nodiscard]] auto text() const -> std::string
+  {
+    const std::scoped_lock lock(mutex_);
+    return text_;
+  }
+
+private:
+  static constexpr std::size_t kChunkBytes = 4096;
+  static constexpr std::size_t kChunksPerDrain = 16;
+
+  auto appendLocked(std::string_view bytes) -> void
+  {
+    if (bytes.size() >= kStderrTailBytes)
+    {
+      text_.assign(bytes.substr(bytes.size() - kStderrTailBytes));
+      return;
+    }
+    text_.append(bytes);
+    if (text_.size() > kStderrTailBytes)
+    {
+      text_.erase(0, text_.size() - kStderrTailBytes);
+    }
+  }
+
+  mutable std::mutex mutex_;
+  std::string text_;
+};
+
 }  // namespace
 
+#ifdef _WIN32
+
+// Windows: blocking streams over anonymous pipes. A read or a write that is in progress ends
+// only when the child ends, and a thread reads the child's stderr.
 struct StdioSubprocess::Impl
 {
   bp::child process;
@@ -434,11 +511,17 @@ struct StdioSubprocess::Impl
   bool stdinClosed = false;
   std::optional<int> exitCode;
   std::thread stderrReader;
-  mutable std::mutex stderrMutex;
-  std::string capturedStderr;
+  StderrTail stderrTail;
   ErrorReporter errorReporter;
 
   Impl() = default;
+
+  ~Impl() { joinStderrCapture(); }
+
+  Impl(const Impl &) = delete;
+  auto operator=(const Impl &) -> Impl & = delete;
+  Impl(Impl &&) = delete;
+  auto operator=(Impl &&) -> Impl & = delete;
 
   auto startStderrCapture() -> void
   {
@@ -455,9 +538,8 @@ struct StdioSubprocess::Impl
           std::string line;
           while (std::getline(stderrPipe, line))
           {
-            const std::scoped_lock lock(stderrMutex);
-            capturedStderr.append(line);
-            capturedStderr.push_back('\n');
+            line.push_back('\n');
+            stderrTail.append(line);
           }
         }
         catch (...)
@@ -501,7 +583,285 @@ struct StdioSubprocess::Impl
     exitCode = process.exit_code();
     joinStderrCapture();
   }
+
+  auto writeSome(std::string_view bytes) -> std::size_t
+  {
+    stdinPipe.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    stdinPipe.flush();
+    if (!stdinPipe.good())
+    {
+      throw std::runtime_error("Failed writing to subprocess stdin.");
+    }
+    return bytes.size();
+  }
+
+  // NOLINTNEXTLINE(readability-convert-member-functions-to-static) - same interface as on POSIX
+  auto waitWritable() -> bool { return true; }
+
+  auto writeLine(std::string_view line) -> void
+  {
+    stdinPipe << line << '\n';
+    stdinPipe.flush();
+    if (!stdinPipe.good())
+    {
+      throw std::runtime_error("Failed writing to subprocess stdin.");
+    }
+  }
+
+  auto readLine(std::string &line, std::size_t maxLineBytes) -> detail::StdioLineRead
+  {
+    if (!std::getline(stdoutPipe, line))
+    {
+      return detail::StdioLineRead::kEnd;
+    }
+    if (maxLineBytes != 0 && line.size() > maxLineBytes)
+    {
+      line.clear();
+      return detail::StdioLineRead::kTooLong;
+    }
+    return detail::StdioLineRead::kLine;
+  }
+
+  auto interrupt() noexcept -> void {}
+
+  auto waitBeforeNextExitCheck() -> void { std::this_thread::sleep_for(kProcessPollInterval); }
 };
+
+#else
+
+// POSIX: the parent's ends of the pipes are read and written without blocking, and every wait
+// for the child ends when interrupt() is called. No child started later inherits them, and no
+// thread exists for the child: its stderr is taken in by the thread that waits for it, in
+// readLine() and in waitForExit().
+struct StdioSubprocess::Impl
+{
+  bp::child process;
+  StdioClientStderrMode stderrMode = StdioClientStderrMode::kCapture;
+  bool stdinClosed = false;
+  std::optional<int> exitCode;
+
+  detail::posix_io::Descriptor stdinWrite;
+  detail::posix_io::Descriptor stdoutRead;
+  /// Valid in capture mode.
+  detail::posix_io::Descriptor stderrRead;
+  std::atomic<bool> stderrEnded {false};
+  StderrTail stderrTail;
+  detail::posix_io::Wake wake;
+
+  // What follows belongs to the thread that reads lines.
+  /// Output of the child that no line was made of yet, from lineStart on.
+  std::string unread;
+  std::size_t lineStart = 0;
+  /// No newline lies before this index.
+  std::size_t scanned = 0;
+  bool stdoutEnded = false;
+  /// The line being read was reported as too long; the rest of it is dropped as it arrives.
+  bool droppingLine = false;
+
+  auto closeStdinPipe() noexcept -> void
+  {
+    stdinWrite.reset();
+    stdinClosed = true;
+  }
+
+  auto markExited() -> void { exitCode = process.exit_code(); }
+
+  auto interrupt() noexcept -> void { wake.raise(); }
+
+  [[nodiscard]] auto stderrOpen() const noexcept -> bool { return stderrRead.valid() && !stderrEnded.load(std::memory_order_acquire); }
+
+  auto drainStderr() -> void
+  {
+    if (stderrOpen() && stderrTail.drain(stderrRead))
+    {
+      stderrEnded.store(true, std::memory_order_release);
+    }
+  }
+
+  auto waitBeforeNextExitCheck() -> void
+  {
+    if (!stderrOpen())
+    {
+      std::this_thread::sleep_for(kProcessPollInterval);
+      return;
+    }
+    if (detail::posix_io::waitReadable(&stderrRead, nullptr, nullptr, kProcessPollInterval).first)
+    {
+      drainStderr();
+    }
+  }
+
+  // NOLINTNEXTLINE(readability-make-member-function-const) - it writes to the child
+  auto writeSome(std::string_view bytes) -> std::size_t
+  {
+    std::size_t written = 0;
+    while (written < bytes.size())
+    {
+      if (wake.isRaised())
+      {
+        throw std::runtime_error("Writing to subprocess stdin was interrupted.");
+      }
+      const detail::posix_io::IoResult result = detail::posix_io::writeSome(stdinWrite, bytes.substr(written));
+      if (result.status == detail::posix_io::IoStatus::kEnded)
+      {
+        throw std::runtime_error("Failed writing to subprocess stdin: the subprocess no longer reads it.");
+      }
+      if (result.status == detail::posix_io::IoStatus::kWouldBlock)
+      {
+        break;
+      }
+      written += result.bytes;
+    }
+    return written;
+  }
+
+  [[nodiscard]] auto waitWritable() const -> bool { return detail::posix_io::waitWritable(stdinWrite, wake); }
+
+  auto writeLine(std::string_view line) -> void
+  {
+    std::string framed;
+    framed.reserve(line.size() + 1);
+    framed.append(line);
+    framed.push_back('\n');
+
+    std::string_view rest = framed;
+    for (;;)
+    {
+      rest.remove_prefix(writeSome(rest));
+      if (rest.empty())
+      {
+        return;
+      }
+      if (!waitWritable())
+      {
+        throw std::runtime_error("Writing to subprocess stdin was interrupted.");
+      }
+    }
+  }
+
+  /// Waits for output of the child and takes it in. False once interrupt() was called.
+  auto fill() -> bool
+  {
+    std::array<char, kReadChunkBytes> chunk {};
+    for (;;)
+    {
+      const detail::posix_io::Readable ready = detail::posix_io::waitReadable(&stdoutRead, stderrOpen() ? &stderrRead : nullptr, &wake, std::chrono::milliseconds {-1});
+      if (ready.woken)
+      {
+        return false;
+      }
+      if (ready.second)
+      {
+        drainStderr();
+      }
+      if (!ready.first)
+      {
+        continue;
+      }
+
+      const detail::posix_io::IoResult result = detail::posix_io::readSome(stdoutRead, chunk.data(), chunk.size());
+      if (result.status == detail::posix_io::IoStatus::kDone)
+      {
+        unread.append(chunk.data(), result.bytes);
+        return true;
+      }
+      if (result.status == detail::posix_io::IoStatus::kEnded)
+      {
+        stdoutEnded = true;
+        return true;
+      }
+    }
+  }
+
+  auto forgetUnread() noexcept -> void
+  {
+    unread.clear();
+    lineStart = 0;
+    scanned = 0;
+  }
+
+  /// Makes a line of the unread output up to @p newline. Nothing when that was the rest of a
+  /// line already reported as too long.
+  auto takeLine(std::size_t newline, std::string &line, std::size_t maxLineBytes) -> std::optional<detail::StdioLineRead>
+  {
+    const std::size_t length = newline - lineStart;
+    const bool restOfDroppedLine = droppingLine;
+    const bool tooLong = !restOfDroppedLine && maxLineBytes != 0 && length > maxLineBytes;
+    if (!restOfDroppedLine && !tooLong)
+    {
+      line.assign(unread, lineStart, length);
+    }
+    droppingLine = false;
+    lineStart = newline + 1;
+    scanned = lineStart;
+    if (lineStart == unread.size())
+    {
+      forgetUnread();
+    }
+    else if (lineStart >= kCompactAfterBytes)
+    {
+      unread.erase(0, lineStart);
+      lineStart = 0;
+      scanned = 0;
+    }
+
+    if (restOfDroppedLine)
+    {
+      return std::nullopt;
+    }
+    return tooLong ? detail::StdioLineRead::kTooLong : detail::StdioLineRead::kLine;
+  }
+
+  auto readLine(std::string &line, std::size_t maxLineBytes) -> detail::StdioLineRead
+  {
+    for (;;)
+    {
+      if (const std::size_t newline = unread.find('\n', scanned); newline != std::string::npos)
+      {
+        if (const std::optional<detail::StdioLineRead> taken = takeLine(newline, line, maxLineBytes); taken.has_value())
+        {
+          return *taken;
+        }
+        continue;
+      }
+      scanned = unread.size();
+
+      if (droppingLine)
+      {
+        forgetUnread();
+      }
+      else if (maxLineBytes != 0 && unread.size() - lineStart > maxLineBytes)
+      {
+        // No end of the line in sight: it is reported now and dropped as the rest arrives.
+        droppingLine = true;
+        forgetUnread();
+        return detail::StdioLineRead::kTooLong;
+      }
+
+      if (stdoutEnded)
+      {
+        if (droppingLine || lineStart == unread.size())
+        {
+          return detail::StdioLineRead::kEnd;
+        }
+        // Like std::getline(): what the child wrote last without a newline is a line.
+        line.assign(unread, lineStart, std::string::npos);
+        forgetUnread();
+        return detail::StdioLineRead::kLine;
+      }
+
+      if (!fill())
+      {
+        return detail::StdioLineRead::kEnd;
+      }
+    }
+  }
+
+  static constexpr std::size_t kReadChunkBytes = std::size_t {16} * 1024U;
+  static constexpr std::size_t kCompactAfterBytes = std::size_t {64} * 1024U;
+};
+
+#endif
 
 StdioSubprocess::StdioSubprocess() = default;
 
@@ -520,7 +880,16 @@ StdioSubprocess::~StdioSubprocess()
 
 StdioSubprocess::StdioSubprocess(StdioSubprocess &&other) noexcept = default;
 
-auto StdioSubprocess::operator=(StdioSubprocess &&other) noexcept -> StdioSubprocess & = default;
+auto StdioSubprocess::operator=(StdioSubprocess &&other) noexcept -> StdioSubprocess &
+{
+  if (this != &other)
+  {
+    // The subprocess this object held ends like one that is destroyed.
+    static_cast<void>(shutdown());
+    impl_ = std::move(other.impl_);
+  }
+  return *this;
+}
 
 auto StdioSubprocess::valid() const noexcept -> bool
 {
@@ -544,12 +913,7 @@ auto StdioSubprocess::writeLine(std::string_view line) -> void
     throw std::invalid_argument("Subprocess writeLine expects a single line without framing newlines.");
   }
 
-  impl_->stdinPipe << line << '\n';
-  impl_->stdinPipe.flush();
-  if (!impl_->stdinPipe.good())
-  {
-    throw std::runtime_error("Failed writing to subprocess stdin.");
-  }
+  impl_->writeLine(line);
 }
 
 auto StdioSubprocess::readLine(std::string &line) -> bool
@@ -559,7 +923,7 @@ auto StdioSubprocess::readLine(std::string &line) -> bool
     throw std::runtime_error("Cannot read from an invalid subprocess.");
   }
 
-  return static_cast<bool>(std::getline(impl_->stdoutPipe, line));
+  return impl_->readLine(line, 0) == detail::StdioLineRead::kLine;
 }
 
 auto StdioSubprocess::closeStdin() noexcept -> void
@@ -601,7 +965,7 @@ auto StdioSubprocess::waitForExit(std::chrono::milliseconds timeout) -> bool
       return false;
     }
 
-    std::this_thread::sleep_for(kProcessPollInterval);
+    impl_->waitBeforeNextExitCheck();
   }
 }
 
@@ -702,8 +1066,44 @@ auto StdioSubprocess::capturedStderr() const -> std::string
     return {};
   }
 
-  const std::scoped_lock lock(impl_->stderrMutex);
-  return impl_->capturedStderr;
+  return impl_->stderrTail.text();
+}
+
+auto detail::StdioSubprocessAccess::readLine(StdioSubprocess &subprocess, std::string &line, std::size_t maxLineBytes) -> StdioLineRead
+{
+  if (!subprocess.valid())
+  {
+    throw std::runtime_error("Cannot read from an invalid subprocess.");
+  }
+
+  return subprocess.impl_->readLine(line, maxLineBytes);
+}
+
+auto detail::StdioSubprocessAccess::interrupt(StdioSubprocess &subprocess) noexcept -> void
+{
+  if (subprocess.impl_ != nullptr)
+  {
+    subprocess.impl_->interrupt();
+  }
+}
+
+auto detail::StdioSubprocessAccess::writeSome(StdioSubprocess &subprocess, std::string_view bytes) -> std::size_t
+{
+  if (!subprocess.valid())
+  {
+    throw std::runtime_error("Cannot write to an invalid subprocess.");
+  }
+  if (subprocess.impl_->stdinClosed)
+  {
+    throw std::runtime_error("Cannot write to subprocess after stdin was closed.");
+  }
+
+  return subprocess.impl_->writeSome(bytes);
+}
+
+auto detail::StdioSubprocessAccess::waitWritable(StdioSubprocess &subprocess) -> bool
+{
+  return subprocess.impl_ != nullptr && subprocess.impl_->waitWritable();
 }
 
 StdioTransport::StdioTransport(StdioServerOptions /*options*/)
@@ -789,7 +1189,6 @@ auto StdioTransport::spawnSubprocess(const StdioSubprocessSpawnOptions &options)
 
   auto impl = std::make_unique<StdioSubprocess::Impl>();
   impl->stderrMode = options.stderrMode;
-  impl->errorReporter = options.errorReporter;
 
   const bool useStartDir = !options.cwd.empty();
   const auto spawnChild = [&](auto &&...ioOptions) -> bp::child
@@ -802,6 +1201,8 @@ auto StdioTransport::spawnSubprocess(const StdioSubprocessSpawnOptions &options)
     return bp::child(command.executable, bp::args(command.arguments), bp::env(environment), std::forward<decltype(ioOptions)>(ioOptions)...);
   };
 
+#ifdef _WIN32
+  impl->errorReporter = options.errorReporter;
   switch (options.stderrMode)
   {
     case StdioClientStderrMode::kCapture:
@@ -815,6 +1216,36 @@ auto StdioTransport::spawnSubprocess(const StdioSubprocessSpawnOptions &options)
       impl->process = spawnChild(bp::std_in = impl->stdinPipe, bp::std_out = impl->stdoutPipe, bp::std_err = bp::null);
       break;
   }
+#else
+  // The child gets its ends as descriptors 0 to 2. Its ends in this process close when this
+  // function returns; the other ends are closed in every process started later.
+  detail::posix_io::Pipe toChild = detail::posix_io::makePipe();
+  detail::posix_io::Pipe fromChild = detail::posix_io::makePipe();
+  const auto childStdin = bp::posix::fd.bind(STDIN_FILENO, toChild.read.get());
+  const auto childStdout = bp::posix::fd.bind(STDOUT_FILENO, fromChild.write.get());
+  switch (options.stderrMode)
+  {
+    case StdioClientStderrMode::kCapture:
+    {
+      detail::posix_io::Pipe errorsFromChild = detail::posix_io::makePipe();
+      impl->process = spawnChild(childStdin, childStdout, bp::posix::fd.bind(STDERR_FILENO, errorsFromChild.write.get()));
+      impl->stderrRead = std::move(errorsFromChild.read);
+      detail::posix_io::setNonBlocking(impl->stderrRead);
+      break;
+    }
+    case StdioClientStderrMode::kForward:
+      impl->process = spawnChild(childStdin, childStdout);
+      break;
+    case StdioClientStderrMode::kIgnore:
+      impl->process = spawnChild(childStdin, childStdout, bp::std_err = bp::null);
+      break;
+  }
+  impl->stdinWrite = std::move(toChild.write);
+  impl->stdoutRead = std::move(fromChild.read);
+  detail::posix_io::setNonBlocking(impl->stdinWrite);
+  detail::posix_io::setNonBlocking(impl->stdoutRead);
+  detail::posix_io::prepareForWriteSome(impl->stdinWrite);
+#endif
 
   return StdioSubprocess(std::move(impl));
 }

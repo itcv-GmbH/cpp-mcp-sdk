@@ -82,7 +82,6 @@ REMOVED_BY_TABLE = (
     ("src/server/combined_runner.cpp", "HSV"),
     ("src/server/", "SRV"),
     ("src/util/tasks.cpp", "SRV"),
-    ("src/detail/inbound_loop.cpp", "STD"),
     ("src/auth/", "AUX"),
 )
 DEFAULT_REMOVED_BY = "AUX"

@@ -82,7 +82,7 @@
     {"id": "CM-P-230", "polarity": "positive", "rows": ["CM-10"], "lane": "L1", "state": "planned", "test": "mcp_sdk_test_stdio_model", "case": "stdio: a tool handler that awaits sampling gets the reply over a real subprocess"},
     {"id": "CM-P-231", "polarity": "positive", "rows": ["CM-07"], "lane": "L1", "state": "planned", "test": "mcp_sdk_test_stdio_model", "case": "stdio: StdioServerRunner stop returns while the peer keeps its end open"},
     {"id": "CM-P-232", "polarity": "positive", "rows": ["CM-07"], "lane": "L1", "state": "planned", "test": "mcp_sdk_test_stdio_model", "case": "stdio: CombinedServerRunner stop stops both transports"},
-    {"id": "CM-N-233", "polarity": "negative", "rows": ["CM-03"], "lane": "L1", "state": "planned", "test": "mcp_sdk_test_stdio_model", "case": "stdio: the reader thread never runs a handler"},
+    {"id": "CM-N-233", "polarity": "negative", "rows": ["CM-03"], "lane": "L1", "test": "mcp_sdk_test_stdio_model", "case": "stdio: the reader thread never runs a handler"},
 
     {"id": "CM-P-250", "polarity": "positive", "rows": ["CM-16"], "lane": "L1", "state": "planned", "test": "mcp_sdk_test_examples_unchanged", "case": "examples: every example that used no removed API builds and passes with unchanged source"},
     {"id": "CM-N-251", "polarity": "negative", "rows": ["CM-16"], "lane": "L1", "state": "planned", "test": "mcp_sdk_test_examples_unchanged", "case": "compatibility: a legacy RequestHandler whose future is pending occupies no I/O thread"},
