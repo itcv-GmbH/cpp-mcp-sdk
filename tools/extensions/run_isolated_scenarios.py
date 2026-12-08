@@ -19,7 +19,9 @@ Results:
 - "pass": exit 0 and at least one test case ran;
 - "not-run": no executable, or no test case carries the tag ("No tests ran");
 - "skipped": every test case that ran was skipped (Catch2 exit 4);
-- "timeout": still running after --timeout seconds; the process group is killed;
+- "timeout": still running after --timeout seconds; the process group is killed. An active
+  scenario of a test whose CTest entry sets a longer TIMEOUT runs with that one: the gating
+  entry runs the same case under it. Its entry then records "timeout_s";
 - "crash": ended by a signal (POSIX) or an exception status (Windows);
 - "fail": any other exit.
 
@@ -106,6 +108,7 @@ SECRET_PARAM_RE = re.compile(
 class CTestEntry(NamedTuple):
     executable: Optional[Path]
     workdir: Optional[Path]
+    timeout: Optional[float] = None
 
 
 # --------------------------------------------------------------------------- output
@@ -174,10 +177,16 @@ def parse_ctest_json(data: object) -> Dict[str, CTestEntry]:
             named = [part for part in command if Path(part).stem == name]
             executable = Path(named[0] if named else command[0])
         workdir = None
+        timeout = None
         for prop in test.get("properties") or []:
-            if isinstance(prop, dict) and prop.get("name") == "WORKING_DIRECTORY" and isinstance(prop.get("value"), str):
-                workdir = Path(prop["value"])
-        entries[name] = CTestEntry(executable, workdir)
+            if not isinstance(prop, dict):
+                continue
+            value = prop.get("value")
+            if prop.get("name") == "WORKING_DIRECTORY" and isinstance(value, str):
+                workdir = Path(value)
+            if prop.get("name") == "TIMEOUT" and isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+                timeout = float(value)
+        entries[name] = CTestEntry(executable, workdir, timeout)
     return entries
 
 
@@ -204,7 +213,14 @@ def locate(build_dir: Path, test: str, ctest: Dict[str, CTestEntry]) -> CTestEnt
     candidates += [build_dir / "tests" / test, build_dir / "tests" / f"{test}.exe"]
     executable = next((path for path in candidates if path.is_file()), None)
     workdir = entry.workdir if entry is not None and entry.workdir is not None else build_dir
-    return CTestEntry(executable, workdir)
+    return CTestEntry(executable, workdir, entry.timeout if entry is not None else None)
+
+
+def case_timeout(scenario: Scenario, located: CTestEntry, timeout: float) -> float:
+    """Seconds one case may run: --timeout, or the longer CTest TIMEOUT of its test for an active scenario."""
+    if scenario.state is None and located.timeout is not None and located.timeout > timeout:
+        return located.timeout
+    return timeout
 
 
 # --------------------------------------------------------------------------- running
@@ -266,8 +282,11 @@ def prepare_env(base_env: Dict[str, str], platform: str = sys.platform) -> Dict[
                 env[var] = f"{existing}:abort_on_error=0" if existing else "abort_on_error=0"
     return env
 
-def run_case(scenario: Scenario, located: CTestEntry, timeout: float, env: Dict[str, str]) -> dict:
+def run_case(scenario: Scenario, located: CTestEntry, run_timeout: float, env: Dict[str, str]) -> dict:
     entry: dict = {"id": scenario.id, "result": "not-run", "test": scenario.test}
+    timeout = case_timeout(scenario, located, run_timeout)
+    if timeout != run_timeout:
+        entry["timeout_s"] = timeout
     if scenario.case is not None:
         entry["case"] = scenario.case
     if located.executable is None:

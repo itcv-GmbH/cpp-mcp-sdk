@@ -20,8 +20,8 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import run_isolated_scenarios as runner  # noqa: E402
-from run_isolated_scenarios import CTestEntry, detail_lines, locate, main, parse_ctest_json, redact  # noqa: E402
-from check_extension_scenarios import check_evidence, load_evidence, load_registry  # noqa: E402
+from run_isolated_scenarios import CTestEntry, case_timeout, detail_lines, locate, main, parse_ctest_json, redact  # noqa: E402
+from check_extension_scenarios import Scenario, check_evidence, load_evidence, load_registry  # noqa: E402
 
 SECRET_JWT = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1c2VyLTQyIn0.c2lnbmF0dXJlLWJ5dGVz"
 SECRET_OPAQUE = "opaque-access-0123456789"
@@ -429,16 +429,16 @@ class CTestDiscoveryTests(unittest.TestCase):
                 {
                     "name": "mcp_sdk_test_a",
                     "command": ["/usr/bin/python3", "/src/tools/launcher.py", "/b/tests/mcp_sdk_test_a", "~[cm-prefix]"],
-                    "properties": [{"name": "LABELS", "value": ["cm"]}, {"name": "WORKING_DIRECTORY", "value": "/b/tests"}],
+                    "properties": [{"name": "LABELS", "value": ["cm"]}, {"name": "WORKING_DIRECTORY", "value": "/b/tests"}, {"name": "TIMEOUT", "value": 1200}],
                 },
-                {"name": "mcp_sdk_test_b", "properties": [{"name": "WORKING_DIRECTORY", "value": "/b/tests"}]},
+                {"name": "mcp_sdk_test_b", "properties": [{"name": "WORKING_DIRECTORY", "value": "/b/tests"}, {"name": "TIMEOUT", "value": "soon"}]},
                 {"name": "mcp_sdk_test_c", "command": ["/b/tests/mcp_sdk_test_c.exe"]},
             ],
         }
         self.assertEqual(
             parse_ctest_json(data),
             {
-                "mcp_sdk_test_a": CTestEntry(Path("/b/tests/mcp_sdk_test_a"), Path("/b/tests")),
+                "mcp_sdk_test_a": CTestEntry(Path("/b/tests/mcp_sdk_test_a"), Path("/b/tests"), 1200.0),
                 "mcp_sdk_test_b": CTestEntry(None, Path("/b/tests")),
                 "mcp_sdk_test_c": CTestEntry(Path("/b/tests/mcp_sdk_test_c.exe"), None),
             },
@@ -449,9 +449,21 @@ class CTestDiscoveryTests(unittest.TestCase):
             build = Path(tmp)
             (build / "tests").mkdir()
             (build / "tests" / "mcp_sdk_test_b").write_text("")
-            ctest = {"mcp_sdk_test_b": CTestEntry(build / "gone" / "mcp_sdk_test_b", build / "tests")}
-            self.assertEqual(locate(build, "mcp_sdk_test_b", ctest), CTestEntry(build / "tests" / "mcp_sdk_test_b", build / "tests"))
+            ctest = {"mcp_sdk_test_b": CTestEntry(build / "gone" / "mcp_sdk_test_b", build / "tests", 300.0)}
+            self.assertEqual(locate(build, "mcp_sdk_test_b", ctest), CTestEntry(build / "tests" / "mcp_sdk_test_b", build / "tests", 300.0))
             self.assertEqual(locate(build, "mcp_sdk_test_x", {}), CTestEntry(None, build))
+
+    def test_an_active_case_runs_with_the_longer_ctest_timeout_of_its_test(self):
+        def scenario(state):
+            return Scenario("TSK-P-001", "positive", ("TSK-01",), "L1", "mcp_sdk_test_a", "case", "tsk.json", state)
+
+        slow = CTestEntry(Path("/b/tests/mcp_sdk_test_a"), Path("/b/tests"), 1200.0)
+        self.assertEqual(case_timeout(scenario(None), slow, 60.0), 1200.0)
+        # A prefix case is expected to fail, crash or hang: it keeps the run's bound.
+        self.assertEqual(case_timeout(scenario("prefix"), slow, 60.0), 60.0)
+        # The CTest value never shortens the run's bound, and a test without one keeps it.
+        self.assertEqual(case_timeout(scenario(None), slow, 2000.0), 2000.0)
+        self.assertEqual(case_timeout(scenario(None), CTestEntry(Path("/b/tests/mcp_sdk_test_a"), None), 60.0), 60.0)
 
 
 
