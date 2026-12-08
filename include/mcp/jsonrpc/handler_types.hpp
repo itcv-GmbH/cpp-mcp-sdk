@@ -26,7 +26,8 @@ namespace mcp::jsonrpc
  * - Invoked on the runtime's handler executor when dispatched via `Router::dispatchInbound()`, or
  *   inline on the calling thread when dispatched via synchronous `Router::dispatchRequest()` on a
  *   threaded runtime
- * - A ready returned future completes immediately; a pending future is awaited on the blocking executor
+ * - A ready returned future completes immediately; a pending future is awaited on the blocking
+ *   executor, or looked at again each millisecond while a `Runtime::manual()` is polled
  * - Exceptions are caught and converted to JSON-RPC error responses with code -32603
  * @section Exceptions
  *
@@ -68,8 +69,9 @@ using NotificationHandler = std::function<void(const RequestContext &, const Not
  *
  * @par Callback Threading Rules:
  * - Invoked on the handler executor, or on the calling thread for `Router::sendNotification()`,
- *   `Router::emitProgress()` and the future-returning `Router::sendRequest()` on a threaded runtime;
- *   never while the router holds its internal lock
+ *   `Router::emitProgress()`, the future-returning `Router::sendRequest()` on a threaded runtime,
+ *   and `Router::dispatchResponse()` when the late response to a timed-out task request makes the
+ *   router send `tasks/cancel`; never while the router holds its internal lock
  * - Must be set before dispatching outbound messages
  *
  * @section Exceptions

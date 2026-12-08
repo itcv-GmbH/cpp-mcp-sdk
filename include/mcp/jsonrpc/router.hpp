@@ -37,19 +37,26 @@ namespace mcp::jsonrpc
  *   held while user code runs, so every method may be called from any thread, including from a
  *   handler or callback of the same router.
  * - Outbound request timeouts run on `Runtime::ioExecutor()`.
- * - `dispatchInbound()` invokes request handlers on `Runtime::handlerExecutor()` (pending legacy
- *   `std::future` handlers are awaited on `Runtime::blockingExecutor()`); synchronous
- *   `dispatchRequest()` invokes the handler inline on the calling thread on threaded runtimes and
- *   on `Runtime::handlerExecutor()` on `Runtime::manual()`.
+ * - `dispatchInbound()` invokes request handlers on `Runtime::handlerExecutor()`. A pending legacy
+ *   `std::future` is awaited on `Runtime::blockingExecutor()`; `Runtime::manual()` has no thread
+ *   to park on it, so there the future is looked at again each millisecond while the runtime is
+ *   polled. Synchronous `dispatchRequest()` invokes the handler inline on the calling thread on
+ *   threaded runtimes and on `Runtime::handlerExecutor()` on `Runtime::manual()`.
  * - Progress callbacks and asynchronous response callbacks execute one at a time, in order, on
  *   `Runtime::handlerExecutor()`; `dispatchNotification()` runs notification method handlers
  *   inline on the calling thread on threaded runtimes and in that same order on
  *   `Runtime::manual()`.
  * - Once the handler executor no longer runs (after `Runtime::shutdown()`), callbacks that are
- *   still queued run on the thread that calls `stop()`, `stopOutboundRequests()`,
- *   `waitForActiveCallbacks()` or the destructor.
- * - On `Runtime::manual()` nothing runs until the runtime is polled; `stop()`,
- *   `stopOutboundRequests()` and `waitForActiveCallbacks()` poll it themselves.
+ *   still queued run on the next thread that queues a callback or waits for them: inside
+ *   `stop()`, `stopOutboundRequests()`, `waitForActiveCallbacks()`, the destructor, or the call
+ *   that produced the callback, such as `dispatchResponse()`. Completions then run on the calling
+ *   thread too, whatever executor they are bound to.
+ * - A handler that calls `stop()`, `stopOutboundRequests()` or `waitForActiveCallbacks()` runs the
+ *   queued callbacks itself, nested in the handler.
+ * - On `Runtime::manual()` nothing runs until the runtime is polled. `stop()`,
+ *   `stopOutboundRequests()` and `waitForActiveCallbacks()` do not poll it: they run the queued
+ *   callbacks on the calling thread, and work that is posted and not yet polled does nothing once
+ *   the router has stopped.
  */
 class MCP_SDK_EXPORT Router
 {
@@ -99,10 +106,12 @@ public:
   auto dispatchResponse(const RequestContext &context, const Response &response) -> bool;
 
   /// Closes the router, completes all pending outbound requests with @p reason, waits for active
-  /// handlers, senders and callbacks to finish, and then fails the inbound requests that are still
-  /// unanswered. Frames on the calling stack, and callbacks queued behind a callback on the calling
-  /// stack, are not waited for. Two threads that call this from inside a handler or callback do not
-  /// wait for each other.
+  /// handlers, senders, callbacks and completions that are being delivered to finish, and then
+  /// fails the inbound requests that are still unanswered. Frames on the calling stack, and
+  /// callbacks queued behind a callback on the calling stack, are not waited for. Two threads that
+  /// call this from inside a handler or callback do not wait for each other. The call returns once
+  /// no other thread is inside a call to this router, so threads that keep calling the router keep
+  /// it waiting.
   auto stop(std::string_view reason = "Router stopped before response was received.") noexcept -> void;
 
   /// Aborts all currently in-flight outbound requests with an internal error carrying @p reason,

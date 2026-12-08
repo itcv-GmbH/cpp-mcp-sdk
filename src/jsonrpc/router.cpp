@@ -343,19 +343,27 @@ static auto invokeSenderSafely(const std::shared_ptr<const OutboundMessageSender
 
 /// Protocol core shared by a `Router` handle and the work it has scheduled.
 ///
-/// - `mutex_` guards all protocol state. It is a leaf lock: while it is held the core runs no user
-///   code, delivers no completion, posts nothing and waits for nothing. User-supplied objects are
-///   held through shared pointers whose last reference is dropped after the lock is released.
+/// - `mutex_` guards all protocol state. While it is held the core runs no user code, delivers no
+///   completion and waits for nothing; the only calls made under it are `activity_`'s own lock and
+///   arming or cancelling a timeout timer. User-supplied objects are held through shared pointers
+///   whose last reference is dropped after the lock is released.
 /// - `activity_` is the only thing the core waits on. A thread holds a frame in it while it runs
 ///   user code or delivers a completion; a queued run of `callbacks_` holds a lease. Work enters
 ///   its frame first and reads the stop flags under `mutex_` second; `stop()` sets the flags first
-///   and waits second. Work that starts after the wait began therefore sees the flags.
+///   and waits second. Work that starts after the wait began therefore sees the flags. A call that
+///   is refused still holds its frame for a moment, so threads that keep calling the router keep
+///   quiesce() waiting.
 /// - `callbacks_` holds the user callbacks that run in order (response and progress callbacks).
-///   One thread drains it at a time. It lives here rather than in the executor, so when the
-///   handler executor no longer runs, the thread that waits in quiesce() drains it.
+///   One thread drains it at a time. It lives here rather than in the executor, so when no thread
+///   of the handler executor will come (it has stopped, or the runtime is manual), the thread that
+///   waits in quiesce() drains it; once the executor has stopped, so does the thread that queues
+///   the next callback.
 /// - A request that is refused completes inside the call that made it.
 /// - Work posted to an executor owns no user object: it carries weak references and reads its
-///   state under `mutex_`, so work that never runs holds nothing back.
+///   state under `mutex_`, so work that never runs holds nothing back. A `Responder` refers to the
+///   core weakly too. The one exception is the work that parks a blocking thread on a legacy
+///   handler's pending future (DEV-2): it owns that future and holds the core, so the runtime
+///   outlives the parked thread instead of waiting for it in its destructor.
 class Router::Core : public std::enable_shared_from_this<Router::Core>
 {
 private:
@@ -441,6 +449,26 @@ private:
     SharedNotificationHandler methodHandler;
   };
 
+  /// A legacy handler's pending future on a manual runtime. The timer handler that looks at the
+  /// future again owns it.
+  struct PendingLegacyFuture
+  {
+    PendingLegacyFuture(const boost::asio::any_io_executor &executor, std::future<Response> futureIn, RequestId requestIdIn, ErrorReporter reporterIn, Responder responderIn)
+      : timer(executor)
+      , future(std::move(futureIn))
+      , requestId(std::move(requestIdIn))
+      , reporter(std::move(reporterIn))
+      , responder(std::move(responderIn))
+    {
+    }
+
+    boost::asio::steady_timer timer;
+    std::future<Response> future;
+    RequestId requestId;
+    ErrorReporter reporter;
+    Responder responder;
+  };
+
   using RequestMap = std::unordered_map<RequestId, std::shared_ptr<OutboundState>, detail::RequestIdHash, detail::RequestIdEqual>;
   using ProgressTokenMap = std::unordered_map<RequestId, RequestId, detail::RequestIdHash, detail::RequestIdEqual>;
   using PendingTaskCancellationMap = detail::BoundedRequestIdMap<RequestContext>;
@@ -448,6 +476,7 @@ private:
   using InboundSenderMap = std::unordered_map<std::string, InboundRequestMap>;
 
   static constexpr std::chrono::milliseconds kQuiesceSlice {1};
+  static constexpr std::chrono::milliseconds kLegacyFuturePollInterval {1};
   static constexpr const char *kDefaultOutboundStopReason = "Router stopped before response was received.";
   static constexpr const char *kInboundShutdownReason = "Router shutdown before request handler completed.";
 
@@ -505,7 +534,7 @@ public:
         return;
       }
 
-      if (handlerFuture.wait_for(std::chrono::seconds {0}) == std::future_status::ready)
+      if (isReady(handlerFuture))
       {
         consumeLegacyFutureIntoResponder(std::move(handlerFuture), requestId, reporter, std::move(responder));
         return;
@@ -517,27 +546,26 @@ public:
         return;
       }
 
-      // DEV-2: a pending std::future is awaited on the blocking executor outside any activity
-      // frame, so Router::stop() answers the request without waiting for the user's future.
+      // DEV-2: a pending std::future is awaited outside any activity frame, so Router::stop()
+      // answers the request without waiting for the user's future.
       try
       {
-        const bool manualRuntime = self->runtime_->isManual();
+        if (self->runtime_->isManual())
+        {
+          pollLegacyFuture(weakSelf, std::make_shared<PendingLegacyFuture>(self->runtime_->ioExecutor(), std::move(handlerFuture), requestId, reporter, std::move(responder)));
+          return;
+        }
+        // The parked thread holds the core: a runtime destroyed meanwhile would wait for this future.
         boost::asio::post(self->runtime_->blockingExecutor(),
-                          [weakSelf, manualRuntime, futureIn = std::move(handlerFuture), requestId, reporter, resp = std::move(responder)]() mutable noexcept -> void
+                          [keepAlive = self, futureIn = std::move(handlerFuture), requestId, reporter, resp = std::move(responder)]() mutable noexcept -> void
                           {
-                            if (manualRuntime)
-                            {
-                              const auto locked = weakSelf.lock();
-                              if (locked == nullptr || locked->isClosed())
-                              {
-                                return;
-                              }
-                            }
+                            static_cast<void>(keepAlive);
                             consumeLegacyFutureIntoResponder(std::move(futureIn), requestId, reporter, std::move(resp));
                           });
       }
       catch (...)
       {
+        // A responder that has moved on answers through its new owner or its destructor.
         static_cast<void>(responder.respond(detail::makeInternalErrorResponse(requestId, "Failed to post completion handler.")));
       }
     };
@@ -562,6 +590,41 @@ public:
       }
       reportCurrentException(reporter, "Router::dispatchRequest");
     }
+  }
+
+  [[nodiscard]] static auto isReady(const std::future<Response> &handlerFuture) -> bool { return handlerFuture.wait_for(std::chrono::seconds {0}) == std::future_status::ready; }
+
+  /// A manual runtime has no thread to park on a pending future, so a timer looks at it again.
+  /// Once the router is closed or gone the request has been answered, and the future is let go.
+  static auto pollLegacyFuture(const std::weak_ptr<Core> &weakSelf, const std::shared_ptr<PendingLegacyFuture> &pending) -> void
+  {
+    const auto self = weakSelf.lock();
+    if (self == nullptr || self->isClosed())
+    {
+      return;
+    }
+    if (isReady(pending->future))
+    {
+      consumeLegacyFutureIntoResponder(std::move(pending->future), pending->requestId, pending->reporter, std::move(pending->responder));
+      return;
+    }
+    pending->timer.expires_after(kLegacyFuturePollInterval);
+    pending->timer.async_wait(
+      [weakSelf, pending](const boost::system::error_code &errorCode) -> void
+      {
+        if (errorCode)
+        {
+          return;
+        }
+        try
+        {
+          pollLegacyFuture(weakSelf, pending);
+        }
+        catch (...)
+        {
+          // The timer could not be armed again: dropping `pending` answers through ~Responder.
+        }
+      });
   }
 
   auto registerAsyncHandler(std::string method, AsyncRequestHandler handler) -> void
@@ -958,6 +1021,8 @@ public:
     }
     if (answered != nullptr)
     {
+      // A response that overtakes the posted send makes that send pointless.
+      answered->cancelSource.cancel();
       static_cast<void>(completeWith(answered->completion, response));
       return true;
     }
@@ -1102,11 +1167,15 @@ private:
 
   [[nodiscard]] auto isHandlerExecutorUnavailable() const noexcept -> bool { return runtime_->isShutdown() || runtime::RuntimeIoAccess::isHandlerStopped(*runtime_); }
 
-  /// Completes @p completion on its executor, or on this thread when that executor no longer runs.
-  auto completeWith(ResponseCompletion &completion, Response response) const noexcept -> bool
+  /// Completes @p completion inside a frame, so quiesce() waits for a handler that runs on this
+  /// thread. While the handler executor runs, the completion goes through the executor it is bound
+  /// to. Afterwards it runs on this thread, whatever it is bound to: bound to the runtime, it
+  /// would otherwise be dropped.
+  auto completeWith(ResponseCompletion &completion, Response response) noexcept -> bool
   {
     try
     {
+      const auto frame = activity_.tryEnter();
       return isHandlerExecutorUnavailable() ? completion.tryCompleteInline(std::move(response)) : completion.tryComplete(std::move(response));
     }
     catch (...)
@@ -1163,25 +1232,17 @@ private:
   // ---------------------------------------------------------------------------------------------
 
   /// Returns once no other thread runs router work and no queued callback is left to run, apart
-  /// from callbacks queued behind one this thread is running. This is the only place the core waits.
+  /// from callbacks queued behind one this thread is running. This is the only place the core
+  /// waits. It never drives the runtime: on a manual runtime, work that is posted and not yet
+  /// polled holds no frame, and sees the stop flags when it runs.
   auto quiesce() noexcept -> void
   {
     for (;;)
     {
-      if (runtime_->isManual() && !runtime_->isShutdown())
-      {
-        try
-        {
-          static_cast<void>(runtime_->poll());
-        }
-        catch (...)
-        {
-          // quiesce() is noexcept; whatever poll() could not run is handled below.
-        }
-      }
-      // A queued run of callbacks_ needs a handler thread. When none will come, or this thread is
-      // the one it waits for, run the queue here.
-      if (isHandlerExecutorUnavailable() || runtime::RuntimeIoAccess::runningInHandlerThread(*runtime_))
+      // A queued run of callbacks_ needs a thread of the handler executor. When none will come
+      // (the executor has stopped, or the runtime is manual), or this thread is that thread, run
+      // the queue here.
+      if (runtime_->isManual() || isHandlerExecutorUnavailable() || runtime::RuntimeIoAccess::runningInHandlerThread(*runtime_))
       {
         runCallbacks();
       }
@@ -1312,7 +1373,6 @@ private:
     state->progressCallback = progressCallback;
     state->progressToken = util::progress::extractProgressToken(state->request);
     const RequestId &requestId = state->request.id;
-    std::shared_ptr<OutboundState> displaced;
 
     const std::scoped_lock lock(mutex_);
     if (outboundStopped_ || closed_)
@@ -1325,17 +1385,15 @@ private:
       admission.rejection = Response {makeErrorResponse(makeInvalidRequestError(std::nullopt, "Exceeded configured max concurrent in-flight outbound requests."), requestId)};
       return admission;
     }
-    if (stateless)
-    {
-      if (inFlightRequests_.find(requestId) != inFlightRequests_.end())
-      {
-        admission.rejection = Response {makeErrorResponse(makeInvalidRequestError(std::nullopt, "Duplicate outbound request id for an in-flight request."), requestId)};
-        return admission;
-      }
-    }
-    else if (seenOutboundRequestIds_.contains(requestId))
+    if (!stateless && seenOutboundRequestIds_.contains(requestId))
     {
       admission.rejection = Response {makeErrorResponse(makeInvalidRequestError(std::nullopt, "Duplicate outbound request id within session."), requestId)};
+      return admission;
+    }
+    // The seen set is bounded, so an id that is still in flight may have left it.
+    if (inFlightRequests_.find(requestId) != inFlightRequests_.end())
+    {
+      admission.rejection = Response {makeErrorResponse(makeInvalidRequestError(std::nullopt, "Duplicate outbound request id for an in-flight request."), requestId)};
       return admission;
     }
     if (state->progressToken.has_value() && requestIdsByProgressToken_.find(*state->progressToken) != requestIdsByProgressToken_.end())
@@ -1361,8 +1419,7 @@ private:
     const bool insertedSeenId = !stateless && seenOutboundRequestIds_.insert(requestId);
     try
     {
-      auto &slot = inFlightRequests_[requestId];
-      displaced = std::exchange(slot, state);
+      inFlightRequests_.emplace(requestId, state);
       if (state->progressToken.has_value())
       {
         requestIdsByProgressToken_[*state->progressToken] = requestId;
@@ -1562,7 +1619,7 @@ private:
     return taken;
   }
 
-  auto failOutbound(const RequestMap &states, const std::string &reason) const -> void
+  auto failOutbound(const RequestMap &states, const std::string &reason) -> void
   {
     for (const auto &entry : states)
     {
@@ -1843,10 +1900,17 @@ private:
 
   auto makeInboundResponder(const std::shared_ptr<InboundEntry> &entry) -> Responder
   {
+    // The responder refers to the core weakly, so one that user code keeps holds nothing back.
+    // Once the core is gone, stop() has answered the request.
     return {
       entry->id,
-      [self = shared_from_this(), entry](Response response) -> void
+      [weakSelf = weak_from_this(), entry](Response response) -> void
       {
+        const auto self = weakSelf.lock();
+        if (self == nullptr)
+        {
+          return;
+        }
         static_cast<void>(self->completeWith(entry->completion, std::move(response)));
         const std::scoped_lock lock(self->mutex_);
         self->removeInboundLocked(*entry);

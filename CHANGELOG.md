@@ -76,8 +76,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   progress callbacks and asynchronous response callbacks run one at a time, in order, on
   `Runtime::handlerExecutor()` (synchronous `Router::dispatchRequest()` and `Router::dispatchNotification()` method
   handlers continue to run inline on threaded runtimes and when polled on `Runtime::manual()`). Once the handler
-  executor has stopped, callbacks still queued run on the thread that calls `Router::stop()`,
-  `Router::stopOutboundRequests()` or `Router::waitForActiveCallbacks()`.
+  executor has stopped, callbacks still queued run on the next thread that queues one or waits for them:
+  inside `Router::stop()`, `Router::stopOutboundRequests()`, `Router::waitForActiveCallbacks()` or the call that
+  produced the callback, such as `Router::dispatchResponse()`.
 - A moved-from `HttpServerRuntime` or `StreamableHttpServerRunner` throws `std::logic_error` from `start()`, from the
   handler setters and from `options()`.
 - Documentation: the default of `sharedCompletionPool` is a fixed pool of 4 workers; `client.hpp` no longer names a

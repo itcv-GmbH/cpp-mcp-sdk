@@ -1885,7 +1885,8 @@ TEST_CASE("router: stop after Runtime::shutdown delivers in-flight callbacks bef
       req.method = "boom";
       adapted(mcp::jsonrpc::RequestContext {}, req, mcp::jsonrpc::Responder {});
       destroyer.join();
-      CHECK(reports.load(std::memory_order_acquire) >= 0);
+      // The handler throws once; the report is lost only when the router was destroyed first.
+      CHECK(reports.load(std::memory_order_acquire) <= 1);
     }
   }
 
@@ -2495,7 +2496,7 @@ TEST_CASE("router: stop after Runtime::shutdown delivers in-flight callbacks bef
       rt->shutdown();
     }
 
-    // (e) R9-3: a handlerExecutor that throws while dispatchInbound() posts the handler, racing stop(), is race-free.
+    // (e) R9-3: a handlerExecutor that throws while dispatchInbound() posts the handler: every request is answered once and no handler runs.
     {
       for (int round = 0; round < 5; ++round)
       {
@@ -2843,4 +2844,237 @@ TEST_CASE("router: stop after Runtime::shutdown delivers in-flight callbacks bef
       }
     }
   }
+}
+
+TEST_CASE("router: stop waits for a completion delivered through a Responder or for a refused request", "[concurrency][cm]")
+{
+  const RequestContext ctx {};
+  mcp::runtime::RuntimeOptions rtOpts;
+  rtOpts.ioThreads = 1;
+  rtOpts.handlerThreads = 1;
+  rtOpts.blockingThreads = 1;
+  auto rt = mcp::runtime::Runtime::create(rtOpts);
+  RouterOptions rOpts;
+  rOpts.runtime = rt;
+  Router router(rOpts);
+
+  std::promise<void> inCompletion;
+  std::promise<void> release;
+  auto releaseFut = release.get_future().share();
+  std::atomic<bool> completionDone {false};
+  std::atomic<bool> doneAtStopReturn {false};
+  mcp::detail::Completion<Response> completion(
+    [&inCompletion, releaseFut, &completionDone](const mcp::detail::Completion<Response>::Result &) -> void
+    {
+      inCompletion.set_value();
+      releaseFut.wait();
+      completionDone.store(true, std::memory_order_release);
+    });
+
+  std::thread deliverer;
+  SECTION("a Responder used on a user thread")
+  {
+    std::promise<Responder> parked;
+    router.registerAsyncRequestHandler("park", [&parked](const RequestContext &, const Request &, Responder responder) -> void { parked.set_value(std::move(responder)); });
+    router.dispatchInbound(ctx, makeRequest(1, "park"), std::move(completion));
+    auto parkedFut = parked.get_future();
+    REQUIRE(parkedFut.wait_for(kBound) == std::future_status::ready);
+    deliverer = std::thread([responder = parkedFut.get()]() mutable -> void { static_cast<void>(responder.respond(makeSuccess(RequestId {std::int64_t {1}}))); });
+  }
+  SECTION("a request for an unknown method")
+  {
+    deliverer = std::thread([&router, &ctx, refused = std::move(completion)]() mutable -> void { router.dispatchInbound(ctx, makeRequest(1, "unknown"), std::move(refused)); });
+  }
+  REQUIRE(inCompletion.get_future().wait_for(kBound) == std::future_status::ready);
+
+  std::thread stopper(
+    [&router, &completionDone, &doneAtStopReturn]() -> void
+    {
+      router.stop("stop-during-delivery");
+      doneAtStopReturn.store(completionDone.load(std::memory_order_acquire), std::memory_order_release);
+    });
+  std::this_thread::sleep_for(std::chrono::milliseconds {20});
+  release.set_value();
+  stopper.join();
+  deliverer.join();
+  CHECK(doneAtStopReturn.load(std::memory_order_acquire));
+  rt->shutdown();
+}
+
+TEST_CASE("router: an outbound request id that is still in flight is refused however many ids were used since", "[concurrency][cm]")
+{
+  const RequestContext ctx {};
+  mcp::runtime::RuntimeOptions rtOpts;
+  rtOpts.ioThreads = 1;
+  rtOpts.handlerThreads = 1;
+  rtOpts.blockingThreads = 1;
+  auto rt = mcp::runtime::Runtime::create(rtOpts);
+  RouterOptions rOpts;
+  rOpts.runtime = rt;
+  Router router(rOpts);
+  router.setOutboundMessageSender([](const RequestContext &, const Message &) -> void {});
+
+  auto first = router.sendRequest(ctx, makeRequest(1, "ping"));
+
+  // More ids than the router remembers as used in a session (65,536).
+  constexpr std::int64_t kLastId = 70000;
+  std::int64_t answered = 0;
+  for (std::int64_t id = 2; id <= kLastId; ++id)
+  {
+    const auto pending = router.sendRequest(ctx, makeRequest(id, "ping"));
+    answered += router.dispatchResponse(ctx, makeSuccess(RequestId {id})) ? 1 : 0;
+  }
+  REQUIRE(answered == kLastId - 1);
+
+  auto duplicate = router.sendRequest(ctx, makeRequest(1, "ping"));
+  REQUIRE(duplicate.wait_for(kBound) == std::future_status::ready);
+  CHECK(errorMessageOf(duplicate.get()).find("Duplicate outbound request id") != std::string::npos);
+  CHECK(first.wait_for(std::chrono::seconds {0}) == std::future_status::timeout);
+
+  REQUIRE(router.dispatchResponse(ctx, makeSuccess(RequestId {std::int64_t {1}})));
+  REQUIRE(first.wait_for(kBound) == std::future_status::ready);
+  CHECK(std::holds_alternative<SuccessResponse>(first.get()));
+
+  router.stop("done");
+  rt->shutdown();
+}
+
+TEST_CASE("router: on a manual runtime a pending legacy future does not hold up poll()", "[concurrency][cm]")
+{
+  const RequestContext ctx {};
+  auto rt = mcp::runtime::Runtime::manual();
+  RouterOptions rOpts;
+  rOpts.runtime = rt;
+  Router router(rOpts);
+
+  const auto handlerPromise = std::make_shared<std::promise<Response>>();
+  router.registerRequestHandler("legacy", [handlerPromise](const RequestContext &, const Request &) -> std::future<Response> { return handlerPromise->get_future(); });
+
+  std::atomic<bool> fulfilled {false};
+  const auto fulfil = [handlerPromise, &fulfilled]() -> void
+  {
+    if (!fulfilled.exchange(true, std::memory_order_acq_rel))
+    {
+      handlerPromise->set_value(makeSuccess(RequestId {std::int64_t {1}}));
+    }
+  };
+
+  // 1 = success, 2 = anything else.
+  std::atomic<int> outcome {0};
+  router.dispatchInbound(ctx,
+                         makeRequest(1, "legacy"),
+                         mcp::detail::Completion<Response>(
+                           [&outcome](const mcp::detail::Completion<Response>::Result &result) -> void
+                           {
+                             const auto *response = std::get_if<Response>(&result);
+                             outcome.store(response != nullptr && std::holds_alternative<SuccessResponse>(*response) ? 1 : 2, std::memory_order_release);
+                           }));
+
+  // If poll() parks on the future, the rescuer fulfils it, so a regression fails instead of hanging.
+  std::promise<void> pollReturned;
+  std::thread rescuer(
+    [&fulfil, pollReturnedFut = pollReturned.get_future()]() -> void
+    {
+      if (pollReturnedFut.wait_for(std::chrono::seconds {2}) != std::future_status::ready)
+      {
+        fulfil();
+      }
+    });
+  static_cast<void>(rt->poll());
+  const bool parkedOnFuture = fulfilled.load(std::memory_order_acquire);
+  pollReturned.set_value();
+  rescuer.join();
+  CHECK_FALSE(parkedOnFuture);
+  CHECK(outcome.load(std::memory_order_acquire) == 0);
+
+  fulfil();
+  const auto deadline = std::chrono::steady_clock::now() + kBound;
+  while (outcome.load(std::memory_order_acquire) == 0 && std::chrono::steady_clock::now() < deadline)
+  {
+    static_cast<void>(rt->poll());
+    std::this_thread::sleep_for(std::chrono::milliseconds {1});
+  }
+  CHECK(outcome.load(std::memory_order_acquire) == 1);
+
+  router.stop("done");
+  rt->shutdown();
+}
+
+TEST_CASE("router: on a manual runtime handlers that wait for the router's callbacks run one after the other", "[concurrency][cm]")
+{
+  const RequestContext ctx {};
+  auto rt = mcp::runtime::Runtime::manual();
+  RouterOptions rOpts;
+  rOpts.runtime = rt;
+  Router router(rOpts);
+
+  // Only the polling thread touches these.
+  constexpr int kHandlers = 200;
+  int depth = 0;
+  int maxDepth = 0;
+  int completed = 0;
+  router.registerAsyncRequestHandler("wait",
+                                     [&router, &depth, &maxDepth](const RequestContext &, const Request &request, Responder responder) -> void
+                                     {
+                                       ++depth;
+                                       maxDepth = depth > maxDepth ? depth : maxDepth;
+                                       router.waitForActiveCallbacks();
+                                       static_cast<void>(responder.respond(makeSuccess(request.id)));
+                                       --depth;
+                                     });
+  for (int id = 1; id <= kHandlers; ++id)
+  {
+    router.dispatchInbound(
+      ctx, makeRequest(id, "wait"), mcp::detail::Completion<Response>([&completed](const mcp::detail::Completion<Response>::Result &) -> void { ++completed; }));
+  }
+
+  const auto deadline = std::chrono::steady_clock::now() + kBound;
+  while (completed < kHandlers && std::chrono::steady_clock::now() < deadline)
+  {
+    static_cast<void>(rt->poll());
+  }
+  CHECK(completed == kHandlers);
+  CHECK(maxDepth == 1);
+
+  router.stop("done");
+  rt->shutdown();
+}
+
+TEST_CASE("router: a Responder that outlives the router does not keep the runtime alive", "[concurrency][cm]")
+{
+  const RequestContext ctx {};
+  mcp::runtime::RuntimeOptions rtOpts;
+  rtOpts.ioThreads = 1;
+  rtOpts.handlerThreads = 1;
+  rtOpts.blockingThreads = 1;
+  auto rt = mcp::runtime::Runtime::create(rtOpts);
+  const std::weak_ptr<mcp::runtime::Runtime> weakRuntime = rt;
+  RouterOptions rOpts;
+  rOpts.runtime = rt;
+  auto router = std::make_unique<Router>(std::move(rOpts));
+
+  std::promise<Responder> parked;
+  router->registerAsyncRequestHandler("park", [&parked](const RequestContext &, const Request &, Responder responder) -> void { parked.set_value(std::move(responder)); });
+  std::atomic<int> completions {0};
+  router->dispatchInbound(
+    ctx,
+    makeRequest(1, "park"),
+    mcp::detail::Completion<Response>([&completions](const mcp::detail::Completion<Response>::Result &) -> void { completions.fetch_add(1, std::memory_order_acq_rel); }));
+  auto parkedFut = parked.get_future();
+  REQUIRE(parkedFut.wait_for(kBound) == std::future_status::ready);
+  Responder kept = parkedFut.get();
+
+  // The destructor answers the request; the handler thread lets go of the router a moment later.
+  router.reset();
+  CHECK(completions.load(std::memory_order_acquire) == 1);
+  rt.reset();
+  const auto deadline = std::chrono::steady_clock::now() + kBound;
+  while (!weakRuntime.expired() && std::chrono::steady_clock::now() < deadline)
+  {
+    std::this_thread::sleep_for(std::chrono::milliseconds {1});
+  }
+  CHECK(weakRuntime.expired());
+
+  static_cast<void>(kept.respond(makeSuccess(RequestId {std::int64_t {1}})));
+  CHECK(completions.load(std::memory_order_acquire) == 1);
 }

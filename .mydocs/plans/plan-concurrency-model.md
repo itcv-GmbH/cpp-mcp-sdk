@@ -236,10 +236,10 @@ Consequences that are part of the contract:
 
 ### 6.6 Router
 
-- `Router::Core` keeps its state behind one leaf mutex (decision D16, deviation DEV-4; the first version put it on the protocol strand, see Appendix F.5). Nothing runs under the mutex: no user code, no completion, no post, no wait. The core waits in one place, on one `AsyncScope`. Response and progress callbacks run from one ordered queue that the core owns. Internal API: `asyncSendRequest(context, request, options, Completion<Response>)`, `sendNotification`, `dispatchInbound`.
+- `Router::Core` keeps its state behind one mutex (decision D16, deviation DEV-4; the first version put it on the protocol strand, see Appendix F.5). No user code, no completion and no wait runs under the mutex; the only calls made under it are the scope's own lock and arming or cancelling a timeout timer. The core waits in one place, on one `AsyncScope`. Response and progress callbacks run from one ordered queue that the core owns. Internal API: `asyncSendRequest(context, request, options, Completion<Response>)`, `sendNotification`, `dispatchInbound`.
 - Outbound: the timer is a `steady_timer` on the I/O executor. A timeout cancels the operation through its slot, then sends `notifications/cancelled` as a separate asynchronous send. It never queues behind the request it cancels (row G-03).
 - A request registered after `close()` is refused before anything is written (row G-19).
-- Inbound: new `AsyncRequestHandler = std::function<void(const RequestContext &, const Request &, Responder)>`; `Responder` is move-only and exactly-once. The existing `RequestHandler` (returns `std::future<Response>`) stays and is adapted: a ready future completes at once; a pending one is waited for on the blocking executor. All SDK-registered handlers use the async form.
+- Inbound: new `AsyncRequestHandler = std::function<void(const RequestContext &, const Request &, Responder)>`; `Responder` is move-only and exactly-once. The existing `RequestHandler` (returns `std::future<Response>`) stays and is adapted: a ready future completes at once; a pending one is waited for on the blocking executor. A manual runtime has no thread to park, so there a 1 ms timer looks at the future again. All SDK-registered handlers use the async form.
 - Public surface kept: `sendRequest` and `dispatchRequest` returning futures. Added: `sendRequest(context, request, options, callback)`.
 - Removed: completion pool, timeout pool, detached deleter threads, `TimeoutHandlerGate`, the timeout thread-local frame stack.
 
@@ -542,9 +542,9 @@ A deviation is not an approved reduction in scope. Each one names its unlock pat
 | ID | What | Why | Rows | Unlock |
 |---|---|---|---|---|
 | DEV-1 (pre-registered, not yet invoked) | On Windows, a stdin read that cannot be interrupted is abandoned at stop: the reader thread keeps only shared state and ends with the process | No verified way yet to cancel a synchronous console or pipe read from another thread | CM-01 and CM-07 for the stdio server on Windows | STD establishes whether `CancelIoEx`/`CancelSynchronousIo` works; if it does, DEV-1 is never invoked |
-| DEV-2 | A legacy `RequestHandler` whose future is not ready holds one blocking-executor thread | `std::future` has no continuation; the signature is public since before 0.2.5 | CM-02 for user-supplied legacy handlers only | The owner removes the future-returning handler type (decision D7) |
+| DEV-2 | A legacy `RequestHandler` whose future is not ready holds one blocking-executor thread. That work holds the router core and its runtime until the future is fulfilled. On a manual runtime a 1 ms timer looks at the future again instead | `std::future` has no continuation; the signature is public since before 0.2.5. A runtime destroyed while a thread is parked would wait for the user's future in its destructor | CM-02 for user-supplied legacy handlers only | The owner removes the future-returning handler type (decision D7) |
 | DEV-3 | The policy check is pattern-based | A semantic check needs a clang plugin | CM-01, CM-02, CM-04, CM-05, CM-18 are proved by the pattern record plus sanitizer lanes, not by a proof | A clang-tidy check, if the owner wants one |
-| DEV-4 | The router keeps its protocol state behind one leaf mutex instead of on a strand. Rule M7 holds in substance: fulfilling a future never needs the handler executor | Eleven spot-check rounds ended in MISMATCH, and from round 5 on most findings were teardown defects in the router. Its synchronous public methods had to wait for the strand from every thread, and each case needed a gate of its own (Appendix F.5) | CM-04 and M7 for `src/jsonrpc/` | None planned. The policy record (`mutex: 1`, no `lock_ref_param`, no `manual_unlock`) and the TSan lane prove the leaf-lock rule for the router. CLI and SRV decide in their own packages whether they follow this model |
+| DEV-4 | The router keeps its protocol state behind one mutex instead of on a strand. Rule M7 holds in substance: fulfilling a future never needs the handler executor | Eleven spot-check rounds ended in MISMATCH, and from round 5 on most findings were teardown defects in the router. Its synchronous public methods had to wait for the strand from every thread, and each case needed a gate of its own (Appendix F.5) | CM-04 and M7 for `src/jsonrpc/` | None planned. The policy record (`mutex: 1`, no `lock_ref_param`, no `manual_unlock`) shows that the lock is taken in one scope at a time and never handed on; the TSan lane and the round-12 review (Appendix F.6) found no user code under it. CLI and SRV decide in their own packages whether they follow this model |
 
 Rows under a deviation can reach **locally exercised** at most until the unlock.
 
@@ -1294,11 +1294,11 @@ Decision D16, deviation DEV-4. Commits: `465c559` (router core, tests, headers, 
 
 | Rule | What it replaces |
 |---|---|
-| One mutex guards all protocol state. Nothing runs under it: no user code, no completion, no post, no wait. User objects are held by shared pointer and released after unlocking | the protocol strand, the synchronous strand calls, the pending protocol-op queue, the manual-runtime exclusion |
-| One `AsyncScope` is the only thing the core waits on, in one function (`quiesce()`). A thread holds a frame while it runs user code or delivers a completion | 17 scopes joined in a fixed order |
+| One mutex guards all protocol state. No user code, no completion and no wait runs under it; the only calls made under it are the scope's own lock and arming or cancelling a timeout timer. User objects are held by shared pointer and released after unlocking | the protocol strand, the synchronous strand calls, the pending protocol-op queue, the manual-runtime exclusion |
+| One `AsyncScope` is the only thing the core waits on, in one function (`quiesce()`). A thread holds a frame while it runs user code or delivers a completion. At `465c559` a completion delivered through a `Responder` or for a refused request held none (finding R12-1, closed in F.6) | 17 scopes joined in a fixed order |
 | Work enters its frame first and reads the stop flags second; `stop()` sets the flags first and waits second | closing each gate separately |
-| One ordered queue for response and progress callbacks, owned by the core. When the handler executor no longer runs, the waiting thread drains it | the callback strand, the lock-free pending list and its pump |
-| Work posted to an executor carries weak references only | leases held by queued handlers and sends |
+| One ordered queue for response and progress callbacks, owned by the core. When no thread of the handler executor will come (the executor has stopped, or the runtime is manual), the waiting thread drains it; once the executor has stopped, so does the thread that queues the next callback | the callback strand, the lock-free pending list and its pump |
+| Work posted to an executor carries weak references only. The one exception is the work that parks a blocking thread on a legacy handler's pending future (DEV-2) | leases held by queued handlers and sends |
 | A request that is refused completes inside the call that made it | admission on the strand |
 
 Two threads that stop the router from inside a handler or callback cannot wait for each other: both wait in `AsyncScope::join()` of the same scope, and `join()` does not wait for frames of threads that are joining it.
@@ -1312,7 +1312,7 @@ Two threads that stop the router from inside a handler or callback cannot wait f
 - On a manual runtime a request is admitted when the call is made, not at the next `poll()`. The sender and the handler still run in `poll()`.
 - The handler and sender setters take effect after `Runtime::shutdown()`. Before, they were dropped silently.
 
-**Known limit.** A thread that keeps calling `sendRequest(..., callback)` on a stopped router keeps `stop()` waiting: each refused request queues a callback, and `stop()` returns only after the queued callbacks have run. The strand version had the same limit.
+**Known limit.** `stop()` returns once no other thread is inside a call to the router. Every call holds a frame for a moment, also a call that is refused, and a refused `sendRequest(..., callback)` queues a callback that `stop()` waits for. Threads that keep calling a stopped router therefore keep `stop()` waiting (finding R12-2, see F.6). Whether the strand version had the same limit was not measured.
 
 **Allow-list.** 272 enforced matches across 117 entries. The one new entry is `src/jsonrpc/router.cpp` `mutex: 1` (D16). `src/runtime/runtime_io_access.hpp` now declares three functions (`isIoStopped`, `isHandlerStopped`, `runningInHandlerThread`); `runningInIoThread` and the two functions that pumped an executor from inside a wait are gone.
 
@@ -1320,18 +1320,18 @@ Two threads that stop the router from inside a handler or callback cannot wait f
 
 | Check | Result |
 |---|---|
-| macOS Release (`build/cm`), ASan+UBSan (`build/cm-asan`), TSan (`build/cm-tsan`), auth-off (`build/cm-authoff`) | 0 warnings, 0 errors in all four |
+| macOS Release (`build/cm`), ASan+UBSan (`build/cm-asan`), TSan (`build/cm-tsan`), auth-off (`build/cm-authoff`) | all four built before their suites ran; the build output was not saved |
 | macOS Release full gating suite (`ctest -LE "cm_prefix"`) | 124 of 124 pass (152 s) |
 | macOS ASan+UBSan full gating suite | 124 of 124 pass (114 s) |
 | macOS TSan full gating suite | 124 of 124 pass (94 s, 0 TSan warnings) |
 | macOS auth-off lane (`-LE "cm_prefix" -E "^mcp_sdk_test_conformance_authorization$\|^mcp_sdk_test_auth_oauth_client$"`) | 103 of 103 pass (139 s) |
 | `run_checks.py` and the 8 Python tooling unit-test suites | 7 of 7 checks pass; 264 unit tests pass |
 | Pre-RTR falsification (`pre-rtr-falsification.log`, copied from `evidence-m2-dfae204/`) | unchanged: the 9 activated `GAP` router scenarios fail or crash before RTR |
-| macOS isolated scenarios (`L1-cm-isolated-macos`, `--verify`) | 186 run: all 79 active pass; all 107 `prefix` fail (101) or crash (6); `--verify` exits 0. Same result per scenario as at `dfae204` |
-| macOS L6 TSan isolated scenarios (`L6-cm-isolated-tsan-macos`, `--verify`) | 4 `prefix` run, all 4 fail as expected; `--verify` exits 0 |
+| macOS isolated scenarios (`L1-cm-isolated-macos`, `--verify`) | 186 run: all 79 active pass; all 107 `prefix` fail (101) or crash (6). Same result per scenario as at `dfae204`. The capture script printed exit status 0 for `--verify`; the status is not in the saved log |
+| macOS L6 TSan isolated scenarios (`L6-cm-isolated-tsan-macos`, `--verify`) | 4 `prefix` run, all 4 fail as expected. Exit status 0, not in the saved log |
 | L8 200× TSan soak (`soak-tsan-rt-rtr-200x.log`, the 8 RT+RTR suites) | 1600 of 1600 runs pass (758 s, 0 TSan warnings; 1648 s at `dfae204`) |
-| L9 full benchmark (`bench-macos-d20534752de5ff02d344e537a27f5215bc6eceda.json`) | 8 scenarios, 0 failed requests, 0 background errors. See the table below |
-| Linux GCC 14 (`ubuntu:24.04` container): full build and full gating suite | 0 errors; 124 of 124 pass (116 s) |
+| L9 full benchmark (`bench-macos-d20534752de5ff02d344e537a27f5215bc6eceda.json`) | 8 scenarios, 0 background errors (the record has no count of failed requests). See the table below |
+| Linux GCC 14 (`ubuntu:24.04` container): full build and full gating suite | built, output not saved; 124 of 124 pass (116 s) |
 | Linux GCC 14: isolated scenarios (`L1-cm-isolated-linux-gcc14`) | 186 run: all 79 active pass; 106 `prefix` fail (100) or crash (6); 1 `prefix` passes on libstdc++ (`GAP-P-806`, as before) |
 
 Benchmark at 64 concurrent requests, against `dfae204` on the same machine:
@@ -1368,4 +1368,4 @@ Coverage that replaces the twelve tags, in `tests/jsonrpc_router_model_test.cpp`
 - "R7-1/R7-3": a second `stop()` waits for the completions the first one is delivering.
 - "(e) R9-3": the handler executor throws on the thread that calls `dispatchInbound()`; all 16 requests complete and no handler runs.
 
-**Spot-check.** Round 12 reviews `d205347` and this section; its report is added below when it exists.
+**Spot-check.** Round 12 reviewed `d205347` and this section. Section F.6 records its findings and what was done about each.
