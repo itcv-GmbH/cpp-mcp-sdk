@@ -1,5 +1,7 @@
 #include <algorithm>
 #include <cstddef>
+#include <exception>
+#include <functional>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -16,6 +18,7 @@
 
 #include <jsoncons/basic_json.hpp>
 
+#include "mcp/detail/completion.hpp"
 #include "mcp/detail/initialize_codec.hpp"
 #include "mcp/jsonrpc/error_factories.hpp"
 #include "mcp/jsonrpc/error_response.hpp"
@@ -556,55 +559,55 @@ auto Session::sendRequestAsync(const std::string &method, jsonrpc::JsonValue par
   callback(responseFuture.get());
 }
 
-auto Session::sendNotification(std::string method, std::optional<jsonrpc::JsonValue> params) -> void
+static auto makeNotificationMessage(std::string method, std::optional<jsonrpc::JsonValue> params) -> jsonrpc::Message
 {
-  std::shared_ptr<transport::Transport> transport;
+  jsonrpc::Notification notification;
+  notification.method = std::move(method);
+  notification.params = std::move(params);
+  return jsonrpc::Message {std::move(notification)};
+}
 
+auto Session::admitNotification(std::string_view method) -> std::shared_ptr<transport::Transport>
+{
+  const std::scoped_lock lock(mutex_);
+
+  if (role_ == SessionRole::kClient)
   {
-    const std::scoped_lock lock(mutex_);
-
-    if (role_ == SessionRole::kClient)
+    // Stateless mode: notifications self-describe via _meta and do not depend on the
+    // initialize handshake.
+    if (!statelessMode_ && state_ == SessionState::kInitialized && method != kNotificationInitialized)
     {
-      if (statelessMode_)
-      {
-        // Stateless mode: notifications self-describe via _meta and do not
-        // depend on the initialize handshake.
-        static_cast<void>(method);
-      }
-      else if (state_ == SessionState::kInitialized && method != kNotificationInitialized)
-      {
-        throw LifecycleError("Client must send 'notifications/initialized' before other notifications");
-      }
-
-      if (method == kNotificationInitialized && !statelessMode_)
-      {
-        if (state_ != SessionState::kInitialized)
-        {
-          throw LifecycleError("Client cannot send 'notifications/initialized' before initialize completes");
-        }
-
-        state_ = SessionState::kOperating;
-      }
+      throw LifecycleError("Client must send 'notifications/initialized' before other notifications");
     }
 
-    if (role_ == SessionRole::kServer && state_ != SessionState::kOperating)
+    if (method == kNotificationInitialized && !statelessMode_)
     {
-      const bool loggingNotificationAllowed = state_ == SessionState::kInitialized && method == kNotificationMessage;
-      if (!loggingNotificationAllowed)
+      if (state_ != SessionState::kInitialized)
       {
-        throw LifecycleError("Server cannot send notifications before initialization completes");
+        throw LifecycleError("Client cannot send 'notifications/initialized' before initialize completes");
       }
-    }
 
-    transport = transport_;
+      state_ = SessionState::kOperating;
+    }
   }
 
-  if (transport)
+  if (role_ == SessionRole::kServer && state_ != SessionState::kOperating)
   {
-    jsonrpc::Notification notification;
-    notification.method = std::move(method);
-    notification.params = std::move(params);
-    transport->send(jsonrpc::Message {std::move(notification)});
+    const bool loggingNotificationAllowed = state_ == SessionState::kInitialized && method == kNotificationMessage;
+    if (!loggingNotificationAllowed)
+    {
+      throw LifecycleError("Server cannot send notifications before initialization completes");
+    }
+  }
+
+  return transport_;
+}
+
+auto Session::sendNotification(std::string method, std::optional<jsonrpc::JsonValue> params) -> void
+{
+  if (const std::shared_ptr<transport::Transport> transport = admitNotification(method))
+  {
+    transport->send(makeNotificationMessage(std::move(method), std::move(params)));
   }
 }
 
@@ -767,9 +770,9 @@ auto Session::handleInitializeRequest(const jsonrpc::Request &request) -> jsonrp
   return response;
 }
 
-auto Session::handleInitializeResponse(const jsonrpc::Response &response) -> void
+auto Session::acceptInitializeResponse(const jsonrpc::Response &response) -> void
 {
-  std::unique_lock<std::mutex> lock(mutex_);
+  const std::scoped_lock lock(mutex_);
 
   if (role_ != SessionRole::kClient)
   {
@@ -852,10 +855,50 @@ auto Session::handleInitializeResponse(const jsonrpc::Response &response) -> voi
   pendingClientInfo_.reset();
 
   state_ = SessionState::kInitialized;
+}
 
-  lock.unlock();
-
+auto Session::handleInitializeResponse(const jsonrpc::Response &response) -> void
+{
+  acceptInitializeResponse(response);
   sendNotification(std::string(kNotificationInitialized));
+}
+
+auto Session::handleInitializeResponse(const jsonrpc::Response &response, InitializedSentHandler onInitializedSent) -> void
+{
+  using SendCompletion = ::mcp::detail::Completion<void>;
+
+  acceptInitializeResponse(response);
+  const std::shared_ptr<transport::Transport> transport = admitNotification(kNotificationInitialized);
+  if (!transport)
+  {
+    if (onInitializedSent)
+    {
+      onInitializedSent(nullptr);
+    }
+    return;
+  }
+
+  transport->asyncSend(makeNotificationMessage(std::string(kNotificationInitialized), std::nullopt),
+                       SendCompletion(
+                         [handler = std::move(onInitializedSent)](const SendCompletion::Result &result) -> void
+                         {
+                           if (!handler)
+                           {
+                             return;
+                           }
+                           const auto *error = std::get_if<SendCompletion::Error>(&result);
+                           if (error == nullptr)
+                           {
+                             handler(nullptr);
+                             return;
+                           }
+                           if (error->exception != nullptr)
+                           {
+                             handler(error->exception);
+                             return;
+                           }
+                           handler(std::make_exception_ptr(std::runtime_error(error->isDropped() ? "The transport dropped the message without sending it." : error->message)));
+                         }));
 }
 
 auto Session::handleInitializedNotification() -> void

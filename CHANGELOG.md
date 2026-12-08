@@ -22,6 +22,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   side without a thread each.
 - **`sessionTerminationTimeout`** (`StreamableHttpClientOptions`, `HttpClientOptions`; 2 s by default): how long the
   transport's `stop()` waits for the server to answer the HTTP DELETE that ends the session.
+- **`Session::handleInitializeResponse(response, onInitializedSent)`**: accepts the answer to `initialize` like the
+  one-argument form and sends `notifications/initialized` through `Transport::asyncSend()` instead of waiting for
+  the transport; the handler gets the outcome of that send, exactly once.
 
 ### Fixed
 
@@ -110,6 +113,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   running: the request is sent when the probe has ended. On `Runtime::manual()`, `Client::start()` does not wait for
   the probe either; it runs when the runtime is polled.
 - A second `Client::stop()` returns once the first one has stopped the client; the transport is stopped once.
+- `Client`: the thread that delivers the answer to `initialize` no longer waits until `notifications/initialized`
+  has been sent. `Client::initialize()` is still answered only after that notification has been sent, so a request
+  that follows never overtakes it. When the notification cannot be sent, the request ends with the internal error
+  "Failed to send notifications/initialized: …"; before, a `send()` that threw left it pending and the exception
+  went to the caller of `Client::handleMessage()`.
 - `transport::Transport::asyncSend(message, completion)`: what the SDK sends with. The default calls `send()` on the
   calling thread and completes before it returns, so a transport that only implements `send()` works unchanged. A
   transport that overrides it and reports a failure later fails the request the message carried

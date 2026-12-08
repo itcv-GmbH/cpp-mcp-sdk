@@ -413,7 +413,7 @@ auto Client::Core::connectHttpTransport(transport::detail::HttpClientTransportCo
   };
 
   config.runtime = runtime_;
-  // Called on the runtime's I/O threads: handleMessage() runs no user code on its caller's thread.
+  // Called on the runtime's I/O threads: handleMessage() runs no user code on its caller's thread and waits for nothing there.
   config.inboundMessageHandler = [weakSelf = weak_from_this()](const jsonrpc::Message &inboundMessage) -> void
   {
     const std::shared_ptr<Core> self = weakSelf.lock();

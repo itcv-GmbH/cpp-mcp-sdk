@@ -1026,19 +1026,41 @@ auto Client::Core::handleResponse(const jsonrpc::RequestContext &context, const 
 
   if (initializeResponse && std::holds_alternative<jsonrpc::SuccessResponse>(response))
   {
+    // The request is answered once notifications/initialized has been sent, so a request that
+    // follows never overtakes it. The thread that delivered the answer does not wait for that
+    // send: with a transport that completes its sends later, the request is answered later.
+    const auto dispatched = std::make_shared<std::atomic<bool>>(true);
     try
     {
-      session_->handleInitializeResponse(response);
+      session_->handleInitializeResponse(response,
+                                         [weakSelf = weak_from_this(), context, response, dispatched](const std::exception_ptr &unsent) -> void
+                                         {
+                                           const std::shared_ptr<Core> self = weakSelf.lock();
+                                           if (!self)
+                                           {
+                                             return;
+                                           }
+                                           if (unsent == nullptr)
+                                           {
+                                             dispatched->store(self->router_.dispatchResponse(context, response));
+                                             return;
+                                           }
+                                           // The server does not take the session as initialized: the request fails with the reason.
+                                           auto error = jsonrpc::makeInternalError(std::nullopt, "Failed to send notifications/initialized: " + detail::describeException(unsent));
+                                           dispatched->store(self->router_.dispatchResponse(
+                                             context, jsonrpc::Response {jsonrpc::makeErrorResponse(std::move(error), std::get<jsonrpc::SuccessResponse>(response).id)}));
+                                         });
     }
     catch (const lifecycle::session::LifecycleError &error)
     {
       reportError(errorReporter_, "Client::handleResponse::handleInitializeResponse", error.what());
-      const bool dispatched = router_.dispatchResponse(context, response);
-      static_cast<void>(dispatched);
+      const bool refusedAnswerDispatched = router_.dispatchResponse(context, response);
+      static_cast<void>(refusedAnswerDispatched);
       throw;
     }
 
-    return router_.dispatchResponse(context, response);
+    // Still true when the send has not completed yet: the answer belongs to the pending request.
+    return dispatched->load();
   }
 
   const bool dispatched = router_.dispatchResponse(context, response);

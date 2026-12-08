@@ -9,6 +9,8 @@
  * For finer-grained control, include individual headers from mcp/lifecycle/session/.
  */
 
+#include <exception>
+#include <functional>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -180,7 +182,22 @@ public:
 
   // Initialize handling
   auto handleInitializeRequest(const jsonrpc::Request &request) -> jsonrpc::Response;
+  /// Accepts the answer to 'initialize' and sends 'notifications/initialized' with
+  /// Transport::send(), so it returns once the notification has been sent. Throws
+  /// LifecycleError when the answer is refused, and what send() throws.
   auto handleInitializeResponse(const jsonrpc::Response &response) -> void;
+  /// Gets the outcome of the 'notifications/initialized' send: null once it has been sent,
+  /// the failure when it could not be.
+  using InitializedSentHandler = std::function<void(std::exception_ptr)>;
+  /// handleInitializeResponse() for a caller that must not wait for the transport, such as the
+  /// thread that delivered the answer. The answer is accepted or refused in the same way, and a
+  /// refusal throws LifecycleError without calling @p onInitializedSent. Otherwise
+  /// 'notifications/initialized' goes out through Transport::asyncSend() and
+  /// @p onInitializedSent is called exactly once: before this call returns when the transport
+  /// completes its sends at once (every transport that only implements send()), else later, on
+  /// the thread on which the transport completes the send. An exception that asyncSend() throws
+  /// leaves this call as well.
+  auto handleInitializeResponse(const jsonrpc::Response &response, InitializedSentHandler onInitializedSent) -> void;
   auto handleInitializedNotification() -> void;
   auto configureServerInitialization(session::ServerCapabilities capabilities, session::Implementation serverInfo, std::optional<std::string> instructions = std::nullopt) -> void;
 
@@ -193,6 +210,12 @@ public:
   auto checkCapability(std::string_view capability) const -> bool;
 
 private:
+  /// The checks and the state change of handleInitializeResponse(), without the notification.
+  auto acceptInitializeResponse(const jsonrpc::Response &response) -> void;
+  /// Applies the lifecycle rules of sendNotification() to @p method. Returns the transport the
+  /// notification goes to; null when none is attached.
+  auto admitNotification(std::string_view method) -> std::shared_ptr<transport::Transport>;
+
   session::SessionOptions options_;
   jsonrpc::Router router_;
   std::shared_ptr<transport::Transport> transport_;

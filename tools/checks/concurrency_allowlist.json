@@ -54,8 +54,6 @@
     {"file": "src/jsonrpc/router.cpp", "pattern": "future_wait", "allowed": 2, "justification": "added by RTR (Appendix B target, plan 6.6, DEV-2): legacy RequestHandler wait_for(0) readiness check and blockingExecutor get() (replaces server.cpp 3->0). Raised 1->2, owner approval pending", "removed_by": "keep"},
     {"file": "src/jsonrpc/router.cpp", "pattern": "mutex", "allowed": 1, "justification": "added by the RTR simplification (decision D16, deviation DEV-4, plan Appendix F.5): the one lock that guards Router protocol state; no user code, completion or wait runs under it, only AsyncScope's own lock and timeout-timer arm/cancel. Replaces the protocol strand and 17 AsyncScope gates", "removed_by": "keep"},
     {"file": "src/lifecycle/session.cpp", "pattern": "future_wait", "allowed": 1, "justification": "baseline at T0", "removed_by": "CLI"},
-    {"file": "src/lifecycle/session.cpp", "pattern": "manual_unlock", "allowed": 1, "justification": "baseline at T0", "removed_by": "CLI"},
-    {"file": "src/lifecycle/session.cpp", "pattern": "mutex", "allowed": 1, "justification": "baseline at T0", "removed_by": "CLI"},
     {"file": "src/runtime/runtime.cpp", "pattern": "mutex", "allowed": 2, "justification": "added by RT (Appendix B target): leaf mutexes serialising Runtime::State stop and retired worker reaping. New entry, owner approval pending", "removed_by": "keep"},
     {"file": "src/runtime/runtime.cpp", "pattern": "thread", "allowed": 2, "justification": "added by RT (Appendix B target, CM-01): sole thread owner for Runtime worker pools. New entry, owner approval pending", "removed_by": "keep"},
     {"file": "src/schema/validator.cpp", "pattern": "mutex", "allowed": 1, "justification": "baseline at T0", "removed_by": "AUX"},

@@ -357,6 +357,17 @@ auto sendFailure(const std::string &detail) -> mcp::detail::Completion<void>::Er
   return mcp::detail::Completion<void>::Error::failed(detail, std::make_exception_ptr(std::runtime_error(detail)));
 }
 
+auto makeInitializeResult() -> JsonValue
+{
+  JsonValue result = JsonValue::object();
+  result["protocolVersion"] = std::string(mcp::sdk::kProtocolVersion20251125);
+  result["capabilities"] = JsonValue::object();
+  result["serverInfo"] = JsonValue::object();
+  result["serverInfo"]["name"] = "peer";
+  result["serverInfo"]["version"] = "1.0.0";
+  return result;
+}
+
 }  // namespace
 
 TEST_CASE("client: stop() in a notification handler returns while another thread is stopping the client", "[concurrency][cm]")
@@ -678,4 +689,51 @@ TEST_CASE("client: a transport that completes a send later decides the request i
   }
 
   rig.client.reset();
+}
+
+TEST_CASE("client: the answer to initialize waits for notifications/initialized without holding the thread that delivered it", "[concurrency][cm]")
+{
+  const auto transport = std::make_shared<DeferringTransport>();
+  const std::shared_ptr<Client> client = Client::create();
+  client->attachTransport(transport);
+  client->start();
+
+  std::future<Response> initialized = client->initialize();
+  std::optional<DeferringTransport::Held> request = transport->take();
+  REQUIRE(request.has_value());
+  REQUIRE(std::holds_alternative<Request>(request->message));
+  request->completion.complete();
+
+  // The thread that delivers the answer comes back while the transport still holds the notification.
+  const Message answer = DeferringRig::toMessage(makeSuccess(std::get<Request>(request->message).id, makeInitializeResult()));
+  if (!cm_support::completesWithin(kBound, [client, answer]() -> void { client->handleMessage(RequestContext {}, answer); }))
+  {
+    cm_support::failAndAbandon("Client::handleMessage() waited for its transport to send notifications/initialized");
+  }
+  std::optional<DeferringTransport::Held> notification = transport->take();
+  REQUIRE(notification.has_value());
+  const auto *sent = std::get_if<Notification>(&notification->message);
+  REQUIRE(sent != nullptr);
+  CHECK(sent->method == "notifications/initialized");
+  // A request that follows the answer must not overtake the notification.
+  CHECK(initialized.wait_for(std::chrono::milliseconds(20)) == std::future_status::timeout);
+
+  SECTION("the request is answered once the notification has been sent")
+  {
+    notification->completion.complete();
+    REQUIRE(initialized.wait_for(kBound) == std::future_status::ready);
+    CHECK(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(initialized.get()));
+  }
+
+  SECTION("the request fails when the notification could not be sent")
+  {
+    notification->completion.fail(sendFailure("link down"));
+    REQUIRE(initialized.wait_for(kBound) == std::future_status::ready);
+    const Response response = initialized.get();
+    const auto *error = std::get_if<mcp::jsonrpc::ErrorResponse>(&response);
+    REQUIRE(error != nullptr);
+    CHECK(error->error.message == "Failed to send notifications/initialized: link down");
+  }
+
+  client->stop();
 }
