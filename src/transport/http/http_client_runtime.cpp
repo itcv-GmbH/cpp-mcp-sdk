@@ -23,6 +23,7 @@
 #include <boost/asio/any_io_executor.hpp>
 #include <boost/asio/connect.hpp>  // NOLINT(misc-include-cleaner)
 #include <boost/asio/error.hpp>
+#include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/address.hpp>
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/post.hpp>
@@ -236,10 +237,14 @@ struct ClientConfig
 {
   HttpClientOptions options;
   ParsedEndpointUrl endpoint;
-  std::shared_ptr<runtime::Runtime> runtime;
 };
 
 /// The exchanges in flight, for HttpClientRuntime::cancelInFlight().
+///
+/// An entry is called under the lock of the registry, so once remove() has returned, the
+/// entry it removed is not running and will not run: the exchange may end, and the context it
+/// ran on with it. An entry therefore does not own its exchange, does not come back to the
+/// registry and runs no code of the application.
 class ExchangeRegistry
 {
 public:
@@ -271,31 +276,24 @@ public:
     }
     catch (...)
     {
-      // The entry stays; it refers to its exchange weakly.
+      // The entry stays; it does not own its exchange.
     }
     // `removed` is destroyed here, outside the lock.
   }
 
   auto cancelAll() noexcept -> void
   {
-    std::vector<Cancel> snapshot;
     try
     {
       const std::scoped_lock lock(mutex_);
-      snapshot.reserve(entries_.size());
       for (const auto &entry : entries_)
       {
-        snapshot.push_back(entry.second);
+        entry.second();
       }
     }
     catch (...)
     {
-      // Out of memory: cancel the exchanges already collected.
-    }
-
-    for (const Cancel &cancel : snapshot)
-    {
-      cancel();
+      // The lock was not taken; an entry does not throw.
     }
   }
 
@@ -716,8 +714,8 @@ inline constexpr bool kIsTlsStream = false;
 
 /// One HTTP exchange: resolve, connect, TLS handshake (https), write the request, read the
 /// response. Every step runs on the strand of the exchange's connection; the pending step
-/// keeps the exchange alive. The application's resolver and address policy run on the
-/// blocking executor. Ends by completing `completion_` exactly once.
+/// keeps the exchange alive. The application's resolver and address policy run where
+/// `runUserCode_` puts them. Ends by completing `completion_` exactly once.
 ///
 /// With ServerRequest::streamResponse, an open `text/event-stream` response completes after
 /// its header and the body bytes already received; the connection then moves into the
@@ -728,14 +726,19 @@ template<typename Stream>
 class Exchange final : public std::enable_shared_from_this<Exchange<Stream>>
 {
 public:
-  Exchange(
-    std::shared_ptr<const ClientConfig> config, std::shared_ptr<ExchangeRegistry> registry, http::ServerRequest request, ResponseCompletion completion, UserCodeRunner runUserCode)
+  /// @p ioExecutor runs the exchange; the strand of its connection is made over it.
+  Exchange(std::shared_ptr<const ClientConfig> config,
+           std::shared_ptr<ExchangeRegistry> registry,
+           http::ServerRequest request,
+           ResponseCompletion completion,
+           const asio::any_io_executor &ioExecutor,
+           UserCodeRunner runUserCode)
     : config_(std::move(config))
     , registry_(std::move(registry))
     , request_(std::move(request))
     , completion_(std::move(completion))
     , runUserCode_(std::move(runUserCode))
-    , connection_(std::make_unique<ClientConnection<Stream>>(config_->runtime->ioExecutor()))
+    , connection_(std::make_unique<ClientConnection<Stream>>(ioExecutor))
     , strand_(connection_->strand)
   {
   }
@@ -758,20 +761,34 @@ public:
       connectDeadline_ = connectDeadline_.has_value() ? std::min(*connectDeadline_, *connectBy) : *connectBy;
     }
 
-    const std::weak_ptr<Exchange> weakSelf = this->weak_from_this();
-    const auto cancelIfAlive = [weakSelf]() -> void
+    // What ends the exchange from another thread owns nothing of it (see ExchangeRegistry).
+    // After releaseRegistration() neither the registry nor the request's cancellation calls
+    // it any more, so nothing is posted to the strand of an exchange that has ended.
+    const auto requestCancel = [requested = cancelRequested_, strand = strand_, weakSelf = this->weak_from_this()]() -> void
     {
-      if (const std::shared_ptr<Exchange> self = weakSelf.lock())
+      requested->store(true);
+      try
       {
-        self->cancel();
+        asio::post(strand,
+                   [weakSelf]() -> void
+                   {
+                     if (const std::shared_ptr<Exchange> self = weakSelf.lock())
+                     {
+                       self->onCancelRequested();
+                     }
+                   });
+      }
+      catch (...)
+      {
+        // The flag is set: the step that completes next ends the exchange.
       }
     };
-    registryKey_ = registry_->add(cancelIfAlive);
+    registryKey_ = registry_->add(requestCancel);
     registered_ = true;
     if (request_.cancellation)
     {
       // Runs the hook at once when the request was cancelled before: begin() then ends the exchange.
-      request_.cancellation->setHook(cancelIfAlive);
+      request_.cancellation->setHook(requestCancel);
     }
 
     try
@@ -786,20 +803,6 @@ public:
   }
 
 private:
-  /// From any thread.
-  auto cancel() noexcept -> void
-  {
-    cancelRequested_.store(true);
-    try
-    {
-      asio::post(strand_, [self = this->shared_from_this()]() -> void { self->onCancelRequested(); });
-    }
-    catch (...)
-    {
-      // cancelRequested_ is set: the step that completes next ends the exchange.
-    }
-  }
-
   auto onCancelRequested() noexcept -> void
   {
     if (!finished_ && connection_ != nullptr)
@@ -827,7 +830,7 @@ private:
   [[nodiscard]] auto failed(const beast::error_code &error) noexcept -> bool
   {
     beast::error_code outcome = error;
-    if (cancelRequested_.load())
+    if (cancelRequested_->load())
     {
       outcome = asio::error::operation_aborted;
     }
@@ -985,7 +988,7 @@ private:
       [exchange](const boost::system::error_code &, const tcp::endpoint &) -> bool
       {
         const bool timedOut = exchange->connectDeadline_.has_value() && std::chrono::steady_clock::now() >= *exchange->connectDeadline_;
-        return !exchange->cancelRequested_.load() && !timedOut;
+        return !exchange->cancelRequested_->load() && !timedOut;
       },
       [self = this->shared_from_this()](const beast::error_code &error, const tcp::endpoint &) -> void { self->guarded([&self, &error]() -> void { self->onConnected(error); }); });
   }
@@ -1115,7 +1118,7 @@ private:
 #if MCP_SDK_ENABLE_TLS
   auto onTlsShutdown(const beast::error_code &error) -> void
   {
-    if (cancelRequested_.load())
+    if (cancelRequested_->load())
     {
       fail(std::make_exception_ptr(beast::system_error(asio::error::operation_aborted)));
       return;
@@ -1264,7 +1267,8 @@ private:
   std::uint64_t registryKey_ = 0;
   bool registered_ = false;
   /// Set from any thread; every step that completes afterwards ends the exchange as aborted.
-  std::atomic<bool> cancelRequested_ {false};
+  /// Shared with what sets it, which does not own the exchange.
+  std::shared_ptr<std::atomic<bool>> cancelRequested_ = std::make_shared<std::atomic<bool>>(false);
   // Strand state.
   std::uint64_t deadlineGeneration_ = 0;
   bool timedOut_ = false;
@@ -1279,7 +1283,6 @@ struct HttpClientRuntime::Impl
   {
     auto config = std::make_shared<ClientConfig>();
     config->endpoint = parseEndpointUrl(options.endpointUrl);
-    config->runtime = options.runtime != nullptr ? options.runtime : runtime::Runtime::shared();
     config->options = std::move(options);
     if (config->options.endpointUrl.empty())
     {
@@ -1295,22 +1298,34 @@ struct HttpClientRuntime::Impl
     config_ = std::move(config);
   }
 
-  /// @p runUserCode says where the application's resolver and address policy of this exchange run.
-  auto startExchange(http::ServerRequest request, ResponseCompletion completion, UserCodeRunner runUserCode) const -> void
+  /// The runtime of the exchanges that need one: the application's, else the shared one.
+  [[nodiscard]] auto runtimeOfExchanges() const -> std::shared_ptr<runtime::Runtime>
+  {
+    std::shared_ptr<runtime::Runtime> chosen = config_->options.runtime != nullptr ? config_->options.runtime : runtime::Runtime::shared();
+    if (chosen == nullptr)
+    {
+      throw std::runtime_error("The shared runtime of the process has ended.");
+    }
+    return chosen;
+  }
+
+  /// @p ioExecutor runs the exchange; @p runUserCode says where the application's resolver and
+  /// address policy of this exchange run.
+  auto startExchange(http::ServerRequest request, ResponseCompletion completion, const asio::any_io_executor &ioExecutor, UserCodeRunner runUserCode) const -> void
   {
     try
     {
       if (config_->endpoint.useTls)
       {
 #if MCP_SDK_ENABLE_TLS
-        std::make_shared<Exchange<ssl::stream<tcp::socket>>>(config_, registry_, std::move(request), std::move(completion), std::move(runUserCode))->start();
+        std::make_shared<Exchange<ssl::stream<tcp::socket>>>(config_, registry_, std::move(request), std::move(completion), ioExecutor, std::move(runUserCode))->start();
         return;
 #else
         throw std::runtime_error("TLS support is disabled (MCP_SDK_ENABLE_TLS=OFF).");
 #endif
       }
 
-      std::make_shared<Exchange<tcp::socket>>(config_, registry_, std::move(request), std::move(completion), std::move(runUserCode))->start();
+      std::make_shared<Exchange<tcp::socket>>(config_, registry_, std::move(request), std::move(completion), ioExecutor, std::move(runUserCode))->start();
     }
     catch (...)
     {
@@ -1325,20 +1340,27 @@ struct HttpClientRuntime::Impl
 
   auto asyncExecute(http::ServerRequest request, ResponseCompletion completion) const -> void
   {
-    startExchange(
-      std::move(request), std::move(completion), [executor = config_->runtime->blockingExecutor()](std::function<void()> work) -> void { asio::post(executor, std::move(work)); });
+    std::shared_ptr<runtime::Runtime> exchangeRuntime;
+    try
+    {
+      exchangeRuntime = runtimeOfExchanges();
+    }
+    catch (...)
+    {
+      const std::exception_ptr failure = std::current_exception();
+      completion.fail(ResponseCompletion::Error::failed(describeFailure(failure), failure));
+      return;
+    }
+
+    startExchange(std::move(request),
+                  std::move(completion),
+                  exchangeRuntime->ioExecutor(),
+                  [executor = exchangeRuntime->blockingExecutor()](std::function<void()> work) -> void { asio::post(executor, std::move(work)); });
   }
 
   [[nodiscard]] auto execute(const http::ServerRequest &request) const -> http::ServerResponse
   {
-    // The thread of the caller runs the application's resolver and address policy of its
-    // exchange itself, as execute() always did.
-    const auto caller = std::make_shared<detail::WaitingCaller<ResponseCompletion::Result>>();
-    startExchange(request,
-                  ResponseCompletion(asio::any_io_executor {}, [caller](ResponseCompletion::Result result) -> void { caller->finish(std::move(result)); }),
-                  [caller](std::function<void()> work) -> void { caller->run(std::move(work)); });
-
-    ResponseCompletion::Result result = caller->wait();
+    ResponseCompletion::Result result = request.streamResponse ? executeOnRuntime(request) : executeOnCallingThread(request);
     if (auto *response = std::get_if<http::ServerResponse>(&result); response != nullptr)
     {
       return std::move(*response);
@@ -1350,6 +1372,45 @@ struct HttpClientRuntime::Impl
       std::rethrow_exception(error.exception);
     }
     throw std::runtime_error(error.message);
+  }
+
+  /// A response that is read whole: the calling thread runs the exchange alone, on a context
+  /// of its own, as execute() always did. No thread of a runtime takes part, so the call ends
+  /// by itself whatever happens to a runtime meanwhile, and it can be made from a thread of a
+  /// runtime, from the thread that drives a manual one, and while the process exits.
+  [[nodiscard]] auto executeOnCallingThread(const http::ServerRequest &request) const -> ResponseCompletion::Result
+  {
+    std::optional<ResponseCompletion::Result> outcome;
+    {
+      asio::io_context own {1};
+      startExchange(request,
+                    ResponseCompletion(asio::any_io_executor {}, [&outcome](ResponseCompletion::Result result) -> void { outcome = std::move(result); }),
+                    own.get_executor(),
+                    [](const std::function<void()> &work) -> void { work(); });
+      own.run();
+      // The exchange has ended, and with it everything that could post to `own` (see
+      // ExchangeRegistry). What it left behind ends with `own`.
+    }
+
+    if (!outcome.has_value())
+    {
+      return ResponseCompletion::Error::failed("The HTTP exchange ended without a result.");
+    }
+    return std::move(*outcome);
+  }
+
+  /// A response that may stay open: its live tail is read after execute() has returned, so
+  /// the whole exchange runs on the runtime's I/O executor. The calling thread waits for the
+  /// head and runs the application's resolver and address policy itself meanwhile.
+  [[nodiscard]] auto executeOnRuntime(const http::ServerRequest &request) const -> ResponseCompletion::Result
+  {
+    const std::shared_ptr<runtime::Runtime> exchangeRuntime = runtimeOfExchanges();
+    const auto caller = std::make_shared<detail::WaitingCaller<ResponseCompletion::Result>>();
+    startExchange(request,
+                  ResponseCompletion(asio::any_io_executor {}, [caller](ResponseCompletion::Result result) -> void { caller->finish(std::move(result)); }),
+                  exchangeRuntime->ioExecutor(),
+                  [caller](std::function<void()> work) -> void { caller->run(std::move(work)); });
+    return caller->wait();
   }
 
   std::shared_ptr<const ClientConfig> config_;

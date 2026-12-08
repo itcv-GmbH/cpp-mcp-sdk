@@ -57,12 +57,6 @@ auto subscriptionIdKey(const jsonrpc::RequestId &id) -> std::string
   }
   return std::get<std::string>(id);
 }
-
-auto ActiveListenCancelScope::currentSlot() noexcept -> const std::atomic<bool> *&
-{
-  thread_local const std::atomic<bool> *slot = nullptr;
-  return slot;
-}
 }  // namespace detail
 
 auto Client::Core::drainActiveSubscriptionsLocked() -> DrainedSubscriptions

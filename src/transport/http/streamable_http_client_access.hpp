@@ -1,0 +1,66 @@
+#pragma once
+
+#include <functional>
+#include <memory>
+
+#include "mcp/auth/access_token_provider.hpp"
+#include "mcp/detail/completion.hpp"
+#include "mcp/jsonrpc/message.hpp"
+#include "mcp/runtime/runtime.hpp"
+#include "mcp/transport/http/request_cancellation.hpp"
+#include "mcp/transport/http/server_request.hpp"
+#include "mcp/transport/http/server_response.hpp"
+#include "mcp/transport/http/streamable_http_client.hpp"
+#include "mcp/transport/http/streamable_http_client_options.hpp"
+#include "mcp/transport/http/streamable_http_listen_result.hpp"
+#include "mcp/transport/http/streamable_http_send_result.hpp"
+
+// Private to the SDK's own HTTP client transport: the operations of a StreamableHttpClient
+// without a thread that waits. Its public methods run the same operations and wait for them.
+
+namespace mcp::transport::http::detail
+{
+
+struct StreamableHttpClientAccess
+{
+  /// Starts one HTTP exchange and returns at once; completes from any thread.
+  using AsyncRequestExecutor = std::function<void(ServerRequest, ::mcp::detail::Completion<ServerResponse>)>;
+  /// Gets the server messages of a response stream that is read live, one by one, in order.
+  /// It is called on a thread of the runtime's I/O executor and must not block.
+  using LiveSink = std::function<void(jsonrpc::Message)>;
+
+  /// A client whose operations, started through this struct, run on @p runtime (the shared
+  /// runtime when null). @p executor is called from several threads at once;
+  /// `serializeExecutorCalls` does not apply to it.
+  static auto make(StreamableHttpClientOptions options, AsyncRequestExecutor executor, std::shared_ptr<runtime::Runtime> runtime) -> StreamableHttpClient;
+  /// The same for an executor that blocks: it is called on the runtime's blocking executor.
+  static auto make(StreamableHttpClientOptions options, StreamableHttpClient::RequestExecutor executor, std::shared_ptr<runtime::Runtime> runtime) -> StreamableHttpClient;
+
+  /// send() without waiting. @p tokenProvider replaces the client's own provider for this
+  /// message when set. The application's hooks (token provider, waitBeforeReconnect, a blocking
+  /// executor) run on the runtime's blocking executor; `headerAnnotationProvider` runs inside
+  /// this call. Server messages that arrive on a live response stream go to @p liveSink, or
+  /// into the result when it is empty; `liveMessageHandler` is not used. @p completion runs on
+  /// whatever thread ends the operation and must not block.
+  static auto asyncSend(StreamableHttpClient &client,
+                        jsonrpc::Message message,
+                        std::shared_ptr<auth::AccessTokenProvider> tokenProvider,
+                        LiveSink liveSink,
+                        ::mcp::detail::Completion<StreamableHttpSendResult> completion) -> void;
+
+  /// openListenStream() and pollListenStream() without waiting.
+  static auto asyncOpenListenStream(StreamableHttpClient &client, ::mcp::detail::Completion<StreamableHttpListenResult> completion) -> void;
+  static auto asyncPollListenStream(StreamableHttpClient &client, ::mcp::detail::Completion<StreamableHttpListenResult> completion) -> void;
+
+  /// terminateSession() without waiting. @p cancellation ends the DELETE from any thread;
+  /// closeLiveStreams() does not.
+  static auto asyncTerminateSession(StreamableHttpClient &client, std::shared_ptr<RequestCancellation> cancellation, ::mcp::detail::Completion<bool> completion) -> void;
+
+  /// Returns once no hook of the application (token provider, waitBeforeReconnect, a
+  /// RequestExecutor that blocks) is being called. After closeLiveStreams() no further call
+  /// starts for an operation in flight, other than for a terminateSession() whose
+  /// @p cancellation is not cancelled. A hook called on the calling thread is not waited for.
+  static auto waitForHookCalls(StreamableHttpClient &client) noexcept -> void;
+};
+
+}  // namespace mcp::transport::http::detail

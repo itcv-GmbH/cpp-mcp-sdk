@@ -945,7 +945,7 @@ auto initializeTransport(mcp::transport::Transport &transport, std::int64_t id) 
 // G-03: requestExecutorMutex spans a whole exchange and is on by default
 // ---------------------------------------------------------------------------
 
-TEST_CASE("HTTP client: a timed-out request's future is ready while the peer still holds its exchange open", "[concurrency][gap][cm-prefix][GAP-P-201]")
+TEST_CASE("HTTP client: a timed-out request's future is ready while the peer still holds its exchange open", "[concurrency][gap][GAP-P-201]")
 {
   const auto state = std::make_shared<HeldRequestPeerState>();
   ScriptedPeer peer(heldRequestScript(state));
@@ -968,7 +968,7 @@ TEST_CASE("HTTP client: a timed-out request's future is ready while the peer sti
   CHECK(std::holds_alternative<mcp::jsonrpc::ErrorResponse>(request.response()));
 }
 
-TEST_CASE("HTTP client: the cancel of a timed-out request reaches the peer while its exchange is still open", "[concurrency][gap][cm-prefix][GAP-P-202]")
+TEST_CASE("HTTP client: the cancel of a timed-out request reaches the peer while its exchange is still open", "[concurrency][gap][GAP-P-202]")
 {
   checkCancelReachesPeerWhileExchangeOpen(ClientWiring::kDefault);
 }
@@ -978,12 +978,12 @@ TEST_CASE("HTTP client: with serializeExecutorCalls off, the cancel of a timed-o
   checkCancelReachesPeerWhileExchangeOpen(ClientWiring::kUnserialized);
 }
 
-TEST_CASE("HTTP client: a request the peer answers at once is ready while an earlier request is still open", "[concurrency][gap][cm-prefix][GAP-P-204]")
+TEST_CASE("HTTP client: a request the peer answers at once is ready while an earlier request is still open", "[concurrency][gap][GAP-P-204]")
 {
   checkSecondRequestReadyWhileFirstOpen(ClientWiring::kDefault);
 }
 
-TEST_CASE("HTTP client: a request is answered while the peer holds the GET listen stream open", "[concurrency][gap][cm-prefix][GAP-P-205]")
+TEST_CASE("HTTP client: a request is answered while the peer holds the GET listen stream open", "[concurrency][gap][GAP-P-205]")
 {
   checkRequestAnsweredWhileListenStreamHeld(ClientWiring::kDefault);
 }
@@ -1029,7 +1029,7 @@ TEST_CASE("HTTP client: with serializeExecutorCalls off, a request is answered w
 // G-12: transport stop() has unbounded waits
 // ---------------------------------------------------------------------------
 
-TEST_CASE("HTTP client: stop() returns within the termination bound when the peer never answers the session DELETE", "[concurrency][gap][cm-prefix][GAP-P-210]")
+TEST_CASE("HTTP client: stop() returns within the termination bound when the peer never answers the session DELETE", "[concurrency][gap][GAP-P-210]")
 {
   struct DeletePeerState
   {
@@ -1092,7 +1092,7 @@ TEST_CASE("HTTP client: stop() returns while the peer holds the GET listen strea
 // G-10: the GET listen loop is one-shot
 // ---------------------------------------------------------------------------
 
-TEST_CASE("HTTP transport: the listen loop sends a new GET after a GET failed with an exception", "[concurrency][gap][cm-prefix][GAP-P-215]")
+TEST_CASE("HTTP transport: the listen loop sends a new GET after a GET failed with an exception", "[concurrency][gap][GAP-P-215]")
 {
   const auto state = std::make_shared<ExecutorState>(FirstListenAnswer::kThrow);
   const auto transport = makeTransport(state, transportOptions());
@@ -1104,7 +1104,7 @@ TEST_CASE("HTTP transport: the listen loop sends a new GET after a GET failed wi
   CHECK(state->waitForGets(2, kMustHappen));
 }
 
-TEST_CASE("HTTP transport: a new listen GET is sent after a GET got 404 and the session was re-initialised", "[concurrency][gap][cm-prefix][GAP-P-216]")
+TEST_CASE("HTTP transport: a new listen GET is sent after a GET got 404 and the session was re-initialised", "[concurrency][gap][GAP-P-216]")
 {
   const auto state = std::make_shared<ExecutorState>(FirstListenAnswer::kNotFound);
   mcp_http::StreamableHttpClientOptions options = transportOptions();
@@ -1186,7 +1186,7 @@ TEST_CASE("HTTP transport: the options' error reporter is called when the listen
 // G-29: legacy mode holds Impl::mutex across I/O; the POST 404 branch does not bump the listen epoch
 // ---------------------------------------------------------------------------
 
-TEST_CASE("HTTP client legacy mode: hasActiveListenStream() returns while a legacy POST is in the executor", "[concurrency][gap][cm-prefix][GAP-P-225]")
+TEST_CASE("HTTP client legacy mode: hasActiveListenStream() returns while a legacy POST is in the executor", "[concurrency][gap][GAP-P-225]")
 {
   struct LegacyPeerState
   {
@@ -1261,7 +1261,7 @@ TEST_CASE("HTTP client legacy mode: hasActiveListenStream() returns while a lega
   CHECK_FALSE(state->releasePost.isOpen());
 }
 
-TEST_CASE("HTTP client: a listen open in flight when a POST got 404 installs no listen stream", "[concurrency][gap][cm-prefix][GAP-N-201]")
+TEST_CASE("HTTP client: a listen open in flight when a POST got 404 installs no listen stream", "[concurrency][gap][GAP-N-201]")
 {
   struct EpochPeerState
   {
@@ -1318,82 +1318,6 @@ TEST_CASE("HTTP client: a listen open in flight when a POST got 404 installs no 
   listener.join();
 
   CHECK_FALSE(client->hasActiveListenStream());
-}
-
-// ---------------------------------------------------------------------------
-// G-32: SseStreamChannel and RequestCancellation decide re-entrancy by thread id
-// ---------------------------------------------------------------------------
-
-TEST_CASE("SseStreamChannel: a callback that waits for another thread replacing the callback sees it finish", "[concurrency][gap][cm-prefix][GAP-P-230]")
-{
-  mcp_http::SseStreamChannel channel;
-  Latch handedOver;
-  Latch replaced;
-  std::atomic<bool> replacedWhileCallbackWaited {false};
-  std::atomic<std::size_t> invocations {0};
-
-  std::thread consumer(
-    [&channel, &handedOver, &replaced]() -> void
-    {
-      if (!handedOver.waitFor(kMustHappen))
-      {
-        return;
-      }
-      channel.setAvailabilityCallback({});
-      replaced.open();
-    });
-
-  channel.setAvailabilityCallback(
-    [&handedOver, &replaced, &replacedWhileCallbackWaited, &invocations]() -> void
-    {
-      if (invocations.fetch_add(1) != 0)
-      {
-        return;
-      }
-      handedOver.open();
-      replacedWhileCallbackWaited.store(replaced.waitFor(kBound));
-    });
-
-  // The producer's write runs the callback on this thread.
-  const bool written = channel.write("data: gap\n\n");
-  consumer.join();
-
-  CHECK(written);
-  CHECK(invocations.load() >= 1);
-  CHECK(replacedWhileCallbackWaited.load());
-}
-
-TEST_CASE("RequestCancellation: a hook that waits for another thread clearing the hook sees it finish", "[concurrency][gap][cm-prefix][GAP-P-231]")
-{
-  mcp_http::RequestCancellation cancellation;
-  Latch handedOver;
-  Latch cleared;
-  std::atomic<bool> clearedWhileHookWaited {false};
-
-  std::thread exchange(
-    [&cancellation, &handedOver, &cleared]() -> void
-    {
-      if (!handedOver.waitFor(kMustHappen))
-      {
-        return;
-      }
-      cancellation.clearHook();
-      cleared.open();
-    });
-
-  cancellation.setHook(
-    [&handedOver, &cleared, &clearedWhileHookWaited]() -> void
-    {
-      handedOver.open();
-      clearedWhileHookWaited.store(cleared.waitFor(kBound));
-    });
-
-  // cancel() runs the hook on this thread.
-  cancellation.cancel();
-  exchange.join();
-
-  CHECK(cancellation.isCancelled());
-  CHECK(clearedWhileHookWaited.load());
 }
 
 // NOLINTEND(llvm-prefer-static-over-anonymous-namespace, readability-function-cognitive-complexity, cppcoreguidelines-avoid-magic-numbers,

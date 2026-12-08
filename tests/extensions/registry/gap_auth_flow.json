@@ -64,8 +64,7 @@
       ],
       "lane": "L1",
       "test": "mcp_sdk_test_concurrency_gap_auth_flow",
-      "case": "token provider: transport stop() returns while its session DELETE waits for a token acquisition another caller of the provider started",
-      "state": "prefix"
+      "case": "token provider: transport stop() returns while its session DELETE waits for a token acquisition another caller of the provider started"
     },
     {
       "id": "GAP-P-955",
@@ -75,8 +74,7 @@
       ],
       "lane": "L1",
       "test": "mcp_sdk_test_concurrency_gap_auth_flow",
-      "case": "token provider: transport stop() returns while its session DELETE waits for a discovery another caller of the provider started",
-      "state": "prefix"
+      "case": "token provider: transport stop() returns while its session DELETE waits for a discovery another caller of the provider started"
     },
     {
       "id": "GAP-P-956",
@@ -86,8 +84,7 @@
       ],
       "lane": "L1",
       "test": "mcp_sdk_test_concurrency_gap_auth_flow",
-      "case": "auth I/O: transport stop() returns while its session DELETE's token request hangs in the built-in token executor",
-      "state": "prefix"
+      "case": "auth I/O: transport stop() returns while its session DELETE's token request hangs in the built-in token executor"
     },
     {
       "id": "GAP-N-953",

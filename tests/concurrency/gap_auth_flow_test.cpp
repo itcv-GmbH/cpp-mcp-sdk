@@ -777,8 +777,7 @@ TEST_CASE("token provider: an accessToken() call from inside the provider's own 
 // the case, held in the user's acquireToken. That user code runs outside the transport under
 // test, so its stop() has no running callback of its own to wait for, only the provider's
 // single-flight wait, which is untimed and cannot be cancelled today (G-52).
-TEST_CASE("token provider: transport stop() returns while its session DELETE waits for a token acquisition another caller of the provider started",
-          "[concurrency][gap][cm-prefix][GAP-P-954]")
+TEST_CASE("token provider: transport stop() returns while its session DELETE waits for a token acquisition another caller of the provider started", "[concurrency][gap][GAP-P-954]")
 {
   struct Gate
   {
@@ -828,8 +827,7 @@ TEST_CASE("token provider: transport stop() returns while its session DELETE wai
 // Plan model (6.8, 6.5): as GAP-P-954, for a DELETE that waits for the discovery another caller
 // of the shared provider started (the ResourceAuthorizationSession single flight): a direct
 // handleUnauthorized() call on a thread of the case, held in the user's discovery fetcher.
-TEST_CASE("token provider: transport stop() returns while its session DELETE waits for a discovery another caller of the provider started",
-          "[concurrency][gap][cm-prefix][GAP-P-955]")
+TEST_CASE("token provider: transport stop() returns while its session DELETE waits for a discovery another caller of the provider started", "[concurrency][gap][GAP-P-955]")
 {
   struct Gate
   {
@@ -884,7 +882,7 @@ TEST_CASE("token provider: transport stop() returns while its session DELETE wai
 // sessionTerminationTimeout, including the token request it needs. Here the DELETE is challenged,
 // discovery succeeds, and the token request goes through the built-in token executor to a token
 // endpoint that accepts the connection and never answers (tokenRequestTimeout 10 s).
-TEST_CASE("auth I/O: transport stop() returns while its session DELETE's token request hangs in the built-in token executor", "[concurrency][gap][cm-prefix][GAP-P-956]")
+TEST_CASE("auth I/O: transport stop() returns while its session DELETE's token request hangs in the built-in token executor", "[concurrency][gap][GAP-P-956]")
 {
   SilentLoopbackPort silent;
   const std::string issuer = silent.base();

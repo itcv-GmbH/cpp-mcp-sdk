@@ -110,42 +110,6 @@ auto isCurrentThreadOwnedBy(const void *owner) noexcept -> bool;
 
 struct Client::Core::SendAuthContextCapture
 {
-  class Scope
-  {
-  public:
-    explicit Scope(SendAuthContextCapture *capture) noexcept
-      : previous_(currentSlot())
-    {
-      currentSlot() = capture;
-    }
-
-    ~Scope() noexcept { currentSlot() = previous_; }
-
-    Scope(const Scope &) = delete;
-    auto operator=(const Scope &) -> Scope & = delete;
-    Scope(Scope &&) = delete;
-    auto operator=(Scope &&) -> Scope & = delete;
-
-  private:
-    SendAuthContextCapture *previous_ = nullptr;
-  };
-
-  static auto recordActive(std::string value) -> void
-  {
-    if (SendAuthContextCapture *capture = currentSlot(); capture != nullptr)
-    {
-      capture->record(std::move(value));
-    }
-  }
-
-  static auto markActiveUncacheable() -> void
-  {
-    if (SendAuthContextCapture *capture = currentSlot(); capture != nullptr)
-    {
-      capture->markUncacheable();
-    }
-  }
-
   mutable std::mutex mutex;
   std::optional<std::string> authContext;
   bool uncacheable = false;
@@ -175,10 +139,6 @@ struct Client::Core::SendAuthContextCapture
     const std::scoped_lock lock(mutex);
     return uncacheable;
   }
-
-private:
-  // Defined in client_dispatch.cpp (thread-local state).
-  static auto currentSlot() noexcept -> SendAuthContextCapture *&;
 };
 
 struct Client::Core::ActiveSubscription
@@ -272,35 +232,6 @@ public:
 
 private:
   std::exception_ptr cause_;
-};
-
-class ActiveListenCancelScope
-{
-public:
-  explicit ActiveListenCancelScope(const std::atomic<bool> *cancelledFlag) noexcept
-    : previous_(currentSlot())
-  {
-    currentSlot() = cancelledFlag;
-  }
-
-  ~ActiveListenCancelScope() noexcept { currentSlot() = previous_; }
-
-  ActiveListenCancelScope(const ActiveListenCancelScope &) = delete;
-  auto operator=(const ActiveListenCancelScope &) -> ActiveListenCancelScope & = delete;
-  ActiveListenCancelScope(ActiveListenCancelScope &&) = delete;
-  auto operator=(ActiveListenCancelScope &&) -> ActiveListenCancelScope & = delete;
-
-  [[nodiscard]] static auto isCurrentCancelled() noexcept -> bool
-  {
-    const std::atomic<bool> *flag = currentSlot();
-    return flag != nullptr && flag->load(std::memory_order_acquire);
-  }
-
-private:
-  // Defined in client_subscriptions.cpp (thread-local state).
-  static auto currentSlot() noexcept -> const std::atomic<bool> *&;
-
-  const std::atomic<bool> *previous_ = nullptr;
 };
 
 }  // namespace detail

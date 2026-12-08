@@ -16,23 +16,31 @@
 namespace mcp::transport::http
 {
 
+namespace detail
+{
+struct StreamableHttpClientAccess;
+}  // namespace detail
+
 /// @par Thread Safety
 ///
 /// @par Thread-Safety Classification: Thread-safe
 ///
 /// @par Concurrency Guarantees:
-/// - The send() method may be called concurrently from multiple threads.
+/// - Every method may be called concurrently from multiple threads.
+/// - send(), openListenStream(), pollListenStream(), resumeResponseStream() and
+///   terminateSession() block the calling thread until they have their result. The
+///   RequestExecutor, the access token provider, `waitBeforeReconnect` and
+///   `liveMessageHandler` are called on that thread.
 /// - With `serializeExecutorCalls = true` (default), all RequestExecutor
 ///   invocations are serialized. Independent POST requests complete
 ///   sequentially through the executor.
 /// - With `serializeExecutorCalls = false`, executor invocations may
 ///   overlap. The executor **must** be reentrant when this mode is used.
-/// - The listen stream methods (openListenStream, pollListenStream) are
-///   thread-safe with respect to send() and each other.
 /// - POST response SSE streams are request-scoped and independent of the
 ///   GET listen stream. Use resumeResponseStream() with lastEventId from
 ///   StreamableHttpSendResult to continue a POST stream; never mix the two.
-/// - Legacy HTTP+SSE fallback mode serializes all operations.
+/// - Legacy HTTP+SSE fallback mode handles one send() at a time.
+/// - Destroying the client ends what closeLiveStreams() ends.
 class MCP_SDK_EXPORT StreamableHttpClient
 {
 public:
@@ -78,8 +86,12 @@ public:
   auto closeRequestStream(const jsonrpc::RequestId &requestId) noexcept -> bool;
 
 private:
+  friend struct detail::StreamableHttpClientAccess;
   struct Impl;
-  std::unique_ptr<Impl> impl_;
+
+  explicit StreamableHttpClient(std::shared_ptr<Impl> impl) noexcept;
+
+  std::shared_ptr<Impl> impl_;
 };
 
 }  // namespace mcp::transport::http

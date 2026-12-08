@@ -59,7 +59,6 @@
 
 namespace mcp::client
 {
-using detail::ActiveListenCancelScope;
 using detail::AuthorizationFailure;
 using detail::makeAuthContextFingerprint;
 using detail::subscriptionIdKey;
@@ -94,12 +93,6 @@ auto makeAuthContextFingerprint(const std::string &token) -> std::string
   return stream.str();
 }
 }  // namespace detail
-
-auto Client::Core::SendAuthContextCapture::currentSlot() noexcept -> SendAuthContextCapture *&
-{
-  thread_local SendAuthContextCapture *slot = nullptr;
-  return slot;
-}
 
 static auto extractResponseId(const jsonrpc::Response &response) -> std::optional<jsonrpc::RequestId>
 {
@@ -1177,6 +1170,11 @@ struct Client::Core::OutboundSend
   };
 
   std::shared_ptr<transport::Transport> transport;
+  /// `transport` when it is the SDK's HTTP transport, which takes the token provider of a message.
+  std::shared_ptr<transport::detail::HttpClientTransport> httpTransport;
+  /// The application's token provider as it serves this request; null for other messages and
+  /// when the transport has none.
+  std::shared_ptr<auth::AccessTokenProvider> tokenProvider;
   /// Set for a request.
   std::optional<jsonrpc::RequestId> requestId;
   std::optional<std::string> requestKey;
@@ -1278,6 +1276,12 @@ auto Client::Core::onOutboundSendCompleted(const std::shared_ptr<OutboundSend> &
     static_cast<void>(router_.failOutboundRequest(*send->requestId, detail::describeException(reported)));
     return;
   }
+
+  // After stop() nothing can be sent, and the stop is why: that is not reported.
+  if (hasStopped())
+  {
+    return;
+  }
   reportError(errorReporter_, "Client::dispatchOutboundMessage", detail::describeException(reported));
 }
 
@@ -1311,8 +1315,14 @@ auto Client::Core::beginOutboundSend(const jsonrpc::Message &message) -> std::sh
         subIt->second->sendStarted = true;
         send->listenSubscription = subIt->second;
       }
+
+      if (tokenProviderForSend_ && (send->authCapture != nullptr || send->listenSubscription != nullptr))
+      {
+        send->tokenProvider = tokenProviderForSend_(send->authCapture, send->listenSubscription);
+      }
     }
   }
+  send->httpTransport = std::dynamic_pointer_cast<transport::detail::HttpClientTransport>(send->transport);
 
   if (!send->transport || !send->transport->isRunning())
   {
@@ -1348,17 +1358,20 @@ auto Client::Core::dispatchOutboundMessage(jsonrpc::Message message) -> void
     });
 
   std::exception_ptr thrown;
+  try
   {
-    const SendAuthContextCapture::Scope authCaptureScope(send->authCapture.get());
-    const ActiveListenCancelScope listenCancelScope(send->listenSubscription ? &send->listenSubscription->cancelled : nullptr);
-    try
+    if (send->httpTransport != nullptr)
+    {
+      send->httpTransport->asyncSend(std::move(message), send->tokenProvider, std::move(completion));
+    }
+    else
     {
       send->transport->asyncSend(std::move(message), std::move(completion));
     }
-    catch (...)
-    {
-      thrown = std::current_exception();
-    }
+  }
+  catch (...)
+  {
+    thrown = std::current_exception();
   }
 
   OutboundSend::Phase phase = OutboundSend::Phase::kSending;

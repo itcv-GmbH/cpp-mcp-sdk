@@ -14,6 +14,7 @@
 #include <mcp/sdk/error_reporter.hpp>
 #include <mcp/security/limits.hpp>
 #include <mcp/transport/http/client_tls_configuration.hpp>
+#include <mcp/transport/http/header_utils.hpp>
 #include <mcp/transport/http/shared_header_state.hpp>
 
 namespace mcp::transport::http
@@ -68,6 +69,9 @@ struct HttpClientOptions
   // will fall back to POST-based message retrieval.
   bool enableGetListen = true;
 
+  /// See StreamableHttpClientOptions::sessionTerminationTimeout.
+  std::chrono::milliseconds sessionTerminationTimeout = detail::kDefaultSessionTerminationTimeout;
+
   /// Error reporter callback for background execution context failures.
   /// If not set, errors are silently suppressed.
   ErrorReporter errorReporter;
@@ -82,9 +86,12 @@ struct HttpClientOptions
   /// if every candidate is rejected, execute() throws HttpClientAddressBlockedError.
   HttpClientAddressFilter addressFilter;
 
-  /// Execution runtime option reserved for upcoming asynchronous HTTP client transport
-  /// integration (not yet wired in `HttpClientRuntime`; defaults to `runtime::Runtime::shared()`
-  /// once transport migration completes).
+  /// Where the exchanges of `HttpClientRuntime::asyncExecute()` and those of a streamed
+  /// response run: on its I/O executor, with `dnsResolver` and `addressFilter` on its blocking
+  /// executor (on the caller's thread for `HttpClientRuntime::execute()`).
+  /// Unset: `Client::connectHttp()` uses the runtime of the client, a HttpClientRuntime on its
+  /// own `runtime::Runtime::shared()`. `HttpClientRuntime::execute()` of a response that is
+  /// read whole needs no runtime.
   std::shared_ptr<runtime::Runtime> runtime;
 };
 

@@ -1945,4 +1945,131 @@ TEST_CASE("HttpClientRuntime::asyncExecute ends a cancelled exchange as aborted"
   }
 }
 
+TEST_CASE("HttpClientRuntime::execute of a response read whole takes no thread of a runtime", "[transport][http][runtime][async]")
+{
+  SECTION("it returns on a manual runtime that nobody polls")
+  {
+    const auto server = std::make_shared<mcp_transport::http::HttpServerRuntime>(makeServerOptions());
+    server->setRequestHandler(makeOkResponseHandler());
+    server->start();
+
+    const std::shared_ptr<mcp::runtime::Runtime> manual = mcp::runtime::Runtime::manual();
+    mcp_http::HttpClientOptions clientOptions = makeClientOptions("http://127.0.0.1:" + std::to_string(server->localPort()) + "/mcp");
+    clientOptions.runtime = manual;
+    const auto client = std::make_shared<mcp_http::HttpClientRuntime>(std::move(clientOptions));
+
+    // On its own thread, which owns what it uses: a call that never returns does not hold the case.
+    const auto status = std::make_shared<std::promise<std::uint16_t>>();
+    std::future<std::uint16_t> answered = status->get_future();
+    std::thread caller(
+      [client, server, status]() -> void
+      {
+        try
+        {
+          status->set_value(client->execute(makePost("one")).statusCode);
+        }
+        catch (...)
+        {
+          status->set_exception(std::current_exception());
+        }
+      });
+
+    const bool returned = answered.wait_for(kAsyncBound) == std::future_status::ready;
+    if (returned)
+    {
+      caller.join();
+    }
+    else
+    {
+      caller.detach();
+    }
+    server->stop();
+
+    REQUIRE(returned);
+    CHECK(answered.get() == 200);
+    // The runtime had nothing to run for it.
+    CHECK(manual->poll() == 0U);
+  }
+
+  SECTION("it ends on a thread of a runtime that is being shut down")
+  {
+    const auto entered = std::make_shared<std::promise<void>>();
+    const auto release = std::make_shared<std::promise<void>>();
+    const std::shared_future<void> released = release->get_future().share();
+
+    mcp_http::HttpServerOptions serverOptions = makeServerOptions();
+    serverOptions.connectionIoTimeout = std::chrono::milliseconds {0};
+    const auto server = std::make_shared<mcp_transport::http::HttpServerRuntime>(serverOptions);
+    server->setRequestHandler(
+      [entered, released](const mcp_http::ServerRequest &) -> mcp_http::ServerResponse
+      {
+        entered->set_value();
+        released.wait();
+        mcp_http::ServerResponse response;
+        response.statusCode = 200;
+        return response;
+      });
+    server->start();
+
+    const OneThreadRuntime threads;
+    const std::shared_ptr<mcp::runtime::Runtime> runtime = threads.runtime;
+    mcp_http::HttpClientOptions clientOptions = makeClientOptions("http://127.0.0.1:" + std::to_string(server->localPort()) + "/mcp");
+    clientOptions.runtime = runtime;
+    const auto client = std::make_shared<mcp_http::HttpClientRuntime>(std::move(clientOptions));
+
+    // The exchange of a hook of the application, such as a token request: on the blocking executor.
+    const auto status = std::make_shared<std::promise<std::uint16_t>>();
+    std::future<std::uint16_t> answered = status->get_future();
+    asio::post(runtime->blockingExecutor(),
+               [client, server, status]() -> void
+               {
+                 try
+                 {
+                   status->set_value(client->execute(makePost("held")).statusCode);
+                 }
+                 catch (...)
+                 {
+                   status->set_exception(std::current_exception());
+                 }
+               });
+    const bool serverGotIt = entered->get_future().wait_for(kAsyncBound) == std::future_status::ready;
+
+    // shutdown() waits for the thread the exchange is on. The server answers only once the
+    // runtime runs nothing any more, so only that thread itself can take the answer.
+    const auto shutDown = std::make_shared<std::promise<void>>();
+    std::future<void> shutDownDone = shutDown->get_future();
+    std::thread stopper(
+      [runtime, shutDown]() -> void
+      {
+        runtime->shutdown();
+        shutDown->set_value();
+      });
+    const auto shutdownBegan = std::chrono::steady_clock::now() + kAsyncBound;
+    while (!runtime->isShutdown() && std::chrono::steady_clock::now() < shutdownBegan)
+    {
+      std::this_thread::yield();
+    }
+    const bool stillOpen = answered.wait_for(std::chrono::milliseconds {50}) == std::future_status::timeout;
+    release->set_value();
+
+    const bool exchangeEnded = answered.wait_for(kAsyncBound) == std::future_status::ready;
+    const bool shutdownReturned = shutDownDone.wait_for(kAsyncBound) == std::future_status::ready;
+    if (shutdownReturned)
+    {
+      stopper.join();
+    }
+    else
+    {
+      stopper.detach();
+    }
+    server->stop();
+
+    REQUIRE(serverGotIt);
+    CHECK(stillOpen);
+    REQUIRE(exchangeEnded);
+    CHECK(answered.get() == 200);
+    REQUIRE(shutdownReturned);
+  }
+}
+
 // NOLINTEND(llvm-prefer-static-over-anonymous-namespace, cppcoreguidelines-avoid-magic-numbers, readability-magic-numbers)

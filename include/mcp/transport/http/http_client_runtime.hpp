@@ -25,9 +25,14 @@ public:
   HttpClientRuntime(HttpClientRuntime &&other) noexcept;
   auto operator=(HttpClientRuntime &&other) noexcept -> HttpClientRuntime &;
 
-  /// Runs one exchange and blocks the calling thread until it has ended. The exchange itself
-  /// runs on the I/O executor of `HttpClientOptions::runtime` (the shared runtime when unset).
-  /// Not for a thread of that executor, and not for the thread that drives a manual runtime.
+  /// Runs one exchange and blocks the calling thread until it has ended.
+  ///
+  /// A response that is read whole is exchanged by the calling thread alone: no runtime takes
+  /// part, so the call can be made on any thread and at any time. With
+  /// `ServerRequest::streamResponse` the exchange runs on the I/O executor of
+  /// `HttpClientOptions::runtime` (the shared runtime when unset), which goes on reading the
+  /// live stream after the call has returned; such a call is not for a thread of that
+  /// executor and not for the thread that drives a manual runtime.
   [[nodiscard]] auto execute(const http::ServerRequest &request) const -> http::ServerResponse;
 
   /// Starts one exchange and returns at once. @p completion gets the response, or the failure

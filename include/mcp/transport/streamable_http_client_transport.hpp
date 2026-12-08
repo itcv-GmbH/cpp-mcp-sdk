@@ -17,33 +17,31 @@ namespace mcp::transport
  *
  * @section Thread Safety
  *
- * The returned Transport implementation is thread-compatible. External synchronization
- * is required for concurrent access from multiple threads.
+ * @par Thread-Safety Classification: Thread-safe
  *
- * @par Thread-Safety Classification: Thread-compatible
+ * The transport owns no thread. Its work runs on `runtime::Runtime::shared()`:
+ * - send() waits for the exchange on the calling thread. @p requestExecutor, the access token
+ *   provider and `waitBeforeReconnect` are called on that thread, and so is
+ *   @p inboundMessageHandler for the messages the exchange delivered.
+ * - asyncSend() returns once the request is built and completes later. The executor and the
+ *   two hooks are then called on the runtime's blocking executor.
+ * - The GET listen stream is opened once `notifications/initialized` has been sent, and read
+ *   the same way. After a failure it is tried again `limits.maxRetryAttempts` times in a row,
+ *   `defaultRetryMilliseconds` apart; each failure is reported through the ErrorReporter of the
+ *   options. A server that answers 405 is not asked again.
+ * - For asyncSend() and the listen stream @p inboundMessageHandler is called on the runtime's
+ *   handler executor, one message at a time, in the order of arrival.
  *
  * @section Exceptions
  *
- * The returned Transport implementation provides the following exception guarantees:
  * - attach(): Does not throw
  * - start(): Idempotent; does not throw
- * - stop(): Idempotent and noexcept; never throws
+ * - stop(): Idempotent and noexcept. It ends what is in flight, returns only when no call of
+ *   @p inboundMessageHandler is in progress or will start, and gives the server
+ *   `sessionTerminationTimeout` to answer the DELETE that ends the session.
  * - isRunning() noexcept: Safe to call from any thread
- * - send(): May throw std::runtime_error if transport is not running or on I/O error
- *
- * @par Lifecycle
- * 1. Create the transport using makeStreamableHttpClientTransport()
- * 2. Call start() to begin operation (idempotent - safe to call multiple times)
- * 3. Use send() to send messages
- * 4. Call stop() to shut down (idempotent - safe to call multiple times)
- * 5. Destroy the transport (destructor is noexcept and calls stop() internally)
- *
- * @par Background Threads
- * The transport creates a background thread for the GET listen loop when
- * notifications/initialized is sent. This thread:
- * - Has a noexcept entrypoint (all exceptions are caught)
- * - Reports errors via the ErrorReporter callback configured in options
- * - Is joined deterministically in stop()
+ * - send() and asyncSend(): throw std::runtime_error if the transport is not running; send()
+ *   also throws what the exchange failed with
  *
  * @param options Configuration options for the HTTP client
  * @param requestExecutor Function to execute HTTP requests

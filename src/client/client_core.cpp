@@ -52,7 +52,6 @@
 
 namespace mcp::client
 {
-using detail::ActiveListenCancelScope;
 using detail::AuthorizationFailure;
 using detail::extractModernResultFields;
 using detail::makeAuthContextFingerprint;
@@ -60,27 +59,47 @@ using detail::makeAuthContextFingerprint;
 namespace
 {
 
-/// The application's token provider as the HTTP transport sees it: every
-/// exception it throws leaves as an AuthorizationFailure, so a failed send can
-/// be told apart from a legacy server's answer (Client::dispatchOutboundMessage).
+/// What the token providers of one HTTP transport share: the application's provider, and the
+/// count of its handleUnauthorized() calls, by which a torn (token, context) pair is noticed.
+struct TokenProviderState
+{
+  explicit TokenProviderState(std::shared_ptr<auth::AccessTokenProvider> providerIn)
+    : provider(std::move(providerIn))
+  {
+  }
+
+  std::shared_ptr<auth::AccessTokenProvider> provider;
+  std::atomic<std::uint64_t> activeUnauthorizedCalls {0};
+  std::atomic<std::uint64_t> completedUnauthorizedCalls {0};
+};
+
+/// What a token provider knows about the message it serves. Each of the three may be empty.
+struct TokenProviderContext
+{
+  /// Gets the authorization context of the token the message is sent with.
+  std::function<void(const std::optional<std::string> &)> onTokenAcquired;
+  /// Called instead when the token and its context may not belong together.
+  std::function<void()> onTokenTorn;
+  /// True once the subscriptions/listen the message opens has been cancelled.
+  std::function<bool()> isCancelled;
+};
+
+/// The application's token provider as the HTTP transport sees it, for one message or for
+/// the exchanges that carry none: every exception it throws leaves as an
+/// AuthorizationFailure, so a failed send can be told apart from a legacy server's answer
+/// (Client::dispatchOutboundMessage). It is called on whatever thread the transport gives it.
 class AuthorizationMarkingTokenProvider final : public auth::AccessTokenProvider
 {
 public:
-  explicit AuthorizationMarkingTokenProvider(std::shared_ptr<auth::AccessTokenProvider> provider,
-                                             std::function<void(const std::optional<std::string> &)> onTokenAcquired = {},
-                                             std::function<void()> onTokenTorn = {})
-    : provider_(std::move(provider))
-    , onTokenAcquired_(std::move(onTokenAcquired))
-    , onTokenTorn_(std::move(onTokenTorn))
+  AuthorizationMarkingTokenProvider(std::shared_ptr<TokenProviderState> state, TokenProviderContext context)
+    : state_(std::move(state))
+    , context_(std::move(context))
   {
   }
 
   [[nodiscard]] auto accessToken() -> std::optional<std::string> override
   {
-    if (ActiveListenCancelScope::isCurrentCancelled())
-    {
-      throw std::runtime_error("subscriptions/listen was cancelled");
-    }
+    throwIfCancelled();
 
     std::optional<std::string> token;
     try
@@ -88,11 +107,11 @@ public:
       // Prefer an atomic (token, authorizationContext) snapshot when the
       // underlying provider implements it so concurrent rotations cannot pair
       // an old token with a new context key.
-      if (std::optional<TokenWithContext> snapshot = provider_->accessTokenWithContext(); snapshot.has_value())
+      if (std::optional<TokenWithContext> snapshot = state_->provider->accessTokenWithContext(); snapshot.has_value())
       {
-        if (onTokenAcquired_)
+        if (context_.onTokenAcquired)
         {
-          onTokenAcquired_(snapshot->authorizationContext);
+          context_.onTokenAcquired(snapshot->authorizationContext);
         }
         token = std::move(snapshot->token);
       }
@@ -102,38 +121,32 @@ public:
         // accessTokenWithContext(): detect any overlapping handleUnauthorized()
         // call without holding locks across I/O, and fail closed (do not cache)
         // if a concurrent rotation may have torn the (token, context) pair.
-        const std::uint64_t activeBefore = activeUnauthorizedCalls_.load(std::memory_order_acquire);
-        const std::uint64_t completedBefore = completedUnauthorizedCalls_.load(std::memory_order_acquire);
-        token = provider_->accessToken();
-        const std::optional<std::string> context = provider_->authorizationContext();
-        const std::uint64_t activeAfter = activeUnauthorizedCalls_.load(std::memory_order_acquire);
-        const std::uint64_t completedAfter = completedUnauthorizedCalls_.load(std::memory_order_acquire);
+        const std::uint64_t activeBefore = state_->activeUnauthorizedCalls.load(std::memory_order_acquire);
+        const std::uint64_t completedBefore = state_->completedUnauthorizedCalls.load(std::memory_order_acquire);
+        token = state_->provider->accessToken();
+        const std::optional<std::string> context = state_->provider->authorizationContext();
+        const std::uint64_t activeAfter = state_->activeUnauthorizedCalls.load(std::memory_order_acquire);
+        const std::uint64_t completedAfter = state_->completedUnauthorizedCalls.load(std::memory_order_acquire);
         if (activeBefore != 0U || activeAfter != 0U || completedBefore != completedAfter)
         {
-          if (onTokenTorn_)
+          if (context_.onTokenTorn)
           {
-            onTokenTorn_();
+            context_.onTokenTorn();
           }
         }
-        else if (onTokenAcquired_)
+        else if (context_.onTokenAcquired)
         {
-          onTokenAcquired_(context);
+          context_.onTokenAcquired(context);
         }
       }
     }
     catch (...)
     {
-      if (ActiveListenCancelScope::isCurrentCancelled())
-      {
-        throw std::runtime_error("subscriptions/listen was cancelled");
-      }
+      throwIfCancelled();
       throw AuthorizationFailure(std::current_exception());
     }
 
-    if (ActiveListenCancelScope::isCurrentCancelled())
-    {
-      throw std::runtime_error("subscriptions/listen was cancelled");
-    }
+    throwIfCancelled();
     return token;
   }
 
@@ -141,7 +154,7 @@ public:
   {
     try
     {
-      return provider_->accessTokenWithContext();
+      return state_->provider->accessTokenWithContext();
     }
     catch (...)
     {
@@ -175,10 +188,10 @@ public:
       auto operator=(UnauthorizedScope &&) -> UnauthorizedScope & = delete;
     };
 
-    const UnauthorizedScope scope(activeUnauthorizedCalls_, completedUnauthorizedCalls_);
+    const UnauthorizedScope scope(state_->activeUnauthorizedCalls, state_->completedUnauthorizedCalls);
     try
     {
-      provider_->handleUnauthorized(rejection);
+      state_->provider->handleUnauthorized(rejection);
     }
     catch (...)
     {
@@ -186,14 +199,19 @@ public:
     }
   }
 
-  [[nodiscard]] auto authorizationContext() const -> std::optional<std::string> override { return provider_->authorizationContext(); }
+  [[nodiscard]] auto authorizationContext() const -> std::optional<std::string> override { return state_->provider->authorizationContext(); }
 
 private:
-  std::shared_ptr<auth::AccessTokenProvider> provider_;
-  std::function<void(const std::optional<std::string> &)> onTokenAcquired_;
-  std::function<void()> onTokenTorn_;
-  std::atomic<std::uint64_t> activeUnauthorizedCalls_ {0};
-  std::atomic<std::uint64_t> completedUnauthorizedCalls_ {0};
+  auto throwIfCancelled() const -> void
+  {
+    if (context_.isCancelled && context_.isCancelled())
+    {
+      throw std::runtime_error("subscriptions/listen was cancelled");
+    }
+  }
+
+  std::shared_ptr<TokenProviderState> state_;
+  TokenProviderContext context_;
 };
 }  // namespace
 
@@ -290,6 +308,7 @@ auto Client::Core::attachTransport(std::shared_ptr<transport::Transport> transpo
 
   std::shared_ptr<transport::Transport> previousTransport;
   std::shared_ptr<auth::AccessTokenProvider> previousTokenProvider;
+  SendTokenProviderFactory previousTokenProviderForSend;
   {
     const std::scoped_lock lock(mutex_);
     // A new transport is a new peer: cached results, tool schemas, and any
@@ -302,6 +321,7 @@ auto Client::Core::attachTransport(std::shared_ptr<transport::Transport> transpo
     authorizationFailures_.clear();
     dynamicAuthContext_.reset();
     previousTokenProvider = std::move(transportTokenProvider_);
+    previousTokenProviderForSend = std::exchange(tokenProviderForSend_, nullptr);
     discoveredServerCapabilities_.reset();
     probeAttempted_ = false;
     previousTransport = std::move(transport_);
@@ -314,45 +334,71 @@ auto Client::Core::attachTransport(std::shared_ptr<transport::Transport> transpo
 
 auto Client::Core::connectHttp(const transport::http::HttpClientOptions &options) -> void
 {
-  updateTransportAuthContext(options.bearerToken);
-
-  auto sharedHeaderState = options.headerState;
+  // The exchanges run on the runtime of the client unless the options name another one.
+  transport::http::HttpClientOptions exchangeOptions = options;
+  if (exchangeOptions.runtime == nullptr)
   {
-    const std::scoped_lock lock(mutex_);
-    httpHeaderState_ = sharedHeaderState;
+    exchangeOptions.runtime = runtime_;
   }
+  const auto exchanges = std::make_shared<transport::http::HttpClientRuntime>(std::move(exchangeOptions));
 
-  const auto runtime = std::make_shared<transport::http::HttpClientRuntime>(options);
+  transport::detail::HttpClientTransportConfig config;
+  config.options.endpointUrl = options.endpointUrl;
+  config.options.bearerToken = options.bearerToken;
+  config.options.accessTokenProvider = options.accessTokenProvider;
+  config.options.tls = options.tls;
+  config.options.limits = options.limits;
+  config.options.headerState = options.headerState;
+  config.options.enableLegacyHttpSseFallback = options.enableLegacyHttpSseFallback;
+  config.options.legacyFallbackPostPath = options.legacyFallbackPostPath;
+  config.options.legacyFallbackSsePath = options.legacyFallbackSsePath;
+  config.options.enableGetListen = options.enableGetListen;
+  config.options.sessionTerminationTimeout = options.sessionTerminationTimeout;
+  config.options.errorReporter = options.errorReporter;
+  config.asyncRequestExecutor = [exchanges](transport::http::ServerRequest request, ::mcp::detail::Completion<transport::http::ServerResponse> completion) -> void
+  { exchanges->asyncExecute(std::move(request), std::move(completion)); };
 
-  transport::http::StreamableHttpClientOptions streamableOptions;
-  streamableOptions.endpointUrl = options.endpointUrl;
-  streamableOptions.bearerToken = options.bearerToken;
-  streamableOptions.accessTokenProvider = options.accessTokenProvider;
-  streamableOptions.tls = options.tls;
-  streamableOptions.limits = options.limits;
-  streamableOptions.headerState = std::move(sharedHeaderState);
-  streamableOptions.enableLegacyHttpSseFallback = options.enableLegacyHttpSseFallback;
-  streamableOptions.legacyFallbackPostPath = options.legacyFallbackPostPath;
-  streamableOptions.legacyFallbackSsePath = options.legacyFallbackSsePath;
-  streamableOptions.enableGetListen = options.enableGetListen;
-  streamableOptions.errorReporter = options.errorReporter;
-  streamableOptions.headerAnnotationProvider = [this](const jsonrpc::Message &message) -> transport::http::HeaderList { return buildModernRequestHeaders(message); };
-
-  connectHttp(std::move(streamableOptions),
-              [runtime = runtime](const transport::http::ServerRequest &request) -> transport::http::ServerResponse { return runtime->execute(request); });
+  connectHttpTransport(std::move(config));
 }
 
 auto Client::Core::connectHttp(transport::http::StreamableHttpClientOptions options, transport::http::StreamableHttpClient::RequestExecutor requestExecutor) -> void
 {
+  transport::detail::HttpClientTransportConfig config;
+  config.options = std::move(options);
+  config.requestExecutor = std::move(requestExecutor);
+  connectHttpTransport(std::move(config));
+}
+
+auto Client::Core::connectHttpTransport(transport::detail::HttpClientTransportConfig config) -> void
+{
+  transport::http::StreamableHttpClientOptions &options = config.options;
+
   // With a token provider the static bearer token is never sent (see the transport options).
   updateTransportAuthContext(options.accessTokenProvider ? std::nullopt : options.bearerToken);
   std::shared_ptr<auth::AccessTokenProvider> tokenProvider = options.accessTokenProvider;
+  SendTokenProviderFactory tokenProviderForSend;
   if (tokenProvider)
   {
-    options.accessTokenProvider = std::make_shared<AuthorizationMarkingTokenProvider>(
-      tokenProvider,
-      [](const std::optional<std::string> &context) -> void { SendAuthContextCapture::recordActive(makeAuthContextFingerprint("provider:" + context.value_or(std::string()))); },
-      []() -> void { SendAuthContextCapture::markActiveUncacheable(); });
+    const auto providerState = std::make_shared<TokenProviderState>(tokenProvider);
+    // For the exchanges that carry no request of this client (GET listen, DELETE), and for
+    // notifications and responses.
+    options.accessTokenProvider = std::make_shared<AuthorizationMarkingTokenProvider>(providerState, TokenProviderContext {});
+    tokenProviderForSend = [providerState](const std::shared_ptr<SendAuthContextCapture> &capture,
+                                           const std::shared_ptr<ActiveSubscription> &listen) -> std::shared_ptr<auth::AccessTokenProvider>
+    {
+      TokenProviderContext context;
+      if (capture)
+      {
+        context.onTokenAcquired = [capture](const std::optional<std::string> &authorizationContext) -> void
+        { capture->record(makeAuthContextFingerprint("provider:" + authorizationContext.value_or(std::string()))); };
+        context.onTokenTorn = [capture]() -> void { capture->markUncacheable(); };
+      }
+      if (listen)
+      {
+        context.isCancelled = [listen]() -> bool { return listen->cancelled.load(); };
+      }
+      return std::make_shared<AuthorizationMarkingTokenProvider>(providerState, std::move(context));
+    };
   }
 
   {
@@ -360,29 +406,40 @@ auto Client::Core::connectHttp(transport::http::StreamableHttpClientOptions opti
     httpHeaderState_ = options.headerState;
   }
 
-  options.headerAnnotationProvider = [this](const jsonrpc::Message &message) -> transport::http::HeaderList { return buildModernRequestHeaders(message); };
+  options.headerAnnotationProvider = [weakSelf = weak_from_this()](const jsonrpc::Message &message) -> transport::http::HeaderList
+  {
+    const std::shared_ptr<Core> self = weakSelf.lock();
+    return self ? self->buildModernRequestHeaders(message) : transport::http::HeaderList {};
+  };
 
-  auto transport = transport::makeStreamableHttpClientTransport(std::move(options),
-                                                                std::move(requestExecutor),
-                                                                [this](const jsonrpc::Message &inboundMessage) -> void
-                                                                {
-                                                                  const ClientOwnedThreadGuard ownedGuard(this, ClientThreadRole::kTransportInbound);
-                                                                  try
-                                                                  {
-                                                                    handleMessage(jsonrpc::RequestContext(), inboundMessage);
-                                                                  }
-                                                                  catch (const std::exception &error)
-                                                                  {
-                                                                    reportError(errorReporter_, "Client::connectHttp::handleMessage", error.what());
-                                                                  }
-                                                                });
+  config.runtime = runtime_;
+  // Called on the runtime's I/O threads: handleMessage() runs no user code on its caller's thread.
+  config.inboundMessageHandler = [weakSelf = weak_from_this()](const jsonrpc::Message &inboundMessage) -> void
+  {
+    const std::shared_ptr<Core> self = weakSelf.lock();
+    if (!self)
+    {
+      return;
+    }
 
-  attachTransport(std::move(transport));
+    const ClientOwnedThreadGuard ownedGuard(self.get(), ClientThreadRole::kTransportInbound);
+    try
+    {
+      self->handleMessage(jsonrpc::RequestContext(), inboundMessage);
+    }
+    catch (const std::exception &error)
+    {
+      reportError(self->errorReporter_, "Client::connectHttp::handleMessage", error.what());
+    }
+  };
+
+  attachTransport(transport::detail::makeHttpClientTransport(std::move(config)));
   std::shared_ptr<auth::AccessTokenProvider> previousTokenProvider;
   {
     const std::scoped_lock lock(mutex_);
     previousTokenProvider = std::move(transportTokenProvider_);
     transportTokenProvider_ = std::move(tokenProvider);
+    tokenProviderForSend_ = std::move(tokenProviderForSend);
   }
 }
 

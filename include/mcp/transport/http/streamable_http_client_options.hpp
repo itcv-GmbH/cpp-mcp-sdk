@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -32,6 +33,10 @@ struct StreamableHttpClientOptions
   std::string legacyFallbackSsePath = "/events";
   std::uint32_t defaultRetryMilliseconds = detail::kDefaultRetryMilliseconds;
   std::function<void(std::uint32_t)> waitBeforeReconnect;
+
+  /// How long the transport's stop() waits for the server to answer the HTTP DELETE that ends
+  /// the session. After that the DELETE is given up and stop() returns.
+  std::chrono::milliseconds sessionTerminationTimeout = detail::kDefaultSessionTerminationTimeout;
 
   // Enable GET SSE listen behavior for server-initiated messages.
   // When enabled, the client will use HTTP GET requests to listen for server messages

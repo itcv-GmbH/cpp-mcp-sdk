@@ -25,6 +25,7 @@
 #include "mcp/detail/completion.hpp"
 #include "mcp/runtime/runtime.hpp"
 #include "mcp/transport/http/shared_header_state.hpp"
+#include "transport/http_client_transport.hpp"
 
 namespace mcp::client
 {
@@ -55,6 +56,8 @@ public:
   auto connectStdio(const transport::StdioClientOptions &options) -> void;
   auto connectHttp(const transport::http::HttpClientOptions &options) -> void;
   auto connectHttp(transport::http::StreamableHttpClientOptions options, transport::http::StreamableHttpClient::RequestExecutor requestExecutor) -> void;
+  /// Attaches the SDK's HTTP transport, with this client's token provider and inbound path.
+  auto connectHttpTransport(transport::detail::HttpClientTransportConfig config) -> void;
 
   auto setInitializeConfiguration(ClientInitializeConfiguration configuration) -> void;
   auto initializeConfiguration() const -> ClientInitializeConfiguration;
@@ -186,6 +189,10 @@ private:
   struct RequestState;
   struct DiscoverState;
   struct OutboundSend;
+  /// The application's token provider as it serves one request: it records the authorization
+  /// context the request was sent with, and stops serving a subscriptions/listen that was cancelled.
+  using SendTokenProviderFactory =
+    std::function<std::shared_ptr<auth::AccessTokenProvider>(const std::shared_ptr<SendAuthContextCapture> &, const std::shared_ptr<ActiveSubscription> &)>;
 
   /// The thread the transport send of a request runs on.
   enum class SendOn : std::uint8_t
@@ -425,6 +432,8 @@ private:
   /// Token provider of the HTTP transport connectHttp attached; private cache entries are
   /// scoped by its authorization context (one per access token).
   std::shared_ptr<auth::AccessTokenProvider> transportTokenProvider_;
+  /// Set together with transportTokenProvider_; empty when the transport has no token provider.
+  SendTokenProviderFactory tokenProviderForSend_;
   detail::ClientResultCache resultCache_;
   /// Shared HTTP header state retained from connectHttp so stateless
   /// version selection can drive the MCP-Protocol-Version header.

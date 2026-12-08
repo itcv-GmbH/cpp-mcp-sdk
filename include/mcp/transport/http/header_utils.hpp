@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -33,6 +34,7 @@ inline constexpr std::uint16_t kHttpStatusForbidden = 403;
 inline constexpr std::uint16_t kHttpStatusNotFound = 404;
 inline constexpr std::uint16_t kHttpStatusMethodNotAllowed = 405;
 inline constexpr std::uint32_t kDefaultRetryMilliseconds = 1000U;
+inline constexpr std::chrono::milliseconds kDefaultSessionTerminationTimeout {2000};
 
 using ::mcp::detail::equalsIgnoreCaseAscii;
 using ::mcp::detail::toLowerAscii;

@@ -17,6 +17,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   with move-only, exactly-once `Responder` completion, `Router::registerAsyncRequestHandler()`, `Router::dispatchInbound()`,
   callback-based `Router::sendRequest(…, callback)`, `Router::stop()`, `Router::abortAllInboundRequests()`, and
   `Router::waitForActiveCallbacks()`.
+- **`HttpClientRuntime::asyncExecute(request, completion)`**: starts an exchange and returns; the completion gets the
+  response or the failure on the I/O executor of `HttpClientOptions::runtime`. Any number of exchanges run side by
+  side without a thread each.
+- **`sessionTerminationTimeout`** (`StreamableHttpClientOptions`, `HttpClientOptions`; 2 s by default): how long the
+  transport's `stop()` waits for the server to answer the HTTP DELETE that ends the session.
 
 ### Fixed
 
@@ -54,9 +59,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   bounded; without an error reporter, an unsent `tasks/cancel` or `notifications/cancelled` no longer throws
   `std::bad_function_call`; and when a request timeout cannot be armed, `sendRequest()` completes the future with an
   internal error without leaking an in-flight slot.
-- **Streamable HTTP client transport**: listen-loop failures reach `errorReporter` also when moving the options into the
-  client empties `options.errorReporter` (always on libstdc++ and MSVC; on libc++ when the reporter exceeds the
-  small-object buffer of `std::function`).
+- **Streamable HTTP client transport**:
+  - With `Client::connectHttp(HttpClientOptions)` every exchange waited for the one before it. A request the server
+    kept open therefore held back its own `notifications/cancelled` after a timeout and every later request, and a
+    GET listen stream the server kept open held back every POST. Exchanges now run side by side.
+  - `stop()` no longer waits without a bound for a server that does not answer the session DELETE, nor for a token
+    request that DELETE needs: after `sessionTerminationTimeout` it gives the DELETE up.
+  - The GET listen stream is opened again after a failure (`limits.maxRetryAttempts` times in a row,
+    `defaultRetryMilliseconds` apart), after the server ended the session and the client initialized again, and after
+    `stop()` and `start()`. Before, one failure ended it for the lifetime of the transport.
+  - A GET that was in flight when a POST learned that the session had ended (HTTP 404) no longer installs a listen
+    stream of that session.
+  - In legacy HTTP+SSE mode `hasActiveListenStream()` no longer waits for a POST that is in flight.
+  - Listen-loop failures reach `errorReporter` also when moving the options into the client empties
+    `options.errorReporter` (always on libstdc++ and MSVC; on libc++ when the reporter exceeds the small-object buffer
+    of `std::function`).
 - **`detail::InboundLoop`**: `start()` after the loop body returned no longer terminates the process; a `start()` whose
   thread creation throws leaves `isRunning()` false so a later `start()` can run; and `join()` from two threads at once
   no longer races or fails with `std::system_error`.
@@ -97,6 +114,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   calling thread and completes before it returns, so a transport that only implements `send()` works unchanged. A
   transport that overrides it and reports a failure later fails the request the message carried
   (`Router::failOutboundRequest()`); for a notification or a response the failure goes to the error reporter.
+- The Streamable HTTP client transport owns no thread. `send()` still waits for its exchange on the calling thread
+  and calls the request executor, the access token provider, `waitBeforeReconnect` and the inbound message handler
+  there. For `asyncSend()` and for the GET listen stream the executor and the two hooks are called on
+  `Runtime::blockingExecutor()`, and the inbound message handler of `makeStreamableHttpClientTransport()` on
+  `Runtime::handlerExecutor()`, one message at a time in the order of arrival. `stop()` returns only when no call
+  of the inbound message handler is in progress or will start.
+- `serializeExecutorCalls` concerns a `RequestExecutor` of the application only. The exchanges of
+  `Client::connectHttp(HttpClientOptions)` are never serialized.
+- `HttpClientRuntime`: the live part of a streamed response (`ServerRequest::streamResponse`) is read on the I/O
+  executor of `HttpClientOptions::runtime` (the shared runtime when unset) instead of a thread per stream.
+  `execute()` of a response that is read whole still runs on the calling thread alone.
 - A moved-from `HttpServerRuntime` or `StreamableHttpServerRunner` throws `std::logic_error` from `start()`, from the
   handler setters and from `options()`.
 - Documentation: the default of `sharedCompletionPool` is a fixed pool of 4 workers; `client.hpp` no longer names a

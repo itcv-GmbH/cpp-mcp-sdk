@@ -1,50 +1,124 @@
+#include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <variant>
 #include <vector>
 
-#include "mcp/transport/http/streamable_http_client.hpp"
+#include "mcp/transport/streamable_http_client_transport.hpp"
 
-#include "mcp/detail/inbound_loop.hpp"
+#include <boost/asio/any_io_executor.hpp>
+#include <boost/asio/post.hpp>
+#include <boost/asio/steady_timer.hpp>
+#include <boost/asio/strand.hpp>
+#include <boost/system/error_code.hpp>
+
+#include "mcp/auth/access_token_provider.hpp"
+#include "mcp/detail/async_scope.hpp"
+#include "mcp/detail/completion.hpp"
 #include "mcp/jsonrpc/message.hpp"
 #include "mcp/jsonrpc/notification.hpp"
 #include "mcp/lifecycle/session.hpp"
+#include "mcp/runtime/runtime.hpp"
 #include "mcp/sdk/error_reporter.hpp"
 #include "mcp/session.hpp"
 #include "mcp/transport/http/header_utils.hpp"
+#include "mcp/transport/http/request_cancellation.hpp"
+#include "mcp/transport/http/server_request.hpp"
+#include "mcp/transport/http/server_response.hpp"
+#include "mcp/transport/http/streamable_http_client.hpp"
 #include "mcp/transport/http/streamable_http_client_options.hpp"
-#include "mcp/transport/streamable_http_client_transport.hpp"
+#include "mcp/transport/http/streamable_http_listen_result.hpp"
+#include "mcp/transport/http/streamable_http_send_result.hpp"
+#include "transport/http/streamable_http_client_access.hpp"
+#include "transport/http_client_transport.hpp"
 
 namespace mcp::transport
 {
 
 static constexpr std::string_view kInitializedNotificationMethod = "notifications/initialized";
+static constexpr std::string_view kErrorComponent = "StreamableHttpClientTransport";
+static constexpr std::string_view kStoppedError = "HTTP transport stopped before request completed.";
 
 static auto isInitializedNotification(const jsonrpc::Message &message) -> bool
 {
   return std::holds_alternative<jsonrpc::Notification>(message) && std::get<jsonrpc::Notification>(message).method == kInitializedNotificationMethod;
 }
 
+using ClientAccess = http::detail::StreamableHttpClientAccess;
+using InboundHandler = std::function<void(const jsonrpc::Message &)>;
+using SendCompletion = ::mcp::detail::Completion<http::StreamableHttpSendResult>;
+using ListenCompletion = ::mcp::detail::Completion<http::StreamableHttpListenResult>;
+using Running = std::shared_ptr<std::atomic<bool>>;
+using HandlerStrand = boost::asio::strand<boost::asio::any_io_executor>;
+
+static auto toMessage(const jsonrpc::Response &response) -> jsonrpc::Message
+{
+  return std::visit([](const auto &typedResponse) -> jsonrpc::Message { return jsonrpc::Message {typedResponse}; }, response);
+}
+
+/// While the transport does not run, only the DELETE that ends its session reaches the executor.
+static auto guardExecutor(http::StreamableHttpClient::RequestExecutor executor, Running running) -> http::StreamableHttpClient::RequestExecutor
+{
+  return [executor = std::move(executor), running = std::move(running)](const http::ServerRequest &request) -> http::ServerResponse
+  {
+    if (request.method != http::ServerRequestMethod::kDelete && !running->load(std::memory_order_acquire))
+    {
+      throw std::runtime_error(std::string(kStoppedError));
+    }
+
+    return executor(request);
+  };
+}
+
+static auto guardExecutor(ClientAccess::AsyncRequestExecutor executor, Running running) -> ClientAccess::AsyncRequestExecutor
+{
+  return [executor = std::move(executor), running = std::move(running)](http::ServerRequest request, ::mcp::detail::Completion<http::ServerResponse> completion) -> void
+  {
+    if (request.method != http::ServerRequestMethod::kDelete && !running->load(std::memory_order_acquire))
+    {
+      completion.fail(
+        ::mcp::detail::Completion<http::ServerResponse>::Error::failed(std::string(kStoppedError), std::make_exception_ptr(std::runtime_error(std::string(kStoppedError)))));
+      return;
+    }
+
+    executor(std::move(request), std::move(completion));
+  };
+}
+
 namespace
 {
 
-inline auto suppressException() noexcept -> void {}  // NOLINT(llvm-prefer-static-over-anonymous-namespace)
-
-class StreamableHttpClientTransport final : public Transport
+class StreamableHttpClientTransport final : public detail::HttpClientTransport
 {
 public:
-  StreamableHttpClientTransport(http::StreamableHttpClientOptions options,
-                                http::StreamableHttpClient::RequestExecutor requestExecutor,
-                                std::function<void(const jsonrpc::Message &)> inboundMessageHandler)
-    : errorReporter_(options.errorReporter)
-    , enableGetListen_(options.enableGetListen)
-    , client_(withLiveMessageHandler(std::move(options), inboundMessageHandler), wrapExecutor(std::move(requestExecutor)))
-    , inboundMessageHandler_(std::move(inboundMessageHandler))
+  /// The transport refers to itself weakly from the work it starts, so it is made here.
+  static auto create(detail::HttpClientTransportConfig config) -> std::shared_ptr<StreamableHttpClientTransport>
+  {
+    auto transport = std::make_shared<StreamableHttpClientTransport>(std::move(config));
+    transport->weakSelf_ = transport;
+    return transport;
+  }
+
+  explicit StreamableHttpClientTransport(detail::HttpClientTransportConfig config)
+    : errorReporter_(config.options.errorReporter)
+    , enableGetListen_(config.options.enableGetListen)
+    , listenRetryDelay_(listenRetryDelayOf(config.options))
+    , listenRetryAttempts_(config.options.limits.maxRetryAttempts)
+    , sessionTerminationTimeout_(config.options.sessionTerminationTimeout)
+    , runtime_(config.runtime != nullptr ? config.runtime : runtime::Runtime::shared())
+    , inboundMessageHandler_(config.inboundMessageHandler)
+    , handlerStrand_(config.inboundMessageHandlerMayBlock ? std::optional<HandlerStrand>(boost::asio::make_strand(runtime_->handlerExecutor())) : std::nullopt)
+    , client_(makeClient(std::move(config), runtime_, running_))
   {
   }
 
@@ -53,301 +127,493 @@ public:
   StreamableHttpClientTransport(StreamableHttpClientTransport &&) = delete;
   auto operator=(StreamableHttpClientTransport &&) -> StreamableHttpClientTransport & = delete;
 
-  ~StreamableHttpClientTransport() noexcept override
-  {
-    try
-    {
-      stop();
-    }
-    catch (...)
-    {
-      // Suppress exceptions from destructor - noexcept guarantee
-      suppressException();
-    }
-  }
+  ~StreamableHttpClientTransport() noexcept override { stop(); }
 
   auto attach(std::weak_ptr<Session> session) -> void override { static_cast<void>(session); }
 
   auto start() -> void override
   {
     const std::scoped_lock lock(mutex_);
-    if (running_)
+    if (run_ != nullptr)
     {
-      // Idempotent: already running
-      return;
+      return;  // idempotent: already running
     }
-    running_ = true;
+
+    run_ = std::make_shared<Run>();
+    running_->store(true, std::memory_order_release);
   }
 
   auto stop() noexcept -> void override
   {
-    bool wasRunning = false;
-    std::unique_ptr<detail::InboundLoop> inboundLoop;
-    {
-      const std::scoped_lock lock(mutex_);
-      wasRunning = running_;
-      running_ = false;
-
-      // Signal the listen loop to stop and detach the loop instance while protected by mutex.
-      listenLoopRunning_.store(false);
-      inboundLoop = std::move(inboundLoop_);
-
-      // Reset the listen loop started flag to allow restart on subsequent start/stop cycles.
-      listenLoopStarted_ = false;
-    }
-
-    // Unblock any in-flight send()/listen() calls (before or after headers) and
-    // clear remembered early-cancel request ids unconditionally.
-    closeStreams();
-
-    if (inboundLoop != nullptr)
-    {
-      try
-      {
-        inboundLoop->stop();
-        closeStreams();
-        inboundLoop->join();
-      }
-      catch (...)
-      {
-        // Suppress exceptions - stop() is noexcept
-        suppressException();
-      }
-    }
-
-    if (!wasRunning)
-    {
-      return;
-    }
-
+    std::shared_ptr<Run> run;
     try
     {
-      // Terminate the MCP session via HTTP DELETE if one was captured during initialize.
-      // This is unconditional: terminateSession() no-ops when no session is active.
-      static_cast<void>(client_.terminateSession());
+      const std::scoped_lock lock(mutex_);
+      run = std::move(run_);
+      run_ = nullptr;
+      running_->store(false, std::memory_order_release);
     }
     catch (...)
     {
-      // Suppress all exceptions - stop() is noexcept
-      suppressException();
-    }
-  }
-
-  auto isRunning() const noexcept -> bool override
-  {
-    const std::scoped_lock lock(mutex_);
-    return running_;
-  }
-
-  auto closeStreams() noexcept -> void override { client_.closeLiveStreams(); }
-
-  auto closeRequestStream(const jsonrpc::RequestId &requestId) noexcept -> bool override { return client_.closeRequestStream(requestId); }
-
-  auto send(jsonrpc::Message message) -> void override
-  {
-    std::function<void(const jsonrpc::Message &)> inboundMessageHandler;
-    bool shouldStartListenLoop = false;
-    {
-      const std::scoped_lock lock(mutex_);
-
-      if (!running_)
-      {
-        throw std::runtime_error("HTTP transport must be running before send().");
-      }
-
-      inboundMessageHandler = inboundMessageHandler_;
-
-      // Detect if this is the notifications/initialized message and we should start the listen loop
-      if (enableGetListen_ && !listenLoopStarted_ && isInitializedNotification(message))
-      {
-        listenLoopStarted_ = true;
-        shouldStartListenLoop = true;
-      }
+      // The lock could not be taken: the streams are still ended below.
     }
 
-    const auto sendResult = client_.send(message);
-    if (inboundMessageHandler == nullptr)
+    // Ends every operation in flight, before or after its response headers, and forgets the
+    // request ids that were cancelled early; also when the transport did not run.
+    closeStreams();
+    if (run == nullptr)
     {
       return;
     }
 
-    for (const auto &inboundMessage : sendResult.messages)
+    // From here on no message of this run reaches the inbound handler from a runtime thread;
+    // a call that is in progress returns first. The same goes for the application's hooks:
+    // every operation is cancelled, and a hook that is being called for one returns first.
+    run->deliveries.close();
+    run->deliveries.join();
+    ClientAccess::waitForHookCalls(client_);
+
+    terminateSession();
+  }
+
+  auto isRunning() const noexcept -> bool override { return running_->load(std::memory_order_acquire); }
+
+  auto closeStreams() noexcept -> void override
+  {
+    streamCloses_.fetch_add(1, std::memory_order_acq_rel);
+    client_.closeLiveStreams();
+  }
+
+  auto closeRequestStream(const jsonrpc::RequestId &requestId) noexcept -> bool override { return client_.closeRequestStream(requestId); }
+
+  /// Waits for the exchange on the calling thread, which is also the thread the inbound handler
+  /// and the application's hooks are called on.
+  auto send(jsonrpc::Message message) -> void override
+  {
+    const std::shared_ptr<Run> run = currentRun();
+    const bool startsListening = startsListenLoop(*run, message);
+
+    const http::StreamableHttpSendResult sendResult = client_.send(message);
+    if (inboundMessageHandler_ == nullptr)
     {
-      inboundMessageHandler(inboundMessage);
+      return;
+    }
+
+    for (const jsonrpc::Message &inboundMessage : sendResult.messages)
+    {
+      inboundMessageHandler_(inboundMessage);
     }
 
     if (sendResult.response.has_value())
     {
-      std::visit([&inboundMessageHandler](const auto &typedResponse) -> void { inboundMessageHandler(jsonrpc::Message {typedResponse}); }, *sendResult.response);
+      inboundMessageHandler_(toMessage(*sendResult.response));
     }
 
-    // Start the listen loop after sending notifications/initialized
-    if (shouldStartListenLoop)
+    if (startsListening)
     {
-      startListenLoop();
+      startListenLoop(run);
     }
+  }
+
+  auto asyncSend(jsonrpc::Message message, ::mcp::detail::Completion<void> completion) -> void override { asyncSend(std::move(message), nullptr, std::move(completion)); }
+
+  auto asyncSend(jsonrpc::Message message, std::shared_ptr<auth::AccessTokenProvider> tokenProvider, ::mcp::detail::Completion<void> completion) -> void override
+  {
+    const std::shared_ptr<Run> run = currentRun();
+    const bool startsListening = startsListenLoop(*run, message);
+    const auto sent = std::make_shared<::mcp::detail::Completion<void>>(std::move(completion));
+
+    ClientAccess::asyncSend(
+      client_,
+      std::move(message),
+      std::move(tokenProvider),
+      [weakSelf = weakSelf_, run](const jsonrpc::Message &liveMessage) -> void
+      {
+        if (const auto self = weakSelf.lock())
+        {
+          self->deliver(run, liveMessage);
+        }
+      },
+      SendCompletion(boost::asio::any_io_executor {},
+                     [weakSelf = weakSelf_, run, sent, startsListening](const SendCompletion::Result &result) -> void
+                     {
+                       if (const auto *error = std::get_if<SendCompletion::Error>(&result); error != nullptr)
+                       {
+                         sent->fail(::mcp::detail::Completion<void>::Error::failed(error->message, error->exception));
+                         return;
+                       }
+
+                       // The server's messages, its response included, are handed over before the send counts as done.
+                       if (const auto self = weakSelf.lock())
+                       {
+                         self->onSent(run, std::get<http::StreamableHttpSendResult>(result), startsListening);
+                       }
+                       sent->complete();
+                     }));
   }
 
 private:
-  auto wrapExecutor(http::StreamableHttpClient::RequestExecutor requestExecutor) -> http::StreamableHttpClient::RequestExecutor
+  /// One start() to stop() of the transport.
+  struct Run
   {
-    if (!requestExecutor)
+    /// Entered by whatever hands a message of the server to the inbound handler from a thread
+    /// of the runtime. stop() closes it and waits for what is inside.
+    ::mcp::detail::AsyncScope deliveries;
+    /// True while the GET listen loop of this run is active.
+    std::atomic<bool> listening {false};
+    /// The loop opens the stream anew instead of polling it. Only the loop touches this and the next.
+    bool reopen = false;
+    /// Failures of the loop in a row.
+    std::uint32_t listenFailures = 0;
+  };
+
+  static auto listenRetryDelayOf(const http::StreamableHttpClientOptions &options) -> std::chrono::milliseconds
+  {
+    std::uint32_t delay = options.defaultRetryMilliseconds == 0 ? http::detail::kDefaultRetryMilliseconds : options.defaultRetryMilliseconds;
+    if (options.limits.maxRetryDelayMilliseconds > 0)
     {
-      return requestExecutor;
+      delay = std::min(delay, options.limits.maxRetryDelayMilliseconds);
+    }
+    return std::chrono::milliseconds(delay);
+  }
+
+  static auto makeClient(detail::HttpClientTransportConfig config, const std::shared_ptr<runtime::Runtime> &runtime, const Running &running) -> http::StreamableHttpClient
+  {
+    // What send() reads live reaches the inbound handler as it arrives, on the thread that waits in send().
+    config.options.liveMessageHandler = config.inboundMessageHandler;
+    if (config.asyncRequestExecutor)
+    {
+      return ClientAccess::make(std::move(config.options), guardExecutor(std::move(config.asyncRequestExecutor), running), runtime);
     }
 
-    return [this, executor = std::move(requestExecutor)](const http::ServerRequest &request) -> http::ServerResponse
+    if (!config.requestExecutor)
     {
-      if (request.method != http::ServerRequestMethod::kDelete)
-      {
-        const std::scoped_lock lock(mutex_);
-        if (!running_)
-        {
-          throw std::runtime_error("HTTP transport stopped before request completed.");
-        }
-      }
-
-      return executor(request);
-    };
-  }
-
-  /// Messages of response streams read live reach the transport's inbound
-  /// handler as they arrive, like every other inbound message.
-  static auto withLiveMessageHandler(http::StreamableHttpClientOptions options, const std::function<void(const jsonrpc::Message &)> &inboundMessageHandler)
-    -> http::StreamableHttpClientOptions
-  {
-    options.liveMessageHandler = inboundMessageHandler;
-    return options;
-  }
-  auto startListenLoop() -> void
-  {
-    const std::scoped_lock lock(mutex_);
-    if (!running_ || inboundLoop_ != nullptr)
-    {
-      return;
+      throw std::invalid_argument("StreamableHttpClient requires a request executor.");
     }
-
-    // Set flag before starting the loop to ensure proper synchronization.
-    listenLoopRunning_.store(true);
-
-    // Create the InboundLoop with the listen loop body.
-    auto loopBody = [this]() -> void { runListenLoop(); };
-    inboundLoop_ = std::make_unique<detail::InboundLoop>(std::move(loopBody), errorReporter_);
-    inboundLoop_->start();
+    return ClientAccess::make(std::move(config.options), guardExecutor(std::move(config.requestExecutor), running), runtime);
   }
 
-  auto runListenLoop() -> void
+  auto currentRun() const -> std::shared_ptr<Run>
   {
-    // Continue while transport is running and GET listen is enabled
-    while (listenLoopRunning_.load())
-    {
-      try
-      {
-        if (!client_.hasActiveListenStream())
-        {
-          // Open the listen stream
-          const auto openResult = client_.openListenStream();
-
-          // Handle HTTP 405 Method Not Allowed - server doesn't support GET
-          if (openResult.statusCode == http::detail::kHttpStatusMethodNotAllowed)
-          {
-            enableGetListen_.store(false);
-            return;
-          }
-
-          // Handle HTTP 404 - session terminated by server, stop the loop
-          if (openResult.statusCode == http::detail::kHttpStatusNotFound)
-          {
-            return;
-          }
-
-          // Dispatch any messages from the initial open
-          dispatchMessages(openResult.messages);
-
-          // If stream is not open after initial open, stop the loop
-          if (!openResult.streamOpen)
-          {
-            return;
-          }
-        }
-        if (!listenLoopRunning_.load())
-        {
-          return;
-        }
-
-        // Poll the listen stream for new messages
-        const auto pollResult = client_.pollListenStream();
-        // Handle HTTP 404 - session terminated by server, stop the loop
-        if (pollResult.statusCode == http::detail::kHttpStatusNotFound)
-        {
-          return;
-        }
-
-        // Dispatch any messages from polling
-        dispatchMessages(pollResult.messages);
-
-        // If stream is closed, stop the loop
-        if (!pollResult.streamOpen)
-        {
-          return;
-        }
-      }
-      catch (...)
-      {
-        if (!listenLoopRunning_.load())
-        {
-          break;
-        }
-        // Error containment: listen loop failures should not crash the process
-        // Keep POST send operational even if listen loop fails
-        // Report the exception through the error reporter if configured
-        reportCurrentException(errorReporter_, "StreamableHttpClientTransport");
-        break;
-      }
-    }
-  }
-
-  auto dispatchMessages(const std::vector<jsonrpc::Message> &messages) -> void
-  {
-    std::function<void(const jsonrpc::Message &)> handler;
+    std::shared_ptr<Run> run;
     {
       const std::scoped_lock lock(mutex_);
-      handler = inboundMessageHandler_;
+      run = run_;
     }
 
-    if (handler == nullptr)
+    if (run == nullptr)
+    {
+      throw std::runtime_error("HTTP transport must be running before send().");
+    }
+    return run;
+  }
+
+  /// The GET listen loop starts once `notifications/initialized` has been sent: at the start of
+  /// a session, and again after the server ended the previous one.
+  [[nodiscard]] auto startsListenLoop(const Run &run, const jsonrpc::Message &message) const -> bool
+  {
+    return enableGetListen_.load(std::memory_order_acquire) && isInitializedNotification(message) && !run.listening.load(std::memory_order_acquire);
+  }
+
+  /// Hands @p message to the inbound handler, from a thread of the runtime.
+  auto deliver(const std::shared_ptr<Run> &run, const jsonrpc::Message &message) noexcept -> void
+  {
+    try
+    {
+      if (inboundMessageHandler_ == nullptr)
+      {
+        return;
+      }
+
+      if (!handlerStrand_.has_value())
+      {
+        callInboundHandler(*run, inboundMessageHandler_, message, errorReporter_);
+        return;
+      }
+
+      boost::asio::post(*handlerStrand_,
+                        [run, handler = inboundMessageHandler_, message, reporter = errorReporter_]() -> void { callInboundHandler(*run, handler, message, reporter); });
+    }
+    catch (...)
+    {
+      reportCurrentException(errorReporter_, kErrorComponent);
+    }
+  }
+
+  static auto callInboundHandler(Run &run, const InboundHandler &handler, const jsonrpc::Message &message, const ErrorReporter &reporter) noexcept -> void
+  {
+    try
+    {
+      if (const auto delivery = run.deliveries.tryEnter(); delivery.has_value())
+      {
+        handler(message);
+      }
+    }
+    catch (...)
+    {
+      reportCurrentException(reporter, kErrorComponent);
+    }
+  }
+
+  auto onSent(const std::shared_ptr<Run> &run, const http::StreamableHttpSendResult &result, bool startsListening) noexcept -> void
+  {
+    try
+    {
+      const auto delivery = run->deliveries.tryEnter();
+      if (!delivery.has_value())
+      {
+        return;  // the transport stopped meanwhile
+      }
+
+      for (const jsonrpc::Message &inboundMessage : result.messages)
+      {
+        deliver(run, inboundMessage);
+      }
+
+      if (result.response.has_value())
+      {
+        deliver(run, toMessage(*result.response));
+      }
+
+      if (startsListening && inboundMessageHandler_ != nullptr)
+      {
+        startListenLoop(run);
+      }
+    }
+    catch (...)
+    {
+      reportCurrentException(errorReporter_, kErrorComponent);
+    }
+  }
+
+  auto startListenLoop(const std::shared_ptr<Run> &run) -> void
+  {
+    if (run->listening.exchange(true, std::memory_order_acq_rel))
     {
       return;
     }
 
-    for (const auto &message : messages)
+    run->reopen = false;
+    run->listenFailures = 0;
+    continueListenLoop(run);
+  }
+
+  static auto endListenLoop(Run &run) noexcept -> void { run.listening.store(false, std::memory_order_release); }
+
+  /// The next GET of the listen stream: the first of a stream, or a poll of the open one.
+  auto continueListenLoop(const std::shared_ptr<Run> &run) noexcept -> void
+  {
+    try
     {
-      handler(message);
+      const bool opens = std::exchange(run->reopen, false) || !client_.hasActiveListenStream();
+      ListenCompletion completion(boost::asio::any_io_executor {},
+                                  [weakSelf = weakSelf_, run, opens, closes = streamCloses_.load(std::memory_order_acquire)](const ListenCompletion::Result &result) -> void
+                                  {
+                                    if (const auto self = weakSelf.lock())
+                                    {
+                                      self->onListenResult(run, opens, closes, result);
+                                    }
+                                  });
+      if (opens)
+      {
+        ClientAccess::asyncOpenListenStream(client_, std::move(completion));
+      }
+      else
+      {
+        ClientAccess::asyncPollListenStream(client_, std::move(completion));
+      }
+    }
+    catch (...)
+    {
+      endListenLoop(*run);
+      reportCurrentException(errorReporter_, kErrorComponent);
     }
   }
 
-  // Read from the options before they are moved into client_, so both are
-  // declared (and initialised) before it.
+  auto onListenResult(const std::shared_ptr<Run> &run, bool opened, std::uint64_t closesAtStart, const ListenCompletion::Result &result) noexcept -> void
+  {
+    try
+    {
+      const auto delivery = run->deliveries.tryEnter();
+      if (!delivery.has_value())
+      {
+        return;  // the transport stopped: the run is over
+      }
+
+      if (const auto *error = std::get_if<ListenCompletion::Error>(&result); error != nullptr)
+      {
+        // closeStreams() ends the stream on purpose: the loop then opens a new one. Anything
+        // else is reported, and the loop goes on where the stream was.
+        const bool closedOnPurpose = streamCloses_.load(std::memory_order_acquire) != closesAtStart;
+        if (closedOnPurpose)
+        {
+          run->reopen = true;
+        }
+        else
+        {
+          reportError(errorReporter_, kErrorComponent, error->message);
+        }
+        retryListenLoopLater(run);
+        return;
+      }
+
+      const auto &listenResult = std::get<http::StreamableHttpListenResult>(result);
+      run->listenFailures = 0;
+
+      // 405: the server offers no GET stream, and is not asked again. 404: it ended the session.
+      if (opened && listenResult.statusCode == http::detail::kHttpStatusMethodNotAllowed)
+      {
+        enableGetListen_.store(false, std::memory_order_release);
+        endListenLoop(*run);
+        return;
+      }
+
+      if (listenResult.statusCode == http::detail::kHttpStatusNotFound)
+      {
+        endListenLoop(*run);
+        return;
+      }
+
+      for (const jsonrpc::Message &inboundMessage : listenResult.messages)
+      {
+        deliver(run, inboundMessage);
+      }
+
+      if (!listenResult.streamOpen)
+      {
+        endListenLoop(*run);
+        return;
+      }
+
+      continueListenLoop(run);
+    }
+    catch (...)
+    {
+      endListenLoop(*run);
+      reportCurrentException(errorReporter_, kErrorComponent);
+    }
+  }
+
+  /// After a failure the loop goes on once the retry delay has passed, `limits.maxRetryAttempts`
+  /// times in a row at most.
+  auto retryListenLoopLater(const std::shared_ptr<Run> &run) -> void
+  {
+    ++run->listenFailures;
+    if (run->listenFailures > listenRetryAttempts_)
+    {
+      endListenLoop(*run);
+      return;
+    }
+
+    const auto timer = std::make_shared<boost::asio::steady_timer>(runtime_->ioExecutor());
+    timer->expires_after(listenRetryDelay_);
+    timer->async_wait(
+      [weakSelf = weakSelf_, run, timer](const boost::system::error_code &) -> void
+      {
+        const auto self = weakSelf.lock();
+        if (self == nullptr)
+        {
+          return;
+        }
+
+        if (const auto delivery = run->deliveries.tryEnter(); delivery.has_value())
+        {
+          self->continueListenLoop(run);
+        }
+      });
+  }
+
+  /// Ends the MCP session with an HTTP DELETE, when one was captured during initialize, and
+  /// gives the server `sessionTerminationTimeout` to answer.
+  auto terminateSession() noexcept -> void
+  {
+    try
+    {
+      if (runtime_->isShutdown())
+      {
+        return;  // nothing runs the exchange any more
+      }
+
+      ::mcp::detail::AsyncScope pending;
+      std::optional<::mcp::detail::AsyncScope::Lease> acquired = pending.tryAcquire();
+      if (!acquired.has_value())
+      {
+        return;
+      }
+
+      const auto lease = std::make_shared<::mcp::detail::AsyncScope::Lease>(std::move(*acquired));
+      const auto cancellation = std::make_shared<http::RequestCancellation>();
+      ClientAccess::asyncTerminateSession(
+        client_,
+        cancellation,
+        ::mcp::detail::Completion<bool>(boost::asio::any_io_executor {}, [lease](const ::mcp::detail::Completion<bool>::Result &) -> void { lease->release(); }));
+
+      const auto deadline = std::chrono::steady_clock::now() + sessionTerminationTimeout_;
+      if (!runtime_->isManual())
+      {
+        static_cast<void>(pending.join(sessionTerminationTimeout_));
+      }
+      else
+      {
+        // Nothing runs on a manual runtime unless it is polled.
+        while (!pending.join(std::chrono::milliseconds {0}) && std::chrono::steady_clock::now() < deadline)
+        {
+          if (runtime_->poll() == 0U)
+          {
+            std::this_thread::sleep_for(std::chrono::milliseconds {1});
+          }
+        }
+      }
+
+      // Ends a DELETE the server has not answered. A token provider that is still being asked
+      // for the token of that DELETE is not waited for: stop() is bounded.
+      cancellation->cancel();
+    }
+    catch (...)
+    {
+      // stop() does not report: the session then ends when the server gives it up.
+    }
+  }
+
+  // Read from the options before they are moved into client_, so they are declared before it.
   ErrorReporter errorReporter_;
   std::atomic<bool> enableGetListen_ {false};
+  std::chrono::milliseconds listenRetryDelay_;
+  std::uint32_t listenRetryAttempts_;
+  std::chrono::milliseconds sessionTerminationTimeout_;
+  std::shared_ptr<runtime::Runtime> runtime_;
+  /// Shared with the executor of the client, which the operations in flight keep alive.
+  Running running_ = std::make_shared<std::atomic<bool>>(false);
   mutable std::mutex mutex_;
-  bool running_ = false;
+  /// Null while the transport does not run. Guarded by mutex_.
+  std::shared_ptr<Run> run_;
+  /// Counts closeStreams(): tells a listen stream that was closed on purpose from one that failed.
+  std::atomic<std::uint64_t> streamCloses_ {0};
+  InboundHandler inboundMessageHandler_;
+  /// Set when the inbound handler is the application's: it is then called here from the runtime's threads.
+  std::optional<HandlerStrand> handlerStrand_;
   http::StreamableHttpClient client_;
-  std::function<void(const jsonrpc::Message &)> inboundMessageHandler_;
-
-  // GET listen loop state
-  std::atomic<bool> listenLoopRunning_ {false};
-  bool listenLoopStarted_ = false;
-  std::unique_ptr<detail::InboundLoop> inboundLoop_;
+  /// Set by create(), before anything else uses the transport.
+  std::weak_ptr<StreamableHttpClientTransport> weakSelf_;
 };
 
 }  // namespace
+
+auto detail::makeHttpClientTransport(HttpClientTransportConfig config) -> std::shared_ptr<HttpClientTransport>
+{
+  return StreamableHttpClientTransport::create(std::move(config));
+}
 
 auto makeStreamableHttpClientTransport(http::StreamableHttpClientOptions options,
                                        http::StreamableHttpClient::RequestExecutor requestExecutor,
                                        std::function<void(const jsonrpc::Message &)> inboundMessageHandler) -> std::shared_ptr<Transport>
 {
-  return std::make_shared<StreamableHttpClientTransport>(std::move(options), std::move(requestExecutor), std::move(inboundMessageHandler));
+  detail::HttpClientTransportConfig config;
+  config.options = std::move(options);
+  config.requestExecutor = std::move(requestExecutor);
+  config.inboundMessageHandler = std::move(inboundMessageHandler);
+  config.inboundMessageHandlerMayBlock = true;
+  return StreamableHttpClientTransport::create(std::move(config));
 }
 
 }  // namespace mcp::transport

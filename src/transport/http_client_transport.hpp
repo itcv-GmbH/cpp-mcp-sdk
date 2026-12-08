@@ -1,0 +1,51 @@
+#pragma once
+
+#include <functional>
+#include <memory>
+
+#include "mcp/auth/access_token_provider.hpp"
+#include "mcp/detail/completion.hpp"
+#include "mcp/jsonrpc/message.hpp"
+#include "mcp/runtime/runtime.hpp"
+#include "mcp/transport/http/streamable_http_client.hpp"
+#include "mcp/transport/http/streamable_http_client_options.hpp"
+#include "mcp/transport/transport.hpp"
+#include "transport/http/streamable_http_client_access.hpp"
+
+// Private to the SDK: its Streamable HTTP client transport, as mcp::client::Client uses it.
+
+namespace mcp::transport::detail
+{
+
+/// The SDK's Streamable HTTP client transport. Its asyncSend() returns once the request is
+/// built: the exchange runs on the runtime's I/O executor, and the application's hooks (token
+/// provider, waitBeforeReconnect, a RequestExecutor that blocks) on its blocking executor.
+/// The GET listen stream is read the same way, without a thread of its own.
+class HttpClientTransport : public Transport
+{
+public:
+  using Transport::asyncSend;
+
+  /// asyncSend() with the token provider to use for this message; the one of the options when null.
+  virtual auto asyncSend(jsonrpc::Message message, std::shared_ptr<auth::AccessTokenProvider> tokenProvider, ::mcp::detail::Completion<void> completion) -> void = 0;
+};
+
+struct HttpClientTransportConfig
+{
+  http::StreamableHttpClientOptions options;
+  /// The executor of the HTTP exchanges: one of the two.
+  http::StreamableHttpClient::RequestExecutor requestExecutor;
+  http::detail::StreamableHttpClientAccess::AsyncRequestExecutor asyncRequestExecutor;
+  /// Where the transport's operations and timers run; null: the shared runtime.
+  std::shared_ptr<runtime::Runtime> runtime;
+  /// Gets every message of the server.
+  std::function<void(const jsonrpc::Message &)> inboundMessageHandler;
+  /// False: the handler is called on the thread that has the message (an I/O thread of the
+  /// runtime, or the caller of send()) and must not block. True: from the runtime's threads it
+  /// is called on the handler executor instead, one message at a time.
+  bool inboundMessageHandlerMayBlock = false;
+};
+
+auto makeHttpClientTransport(HttpClientTransportConfig config) -> std::shared_ptr<HttpClientTransport>;
+
+}  // namespace mcp::transport::detail
