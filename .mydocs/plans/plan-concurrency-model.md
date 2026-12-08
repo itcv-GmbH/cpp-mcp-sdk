@@ -1205,7 +1205,7 @@ Saved uncommitted in `.docs/requirements/concurrency-audit-2026-12-06/evidence-h
 
 ## Appendix F: M2 record — RT + RTR (2026-12-07)
 
-Branch `rt/work`, stacked directly atop `fix/concurrency-h0` (`3ffb0eb`). Commits `75ec9af..ad57218` implement packages **RT** and **RTR** jointly per section 10 (*"RT closes with RTR"*). Commits `465c559..d205347` replace the router core (section F.5); sections F.1 to F.4 describe the state before that and are kept as the record of rounds 1 to 11. Commits `3b97def..501228d` close the findings of round 12 (section F.6). Nothing is pushed.
+Branch `rt/work`, stacked directly atop `fix/concurrency-h0` (`3ffb0eb`). Commits `75ec9af..ad57218` implement packages **RT** and **RTR** jointly per section 10 (*"RT closes with RTR"*). Commits `465c559..d205347` replace the router core (section F.5); sections F.1 to F.4 describe the state before that and are kept as the record of rounds 1 to 11. Commits `3b97def..c027cfa` close the findings of round 12 and of the bounded check of those fixes (section F.6). Nothing is pushed.
 
 ### F.1 Packages, closed rows and scenarios activated
 
@@ -1374,7 +1374,7 @@ Coverage that replaces the twelve tags, in `tests/jsonrpc_router_model_test.cpp`
 
 ### F.6 Round 12 and what was done about it (2026-12-08)
 
-Commits: `3b97def` (router, its tests and headers, changelog, allow-list wording, the corrections to this plan, the report), `48f507a` (one `const` that clang-tidy asked for), `6209ba8` and `501228d` (two races in tests, found by the Linux lane; see below).
+Commits: `3b97def` (router, its tests and headers, changelog, allow-list wording, the corrections to this plan, the report), `48f507a` (one `const` that clang-tidy asked for), `6209ba8` and `501228d` (two races in tests, found by the Linux lane; see below), `c027cfa` (the timer of `3b97def` withdrawn after the bounded check; see below).
 
 **Round 12** (`.mydocs/plans/concurrency-model/m2-spot-check-round12.md`, unedited) reviewed `d205347`. Verdict: MISMATCH. It is the first round that found no use after free, no data race and no deadlock between router threads. The reviewer ran about 700 fresh adversarial runs on Release, ASan+UBSan and TSan, confirmed the reproducer table of F.5 tag by tag, and rebuilt its twelve refused-completion tags with admitted requests (72 of 72 runs pass). It reported eleven items.
 
@@ -1404,7 +1404,7 @@ Commits: `3b97def` (router, its tests and headers, changelog, allow-list wording
 - "router: on a manual runtime handlers that wait for the router's callbacks run one after the other" (R12-4).
 - "router: a Responder that outlives the router does not keep the runtime alive" (R12-7).
 
-**Reviewer reproducers**, run on Release, ASan+UBSan and TSan on the tree that became `3b97def`. The later commits change one `const` in the HTTP server and two test files. Logs: `evidence-m2-501228d/reproducers-3b97def/`.
+**Reviewer reproducers**, run on Release, ASan+UBSan and TSan on the tree that became `3b97def`. The commits up to `501228d` change one `const` in the HTTP server and two test files. Logs: `evidence-m2-c027cfa/reproducers-3b97def/`. The reproducers run after `c027cfa` are listed under the bounded check below; their logs are in `evidence-m2-c027cfa/reproducers-c027cfa/`.
 
 | Suite | Runs passed at `d205347` | Runs passed at `3b97def` |
 |---|---|---|
@@ -1420,39 +1420,39 @@ The 29 failing runs of `run_r12.py` are four tags:
 
 The tags of R12-1, R12-3 (`a6c`), R12-4, R12-5 and the manual-runtime observation (`a9a`, `a9b`, `a6c`, `a22`, `a22b`, `a11`, `a13`) pass in all 9 runs each.
 
-**Records.** Saved uncommitted in `.docs/requirements/concurrency-audit-2026-12-06/evidence-m2-501228d/` (taken at `501228d21b9d0e276411437137aed39f32dbde09`, `dirty: false`; only this plan update commit follows). They supersede the records of F.5. `capture-status.log` holds the commit, the dirty count before and after, and the exit status of every step.
+**Records.** Saved uncommitted in `.docs/requirements/concurrency-audit-2026-12-06/evidence-m2-c027cfa/` (taken at `c027cfae24b6f234ac6fcf7efc054771a7f9af6f`, `dirty: false`; only this plan update commit follows). They supersede the records of F.5. `capture-status.log` holds the commit, the dirty count before and after, and the exit status of every step. A first set was taken at `501228d`; the bounded check (below) confirmed it row by row, and it was replaced by this set after the timer was withdrawn.
 
 | Check | Result |
 |---|---|
 | macOS builds: Release (`build/cm`), auth-off, ASan+UBSan, TSan (`build-macos-*.log`, incremental) | exit 0 in all four; no warning or error line in the saved output |
-| macOS Release full gating suite (`ctest -LE "cm_prefix"`) | 124 of 124 pass (131 s) |
-| macOS ASan+UBSan full gating suite | 124 of 124 pass (82 s) |
-| macOS TSan full gating suite | 124 of 124 pass (72 s, 0 TSan warnings) |
-| macOS auth-off lane | 103 of 103 pass (114 s) |
+| macOS Release full gating suite (`ctest -LE "cm_prefix"`) | 124 of 124 pass (150 s) |
+| macOS ASan+UBSan full gating suite | 124 of 124 pass (107 s) |
+| macOS TSan full gating suite | 124 of 124 pass (102 s, 0 TSan warnings) |
+| macOS auth-off lane | 103 of 103 pass (129 s) |
 | `run_checks.py` and the 8 Python tooling unit-test suites | 7 of 7 checks pass; 264 unit tests pass |
 | Pre-RTR falsification (`pre-rtr-falsification.log`, copied from `evidence-m2-d205347/`) | unchanged |
 | macOS isolated scenarios (`L1-cm-isolated-macos`, `--verify`) | 186 run: all 79 active pass; all 107 `prefix` fail (101) or crash (6); `--verify` exits 0. Same result per scenario as at `d205347` |
 | macOS L6 TSan isolated scenarios (`L6-cm-isolated-tsan-macos`, `--verify`) | 4 `prefix` run, all 4 fail as expected; `--verify` exits 0 |
-| L8 200× TSan soak (the 8 RT+RTR suites) | 1600 of 1600 runs pass (1189 s, 0 TSan warnings) |
+| L8 200× TSan soak (the 8 RT+RTR suites) | 1600 of 1600 runs pass (1046 s, 0 TSan warnings) |
 | Linux GCC 14 (`ubuntu:24.04` container): incremental build | exit 0; no error line, no warning line other than deprecation warnings |
-| Linux GCC 14: full gating suite | 124 of 124 pass (110 s) |
+| Linux GCC 14: full gating suite | 124 of 124 pass (114 s) |
 | Linux GCC 14: the two corrected tests, 50 times each (`ctest-linux-gcc14-fixed-tests-50x.log`) | 100 of 100 runs pass |
 | Linux GCC 14: isolated scenarios (`L1-cm-isolated-linux-gcc14`) | 186 run: all 79 active pass; 106 `prefix` fail (100) or crash (6); 1 `prefix` passes on libstdc++ (`GAP-P-806`, as before), which is why `--verify` exits 1. Same result per scenario as at `d205347` |
-| L9 full benchmark (`bench-macos-501228d21b9d0e276411437137aed39f32dbde09.json`) | 8 scenarios complete, 0 background errors, on the second run. The first run, straight after the isolated HTTP scenarios, failed its last scenario with `EADDRNOTAVAIL`: the benchmark opens one connection per request and the loopback ports had not drained (`bench-macos-first-run-port-exhaustion.txt`) |
+| L9 full benchmark (`bench-macos-c027cfae24b6f234ac6fcf7efc054771a7f9af6f.json`) | 8 scenarios complete, 0 background errors. In the capture at `501228d` the benchmark ran straight after the isolated HTTP scenarios and failed its last scenario with `EADDRNOTAVAIL`: it opens one connection per request and the loopback ports had not drained (`bench-macos-first-run-port-exhaustion.txt`). It now runs before the HTTP lanes |
 
-Benchmark at 64 concurrent requests, against `d205347` on the same machine. The HTTP figures were 6299 and 6197 req/s in a run at `48f507a`, so the differences are within what two runs differ by.
+Benchmark at 64 concurrent requests, against `d205347` on the same machine. Two earlier runs gave 6299 and 6197 req/s (`48f507a`) and 5923 and 5526 req/s (`501228d`) for the two HTTP scenarios, so the differences are within what two runs differ by.
 
-| Scenario | req/s at `d205347` | req/s at `501228d` | p50 ms at `d205347` | p50 ms at `501228d` |
+| Scenario | req/s at `d205347` | req/s at `c027cfa` | p50 ms at `d205347` | p50 ms at `c027cfa` |
 |---|---|---|---|---|
-| stdio `ping` | 97470 | 102269 | 0.663 | 0.618 |
-| stdio `tools/call` | 55726 | 57413 | 1.157 | 1.113 |
-| HTTP `ping` | 6508 | 5923 | 9.726 | 10.609 |
-| HTTP `tools/call` | 5886 | 5526 | 10.778 | 11.255 |
+| stdio `ping` | 97470 | 103121 | 0.663 | 0.612 |
+| stdio `tools/call` | 55726 | 58037 | 1.157 | 1.079 |
+| HTTP `ping` | 6508 | 6019 | 9.726 | 10.352 |
+| HTTP `tools/call` | 5886 | 5468 | 10.778 | 11.462 |
 
-**Two test races that the Linux lane found.** Both are in tests, neither in the SDK. The failed runs are kept in `evidence-m2-501228d/linux-flaky-runs/`.
+**Two test races that the Linux lane found.** Both are in tests, neither in the SDK. The failed runs are kept in `evidence-m2-c027cfa/linux-flaky-runs/`.
 - At `48f507a`, `mcp_sdk_test_coverage_server` ("coverage: modern tasks/cancel drives the 2026-07-28 observer branch through the registry") failed its wait and then ran into the ctest timeout. `BlockUntilReleased::release()` set its flag without the mutex, so a tool handler between its predicate check and its wait missed the wakeup; `~Server` then waited for that worker. The cause is read from the code; the failure was not reproduced on demand. `6209ba8` sets the flag under the mutex.
 - At `6209ba8`, `mcp_sdk_test_runtime` ("runtime: concurrent shutdown and concurrent execute drain all queued completions…") counted 0 and 1943 dropped completions instead of 2000. The test released the thread that blocks the queue before `Runtime::shutdown()` was certain to have begun; released first, that thread ran the queue. `501228d` makes this test and two tests with the same pattern wait for `isShutdown()`, and replaces an always-true count with "every completion is delivered once".
-- In the two failed runs, `prefix` scenarios of the HTTP server ended differently than at `d205347`: at `48f507a` `GAP-P-312` crashed instead of failing and `GAP-P-314` passed; at `6209ba8` `GAP-P-312` crashed again. They belong to package HSV, which is not implemented, and vary between runs; the run at `501228d` matches `d205347`.
+- In the two failed runs, `prefix` scenarios of the HTTP server ended differently than at `d205347`: at `48f507a` `GAP-P-312` crashed instead of failing and `GAP-P-314` passed; at `6209ba8` `GAP-P-312` crashed again. They belong to package HSV, which is not implemented, and vary between runs; the runs at `501228d` and `c027cfa` match `d205347`.
 
 **Bounded check of these fixes** (decision D18; `.mydocs/plans/concurrency-model/m2-fix-check-round12.md`, unedited) reviewed `501228d`. Verdict: OPEN. It confirmed every row of the records above against the files, found R12-1, R12-4, R12-5, R12-7, R12-8 and R12-10 closed and R12-2, R12-6, R12-9 and R12-11 documented where this section says, and found one new blocking defect, in the timer that `3b97def` had introduced for R12-3.
 - **ND-1 (hang).** With enough pending legacy futures on a manual runtime, `poll()` never returned. Each future had its own 1 ms timer, re-armed from its handler, and `io_context::poll()` also runs timers that expire while it runs; once a pass over the timers took 1 ms, the passes never ended (from 20000 futures on Release, 5000 on ASan+UBSan, 1000 on TSan).
