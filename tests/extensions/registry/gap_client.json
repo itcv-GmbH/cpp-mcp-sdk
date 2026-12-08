@@ -1,8 +1,8 @@
 {
   "package": "GAP",
   "scenarios": [
-    {"id": "GAP-P-701", "polarity": "positive", "rows": ["GAP-36"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_client", "case": "client: on a Client without a shared owner, ClientSubscription::cancel() sends notifications/cancelled for the listen", "state": "prefix"},
-    {"id": "GAP-N-701", "polarity": "negative", "rows": ["GAP-36"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_client", "case": "client: on a Client without a shared owner, a listen() that timed out keeps no slot and no handler", "state": "prefix"},
+    {"id": "GAP-P-701", "polarity": "positive", "rows": ["GAP-36"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_client", "case": "client: on a Client without a shared owner, ClientSubscription::cancel() sends notifications/cancelled for the listen"},
+    {"id": "GAP-N-701", "polarity": "negative", "rows": ["GAP-36"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_client", "case": "client: on a Client without a shared owner, a listen() that timed out keeps no slot and no handler"},
     {"id": "GAP-P-702", "polarity": "positive", "rows": ["GAP-37"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_client", "case": "client: cancelSubscription whose notifications/cancelled send fails still resolves the listen future", "state": "prefix"},
     {"id": "GAP-N-702", "polarity": "negative", "rows": ["GAP-37"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_client", "case": "client: a listen whose timeout cancel fails to send leaves no request in flight", "state": "prefix"},
     {"id": "GAP-N-703", "polarity": "negative", "rows": ["GAP-41"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_client", "case": "client: ClientSubscription::cancel() does not return while the subscription handler runs on another thread", "state": "prefix"},

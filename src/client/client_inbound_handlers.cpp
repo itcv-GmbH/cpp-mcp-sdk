@@ -11,8 +11,7 @@
 #include <utility>
 #include <vector>
 
-#include "mcp/client/client.hpp"
-
+#include "client/client_core.hpp"
 #include "client/client_internal.hpp"
 #include "client/client_result_parsing.hpp"
 #include "mcp/client/elicitation_action.hpp"
@@ -94,7 +93,7 @@ static auto toActionString(ElicitationAction action) -> const char *
   return "cancel";
 }
 
-auto Client::registerInboundHandlers() -> void
+auto Client::Core::registerInboundHandlers() -> void
 {
   registerPingHandler();
   registerRootsHandler();
@@ -104,7 +103,7 @@ auto Client::registerInboundHandlers() -> void
   registerElicitationCompleteHandler();
 }
 
-auto Client::registerPingHandler() -> void
+auto Client::Core::registerPingHandler() -> void
 {
   router_.registerAsyncRequestHandler(std::string(kPingMethod),
                                       [](const jsonrpc::RequestContext &, const jsonrpc::Request &request, jsonrpc::Responder responder) -> void
@@ -116,7 +115,7 @@ auto Client::registerPingHandler() -> void
                                       });
 }
 
-auto Client::registerRootsHandler() -> void
+auto Client::Core::registerRootsHandler() -> void
 {
   router_.registerAsyncRequestHandler(
     std::string(kRootsListMethod),
@@ -184,7 +183,7 @@ auto Client::registerRootsHandler() -> void
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
-auto Client::registerSamplingHandler() -> void
+auto Client::Core::registerSamplingHandler() -> void
 {
   router_.registerAsyncRequestHandler(
     std::string(kSamplingCreateMessageMethod),
@@ -328,7 +327,7 @@ auto Client::registerSamplingHandler() -> void
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity) - Complex initialization required by MCP protocol
-auto Client::registerElicitationHandler() -> void
+auto Client::Core::registerElicitationHandler() -> void
 {
   router_.registerAsyncRequestHandler(
     std::string(kElicitationCreateMethod),
@@ -393,15 +392,7 @@ auto Client::registerElicitationHandler() -> void
               const std::shared_ptr<util::TaskReceiver> taskReceiver = taskReceiver_;
               // NOLINTNEXTLINE(performance-unnecessary-copy-initialization) - Copy required for thread capture
               const jsonrpc::RequestContext taskContext = context;
-              std::weak_ptr<Client> weakClient;
-              try
-              {
-                weakClient = shared_from_this();
-              }
-              catch (const std::bad_weak_ptr &)
-              {
-                weakClient.reset();
-              }
+              const std::weak_ptr<Core> weakClient = weak_from_this();
 
               // The worker runs on asyncWorkPool_, which stop() joins before the client is destroyed, so `this` stays
               // valid for as long as it runs. It must not own the client: a worker that dropped the last reference would
@@ -593,7 +584,7 @@ auto Client::registerElicitationHandler() -> void
     });
 }
 
-auto Client::registerTaskHandlers() -> void
+auto Client::Core::registerTaskHandlers() -> void
 {
   router_.registerAsyncRequestHandler(
     std::string(kTasksGetMethod),
@@ -652,7 +643,7 @@ auto Client::registerTaskHandlers() -> void
                                       });
 }
 
-auto Client::registerElicitationCompleteHandler() -> void
+auto Client::Core::registerElicitationCompleteHandler() -> void
 {
   router_.registerNotificationHandler(std::string(kElicitationCompleteNotificationMethod),
                                       [this](const jsonrpc::RequestContext &context, const jsonrpc::Notification &notification) -> void
@@ -684,7 +675,7 @@ auto Client::registerElicitationCompleteHandler() -> void
                                       });
 }
 
-auto Client::setRootsProvider(RootsProvider provider) -> void
+auto Client::Core::setRootsProvider(RootsProvider provider) -> void
 {
   std::optional<RootsProvider> previous;
   {
@@ -694,7 +685,7 @@ auto Client::setRootsProvider(RootsProvider provider) -> void
   }
 }
 
-auto Client::clearRootsProvider() -> void
+auto Client::Core::clearRootsProvider() -> void
 {
   std::optional<RootsProvider> previous;
   {
@@ -704,7 +695,7 @@ auto Client::clearRootsProvider() -> void
   }
 }
 
-auto Client::notifyRootsListChanged() -> bool
+auto Client::Core::notifyRootsListChanged() -> bool
 {
   const auto negotiatedCapabilities = negotiatedClientCapabilities();
   if (!negotiatedCapabilities.has_value() || !negotiatedCapabilities->roots().has_value() || !negotiatedCapabilities->roots()->listChanged)
@@ -721,7 +712,7 @@ auto Client::notifyRootsListChanged() -> bool
   return true;
 }
 
-auto Client::setSamplingCreateMessageHandler(SamplingCreateMessageHandler handler) -> void
+auto Client::Core::setSamplingCreateMessageHandler(SamplingCreateMessageHandler handler) -> void
 {
   std::optional<SamplingCreateMessageHandler> previous;
   {
@@ -731,7 +722,7 @@ auto Client::setSamplingCreateMessageHandler(SamplingCreateMessageHandler handle
   }
 }
 
-auto Client::clearSamplingCreateMessageHandler() -> void
+auto Client::Core::clearSamplingCreateMessageHandler() -> void
 {
   std::optional<SamplingCreateMessageHandler> previous;
   {
@@ -741,7 +732,7 @@ auto Client::clearSamplingCreateMessageHandler() -> void
   }
 }
 
-auto Client::setFormElicitationHandler(FormElicitationHandler handler) -> void
+auto Client::Core::setFormElicitationHandler(FormElicitationHandler handler) -> void
 {
   std::optional<FormElicitationHandler> previous;
   {
@@ -751,7 +742,7 @@ auto Client::setFormElicitationHandler(FormElicitationHandler handler) -> void
   }
 }
 
-auto Client::clearFormElicitationHandler() -> void
+auto Client::Core::clearFormElicitationHandler() -> void
 {
   std::optional<FormElicitationHandler> previous;
   {
@@ -761,7 +752,7 @@ auto Client::clearFormElicitationHandler() -> void
   }
 }
 
-auto Client::setUrlElicitationHandler(UrlElicitationHandler handler) -> void
+auto Client::Core::setUrlElicitationHandler(UrlElicitationHandler handler) -> void
 {
   std::optional<UrlElicitationHandler> previous;
   {
@@ -771,7 +762,7 @@ auto Client::setUrlElicitationHandler(UrlElicitationHandler handler) -> void
   }
 }
 
-auto Client::clearUrlElicitationHandler() -> void
+auto Client::Core::clearUrlElicitationHandler() -> void
 {
   std::optional<UrlElicitationHandler> previous;
   {
@@ -781,7 +772,7 @@ auto Client::clearUrlElicitationHandler() -> void
   }
 }
 
-auto Client::setUrlElicitationCompletionHandler(UrlElicitationCompletionHandler handler) -> void
+auto Client::Core::setUrlElicitationCompletionHandler(UrlElicitationCompletionHandler handler) -> void
 {
   std::optional<UrlElicitationCompletionHandler> previous;
   {
@@ -791,7 +782,7 @@ auto Client::setUrlElicitationCompletionHandler(UrlElicitationCompletionHandler 
   }
 }
 
-auto Client::clearUrlElicitationCompletionHandler() -> void
+auto Client::Core::clearUrlElicitationCompletionHandler() -> void
 {
   std::optional<UrlElicitationCompletionHandler> previous;
   {

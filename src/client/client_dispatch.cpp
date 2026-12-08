@@ -16,8 +16,7 @@
 #include <utility>
 #include <variant>
 
-#include "mcp/client/client.hpp"
-
+#include "client/client_core.hpp"
 #include "client/client_internal.hpp"
 #include "mcp/auth/access_token_provider.hpp"
 #include "mcp/client/client_protocol_mode.hpp"
@@ -106,7 +105,7 @@ static auto makeFailedResponseFuture(std::exception_ptr failure) -> std::future<
   return promise.get_future();
 }
 
-auto Client::SendAuthContextCapture::currentSlot() noexcept -> SendAuthContextCapture *&
+auto Client::Core::SendAuthContextCapture::currentSlot() noexcept -> SendAuthContextCapture *&
 {
   thread_local SendAuthContextCapture *slot = nullptr;
   return slot;
@@ -122,7 +121,7 @@ static auto extractResponseId(const jsonrpc::Response &response) -> std::optiona
   return std::get<jsonrpc::ErrorResponse>(response).id;
 }
 
-auto Client::effectiveAuthContext(const lifecycle::session::RequestOptions &options) const -> std::string
+auto Client::Core::effectiveAuthContext(const lifecycle::session::RequestOptions &options) const -> std::string
 {
   std::shared_ptr<auth::AccessTokenProvider> tokenProvider;
   {
@@ -142,7 +141,7 @@ auto Client::effectiveAuthContext(const lifecycle::session::RequestOptions &opti
   return makeAuthContextFingerprint("provider:" + context.value_or(std::string()));
 }
 
-auto Client::resolveStoreAuthContext(const lifecycle::session::RequestOptions &options, const std::shared_ptr<SendAuthContextCapture> &capture) const -> std::string
+auto Client::Core::resolveStoreAuthContext(const lifecycle::session::RequestOptions &options, const std::shared_ptr<SendAuthContextCapture> &capture) const -> std::string
 {
   if (!options.authContext.has_value() && capture)
   {
@@ -155,11 +154,11 @@ auto Client::resolveStoreAuthContext(const lifecycle::session::RequestOptions &o
   return effectiveAuthContext(options);
 }
 
-auto Client::canStoreResponseInCache(const lifecycle::session::RequestOptions &options, const std::shared_ptr<SendAuthContextCapture> &capture) -> bool
+auto Client::Core::canStoreResponseInCache(const lifecycle::session::RequestOptions &options, const std::shared_ptr<SendAuthContextCapture> &capture) -> bool
 {
   return options.authContext.has_value() || !capture || !capture->isUncacheable();
 }
-auto Client::updateTransportAuthContext(const std::optional<std::string> &bearerToken) -> void
+auto Client::Core::updateTransportAuthContext(const std::optional<std::string> &bearerToken) -> void
 {
   std::optional<std::string> fingerprint = std::nullopt;
   if (bearerToken.has_value() && !bearerToken->empty())
@@ -177,7 +176,7 @@ auto Client::updateTransportAuthContext(const std::optional<std::string> &bearer
   }
 }
 
-auto Client::setMrtrInputFetcher(mrtr::MrtrRoundTrip::InputFetcher fetcher) -> void
+auto Client::Core::setMrtrInputFetcher(mrtr::MrtrRoundTrip::InputFetcher fetcher) -> void
 {
   mrtr::MrtrRoundTrip::InputFetcher previous;
   {
@@ -187,7 +186,7 @@ auto Client::setMrtrInputFetcher(mrtr::MrtrRoundTrip::InputFetcher fetcher) -> v
   }
 }
 
-auto Client::defaultMrtrInputFetcher() const -> mrtr::MrtrRoundTrip::InputFetcher
+auto Client::Core::defaultMrtrInputFetcher() const -> mrtr::MrtrRoundTrip::InputFetcher
 {
   mrtr::InputHandlerSet handlers;
   bool statelessActive = false;
@@ -237,7 +236,7 @@ auto Client::defaultMrtrInputFetcher() const -> mrtr::MrtrRoundTrip::InputFetche
   return mrtr::makeInputFetcher(std::move(handlers), declaredCapabilities, jsonrpc::RequestContext {});
 }
 
-auto Client::buildMcpParamHeaders(const jsonrpc::Message &message) const -> transport::http::HeaderList
+auto Client::Core::buildMcpParamHeaders(const jsonrpc::Message &message) const -> transport::http::HeaderList
 {
   if (!std::holds_alternative<jsonrpc::Request>(message))
   {
@@ -282,9 +281,9 @@ auto Client::buildMcpParamHeaders(const jsonrpc::Message &message) const -> tran
   return transport::http::extractMcpParamHeaders(inputSchema, *arguments);
 }
 
-auto Client::registerRequestSendState(const std::string &requestKey,
-                                      const std::optional<jsonrpc::JsonValue> &inputSchema,
-                                      const std::shared_ptr<SendAuthContextCapture> &authCapture) -> void
+auto Client::Core::registerRequestSendState(const std::string &requestKey,
+                                            const std::optional<jsonrpc::JsonValue> &inputSchema,
+                                            const std::shared_ptr<SendAuthContextCapture> &authCapture) -> void
 {
   if (!inputSchema.has_value() && !authCapture)
   {
@@ -302,7 +301,7 @@ auto Client::registerRequestSendState(const std::string &requestKey,
   }
 }
 
-auto Client::clearRequestSendState(const std::string &requestKey) noexcept -> void
+auto Client::Core::clearRequestSendState(const std::string &requestKey) noexcept -> void
 {
   try
   {
@@ -316,11 +315,11 @@ auto Client::clearRequestSendState(const std::string &requestKey) noexcept -> vo
   }
 }
 
-auto Client::runModernRound(std::string_view method,
-                            jsonrpc::JsonValue params,
-                            lifecycle::session::RequestOptions options,  // NOLINT(performance-unnecessary-value-param)
-                            bool *didRetry,
-                            const std::shared_ptr<SendAuthContextCapture> &authCapture) -> jsonrpc::Response
+auto Client::Core::runModernRound(std::string_view method,
+                                  jsonrpc::JsonValue params,
+                                  lifecycle::session::RequestOptions options,  // NOLINT(performance-unnecessary-value-param)
+                                  bool *didRetry,
+                                  const std::shared_ptr<SendAuthContextCapture> &authCapture) -> jsonrpc::Response
 {
   ensureProtocolModeResolvedOrThrow();
 
@@ -354,13 +353,13 @@ auto Client::runModernRound(std::string_view method,
   throw std::runtime_error("MRTR round for '" + std::string(method) + "' exceeded " + std::to_string(mrtr::kMrtrMaxRoundTrips) + " attempts");
 }
 
-auto Client::dispatchModernRequest(jsonrpc::Request request, lifecycle::session::RequestOptions options, std::shared_ptr<SendAuthContextCapture> authCapture)
+auto Client::Core::dispatchModernRequest(jsonrpc::Request request, lifecycle::session::RequestOptions options, std::shared_ptr<SendAuthContextCapture> authCapture)
   -> std::future<jsonrpc::Response>
 {
   class SendStateCleanupGuard
   {
   public:
-    SendStateCleanupGuard(Client *client, std::string key) noexcept
+    SendStateCleanupGuard(Core *client, std::string key) noexcept
       : client_(client)
       , key_(std::move(key))
     {
@@ -374,7 +373,7 @@ auto Client::dispatchModernRequest(jsonrpc::Request request, lifecycle::session:
     auto operator=(SendStateCleanupGuard &&) -> SendStateCleanupGuard & = delete;
 
   private:
-    Client *client_;
+    Core *client_;
     std::string key_;
   };
 
@@ -408,7 +407,7 @@ auto Client::dispatchModernRequest(jsonrpc::Request request, lifecycle::session:
         // Transparent single retry on UnsupportedProtocolVersionError: pick a
         // mutually supported version, re-emit _meta, and resend with a fresh
         // wire id (the original id is already consumed).
-        const auto retryVersion = Client::extractRetryVersion(response);
+        const auto retryVersion = Client::Core::extractRetryVersion(response);
         if (retryVersion.has_value())
         {
           std::string currentVersion;
@@ -468,15 +467,15 @@ auto Client::dispatchModernRequest(jsonrpc::Request request, lifecycle::session:
   return resultFuture;
 }
 
-auto Client::sendRequest(std::string method, jsonrpc::JsonValue params, lifecycle::session::RequestOptions options) -> std::future<jsonrpc::Response>
+auto Client::Core::sendRequest(std::string method, jsonrpc::JsonValue params, lifecycle::session::RequestOptions options) -> std::future<jsonrpc::Response>
 {
   return sendRequestWithAuthCapture(std::move(method), std::move(params), std::move(options), nullptr);
 }
 
-auto Client::sendRequestWithAuthCapture(std::string method,
-                                        jsonrpc::JsonValue params,
-                                        lifecycle::session::RequestOptions options,
-                                        std::shared_ptr<SendAuthContextCapture> authCapture) -> std::future<jsonrpc::Response>
+auto Client::Core::sendRequestWithAuthCapture(std::string method,
+                                              jsonrpc::JsonValue params,
+                                              lifecycle::session::RequestOptions options,
+                                              std::shared_ptr<SendAuthContextCapture> authCapture) -> std::future<jsonrpc::Response>
 {
   const ProbeGateOutcome gate = resolveProtocolModeBeforeSend();
 
@@ -529,7 +528,7 @@ auto Client::sendRequestWithAuthCapture(std::string method,
   class LegacySendStateCleanupGuard
   {
   public:
-    LegacySendStateCleanupGuard(Client *client, std::string key) noexcept
+    LegacySendStateCleanupGuard(Core *client, std::string key) noexcept
       : client_(client)
       , key_(std::move(key))
     {
@@ -543,7 +542,7 @@ auto Client::sendRequestWithAuthCapture(std::string method,
     auto operator=(LegacySendStateCleanupGuard &&) -> LegacySendStateCleanupGuard & = delete;
 
   private:
-    Client *client_;
+    Core *client_;
     std::string key_;
   };
 
@@ -596,7 +595,7 @@ auto Client::sendRequestWithAuthCapture(std::string method,
   return responseFuture;
 }
 
-auto Client::sendRequestAsync(std::string method, jsonrpc::JsonValue params, const lifecycle::session::ResponseCallback &callback, lifecycle::session::RequestOptions options)
+auto Client::Core::sendRequestAsync(std::string method, jsonrpc::JsonValue params, const lifecycle::session::ResponseCallback &callback, lifecycle::session::RequestOptions options)
   -> void
 {
   auto responseFuture = sendRequest(std::move(method), std::move(params), std::move(options));
@@ -647,13 +646,13 @@ auto Client::sendRequestAsync(std::string method, jsonrpc::JsonValue params, con
     }));
 }
 
-auto Client::sendNotification(std::string method, std::optional<jsonrpc::JsonValue> params) -> void
+auto Client::Core::sendNotification(std::string method, std::optional<jsonrpc::JsonValue> params) -> void
 {
   ensureProtocolModeResolvedOrThrow();
   sendNotificationWithoutProbe(std::move(method), std::move(params));
 }
 
-auto Client::sendNotificationWithoutProbe(std::string method, std::optional<jsonrpc::JsonValue> params) -> void
+auto Client::Core::sendNotificationWithoutProbe(std::string method, std::optional<jsonrpc::JsonValue> params) -> void
 {
   if (!isStatelessActive())
   {
@@ -668,17 +667,17 @@ auto Client::sendNotificationWithoutProbe(std::string method, std::optional<json
   session_->sendNotification(std::move(method), std::move(metadataCarrier.params));
 }
 
-auto Client::abortRouterRequest(const jsonrpc::RequestId &requestId, std::string_view reason) -> void
+auto Client::Core::abortRouterRequest(const jsonrpc::RequestId &requestId, std::string_view reason) -> void
 {
   static_cast<void>(router_.abortInFlightRequest(requestId, reason));
 }
 
-auto Client::abortAllInFlightRequests(std::string_view reason) -> void
+auto Client::Core::abortAllInFlightRequests(std::string_view reason) -> void
 {
   static_cast<void>(router_.abortAllInFlightRequests(reason));
 }
 
-auto Client::handleTransportDisconnected(std::string_view reason) -> void
+auto Client::Core::handleTransportDisconnected(std::string_view reason) -> void
 {
   DrainedSubscriptions drained;
   {
@@ -696,32 +695,32 @@ auto Client::handleTransportDisconnected(std::string_view reason) -> void
   // drained.handlers and drained.active are destroyed here, outside mutex_.
 }
 
-auto Client::registerRequestHandler(std::string method, jsonrpc::RequestHandler handler) -> void
+auto Client::Core::registerRequestHandler(std::string method, jsonrpc::RequestHandler handler) -> void
 {
   router_.registerRequestHandler(std::move(method), std::move(handler));
 }
 
-auto Client::registerRequestHandler(std::string method, jsonrpc::AsyncRequestHandler handler) -> void
+auto Client::Core::registerRequestHandler(std::string method, jsonrpc::AsyncRequestHandler handler) -> void
 {
   registerAsyncRequestHandler(std::move(method), std::move(handler));
 }
 
-auto Client::registerAsyncRequestHandler(std::string method, jsonrpc::AsyncRequestHandler handler) -> void
+auto Client::Core::registerAsyncRequestHandler(std::string method, jsonrpc::AsyncRequestHandler handler) -> void
 {
   router_.registerAsyncRequestHandler(std::move(method), std::move(handler));
 }
 
-auto Client::registerNotificationHandler(std::string method, jsonrpc::NotificationHandler handler) -> void
+auto Client::Core::registerNotificationHandler(std::string method, jsonrpc::NotificationHandler handler) -> void
 {
   router_.registerNotificationHandler(std::move(method), std::move(handler));
 }
 
-auto Client::handleRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> std::future<jsonrpc::Response>
+auto Client::Core::handleRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> std::future<jsonrpc::Response>
 {
   return router_.dispatchRequest(context, request);
 }
 
-auto Client::handleNotification(const jsonrpc::RequestContext &context, const jsonrpc::Notification &notification) -> void
+auto Client::Core::handleNotification(const jsonrpc::RequestContext &context, const jsonrpc::Notification &notification) -> void
 {
   // Modern subscriptions demux: notifications carrying
   // io.modelcontextprotocol/subscriptionId belong to an active
@@ -788,7 +787,7 @@ auto Client::handleNotification(const jsonrpc::RequestContext &context, const js
   router_.dispatchNotification(context, notification);
 }
 
-auto Client::handleResponse(const jsonrpc::RequestContext &context, const jsonrpc::Response &response) -> bool
+auto Client::Core::handleResponse(const jsonrpc::RequestContext &context, const jsonrpc::Response &response) -> bool
 {
   const std::optional<jsonrpc::RequestId> responseId = extractResponseId(response);
   const bool initializeResponse = isPendingInitializeResponse(response);
@@ -829,7 +828,7 @@ auto Client::handleResponse(const jsonrpc::RequestContext &context, const jsonrp
   return dispatched;
 }
 
-auto Client::handleMessage(const jsonrpc::RequestContext &context, const jsonrpc::Message &message) -> void
+auto Client::Core::handleMessage(const jsonrpc::RequestContext &context, const jsonrpc::Message &message) -> void
 {
   if (std::holds_alternative<jsonrpc::Request>(message))
   {
@@ -864,7 +863,7 @@ auto Client::handleMessage(const jsonrpc::RequestContext &context, const jsonrpc
   static_cast<void>(handleResponse(context, jsonrpc::Response {std::get<jsonrpc::ErrorResponse>(message)}));
 }
 
-auto Client::buildModernRequestHeaders(const jsonrpc::Message &message) const -> transport::http::HeaderList
+auto Client::Core::buildModernRequestHeaders(const jsonrpc::Message &message) const -> transport::http::HeaderList
 {
   transport::http::HeaderList headers = buildMcpParamHeaders(message);
   if (!std::holds_alternative<jsonrpc::Request>(message))
@@ -884,13 +883,13 @@ auto Client::buildModernRequestHeaders(const jsonrpc::Message &message) const ->
   return headers;
 }
 
-auto Client::nextRequestId() -> jsonrpc::RequestId
+auto Client::Core::nextRequestId() -> jsonrpc::RequestId
 {
   const std::scoped_lock lock(mutex_);
   return jsonrpc::RequestId {nextRequestId_++};
 }
 
-auto Client::requestSchemaKey(const jsonrpc::RequestId &id) -> std::string
+auto Client::Core::requestSchemaKey(const jsonrpc::RequestId &id) -> std::string
 {
   if (std::holds_alternative<std::int64_t>(id))
   {
@@ -948,7 +947,7 @@ static auto performTransportSend(const std::shared_ptr<transport::Transport> &tr
   }
 }
 
-auto Client::dispatchOutboundMessage(jsonrpc::Message message) -> void
+auto Client::Core::dispatchOutboundMessage(jsonrpc::Message message) -> void
 {
   std::shared_ptr<transport::Transport> transport;
   std::optional<std::string> requestKey;
@@ -1036,7 +1035,7 @@ auto Client::dispatchOutboundMessage(jsonrpc::Message message) -> void
   }
 }
 
-auto Client::takeAuthorizationFailure(const jsonrpc::RequestId &id) -> std::exception_ptr
+auto Client::Core::takeAuthorizationFailure(const jsonrpc::RequestId &id) -> std::exception_ptr
 {
   const std::scoped_lock lock(mutex_);
   const auto recorded = authorizationFailures_.find(requestSchemaKey(id));
@@ -1050,7 +1049,7 @@ auto Client::takeAuthorizationFailure(const jsonrpc::RequestId &id) -> std::exce
   return failure;
 }
 
-auto Client::isPendingInitializeResponse(const jsonrpc::Response &response) const -> bool
+auto Client::Core::isPendingInitializeResponse(const jsonrpc::Response &response) const -> bool
 {
   const auto responseId = extractResponseId(response);
   if (!responseId.has_value())

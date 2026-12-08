@@ -10,8 +10,8 @@
 #include <string>
 #include <utility>
 
+#include "client/client_core.hpp"
 #include "client/client_internal.hpp"
-#include "mcp/client/client.hpp"
 #include "mcp/detail/inbound_loop.hpp"
 #include "mcp/jsonrpc/encode_options.hpp"
 #include "mcp/jsonrpc/message.hpp"
@@ -35,7 +35,7 @@ public:
                                  std::function<void(const jsonrpc::Message &)> inboundMessageHandler,
                                  ErrorReporter errorReporter = {},
                                  std::function<void()> onDisconnected = {},
-                                 const Client *ownerClient = nullptr)
+                                 const void *ownerClient = nullptr)
     : options_(std::move(options))
     , inboundMessageHandler_(std::move(inboundMessageHandler))
     , errorReporter_(std::move(errorReporter))
@@ -279,7 +279,7 @@ private:
     std::optional<ClientOwnedThreadGuard> clientThreadGuard;
     if (ownerClient_ != nullptr)
     {
-      clientThreadGuard.emplace(*ownerClient_, ClientThreadRole::kStdioReader);
+      clientThreadGuard.emplace(ownerClient_, ClientThreadRole::kStdioReader);
     }
     const ReaderThreadGuard readerThreadGuard(this);
     while (true)
@@ -345,10 +345,10 @@ private:
   std::function<void(const jsonrpc::Message &)> inboundMessageHandler_;
   ErrorReporter errorReporter_;
   std::function<void()> onDisconnected_;
-  const Client *ownerClient_ = nullptr;
+  const void *ownerClient_ = nullptr;
 };
 
-auto Client::connectStdio(const transport::StdioClientOptions &options) -> void
+auto Client::Core::connectStdio(const transport::StdioClientOptions &options) -> void
 {
   {
     const std::scoped_lock lock(mutex_);

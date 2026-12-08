@@ -12,10 +12,9 @@
 #include <thread>
 #include <utility>
 
-#include "mcp/client/client.hpp"
-
 #include <boost/asio/post.hpp>
 
+#include "client/client_core.hpp"
 #include "client/client_internal.hpp"
 #include "mcp/jsonrpc/router.hpp"
 #include "mcp/lifecycle/session.hpp"
@@ -30,11 +29,11 @@ auto currentOwnedClientFrame() noexcept -> OwnedClientFrame *&
   return head;
 }
 
-auto hasThreadRoleFor(const Client *client, ClientThreadRole role) noexcept -> bool
+auto hasThreadRoleFor(const void *owner, ClientThreadRole role) noexcept -> bool
 {
   for (const OwnedClientFrame *frame = currentOwnedClientFrame(); frame != nullptr; frame = frame->previous)
   {
-    if (frame->client == client && frame->role == role)
+    if (frame->owner == owner && frame->role == role)
     {
       return true;
     }
@@ -42,11 +41,11 @@ auto hasThreadRoleFor(const Client *client, ClientThreadRole role) noexcept -> b
   return false;
 }
 
-auto isCurrentThreadOwnedBy(const Client *client) noexcept -> bool
+auto isCurrentThreadOwnedBy(const void *owner) noexcept -> bool
 {
   for (const OwnedClientFrame *frame = currentOwnedClientFrame(); frame != nullptr; frame = frame->previous)
   {
-    if (frame->client == client)
+    if (frame->owner == owner)
     {
       return true;
     }
@@ -337,10 +336,10 @@ auto Client::create(lifecycle::session::SessionOptions options) -> std::shared_p
                                    }
 
                                    // Check thread ownership via thread_local without locking
-                                   // client->mutex_ (zero deadlock risk even if called while
+                                   // the core's mutex (zero deadlock risk even if called while
                                    // tearing down callbacks, and covers every client-owned
                                    // thread including the stdio reader and router timer).
-                                   if (isCurrentThreadOwnedBy(client))
+                                   if (isCurrentThreadOwnedBy(client->core_.get()))
                                    {
                                      reaper->enqueue(client);
                                      return;
@@ -351,7 +350,7 @@ auto Client::create(lifecycle::session::SessionOptions options) -> std::shared_p
                                  });
 }
 
-Client::~Client() noexcept
+auto Client::Core::destroy() noexcept -> void
 {
   try
   {
@@ -364,7 +363,7 @@ Client::~Client() noexcept
   router_.stop("Client destroyed before response was received.");
 }
 
-auto Client::postManagedTask(std::function<void()> task) -> bool
+auto Client::Core::postManagedTask(std::function<void()> task) -> bool
 {
   const std::scoped_lock lock(mutex_);
   if (!asyncWorkEnabled_.load() || !asyncWorkPool_)
@@ -378,7 +377,7 @@ auto Client::postManagedTask(std::function<void()> task) -> bool
     boost::asio::post(*asyncWorkPool_,
                       [this, task = std::move(task), reporter = std::move(reporter)]() mutable noexcept -> void
                       {
-                        const ClientOwnedThreadGuard threadGuard(*this, ClientThreadRole::kAsyncWorker);
+                        const ClientOwnedThreadGuard threadGuard(this, ClientThreadRole::kAsyncWorker);
                         try
                         {
                           if (task)
@@ -419,7 +418,7 @@ auto Client::postManagedTask(std::function<void()> task) -> bool
   return true;
 }
 
-auto Client::postCallbackTask(std::function<void()> task) -> bool
+auto Client::Core::postCallbackTask(std::function<void()> task) -> bool
 {
   const std::scoped_lock lock(mutex_);
   if (!callbackDispatchEnabled_.load() || !callbackDispatchPool_)
@@ -433,7 +432,7 @@ auto Client::postCallbackTask(std::function<void()> task) -> bool
     boost::asio::post(*callbackDispatchPool_,
                       [this, task = std::move(task), reporter = std::move(reporter)]() mutable noexcept -> void
                       {
-                        const ClientOwnedThreadGuard threadGuard(*this, ClientThreadRole::kCallbackWorker);
+                        const ClientOwnedThreadGuard threadGuard(this, ClientThreadRole::kCallbackWorker);
                         try
                         {
                           if (task)

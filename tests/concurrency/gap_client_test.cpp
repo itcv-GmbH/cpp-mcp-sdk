@@ -701,7 +701,7 @@ struct CallOutcome
 // whoever owns the handle; a listen() that times out leaves nothing behind.
 // ---------------------------------------------------------------------------
 
-TEST_CASE("client: on a Client without a shared owner, ClientSubscription::cancel() sends notifications/cancelled for the listen", "[concurrency][gap][cm-prefix][GAP-P-701]")
+TEST_CASE("client: on a Client without a shared owner, ClientSubscription::cancel() sends notifications/cancelled for the listen", "[concurrency][gap][GAP-P-701]")
 {
   const auto peer = std::make_shared<ScriptedPeer>();
   mcp::client::Client client(std::make_shared<mcp::lifecycle::Session>(mcp::lifecycle::session::SessionOptions {}));
@@ -725,7 +725,7 @@ TEST_CASE("client: on a Client without a shared owner, ClientSubscription::cance
   client.stop();
 }
 
-TEST_CASE("client: on a Client without a shared owner, a listen() that timed out keeps no slot and no handler", "[concurrency][gap][cm-prefix][GAP-N-701]")
+TEST_CASE("client: on a Client without a shared owner, a listen() that timed out keeps no slot and no handler", "[concurrency][gap][GAP-N-701]")
 {
   const auto peer = std::make_shared<ScriptedPeer>();
   mcp::client::Client client(std::make_shared<mcp::lifecycle::Session>(mcp::lifecycle::session::SessionOptions {}));

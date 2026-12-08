@@ -14,12 +14,12 @@
 #include <variant>
 #include <vector>
 
-#include "mcp/client/client.hpp"
+#include "mcp/client/client_protocol_mode.hpp"
 
+#include "client/client_core.hpp"
 #include "client/client_internal.hpp"
 #include "client/client_result_parsing.hpp"
 #include "mcp/client/client_initialize_configuration.hpp"
-#include "mcp/client/client_protocol_mode.hpp"
 #include "mcp/client/discover_result.hpp"
 #include "mcp/client/unsupported_protocol_version_error.hpp"
 #include "mcp/detail/initialize_codec.hpp"
@@ -157,7 +157,7 @@ static auto errorSupportedVersions(const jsonrpc::Response &response) -> std::ve
   return versions;
 }
 
-auto Client::setInitializeConfiguration(ClientInitializeConfiguration configuration) -> void
+auto Client::Core::setInitializeConfiguration(ClientInitializeConfiguration configuration) -> void
 {
   ClientProtocolMode resolvedMode = ClientProtocolMode::kLegacy;
   {
@@ -204,7 +204,7 @@ auto Client::setInitializeConfiguration(ClientInitializeConfiguration configurat
   session_->setStatelessMode(resolvedMode == ClientProtocolMode::kStateless);
 }
 
-auto Client::setProtocolMode(ClientProtocolMode mode) -> void
+auto Client::Core::setProtocolMode(ClientProtocolMode mode) -> void
 {
   {
     const std::scoped_lock lock(mutex_);
@@ -235,19 +235,19 @@ auto Client::setProtocolMode(ClientProtocolMode mode) -> void
   session_->setStatelessMode(mode == ClientProtocolMode::kStateless);
 }
 
-auto Client::protocolMode() const noexcept -> ClientProtocolMode
+auto Client::Core::protocolMode() const noexcept -> ClientProtocolMode
 {
   const std::scoped_lock lock(mutex_);
   return protocolMode_;
 }
 
-auto Client::activeProtocolMode() const noexcept -> ClientProtocolMode
+auto Client::Core::activeProtocolMode() const noexcept -> ClientProtocolMode
 {
   const std::scoped_lock lock(mutex_);
   return activeMode_;
 }
 
-auto Client::selectedProtocolVersion() const noexcept -> std::optional<std::string_view>
+auto Client::Core::selectedProtocolVersion() const noexcept -> std::optional<std::string_view>
 {
   {
     const std::scoped_lock lock(mutex_);
@@ -260,7 +260,7 @@ auto Client::selectedProtocolVersion() const noexcept -> std::optional<std::stri
   return session_->negotiatedProtocolVersion();
 }
 
-auto Client::applyModernMeta(jsonrpc::Request &request, const lifecycle::session::RequestOptions &options) const -> void
+auto Client::Core::applyModernMeta(jsonrpc::Request &request, const lifecycle::session::RequestOptions &options) const -> void
 {
   jsonrpc::JsonValue params = request.params.has_value() ? *request.params : jsonrpc::JsonValue::object();
   if (!params.is_object())
@@ -312,7 +312,7 @@ auto Client::applyModernMeta(jsonrpc::Request &request, const lifecycle::session
   request.params = std::move(params);
 }
 
-auto Client::discover(lifecycle::session::RequestOptions options) -> DiscoverResult  // NOLINT(performance-unnecessary-value-param)
+auto Client::Core::discover(lifecycle::session::RequestOptions options) -> DiscoverResult  // NOLINT(performance-unnecessary-value-param)
 {
   try
   {
@@ -345,7 +345,7 @@ auto Client::discover(lifecycle::session::RequestOptions options) -> DiscoverRes
   throw std::runtime_error(failure + " (legacy server; fall back to the initialize handshake)");
 }
 
-auto Client::sendDiscoverRequest(const lifecycle::session::RequestOptions &options, const std::shared_ptr<transport::http::SharedHeaderState> &headerState)
+auto Client::Core::sendDiscoverRequest(const lifecycle::session::RequestOptions &options, const std::shared_ptr<transport::http::SharedHeaderState> &headerState)
   -> std::pair<std::string, jsonrpc::Response>
 {
   std::string requestedVersion;
@@ -384,7 +384,7 @@ auto Client::sendDiscoverRequest(const lifecycle::session::RequestOptions &optio
   return {std::move(requestedVersion), std::move(response)};
 }
 
-auto Client::adoptDiscoverResult(const jsonrpc::JsonValue &result) -> DiscoverResult
+auto Client::Core::adoptDiscoverResult(const jsonrpc::JsonValue &result) -> DiscoverResult
 {
   DiscoverResult parsed = parseDiscoverResult(result);
 
@@ -409,7 +409,7 @@ auto Client::adoptDiscoverResult(const jsonrpc::JsonValue &result) -> DiscoverRe
   return parsed;
 }
 
-auto Client::discoverPeer(lifecycle::session::RequestOptions options) -> DiscoverResult  // NOLINT(performance-unnecessary-value-param)
+auto Client::Core::discoverPeer(lifecycle::session::RequestOptions options) -> DiscoverResult  // NOLINT(performance-unnecessary-value-param)
 {
   std::shared_ptr<transport::http::SharedHeaderState> headerState;
   std::string initialVersion;
@@ -428,7 +428,7 @@ auto Client::discoverPeer(lifecycle::session::RequestOptions options) -> Discove
     // mutually supported version (soft outcome — no lifecycle state is
     // corrupted). One retry only: a peer that names another version on every
     // answer must not keep the client probing.
-    const std::optional<std::string> retryVersion = Client::extractRetryVersion(exchange.second);
+    const std::optional<std::string> retryVersion = Client::Core::extractRetryVersion(exchange.second);
     if (retryVersion.has_value() && *retryVersion != exchange.first)
     {
       {
@@ -464,7 +464,7 @@ auto Client::discoverPeer(lifecycle::session::RequestOptions options) -> Discove
   }
 }
 
-auto Client::claimProbeSlot(std::shared_ptr<transport::Transport> &transport, std::shared_ptr<std::promise<void>> &ownProbePromise) -> std::optional<ProbeGateOutcome>
+auto Client::Core::claimProbeSlot(std::shared_ptr<transport::Transport> &transport, std::shared_ptr<std::promise<void>> &ownProbePromise) -> std::optional<ProbeGateOutcome>
 {
   std::shared_ptr<transport::Transport> checkedRunningTransport;
   for (;;)
@@ -530,7 +530,7 @@ auto Client::claimProbeSlot(std::shared_ptr<transport::Transport> &transport, st
   }
 }
 
-auto Client::resolveProtocolModeBeforeSend() -> ProbeGateOutcome
+auto Client::Core::resolveProtocolModeBeforeSend() -> ProbeGateOutcome
 {
   // On stdio, a single readerLoop_ thread reads every response from the
   // subprocess. Blocking here for an in-flight probe (or starting discoverPeer)
@@ -552,7 +552,7 @@ auto Client::resolveProtocolModeBeforeSend() -> ProbeGateOutcome
   class ProbeFinishGuard
   {
   public:
-    ProbeFinishGuard(Client &client, std::shared_ptr<std::promise<void>> promise)
+    ProbeFinishGuard(Core &client, std::shared_ptr<std::promise<void>> promise)
       : client_(client)
       , promise_(std::move(promise))
     {
@@ -597,7 +597,7 @@ auto Client::resolveProtocolModeBeforeSend() -> ProbeGateOutcome
     }
 
   private:
-    Client &client_;
+    Core &client_;
     std::shared_ptr<std::promise<void>> promise_;
     bool settled_ = false;
   };
@@ -681,7 +681,7 @@ auto Client::resolveProtocolModeBeforeSend() -> ProbeGateOutcome
   return ProbeGateOutcome::kProceed;
 }
 
-auto Client::ensureProtocolModeResolvedOrThrow() -> void
+auto Client::Core::ensureProtocolModeResolvedOrThrow() -> void
 {
   const ProbeGateOutcome gate = resolveProtocolModeBeforeSend();
   if (gate == ProbeGateOutcome::kTransportNotAttached)
@@ -694,12 +694,12 @@ auto Client::ensureProtocolModeResolvedOrThrow() -> void
   }
 }
 
-auto Client::extractRetryVersion(const jsonrpc::Response &response) -> std::optional<std::string>
+auto Client::Core::extractRetryVersion(const jsonrpc::Response &response) -> std::optional<std::string>
 {
   return selectMutualProtocolVersion(errorSupportedVersions(response), clientSupportedStatelessProtocolVersions());
 }
 
-auto Client::syncHttpProtocolVersionHeader() -> void
+auto Client::Core::syncHttpProtocolVersionHeader() -> void
 {
   std::shared_ptr<transport::http::SharedHeaderState> headerState;
   ClientProtocolMode activeMode = ClientProtocolMode::kLegacy;
@@ -717,24 +717,24 @@ auto Client::syncHttpProtocolVersionHeader() -> void
   }
 }
 
-auto Client::isStatelessActive() const -> bool
+auto Client::Core::isStatelessActive() const -> bool
 {
   const std::scoped_lock lock(mutex_);
   return activeMode_ == ClientProtocolMode::kStateless;
 }
 
-auto Client::initializeConfiguration() const -> ClientInitializeConfiguration
+auto Client::Core::initializeConfiguration() const -> ClientInitializeConfiguration
 {
   const std::scoped_lock lock(mutex_);
   return initializeConfiguration_;
 }
 
-auto Client::negotiatedProtocolVersion() const noexcept -> std::optional<std::string_view>
+auto Client::Core::negotiatedProtocolVersion() const noexcept -> std::optional<std::string_view>
 {
   return session_->negotiatedProtocolVersion();
 }
 
-auto Client::negotiatedParameters() const -> std::optional<lifecycle::session::NegotiatedParameters>
+auto Client::Core::negotiatedParameters() const -> std::optional<lifecycle::session::NegotiatedParameters>
 {
   const auto &negotiated = session_->negotiatedParameters();
   if (!negotiated.has_value())
@@ -745,7 +745,7 @@ auto Client::negotiatedParameters() const -> std::optional<lifecycle::session::N
   return negotiated;
 }
 
-auto Client::negotiatedClientCapabilities() const -> std::optional<lifecycle::session::ClientCapabilities>
+auto Client::Core::negotiatedClientCapabilities() const -> std::optional<lifecycle::session::ClientCapabilities>
 {
   const auto negotiated = negotiatedParameters();
   if (!negotiated.has_value())
@@ -756,7 +756,7 @@ auto Client::negotiatedClientCapabilities() const -> std::optional<lifecycle::se
   return negotiated->clientCapabilities();
 }
 
-auto Client::negotiatedServerCapabilities() const -> std::optional<lifecycle::session::ServerCapabilities>
+auto Client::Core::negotiatedServerCapabilities() const -> std::optional<lifecycle::session::ServerCapabilities>
 {
   {
     const std::scoped_lock lock(mutex_);
@@ -775,12 +775,12 @@ auto Client::negotiatedServerCapabilities() const -> std::optional<lifecycle::se
   return negotiated->serverCapabilities();
 }
 
-auto Client::supportedProtocolVersions() const -> std::vector<std::string>
+auto Client::Core::supportedProtocolVersions() const -> std::vector<std::string>
 {
   return session_->supportedProtocolVersions();
 }
 
-auto Client::applyInitializeDefaults(jsonrpc::Request &request) const -> void
+auto Client::Core::applyInitializeDefaults(jsonrpc::Request &request) const -> void
 {
   jsonrpc::JsonValue params = request.params.has_value() ? *request.params : jsonrpc::JsonValue::object();
   if (!params.is_object())

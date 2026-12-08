@@ -17,13 +17,13 @@
 #include <variant>
 #include <vector>
 
-#include "mcp/client/client.hpp"
+#include "mcp/client/client_subscription.hpp"
 
 #include <boost/asio/steady_timer.hpp>
 
+#include "client/client_core.hpp"
 #include "client/client_internal.hpp"
 #include "client/client_result_parsing.hpp"
-#include "mcp/client/client_subscription.hpp"
 #include "mcp/jsonrpc/error_factories.hpp"
 #include "mcp/jsonrpc/error_response.hpp"
 #include "mcp/jsonrpc/handler_types.hpp"
@@ -65,7 +65,7 @@ auto ActiveListenCancelScope::currentSlot() noexcept -> const std::atomic<bool> 
 }
 }  // namespace detail
 
-auto Client::drainActiveSubscriptionsLocked() -> DrainedSubscriptions
+auto Client::Core::drainActiveSubscriptionsLocked() -> DrainedSubscriptions
 {
   DrainedSubscriptions drained;
   drained.active.reserve(activeSubscriptions_.size());
@@ -92,7 +92,8 @@ auto Client::drainActiveSubscriptionsLocked() -> DrainedSubscriptions
   return drained;
 }
 
-auto Client::cancelSubscriptionsForStop(const std::shared_ptr<transport::Transport> &transport, const std::vector<std::shared_ptr<ActiveSubscription>> &activeSubscriptions) -> void
+auto Client::Core::cancelSubscriptionsForStop(const std::shared_ptr<transport::Transport> &transport, const std::vector<std::shared_ptr<ActiveSubscription>> &activeSubscriptions)
+  -> void
 {
   const bool transportRunning = transport && transport->isRunning();
   for (const std::shared_ptr<ActiveSubscription> &subscription : activeSubscriptions)
@@ -152,7 +153,7 @@ struct ListenStartState  // NOLINT(llvm-prefer-static-over-anonymous-namespace)
 
 }  // namespace
 
-auto Client::setMaxConcurrentSubscriptions(std::size_t limit) -> void
+auto Client::Core::setMaxConcurrentSubscriptions(std::size_t limit) -> void
 {
   if (limit == 0U)
   {
@@ -163,13 +164,13 @@ auto Client::setMaxConcurrentSubscriptions(std::size_t limit) -> void
   maxConcurrentSubscriptions_ = limit;
 }
 
-auto Client::maxConcurrentSubscriptions() const noexcept -> std::size_t
+auto Client::Core::maxConcurrentSubscriptions() const noexcept -> std::size_t
 {
   const std::scoped_lock lock(mutex_);
   return maxConcurrentSubscriptions_;
 }
 
-auto Client::reapFinishedSubscriptionWorkers() -> void
+auto Client::Core::reapFinishedSubscriptionWorkers() -> void
 {
   std::vector<std::shared_ptr<SubscriptionWorker>> finished;
   {
@@ -198,7 +199,7 @@ auto Client::reapFinishedSubscriptionWorkers() -> void
   }
 }
 
-auto Client::finishSubscription(const std::string &idKey, std::optional<jsonrpc::Response> response, const std::exception_ptr &failure) -> void
+auto Client::Core::finishSubscription(const std::string &idKey, std::optional<jsonrpc::Response> response, const std::exception_ptr &failure) -> void
 {
   std::shared_ptr<ActiveSubscription> active;
   jsonrpc::NotificationHandler removedHandler;
@@ -237,9 +238,9 @@ auto Client::finishSubscription(const std::string &idKey, std::optional<jsonrpc:
   }
 }
 
-auto Client::dispatchSubscriptionListen(jsonrpc::JsonValue params,
-                                        lifecycle::session::RequestOptions options,  // NOLINT(performance-unnecessary-value-param)
-                                        jsonrpc::NotificationHandler handler) -> std::pair<jsonrpc::RequestId, std::future<jsonrpc::Response>>
+auto Client::Core::dispatchSubscriptionListen(jsonrpc::JsonValue params,
+                                              lifecycle::session::RequestOptions options,  // NOLINT(performance-unnecessary-value-param)
+                                              jsonrpc::NotificationHandler handler) -> std::pair<jsonrpc::RequestId, std::future<jsonrpc::Response>>
 {
   const auto resultPromise = std::make_shared<std::promise<jsonrpc::Response>>();
   std::future<jsonrpc::Response> resultFuture = resultPromise->get_future();
@@ -260,10 +261,10 @@ auto Client::dispatchSubscriptionListen(jsonrpc::JsonValue params,
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity) - Subscription registration, send launch, and optional timeout wiring.
-auto Client::startSubscriptionListen(jsonrpc::JsonValue params,
-                                     const lifecycle::session::RequestOptions &options,
-                                     jsonrpc::NotificationHandler handler,
-                                     SubscriptionStreamEnd onStreamEnd) -> jsonrpc::RequestId
+auto Client::Core::startSubscriptionListen(jsonrpc::JsonValue params,
+                                           const lifecycle::session::RequestOptions &options,
+                                           jsonrpc::NotificationHandler handler,
+                                           SubscriptionStreamEnd onStreamEnd) -> jsonrpc::RequestId
 {
   ensureProtocolModeResolvedOrThrow();
 
@@ -337,7 +338,7 @@ auto Client::startSubscriptionListen(jsonrpc::JsonValue params,
           active->timeoutTimer->async_wait(
             [this, idKey, requestId, cancelOnTimeout = options.cancelOnTimeout](const boost::system::error_code &errorCode) noexcept -> void
             {
-              const ClientOwnedThreadGuard threadGuard(*this, ClientThreadRole::kAsyncWorker);
+              const ClientOwnedThreadGuard threadGuard(this, ClientThreadRole::kAsyncWorker);
               std::shared_ptr<ActiveSubscription> timedOut;
               jsonrpc::NotificationHandler removedHandler;
               try
@@ -424,7 +425,7 @@ auto Client::startSubscriptionListen(jsonrpc::JsonValue params,
         worker->thread = std::thread(
           [this, requestPtr = requestPtr, active = active, rawWorker]() mutable noexcept -> void
           {
-            const ClientOwnedThreadGuard threadGuard(*this, ClientThreadRole::kSubscriptionWorker);
+            const ClientOwnedThreadGuard threadGuard(this, ClientThreadRole::kSubscriptionWorker);
             try
             {
               if (active->cancelled.load() || !subscriptionsEnabled_.load())
@@ -502,7 +503,7 @@ auto Client::startSubscriptionListen(jsonrpc::JsonValue params,
   return requestId;
 }
 
-auto Client::cancelSubscription(const jsonrpc::RequestId &subscriptionId) -> void
+auto Client::Core::cancelSubscription(const jsonrpc::RequestId &subscriptionId) -> void
 {
   // 2026-07-28 "Transport-Specific Cancellation": on Streamable HTTP closing
   // the listen request's response stream is the cancellation; stdio sends
@@ -588,7 +589,7 @@ auto Client::cancelSubscription(const jsonrpc::RequestId &subscriptionId) -> voi
   finishSubscription(idKey, std::nullopt, std::make_exception_ptr(std::runtime_error("Subscription cancelled")));
 }
 
-auto Client::registerSubscriptionHandler(std::string subscriptionId, jsonrpc::NotificationHandler handler) -> void
+auto Client::Core::registerSubscriptionHandler(std::string subscriptionId, jsonrpc::NotificationHandler handler) -> void
 {
   jsonrpc::NotificationHandler previous;
   {
@@ -599,7 +600,7 @@ auto Client::registerSubscriptionHandler(std::string subscriptionId, jsonrpc::No
   }
 }
 
-auto Client::unregisterSubscriptionHandler(const std::string &subscriptionId) -> void
+auto Client::Core::unregisterSubscriptionHandler(const std::string &subscriptionId) -> void
 {
   jsonrpc::NotificationHandler removed;
   {
@@ -614,7 +615,7 @@ auto Client::unregisterSubscriptionHandler(const std::string &subscriptionId) ->
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity) - Dispatch, acknowledgment wait and error mapping of one request.
-auto Client::listen(const server::SubscriptionFilter &filter, jsonrpc::NotificationHandler handler, lifecycle::session::RequestOptions options)
+auto Client::Core::listen(const server::SubscriptionFilter &filter, jsonrpc::NotificationHandler handler, lifecycle::session::RequestOptions options)
   -> std::shared_ptr<ClientSubscription>
 {
   ensureProtocolModeResolvedOrThrow();
@@ -720,20 +721,9 @@ auto Client::listen(const server::SubscriptionFilter &filter, jsonrpc::Notificat
   const std::string idKey = subscriptionIdKey(id);
   subscription->id_ = id;
 
-  std::weak_ptr<Client> weakClient;
-  try
+  subscription->transportCancelFn_ = [weakClient = weak_from_this(), id, idKey]() -> void
   {
-    weakClient = shared_from_this();
-  }
-  catch (const std::bad_weak_ptr &)
-  {
-    // Stack-allocated Client (no shared owner): cancellation degrades to a
-    // no-op rather than throwing.
-  }
-
-  subscription->transportCancelFn_ = [weakClient, id, idKey]() -> void
-  {
-    const std::shared_ptr<Client> client = weakClient.lock();
+    const std::shared_ptr<Core> client = weakClient.lock();
     if (!client)
     {
       return;

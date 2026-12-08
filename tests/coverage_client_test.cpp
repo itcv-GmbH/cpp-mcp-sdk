@@ -882,7 +882,7 @@ TEST_CASE("Coverage client: elicitation task augmentation guards and worker reco
     REQUIRE_THAT(error->error.message, Catch::Matchers::ContainsSubstring("Task creation rejected:"));
   }
 
-  SECTION("Accepted task on an unowned client: worker reports the client is gone")
+  SECTION("Accepted task on a client without a shared owner: the worker completes the task")
   {
     const auto accepted = client.handleRequest(mcp::jsonrpc::RequestContext {}, makeElicitation(9504, withTask(formParams(), mcp::jsonrpc::JsonValue::object()))).get();
     const auto *accept = std::get_if<mcp::jsonrpc::SuccessResponse>(&accepted);
@@ -890,9 +890,7 @@ TEST_CASE("Coverage client: elicitation task augmentation guards and worker reco
     REQUIRE(accept->result.contains("task"));
     const std::string taskId = accept->result["task"]["taskId"].as<std::string>();
 
-    // shared_from_this() threw bad_weak_ptr (caught at ~1995), leaving the
-    // worker's weak reference empty: the task must fail with the client-gone
-    // internal error instead of dangling or hanging.
+    // The worker refers to the client's core, which is shared whoever owns the client.
     const bool terminal = pollUntil(
       [&, counter = std::int64_t {9550}]() mutable -> bool
       {
@@ -925,9 +923,10 @@ TEST_CASE("Coverage client: elicitation task augmentation guards and worker reco
     resultRequest.params = mcp::jsonrpc::JsonValue::object();
     (*resultRequest.params)["taskId"] = taskId;
     const auto terminalResponse = client.handleRequest(mcp::jsonrpc::RequestContext {}, resultRequest).get();
-    const auto *error = std::get_if<mcp::jsonrpc::ErrorResponse>(&terminalResponse);
-    REQUIRE(error != nullptr);
-    REQUIRE_THAT(error->error.message, Catch::Matchers::ContainsSubstring("no longer available"));
+    const auto *result = std::get_if<mcp::jsonrpc::SuccessResponse>(&terminalResponse);
+    REQUIRE(result != nullptr);
+    REQUIRE(result->result["action"].as<std::string>() == "accept");
+    REQUIRE(result->result["content"]["name"].as<std::string>() == "octocat");
   }
 }
 

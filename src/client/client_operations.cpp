@@ -17,8 +17,7 @@
 #include <variant>
 #include <vector>
 
-#include "mcp/client/client.hpp"
-
+#include "client/client_core.hpp"
 #include "client/client_internal.hpp"
 #include "client/client_result_parsing.hpp"
 #include "mcp/client/client_subscription.hpp"
@@ -65,9 +64,10 @@ using detail::parsePromptMessage;
 using detail::parseReadResourcePage;
 using detail::responseToResultOrThrow;
 
-static auto ensureServerCapabilityAvailable(const Client &client, std::string_view capabilityName, std::string_view method) -> void
+static auto ensureServerCapabilityAvailable(const std::optional<lifecycle::session::ServerCapabilities> &negotiatedCapabilities,
+                                            std::string_view capabilityName,
+                                            std::string_view method) -> void
 {
-  const auto negotiatedCapabilities = client.negotiatedServerCapabilities();
   if (!negotiatedCapabilities.has_value())
   {
     return;
@@ -81,7 +81,7 @@ static auto ensureServerCapabilityAvailable(const Client &client, std::string_vi
   throw lifecycle::session::CapabilityError("Server capability '" + std::string(capabilityName) + "' is required for method '" + std::string(method) + "'");
 }
 
-auto Client::recordToolSchemas(const ListToolsResult &result, ToolSchemaUpdateMode mode) -> void
+auto Client::Core::recordToolSchemas(const ListToolsResult &result, ToolSchemaUpdateMode mode) -> void
 {
   const std::scoped_lock lock(mutex_);
   if (mode == ToolSchemaUpdateMode::kReplace)
@@ -94,15 +94,15 @@ auto Client::recordToolSchemas(const ListToolsResult &result, ToolSchemaUpdateMo
   }
 }
 
-auto Client::initialize(lifecycle::session::RequestOptions options) -> std::future<jsonrpc::Response>
+auto Client::Core::initialize(lifecycle::session::RequestOptions options) -> std::future<jsonrpc::Response>
 {
   return sendRequest(std::string(kInitializeMethod), jsonrpc::JsonValue::object(), std::move(options));
 }
 
-auto Client::listTools(std::optional<std::string> cursor, lifecycle::session::RequestOptions options) -> ListToolsResult  // NOLINT(performance-unnecessary-value-param)
+auto Client::Core::listTools(std::optional<std::string> cursor, lifecycle::session::RequestOptions options) -> ListToolsResult  // NOLINT(performance-unnecessary-value-param)
 {
   ensureProtocolModeResolvedOrThrow();
-  ensureServerCapabilityAvailable(*this, "tools", kToolsListMethod);
+  ensureServerCapabilityAvailable(negotiatedServerCapabilities(), "tools", kToolsListMethod);
 
   const bool modern = isStatelessActive();
   const ToolSchemaUpdateMode schemaUpdateMode = cursor.has_value() ? ToolSchemaUpdateMode::kMerge : ToolSchemaUpdateMode::kReplace;
@@ -149,10 +149,10 @@ auto Client::listTools(std::optional<std::string> cursor, lifecycle::session::Re
   return parsedResult;
 }
 
-auto Client::callTool(const std::string &name, jsonrpc::JsonValue arguments, lifecycle::session::RequestOptions options) -> server::CallToolResult
+auto Client::Core::callTool(const std::string &name, jsonrpc::JsonValue arguments, lifecycle::session::RequestOptions options) -> server::CallToolResult
 {
   ensureProtocolModeResolvedOrThrow();
-  ensureServerCapabilityAvailable(*this, "tools", kToolsCallMethod);
+  ensureServerCapabilityAvailable(negotiatedServerCapabilities(), "tools", kToolsCallMethod);
 
   jsonrpc::JsonValue params = jsonrpc::JsonValue::object();
   params["name"] = name;
@@ -213,7 +213,7 @@ static auto taskFromCreateTaskResult(const jsonrpc::JsonValue &result) -> util::
   return task;
 }
 
-auto Client::parseToolCallResponse(const jsonrpc::Response &response, bool modern) const -> ToolCallOutcome
+auto Client::Core::parseToolCallResponse(const jsonrpc::Response &response, bool modern) const -> ToolCallOutcome
 {
   const jsonrpc::JsonValue &result = responseToResultOrThrow(response, kToolsCallMethod);
 
@@ -271,10 +271,10 @@ auto Client::parseToolCallResponse(const jsonrpc::Response &response, bool moder
   return outcome;
 }
 
-auto Client::callToolOrTask(const std::string &name, jsonrpc::JsonValue arguments, lifecycle::session::RequestOptions options) -> ToolCallOutcome
+auto Client::Core::callToolOrTask(const std::string &name, jsonrpc::JsonValue arguments, lifecycle::session::RequestOptions options) -> ToolCallOutcome
 {
   ensureProtocolModeResolvedOrThrow();
-  ensureServerCapabilityAvailable(*this, "tools", kToolsCallMethod);
+  ensureServerCapabilityAvailable(negotiatedServerCapabilities(), "tools", kToolsCallMethod);
 
   jsonrpc::JsonValue params = jsonrpc::JsonValue::object();
   params["name"] = name;
@@ -295,10 +295,11 @@ auto Client::callToolOrTask(const std::string &name, jsonrpc::JsonValue argument
   return parseToolCallResponse(response, modern);
 }
 
-auto Client::listResources(std::optional<std::string> cursor, lifecycle::session::RequestOptions options) -> ListResourcesResult  // NOLINT(performance-unnecessary-value-param)
+// NOLINTNEXTLINE(performance-unnecessary-value-param)
+auto Client::Core::listResources(std::optional<std::string> cursor, lifecycle::session::RequestOptions options) -> ListResourcesResult
 {
   ensureProtocolModeResolvedOrThrow();
-  ensureServerCapabilityAvailable(*this, "resources", kResourcesListMethod);
+  ensureServerCapabilityAvailable(negotiatedServerCapabilities(), "resources", kResourcesListMethod);
 
   const bool modern = isStatelessActive();
 
@@ -340,10 +341,10 @@ auto Client::listResources(std::optional<std::string> cursor, lifecycle::session
   return parsedResult;
 }
 
-auto Client::readResource(const std::string &uri, lifecycle::session::RequestOptions options) -> ReadResourceResult  // NOLINT(performance-unnecessary-value-param)
+auto Client::Core::readResource(const std::string &uri, lifecycle::session::RequestOptions options) -> ReadResourceResult  // NOLINT(performance-unnecessary-value-param)
 {
   ensureProtocolModeResolvedOrThrow();
-  ensureServerCapabilityAvailable(*this, "resources", kResourcesReadMethod);
+  ensureServerCapabilityAvailable(negotiatedServerCapabilities(), "resources", kResourcesReadMethod);
 
   const bool modern = isStatelessActive();
 
@@ -378,12 +379,11 @@ auto Client::readResource(const std::string &uri, lifecycle::session::RequestOpt
   return parsedResult;
 }
 
-auto Client::listResourceTemplates(std::optional<std::string> cursor,
-                                   lifecycle::session::RequestOptions options)  // NOLINT(performance-unnecessary-value-param)
-  -> ListResourceTemplatesResult  // NOLINT(performance-unnecessary-value-param)
+// NOLINTNEXTLINE(performance-unnecessary-value-param)
+auto Client::Core::listResourceTemplates(std::optional<std::string> cursor, lifecycle::session::RequestOptions options) -> ListResourceTemplatesResult
 {
   ensureProtocolModeResolvedOrThrow();
-  ensureServerCapabilityAvailable(*this, "resources", kResourcesTemplatesListMethod);
+  ensureServerCapabilityAvailable(negotiatedServerCapabilities(), "resources", kResourcesTemplatesListMethod);
   const bool modern = isStatelessActive();
 
   const std::string authContext = effectiveAuthContext(options);
@@ -424,10 +424,10 @@ auto Client::listResourceTemplates(std::optional<std::string> cursor,
   return parsedResult;
 }
 
-auto Client::listPrompts(std::optional<std::string> cursor, lifecycle::session::RequestOptions options) -> ListPromptsResult  // NOLINT(performance-unnecessary-value-param)
+auto Client::Core::listPrompts(std::optional<std::string> cursor, lifecycle::session::RequestOptions options) -> ListPromptsResult  // NOLINT(performance-unnecessary-value-param)
 {
   ensureProtocolModeResolvedOrThrow();
-  ensureServerCapabilityAvailable(*this, "prompts", kPromptsListMethod);
+  ensureServerCapabilityAvailable(negotiatedServerCapabilities(), "prompts", kPromptsListMethod);
 
   const bool modern = isStatelessActive();
 
@@ -469,13 +469,11 @@ auto Client::listPrompts(std::optional<std::string> cursor, lifecycle::session::
   return parsedResult;
 }
 
-auto Client::getPrompt(const std::string &name,
-                       jsonrpc::JsonValue arguments,
-                       lifecycle::session::RequestOptions options)  // NOLINT(performance-unnecessary-value-param)
-  -> server::PromptGetResult  // NOLINT(performance-unnecessary-value-param)
+// NOLINTNEXTLINE(performance-unnecessary-value-param)
+auto Client::Core::getPrompt(const std::string &name, jsonrpc::JsonValue arguments, lifecycle::session::RequestOptions options) -> server::PromptGetResult
 {
   ensureProtocolModeResolvedOrThrow();
-  ensureServerCapabilityAvailable(*this, "prompts", kPromptsGetMethod);
+  ensureServerCapabilityAvailable(negotiatedServerCapabilities(), "prompts", kPromptsGetMethod);
 
   jsonrpc::JsonValue params = jsonrpc::JsonValue::object();
   params["name"] = name;
@@ -514,14 +512,14 @@ auto Client::getPrompt(const std::string &name,
   return parsedResult;
 }
 
-auto Client::getTask(const std::string &taskId, lifecycle::session::RequestOptions options) -> jsonrpc::Response
+auto Client::Core::getTask(const std::string &taskId, lifecycle::session::RequestOptions options) -> jsonrpc::Response
 {
   jsonrpc::JsonValue params = jsonrpc::JsonValue::object();
   params["taskId"] = taskId;
   return sendRequest(std::string(kTasksGetMethod), std::move(params), std::move(options)).get();
 }
 
-auto Client::updateTask(const std::string &taskId, mrtr::InputResponses inputResponses, lifecycle::session::RequestOptions options) -> jsonrpc::Response
+auto Client::Core::updateTask(const std::string &taskId, mrtr::InputResponses inputResponses, lifecycle::session::RequestOptions options) -> jsonrpc::Response
 {
   jsonrpc::JsonValue params = jsonrpc::JsonValue::object();
   params["taskId"] = taskId;
@@ -535,7 +533,7 @@ auto Client::updateTask(const std::string &taskId, mrtr::InputResponses inputRes
   return sendRequest(std::string(kTasksUpdateMethod), std::move(params), std::move(options)).get();
 }
 
-auto Client::cancelTask(const std::string &taskId, lifecycle::session::RequestOptions options) -> jsonrpc::Response
+auto Client::Core::cancelTask(const std::string &taskId, lifecycle::session::RequestOptions options) -> jsonrpc::Response
 {
   jsonrpc::JsonValue params = jsonrpc::JsonValue::object();
   params["taskId"] = taskId;
@@ -553,7 +551,7 @@ static auto ensureTaskAcknowledgement(const jsonrpc::Response &response, std::st
   }
 }
 
-auto Client::fetchTask(const std::string &taskId, lifecycle::session::RequestOptions options) -> util::Task
+auto Client::Core::fetchTask(const std::string &taskId, lifecycle::session::RequestOptions options) -> util::Task
 {
   const jsonrpc::Response response = getTask(taskId, std::move(options));
   const jsonrpc::JsonValue &result = responseToResultOrThrow(response, kTasksGetMethod);
@@ -571,18 +569,18 @@ auto Client::fetchTask(const std::string &taskId, lifecycle::session::RequestOpt
   return std::move(*task);
 }
 
-auto Client::provideTaskInput(const std::string &taskId, mrtr::InputResponses inputResponses, lifecycle::session::RequestOptions options) -> void
+auto Client::Core::provideTaskInput(const std::string &taskId, mrtr::InputResponses inputResponses, lifecycle::session::RequestOptions options) -> void
 {
   ensureTaskAcknowledgement(updateTask(taskId, std::move(inputResponses), std::move(options)), kTasksUpdateMethod);
 }
 
-auto Client::requestTaskCancellation(const std::string &taskId, lifecycle::session::RequestOptions options) -> void
+auto Client::Core::requestTaskCancellation(const std::string &taskId, lifecycle::session::RequestOptions options) -> void
 {
   ensureTaskAcknowledgement(cancelTask(taskId, std::move(options)), kTasksCancelMethod);
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity) - One polling loop with input fulfilment.
-auto Client::waitForTask(TaskHandle &handle, TaskWaitOptions options) -> util::Task
+auto Client::Core::waitForTask(TaskHandle &handle, TaskWaitOptions options) -> util::Task
 {
   ensureProtocolModeResolvedOrThrow();
   const auto now = [&options]() -> std::chrono::steady_clock::time_point { return options.clock ? options.clock() : std::chrono::steady_clock::now(); };
@@ -682,7 +680,7 @@ auto Client::waitForTask(TaskHandle &handle, TaskWaitOptions options) -> util::T
   }
 }
 
-auto Client::listenTasks(std::vector<std::string> taskIds, std::function<void(const util::Task &)> handler, lifecycle::session::RequestOptions options)
+auto Client::Core::listenTasks(std::vector<std::string> taskIds, std::function<void(const util::Task &)> handler, lifecycle::session::RequestOptions options)
   -> std::shared_ptr<ClientSubscription>
 {
   server::SubscriptionFilter filter;

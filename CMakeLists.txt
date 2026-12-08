@@ -82,6 +82,7 @@ set(MCP_SDK_SOURCES
     src/auth/loopback_receiver.cpp
     src/auth/protected_resource_metadata.cpp
     src/client/client.cpp
+    src/client/client_core.cpp
     src/client/client_dispatch.cpp
     src/client/client_inbound_handlers.cpp
     src/client/client_lifetime.cpp

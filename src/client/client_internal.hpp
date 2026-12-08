@@ -78,7 +78,8 @@ enum class ClientThreadRole : std::uint8_t
 
 struct OwnedClientFrame
 {
-  const Client *client = nullptr;
+  /// The client core that owns the frame's thread; compared, never dereferenced.
+  const void *owner = nullptr;
   ClientThreadRole role = ClientThreadRole::kAsyncWorker;
   OwnedClientFrame *previous = nullptr;
 };
@@ -90,8 +91,8 @@ auto currentOwnedClientFrame() noexcept -> OwnedClientFrame *&;
 class ClientOwnedThreadGuard
 {
 public:
-  ClientOwnedThreadGuard(const Client &client, ClientThreadRole role) noexcept
-    : frame_ {&client, role, currentOwnedClientFrame()}
+  ClientOwnedThreadGuard(const void *owner, ClientThreadRole role) noexcept
+    : frame_ {owner, role, currentOwnedClientFrame()}
   {
     currentOwnedClientFrame() = &frame_;
   }
@@ -107,9 +108,10 @@ private:
   OwnedClientFrame frame_;
 };
 
-auto hasThreadRoleFor(const Client *client, ClientThreadRole role) noexcept -> bool;
+auto hasThreadRoleFor(const void *owner, ClientThreadRole role) noexcept -> bool;
+auto isCurrentThreadOwnedBy(const void *owner) noexcept -> bool;
 
-struct Client::SendAuthContextCapture
+struct Client::Core::SendAuthContextCapture
 {
   class Scope
   {
@@ -182,7 +184,7 @@ private:
   static auto currentSlot() noexcept -> SendAuthContextCapture *&;
 };
 
-struct Client::ActiveSubscription
+struct Client::Core::ActiveSubscription
 {
   jsonrpc::RequestId id;
   std::string idKey;
@@ -232,14 +234,14 @@ struct Client::ActiveSubscription
   }
 };
 
-struct Client::SubscriptionWorker
+struct Client::Core::SubscriptionWorker
 {
   std::thread thread;
   std::atomic<bool> done {false};
   std::atomic<bool> cancelled {false};
 };
 
-struct Client::DrainedSubscriptions
+struct Client::Core::DrainedSubscriptions
 {
   std::vector<std::shared_ptr<ActiveSubscription>> active;
   std::unordered_map<std::string, jsonrpc::NotificationHandler> handlers;

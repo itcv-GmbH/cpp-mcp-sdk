@@ -17,6 +17,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 #include <mcp/client.hpp>
+#include <mcp/client/detail/cache_eligibility.hpp>
+#include <mcp/client/detail/client_result_cache.hpp>
 #include <mcp/client/elicitation_action.hpp>
 #include <mcp/client/elicitation_context.hpp>
 #include <mcp/client/form_elicitation_handler.hpp>
