@@ -93,6 +93,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   running: the request is sent when the probe has ended. On `Runtime::manual()`, `Client::start()` does not wait for
   the probe either; it runs when the runtime is polled.
 - A second `Client::stop()` returns once the first one has stopped the client; the transport is stopped once.
+- `transport::Transport::asyncSend(message, completion)`: what the SDK sends with. The default calls `send()` on the
+  calling thread and completes before it returns, so a transport that only implements `send()` works unchanged. A
+  transport that overrides it and reports a failure later fails the request the message carried
+  (`Router::failOutboundRequest()`); for a notification or a response the failure goes to the error reporter.
 - A moved-from `HttpServerRuntime` or `StreamableHttpServerRunner` throws `std::logic_error` from `start()`, from the
   handler setters and from `options()`.
 - Documentation: the default of `sharedCompletionPool` is a fixed pool of 4 workers; `client.hpp` no longer names a

@@ -23,13 +23,16 @@
 #include <catch2/catch_test_macros.hpp>
 #include <mcp/client/client.hpp>
 #include <mcp/client/client_protocol_mode.hpp>
+#include <mcp/detail/completion.hpp>
 #include <mcp/jsonrpc/all.hpp>
 #include <mcp/lifecycle/session.hpp>
 #include <mcp/lifecycle/session/session_options.hpp>
 #include <mcp/runtime/runtime.hpp>
 #include <mcp/runtime/runtime_options.hpp>
+#include <mcp/sdk/error_reporter.hpp>
 #include <mcp/sdk/meta.hpp>
 #include <mcp/sdk/version.hpp>
+#include <mcp/transport/http/http_status_error.hpp>
 #include <mcp/transport/transport.hpp>
 
 #include "cm_support.hpp"
@@ -230,6 +233,128 @@ auto makeNotification(std::string method) -> Notification
   Notification notification;
   notification.method = std::move(method);
   return notification;
+}
+
+/// A transport that keeps what the client sends through asyncSend() and completes each send
+/// when the test says so, from the test's thread.
+class DeferringTransport final : public mcp::transport::Transport
+{
+public:
+  struct Held
+  {
+    Message message;
+    mcp::detail::Completion<void> completion;
+  };
+
+  auto attach(std::weak_ptr<mcp::lifecycle::Session> /*session*/) -> void override {}
+
+  auto start() -> void override { running_.store(true); }
+
+  auto stop() -> void override { running_.store(false); }
+
+  auto isRunning() const noexcept -> bool override { return running_.load(); }
+
+  auto send(Message /*message*/) -> void override { throw std::logic_error("DeferringTransport: the SDK sends with asyncSend()"); }
+
+  auto asyncSend(Message message, mcp::detail::Completion<void> completion) -> void override
+  {
+    const std::scoped_lock lock(mutex_);
+    held_.push_back(Held {std::move(message), std::move(completion)});
+  }
+
+  /// The oldest send the transport still holds, once there is one.
+  auto take() -> std::optional<Held>
+  {
+    const auto deadline = std::chrono::steady_clock::now() + kBound;
+    for (;;)
+    {
+      {
+        const std::scoped_lock lock(mutex_);
+        if (!held_.empty())
+        {
+          Held held = std::move(held_.front());
+          held_.erase(held_.begin());
+          return held;
+        }
+      }
+      if (std::chrono::steady_clock::now() >= deadline)
+      {
+        return std::nullopt;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  }
+
+private:
+  std::mutex mutex_;
+  std::vector<Held> held_;
+  std::atomic<bool> running_ {false};
+};
+
+/// What the client reported in the background.
+struct Reports
+{
+  std::mutex mutex;
+  std::vector<std::pair<std::string, std::string>> events;
+
+  [[nodiscard]] auto messagesOf(std::string_view component) -> std::vector<std::string>
+  {
+    const std::scoped_lock lock(mutex);
+    std::vector<std::string> messages;
+    for (const auto &event : events)
+    {
+      if (event.first == component)
+      {
+        messages.push_back(event.second);
+      }
+    }
+    return messages;
+  }
+};
+
+/// A started stateless client over a DeferringTransport; the server/discover probe is done.
+struct DeferringRig
+{
+  std::shared_ptr<Reports> reports = std::make_shared<Reports>();
+  std::shared_ptr<DeferringTransport> transport = std::make_shared<DeferringTransport>();
+  std::shared_ptr<Client> client;
+
+  DeferringRig()
+  {
+    mcp::lifecycle::session::SessionOptions options;
+    options.errorReporter = [sink = reports](const mcp::sdk::ErrorEvent &event) -> void
+    {
+      const std::scoped_lock lock(sink->mutex);
+      sink->events.emplace_back(std::string(event.component()), std::string(event.message()));
+    };
+    client = Client::create(std::move(options));
+    client->setProtocolMode(ClientProtocolMode::kStateless);
+    client->attachTransport(transport);
+
+    std::thread starter([owner = client]() -> void { owner->start(); });
+    std::optional<DeferringTransport::Held> probe = transport->take();
+    if (!probe.has_value())
+    {
+      cm_support::failAndAbandon("the client did not send its server/discover probe");
+    }
+    probe->completion.complete();
+    client->handleMessage(RequestContext {}, toMessage(makeSuccess(std::get<Request>(probe->message).id, makeDiscoverResult())));
+    starter.join();
+  }
+
+  static auto toMessage(const Response &response) -> Message
+  {
+    if (const auto *success = std::get_if<mcp::jsonrpc::SuccessResponse>(&response); success != nullptr)
+    {
+      return Message {*success};
+    }
+    return Message {std::get<mcp::jsonrpc::ErrorResponse>(response)};
+  }
+};
+
+auto sendFailure(const std::string &detail) -> mcp::detail::Completion<void>::Error
+{
+  return mcp::detail::Completion<void>::Error::failed(detail, std::make_exception_ptr(std::runtime_error(detail)));
 }
 
 }  // namespace
@@ -452,4 +577,105 @@ TEST_CASE("client: a request issued during the discover probe is sent once, afte
 
   rig.client->stop();
   CHECK(outcome->calls.load() == 1);
+}
+
+TEST_CASE("client: a transport that completes a send later decides the request it carried", "[concurrency][cm]")
+{
+  DeferringRig rig;
+
+  SECTION("a failure reported later fails the request with what the transport reported")
+  {
+    std::future<Response> pending = rig.client->sendRequest("test/slow", JsonValue::object());
+    std::optional<DeferringTransport::Held> held = rig.transport->take();
+    REQUIRE(held.has_value());
+    CHECK(pending.wait_for(std::chrono::milliseconds(20)) == std::future_status::timeout);
+
+    std::thread reporter([&held]() -> void { held->completion.fail(sendFailure("link down")); });
+    reporter.join();
+
+    REQUIRE(pending.wait_for(kBound) == std::future_status::ready);
+    const Response response = pending.get();
+    const auto *error = std::get_if<mcp::jsonrpc::ErrorResponse>(&response);
+    REQUIRE(error != nullptr);
+    CHECK(error->error.message == "Failed to send outbound request.");
+    REQUIRE(error->error.data.has_value());
+    CHECK(error->error.data->as<std::string>() == "link down");
+  }
+
+  SECTION("an authorization failure reported later reaches the caller as the transport threw it")
+  {
+    std::future<Response> pending = rig.client->sendRequest("test/slow", JsonValue::object());
+    std::optional<DeferringTransport::Held> held = rig.transport->take();
+    REQUIRE(held.has_value());
+
+    const mcp::transport::http::HttpStatusError refused(401, "HTTP 401", {"Bearer realm=\"test\""});
+    held->completion.fail(mcp::detail::Completion<void>::Error::failed(refused.what(), std::make_exception_ptr(refused)));
+
+    REQUIRE(pending.wait_for(kBound) == std::future_status::ready);
+    try
+    {
+      static_cast<void>(pending.get());
+      FAIL("the future of a request refused with HTTP 401 held a response");
+    }
+    catch (const mcp::transport::http::HttpStatusError &thrown)
+    {
+      CHECK(thrown.statusCode() == 401);
+    }
+  }
+
+  SECTION("a failure reported after the response arrived changes nothing")
+  {
+    std::future<Response> pending = rig.client->sendRequest("test/slow", JsonValue::object());
+    std::optional<DeferringTransport::Held> held = rig.transport->take();
+    REQUIRE(held.has_value());
+
+    rig.client->handleMessage(RequestContext {}, DeferringRig::toMessage(makeSuccess(std::get<Request>(held->message).id, JsonValue::object())));
+    REQUIRE(pending.wait_for(kBound) == std::future_status::ready);
+    held->completion.fail(sendFailure("too late"));
+
+    CHECK(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(pending.get()));
+    CHECK(rig.reports->messagesOf("Client::dispatchOutboundMessage").empty());
+  }
+
+  SECTION("the answer to a request of the peer that could not be sent is reported")
+  {
+    rig.client->registerRequestHandler("test/echo",
+                                       [](const RequestContext &, const Request &request, mcp::jsonrpc::Responder responder) -> void
+                                       { static_cast<void>(responder.respond(makeSuccess(request.id, JsonValue::object()))); });
+    Request fromPeer;
+    fromPeer.id = mcp::jsonrpc::RequestId {std::int64_t {900}};
+    fromPeer.method = "test/echo";
+    fromPeer.params = JsonValue::object();
+    rig.client->handleMessage(RequestContext {}, Message {fromPeer});
+
+    std::optional<DeferringTransport::Held> held = rig.transport->take();
+    REQUIRE(held.has_value());
+    REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(held->message));
+    held->completion.fail(sendFailure("pipe closed"));
+
+    const auto reports = rig.reports;
+    REQUIRE(eventually([&reports]() -> bool { return !reports->messagesOf("Client::dispatchOutboundMessage").empty(); }));
+    CHECK(rig.reports->messagesOf("Client::dispatchOutboundMessage") == std::vector<std::string> {"pipe closed"});
+  }
+
+  SECTION("stop() does not wait for a send the transport never completes")
+  {
+    std::future<Response> pending = rig.client->sendRequest("test/slow", JsonValue::object());
+    std::optional<DeferringTransport::Held> held = rig.transport->take();
+    REQUIRE(held.has_value());
+
+    if (!cm_support::completesWithin(kBound, [client = rig.client]() -> void { client->stop(); }))
+    {
+      cm_support::failAndAbandon("Client::stop() waited for a send its transport had not completed");
+    }
+    REQUIRE(pending.wait_for(std::chrono::seconds(0)) == std::future_status::ready);
+    CHECK(std::holds_alternative<mcp::jsonrpc::ErrorResponse>(pending.get()));
+
+    // What the transport reports now has nothing left to decide, also once the client is gone.
+    rig.client.reset();
+    held->completion.fail(sendFailure("after the end"));
+    CHECK(rig.reports->messagesOf("Client::dispatchOutboundMessage").empty());
+  }
+
+  rig.client.reset();
 }

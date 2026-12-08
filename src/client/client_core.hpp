@@ -185,6 +185,7 @@ private:
   using DiscoverCompletion = ::mcp::detail::Completion<DiscoverResult>;
   struct RequestState;
   struct DiscoverState;
+  struct OutboundSend;
 
   /// The thread the transport send of a request runs on.
   enum class SendOn : std::uint8_t
@@ -205,7 +206,15 @@ private:
   auto nextRequestId() -> jsonrpc::RequestId;
   auto applyInitializeDefaults(jsonrpc::Request &request) const -> void;
   auto applyModernMeta(jsonrpc::Request &request, const lifecycle::session::RequestOptions &options) const -> void;
+  /// The router's outbound sender: hands @p message to the transport. Throws when the
+  /// transport refuses before this returns; what it reports later goes to the request (see
+  /// onOutboundSendCompleted()).
   auto dispatchOutboundMessage(jsonrpc::Message message) -> void;
+  /// Looks up what @p message needs for its send; throws when it cannot be sent at all.
+  auto beginOutboundSend(const jsonrpc::Message &message) -> std::shared_ptr<OutboundSend>;
+  /// What the transport's completion ends: the bookkeeping of one send. Returns what failed.
+  auto finishOutboundSend(const OutboundSend &send, std::exception_ptr failure) -> std::exception_ptr;
+  auto onOutboundSendCompleted(const std::shared_ptr<OutboundSend> &send, const std::exception_ptr &failure, bool dropped) -> void;
   static auto requestSchemaKey(const jsonrpc::RequestId &id) -> std::string;
   auto isPendingInitializeResponse(const jsonrpc::Response &response) const -> bool;
   /// True once stop() has begun. It does not become false again.

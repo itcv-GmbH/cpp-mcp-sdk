@@ -17,12 +17,14 @@
 #include <utility>
 #include <variant>
 
+#include <boost/asio/any_io_executor.hpp>
 #include <boost/asio/post.hpp>
 
 #include "client/client_core.hpp"
 #include "client/client_internal.hpp"
 #include "mcp/auth/access_token_provider.hpp"
 #include "mcp/client/client_protocol_mode.hpp"
+#include "mcp/detail/completion.hpp"
 #include "mcp/detail/initialize_codec.hpp"
 #include "mcp/jsonrpc/error_factories.hpp"
 #include "mcp/jsonrpc/error_response.hpp"
@@ -1163,12 +1165,38 @@ static auto maybeSendFollowUpListenCancel(bool sendFollowUpCancel,
   return std::make_exception_ptr(std::runtime_error("subscriptions/listen was cancelled"));
 }
 
-static auto performTransportSend(const std::shared_ptr<transport::Transport> &transport, jsonrpc::Message message, bool &authorizationFailure) noexcept -> std::exception_ptr
+/// One message on its way through the transport.
+struct Client::Core::OutboundSend
+{
+  enum class Phase : std::uint8_t
+  {
+    kSending,  ///< dispatchOutboundMessage() has not returned and the transport has not completed
+    kReturned,  ///< dispatchOutboundMessage() returned first: the completion acts on a failure
+    kCompletedFirst,  ///< the transport completed first: dispatchOutboundMessage() throws `failure`
+    kDroppedFirst,  ///< the transport let go of the completion first, without completing
+  };
+
+  std::shared_ptr<transport::Transport> transport;
+  /// Set for a request.
+  std::optional<jsonrpc::RequestId> requestId;
+  std::optional<std::string> requestKey;
+  /// Set for a subscriptions/listen request.
+  std::shared_ptr<ActiveSubscription> listenSubscription;
+  /// Moved out of the client's table for the send.
+  std::shared_ptr<SendAuthContextCapture> authCapture;
+  std::atomic<Phase> phase {Phase::kSending};
+  /// Written by the completion before `phase` leaves kSending; read by
+  /// dispatchOutboundMessage() only after it has seen kCompletedFirst.
+  std::exception_ptr failure;
+};
+
+/// What a failed send is reported as, and whether it was an authorization failure (HTTP
+/// 401/403, or an exception of the token provider).
+static auto classifySendFailure(const std::exception_ptr &raw, bool &authorizationFailure) noexcept -> std::exception_ptr
 {
   try
   {
-    transport->send(std::move(message));
-    return nullptr;
+    std::rethrow_exception(raw);
   }
   catch (const AuthorizationFailure &marked)
   {
@@ -1178,99 +1206,181 @@ static auto performTransportSend(const std::shared_ptr<transport::Transport> &tr
   catch (const transport::http::HttpStatusError &error)
   {
     authorizationFailure = error.isAuthorizationFailure();
-    return std::current_exception();
+    return raw;
   }
   catch (...)
   {
-    return std::current_exception();
+    return raw;
   }
 }
 
-auto Client::Core::dispatchOutboundMessage(jsonrpc::Message message) -> void
+auto Client::Core::finishOutboundSend(const OutboundSend &send, std::exception_ptr failure) -> std::exception_ptr
 {
-  std::shared_ptr<transport::Transport> transport;
-  std::optional<std::string> requestKey;
-  std::optional<jsonrpc::RequestId> listenRequestId;
-  std::shared_ptr<ActiveSubscription> listenSubscription;
-  std::shared_ptr<SendAuthContextCapture> authCapture;
+  // An authorization failure is recorded for the request, so whoever sent it can report it as
+  // is; the router gets the original exception, as for any other failed send.
+  bool authorizationFailure = false;
+  if (failure != nullptr)
+  {
+    failure = classifySendFailure(failure, authorizationFailure);
+  }
+
+  if (send.listenSubscription != nullptr && failure == nullptr)
+  {
+    bool sendFollowUpCancel = false;
+    {
+      const std::scoped_lock lock(mutex_);
+      send.listenSubscription->sendCompleted = true;
+      sendFollowUpCancel = send.listenSubscription->cancelled.load() && send.listenSubscription->cancelSentViaNotification;
+    }
+    Core *const self = this;
+    failure = maybeSendFollowUpListenCancel(sendFollowUpCancel,
+                                            send.transport->isRunning(),
+                                            send.requestId,
+                                            [self](std::string method, std::optional<jsonrpc::JsonValue> params) -> void
+                                            { self->sendNotificationWithoutProbe(std::move(method), std::move(params)); });
+  }
+  if (send.requestKey.has_value())
   {
     const std::scoped_lock lock(mutex_);
-    transport = transport_;
+    requestInputSchemas_.erase(*send.requestKey);
+    if (authorizationFailure)
+    {
+      authorizationFailures_[*send.requestKey] = failure;
+    }
+  }
+  return failure;
+}
+
+auto Client::Core::onOutboundSendCompleted(const std::shared_ptr<OutboundSend> &send, const std::exception_ptr &failure, bool dropped) -> void
+{
+  if (dropped)
+  {
+    // A completion let go inside the call that got it usually means that call throws:
+    // dispatchOutboundMessage() then knows the reason.
+    OutboundSend::Phase expected = OutboundSend::Phase::kSending;
+    if (send->phase.compare_exchange_strong(expected, OutboundSend::Phase::kDroppedFirst))
+    {
+      return;
+    }
+  }
+
+  const std::exception_ptr reported = finishOutboundSend(*send, failure);
+  send->failure = reported;
+  OutboundSend::Phase expected = OutboundSend::Phase::kSending;
+  if (send->phase.compare_exchange_strong(expected, OutboundSend::Phase::kCompletedFirst) || reported == nullptr)
+  {
+    return;
+  }
+
+  // The transport reports the failure after the sender returned.
+  if (send->requestId.has_value())
+  {
+    static_cast<void>(router_.failOutboundRequest(*send->requestId, detail::describeException(reported)));
+    return;
+  }
+  reportError(errorReporter_, "Client::dispatchOutboundMessage", detail::describeException(reported));
+}
+
+auto Client::Core::beginOutboundSend(const jsonrpc::Message &message) -> std::shared_ptr<OutboundSend>
+{
+  const auto send = std::make_shared<OutboundSend>();
+  {
+    const std::scoped_lock lock(mutex_);
+    send->transport = transport_;
     if (std::holds_alternative<jsonrpc::Request>(message))
     {
       const auto &request = std::get<jsonrpc::Request>(message);
-      const jsonrpc::RequestId &requestId = request.id;
-      requestKey = requestSchemaKey(requestId);
-      const auto captureIt = requestAuthCaptures_.find(*requestKey);
+      send->requestId = request.id;
+      send->requestKey = requestSchemaKey(request.id);
+      const auto captureIt = requestAuthCaptures_.find(*send->requestKey);
       if (captureIt != requestAuthCaptures_.end())
       {
-        authCapture = std::move(captureIt->second);
+        send->authCapture = std::move(captureIt->second);
         requestAuthCaptures_.erase(captureIt);
       }
 
       if (request.method == kSubscriptionsListenMethod)
       {
-        const std::string idKey = subscriptionIdKey(requestId);
+        const std::string idKey = subscriptionIdKey(request.id);
         const auto subIt = activeSubscriptions_.find(idKey);
         if (subIt == activeSubscriptions_.end() || !subIt->second || subIt->second->cancelled.load() || !subscriptionsEnabled_.load())
         {
-          requestInputSchemas_.erase(*requestKey);
+          requestInputSchemas_.erase(*send->requestKey);
           throw std::runtime_error("subscriptions/listen was cancelled");
         }
         subIt->second->sendStarted = true;
-        listenRequestId = requestId;
-        listenSubscription = subIt->second;
+        send->listenSubscription = subIt->second;
       }
     }
   }
 
-  if (!transport || !transport->isRunning())
+  if (!send->transport || !send->transport->isRunning())
   {
-    if (requestKey.has_value())
+    if (send->requestKey.has_value())
     {
-      clearRequestSendState(*requestKey);
+      clearRequestSendState(*send->requestKey);
     }
-    throw std::runtime_error(!transport ? "Client transport is not attached" : "Client transport must be running before sending messages");
+    throw std::runtime_error(!send->transport ? "Client transport is not attached" : "Client transport must be running before sending messages");
+  }
+  return send;
+}
+
+auto Client::Core::dispatchOutboundMessage(jsonrpc::Message message) -> void
+{
+  const std::shared_ptr<OutboundSend> send = beginOutboundSend(message);
+
+  ::mcp::detail::Completion<void> completion(
+    boost::asio::any_io_executor {},
+    [weakSelf = weak_from_this(), send](const ::mcp::detail::Completion<void>::Result &result) -> void
+    {
+      const std::shared_ptr<Core> self = weakSelf.lock();
+      if (!self)
+      {
+        return;
+      }
+      const auto *error = std::get_if<::mcp::detail::Completion<void>::Error>(&result);
+      if (error == nullptr)
+      {
+        self->onOutboundSendCompleted(send, nullptr, /*dropped=*/false);
+        return;
+      }
+      self->onOutboundSendCompleted(send, error->exception != nullptr ? error->exception : std::make_exception_ptr(std::runtime_error(error->message)), error->isDropped());
+    });
+
+  std::exception_ptr thrown;
+  {
+    const SendAuthContextCapture::Scope authCaptureScope(send->authCapture.get());
+    const ActiveListenCancelScope listenCancelScope(send->listenSubscription ? &send->listenSubscription->cancelled : nullptr);
+    try
+    {
+      send->transport->asyncSend(std::move(message), std::move(completion));
+    }
+    catch (...)
+    {
+      thrown = std::current_exception();
+    }
   }
 
-  // An authorization failure (HTTP 401/403, or an exception of the token
-  // provider) is recorded for the request, so the caller of
-  // router_.sendRequest() can report it as is; the router itself gets the
-  // original exception, as for any other failed send.
-  bool authorizationFailure = false;
-  std::exception_ptr failure;
+  OutboundSend::Phase phase = OutboundSend::Phase::kSending;
+  if (send->phase.compare_exchange_strong(phase, OutboundSend::Phase::kReturned))
   {
-    const SendAuthContextCapture::Scope authCaptureScope(authCapture.get());
-    const ActiveListenCancelScope listenCancelScope(listenSubscription ? &listenSubscription->cancelled : nullptr);
-    failure = performTransportSend(transport, std::move(message), authorizationFailure);
-  }
-  if (listenSubscription != nullptr && failure == nullptr)
-  {
-    bool sendFollowUpCancel = false;
+    if (thrown == nullptr)
     {
-      const std::scoped_lock lock(mutex_);
-      listenSubscription->sendCompleted = true;
-      sendFollowUpCancel = listenSubscription->cancelled.load() && listenSubscription->cancelSentViaNotification;
+      return;  // the transport completes later
     }
-    failure = maybeSendFollowUpListenCancel(sendFollowUpCancel,
-                                            transport->isRunning(),
-                                            listenRequestId,
-                                            [this](std::string method, std::optional<jsonrpc::JsonValue> params) -> void
-                                            { sendNotificationWithoutProbe(std::move(method), std::move(params)); });
-  }
-  if (requestKey.has_value())
-  {
-    const std::scoped_lock lock(mutex_);
-    requestInputSchemas_.erase(*requestKey);
-    if (authorizationFailure)
-    {
-      authorizationFailures_[*requestKey] = failure;
-    }
+    // asyncSend() threw and kept the completion: what it completes with later is not waited for.
+    std::rethrow_exception(finishOutboundSend(*send, thrown));
   }
 
-  if (failure != nullptr)
+  if (phase == OutboundSend::Phase::kDroppedFirst)
   {
-    std::rethrow_exception(failure);
+    const std::exception_ptr unsent = thrown != nullptr ? thrown : std::make_exception_ptr(std::runtime_error("The transport dropped the message without sending it."));
+    std::rethrow_exception(finishOutboundSend(*send, unsent));
+  }
+
+  if (send->failure != nullptr)
+  {
+    std::rethrow_exception(send->failure);
   }
 }
 

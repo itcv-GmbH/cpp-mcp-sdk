@@ -1,7 +1,10 @@
 #pragma once
 
+#include <exception>
 #include <memory>
+#include <utility>
 
+#include <mcp/detail/completion.hpp>
 #include <mcp/export.hpp>
 #include <mcp/jsonrpc/all.hpp>
 #include <mcp/session.hpp>
@@ -25,6 +28,7 @@ namespace mcp::transport
  * - stop() - Idempotent and noexcept; called during teardown
  * - isRunning() - Query method, noexcept
  * - send() - Called during operation
+ * - asyncSend() - Called during operation; what the SDK itself sends with
  *
  * @par Concurrency Rules:
  * 1. attach() must complete before start() is called.
@@ -65,6 +69,31 @@ public:
   virtual auto stop() -> void = 0;
   virtual auto isRunning() const noexcept -> bool = 0;
   virtual auto send(jsonrpc::Message message) -> void = 0;
+
+  /// Sends @p message and reports through @p completion, exactly once, whether that worked. A
+  /// transport whose send() waits for an exchange with the peer overrides this to return at
+  /// once and to complete later, from any thread. The default calls send() on the calling
+  /// thread and completes before it returns, so a transport that only implements send() works
+  /// unchanged; the SDK calls it on the thread of the caller that sends, or on
+  /// `Runtime::handlerExecutor()`, never on an I/O thread.
+  virtual auto asyncSend(jsonrpc::Message message, ::mcp::detail::Completion<void> completion) -> void
+  {
+    try
+    {
+      send(std::move(message));
+    }
+    catch (const std::exception &error)
+    {
+      completion.fail(::mcp::detail::Completion<void>::Error::failed(error.what(), std::current_exception()));
+      return;
+    }
+    catch (...)
+    {
+      completion.fail(::mcp::detail::Completion<void>::Error::failed("unknown exception", std::current_exception()));
+      return;
+    }
+    completion.complete();
+  }
 
   /// Ends every open long-lived response stream, so blocked send() calls on
   /// them return; default no-op.

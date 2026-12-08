@@ -134,6 +134,11 @@ public:
   /// its future/callback with an internal error response.
   auto abortInFlightRequest(const RequestId &requestId, std::string_view reason) -> bool;
 
+  /// For an outbound sender that returned and learns afterwards that @p requestId was not sent:
+  /// completes the request like a sender that threw, with @p detail as the error data. Returns
+  /// false when the request is no longer in flight.
+  auto failOutboundRequest(const RequestId &requestId, std::string_view detail) -> bool;
+
   /// Aborts every currently in-flight outbound request immediately, cancelling all timeout timers
   /// and completing their futures/callbacks with an internal error.
   auto abortAllInFlightRequests(std::string_view reason) -> std::size_t;

@@ -1090,6 +1090,23 @@ public:
     return true;
   }
 
+  auto failOutboundRequest(const RequestId &requestId, std::string_view detail) -> bool
+  {
+    const auto frame = activity_.tryEnter();
+    std::shared_ptr<OutboundState> unsent;
+    {
+      const std::scoped_lock lock(mutex_);
+      unsent = popInFlightLocked(requestId);
+    }
+    if (unsent == nullptr)
+    {
+      return false;
+    }
+    unsent->cancelSource.cancel();
+    static_cast<void>(completeWith(unsent->completion, detail::makeInternalErrorResponse(requestId, "Failed to send outbound request.", std::string(detail))));
+    return true;
+  }
+
   auto abortAllInFlightRequests(std::string_view reason) -> std::size_t
   {
     const std::string reasonStr(reason);
@@ -2151,6 +2168,12 @@ auto Router::abortInFlightRequest(const RequestId &requestId, std::string_view r
 {
   const std::shared_ptr<Core> core = core_;
   return core != nullptr && core->abortInFlightRequest(requestId, reason);
+}
+
+auto Router::failOutboundRequest(const RequestId &requestId, std::string_view detail) -> bool
+{
+  const std::shared_ptr<Core> core = core_;
+  return core != nullptr && core->failOutboundRequest(requestId, detail);
 }
 
 auto Router::abortAllInFlightRequests(std::string_view reason) -> std::size_t
