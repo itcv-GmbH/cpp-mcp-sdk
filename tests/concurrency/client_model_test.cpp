@@ -1,8 +1,9 @@
 // Acceptance tests for package CLI: the client core
 // (.mydocs/plans/plan-concurrency-model.md, sections 6.7 and 8.7;
-// registry tests/extensions/registry/cm_planned.json, scenarios CM-P-061..CM-N-073).
+// registry tests/extensions/registry/cm_planned.json, scenarios CM-P-060..CM-N-073).
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -29,11 +30,14 @@
 #include <mcp/jsonrpc/all.hpp>
 #include <mcp/lifecycle/session.hpp>
 #include <mcp/lifecycle/session/session_options.hpp>
+#include <mcp/mrtr/core_types.hpp>
+#include <mcp/mrtr/input_required_result.hpp>
 #include <mcp/runtime/runtime.hpp>
 #include <mcp/runtime/runtime_options.hpp>
 #include <mcp/sdk/error_reporter.hpp>
 #include <mcp/sdk/meta.hpp>
 #include <mcp/sdk/version.hpp>
+#include <mcp/server/call_tool_result.hpp>
 #include <mcp/server/subscription.hpp>
 #include <mcp/transport/http/http_status_error.hpp>
 #include <mcp/transport/transport.hpp>
@@ -1354,4 +1358,659 @@ TEST_CASE("client: an accessor never returns a view into state a later initializ
   // The view outlives the stop of the client; it lives as long as the session.
   CHECK(*version == mcp::sdk::kProtocolVersion20251125);
   CHECK(after->protocolVersion() == mcp::sdk::kProtocolVersion20251125);
+}
+
+TEST_CASE("client: stop called from an SDK-run callback completes and every pending future is ready", "[concurrency][cm][CM-P-070]")
+{
+  for (const CallbackKind kind : kCallbackKinds)
+  {
+    CAPTURE(nameOf(kind));
+
+    struct Outcome
+    {
+      std::weak_ptr<Client> client;
+      std::vector<std::future<Response>> pending;
+      std::promise<bool> allReadyWhenStopReturned;
+      std::atomic<int> calls {0};
+    };
+    const auto outcome = std::make_shared<Outcome>();
+    std::future<bool> allReady = outcome->allReadyWhenStopReturned.get_future();
+
+    const std::function<void()> action = [outcome]() -> void
+    {
+      if (outcome->calls.fetch_add(1) != 0)
+      {
+        return;
+      }
+      bool ready = false;
+      if (const std::shared_ptr<Client> client = outcome->client.lock())
+      {
+        client->stop();
+        ready = std::all_of(outcome->pending.begin(),
+                            outcome->pending.end(),
+                            [](const std::future<Response> &future) -> bool { return future.wait_for(std::chrono::seconds(0)) == std::future_status::ready; });
+      }
+      outcome->allReadyWhenStopReturned.set_value(ready);
+    };
+
+    CallbackRig rig(action);
+    outcome->client = rig.stateless.client;
+    constexpr std::size_t kPending = 3;
+    for (std::size_t index = 0; index < kPending; ++index)
+    {
+      outcome->pending.push_back(rig.stateless.client->sendRequest("test/slow", JsonValue::object()));
+    }
+    REQUIRE(requestsFor(rig.stateless.peer->sent(), "test/slow").size() == kPending);
+
+    rig.trigger(kind, *rig.stateless.client);
+    if (allReady.wait_for(kBound) != std::future_status::ready)
+    {
+      cm_support::failAndAbandon("Client::stop() did not return in a " + std::string(nameOf(kind)));
+    }
+    CHECK(allReady.get());
+    for (std::future<Response> &pending : outcome->pending)
+    {
+      REQUIRE(pending.wait_for(kBound) == std::future_status::ready);
+      CHECK(std::holds_alternative<mcp::jsonrpc::ErrorResponse>(pending.get()));
+    }
+    CHECK_FALSE(rig.subscription->isActive());
+
+    rig.stateless.client->stop();
+  }
+}
+
+TEST_CASE("client: 100 clients created and destroyed change the process thread count by zero", "[concurrency][cm][CM-P-069]")
+{
+  if (cm_support::processThreadCount() < 0)
+  {
+    SKIP("the thread count of the process is not measured on this platform");
+  }
+
+  const auto useOneClient = []() -> void
+  {
+    const Rig rig;
+    rig.peer->setScript([](const Request &request) -> std::optional<Response>
+                        { return makeSuccess(request.id, request.method == "initialize" ? makeInitializeResult() : JsonValue::object()); });
+    std::future<Response> initialized = rig.client->initialize();
+    REQUIRE(initialized.wait_for(kBound) == std::future_status::ready);
+    std::future<Response> answered = rig.client->sendRequest("ping", JsonValue::object());
+    REQUIRE(answered.wait_for(kBound) == std::future_status::ready);
+    rig.client->stop();
+  };
+
+  // The first client starts the threads of the shared runtime.
+  useOneClient();
+  const long before = cm_support::processThreadCount();
+
+  constexpr int kClients = 100;
+  for (int index = 0; index < kClients; ++index)
+  {
+    useOneClient();
+  }
+
+  INFO("threads before: " << before << ", after: " << cm_support::processThreadCount());
+  CHECK(cm_support::processThreadCount() == before);
+}
+
+TEST_CASE("client: an idle client adds no thread to a running runtime", "[concurrency][cm][CM-N-073]")
+{
+  if (cm_support::processThreadCount() < 0)
+  {
+    SKIP("the thread count of the process is not measured on this platform");
+  }
+
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = makeSmallRuntime();
+  // Every executor has run something: the threads of the runtime exist.
+  static_cast<void>(threadOf(runtime->ioExecutor()));
+  static_cast<void>(threadOf(runtime->handlerExecutor()));
+  static_cast<void>(threadOf(runtime->blockingExecutor()));
+  const long before = cm_support::processThreadCount();
+
+  const StatelessRig rig(runtime);
+  rig.peer->setScript(listeningScript(rig.peer));
+  rig.client->start();
+  const std::shared_ptr<mcp::client::ClientSubscription> subscription = rig.client->listen(toolsFilter(), [](const RequestContext &, const Notification &) -> void {});
+  mcp::lifecycle::session::RequestOptions options;
+  options.timeout = std::chrono::minutes(10);
+  std::future<Response> pending = rig.client->sendRequest("test/slow", JsonValue::object(), options);
+  REQUIRE(requestsFor(rig.peer->sent(), "test/slow").size() == 1);
+
+  // Started, with an open listen stream, a request in flight and its timeout armed.
+  CHECK(cm_support::processThreadCount() == before);
+
+  rig.client->stop();
+  CHECK(cm_support::processThreadCount() == before);
+  CHECK(pending.wait_for(kBound) == std::future_status::ready);
+  CHECK_FALSE(subscription->isActive());
+}
+
+TEST_CASE("client: a transport that only implements send works and its blocking send never occupies an I/O thread", "[concurrency][cm][CM-P-066]")
+{
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = makeSmallRuntime();
+  const std::thread::id ioThread = threadOf(runtime->ioExecutor());
+  const std::thread::id handlerThread = threadOf(runtime->handlerExecutor());
+  const std::thread::id blockingThread = threadOf(runtime->blockingExecutor());
+
+  struct Sends
+  {
+    std::mutex mutex;
+    std::optional<std::thread::id> requestSentOn;
+    std::promise<std::thread::id> cancelEntered;
+    std::promise<void> release;
+    std::shared_future<void> released = release.get_future().share();
+  };
+  const auto sends = std::make_shared<Sends>();
+  std::future<std::thread::id> cancelEntered = sends->cancelEntered.get_future();
+
+  // ScriptedPeer implements send() only; the client reaches it through the default asyncSend().
+  const StatelessRig rig(runtime);
+  rig.peer->setScript([](const Request &request) -> std::optional<Response>
+                      { return request.method == "server/discover" ? std::optional<Response>(makeSuccess(request.id, makeDiscoverResult())) : std::nullopt; });
+  rig.peer->setSendObserver(
+    [sends](const Message &message) -> void
+    {
+      if (const auto *request = std::get_if<Request>(&message); request != nullptr && request->method == "test/slow")
+      {
+        const std::scoped_lock lock(sends->mutex);
+        sends->requestSentOn = std::this_thread::get_id();
+        return;
+      }
+      if (const auto *notification = std::get_if<Notification>(&message); notification != nullptr && notification->method == "notifications/cancelled")
+      {
+        // A write that does not return: the peer does not take it.
+        sends->cancelEntered.set_value(std::this_thread::get_id());
+        static_cast<void>(sends->released.wait_for(kBound));
+      }
+    });
+  rig.client->start();
+
+  mcp::lifecycle::session::RequestOptions options;
+  options.timeout = std::chrono::milliseconds(50);
+  options.cancelOnTimeout = true;
+  std::future<Response> timedOut = rig.client->sendRequest("test/slow", JsonValue::object(), options);
+  {
+    // The application's own send runs on the application's thread, as it always did.
+    const std::scoped_lock lock(sends->mutex);
+    CHECK(sends->requestSentOn == std::optional<std::thread::id>(std::this_thread::get_id()));
+  }
+
+  // The timeout fires on the I/O executor; the cancellation it sends is written elsewhere.
+  REQUIRE(cancelEntered.wait_for(kBound) == std::future_status::ready);
+  const std::thread::id cancelSentOn = cancelEntered.get();
+  CHECK(cancelSentOn != ioThread);
+  CHECK((cancelSentOn == handlerThread || cancelSentOn == blockingThread));
+
+  // While that write blocks, the request has ended and the I/O executor still runs work.
+  CHECK(timedOut.wait_for(kBound) == std::future_status::ready);
+  const auto ioRan = std::make_shared<std::promise<void>>();
+  std::future<void> ioRanFuture = ioRan->get_future();
+  boost::asio::post(runtime->ioExecutor(), [ioRan]() -> void { ioRan->set_value(); });
+  CHECK(ioRanFuture.wait_for(kBound) == std::future_status::ready);
+
+  sends->release.set_value();
+  rig.client->stop();
+}
+
+namespace
+{
+
+auto makeCompleteToolResult() -> JsonValue
+{
+  JsonValue result = JsonValue::object();
+  result["resultType"] = std::string(mcp::sdk::kResultTypeComplete);
+  JsonValue block = JsonValue::object();
+  block["type"] = "text";
+  block["text"] = "done";
+  result["content"] = JsonValue::array();
+  result["content"].push_back(std::move(block));
+  return result;
+}
+
+/// An `input_required` result with an empty `inputRequests` object, which makes the client
+/// consult its input fetcher.
+auto makeInputRequiredResult() -> JsonValue
+{
+  JsonValue result = JsonValue::object();
+  result["resultType"] = std::string(mcp::sdk::kResultTypeInputRequired);
+  result["requestState"] = "round-state";
+  result["inputRequests"] = JsonValue::object();
+  return result;
+}
+
+}  // namespace
+
+TEST_CASE("client: an MRTR round completes on a manual runtime that another thread polls", "[concurrency][cm][CM-P-063]")
+{
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = mcp::runtime::Runtime::manual();
+  const StatelessRig rig(runtime);
+  rig.peer->setScript(
+    [](const Request &request) -> std::optional<Response>
+    {
+      if (request.method == "server/discover")
+      {
+        JsonValue discovered = makeDiscoverResult();
+        discovered["capabilities"]["tools"] = JsonValue::object();
+        return makeSuccess(request.id, std::move(discovered));
+      }
+      if (request.method == "tools/call")
+      {
+        const bool retry = request.params.has_value() && request.params->is_object() && request.params->contains("requestState");
+        return makeSuccess(request.id, retry ? makeCompleteToolResult() : makeInputRequiredResult());
+      }
+      return std::nullopt;
+    });
+
+  struct Fetches
+  {
+    std::mutex mutex;
+    std::vector<std::thread::id> threads;
+  };
+  const auto fetches = std::make_shared<Fetches>();
+  rig.client->setMrtrInputFetcher(
+    [fetches](const mcp::mrtr::InputRequiredResult &) -> std::optional<mcp::mrtr::InputResponses>
+    {
+      const std::scoped_lock lock(fetches->mutex);
+      fetches->threads.push_back(std::this_thread::get_id());
+      return mcp::mrtr::InputResponses {};
+    });
+
+  // On a manual runtime start() returns at once; the probe runs when the runtime is polled.
+  rig.client->start();
+
+  struct Call
+  {
+    std::promise<mcp::server::CallToolResult> result;
+    std::promise<std::thread::id> thread;
+  };
+  const auto call = std::make_shared<Call>();
+  std::future<mcp::server::CallToolResult> result = call->result.get_future();
+  std::future<std::thread::id> callerThread = call->thread.get_future();
+  // The typed method blocks its caller, so the caller is not the thread that polls.
+  std::thread caller(
+    [call, client = rig.client]() -> void
+    {
+      call->thread.set_value(std::this_thread::get_id());
+      try
+      {
+        call->result.set_value(client->callTool("echo"));
+      }
+      catch (...)
+      {
+        call->result.set_exception(std::current_exception());
+      }
+    });
+
+  // No thread but this one runs anything of the runtime.
+  const auto deadline = std::chrono::steady_clock::now() + kBound;
+  while (result.wait_for(std::chrono::seconds(0)) != std::future_status::ready && std::chrono::steady_clock::now() < deadline)
+  {
+    if (runtime->poll() == 0U)
+    {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  }
+  if (result.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+  {
+    cm_support::failAndAbandon("Client::callTool() did not return on a manual runtime that the test thread polled");
+  }
+  caller.join();
+
+  const mcp::server::CallToolResult called = result.get();
+  REQUIRE(called.content.size() == 1);
+  CHECK(called.content[0]["text"].as<std::string>() == "done");
+  CHECK(requestsFor(rig.peer->sent(), "tools/call").size() == 2);
+  {
+    // The input fetcher is a hook of the application: it ran on the thread that called callTool().
+    const std::scoped_lock lock(fetches->mutex);
+    CHECK(fetches->threads == std::vector<std::thread::id> {callerThread.get()});
+  }
+
+  rig.client->stop();
+}
+
+// --------------------------------------------------------------------------
+// Stop and drop on Runtime::manual(), step by step: nothing of the client
+// runs unless the thread of the cell polls, so each cell has one interleaving,
+// the one written here.
+// --------------------------------------------------------------------------
+
+namespace
+{
+
+enum class PendingState : std::uint8_t
+{
+  kIdle,
+  kRequestInFlight,
+  kRequestWithTimeout,
+  kSubscriptionOpen,
+  kProbePending,
+};
+
+enum class Origin : std::uint8_t
+{
+  kDrivingThread,
+  kRequestHandler,
+  kNotificationHandler,
+  kResponseCallback,
+  kStreamHandler,
+};
+
+enum class Ending : std::uint8_t
+{
+  kStop,
+  kDrop,
+};
+
+constexpr std::array<PendingState, 5> kPendingStates {
+  PendingState::kIdle, PendingState::kRequestInFlight, PendingState::kRequestWithTimeout, PendingState::kSubscriptionOpen, PendingState::kProbePending};
+constexpr std::array<Origin, 5> kOrigins {Origin::kDrivingThread, Origin::kRequestHandler, Origin::kNotificationHandler, Origin::kResponseCallback, Origin::kStreamHandler};
+constexpr std::array<Ending, 2> kEndings {Ending::kStop, Ending::kDrop};
+
+auto nameOf(PendingState state) -> std::string_view
+{
+  switch (state)
+  {
+    case PendingState::kIdle:
+      return "idle";
+    case PendingState::kRequestInFlight:
+      return "request-in-flight";
+    case PendingState::kRequestWithTimeout:
+      return "request-in-flight-with-timeout";
+    case PendingState::kSubscriptionOpen:
+      return "subscription-open";
+    case PendingState::kProbePending:
+      return "discover-probe-pending";
+  }
+  return "unknown";
+}
+
+auto nameOf(Origin origin) -> std::string_view
+{
+  switch (origin)
+  {
+    case Origin::kDrivingThread:
+      return "driving-thread";
+    case Origin::kRequestHandler:
+      return "request-handler";
+    case Origin::kNotificationHandler:
+      return "notification-handler";
+    case Origin::kResponseCallback:
+      return "response-callback";
+    case Origin::kStreamHandler:
+      return "subscription-callback";
+  }
+  return "unknown";
+}
+
+auto nameOf(Ending ending) -> std::string_view
+{
+  return ending == Ending::kStop ? "stop" : "drop";
+}
+
+/// While the probe is unanswered no stream opens and no response arrives.
+auto exists(PendingState state, Origin origin) -> bool
+{
+  return state != PendingState::kProbePending || (origin != Origin::kResponseCallback && origin != Origin::kStreamHandler);
+}
+
+/// One cell: a stateless client on a manual runtime in @p state, ended from @p origin. One
+/// thread builds it, polls the runtime and judges it.
+class ManualCell
+{
+public:
+  ManualCell(PendingState state, Origin origin, Ending ending)
+    : state_(state)
+    , origin_(origin)
+  {
+    shared_->ending = ending;
+    mcp::lifecycle::session::SessionOptions options;
+    options.runtime = runtime_;
+    shared_->client = Client::create(std::move(options));
+    shared_->client->setProtocolMode(ClientProtocolMode::kStateless);
+    peer_->bind(shared_->client);
+    shared_->client->attachTransport(peer_);
+    peer_->setScript(
+      [answerProbe = state != PendingState::kProbePending, listening = listeningScript(peer_)](const Request &request) -> std::optional<Response>
+      {
+        if (request.method == "server/discover" && !answerProbe)
+        {
+          return std::nullopt;
+        }
+        if (request.method == kAskMethod)
+        {
+          return makeSuccess(request.id, JsonValue::object());
+        }
+        return listening(request);
+      });
+  }
+
+  /// What does not hold in this cell; empty when everything does.
+  auto run() -> std::vector<std::string>
+  {
+    registerHandlers();
+    shared_->client->start();
+    drain();
+    addPending();
+    drain();
+
+    trigger(origin_);
+    drain();
+    judge();
+
+    // The handlers hold the state of the cell, which holds the client.
+    shared_->client.reset();
+    drain();
+    return problems_;
+  }
+
+private:
+  struct Shared
+  {
+    std::shared_ptr<Client> client;
+    Ending ending = Ending::kStop;
+    bool ended = false;
+    bool threw = false;
+    int lateCalls = 0;
+  };
+
+  /// What every origin runs: ends the client once; a later call is one too many.
+  static auto act(const std::shared_ptr<Shared> &shared) -> void
+  {
+    if (shared->ended)
+    {
+      ++shared->lateCalls;
+      return;
+    }
+    shared->ended = true;
+    try
+    {
+      if (shared->ending == Ending::kStop)
+      {
+        shared->client->stop();
+      }
+      else
+      {
+        shared->client.reset();
+      }
+    }
+    catch (...)
+    {
+      shared->threw = true;
+    }
+  }
+
+  auto drain() const -> void
+  {
+    while (runtime_->poll() > 0U)
+    {
+    }
+  }
+
+  auto registerHandlers() -> void
+  {
+    // Destroyed with the handler that holds it, which the client holds.
+    const std::shared_ptr<void> marker(nullptr, [gone = gone_](void *) -> void { *gone = true; });
+    shared_->client->registerRequestHandler(std::string(kActRequestMethod),
+                                            [shared = shared_](const RequestContext &, const Request &request) -> std::future<Response>
+                                            {
+                                              act(shared);
+                                              std::promise<Response> answer;
+                                              answer.set_value(makeSuccess(request.id, JsonValue::object()));
+                                              return answer.get_future();
+                                            });
+    shared_->client->registerNotificationHandler(std::string(kActNotificationMethod),
+                                                 [shared = shared_, marker](const RequestContext &, const Notification &) -> void
+                                                 {
+                                                   static_cast<void>(marker);
+                                                   act(shared);
+                                                 });
+  }
+
+  auto addPending() -> void
+  {
+    Client &client = *shared_->client;
+    if (state_ == PendingState::kRequestInFlight || state_ == PendingState::kProbePending)
+    {
+      pending_.push_back(client.sendRequest("test/slow", JsonValue::object()));
+    }
+    if (state_ == PendingState::kRequestWithTimeout)
+    {
+      mcp::lifecycle::session::RequestOptions options;
+      options.timeout = std::chrono::minutes(10);
+      pending_.push_back(client.sendRequest("test/slow", JsonValue::object(), options));
+    }
+    if (state_ == PendingState::kSubscriptionOpen || origin_ == Origin::kStreamHandler)
+    {
+      JsonValue params = JsonValue::object();
+      params["notifications"] = mcp::server::subscriptionFilterToJson(toolsFilter());
+      auto listen = client.dispatchSubscriptionListen(std::move(params),
+                                                      {},
+                                                      [shared = shared_](const RequestContext &, const Notification &notification) -> void
+                                                      {
+                                                        if (notification.method == kStreamMethod)
+                                                        {
+                                                          act(shared);
+                                                        }
+                                                      });
+      streamId_ = std::move(listen.first);
+      pending_.push_back(std::move(listen.second));
+    }
+  }
+
+  /// Makes @p origin run act(). The peer's messages go through the peer, which finds no client
+  /// once the last handle is gone.
+  auto trigger(Origin origin) -> void
+  {
+    switch (origin)
+    {
+      case Origin::kDrivingThread:
+        act(shared_);
+        return;
+      case Origin::kRequestHandler:
+      {
+        Request request;
+        request.id = std::string("act-") + std::to_string(++requestsMade_);
+        request.method = std::string(kActRequestMethod);
+        request.params = JsonValue::object();
+        peer_->deliver(Message {request});
+        return;
+      }
+      case Origin::kNotificationHandler:
+        peer_->deliver(Message {makeNotification(std::string(kActNotificationMethod))});
+        return;
+      case Origin::kResponseCallback:
+        shared_->client->sendRequestAsync(std::string(kAskMethod), JsonValue::object(), [shared = shared_](const Response &) -> void { act(shared); });
+        return;
+      case Origin::kStreamHandler:
+        if (streamId_.has_value())
+        {
+          peer_->deliver(Message {makeStreamNotification(*streamId_, kStreamMethod)});
+        }
+        return;
+    }
+  }
+
+  auto judge() -> void
+  {
+    if (!shared_->ended)
+    {
+      problems_.emplace_back("the origin never ran");
+    }
+    if (shared_->threw)
+    {
+      problems_.emplace_back("the call that ended the client threw");
+    }
+    for (const std::future<Response> &pending : pending_)
+    {
+      if (pending.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+      {
+        problems_.emplace_back("a future that was pending is not ready");
+      }
+    }
+
+    // The peer goes on talking: nothing of it reaches the application any more.
+    for (const Origin later : {Origin::kRequestHandler, Origin::kNotificationHandler, Origin::kStreamHandler})
+    {
+      try
+      {
+        trigger(later);
+      }
+      catch (const std::exception &)  // NOLINT(bugprone-empty-catch)
+      {
+        // A stopped client may refuse the message.
+      }
+    }
+    drain();
+    if (shared_->lateCalls != 0)
+    {
+      problems_.emplace_back("a callback started after the client had been ended");
+    }
+    if (shared_->ending == Ending::kDrop && !*gone_)
+    {
+      problems_.emplace_back("what the client held was not destroyed after its last handle was dropped");
+    }
+  }
+
+  PendingState state_;
+  Origin origin_;
+  std::shared_ptr<mcp::runtime::Runtime> runtime_ = mcp::runtime::Runtime::manual();
+  std::shared_ptr<ScriptedPeer> peer_ = std::make_shared<ScriptedPeer>();
+  std::shared_ptr<Shared> shared_ = std::make_shared<Shared>();
+  std::shared_ptr<bool> gone_ = std::make_shared<bool>(false);
+  std::vector<std::future<Response>> pending_;
+  std::optional<mcp::jsonrpc::RequestId> streamId_;
+  int requestsMade_ = 0;
+  std::vector<std::string> problems_;
+};
+
+}  // namespace
+
+TEST_CASE("client: stop and drop from every origin complete step by step on a manual runtime", "[concurrency][cm][CM-P-060]")
+{
+  std::size_t cells = 0;
+  for (const PendingState state : kPendingStates)
+  {
+    for (const Origin origin : kOrigins)
+    {
+      if (!exists(state, origin))
+      {
+        continue;
+      }
+      for (const Ending ending : kEndings)
+      {
+        const std::string name = std::string(nameOf(state)) + "/" + std::string(nameOf(origin)) + "/" + std::string(nameOf(ending));
+        const auto problems = std::make_shared<std::vector<std::string>>();
+        if (!cm_support::completesWithin(kBound, [problems, state, origin, ending]() -> void { *problems = ManualCell(state, origin, ending).run(); }))
+        {
+          cm_support::failAndAbandon("the cell " + name + " did not end while its own thread polled the runtime");
+        }
+        for (const std::string &problem : *problems)
+        {
+          FAIL_CHECK(name << ": " << problem);
+        }
+        ++cells;
+      }
+    }
+  }
+  CHECK(cells == 46);
 }

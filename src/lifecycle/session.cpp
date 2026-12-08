@@ -572,8 +572,10 @@ auto Session::sendRequest(const std::string &method, jsonrpc::JsonValue params, 
 
 auto Session::sendRequestAsync(const std::string &method, jsonrpc::JsonValue params, const ResponseCallback &callback, const RequestOptions &options) -> void
 {
-  std::future<jsonrpc::Response> responseFuture = sendRequest(method, std::move(params), options);
-  callback(responseFuture.get());
+  enforceOutboundRequestLifecycle(method, std::move(params), options);
+
+  // Compatibility wrapper, like sendRequest(): the callback gets the placeholder.
+  callback(jsonrpc::Response {jsonrpc::ErrorResponse {}});
 }
 
 static auto makeNotificationMessage(std::string method, std::optional<jsonrpc::JsonValue> params) -> jsonrpc::Message

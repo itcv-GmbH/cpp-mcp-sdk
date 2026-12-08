@@ -118,8 +118,9 @@ inline constexpr std::array<std::string_view, 2> kActions = {
 inline constexpr std::chrono::milliseconds kStopBound {2000};
 /// A stop, drop or dispatch still running after this long is a hang: the cell abandons the process.
 inline constexpr std::chrono::milliseconds kHangLimit {10000};
-/// The timeout armed by the state request-in-flight-with-timeout. The stop comes well before it.
-inline constexpr std::chrono::milliseconds kArmedTimeout {300};
+/// The timeout armed by the state request-in-flight-with-timeout. The stop comes well before it,
+/// also when a loaded machine takes its time to set up the stop origin after the request.
+inline constexpr std::chrono::milliseconds kArmedTimeout {1000};
 /// Effect (c): the time the object is given to quiesce after the stop returned (a time window, see README.md).
 inline constexpr std::chrono::milliseconds kQuiesceWindow {200};
 /// Effect (a) for a future the stopping frame itself owns: bounded wait after that frame returned.

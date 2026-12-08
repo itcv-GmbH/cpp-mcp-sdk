@@ -230,7 +230,17 @@ private:
 auto Client::Core::create(std::shared_ptr<lifecycle::Session> session, sdk::ErrorReporter errorReporter) -> std::shared_ptr<Core>
 {
   auto core = std::make_shared<Core>(std::move(session), std::move(errorReporter));
-  // After construction: the handlers hold the weak reference that exists only now.
+  // After construction: what follows holds the weak reference that exists only now.
+  core->router_.setOutboundMessageSender(
+    [weakSelf = std::weak_ptr<Core>(core)](const jsonrpc::RequestContext &, jsonrpc::Message message) -> void
+    {
+      const std::shared_ptr<Core> self = weakSelf.lock();
+      if (!self)
+      {
+        throw std::runtime_error("Client was destroyed before the message was sent");
+      }
+      self->dispatchOutboundMessage(std::move(message));
+    });
   core->registerInboundHandlers();
   return core;
 }
@@ -254,8 +264,6 @@ Client::Core::Core(std::shared_ptr<lifecycle::Session> session, sdk::ErrorReport
   }
 
   session_->setRole(lifecycle::session::SessionRole::kClient);
-
-  router_.setOutboundMessageSender([this](const jsonrpc::RequestContext &, jsonrpc::Message message) -> void { dispatchOutboundMessage(std::move(message)); });
 
   // io.modelcontextprotocol/tasks: `Mcp-Name` carries params.taskId on the
   // task methods (tasks.md "Routing Headers"), and `resultType: "task"` is

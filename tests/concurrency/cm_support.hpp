@@ -13,6 +13,13 @@
 #include <thread>
 #include <utility>
 
+#if defined(__APPLE__)
+#  include <mach/mach.h>
+#elif defined(__linux__)
+#  include <filesystem>
+#  include <system_error>
+#endif
+
 namespace cm_support
 {
 
@@ -74,6 +81,43 @@ template<typename Work>
   runner.join();
   finished.get();
   return true;
+}
+
+/// Threads of this process: task_threads() on macOS, /proc/self/task on Linux,
+/// -1 (not measured) elsewhere.
+[[nodiscard]] inline auto processThreadCount() -> long
+{
+#if defined(__APPLE__)
+  thread_act_array_t threads = nullptr;
+  mach_msg_type_number_t count = 0;
+  if (task_threads(mach_task_self(), &threads, &count) != KERN_SUCCESS)
+  {
+    return -1;
+  }
+  for (mach_msg_type_number_t index = 0; index < count; ++index)
+  {
+    mach_port_deallocate(mach_task_self(), threads[index]);  // NOLINT(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+  }
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast, performance-no-int-to-ptr) - task_threads(3) API
+  vm_deallocate(mach_task_self(), reinterpret_cast<vm_address_t>(threads), static_cast<vm_size_t>(count) * sizeof(thread_act_t));
+  return static_cast<long>(count);
+#elif defined(__linux__)
+  std::error_code error;
+  const std::filesystem::directory_iterator tasks("/proc/self/task", error);
+  if (error)
+  {
+    return -1;
+  }
+  long count = 0;
+  for (const auto &entry : tasks)
+  {
+    static_cast<void>(entry);
+    ++count;
+  }
+  return count;
+#else
+  return -1;
+#endif
 }
 
 }  // namespace cm_support

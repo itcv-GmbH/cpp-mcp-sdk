@@ -2,7 +2,6 @@
 // jsoncons::JsonValue operator[] is a map lookup, not array indexing - safe by design
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -127,17 +126,30 @@ namespace
 /// options set no timeout.
 constexpr std::chrono::milliseconds kListenAcknowledgmentTimeout {30000};
 
-/// Shared between Client::listen, its notification handler and the report
-/// of how the stream ended.
-struct ListenStartState  // NOLINT(llvm-prefer-static-over-anonymous-namespace)
+/// What ends the wait of Client::listen: the acknowledgment, or the end of the stream before
+/// one came.
+struct ListenStart  // NOLINT(llvm-prefer-static-over-anonymous-namespace)
 {
-  std::mutex mutex;
-  std::condition_variable condition;
-  bool acknowledged = false;
-  bool finished = false;
+  /// Set when the server acknowledged the subscription.
   std::optional<server::SubscriptionFilter> acknowledgedFilter;
   std::optional<jsonrpc::Response> finalResponse;
   std::optional<std::string> failure;
+};
+
+/// Shared between Client::listen, the arrival of the acknowledgment and the report of how the
+/// stream ended; whichever comes first settles it.
+struct ListenStartState  // NOLINT(llvm-prefer-static-over-anonymous-namespace)
+{
+  std::promise<ListenStart> outcome;
+  std::atomic<bool> settled {false};
+
+  auto settle(ListenStart start) -> void
+  {
+    if (!settled.exchange(true))
+    {
+      outcome.set_value(std::move(start));
+    }
+  }
 };
 
 }  // namespace
@@ -581,6 +593,7 @@ auto Client::Core::listen(const server::SubscriptionFilter &filter, jsonrpc::Not
   params["notifications"] = server::subscriptionFilterToJson(filter);
   // filter the server agreed to honor (2026-07-28 subscriptions).
   const auto start = std::make_shared<ListenStartState>();
+  std::future<ListenStart> startedFuture = start->outcome.get_future();
   // The acknowledgment is recorded where it arrives, so listen() does not depend on the thread
   // that runs the handler. The handler sees every notification of the stream, this one included.
   std::function<void(const jsonrpc::Notification &)> onArrival = [start](const jsonrpc::Notification &notification) -> void
@@ -597,15 +610,7 @@ auto Client::Core::listen(const server::SubscriptionFilter &filter, jsonrpc::Not
       agreed = server::parseSubscriptionFilter((*notification.params)["notifications"], parseError);
     }
 
-    {
-      const std::scoped_lock lock(start->mutex);
-      if (!start->acknowledged)
-      {
-        start->acknowledged = true;
-        start->acknowledgedFilter = agreed.value_or(server::SubscriptionFilter {});
-      }
-    }
-    start->condition.notify_all();
+    start->settle(ListenStart {agreed.value_or(server::SubscriptionFilter {}), std::nullopt, std::nullopt});
   };
 
   const std::chrono::milliseconds acknowledgmentTimeout = options.timeout.count() > 0 ? options.timeout : kListenAcknowledgmentTimeout;
@@ -660,13 +665,7 @@ auto Client::Core::listen(const server::SubscriptionFilter &filter, jsonrpc::Not
       endedSubscription->closed_.store(true);
     }
 
-    {
-      const std::scoped_lock lock(start->mutex);
-      start->finished = true;
-      start->finalResponse = std::move(finalResponse);
-      start->failure = std::move(failure);
-    }
-    start->condition.notify_all();
+    start->settle(ListenStart {std::nullopt, std::move(finalResponse), std::move(failure)});
   };
   lifecycle::session::RequestOptions streamOptions = std::move(options);
   streamOptions.timeout = std::chrono::milliseconds {0};
@@ -687,31 +686,28 @@ auto Client::Core::listen(const server::SubscriptionFilter &filter, jsonrpc::Not
     client->cancelSubscription(id);
   };
 
-  std::unique_lock<std::mutex> lock(start->mutex);
-  const bool settled = start->condition.wait_for(lock, acknowledgmentTimeout, [&start]() -> bool { return start->acknowledged || start->finished; });
-  if (settled && start->acknowledged)
+  // The caller's own thread waits for the acknowledgment.
+  if (startedFuture.wait_for(acknowledgmentTimeout) != std::future_status::ready)
   {
-    const std::scoped_lock stateLock(subscription->stateMutex_);
-    subscription->acknowledged_ = start->acknowledgedFilter;
-    return subscription;
-  }
-
-  if (!settled)
-  {
-    lock.unlock();
     subscription->cancel();
     throw std::runtime_error("subscriptions/listen was not acknowledged within " + std::to_string(acknowledgmentTimeout.count()) + " ms");
   }
 
-  // The stream ended without an acknowledgment: surface the server's error.
-  if (start->finalResponse.has_value() && std::holds_alternative<jsonrpc::ErrorResponse>(*start->finalResponse))
+  const ListenStart outcome = startedFuture.get();
+  if (outcome.acknowledgedFilter.has_value())
   {
-    const jsonrpc::Response refusal = *start->finalResponse;
-    lock.unlock();
-    static_cast<void>(responseToResultOrThrow(refusal, kSubscriptionsListenMethod));
+    const std::scoped_lock stateLock(subscription->stateMutex_);
+    subscription->acknowledged_ = outcome.acknowledgedFilter;
+    return subscription;
   }
 
-  throw std::runtime_error(start->failure.value_or(std::string("subscriptions/listen stream closed before it was acknowledged")));
+  // The stream ended without an acknowledgment: surface the server's error.
+  if (outcome.finalResponse.has_value() && std::holds_alternative<jsonrpc::ErrorResponse>(*outcome.finalResponse))
+  {
+    static_cast<void>(responseToResultOrThrow(*outcome.finalResponse, kSubscriptionsListenMethod));
+  }
+
+  throw std::runtime_error(outcome.failure.value_or(std::string("subscriptions/listen stream closed before it was acknowledged")));
 }
 
 auto ClientSubscription::acknowledgedFilter() const -> std::optional<server::SubscriptionFilter>
