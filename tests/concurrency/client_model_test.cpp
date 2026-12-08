@@ -20,9 +20,11 @@
 #include <variant>
 #include <vector>
 
+#include <boost/asio/post.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <mcp/client/client.hpp>
 #include <mcp/client/client_protocol_mode.hpp>
+#include <mcp/client/client_subscription.hpp>
 #include <mcp/detail/completion.hpp>
 #include <mcp/jsonrpc/all.hpp>
 #include <mcp/lifecycle/session.hpp>
@@ -32,6 +34,7 @@
 #include <mcp/sdk/error_reporter.hpp>
 #include <mcp/sdk/meta.hpp>
 #include <mcp/sdk/version.hpp>
+#include <mcp/server/subscription.hpp>
 #include <mcp/transport/http/http_status_error.hpp>
 #include <mcp/transport/transport.hpp>
 
@@ -71,6 +74,13 @@ public:
     script_ = std::move(script);
   }
 
+  /// Called for every message the client sends, inside send(), on the thread that sends.
+  auto setSendObserver(std::function<void(const Message &)> observer) -> void
+  {
+    const std::scoped_lock lock(mutex_);
+    observer_ = std::move(observer);
+  }
+
   auto attach(std::weak_ptr<mcp::lifecycle::Session> /*session*/) -> void override {}
 
   auto start() -> void override { running_.store(true); }
@@ -87,10 +97,16 @@ public:
     }
 
     Script script;
+    std::function<void(const Message &)> observer;
     {
       const std::scoped_lock lock(mutex_);
       sent_.push_back(message);
       script = script_;
+      observer = observer_;
+    }
+    if (observer)
+    {
+      observer(message);
     }
 
     const auto *request = std::get_if<Request>(&message);
@@ -134,6 +150,7 @@ private:
   mutable std::mutex mutex_;
   std::weak_ptr<Client> client_;
   Script script_;
+  std::function<void(const Message &)> observer_;
   std::vector<Message> sent_;
   std::atomic<bool> running_ {false};
 };
@@ -366,6 +383,78 @@ auto makeInitializeResult() -> JsonValue
   result["serverInfo"]["name"] = "peer";
   result["serverInfo"]["version"] = "1.0.0";
   return result;
+}
+
+constexpr std::string_view kStreamMethod = "notifications/test/stream";
+
+auto toolsFilter() -> mcp::server::SubscriptionFilter
+{
+  mcp::server::SubscriptionFilter filter;
+  filter.toolsListChanged = true;
+  return filter;
+}
+
+/// A notification on the stream of the listen request @p id; @p sequence numbers it.
+auto makeStreamNotification(const mcp::jsonrpc::RequestId &id, std::string_view method, int sequence = 0) -> Notification
+{
+  JsonValue meta = JsonValue::object();
+  if (const auto *number = std::get_if<std::int64_t>(&id); number != nullptr)
+  {
+    meta[std::string(mcp::sdk::kMetaSubscriptionIdKey)] = *number;
+  }
+  else
+  {
+    meta[std::string(mcp::sdk::kMetaSubscriptionIdKey)] = std::get<std::string>(id);
+  }
+
+  JsonValue params = JsonValue::object();
+  params["_meta"] = std::move(meta);
+  params["n"] = sequence;
+  if (method == mcp::server::kSubscriptionsAcknowledgedNotificationMethod)
+  {
+    params["notifications"] = mcp::server::subscriptionFilterToJson(toolsFilter());
+  }
+
+  Notification notification;
+  notification.method = std::string(method);
+  notification.params = std::move(params);
+  return notification;
+}
+
+/// Plays a 2026-07-28 server with subscriptions: answers server/discover and acknowledges every
+/// subscriptions/listen inside the send of its request, leaving the stream open. @p onListen
+/// runs first, on the thread that sends the request.
+auto listeningScript(const std::weak_ptr<ScriptedPeer> &weakPeer, std::function<void()> onListen = {}) -> ScriptedPeer::Script
+{
+  return [weakPeer, onListen = std::move(onListen)](const Request &request) -> std::optional<Response>
+  {
+    if (request.method == "server/discover")
+    {
+      return makeSuccess(request.id, makeDiscoverResult());
+    }
+    if (request.method == "subscriptions/listen")
+    {
+      if (onListen)
+      {
+        onListen();
+      }
+      if (const std::shared_ptr<ScriptedPeer> peer = weakPeer.lock())
+      {
+        peer->deliver(Message {makeStreamNotification(request.id, mcp::server::kSubscriptionsAcknowledgedNotificationMethod)});
+      }
+    }
+    return std::nullopt;
+  };
+}
+
+/// The thread that runs what is posted to @p executor, which has one thread.
+template<typename Executor>
+auto threadOf(const Executor &executor) -> std::thread::id
+{
+  const auto id = std::make_shared<std::promise<std::thread::id>>();
+  std::future<std::thread::id> result = id->get_future();
+  boost::asio::post(executor, [id]() -> void { id->set_value(std::this_thread::get_id()); });
+  return result.get();
 }
 
 }  // namespace
@@ -736,4 +825,166 @@ TEST_CASE("client: the answer to initialize waits for notifications/initialized 
   }
 
   client->stop();
+}
+
+TEST_CASE("client: the handler of a listen stream runs on the handler executor; cancel() does not wait for it and stop() does", "[concurrency][cm]")
+{
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = makeSmallRuntime();
+  StatelessRig rig(runtime);
+  rig.peer->setScript(listeningScript(rig.peer));
+  rig.client->start();
+  const std::thread::id handlerThread = threadOf(runtime->handlerExecutor());
+
+  struct HandlerState
+  {
+    std::mutex mutex;
+    std::vector<int> seen;
+    std::vector<std::thread::id> threads;
+    std::promise<void> entered;
+    std::once_flag enteredOnce;
+    std::promise<void> release;
+    std::shared_future<void> released = release.get_future().share();
+    std::atomic<bool> running {false};
+  };
+  const auto state = std::make_shared<HandlerState>();
+  std::future<void> entered = state->entered.get_future();
+
+  const std::shared_ptr<mcp::client::ClientSubscription> subscription = rig.client->listen(toolsFilter(),
+                                                                                           [state](const RequestContext &, const Notification &notification) -> void
+                                                                                           {
+                                                                                             if (notification.method != kStreamMethod)
+                                                                                             {
+                                                                                               return;
+                                                                                             }
+                                                                                             {
+                                                                                               const std::scoped_lock lock(state->mutex);
+                                                                                               state->seen.push_back((*notification.params)["n"].as<int>());
+                                                                                               state->threads.push_back(std::this_thread::get_id());
+                                                                                             }
+                                                                                             state->running.store(true);
+                                                                                             std::call_once(state->enteredOnce, [&state]() -> void { state->entered.set_value(); });
+                                                                                             static_cast<void>(state->released.wait_for(kBound));
+                                                                                             state->running.store(false);
+                                                                                           });
+  const mcp::jsonrpc::RequestId id = subscription->subscriptionId();
+
+  // Three notifications arrive on this thread. None runs the handler here: every delivery
+  // returns, although the first notification is still in its handler.
+  for (int sequence = 1; sequence <= 3; ++sequence)
+  {
+    rig.peer->deliver(Message {makeStreamNotification(id, kStreamMethod, sequence)});
+  }
+  REQUIRE(entered.wait_for(kBound) == std::future_status::ready);
+  REQUIRE(state->running.load());
+
+  // cancel() does not wait for the call in progress ...
+  if (!cm_support::completesWithin(std::chrono::seconds(2), [subscription]() -> void { subscription->cancel(); }))
+  {
+    state->release.set_value();
+    cm_support::failAndAbandon("ClientSubscription::cancel() waited for a handler call in progress");
+  }
+  CHECK(state->running.load());
+
+  // ... and stop() does.
+  const auto stopped = std::make_shared<std::promise<void>>();
+  std::future<void> stopReturned = stopped->get_future();
+  std::thread stopper(
+    [client = rig.client, stopped]() -> void
+    {
+      client->stop();
+      stopped->set_value();
+    });
+  CHECK(stopReturned.wait_for(std::chrono::milliseconds(100)) == std::future_status::timeout);
+  state->release.set_value();
+  if (stopReturned.wait_for(kBound) != std::future_status::ready)
+  {
+    stopper.detach();
+    cm_support::failAndAbandon("Client::stop() did not return after the handler of a listen stream had returned");
+  }
+  stopper.join();
+
+  const std::scoped_lock lock(state->mutex);
+  // What was queued behind the call in progress found no handler any more.
+  CHECK(state->seen == std::vector<int> {1});
+  REQUIRE(state->threads.size() == 1);
+  CHECK(state->threads.front() == handlerThread);
+}
+
+TEST_CASE("client: listen() sends its request on the calling thread", "[concurrency][cm]")
+{
+  constexpr std::size_t kStreams = 8;
+
+  StatelessRig rig(makeSmallRuntime());
+  struct Sends
+  {
+    std::mutex mutex;
+    std::vector<std::thread::id> threads;
+  };
+  const auto sends = std::make_shared<Sends>();
+  rig.peer->setScript(listeningScript(rig.peer,
+                                      [sends]() -> void
+                                      {
+                                        const std::scoped_lock lock(sends->mutex);
+                                        sends->threads.push_back(std::this_thread::get_id());
+                                      }));
+  rig.client->start();
+
+  std::vector<std::shared_ptr<mcp::client::ClientSubscription>> subscriptions;
+  for (std::size_t index = 0; index < kStreams; ++index)
+  {
+    subscriptions.push_back(rig.client->listen(toolsFilter(), nullptr));
+  }
+
+  {
+    // No stream has a thread of its own that sends for it.
+    const std::scoped_lock lock(sends->mutex);
+    CHECK(sends->threads == std::vector<std::thread::id>(kStreams, std::this_thread::get_id()));
+  }
+  CHECK(std::all_of(subscriptions.begin(), subscriptions.end(), [](const auto &subscription) -> bool { return subscription->isActive(); }));
+
+  rig.client->stop();
+  CHECK(std::none_of(subscriptions.begin(), subscriptions.end(), [](const auto &subscription) -> bool { return subscription->isActive(); }));
+}
+
+TEST_CASE("client: a listen that times out is ended on the blocking executor, not on the thread of its timer", "[concurrency][cm]")
+{
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = makeSmallRuntime();
+  StatelessRig rig(runtime);
+
+  // The thread that sends the cancellation of the stream.
+  const auto cancelThread = std::make_shared<std::promise<std::thread::id>>();
+  std::future<std::thread::id> cancelSentOn = cancelThread->get_future();
+  rig.peer->setSendObserver(
+    [cancelThread, once = std::make_shared<std::once_flag>()](const Message &message) -> void
+    {
+      const auto *notification = std::get_if<Notification>(&message);
+      if (notification != nullptr && notification->method == "notifications/cancelled")
+      {
+        std::call_once(*once, [&cancelThread]() -> void { cancelThread->set_value(std::this_thread::get_id()); });
+      }
+    });
+  rig.peer->setScript(listeningScript(rig.peer));
+  rig.client->start();
+  const std::thread::id ioThread = threadOf(runtime->ioExecutor());
+  const std::thread::id blockingThread = threadOf(runtime->blockingExecutor());
+
+  JsonValue params = JsonValue::object();
+  params["notifications"] = mcp::server::subscriptionFilterToJson(toolsFilter());
+  mcp::lifecycle::session::RequestOptions options;
+  options.timeout = std::chrono::milliseconds(50);
+  options.cancelOnTimeout = true;
+  auto listen = rig.client->dispatchSubscriptionListen(std::move(params), options, nullptr);
+
+  REQUIRE(cancelSentOn.wait_for(kBound) == std::future_status::ready);
+  const std::thread::id sender = cancelSentOn.get();
+  CHECK(sender != ioThread);
+  CHECK(sender == blockingThread);
+
+  REQUIRE(listen.second.wait_for(kBound) == std::future_status::ready);
+  const Response ended = listen.second.get();
+  const auto *error = std::get_if<mcp::jsonrpc::ErrorResponse>(&ended);
+  REQUIRE(error != nullptr);
+  CHECK(error->error.message == "Request timed out.");
+
+  rig.client->stop();
 }

@@ -80,6 +80,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **`detail::InboundLoop`**: `start()` after the loop body returned no longer terminates the process; a `start()` whose
   thread creation throws leaves `isRunning()` false so a later `start()` can run; and `join()` from two threads at once
   no longer races or fails with `std::system_error`.
+- **Client subscriptions**: when the cancellation of a `subscriptions/listen` stream cannot be sent
+  (`Client::cancelSubscription()`, `ClientSubscription::cancel()`, or a listen that timed out), the stream still ends
+  on the client's side: the future of `dispatchSubscriptionListen()` resolves, the handler is removed, the slot is
+  free and nothing of the request stays in flight. The failed send goes to the error reporter. Before, the exception
+  left the subscription cancelled but registered, and every later cancel returned without effect.
 
 ### Deprecated
 - `RouterOptions::completionPool`, `RouterOptions::timeoutPool`, and `Router::applySharedPools()` are deprecated no-ops;
@@ -102,8 +107,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `Client` request handlers and notification handlers run on `Runtime::handlerExecutor()` of the client's runtime
   (`SessionOptions::runtime`; the shared runtime when unset) instead of the thread the transport reads on: request
   handlers concurrently, notification handlers one at a time, in the order of arrival. A handler may therefore wait
-  for the server's reply to a request it sent, also over stdio, and may call `Client::stop()`. The handler of a
-  `subscriptions/listen` stream still runs on the transport's thread.
+  for the server's reply to a request it sent, also over stdio, and may call `Client::stop()`. The handlers of
+  `subscriptions/listen` streams (`listen()`, `listenTasks()`, `dispatchSubscriptionListen()`,
+  `registerSubscriptionHandler()`) are notification handlers in this sense; what one of them throws goes to the
+  error reporter.
 - `Client::sendRequestAsync()` no longer occupies a worker thread per outstanding request, and its callback runs on
   `Runtime::handlerExecutor()`, one at a time with the notification handlers, in the order the responses arrived.
   The callback of a request that is still pending when `Client::stop()` or `~Client()` runs is called once with an
@@ -113,6 +120,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   running: the request is sent when the probe has ended. On `Runtime::manual()`, `Client::start()` does not wait for
   the probe either; it runs when the runtime is polled.
 - A second `Client::stop()` returns once the first one has stopped the client; the transport is stopped once.
+- A `Client` owns no thread: its pool of four workers and the thread per `subscriptions/listen` stream are gone.
+  `listen()` and `dispatchSubscriptionListen()` send their request on the calling thread, like every other request.
+  A transport whose `send()` returns only when the response stream of the request has ended therefore holds
+  `listen()` for as long; such a transport implements `asyncSend()`.
+- `ClientSubscription::cancel()`, `Client::cancelSubscription()` and `Client::unregisterSubscriptionHandler()`
+  remove the handler and do not wait for a call of it that is in progress; only `Client::stop()` waits. Dropping the
+  last `ClientSubscription` leaves the subscription open. Both are now stated in the headers; `client.hpp` no
+  longer says that `cancelSubscription()` keeps the handler, which it removes.
 - `Client`: the thread that delivers the answer to `initialize` no longer waits until `notifications/initialized`
   has been sent. `Client::initialize()` is still answered only after that notification has been sent, so a request
   that follows never overtakes it. When the notification cannot be sent, the request ends with the internal error

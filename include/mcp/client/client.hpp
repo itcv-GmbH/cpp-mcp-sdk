@@ -106,11 +106,11 @@ namespace mcp::client
  *   peer sends, also for one passed to handleMessage(). Handlers of different requests may run at
  *   the same time. A handler may block, and may wait for the answer to a request it sends to the
  *   peer.
- * - Notification handlers (UrlElicitationCompletionHandler and the handlers of
- *   registerNotificationHandler()) run one at a time, in the order the notifications arrived,
- *   also for one passed to handleNotification() or handleMessage().
- * - The handler of a subscriptions/listen stream runs on the thread that delivers the stream's
- *   notifications.
+ * - Notification handlers (UrlElicitationCompletionHandler, the handlers of
+ *   registerNotificationHandler() and the handlers of subscriptions/listen streams: listen(),
+ *   listenTasks(), dispatchSubscriptionListen(), registerSubscriptionHandler()) run one at a
+ *   time, in the order the notifications arrived, also for one passed to handleNotification()
+ *   or handleMessage().
  * - handleRequest() runs the handler on the calling thread and returns its answer.
  * - A ResponseCallback (sendRequestAsync) runs once, on the handler executor too, one at a time
  *   with the notification handlers and in the order the responses arrived. It gets an error
@@ -299,13 +299,17 @@ public:
   auto dispatchSubscriptionListen(jsonrpc::JsonValue params, lifecycle::session::RequestOptions options = {}, jsonrpc::NotificationHandler handler = nullptr)
     -> std::pair<jsonrpc::RequestId, std::future<jsonrpc::Response>>;
   auto registerSubscriptionHandler(std::string subscriptionId, jsonrpc::NotificationHandler handler) -> void;
+  /// Removes the handler. It does not wait for a call of it that is in progress; only stop()
+  /// does.
   auto unregisterSubscriptionHandler(const std::string &subscriptionId) -> void;
   // Cancels an active listen stream: on 2026-07-28 Streamable HTTP by closing
   // its response stream (the cancellation signal there), otherwise via
-  // notifications/cancelled, after which the server closes the stream. Either
-  // way the future from dispatchSubscriptionListen resolves. Does not
-  // unregister the subscription handler; call unregisterSubscriptionHandler
-  // when the future resolves if no reissue is planned.
+  // notifications/cancelled, after which the server closes the stream. The
+  // stream ends on this side at once, whether or not the cancellation reaches
+  // the server: the future from dispatchSubscriptionListen resolves, the
+  // subscription handler is removed and the slot is free. A cancellation that
+  // cannot be sent goes to the error reporter. Like unregisterSubscriptionHandler(),
+  // it does not wait for a handler call that is in progress.
   auto cancelSubscription(const jsonrpc::RequestId &subscriptionId) -> void;
 
   // Subscriptions: opens a long-lived `subscriptions/listen` stream
@@ -405,14 +409,13 @@ public:
   /// authorization failure of the probe is what their future or callback reports. The typed
   /// methods and sendNotification() wait for the probe on the calling thread.
   auto start() -> void;
-  /// Stops the transport, the subscription workers and the session, answers every request that
+  /// Stops the transport and the session, ends every subscription, answers every request that
   /// is still pending with an error, and waits for the request handlers, notification handlers
   /// and response callbacks that run or are due, so nothing calls into this Client after stop()
-  /// returns. A request handler, a notification handler, a response callback and the work of a
-  /// task-augmented request may call stop(); it then does not wait for the handler or callback
-  /// it was called from, nor for callbacks queued behind that one. Calling stop() from the
-  /// handler of a listen() stream is not allowed and throws std::logic_error without mutating
-  /// state.
+  /// returns. A request handler, a notification handler (the handler of a listen() stream
+  /// included), a response callback and the work of a task-augmented request may call stop();
+  /// it then does not wait for the handler or callback it was called from, nor for callbacks
+  /// queued behind that one.
   auto stop() -> void;
   auto sendRequest(std::string method, jsonrpc::JsonValue params, lifecycle::session::RequestOptions options = {}) -> std::future<jsonrpc::Response>;
   auto sendRequestAsync(std::string method, jsonrpc::JsonValue params, const lifecycle::session::ResponseCallback &callback, lifecycle::session::RequestOptions options = {})

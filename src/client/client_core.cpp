@@ -15,7 +15,6 @@
 
 #include "client/client_core.hpp"
 
-#include <boost/asio/thread_pool.hpp>
 #include <jsoncons/json.hpp>
 
 #include "client/client_internal.hpp"
@@ -235,7 +234,6 @@ Client::Core::Core(std::shared_ptr<lifecycle::Session> session, sdk::ErrorReport
         opts.runtime = runtime;
         return opts;
       }())
-  , asyncWorkPool_(std::make_unique<boost::asio::thread_pool>(kClientAsyncWorkerCount))
 {
   if (!session_)
   {
@@ -501,14 +499,6 @@ auto Client::Core::endUnstartedWork(const std::vector<ProbeWaiter> &probeWaiters
 
 auto Client::Core::stop() -> void
 {
-  if (hasThreadRoleFor(this, ClientThreadRole::kAsyncWorker))
-  {
-    throw std::logic_error("Client::stop() cannot be called from an internal async worker thread");
-  }
-  if (hasThreadRoleFor(this, ClientThreadRole::kSubscriptionWorker))
-  {
-    throw std::logic_error("Client::stop() cannot be called from an internal subscription worker thread");
-  }
   if (hasThreadRoleFor(this, ClientThreadRole::kStdioReader))
   {
     throw std::logic_error("Client::stop() cannot be called from the stdio transport reader thread");
@@ -522,8 +512,6 @@ auto Client::Core::stop() -> void
   // released before any user callback, handler, or transport destructor runs.
   DrainedSubscriptions drained;
   std::shared_ptr<transport::Transport> transport;
-  std::vector<std::shared_ptr<SubscriptionWorker>> subscriptionWorkers;
-  std::unique_ptr<boost::asio::thread_pool> asyncWorkPool;
   std::vector<ProbeWaiter> probeWaiters;
   std::deque<DeferredWork> deferred;
 
@@ -541,20 +529,16 @@ auto Client::Core::stop() -> void
         scope_.close();
         deferred.swap(deferred_);
         probeWaiters.swap(probeWaiters_);
-        asyncWorkPool = std::move(asyncWorkPool_);
         transport = transport_;
         drained = drainActiveSubscriptionsLocked();
-        subscriptionWorkers = std::move(subscriptionWorkers_);
-        subscriptionWorkers_.clear();
       }
 
       endUnstartedWork(probeWaiters, deferred);
 
       cancelSubscriptionsForStop(transport, drained.active);
 
-      // End long-lived HTTP response streams and stop the transport
-      // unconditionally BEFORE joining workers so blocked stream sends and
-      // reader/listen loops finish before stop() returns.
+      // End long-lived HTTP response streams and stop the transport, so its reader and listen
+      // loops have ended before stop() returns.
       if (transport)
       {
         transport->closeStreams();
@@ -571,26 +555,11 @@ auto Client::Core::stop() -> void
         subscription->reportEnd(std::nullopt, stopFailure);
       }
 
-      for (const std::shared_ptr<SubscriptionWorker> &worker : subscriptionWorkers)
-      {
-        if (worker && worker->thread.joinable())
-        {
-          worker->thread.join();
-        }
-      }
-
-      if (asyncWorkPool)
-      {
-        asyncWorkPool->stop();
-        asyncWorkPool->join();
-      }
-
       session_->stop();
       stopDone_ = true;
     }
   }
-  // stopLock is released here before asyncWorkPool, subscriptionWorkers,
-  // transport, and drained (user functors) are destroyed.
+  // stopLock is released here, before transport and drained (user functors) are destroyed.
 
   // Deferred work that is running, and handlers and callbacks of the router, run on the
   // runtime's threads. One of them may be inside this function too, waiting for stopMutex_, so

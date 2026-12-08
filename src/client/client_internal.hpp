@@ -56,7 +56,6 @@ inline constexpr std::string_view kPromptsListChangedNotificationMethod = "notif
 
 inline constexpr std::string_view kAuthContextFingerprintSalt = "mcp-sdk-auth-context";
 
-inline constexpr std::size_t kClientAsyncWorkerCount = 4U;
 // Bounds for the era probe: a silent legacy peer must not hang start() or
 // the first request forever.
 inline constexpr auto kDiscoverProbeTimeout = std::chrono::milliseconds {5000};
@@ -67,8 +66,6 @@ inline auto suppressException() noexcept -> void {}
 
 enum class ClientThreadRole : std::uint8_t
 {
-  kAsyncWorker,
-  kSubscriptionWorker,
   kStdioReader,
   kTransportInbound,
 };
@@ -77,7 +74,7 @@ struct OwnedClientFrame
 {
   /// The client core that owns the frame's thread; compared, never dereferenced.
   const void *owner = nullptr;
-  ClientThreadRole role = ClientThreadRole::kAsyncWorker;
+  ClientThreadRole role = ClientThreadRole::kTransportInbound;
   OwnedClientFrame *previous = nullptr;
 };
 
@@ -141,6 +138,21 @@ struct Client::Core::SendAuthContextCapture
   }
 };
 
+/// The application's handler of one subscriptions/listen stream. A notification keeps the entry
+/// it arrived for, so what arrived before the stream ended still reaches the handler. `revoked`
+/// is set when the application itself gives the handler up (cancel, unregister, replacement) or
+/// the listen timed out: what has not reached the handler by then never does.
+struct Client::Core::SubscriptionHandlerEntry
+{
+  explicit SubscriptionHandlerEntry(jsonrpc::NotificationHandler callable)
+    : handler(std::move(callable))
+  {
+  }
+
+  jsonrpc::NotificationHandler handler;
+  std::atomic<bool> revoked {false};
+};
+
 struct Client::Core::ActiveSubscription
 {
   jsonrpc::RequestId id;
@@ -149,7 +161,6 @@ struct Client::Core::ActiveSubscription
   /// What the SDK tracks about the stream; called where a notification of the stream arrives.
   std::function<void(const jsonrpc::Notification &)> onArrival;
   std::shared_ptr<boost::asio::steady_timer> timeoutTimer;
-  std::weak_ptr<SubscriptionWorker> worker;
   bool cancelOnTimeout = true;
   bool sendStarted = false;
   bool sendCompleted = false;
@@ -193,17 +204,10 @@ struct Client::Core::ActiveSubscription
   }
 };
 
-struct Client::Core::SubscriptionWorker
-{
-  std::thread thread;
-  std::atomic<bool> done {false};
-  std::atomic<bool> cancelled {false};
-};
-
 struct Client::Core::DrainedSubscriptions
 {
   std::vector<std::shared_ptr<ActiveSubscription>> active;
-  std::unordered_map<std::string, jsonrpc::NotificationHandler> handlers;
+  std::unordered_map<std::string, std::shared_ptr<SubscriptionHandlerEntry>> handlers;
 };
 
 namespace detail

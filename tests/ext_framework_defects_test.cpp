@@ -2585,7 +2585,7 @@ TEST_CASE("Lifecycle: dropping last shared_ptr<Client> on any client-owned threa
     }
   }
 
-  SECTION("2. asyncWorkPool_ (listen timeout callback)")
+  SECTION("2. listen timeout (the handler is destroyed when the stream is given up)")
   {
     auto client = mcp::client::Client::create();
     client->setProtocolMode(mcp::client::ClientProtocolMode::kStateless);
@@ -2624,152 +2624,9 @@ TEST_CASE("Lifecycle: dropping last shared_ptr<Client> on any client-owned threa
       REQUIRE(gate->cv.wait_for(lock, kGateTimeout, [&gate]() -> bool { return gate->workerDropped; }));
       REQUIRE(gate->dropThreadId != mainThreadId);
     }
-    mcp::client::Client::waitForDeferredDeletions();
-    REQUIRE(sentinel->destroyed.load());
-    {
-      const std::scoped_lock lock(sentinel->mutex);
-      REQUIRE(sentinel->destroyThreadId != mainThreadId);
-    }
-  }
-
-  SECTION("3. SubscriptionWorker thread")
-  {
-    const auto gate = std::make_shared<DropGate>();
-    const auto workerEntered = std::make_shared<std::atomic<bool>>(false);
-
-    class SubWorkerDropTransport final : public mcp::transport::Transport
-    {
-    public:
-      SubWorkerDropTransport(std::weak_ptr<mcp::client::Client> client, std::shared_ptr<DropGate> gate, std::shared_ptr<std::atomic<bool>> workerEntered)
-        : client_(std::move(client))
-        , gate_(std::move(gate))
-        , workerEntered_(std::move(workerEntered))
-      {
-      }
-
-      auto attach(std::weak_ptr<mcp::Session>) -> void override {}
-      auto start() -> void override { running_.store(true); }
-      auto stop() noexcept -> void override
-      {
-        running_.store(false);
-        {
-          const std::scoped_lock lock(gate_->mutex);
-          gate_->mainDropped = true;
-        }
-        gate_->cv.notify_all();
-      }
-      auto isRunning() const noexcept -> bool override { return running_.load(); }
-      auto send(mcp::jsonrpc::Message message) -> void override
-      {
-        if (!std::holds_alternative<mcp::jsonrpc::Request>(message))
-        {
-          return;
-        }
-        const auto &request = std::get<mcp::jsonrpc::Request>(message);
-        if (request.method == "server/discover")
-        {
-          if (const auto client = client_.lock())
-          {
-            JsonValue res = JsonValue::object();
-            res["resultType"] = std::string(mcp::sdk::kResultTypeComplete);
-            res["supportedVersions"] = JsonValue::array({std::string(kModernVersion)});
-            res["capabilities"] = JsonValue::object();
-            res["capabilities"]["tools"] = JsonValue::object();
-            res["capabilities"]["tools"]["listChanged"] = true;
-            static_cast<void>(client->handleResponse(mcp::jsonrpc::RequestContext {}, makeSuccess(request.id, std::move(res))));
-          }
-          return;
-        }
-        if (request.method == "subscriptions/listen")
-        {
-          auto makeSubMeta = [&request]() -> JsonValue
-          {
-            JsonValue meta = JsonValue::object();
-            if (std::holds_alternative<std::int64_t>(request.id))
-            {
-              meta[std::string(mcp::sdk::kMetaSubscriptionIdKey)] = std::get<std::int64_t>(request.id);
-            }
-            else
-            {
-              meta[std::string(mcp::sdk::kMetaSubscriptionIdKey)] = std::get<std::string>(request.id);
-            }
-            return meta;
-          };
-          {
-            const std::scoped_lock lock(gate_->mutex);
-            workerEntered_->store(true);
-          }
-          gate_->cv.notify_all();
-
-          {
-            std::unique_lock<std::mutex> lock(gate_->mutex);
-            static_cast<void>(gate_->cv.wait_for(lock, kGateTimeout, [this]() -> bool { return gate_->mainDropped; }));
-          }
-          {
-            if (const auto client = client_.lock())
-            {
-              mcp::jsonrpc::Notification event;
-              event.method = "notifications/tools/list_changed";
-              event.params = JsonValue::object();
-              (*event.params)["_meta"] = makeSubMeta();
-              client->handleMessage(mcp::jsonrpc::RequestContext {}, mcp::jsonrpc::Message {std::move(event)});
-            }
-          }
-          // Local `client` shared_ptr has now dropped on SubscriptionWorker,
-          // enqueueing deferred deletion before we notify main.
-          {
-            const std::scoped_lock lock(gate_->mutex);
-            gate_->dropThreadId = std::this_thread::get_id();
-            gate_->workerDropped = true;
-          }
-          gate_->cv.notify_all();
-        }
-      }
-
-    private:
-      std::weak_ptr<mcp::client::Client> client_;
-      std::shared_ptr<DropGate> gate_;
-      std::shared_ptr<std::atomic<bool>> workerEntered_;
-      std::atomic<bool> running_ {false};
-    };
-
-    auto client = mcp::client::Client::create();
-    client->setProtocolMode(mcp::client::ClientProtocolMode::kStateless);
-    auto transport = std::make_shared<SubWorkerDropTransport>(client, gate, workerEntered);
-    client->attachTransport(transport);
-    client->start();
-    const auto sentinel = attachSentinel(client);
-
-    const auto clientSlot = std::make_shared<std::shared_ptr<mcp::client::Client>>(client);
-    JsonValue params = JsonValue::object();
-    params["notifications"] = JsonValue::object();
-    params["notifications"]["toolsListChanged"] = true;
-    auto [listenId, listenFuture] = client->dispatchSubscriptionListen(
-      std::move(params), {}, [clientSlot](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Notification &) -> void { clientSlot->reset(); });
-    static_cast<void>(listenId);
-    static_cast<void>(listenFuture);
-
-    {
-      std::unique_lock<std::mutex> lock(gate->mutex);
-      REQUIRE(gate->cv.wait_for(lock, kGateTimeout, [&workerEntered]() -> bool { return workerEntered->load(); }));
-    }
-
-    transport.reset();
-    client.reset();
-    REQUIRE_FALSE(sentinel->destroyed.load());
-    {
-      const std::scoped_lock lock(gate->mutex);
-      gate->mainDropped = true;
-    }
-    gate->cv.notify_all();
-
-    {
-      std::unique_lock<std::mutex> lock(gate->mutex);
-      REQUIRE(gate->cv.wait_for(lock, kGateTimeout, [&gate]() -> bool { return gate->workerDropped; }));
-      REQUIRE(gate->dropThreadId != mainThreadId);
-    }
-    mcp::client::Client::waitForDeferredDeletions();
-    REQUIRE(sentinel->destroyed.load());
+    // The timeout ends the stream on a thread of the runtime, which no client owns: the client is
+    // destroyed there, once the work that dropped it has returned.
+    REQUIRE(eventually([&sentinel]() -> bool { return sentinel->destroyed.load(); }));
     {
       const std::scoped_lock lock(sentinel->mutex);
       REQUIRE(sentinel->destroyThreadId != mainThreadId);
@@ -3363,76 +3220,6 @@ TEST_CASE("Lifecycle: waitForDeferredDeletions throws logic_error on every clien
       // D4), which no client owns: waitForDeferredDeletions() does not throw there.
       REQUIRE_FALSE(outcome->threwLogicError);
     }
-    client->stop();
-  }
-
-  SECTION("3. SubscriptionWorker thread")
-  {
-    const auto outcome = std::make_shared<ProbeOutcome>();
-
-    class SubProbeTransport final : public mcp::transport::Transport
-    {
-    public:
-      SubProbeTransport(std::weak_ptr<mcp::client::Client> client, std::shared_ptr<ProbeOutcome> outcome, std::function<void(const std::shared_ptr<ProbeOutcome> &)> probe)
-        : client_(std::move(client))
-        , outcome_(std::move(outcome))
-        , probe_(std::move(probe))
-      {
-      }
-      auto attach(std::weak_ptr<mcp::Session>) -> void override {}
-      auto start() -> void override { running_.store(true); }
-      auto stop() noexcept -> void override { running_.store(false); }
-      auto isRunning() const noexcept -> bool override { return running_.load(); }
-      auto send(mcp::jsonrpc::Message message) -> void override
-      {
-        if (!std::holds_alternative<mcp::jsonrpc::Request>(message))
-        {
-          return;
-        }
-        const auto &req = std::get<mcp::jsonrpc::Request>(message);
-        if (req.method == "server/discover")
-        {
-          if (const auto c = client_.lock())
-          {
-            JsonValue res = JsonValue::object();
-            res["resultType"] = std::string(mcp::sdk::kResultTypeComplete);
-            res["supportedVersions"] = JsonValue::array({std::string(kModernVersion)});
-            res["capabilities"] = JsonValue::object();
-            static_cast<void>(c->handleResponse(mcp::jsonrpc::RequestContext {}, makeSuccess(req.id, std::move(res))));
-          }
-          return;
-        }
-        if (req.method == "subscriptions/listen")
-        {
-          probe_(outcome_);
-          throw std::runtime_error("done");
-        }
-      }
-
-    private:
-      std::weak_ptr<mcp::client::Client> client_;
-      std::shared_ptr<ProbeOutcome> outcome_;
-      std::function<void(const std::shared_ptr<ProbeOutcome> &)> probe_;
-      std::atomic<bool> running_ {false};
-    };
-
-    auto client = mcp::client::Client::create();
-    client->setProtocolMode(mcp::client::ClientProtocolMode::kStateless);
-    auto transport = std::make_shared<SubProbeTransport>(client, outcome, probeWait);
-    client->attachTransport(transport);
-    client->start();
-
-    JsonValue params = JsonValue::object();
-    params["notifications"] = JsonValue::object();
-    auto [listenId, listenFuture] = client->dispatchSubscriptionListen(std::move(params));
-    static_cast<void>(listenId);
-
-    {
-      std::unique_lock<std::mutex> lock(outcome->mutex);
-      REQUIRE(outcome->cv.wait_for(lock, kGateTimeout, [&outcome]() -> bool { return outcome->done; }));
-      REQUIRE(outcome->threwLogicError);
-    }
-    REQUIRE(listenFuture.wait_for(kGateTimeout) == std::future_status::ready);
     client->stop();
   }
 
@@ -4040,7 +3827,7 @@ TEST_CASE("Lifecycle: Client::stop throws logic_error without half-stopping tran
     client->stop();
   }
 
-  SECTION("3. kSubscriptionWorker (HTTP listen handler) throws logic_error and keeps subscription active")
+  SECTION("3. HTTP listen handler: stop() returns, stops the transport and ends the stream")
   {
     const auto captured = std::make_shared<CapturedServer>();
     mcp::server::StreamableHttpServerRunner runner(listChangedAndEchoFactory(captured), makeRunnerOptions());
@@ -4078,10 +3865,12 @@ TEST_CASE("Lifecycle: Client::stop throws logic_error without half-stopping tran
     {
       std::unique_lock<std::mutex> lock(outcome->mutex);
       REQUIRE(outcome->cv.wait_for(lock, kGateTimeout, [&outcome]() -> bool { return outcome->done; }));
-      REQUIRE(outcome->threwLogicError);
+      // The handler of a stream runs on the handler executor, where Client::stop() is legal.
+      REQUIRE_FALSE(outcome->threwLogicError);
     }
-    REQUIRE(sub->isActive());
-    REQUIRE(client->listTools().tools.size() == 1U);
+    REQUIRE(eventually([&sub]() -> bool { return !sub->isActive(); }));
+    // The transport is stopped: a call fails instead of reaching the server.
+    REQUIRE_THROWS(client->listTools());
     client->stop();
     runner.stop();
   }

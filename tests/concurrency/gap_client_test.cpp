@@ -27,6 +27,7 @@
 #include <variant>
 #include <vector>
 
+#include <boost/asio/post.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <mcp/client/client.hpp>
 #include <mcp/client/client_protocol_mode.hpp>
@@ -35,6 +36,8 @@
 #include <mcp/lifecycle/session.hpp>
 #include <mcp/mrtr/core_types.hpp>
 #include <mcp/mrtr/input_required_result.hpp>
+#include <mcp/runtime/runtime.hpp>
+#include <mcp/runtime/runtime_options.hpp>
 #include <mcp/sdk/error_reporter.hpp>
 #include <mcp/sdk/meta.hpp>
 #include <mcp/sdk/version.hpp>
@@ -66,9 +69,6 @@ constexpr std::string_view kStreamMethod = "notifications/test/stream";
 constexpr auto kMustHappen = std::chrono::seconds(5);
 /// Bounded wait for a callback that a correct client delivers at once.
 constexpr auto kPromptly = std::chrono::seconds(2);
-/// How long a call that should wait for a running handler is given before the
-/// handler is released anyway (see runningWhenReturned).
-constexpr auto kHandlerGrace = std::chrono::seconds(1);
 
 auto makeSuccess(const mcp::jsonrpc::RequestId &id, JsonValue result) -> mcp::jsonrpc::Response
 {
@@ -562,8 +562,8 @@ auto tryListen(mcp::client::Client &client, mcp::jsonrpc::NotificationHandler ha
   return outcome;
 }
 
-/// A subscription handler that blocks on kStreamMethod until released
-/// (bounded), so a test knows exactly when an invocation is running.
+/// A handler that blocks until released (bounded), so a test knows exactly when an invocation
+/// is running.
 struct BlockingHandlerProbe
 {
   std::atomic<bool> running {false};
@@ -579,49 +579,6 @@ struct BlockingHandlerProbe
     std::call_once(releasedOnce, [this]() -> void { released.set_value(); });
   }
 };
-
-auto blockingHandler(const std::shared_ptr<BlockingHandlerProbe> &probe) -> mcp::jsonrpc::NotificationHandler
-{
-  return [probe](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Notification &notification) -> void
-  {
-    if (notification.method != kStreamMethod)
-    {
-      return;
-    }
-    probe->running.store(true);
-    std::call_once(probe->enteredOnce, [&probe]() -> void { probe->entered.set_value(); });
-    static_cast<void>(probe->releasedFuture.wait_for(kMustHappen));
-    probe->running.store(false);
-  };
-}
-
-/// Runs @p call on its own thread while the handler of @p probe is blocked,
-/// then releases the handler, and reports whether the handler was still
-/// running when @p call returned. A call that waits for the handler returns
-/// only after the release; one that does not returns at once, long before the
-/// release, so the answer does not depend on the grace period.
-auto runningWhenReturned(const std::shared_ptr<BlockingHandlerProbe> &probe, std::function<void()> call) -> bool
-{
-  const auto returned = std::make_shared<std::promise<bool>>();
-  std::future<bool> runningAtReturn = returned->get_future();
-  std::thread caller(
-    [probe, returned, call = std::move(call)]() -> void
-    {
-      try
-      {
-        call();
-      }
-      catch (...)  // NOLINT(bugprone-empty-catch) - only the timing of the return is observed
-      {
-      }
-      returned->set_value(probe->running.load());
-    });
-  static_cast<void>(runningAtReturn.wait_for(kHandlerGrace));
-  probe->release();
-  const bool running = runningAtReturn.get();
-  caller.join();
-  return running;
-}
 
 /// Source text with comment markers dropped and every whitespace run collapsed
 /// to one space, so a sentence that wraps across comment lines is one string.
@@ -760,7 +717,7 @@ TEST_CASE("client: on a Client without a shared owner, a listen() that timed out
 // does; nothing stays in flight.
 // ---------------------------------------------------------------------------
 
-TEST_CASE("client: cancelSubscription whose notifications/cancelled send fails still resolves the listen future", "[concurrency][gap][cm-prefix][GAP-P-702]")
+TEST_CASE("client: cancelSubscription whose notifications/cancelled send fails still resolves the listen future", "[concurrency][gap][GAP-P-702]")
 {
   SharedRig rig = startSharedClient();
   const auto probe = std::make_shared<StreamProbe>();
@@ -795,34 +752,32 @@ TEST_CASE("client: cancelSubscription whose notifications/cancelled send fails s
   rig.client->stop();
 }
 
-TEST_CASE("client: a listen whose timeout cancel fails to send leaves no request in flight", "[concurrency][gap][cm-prefix][GAP-N-702]")
+TEST_CASE("client: a listen whose timeout cancel fails to send leaves no request in flight", "[concurrency][gap][GAP-N-702]")
 {
-  SharedRig rig = startSharedClient();
+  // The timer of a listen ends the stream from the blocking executor. That executor has one
+  // thread here and the case holds it, so the stream cannot end before the listen's send is
+  // over (a timeout during the send takes the follow-up-cancel path instead).
+  mcp::runtime::RuntimeOptions runtimeOptions;
+  runtimeOptions.ioThreads = 1;
+  runtimeOptions.handlerThreads = 1;
+  runtimeOptions.blockingThreads = 1;
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = mcp::runtime::Runtime::create(runtimeOptions);
+  mcp::lifecycle::session::SessionOptions sessionOptions;
+  sessionOptions.runtime = runtime;
+  SharedRig rig = startSharedClient(sessionOptions);
   rig.peer->setListenReply(ScriptedPeer::ListenReply::kSilent);
   rig.peer->setCancelSends(ScriptedPeer::CancelSends::kFail);
 
-  // Today's listen timer runs on the client's four async workers. Four
-  // unanswered stateless requests occupy them, so the timer cannot run before
-  // the test releases them, and the test releases them only after the
-  // listen's send is over (a timeout during the send takes the follow-up-cancel
-  // path instead).
-  std::vector<std::future<mcp::jsonrpc::Response>> holds;
-  for (int index = 0; index < 4; ++index)
-  {
-    holds.push_back(rig.client->sendRequest("test/hold", JsonValue::object()));
-  }
-  REQUIRE(rig.peer->waitForRequests("test/hold", 4U));
+  const auto hold = std::make_shared<std::promise<void>>();
+  boost::asio::post(runtime->blockingExecutor(), [released = hold->get_future().share()]() -> void { static_cast<void>(released.wait_for(kMustHappen)); });
 
   mcp::lifecycle::session::RequestOptions options;
-  options.timeout = std::chrono::milliseconds(300);
+  options.timeout = std::chrono::milliseconds(50);
   options.cancelOnTimeout = true;
   auto listen = rig.client->dispatchSubscriptionListen(listenParams(), options, nullptr);
   const bool settled = rig.peer->waitForListenSendSettled();
   INFO("listen send settled before the timer ran: " << settled);
-  for (const mcp::jsonrpc::RequestId &holdId : rig.peer->requestIds("test/hold"))
-  {
-    rig.peer->deliver(mcp::jsonrpc::Message {std::get<mcp::jsonrpc::SuccessResponse>(makeSuccess(holdId, JsonValue::object()))});
-  }
+  hold->set_value();
 
   // The timer ended the stream ...
   REQUIRE(listen.second.wait_for(kMustHappen) == std::future_status::ready);
@@ -848,49 +803,12 @@ TEST_CASE("client: a listen whose timeout cancel fails to send leaves no request
 }
 
 // ---------------------------------------------------------------------------
-// G-41: handler invocations that outlive cancel() and unregistration
-// Model (6.5): when the call that ends a subscription returns, none of its
-// handler invocations runs on another thread, and none starts afterwards.
+// G-41: what reaches a handler after its subscription was abandoned
+// Decision D19 (Q4): cancel() and unregisterSubscriptionHandler() do not wait
+// for a handler call in progress; only Client::stop() does
+// (mcp_sdk_test_client_model covers both). What this row keeps: nothing that
+// arrives after the end reaches the handler.
 // ---------------------------------------------------------------------------
-
-TEST_CASE("client: ClientSubscription::cancel() does not return while the subscription handler runs on another thread", "[concurrency][gap][cm-prefix][GAP-N-703]")
-{
-  SharedRig rig = startSharedClient();
-  const auto probe = std::make_shared<BlockingHandlerProbe>();
-  const ListenOutcome opened = tryListen(*rig.client, blockingHandler(probe));
-  REQUIRE(opened.failure.empty());
-  const mcp::jsonrpc::RequestId id = opened.subscription->subscriptionId();
-
-  const std::shared_ptr<ScriptedPeer> peer = rig.peer;
-  std::thread reader([peer, id]() -> void { peer->deliver(mcp::jsonrpc::Message {makeStreamNotification(id, kStreamMethod)}); });
-  REQUIRE(probe->enteredFuture.wait_for(kMustHappen) == std::future_status::ready);
-
-  const std::shared_ptr<mcp::client::ClientSubscription> subscription = opened.subscription;
-  const bool handlerRunningAtReturn = runningWhenReturned(probe, [subscription]() -> void { subscription->cancel(); });
-  reader.join();
-
-  CHECK_FALSE(handlerRunningAtReturn);
-  rig.client->stop();
-}
-
-TEST_CASE("client: unregisterSubscriptionHandler does not return while the handler runs on another thread", "[concurrency][gap][cm-prefix][GAP-N-704]")
-{
-  SharedRig rig = startSharedClient();
-  const auto probe = std::make_shared<BlockingHandlerProbe>();
-  const mcp::jsonrpc::RequestId id = std::int64_t {4242};
-  rig.client->registerSubscriptionHandler("4242", blockingHandler(probe));
-
-  const std::shared_ptr<ScriptedPeer> peer = rig.peer;
-  std::thread reader([peer, id]() -> void { peer->deliver(mcp::jsonrpc::Message {makeStreamNotification(id, kStreamMethod)}); });
-  REQUIRE(probe->enteredFuture.wait_for(kMustHappen) == std::future_status::ready);
-
-  const std::shared_ptr<mcp::client::Client> client = rig.client;
-  const bool handlerRunningAtReturn = runningWhenReturned(probe, [client]() -> void { client->unregisterSubscriptionHandler("4242"); });
-  reader.join();
-
-  CHECK_FALSE(handlerRunningAtReturn);
-  rig.client->stop();
-}
 
 TEST_CASE("client: an acknowledgment that arrives after listen() timed out reaches no handler", "[concurrency][gap][GAP-N-705]")
 {
@@ -913,45 +831,12 @@ TEST_CASE("client: an acknowledgment that arrives after listen() timed out reach
 }
 
 // ---------------------------------------------------------------------------
-// G-43: dropping the last ClientSubscription handle
-// Model (6.5): a destructor is stop(); dropping the last handle cancels.
-// ---------------------------------------------------------------------------
-
-TEST_CASE("client: dropping the last ClientSubscription handle cancels its listen", "[concurrency][gap][cm-prefix][GAP-P-706]")
-{
-  SharedRig rig = startSharedClient();
-  ListenOutcome opened = tryListen(*rig.client, probeHandler(std::make_shared<StreamProbe>()));
-  REQUIRE(opened.failure.empty());
-  const mcp::jsonrpc::RequestId id = opened.subscription->subscriptionId();
-
-  opened.subscription.reset();
-
-  CHECK(rig.peer->cancelSent(id));
-  rig.client->stop();
-}
-
-TEST_CASE("client: after the last ClientSubscription handle is dropped, its stream reaches no handler", "[concurrency][gap][cm-prefix][GAP-N-706]")
-{
-  SharedRig rig = startSharedClient();
-  const auto probe = std::make_shared<StreamProbe>();
-  ListenOutcome opened = tryListen(*rig.client, probeHandler(probe));
-  REQUIRE(opened.failure.empty());
-  const mcp::jsonrpc::RequestId id = opened.subscription->subscriptionId();
-
-  opened.subscription.reset();
-  rig.peer->deliver(mcp::jsonrpc::Message {makeStreamNotification(id, kStreamMethod)});
-
-  CHECK(probe->streamNotifications.load() == 0);
-  rig.client->stop();
-}
-
-// ---------------------------------------------------------------------------
 // G-44 (client.hpp half): cancelSubscription and the subscription handler
 // The contract is observable: cancelSubscription removes the handler, so the
 // header must not say it keeps it.
 // ---------------------------------------------------------------------------
 
-TEST_CASE("client: client.hpp no longer says cancelSubscription keeps the subscription handler, which it removes", "[concurrency][gap][cm-prefix][GAP-N-707]")
+TEST_CASE("client: client.hpp no longer says cancelSubscription keeps the subscription handler, which it removes", "[concurrency][gap][GAP-N-707]")
 {
   SharedRig rig = startSharedClient();
   const auto probe = std::make_shared<StreamProbe>();

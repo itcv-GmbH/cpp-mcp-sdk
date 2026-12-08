@@ -17,8 +17,6 @@
 #include <utility>
 #include <vector>
 
-#include <boost/asio/thread_pool.hpp>
-
 #include "mcp/client/client.hpp"
 #include "mcp/client/detail/client_result_cache.hpp"
 #include "mcp/detail/async_scope.hpp"
@@ -145,7 +143,7 @@ public:
 private:
   struct SendAuthContextCapture;
   struct ActiveSubscription;
-  struct SubscriptionWorker;
+  struct SubscriptionHandlerEntry;
   struct DrainedSubscriptions;
 
   enum class ToolSchemaUpdateMode : std::uint8_t
@@ -234,18 +232,18 @@ private:
   {
     /// What the SDK itself tracks about the stream (the acknowledgment); runs where the notification arrives.
     std::function<void(const jsonrpc::Notification &)> onArrival;
-    /// The application's handler.
-    jsonrpc::NotificationHandler handler;
+    /// The application's handler; null when the stream has none.
+    std::shared_ptr<SubscriptionHandlerEntry> handler;
 
     [[nodiscard]] auto exists() const noexcept -> bool { return onArrival != nullptr || handler != nullptr; }
   };
   auto subscriptionTargetFor(const std::string &subscriptionId) const -> SubscriptionTarget;
   /// Hands @p notification to the subscriptions/listen stream it belongs to. Returns false when
-  /// it belongs to none. The stream's handler still runs on the calling thread.
+  /// it belongs to none. The application's handler of the stream runs in the router's ordered
+  /// callback queue, like the handler of any other notification.
   auto deliverToSubscription(const jsonrpc::RequestContext &context, const jsonrpc::Notification &notification) -> bool;
   /// What a notification changes in the client before any handler sees it.
   auto applyNotificationEffects(const jsonrpc::Notification &notification) -> void;
-  auto postManagedTask(std::function<void()> task) -> bool;
   /// Runs @p work on the blocking executor: once, with kRun. When the client stops first, stop()
   /// itself runs it with kStopped, so nothing the work completes is delivered after stop() returned.
   auto defer(DeferredWork work) -> void;
@@ -258,7 +256,6 @@ private:
   auto drainActiveSubscriptionsLocked() -> DrainedSubscriptions;
   auto cancelSubscriptionsForStop(const std::shared_ptr<transport::Transport> &transport, const std::vector<std::shared_ptr<ActiveSubscription>> &activeSubscriptions) -> void;
   auto sendNotificationWithoutProbe(std::string method, std::optional<jsonrpc::JsonValue> params) -> void;
-  auto reapFinishedSubscriptionWorkers() -> void;
   auto finishSubscription(const std::string &idKey, std::optional<jsonrpc::Response> response, const std::exception_ptr &failure) -> void;
   auto abortRouterRequest(const jsonrpc::RequestId &requestId, std::string_view reason) -> void;
   auto abortAllInFlightRequests(std::string_view reason) -> void;
@@ -266,16 +263,24 @@ private:
   auto registerRequestSendState(const std::string &requestKey, const std::optional<jsonrpc::JsonValue> &inputSchema, const std::shared_ptr<SendAuthContextCapture> &authCapture)
     -> void;
   auto clearRequestSendState(const std::string &requestKey) noexcept -> void;
-  // Sends one subscriptions/listen request on a managed subscription worker
-  // (see dispatchSubscriptionListen) and reports how its stream ended: the
-  // final response, or the exception that ended it. @p onStreamEnd runs
-  // exactly once. Returns the request id.
+  // Sends one subscriptions/listen request, on the calling thread like any other request, and
+  // reports how its stream ended: the final response, or the exception that ended it.
+  // @p onStreamEnd runs exactly once. Returns the request id.
   using SubscriptionStreamEnd = std::function<void(const jsonrpc::RequestId &, std::optional<jsonrpc::Response>, const std::exception_ptr &)>;
   auto startSubscriptionListen(jsonrpc::JsonValue params,
                                const lifecycle::session::RequestOptions &options,
                                jsonrpc::NotificationHandler handler,
                                SubscriptionStreamEnd onStreamEnd,
                                std::function<void(const jsonrpc::Notification &)> onArrival = {}) -> jsonrpc::RequestId;
+  /// Arms the timer that ends @p subscription after @p timeout; none for a timeout of zero.
+  /// Called with mutex_ held.
+  auto armSubscriptionTimeoutLocked(ActiveSubscription &subscription, std::chrono::milliseconds timeout) -> void;
+  /// Ends the subscription whose timer ran out. Runs as deferred work, not on the timer's thread.
+  auto onSubscriptionTimeout(const std::string &idKey, const jsonrpc::RequestId &requestId, bool cancelOnTimeout) -> void;
+  /// Tells the peer that the client ends @p subscription: by closing the response stream of its
+  /// request where the transport cancels that way, else with notifications/cancelled. A
+  /// cancellation that cannot be sent is reported, not thrown.
+  auto cancelListenOnWire(const std::shared_ptr<transport::Transport> &transport, ActiveSubscription &subscription, std::string_view reason) noexcept -> void;
   auto effectiveAuthContext(const lifecycle::session::RequestOptions &options) const -> std::string;
   auto resolveStoreAuthContext(const lifecycle::session::RequestOptions &options, const std::shared_ptr<SendAuthContextCapture> &capture) const -> std::string;
   static auto canStoreResponseInCache(const lifecycle::session::RequestOptions &options, const std::shared_ptr<SendAuthContextCapture> &capture) -> bool;
@@ -388,14 +393,10 @@ private:
   /// stopped cancels the task instead.
   auto startTaskWork(const jsonrpc::RequestContext &context, const jsonrpc::Request &work, const std::string &taskId) -> void;
 
-  // Teardown invariant: stop() stops the transport, aborts in-flight
-  // requests, runs what is still deferred, and joins the subscription workers
-  // and the worker pool before returning, so no client or router thread can
-  // touch this core after stop() returns. As a second line of defense in
-  // ~Core(), member declaration order guarantees reverse-order destruction
-  // tears down subscriptionWorkers_ -> asyncWorkPool_ -> router_ while
-  // transport_, per-request/subscription maps, errorReporter_, session_, and
-  // mutex_ are still alive (transport_ is already stopped by stop()).
+  // Teardown invariant: stop() stops the transport, aborts in-flight requests, ends every
+  // subscription and takes over what is still deferred. It returns once the deferred work,
+  // handlers and callbacks that were running have ended, so nothing touches this core after
+  // stop() returned. No thread belongs to this core.
   mutable std::mutex stopMutex_;
   /// Set by the stop() that has stopped the client; guarded by stopMutex_.
   bool stopDone_ = false;
@@ -442,7 +443,7 @@ private:
   mrtr::MrtrRoundTrip::InputFetcher mrtrInputFetcher_;
   /// Active subscriptions/listen notification demux, keyed by the listen
   /// request id (io.modelcontextprotocol/subscriptionId).
-  std::unordered_map<std::string, jsonrpc::NotificationHandler> subscriptionHandlers_;
+  std::unordered_map<std::string, std::shared_ptr<SubscriptionHandlerEntry>> subscriptionHandlers_;
   /// Open subscriptions/listen streams, keyed like subscriptionHandlers_.
   std::unordered_map<std::string, std::shared_ptr<ActiveSubscription>> activeSubscriptions_;
   /// Last-known tool input schemas by tool name, for Mcp-Param-* emission.
@@ -469,10 +470,6 @@ private:
   /// Holds a frame per piece of deferred work that runs. stop() closes it under mutex_ and joins it.
   ::mcp::detail::AsyncScope scope_;
   jsonrpc::Router router_;
-  std::unique_ptr<boost::asio::thread_pool> asyncWorkPool_;
-  /// Managed (joined) subscription send threads; never detached and reaped on
-  /// completion or stop().
-  std::vector<std::shared_ptr<SubscriptionWorker>> subscriptionWorkers_;
 };
 
 }  // namespace mcp::client

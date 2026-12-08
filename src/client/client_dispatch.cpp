@@ -971,7 +971,18 @@ auto Client::Core::deliverToSubscription(const jsonrpc::RequestContext &context,
   }
   if (target.handler)
   {
-    target.handler(context, notification);
+    // The application's handler runs in the router's ordered callback queue, like the handler
+    // of any other notification: not on this thread, which may be an I/O thread. The
+    // notification keeps the handler it arrived for, so it is not lost when the stream ends
+    // before its turn; a handler the application has given up meanwhile is not called.
+    router_.queueCallback(
+      [entry = target.handler, context, notification]() -> void
+      {
+        if (!entry->revoked.load())
+        {
+          entry->handler(context, notification);
+        }
+      });
   }
   return true;
 }

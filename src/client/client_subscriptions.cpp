@@ -12,7 +12,6 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
-#include <thread>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -70,10 +69,6 @@ auto Client::Core::drainActiveSubscriptionsLocked() -> DrainedSubscriptions
       continue;
     }
     entry.second->cancelled.store(true);
-    if (const auto worker = entry.second->worker.lock())
-    {
-      worker->cancelled.store(true, std::memory_order_release);
-    }
     if (entry.second->timeoutTimer)
     {
       entry.second->timeoutTimer->cancel();
@@ -164,39 +159,10 @@ auto Client::Core::maxConcurrentSubscriptions() const noexcept -> std::size_t
   return maxConcurrentSubscriptions_;
 }
 
-auto Client::Core::reapFinishedSubscriptionWorkers() -> void
-{
-  std::vector<std::shared_ptr<SubscriptionWorker>> finished;
-  {
-    const std::scoped_lock lock(mutex_);
-    auto next = subscriptionWorkers_.begin();
-    while (next != subscriptionWorkers_.end())
-    {
-      if (*next && (*next)->done.load(std::memory_order_acquire))
-      {
-        finished.push_back(std::move(*next));
-        next = subscriptionWorkers_.erase(next);
-      }
-      else
-      {
-        ++next;
-      }
-    }
-  }
-
-  for (const std::shared_ptr<SubscriptionWorker> &worker : finished)
-  {
-    if (worker && worker->thread.joinable())
-    {
-      worker->thread.join();
-    }
-  }
-}
-
 auto Client::Core::finishSubscription(const std::string &idKey, std::optional<jsonrpc::Response> response, const std::exception_ptr &failure) -> void
 {
   std::shared_ptr<ActiveSubscription> active;
-  jsonrpc::NotificationHandler removedHandler;
+  std::shared_ptr<SubscriptionHandlerEntry> removedHandler;
   {
     const std::scoped_lock lock(mutex_);
     const auto it = activeSubscriptions_.find(idKey);
@@ -208,10 +174,6 @@ auto Client::Core::finishSubscription(const std::string &idKey, std::optional<js
     activeSubscriptions_.erase(it);
     if (active)
     {
-      if (const auto worker = active->worker.lock())
-      {
-        worker->cancelled.store(true, std::memory_order_release);
-      }
       if (active->timeoutTimer)
       {
         active->timeoutTimer->cancel();
@@ -254,7 +216,117 @@ auto Client::Core::dispatchSubscriptionListen(jsonrpc::JsonValue params,
   return {std::move(id), std::move(resultFuture)};
 }
 
-// NOLINTNEXTLINE(readability-function-cognitive-complexity) - Subscription registration, send launch, and optional timeout wiring.
+auto Client::Core::armSubscriptionTimeoutLocked(ActiveSubscription &subscription, std::chrono::milliseconds timeout) -> void
+{
+  if (timeout.count() <= 0)
+  {
+    return;
+  }
+
+  subscription.timeoutTimer = std::make_shared<boost::asio::steady_timer>(runtime_->ioExecutor());
+  subscription.timeoutTimer->expires_after(timeout);
+  subscription.timeoutTimer->async_wait(
+    [weakSelf = weak_from_this(), idKey = subscription.idKey, requestId = subscription.id, cancelOnTimeout = subscription.cancelOnTimeout](
+      const boost::system::error_code &error) -> void
+    {
+      const std::shared_ptr<Core> self = error ? nullptr : weakSelf.lock();
+      if (!self)
+      {
+        return;
+      }
+      try
+      {
+        // A timer ends on an I/O thread, and ending the stream may send its cancellation.
+        self->defer(
+          [weakSelf, idKey, requestId, cancelOnTimeout](DeferredRun run) -> void
+          {
+            // A client that stops ends its subscriptions itself.
+            const std::shared_ptr<Core> core = run == DeferredRun::kRun ? weakSelf.lock() : nullptr;
+            if (core)
+            {
+              core->onSubscriptionTimeout(idKey, requestId, cancelOnTimeout);
+            }
+          });
+      }
+      catch (...)
+      {
+        reportCurrentException(self->errorReporter_, "Client::listen::timeout");
+      }
+    });
+}
+
+auto Client::Core::onSubscriptionTimeout(const std::string &idKey, const jsonrpc::RequestId &requestId, bool cancelOnTimeout) -> void
+{
+  std::shared_ptr<ActiveSubscription> timedOut;
+  // Destroyed after mutex_ is released.
+  std::shared_ptr<SubscriptionHandlerEntry> removedHandler;
+  std::shared_ptr<transport::Transport> transport;
+  bool wasSendStarted = false;
+  {
+    const std::scoped_lock lock(mutex_);
+    const auto it = activeSubscriptions_.find(idKey);
+    if (it == activeSubscriptions_.end() || !it->second)
+    {
+      return;
+    }
+    timedOut = std::move(it->second);
+    activeSubscriptions_.erase(it);
+    // Cancelled before the lock is released: a send that has not started yet finds no
+    // subscription, and the slot is free at once.
+    timedOut->cancelled.store(true);
+    wasSendStarted = timedOut->sendStarted;
+    timedOut->timeoutTimer.reset();
+    const auto handlerIt = subscriptionHandlers_.find(idKey);
+    if (handlerIt != subscriptionHandlers_.end())
+    {
+      // The listen is given up: what has not reached the handler yet does not reach it.
+      handlerIt->second->revoked.store(true);
+      removedHandler = std::move(handlerIt->second);
+      subscriptionHandlers_.erase(handlerIt);
+    }
+    transport = transport_;
+  }
+
+  if (wasSendStarted)
+  {
+    if (cancelOnTimeout)
+    {
+      cancelListenOnWire(transport, *timedOut, "Request timed out.");
+    }
+    abortRouterRequest(requestId, "Request timed out.");
+  }
+  timedOut->reportEnd(jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "Request timed out."), requestId), nullptr);
+}
+
+auto Client::Core::cancelListenOnWire(const std::shared_ptr<transport::Transport> &transport, ActiveSubscription &subscription, std::string_view reason) noexcept -> void
+{
+  // 2026-07-28 "Transport-Specific Cancellation": on Streamable HTTP closing the response stream
+  // of the listen request is the cancellation; other transports send notifications/cancelled
+  // (and the server writes no final response for a subscription the client cancelled).
+  try
+  {
+    if (transport && transport->closeRequestStream(subscription.id))
+    {
+      return;
+    }
+    {
+      const std::scoped_lock lock(mutex_);
+      subscription.cancelSentViaNotification = true;
+    }
+    if (!transport || !transport->isRunning())
+    {
+      return;
+    }
+    jsonrpc::Notification cancelNotification = util::cancellation::makeCancelledNotification(subscription.id, std::string(reason));
+    sendNotificationWithoutProbe(std::string(util::cancellation::kCancelledNotificationMethod), std::move(cancelNotification.params));
+  }
+  catch (...)
+  {
+    // The cancellation did not reach the peer. The stream ends on this side all the same.
+    reportCurrentException(errorReporter_, "Client::cancelSubscription");
+  }
+}
+
 auto Client::Core::startSubscriptionListen(jsonrpc::JsonValue params,
                                            const lifecycle::session::RequestOptions &options,
                                            jsonrpc::NotificationHandler handler,
@@ -268,8 +340,6 @@ auto Client::Core::startSubscriptionListen(jsonrpc::JsonValue params,
     throw std::runtime_error("subscriptions/listen requires stateless protocol mode (2026-07-28 and later)");
   }
 
-  reapFinishedSubscriptionWorkers();
-
   jsonrpc::Request request;
   request.id = nextRequestId();
   request.method = std::string(kSubscriptionsListenMethod);
@@ -280,191 +350,29 @@ auto Client::Core::startSubscriptionListen(jsonrpc::JsonValue params,
   const std::string idKey = subscriptionIdKey(requestId);
   const auto active = std::make_shared<ActiveSubscription>(requestId, idKey, std::move(onStreamEnd), options.cancelOnTimeout);
   active->onArrival = std::move(onArrival);
-  const auto requestPtr = std::make_shared<jsonrpc::Request>(std::move(request));
-  const auto worker = std::make_shared<SubscriptionWorker>();
-  active->worker = worker;
-  SubscriptionWorker *rawWorker = worker.get();
 
-  // Dispatch on a managed (joined) thread outside asyncWorkPool_ so long-lived
-  // blocking transports (Streamable HTTP live SSE) never starve ordinary
-  // request workers. For non-blocking transports (stdio, in-process), send()
-  // returns immediately and the thread exits at once; stream end is driven by
-  // handleResponse(), cancelSubscription(), disconnect, timer, or stop().
-  jsonrpc::NotificationHandler cleanupHandler;
-  bool started = false;
+  // Destroyed after mutex_ is released.
+  std::shared_ptr<SubscriptionHandlerEntry> unusedHandler;
+  bool registered = false;
   {
     const std::scoped_lock lock(mutex_);
     if (subscriptionsEnabled_.load() && asyncWorkEnabled_.load())
     {
-      std::size_t activeWorkerCount = 0U;
-      for (const std::shared_ptr<SubscriptionWorker> &existing : subscriptionWorkers_)
+      if (activeSubscriptions_.size() >= maxConcurrentSubscriptions_)
       {
-        if (existing && !existing->done.load(std::memory_order_acquire) && !existing->cancelled.load(std::memory_order_acquire))
-        {
-          ++activeWorkerCount;
-        }
-      }
-
-      if (activeSubscriptions_.size() >= maxConcurrentSubscriptions_ || activeWorkerCount >= maxConcurrentSubscriptions_)
-      {
-        // Suppress ~ActiveSubscription() end-report on synchronous rejection.
+        // A listen that is refused here reports no end of a stream.
         active->reported.store(true);
         throw std::runtime_error("Maximum concurrent subscriptions limit (" + std::to_string(maxConcurrentSubscriptions_) + ") reached");
       }
 
-      // Reserve before spawning the thread so push_back cannot throw after
-      // worker->thread starts.
-      subscriptionWorkers_.reserve(subscriptionWorkers_.size() + 1U);
-
-      if (handler)
-      {
-        subscriptionHandlers_[idKey] = std::move(handler);
-      }
-      activeSubscriptions_[idKey] = active;
       try
       {
-        // Create and arm timeoutTimer entirely while holding mutex_ so
-        // Client::stop() cannot destroy asyncWorkPool_ before async_wait()
-        // binds and completes registration, and no timer handle survives
-        // outside active->timeoutTimer.
-        if (options.timeout.count() > 0 && asyncWorkPool_)
+        if (handler)
         {
-          active->timeoutTimer = std::make_shared<boost::asio::steady_timer>(asyncWorkPool_->get_executor());
-          active->timeoutTimer->expires_after(options.timeout);
-          active->timeoutTimer->async_wait(
-            [this, idKey, requestId, cancelOnTimeout = options.cancelOnTimeout](const boost::system::error_code &errorCode) noexcept -> void
-            {
-              const ClientOwnedThreadGuard threadGuard(this, ClientThreadRole::kAsyncWorker);
-              std::shared_ptr<ActiveSubscription> timedOut;
-              jsonrpc::NotificationHandler removedHandler;
-              try
-              {
-                if (errorCode)
-                {
-                  return;
-                }
-
-                std::shared_ptr<transport::Transport> transport;
-                bool wasSendStarted = false;
-                {
-                  const std::scoped_lock timerLock(mutex_);
-                  const auto it = activeSubscriptions_.find(idKey);
-                  if (it == activeSubscriptions_.end())
-                  {
-                    return;
-                  }
-                  timedOut = std::move(it->second);
-                  activeSubscriptions_.erase(it);
-                  if (timedOut)
-                  {
-                    // Mark cancelled BEFORE unlocking so any pending worker
-                    // cannot send subscriptions/listen after timeout and the
-                    // cap slot is freed immediately.
-                    timedOut->cancelled.store(true);
-                    if (const auto worker = timedOut->worker.lock())
-                    {
-                      worker->cancelled.store(true, std::memory_order_release);
-                    }
-                    wasSendStarted = timedOut->sendStarted;
-                    if (timedOut->timeoutTimer)
-                    {
-                      timedOut->timeoutTimer->cancel();
-                      timedOut->timeoutTimer.reset();
-                    }
-                  }
-                  const auto handlerIt = subscriptionHandlers_.find(idKey);
-                  if (handlerIt != subscriptionHandlers_.end())
-                  {
-                    removedHandler = std::move(handlerIt->second);
-                    subscriptionHandlers_.erase(handlerIt);
-                  }
-                  transport = transport_;
-                }
-
-                if (cancelOnTimeout && wasSendStarted)
-                {
-                  if (!transport || !transport->closeRequestStream(requestId))
-                  {
-                    if (timedOut)
-                    {
-                      const std::scoped_lock timerLock(mutex_);
-                      timedOut->cancelSentViaNotification = true;
-                    }
-                    if (transport && transport->isRunning())
-                    {
-                      jsonrpc::Notification cancelNotification = util::cancellation::makeCancelledNotification(requestId, "Request timed out.");
-                      sendNotificationWithoutProbe(std::string(util::cancellation::kCancelledNotificationMethod), std::move(cancelNotification.params));
-                    }
-                  }
-                }
-
-                if (wasSendStarted)
-                {
-                  abortRouterRequest(requestId, "Request timed out.");
-                }
-                if (timedOut)
-                {
-                  timedOut->reportEnd(jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "Request timed out."), requestId), nullptr);
-                }
-              }
-              catch (...)
-              {
-                suppressException();
-              }
-              // Destroy removedHandler and timedOut (and any user callbacks)
-              // while ClientOwnedThreadGuard is still active.
-              removedHandler = nullptr;
-              timedOut.reset();
-            });
+          subscriptionHandlers_[idKey] = std::make_shared<SubscriptionHandlerEntry>(std::move(handler));
         }
-
-        worker->thread = std::thread(
-          [this, requestPtr = requestPtr, active = active, rawWorker]() mutable noexcept -> void
-          {
-            const ClientOwnedThreadGuard threadGuard(this, ClientThreadRole::kSubscriptionWorker);
-            try
-            {
-              if (active->cancelled.load() || !subscriptionsEnabled_.load())
-              {
-                finishSubscription(active->idKey, std::nullopt, std::make_exception_ptr(std::runtime_error("subscriptions/listen was cancelled")));
-              }
-              else
-              {
-                jsonrpc::OutboundRequestOptions outboundOptions;
-                outboundOptions.timeout = std::chrono::milliseconds {0};
-                outboundOptions.cancelOnTimeout = false;
-                auto listenFuture = router_.sendRequest(jsonrpc::RequestContext(), *requestPtr, std::move(outboundOptions));
-                if (const std::exception_ptr failure = takeAuthorizationFailure(requestPtr->id); failure != nullptr)
-                {
-                  finishSubscription(active->idKey, std::nullopt, failure);
-                }
-                else if (listenFuture.wait_for(std::chrono::seconds::zero()) == std::future_status::ready)
-                {
-                  try
-                  {
-                    finishSubscription(active->idKey, listenFuture.get(), nullptr);
-                  }
-                  catch (...)
-                  {
-                    finishSubscription(active->idKey, std::nullopt, std::current_exception());
-                  }
-                }
-              }
-            }
-            catch (...)
-            {
-              finishSubscription(active->idKey, std::nullopt, std::current_exception());
-            }
-
-            // Release captures and post background reaping while
-            // ClientOwnedThreadGuard is still active, then mark done as the
-            // worker's very last action so it never touches this Client again
-            // once a concurrent reap can remove it from subscriptionWorkers_.
-            active.reset();
-            requestPtr.reset();
-            static_cast<void>(postManagedTask([this]() -> void { reapFinishedSubscriptionWorkers(); }));
-            rawWorker->done.store(true, std::memory_order_release);
-          });
+        activeSubscriptions_[idKey] = active;
+        armSubscriptionTimeoutLocked(*active, options.timeout);
       }
       catch (...)
       {
@@ -479,21 +387,59 @@ auto Client::Core::startSubscriptionListen(jsonrpc::JsonValue params,
         const auto handlerIt = subscriptionHandlers_.find(idKey);
         if (handlerIt != subscriptionHandlers_.end())
         {
-          cleanupHandler = std::move(handlerIt->second);
+          unusedHandler = std::move(handlerIt->second);
           subscriptionHandlers_.erase(handlerIt);
         }
         throw;
       }
-
-      subscriptionWorkers_.push_back(worker);
-      started = true;
+      registered = true;
     }
   }
 
-  if (!started)
+  if (!registered)
   {
     active->reportEnd(std::nullopt, std::make_exception_ptr(std::runtime_error("subscriptions/listen was dropped because the client is stopping")));
     return requestId;
+  }
+
+  // The stream is one request of the router, sent like any other. Its completion ends the
+  // subscription with what the server closed the stream with, or with what kept the request
+  // from being sent. A subscription that this client ended first is gone by then.
+  jsonrpc::OutboundRequestOptions outboundOptions;
+  outboundOptions.timeout = std::chrono::milliseconds {0};
+  outboundOptions.cancelOnTimeout = false;
+  try
+  {
+    router_.sendRequestInline(jsonrpc::RequestContext(),
+                              std::move(request),
+                              std::move(outboundOptions),
+                              ResponseCompletion(
+                                [weakSelf = weak_from_this(), idKey, requestId](const ResponseCompletion::Result &result) -> void
+                                {
+                                  const std::shared_ptr<Core> self = weakSelf.lock();
+                                  if (!self)
+                                  {
+                                    return;
+                                  }
+                                  // An authorization failure of the send reaches the caller as the transport reported it.
+                                  if (const std::exception_ptr refused = self->takeAuthorizationFailure(requestId); refused != nullptr)
+                                  {
+                                    self->finishSubscription(idKey, std::nullopt, refused);
+                                    return;
+                                  }
+                                  if (const auto *response = std::get_if<jsonrpc::Response>(&result); response != nullptr)
+                                  {
+                                    self->finishSubscription(idKey, *response, nullptr);
+                                    return;
+                                  }
+                                  const auto &error = std::get<ResponseCompletion::Error>(result);
+                                  self->finishSubscription(
+                                    idKey, std::nullopt, error.exception != nullptr ? error.exception : std::make_exception_ptr(std::runtime_error(error.message)));
+                                }));
+  }
+  catch (...)
+  {
+    finishSubscription(idKey, std::nullopt, std::current_exception());
   }
 
   return requestId;
@@ -501,14 +447,11 @@ auto Client::Core::startSubscriptionListen(jsonrpc::JsonValue params,
 
 auto Client::Core::cancelSubscription(const jsonrpc::RequestId &subscriptionId) -> void
 {
-  // 2026-07-28 "Transport-Specific Cancellation": on Streamable HTTP closing
-  // the listen request's response stream is the cancellation; stdio sends
-  // notifications/cancelled (and the server writes no final response for a
-  // client-cancelled subscription).
   const std::string idKey = subscriptionIdKey(subscriptionId);
   std::shared_ptr<transport::Transport> transport;
   std::shared_ptr<ActiveSubscription> active;
-  jsonrpc::NotificationHandler removedHandler;
+  // Destroyed after mutex_ is released.
+  std::shared_ptr<SubscriptionHandlerEntry> removedHandler;
   bool wasSendStarted = false;
   {
     const std::scoped_lock lock(mutex_);
@@ -523,12 +466,14 @@ auto Client::Core::cancelSubscription(const jsonrpc::RequestId &subscriptionId) 
     {
       return;
     }
-    if (const auto worker = it->second->worker.lock())
-    {
-      worker->cancelled.store(true, std::memory_order_release);
-    }
     wasSendStarted = it->second->sendStarted;
     transport = transport_;
+    // The application gives the handler up: what has not reached it yet does not reach it.
+    const auto handlerIt = subscriptionHandlers_.find(idKey);
+    if (handlerIt != subscriptionHandlers_.end())
+    {
+      handlerIt->second->revoked.store(true);
+    }
     if (!wasSendStarted)
     {
       active = std::move(it->second);
@@ -538,7 +483,6 @@ auto Client::Core::cancelSubscription(const jsonrpc::RequestId &subscriptionId) 
         active->timeoutTimer->cancel();
         active->timeoutTimer.reset();
       }
-      const auto handlerIt = subscriptionHandlers_.find(idKey);
       if (handlerIt != subscriptionHandlers_.end())
       {
         removedHandler = std::move(handlerIt->second);
@@ -551,59 +495,52 @@ auto Client::Core::cancelSubscription(const jsonrpc::RequestId &subscriptionId) 
     }
   }
 
+  const std::exception_ptr cancelled = std::make_exception_ptr(std::runtime_error("Subscription cancelled"));
   if (!wasSendStarted)
   {
-    // Worker has not started sending yet and will see the subscription absent
-    // in dispatchOutboundMessage() before transport->send(); report cancel now
-    // without calling closeRequestStream() or sending notifications/cancelled.
-    active->reportEnd(std::nullopt, std::make_exception_ptr(std::runtime_error("Subscription cancelled")));
+    // The request has not been handed to the transport: its send finds no subscription and
+    // gives up, so nothing is cancelled on the wire.
+    active->reportEnd(std::nullopt, cancelled);
     return;
   }
 
-  if (transport && transport->closeRequestStream(subscriptionId))
-  {
-    // HTTP stream-close cancellation was accepted: free the active slot and
-    // settle the subscription immediately so an immediate listen() at the cap
-    // succeeds without waiting for the unwinding worker thread.
-    abortRouterRequest(subscriptionId, "Subscription cancelled");
-    finishSubscription(idKey, std::nullopt, std::make_exception_ptr(std::runtime_error("Subscription cancelled")));
-    return;
-  }
-
-  {
-    const std::scoped_lock lock(mutex_);
-    active->cancelSentViaNotification = true;
-  }
-
-  if (transport && transport->isRunning())
-  {
-    jsonrpc::Notification cancelNotification = util::cancellation::makeCancelledNotification(subscriptionId, "Subscription cancelled");
-    sendNotificationWithoutProbe(std::string(util::cancellation::kCancelledNotificationMethod), std::move(cancelNotification.params));
-  }
-
+  // The stream ends on this side whatever becomes of the cancellation on the wire: the slot is
+  // free for the next listen, and nothing of the request stays in flight.
+  cancelListenOnWire(transport, *active, "Subscription cancelled");
+  finishSubscription(idKey, std::nullopt, cancelled);
   abortRouterRequest(subscriptionId, "Subscription cancelled");
-  finishSubscription(idKey, std::nullopt, std::make_exception_ptr(std::runtime_error("Subscription cancelled")));
 }
 
 auto Client::Core::registerSubscriptionHandler(std::string subscriptionId, jsonrpc::NotificationHandler handler) -> void
 {
-  jsonrpc::NotificationHandler previous;
-  {
-    const std::scoped_lock lock(mutex_);
-    auto &slot = subscriptionHandlers_[std::move(subscriptionId)];
-    previous = std::move(slot);
-    slot = std::move(handler);
-  }
-}
-
-auto Client::Core::unregisterSubscriptionHandler(const std::string &subscriptionId) -> void
-{
-  jsonrpc::NotificationHandler removed;
+  // Destroyed after mutex_ is released.
+  std::shared_ptr<SubscriptionHandlerEntry> previous;
   {
     const std::scoped_lock lock(mutex_);
     const auto it = subscriptionHandlers_.find(subscriptionId);
     if (it != subscriptionHandlers_.end())
     {
+      it->second->revoked.store(true);
+      previous = std::move(it->second);
+      subscriptionHandlers_.erase(it);
+    }
+    if (handler)
+    {
+      subscriptionHandlers_[std::move(subscriptionId)] = std::make_shared<SubscriptionHandlerEntry>(std::move(handler));
+    }
+  }
+}
+
+auto Client::Core::unregisterSubscriptionHandler(const std::string &subscriptionId) -> void
+{
+  // Destroyed after mutex_ is released.
+  std::shared_ptr<SubscriptionHandlerEntry> removed;
+  {
+    const std::scoped_lock lock(mutex_);
+    const auto it = subscriptionHandlers_.find(subscriptionId);
+    if (it != subscriptionHandlers_.end())
+    {
+      it->second->revoked.store(true);
       removed = std::move(it->second);
       subscriptionHandlers_.erase(it);
     }
@@ -660,7 +597,7 @@ auto Client::Core::listen(const server::SubscriptionFilter &filter, jsonrpc::Not
   // accumulate entries, record why the stream ended, and wake listen() when
   // the server refused the subscription before acknowledging it. The stream
   // ends on server close, transport teardown, or request timeout.
-  SubscriptionStreamEnd onStreamEnd = [this, weakSubscription = std::weak_ptr<ClientSubscription>(subscription), start](
+  SubscriptionStreamEnd onStreamEnd = [weakSelf = weak_from_this(), weakSubscription = std::weak_ptr<ClientSubscription>(subscription), start](
                                         const jsonrpc::RequestId &endedId, std::optional<jsonrpc::Response> finalResponse, const std::exception_ptr &streamFailure) -> void
   {
     std::optional<std::string> failure;
@@ -685,7 +622,10 @@ auto Client::Core::listen(const server::SubscriptionFilter &filter, jsonrpc::Not
       failure = "subscriptions/listen failed with code " + std::to_string(error.code) + ": " + error.message;
     }
 
-    unregisterSubscriptionHandler(subscriptionIdKey(endedId));
+    if (const std::shared_ptr<Core> self = weakSelf.lock())
+    {
+      self->unregisterSubscriptionHandler(subscriptionIdKey(endedId));
+    }
 
     const std::shared_ptr<ClientSubscription> endedSubscription = weakSubscription.lock();
     if (endedSubscription)

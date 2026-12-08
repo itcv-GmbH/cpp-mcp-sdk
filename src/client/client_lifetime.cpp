@@ -12,8 +12,6 @@
 #include <thread>
 #include <utility>
 
-#include <boost/asio/post.hpp>
-
 #include "client/client_core.hpp"
 #include "client/client_internal.hpp"
 #include "mcp/jsonrpc/router.hpp"
@@ -361,61 +359,6 @@ auto Client::Core::destroy() noexcept -> void
     suppressException();
   }
   router_.stop("Client destroyed before response was received.");
-}
-
-auto Client::Core::postManagedTask(std::function<void()> task) -> bool
-{
-  const std::scoped_lock lock(mutex_);
-  if (!asyncWorkEnabled_.load() || !asyncWorkPool_)
-  {
-    return false;
-  }
-
-  ErrorReporter reporter = errorReporter_;
-  try
-  {
-    boost::asio::post(*asyncWorkPool_,
-                      [this, task = std::move(task), reporter = std::move(reporter)]() mutable noexcept -> void
-                      {
-                        const ClientOwnedThreadGuard threadGuard(this, ClientThreadRole::kAsyncWorker);
-                        try
-                        {
-                          if (task)
-                          {
-                            task();
-                          }
-                        }
-                        catch (const std::exception &error)
-                        {
-                          reportError(reporter, "Client::asyncWorkPool", error.what());
-                        }
-                        catch (...)
-                        {
-                          reportError(reporter, "Client::asyncWorkPool", "Unknown exception");
-                        }
-                        // Destroy user task captures while ClientOwnedThreadGuard is active.
-                        try
-                        {
-                          task = nullptr;
-                        }
-                        catch (...)
-                        {
-                          suppressException();
-                        }
-                      });
-  }
-  catch (const std::exception &error)
-  {
-    reportError(reporter, "Client::asyncWorkPool::post", error.what());
-    return false;
-  }
-  catch (...)
-  {
-    reportError(reporter, "Client::asyncWorkPool::post", "Unknown exception");
-    return false;
-  }
-
-  return true;
 }
 }  // namespace mcp::client
 
