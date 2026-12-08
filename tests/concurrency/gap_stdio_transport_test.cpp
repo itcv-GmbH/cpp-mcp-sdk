@@ -598,7 +598,7 @@ TEST_CASE("stdio client: stop() returns while a send is blocked on a child that 
 #endif
 }
 
-TEST_CASE("stdio client: a large send completes while the child waits for the answer to its own request", "[concurrency][gap][cm-prefix][GAP-P-002]")
+TEST_CASE("stdio client: a large send completes while the child waits for the answer to its own request", "[concurrency][gap][GAP-P-002]")
 {
 #ifdef _WIN32
   SKIP("POSIX shell child");

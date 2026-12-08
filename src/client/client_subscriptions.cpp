@@ -264,7 +264,8 @@ auto Client::Core::dispatchSubscriptionListen(jsonrpc::JsonValue params,
 auto Client::Core::startSubscriptionListen(jsonrpc::JsonValue params,
                                            const lifecycle::session::RequestOptions &options,
                                            jsonrpc::NotificationHandler handler,
-                                           SubscriptionStreamEnd onStreamEnd) -> jsonrpc::RequestId
+                                           SubscriptionStreamEnd onStreamEnd,
+                                           std::function<void(const jsonrpc::Notification &)> onArrival) -> jsonrpc::RequestId
 {
   ensureProtocolModeResolvedOrThrow();
 
@@ -284,6 +285,7 @@ auto Client::Core::startSubscriptionListen(jsonrpc::JsonValue params,
   const jsonrpc::RequestId requestId = request.id;
   const std::string idKey = subscriptionIdKey(requestId);
   const auto active = std::make_shared<ActiveSubscription>(requestId, idKey, std::move(onStreamEnd), options.cancelOnTimeout);
+  active->onArrival = std::move(onArrival);
   const auto requestPtr = std::make_shared<jsonrpc::Request>(std::move(request));
   const auto worker = std::make_shared<SubscriptionWorker>();
   active->worker = worker;
@@ -629,33 +631,31 @@ auto Client::Core::listen(const server::SubscriptionFilter &filter, jsonrpc::Not
   params["notifications"] = server::subscriptionFilterToJson(filter);
   // filter the server agreed to honor (2026-07-28 subscriptions).
   const auto start = std::make_shared<ListenStartState>();
-  // NOLINTNEXTLINE(clang-analyzer-cplusplus.NewDeleteLeaks) - std::function owns the lambda; the analyzer loses track through the move.
-  jsonrpc::NotificationHandler demuxHandler = [start, handler = std::move(handler)](const jsonrpc::RequestContext &context, const jsonrpc::Notification &notification) -> void
+  // The acknowledgment is recorded where it arrives, so listen() does not depend on the thread
+  // that runs the handler. The handler sees every notification of the stream, this one included.
+  std::function<void(const jsonrpc::Notification &)> onArrival = [start](const jsonrpc::Notification &notification) -> void
   {
-    if (notification.method == server::kSubscriptionsAcknowledgedNotificationMethod)
+    if (notification.method != server::kSubscriptionsAcknowledgedNotificationMethod)
     {
-      std::optional<server::SubscriptionFilter> agreed;
-      if (notification.params.has_value() && notification.params->is_object() && notification.params->contains("notifications"))
-      {
-        std::string parseError;
-        agreed = server::parseSubscriptionFilter((*notification.params)["notifications"], parseError);
-      }
-
-      {
-        const std::scoped_lock lock(start->mutex);
-        if (!start->acknowledged)
-        {
-          start->acknowledged = true;
-          start->acknowledgedFilter = agreed.value_or(server::SubscriptionFilter {});
-        }
-      }
-      start->condition.notify_all();
+      return;
     }
 
-    if (handler)
+    std::optional<server::SubscriptionFilter> agreed;
+    if (notification.params.has_value() && notification.params->is_object() && notification.params->contains("notifications"))
     {
-      handler(context, notification);
+      std::string parseError;
+      agreed = server::parseSubscriptionFilter((*notification.params)["notifications"], parseError);
     }
+
+    {
+      const std::scoped_lock lock(start->mutex);
+      if (!start->acknowledged)
+      {
+        start->acknowledged = true;
+        start->acknowledgedFilter = agreed.value_or(server::SubscriptionFilter {});
+      }
+    }
+    start->condition.notify_all();
   };
 
   const std::chrono::milliseconds acknowledgmentTimeout = options.timeout.count() > 0 ? options.timeout : kListenAcknowledgmentTimeout;
@@ -717,7 +717,7 @@ auto Client::Core::listen(const server::SubscriptionFilter &filter, jsonrpc::Not
   };
   lifecycle::session::RequestOptions streamOptions = std::move(options);
   streamOptions.timeout = std::chrono::milliseconds {0};
-  const jsonrpc::RequestId id = startSubscriptionListen(std::move(params), streamOptions, std::move(demuxHandler), std::move(onStreamEnd));
+  const jsonrpc::RequestId id = startSubscriptionListen(std::move(params), streamOptions, std::move(handler), std::move(onStreamEnd), std::move(onArrival));
   const std::string idKey = subscriptionIdKey(id);
   subscription->id_ = id;
 

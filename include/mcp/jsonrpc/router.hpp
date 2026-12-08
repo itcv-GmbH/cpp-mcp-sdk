@@ -97,6 +97,10 @@ public:
   /// completes @p completion before this call returns.
   auto dispatchInbound(const RequestContext &context, const Request &request, ::mcp::detail::Completion<Response> completion) -> void;
   auto dispatchNotification(const RequestContext &context, const Notification &notification) -> void;
+  /// Dispatches @p notification like `dispatchNotification()`, but runs its method handler in the
+  /// ordered callback queue too (see `queueCallback()`), on every runtime. For callers that must
+  /// not run user code on the calling thread, such as the thread a transport reads on.
+  auto queueNotification(const RequestContext &context, const Notification &notification) -> void;
 
   auto sendRequest(const RequestContext &context, Request request, OutboundRequestOptions options = {}) -> std::future<Response>;
   auto sendRequest(const RequestContext &context, Request request, OutboundRequestOptions options, ResponseCallback callback) -> void;

@@ -89,8 +89,7 @@
       ],
       "lane": "L1",
       "test": "mcp_sdk_test_concurrency_gap_contracts",
-      "case": "contracts: Client::stop() on the stdio reader thread returns without throwing",
-      "state": "prefix"
+      "case": "contracts: Client::stop() from a stdio client's request handler returns without throwing"
     },
     {
       "id": "GAP-N-607",
@@ -100,8 +99,7 @@
       ],
       "lane": "L1",
       "test": "mcp_sdk_test_concurrency_gap_contracts",
-      "case": "contracts: Client::stop() from an HTTP client's request handler returns without throwing",
-      "state": "prefix"
+      "case": "contracts: Client::stop() from an HTTP client's request handler returns without throwing"
     },
     {
       "id": "GAP-P-604",
@@ -111,7 +109,7 @@
       ],
       "lane": "L1",
       "test": "mcp_sdk_test_concurrency_gap_contracts",
-      "case": "contracts: a stdio client's request handler runs on the transport reader thread"
+      "case": "contracts: a stdio client's request and notification handlers run on the handler executor"
     },
     {
       "id": "GAP-P-605",
@@ -121,7 +119,7 @@
       ],
       "lane": "L1",
       "test": "mcp_sdk_test_concurrency_gap_contracts",
-      "case": "contracts: an HTTP client's request handler for a request in a POST response runs on the caller's thread"
+      "case": "contracts: an HTTP client's handlers for messages in a POST response run on the handler executor, not on the caller's thread"
     },
     {
       "id": "GAP-P-606",
@@ -131,7 +129,7 @@
       ],
       "lane": "L1",
       "test": "mcp_sdk_test_concurrency_gap_contracts",
-      "case": "contracts: an HTTP client's request handler for a request on the GET listen stream runs on the listen loop thread"
+      "case": "contracts: an HTTP client's handlers for messages on the GET listen stream run on the handler executor"
     },
     {
       "id": "GAP-N-608",
@@ -141,8 +139,7 @@
       ],
       "lane": "L1",
       "test": "mcp_sdk_test_concurrency_gap_contracts",
-      "case": "contracts: the handler contracts do not promise the router/I/O thread to a handler that runs on the caller's thread",
-      "state": "prefix"
+      "case": "contracts: the handler contracts do not promise the router/I/O thread to a handler that runs on the caller's thread"
     }
   ]
 }

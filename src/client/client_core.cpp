@@ -197,6 +197,14 @@ private:
 };
 }  // namespace
 
+auto Client::Core::create(std::shared_ptr<lifecycle::Session> session, sdk::ErrorReporter errorReporter) -> std::shared_ptr<Core>
+{
+  auto core = std::make_shared<Core>(std::move(session), std::move(errorReporter));
+  // After construction: the handlers hold the weak reference that exists only now.
+  core->registerInboundHandlers();
+  return core;
+}
+
 Client::Core::Core(std::shared_ptr<lifecycle::Session> session, sdk::ErrorReporter errorReporter)
   : session_(std::move(session))
   , errorReporter_(std::move(errorReporter))
@@ -254,7 +262,8 @@ Client::Core::Core(std::shared_ptr<lifecycle::Session> session, sdk::ErrorReport
         return;
       }
 
-      if (!session->canSendNotification(kTasksStatusNotificationMethod))
+      // After stop() nothing can be sent, and a failed send must not reach the error reporter then.
+      if (session->state() == lifecycle::session::SessionState::kStopped || !session->canSendNotification(kTasksStatusNotificationMethod))
       {
         return;
       }
@@ -268,8 +277,6 @@ Client::Core::Core(std::shared_ptr<lifecycle::Session> session, sdk::ErrorReport
         reportError(errorReporter, "Client::taskStatusObserver", error.what());
       }
     });
-
-  registerInboundHandlers();
 }
 
 auto Client::Core::session() const noexcept -> const std::shared_ptr<lifecycle::Session> &
@@ -492,10 +499,9 @@ auto Client::Core::stop() -> void
       transport->stop();
     }
 
-    // Abort any in-flight outbound router requests so workers blocked on router
-    // futures wake at once and cancel all armed timeout timers on the protocol strand.
+    // Abort any in-flight outbound router requests so everything that waits on a router
+    // future wakes at once; this also cancels the armed timeout timers.
     abortAllInFlightRequests("Client stopped before response was received.");
-    router_.waitForActiveCallbacks();
     const std::exception_ptr stopFailure = std::make_exception_ptr(std::runtime_error("subscriptions/listen stopped because the client is stopping"));
     for (const std::shared_ptr<ActiveSubscription> &subscription : drained.active)
     {
@@ -527,6 +533,10 @@ auto Client::Core::stop() -> void
   }
   // stopLock is released here before callbackDispatchPool, asyncWorkPool,
   // subscriptionWorkers, transport, and drained (user functors) are destroyed.
+
+  // Handlers and callbacks of the router run on the runtime's threads. One of them may be inside
+  // this function too, waiting for stopMutex_, so they are waited for without it.
+  router_.waitForActiveCallbacks();
 }
 
 auto Client::Core::extensionRegistry() noexcept -> ext::ExtensionRegistry &

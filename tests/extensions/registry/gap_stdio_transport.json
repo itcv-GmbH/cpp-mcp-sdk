@@ -2,7 +2,7 @@
   "package": "GAP",
   "scenarios": [
     {"id": "GAP-P-001", "polarity": "positive", "rows": ["GAP-58"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_stdio_transport", "case": "stdio client: stop() returns while a send is blocked on a child that stopped reading stdin", "state": "prefix"},
-    {"id": "GAP-P-002", "polarity": "positive", "rows": ["GAP-58"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_stdio_transport", "case": "stdio client: a large send completes while the child waits for the answer to its own request", "state": "prefix"},
+    {"id": "GAP-P-002", "polarity": "positive", "rows": ["GAP-58"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_stdio_transport", "case": "stdio client: a large send completes while the child waits for the answer to its own request"},
     {"id": "GAP-P-003", "polarity": "positive", "rows": ["GAP-59"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_stdio_transport", "case": "stdio subprocess: closing stdin ends the child while a sibling spawned later is alive", "state": "prefix"},
     {"id": "GAP-P-004", "polarity": "positive", "rows": ["GAP-59"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_stdio_transport", "case": "stdio subprocess: waitForExit() returns within its timeout while a grandchild holds the stderr pipe", "state": "prefix"},
     {"id": "GAP-P-005", "polarity": "positive", "rows": ["GAP-59"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_stdio_transport", "case": "stdio client: stop() returns while a grandchild of the child keeps stdout and stderr open", "state": "prefix"},

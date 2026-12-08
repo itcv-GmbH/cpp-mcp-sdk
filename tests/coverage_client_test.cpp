@@ -32,8 +32,10 @@
 // The session auto-sends 'notifications/initialized' during the handshake, so
 // no test sends it manually. No sockets, and no wait exceeds a 2 ms poll.
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -338,9 +340,9 @@ auto scriptedInitializeResponder() -> ScriptedTransport::Responder
   };
 }
 
-/// Polls a predicate with a hard deadline; 2 ms sleeps, total <= 200 ms.
+/// Polls a predicate until it holds; 2 ms sleeps. The deadline is a bound for a loaded machine, not a pace.
 template<typename Predicate>
-auto pollUntil(Predicate &&predicate, std::chrono::milliseconds deadline = 200ms) -> bool
+auto pollUntil(Predicate &&predicate, std::chrono::milliseconds deadline = 5000ms) -> bool
 {
   const auto until = std::chrono::steady_clock::now() + deadline;
   while (std::chrono::steady_clock::now() < until)
@@ -706,7 +708,7 @@ TEST_CASE("Coverage client: sampling task workers report rejections and failures
     REQUIRE(error->error.message == "sampling/createMessage failed: boom");
   }
 
-  SECTION("Non-std exceptions escape into the asyncWorkPool catch-all reporter")
+  SECTION("A non-std exception from the handler is reported once and fails the task")
   {
     client->setSamplingCreateMessageHandler([](const mcp::client::SamplingCreateMessageContext &, const mcp::jsonrpc::JsonValue &) -> std::optional<mcp::jsonrpc::JsonValue>
                                             { throw 42; });
@@ -716,24 +718,19 @@ TEST_CASE("Coverage client: sampling task workers report rejections and failures
     REQUIRE(accept != nullptr);
     const std::string taskId = accept->result["task"]["taskId"].as<std::string>();
 
-    // The worker's catch only handles std::exception; the raw int escapes to
-    // the managed-pool boundary, which must report it instead of killing the
-    // process.
-    REQUIRE(pollUntil(
-      [&]
-      {
-        const std::scoped_lock lock(reportedMutex);
-        return findComponent(reported, "Client::asyncWorkPool").has_value();
-      }));
+    // The task does not stay 'working': tasks/result returns once the failed work has settled it.
+    const auto terminal = client->handleRequest(mcp::jsonrpc::RequestContext {}, createTaskResult(9322, taskId)).get();
+    const auto *error = std::get_if<mcp::jsonrpc::ErrorResponse>(&terminal);
+    REQUIRE(error != nullptr);
+    REQUIRE(error->error.code == static_cast<std::int32_t>(mcp::sdk::JsonRpcErrorCode::kInternalError));
+    REQUIRE(taskStatusOf(client, taskId) == "failed");
 
+    const auto unknownExceptionReports = [&]() -> std::size_t
     {
       const std::scoped_lock lock(reportedMutex);
-      REQUIRE(*findComponent(reported, "Client::asyncWorkPool") == "Unknown exception");
-    }
-
-    // The task never reaches a terminal state (the worker died mid-flight):
-    // a status read still shows 'working'.
-    REQUIRE(taskStatusOf(client, taskId) == "working");
+      return static_cast<std::size_t>(std::count_if(reported.begin(), reported.end(), [](const auto &entry) -> bool { return entry.second == "Unknown exception"; }));
+    };
+    REQUIRE(pollUntil([&] { return unknownExceptionReports() == 1U; }));
   }
 
   SECTION("Managed posts are refused after stop(): the task is cancelled, not hung")

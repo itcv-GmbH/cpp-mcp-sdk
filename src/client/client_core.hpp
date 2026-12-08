@@ -32,6 +32,9 @@ namespace mcp::client
 class Client::Core : public std::enable_shared_from_this<Client::Core>
 {
 public:
+  /// Builds a core and registers its built-in handlers, which refer to the core weakly. Every core
+  /// is created here; the constructor is public only for `std::make_shared`.
+  static auto create(std::shared_ptr<Session> session, sdk::ErrorReporter errorReporter) -> std::shared_ptr<Core>;
   Core(std::shared_ptr<Session> session, sdk::ErrorReporter errorReporter);
   ~Core() = default;
 
@@ -157,6 +160,27 @@ private:
   auto dispatchOutboundMessage(jsonrpc::Message message) -> void;
   static auto requestSchemaKey(const jsonrpc::RequestId &id) -> std::string;
   auto isPendingInitializeResponse(const jsonrpc::Response &response) const -> bool;
+  /// True once stop() has begun. It does not become false again.
+  [[nodiscard]] auto hasStopped() const noexcept -> bool { return !asyncWorkEnabled_.load(); }
+  /// Sends the answer to a request of the peer; a failed send is reported, not thrown. After
+  /// stop() the transport is gone and the answer is dropped.
+  auto sendInboundResponse(const jsonrpc::Response &response) -> void;
+  /// Where a notification of one subscriptions/listen stream goes.
+  struct SubscriptionTarget
+  {
+    /// What the SDK itself tracks about the stream (the acknowledgment); runs where the notification arrives.
+    std::function<void(const jsonrpc::Notification &)> onArrival;
+    /// The application's handler.
+    jsonrpc::NotificationHandler handler;
+
+    [[nodiscard]] auto exists() const noexcept -> bool { return onArrival != nullptr || handler != nullptr; }
+  };
+  auto subscriptionTargetFor(const std::string &subscriptionId) const -> SubscriptionTarget;
+  /// Hands @p notification to the subscriptions/listen stream it belongs to. Returns false when
+  /// it belongs to none. The stream's handler still runs on the calling thread.
+  auto deliverToSubscription(const jsonrpc::RequestContext &context, const jsonrpc::Notification &notification) -> bool;
+  /// What a notification changes in the client before any handler sees it.
+  auto applyNotificationEffects(const jsonrpc::Notification &notification) -> void;
   auto postManagedTask(std::function<void()> task) -> bool;
   auto postCallbackTask(std::function<void()> task) -> bool;
   auto drainActiveSubscriptionsLocked() -> DrainedSubscriptions;
@@ -178,7 +202,8 @@ private:
   auto startSubscriptionListen(jsonrpc::JsonValue params,
                                const lifecycle::session::RequestOptions &options,
                                jsonrpc::NotificationHandler handler,
-                               SubscriptionStreamEnd onStreamEnd) -> jsonrpc::RequestId;
+                               SubscriptionStreamEnd onStreamEnd,
+                               std::function<void(const jsonrpc::Notification &)> onArrival = {}) -> jsonrpc::RequestId;
   auto effectiveAuthContext(const lifecycle::session::RequestOptions &options) const -> std::string;
   auto resolveStoreAuthContext(const lifecycle::session::RequestOptions &options, const std::shared_ptr<SendAuthContextCapture> &capture) const -> std::string;
   static auto canStoreResponseInCache(const lifecycle::session::RequestOptions &options, const std::shared_ptr<SendAuthContextCapture> &capture) -> bool;
@@ -238,15 +263,24 @@ private:
   auto parseToolCallResponse(const jsonrpc::Response &response, bool modern) const -> ToolCallOutcome;
   auto isStatelessActive() const -> bool;
   auto defaultMrtrInputFetcher() const -> mrtr::MrtrRoundTrip::InputFetcher;
-  // Register the built-in inbound request and notification handlers on
-  // router_ (called by the constructor; client_inbound_handlers.cpp).
+  /// Registers the built-in request and notification handlers on router_
+  /// (client_inbound_handlers.cpp). They hold the core weakly, and a running one keeps it alive.
   auto registerInboundHandlers() -> void;
-  auto registerPingHandler() -> void;
-  auto registerRootsHandler() -> void;
-  auto registerSamplingHandler() -> void;
-  auto registerElicitationHandler() -> void;
-  auto registerTaskHandlers() -> void;
-  auto registerElicitationCompleteHandler() -> void;
+  using RequestAnswer = jsonrpc::Response (Core::*)(const jsonrpc::RequestContext &, const jsonrpc::Request &);
+  /// A router handler that answers with what @p answer returns.
+  auto requestHandler(RequestAnswer answer) -> jsonrpc::AsyncRequestHandler;
+  auto answerRootsList(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response;
+  auto answerSamplingCreateMessage(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response;
+  auto answerElicitationCreate(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response;
+  auto answerTasksGet(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response;
+  auto answerTasksResult(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response;
+  auto answerTasksList(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response;
+  auto answerTasksCancel(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response;
+  auto onElicitationComplete(const jsonrpc::RequestContext &context, const jsonrpc::Notification &notification) -> void;
+  /// Runs @p work, the request of a task-augmented request without its augmentation, on the
+  /// handler executor and stores its answer as the result of task @p taskId. A client that has
+  /// stopped cancels the task instead.
+  auto startTaskWork(const jsonrpc::RequestContext &context, const jsonrpc::Request &work, const std::string &taskId) -> void;
 
   // Teardown invariant: stop() stops the transport, aborts in-flight
   // requests, and joins every worker pool/thread before returning, so no

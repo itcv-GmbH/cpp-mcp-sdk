@@ -2109,9 +2109,36 @@ TEST_CASE("Client tracks URL elicitation completion notifications and ignores un
       return result;
     });
 
-  std::vector<std::string> completedIds;
-  client->setUrlElicitationCompletionHandler([&completedIds](const mcp::client::ElicitationCreateContext &, std::string_view elicitationId) -> void
-                                             { completedIds.emplace_back(elicitationId); });
+  // The completion handler runs on the handler executor, like every notification handler. It
+  // shares the record, because it may still run while the frame of a failed case unwinds.
+  struct CompletedIds
+  {
+    std::mutex mutex;
+    std::vector<std::string> ids;
+  };
+  const auto completedIds = std::make_shared<CompletedIds>();
+  client->setUrlElicitationCompletionHandler(
+    [completedIds](const mcp::client::ElicitationCreateContext &, std::string_view elicitationId) -> void
+    {
+      const std::scoped_lock lock(completedIds->mutex);
+      completedIds->ids.emplace_back(elicitationId);
+    });
+  const auto completed = [completedIds]() -> std::vector<std::string>
+  {
+    const std::scoped_lock lock(completedIds->mutex);
+    return completedIds->ids;
+  };
+  // Notification handlers run one at a time, in the order of arrival: once the handler of this
+  // marker has run, every notification delivered before it has been handled.
+  const auto notificationsHandled = [&client]() -> bool
+  {
+    const auto handled = std::make_shared<std::promise<void>>();
+    client->registerNotificationHandler("test/handled", [handled](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Notification &) -> void { handled->set_value(); });
+    mcp::jsonrpc::Notification marker;
+    marker.method = "test/handled";
+    client->handleNotification(mcp::jsonrpc::RequestContext {}, marker);
+    return handled->get_future().wait_for(std::chrono::seconds {5}) == std::future_status::ready;
+  };
 
   auto initializeFuture = client->initialize();
   const auto outboundMessages = transport->messages();
@@ -2131,25 +2158,27 @@ TEST_CASE("Client tracks URL elicitation completion notifications and ignores un
 
   const auto urlResponse = client->handleRequest(mcp::jsonrpc::RequestContext {}, urlRequest).get();
   REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(urlResponse));
-  REQUIRE(completedIds.empty());
+  REQUIRE(completed().empty());
 
   mcp::jsonrpc::Notification unknownNotification;
   unknownNotification.method = "notifications/elicitation/complete";
   unknownNotification.params = mcp::jsonrpc::JsonValue::object();
   (*unknownNotification.params)["elicitationId"] = "unknown";
   client->handleNotification(mcp::jsonrpc::RequestContext {}, unknownNotification);
-  REQUIRE(completedIds.empty());
+  REQUIRE(notificationsHandled());
+  REQUIRE(completed().empty());
 
   mcp::jsonrpc::Notification knownNotification;
   knownNotification.method = "notifications/elicitation/complete";
   knownNotification.params = mcp::jsonrpc::JsonValue::object();
   (*knownNotification.params)["elicitationId"] = "known";
   client->handleNotification(mcp::jsonrpc::RequestContext {}, knownNotification);
-  REQUIRE(completedIds.size() == 1);
-  REQUIRE(completedIds[0] == "known");
+  REQUIRE(notificationsHandled());
+  REQUIRE(completed() == std::vector<std::string> {"known"});
 
   client->handleNotification(mcp::jsonrpc::RequestContext {}, knownNotification);
-  REQUIRE(completedIds.size() == 1);
+  REQUIRE(notificationsHandled());
+  REQUIRE(completed().size() == 1);
 
   mcp::jsonrpc::Request declinedRequest = urlRequest;
   declinedRequest.id = std::int64_t {9241};
@@ -2160,7 +2189,8 @@ TEST_CASE("Client tracks URL elicitation completion notifications and ignores un
   mcp::jsonrpc::Notification declinedNotification = knownNotification;
   (*declinedNotification.params)["elicitationId"] = "declined";
   client->handleNotification(mcp::jsonrpc::RequestContext {}, declinedNotification);
-  REQUIRE(completedIds.size() == 1);
+  REQUIRE(notificationsHandled());
+  REQUIRE(completed().size() == 1);
 }
 
 TEST_CASE("Elicitation helper APIs support URL consent and URLElicitationRequiredError", "[client][elicitation][helpers]")

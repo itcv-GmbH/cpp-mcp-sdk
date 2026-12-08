@@ -93,17 +93,22 @@ static auto toActionString(ElicitationAction action) -> const char *
   return "cancel";
 }
 
-auto Client::Core::registerInboundHandlers() -> void
+auto Client::Core::requestHandler(RequestAnswer answer) -> jsonrpc::AsyncRequestHandler
 {
-  registerPingHandler();
-  registerRootsHandler();
-  registerSamplingHandler();
-  registerElicitationHandler();
-  registerTaskHandlers();
-  registerElicitationCompleteHandler();
+  return [weakSelf = weak_from_this(), answer](const jsonrpc::RequestContext &context, const jsonrpc::Request &request, jsonrpc::Responder responder) -> void
+  {
+    const std::shared_ptr<Core> self = weakSelf.lock();
+    if (!self)
+    {
+      static_cast<void>(responder.respond(jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "Client was destroyed before the request was handled"), request.id)));
+      return;
+    }
+
+    static_cast<void>(responder.respond(((*self).*answer)(context, request)));
+  };
 }
 
-auto Client::Core::registerPingHandler() -> void
+auto Client::Core::registerInboundHandlers() -> void
 {
   router_.registerAsyncRequestHandler(std::string(kPingMethod),
                                       [](const jsonrpc::RequestContext &, const jsonrpc::Request &request, jsonrpc::Responder responder) -> void
@@ -113,566 +118,480 @@ auto Client::Core::registerPingHandler() -> void
                                         response.result = jsonrpc::JsonValue::object();
                                         static_cast<void>(responder.respond(jsonrpc::Response {std::move(response)}));
                                       });
+  router_.registerAsyncRequestHandler(std::string(kRootsListMethod), requestHandler(&Core::answerRootsList));
+  router_.registerAsyncRequestHandler(std::string(kSamplingCreateMessageMethod), requestHandler(&Core::answerSamplingCreateMessage));
+  router_.registerAsyncRequestHandler(std::string(kElicitationCreateMethod), requestHandler(&Core::answerElicitationCreate));
+  router_.registerAsyncRequestHandler(std::string(kTasksGetMethod), requestHandler(&Core::answerTasksGet));
+  router_.registerAsyncRequestHandler(std::string(kTasksResultMethod), requestHandler(&Core::answerTasksResult));
+  router_.registerAsyncRequestHandler(std::string(kTasksListMethod), requestHandler(&Core::answerTasksList));
+  router_.registerAsyncRequestHandler(std::string(kTasksCancelMethod), requestHandler(&Core::answerTasksCancel));
+  router_.registerNotificationHandler(std::string(kElicitationCompleteNotificationMethod),
+                                      [weakSelf = weak_from_this()](const jsonrpc::RequestContext &context, const jsonrpc::Notification &notification) -> void
+                                      {
+                                        if (const std::shared_ptr<Core> self = weakSelf.lock())
+                                        {
+                                          self->onElicitationComplete(context, notification);
+                                        }
+                                      });
 }
 
-auto Client::Core::registerRootsHandler() -> void
+auto Client::Core::startTaskWork(const jsonrpc::RequestContext &context, const jsonrpc::Request &work, const std::string &taskId) -> void
 {
-  router_.registerAsyncRequestHandler(
-    std::string(kRootsListMethod),
-    [this](const jsonrpc::RequestContext &context, const jsonrpc::Request &request, jsonrpc::Responder responder) -> void
+  if (hasStopped())
+  {
+    static_cast<void>(taskReceiver_->cancelTask(context, taskId, std::string("Task cancelled because client is stopping.")));
+    return;
+  }
+
+  router_.dispatchInbound(context,
+                          work,
+                          ::mcp::detail::Completion<jsonrpc::Response>(
+                            [taskReceiver = taskReceiver_, context, taskId](const ::mcp::detail::Completion<jsonrpc::Response>::Result &result) -> void
+                            {
+                              const jsonrpc::Response response = std::holds_alternative<jsonrpc::Response>(result)
+                                ? std::get<jsonrpc::Response>(result)
+                                : jsonrpc::makeErrorResponse(
+                                    jsonrpc::makeInternalError(std::nullopt, std::get<::mcp::detail::Completion<jsonrpc::Response>::Error>(result).message), std::int64_t {0});
+                              static_cast<void>(taskReceiver->completeTaskWithResponse(context, taskId, response, util::TaskStatus::kCompleted));
+                            }));
+}
+
+auto Client::Core::answerRootsList(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response
+{
+  const auto negotiatedCapabilities = negotiatedClientCapabilities();
+  if (!negotiatedCapabilities.has_value() || !negotiatedCapabilities->roots().has_value())
+  {
+    return makeRootsUnsupportedResponse(request.id, "Client does not have roots capability");
+  }
+
+  std::optional<RootsProvider> rootsProvider;
+  {
+    const std::scoped_lock lock(mutex_);
+    rootsProvider = rootsProvider_;
+  }
+
+  if (!rootsProvider.has_value())
+  {
+    return makeRootsUnsupportedResponse(request.id, "Client does not have a registered roots provider");
+  }
+
+  std::vector<RootEntry> roots;
+  try
+  {
+    roots = (*rootsProvider)(RootsListContext {context});
+  }
+  catch (const std::exception &error)
+  {
+    return jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, std::string("roots/list failed: ") + error.what()), request.id);
+  }
+
+  jsonrpc::JsonValue rootsJson = jsonrpc::JsonValue::array();
+  for (const auto &root : roots)
+  {
+    if (!::mcp::detail::isFileUri(root.uri))
     {
-      static_cast<void>(responder.respond(
-        [&]() -> jsonrpc::Response
-        {
-          const auto negotiatedCapabilities = negotiatedClientCapabilities();
-          if (!negotiatedCapabilities.has_value() || !negotiatedCapabilities->roots().has_value())
-          {
-            return makeRootsUnsupportedResponse(request.id, "Client does not have roots capability");
-          }
+      return jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "roots/list provider returned invalid root URI; expected file://"), request.id);
+    }
 
-          std::optional<RootsProvider> rootsProvider;
-          {
-            const std::scoped_lock lock(mutex_);
-            rootsProvider = rootsProvider_;
-          }
+    jsonrpc::JsonValue rootJson = jsonrpc::JsonValue::object();
+    rootJson["uri"] = root.uri;
+    if (root.name.has_value())
+    {
+      rootJson["name"] = *root.name;
+    }
+    if (root.metadata.has_value())
+    {
+      rootJson["_meta"] = *root.metadata;
+    }
 
-          if (!rootsProvider.has_value())
-          {
-            return makeRootsUnsupportedResponse(request.id, "Client does not have a registered roots provider");
-          }
+    rootsJson.push_back(std::move(rootJson));
+  }
 
-          std::vector<RootEntry> roots;
-          try
-          {
-            roots = (*rootsProvider)(RootsListContext {context});
-          }
-          catch (const std::exception &error)
-          {
-            return jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, std::string("roots/list failed: ") + error.what()), request.id);
-          }
-
-          jsonrpc::JsonValue rootsJson = jsonrpc::JsonValue::array();
-          for (const auto &root : roots)
-          {
-            if (!::mcp::detail::isFileUri(root.uri))
-            {
-              return jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "roots/list provider returned invalid root URI; expected file://"), request.id);
-            }
-
-            jsonrpc::JsonValue rootJson = jsonrpc::JsonValue::object();
-            rootJson["uri"] = root.uri;
-            if (root.name.has_value())
-            {
-              rootJson["name"] = *root.name;
-            }
-            if (root.metadata.has_value())
-            {
-              rootJson["_meta"] = *root.metadata;
-            }
-
-            rootsJson.push_back(std::move(rootJson));
-          }
-
-          jsonrpc::SuccessResponse response;
-          response.id = request.id;
-          response.result = jsonrpc::JsonValue::object();
-          response.result["roots"] = std::move(rootsJson);
-          return jsonrpc::Response {std::move(response)};
-        }()));
-    });
+  jsonrpc::SuccessResponse response;
+  response.id = request.id;
+  response.result = jsonrpc::JsonValue::object();
+  response.result["roots"] = std::move(rootsJson);
+  return jsonrpc::Response {std::move(response)};
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
-auto Client::Core::registerSamplingHandler() -> void
+auto Client::Core::answerSamplingCreateMessage(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response
 {
-  router_.registerAsyncRequestHandler(
-    std::string(kSamplingCreateMessageMethod),
-    // NOLINTNEXTLINE(readability-function-cognitive-complexity)
-    [this](const jsonrpc::RequestContext &context, const jsonrpc::Request &request, jsonrpc::Responder responder) -> void
+  const auto negotiatedCapabilities = negotiatedClientCapabilities();
+  if (!negotiatedCapabilities.has_value() || !negotiatedCapabilities->sampling().has_value())
+  {
+    return makeSamplingUnsupportedResponse(request.id, "Client does not have sampling capability");
+  }
+
+  std::optional<SamplingCreateMessageHandler> samplingCreateMessageHandler;
+  {
+    const std::scoped_lock lock(mutex_);
+    samplingCreateMessageHandler = samplingCreateMessageHandler_;
+  }
+
+  if (!samplingCreateMessageHandler.has_value())
+  {
+    return makeSamplingUnsupportedResponse(request.id, "Client does not have a registered sampling/createMessage handler");
+  }
+
+  const bool samplingTaskSupported = negotiatedCapabilities->tasks().has_value() && negotiatedCapabilities->tasks()->samplingCreateMessage;
+  util::TaskAugmentationRequest taskAugmentation;
+  if (samplingTaskSupported)
+  {
+    std::string taskParseError;
+    taskAugmentation = util::parseTaskAugmentation(request.params, &taskParseError);
+    if (!taskParseError.empty())
     {
-      static_cast<void>(responder.respond(
-        // NOLINTNEXTLINE(readability-function-cognitive-complexity)
-        [&]() -> jsonrpc::Response
-        {
-          const auto negotiatedCapabilities = negotiatedClientCapabilities();
-          if (!negotiatedCapabilities.has_value() || !negotiatedCapabilities->sampling().has_value())
-          {
-            return makeSamplingUnsupportedResponse(request.id, "Client does not have sampling capability");
-          }
+      return makeSamplingInvalidParamsResponse(request.id, taskParseError);
+    }
+  }
 
-          std::optional<SamplingCreateMessageHandler> samplingCreateMessageHandler;
-          {
-            const std::scoped_lock lock(mutex_);
-            samplingCreateMessageHandler = samplingCreateMessageHandler_;
-          }
+  jsonrpc::JsonValue effectiveParams = request.params.has_value() ? *request.params : jsonrpc::JsonValue::object();
+  if (effectiveParams.is_object() && effectiveParams.contains("task"))
+  {
+    effectiveParams.erase("task");
+  }
 
-          if (!samplingCreateMessageHandler.has_value())
-          {
-            return makeSamplingUnsupportedResponse(request.id, "Client does not have a registered sampling/createMessage handler");
-          }
+  if (const auto semanticError = ::mcp::detail::validateSamplingRequestSemantics(negotiatedCapabilities->sampling()->tools, effectiveParams); semanticError.has_value())
+  {
+    return makeSamplingInvalidParamsResponse(request.id, *semanticError);
+  }
 
-          const bool samplingTaskSupported = negotiatedCapabilities->tasks().has_value() && negotiatedCapabilities->tasks()->samplingCreateMessage;
-          util::TaskAugmentationRequest taskAugmentation;
-          if (samplingTaskSupported)
-          {
-            std::string taskParseError;
-            taskAugmentation = util::parseTaskAugmentation(request.params, &taskParseError);
-            if (!taskParseError.empty())
-            {
-              return makeSamplingInvalidParamsResponse(request.id, taskParseError);
-            }
-          }
+  if (samplingTaskSupported && taskAugmentation.requested)
+  {
+    util::CreateTaskResult createTaskResult;
+    try
+    {
+      createTaskResult = taskReceiver_->createTask(context, taskAugmentation);
+    }
+    catch (const std::exception &error)
+    {
+      return makeSamplingInvalidParamsResponse(request.id, std::string("Task creation rejected: ") + error.what());
+    }
 
-          jsonrpc::JsonValue effectiveParams = request.params.has_value() ? *request.params : jsonrpc::JsonValue::object();
-          if (effectiveParams.is_object() && effectiveParams.contains("task"))
-          {
-            effectiveParams.erase("task");
-          }
+    // The work is the same request without its task augmentation, under an id of its own.
+    jsonrpc::Request taskWork = request;
+    taskWork.id = std::string("sampling-task-") + createTaskResult.task.taskId;
+    taskWork.params = std::move(effectiveParams);
+    startTaskWork(context, taskWork, createTaskResult.task.taskId);
 
-          if (const auto semanticError = ::mcp::detail::validateSamplingRequestSemantics(negotiatedCapabilities->sampling()->tools, effectiveParams); semanticError.has_value())
-          {
-            return makeSamplingInvalidParamsResponse(request.id, *semanticError);
-          }
+    jsonrpc::SuccessResponse response;
+    response.id = request.id;
+    response.result = util::createTaskResultToJson(createTaskResult);
+    return jsonrpc::Response {std::move(response)};
+  }
 
-          if (samplingTaskSupported && taskAugmentation.requested)
-          {
-            util::CreateTaskResult createTaskResult;
-            try
-            {
-              createTaskResult = taskReceiver_->createTask(context, taskAugmentation);
-            }
-            catch (const std::exception &error)
-            {
-              return makeSamplingInvalidParamsResponse(request.id, std::string("Task creation rejected: ") + error.what());
-            }
+  std::optional<jsonrpc::JsonValue> result;
+  try
+  {
+    result = (*samplingCreateMessageHandler)(SamplingCreateMessageContext {context}, effectiveParams);
+  }
+  catch (const std::exception &error)
+  {
+    return jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, std::string("sampling/createMessage failed: ") + error.what()), request.id);
+  }
 
-            const std::string taskId = createTaskResult.task.taskId;
-            const SamplingCreateMessageHandler taskHandler = *samplingCreateMessageHandler;
-            // NOLINTNEXTLINE(performance-unnecessary-copy-initialization) - Copy required for thread capture
-            const jsonrpc::RequestContext taskContext = context;
-            // NOLINTNEXTLINE(performance-unnecessary-copy-initialization) - Copy required for thread capture
-            const jsonrpc::JsonValue taskParams = effectiveParams;
-            const std::shared_ptr<util::TaskReceiver> taskReceiver = taskReceiver_;
+  if (!result.has_value())
+  {
+    JsonRpcError rejectionError;
+    rejectionError.code = -1;
+    rejectionError.message = "User rejected sampling request";
+    return jsonrpc::makeErrorResponse(std::move(rejectionError), request.id);
+  }
 
-            const std::function<void()> taskWorker =
-              // NOLINTNEXTLINE(bugprone-exception-escape) - Exception handling is intentional
-              [taskReceiver, taskId, taskHandler, taskContext, taskParams]() mutable -> void
-            {
-              jsonrpc::Response taskResponse;
-              try
-              {
-                std::optional<jsonrpc::JsonValue> result = taskHandler(SamplingCreateMessageContext {taskContext}, taskParams);
-                if (!result.has_value())
-                {
-                  JsonRpcError rejectionError;
-                  rejectionError.code = -1;
-                  rejectionError.message = "User rejected sampling request";
-                  taskResponse = jsonrpc::makeErrorResponse(std::move(rejectionError), std::int64_t {0});
-                }
-                else
-                {
-                  ensureValidResultSchema(*result, "CreateMessageResult", kSamplingCreateMessageMethod);
-                  jsonrpc::SuccessResponse success;
-                  success.id = std::int64_t {0};
-                  success.result = std::move(*result);
-                  taskResponse = std::move(success);
-                }
-              }
-              catch (const std::exception &error)
-              {
-                taskResponse =
-                  jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, std::string("sampling/createMessage failed: ") + error.what()), std::int64_t {0});
-              }
+  ensureValidResultSchema(*result, "CreateMessageResult", kSamplingCreateMessageMethod);
 
-              static_cast<void>(taskReceiver->completeTaskWithResponse(taskContext, taskId, taskResponse, util::TaskStatus::kCompleted));
-            };
-
-            if (!postManagedTask(taskWorker))
-            {
-              static_cast<void>(taskReceiver->cancelTask(taskContext, taskId, std::string("Task cancelled because client is stopping.")));
-            }
-
-            jsonrpc::SuccessResponse response;
-            response.id = request.id;
-            response.result = util::createTaskResultToJson(createTaskResult);
-            return jsonrpc::Response {std::move(response)};
-          }
-
-          std::optional<jsonrpc::JsonValue> result;
-          try
-          {
-            result = (*samplingCreateMessageHandler)(SamplingCreateMessageContext {context}, effectiveParams);
-          }
-          catch (const std::exception &error)
-          {
-            return jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, std::string("sampling/createMessage failed: ") + error.what()), request.id);
-          }
-
-          if (!result.has_value())
-          {
-            JsonRpcError rejectionError;
-            rejectionError.code = -1;
-            rejectionError.message = "User rejected sampling request";
-            return jsonrpc::makeErrorResponse(std::move(rejectionError), request.id);
-          }
-
-          ensureValidResultSchema(*result, "CreateMessageResult", kSamplingCreateMessageMethod);
-
-          jsonrpc::SuccessResponse response;
-          response.id = request.id;
-          response.result = std::move(*result);
-          return jsonrpc::Response {std::move(response)};
-        }()));
-    });
+  jsonrpc::SuccessResponse response;
+  response.id = request.id;
+  response.result = std::move(*result);
+  return jsonrpc::Response {std::move(response)};
 }
 
-// NOLINTNEXTLINE(readability-function-cognitive-complexity) - Complex initialization required by MCP protocol
-auto Client::Core::registerElicitationHandler() -> void
+// NOLINTNEXTLINE(readability-function-cognitive-complexity) - Elicitation protocol handling requires multiple branches
+auto Client::Core::answerElicitationCreate(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response
 {
-  router_.registerAsyncRequestHandler(
-    std::string(kElicitationCreateMethod),
-    // NOLINTNEXTLINE(readability-function-cognitive-complexity) - Elicitation protocol handling requires multiple branches
-    [this](const jsonrpc::RequestContext &context, const jsonrpc::Request &request, jsonrpc::Responder responder) -> void
+  const auto negotiatedCapabilities = negotiatedClientCapabilities();
+  if (!negotiatedCapabilities.has_value() || !negotiatedCapabilities->elicitation().has_value())
+  {
+    return makeElicitationUnsupportedResponse(request.id, "Client does not have elicitation capability");
+  }
+
+  std::optional<FormElicitationHandler> formElicitationHandler;
+  std::optional<UrlElicitationHandler> urlElicitationHandler;
+  {
+    const std::scoped_lock lock(mutex_);
+    formElicitationHandler = formElicitationHandler_;
+    urlElicitationHandler = urlElicitationHandler_;
+  }
+
+  const jsonrpc::JsonValue params = request.params.has_value() ? *request.params : jsonrpc::JsonValue::object();
+  if (!params.is_object())
+  {
+    return makeElicitationInvalidParamsResponse(request.id, "elicitation/create requires object params");
+  }
+
+  const bool elicitationTaskSupported = negotiatedCapabilities->tasks().has_value() && negotiatedCapabilities->tasks()->elicitationCreate;
+  if (elicitationTaskSupported)
+  {
+    std::string taskParseError;
+    const util::TaskAugmentationRequest taskAugmentation = util::parseTaskAugmentation(request.params, &taskParseError);
+    if (!taskParseError.empty())
     {
-      static_cast<void>(responder.respond(
-        // NOLINTNEXTLINE(readability-function-cognitive-complexity)
-        [&]() -> jsonrpc::Response
-        {
-          const auto negotiatedCapabilities = negotiatedClientCapabilities();
-          if (!negotiatedCapabilities.has_value() || !negotiatedCapabilities->elicitation().has_value())
-          {
-            return makeElicitationUnsupportedResponse(request.id, "Client does not have elicitation capability");
-          }
+      return makeElicitationInvalidParamsResponse(request.id, taskParseError);
+    }
 
-          std::optional<FormElicitationHandler> formElicitationHandler;
-          std::optional<UrlElicitationHandler> urlElicitationHandler;
-          {
-            const std::scoped_lock lock(mutex_);
-            formElicitationHandler = formElicitationHandler_;
-            urlElicitationHandler = urlElicitationHandler_;
-          }
+    if (taskAugmentation.requested)
+    {
+      util::CreateTaskResult createTaskResult;
+      try
+      {
+        createTaskResult = taskReceiver_->createTask(context, taskAugmentation);
+      }
+      catch (const std::exception &error)
+      {
+        return makeElicitationInvalidParamsResponse(request.id, std::string("Task creation rejected: ") + error.what());
+      }
 
-          const jsonrpc::JsonValue params = request.params.has_value() ? *request.params : jsonrpc::JsonValue::object();
-          if (!params.is_object())
-          {
-            return makeElicitationInvalidParamsResponse(request.id, "elicitation/create requires object params");
-          }
+      // The work is the same request without its task augmentation, under an id of its own.
+      jsonrpc::Request taskWork = request;
+      taskWork.id = std::string("elicitation-task-") + createTaskResult.task.taskId;
+      if (taskWork.params.has_value() && taskWork.params->is_object() && taskWork.params->contains("task"))
+      {
+        taskWork.params->erase("task");
+      }
+      startTaskWork(context, taskWork, createTaskResult.task.taskId);
 
-          const bool elicitationTaskSupported = negotiatedCapabilities->tasks().has_value() && negotiatedCapabilities->tasks()->elicitationCreate;
-          if (elicitationTaskSupported)
-          {
-            std::string taskParseError;
-            const util::TaskAugmentationRequest taskAugmentation = util::parseTaskAugmentation(request.params, &taskParseError);
-            if (!taskParseError.empty())
-            {
-              return makeElicitationInvalidParamsResponse(request.id, taskParseError);
-            }
+      jsonrpc::SuccessResponse response;
+      response.id = request.id;
+      response.result = util::createTaskResultToJson(createTaskResult);
+      return jsonrpc::Response {std::move(response)};
+    }
+  }
 
-            if (taskAugmentation.requested)
-            {
-              util::CreateTaskResult createTaskResult;
-              try
-              {
-                createTaskResult = taskReceiver_->createTask(context, taskAugmentation);
-              }
-              catch (const std::exception &error)
-              {
-                return makeElicitationInvalidParamsResponse(request.id, std::string("Task creation rejected: ") + error.what());
-              }
+  std::string mode = "form";
+  if (params.contains("mode"))
+  {
+    if (!params["mode"].is_string())
+    {
+      return makeElicitationInvalidParamsResponse(request.id, "elicitation/create params.mode must be a string when present");
+    }
 
-              const std::string taskId = createTaskResult.task.taskId;
+    mode = params["mode"].as<std::string>();
+  }
 
-              jsonrpc::Request internalRequest = request;
-              internalRequest.id = std::string("elicitation-task-") + taskId;
-              if (internalRequest.params.has_value() && internalRequest.params->is_object() && internalRequest.params->contains("task"))
-              {
-                internalRequest.params->erase("task");
-              }
+  if (mode == "form")
+  {
+    if (!negotiatedCapabilities->elicitation()->form)
+    {
+      return makeElicitationInvalidParamsResponse(request.id, "Server requested unsupported elicitation mode 'form'");
+    }
 
-              const std::shared_ptr<util::TaskReceiver> taskReceiver = taskReceiver_;
-              // NOLINTNEXTLINE(performance-unnecessary-copy-initialization) - Copy required for thread capture
-              const jsonrpc::RequestContext taskContext = context;
-              const std::weak_ptr<Core> weakClient = weak_from_this();
+    if (!formElicitationHandler.has_value())
+    {
+      return makeElicitationUnsupportedResponse(request.id, "Client does not have a registered form elicitation handler");
+    }
 
-              // The worker runs on asyncWorkPool_, which stop() joins before the client is destroyed, so `this` stays
-              // valid for as long as it runs. It must not own the client: a worker that dropped the last reference would
-              // push the destruction onto the deletion pool, where nothing can wait for it before the process exits.
-              const std::function<void()> taskWorker =
-                // NOLINTNEXTLINE(bugprone-exception-escape) - Exception handling is intentional
-                [this, weakClient, taskReceiver, taskContext, internalRequest, taskId]() mutable -> void
-              {
-                jsonrpc::Response taskResponse;
-                if (!weakClient.expired())
-                {
-                  taskResponse = handleRequest(taskContext, internalRequest).get();
-                }
-                else
-                {
-                  taskResponse = jsonrpc::makeErrorResponse(
-                    jsonrpc::makeInternalError(std::nullopt, "Task worker could not continue because the client instance is no longer available"), std::int64_t {0});
-                }
+    if (!params.contains("message") || !params["message"].is_string())
+    {
+      return makeElicitationInvalidParamsResponse(request.id, "elicitation/create form mode requires string params.message");
+    }
 
-                static_cast<void>(taskReceiver->completeTaskWithResponse(taskContext, taskId, taskResponse, util::TaskStatus::kCompleted));
-              };
+    if (const auto schemaError = ::mcp::detail::validateFormRequestedSchema(params); schemaError.has_value())
+    {
+      return makeElicitationInvalidParamsResponse(request.id, *schemaError);
+    }
 
-              if (!postManagedTask(taskWorker))
-              {
-                static_cast<void>(taskReceiver->cancelTask(taskContext, taskId, std::string("Task cancelled because client is stopping.")));
-              }
+    FormElicitationRequest formRequest;
+    formRequest.message = params["message"].as<std::string>();
+    formRequest.requestedSchema = params["requestedSchema"];
+    if (params.contains("_meta"))
+    {
+      formRequest.metadata = params["_meta"];
+    }
 
-              jsonrpc::SuccessResponse response;
-              response.id = request.id;
-              response.result = util::createTaskResultToJson(createTaskResult);
-              return jsonrpc::Response {std::move(response)};
-            }
-          }
+    FormElicitationResult formResult;
+    try
+    {
+      formResult = (*formElicitationHandler)(ElicitationCreateContext {context}, formRequest);
+    }
+    catch (const std::exception &error)
+    {
+      return jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, std::string("elicitation/create form handling failed: ") + error.what()), request.id);
+    }
 
-          std::string mode = "form";
-          if (params.contains("mode"))
-          {
-            if (!params["mode"].is_string())
-            {
-              return makeElicitationInvalidParamsResponse(request.id, "elicitation/create params.mode must be a string when present");
-            }
+    jsonrpc::JsonValue result = jsonrpc::JsonValue::object();
+    result["action"] = toActionString(formResult.action);
 
-            mode = params["mode"].as<std::string>();
-          }
+    if (formResult.action == ElicitationAction::kAccept)
+    {
+      if (!formResult.content.has_value() || !::mcp::detail::validateFormResultContent(*formResult.content))
+      {
+        return jsonrpc::makeErrorResponse(
+          jsonrpc::makeInternalError(std::nullopt, "elicitation/create form handler returned invalid accept content; expected flat primitive object"), request.id);
+      }
 
-          if (mode == "form")
-          {
-            if (!negotiatedCapabilities->elicitation()->form)
-            {
-              return makeElicitationInvalidParamsResponse(request.id, "Server requested unsupported elicitation mode 'form'");
-            }
+      if (const auto contentError = ::mcp::detail::validateFormResultContentAgainstSchema(params["requestedSchema"], *formResult.content); contentError.has_value())
+      {
+        return jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "elicitation/create form handler returned content violating requestedSchema: " + *contentError),
+                                          request.id);
+      }
 
-            if (!formElicitationHandler.has_value())
-            {
-              return makeElicitationUnsupportedResponse(request.id, "Client does not have a registered form elicitation handler");
-            }
+      result["content"] = *formResult.content;
+    }
+    else if (formResult.content.has_value())
+    {
+      return jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "elicitation/create form handler must omit content unless action is 'accept'"), request.id);
+    }
 
-            if (!params.contains("message") || !params["message"].is_string())
-            {
-              return makeElicitationInvalidParamsResponse(request.id, "elicitation/create form mode requires string params.message");
-            }
+    ensureValidResultSchema(result, "ElicitResult", kElicitationCreateMethod);
 
-            if (const auto schemaError = ::mcp::detail::validateFormRequestedSchema(params); schemaError.has_value())
-            {
-              return makeElicitationInvalidParamsResponse(request.id, *schemaError);
-            }
+    jsonrpc::SuccessResponse response;
+    response.id = request.id;
+    response.result = std::move(result);
+    return jsonrpc::Response {std::move(response)};
+  }
 
-            FormElicitationRequest formRequest;
-            formRequest.message = params["message"].as<std::string>();
-            formRequest.requestedSchema = params["requestedSchema"];
-            if (params.contains("_meta"))
-            {
-              formRequest.metadata = params["_meta"];
-            }
+  if (mode == "url")
+  {
+    if (!negotiatedCapabilities->elicitation()->url)
+    {
+      return makeElicitationInvalidParamsResponse(request.id, "Server requested unsupported elicitation mode 'url'");
+    }
 
-            FormElicitationResult formResult;
-            try
-            {
-              formResult = (*formElicitationHandler)(ElicitationCreateContext {context}, formRequest);
-            }
-            catch (const std::exception &error)
-            {
-              return jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, std::string("elicitation/create form handling failed: ") + error.what()), request.id);
-            }
+    if (!urlElicitationHandler.has_value())
+    {
+      return makeElicitationUnsupportedResponse(request.id, "Client does not have a registered URL elicitation handler");
+    }
 
-            jsonrpc::JsonValue result = jsonrpc::JsonValue::object();
-            result["action"] = toActionString(formResult.action);
+    if (!params.contains("message") || !params["message"].is_string())
+    {
+      return makeElicitationInvalidParamsResponse(request.id, "elicitation/create url mode requires string params.message");
+    }
 
-            if (formResult.action == ElicitationAction::kAccept)
-            {
-              if (!formResult.content.has_value() || !::mcp::detail::validateFormResultContent(*formResult.content))
-              {
-                return jsonrpc::makeErrorResponse(
-                  jsonrpc::makeInternalError(std::nullopt, "elicitation/create form handler returned invalid accept content; expected flat primitive object"), request.id);
-              }
+    if (!params.contains("url") || !params["url"].is_string())
+    {
+      return makeElicitationInvalidParamsResponse(request.id, "elicitation/create url mode requires string params.url");
+    }
 
-              if (const auto contentError = ::mcp::detail::validateFormResultContentAgainstSchema(params["requestedSchema"], *formResult.content); contentError.has_value())
-              {
-                return jsonrpc::makeErrorResponse(
-                  jsonrpc::makeInternalError(std::nullopt, "elicitation/create form handler returned content violating requestedSchema: " + *contentError), request.id);
-              }
+    if (!params.contains("elicitationId") || !params["elicitationId"].is_string())
+    {
+      return makeElicitationInvalidParamsResponse(request.id, "elicitation/create url mode requires string params.elicitationId");
+    }
 
-              result["content"] = *formResult.content;
-            }
-            else if (formResult.content.has_value())
-            {
-              return jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "elicitation/create form handler must omit content unless action is 'accept'"),
-                                                request.id);
-            }
+    const std::string url = params["url"].as<std::string>();
+    if (!::mcp::detail::isValidAbsoluteUrlForElicitation(url))
+    {
+      return makeElicitationInvalidParamsResponse(request.id, "elicitation/create url mode requires a valid absolute URL");
+    }
 
-            ensureValidResultSchema(result, "ElicitResult", kElicitationCreateMethod);
+    UrlElicitationRequest urlRequest;
+    urlRequest.elicitationId = params["elicitationId"].as<std::string>();
+    urlRequest.message = params["message"].as<std::string>();
+    urlRequest.url = url;
+    if (params.contains("_meta"))
+    {
+      urlRequest.metadata = params["_meta"];
+    }
 
-            jsonrpc::SuccessResponse response;
-            response.id = request.id;
-            response.result = std::move(result);
-            return jsonrpc::Response {std::move(response)};
-          }
+    UrlElicitationResult urlResult;
+    try
+    {
+      urlResult = (*urlElicitationHandler)(ElicitationCreateContext {context}, urlRequest);
+    }
+    catch (const std::exception &error)
+    {
+      return jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, std::string("elicitation/create url handling failed: ") + error.what()), request.id);
+    }
 
-          if (mode == "url")
-          {
-            if (!negotiatedCapabilities->elicitation()->url)
-            {
-              return makeElicitationInvalidParamsResponse(request.id, "Server requested unsupported elicitation mode 'url'");
-            }
+    jsonrpc::JsonValue result = jsonrpc::JsonValue::object();
+    result["action"] = toActionString(urlResult.action);
+    ensureValidResultSchema(result, "ElicitResult", kElicitationCreateMethod);
 
-            if (!urlElicitationHandler.has_value())
-            {
-              return makeElicitationUnsupportedResponse(request.id, "Client does not have a registered URL elicitation handler");
-            }
+    if (urlResult.action == ElicitationAction::kAccept)
+    {
+      const std::scoped_lock lock(mutex_);
+      pendingUrlElicitationIds_.insert(urlRequest.elicitationId);
+    }
 
-            if (!params.contains("message") || !params["message"].is_string())
-            {
-              return makeElicitationInvalidParamsResponse(request.id, "elicitation/create url mode requires string params.message");
-            }
+    jsonrpc::SuccessResponse response;
+    response.id = request.id;
+    response.result = std::move(result);
+    return jsonrpc::Response {std::move(response)};
+  }
 
-            if (!params.contains("url") || !params["url"].is_string())
-            {
-              return makeElicitationInvalidParamsResponse(request.id, "elicitation/create url mode requires string params.url");
-            }
-
-            if (!params.contains("elicitationId") || !params["elicitationId"].is_string())
-            {
-              return makeElicitationInvalidParamsResponse(request.id, "elicitation/create url mode requires string params.elicitationId");
-            }
-
-            const std::string url = params["url"].as<std::string>();
-            if (!::mcp::detail::isValidAbsoluteUrlForElicitation(url))
-            {
-              return makeElicitationInvalidParamsResponse(request.id, "elicitation/create url mode requires a valid absolute URL");
-            }
-
-            UrlElicitationRequest urlRequest;
-            urlRequest.elicitationId = params["elicitationId"].as<std::string>();
-            urlRequest.message = params["message"].as<std::string>();
-            urlRequest.url = url;
-            if (params.contains("_meta"))
-            {
-              urlRequest.metadata = params["_meta"];
-            }
-
-            UrlElicitationResult urlResult;
-            try
-            {
-              urlResult = (*urlElicitationHandler)(ElicitationCreateContext {context}, urlRequest);
-            }
-            catch (const std::exception &error)
-            {
-              return jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, std::string("elicitation/create url handling failed: ") + error.what()), request.id);
-            }
-
-            jsonrpc::JsonValue result = jsonrpc::JsonValue::object();
-            result["action"] = toActionString(urlResult.action);
-            ensureValidResultSchema(result, "ElicitResult", kElicitationCreateMethod);
-
-            if (urlResult.action == ElicitationAction::kAccept)
-            {
-              const std::scoped_lock lock(mutex_);
-              pendingUrlElicitationIds_.insert(urlRequest.elicitationId);
-            }
-
-            jsonrpc::SuccessResponse response;
-            response.id = request.id;
-            response.result = std::move(result);
-            return jsonrpc::Response {std::move(response)};
-          }
-
-          return makeElicitationInvalidParamsResponse(request.id, "elicitation/create mode must be 'form' or 'url'");
-        }()));
-    });
+  return makeElicitationInvalidParamsResponse(request.id, "elicitation/create mode must be 'form' or 'url'");
 }
 
-auto Client::Core::registerTaskHandlers() -> void
+auto Client::Core::answerTasksGet(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response
 {
-  router_.registerAsyncRequestHandler(
-    std::string(kTasksGetMethod),
-    [this](const jsonrpc::RequestContext &context, const jsonrpc::Request &request, jsonrpc::Responder responder) -> void
-    {
-      const auto negotiatedCapabilities = negotiatedClientCapabilities();
-      if (!negotiatedCapabilities.has_value() || !negotiatedCapabilities->tasks().has_value())
-      {
-        static_cast<void>(responder.respond(jsonrpc::makeErrorResponse(jsonrpc::makeMethodNotFoundError(std::nullopt, "Tasks are not supported by this client"), request.id)));
-        return;
-      }
+  const auto negotiatedCapabilities = negotiatedClientCapabilities();
+  if (!negotiatedCapabilities.has_value() || !negotiatedCapabilities->tasks().has_value())
+  {
+    return jsonrpc::makeErrorResponse(jsonrpc::makeMethodNotFoundError(std::nullopt, "Tasks are not supported by this client"), request.id);
+  }
 
-      static_cast<void>(responder.respond(taskReceiver_->handleTasksGetRequest(context, request)));
-    });
-
-  router_.registerAsyncRequestHandler(
-    std::string(kTasksResultMethod),
-    [this](const jsonrpc::RequestContext &context, const jsonrpc::Request &request, jsonrpc::Responder responder) -> void
-    {
-      const auto negotiatedCapabilities = negotiatedClientCapabilities();
-      if (!negotiatedCapabilities.has_value() || !negotiatedCapabilities->tasks().has_value())
-      {
-        static_cast<void>(responder.respond(jsonrpc::makeErrorResponse(jsonrpc::makeMethodNotFoundError(std::nullopt, "Tasks are not supported by this client"), request.id)));
-        return;
-      }
-
-      static_cast<void>(responder.respond(taskReceiver_->handleTasksResultRequest(context, request)));
-    });
-
-  router_.registerAsyncRequestHandler(
-    std::string(kTasksListMethod),
-    [this](const jsonrpc::RequestContext &context, const jsonrpc::Request &request, jsonrpc::Responder responder) -> void
-    {
-      const auto negotiatedCapabilities = negotiatedClientCapabilities();
-      if (!negotiatedCapabilities.has_value() || !negotiatedCapabilities->tasks().has_value() || !negotiatedCapabilities->tasks()->list)
-      {
-        static_cast<void>(responder.respond(jsonrpc::makeErrorResponse(jsonrpc::makeMethodNotFoundError(std::nullopt, "tasks/list is not supported by this client"), request.id)));
-        return;
-      }
-
-      static_cast<void>(responder.respond(taskReceiver_->handleTasksListRequest(context, request)));
-    });
-
-  router_.registerAsyncRequestHandler(std::string(kTasksCancelMethod),
-                                      [this](const jsonrpc::RequestContext &context, const jsonrpc::Request &request, jsonrpc::Responder responder) -> void
-                                      {
-                                        const auto negotiatedCapabilities = negotiatedClientCapabilities();
-                                        if (!negotiatedCapabilities.has_value() || !negotiatedCapabilities->tasks().has_value() || !negotiatedCapabilities->tasks()->cancel)
-                                        {
-                                          static_cast<void>(responder.respond(jsonrpc::makeErrorResponse(
-                                            jsonrpc::makeMethodNotFoundError(std::nullopt, "tasks/cancel is not supported by this client"), request.id)));
-                                          return;
-                                        }
-
-                                        static_cast<void>(responder.respond(taskReceiver_->handleTasksCancelRequest(context, request)));
-                                      });
+  return taskReceiver_->handleTasksGetRequest(context, request);
 }
 
-auto Client::Core::registerElicitationCompleteHandler() -> void
+auto Client::Core::answerTasksResult(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response
 {
-  router_.registerNotificationHandler(std::string(kElicitationCompleteNotificationMethod),
-                                      [this](const jsonrpc::RequestContext &context, const jsonrpc::Notification &notification) -> void
-                                      {
-                                        if (!notification.params.has_value() || !notification.params->is_object() || !notification.params->contains("elicitationId")
-                                            || !(*notification.params)["elicitationId"].is_string())
-                                        {
-                                          return;
-                                        }
+  const auto negotiatedCapabilities = negotiatedClientCapabilities();
+  if (!negotiatedCapabilities.has_value() || !negotiatedCapabilities->tasks().has_value())
+  {
+    return jsonrpc::makeErrorResponse(jsonrpc::makeMethodNotFoundError(std::nullopt, "Tasks are not supported by this client"), request.id);
+  }
 
-                                        const std::string elicitationId = (*notification.params)["elicitationId"].as<std::string>();
-                                        std::optional<UrlElicitationCompletionHandler> completionHandler;
-                                        {
-                                          const std::scoped_lock lock(mutex_);
-                                          const auto pendingElicitation = pendingUrlElicitationIds_.find(elicitationId);
-                                          if (pendingElicitation == pendingUrlElicitationIds_.end())
-                                          {
-                                            return;
-                                          }
+  return taskReceiver_->handleTasksResultRequest(context, request);
+}
 
-                                          pendingUrlElicitationIds_.erase(pendingElicitation);
-                                          completionHandler = urlElicitationCompletionHandler_;
-                                        }
+auto Client::Core::answerTasksList(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response
+{
+  const auto negotiatedCapabilities = negotiatedClientCapabilities();
+  if (!negotiatedCapabilities.has_value() || !negotiatedCapabilities->tasks().has_value() || !negotiatedCapabilities->tasks()->list)
+  {
+    return jsonrpc::makeErrorResponse(jsonrpc::makeMethodNotFoundError(std::nullopt, "tasks/list is not supported by this client"), request.id);
+  }
 
-                                        if (completionHandler.has_value())
-                                        {
-                                          (*completionHandler)(ElicitationCreateContext {context}, elicitationId);
-                                        }
-                                      });
+  return taskReceiver_->handleTasksListRequest(context, request);
+}
+
+auto Client::Core::answerTasksCancel(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response
+{
+  const auto negotiatedCapabilities = negotiatedClientCapabilities();
+  if (!negotiatedCapabilities.has_value() || !negotiatedCapabilities->tasks().has_value() || !negotiatedCapabilities->tasks()->cancel)
+  {
+    return jsonrpc::makeErrorResponse(jsonrpc::makeMethodNotFoundError(std::nullopt, "tasks/cancel is not supported by this client"), request.id);
+  }
+
+  return taskReceiver_->handleTasksCancelRequest(context, request);
+}
+
+auto Client::Core::onElicitationComplete(const jsonrpc::RequestContext &context, const jsonrpc::Notification &notification) -> void
+{
+  if (!notification.params.has_value() || !notification.params->is_object() || !notification.params->contains("elicitationId")
+      || !(*notification.params)["elicitationId"].is_string())
+  {
+    return;
+  }
+
+  const std::string elicitationId = (*notification.params)["elicitationId"].as<std::string>();
+  std::optional<UrlElicitationCompletionHandler> completionHandler;
+  {
+    const std::scoped_lock lock(mutex_);
+    const auto pendingElicitation = pendingUrlElicitationIds_.find(elicitationId);
+    if (pendingElicitation == pendingUrlElicitationIds_.end())
+    {
+      return;
+    }
+
+    pendingUrlElicitationIds_.erase(pendingElicitation);
+    completionHandler = urlElicitationCompletionHandler_;
+  }
+
+  if (completionHandler.has_value())
+  {
+    (*completionHandler)(ElicitationCreateContext {context}, elicitationId);
+  }
 }
 
 auto Client::Core::setRootsProvider(RootsProvider provider) -> void

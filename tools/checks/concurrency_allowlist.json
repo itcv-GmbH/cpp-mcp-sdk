@@ -24,7 +24,6 @@
     {"file": "src/client/client_dispatch.cpp", "pattern": "future_wait", "allowed": 6, "justification": "baseline at T0", "removed_by": "CLI"},
     {"file": "src/client/client_dispatch.cpp", "pattern": "this_capture", "allowed": 4, "justification": "baseline at T0", "removed_by": "CLI"},
     {"file": "src/client/client_dispatch.cpp", "pattern": "thread_local", "allowed": 1, "justification": "baseline at T0", "removed_by": "CLI"},
-    {"file": "src/client/client_inbound_handlers.cpp", "pattern": "this_capture", "allowed": 9, "justification": "baseline at T0", "removed_by": "CLI"},
     {"file": "src/client/client_internal.hpp", "pattern": "mutex", "allowed": 1, "justification": "baseline at T0", "removed_by": "CLI"},
     {"file": "src/client/client_internal.hpp", "pattern": "thread", "allowed": 1, "justification": "baseline at T0", "removed_by": "CLI"},
     {"file": "src/client/client_lifetime.cpp", "pattern": "condition_variable", "allowed": 1, "justification": "baseline at T0", "removed_by": "CLI"},

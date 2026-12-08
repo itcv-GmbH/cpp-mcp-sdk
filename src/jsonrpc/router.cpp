@@ -460,6 +460,15 @@ private:
   static constexpr const char *kInboundShutdownReason = "Router shutdown before request handler completed.";
 
 public:
+  /// Where the user code of a notification runs.
+  enum class NotificationDelivery : std::uint8_t
+  {
+    /// The method handler on the calling thread (on a manual runtime: when it is polled).
+    kCallingThread,
+    /// Everything in the ordered callback queue.
+    kOrderedQueue,
+  };
+
   explicit Core(RouterOptions options)
     : runtime_(options.runtime != nullptr ? std::move(options.runtime) : runtime::Runtime::shared())
     , maxConcurrentInFlightRequests_(options.maxConcurrentInFlightRequests)
@@ -743,7 +752,7 @@ public:
     }
   }
 
-  auto dispatchNotification(const RequestContext &context, const Notification &notification) -> void
+  auto dispatchNotification(const RequestContext &context, const Notification &notification, NotificationDelivery delivery) -> void
   {
     const std::optional<ProgressUpdate> progressUpdate = detail::parseProgressNotification(notification);
     const std::optional<util::cancellation::CancelledNotification> cancelledNotification = util::cancellation::parseCancelledNotification(notification);
@@ -775,7 +784,7 @@ public:
       return;
     }
 
-    if (runtime_->isManual())
+    if (delivery == NotificationDelivery::kOrderedQueue || runtime_->isManual())
     {
       if (runtime_->isShutdown())
       {
@@ -2059,7 +2068,16 @@ auto Router::dispatchNotification(const RequestContext &context, const Notificat
   const std::shared_ptr<Core> core = core_;
   if (core != nullptr)
   {
-    core->dispatchNotification(context, notification);
+    core->dispatchNotification(context, notification, Core::NotificationDelivery::kCallingThread);
+  }
+}
+
+auto Router::queueNotification(const RequestContext &context, const Notification &notification) -> void
+{
+  const std::shared_ptr<Core> core = core_;
+  if (core != nullptr)
+  {
+    core->dispatchNotification(context, notification, Core::NotificationDelivery::kOrderedQueue);
   }
 }
 

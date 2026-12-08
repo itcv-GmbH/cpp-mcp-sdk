@@ -969,7 +969,7 @@ TEST_CASE("stdio client: a request handler that waits for the server's reply get
   REQUIRE(firstText(std::get<mcp::jsonrpc::SuccessResponse>(*samplingResponse).result) == "from-server");
 }
 
-TEST_CASE("client: a request handler that waits for the server's reply over a single-reader transport gets it", "[concurrency][gap][cm-prefix][GAP-P-411]")
+TEST_CASE("client: a request handler that waits for the server's reply over a single-reader transport gets it", "[concurrency][gap][GAP-P-411]")
 {
   const auto transport = std::make_shared<SingleReaderTransport>();
   const auto client = mcp::client::Client::create();

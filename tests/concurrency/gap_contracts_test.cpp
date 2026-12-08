@@ -39,12 +39,15 @@
 #include <variant>
 #include <vector>
 
+#include <boost/asio/post.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <mcp/auth/all.hpp>
 #include <mcp/client/client.hpp>
 #include <mcp/jsonrpc/all.hpp>
 #include <mcp/jsonrpc/router.hpp>
 #include <mcp/lifecycle/session/session_options.hpp>
+#include <mcp/runtime/runtime.hpp>
+#include <mcp/runtime/runtime_options.hpp>
 #include <mcp/sdk/error_reporter.hpp>
 #include <mcp/sdk/errors.hpp>
 #include <mcp/sdk/version.hpp>
@@ -1021,6 +1024,57 @@ auto callerThreadOf(const std::shared_ptr<PingOutcome> &outcome) -> std::optiona
   return outcome->callerThread;
 }
 
+/// A runtime with a single handler thread, and that thread's id: a handler that sees this id ran
+/// on the handler executor.
+struct OneHandlerThreadRuntime
+{
+  std::shared_ptr<mcp::runtime::Runtime> runtime;
+  std::thread::id handlerThread;
+};
+
+auto oneHandlerThreadRuntime() -> OneHandlerThreadRuntime
+{
+  mcp::runtime::RuntimeOptions options;
+  options.ioThreads = 1;
+  options.handlerThreads = 1;
+  options.blockingThreads = 1;
+
+  OneHandlerThreadRuntime result;
+  result.runtime = mcp::runtime::Runtime::create(options);
+  std::promise<std::thread::id> handlerThread;
+  boost::asio::post(result.runtime->handlerExecutor(), [&handlerThread]() -> void { handlerThread.set_value(std::this_thread::get_id()); });
+  result.handlerThread = handlerThread.get_future().get();
+  return result;
+}
+
+auto clientOn(const std::shared_ptr<mcp::runtime::Runtime> &runtime) -> std::shared_ptr<Client>
+{
+  mcp::lifecycle::session::SessionOptions options;
+  options.runtime = runtime;
+  return Client::create(std::move(options));
+}
+
+/// True once the scripted HTTP peer has received the client's answer to its request.
+auto receivesAnswer(const std::shared_ptr<ScriptedHttpPeer> &peer) -> bool
+{
+  const auto deadline = std::chrono::steady_clock::now() + kMustHappen;
+  for (;;)
+  {
+    {
+      const std::scoped_lock lock(peer->mutex);
+      if (peer->answersReceived == 1U)
+      {
+        return true;
+      }
+    }
+    if (std::chrono::steady_clock::now() >= deadline)
+    {
+      return false;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds {1});
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Compile-time probe for claim 1
 
@@ -1309,7 +1363,7 @@ TEST_CASE("contracts: the verifyBlocking comment does not claim a dropped task t
 // ---------------------------------------------------------------------------
 // Claim 6: client.hpp: "stop() - Thread-safe, idempotent".
 
-TEST_CASE("contracts: Client::stop() on the stdio reader thread returns without throwing", "[concurrency][gap][cm-prefix][GAP-N-606]")
+TEST_CASE("contracts: Client::stop() from a stdio client's request handler returns without throwing", "[concurrency][gap][GAP-N-606]")
 {
 #if defined(_WIN32)
   SKIP("the scripted stdio peer is a POSIX shell script");
@@ -1324,18 +1378,18 @@ TEST_CASE("contracts: Client::stop() on the stdio reader thread returns without 
   const HandlerObservations seen = probe->snapshot();
   if (!finished && seen.stopAttempted)
   {
-    cm_support::failAndAbandon("Client::stop() called on the stdio reader thread did not return");
+    cm_support::failAndAbandon("Client::stop() called in a stdio client's request handler did not return");
   }
   REQUIRE(seen.stopAttempted);
 
-  INFO("Client::stop() on the stdio reader thread: " << seen.stopFailure);
+  INFO("Client::stop() in the handler: " << seen.stopFailure);
   CHECK_FALSE(seen.stopThrewLogicError);
   CHECK(seen.stopFailure.empty());
   client->stop();
 #endif
 }
 
-TEST_CASE("contracts: Client::stop() from an HTTP client's request handler returns without throwing", "[concurrency][gap][cm-prefix][GAP-N-607]")
+TEST_CASE("contracts: Client::stop() from an HTTP client's request handler returns without throwing", "[concurrency][gap][GAP-N-607]")
 {
   const auto probe = std::make_shared<HandlerProbe>();
   const auto peer = std::make_shared<ScriptedHttpPeer>();
@@ -1350,8 +1404,14 @@ TEST_CASE("contracts: Client::stop() from an HTTP client's request handler retur
   {
     cm_support::failAndAbandon("the ping whose response carried a request to a handler that calls Client::stop() did not return");
   }
+  // The handler runs on the handler executor, so the ping may return before it does.
+  const bool finished = probe->waitUntil(kMustHappen, [](const HandlerObservations &observed) -> bool { return observed.stopFinished; });
   const HandlerObservations seen = probe->snapshot();
-  REQUIRE(seen.stopFinished);
+  if (!finished && seen.stopAttempted)
+  {
+    cm_support::failAndAbandon("Client::stop() called in an HTTP client's request handler did not return");
+  }
+  REQUIRE(seen.stopAttempted);
 
   INFO("Client::stop() in the handler: " << seen.stopFailure);
   CHECK_FALSE(seen.stopThrewLogicError);
@@ -1360,40 +1420,39 @@ TEST_CASE("contracts: Client::stop() from an HTTP client's request handler retur
 }
 
 // ---------------------------------------------------------------------------
-// Claim 7: client.hpp, router.hpp and handler_types.hpp say handlers run on "the router/I/O thread".
-// Characterisation of today's threads (the contract is rewritten by plan decision D4).
+// Claim 7: where a client's handlers run (plan decision D4, row CM-03): on the handler executor of
+// the client's runtime, whichever thread delivered the message.
 
-TEST_CASE("contracts: a stdio client's request handler runs on the transport reader thread", "[concurrency][gap][GAP-P-604]")
+TEST_CASE("contracts: a stdio client's request and notification handlers run on the handler executor", "[concurrency][gap][GAP-P-604]")
 {
 #if defined(_WIN32)
   SUCCEED("POSIX only: the scripted stdio peer is a shell script");
 #else
+  const OneHandlerThreadRuntime threads = oneHandlerThreadRuntime();
   const auto probe = std::make_shared<HandlerProbe>();
-  const std::shared_ptr<Client> client = Client::create();
+  const std::shared_ptr<Client> client = clientOn(threads.runtime);
   registerProbeHandlers(*client, client, probe, StopInHandler::kNo);
   client->connectStdio(scriptedStdioPeer());
   client->start();
 
-  REQUIRE(probe->waitUntil(kMustHappen, [](const HandlerObservations &seen) -> bool { return seen.notificationThread.has_value(); }));
+  REQUIRE(probe->waitUntil(kMustHappen, [](const HandlerObservations &observed) -> bool { return observed.requestThread.has_value() && observed.notificationThread.has_value(); }));
   const HandlerObservations seen = probe->snapshot();
   REQUIRE(seen.requestThread.has_value());
-  const std::thread::id requestThread = *seen.requestThread;
-  const std::thread::id notificationThread = *seen.notificationThread;
+  REQUIRE(seen.notificationThread.has_value());
 
-  // Not the application's thread; the one thread that delivers every message the peer writes,
-  // one after the other: the notification written after the request is handled after it.
-  CHECK(requestThread != std::this_thread::get_id());
-  CHECK(notificationThread == requestThread);
-  CHECK(seen.notificationAfterRequest);
+  // The reader thread belongs to the transport, not to the runtime.
+  CHECK(*seen.requestThread == threads.handlerThread);
+  CHECK(*seen.notificationThread == threads.handlerThread);
   client->stop();
 #endif
 }
 
-TEST_CASE("contracts: an HTTP client's request handler for a request in a POST response runs on the caller's thread", "[concurrency][gap][GAP-P-605]")
+TEST_CASE("contracts: an HTTP client's handlers for messages in a POST response run on the handler executor, not on the caller's thread", "[concurrency][gap][GAP-P-605]")
 {
+  const OneHandlerThreadRuntime threads = oneHandlerThreadRuntime();
   const auto probe = std::make_shared<HandlerProbe>();
   const auto peer = std::make_shared<ScriptedHttpPeer>();
-  const std::shared_ptr<Client> client = Client::create();
+  const std::shared_ptr<Client> client = clientOn(threads.runtime);
   registerProbeHandlers(*client, client, probe, StopInHandler::kNo);
   connectScriptedHttp(*client, peer, PeerRequestRoute::kPostResponse);
   client->start();
@@ -1401,52 +1460,46 @@ TEST_CASE("contracts: an HTTP client's request handler for a request in a POST r
 
   const auto ping = std::make_shared<PingOutcome>();
   REQUIRE(pingFromApplicationThread(client, ping));
+  REQUIRE(probe->waitUntil(kMustHappen, [](const HandlerObservations &observed) -> bool { return observed.requestThread.has_value() && observed.notificationThread.has_value(); }));
   const std::optional<std::thread::id> callerThread = callerThreadOf(ping);
   const HandlerObservations seen = probe->snapshot();
   REQUIRE(callerThread.has_value());
   REQUIRE(seen.requestThread.has_value());
   REQUIRE(seen.notificationThread.has_value());
-  const std::thread::id requestThread = *seen.requestThread;
-  const std::thread::id notificationThread = *seen.notificationThread;
-  std::size_t answersReceived = 0;
-  {
-    const std::scoped_lock lock(peer->mutex);
-    answersReceived = peer->answersReceived;
-  }
 
-  // The application thread that sent `ping` runs the handler, and its answer is posted before
-  // the ping call returns.
-  CHECK(requestThread == *callerThread);
-  CHECK(notificationThread == *callerThread);
-  CHECK(answersReceived == 1U);
+  // The application thread that sent `ping` read the response that carried both messages. It ran
+  // neither handler, and the peer still gets the answer to its request.
+  CHECK(*callerThread != threads.handlerThread);
+  CHECK(*seen.requestThread == threads.handlerThread);
+  CHECK(*seen.notificationThread == threads.handlerThread);
+  CHECK(receivesAnswer(peer));
   client->stop();
 }
 
-TEST_CASE("contracts: an HTTP client's request handler for a request on the GET listen stream runs on the listen loop thread", "[concurrency][gap][GAP-P-606]")
+TEST_CASE("contracts: an HTTP client's handlers for messages on the GET listen stream run on the handler executor", "[concurrency][gap][GAP-P-606]")
 {
+  const OneHandlerThreadRuntime threads = oneHandlerThreadRuntime();
   const auto probe = std::make_shared<HandlerProbe>();
   const auto peer = std::make_shared<ScriptedHttpPeer>();
-  const std::shared_ptr<Client> client = Client::create();
+  const std::shared_ptr<Client> client = clientOn(threads.runtime);
   registerProbeHandlers(*client, client, probe, StopInHandler::kNo);
   connectScriptedHttp(*client, peer, PeerRequestRoute::kListenStream);
   client->start();
   REQUIRE(initializes(*client));
 
-  REQUIRE(probe->waitUntil(kMustHappen, [](const HandlerObservations &seen) -> bool { return seen.notificationThread.has_value(); }));
+  REQUIRE(probe->waitUntil(kMustHappen, [](const HandlerObservations &observed) -> bool { return observed.requestThread.has_value() && observed.notificationThread.has_value(); }));
   const HandlerObservations seen = probe->snapshot();
   REQUIRE(seen.requestThread.has_value());
-  const std::thread::id requestThread = *seen.requestThread;
-  const std::thread::id notificationThread = *seen.notificationThread;
+  REQUIRE(seen.notificationThread.has_value());
 
-  // Not the thread that called initialize() (which sent notifications/initialized and so
-  // started the listen loop); the one thread that reads the listen stream delivers both.
-  CHECK(requestThread != std::this_thread::get_id());
-  CHECK(notificationThread == requestThread);
-  CHECK(seen.notificationAfterRequest);
+  // The thread that reads the listen stream belongs to the transport, not to the runtime.
+  CHECK(*seen.requestThread == threads.handlerThread);
+  CHECK(*seen.notificationThread == threads.handlerThread);
+  CHECK(receivesAnswer(peer));
   client->stop();
 }
 
-TEST_CASE("contracts: the handler contracts do not promise the router/I/O thread to a handler that runs on the caller's thread", "[concurrency][gap][cm-prefix][GAP-N-608]")
+TEST_CASE("contracts: the handler contracts do not promise the router/I/O thread to a handler that runs on the caller's thread", "[concurrency][gap][GAP-N-608]")
 {
   bool statementPresent = false;
   std::string whereStated;
@@ -1469,6 +1522,7 @@ TEST_CASE("contracts: the handler contracts do not promise the router/I/O thread
 
   const auto ping = std::make_shared<PingOutcome>();
   REQUIRE(pingFromApplicationThread(client, ping));
+  REQUIRE(probe->waitUntil(kMustHappen, [](const HandlerObservations &observed) -> bool { return observed.requestThread.has_value(); }));
   const std::optional<std::thread::id> callerThread = callerThreadOf(ping);
   const HandlerObservations seen = probe->snapshot();
   REQUIRE(callerThread.has_value());

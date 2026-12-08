@@ -97,22 +97,23 @@ namespace mcp::client
  * 3. Configuration methods may be called at any time.
  *
  * @par Callback Threading Rules:
- * No client or session option selects the thread a callback runs on.
- * Callback threading behavior:
+ * Handlers run on the handler executor of the client's runtime
+ * (lifecycle::session::SessionOptions::runtime; runtime::Runtime::shared() when unset), never on
+ * the thread a transport reads on:
  *
- * - Handler callbacks (RootsProvider, SamplingCreateMessageHandler, FormElicitationHandler,
- *   UrlElicitationHandler, UrlElicitationCompletionHandler): Invoked directly on the router/I/O
- *   thread. These callbacks must be fast and non-blocking.
+ * - Request handlers (RootsProvider, SamplingCreateMessageHandler, FormElicitationHandler,
+ *   UrlElicitationHandler and the handlers of registerRequestHandler()) run for every request the
+ *   peer sends, also for one passed to handleMessage(). Handlers of different requests may run at
+ *   the same time. A handler may block, and may wait for the answer to a request it sends to the
+ *   peer.
+ * - Notification handlers (UrlElicitationCompletionHandler and the handlers of
+ *   registerNotificationHandler()) run one at a time, in the order the notifications arrived,
+ *   also for one passed to handleNotification() or handleMessage().
+ * - The handler of a subscriptions/listen stream runs on the thread that delivers the stream's
+ *   notifications.
+ * - handleRequest() runs the handler on the calling thread and returns its answer.
  * - ResponseCallback (used with sendRequestAsync): Dispatched to an internal single-threaded
- *   boost::asio::thread_pool to avoid blocking the I/O thread.
- *
- * Callback types and their threading:
- * - RootsProvider - Serial invocation, router/I/O thread
- * - SamplingCreateMessageHandler - Serial invocation, router/I/O thread
- * - FormElicitationHandler - Serial invocation, router/I/O thread
- * - UrlElicitationHandler - Serial invocation, router/I/O thread
- * - UrlElicitationCompletionHandler - Serial invocation, router/I/O thread
- * - ResponseCallback (async) - Serial invocation, internal callback dispatch thread pool
+ *   boost::asio::thread_pool.
  *
  * @section Exceptions
  *
@@ -159,7 +160,7 @@ namespace mcp::client
  * - UrlElicitationHandler: Exceptions are caught and converted to JSON-RPC error responses
  *   (internal error with the exception message included)
  * - Notification handlers: Exceptions are not converted to error responses (notifications have
- *   no response); they propagate to the caller or are handled by the transport's error handling
+ *   no response); they are reported through the error reporter
  */
 class MCP_SDK_EXPORT Client : public std::enable_shared_from_this<Client>
 {
@@ -398,15 +399,15 @@ public:
   /// authorization failure is thrown (see Exceptions) with the client left
   /// started and the era unresolved.
   auto start() -> void;
-  /// Stops the transport, router timeout worker, subscription workers, internal
-  /// pools, and session so no Client or Router thread can call into this Client
-  /// after stop() returns. Calling stop() from a sendRequestAsync response
-  /// callback returns immediately if another stop() is already in progress, or
-  /// otherwise completes shutdown and defers only the callback-pool join to the
-  /// next external stop() or ~Client(). Calling stop() from any other Client-
-  /// or Router-owned thread (inbound request/notification handlers, listen()
-  /// handlers, task-augmented async workers, or router timeout callbacks) is
-  /// not allowed and throws std::logic_error without mutating state.
+  /// Stops the transport, the subscription workers, the internal pools and the session, and waits
+  /// for the request and notification handlers that are running, so nothing calls into this
+  /// Client after stop() returns. A request handler, a notification handler and the work of a
+  /// task-augmented request may call stop(); it then does not wait for the handler it was called
+  /// from. Calling stop() from a sendRequestAsync response callback returns immediately if
+  /// another stop() is already in progress, or otherwise completes shutdown and defers only the
+  /// callback-pool join to the next external stop() or ~Client(). Calling stop() from the
+  /// handler of a listen() stream is not allowed and throws std::logic_error without mutating
+  /// state.
   auto stop() -> void;
   auto sendRequest(std::string method, jsonrpc::JsonValue params, lifecycle::session::RequestOptions options = {}) -> std::future<jsonrpc::Response>;
   auto sendRequestAsync(std::string method, jsonrpc::JsonValue params, const lifecycle::session::ResponseCallback &callback, lifecycle::session::RequestOptions options = {})

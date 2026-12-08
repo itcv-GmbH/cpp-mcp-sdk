@@ -3324,7 +3324,7 @@ TEST_CASE("Lifecycle: waitForDeferredDeletions throws logic_error on every clien
     client->stop();
   }
 
-  SECTION("2. asyncWorkPool_ (task-augmented sampling handler)")
+  SECTION("2. task-augmented sampling handler (handler executor)")
   {
     auto client = mcp::client::Client::create();
     auto transport = std::make_shared<InProcessListenTransport>(client);
@@ -3357,7 +3357,9 @@ TEST_CASE("Lifecycle: waitForDeferredDeletions throws logic_error on every clien
     {
       std::unique_lock<std::mutex> lock(outcome->mutex);
       REQUIRE(outcome->cv.wait_for(lock, kGateTimeout, [&outcome]() -> bool { return outcome->done; }));
-      REQUIRE(outcome->threwLogicError);
+      // The work of a task-augmented request runs on the runtime's handler executor (plan decision
+      // D4), which no client owns: waitForDeferredDeletions() does not throw there.
+      REQUIRE_FALSE(outcome->threwLogicError);
     }
     client->stop();
   }
@@ -3432,7 +3434,7 @@ TEST_CASE("Lifecycle: waitForDeferredDeletions throws logic_error on every clien
     client->stop();
   }
 
-  SECTION("4. kStdioReader thread")
+  SECTION("4. stdio notification handler (handler executor)")
   {
     const auto outcome = std::make_shared<ProbeOutcome>();
 
@@ -3450,12 +3452,13 @@ TEST_CASE("Lifecycle: waitForDeferredDeletions throws logic_error on every clien
     {
       std::unique_lock<std::mutex> lock(outcome->mutex);
       REQUIRE(outcome->cv.wait_for(lock, kGateTimeout, [&outcome]() -> bool { return outcome->done; }));
-      REQUIRE(outcome->threwLogicError);
+      // Notification handlers left the stdio reader thread for the handler executor (plan decision D4).
+      REQUIRE_FALSE(outcome->threwLogicError);
     }
     client->stop();
   }
 
-  SECTION("5. kTransportInbound (HTTP GET listen loop)")
+  SECTION("5. HTTP GET listen notification handler (handler executor)")
   {
     const auto outcome = std::make_shared<ProbeOutcome>();
     const auto sentNotif = std::make_shared<std::atomic<bool>>(false);
@@ -3506,7 +3509,8 @@ TEST_CASE("Lifecycle: waitForDeferredDeletions throws logic_error on every clien
     {
       std::unique_lock<std::mutex> lock(outcome->mutex);
       REQUIRE(outcome->cv.wait_for(lock, kGateTimeout, [&outcome]() -> bool { return outcome->done; }));
-      REQUIRE(outcome->threwLogicError);
+      // Notification handlers left the listen loop thread for the handler executor (plan decision D4).
+      REQUIRE_FALSE(outcome->threwLogicError);
     }
     client->stop();
   }
@@ -3911,7 +3915,7 @@ TEST_CASE("Lifecycle: Client::stop throws logic_error without half-stopping tran
     outcome->cv.notify_all();
   };
 
-  SECTION("1. kTransportInbound (HTTP GET listen loop) throws logic_error and leaves HTTP transport intact")
+  SECTION("1. HTTP GET listen notification handler: stop() returns and ends the session")
   {
     const auto outcome = std::make_shared<StopRefusalOutcome>();
     const auto sentNotif = std::make_shared<std::atomic<bool>>(false);
@@ -3984,17 +3988,16 @@ TEST_CASE("Lifecycle: Client::stop throws logic_error without half-stopping tran
     {
       std::unique_lock<std::mutex> lock(outcome->mutex);
       REQUIRE(outcome->cv.wait_for(lock, kGateTimeout, [&outcome]() -> bool { return outcome->done; }));
-      REQUIRE(outcome->threwLogicError);
+      // The handler runs on the handler executor (plan decision D4), where Client::stop() is legal.
+      REQUIRE_FALSE(outcome->threwLogicError);
     }
-    // Transport was NOT half-stopped: no DELETE was sent and ping still succeeds.
-    REQUIRE(deleteCount->load() == 0);
-    REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(client->sendRequest("ping", JsonValue::object()).get()));
+    // The stop was a complete one: the session DELETE was sent before stop() returned.
+    REQUIRE(deleteCount->load() >= 1);
 
     client->stop();
-    REQUIRE(deleteCount->load() >= 1);
   }
 
-  SECTION("2. kStdioReader throws logic_error and leaves stdio transport operational")
+  SECTION("2. stdio notification handler: stop() returns and stops the transport")
   {
     const auto outcome = std::make_shared<StopRefusalOutcome>();
 
@@ -4014,16 +4017,24 @@ TEST_CASE("Lifecycle: Client::stop throws logic_error without half-stopping tran
                                           }
                                         });
     client->connectStdio(stdioOptions);
-    client->start();
+    // The notification arrives while start() probes the server, so the handler's stop() may end
+    // that probe. Whatever start() makes of it, stop() itself must return without throwing.
+    try
+    {
+      client->start();
+    }
+    catch (const std::exception &)  // NOLINT(bugprone-empty-catch)
+    {
+    }
 
     {
       std::unique_lock<std::mutex> lock(outcome->mutex);
       REQUIRE(outcome->cv.wait_for(lock, kGateTimeout, [&outcome]() -> bool { return outcome->done; }));
-      REQUIRE(outcome->threwLogicError);
+      // The handler runs on the handler executor (plan decision D4), where Client::stop() is legal.
+      REQUIRE_FALSE(outcome->threwLogicError);
     }
-    // Client and stdio transport remain operational until external stop().
-    const auto called = client->callTool("echo");
-    REQUIRE(called.content.size() == 1U);
+    // The transport is stopped: a call fails instead of reaching the server.
+    REQUIRE_THROWS(client->callTool("echo"));
     client->stop();
   }
 
@@ -4073,7 +4084,7 @@ TEST_CASE("Lifecycle: Client::stop throws logic_error without half-stopping tran
     runner.stop();
   }
 
-  SECTION("4. kAsyncWorker (task-augmented sampling handler) throws logic_error and leaves transport running")
+  SECTION("4. task-augmented sampling handler: stop() returns and stops the transport")
   {
     auto client = mcp::client::Client::create();
     auto transport = std::make_shared<InProcessListenTransport>(client);
@@ -4110,9 +4121,11 @@ TEST_CASE("Lifecycle: Client::stop throws logic_error without half-stopping tran
     {
       std::unique_lock<std::mutex> lock(outcome->mutex);
       REQUIRE(outcome->cv.wait_for(lock, kGateTimeout, [&outcome]() -> bool { return outcome->done; }));
-      REQUIRE(outcome->threwLogicError);
+      // The work of a task-augmented request runs on the handler executor (plan decision D4),
+      // where Client::stop() is legal.
+      REQUIRE_FALSE(outcome->threwLogicError);
     }
-    REQUIRE(transport->isRunning());
+    REQUIRE_FALSE(transport->isRunning());
     client->stop();
   }
 
@@ -4223,8 +4236,9 @@ TEST_CASE("stateless client: stdio notification handler calling sendNotification
   client->connectStdio(stdioOptions);
   client->start();
 
+  // The handler runs on the handler executor, so it may still be running when start() returns.
+  REQUIRE(eventually([&state]() -> bool { return state->sendSucceeded.load(); }));
   REQUIRE(state->handlerInvoked.load());
-  REQUIRE(state->sendSucceeded.load());
   REQUIRE(client->activeProtocolMode() == mcp::client::ClientProtocolMode::kStateless);
 
   const auto called = client->callTool("echo");

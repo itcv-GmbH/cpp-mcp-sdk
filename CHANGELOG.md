@@ -79,6 +79,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   executor has stopped, callbacks still queued run on the next thread that queues one or waits for them:
   inside `Router::stop()`, `Router::stopOutboundRequests()`, `Router::waitForActiveCallbacks()` or the call that
   produced the callback, such as `Router::dispatchResponse()`.
+- `Client` request handlers and notification handlers run on `Runtime::handlerExecutor()` of the client's runtime
+  (`SessionOptions::runtime`; the shared runtime when unset) instead of the thread the transport reads on: request
+  handlers concurrently, notification handlers one at a time, in the order of arrival. A handler may therefore wait
+  for the server's reply to a request it sent, also over stdio, and may call `Client::stop()`. The handler of a
+  `subscriptions/listen` stream still runs on the transport's thread.
 - A moved-from `HttpServerRuntime` or `StreamableHttpServerRunner` throws `std::logic_error` from `start()`, from the
   handler setters and from `options()`.
 - Documentation: the default of `sharedCompletionPool` is a fixed pool of 4 workers; `client.hpp` no longer names a

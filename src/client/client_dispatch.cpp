@@ -720,48 +720,50 @@ auto Client::Core::handleRequest(const jsonrpc::RequestContext &context, const j
   return router_.dispatchRequest(context, request);
 }
 
-auto Client::Core::handleNotification(const jsonrpc::RequestContext &context, const jsonrpc::Notification &notification) -> void
+/// The subscriptions/listen stream a notification belongs to: 2026-07-28 notifications of a
+/// stream carry its request id in `_meta`.
+static auto subscriptionIdOf(const jsonrpc::Notification &notification) -> std::optional<std::string>
 {
-  // Modern subscriptions demux: notifications carrying
-  // io.modelcontextprotocol/subscriptionId belong to an active
-  // subscriptions/listen stream and bypass the router.
-  if (notification.params.has_value() && (*notification.params).is_object())
+  if (!notification.params.has_value() || !notification.params->is_object())
   {
-    const auto &params = *notification.params;
-    if (params.contains("_meta") && params["_meta"].is_object() && params["_meta"].contains(sdk::kMetaSubscriptionIdKey))
-    {
-      const auto &idValue = params["_meta"][sdk::kMetaSubscriptionIdKey];
-      std::optional<std::string> subscriptionId;
-      if (idValue.is_string())
-      {
-        subscriptionId = idValue.as<std::string>();
-      }
-      else if (idValue.is_int64())
-      {
-        subscriptionId = std::to_string(idValue.as<std::int64_t>());
-      }
-
-      if (subscriptionId.has_value())
-      {
-        jsonrpc::NotificationHandler handler;
-        {
-          const std::scoped_lock lock(mutex_);
-          const auto it = subscriptionHandlers_.find(*subscriptionId);
-          if (it != subscriptionHandlers_.end())
-          {
-            handler = it->second;
-          }
-        }
-
-        if (handler)
-        {
-          handler(context, notification);
-          return;
-        }
-      }
-    }
+    return std::nullopt;
   }
 
+  const auto &params = *notification.params;
+  if (!params.contains("_meta") || !params["_meta"].is_object() || !params["_meta"].contains(sdk::kMetaSubscriptionIdKey))
+  {
+    return std::nullopt;
+  }
+
+  const auto &idValue = params["_meta"][sdk::kMetaSubscriptionIdKey];
+  if (idValue.is_string())
+  {
+    return idValue.as<std::string>();
+  }
+  if (idValue.is_int64())
+  {
+    return std::to_string(idValue.as<std::int64_t>());
+  }
+  return std::nullopt;
+}
+
+auto Client::Core::subscriptionTargetFor(const std::string &subscriptionId) const -> SubscriptionTarget
+{
+  SubscriptionTarget target;
+  const std::scoped_lock lock(mutex_);
+  if (const auto handler = subscriptionHandlers_.find(subscriptionId); handler != subscriptionHandlers_.end())
+  {
+    target.handler = handler->second;
+  }
+  if (const auto active = activeSubscriptions_.find(subscriptionId); active != activeSubscriptions_.end() && active->second)
+  {
+    target.onArrival = active->second->onArrival;
+  }
+  return target;
+}
+
+auto Client::Core::applyNotificationEffects(const jsonrpc::Notification &notification) -> void
+{
   if (notification.method == kInitializedNotificationMethod)
   {
     session_->handleInitializedNotification();
@@ -783,8 +785,69 @@ auto Client::Core::handleNotification(const jsonrpc::RequestContext &context, co
     resultCache_.invalidateMethod(kResourcesListMethod);
     resultCache_.invalidateMethod(kResourcesTemplatesListMethod);
   }
+}
 
-  router_.dispatchNotification(context, notification);
+auto Client::Core::deliverToSubscription(const jsonrpc::RequestContext &context, const jsonrpc::Notification &notification) -> bool
+{
+  const std::optional<std::string> subscriptionId = subscriptionIdOf(notification);
+  if (!subscriptionId.has_value())
+  {
+    return false;
+  }
+
+  const SubscriptionTarget target = subscriptionTargetFor(*subscriptionId);
+  if (!target.exists())
+  {
+    return false;
+  }
+
+  if (target.onArrival)
+  {
+    target.onArrival(notification);
+  }
+  if (target.handler)
+  {
+    target.handler(context, notification);
+  }
+  return true;
+}
+
+auto Client::Core::handleNotification(const jsonrpc::RequestContext &context, const jsonrpc::Notification &notification) -> void
+{
+  // A notification of an open subscriptions/listen stream goes to that stream and bypasses the router.
+  if (deliverToSubscription(context, notification))
+  {
+    return;
+  }
+
+  // Handlers run in the router's ordered callback queue, not on this thread.
+  applyNotificationEffects(notification);
+  router_.queueNotification(context, notification);
+}
+
+auto Client::Core::sendInboundResponse(const jsonrpc::Response &response) -> void
+{
+  try
+  {
+    // Explicit alternative dispatch (std::visit trips clang-tidy's vararg
+    // checks through its internal implementation).
+    if (std::holds_alternative<jsonrpc::SuccessResponse>(response))
+    {
+      dispatchOutboundMessage(jsonrpc::Message {std::get<jsonrpc::SuccessResponse>(response)});
+    }
+    else
+    {
+      dispatchOutboundMessage(jsonrpc::Message {std::get<jsonrpc::ErrorResponse>(response)});
+    }
+  }
+  catch (const std::exception &error)
+  {
+    reportError(errorReporter_, "Client::sendInboundResponse", error.what());
+  }
+  catch (...)
+  {
+    reportError(errorReporter_, "Client::sendInboundResponse", "Unknown exception");
+  }
 }
 
 auto Client::Core::handleResponse(const jsonrpc::RequestContext &context, const jsonrpc::Response &response) -> bool
@@ -832,19 +895,26 @@ auto Client::Core::handleMessage(const jsonrpc::RequestContext &context, const j
 {
   if (std::holds_alternative<jsonrpc::Request>(message))
   {
+    // The handler runs on the handler executor, and its answer is sent from there.
     const auto &request = std::get<jsonrpc::Request>(message);
-    const jsonrpc::Response response = handleRequest(context, request).get();
-    // Explicit alternative dispatch (std::visit trips clang-tidy's vararg
-    // checks through its internal implementation).
-    if (std::holds_alternative<jsonrpc::SuccessResponse>(response))
-    {
-      dispatchOutboundMessage(jsonrpc::Message {std::get<jsonrpc::SuccessResponse>(response)});
-    }
-    else
-    {
-      dispatchOutboundMessage(jsonrpc::Message {std::get<jsonrpc::ErrorResponse>(response)});
-    }
-
+    router_.dispatchInbound(context,
+                            request,
+                            ::mcp::detail::Completion<jsonrpc::Response>(
+                              [weakSelf = weak_from_this(), requestId = request.id](const ::mcp::detail::Completion<jsonrpc::Response>::Result &result) -> void
+                              {
+                                const std::shared_ptr<Core> self = weakSelf.lock();
+                                if (!self || self->hasStopped())
+                                {
+                                  return;
+                                }
+                                if (std::holds_alternative<jsonrpc::Response>(result))
+                                {
+                                  self->sendInboundResponse(std::get<jsonrpc::Response>(result));
+                                  return;
+                                }
+                                const auto &error = std::get<::mcp::detail::Completion<jsonrpc::Response>::Error>(result);
+                                self->sendInboundResponse(jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, error.message), requestId));
+                              }));
     return;
   }
 

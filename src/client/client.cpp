@@ -17,7 +17,7 @@ namespace mcp::client
 {
 
 Client::Client(std::shared_ptr<Session> session, sdk::ErrorReporter errorReporter)
-  : core_(std::make_shared<Core>(std::move(session), std::move(errorReporter)))
+  : core_(Core::create(std::move(session), std::move(errorReporter)))
 {
 }
 

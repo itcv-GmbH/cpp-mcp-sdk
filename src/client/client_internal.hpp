@@ -189,6 +189,8 @@ struct Client::Core::ActiveSubscription
   jsonrpc::RequestId id;
   std::string idKey;
   SubscriptionStreamEnd onStreamEnd;
+  /// What the SDK tracks about the stream; called where a notification of the stream arrives.
+  std::function<void(const jsonrpc::Notification &)> onArrival;
   std::shared_ptr<boost::asio::steady_timer> timeoutTimer;
   std::weak_ptr<SubscriptionWorker> worker;
   bool cancelOnTimeout = true;
