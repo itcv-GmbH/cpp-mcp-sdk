@@ -192,6 +192,25 @@ auto Client::Core::finishSubscription(const std::string &idKey, std::optional<js
   {
     active->reportEnd(std::move(response), failure);
   }
+  // A stream ends on whatever thread has its last message: the application's handler is not destroyed there.
+  releaseOnCallbackQueue(std::move(removedHandler));
+}
+
+auto Client::Core::releaseOnCallbackQueue(std::shared_ptr<void> held) noexcept -> void
+{
+  if (!held)
+  {
+    return;
+  }
+  try
+  {
+    router_.queueCallback([held = std::move(held)]() mutable -> void { held.reset(); });
+  }
+  catch (...)
+  {
+    // Not queued: it is let go of here.
+    suppressException();
+  }
 }
 
 auto Client::Core::dispatchSubscriptionListen(jsonrpc::JsonValue params,

@@ -257,6 +257,9 @@ private:
   auto cancelSubscriptionsForStop(const std::shared_ptr<transport::Transport> &transport, const std::vector<std::shared_ptr<ActiveSubscription>> &activeSubscriptions) -> void;
   auto sendNotificationWithoutProbe(std::string method, std::optional<jsonrpc::JsonValue> params) -> void;
   auto finishSubscription(const std::string &idKey, std::optional<jsonrpc::Response> response, const std::exception_ptr &failure) -> void;
+  /// Lets go of @p held from the router's callback queue, on the handler executor: a handler of
+  /// the application is not destroyed on a thread that reads or completes I/O.
+  auto releaseOnCallbackQueue(std::shared_ptr<void> held) noexcept -> void;
   auto abortRouterRequest(const jsonrpc::RequestId &requestId, std::string_view reason) -> void;
   auto abortAllInFlightRequests(std::string_view reason) -> void;
   auto handleTransportDisconnected(std::string_view reason) -> void;
@@ -396,10 +399,17 @@ private:
   // Teardown invariant: stop() stops the transport, aborts in-flight requests, ends every
   // subscription and takes over what is still deferred. It returns once the deferred work,
   // handlers and callbacks that were running have ended, so nothing touches this core after
-  // stop() returned. No thread belongs to this core.
-  mutable std::mutex stopMutex_;
-  /// Set by the stop() that has stopped the client; guarded by stopMutex_.
-  bool stopDone_ = false;
+  // stop() returned. No thread belongs to this core, and stop() is legal on every thread.
+  struct StoppedState;
+  /// Decides which stop() stops the client: the first one gets the frame of stopWork_ it holds
+  /// while it does, and in @p taken what it has to end. Every call gets the transport.
+  auto beginStop(StoppedState &taken) -> std::optional<::mcp::detail::AsyncScope::Invocation>;
+  /// The part of stop() that runs once.
+  auto stopTransportAndRequests(const StoppedState &taken) -> void;
+  /// Set by the first stop(); guarded by mutex_.
+  bool stopStarted_ = false;
+  /// Holds the frame of the stop() that stops the client; the other calls of stop() join it.
+  ::mcp::detail::AsyncScope stopWork_;
   mutable std::mutex mutex_;
   std::shared_ptr<Session> session_;
   ClientInitializeConfiguration initializeConfiguration_;
@@ -467,7 +477,9 @@ private:
   std::shared_ptr<runtime::Runtime> runtime_;
   /// Deferred work that has not started. stop() takes it over.
   std::deque<DeferredWork> deferred_;
-  /// Holds a frame per piece of deferred work that runs. stop() closes it under mutex_ and joins it.
+  /// Holds a frame per piece of deferred work that runs, and per request or notification of the
+  /// peer while it is handed to the router. stop() closes it under mutex_ and joins it: what
+  /// arrives afterwards is dropped.
   ::mcp::detail::AsyncScope scope_;
   jsonrpc::Router router_;
 };

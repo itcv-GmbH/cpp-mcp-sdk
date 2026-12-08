@@ -16,6 +16,13 @@
 namespace mcp::client
 {
 
+auto Client::create(lifecycle::session::SessionOptions options) -> std::shared_ptr<Client>
+{
+  // The session gets the options without the error reporter, as it always did.
+  sdk::ErrorReporter errorReporter = std::move(options.errorReporter);
+  return std::make_shared<Client>(std::make_shared<lifecycle::Session>(std::move(options)), std::move(errorReporter));
+}
+
 Client::Client(std::shared_ptr<Session> session, sdk::ErrorReporter errorReporter)
   : core_(Core::create(std::move(session), std::move(errorReporter)))
 {

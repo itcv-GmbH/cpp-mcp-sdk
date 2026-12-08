@@ -29,7 +29,7 @@
       ],
       "lane": "L1",
       "test": "mcp_sdk_test_ext_framework_defects",
-      "case": "Lifecycle: finished subscription workers do not touch client after marking done during concurrent reap and stop"
+      "case": "Subscriptions: a listen stream that ends at once and a concurrent stop leave nothing that touches the client"
     }
   ]
 }

@@ -58,8 +58,9 @@ using detail::makeAuthContextFingerprint;
 namespace
 {
 
-/// What the token providers of one HTTP transport share: the application's provider, and the
-/// count of its handleUnauthorized() calls, by which a torn (token, context) pair is noticed.
+/// What the token providers of one HTTP transport share: the application's provider, whether the
+/// client they serve has stopped, and the count of the provider's handleUnauthorized() calls, by
+/// which a torn (token, context) pair is noticed.
 struct TokenProviderState
 {
   explicit TokenProviderState(std::shared_ptr<auth::AccessTokenProvider> providerIn)
@@ -68,6 +69,8 @@ struct TokenProviderState
   }
 
   std::shared_ptr<auth::AccessTokenProvider> provider;
+  /// True once the client has stopped; unset: never.
+  std::function<bool()> clientStopped;
   std::atomic<std::uint64_t> activeUnauthorizedCalls {0};
   std::atomic<std::uint64_t> completedUnauthorizedCalls {0};
 };
@@ -101,6 +104,7 @@ public:
     throwIfCancelled();
 
     std::optional<std::string> token;
+    bool clientStopped = false;
     try
     {
       // Prefer an atomic (token, authorizationContext) snapshot when the
@@ -123,19 +127,24 @@ public:
         const std::uint64_t activeBefore = state_->activeUnauthorizedCalls.load(std::memory_order_acquire);
         const std::uint64_t completedBefore = state_->completedUnauthorizedCalls.load(std::memory_order_acquire);
         token = state_->provider->accessToken();
-        const std::optional<std::string> context = state_->provider->authorizationContext();
-        const std::uint64_t activeAfter = state_->activeUnauthorizedCalls.load(std::memory_order_acquire);
-        const std::uint64_t completedAfter = state_->completedUnauthorizedCalls.load(std::memory_order_acquire);
-        if (activeBefore != 0U || activeAfter != 0U || completedBefore != completedAfter)
+        // That call may have stopped the client: the provider is then not called again.
+        clientStopped = state_->clientStopped && state_->clientStopped();
+        if (!clientStopped)
         {
-          if (context_.onTokenTorn)
+          const std::optional<std::string> context = state_->provider->authorizationContext();
+          const std::uint64_t activeAfter = state_->activeUnauthorizedCalls.load(std::memory_order_acquire);
+          const std::uint64_t completedAfter = state_->completedUnauthorizedCalls.load(std::memory_order_acquire);
+          if (activeBefore != 0U || activeAfter != 0U || completedBefore != completedAfter)
           {
-            context_.onTokenTorn();
+            if (context_.onTokenTorn)
+            {
+              context_.onTokenTorn();
+            }
           }
-        }
-        else if (context_.onTokenAcquired)
-        {
-          context_.onTokenAcquired(context);
+          else if (context_.onTokenAcquired)
+          {
+            context_.onTokenAcquired(context);
+          }
         }
       }
     }
@@ -145,6 +154,10 @@ public:
       throw AuthorizationFailure(std::current_exception());
     }
 
+    if (clientStopped)
+    {
+      throw std::runtime_error("The client stopped before the request was sent");
+    }
     throwIfCancelled();
     return token;
   }
@@ -378,6 +391,11 @@ auto Client::Core::connectHttpTransport(transport::detail::HttpClientTransportCo
   if (tokenProvider)
   {
     const auto providerState = std::make_shared<TokenProviderState>(tokenProvider);
+    providerState->clientStopped = [weakSelf = weak_from_this()]() -> bool
+    {
+      const std::shared_ptr<Core> self = weakSelf.lock();
+      return !self || self->hasStopped();
+    };
     // For the exchanges that carry no request of this client (GET listen, DELETE), and for
     // notifications and responses.
     options.accessTokenProvider = std::make_shared<AuthorizationMarkingTokenProvider>(providerState, TokenProviderContext {});
@@ -419,8 +437,6 @@ auto Client::Core::connectHttpTransport(transport::detail::HttpClientTransportCo
     {
       return;
     }
-
-    const ClientOwnedThreadGuard ownedGuard(self.get(), ClientThreadRole::kTransportInbound);
     try
     {
       self->handleMessage(jsonrpc::RequestContext(), inboundMessage);
@@ -497,75 +513,108 @@ auto Client::Core::endUnstartedWork(const std::vector<ProbeWaiter> &probeWaiters
   }
 }
 
-auto Client::Core::stop() -> void
+/// What the call that stops the client takes over from it.
+struct Client::Core::StoppedState
 {
-  if (hasThreadRoleFor(this, ClientThreadRole::kStdioReader))
-  {
-    throw std::logic_error("Client::stop() cannot be called from the stdio transport reader thread");
-  }
-  if (hasThreadRoleFor(this, ClientThreadRole::kTransportInbound))
-  {
-    throw std::logic_error("Client::stop() cannot be called from a transport inbound handler thread");
-  }
-
-  // Declare functor-owning locals BEFORE stopLock so stopMutex_ is always
-  // released before any user callback, handler, or transport destructor runs.
   DrainedSubscriptions drained;
   std::shared_ptr<transport::Transport> transport;
   std::vector<ProbeWaiter> probeWaiters;
   std::deque<DeferredWork> deferred;
+};
 
+auto Client::Core::beginStop(StoppedState &taken) -> std::optional<::mcp::detail::AsyncScope::Invocation>
+{
+  const std::scoped_lock lock(mutex_);
+  taken.transport = transport_;
+  if (stopStarted_)
   {
-    // Serialize stop() / ~Client() callers: the first one stops the client, and a later one
-    // returns only when that is done.
-    const std::scoped_lock stopLock(stopMutex_);
-    if (!stopDone_)
+    return std::nullopt;
+  }
+
+  stopStarted_ = true;
+  asyncWorkEnabled_.store(false);
+  subscriptionsEnabled_.store(false);
+  // From here on deferred work no longer starts: what is queued is taken over.
+  scope_.close();
+  taken.deferred.swap(deferred_);
+  taken.probeWaiters.swap(probeWaiters_);
+  taken.drained = drainActiveSubscriptionsLocked();
+  return stopWork_.tryEnter();
+}
+
+auto Client::Core::stopTransportAndRequests(const StoppedState &taken) -> void
+{
+  endUnstartedWork(taken.probeWaiters, taken.deferred);
+
+  cancelSubscriptionsForStop(taken.transport, taken.drained.active);
+
+  // End long-lived HTTP response streams and stop the transport, so nothing of it runs any more.
+  if (taken.transport)
+  {
+    taken.transport->closeStreams();
+    taken.transport->stop();
+  }
+
+  // Abort any in-flight outbound router requests so everything that waits on a router
+  // future wakes at once; this also cancels the armed timeout timers.
+  abortAllInFlightRequests("Client stopped before response was received.");
+  const std::exception_ptr stopFailure = std::make_exception_ptr(std::runtime_error("subscriptions/listen stopped because the client is stopping"));
+  for (const std::shared_ptr<ActiveSubscription> &subscription : taken.drained.active)
+  {
+    abortRouterRequest(subscription->id, "Client stopped before response was received.");
+    subscription->reportEnd(std::nullopt, stopFailure);
+  }
+
+  session_->stop();
+}
+
+/// True when the calling thread is inside a call that @p transport made (a hook of the
+/// application, the inbound path, the error reporter called from either).
+static auto isCalledBy(const std::shared_ptr<transport::Transport> &transport) noexcept -> bool
+{
+  const auto httpTransport = std::dynamic_pointer_cast<transport::detail::HttpClientTransport>(transport);
+  return httpTransport != nullptr && httpTransport->isCallingThreadInside();
+}
+
+auto Client::Core::stop() -> void
+{
+  // Declared first: the handlers of the application it takes over are destroyed last, when
+  // this call holds nothing and waits for nothing.
+  StoppedState taken;
+  {
+    // The first call stops the client and holds a frame of stopWork_ while it does. No lock is
+    // held meanwhile: the transport's stop() waits for calls the transport made.
+    const std::optional<::mcp::detail::AsyncScope::Invocation> stopping = beginStop(taken);
+    if (stopping.has_value())
     {
-      {
-        const std::scoped_lock lock(mutex_);
-        asyncWorkEnabled_.store(false);
-        subscriptionsEnabled_.store(false);
-        // From here on deferred work no longer starts: what is queued is taken over.
-        scope_.close();
-        deferred.swap(deferred_);
-        probeWaiters.swap(probeWaiters_);
-        transport = transport_;
-        drained = drainActiveSubscriptionsLocked();
-      }
-
-      endUnstartedWork(probeWaiters, deferred);
-
-      cancelSubscriptionsForStop(transport, drained.active);
-
-      // End long-lived HTTP response streams and stop the transport, so its reader and listen
-      // loops have ended before stop() returns.
-      if (transport)
-      {
-        transport->closeStreams();
-        transport->stop();
-      }
-
-      // Abort any in-flight outbound router requests so everything that waits on a router
-      // future wakes at once; this also cancels the armed timeout timers.
-      abortAllInFlightRequests("Client stopped before response was received.");
-      const std::exception_ptr stopFailure = std::make_exception_ptr(std::runtime_error("subscriptions/listen stopped because the client is stopping"));
-      for (const std::shared_ptr<ActiveSubscription> &subscription : drained.active)
-      {
-        abortRouterRequest(subscription->id, "Client stopped before response was received.");
-        subscription->reportEnd(std::nullopt, stopFailure);
-      }
-
-      session_->stop();
-      stopDone_ = true;
+      stopTransportAndRequests(taken);
+    }
+    else if (!isCalledBy(taken.transport))
+    {
+      // Another call is stopping the client: this one returns when that is done. A call the
+      // transport made is the exception, because the stop that is running waits for that call.
+      stopWork_.join();
     }
   }
-  // stopLock is released here, before transport and drained (user functors) are destroyed.
 
   // Deferred work that is running, and handlers and callbacks of the router, run on the
-  // runtime's threads. One of them may be inside this function too, waiting for stopMutex_, so
-  // they are waited for without it. What they complete is queued before the last wait returns.
+  // runtime's threads. Each may be inside this function too; a thread that waits here is not
+  // waited for by the others. What they complete is queued before the last wait returns.
   scope_.join();
   router_.waitForActiveCallbacks();
+}
+
+auto Client::Core::destroy() noexcept -> void
+{
+  try
+  {
+    stop();
+  }
+  catch (...)
+  {
+    suppressException();
+  }
+  router_.stop("Client destroyed before response was received.");
 }
 
 auto Client::Core::extensionRegistry() noexcept -> ext::ExtensionRegistry &

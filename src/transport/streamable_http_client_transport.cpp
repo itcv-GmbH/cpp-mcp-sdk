@@ -140,6 +140,7 @@ public:
     }
 
     run_ = std::make_shared<Run>();
+    lastRun_ = run_;
     running_->store(true, std::memory_order_release);
   }
 
@@ -185,6 +186,25 @@ public:
   }
 
   auto closeRequestStream(const jsonrpc::RequestId &requestId) noexcept -> bool override { return client_.closeRequestStream(requestId); }
+
+  [[nodiscard]] auto isCallingThreadInside() const noexcept -> bool override
+  {
+    if (ClientAccess::isInHookCall(client_))
+    {
+      return true;
+    }
+    std::shared_ptr<Run> run;
+    try
+    {
+      const std::scoped_lock lock(mutex_);
+      run = lastRun_.lock();
+    }
+    catch (...)
+    {
+      return false;
+    }
+    return run != nullptr && run->deliveries.isCurrentThreadActive();
+  }
 
   /// Waits for the exchange on the calling thread, which is also the thread the inbound handler
   /// and the application's hooks are called on.
@@ -587,6 +607,8 @@ private:
   mutable std::mutex mutex_;
   /// Null while the transport does not run. Guarded by mutex_.
   std::shared_ptr<Run> run_;
+  /// The run that started last, also while stop() ends it. Guarded by mutex_.
+  std::weak_ptr<Run> lastRun_;
   /// Counts closeStreams(): tells a listen stream that was closed on purpose from one that failed.
   std::atomic<std::uint64_t> streamCloses_ {0};
   InboundHandler inboundMessageHandler_;

@@ -19,7 +19,7 @@
       ],
       "lane": "L1",
       "test": "mcp_sdk_test_ext_framework_defects",
-      "case": "Lifecycle: dropping last shared_ptr<Client> on any client-owned thread finishes deterministically via waitForDeferredDeletions"
+      "case": "Lifecycle: dropping the last shared_ptr<Client> inside a call the client made destroys the client"
     },
     {
       "id": "F1-P-612",

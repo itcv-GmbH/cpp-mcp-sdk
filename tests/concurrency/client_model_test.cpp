@@ -988,3 +988,287 @@ TEST_CASE("client: a listen that times out is ended on the blocking executor, no
 
   rig.client->stop();
 }
+
+namespace
+{
+
+/// The calls a client makes into the application on the handler executor.
+enum class CallbackKind : std::uint8_t
+{
+  kRequestHandler,
+  kNotificationHandler,
+  kResponseCallback,
+  kStreamHandler,
+};
+
+constexpr std::array<CallbackKind, 4> kCallbackKinds {
+  CallbackKind::kRequestHandler, CallbackKind::kNotificationHandler, CallbackKind::kResponseCallback, CallbackKind::kStreamHandler};
+
+auto nameOf(CallbackKind kind) -> std::string_view
+{
+  switch (kind)
+  {
+    case CallbackKind::kRequestHandler:
+      return "request handler";
+    case CallbackKind::kNotificationHandler:
+      return "notification handler";
+    case CallbackKind::kResponseCallback:
+      return "response callback";
+    case CallbackKind::kStreamHandler:
+      return "handler of a listen stream";
+  }
+  return "unknown";
+}
+
+constexpr std::string_view kActRequestMethod = "test/act";
+constexpr std::string_view kActNotificationMethod = "notifications/test/act";
+constexpr std::string_view kAskMethod = "test/ask";
+
+/// A stateless client on a runtime of one thread per executor whose every callback kind runs
+/// the same action. The peer acknowledges a listen and answers test/ask inside the send.
+struct CallbackRig
+{
+  std::shared_ptr<mcp::runtime::Runtime> runtime = makeSmallRuntime();
+  StatelessRig stateless {runtime};
+  std::thread::id handlerThread;
+  std::shared_ptr<mcp::client::ClientSubscription> subscription;
+  /// What every callback kind runs.
+  std::function<void()> action;
+
+  explicit CallbackRig(std::function<void()> actionToRun)
+    : action(std::move(actionToRun))
+  {
+    stateless.peer->setScript(
+      [listening = listeningScript(stateless.peer)](const Request &request) -> std::optional<Response>
+      {
+        if (request.method == kAskMethod)
+        {
+          return makeSuccess(request.id, JsonValue::object());
+        }
+        return listening(request);
+      });
+    stateless.client->start();
+    handlerThread = threadOf(runtime->handlerExecutor());
+
+    const std::function<void()> run = action;
+    stateless.client->registerRequestHandler(std::string(kActRequestMethod),
+                                             [run](const RequestContext &, const Request &request) -> std::future<Response>
+                                             {
+                                               run();
+                                               std::promise<Response> answer;
+                                               answer.set_value(makeSuccess(request.id, JsonValue::object()));
+                                               return answer.get_future();
+                                             });
+    stateless.client->registerNotificationHandler(std::string(kActNotificationMethod), [run](const RequestContext &, const Notification &) -> void { run(); });
+    subscription = stateless.client->listen(toolsFilter(),
+                                            [run](const RequestContext &, const Notification &notification) -> void
+                                            {
+                                              if (notification.method == kStreamMethod)
+                                              {
+                                                run();
+                                              }
+                                            });
+  }
+
+  /// Makes the client call the application once, through @p kind. Uses @p client, which the
+  /// caller keeps alive for the duration of this call.
+  auto trigger(CallbackKind kind, Client &client) const -> void
+  {
+    switch (kind)
+    {
+      case CallbackKind::kRequestHandler:
+      {
+        Request request;
+        request.id = std::string("act-1");
+        request.method = std::string(kActRequestMethod);
+        request.params = JsonValue::object();
+        client.handleMessage(RequestContext {}, Message {request});
+        return;
+      }
+      case CallbackKind::kNotificationHandler:
+        client.handleMessage(RequestContext {}, Message {makeNotification(std::string(kActNotificationMethod))});
+        return;
+      case CallbackKind::kResponseCallback:
+        client.sendRequestAsync(std::string(kAskMethod), JsonValue::object(), [run = action](const Response &) -> void { run(); });
+        return;
+      case CallbackKind::kStreamHandler:
+        client.handleMessage(RequestContext {}, Message {makeStreamNotification(subscription->subscriptionId(), kStreamMethod)});
+        return;
+    }
+  }
+};
+
+}  // namespace
+
+TEST_CASE("client: stop from each callback kind throws nothing and no callback starts afterwards", "[concurrency][cm][CM-N-065]")
+{
+  for (const CallbackKind kind : kCallbackKinds)
+  {
+    CAPTURE(nameOf(kind));
+
+    struct Outcome
+    {
+      std::weak_ptr<Client> client;
+      std::promise<void> returned;
+      std::atomic<bool> stopped {false};
+      std::atomic<bool> threw {false};
+      std::atomic<int> calls {0};
+      std::atomic<int> late {0};
+    };
+    const auto outcome = std::make_shared<Outcome>();
+    std::future<void> returned = outcome->returned.get_future();
+
+    const std::function<void()> action = [outcome]() -> void
+    {
+      if (outcome->stopped.load())
+      {
+        outcome->late.fetch_add(1);
+        return;
+      }
+      if (outcome->calls.fetch_add(1) != 0)
+      {
+        return;
+      }
+      if (const std::shared_ptr<Client> client = outcome->client.lock())
+      {
+        try
+        {
+          client->stop();
+        }
+        catch (...)
+        {
+          outcome->threw.store(true);
+        }
+      }
+      outcome->stopped.store(true);
+      outcome->returned.set_value();
+    };
+
+    CallbackRig rig(action);
+    outcome->client = rig.stateless.client;
+
+    rig.trigger(kind, *rig.stateless.client);
+    if (returned.wait_for(kBound) != std::future_status::ready)
+    {
+      cm_support::failAndAbandon("Client::stop() did not return in a " + std::string(nameOf(kind)));
+    }
+    CHECK_FALSE(outcome->threw.load());
+
+    // The peer goes on talking: nothing of it reaches the application any more.
+    for (const CallbackKind later : {CallbackKind::kRequestHandler, CallbackKind::kNotificationHandler, CallbackKind::kStreamHandler})
+    {
+      try
+      {
+        rig.trigger(later, *rig.stateless.client);
+      }
+      catch (const std::exception &)  // NOLINT(bugprone-empty-catch)
+      {
+        // A stopped client may refuse the message.
+      }
+    }
+    // The handler executor has run whatever was posted to it before this.
+    static_cast<void>(threadOf(rig.runtime->handlerExecutor()));
+    CHECK(outcome->late.load() == 0);
+    CHECK(outcome->calls.load() == 1);
+
+    rig.stateless.client->stop();
+  }
+}
+
+namespace
+{
+
+struct DropResult
+{
+  bool destroyed = false;
+  std::thread::id destroyedOn;
+  std::thread::id handlerThread;
+};
+
+/// Sets its promise, with the thread, when destroyed.
+class DestroyedOn
+{
+public:
+  explicit DestroyedOn(std::shared_ptr<std::promise<std::thread::id>> destroyed)
+    : destroyed_(std::move(destroyed))
+  {
+  }
+  ~DestroyedOn() { destroyed_->set_value(std::this_thread::get_id()); }
+
+  DestroyedOn(const DestroyedOn &) = delete;
+  auto operator=(const DestroyedOn &) -> DestroyedOn & = delete;
+  DestroyedOn(DestroyedOn &&) = delete;
+  auto operator=(DestroyedOn &&) -> DestroyedOn & = delete;
+
+private:
+  std::shared_ptr<std::promise<std::thread::id>> destroyed_;
+};
+
+/// Releases the last handle of a client inside a call of @p kind and reports where a handler
+/// functor the client held was destroyed.
+auto dropInsideCallback(CallbackKind kind) -> DropResult
+{
+  struct Drop
+  {
+    std::shared_ptr<Client> last;
+    std::promise<void> triggered;
+    std::shared_future<void> triggerReturned = triggered.get_future().share();
+    std::atomic<int> calls {0};
+  };
+  const auto drop = std::make_shared<Drop>();
+
+  const std::function<void()> action = [drop]() -> void
+  {
+    if (drop->calls.fetch_add(1) != 0)
+    {
+      return;
+    }
+    // Not before the test thread has let go of the client it triggered this call through.
+    static_cast<void>(drop->triggerReturned.wait_for(kBound));
+    drop->last.reset();
+  };
+
+  CallbackRig rig(action);
+
+  const auto destroyed = std::make_shared<std::promise<std::thread::id>>();
+  std::future<std::thread::id> destroyedOn = destroyed->get_future();
+  rig.stateless.client->registerNotificationHandler(
+    "notifications/test/marker", [marker = std::make_shared<DestroyedOn>(destroyed)](const RequestContext &, const Notification &) -> void { static_cast<void>(marker); });
+
+  Client *const client = rig.stateless.client.get();
+  drop->last = std::move(rig.stateless.client);
+  rig.trigger(kind, *client);
+  drop->triggered.set_value();
+
+  DropResult result;
+  result.handlerThread = rig.handlerThread;
+  if (destroyedOn.wait_for(kBound) == std::future_status::ready)
+  {
+    result.destroyed = true;
+    result.destroyedOn = destroyedOn.get();
+  }
+  return result;
+}
+
+}  // namespace
+
+TEST_CASE("client: the last handle dropped inside a callback destroys the client without a reaper", "[concurrency][cm][CM-P-068]")
+{
+  for (const CallbackKind kind : kCallbackKinds)
+  {
+    CAPTURE(nameOf(kind));
+    CHECK(dropInsideCallback(kind).destroyed);
+  }
+}
+
+TEST_CASE("client: no deferred deletion and no reaper thread exist after a client is dropped in a callback", "[concurrency][cm][CM-N-072]")
+{
+  for (const CallbackKind kind : kCallbackKinds)
+  {
+    CAPTURE(nameOf(kind));
+    const DropResult result = dropInsideCallback(kind);
+    REQUIRE(result.destroyed);
+    // The thread that ran the callback destroyed what the client held; no other thread exists for it.
+    CHECK(result.destroyedOn == result.handlerThread);
+  }
+}

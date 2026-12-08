@@ -85,7 +85,6 @@ set(MCP_SDK_SOURCES
     src/client/client_core.cpp
     src/client/client_dispatch.cpp
     src/client/client_inbound_handlers.cpp
-    src/client/client_lifetime.cpp
     src/client/client_operations.cpp
     src/client/client_protocol_mode.cpp
     src/client/client_result_parsing.cpp

@@ -28,6 +28,11 @@ public:
 
   /// asyncSend() with the token provider to use for this message; the one of the options when null.
   virtual auto asyncSend(jsonrpc::Message message, std::shared_ptr<auth::AccessTokenProvider> tokenProvider, ::mcp::detail::Completion<void> completion) -> void = 0;
+
+  /// True when the calling thread is inside a call this transport made: a hook of the
+  /// application (token provider, waitBeforeReconnect, a RequestExecutor that blocks) or the
+  /// inbound handler. stop() waits for such a call, unless it is itself called from inside it.
+  [[nodiscard]] virtual auto isCallingThreadInside() const noexcept -> bool = 0;
 };
 
 struct HttpClientTransportConfig

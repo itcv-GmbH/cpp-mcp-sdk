@@ -168,17 +168,14 @@ class MCP_SDK_EXPORT Client : public std::enable_shared_from_this<Client>
 {
 public:
   /// Default limit on concurrent active subscriptions/listen streams per Client
-  /// (bounds OS threads on Streamable HTTP and active subscription state).
+  /// (bounds the open response streams on Streamable HTTP and the subscription state).
   static constexpr std::size_t kDefaultMaxConcurrentSubscriptions = 64U;
 
   static auto create(lifecycle::session::SessionOptions options = {}) -> std::shared_ptr<Client>;
-
-  /// Waits until any Client whose last shared_ptr was released on a
-  /// client-owned thread has finished destruction and joins the deferred
-  /// deletion worker.
-  /// @throws std::logic_error if called from any Client- or Router-owned thread.
-  static auto waitForDeferredDeletions() -> void;
   explicit Client(std::shared_ptr<Session> session, sdk::ErrorReporter errorReporter = {});
+  /// Stops the client (see stop()), on the thread that drops the last reference; that may be a
+  /// handler or callback of this client. What the client holds (handlers, the transport) is
+  /// destroyed once the calls the client made, that one included, have returned.
   ~Client() noexcept;
 
   Client(const Client &) = delete;
@@ -412,10 +409,14 @@ public:
   /// Stops the transport and the session, ends every subscription, answers every request that
   /// is still pending with an error, and waits for the request handlers, notification handlers
   /// and response callbacks that run or are due, so nothing calls into this Client after stop()
-  /// returns. A request handler, a notification handler (the handler of a listen() stream
-  /// included), a response callback and the work of a task-augmented request may call stop();
-  /// it then does not wait for the handler or callback it was called from, nor for callbacks
-  /// queued behind that one.
+  /// returns. It may be called on every thread and more than once: the transport is stopped
+  /// once, and each call returns when the client has stopped. A request handler, a notification
+  /// handler (the handler of a listen() stream included), a response callback and the work of
+  /// a task-augmented request may call stop(); it then does not wait for the handler or
+  /// callback it was called from, nor for callbacks queued behind that one. Called from inside
+  /// a hook of the HTTP transport (the token provider, waitBeforeReconnect, a RequestExecutor),
+  /// it does not wait for a stop that another thread is running, because that stop waits for
+  /// the hook.
   auto stop() -> void;
   auto sendRequest(std::string method, jsonrpc::JsonValue params, lifecycle::session::RequestOptions options = {}) -> std::future<jsonrpc::Response>;
   auto sendRequestAsync(std::string method, jsonrpc::JsonValue params, const lifecycle::session::ResponseCallback &callback, lifecycle::session::RequestOptions options = {})

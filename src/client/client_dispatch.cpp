@@ -856,7 +856,8 @@ auto Client::Core::handleTransportDisconnected(std::string_view reason) -> void
     abortRouterRequest(subscription->id, reason);
     subscription->reportEnd(std::nullopt, disconnectError);
   }
-  // drained.handlers and drained.active are destroyed here, outside mutex_.
+  // The transport reports its end on its own thread: the application's handlers are not destroyed there.
+  releaseOnCallbackQueue(std::make_shared<std::unordered_map<std::string, std::shared_ptr<SubscriptionHandlerEntry>>>(std::move(drained.handlers)));
 }
 
 auto Client::Core::registerRequestHandler(std::string method, jsonrpc::RequestHandler handler) -> void
@@ -989,6 +990,14 @@ auto Client::Core::deliverToSubscription(const jsonrpc::RequestContext &context,
 
 auto Client::Core::handleNotification(const jsonrpc::RequestContext &context, const jsonrpc::Notification &notification) -> void
 {
+  // Once stop() has begun the peer no longer reaches the application. The frame makes stop()
+  // wait for a notification that is being handed over while it runs.
+  const auto admitted = scope_.tryEnter();
+  if (!admitted.has_value())
+  {
+    return;
+  }
+
   // A notification of an open subscriptions/listen stream goes to that stream and bypasses the router.
   if (deliverToSubscription(context, notification))
   {
@@ -1092,7 +1101,13 @@ auto Client::Core::handleMessage(const jsonrpc::RequestContext &context, const j
 {
   if (std::holds_alternative<jsonrpc::Request>(message))
   {
-    // The handler runs on the handler executor, and its answer is sent from there.
+    // The handler runs on the handler executor, and its answer is sent from there. A client that
+    // has stopped takes no request (see handleNotification()); it could not answer it either.
+    const auto admitted = scope_.tryEnter();
+    if (!admitted.has_value())
+    {
+      return;
+    }
     const auto &request = std::get<jsonrpc::Request>(message);
     router_.dispatchInbound(context,
                             request,

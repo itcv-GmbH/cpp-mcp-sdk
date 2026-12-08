@@ -61,6 +61,9 @@ struct StreamableHttpClientAccess
   /// starts for an operation in flight, other than for a terminateSession() whose
   /// @p cancellation is not cancelled. A hook called on the calling thread is not waited for.
   static auto waitForHookCalls(StreamableHttpClient &client) noexcept -> void;
+
+  /// True when the calling thread is inside a call of such a hook that waitForHookCalls() counts.
+  [[nodiscard]] static auto isInHookCall(const StreamableHttpClient &client) noexcept -> bool;
 };
 
 }  // namespace mcp::transport::http::detail

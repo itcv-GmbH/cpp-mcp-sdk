@@ -34,13 +34,11 @@ public:
   SubprocessStdioClientTransport(transport::StdioClientOptions options,
                                  std::function<void(const jsonrpc::Message &)> inboundMessageHandler,
                                  ErrorReporter errorReporter = {},
-                                 std::function<void()> onDisconnected = {},
-                                 const void *ownerClient = nullptr)
+                                 std::function<void()> onDisconnected = {})
     : options_(std::move(options))
     , inboundMessageHandler_(std::move(inboundMessageHandler))
     , errorReporter_(std::move(errorReporter))
     , onDisconnected_(std::move(onDisconnected))
-    , ownerClient_(ownerClient)
   {
     if (options_.executablePath.empty())
     {
@@ -117,7 +115,7 @@ public:
 
     // Never self-join or lock stopMutex_ from inside our own reader thread:
     // close stdin so the subprocess unwinds; the non-reader stop() / destructor
-    // (or DeferredClientReaper) performs shutdown() and readerLoop_->join().
+    // performs shutdown() and readerLoop_->join().
     if (isCurrentReaderThread(this))
     {
       try
@@ -276,11 +274,6 @@ private:
 
   auto readerLoop() -> void
   {
-    std::optional<ClientOwnedThreadGuard> clientThreadGuard;
-    if (ownerClient_ != nullptr)
-    {
-      clientThreadGuard.emplace(ownerClient_, ClientThreadRole::kStdioReader);
-    }
     const ReaderThreadGuard readerThreadGuard(this);
     while (true)
     {
@@ -345,7 +338,6 @@ private:
   std::function<void(const jsonrpc::Message &)> inboundMessageHandler_;
   ErrorReporter errorReporter_;
   std::function<void()> onDisconnected_;
-  const void *ownerClient_ = nullptr;
 };
 
 auto Client::Core::connectStdio(const transport::StdioClientOptions &options) -> void
@@ -357,22 +349,34 @@ auto Client::Core::connectStdio(const transport::StdioClientOptions &options) ->
     dynamicAuthContext_.reset();
   }
 
+  // The reader thread refers to the core weakly: it runs no code of the application, and it
+  // never holds the last reference when it ends.
   auto transport = std::make_shared<SubprocessStdioClientTransport>(
     options,
-    [this](const jsonrpc::Message &inboundMessage) -> void
+    [weakSelf = weak_from_this()](const jsonrpc::Message &inboundMessage) -> void
     {
+      const std::shared_ptr<Core> self = weakSelf.lock();
+      if (!self)
+      {
+        return;
+      }
       try
       {
-        handleMessage(jsonrpc::RequestContext(), inboundMessage);
+        self->handleMessage(jsonrpc::RequestContext(), inboundMessage);
       }
       catch (const std::exception &error)
       {
-        reportError(errorReporter_, "Client::handleMessage", error.what());
+        reportError(self->errorReporter_, "Client::handleMessage", error.what());
       }
     },
     errorReporter_,
-    [this]() -> void { handleTransportDisconnected("Stdio subprocess transport closed"); },
-    this);
+    [weakSelf = weak_from_this()]() -> void
+    {
+      if (const std::shared_ptr<Core> self = weakSelf.lock())
+      {
+        self->handleTransportDisconnected("Stdio subprocess transport closed");
+      }
+    });
 
   attachTransport(std::move(transport));
 }

@@ -2999,4 +2999,9 @@ auto detail::StreamableHttpClientAccess::waitForHookCalls(StreamableHttpClient &
   client.impl_->hookCalls.join();
 }
 
+auto detail::StreamableHttpClientAccess::isInHookCall(const StreamableHttpClient &client) noexcept -> bool
+{
+  return client.impl_->hookCalls.isCurrentThreadActive();
+}
+
 }  // namespace mcp::transport::http

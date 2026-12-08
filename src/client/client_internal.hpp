@@ -64,47 +64,6 @@ inline constexpr std::size_t kMaxQuotedErrorDataBytes = 512U;
 
 inline auto suppressException() noexcept -> void {}
 
-enum class ClientThreadRole : std::uint8_t
-{
-  kStdioReader,
-  kTransportInbound,
-};
-
-struct OwnedClientFrame
-{
-  /// The client core that owns the frame's thread; compared, never dereferenced.
-  const void *owner = nullptr;
-  ClientThreadRole role = ClientThreadRole::kTransportInbound;
-  OwnedClientFrame *previous = nullptr;
-};
-
-// Defined in client_lifetime.cpp: the head of the calling thread's owned-client
-// frame list (thread-local state).
-auto currentOwnedClientFrame() noexcept -> OwnedClientFrame *&;
-
-class ClientOwnedThreadGuard
-{
-public:
-  ClientOwnedThreadGuard(const void *owner, ClientThreadRole role) noexcept
-    : frame_ {owner, role, currentOwnedClientFrame()}
-  {
-    currentOwnedClientFrame() = &frame_;
-  }
-
-  ~ClientOwnedThreadGuard() noexcept { currentOwnedClientFrame() = frame_.previous; }
-
-  ClientOwnedThreadGuard(const ClientOwnedThreadGuard &) = delete;
-  auto operator=(const ClientOwnedThreadGuard &) -> ClientOwnedThreadGuard & = delete;
-  ClientOwnedThreadGuard(ClientOwnedThreadGuard &&) = delete;
-  auto operator=(ClientOwnedThreadGuard &&) -> ClientOwnedThreadGuard & = delete;
-
-private:
-  OwnedClientFrame frame_;
-};
-
-auto hasThreadRoleFor(const void *owner, ClientThreadRole role) noexcept -> bool;
-auto isCurrentThreadOwnedBy(const void *owner) noexcept -> bool;
-
 struct Client::Core::SendAuthContextCapture
 {
   mutable std::mutex mutex;

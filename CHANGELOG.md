@@ -94,6 +94,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Unreleased `Router::stopTimeoutWorker()`, `Router::isCurrentThreadTimeoutWorker()`, and
   `Router::isCurrentThreadAnyTimeoutWorker()` (superseded by `Router::stop()` and `Runtime` timers).
+- Unreleased `Client::waitForDeferredDeletions()`: a `Client` is destroyed by the thread that drops its last
+  `std::shared_ptr<Client>`, and no reaper thread exists.
 
 ### Changed
 
@@ -119,7 +121,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `Client::sendRequest()` and `Client::sendRequestAsync()` do not wait for a `server/discover` probe that is
   running: the request is sent when the probe has ended. On `Runtime::manual()`, `Client::start()` does not wait for
   the probe either; it runs when the runtime is polled.
-- A second `Client::stop()` returns once the first one has stopped the client; the transport is stopped once.
+- `Client::stop()` is legal on every thread and never throws `std::logic_error`. When several threads call it, the
+  transport is stopped once and each call returns when the client has stopped. A call made from inside a hook of the
+  HTTP transport (token provider, `waitBeforeReconnect`, a `RequestExecutor`) does not wait for a stop another thread
+  is running, because that stop waits for the hook.
+- Dropping the last `std::shared_ptr<Client>` inside a handler or callback stops the client there; what the client
+  holds is destroyed once that call has returned. The handler of a `subscriptions/listen` stream that ended is
+  destroyed on `Runtime::handlerExecutor()`, not on the thread that read the end of the stream.
+- A token provider whose `accessToken()` stopped the client is not asked for `authorizationContext()` afterwards.
 - A `Client` owns no thread: its pool of four workers and the thread per `subscriptions/listen` stream are gone.
   `listen()` and `dispatchSubscriptionListen()` send their request on the calling thread, like every other request.
   A transport whose `send()` returns only when the response stream of the request has ended therefore holds

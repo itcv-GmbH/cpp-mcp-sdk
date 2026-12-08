@@ -23,12 +23,11 @@
 //   DELETE of Client::stop().
 //
 // stop: Client::stop() on the origin's thread. drop: the last std::shared_ptr<Client> is released
-// on the origin's thread; the cell's own threads use a raw pointer. Client::create's deleter
-// defers the destruction to the process-wide reaper when that thread is client-owned; a drop cell
-// then calls Client::waitForDeferredDeletions() from a test thread. A registered handler holds a
-// marker whose destruction shows when ~Client finished; the cell notes a drop that returned first.
-// Today Client::stop() throws std::logic_error on most client-owned threads (client.cpp:405-426).
-// The plan makes stop() legal everywhere (6.5), so a throwing stop is a failed effect (b): the
+// on the origin's thread; the cell's own threads use a raw pointer. ~Client stops the client on
+// that thread; what the client holds is destroyed once the call the drop was made from has
+// returned. A registered handler holds a marker whose destruction shows that; the cell notes a
+// drop that returned first and waits for the marker when it releases everything.
+// stop() is legal on every thread (plan 6.5), so a throwing stop is a failed effect (b): the
 // cell notes the exception and does not call stopReturned(); a test thread then stops the client
 // (not judged) to clean up.
 //
@@ -36,18 +35,19 @@
 // - external-thread: a test thread.
 // - request-handler: the client's handler of the inbound request cm/stop (registerRequestHandler).
 // - notification-handler: the handler of the inbound notification cm/stop.
-//   stdio: both run on the stdio reader thread. HTTP: the peer holds the request cm/carrier-origin,
-//   sent by a test thread, and answers it with a text/event-stream body that carries cm/stop
-//   before the response, so the handler runs on that thread inside the transport's send(). In
-//   discover-probe-pending the probe's own exchange carries it instead (stateless).
-// - response-callback: the callback of sendRequestAsync("cm/async") on the client's callback pool,
+//   Both run on the runtime's handler executor. HTTP: the peer holds the request
+//   cm/carrier-origin, sent by a test thread, and answers it with a text/event-stream body that
+//   carries cm/stop before the response. In discover-probe-pending the probe's own exchange
+//   carries it instead (stateless).
+// - response-callback: the callback of sendRequestAsync("cm/async") on the handler executor,
 //   fired when the peer answers the held cm/async.
-// - subscription-callback: the handler of dispatchSubscriptionListen for a stream notification
-//   (stdio: the reader thread; HTTP: the subscription worker reading the live stream).
-// - token-provider-or-verifier: accessToken() of the HTTP transport's AccessTokenProvider, called
-//   on the test thread that sends cm/token, outside the executor lock.
-// - task-work-function: the sampling handler running as the worker of a task-augmented
-//   sampling/createMessage from the peer (legacy mode, the client's async pool).
+// - subscription-callback: the handler of dispatchSubscriptionListen for a stream notification,
+//   on the handler executor.
+// - token-provider-or-verifier: accessToken() of the HTTP transport's AccessTokenProvider, on the
+//   runtime's blocking executor: the first call after the cell armed the provider, which is the
+//   one for cm/token unless another exchange of the client asks first.
+// - task-work-function: the sampling handler running as the work of a task-augmented
+//   sampling/createMessage from the peer (legacy mode, the handler executor).
 // - two-origins-at-once: the external thread and the response callback, released together by a
 //   Rendezvous (the two origins where today's stop() is allowed); with drop each releases one of
 //   two owners. Which one goes first is not forced: the callback usually wins (it arrives last at
@@ -1315,11 +1315,7 @@ private:
 
 // ------------------------------------------------------------------ token provider
 
-/// Set on the one thread whose exchange the armed token provider stops: the thread sending cm/token,
-/// or the thread in Client::start() in discover-probe-pending. Other threads (the GET listen loop, a
-/// carrier, the task worker) also ask the provider for tokens; they never fire the origin.
-thread_local bool tlsTokenOriginThread = false;
-
+/// Fires the origin from the first accessToken() call after arm(), whichever exchange asks.
 class MatrixTokenProvider final : public mcp::auth::AccessTokenProvider
 {
 public:
@@ -1335,7 +1331,7 @@ public:
   [[nodiscard]] auto accessToken() -> std::optional<std::string> override
   {
     counter_->hit("token provider accessToken");
-    if (tlsTokenOriginThread && armed_.exchange(false))
+    if (armed_.exchange(false))
     {
       onArmedCall_();
     }
@@ -1501,7 +1497,7 @@ auto fireStop(ClientRig &rig, std::string_view origin, HandleSlot slot) -> void
     rig.probe.stopReturned(origin, started);
     if (rig.handles.empty() && !rig.destroyed->isSet())
     {
-      rig.probe.note("the drop on " + std::string(origin) + " returned before ~Client finished (Client::create's deleter deferred it)");
+      rig.probe.note("the drop on " + std::string(origin) + " returned before what the client holds was destroyed (the call it was made from still runs)");
     }
   }
   else
@@ -1782,14 +1778,12 @@ auto answerHeld(ClientRig &rig, std::string_view method) -> bool
 
 /// Sends @p method on a test thread; the returned completion is ready once the call returned with a
 /// ready future (it blocks on HTTP until the exchange ends).
-auto sendOnThread(const std::shared_ptr<ClientRig> &rig, std::string name, std::string_view method, session::RequestOptions options = {}, bool tokenOrigin = false)
-  -> std::shared_ptr<CallCompletion>
+auto sendOnThread(const std::shared_ptr<ClientRig> &rig, std::string name, std::string_view method, session::RequestOptions options = {}) -> std::shared_ptr<CallCompletion>
 {
   auto completion = std::make_shared<CallCompletion>();
   rig->threads.start(std::move(name),
-                     [rig, completion, method = std::string(method), options, tokenOrigin]() -> void
+                     [rig, completion, method = std::string(method), options]() -> void
                      {
-                       tlsTokenOriginThread = tokenOrigin;
                        try
                        {
                          completion->completeWith(rig->client->sendRequest(method, jsonrpc::JsonValue::object(), options));
@@ -2128,7 +2122,7 @@ auto triggerOrigin(const std::shared_ptr<ClientRig> &rig, CellPlan &plan) -> voi
     {
       return;  // armed before start(): the probe's own exchange asks for the token
     }
-    plan.tokenCall = sendOnThread(rig, "token request", kTokenMethod, {}, true);
+    plan.tokenCall = sendOnThread(rig, "token request", kTokenMethod);
     expectCallReady(cell, "request whose token provider stops", plan.tokenCall);
   }
 }
@@ -2184,9 +2178,8 @@ auto runClientCell(const Cell &cell) -> CellOutcome
       probeDue = Clock::now() + kDiscoverProbeTimeout;
       plan.probeStart = std::make_shared<CallCompletion>();
       rig->threads.start("Client::start (probe pending)",
-                         [rig, completion = plan.probeStart, tokenDuringProbe]() -> void
+                         [rig, completion = plan.probeStart]() -> void
                          {
-                           tlsTokenOriginThread = tokenDuringProbe;
                            try
                            {
                              rig->client->start();
@@ -2384,12 +2377,8 @@ auto runClientCell(const Cell &cell) -> CellOutcome
       cm_matrix::abandonHang(cell, "destroying the client after the stop did not return");
     }
   }
-  const bool reaped = cm_support::completesWithin(cm_matrix::kHangLimit, []() -> void { mcp::client::Client::waitForDeferredDeletions(); });
-  if (!reaped)
-  {
-    cm_matrix::abandonHang(cell, "Client::waitForDeferredDeletions() did not return");
-  }
-  if (!rig->destroyed->isSet())
+  // What the client holds goes once the last call that was made for it has returned.
+  if (!rig->destroyed->waitFor(cm_matrix::kHangLimit))
   {
     probe.setupProblem("the client was not destroyed after every handle was released");
   }

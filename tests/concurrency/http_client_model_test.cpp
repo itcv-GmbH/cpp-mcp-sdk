@@ -26,6 +26,8 @@
 
 #include <boost/asio/post.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <mcp/auth/access_token_provider.hpp>
+#include <mcp/auth/access_token_rejection.hpp>
 #include <mcp/client/client.hpp>
 #include <mcp/jsonrpc/all.hpp>
 #include <mcp/lifecycle/session/request_options.hpp>
@@ -1016,6 +1018,86 @@ TEST_CASE("http client: a user RequestExecutor with serializeExecutorCalls is ne
   REQUIRE(allAnswered);
   CHECK(state->listCalls.load() == kRequests);
   CHECK(state->mostInside.load() == 1);
+}
+
+TEST_CASE("http client: stop() in a token provider returns while another thread is stopping the client", "[concurrency][cm]")
+{
+  struct State
+  {
+    std::weak_ptr<Client> client;
+    std::atomic<bool> armed {false};
+    std::atomic<bool> threw {false};
+    Latch providerEntered;
+    Latch otherStopStarted;
+    Latch providerStopReturned;
+  };
+
+  /// Its first call after arming waits until another thread stops the client, then stops it too.
+  class StoppingProvider final : public mcp::auth::AccessTokenProvider
+  {
+  public:
+    explicit StoppingProvider(std::shared_ptr<State> state)
+      : state_(std::move(state))
+    {
+    }
+
+    [[nodiscard]] auto accessToken() -> std::optional<std::string> override
+    {
+      if (state_->armed.exchange(false))
+      {
+        state_->providerEntered.open();
+        static_cast<void>(state_->otherStopStarted.waitFor(kMustHappen));
+        // The other stop has to reach the point where it waits for this call.
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        if (const std::shared_ptr<Client> client = state_->client.lock())
+        {
+          try
+          {
+            client->stop();
+          }
+          catch (...)
+          {
+            state_->threw.store(true);
+          }
+        }
+        state_->providerStopReturned.open();
+      }
+      return std::string("model-token");
+    }
+
+    auto handleUnauthorized(const mcp::auth::AccessTokenRejection & /*rejection*/) -> void override {}
+
+    [[nodiscard]] auto authorizationContext() const -> std::optional<std::string> override { return std::string("model-context"); }
+
+  private:
+    std::shared_ptr<State> state_;
+  };
+
+  const auto state = std::make_shared<State>();
+  ScriptedPeer peer([](const PeerRequest &request, const ScriptedPeer::Writer &write) -> void { answerDefault(request, write); });
+  const std::shared_ptr<Client> client =
+    connectClient(peer.endpointUrl(), [state](mcp_http::HttpClientOptions &options) -> void { options.accessTokenProvider = std::make_shared<StoppingProvider>(state); });
+  REQUIRE(initializeClient(*client));
+
+  state->client = client;
+  state->armed.store(true);
+  // The exchange of this request, or one of the listen stream, asks the provider for a token.
+  const std::future<Response> pending = client->sendRequest("tools/list", JsonValue::object());
+  REQUIRE(state->providerEntered.waitFor(kMustHappen));
+
+  requireReturnsWithin(
+    kMustHappen + kBound,
+    [client, state]() -> void
+    {
+      state->otherStopStarted.open();
+      client->stop();
+    },
+    []() -> void {},
+    "Client::stop() did not return while a token provider of the client was calling stop() too");
+
+  CHECK(state->providerStopReturned.waitFor(kMustHappen));
+  CHECK_FALSE(state->threw.load());
+  CHECK(isReadyWithin(pending, kMustHappen));
 }
 
 // NOLINTEND(llvm-prefer-static-over-anonymous-namespace, readability-function-cognitive-complexity, cppcoreguidelines-avoid-magic-numbers,

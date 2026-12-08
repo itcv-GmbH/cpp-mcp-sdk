@@ -2431,7 +2431,7 @@ TEST_CASE("Subscriptions: racing short listen timeouts with Client::stop() and d
   }
 }
 
-TEST_CASE("Lifecycle: dropping last shared_ptr<Client> on any client-owned thread finishes deterministically via waitForDeferredDeletions", "[ext][ext_framework][F1-P-611]")
+TEST_CASE("Lifecycle: dropping the last shared_ptr<Client> inside a call the client made destroys the client", "[ext][ext_framework][F1-P-611]")
 {
   const std::thread::id mainThreadId = std::this_thread::get_id();
 
@@ -2445,24 +2445,13 @@ TEST_CASE("Lifecycle: dropping last shared_ptr<Client> on any client-owned threa
   class DestroySentinel
   {
   public:
-    DestroySentinel(std::shared_ptr<SentinelState> state, bool reenterWait)
+    explicit DestroySentinel(std::shared_ptr<SentinelState> state)
       : state_(std::move(state))
-      , reenterWait_(reenterWait)
     {
     }
 
     ~DestroySentinel() noexcept
     {
-      if (reenterWait_)
-      {
-        try
-        {
-          mcp::client::Client::waitForDeferredDeletions();
-        }
-        catch (...)
-        {
-        }
-      }
       {
         const std::scoped_lock lock(state_->mutex);
         state_->destroyThreadId = std::this_thread::get_id();
@@ -2477,13 +2466,12 @@ TEST_CASE("Lifecycle: dropping last shared_ptr<Client> on any client-owned threa
 
   private:
     std::shared_ptr<SentinelState> state_;
-    bool reenterWait_ = false;
   };
 
-  auto attachSentinel = [](const std::shared_ptr<mcp::client::Client> &client, bool reenterWait = false) -> std::shared_ptr<SentinelState>
+  auto attachSentinel = [](const std::shared_ptr<mcp::client::Client> &client) -> std::shared_ptr<SentinelState>
   {
     auto state = std::make_shared<SentinelState>();
-    auto sentinel = std::make_shared<DestroySentinel>(state, reenterWait);
+    auto sentinel = std::make_shared<DestroySentinel>(state);
     client->registerNotificationHandler("lifecycle/destroy-sentinel",
                                         [sentinel = std::move(sentinel)](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Notification &) -> void
                                         { static_cast<void>(sentinel); });
@@ -2534,14 +2522,14 @@ TEST_CASE("Lifecycle: dropping last shared_ptr<Client> on any client-owned threa
     std::shared_ptr<DropGate> gate_;
   };
 
-  SECTION("1. callbackDispatchPool_ (sendRequestAsync callback) + re-entrant waitForDeferredDeletions")
+  SECTION("1. response callback")
   {
     auto client = mcp::client::Client::create();
     client->setProtocolMode(mcp::client::ClientProtocolMode::kStateless);
     auto transport = std::make_shared<InProcessListenTransport>(client);
     client->attachTransport(transport);
     client->start();
-    const auto sentinel = attachSentinel(client, true);
+    const auto sentinel = attachSentinel(client);
 
     const auto gate = std::make_shared<DropGate>();
     const auto clientSlot = std::make_shared<std::shared_ptr<mcp::client::Client>>(client);
@@ -2577,8 +2565,8 @@ TEST_CASE("Lifecycle: dropping last shared_ptr<Client> on any client-owned threa
       REQUIRE(gate->cv.wait_for(lock, kGateTimeout, [&gate]() -> bool { return gate->workerDropped; }));
       REQUIRE(gate->dropThreadId != mainThreadId);
     }
-    mcp::client::Client::waitForDeferredDeletions();
-    REQUIRE(sentinel->destroyed.load());
+    // The core lives until the callback that dropped the handle has returned.
+    REQUIRE(eventually([&sentinel]() -> bool { return sentinel->destroyed.load(); }));
     {
       const std::scoped_lock lock(sentinel->mutex);
       REQUIRE(sentinel->destroyThreadId != mainThreadId);
@@ -2633,7 +2621,7 @@ TEST_CASE("Lifecycle: dropping last shared_ptr<Client> on any client-owned threa
     }
   }
 
-  SECTION("4. Subprocess stdio readerLoop_")
+  SECTION("3. stdio: the handler of a stream, destroyed when the peer disconnects")
   {
     const auto gate = std::make_shared<DropGate>();
 
@@ -2666,15 +2654,14 @@ TEST_CASE("Lifecycle: dropping last shared_ptr<Client> on any client-owned threa
       REQUIRE(gate->cv.wait_for(lock, kGateTimeout, [&gate]() -> bool { return gate->workerDropped; }));
       REQUIRE(gate->dropThreadId != mainThreadId);
     }
-    mcp::client::Client::waitForDeferredDeletions();
-    REQUIRE(sentinel->destroyed.load());
+    REQUIRE(eventually([&sentinel]() -> bool { return sentinel->destroyed.load(); }));
     {
       const std::scoped_lock lock(sentinel->mutex);
       REQUIRE(sentinel->destroyThreadId != mainThreadId);
     }
   }
 
-  SECTION("5. Router::timeoutPool_")
+  SECTION("4. the transport's send of the cancellation of a request that timed out")
   {
     const auto gate = std::make_shared<DropGate>();
 
@@ -2771,15 +2758,14 @@ TEST_CASE("Lifecycle: dropping last shared_ptr<Client> on any client-owned threa
       REQUIRE(gate->cv.wait_for(lock, kGateTimeout, [&gate]() -> bool { return gate->workerDropped; }));
       REQUIRE(gate->dropThreadId != mainThreadId);
     }
-    mcp::client::Client::waitForDeferredDeletions();
-    REQUIRE(sentinel->destroyed.load());
+    REQUIRE(eventually([&sentinel]() -> bool { return sentinel->destroyed.load(); }));
     {
       const std::scoped_lock lock(sentinel->mutex);
       REQUIRE(sentinel->destroyThreadId != mainThreadId);
     }
   }
 
-  SECTION("6. StreamableHttpClientTransport GET listen inboundLoop_")
+  SECTION("5. notification handler of the HTTP GET listen stream")
   {
     const auto gate = std::make_shared<DropGate>();
     const auto getCount = std::make_shared<std::atomic<int>>(0);
@@ -2880,8 +2866,7 @@ TEST_CASE("Lifecycle: dropping last shared_ptr<Client> on any client-owned threa
       REQUIRE(gate->cv.wait_for(lock, kGateTimeout, [&gate]() -> bool { return gate->workerDropped; }));
       REQUIRE(gate->dropThreadId != mainThreadId);
     }
-    mcp::client::Client::waitForDeferredDeletions();
-    REQUIRE(sentinel->destroyed.load());
+    REQUIRE(eventually([&sentinel]() -> bool { return sentinel->destroyed.load(); }));
     {
       const std::scoped_lock lock(sentinel->mutex);
       REQUIRE(sentinel->destroyThreadId != mainThreadId);
@@ -3066,8 +3051,8 @@ private:
   std::shared_ptr<PreMainDestroyState> state_;
 };
 
-// Constructed before main() so static destruction runs AFTER any function-local
-// static initialized inside Client::create() during a test.
+// Constructed before main(), so it is destroyed after every function-local static a test
+// initialized, the shared runtime included.
 struct PreMainStaticClientHolder
 {
   std::shared_ptr<mcp::client::Client> client;
@@ -3081,26 +3066,11 @@ struct PreMainStaticClientHolder
       return;
     }
 
+    // The last handle: the client and what it holds are destroyed here, by this call.
     client.reset();
-    {
-      const std::scoped_lock lock(state->mutex);
-      state->mainDropped = true;
-    }
-    state->cv.notify_all();
-
-    bool finished = false;
-    {
-      std::unique_lock<std::mutex> lock(state->mutex);
-      finished = state->cv.wait_for(lock, std::chrono::seconds(5), [this]() -> bool { return state->destroyed.load(); });
-    }
-    if (!finished)
+    if (!state->destroyed.load() || !weakSession.expired())
     {
       std::_Exit(97);
-    }
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    while (!weakSession.expired() && std::chrono::steady_clock::now() < deadline)
-    {
-      std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
   }
 };
@@ -3128,252 +3098,6 @@ auto makeLegacyInitHttpResponse(const JsonValue &id, std::string sessionId) -> m
 }
 
 }  // namespace
-
-TEST_CASE("Lifecycle: waitForDeferredDeletions throws logic_error on every client- and router-owned thread", "[ext][ext_framework][F1-N-890]")
-{
-  struct ProbeOutcome
-  {
-    std::mutex mutex;
-    std::condition_variable cv;
-    bool done = false;
-    bool threwLogicError = false;
-  };
-
-  auto probeWait = [](const std::shared_ptr<ProbeOutcome> &outcome) -> void
-  {
-    bool threw = false;
-    try
-    {
-      mcp::client::Client::waitForDeferredDeletions();
-    }
-    catch (const std::logic_error &)
-    {
-      threw = true;
-    }
-    catch (...)
-    {
-      threw = false;
-    }
-    {
-      const std::scoped_lock lock(outcome->mutex);
-      outcome->threwLogicError = threw;
-      outcome->done = true;
-    }
-    outcome->cv.notify_all();
-  };
-
-  SECTION("1. sendRequestAsync callback (handler executor)")
-  {
-    auto client = mcp::client::Client::create();
-    client->setProtocolMode(mcp::client::ClientProtocolMode::kStateless);
-    auto transport = std::make_shared<InProcessListenTransport>(client);
-    client->attachTransport(transport);
-    client->start();
-
-    const auto outcome = std::make_shared<ProbeOutcome>();
-    client->sendRequestAsync("tools/list", JsonValue::object(), [outcome, probeWait](const mcp::jsonrpc::Response &) -> void { probeWait(outcome); });
-
-    {
-      std::unique_lock<std::mutex> lock(outcome->mutex);
-      REQUIRE(outcome->cv.wait_for(lock, kGateTimeout, [&outcome]() -> bool { return outcome->done; }));
-      // A response callback runs on the runtime's handler executor, which no client owns:
-      // waitForDeferredDeletions() does not throw there.
-      REQUIRE_FALSE(outcome->threwLogicError);
-    }
-    client->stop();
-  }
-
-  SECTION("2. task-augmented sampling handler (handler executor)")
-  {
-    auto client = mcp::client::Client::create();
-    auto transport = std::make_shared<InProcessListenTransport>(client);
-    client->attachTransport(transport);
-
-    mcp::lifecycle::session::SamplingCapability samplingCap;
-    mcp::lifecycle::session::TasksCapability tasksCap;
-    tasksCap.samplingCreateMessage = true;
-    mcp::client::ClientInitializeConfiguration initConfig;
-    initConfig.capabilities = mcp::lifecycle::session::ClientCapabilities(std::nullopt, samplingCap, std::nullopt, tasksCap, std::nullopt);
-    client->setInitializeConfiguration(std::move(initConfig));
-    client->start();
-
-    const auto outcome = std::make_shared<ProbeOutcome>();
-    client->setSamplingCreateMessageHandler(
-      [outcome, probeWait](const mcp::client::SamplingCreateMessageContext &, const JsonValue &) -> std::optional<JsonValue>
-      {
-        probeWait(outcome);
-        return std::nullopt;
-      });
-
-    REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(client->initialize().get()));
-    mcp::jsonrpc::Request samplingReq;
-    samplingReq.id = std::int64_t {77};
-    samplingReq.method = "sampling/createMessage";
-    samplingReq.params = JsonValue::parse(R"({"messages":[{"role":"user","content":{"type":"text","text":"hi"}}],"maxTokens":16,"task":{}})");
-    const auto taskResp = client->handleRequest(mcp::jsonrpc::RequestContext {}, samplingReq).get();
-    REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(taskResp));
-
-    {
-      std::unique_lock<std::mutex> lock(outcome->mutex);
-      REQUIRE(outcome->cv.wait_for(lock, kGateTimeout, [&outcome]() -> bool { return outcome->done; }));
-      // The work of a task-augmented request runs on the runtime's handler executor (plan decision
-      // D4), which no client owns: waitForDeferredDeletions() does not throw there.
-      REQUIRE_FALSE(outcome->threwLogicError);
-    }
-    client->stop();
-  }
-
-  SECTION("4. stdio notification handler (handler executor)")
-  {
-    const auto outcome = std::make_shared<ProbeOutcome>();
-
-    mcp::transport::StdioClientOptions stdioOptions;
-    stdioOptions.executablePath = std::string(MCP_TEST_MATRIX_STDIO_SERVER_PATH);
-    stdioOptions.arguments = {"--server-revision", std::string(kModernVersion), "--notify-before-discover"};
-
-    auto client = mcp::client::Client::create();
-    client->setProtocolMode(mcp::client::ClientProtocolMode::kStateless);
-    client->registerNotificationHandler("test/before_discover",
-                                        [outcome, probeWait](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Notification &) -> void { probeWait(outcome); });
-    client->connectStdio(stdioOptions);
-    client->start();
-
-    {
-      std::unique_lock<std::mutex> lock(outcome->mutex);
-      REQUIRE(outcome->cv.wait_for(lock, kGateTimeout, [&outcome]() -> bool { return outcome->done; }));
-      // Notification handlers left the stdio reader thread for the handler executor (plan decision D4).
-      REQUIRE_FALSE(outcome->threwLogicError);
-    }
-    client->stop();
-  }
-
-  SECTION("5. HTTP GET listen notification handler (handler executor)")
-  {
-    const auto outcome = std::make_shared<ProbeOutcome>();
-    const auto sentNotif = std::make_shared<std::atomic<bool>>(false);
-
-    auto client = mcp::client::Client::create();
-    client->registerNotificationHandler("test/http_wait_probe",
-                                        [outcome, probeWait](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Notification &) -> void { probeWait(outcome); });
-
-    mcp_http::StreamableHttpClientOptions httpOptions;
-    httpOptions.endpointUrl = "https://mcp.example.com/mcp";
-    httpOptions.enableGetListen = true;
-    httpOptions.defaultRetryMilliseconds = 1;
-    client->connectHttp(std::move(httpOptions),
-                        [sentNotif](const mcp_http::ServerRequest &request) -> mcp_http::ServerResponse
-                        {
-                          if (request.method == mcp_http::ServerRequestMethod::kDelete)
-                          {
-                            mcp_http::ServerResponse del;
-                            del.statusCode = 200;
-                            return del;
-                          }
-                          if (request.method == mcp_http::ServerRequestMethod::kGet)
-                          {
-                            if (!sentNotif->exchange(true))
-                            {
-                              mcp_http::ServerResponse sse;
-                              sse.statusCode = 200;
-                              mcp_http::setHeader(sse.headers, mcp_http::kHeaderContentType, "text/event-stream");
-                              sse.body = "data: {\"jsonrpc\":\"2.0\",\"method\":\"test/http_wait_probe\",\"params\":{}}\n\n";
-                              return sse;
-                            }
-                            mcp_http::ServerResponse gone;
-                            gone.statusCode = 404;
-                            return gone;
-                          }
-                          const JsonValue body = JsonValue::parse(request.body);
-                          if (body["method"].as<std::string>() == "initialize")
-                          {
-                            return makeLegacyInitHttpResponse(body["id"], "sess-wait-probe");
-                          }
-                          mcp_http::ServerResponse ok;
-                          ok.statusCode = 202;
-                          return ok;
-                        });
-    client->start();
-    REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(client->initialize().get()));
-
-    {
-      std::unique_lock<std::mutex> lock(outcome->mutex);
-      REQUIRE(outcome->cv.wait_for(lock, kGateTimeout, [&outcome]() -> bool { return outcome->done; }));
-      // Notification handlers left the listen loop thread for the handler executor (plan decision D4).
-      REQUIRE_FALSE(outcome->threwLogicError);
-    }
-    client->stop();
-  }
-
-  SECTION("6. Router timeoutPool_ worker thread")
-  {
-    const auto outcome = std::make_shared<ProbeOutcome>();
-
-    class FailCancelTransport final : public mcp::transport::Transport
-    {
-    public:
-      explicit FailCancelTransport(std::weak_ptr<mcp::client::Client> client)
-        : client_(std::move(client))
-      {
-      }
-      auto attach(std::weak_ptr<mcp::Session>) -> void override {}
-      auto start() -> void override { running_.store(true); }
-      auto stop() noexcept -> void override { running_.store(false); }
-      auto isRunning() const noexcept -> bool override { return running_.load(); }
-      auto send(mcp::jsonrpc::Message message) -> void override
-      {
-        if (std::holds_alternative<mcp::jsonrpc::Notification>(message))
-        {
-          throw std::runtime_error("cancel send failed");
-        }
-        const auto &req = std::get<mcp::jsonrpc::Request>(message);
-        if (req.method == "server/discover")
-        {
-          if (const auto c = client_.lock())
-          {
-            JsonValue res = JsonValue::object();
-            res["resultType"] = std::string(mcp::sdk::kResultTypeComplete);
-            res["supportedVersions"] = JsonValue::array({std::string(kModernVersion)});
-            res["capabilities"] = JsonValue::object();
-            static_cast<void>(c->handleResponse(mcp::jsonrpc::RequestContext {}, makeSuccess(req.id, std::move(res))));
-          }
-        }
-      }
-
-    private:
-      std::weak_ptr<mcp::client::Client> client_;
-      std::atomic<bool> running_ {false};
-    };
-
-    mcp::lifecycle::session::SessionOptions opts;
-    opts.errorReporter = [outcome, probeWait](const mcp::sdk::ErrorEvent &event) -> void
-    {
-      if (event.component() == "Router::handleRequestTimeout")
-      {
-        probeWait(outcome);
-      }
-    };
-    auto client = mcp::client::Client::create(std::move(opts));
-    client->setProtocolMode(mcp::client::ClientProtocolMode::kStateless);
-    auto transport = std::make_shared<FailCancelTransport>(client);
-    client->attachTransport(transport);
-    client->start();
-
-    mcp::lifecycle::session::RequestOptions reqOpts;
-    reqOpts.timeout = std::chrono::milliseconds(25);
-    reqOpts.cancelOnTimeout = true;
-    auto fut = client->sendRequest("ping", JsonValue::object(), reqOpts);
-    REQUIRE(fut.wait_for(kGateTimeout) == std::future_status::ready);
-
-    {
-      std::unique_lock<std::mutex> lock(outcome->mutex);
-      REQUIRE(outcome->cv.wait_for(lock, kGateTimeout, [&outcome]() -> bool { return outcome->done; }));
-      // RTR removed Router's dedicated timeoutPool_ and thread-identity role (D7):
-      // timeouts run on the shared Runtime, so waitForDeferredDeletions() succeeds without throwing.
-      REQUIRE_FALSE(outcome->threwLogicError);
-    }
-    client->stop();
-  }
-}
 
 TEST_CASE("Lifecycle: Client::stop joins Router timeout worker so no timeout handler runs after stop returns", "[ext][ext_framework][F1-P-891]")
 {
@@ -3481,9 +3205,9 @@ TEST_CASE("Lifecycle: Client::stop joins Router timeout worker so no timeout han
   REQUIRE(state->timeoutFinishedBeforeStop.load());
 }
 
-TEST_CASE("Lifecycle: Client::stop releases stopMutex_ before destroying user functors and completes shutdown from callback worker", "[ext][ext_framework][F1-P-892]")
+TEST_CASE("Lifecycle: Client::stop destroys user functors with nothing locked and completes shutdown from a response callback", "[ext][ext_framework][F1-P-892]")
 {
-  SECTION("1. User functor destructor destroyed during stop() can re-enter Client::stop() without deadlocking stopMutex_")
+  SECTION("1. A user functor destroyed during stop() can call Client::stop() again without deadlocking")
   {
     struct StopMutexProbeState
     {
@@ -3671,7 +3395,7 @@ TEST_CASE("Lifecycle: Client::stop releases stopMutex_ before destroying user fu
   }
 }
 
-TEST_CASE("Lifecycle: Client::stop throws logic_error without half-stopping transport from non-callback owned threads", "[ext][ext_framework][F1-N-892]")
+TEST_CASE("Lifecycle: Client::stop returns and stops the transport when a handler or the timeout path calls it", "[ext][ext_framework][F1-N-892]")
 {
   struct StopRefusalOutcome
   {
@@ -3920,7 +3644,7 @@ TEST_CASE("Lifecycle: Client::stop throws logic_error without half-stopping tran
     client->stop();
   }
 
-  SECTION("5. Router timeoutPool_ worker throws logic_error and leaves transport running")
+  SECTION("5. error reporter on the timeout path: stop() returns and stops the transport")
   {
     const auto outcome = std::make_shared<StopRefusalOutcome>();
     const auto clientSlot = std::make_shared<std::weak_ptr<mcp::client::Client>>();
@@ -3989,8 +3713,7 @@ TEST_CASE("Lifecycle: Client::stop throws logic_error without half-stopping tran
     {
       std::unique_lock<std::mutex> lock(outcome->mutex);
       REQUIRE(outcome->cv.wait_for(lock, kGateTimeout, [&outcome]() -> bool { return outcome->done; }));
-      // RTR removed Router's dedicated timeoutPool_ and thread-identity refusal (D7 / CM-07):
-      // Client::stop() from the router timeout path succeeds without throwing and stops the transport.
+      // The timeout runs on the runtime; Client::stop() from its error report returns and stops the transport.
       REQUIRE_FALSE(outcome->threwLogicError);
     }
     REQUIRE_FALSE(transport->isRunning());
@@ -4156,23 +3879,10 @@ TEST_CASE("Subscriptions: HTTP and gated-worker cancel immediately free cap slot
   }
 }
 
-TEST_CASE("Lifecycle: pre-main static Client holder survives static destruction after reaper exit guard", "[ext][ext_framework][F1-P-893]")
+TEST_CASE("Lifecycle: a Client released by a static holder during static destruction is destroyed there", "[ext][ext_framework][F1-P-893]")
 {
-  // First verify standard deferred deletion completes before arming the
-  // pre-main static holder (this also initializes DeferredClientReaper's static
-  // exit guard AFTER gPreMainStaticClientHolder was constructed).
-  auto firstClient = mcp::client::Client::create();
-  firstClient->setProtocolMode(mcp::client::ClientProtocolMode::kStateless);
-  auto firstTransport = std::make_shared<InProcessListenTransport>(firstClient);
-  firstClient->attachTransport(firstTransport);
-  firstClient->start();
-  firstClient->stop();
-  firstClient.reset();
-  mcp::client::Client::waitForDeferredDeletions();
-
-  // Arm the pre-main static holder with a Client whose callback worker will
-  // drop the last shared_ptr<Client> inside ~PreMainStaticClientHolder(), AFTER
-  // DeferredClientReaper's static exit guard has already run.
+  // The shared runtime is created by the first client, after gPreMainStaticClientHolder: it is
+  // shut down before the holder releases its client.
   auto staticClient = mcp::client::Client::create();
   staticClient->setProtocolMode(mcp::client::ClientProtocolMode::kStateless);
   auto staticTransport = std::make_shared<InProcessListenTransport>(staticClient);
@@ -4185,24 +3895,10 @@ TEST_CASE("Lifecycle: pre-main static Client holder survives static destruction 
                                             [sentinel = std::move(sentinel)](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Notification &) -> void
                                             { static_cast<void>(sentinel); });
 
-  const auto workerSlot = std::make_shared<std::shared_ptr<mcp::client::Client>>(staticClient);
-  const auto callbackEntered = std::make_shared<std::atomic<bool>>(false);
-  staticClient->sendRequestAsync("tools/list",
-                                 JsonValue::object(),
-                                 [workerSlot, state, callbackEntered](const mcp::jsonrpc::Response &) -> void
-                                 {
-                                   {
-                                     std::unique_lock<std::mutex> lock(state->mutex);
-                                     callbackEntered->store(true);
-                                     state->cv.notify_all();
-                                     static_cast<void>(state->cv.wait_for(lock, std::chrono::seconds(30), [&state]() -> bool { return state->mainDropped; }));
-                                   }
-                                   workerSlot->reset();
-                                 });
-  {
-    std::unique_lock<std::mutex> lock(state->mutex);
-    REQUIRE(state->cv.wait_for(lock, kGateTimeout, [&callbackEntered]() -> bool { return callbackEntered->load(); }));
-  }
+  // A response callback has run on the runtime the holder outlives.
+  const auto answered = std::make_shared<std::promise<void>>();
+  staticClient->sendRequestAsync("tools/list", JsonValue::object(), [answered](const mcp::jsonrpc::Response &) -> void { answered->set_value(); });
+  REQUIRE(answered->get_future().wait_for(kGateTimeout) == std::future_status::ready);
 
   gPreMainStaticClientHolder.weakSession = staticClient->session();
   gPreMainStaticClientHolder.state = state;
@@ -4497,7 +4193,7 @@ TEST_CASE("Lifecycle: stop from a response callback and stop from another thread
   }
 }
 
-TEST_CASE("Lifecycle: finished subscription workers do not touch client after marking done during concurrent reap and stop", "[ext][ext_framework][F1-P-972]")
+TEST_CASE("Subscriptions: a listen stream that ends at once and a concurrent stop leave nothing that touches the client", "[ext][ext_framework][F1-P-972]")
 {
   class ImmediateCloseListenTransport final : public mcp::transport::Transport
   {
@@ -4570,9 +4266,8 @@ TEST_CASE("Lifecycle: finished subscription workers do not touch client after ma
     REQUIRE(listenFuture.wait_for(kGateTimeout) == std::future_status::ready);
     static_cast<void>(listenFuture.get());
 
-    // Concurrently trigger reapFinishedSubscriptionWorkers() via a follow-up
-    // dispatchSubscriptionListen() while another thread calls stop().
-    std::thread reaperThread(
+    // A further listen while another thread calls stop().
+    std::thread listenThread(
       [&client]() -> void
       {
         try
@@ -4599,11 +4294,10 @@ TEST_CASE("Lifecycle: finished subscription workers do not touch client after ma
           // Stopped concurrently.
         }
       });
-    ScopedThreadJoin joinReaper(reaperThread);
+    ScopedThreadJoin joinListen(listenThread);
 
     client->stop();
-    reaperThread.join();
+    listenThread.join();
     client.reset();
   }
-  mcp::client::Client::waitForDeferredDeletions();
 }
