@@ -57,8 +57,6 @@ inline constexpr std::string_view kPromptsListChangedNotificationMethod = "notif
 inline constexpr std::string_view kAuthContextFingerprintSalt = "mcp-sdk-auth-context";
 
 inline constexpr std::size_t kClientAsyncWorkerCount = 4U;
-inline constexpr std::size_t kClientCallbackWorkerCount = 1U;
-inline constexpr auto kAsyncCallbackPollInterval = std::chrono::milliseconds {10};
 // Bounds for the era probe: a silent legacy peer must not hang start() or
 // the first request forever.
 inline constexpr auto kDiscoverProbeTimeout = std::chrono::milliseconds {5000};
@@ -70,7 +68,6 @@ inline auto suppressException() noexcept -> void {}
 enum class ClientThreadRole : std::uint8_t
 {
   kAsyncWorker,
-  kCallbackWorker,
   kSubscriptionWorker,
   kStdioReader,
   kTransportInbound,
@@ -253,7 +250,6 @@ namespace detail
 {
 
 // Defined in client_dispatch.cpp.
-auto makeReadyResponseFuture(jsonrpc::Response response) -> std::future<jsonrpc::Response>;
 auto describeException(const std::exception_ptr &failure) -> std::string;
 auto makeAuthContextFingerprint(const std::string &token) -> std::string;
 

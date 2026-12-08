@@ -1,5 +1,6 @@
 // NOLINTBEGIN(cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
 // jsoncons::JsonValue operator[] is a map lookup, not array indexing - safe by design
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -15,6 +16,8 @@
 #include <string_view>
 #include <utility>
 #include <variant>
+
+#include <boost/asio/post.hpp>
 
 #include "client/client_core.hpp"
 #include "client/client_internal.hpp"
@@ -57,18 +60,10 @@ namespace mcp::client
 using detail::ActiveListenCancelScope;
 using detail::AuthorizationFailure;
 using detail::makeAuthContextFingerprint;
-using detail::makeReadyResponseFuture;
 using detail::subscriptionIdKey;
 
 namespace detail
 {
-
-auto makeReadyResponseFuture(jsonrpc::Response response) -> std::future<jsonrpc::Response>
-{
-  std::promise<jsonrpc::Response> promise;
-  promise.set_value(std::move(response));
-  return promise.get_future();
-}
 
 auto describeException(const std::exception_ptr &failure) -> std::string
 {
@@ -97,13 +92,6 @@ auto makeAuthContextFingerprint(const std::string &token) -> std::string
   return stream.str();
 }
 }  // namespace detail
-
-static auto makeFailedResponseFuture(std::exception_ptr failure) -> std::future<jsonrpc::Response>
-{
-  std::promise<jsonrpc::Response> promise;
-  promise.set_exception(std::move(failure));
-  return promise.get_future();
-}
 
 auto Client::Core::SendAuthContextCapture::currentSlot() noexcept -> SendAuthContextCapture *&
 {
@@ -353,118 +341,427 @@ auto Client::Core::runModernRound(std::string_view method,
   throw std::runtime_error("MRTR round for '" + std::string(method) + "' exceeded " + std::to_string(mrtr::kMrtrMaxRoundTrips) + " attempts");
 }
 
-auto Client::Core::dispatchModernRequest(jsonrpc::Request request, lifecycle::session::RequestOptions options, std::shared_ptr<SendAuthContextCapture> authCapture)
-  -> std::future<jsonrpc::Response>
+/// One request on its way through the request path.
+struct Client::Core::RequestState
 {
-  class SendStateCleanupGuard
+  /// The request. In stateless mode it stays as first sent: the retry with another protocol
+  /// version is a copy with a new id.
+  jsonrpc::Request request;
+  lifecycle::session::RequestOptions options;
+  std::shared_ptr<SendAuthContextCapture> authCapture;
+  RequestCompletion completion;
+  /// Set by the completion of the first attempt before it starts the retry.
+  bool retried = false;
+};
+
+using RouterResult = ::mcp::detail::Completion<jsonrpc::Response>::Result;
+using RouterError = ::mcp::detail::Completion<jsonrpc::Response>::Error;
+
+static constexpr std::string_view kClientStoppedReason = "Client stopped before response was received.";
+
+/// The answer to a request that was not sent.
+static auto makeUnsentResponse(const jsonrpc::RequestId &id, std::string_view reason) -> jsonrpc::Response
+{
+  return jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(jsonrpc::JsonValue(std::string(reason)), "Failed to send outbound request."), id);
+}
+
+/// The answer to a request the router completed without a response.
+static auto makeAbandonedResponse(const jsonrpc::RequestId &id, const RouterError &error) -> jsonrpc::Response
+{
+  std::string reason = error.message.empty() || error.isDropped() ? std::string(kClientStoppedReason) : error.message;
+  return jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, std::move(reason)), id);
+}
+
+/// Fulfils @p promise with what the completion of a request holds: the response, or the
+/// exception its caller is to get.
+template<typename CompletionResult>
+static auto fulfilResponsePromise(std::promise<jsonrpc::Response> &promise, const CompletionResult &result) -> void
+{
+  if (const auto *outcome = std::get_if<0>(&result))
   {
-  public:
-    SendStateCleanupGuard(Core *client, std::string key) noexcept
-      : client_(client)
-      , key_(std::move(key))
+    if (outcome->failure != nullptr)
     {
+      promise.set_exception(outcome->failure);
+      return;
     }
+    promise.set_value(outcome->response);
+    return;
+  }
 
-    ~SendStateCleanupGuard() noexcept { client_->clearRequestSendState(key_); }
+  const auto &error = std::get<1>(result);
+  promise.set_exception(error.exception != nullptr ? error.exception : std::make_exception_ptr(std::runtime_error(error.message)));
+}
 
-    SendStateCleanupGuard(const SendStateCleanupGuard &) = delete;
-    auto operator=(const SendStateCleanupGuard &) -> SendStateCleanupGuard & = delete;
-    SendStateCleanupGuard(SendStateCleanupGuard &&) = delete;
-    auto operator=(SendStateCleanupGuard &&) -> SendStateCleanupGuard & = delete;
+auto Client::Core::defer(DeferredWork work) -> void
+{
+  {
+    const std::scoped_lock lock(mutex_);
+    if (!scope_.isClosed())
+    {
+      deferred_.push_back(std::move(work));
+      work = nullptr;
+    }
+  }
+  if (work)
+  {
+    // The client has stopped.
+    work(DeferredRun::kStopped);
+    return;
+  }
 
-  private:
-    Core *client_;
-    std::string key_;
+  try
+  {
+    boost::asio::post(runtime_->blockingExecutor(),
+                      [weakSelf = weak_from_this()]() -> void
+                      {
+                        if (const std::shared_ptr<Core> self = weakSelf.lock())
+                        {
+                          self->runDeferred();
+                        }
+                      });
+  }
+  catch (...)
+  {
+    // Not posted: the work runs here rather than wait for stop().
+    runDeferred();
+  }
+}
+
+auto Client::Core::runDeferred() -> void
+{
+  DeferredWork work;
+  std::optional<::mcp::detail::AsyncScope::Lease> lease;
+  {
+    const std::scoped_lock lock(mutex_);
+    if (deferred_.empty())
+    {
+      return;
+    }
+    lease = scope_.tryAcquire();
+    if (!lease.has_value())
+    {
+      // stop() has closed the scope and runs what is queued itself.
+      return;
+    }
+    work = std::move(deferred_.front());
+    deferred_.pop_front();
+  }
+
+  const auto frame = ::mcp::detail::AsyncScope::adopt(std::move(*lease));
+  work(DeferredRun::kRun);
+}
+
+auto Client::Core::routeRequest(SendOn sendOn, jsonrpc::Request request, jsonrpc::OutboundRequestOptions options, ResponseCompletion completion) -> void
+{
+  if (sendOn == SendOn::kCallingThread)
+  {
+    router_.sendRequestInline(jsonrpc::RequestContext(), std::move(request), std::move(options), std::move(completion));
+    return;
+  }
+
+  struct Send
+  {
+    jsonrpc::Request request;
+    jsonrpc::OutboundRequestOptions options;
+    ResponseCompletion completion;
   };
+  const auto send = std::make_shared<Send>(Send {std::move(request), std::move(options), std::move(completion)});
+  defer(
+    [weakSelf = weak_from_this(), send](DeferredRun run) -> void
+    {
+      const std::shared_ptr<Core> self = weakSelf.lock();
+      if (run == DeferredRun::kStopped || !self)
+      {
+        send->completion.complete(makeUnsentResponse(send->request.id, kClientStoppedReason));
+        return;
+      }
+      self->router_.sendRequestInline(jsonrpc::RequestContext(), std::move(send->request), std::move(send->options), std::move(send->completion));
+    });
+}
 
-  jsonrpc::OutboundRequestOptions outboundOptions;
-  outboundOptions.timeout = options.timeout;
-  outboundOptions.cancelOnTimeout = options.cancelOnTimeout;
-  const std::string initialKey = requestSchemaKey(request.id);
-  registerRequestSendState(initialKey, options.inputSchema, authCapture);
-  std::future<jsonrpc::Response> firstFuture;
-  {
-    const SendStateCleanupGuard sendStateGuard(this, initialKey);
-    firstFuture = router_.sendRequest(jsonrpc::RequestContext(), request, std::move(outboundOptions));
-  }
-  if (std::exception_ptr failure = takeAuthorizationFailure(request.id); failure != nullptr)
-  {
-    return makeFailedResponseFuture(std::move(failure));
-  }
-  const auto requestPtr = std::make_shared<jsonrpc::Request>(std::move(request));
-  const auto optionsPtr = std::make_shared<lifecycle::session::RequestOptions>(std::move(options));
-  const auto firstFuturePtr = std::make_shared<std::future<jsonrpc::Response>>(std::move(firstFuture));
-  const auto resultPromise = std::make_shared<std::promise<jsonrpc::Response>>();
-  std::future<jsonrpc::Response> resultFuture = resultPromise->get_future();
-
-  const bool posted = postManagedTask(
-    [this, requestPtr = requestPtr, optionsPtr = optionsPtr, firstFuturePtr = firstFuturePtr, resultPromise = resultPromise, authCapture = std::move(authCapture)]() mutable -> void
+auto Client::Core::queueResponseCallback(const lifecycle::session::ResponseCallback &callback, jsonrpc::Response response) -> void
+{
+  router_.queueCallback(
+    [callback, response = std::move(response), errorReporter = errorReporter_]() -> void
     {
       try
       {
-        jsonrpc::Response response = firstFuturePtr->get();
-
-        // Transparent single retry on UnsupportedProtocolVersionError: pick a
-        // mutually supported version, re-emit _meta, and resend with a fresh
-        // wire id (the original id is already consumed).
-        const auto retryVersion = Client::Core::extractRetryVersion(response);
-        if (retryVersion.has_value())
-        {
-          std::string currentVersion;
-          {
-            const std::scoped_lock lock(mutex_);
-            currentVersion = activeProtocolVersion_;
-          }
-
-          if (*retryVersion != currentVersion)
-          {
-            {
-              const std::scoped_lock lock(mutex_);
-              activeProtocolVersion_ = *retryVersion;
-            }
-
-            syncHttpProtocolVersionHeader();
-
-            jsonrpc::Request retryRequest = *requestPtr;
-            retryRequest.id = nextRequestId();
-            applyModernMeta(retryRequest, *optionsPtr);
-            const std::string retryKey = requestSchemaKey(retryRequest.id);
-            registerRequestSendState(retryKey, optionsPtr->inputSchema, authCapture);
-            jsonrpc::OutboundRequestOptions retryOutbound;
-            retryOutbound.timeout = optionsPtr->timeout;
-            retryOutbound.cancelOnTimeout = optionsPtr->cancelOnTimeout;
-            const jsonrpc::RequestId retryId = retryRequest.id;
-            std::future<jsonrpc::Response> retryFuture;
-            {
-              const SendStateCleanupGuard retrySendStateGuard(this, retryKey);
-              retryFuture = router_.sendRequest(jsonrpc::RequestContext(), std::move(retryRequest), std::move(retryOutbound));
-            }
-            if (std::exception_ptr failure = takeAuthorizationFailure(retryId); failure != nullptr)
-            {
-              resultPromise->set_exception(std::move(failure));
-              return;
-            }
-
-            jsonrpc::Response retryResponse = retryFuture.get();
-            resultPromise->set_value(std::move(retryResponse));
-            return;
-          }
-        }
-
-        resultPromise->set_value(std::move(response));
+        callback(response);
+      }
+      catch (const std::exception &error)
+      {
+        reportError(errorReporter, "Client::sendRequestAsync::callback", error.what());
       }
       catch (...)
       {
-        resultPromise->set_exception(std::current_exception());
+        reportError(errorReporter, "Client::sendRequestAsync::callback", "Unknown exception");
       }
     });
+}
 
-  if (!posted)
+auto Client::Core::asyncRequest(std::string method,
+                                jsonrpc::JsonValue params,
+                                lifecycle::session::RequestOptions options,
+                                std::shared_ptr<SendAuthContextCapture> authCapture,
+                                RequestCompletion completion) -> void
+{
+  const auto state = std::make_shared<RequestState>();
+  state->request.method = std::move(method);
+  state->request.params = std::move(params);
+  state->options = std::move(options);
+  state->authCapture = std::move(authCapture);
+  state->completion = std::move(completion);
+
+  whenProtocolModeResolved(
+    [weakSelf = weak_from_this(), state](const ProbeVerdict &verdict) -> void
+    {
+      if (const std::shared_ptr<Core> self = weakSelf.lock())
+      {
+        self->startOrDeferRequest(state, verdict);
+      }
+    });
+}
+
+auto Client::Core::startOrDeferRequest(const std::shared_ptr<RequestState> &state, const ProbeVerdict &verdict) -> void
+{
+  state->request.id = nextRequestId();
+  if (!verdict.deferred)
   {
-    return std::move(*firstFuturePtr);
+    // On the caller's thread, inside its call: what this throws, the public call throws.
+    startRequest(state, verdict.outcome, SendOn::kCallingThread);
+    return;
   }
 
-  return resultFuture;
+  const jsonrpc::RequestId requestId = state->request.id;
+  if (verdict.failure != nullptr)
+  {
+    state->completion.complete(RequestOutcome {makeUnsentResponse(requestId, detail::describeException(verdict.failure)), verdict.failure});
+    return;
+  }
+
+  // On the thread that ended the probe, which must not send.
+  defer(
+    [weakSelf = weak_from_this(), state, requestId, gate = verdict.outcome](DeferredRun run) -> void
+    {
+      const std::shared_ptr<Core> self = weakSelf.lock();
+      if (run == DeferredRun::kStopped || !self)
+      {
+        state->completion.complete(RequestOutcome {makeUnsentResponse(requestId, kClientStoppedReason), nullptr});
+        return;
+      }
+
+      try
+      {
+        self->startRequest(state, gate, SendOn::kCallingThread);
+      }
+      catch (...)
+      {
+        const std::exception_ptr failure = std::current_exception();
+        static_cast<void>(state->completion.tryComplete(RequestOutcome {makeUnsentResponse(requestId, detail::describeException(failure)), failure}));
+      }
+    });
+}
+
+auto Client::Core::startRequest(const std::shared_ptr<RequestState> &state, ProbeGateOutcome gate, SendOn sendOn) -> void
+{
+  bool stateless = false;
+  {
+    const std::scoped_lock lock(mutex_);
+    stateless = activeMode_ == ClientProtocolMode::kStateless;
+  }
+
+  if (!stateless)
+  {
+    startLegacyRequest(state, sendOn);
+    return;
+  }
+
+  if (gate != ProbeGateOutcome::kProceed)
+  {
+    const std::string reason = gate == ProbeGateOutcome::kTransportNotAttached ? "Client transport is not attached" : "Client transport must be running before sending messages";
+    state->completion.complete(RequestOutcome {makeUnsentResponse(state->request.id, reason), nullptr});
+    return;
+  }
+
+  applyModernMeta(state->request, state->options);
+  sendModernAttempt(state, state->request, sendOn);
+}
+
+auto Client::Core::sendModernAttempt(const std::shared_ptr<RequestState> &state, jsonrpc::Request wireRequest, SendOn sendOn) -> void
+{
+  jsonrpc::OutboundRequestOptions outboundOptions;
+  outboundOptions.timeout = state->options.timeout;
+  outboundOptions.cancelOnTimeout = state->options.cancelOnTimeout;
+  const jsonrpc::RequestId requestId = wireRequest.id;
+  // What the transport needs while it sends this attempt; the completion of the attempt removes it.
+  registerRequestSendState(requestSchemaKey(requestId), state->options.inputSchema, state->authCapture);
+  routeRequest(sendOn,
+               std::move(wireRequest),
+               std::move(outboundOptions),
+               ResponseCompletion(
+                 [weakSelf = weak_from_this(), state, requestId](const ResponseCompletion::Result &result) -> void
+                 {
+                   if (const std::shared_ptr<Core> self = weakSelf.lock())
+                   {
+                     self->finishModernAttempt(state, requestId, result);
+                   }
+                 }));
+}
+
+auto Client::Core::finishModernAttempt(const std::shared_ptr<RequestState> &state, const jsonrpc::RequestId &requestId, const ResponseCompletion::Result &result) -> void
+{
+  clearRequestSendState(requestSchemaKey(requestId));
+  if (const auto *error = std::get_if<RouterError>(&result))
+  {
+    static_cast<void>(takeAuthorizationFailure(requestId));
+    state->completion.complete(RequestOutcome {makeAbandonedResponse(requestId, *error), error->exception});
+    return;
+  }
+
+  jsonrpc::Response response = std::get<jsonrpc::Response>(result);
+  if (std::exception_ptr failure = takeAuthorizationFailure(requestId); failure != nullptr)
+  {
+    state->completion.complete(RequestOutcome {std::move(response), std::move(failure)});
+    return;
+  }
+
+  try
+  {
+    // Transparent single retry on UnsupportedProtocolVersionError: pick a
+    // mutually supported version, re-emit _meta, and resend with a fresh
+    // wire id (the original id is already consumed).
+    const std::optional<std::string> retryVersion = state->retried ? std::nullopt : Client::Core::extractRetryVersion(response);
+    bool versionChanged = false;
+    if (retryVersion.has_value())
+    {
+      const std::scoped_lock lock(mutex_);
+      versionChanged = *retryVersion != activeProtocolVersion_;
+      if (versionChanged)
+      {
+        activeProtocolVersion_ = *retryVersion;
+      }
+    }
+
+    if (versionChanged)
+    {
+      syncHttpProtocolVersionHeader();
+
+      jsonrpc::Request retryRequest = state->request;
+      retryRequest.id = nextRequestId();
+      applyModernMeta(retryRequest, state->options);
+      state->retried = true;
+      // This runs where the response arrived, which must not send.
+      sendModernAttempt(state, std::move(retryRequest), SendOn::kBlockingExecutor);
+      return;
+    }
+  }
+  catch (...)
+  {
+    const std::exception_ptr failure = std::current_exception();
+    static_cast<void>(state->completion.tryComplete(RequestOutcome {makeUnsentResponse(requestId, detail::describeException(failure)), failure}));
+    return;
+  }
+
+  state->completion.complete(RequestOutcome {std::move(response), nullptr});
+}
+
+auto Client::Core::startLegacyRequest(const std::shared_ptr<RequestState> &state, SendOn sendOn) -> void
+{
+  jsonrpc::Request request = std::move(state->request);
+  const bool isInitializeRequest = request.method == kInitializeMethod;
+  if (isInitializeRequest)
+  {
+    applyInitializeDefaults(request);
+  }
+
+  const jsonrpc::JsonValue lifecycleParams = request.params.has_value() ? *request.params : jsonrpc::JsonValue::object();
+  session_->enforceOutboundRequestLifecycle(request.method, lifecycleParams, state->options);
+
+  const jsonrpc::RequestId requestId = request.id;
+  const std::string requestKey = requestSchemaKey(requestId);
+  {
+    const std::scoped_lock lock(mutex_);
+    if (isInitializeRequest)
+    {
+      pendingInitializeRequestId_ = requestId;
+    }
+    if (state->authCapture)
+    {
+      requestAuthCaptures_[requestKey] = std::move(state->authCapture);
+    }
+  }
+
+  jsonrpc::OutboundRequestOptions outboundOptions;
+  outboundOptions.timeout = state->options.timeout;
+  outboundOptions.cancelOnTimeout = state->options.cancelOnTimeout;
+  // True while the request is handed to the router: what completes it then is the send itself.
+  const auto sending = std::make_shared<std::atomic<bool>>(true);
+  routeRequest(sendOn,
+               std::move(request),
+               std::move(outboundOptions),
+               ResponseCompletion(
+                 [weakSelf = weak_from_this(), state, requestId, requestKey, isInitializeRequest, sending](const ResponseCompletion::Result &result) -> void
+                 {
+                   const std::shared_ptr<Core> self = weakSelf.lock();
+                   if (!self)
+                   {
+                     return;
+                   }
+
+                   self->clearRequestSendState(requestKey);
+                   // A refused send is reported in the response, which names the cause (HTTP status or the provider's message).
+                   static_cast<void>(self->takeAuthorizationFailure(requestId));
+                   if (const auto *error = std::get_if<RouterError>(&result))
+                   {
+                     state->completion.complete(RequestOutcome {makeAbandonedResponse(requestId, *error), error->exception});
+                     return;
+                   }
+
+                   jsonrpc::Response response = std::get<jsonrpc::Response>(result);
+                   if (isInitializeRequest && sending->load())
+                   {
+                     self->forgetUnsentInitialize(requestId, response);
+                   }
+                   state->completion.complete(RequestOutcome {std::move(response), nullptr});
+                 }));
+  sending->store(false);
+}
+
+auto Client::Core::forgetUnsentInitialize(const jsonrpc::RequestId &requestId, const jsonrpc::Response &response) -> void
+{
+  {
+    const std::scoped_lock lock(mutex_);
+    if (!pendingInitializeRequestId_.has_value() || *pendingInitializeRequestId_ != requestId)
+    {
+      // The peer answered: handleResponse() has dealt with it.
+      return;
+    }
+    pendingInitializeRequestId_.reset();
+  }
+
+  try
+  {
+    session_->handleInitializeResponse(response);
+  }
+  catch (const lifecycle::session::LifecycleError &error)
+  {
+    reportError(errorReporter_, "Client::sendRequest::handleInitializeResponse", error.what());
+  }
+}
+
+auto Client::Core::dispatchModernRequest(jsonrpc::Request request, lifecycle::session::RequestOptions options, std::shared_ptr<SendAuthContextCapture> authCapture)
+  -> std::future<jsonrpc::Response>
+{
+  const auto promise = std::make_shared<std::promise<jsonrpc::Response>>();
+  std::future<jsonrpc::Response> responseFuture = promise->get_future();
+
+  const auto state = std::make_shared<RequestState>();
+  state->request = std::move(request);
+  state->options = std::move(options);
+  state->authCapture = std::move(authCapture);
+  state->completion = RequestCompletion([promise](const RequestCompletion::Result &result) -> void { fulfilResponsePromise(*promise, result); });
+  sendModernAttempt(state, state->request, SendOn::kCallingThread);
+  return responseFuture;
 }
 
 auto Client::Core::sendRequest(std::string method, jsonrpc::JsonValue params, lifecycle::session::RequestOptions options) -> std::future<jsonrpc::Response>
@@ -477,173 +774,45 @@ auto Client::Core::sendRequestWithAuthCapture(std::string method,
                                               lifecycle::session::RequestOptions options,
                                               std::shared_ptr<SendAuthContextCapture> authCapture) -> std::future<jsonrpc::Response>
 {
-  const ProbeGateOutcome gate = resolveProtocolModeBeforeSend();
-
-  jsonrpc::Request request;
-  request.id = nextRequestId();
-  request.method = std::move(method);
-  request.params = std::move(params);
-
-  const bool isInitializeRequest = request.method == kInitializeMethod;
-
-  bool stateless = false;
-  {
-    const std::scoped_lock lock(mutex_);
-    stateless = activeMode_ == ClientProtocolMode::kStateless;
-  }
-
-  if (stateless)
-  {
-    if (gate != ProbeGateOutcome::kProceed)
-    {
-      const std::string reason = gate == ProbeGateOutcome::kTransportNotAttached ? "Client transport is not attached" : "Client transport must be running before sending messages";
-      std::promise<jsonrpc::Response> errorPromise;
-      errorPromise.set_value(jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(jsonrpc::JsonValue(reason), "Failed to send outbound request."), request.id));
-      return errorPromise.get_future();
-    }
-    applyModernMeta(request, options);
-    return dispatchModernRequest(std::move(request), std::move(options), std::move(authCapture));
-  }
-  if (isInitializeRequest)
-  {
-    applyInitializeDefaults(request);
-  }
-
-  const jsonrpc::JsonValue lifecycleParams = request.params.has_value() ? *request.params : jsonrpc::JsonValue::object();
-  session_->enforceOutboundRequestLifecycle(request.method, lifecycleParams, options);
-
-  const std::string requestKey = requestSchemaKey(request.id);
-  {
-    const std::scoped_lock lock(mutex_);
-    if (isInitializeRequest)
-    {
-      pendingInitializeRequestId_ = request.id;
-    }
-    if (authCapture)
-    {
-      requestAuthCaptures_[requestKey] = std::move(authCapture);
-    }
-  }
-
-  class LegacySendStateCleanupGuard
-  {
-  public:
-    LegacySendStateCleanupGuard(Core *client, std::string key) noexcept
-      : client_(client)
-      , key_(std::move(key))
-    {
-    }
-
-    ~LegacySendStateCleanupGuard() noexcept { client_->clearRequestSendState(key_); }
-
-    LegacySendStateCleanupGuard(const LegacySendStateCleanupGuard &) = delete;
-    auto operator=(const LegacySendStateCleanupGuard &) -> LegacySendStateCleanupGuard & = delete;
-    LegacySendStateCleanupGuard(LegacySendStateCleanupGuard &&) = delete;
-    auto operator=(LegacySendStateCleanupGuard &&) -> LegacySendStateCleanupGuard & = delete;
-
-  private:
-    Core *client_;
-    std::string key_;
-  };
-
-  jsonrpc::OutboundRequestOptions outboundOptions;
-  outboundOptions.timeout = options.timeout;
-  outboundOptions.cancelOnTimeout = options.cancelOnTimeout;
-  const jsonrpc::RequestId requestId = request.id;
-  std::future<jsonrpc::Response> responseFuture;
-  {
-    const LegacySendStateCleanupGuard cleanupGuard(this, requestKey);
-    responseFuture = router_.sendRequest(jsonrpc::RequestContext(), std::move(request), std::move(outboundOptions));
-  }
-  // names the cause (HTTP status or the provider's message).
-  static_cast<void>(takeAuthorizationFailure(requestId));
-
-  if (isInitializeRequest)
-  {
-    const auto status = responseFuture.wait_for(std::chrono::milliseconds {0});
-    if (status == std::future_status::ready)
-    {
-      bool initializeResponseWasAlreadyHandled = false;
-      {
-        const std::scoped_lock lock(mutex_);
-        initializeResponseWasAlreadyHandled = !pendingInitializeRequestId_.has_value();
-      }
-
-      if (!initializeResponseWasAlreadyHandled)
-      {
-        jsonrpc::Response response = responseFuture.get();
-
-        {
-          const std::scoped_lock lock(mutex_);
-          pendingInitializeRequestId_.reset();
-        }
-
-        try
-        {
-          session_->handleInitializeResponse(response);
-        }
-        catch (const lifecycle::session::LifecycleError &error)
-        {
-          reportError(errorReporter_, "Client::sendRequest::handleInitializeResponse", error.what());
-        }
-
-        return makeReadyResponseFuture(std::move(response));
-      }
-    }
-  }
-
+  const auto promise = std::make_shared<std::promise<jsonrpc::Response>>();
+  std::future<jsonrpc::Response> responseFuture = promise->get_future();
+  asyncRequest(std::move(method),
+               std::move(params),
+               std::move(options),
+               std::move(authCapture),
+               RequestCompletion([promise](const RequestCompletion::Result &result) -> void { fulfilResponsePromise(*promise, result); }));
   return responseFuture;
 }
 
 auto Client::Core::sendRequestAsync(std::string method, jsonrpc::JsonValue params, const lifecycle::session::ResponseCallback &callback, lifecycle::session::RequestOptions options)
   -> void
 {
-  auto responseFuture = sendRequest(std::move(method), std::move(params), std::move(options));
-  const auto responseFuturePtr = std::make_shared<std::future<jsonrpc::Response>>(std::move(responseFuture));
+  asyncRequest(std::move(method),
+               std::move(params),
+               std::move(options),
+               nullptr,
+               RequestCompletion(
+                 [weakSelf = weak_from_this(), callback](const RequestCompletion::Result &result) -> void
+                 {
+                   const std::shared_ptr<Core> self = weakSelf.lock();
+                   if (!self)
+                   {
+                     return;
+                   }
 
-  static_cast<void>(postManagedTask(
-    [this, callback, responseFuturePtr = responseFuturePtr]() mutable -> void
-    {
-      while (asyncWorkEnabled_.load())
-      {
-        const auto status = responseFuturePtr->wait_for(kAsyncCallbackPollInterval);
-        if (status != std::future_status::ready)
-        {
-          continue;
-        }
-
-        if (!asyncWorkEnabled_.load())
-        {
-          return;
-        }
-
-        jsonrpc::Response response;
-        try
-        {
-          response = responseFuturePtr->get();
-        }
-        catch (const std::exception &error)
-        {
-          reportError(errorReporter_, "Client::sendRequestAsync::getResponse", error.what());
-          return;
-        }
-
-        static_cast<void>(postCallbackTask(
-          [callback, response = std::move(response), errorReporter = errorReporter_]() mutable -> void
-          {
-            try
-            {
-              callback(response);
-            }
-            catch (const std::exception &error)
-            {
-              reportError(errorReporter, "Client::sendRequestAsync::callback", error.what());
-            }
-          }));
-
-        return;
-      }
-    }));
+                   if (const auto *outcome = std::get_if<RequestOutcome>(&result))
+                   {
+                     self->queueResponseCallback(callback, outcome->response);
+                     return;
+                   }
+                   const auto &error = std::get<RequestCompletion::Error>(result);
+                   if (error.isDropped())
+                   {
+                     // asyncRequest() threw, and so did the call of the application: that is its report.
+                     return;
+                   }
+                   self->queueResponseCallback(callback, jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, error.message)));
+                 }));
 }
 
 auto Client::Core::sendNotification(std::string method, std::optional<jsonrpc::JsonValue> params) -> void

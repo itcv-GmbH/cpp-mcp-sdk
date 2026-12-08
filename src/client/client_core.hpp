@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <exception>
 #include <functional>
 #include <future>
@@ -11,7 +12,6 @@
 #include <optional>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -21,6 +21,9 @@
 
 #include "mcp/client/client.hpp"
 #include "mcp/client/detail/client_result_cache.hpp"
+#include "mcp/detail/async_scope.hpp"
+#include "mcp/detail/completion.hpp"
+#include "mcp/runtime/runtime.hpp"
 #include "mcp/transport/http/shared_header_state.hpp"
 
 namespace mcp::client
@@ -154,6 +157,51 @@ private:
     kTransportNotAttached,
     kTransportNotRunning,
   };
+
+  /// What the probe gate tells a call that asked it.
+  struct ProbeVerdict
+  {
+    ProbeGateOutcome outcome = ProbeGateOutcome::kProceed;
+    /// The authorization failure of the server/discover probe the call waited for.
+    std::exception_ptr failure;
+    /// False when the gate answers on the calling thread, before whenProtocolModeResolved()
+    /// returns and without a probe. The call may then throw what its public caller throws.
+    bool deferred = false;
+  };
+  using ProbeWaiter = std::function<void(const ProbeVerdict &)>;
+
+  /// How a request of this client ended.
+  struct RequestOutcome
+  {
+    /// The response. For a request that ended without one: an internal error that says why.
+    jsonrpc::Response response;
+    /// What the future-returning request methods throw instead of returning `response`: the
+    /// authorization failure of the send or of the server/discover probe, or what refused a
+    /// request that had waited for the probe.
+    std::exception_ptr failure;
+  };
+  using RequestCompletion = ::mcp::detail::Completion<RequestOutcome>;
+  using ResponseCompletion = ::mcp::detail::Completion<jsonrpc::Response>;
+  using DiscoverCompletion = ::mcp::detail::Completion<DiscoverResult>;
+  struct RequestState;
+  struct DiscoverState;
+
+  /// The thread the transport send of a request runs on.
+  enum class SendOn : std::uint8_t
+  {
+    /// The calling thread, inside the call.
+    kCallingThread,
+    /// The blocking executor: for a send the SDK starts on a thread that must not block.
+    kBlockingExecutor,
+  };
+
+  /// Whether deferred work runs, or is told that the client has stopped.
+  enum class DeferredRun : std::uint8_t
+  {
+    kRun,
+    kStopped,
+  };
+  using DeferredWork = std::function<void(DeferredRun)>;
   auto nextRequestId() -> jsonrpc::RequestId;
   auto applyInitializeDefaults(jsonrpc::Request &request) const -> void;
   auto applyModernMeta(jsonrpc::Request &request, const lifecycle::session::RequestOptions &options) const -> void;
@@ -182,7 +230,15 @@ private:
   /// What a notification changes in the client before any handler sees it.
   auto applyNotificationEffects(const jsonrpc::Notification &notification) -> void;
   auto postManagedTask(std::function<void()> task) -> bool;
-  auto postCallbackTask(std::function<void()> task) -> bool;
+  /// Runs @p work on the blocking executor: once, with kRun. When the client stops first, stop()
+  /// itself runs it with kStopped, so nothing the work completes is delivered after stop() returned.
+  auto defer(DeferredWork work) -> void;
+  /// Gives calls that wait for the probe, and deferred work that has not started, the answer of
+  /// a client that has stopped.
+  static auto endUnstartedWork(const std::vector<ProbeWaiter> &probeWaiters, const std::deque<DeferredWork> &deferred) noexcept -> void;
+  auto runDeferred() -> void;
+  /// Runs @p callback with @p response in the router's ordered callback queue.
+  auto queueResponseCallback(const lifecycle::session::ResponseCallback &callback, jsonrpc::Response response) -> void;
   auto drainActiveSubscriptionsLocked() -> DrainedSubscriptions;
   auto cancelSubscriptionsForStop(const std::shared_ptr<transport::Transport> &transport, const std::vector<std::shared_ptr<ActiveSubscription>> &activeSubscriptions) -> void;
   auto sendNotificationWithoutProbe(std::string method, std::optional<jsonrpc::JsonValue> params) -> void;
@@ -208,26 +264,60 @@ private:
   auto resolveStoreAuthContext(const lifecycle::session::RequestOptions &options, const std::shared_ptr<SendAuthContextCapture> &capture) const -> std::string;
   static auto canStoreResponseInCache(const lifecycle::session::RequestOptions &options, const std::shared_ptr<SendAuthContextCapture> &capture) -> bool;
   auto updateTransportAuthContext(const std::optional<std::string> &bearerToken) -> void;
-  // Stateless-mode helpers: coalesced server/discover probe with legacy
-  // fallback, and transparent single retry on UnsupportedProtocolVersionError
-  // (-32022).
-  auto claimProbeSlot(std::shared_ptr<transport::Transport> &transport, std::shared_ptr<std::promise<void>> &ownProbePromise) -> std::optional<ProbeGateOutcome>;
-  auto resolveProtocolModeBeforeSend() -> ProbeGateOutcome;
+  // The gate of the server/discover probe (stateless mode). It tells a call whether the era of
+  // the peer is known: at once, on the calling thread, when no probe is needed or possible;
+  // otherwise when the probe that is running has ended, on the thread that ends it. The first
+  // call that needs the probe starts it. Nothing here waits.
+  auto whenProtocolModeResolved(ProbeWaiter waiter) -> void;
+  /// The gate itself. @p deferred says whether an answer given at once counts as deferred.
+  auto askProbeGate(ProbeWaiter waiter, bool deferred) -> void;
+  /// Lets @p waiter ask the gate again, from deferred work.
+  auto askAgainLater(ProbeWaiter waiter) -> void;
+  auto startProbe(const std::shared_ptr<transport::Transport> &transport) -> void;
+  /// Ends the probe: records whether it resolved the era and tells every waiting call @p verdict.
+  auto endProbe(bool resolved, ProbeVerdict verdict) -> void;
+  /// Ends the probe with what its server/discover exchange produced; @p failure is null on success.
+  auto settleProbe(const std::exception_ptr &failure) -> void;
+  /// Blocks the calling thread until the gate has answered; throws the probe's authorization failure.
+  auto awaitProtocolMode() -> ProbeGateOutcome;
   auto ensureProtocolModeResolvedOrThrow() -> void;
   // discover() without unwrapping: an authorization failure is thrown wrapped,
-  // so the probe can tell it apart from a legacy answer.
+  // so the probe can tell it apart from a legacy answer. Blocks the calling thread.
   auto discoverPeer(lifecycle::session::RequestOptions options) -> DiscoverResult;
-  // One server/discover exchange with the active protocol version, sent as a
-  // 2026-07-28 HTTP request whatever mode the client is in. Returns the
-  // version it requested and the response.
-  auto sendDiscoverRequest(const lifecycle::session::RequestOptions &options, const std::shared_ptr<transport::http::SharedHeaderState> &headerState)
-    -> std::pair<std::string, jsonrpc::Response>;
+  // The server/discover exchange as a chain of completions: one attempt with the active protocol
+  // version, sent as a 2026-07-28 HTTP request whatever mode the client is in, and one more
+  // with a mutually supported version when the server names one (-32022). A failure leaves the
+  // active version and the HTTP version header as they were.
+  auto asyncDiscoverPeer(lifecycle::session::RequestOptions options, DiscoverCompletion completion) -> void;
+  auto sendDiscoverAttempt(const std::shared_ptr<DiscoverState> &state, SendOn sendOn) -> void;
+  auto finishDiscoverAttempt(const std::shared_ptr<DiscoverState> &state, const jsonrpc::RequestId &requestId, const ResponseCompletion::Result &result) -> void;
+  auto failDiscover(const std::shared_ptr<DiscoverState> &state, const std::exception_ptr &failure) noexcept -> void;
   // Switches the client to stateless mode with what a DiscoverResult says.
   auto adoptDiscoverResult(const jsonrpc::JsonValue &result) -> DiscoverResult;
   // The authorization failure (HTTP 401/403 or token provider exception)
-  // recorded while sending request @p id, if any; removes the record. Every
-  // router_.sendRequest() call is followed by this call.
+  // recorded while sending request @p id, if any; removes the record. The
+  // completion of every request the client sends through router_ makes this call.
   auto takeAuthorizationFailure(const jsonrpc::RequestId &id) -> std::exception_ptr;
+  // The request path. asyncRequest() delivers the outcome of one request to its completion
+  // exactly once and never waits: for the probe gate it queues, the transport send of the first
+  // attempt runs on the calling thread, and what follows a response (the retry with another
+  // protocol version) is started from the completion of the attempt before it. It throws what
+  // the public request methods throw when the gate answers at once.
+  auto asyncRequest(std::string method,
+                    jsonrpc::JsonValue params,
+                    lifecycle::session::RequestOptions options,
+                    std::shared_ptr<SendAuthContextCapture> authCapture,
+                    RequestCompletion completion) -> void;
+  auto startRequest(const std::shared_ptr<RequestState> &state, ProbeGateOutcome gate, SendOn sendOn) -> void;
+  auto startOrDeferRequest(const std::shared_ptr<RequestState> &state, const ProbeVerdict &verdict) -> void;
+  auto startLegacyRequest(const std::shared_ptr<RequestState> &state, SendOn sendOn) -> void;
+  auto sendModernAttempt(const std::shared_ptr<RequestState> &state, jsonrpc::Request wireRequest, SendOn sendOn) -> void;
+  auto finishModernAttempt(const std::shared_ptr<RequestState> &state, const jsonrpc::RequestId &requestId, const ResponseCompletion::Result &result) -> void;
+  /// Hands @p request to router_, whose sender runs on the thread @p sendOn names.
+  auto routeRequest(SendOn sendOn, jsonrpc::Request request, jsonrpc::OutboundRequestOptions options, ResponseCompletion completion) -> void;
+  /// An initialize request that ended without an answer of the peer while it was being sent
+  /// was never under way: the session goes back to where a new initialize may be sent.
+  auto forgetUnsentInitialize(const jsonrpc::RequestId &requestId, const jsonrpc::Response &response) -> void;
   auto sendRequestWithAuthCapture(std::string method, jsonrpc::JsonValue params, lifecycle::session::RequestOptions options, std::shared_ptr<SendAuthContextCapture> authCapture)
     -> std::future<jsonrpc::Response>;
   auto dispatchModernRequest(jsonrpc::Request request, lifecycle::session::RequestOptions options, std::shared_ptr<SendAuthContextCapture> authCapture = nullptr)
@@ -283,14 +373,16 @@ private:
   auto startTaskWork(const jsonrpc::RequestContext &context, const jsonrpc::Request &work, const std::string &taskId) -> void;
 
   // Teardown invariant: stop() stops the transport, aborts in-flight
-  // requests, and joins every worker pool/thread before returning, so no
-  // client or router thread can touch this core after stop() returns. As a
-  // second line of defense in ~Core(), member declaration order guarantees
-  // reverse-order destruction tears down subscriptionWorkers_ ->
-  // asyncWorkPool_ -> callbackDispatchPool_ -> router_ while transport_,
-  // per-request/subscription maps, errorReporter_, session_, and mutex_ are
-  // still alive (transport_ is already stopped by stop()).
+  // requests, runs what is still deferred, and joins the subscription workers
+  // and the worker pool before returning, so no client or router thread can
+  // touch this core after stop() returns. As a second line of defense in
+  // ~Core(), member declaration order guarantees reverse-order destruction
+  // tears down subscriptionWorkers_ -> asyncWorkPool_ -> router_ while
+  // transport_, per-request/subscription maps, errorReporter_, session_, and
+  // mutex_ are still alive (transport_ is already stopped by stop()).
   mutable std::mutex stopMutex_;
+  /// Set by the stop() that has stopped the client; guarded by stopMutex_.
+  bool stopDone_ = false;
   mutable std::mutex mutex_;
   std::shared_ptr<Session> session_;
   ClientInitializeConfiguration initializeConfiguration_;
@@ -298,8 +390,9 @@ private:
   ClientProtocolMode activeMode_ = ClientProtocolMode::kLegacy;
   bool protocolModeExplicit_ = false;
   bool probeAttempted_ = false;
-  std::shared_future<void> inFlightProbe_;
-  std::optional<std::thread::id> inFlightProbeThread_;
+  bool probeRunning_ = false;
+  /// Calls that wait for the probe that is running.
+  std::vector<ProbeWaiter> probeWaiters_;
   std::string activeProtocolVersion_ {std::string(kStatelessProtocolVersion)};
   /// Capabilities advertised by the last successful stateless discover.
   std::optional<lifecycle::session::ServerCapabilities> discoveredServerCapabilities_;
@@ -311,7 +404,6 @@ private:
   std::unordered_set<std::string> pendingUrlElicitationIds_;
   std::shared_ptr<util::TaskReceiver> taskReceiver_;
   std::atomic<bool> asyncWorkEnabled_ {true};
-  std::atomic<bool> callbackDispatchEnabled_ {true};
   std::atomic<bool> subscriptionsEnabled_ {true};
   std::size_t maxConcurrentSubscriptions_ = kDefaultMaxConcurrentSubscriptions;
   std::optional<jsonrpc::RequestId> pendingInitializeRequestId_;
@@ -352,8 +444,13 @@ private:
   sdk::ExtensionsMap declaredExtensions_;
   /// Extensions this client implements (see extensionRegistry()).
   ext::ExtensionRegistry extensionRegistry_;
+  /// The runtime of the session; the shared one when the session names none.
+  std::shared_ptr<runtime::Runtime> runtime_;
+  /// Deferred work that has not started. stop() takes it over.
+  std::deque<DeferredWork> deferred_;
+  /// Holds a frame per piece of deferred work that runs. stop() closes it under mutex_ and joins it.
+  ::mcp::detail::AsyncScope scope_;
   jsonrpc::Router router_;
-  std::unique_ptr<boost::asio::thread_pool> callbackDispatchPool_;
   std::unique_ptr<boost::asio::thread_pool> asyncWorkPool_;
   /// Managed (joined) subscription send threads; never detached and reaped on
   /// completion or stop().

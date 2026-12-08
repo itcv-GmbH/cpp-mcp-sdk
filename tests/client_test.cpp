@@ -539,26 +539,22 @@ TEST_CASE("Client sendRequestAsync is non-blocking and invokes callback asynchro
   }
 }
 
-TEST_CASE("Client stop prevents pending async callbacks and teardown does not hang", "[client][core][async][teardown]")
+TEST_CASE("Client stop completes a pending async callback with an error and teardown does not hang", "[client][core][async][teardown]")
 {
   auto client = mcp::client::Client::create();
   auto transport = std::make_shared<RecordingTransport>();
   client->attachTransport(transport);
   client->start();
 
-  std::atomic<bool> callbackStarted = false;
-  std::promise<void> callbackStartedPromise;
-  auto callbackStartedFuture = callbackStartedPromise.get_future();
+  std::atomic<int> callbackCalls = 0;
+  std::atomic<bool> callbackSawError = false;
 
   client->sendRequestAsync("initialize",
                            mcp::jsonrpc::JsonValue::object(),
-                           [&callbackStarted, &callbackStartedPromise](const mcp::jsonrpc::Response &response) -> void
+                           [&callbackCalls, &callbackSawError](const mcp::jsonrpc::Response &response) -> void
                            {
-                             static_cast<void>(response);
-                             if (!callbackStarted.exchange(true))
-                             {
-                               callbackStartedPromise.set_value();
-                             }
+                             callbackSawError.store(std::holds_alternative<mcp::jsonrpc::ErrorResponse>(response));
+                             callbackCalls.fetch_add(1);
                            });
 
   REQUIRE(transport->waitForMessageCount(1, std::chrono::milliseconds {500}));
@@ -570,35 +566,36 @@ TEST_CASE("Client stop prevents pending async callbacks and teardown does not ha
   REQUIRE(stopFuture.wait_for(std::chrono::milliseconds {500}) == std::future_status::ready);
   stopFuture.get();
 
+  // stop() answered the pending request itself: the callback has run, once, with an error.
+  REQUIRE(callbackCalls.load() == 1);
+  REQUIRE(callbackSawError.load());
+
+  // A response that arrives afterwards finds no request and no callback.
   REQUIRE_THROWS_AS(client->handleResponse(mcp::jsonrpc::RequestContext {}, makeSuccessfulInitializeResponse(initializeRequest.id)), mcp::lifecycle::session::LifecycleError);
-  REQUIRE(callbackStartedFuture.wait_for(std::chrono::milliseconds {150}) == std::future_status::timeout);
-  REQUIRE_FALSE(callbackStarted.load());
+  std::this_thread::sleep_for(std::chrono::milliseconds {150});
+  REQUIRE(callbackCalls.load() == 1);
 
   std::future<void> destroyFuture = std::async(std::launch::async, [client = std::move(client)]() mutable -> void { client.reset(); });
   REQUIRE(destroyFuture.wait_for(std::chrono::milliseconds {500}) == std::future_status::ready);
   destroyFuture.get();
 }
 
-TEST_CASE("Client destructor stops async callback execution without explicit stop", "[client][core][async][destructor]")
+TEST_CASE("Client destructor completes a pending async callback with an error without explicit stop", "[client][core][async][destructor]")
 {
   auto client = mcp::client::Client::create();
   auto transport = std::make_shared<RecordingTransport>();
   client->attachTransport(transport);
   client->start();
 
-  std::atomic<bool> callbackStarted = false;
-  std::promise<void> callbackStartedPromise;
-  auto callbackStartedFuture = callbackStartedPromise.get_future();
+  std::atomic<int> callbackCalls = 0;
+  std::atomic<bool> callbackSawError = false;
 
   client->sendRequestAsync("initialize",
                            mcp::jsonrpc::JsonValue::object(),
-                           [&callbackStarted, &callbackStartedPromise](const mcp::jsonrpc::Response &response) -> void
+                           [&callbackCalls, &callbackSawError](const mcp::jsonrpc::Response &response) -> void
                            {
-                             static_cast<void>(response);
-                             if (!callbackStarted.exchange(true))
-                             {
-                               callbackStartedPromise.set_value();
-                             }
+                             callbackSawError.store(std::holds_alternative<mcp::jsonrpc::ErrorResponse>(response));
+                             callbackCalls.fetch_add(1);
                            });
 
   REQUIRE(transport->waitForMessageCount(1, std::chrono::milliseconds {500}));
@@ -607,11 +604,14 @@ TEST_CASE("Client destructor stops async callback execution without explicit sto
   REQUIRE(destroyFuture.wait_for(std::chrono::milliseconds {500}) == std::future_status::ready);
   destroyFuture.get();
 
-  REQUIRE(callbackStartedFuture.wait_for(std::chrono::milliseconds {150}) == std::future_status::timeout);
-  REQUIRE_FALSE(callbackStarted.load());
+  // The callback ran before the destructor returned, so it may refer to this frame.
+  REQUIRE(callbackCalls.load() == 1);
+  REQUIRE(callbackSawError.load());
+  std::this_thread::sleep_for(std::chrono::milliseconds {150});
+  REQUIRE(callbackCalls.load() == 1);
 }
 
-TEST_CASE("Client callback-thread stop plus immediate destruction quiesces async sendRequestAsync workers", "[client][core][async][teardown]")
+TEST_CASE("Client stop and destruction inside a response callback complete every other pending callback once", "[client][core][async][teardown]")
 {
   auto client = mcp::client::Client::create();
   auto transport = std::make_shared<RecordingTransport>();
@@ -685,8 +685,16 @@ TEST_CASE("Client callback-thread stop plus immediate destruction quiesces async
 
   REQUIRE(callbackStopCompleted.load());
   REQUIRE_FALSE(callbackStopRaisedException.load());
+  // The stop inside the first callback answered the other requests with an error. Their
+  // callbacks are queued behind the one that stopped, and each runs once.
+  const auto callbacksDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds {2000};
+  while (callbackCount.load() < requestCount && std::chrono::steady_clock::now() < callbacksDeadline)
+  {
+    std::this_thread::sleep_for(std::chrono::milliseconds {5});
+  }
+  REQUIRE(callbackCount.load() == requestCount);
   std::this_thread::sleep_for(std::chrono::milliseconds {150});
-  REQUIRE(callbackCount.load() == 1);
+  REQUIRE(callbackCount.load() == requestCount);
 
   const auto transportStopDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds {1000};
   while (transport->isRunning() && std::chrono::steady_clock::now() < transportStopDeadline)

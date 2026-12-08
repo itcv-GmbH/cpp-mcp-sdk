@@ -208,18 +208,15 @@ auto Client::Core::create(std::shared_ptr<lifecycle::Session> session, sdk::Erro
 Client::Core::Core(std::shared_ptr<lifecycle::Session> session, sdk::ErrorReporter errorReporter)
   : session_(std::move(session))
   , errorReporter_(std::move(errorReporter))
+  , runtime_(session_ != nullptr && session_->runtime() != nullptr ? session_->runtime() : runtime::Runtime::shared())
   , router_(
-      [sessionPtr = session_, errorReporter = errorReporter_]() -> jsonrpc::RouterOptions
+      [runtime = runtime_, errorReporter = errorReporter_]() -> jsonrpc::RouterOptions
       {
         jsonrpc::RouterOptions opts;
         opts.errorReporter = errorReporter;
-        if (sessionPtr != nullptr)
-        {
-          opts.runtime = sessionPtr->runtime();
-        }
+        opts.runtime = runtime;
         return opts;
       }())
-  , callbackDispatchPool_(std::make_unique<boost::asio::thread_pool>(kClientCallbackWorkerCount))
   , asyncWorkPool_(std::make_unique<boost::asio::thread_pool>(kClientAsyncWorkerCount))
 {
   if (!session_)
@@ -410,7 +407,39 @@ auto Client::Core::start() -> void
   // version header are settled before the first ordinary request. A legacy
   // peer keeps the initialize handshake requirement (explicit initialize()
   // by the caller, exactly as before).
-  static_cast<void>(resolveProtocolModeBeforeSend());
+  if (runtime_->isManual())
+  {
+    // Nothing runs on a manual runtime until it is polled, so the probe is only started here.
+    whenProtocolModeResolved([](const ProbeVerdict &) -> void {});
+    return;
+  }
+  static_cast<void>(awaitProtocolMode());
+}
+
+auto Client::Core::endUnstartedWork(const std::vector<ProbeWaiter> &probeWaiters, const std::deque<DeferredWork> &deferred) noexcept -> void
+{
+  for (const ProbeWaiter &waiter : probeWaiters)
+  {
+    try
+    {
+      waiter(ProbeVerdict {ProbeGateOutcome::kTransportNotRunning, nullptr, true});
+    }
+    catch (...)
+    {
+      suppressException();
+    }
+  }
+  for (const DeferredWork &work : deferred)
+  {
+    try
+    {
+      work(DeferredRun::kStopped);
+    }
+    catch (...)
+    {
+      suppressException();
+    }
+  }
 }
 
 auto Client::Core::stop() -> void
@@ -432,110 +461,84 @@ auto Client::Core::stop() -> void
     throw std::logic_error("Client::stop() cannot be called from a transport inbound handler thread");
   }
 
-  const bool calledFromCallbackWorker = hasThreadRoleFor(this, ClientThreadRole::kCallbackWorker);
-
   // Declare functor-owning locals BEFORE stopLock so stopMutex_ is always
   // released before any user callback, handler, or transport destructor runs.
   DrainedSubscriptions drained;
   std::shared_ptr<transport::Transport> transport;
   std::vector<std::shared_ptr<SubscriptionWorker>> subscriptionWorkers;
   std::unique_ptr<boost::asio::thread_pool> asyncWorkPool;
-  std::unique_ptr<boost::asio::thread_pool> callbackDispatchPool;
+  std::vector<ProbeWaiter> probeWaiters;
+  std::deque<DeferredWork> deferred;
 
   {
-    // Serialize stop() / ~Client() callers so none returns while another stop()
-    // is still joining workers or shutting down the transport. When called from
-    // a sendRequestAsync callback worker:
-    // - If another stop() already holds stopMutex_, return immediately rather
-    //   than blocking (which would deadlock if that stop() joins
-    //   callbackDispatchPool_) or running a second partial shutdown.
-    // - Otherwise acquire stopMutex_ via try_to_lock so concurrent external
-    //   stop() callers wait until everything except the deferred self-join of
-    //   callbackDispatchPool_ finishes.
-    std::unique_lock<std::mutex> stopLock;
-    if (calledFromCallbackWorker)
+    // Serialize stop() / ~Client() callers: the first one stops the client, and a later one
+    // returns only when that is done.
+    const std::scoped_lock stopLock(stopMutex_);
+    if (!stopDone_)
     {
-      stopLock = std::unique_lock<std::mutex>(stopMutex_, std::try_to_lock);
-      if (!stopLock.owns_lock())
       {
-        return;
+        const std::scoped_lock lock(mutex_);
+        asyncWorkEnabled_.store(false);
+        subscriptionsEnabled_.store(false);
+        // From here on deferred work no longer starts: what is queued is taken over.
+        scope_.close();
+        deferred.swap(deferred_);
+        probeWaiters.swap(probeWaiters_);
+        asyncWorkPool = std::move(asyncWorkPool_);
+        transport = transport_;
+        drained = drainActiveSubscriptionsLocked();
+        subscriptionWorkers = std::move(subscriptionWorkers_);
+        subscriptionWorkers_.clear();
       }
-    }
-    else
-    {
-      stopLock = std::unique_lock<std::mutex>(stopMutex_);
-    }
-    {
-      const std::scoped_lock lock(mutex_);
-      asyncWorkEnabled_.store(false);
-      callbackDispatchEnabled_.store(false);
-      subscriptionsEnabled_.store(false);
-      asyncWorkPool = std::move(asyncWorkPool_);
-      if (calledFromCallbackWorker)
+
+      endUnstartedWork(probeWaiters, deferred);
+
+      cancelSubscriptionsForStop(transport, drained.active);
+
+      // End long-lived HTTP response streams and stop the transport
+      // unconditionally BEFORE joining workers so blocked stream sends and
+      // reader/listen loops finish before stop() returns.
+      if (transport)
       {
-        if (callbackDispatchPool_)
+        transport->closeStreams();
+        transport->stop();
+      }
+
+      // Abort any in-flight outbound router requests so everything that waits on a router
+      // future wakes at once; this also cancels the armed timeout timers.
+      abortAllInFlightRequests("Client stopped before response was received.");
+      const std::exception_ptr stopFailure = std::make_exception_ptr(std::runtime_error("subscriptions/listen stopped because the client is stopping"));
+      for (const std::shared_ptr<ActiveSubscription> &subscription : drained.active)
+      {
+        abortRouterRequest(subscription->id, "Client stopped before response was received.");
+        subscription->reportEnd(std::nullopt, stopFailure);
+      }
+
+      for (const std::shared_ptr<SubscriptionWorker> &worker : subscriptionWorkers)
+      {
+        if (worker && worker->thread.joinable())
         {
-          callbackDispatchPool_->stop();
+          worker->thread.join();
         }
       }
-      else
+
+      if (asyncWorkPool)
       {
-        callbackDispatchPool = std::move(callbackDispatchPool_);
+        asyncWorkPool->stop();
+        asyncWorkPool->join();
       }
-      transport = transport_;
-      drained = drainActiveSubscriptionsLocked();
-      subscriptionWorkers = std::move(subscriptionWorkers_);
-      subscriptionWorkers_.clear();
+
+      session_->stop();
+      stopDone_ = true;
     }
-
-    cancelSubscriptionsForStop(transport, drained.active);
-
-    // End long-lived HTTP response streams and stop the transport
-    // unconditionally BEFORE joining workers so blocked stream sends and
-    // reader/listen loops finish before stop() returns.
-    if (transport)
-    {
-      transport->closeStreams();
-      transport->stop();
-    }
-
-    // Abort any in-flight outbound router requests so everything that waits on a router
-    // future wakes at once; this also cancels the armed timeout timers.
-    abortAllInFlightRequests("Client stopped before response was received.");
-    const std::exception_ptr stopFailure = std::make_exception_ptr(std::runtime_error("subscriptions/listen stopped because the client is stopping"));
-    for (const std::shared_ptr<ActiveSubscription> &subscription : drained.active)
-    {
-      abortRouterRequest(subscription->id, "Client stopped before response was received.");
-      subscription->reportEnd(std::nullopt, stopFailure);
-    }
-
-    for (const std::shared_ptr<SubscriptionWorker> &worker : subscriptionWorkers)
-    {
-      if (worker && worker->thread.joinable())
-      {
-        worker->thread.join();
-      }
-    }
-
-    if (asyncWorkPool)
-    {
-      asyncWorkPool->stop();
-      asyncWorkPool->join();
-    }
-
-    if (callbackDispatchPool)
-    {
-      callbackDispatchPool->stop();
-      callbackDispatchPool->join();
-    }
-
-    session_->stop();
   }
-  // stopLock is released here before callbackDispatchPool, asyncWorkPool,
-  // subscriptionWorkers, transport, and drained (user functors) are destroyed.
+  // stopLock is released here before asyncWorkPool, subscriptionWorkers,
+  // transport, and drained (user functors) are destroyed.
 
-  // Handlers and callbacks of the router run on the runtime's threads. One of them may be inside
-  // this function too, waiting for stopMutex_, so they are waited for without it.
+  // Deferred work that is running, and handlers and callbacks of the router, run on the
+  // runtime's threads. One of them may be inside this function too, waiting for stopMutex_, so
+  // they are waited for without it. What they complete is queued before the last wait returns.
+  scope_.join();
   router_.waitForActiveCallbacks();
 }
 

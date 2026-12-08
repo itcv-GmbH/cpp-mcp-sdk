@@ -119,8 +119,8 @@ private:
 
 struct CallbackState
 {
-  std::atomic<bool> invoked {false};
-  std::promise<void> invokedPromise;
+  std::atomic<int> invocations {0};
+  std::atomic<bool> sawError {false};
 };
 
 auto makeMinimalServer() -> std::shared_ptr<mcp::server::Server>
@@ -185,16 +185,13 @@ TEST_CASE("Client destructor is bounded with in-flight async work", "[concurrenc
   client->start();
 
   auto callbackState = std::make_shared<CallbackState>();
-  std::future<void> callbackFuture = callbackState->invokedPromise.get_future();
 
   client->sendRequestAsync("initialize",
                            mcp::jsonrpc::JsonValue::object(),
-                           [callbackState](const mcp::jsonrpc::Response &) -> void
+                           [callbackState](const mcp::jsonrpc::Response &response) -> void
                            {
-                             if (!callbackState->invoked.exchange(true))
-                             {
-                               callbackState->invokedPromise.set_value();
-                             }
+                             callbackState->sawError.store(std::holds_alternative<mcp::jsonrpc::ErrorResponse>(response));
+                             callbackState->invocations.fetch_add(1);
                            });
 
   REQUIRE(transport->waitForMessageCount(1, std::chrono::duration_cast<std::chrono::milliseconds>(kWaitTimeout)));
@@ -204,10 +201,13 @@ TEST_CASE("Client destructor is bounded with in-flight async work", "[concurrenc
   REQUIRE(destroyFuture.wait_for(kWaitTimeout) == std::future_status::ready);
   REQUIRE_NOTHROW(destroyFuture.get());
 
-  REQUIRE(callbackFuture.wait_for(std::chrono::milliseconds {200}) == std::future_status::timeout);
-  REQUIRE_FALSE(callbackState->invoked.load());
+  // The request that was pending ends with the client: its callback has run by now, once, with an error.
+  REQUIRE(callbackState->invocations.load() == 1);
+  REQUIRE(callbackState->sawError.load());
   REQUIRE_FALSE(transport->isRunning());
   REQUIRE(transport->stopCallCount() >= 1);
+  std::this_thread::sleep_for(std::chrono::milliseconds {100});
+  REQUIRE(callbackState->invocations.load() == 1);
 }
 
 TEST_CASE("Destroying active StreamableHttpServerRunner is bounded and releases HTTP resources", "[concurrency][destructor][server_runner]")

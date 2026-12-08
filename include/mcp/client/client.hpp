@@ -112,8 +112,10 @@ namespace mcp::client
  * - The handler of a subscriptions/listen stream runs on the thread that delivers the stream's
  *   notifications.
  * - handleRequest() runs the handler on the calling thread and returns its answer.
- * - ResponseCallback (used with sendRequestAsync): Dispatched to an internal single-threaded
- *   boost::asio::thread_pool.
+ * - A ResponseCallback (sendRequestAsync) runs once, on the handler executor too, one at a time
+ *   with the notification handlers and in the order the responses arrived. It gets an error
+ *   response when the request could not be sent, timed out, or was still pending when stop()
+ *   ran; stop() returns after the callback has run.
  *
  * @section Exceptions
  *
@@ -395,17 +397,20 @@ public:
   }
 
   /// Starts the session and the transport. In kStateless mode it then sends the
-  /// server/discover probe: a legacy answer selects kLegacy, and an
+  /// server/discover probe and waits for it: a legacy answer selects kLegacy, and an
   /// authorization failure is thrown (see Exceptions) with the client left
-  /// started and the era unresolved.
+  /// started and the era unresolved. On runtime::Runtime::manual() it does not wait: the
+  /// probe runs when the runtime is polled. sendRequest() and sendRequestAsync() never wait
+  /// for a probe that is running: their request is sent when the probe has ended, and an
+  /// authorization failure of the probe is what their future or callback reports. The typed
+  /// methods and sendNotification() wait for the probe on the calling thread.
   auto start() -> void;
-  /// Stops the transport, the subscription workers, the internal pools and the session, and waits
-  /// for the request and notification handlers that are running, so nothing calls into this
-  /// Client after stop() returns. A request handler, a notification handler and the work of a
-  /// task-augmented request may call stop(); it then does not wait for the handler it was called
-  /// from. Calling stop() from a sendRequestAsync response callback returns immediately if
-  /// another stop() is already in progress, or otherwise completes shutdown and defers only the
-  /// callback-pool join to the next external stop() or ~Client(). Calling stop() from the
+  /// Stops the transport, the subscription workers and the session, answers every request that
+  /// is still pending with an error, and waits for the request handlers, notification handlers
+  /// and response callbacks that run or are due, so nothing calls into this Client after stop()
+  /// returns. A request handler, a notification handler, a response callback and the work of a
+  /// task-augmented request may call stop(); it then does not wait for the handler or callback
+  /// it was called from, nor for callbacks queued behind that one. Calling stop() from the
   /// handler of a listen() stream is not allowed and throws std::logic_error without mutating
   /// state.
   auto stop() -> void;

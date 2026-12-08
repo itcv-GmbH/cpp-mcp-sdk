@@ -963,7 +963,7 @@ TEST_CASE("Coverage client: task status observer notification failures are repor
   transport->setFailSends(false);
 }
 
-TEST_CASE("Coverage client: sendRequestAsync callback exceptions go through the pool reporters", "[coverage][client][async]")
+TEST_CASE("Coverage client: sendRequestAsync callback exceptions are reported and do not stop later callbacks", "[coverage][client][async]")
 {
   std::vector<std::pair<std::string, std::string>> reported;
   std::mutex reportedMutex;
@@ -988,23 +988,27 @@ TEST_CASE("Coverage client: sendRequestAsync callback exceptions go through the 
       return mcp::jsonrpc::Response {std::move(success)};
     });
 
-  // std::exception from the callback: caught by the callback wrapper itself.
+  // Both callbacks run on the handler executor, one after the other. What either throws is
+  // reported under the same component, and the second one still runs after the first threw.
   client->sendRequestAsync("coverage/ping-me", mcp::jsonrpc::JsonValue::object(), [](const mcp::jsonrpc::Response &) -> void { throw std::runtime_error("cb-boom"); }, {});
-
-  // A non-std throw escapes that wrapper and dies at the pool boundary.
   client->sendRequestAsync("coverage/ping-me", mcp::jsonrpc::JsonValue::object(), [](const mcp::jsonrpc::Response &) -> void { throw 7; }, {});
 
-  REQUIRE(pollUntil(
-    [&]
-    {
-      const std::scoped_lock lock(reportedMutex);
-      return findComponent(reported, "Client::sendRequestAsync::callback").has_value() && findComponent(reported, "Client::callbackDispatchPool").has_value();
-    }));
+  const auto callbackReports = [&]() -> std::vector<std::string>
   {
     const std::scoped_lock lock(reportedMutex);
-    REQUIRE(*findComponent(reported, "Client::sendRequestAsync::callback") == "cb-boom");
-    REQUIRE(*findComponent(reported, "Client::callbackDispatchPool") == "Unknown exception");
-  }
+    std::vector<std::string> messages;
+    for (const auto &entry : reported)
+    {
+      if (entry.first == "Client::sendRequestAsync::callback")
+      {
+        messages.push_back(entry.second);
+      }
+    }
+    return messages;
+  };
+  REQUIRE(pollUntil([&] { return callbackReports().size() == 2U; }));
+  REQUIRE(callbackReports() == std::vector<std::string> {"cb-boom", "Unknown exception"});
+  client->stop();
 }
 
 TEST_CASE("Coverage client: stateless -32022 naming only a handshake revision is not retried", "[coverage][client][modern]")

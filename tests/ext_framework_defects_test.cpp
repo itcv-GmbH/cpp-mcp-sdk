@@ -3305,7 +3305,7 @@ TEST_CASE("Lifecycle: waitForDeferredDeletions throws logic_error on every clien
     outcome->cv.notify_all();
   };
 
-  SECTION("1. callbackDispatchPool_ (sendRequestAsync callback)")
+  SECTION("1. sendRequestAsync callback (handler executor)")
   {
     auto client = mcp::client::Client::create();
     client->setProtocolMode(mcp::client::ClientProtocolMode::kStateless);
@@ -3319,7 +3319,9 @@ TEST_CASE("Lifecycle: waitForDeferredDeletions throws logic_error on every clien
     {
       std::unique_lock<std::mutex> lock(outcome->mutex);
       REQUIRE(outcome->cv.wait_for(lock, kGateTimeout, [&outcome]() -> bool { return outcome->done; }));
-      REQUIRE(outcome->threwLogicError);
+      // A response callback runs on the runtime's handler executor, which no client owns:
+      // waitForDeferredDeletions() does not throw there.
+      REQUIRE_FALSE(outcome->threwLogicError);
     }
     client->stop();
   }
@@ -4420,7 +4422,7 @@ TEST_CASE("Lifecycle: pre-main static Client holder survives static destruction 
   REQUIRE_FALSE(state->destroyed.load());
 }
 
-TEST_CASE("Lifecycle: callback worker stop concurrent with external stop does not run a second partial shutdown", "[ext][ext_framework][F1-N-971]")
+TEST_CASE("Lifecycle: stop from a response callback and stop from another thread stop the transport once", "[ext][ext_framework][F1-N-971]")
 {
   struct StopGateState
   {
@@ -4433,6 +4435,7 @@ TEST_CASE("Lifecycle: callback worker stop concurrent with external stop does no
     bool releaseCallbackToStop = false;
     bool callbackStopReturned = false;
     bool callbackStopSucceeded = false;
+    bool callbackSawTransportStopped = false;
     bool callbackBodyDone = false;
     bool externalThreadStarted = false;
     bool externalSawCallbackBodyDone = false;
@@ -4553,7 +4556,7 @@ TEST_CASE("Lifecycle: callback worker stop concurrent with external stop does no
     }
   };
 
-  SECTION("1. Callback worker stop returns immediately without a second partial shutdown while external stop holds stopMutex_")
+  SECTION("1. A stop from a response callback waits for the stop another thread is running and does not stop the transport again")
   {
     const auto state = std::make_shared<StopGateState>();
     auto client = mcp::client::Client::create();
@@ -4589,6 +4592,7 @@ TEST_CASE("Lifecycle: callback worker stop concurrent with external stop does no
                                {
                                  const std::scoped_lock lock(state->mutex);
                                  state->callbackStopSucceeded = ok;
+                                 state->callbackSawTransportStopped = state->transportStopCalls.load() == 1 && state->activeTransportStopCalls.load() == 0;
                                  state->callbackStopReturned = true;
                                }
                                state->cv.notify_all();
@@ -4610,33 +4614,28 @@ TEST_CASE("Lifecycle: callback worker stop concurrent with external stop does no
     }
     state->cv.notify_all();
 
+    // The other stop is paused inside transport->stop(): the stop of the callback does not
+    // return before the transport has stopped.
     {
       std::unique_lock<std::mutex> lock(state->mutex);
-      REQUIRE(state->cv.wait_for(lock, kGateTimeout, [&state]() -> bool { return state->callbackStopReturned; }));
-    }
-
-    // While externalStopThread is still paused inside transport->stop(), the
-    // callback worker's stop() must have returned at once without calling
-    // transport->closeStreams() or transport->stop() a second time.
-    const int stopsWhileExternalActive = state->transportStopCalls.load();
-    const int closesWhileExternalActive = state->closeStreamsCalls.load();
-    const int maxConcurrentWhileActive = state->maxConcurrentTransportStopCalls.load();
-
-    {
-      const std::scoped_lock lock(state->mutex);
+      REQUIRE_FALSE(state->cv.wait_for(lock, std::chrono::milliseconds {200}, [&state]() -> bool { return state->callbackStopReturned; }));
       state->releaseFirstStop = true;
     }
     state->cv.notify_all();
     externalStopThread.join();
 
+    // The external stop waits for the callback, whose own stop has returned by then, after
+    // the transport was stopped once.
+    const std::scoped_lock lock(state->mutex);
+    REQUIRE(state->callbackStopReturned);
     REQUIRE(state->callbackStopSucceeded);
-    REQUIRE(stopsWhileExternalActive == 1);
-    REQUIRE(closesWhileExternalActive == 1);
-    REQUIRE(maxConcurrentWhileActive == 1);
+    REQUIRE(state->callbackSawTransportStopped);
+    REQUIRE(state->transportStopCalls.load() == 1);
+    REQUIRE(state->closeStreamsCalls.load() == 1);
     REQUIRE(state->maxConcurrentTransportStopCalls.load() == 1);
   }
 
-  SECTION("2. Callback worker stop serializes against concurrent external stop and defers only the callback-pool join")
+  SECTION("2. A stop from another thread waits for the stop a response callback is running and for that callback")
   {
     const auto state = std::make_shared<StopGateState>();
     state->releaseCallbackToStop = true;
@@ -4704,6 +4703,7 @@ TEST_CASE("Lifecycle: callback worker stop concurrent with external stop does no
 
     REQUIRE(state->callbackStopSucceeded);
     REQUIRE(state->externalSawCallbackBodyDone);
+    REQUIRE(state->transportStopCalls.load() == 1);
     REQUIRE(state->maxConcurrentTransportStopCalls.load() == 1);
   }
 }

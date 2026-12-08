@@ -84,6 +84,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   handlers concurrently, notification handlers one at a time, in the order of arrival. A handler may therefore wait
   for the server's reply to a request it sent, also over stdio, and may call `Client::stop()`. The handler of a
   `subscriptions/listen` stream still runs on the transport's thread.
+- `Client::sendRequestAsync()` no longer occupies a worker thread per outstanding request, and its callback runs on
+  `Runtime::handlerExecutor()`, one at a time with the notification handlers, in the order the responses arrived.
+  The callback of a request that is still pending when `Client::stop()` or `~Client()` runs is called once with an
+  error response before the stop returns; before, it was dropped without a call. A response callback may call
+  `Client::stop()`.
+- `Client::sendRequest()` and `Client::sendRequestAsync()` do not wait for a `server/discover` probe that is
+  running: the request is sent when the probe has ended. On `Runtime::manual()`, `Client::start()` does not wait for
+  the probe either; it runs when the runtime is polled.
+- A second `Client::stop()` returns once the first one has stopped the client; the transport is stopped once.
 - A moved-from `HttpServerRuntime` or `StreamableHttpServerRunner` throws `std::logic_error` from `start()`, from the
   handler setters and from `options()`.
 - Documentation: the default of `sharedCompletionPool` is a fixed pool of 4 workers; `client.hpp` no longer names a

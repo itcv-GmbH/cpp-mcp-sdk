@@ -19,7 +19,7 @@
       ],
       "lane": "L1",
       "test": "mcp_sdk_test_ext_framework_defects",
-      "case": "Lifecycle: callback worker stop concurrent with external stop does not run a second partial shutdown"
+      "case": "Lifecycle: stop from a response callback and stop from another thread stop the transport once"
     },
     {
       "id": "F1-P-972",

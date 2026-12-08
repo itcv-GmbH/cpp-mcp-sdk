@@ -9,7 +9,6 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -345,45 +344,6 @@ auto Client::Core::discover(lifecycle::session::RequestOptions options) -> Disco
   throw std::runtime_error(failure + " (legacy server; fall back to the initialize handshake)");
 }
 
-auto Client::Core::sendDiscoverRequest(const lifecycle::session::RequestOptions &options, const std::shared_ptr<transport::http::SharedHeaderState> &headerState)
-  -> std::pair<std::string, jsonrpc::Response>
-{
-  std::string requestedVersion;
-  {
-    const std::scoped_lock lock(mutex_);
-    requestedVersion = activeProtocolVersion_;
-  }
-
-  // The probe itself must be a well-formed modern HTTP request, whatever mode
-  // the client is in: push the requested version into the shared header state
-  // up front so MCP-Protocol-Version and the Mcp-Method routing headers are
-  // emitted. Without this a strict modern server rejects the probe at the
-  // header layer and the peer is misclassified as legacy.
-  if (headerState)
-  {
-    headerState->setProtocolVersion(requestedVersion);
-  }
-
-  jsonrpc::Request request;
-  request.id = nextRequestId();
-  request.method = std::string(kServerDiscoverMethod);
-  request.params = jsonrpc::JsonValue::object();
-  applyModernMeta(request, options);
-
-  jsonrpc::OutboundRequestOptions outboundOptions;
-  outboundOptions.timeout = options.timeout;
-  outboundOptions.cancelOnTimeout = options.cancelOnTimeout;
-  const jsonrpc::RequestId requestId = request.id;
-  auto responseFuture = router_.sendRequest(jsonrpc::RequestContext(), std::move(request), std::move(outboundOptions));
-  jsonrpc::Response response = responseFuture.get();
-  if (std::exception_ptr failure = takeAuthorizationFailure(requestId); failure != nullptr)
-  {
-    throw AuthorizationFailure(std::move(failure));
-  }
-
-  return {std::move(requestedVersion), std::move(response)};
-}
-
 auto Client::Core::adoptDiscoverResult(const jsonrpc::JsonValue &result) -> DiscoverResult
 {
   DiscoverResult parsed = parseDiscoverResult(result);
@@ -409,44 +369,141 @@ auto Client::Core::adoptDiscoverResult(const jsonrpc::JsonValue &result) -> Disc
   return parsed;
 }
 
-auto Client::Core::discoverPeer(lifecycle::session::RequestOptions options) -> DiscoverResult  // NOLINT(performance-unnecessary-value-param)
+/// One server/discover exchange on its way.
+struct Client::Core::DiscoverState
 {
+  lifecycle::session::RequestOptions options;
   std::shared_ptr<transport::http::SharedHeaderState> headerState;
+  /// What a failed exchange puts back.
   std::string initialVersion;
+  std::optional<std::string> previousHeaderVersion;
+  /// The version the attempt in flight asks for.
+  std::string requestedVersion;
+  /// Set before the second attempt is sent.
+  bool retried = false;
+  DiscoverCompletion completion;
+};
+
+auto Client::Core::asyncDiscoverPeer(lifecycle::session::RequestOptions options, DiscoverCompletion completion) -> void
+{
+  const auto state = std::make_shared<DiscoverState>();
+  state->options = std::move(options);
+  state->completion = std::move(completion);
   {
     const std::scoped_lock lock(mutex_);
-    headerState = httpHeaderState_;
-    initialVersion = activeProtocolVersion_;
+    state->headerState = httpHeaderState_;
+    state->initialVersion = activeProtocolVersion_;
   }
-  const std::optional<std::string> previousHeaderVersion = headerState ? headerState->negotiatedProtocolVersion() : std::nullopt;
+  state->previousHeaderVersion = state->headerState ? state->headerState->negotiatedProtocolVersion() : std::nullopt;
 
   try
   {
-    std::pair<std::string, jsonrpc::Response> exchange = sendDiscoverRequest(options, headerState);
+    sendDiscoverAttempt(state, SendOn::kCallingThread);
+  }
+  catch (...)
+  {
+    failDiscover(state, std::current_exception());
+  }
+}
+
+auto Client::Core::sendDiscoverAttempt(const std::shared_ptr<DiscoverState> &state, SendOn sendOn) -> void
+{
+  {
+    const std::scoped_lock lock(mutex_);
+    state->requestedVersion = activeProtocolVersion_;
+  }
+
+  // The probe itself must be a well-formed modern HTTP request, whatever mode
+  // the client is in: push the requested version into the shared header state
+  // up front so MCP-Protocol-Version and the Mcp-Method routing headers are
+  // emitted. Without this a strict modern server rejects the probe at the
+  // header layer and the peer is misclassified as legacy.
+  if (state->headerState)
+  {
+    state->headerState->setProtocolVersion(state->requestedVersion);
+  }
+
+  jsonrpc::Request request;
+  request.id = nextRequestId();
+  request.method = std::string(kServerDiscoverMethod);
+  request.params = jsonrpc::JsonValue::object();
+  applyModernMeta(request, state->options);
+
+  jsonrpc::OutboundRequestOptions outboundOptions;
+  outboundOptions.timeout = state->options.timeout;
+  outboundOptions.cancelOnTimeout = state->options.cancelOnTimeout;
+  const jsonrpc::RequestId requestId = request.id;
+  routeRequest(sendOn,
+               std::move(request),
+               std::move(outboundOptions),
+               ResponseCompletion(
+                 [weakSelf = weak_from_this(), state, requestId](const ResponseCompletion::Result &result) -> void
+                 {
+                   if (const std::shared_ptr<Core> self = weakSelf.lock())
+                   {
+                     self->finishDiscoverAttempt(state, requestId, result);
+                   }
+                 }));
+}
+
+auto Client::Core::finishDiscoverAttempt(const std::shared_ptr<DiscoverState> &state, const jsonrpc::RequestId &requestId, const ResponseCompletion::Result &result) -> void
+{
+  try
+  {
+    if (std::exception_ptr failure = takeAuthorizationFailure(requestId); failure != nullptr)
+    {
+      throw AuthorizationFailure(std::move(failure));
+    }
+    if (const auto *error = std::get_if<ResponseCompletion::Error>(&result))
+    {
+      if (error->exception != nullptr)
+      {
+        std::rethrow_exception(error->exception);
+      }
+      throw std::runtime_error("server/discover ended without a response: " + error->message);
+    }
+
+    const auto &response = std::get<jsonrpc::Response>(result);
 
     // Modern server, incompatible requested version (-32022): retry with a
     // mutually supported version (soft outcome — no lifecycle state is
     // corrupted). One retry only: a peer that names another version on every
     // answer must not keep the client probing.
-    const std::optional<std::string> retryVersion = Client::Core::extractRetryVersion(exchange.second);
-    if (retryVersion.has_value() && *retryVersion != exchange.first)
+    const std::optional<std::string> retryVersion = Client::Core::extractRetryVersion(response);
+    if (!state->retried && retryVersion.has_value() && *retryVersion != state->requestedVersion)
     {
       {
         const std::scoped_lock lock(mutex_);
         activeProtocolVersion_ = *retryVersion;
       }
-      exchange = sendDiscoverRequest(options, headerState);
+      state->retried = true;
+      // This runs where the response arrived, which must not send.
+      sendDiscoverAttempt(state, SendOn::kBlockingExecutor);
+      return;
     }
 
-    if (std::holds_alternative<jsonrpc::ErrorResponse>(exchange.second))
+    if (std::holds_alternative<jsonrpc::ErrorResponse>(response))
     {
-      throwDiscoverFailure(exchange.first, exchange.second);
+      throwDiscoverFailure(state->requestedVersion, response);
     }
 
-    return adoptDiscoverResult(std::get<jsonrpc::SuccessResponse>(exchange.second).result);
+    state->completion.complete(adoptDiscoverResult(std::get<jsonrpc::SuccessResponse>(response).result));
   }
   catch (...)
   {
+    failDiscover(state, std::current_exception());
+  }
+}
+
+auto Client::Core::failDiscover(const std::shared_ptr<DiscoverState> &state, const std::exception_ptr &failure) noexcept -> void
+{
+  try
+  {
+    if (!state->completion)
+    {
+      return;
+    }
+
     // A probe that failed established nothing: a version its retry tried is
     // not kept. A client that is (still) in legacy mode also gets its legacy
     // header state back, so the pushed version does not label later requests.
@@ -454,51 +511,76 @@ auto Client::Core::discoverPeer(lifecycle::session::RequestOptions options) -> D
     {
       const std::scoped_lock lock(mutex_);
       legacyActive = activeMode_ == ClientProtocolMode::kLegacy;
-      activeProtocolVersion_ = initialVersion;
+      activeProtocolVersion_ = state->initialVersion;
     }
-    if (headerState)
+    if (state->headerState)
     {
-      headerState->setProtocolVersion(legacyActive ? previousHeaderVersion.value_or(std::string()) : initialVersion);
+      state->headerState->setProtocolVersion(legacyActive ? state->previousHeaderVersion.value_or(std::string()) : state->initialVersion);
     }
-    throw;
+
+    state->completion.fail(DiscoverCompletion::Error::failed(detail::describeException(failure), failure));
+  }
+  catch (...)
+  {
+    suppressException();
   }
 }
 
-auto Client::Core::claimProbeSlot(std::shared_ptr<transport::Transport> &transport, std::shared_ptr<std::promise<void>> &ownProbePromise) -> std::optional<ProbeGateOutcome>
+auto Client::Core::discoverPeer(lifecycle::session::RequestOptions options) -> DiscoverResult
 {
-  std::shared_ptr<transport::Transport> checkedRunningTransport;
+  const auto promise = std::make_shared<std::promise<DiscoverResult>>();
+  std::future<DiscoverResult> discoverFuture = promise->get_future();
+  asyncDiscoverPeer(std::move(options),
+                    DiscoverCompletion(
+                      [promise](const DiscoverCompletion::Result &result) -> void
+                      {
+                        if (const auto *discovered = std::get_if<DiscoverResult>(&result))
+                        {
+                          promise->set_value(*discovered);
+                          return;
+                        }
+                        const auto &error = std::get<DiscoverCompletion::Error>(result);
+                        promise->set_exception(error.exception != nullptr ? error.exception : std::make_exception_ptr(std::runtime_error(error.message)));
+                      }));
+  // The caller's own thread waits. The exchange completes on the threads that deliver its responses.
+  return discoverFuture.get();
+}
+
+auto Client::Core::whenProtocolModeResolved(ProbeWaiter waiter) -> void
+{
+  askProbeGate(std::move(waiter), /*deferred=*/false);
+}
+
+auto Client::Core::askProbeGate(ProbeWaiter waiter, bool deferred) -> void
+{
+  std::shared_ptr<transport::Transport> runningTransport;
   for (;;)
   {
     std::shared_ptr<transport::Transport> candidateTransport;
-    std::shared_future<void> waitFuture;
+    std::optional<ProbeGateOutcome> answer;
+    bool startsProbe = false;
     {
       const std::scoped_lock lock(mutex_);
-      if (protocolMode_ != ClientProtocolMode::kStateless || activeMode_ != ClientProtocolMode::kStateless)
+      if (protocolMode_ != ClientProtocolMode::kStateless || activeMode_ != ClientProtocolMode::kStateless || probeAttempted_)
       {
-        return ProbeGateOutcome::kProceed;
+        answer = ProbeGateOutcome::kProceed;
       }
-      if (inFlightProbe_.valid())
+      else if (probeRunning_)
       {
-        if (inFlightProbeThread_.has_value() && *inFlightProbeThread_ == std::this_thread::get_id())
-        {
-          return ProbeGateOutcome::kProceed;
-        }
-        waitFuture = inFlightProbe_;
-      }
-      else if (probeAttempted_)
-      {
-        return ProbeGateOutcome::kProceed;
+        probeWaiters_.push_back(std::move(waiter));
+        return;
       }
       else if (!transport_)
       {
-        return ProbeGateOutcome::kTransportNotAttached;
+        answer = ProbeGateOutcome::kTransportNotAttached;
       }
-      else if (checkedRunningTransport == transport_)
+      else if (runningTransport == transport_)
       {
-        transport = transport_;
-        ownProbePromise = std::make_shared<std::promise<void>>();
-        inFlightProbe_ = ownProbePromise->get_future().share();
-        inFlightProbeThread_ = std::this_thread::get_id();
+        // The first waiter of a probe is the call that starts it (see endProbe()).
+        probeRunning_ = true;
+        probeWaiters_.push_back(std::move(waiter));
+        waiter = nullptr;
+        startsProbe = true;
       }
       else
       {
@@ -506,130 +588,136 @@ auto Client::Core::claimProbeSlot(std::shared_ptr<transport::Transport> &transpo
       }
     }
 
-    if (waitFuture.valid())
+    if (answer.has_value())
     {
-      checkedRunningTransport.reset();
-      waitFuture.get();
-      continue;
+      waiter(ProbeVerdict {*answer, nullptr, deferred});
+      return;
+    }
+    if (startsProbe)
+    {
+      startProbe(runningTransport);
+      return;
     }
 
-    if (ownProbePromise != nullptr)
-    {
-      return std::nullopt;
-    }
-
-    // Never publish a probe placeholder when the transport is not running
-    // (e.g. before start() or after stop()): leave protocol mode intact and
-    // let the caller fail with its normal not-running error path.
+    // Never start a probe when the transport is not running (before start() or
+    // after stop()): the protocol mode stays as it is, and the caller fails
+    // with its normal not-running error.
     if (!candidateTransport->isRunning())
     {
-      return ProbeGateOutcome::kTransportNotRunning;
+      waiter(ProbeVerdict {ProbeGateOutcome::kTransportNotRunning, nullptr, deferred});
+      return;
     }
-
-    checkedRunningTransport = std::move(candidateTransport);
+    runningTransport = std::move(candidateTransport);
   }
 }
 
-auto Client::Core::resolveProtocolModeBeforeSend() -> ProbeGateOutcome
+auto Client::Core::startProbe(const std::shared_ptr<transport::Transport> &transport) -> void
 {
-  // On stdio, a single readerLoop_ thread reads every response from the
-  // subprocess. Blocking here for an in-flight probe (or starting discoverPeer)
-  // would deadlock readerLoop_ for the full probe timeout and misclassify a
-  // modern peer as legacy. Skipping leaves activeMode_/probeAttempted_ untouched
-  // so the caller returns and readerLoop_ immediately delivers the probe reply.
-  if (hasThreadRoleFor(this, ClientThreadRole::kStdioReader))
-  {
-    return ProbeGateOutcome::kProceed;
-  }
-
-  std::shared_ptr<transport::Transport> transport;
-  std::shared_ptr<std::promise<void>> ownProbePromise;
-  if (const auto immediate = claimProbeSlot(transport, ownProbePromise); immediate.has_value())
-  {
-    return *immediate;
-  }
-
-  class ProbeFinishGuard
-  {
-  public:
-    ProbeFinishGuard(Core &client, std::shared_ptr<std::promise<void>> promise)
-      : client_(client)
-      , promise_(std::move(promise))
-    {
-    }
-
-    ProbeFinishGuard(const ProbeFinishGuard &) = delete;
-    auto operator=(const ProbeFinishGuard &) -> ProbeFinishGuard & = delete;
-    ProbeFinishGuard(ProbeFinishGuard &&) = delete;
-    auto operator=(ProbeFinishGuard &&) -> ProbeFinishGuard & = delete;
-
-    ~ProbeFinishGuard() noexcept
-    {
-      try
-      {
-        settle(/*resolved=*/false, std::make_exception_ptr(std::runtime_error("server/discover probe aborted")));
-      }
-      catch (...)
-      {
-        suppressException();
-      }
-    }
-
-    auto settle(bool resolved, std::exception_ptr failure = nullptr) -> void
-    {
-      if (settled_)
-      {
-        return;
-      }
-      settled_ = true;
-      {
-        const std::scoped_lock lock(client_.mutex_);
-        client_.probeAttempted_ = resolved;
-        client_.inFlightProbe_ = {};
-        client_.inFlightProbeThread_.reset();
-      }
-      if (failure != nullptr)
-      {
-        promise_->set_exception(std::move(failure));
-        return;
-      }
-      promise_->set_value();
-    }
-
-  private:
-    Core &client_;
-    std::shared_ptr<std::promise<void>> promise_;
-    bool settled_ = false;
-  };
-
-  ProbeFinishGuard guard(*this, std::move(ownProbePromise));
-
-  // If the transport stopped between the pre-publish check and publishing
-  // inFlightProbe_, settle unresolved so waiting callers re-check and probe
-  // themselves if the transport is running.
+  // The transport may have stopped since it was checked. The era then stays unresolved, and
+  // the calls that wait fail with their not-running error.
   if (!transport->isRunning())
   {
-    guard.settle(/*resolved=*/false);
-    return ProbeGateOutcome::kTransportNotRunning;
+    endProbe(/*resolved=*/false, ProbeVerdict {ProbeGateOutcome::kTransportNotRunning, nullptr, true});
+    return;
   }
+
+  // Bounded probe: a silent legacy peer (no server/discover support) must
+  // not hang the caller; the router turns the timeout into an error
+  // response, which classifies as non-modern.
+  lifecycle::session::RequestOptions probeOptions;
+  probeOptions.timeout = kDiscoverProbeTimeout;
+  probeOptions.cancelOnTimeout = true;
+  asyncDiscoverPeer(std::move(probeOptions),
+                    DiscoverCompletion(
+                      [weakSelf = weak_from_this()](const DiscoverCompletion::Result &result) -> void
+                      {
+                        const std::shared_ptr<Core> self = weakSelf.lock();
+                        if (!self)
+                        {
+                          return;
+                        }
+                        if (std::holds_alternative<DiscoverResult>(result))
+                        {
+                          self->settleProbe(nullptr);
+                          return;
+                        }
+                        const auto &error = std::get<DiscoverCompletion::Error>(result);
+                        self->settleProbe(error.exception != nullptr ? error.exception : std::make_exception_ptr(std::runtime_error(error.message)));
+                      }));
+}
+
+auto Client::Core::endProbe(bool resolved, ProbeVerdict verdict) -> void
+{
+  std::vector<ProbeWaiter> waiters;
+  {
+    const std::scoped_lock lock(mutex_);
+    probeAttempted_ = resolved;
+    probeRunning_ = false;
+    waiters.swap(probeWaiters_);
+  }
+
+  // A probe that found the transport not running says nothing to the calls that waited for it:
+  // the transport may run by now. They ask the gate again, and one of them starts the next
+  // probe. The call that started this one has just looked and takes the answer.
+  const bool othersAskAgain = !resolved && verdict.failure == nullptr && !hasStopped();
+  verdict.deferred = true;
+  bool first = true;
+  for (ProbeWaiter &waiter : waiters)
+  {
+    try
+    {
+      if (first || !othersAskAgain)
+      {
+        waiter(verdict);
+      }
+      else
+      {
+        askAgainLater(std::move(waiter));
+      }
+    }
+    catch (...)
+    {
+      // The call that waited ends with a dropped completion.
+      suppressException();
+    }
+    first = false;
+  }
+}
+
+auto Client::Core::askAgainLater(ProbeWaiter waiter) -> void
+{
+  const auto kept = std::make_shared<ProbeWaiter>(std::move(waiter));
+  defer(
+    [weakSelf = weak_from_this(), kept](DeferredRun run) -> void
+    {
+      const std::shared_ptr<Core> self = weakSelf.lock();
+      if (run == DeferredRun::kStopped || !self)
+      {
+        (*kept)(ProbeVerdict {ProbeGateOutcome::kTransportNotRunning, nullptr, true});
+        return;
+      }
+      self->askProbeGate(std::move(*kept), /*deferred=*/true);
+    });
+}
+
+auto Client::Core::settleProbe(const std::exception_ptr &failure) -> void
+{
+  bool resolved = true;
+  ProbeVerdict verdict;
   try
   {
-    // Bounded probe: a silent legacy peer (no server/discover support) must
-    // not hang the caller; the router turns the timeout into an error
-    // response, which classifies as non-modern.
-    lifecycle::session::RequestOptions probeOptions;
-    probeOptions.timeout = kDiscoverProbeTimeout;
-    probeOptions.cancelOnTimeout = true;
-    static_cast<void>(discoverPeer(probeOptions));
-    guard.settle(/*resolved=*/true);
+    if (failure != nullptr)
+    {
+      std::rethrow_exception(failure);
+    }
   }
-  catch (const AuthorizationFailure &failure)
+  catch (const AuthorizationFailure &authorizationFailure)
   {
     // HTTP 401/403 or a token provider error says nothing about the server's
     // era: keep the 2026-07-28 mode and headers, leave the era unresolved so
     // the next request probes again, and report the failure to all waiters.
-    guard.settle(/*resolved=*/false, failure.cause());
-    std::rethrow_exception(failure.cause());
+    resolved = false;
+    verdict.failure = authorizationFailure.cause();
   }
   catch (const UnsupportedProtocolVersionError &)
   {
@@ -639,51 +727,74 @@ auto Client::Core::resolveProtocolModeBeforeSend() -> ProbeGateOutcome
     // would poison the lifecycle. Individual requests surface -32022 as
     // ordinary error responses.
     session_->setStatelessMode(/*enabled=*/true);
-    guard.settle(/*resolved=*/true);
   }
   catch (const std::exception &)
   {
-    // If Client::stop() aborted the probe locally, do not misclassify as a
-    // legacy peer: leave the era unresolved so callers hit the stopped-transport
-    // error path cleanly.
-    if (!asyncWorkEnabled_.load())
+    if (hasStopped())
     {
-      guard.settle(/*resolved=*/false);
-      return ProbeGateOutcome::kTransportNotRunning;
+      // Client::stop() ended the probe. Do not misclassify the peer as legacy:
+      // the era stays unresolved and callers get the stopped-transport error.
+      resolved = false;
+      verdict.outcome = ProbeGateOutcome::kTransportNotRunning;
     }
-    // Legacy or unreachable peer: fall back to the initialize handshake
-    // without corrupting lifecycle state (soft unsupported-version outcome).
-    std::shared_ptr<transport::http::SharedHeaderState> headerState;
+    else
     {
-      const std::scoped_lock lock(mutex_);
-      activeMode_ = ClientProtocolMode::kLegacy;
-      activeProtocolVersion_ = std::string(kStatelessProtocolVersion);
-      discoveredServerCapabilities_.reset();
-      headerState = httpHeaderState_;
-    }
+      // Legacy or unreachable peer: fall back to the initialize handshake
+      // without corrupting lifecycle state (soft unsupported-version outcome).
+      std::shared_ptr<transport::http::SharedHeaderState> headerState;
+      {
+        const std::scoped_lock lock(mutex_);
+        activeMode_ = ClientProtocolMode::kLegacy;
+        activeProtocolVersion_ = std::string(kStatelessProtocolVersion);
+        discoveredServerCapabilities_.reset();
+        headerState = httpHeaderState_;
+      }
 
-    // The failed modern probe seeded MCP-Protocol-Version. Clear it before
-    // the legacy initialize request; otherwise the HTTP server classifies the
-    // handshake as modern from the header alone.
-    if (headerState)
-    {
-      // Preserve any captured legacy session id while removing only the
-      // modern probe version; clear() would discard both pieces of state.
-      headerState->setProtocolVersion({});
-    }
+      // The failed modern probe seeded MCP-Protocol-Version. Clear it before
+      // the legacy initialize request; otherwise the HTTP server classifies the
+      // handshake as modern from the header alone.
+      if (headerState)
+      {
+        // Preserve any captured legacy session id while removing only the
+        // modern probe version; clear() would discard both pieces of state.
+        headerState->setProtocolVersion({});
+      }
 
-    // Modern discovery temporarily disabled lifecycle enforcement; restore it
-    // before the caller performs the legacy initialize handshake.
-    session_->setStatelessMode(/*enabled=*/false);
-    guard.settle(/*resolved=*/true);
+      // Modern discovery temporarily disabled lifecycle enforcement; restore it
+      // before the caller performs the legacy initialize handshake.
+      session_->setStatelessMode(/*enabled=*/false);
+    }
+  }
+  catch (...)
+  {
+    resolved = false;
+    verdict.failure = std::current_exception();
   }
 
-  return ProbeGateOutcome::kProceed;
+  endProbe(resolved, std::move(verdict));
+}
+
+auto Client::Core::awaitProtocolMode() -> ProbeGateOutcome
+{
+  const auto promise = std::make_shared<std::promise<ProbeGateOutcome>>();
+  std::future<ProbeGateOutcome> gateFuture = promise->get_future();
+  whenProtocolModeResolved(
+    [promise](const ProbeVerdict &verdict) -> void
+    {
+      if (verdict.failure != nullptr)
+      {
+        promise->set_exception(verdict.failure);
+        return;
+      }
+      promise->set_value(verdict.outcome);
+    });
+  // The caller's own thread waits while the probe runs.
+  return gateFuture.get();
 }
 
 auto Client::Core::ensureProtocolModeResolvedOrThrow() -> void
 {
-  const ProbeGateOutcome gate = resolveProtocolModeBeforeSend();
+  const ProbeGateOutcome gate = awaitProtocolMode();
   if (gate == ProbeGateOutcome::kTransportNotAttached)
   {
     throw std::runtime_error("Client transport is not attached");

@@ -30,10 +30,10 @@
     {"id": "CM-N-038", "polarity": "negative", "rows": ["CM-02"], "lane": "L1", "test": "mcp_sdk_test_jsonrpc_router_model", "case": "router: no SDK-registered handler runs on the blocking executor"},
 
     {"id": "CM-P-060", "polarity": "positive", "rows": ["CM-07", "CM-14"], "lane": "L1", "state": "planned", "test": "mcp_sdk_test_concurrency_teardown_matrix", "case": "teardown matrix: the client cells pass stepwise on the manual runtime"},
-    {"id": "CM-P-061", "polarity": "positive", "rows": ["CM-02"], "lane": "L1", "state": "planned", "test": "mcp_sdk_test_client_model", "case": "client: 1000 outstanding sendRequestAsync requests use no thread per request"},
+    {"id": "CM-P-061", "polarity": "positive", "rows": ["CM-02"], "lane": "L1", "test": "mcp_sdk_test_client_model", "case": "client: 1000 outstanding sendRequestAsync requests use no thread per request"},
     {"id": "CM-P-062", "polarity": "positive", "rows": ["CM-02", "CM-14"], "lane": "L1", "state": "planned", "test": "mcp_sdk_test_client_model", "case": "client: the version-mismatch retry completes on a manual runtime without a blocking call"},
     {"id": "CM-P-063", "polarity": "positive", "rows": ["CM-02", "CM-14"], "lane": "L1", "state": "planned", "test": "mcp_sdk_test_client_model", "case": "client: an MRTR round completes on a manual runtime without a blocking call"},
-    {"id": "CM-P-064", "polarity": "positive", "rows": ["CM-06"], "lane": "L1", "state": "planned", "test": "mcp_sdk_test_client_model", "case": "client: a request issued during the discover probe is sent once, after it"},
+    {"id": "CM-P-064", "polarity": "positive", "rows": ["CM-06"], "lane": "L1", "test": "mcp_sdk_test_client_model", "case": "client: a request issued during the discover probe is sent once, after it"},
     {"id": "CM-N-065", "polarity": "negative", "rows": ["CM-07", "F1-10"], "lane": "L1", "state": "planned", "test": "mcp_sdk_test_client_model", "case": "client: stop from each callback kind throws nothing and no callback starts afterwards"},
     {"id": "CM-P-066", "polarity": "positive", "rows": ["CM-03", "CM-16"], "lane": "L1", "state": "planned", "test": "mcp_sdk_test_client_model", "case": "client: a transport that only implements send works and blocks a blocking-executor thread, not an I/O thread"},
     {"id": "CM-P-067", "polarity": "positive", "rows": ["CM-13"], "lane": "L6", "state": "planned", "test": "mcp_sdk_test_client_model", "case": "client: session accessors are safe during initialize"},

@@ -417,61 +417,6 @@ auto Client::Core::postManagedTask(std::function<void()> task) -> bool
 
   return true;
 }
-
-auto Client::Core::postCallbackTask(std::function<void()> task) -> bool
-{
-  const std::scoped_lock lock(mutex_);
-  if (!callbackDispatchEnabled_.load() || !callbackDispatchPool_)
-  {
-    return false;
-  }
-
-  ErrorReporter reporter = errorReporter_;
-  try
-  {
-    boost::asio::post(*callbackDispatchPool_,
-                      [this, task = std::move(task), reporter = std::move(reporter)]() mutable noexcept -> void
-                      {
-                        const ClientOwnedThreadGuard threadGuard(this, ClientThreadRole::kCallbackWorker);
-                        try
-                        {
-                          if (task)
-                          {
-                            task();
-                          }
-                        }
-                        catch (const std::exception &error)
-                        {
-                          reportError(reporter, "Client::callbackDispatchPool", error.what());
-                        }
-                        catch (...)
-                        {
-                          reportError(reporter, "Client::callbackDispatchPool", "Unknown exception");
-                        }
-                        // Destroy user callback captures while ClientOwnedThreadGuard is active.
-                        try
-                        {
-                          task = nullptr;
-                        }
-                        catch (...)
-                        {
-                          suppressException();
-                        }
-                      });
-  }
-  catch (const std::exception &error)
-  {
-    reportError(reporter, "Client::callbackDispatchPool::post", error.what());
-    return false;
-  }
-  catch (...)
-  {
-    reportError(reporter, "Client::callbackDispatchPool::post", "Unknown exception");
-    return false;
-  }
-
-  return true;
-}
 }  // namespace mcp::client
 
 // NOLINTEND(cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)

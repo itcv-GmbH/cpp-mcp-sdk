@@ -1160,7 +1160,7 @@ TEST_CASE("client: stop() returns while a stdio handler waits for a reply only t
 // every pending operation before it returns; nothing is dropped silently.
 // ---------------------------------------------------------------------------
 
-TEST_CASE("client: a sendRequestAsync callback pending at stop() runs once with an error before stop() returns", "[concurrency][gap][cm-prefix][GAP-P-712]")
+TEST_CASE("client: a sendRequestAsync callback pending at stop() runs once with an error before stop() returns", "[concurrency][gap][GAP-P-712]")
 {
   SharedRig rig = startSharedClient();
   const auto probe = std::make_shared<CallbackProbe>();
@@ -1174,7 +1174,7 @@ TEST_CASE("client: a sendRequestAsync callback pending at stop() runs once with 
   CHECK(probe->sawError.load());
 }
 
-TEST_CASE("client: sendRequestAsync whose send is refused with HTTP 403 calls its callback once with an error", "[concurrency][gap][cm-prefix][GAP-P-713]")
+TEST_CASE("client: sendRequestAsync whose send is refused with HTTP 403 calls its callback once with an error", "[concurrency][gap][GAP-P-713]")
 {
   const auto errors = std::make_shared<ReportedErrors>();
   SharedRig rig = startSharedClient(recordingOptions(errors));
@@ -1198,7 +1198,7 @@ TEST_CASE("client: sendRequestAsync whose send is refused with HTTP 403 calls it
   rig.client->stop();
 }
 
-TEST_CASE("client: sendRequestAsync on a stopped client does not drop the failure silently", "[concurrency][gap][cm-prefix][GAP-N-712]")
+TEST_CASE("client: sendRequestAsync on a stopped client does not drop the failure silently", "[concurrency][gap][GAP-N-712]")
 {
   SharedRig rig = startSharedClient();
   rig.client->stop();
@@ -1226,7 +1226,7 @@ TEST_CASE("client: sendRequestAsync on a stopped client does not drop the failur
 // from another thread never waits for the probe; no thread-id decides it.
 // ---------------------------------------------------------------------------
 
-TEST_CASE("client: a request handed from the discover probe's send to another thread does not wait for the probe", "[concurrency][gap][cm-prefix][GAP-N-711]")
+TEST_CASE("client: a request handed from the discover probe's send to another thread does not wait for the probe", "[concurrency][gap][GAP-N-711]")
 {
   struct HandOff
   {
