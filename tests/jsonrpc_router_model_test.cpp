@@ -2939,30 +2939,35 @@ TEST_CASE("router: an outbound request id that is still in flight is refused how
   rt->shutdown();
 }
 
-TEST_CASE("router: on a manual runtime a pending legacy future does not hold up poll()", "[concurrency][cm]")
+TEST_CASE("router: a legacy handler's deferred future is answered", "[concurrency][cm]")
 {
   const RequestContext ctx {};
-  auto rt = mcp::runtime::Runtime::manual();
+  std::shared_ptr<mcp::runtime::Runtime> rt;
+  SECTION("threaded runtime")
+  {
+    mcp::runtime::RuntimeOptions rtOpts;
+    rtOpts.ioThreads = 1;
+    rtOpts.handlerThreads = 1;
+    rtOpts.blockingThreads = 1;
+    rt = mcp::runtime::Runtime::create(rtOpts);
+  }
+  SECTION("manual runtime")
+  {
+    rt = mcp::runtime::Runtime::manual();
+  }
   RouterOptions rOpts;
   rOpts.runtime = rt;
   Router router(rOpts);
 
-  const auto handlerPromise = std::make_shared<std::promise<Response>>();
-  router.registerRequestHandler("legacy", [handlerPromise](const RequestContext &, const Request &) -> std::future<Response> { return handlerPromise->get_future(); });
-
-  std::atomic<bool> fulfilled {false};
-  const auto fulfil = [handlerPromise, &fulfilled]() -> void
-  {
-    if (!fulfilled.exchange(true, std::memory_order_acq_rel))
-    {
-      handlerPromise->set_value(makeSuccess(RequestId {std::int64_t {1}}));
-    }
-  };
+  // The function of a deferred future runs only when someone asks for its value.
+  router.registerRequestHandler("deferred",
+                                [](const RequestContext &, const Request &request) -> std::future<Response>
+                                { return std::async(std::launch::deferred, [id = request.id]() -> Response { return makeSuccess(id); }); });
 
   // 1 = success, 2 = anything else.
   std::atomic<int> outcome {0};
   router.dispatchInbound(ctx,
-                         makeRequest(1, "legacy"),
+                         makeRequest(1, "deferred"),
                          mcp::detail::Completion<Response>(
                            [&outcome](const mcp::detail::Completion<Response>::Result &result) -> void
                            {
@@ -2970,28 +2975,13 @@ TEST_CASE("router: on a manual runtime a pending legacy future does not hold up 
                              outcome.store(response != nullptr && std::holds_alternative<SuccessResponse>(*response) ? 1 : 2, std::memory_order_release);
                            }));
 
-  // If poll() parks on the future, the rescuer fulfils it, so a regression fails instead of hanging.
-  std::promise<void> pollReturned;
-  std::thread rescuer(
-    [&fulfil, pollReturnedFut = pollReturned.get_future()]() -> void
-    {
-      if (pollReturnedFut.wait_for(std::chrono::seconds {2}) != std::future_status::ready)
-      {
-        fulfil();
-      }
-    });
-  static_cast<void>(rt->poll());
-  const bool parkedOnFuture = fulfilled.load(std::memory_order_acquire);
-  pollReturned.set_value();
-  rescuer.join();
-  CHECK_FALSE(parkedOnFuture);
-  CHECK(outcome.load(std::memory_order_acquire) == 0);
-
-  fulfil();
   const auto deadline = std::chrono::steady_clock::now() + kBound;
   while (outcome.load(std::memory_order_acquire) == 0 && std::chrono::steady_clock::now() < deadline)
   {
-    static_cast<void>(rt->poll());
+    if (rt->isManual())
+    {
+      static_cast<void>(rt->poll());
+    }
     std::this_thread::sleep_for(std::chrono::milliseconds {1});
   }
   CHECK(outcome.load(std::memory_order_acquire) == 1);

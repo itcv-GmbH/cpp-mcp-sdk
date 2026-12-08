@@ -449,26 +449,6 @@ private:
     SharedNotificationHandler methodHandler;
   };
 
-  /// A legacy handler's pending future on a manual runtime. The timer handler that looks at the
-  /// future again owns it.
-  struct PendingLegacyFuture
-  {
-    PendingLegacyFuture(const boost::asio::any_io_executor &executor, std::future<Response> futureIn, RequestId requestIdIn, ErrorReporter reporterIn, Responder responderIn)
-      : timer(executor)
-      , future(std::move(futureIn))
-      , requestId(std::move(requestIdIn))
-      , reporter(std::move(reporterIn))
-      , responder(std::move(responderIn))
-    {
-    }
-
-    boost::asio::steady_timer timer;
-    std::future<Response> future;
-    RequestId requestId;
-    ErrorReporter reporter;
-    Responder responder;
-  };
-
   using RequestMap = std::unordered_map<RequestId, std::shared_ptr<OutboundState>, detail::RequestIdHash, detail::RequestIdEqual>;
   using ProgressTokenMap = std::unordered_map<RequestId, RequestId, detail::RequestIdHash, detail::RequestIdEqual>;
   using PendingTaskCancellationMap = detail::BoundedRequestIdMap<RequestContext>;
@@ -476,7 +456,6 @@ private:
   using InboundSenderMap = std::unordered_map<std::string, InboundRequestMap>;
 
   static constexpr std::chrono::milliseconds kQuiesceSlice {1};
-  static constexpr std::chrono::milliseconds kLegacyFuturePollInterval {1};
   static constexpr const char *kDefaultOutboundStopReason = "Router stopped before response was received.";
   static constexpr const char *kInboundShutdownReason = "Router shutdown before request handler completed.";
 
@@ -534,7 +513,7 @@ public:
         return;
       }
 
-      if (isReady(handlerFuture))
+      if (handlerFuture.wait_for(std::chrono::seconds {0}) == std::future_status::ready)
       {
         consumeLegacyFutureIntoResponder(std::move(handlerFuture), requestId, reporter, std::move(responder));
         return;
@@ -546,20 +525,27 @@ public:
         return;
       }
 
-      // DEV-2: a pending std::future is awaited outside any activity frame, so Router::stop()
-      // answers the request without waiting for the user's future.
+      // DEV-2: a pending std::future is awaited on the blocking executor, outside any activity
+      // frame, so Router::stop() answers the request without waiting for the user's future.
+      // - Threaded runtime: the task parks a blocking thread. It holds the core: a runtime
+      //   destroyed meanwhile would wait for the user's future in its destructor.
+      // - Manual runtime: the task runs in the caller's poll(), which waits for the future there.
+      //   It holds nothing, so a task that is never polled keeps nothing alive, and it lets go of
+      //   a future whose request the router has answered by closing.
       try
       {
-        if (self->runtime_->isManual())
-        {
-          pollLegacyFuture(weakSelf, std::make_shared<PendingLegacyFuture>(self->runtime_->ioExecutor(), std::move(handlerFuture), requestId, reporter, std::move(responder)));
-          return;
-        }
-        // The parked thread holds the core: a runtime destroyed meanwhile would wait for this future.
+        const std::shared_ptr<Core> keepAlive = self->runtime_->isManual() ? nullptr : self;
         boost::asio::post(self->runtime_->blockingExecutor(),
-                          [keepAlive = self, futureIn = std::move(handlerFuture), requestId, reporter, resp = std::move(responder)]() mutable noexcept -> void
+                          [weakSelf, keepAlive, futureIn = std::move(handlerFuture), requestId, reporter, resp = std::move(responder)]() mutable noexcept -> void
                           {
-                            static_cast<void>(keepAlive);
+                            if (keepAlive == nullptr)
+                            {
+                              const auto locked = weakSelf.lock();
+                              if (locked == nullptr || locked->isClosed())
+                              {
+                                return;
+                              }
+                            }
                             consumeLegacyFutureIntoResponder(std::move(futureIn), requestId, reporter, std::move(resp));
                           });
       }
@@ -590,41 +576,6 @@ public:
       }
       reportCurrentException(reporter, "Router::dispatchRequest");
     }
-  }
-
-  [[nodiscard]] static auto isReady(const std::future<Response> &handlerFuture) -> bool { return handlerFuture.wait_for(std::chrono::seconds {0}) == std::future_status::ready; }
-
-  /// A manual runtime has no thread to park on a pending future, so a timer looks at it again.
-  /// Once the router is closed or gone the request has been answered, and the future is let go.
-  static auto pollLegacyFuture(const std::weak_ptr<Core> &weakSelf, const std::shared_ptr<PendingLegacyFuture> &pending) -> void
-  {
-    const auto self = weakSelf.lock();
-    if (self == nullptr || self->isClosed())
-    {
-      return;
-    }
-    if (isReady(pending->future))
-    {
-      consumeLegacyFutureIntoResponder(std::move(pending->future), pending->requestId, pending->reporter, std::move(pending->responder));
-      return;
-    }
-    pending->timer.expires_after(kLegacyFuturePollInterval);
-    pending->timer.async_wait(
-      [weakSelf, pending](const boost::system::error_code &errorCode) -> void
-      {
-        if (errorCode)
-        {
-          return;
-        }
-        try
-        {
-          pollLegacyFuture(weakSelf, pending);
-        }
-        catch (...)
-        {
-          // The timer could not be armed again: dropping `pending` answers through ~Responder.
-        }
-      });
   }
 
   auto registerAsyncHandler(std::string method, AsyncRequestHandler handler) -> void

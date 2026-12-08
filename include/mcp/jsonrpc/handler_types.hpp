@@ -27,7 +27,8 @@ namespace mcp::jsonrpc
  *   inline on the calling thread when dispatched via synchronous `Router::dispatchRequest()` on a
  *   threaded runtime
  * - A ready returned future completes immediately; a pending future is awaited on the blocking
- *   executor, or looked at again each millisecond while a `Runtime::manual()` is polled
+ *   executor. On `Runtime::manual()` that is the thread that polls, which waits in
+ *   `Runtime::poll()` until the future is ready
  * - Exceptions are caught and converted to JSON-RPC error responses with code -32603
  * @section Exceptions
  *
