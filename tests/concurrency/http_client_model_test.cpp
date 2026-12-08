@@ -574,15 +574,22 @@ TEST_CASE("http client: the initialize handshake completes on a manual runtime t
   {
     std::mutex mutex;
     std::vector<std::string> posts;
+    int deletes = 0;
   };
   const auto state = std::make_shared<PeerState>();
   ScriptedPeer peer(
     [state](const PeerRequest &request, const ScriptedPeer::Writer &write) -> void
     {
-      if (request.method == "POST")
       {
         const std::scoped_lock lock(state->mutex);
-        state->posts.push_back(request.rpcMethod);
+        if (request.method == "POST")
+        {
+          state->posts.push_back(request.rpcMethod);
+        }
+        else if (request.method == "DELETE")
+        {
+          ++state->deletes;
+        }
       }
       answerDefault(request, write);
     });
@@ -618,7 +625,18 @@ TEST_CASE("http client: the initialize handshake completes on a manual runtime t
     CHECK(state->posts == std::vector<std::string> {"initialize", "notifications/initialized"});
   }
 
+  // stop() runs nothing of the runtime: work that is ready stays where it is until the owner of
+  // the runtime polls. The DELETE that ends the session would need such a poll, so none is sent.
+  const auto ran = std::make_shared<std::atomic<bool>>(false);
+  boost::asio::post(runtime->handlerExecutor(), [ran]() -> void { ran->store(true); });
   requireReturnsWithin(kMustHappen, [client]() -> void { client->stop(); }, []() -> void {}, "Client::stop() did not return on a manual runtime");
+  CHECK_FALSE(ran->load());
+  while (runtime->poll() > 0U)
+  {
+  }
+  CHECK(ran->load());
+  const std::scoped_lock lock(state->mutex);
+  CHECK(state->deletes == 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -694,6 +712,54 @@ TEST_CASE("http client: the GET listen loop restarts after an error, after re-in
     initializeTransport(*transport, 2);
     CHECK(state->waitForGets(2, kMustHappen));
   }
+}
+
+TEST_CASE("http client: the error reporter of the transport runs on the handler executor", "[concurrency][cm]")
+{
+  const auto state = std::make_shared<ListenPeerState>([](std::size_t index) -> GetAnswer { return index == 1 ? GetAnswer::kFail : GetAnswer::kNotOffered; });
+  ScriptedPeer peer(listenPeerScript(state));
+
+  // One thread per executor: the thread a report arrives on says which executor ran it.
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = makeRuntime(1, 1, 1);
+  const auto handlerThreadId = std::make_shared<std::promise<std::thread::id>>();
+  std::future<std::thread::id> handlerThread = handlerThreadId->get_future();
+  boost::asio::post(runtime->handlerExecutor(), [handlerThreadId]() -> void { handlerThreadId->set_value(std::this_thread::get_id()); });
+
+  struct Reported
+  {
+    std::mutex mutex;
+    std::vector<std::thread::id> threads;
+  };
+  const auto reported = std::make_shared<Reported>();
+
+  mcp::lifecycle::session::SessionOptions sessionOptions;
+  sessionOptions.runtime = runtime;
+  const std::shared_ptr<Client> client = connectClient(
+    peer.endpointUrl(),
+    [reported](mcp_http::HttpClientOptions &options) -> void
+    {
+      options.errorReporter = [reported](const mcp::ErrorEvent &) -> void
+      {
+        const std::scoped_lock lock(reported->mutex);
+        reported->threads.push_back(std::this_thread::get_id());
+      };
+    },
+    sessionOptions);
+  const ScopeExit cleanup([&client]() -> void { client->stop(); });
+
+  // notifications/initialized starts the GET listen loop; its first GET fails, on an I/O thread.
+  REQUIRE(initializeClient(*client));
+  REQUIRE(state->waitForGets(1, kMustHappen));
+  REQUIRE(eventually(
+    [&reported]() -> bool
+    {
+      const std::scoped_lock lock(reported->mutex);
+      return !reported->threads.empty();
+    },
+    kMustHappen));
+
+  const std::scoped_lock lock(reported->mutex);
+  CHECK(reported->threads == std::vector<std::thread::id>(reported->threads.size(), handlerThread.get()));
 }
 
 TEST_CASE("http client: no listen attempt starts after stop returned", "[concurrency][cm][CM-N-109]")

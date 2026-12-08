@@ -165,6 +165,71 @@ exec cat)"));
 #endif
 }
 
+TEST_CASE("stdio client: the error reporter runs on the handler executor and may stop the client", "[concurrency][cm]")
+{
+#ifdef _WIN32
+  SKIP("POSIX shell child");
+#else
+  mcp::runtime::RuntimeOptions runtimeOptions;
+  runtimeOptions.ioThreads = 1;
+  runtimeOptions.handlerThreads = 1;
+  runtimeOptions.blockingThreads = 1;
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = mcp::runtime::Runtime::create(runtimeOptions);
+  const std::thread::id handlerThread = threadOf(runtime->handlerExecutor());
+
+  struct Reported
+  {
+    std::weak_ptr<Client> client;
+    std::once_flag once;
+    std::promise<std::thread::id> on;
+    std::promise<void> stopReturned;
+    std::atomic<bool> stopThrew {false};
+  };
+  const auto reported = std::make_shared<Reported>();
+  std::future<std::thread::id> reportedOn = reported->on.get_future();
+  std::future<void> stopReturned = reported->stopReturned.get_future();
+
+  mcp::lifecycle::session::SessionOptions sessionOptions;
+  sessionOptions.runtime = runtime;
+  sessionOptions.errorReporter = [reported](const mcp::sdk::ErrorEvent &) -> void
+  {
+    std::call_once(reported->once,
+                   [&reported]() -> void
+                   {
+                     reported->on.set_value(std::this_thread::get_id());
+                     if (const std::shared_ptr<Client> client = reported->client.lock())
+                     {
+                       try
+                       {
+                         client->stop();
+                       }
+                       catch (...)
+                       {
+                         reported->stopThrew.store(true);
+                       }
+                     }
+                     reported->stopReturned.set_value();
+                   });
+  };
+  const std::shared_ptr<Client> client = Client::create(std::move(sessionOptions));
+  reported->client = client;
+
+  // The child writes a line that is no message, which the transport reports, and stays.
+  client->connectStdio(shellClient("printf '%s\\n' 'not-json'\nexec cat"));
+  client->start();
+
+  REQUIRE(reportedOn.wait_for(kBound) == std::future_status::ready);
+  // The line was read by the reader thread and handed on by the I/O executor; neither runs the reporter.
+  CHECK(reportedOn.get() == handlerThread);
+  if (stopReturned.wait_for(kBound) != std::future_status::ready)
+  {
+    cm_support::failAndAbandon("Client::stop() called by the error reporter did not return");
+  }
+  CHECK_FALSE(reported->stopThrew.load());
+  client->stop();
+#endif
+}
+
 TEST_CASE("stdio client: messages several threads send at once arrive whole and in each thread's order", "[concurrency][cm]")
 {
 #ifdef _WIN32

@@ -260,6 +260,10 @@ private:
   /// Lets go of @p held from the router's callback queue, on the handler executor: a handler of
   /// the application is not destroyed on a thread that reads or completes I/O.
   auto releaseOnCallbackQueue(std::shared_ptr<void> held) noexcept -> void;
+  /// Hands a report to the application's error reporter in the router's ordered callback
+  /// queue, on the handler executor: what reports may run on an I/O thread, where no code of
+  /// the application runs. A report whose turn comes after stop() has begun is dropped.
+  auto report(std::string component, std::string message) noexcept -> void;
   auto abortRouterRequest(const jsonrpc::RequestId &requestId, std::string_view reason) -> void;
   auto abortAllInFlightRequests(std::string_view reason) -> void;
   auto handleTransportDisconnected(std::string_view reason) -> void;
@@ -407,6 +411,9 @@ private:
   // handlers and callbacks that were running have ended, so nothing touches this core after
   // stop() returned. No thread belongs to this core, and stop() is legal on every thread.
   struct StoppedState;
+  struct Reports;
+  /// What errorReporter_ is: calls report() once the core exists.
+  static auto makeReporter(const std::shared_ptr<Reports> &reports) -> sdk::ErrorReporter;
   /// Decides which stop() stops the client: the first one gets the frame of stopWork_ it holds
   /// while it does, and in @p taken what it has to end. Every call gets the transport.
   auto beginStop(StoppedState &taken) -> std::optional<::mcp::detail::AsyncScope::Invocation>;
@@ -443,6 +450,9 @@ private:
   /// See abandonInitialize().
   std::optional<std::string> initializeAbandoned_;
   std::int64_t nextRequestId_ = 1;
+  /// The application's error reporter, and this core once create() has built it.
+  std::shared_ptr<Reports> reports_;
+  /// What the client, its router and its stdio transport report to: see report().
   sdk::ErrorReporter errorReporter_;
   std::shared_ptr<transport::Transport> transport_;
   /// Fingerprint of the transport credentials (never the raw token);

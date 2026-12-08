@@ -419,6 +419,13 @@ auto Client::Core::defer(DeferredWork work) -> void
   {
     // Not posted: the work runs here rather than wait for stop().
     runDeferred();
+    return;
+  }
+
+  if (runtime_->isShutdown())
+  {
+    // A runtime that has been shut down drops what is posted to it, without a word.
+    runDeferred();
   }
 }
 
@@ -1255,6 +1262,7 @@ struct Client::Core::OutboundSend
     kReturned,  ///< dispatchOutboundMessage() returned first: the completion acts on a failure
     kCompletedFirst,  ///< the transport completed first: dispatchOutboundMessage() throws `failure`
     kDroppedFirst,  ///< the transport let go of the completion first, without completing
+    kThrew,  ///< asyncSend() threw and kept the completion: what that completes with is ignored
   };
 
   std::shared_ptr<transport::Transport> transport;
@@ -1348,6 +1356,10 @@ auto Client::Core::onOutboundSendCompleted(const std::shared_ptr<OutboundSend> &
     {
       return;
     }
+  }
+  if (send->phase.load() == OutboundSend::Phase::kThrew)
+  {
+    return;  // asyncSend() threw: dispatchOutboundMessage() has ended the send with that
   }
 
   const std::exception_ptr reported = finishOutboundSend(*send, failure);
@@ -1463,13 +1475,13 @@ auto Client::Core::dispatchOutboundMessage(jsonrpc::Message message) -> void
   }
 
   OutboundSend::Phase phase = OutboundSend::Phase::kSending;
-  if (send->phase.compare_exchange_strong(phase, OutboundSend::Phase::kReturned))
+  if (send->phase.compare_exchange_strong(phase, thrown == nullptr ? OutboundSend::Phase::kReturned : OutboundSend::Phase::kThrew))
   {
     if (thrown == nullptr)
     {
       return;  // the transport completes later
     }
-    // asyncSend() threw and kept the completion: what it completes with later is not waited for.
+    // asyncSend() threw and kept the completion: what it completes with later changes nothing.
     std::rethrow_exception(finishOutboundSend(*send, thrown));
   }
 

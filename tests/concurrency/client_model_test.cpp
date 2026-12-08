@@ -536,6 +536,11 @@ TEST_CASE("client: 1000 outstanding sendRequestAsync requests use no thread per 
       return std::nullopt;  // test/slow is answered by the test, or never
     });
   rig.client->start();
+  // Every executor has run something: the threads of the runtime exist.
+  static_cast<void>(threadOf(rig.runtime->ioExecutor()));
+  static_cast<void>(threadOf(rig.runtime->handlerExecutor()));
+  static_cast<void>(threadOf(rig.runtime->blockingExecutor()));
+  const long threadsBefore = cm_support::processThreadCount();
 
   struct Outcomes
   {
@@ -570,6 +575,8 @@ TEST_CASE("client: 1000 outstanding sendRequestAsync requests use no thread per 
   // Every request is on the wire, sent by the thread that asked.
   const std::vector<Request> sent = requestsFor(rig.peer->sent(), "test/slow");
   REQUIRE(sent.size() == static_cast<std::size_t>(kRequests));
+  // ... and none of them has a thread: the process has as many as before.
+  CHECK(cm_support::processThreadCount() == threadsBefore);
 
   // The last requests are answered first, while all the others stay outstanding.
   std::vector<int> answered;
@@ -2013,4 +2020,155 @@ TEST_CASE("client: stop and drop from every origin complete step by step on a ma
     }
   }
   CHECK(cells == 46);
+}
+
+TEST_CASE("client: what the peer sent before stop() reaches no handler once stop() has returned", "[concurrency][cm]")
+{
+  for (const CallbackKind kind : kCallbackKinds)
+  {
+    CAPTURE(nameOf(kind));
+
+    const auto calls = std::make_shared<std::atomic<int>>(0);
+    CallbackRig rig([calls]() -> void { calls->fetch_add(1); });
+
+    // The one handler thread is busy with other work, as it can be on a runtime that is shared.
+    struct Busy
+    {
+      std::promise<void> entered;
+      std::promise<void> release;
+      std::shared_future<void> released = release.get_future().share();
+    };
+    const auto busy = std::make_shared<Busy>();
+    std::future<void> entered = busy->entered.get_future();
+    boost::asio::post(rig.runtime->handlerExecutor(),
+                      [busy]() -> void
+                      {
+                        busy->entered.set_value();
+                        static_cast<void>(busy->released.wait_for(kBound));
+                      });
+    REQUIRE(entered.wait_for(kBound) == std::future_status::ready);
+
+    // Taken in by the client, and due behind that work.
+    rig.trigger(kind, *rig.stateless.client);
+
+    const auto callsWhenStopReturned = std::make_shared<std::promise<int>>();
+    std::future<int> stopped = callsWhenStopReturned->get_future();
+    std::thread stopper(
+      [client = rig.stateless.client, callsWhenStopReturned, calls]() -> void
+      {
+        client->stop();
+        callsWhenStopReturned->set_value(calls->load());
+      });
+    // stop() gives up what is due or waits for it. In the second case the handler thread has to
+    // become free for stop() to return.
+    static_cast<void>(stopped.wait_for(std::chrono::milliseconds(100)));
+    busy->release.set_value();
+    if (stopped.wait_for(kBound) != std::future_status::ready)
+    {
+      cm_support::failAndAbandon("Client::stop() did not return with a " + std::string(nameOf(kind)) + " due behind other work of the handler thread");
+    }
+    stopper.join();
+    const int atReturn = stopped.get();
+
+    // The handler executor has run whatever was still posted to it.
+    static_cast<void>(threadOf(rig.runtime->handlerExecutor()));
+    static_cast<void>(threadOf(rig.runtime->handlerExecutor()));
+    CHECK(calls->load() == atReturn);
+  }
+}
+
+TEST_CASE("client: on a manual runtime nothing the peer sent before stop() runs when the runtime is polled afterwards", "[concurrency][cm]")
+{
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = mcp::runtime::Runtime::manual();
+  const auto drain = [&runtime]() -> void
+  {
+    while (runtime->poll() > 0U)
+    {
+    }
+  };
+
+  const StatelessRig rig(runtime);
+  rig.peer->setScript(listeningScript(rig.peer));
+  int calls = 0;
+  rig.client->registerRequestHandler(std::string(kActRequestMethod),
+                                     [&calls](const RequestContext &, const Request &request) -> std::future<Response>
+                                     {
+                                       ++calls;
+                                       std::promise<Response> answer;
+                                       answer.set_value(makeSuccess(request.id, JsonValue::object()));
+                                       return answer.get_future();
+                                     });
+  rig.client->registerNotificationHandler(std::string(kActNotificationMethod), [&calls](const RequestContext &, const Notification &) -> void { ++calls; });
+  rig.client->start();
+  drain();
+
+  Request request;
+  request.id = std::string("act-1");
+  request.method = std::string(kActRequestMethod);
+  request.params = JsonValue::object();
+  rig.client->handleMessage(RequestContext {}, Message {request});
+  rig.client->handleMessage(RequestContext {}, Message {makeNotification(std::string(kActNotificationMethod))});
+
+  rig.client->stop();
+  const int atReturn = calls;
+  drain();
+  CHECK(calls == atReturn);
+}
+
+TEST_CASE("client: a request that waited for the discover probe ends when the runtime was shut down meanwhile", "[concurrency][cm]")
+{
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = makeSmallRuntime();
+  mcp::lifecycle::session::SessionOptions options;
+  options.runtime = runtime;
+  const std::shared_ptr<Client> client = Client::create(std::move(options));
+  client->setProtocolMode(ClientProtocolMode::kStateless);
+  const auto transport = std::make_shared<DeferringTransport>();
+  client->attachTransport(transport);
+
+  // start() waits for the probe, which the transport holds.
+  std::thread starter(
+    [client]() -> void
+    {
+      try
+      {
+        client->start();
+      }
+      catch (const std::exception &)  // NOLINT(bugprone-empty-catch)
+      {
+        // How start() ends is not what this case is about.
+      }
+    });
+  std::optional<DeferringTransport::Held> probe = transport->take();
+  if (!probe.has_value())
+  {
+    cm_support::failAndAbandon("the client did not send its server/discover probe");
+  }
+
+  // Issued while the probe runs: it is sent when the probe has ended.
+  std::future<Response> pending = client->sendRequest("test/slow", JsonValue::object());
+
+  runtime->shutdown();
+  probe->completion.complete();
+  client->handleMessage(RequestContext {}, DeferringRig::toMessage(makeSuccess(std::get<Request>(probe->message).id, makeDiscoverResult())));
+  if (!cm_support::completesWithin(kBound, [&starter]() -> void { starter.join(); }))
+  {
+    cm_support::failAndAbandon("Client::start() did not return after its probe was answered");
+  }
+
+  // Nothing runs what is posted to the runtime any more: the request ends instead of waiting
+  // for stop().
+  if (pending.wait_for(kBound) != std::future_status::ready)
+  {
+    client->stop();
+    FAIL("the request that waited for the probe was still pending 10 s after the probe was answered");
+  }
+  try
+  {
+    CHECK(std::holds_alternative<mcp::jsonrpc::ErrorResponse>(pending.get()));
+  }
+  catch (const std::exception &)  // NOLINT(bugprone-empty-catch)
+  {
+    // A future that ends with an exception has ended too.
+  }
+  client->stop();
 }

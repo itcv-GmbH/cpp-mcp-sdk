@@ -227,9 +227,73 @@ private:
 };
 }  // namespace
 
+/// The application's error reporter and the core that reports through it.
+struct Client::Core::Reports
+{
+  explicit Reports(sdk::ErrorReporter applicationReporter)
+    : reporter(std::move(applicationReporter))
+  {
+  }
+
+  sdk::ErrorReporter reporter;
+  /// Written by create() before @ref bound is set, and read only afterwards.
+  std::weak_ptr<Core> core;
+  std::atomic<bool> bound {false};
+};
+
+auto Client::Core::makeReporter(const std::shared_ptr<Reports> &reports) -> sdk::ErrorReporter
+{
+  if (!reports->reporter)
+  {
+    return {};
+  }
+
+  return [reports](const sdk::ErrorEvent &event) -> void
+  {
+    if (!reports->bound.load(std::memory_order_acquire))
+    {
+      // The core is still being built, on the application's thread.
+      sdk::reportError(reports->reporter, event.component(), event.message());
+      return;
+    }
+    if (const std::shared_ptr<Core> core = reports->core.lock())
+    {
+      core->report(std::string(event.component()), std::string(event.message()));
+    }
+  };
+}
+
+auto Client::Core::report(std::string component, std::string message) noexcept -> void
+{
+  try
+  {
+    router_.queueCallback(
+      [weakSelf = weak_from_this(), reports = reports_, component = std::move(component), message = std::move(message)]() -> void
+      {
+        const std::shared_ptr<Core> self = weakSelf.lock();
+        if (!self)
+        {
+          return;
+        }
+        // Not once stop() has begun: nothing calls into the application then.
+        if (const auto admitted = self->scope_.tryEnter(); admitted.has_value())
+        {
+          sdk::reportError(reports->reporter, component, message);
+        }
+      });
+  }
+  catch (...)
+  {
+    // Not queued: there is nobody left to tell.
+    suppressException();
+  }
+}
+
 auto Client::Core::create(std::shared_ptr<lifecycle::Session> session, sdk::ErrorReporter errorReporter) -> std::shared_ptr<Core>
 {
   auto core = std::make_shared<Core>(std::move(session), std::move(errorReporter));
+  core->reports_->core = core;
+  core->reports_->bound.store(true, std::memory_order_release);
   // After construction: what follows holds the weak reference that exists only now.
   core->router_.setOutboundMessageSender(
     [weakSelf = std::weak_ptr<Core>(core)](const jsonrpc::RequestContext &, jsonrpc::Message message) -> void
@@ -247,7 +311,8 @@ auto Client::Core::create(std::shared_ptr<lifecycle::Session> session, sdk::Erro
 
 Client::Core::Core(std::shared_ptr<lifecycle::Session> session, sdk::ErrorReporter errorReporter)
   : session_(std::move(session))
-  , errorReporter_(std::move(errorReporter))
+  , reports_(std::make_shared<Reports>(std::move(errorReporter)))
+  , errorReporter_(makeReporter(reports_))
   , runtime_(session_ != nullptr && session_->runtime() != nullptr ? session_->runtime() : runtime::Runtime::shared())
   , router_(
       [runtime = runtime_, errorReporter = errorReporter_]() -> jsonrpc::RouterOptions
@@ -609,6 +674,11 @@ auto Client::Core::stop() -> void
   // runtime's threads. Each may be inside this function too; a thread that waits here is not
   // waited for by the others. What they complete is queued before the last wait returns.
   scope_.join();
+  router_.waitForActiveCallbacks();
+  // A request of the peer that was taken in before the stop and whose handler has not started
+  // is given up: it is answered here, and its handler does not run. A handler that started
+  // while this call waited above is waited for below.
+  static_cast<void>(router_.abortAllInboundRequests("Client stopped before the request handler completed."));
   router_.waitForActiveCallbacks();
 }
 

@@ -74,8 +74,10 @@ public:
   /// transport whose send() waits for an exchange with the peer overrides this to return at
   /// once and to complete later, from any thread. The default calls send() on the calling
   /// thread and completes before it returns, so a transport that only implements send() works
-  /// unchanged; the SDK calls it on the thread of the caller that sends, or on
-  /// `Runtime::handlerExecutor()`, never on an I/O thread.
+  /// unchanged. The SDK calls this on the thread of the caller that sends, on the runtime's
+  /// handler or blocking executor, and, for `notifications/initialized`, on the thread on which
+  /// the transport handed over the answer to `initialize`. It does not call it on an I/O
+  /// thread of the runtime, unless that is where the transport itself hands over its messages.
   virtual auto asyncSend(jsonrpc::Message message, ::mcp::detail::Completion<void> completion) -> void
   {
     try

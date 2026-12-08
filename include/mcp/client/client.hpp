@@ -116,6 +116,9 @@ namespace mcp::client
  *   with the notification handlers and in the order the responses arrived. It gets an error
  *   response when the request could not be sent, timed out, or was still pending when stop()
  *   ran; stop() returns after the callback has run.
+ * - The ErrorReporter of the session options is called on the handler executor as well, in the
+ *   queue of the notification handlers, whatever thread found the error. A report whose turn
+ *   comes after stop() has begun is dropped.
  *
  * @section Exceptions
  *
@@ -221,7 +224,8 @@ public:
   // confirms a modern peer.
   auto activeProtocolMode() const noexcept -> ClientProtocolMode;
   // Version in use for per-request _meta (stateless), or nullopt until the
-  // probe resolves. The view stays valid for the life of the process.
+  // probe resolves. The view is valid for as long as the session (session())
+  // lives.
   auto selectedProtocolVersion() const noexcept -> std::optional<std::string_view>;
 
   // Typed modern server/discover support. Sends the probe with the current
@@ -408,8 +412,12 @@ public:
   auto start() -> void;
   /// Stops the transport and the session, ends every subscription, answers every request that
   /// is still pending with an error, and waits for the request handlers, notification handlers
-  /// and response callbacks that run or are due, so nothing calls into this Client after stop()
-  /// returns. It may be called on every thread and more than once: the transport is stopped
+  /// and response callbacks that run. What the peer sent before and has not reached a handler
+  /// yet either reaches it before stop() returns or never: a request whose handler has not
+  /// started is not handled. Nothing of what was going on calls into the application after
+  /// stop() has returned. A call made on a stopped client fails; the callback of a
+  /// sendRequestAsync() made then gets its error on the handler executor.
+  /// stop() may be called on every thread and more than once: the transport is stopped
   /// once, and each call returns when the client has stopped. A request handler, a notification
   /// handler (the handler of a listen() stream included), a response callback and the work of
   /// a task-augmented request may call stop(); it then does not wait for the handler or

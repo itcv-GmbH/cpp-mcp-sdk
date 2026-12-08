@@ -287,6 +287,49 @@ private:
     std::uint32_t listenFailures = 0;
   };
 
+  /// What the catch block this is called in caught, as text.
+  static auto caughtMessage() noexcept -> std::string
+  {
+    try
+    {
+      throw;
+    }
+    catch (const std::exception &error)
+    {
+      return error.what();
+    }
+    catch (...)
+    {
+      return "Unknown exception";
+    }
+  }
+
+  /// Hands @p message to the application's error reporter on the handler executor: this
+  /// transport's own code runs on I/O threads, where no code of the application runs. A report
+  /// whose turn comes after stop() is dropped.
+  static auto reportLater(const std::shared_ptr<runtime::Runtime> &runtime, const std::shared_ptr<Run> &run, const ErrorReporter &reporter, std::string message) noexcept -> void
+  {
+    if (!reporter)
+    {
+      return;
+    }
+    try
+    {
+      boost::asio::post(runtime->handlerExecutor(),
+                        [run, reporter, message = std::move(message)]() -> void
+                        {
+                          if (const auto delivery = run->deliveries.tryEnter(); delivery.has_value())
+                          {
+                            reportError(reporter, kErrorComponent, message);
+                          }
+                        });
+    }
+    catch (...)  // NOLINT(bugprone-empty-catch)
+    {
+      // Not posted: there is nobody left to tell.
+    }
+  }
+
   static auto listenRetryDelayOf(const http::StreamableHttpClientOptions &options) -> std::chrono::milliseconds
   {
     std::uint32_t delay = options.defaultRetryMilliseconds == 0 ? http::detail::kDefaultRetryMilliseconds : options.defaultRetryMilliseconds;
@@ -347,31 +390,36 @@ private:
 
       if (!handlerStrand_.has_value())
       {
-        callInboundHandler(*run, inboundMessageHandler_, message, errorReporter_);
+        callInboundHandler(runtime_, run, inboundMessageHandler_, message, errorReporter_);
         return;
       }
 
       boost::asio::post(*handlerStrand_,
-                        [run, handler = inboundMessageHandler_, message, reporter = errorReporter_]() -> void { callInboundHandler(*run, handler, message, reporter); });
+                        [runtime = runtime_, run, handler = inboundMessageHandler_, message, reporter = errorReporter_]() -> void
+                        { callInboundHandler(runtime, run, handler, message, reporter); });
     }
     catch (...)
     {
-      reportCurrentException(errorReporter_, kErrorComponent);
+      reportLater(runtime_, run, errorReporter_, caughtMessage());
     }
   }
 
-  static auto callInboundHandler(Run &run, const InboundHandler &handler, const jsonrpc::Message &message, const ErrorReporter &reporter) noexcept -> void
+  static auto callInboundHandler(const std::shared_ptr<runtime::Runtime> &runtime,
+                                 const std::shared_ptr<Run> &run,
+                                 const InboundHandler &handler,
+                                 const jsonrpc::Message &message,
+                                 const ErrorReporter &reporter) noexcept -> void
   {
     try
     {
-      if (const auto delivery = run.deliveries.tryEnter(); delivery.has_value())
+      if (const auto delivery = run->deliveries.tryEnter(); delivery.has_value())
       {
         handler(message);
       }
     }
     catch (...)
     {
-      reportCurrentException(reporter, kErrorComponent);
+      reportLater(runtime, run, reporter, caughtMessage());
     }
   }
 
@@ -402,7 +450,7 @@ private:
     }
     catch (...)
     {
-      reportCurrentException(errorReporter_, kErrorComponent);
+      reportLater(runtime_, run, errorReporter_, caughtMessage());
     }
   }
 
@@ -446,7 +494,7 @@ private:
     catch (...)
     {
       endListenLoop(*run);
-      reportCurrentException(errorReporter_, kErrorComponent);
+      reportLater(runtime_, run, errorReporter_, caughtMessage());
     }
   }
 
@@ -471,7 +519,7 @@ private:
         }
         else
         {
-          reportError(errorReporter_, kErrorComponent, error->message);
+          reportLater(runtime_, run, errorReporter_, error->message);
         }
         retryListenLoopLater(run);
         return;
@@ -510,7 +558,7 @@ private:
     catch (...)
     {
       endListenLoop(*run);
-      reportCurrentException(errorReporter_, kErrorComponent);
+      reportLater(runtime_, run, errorReporter_, caughtMessage());
     }
   }
 
@@ -549,9 +597,12 @@ private:
   {
     try
     {
-      if (runtime_->isShutdown())
+      if (runtime_->isShutdown() || runtime_->isManual())
       {
-        return;  // nothing runs the exchange any more
+        // Nothing runs the exchange while stop() waits: a runtime that is shut down runs nothing
+        // any more, and a manual one runs what its owner polls. stop() does not poll it: that
+        // would run other handlers of the runtime inside this call.
+        return;
       }
 
       ::mcp::detail::AsyncScope pending;
@@ -568,22 +619,7 @@ private:
         cancellation,
         ::mcp::detail::Completion<bool>(boost::asio::any_io_executor {}, [lease](const ::mcp::detail::Completion<bool>::Result &) -> void { lease->release(); }));
 
-      const auto deadline = std::chrono::steady_clock::now() + sessionTerminationTimeout_;
-      if (!runtime_->isManual())
-      {
-        static_cast<void>(pending.join(sessionTerminationTimeout_));
-      }
-      else
-      {
-        // Nothing runs on a manual runtime unless it is polled.
-        while (!pending.join(std::chrono::milliseconds {0}) && std::chrono::steady_clock::now() < deadline)
-        {
-          if (runtime_->poll() == 0U)
-          {
-            std::this_thread::sleep_for(std::chrono::milliseconds {1});
-          }
-        }
-      }
+      static_cast<void>(pending.join(sessionTerminationTimeout_));
 
       // Ends a DELETE the server has not answered. A token provider that is still being asked
       // for the token of that DELETE is not waited for: stop() is bounded.

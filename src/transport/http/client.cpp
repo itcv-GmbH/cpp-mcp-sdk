@@ -482,6 +482,134 @@ static auto describeFailure(const std::exception_ptr &failure) -> std::string
   }
 }
 
+/// Runs pieces of work of one client one at a time, in the order they were handed over: the
+/// calls of a RequestExecutor under `serializeExecutorCalls`, and legacy HTTP+SSE sends. A
+/// piece runs where its Runner puts it (a thread that may block and run the application's
+/// code). Whoever hands a piece over while another runs does not wait and holds no lock: the
+/// piece that ends starts the next one.
+class OneAtATime final : public std::enable_shared_from_this<OneAtATime>
+{
+public:
+  using Work = std::function<void()>;
+  using Runner = std::function<void(Work)>;
+
+  auto run(Runner runner, Work work) -> void
+  {
+    {
+      const std::scoped_lock lock(mutex_);
+      waiting_.push_back(Piece {std::move(runner), std::move(work)});
+      if (busy_)
+      {
+        return;
+      }
+      busy_ = true;
+    }
+    startNext();
+  }
+
+private:
+  struct Piece
+  {
+    Runner runner;
+    Work work;
+  };
+
+  /// Held by the piece whose turn it is. The turn ends when the piece has run, and also when
+  /// its runner lets go of it unrun, so the pieces behind it are not left waiting.
+  class Turn
+  {
+  public:
+    explicit Turn(std::shared_ptr<OneAtATime> queue)
+      : queue_(std::move(queue))
+    {
+    }
+    ~Turn() { end(); }
+
+    Turn(const Turn &) = delete;
+    auto operator=(const Turn &) -> Turn & = delete;
+    Turn(Turn &&) = delete;
+    auto operator=(Turn &&) -> Turn & = delete;
+
+    auto end() noexcept -> void
+    {
+      if (!ended_.exchange(true, std::memory_order_acq_rel))
+      {
+        queue_->startNext();
+      }
+    }
+
+  private:
+    std::shared_ptr<OneAtATime> queue_;
+    std::atomic<bool> ended_ {false};
+  };
+
+  /// Ends the turn when the piece returns or throws.
+  struct TurnEnd
+  {
+    explicit TurnEnd(Turn &turnToEnd) noexcept
+      : turn(turnToEnd)
+    {
+    }
+    ~TurnEnd() { turn.end(); }
+
+    TurnEnd(const TurnEnd &) = delete;
+    auto operator=(const TurnEnd &) -> TurnEnd & = delete;
+    TurnEnd(TurnEnd &&) = delete;
+    auto operator=(TurnEnd &&) -> TurnEnd & = delete;
+
+    Turn &turn;
+  };
+
+  auto startNext() noexcept -> void
+  {
+    try
+    {
+      Piece piece;
+      {
+        const std::scoped_lock lock(mutex_);
+        if (waiting_.empty())
+        {
+          busy_ = false;
+          return;
+        }
+        piece = std::move(waiting_.front());
+        waiting_.pop_front();
+      }
+
+      std::shared_ptr<Turn> turn;
+      try
+      {
+        turn = std::make_shared<Turn>(shared_from_this());
+      }
+      catch (...)
+      {
+        // Out of memory: this piece is lost, and the next one handed over starts the queue again.
+        const std::scoped_lock lock(mutex_);
+        busy_ = false;
+        throw;
+      }
+
+      // From here on the turn ends with the piece: when it has run, and also when its runner
+      // throws or lets go of it unrun.
+      piece.runner(
+        [turn, work = std::move(piece.work)]() -> void
+        {
+          const TurnEnd end(*turn);
+          work();
+        });
+    }
+    catch (...)  // NOLINT(bugprone-empty-catch)
+    {
+      // The piece is gone; a turn it had has ended with it.
+    }
+  }
+
+  /// Guards the two members below. Nothing is called under it.
+  std::mutex mutex_;
+  std::deque<Piece> waiting_;
+  bool busy_ = false;
+};
+
 /// Who drives an operation of the client: the thread that waits in one of the client's public
 /// methods (CallerDriver), or a runtime (RuntimeDriver).
 class OperationDriver
@@ -496,11 +624,6 @@ public:
 
   /// Runs @p work where the application's code may run and a thread may block.
   virtual auto user(std::function<void()> work) -> void = 0;
-
-  /// Like user(), for work of one client that must not overlap: the calls of a RequestExecutor
-  /// under `serializeExecutorCalls`, and legacy HTTP+SSE sends. Such work excludes itself with
-  /// a mutex; a driver that owns no thread queues it, so that the work that waits holds no thread.
-  virtual auto userOneAtATime(std::function<void()> work) -> void { user(std::move(work)); }
 
   /// Continues the operation with @p work once an exchange has ended.
   virtual auto resume(std::function<void()> work) -> void = 0;
@@ -562,15 +685,12 @@ class RuntimeDriver final : public OperationDriver
 public:
   using Strand = boost::asio::strand<boost::asio::any_io_executor>;
 
-  /// @p oneAtATime is the queue, on the blocking executor, of the client the operation belongs to.
-  RuntimeDriver(std::shared_ptr<runtime::Runtime> runtime, Strand oneAtATime)
+  explicit RuntimeDriver(std::shared_ptr<runtime::Runtime> runtime)
     : runtime_(std::move(runtime))
-    , oneAtATime_(std::move(oneAtATime))
   {
   }
 
   auto user(std::function<void()> work) -> void override { boost::asio::post(runtime_->blockingExecutor(), std::move(work)); }
-  auto userOneAtATime(std::function<void()> work) -> void override { boost::asio::post(oneAtATime_, std::move(work)); }
   auto resume(std::function<void()> work) -> void override { work(); }
 
   auto wait(std::chrono::milliseconds delay, std::shared_ptr<RequestCancellation> cancellation, std::function<void(bool)> next) -> void override
@@ -673,7 +793,6 @@ private:
   };
 
   std::shared_ptr<runtime::Runtime> runtime_;
-  Strand oneAtATime_;
 };
 
 struct StreamableHttpClient::Impl : std::enable_shared_from_this<StreamableHttpClient::Impl>
@@ -1099,7 +1218,7 @@ struct StreamableHttpClient::Impl : std::enable_shared_from_this<StreamableHttpC
     }
   }
 
-  /// Called with legacyMutex held.
+  /// Runs in the turn of a legacy send (legacySends).
   auto beginLegacyFallback(const std::shared_ptr<auth::AccessTokenProvider> &tokenProvider) -> void
   {
     if (legacyState.has_value())
@@ -1203,7 +1322,7 @@ struct StreamableHttpClient::Impl : std::enable_shared_from_this<StreamableHttpC
     return result;
   }
 
-  /// Called with legacyMutex held.
+  /// Runs in the turn of a legacy send (legacySends).
   auto waitForLegacyResponse(const jsonrpc::RequestId &requestId,
                              StreamableHttpSendResult &result,
                              const std::shared_ptr<auth::AccessTokenProvider> &tokenProvider,
@@ -1261,7 +1380,7 @@ struct StreamableHttpClient::Impl : std::enable_shared_from_this<StreamableHttpC
     throw std::runtime_error("Exceeded configured legacy SSE retry attempts without receiving a matching JSON-RPC response.");
   }
 
-  /// Called with legacyMutex held.
+  /// Runs in the turn of a legacy send (legacySends).
   // NOLINTNEXTLINE(readability-function-cognitive-complexity) - Complex legacy protocol handling
   auto sendLegacy(const jsonrpc::Message &message, const std::shared_ptr<auth::AccessTokenProvider> &tokenProvider, const std::shared_ptr<RequestCancellation> &cancellation)
     -> StreamableHttpSendResult
@@ -1778,6 +1897,12 @@ struct StreamableHttpClient::Impl : std::enable_shared_from_this<StreamableHttpC
       return impl->hookCalls.tryEnter();
     }
 
+    /// Puts a piece of a OneAtATime queue where this operation runs the application's code.
+    [[nodiscard]] auto piecesGoToDriver() const -> OneAtATime::Runner
+    {
+      return [operationDriver = driver](OneAtATime::Work piece) -> void { operationDriver->user(std::move(piece)); };
+    }
+
     /// @p step as a callable for a driver or an executor: it does nothing once the operation
     /// has ended, and what it throws ends the operation.
     template<typename Step>
@@ -1929,7 +2054,7 @@ struct StreamableHttpClient::Impl : std::enable_shared_from_this<StreamableHttpC
         std::function<void()> call = [self = shared_from_this(), request, next = std::move(next)]() -> void { self->callBlockingExecutor(*request, next); };
         if (impl->options.serializeExecutorCalls)
         {
-          driver->userOneAtATime(std::move(call));
+          impl->executorCalls->run(piecesGoToDriver(), std::move(call));
         }
         else
         {
@@ -1966,18 +2091,10 @@ struct StreamableHttpClient::Impl : std::enable_shared_from_this<StreamableHttpC
       ServerResponse response;
       try
       {
+        // Under `serializeExecutorCalls` this is a piece of Impl::executorCalls.
         const auto hookCall = enterHookCall();
-        if (impl->options.serializeExecutorCalls)
-        {
-          const std::scoped_lock lock(impl->requestExecutorMutex);
-          throwIfCancelled(request);
-          response = impl->requestExecutor(request);
-        }
-        else
-        {
-          throwIfCancelled(request);
-          response = impl->requestExecutor(request);
-        }
+        throwIfCancelled(request);
+        response = impl->requestExecutor(request);
       }
       catch (...)
       {
@@ -2144,25 +2261,21 @@ struct StreamableHttpClient::Impl : std::enable_shared_from_this<StreamableHttpC
       exchange(std::move(request), [operation = self()](const ServerResponse &response) -> void { operation->onPostResponse(response); });
     }
 
-    /// The legacy HTTP+SSE transport is blocking code that handles one message at a time.
+    /// The legacy HTTP+SSE transport is blocking code that handles one message at a time: a
+    /// send is a piece of Impl::legacySends.
     auto sendLegacy(bool beginFallback) -> void
     {
-      driver->userOneAtATime(guarded(
-        [operation = self(), beginFallback]() -> void
-        {
-          StreamableHttpSendResult legacyResult;
-          {
-            const std::scoped_lock lock(operation->impl->legacyMutex);
-            if (beginFallback)
-            {
-              operation->impl->beginLegacyFallback(operation->tokenProvider);
-            }
-            legacyResult = operation->impl->sendLegacy(operation->message, operation->tokenProvider, operation->cancellation);
-          }
-
-          operation->result = std::move(legacyResult);
-          operation->complete();
-        }));
+      impl->legacySends->run(piecesGoToDriver(),
+                             guarded(
+                               [operation = self(), beginFallback]() -> void
+                               {
+                                 if (beginFallback)
+                                 {
+                                   operation->impl->beginLegacyFallback(operation->tokenProvider);
+                                 }
+                                 operation->result = operation->impl->sendLegacy(operation->message, operation->tokenProvider, operation->cancellation);
+                                 operation->complete();
+                               }));
     }
 
     /// The operation has its result.
@@ -2800,17 +2913,7 @@ struct StreamableHttpClient::Impl : std::enable_shared_from_this<StreamableHttpC
   /// The driver of an operation nothing waits for.
   [[nodiscard]] auto runtimeDriver() const -> std::shared_ptr<OperationDriver>
   {
-    std::shared_ptr<runtime::Runtime> chosen = runtime != nullptr ? runtime : runtime::Runtime::shared();
-    std::optional<RuntimeDriver::Strand> queue;
-    {
-      const std::scoped_lock lock(mutex);
-      if (!oneAtATime.has_value())
-      {
-        oneAtATime.emplace(boost::asio::make_strand(chosen->blockingExecutor()));
-      }
-      queue = oneAtATime;
-    }
-    return std::make_shared<RuntimeDriver>(std::move(chosen), std::move(*queue));
+    return std::make_shared<RuntimeDriver>(runtime != nullptr ? runtime : runtime::Runtime::shared());
   }
 
   [[nodiscard]] auto hasActiveListenStream() const -> bool
@@ -2836,25 +2939,22 @@ struct StreamableHttpClient::Impl : std::enable_shared_from_this<StreamableHttpC
   }
 
   StreamableHttpClientOptions options;
-  /// Held while `requestExecutor` runs, when `serializeExecutorCalls` is set. It excludes the
-  /// threads that wait in a public method; the operations a runtime drives queue in `oneAtATime`.
-  mutable std::mutex requestExecutorMutex;
   RequestExecutor requestExecutor;
   AsyncRequestExecutor asyncExecutor;
+  /// The calls of `requestExecutor`, when `serializeExecutorCalls` is set: one at a time, each
+  /// where its operation runs the application's code, and no lock is held meanwhile.
+  std::shared_ptr<OneAtATime> executorCalls = std::make_shared<OneAtATime>();
   /// Where the operations run that nothing waits for; null: the shared runtime.
   std::shared_ptr<runtime::Runtime> runtime;
-  /// The queue of RuntimeDriver::userOneAtATime, made with the first such driver. Guarded by mutex.
-  mutable std::optional<RuntimeDriver::Strand> oneAtATime;
   /// Entered for every call of a hook of the application (token provider, waitBeforeReconnect,
   /// a RequestExecutor that blocks). A call checks inside it whether its operation was
   /// cancelled, so whoever has cancelled the operations and joined this knows that no hook runs.
   mutable ::mcp::detail::AsyncScope hookCalls;
   bool legacyFallbackEnabled = false;
   std::optional<ParsedHttpEndpointUrl> parsedBaseEndpoint;
-  /// Held for the whole of one legacy send, on the thread that sends: the legacy HTTP+SSE
-  /// transport handles one message at a time.
-  std::mutex legacyMutex;
-  /// Guarded by legacyMutex.
+  /// The legacy HTTP+SSE transport handles one message at a time: its sends, one at a time.
+  std::shared_ptr<OneAtATime> legacySends = std::make_shared<OneAtATime>();
+  /// Touched only by the legacy send whose turn it is.
   std::optional<LegacyState> legacyState;
   /// Set together with legacyState; the fallback is never left.
   std::atomic<bool> legacyActive {false};

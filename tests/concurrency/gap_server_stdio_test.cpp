@@ -1196,7 +1196,7 @@ TEST_CASE("client: negotiatedParameters() read while the initialize response is 
   client->stop();
 }
 
-TEST_CASE("server: notifications handled while initialize is handled read the negotiated state without a race", "[concurrency][gap][cm-prefix][GAP-N-403]")
+TEST_CASE("server: notifications handled while initialize is handled read the negotiated state without a race", "[concurrency][gap][GAP-N-403]")
 {
   const std::shared_ptr<mcp::server::Server> server = makeMinimalServer();
   server->setOutboundMessageSender([](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Message &) -> void {});

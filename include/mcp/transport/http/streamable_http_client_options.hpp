@@ -35,7 +35,9 @@ struct StreamableHttpClientOptions
   std::function<void(std::uint32_t)> waitBeforeReconnect;
 
   /// How long the transport's stop() waits for the server to answer the HTTP DELETE that ends
-  /// the session. After that the DELETE is given up and stop() returns.
+  /// the session. After that the DELETE is given up and stop() returns. On Runtime::manual()
+  /// stop() sends no DELETE: nothing would run the exchange while stop() waits, and stop() does
+  /// not poll the runtime. The session then ends when the server gives it up.
   std::chrono::milliseconds sessionTerminationTimeout = detail::kDefaultSessionTerminationTimeout;
 
   // Enable GET SSE listen behavior for server-initiated messages.

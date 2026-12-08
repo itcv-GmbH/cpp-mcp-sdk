@@ -21,7 +21,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   response or the failure on the I/O executor of `HttpClientOptions::runtime`. Any number of exchanges run side by
   side without a thread each.
 - **`sessionTerminationTimeout`** (`StreamableHttpClientOptions`, `HttpClientOptions`; 2 s by default): how long the
-  transport's `stop()` waits for the server to answer the HTTP DELETE that ends the session.
+  transport's `stop()` waits for the server to answer the HTTP DELETE that ends the session. On `Runtime::manual()`
+  `stop()` sends no DELETE, because it does not poll the runtime.
 - **`Session::handleInitializeResponse(response, onInitializedSent)`**: accepts the answer to `initialize` like the
   one-argument form and sends `notifications/initialized` through `Transport::asyncSend()` instead of waiting for
   the transport; the handler gets the outcome of that send, exactly once.
@@ -101,8 +102,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Session accessors**: `Session::negotiatedParameters()` and `Session::negotiatedProtocolVersion()` returned a
   reference and a view into state that the handling of `initialize` wrote on another thread. They now refer to a
   value that never changes and lives as long as the session: a negotiation publishes a new value, so a reference
-  taken before it still shows the state of then. `Client::selectedProtocolVersion()` returns a view that stays valid
-  for the life of the process.
+  taken before it still shows the state of then. In legacy mode `Client::selectedProtocolVersion()` returns such a
+  view too: it is valid for as long as the session lives.
 
 ### Deprecated
 - `RouterOptions::completionPool`, `RouterOptions::timeoutPool`, and `Router::applySharedPools()` are deprecated no-ops;
@@ -145,11 +146,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   transport is stopped once and each call returns when the client has stopped. A call made from inside a hook of the
   HTTP transport (token provider, `waitBeforeReconnect`, a `RequestExecutor`) does not wait for a stop another thread
   is running, because that stop waits for the hook.
+- `Client::stop()` gives up a request of the peer whose handler has not started yet: the handler does not run, also
+  not after `stop()` has returned. Handlers that run are waited for, as before.
+- The error reporter of a `Client` (`SessionOptions::errorReporter`) is called on `Runtime::handlerExecutor()`, in the
+  queue of the notification handlers, whatever thread found the error, and it may call `Client::stop()`. A report
+  whose turn comes after `stop()` has begun is dropped. The error reporter of the Streamable HTTP client transport
+  (`StreamableHttpClientOptions::errorReporter`, `HttpClientOptions::errorReporter`) is called on the handler
+  executor too.
+- `StreamableHttpClient`: the calls of a `RequestExecutor` under `serializeExecutorCalls`, and the sends of the legacy
+  HTTP+SSE fallback, run one at a time from a queue. No lock of the SDK is held while the executor, the token
+  provider or `waitBeforeReconnect` runs.
 - Dropping the last `std::shared_ptr<Client>` inside a handler or callback stops the client there; what the client
   holds is destroyed once that call has returned. The handler of a `subscriptions/listen` stream that ended is
   destroyed on `Runtime::handlerExecutor()`, not on the thread that read the end of the stream.
 - A token provider whose `accessToken()` stopped the client is not asked for `authorizationContext()` afterwards.
-- A `Client` owns no thread: its pool of four workers and the thread per `subscriptions/listen` stream are gone.
+- A `Client` owns no thread of its own: its pool of four workers and the thread per `subscriptions/listen` stream are
+  gone. (A client connected with `connectStdio()` has, in its transport, the one thread that reads the child.)
   `listen()` and `dispatchSubscriptionListen()` send their request on the calling thread, like every other request.
   A transport whose `send()` returns only when the response stream of the request has ended therefore holds
   `listen()` for as long; such a transport implements `asyncSend()`.
