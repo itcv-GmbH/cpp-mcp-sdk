@@ -719,8 +719,14 @@ TEST_CASE("runtime: shutdown drains more than 16384 queued completions without l
       boost::asio::post(exec, [c = std::move(comp)]() mutable -> void { c.complete(1); });
     }
     exec = boost::asio::any_io_executor {};
+    // The I/O thread is released only once shutdown has begun; released earlier, it runs the queue.
+    std::thread stopper([&rt]() -> void { rt->shutdown(); });
+    while (!rt->isShutdown())
+    {
+      std::this_thread::yield();
+    }
     releaseBlocker.set_value();
-    rt->shutdown();
+    stopper.join();
     CHECK(dropped.load(std::memory_order_acquire) == kCount);
     rt.reset();
     CHECK(weakRt.expired());
@@ -782,6 +788,11 @@ TEST_CASE("runtime: concurrent shutdown and concurrent execute drain all queued 
         });
       std::thread s1([&]() -> void { rt->shutdown(); });
       std::thread s2([&]() -> void { rt->shutdown(); });
+      // The I/O thread is released only once shutdown has begun; released earlier, it runs the queue.
+      while (!rt->isShutdown())
+      {
+        std::this_thread::yield();
+      }
       releaseBlocker.set_value();
       s1.join();
       s2.join();
@@ -818,12 +829,14 @@ TEST_CASE("runtime: dropped post calling shutdown does not deadlock executeFence
     REQUIRE(workerEntered.get_future().wait_for(std::chrono::seconds {5}) == std::future_status::ready);
 
     std::atomic<bool> stopPosters {false};
+    std::atomic<int> posted {0};
     std::atomic<int> dropCalls {0};
     std::thread poster(
       [&]() -> void
       {
         while (!stopPosters.load(std::memory_order_acquire))
         {
+          posted.fetch_add(1, std::memory_order_acq_rel);
           mcp::detail::Completion<int> comp(boost::asio::any_io_executor {},
                                             [rt, &dropCalls](mcp::detail::Completion<int>::Result) -> void
                                             {
@@ -835,11 +848,15 @@ TEST_CASE("runtime: dropped post calling shutdown does not deadlock executeFence
       });
 
     std::thread shutdownThread([&]() -> void { rt->shutdown(); });
-    std::this_thread::sleep_for(std::chrono::milliseconds {5});
+    while (!rt->isShutdown())
+    {
+      std::this_thread::yield();
+    }
     releaseWorker.set_value();
     shutdownThread.join();
     stopPosters.store(true, std::memory_order_release);
     poster.join();
-    CHECK(dropCalls.load(std::memory_order_acquire) >= 0);
+    // Run or dropped, every completion is delivered once.
+    CHECK(dropCalls.load(std::memory_order_acquire) == posted.load(std::memory_order_acquire));
   }
 }
