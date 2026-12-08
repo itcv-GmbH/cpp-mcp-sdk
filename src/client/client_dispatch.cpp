@@ -669,6 +669,14 @@ auto Client::Core::startLegacyRequest(const std::shared_ptr<RequestState> &state
     applyInitializeDefaults(request);
   }
 
+  if (const std::optional<std::string> abandoned = abandonedInitialize(); abandoned.has_value())
+  {
+    // The server may still process that initialize (it cannot be cancelled), so no second one
+    // is sent and nothing else either.
+    throw lifecycle::session::LifecycleError("The 'initialize' request of this client ended without an answer from the server (" + *abandoned
+                                             + "); the client cannot be used any more");
+  }
+
   const jsonrpc::JsonValue lifecycleParams = request.params.has_value() ? *request.params : jsonrpc::JsonValue::object();
   session_->enforceOutboundRequestLifecycle(request.method, lifecycleParams, state->options);
 
@@ -708,6 +716,10 @@ auto Client::Core::startLegacyRequest(const std::shared_ptr<RequestState> &state
                    static_cast<void>(self->takeAuthorizationFailure(requestId));
                    if (const auto *error = std::get_if<RouterError>(&result))
                    {
+                     if (isInitializeRequest)
+                     {
+                       self->abandonInitialize(requestId, error->message);
+                     }
                      state->completion.complete(RequestOutcome {makeAbandonedResponse(requestId, *error), error->exception});
                      return;
                    }
@@ -717,9 +729,37 @@ auto Client::Core::startLegacyRequest(const std::shared_ptr<RequestState> &state
                    {
                      self->forgetUnsentInitialize(requestId, response);
                    }
+                   else if (isInitializeRequest)
+                   {
+                     // Still pending here: the answer is not the server's (a timeout, an abort).
+                     const auto *failure = std::get_if<jsonrpc::ErrorResponse>(&response);
+                     self->abandonInitialize(requestId, failure != nullptr ? failure->error.message : std::string("no answer"));
+                   }
                    state->completion.complete(RequestOutcome {std::move(response), nullptr});
                  }));
   sending->store(false);
+}
+
+auto Client::Core::abandonInitialize(const jsonrpc::RequestId &requestId, std::string_view reason) -> void
+{
+  const std::scoped_lock lock(mutex_);
+  if (!pendingInitializeRequestId_.has_value() || *pendingInitializeRequestId_ != requestId)
+  {
+    // The peer answered: handleResponse() has dealt with it.
+    return;
+  }
+  // A late answer of the server no longer completes the handshake.
+  pendingInitializeRequestId_.reset();
+  if (!hasStopped())
+  {
+    initializeAbandoned_ = std::string(reason);
+  }
+}
+
+auto Client::Core::abandonedInitialize() const -> std::optional<std::string>
+{
+  const std::scoped_lock lock(mutex_);
+  return initializeAbandoned_;
 }
 
 auto Client::Core::forgetUnsentInitialize(const jsonrpc::RequestId &requestId, const jsonrpc::Response &response) -> void

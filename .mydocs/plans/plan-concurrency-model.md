@@ -794,6 +794,9 @@ Contract changes without a signature change:
 | `Client::stop()` on an SDK-owned thread | `std::logic_error` on five thread roles | legal everywhere |
 | Dropping the last `shared_ptr<Client>` inside a callback | deferred to a reaper thread | immediate |
 | Threads owned by a client | 5 at construction, more on use | none |
+| A `sendRequestAsync` callback that is pending at `Client::stop()` (Q12) | dropped without a call | called once with an error response before `stop()` returns |
+| An `initialize` that ended without an answer from the server (Q9) | session stays initializing; later requests fail with the "only ping" lifecycle error | every later request fails at once with a `LifecycleError` naming the reason; a late answer is ignored |
+| What `Session::negotiatedParameters()` and `negotiatedProtocolVersion()` refer to (G-15) | the session's one mutable value, written during `initialize` | an immutable value per negotiation, kept for the life of the session |
 
 ## Appendix D: T0 record (2026-12-06)
 

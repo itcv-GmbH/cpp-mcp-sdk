@@ -10,10 +10,10 @@
     {"id": "GAP-P-406", "polarity": "positive", "rows": ["GAP-11"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_server_stdio", "case": "inbound loop: start() after the body returned runs the body again instead of terminating"},
     {"id": "GAP-P-407", "polarity": "positive", "rows": ["GAP-11"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_server_stdio", "case": "inbound loop: a body that destroys its own loop finishes instead of terminating", "state": "prefix"},
     {"id": "GAP-P-408", "polarity": "positive", "rows": ["GAP-22"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_server_stdio", "case": "tasks: cancelling task B completes while the status observer is still delivering task A", "state": "prefix"},
-    {"id": "GAP-P-409", "polarity": "positive", "rows": ["GAP-23"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_server_stdio", "case": "client: after an initialize request timed out the client can send initialize again", "state": "prefix"},
+    {"id": "GAP-P-409", "polarity": "positive", "rows": ["GAP-23"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_server_stdio", "case": "client: after an initialize request timed out later requests fail at once and stop() returns"},
     {"id": "GAP-P-410", "polarity": "positive", "rows": ["GAP-21", "GAP-83"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_server_stdio", "case": "server: a task tools/call whose worker cannot be started is answered instead of terminating the process"},
     {"id": "GAP-N-401", "polarity": "negative", "rows": ["GAP-11"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_server_stdio", "case": "inbound loop: two threads joining the loop at once neither race nor throw"},
-    {"id": "GAP-N-402", "polarity": "negative", "rows": ["GAP-15"], "lane": "L6", "test": "mcp_sdk_test_concurrency_gap_server_stdio", "case": "client: negotiatedParameters() read while the initialize response is handled does not race", "state": "prefix"},
+    {"id": "GAP-N-402", "polarity": "negative", "rows": ["GAP-15"], "lane": "L6", "test": "mcp_sdk_test_concurrency_gap_server_stdio", "case": "client: negotiatedParameters() read while the initialize response is handled does not race"},
     {"id": "GAP-N-403", "polarity": "negative", "rows": ["GAP-15"], "lane": "L6", "test": "mcp_sdk_test_concurrency_gap_server_stdio", "case": "server: notifications handled while initialize is handled read the negotiated state without a race", "state": "prefix"}
   ]
 }

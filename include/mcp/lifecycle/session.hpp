@@ -16,6 +16,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include <mcp/export.hpp>
 #include <mcp/jsonrpc/router.hpp>
@@ -55,10 +56,10 @@ namespace lifecycle
  * - registerRequestHandler(), registerNotificationHandler()
  * - enforceOutboundRequestLifecycle(), sendRequest(), sendRequestAsync(), sendNotification()
  * - attachTransport()
- * - state(), negotiatedProtocolVersion(), supportedProtocolVersions()
- * - negotiatedParameters() - Returns reference to internal state; NOT thread-safe for
- *   concurrent mutation. External synchronization required if used concurrently with
- *   operations that may mutate session state.
+ * - state(), negotiatedProtocolVersion(), supportedProtocolVersions(), negotiatedParameters().
+ *   What negotiatedProtocolVersion() and negotiatedParameters() return refers to a value that
+ *   never changes and lives as long as the session: a later negotiation publishes a new value
+ *   and leaves the earlier one in place, so the view or reference may be read at any time.
  * - setRole(), role()
  * - handleInitializeRequest(), handleInitializeResponse(), handleInitializedNotification()
  * - configureServerInitialization()
@@ -123,7 +124,8 @@ namespace lifecycle
  * - negotiatedProtocolVersion() noexcept
  * - role() noexcept
  * - supportedProtocolVersions() returns const ref (thread-safe, never modified after construction)
- * - negotiatedParameters() returns const optional ref (protected by mutex_)
+ * - negotiatedParameters() returns const optional ref to the value current at the call (see
+ *   Thread-Safe Methods)
  *
  * @subsection Capability Checking
  * - checkCapability() const (thread-safe)
@@ -215,6 +217,8 @@ private:
   /// Applies the lifecycle rules of sendNotification() to @p method. Returns the transport the
   /// notification goes to; null when none is attached.
   auto admitNotification(std::string_view method) -> std::shared_ptr<transport::Transport>;
+  /// Makes @p parameters the negotiated state. Called with mutex_ held.
+  auto publishNegotiatedParameters(session::NegotiatedParameters parameters) -> void;
 
   session::SessionOptions options_;
   jsonrpc::Router router_;
@@ -222,7 +226,12 @@ private:
   session::SessionState state_ = session::SessionState::kCreated;
   session::SessionRole role_ = session::SessionRole::kClient;
   bool statelessMode_ = false;
-  std::optional<session::NegotiatedParameters> negotiatedParams_;
+  /// Every negotiated state of this session, oldest first, after the empty value it starts
+  /// with. None is changed or destroyed before the session is, so what an accessor returned
+  /// stays valid.
+  std::vector<std::unique_ptr<const std::optional<session::NegotiatedParameters>>> negotiatedHistory_;
+  /// The current one: the last of negotiatedHistory_. Never null.
+  const std::optional<session::NegotiatedParameters> *negotiatedParams_ = nullptr;
   std::optional<session::ClientCapabilities> pendingClientCapabilities_;
   std::optional<session::Implementation> pendingClientInfo_;
   session::ServerCapabilities configuredServerCapabilities_;

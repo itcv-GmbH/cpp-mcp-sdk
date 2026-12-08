@@ -246,13 +246,29 @@ auto Client::Core::activeProtocolMode() const noexcept -> ClientProtocolMode
   return activeMode_;
 }
 
+/// The SDK's own text of protocol version @p version, which lives as long as the process; empty
+/// for a version the SDK does not know.
+static auto supportedVersionText(std::string_view version) noexcept -> std::string_view
+{
+  for (const std::string_view supported : sdk::kSupportedProtocolVersions)
+  {
+    if (supported == version)
+    {
+      return supported;
+    }
+  }
+  return {};
+}
+
 auto Client::Core::selectedProtocolVersion() const noexcept -> std::optional<std::string_view>
 {
   {
     const std::scoped_lock lock(mutex_);
     if (activeMode_ == ClientProtocolMode::kStateless)
     {
-      return std::string_view {activeProtocolVersion_};
+      // Not a view into activeProtocolVersion_, which a retry with another version replaces.
+      const std::string_view text = supportedVersionText(activeProtocolVersion_);
+      return text.empty() ? std::nullopt : std::optional<std::string_view>(text);
     }
   }
 

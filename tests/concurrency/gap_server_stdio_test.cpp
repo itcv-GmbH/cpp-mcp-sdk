@@ -1283,7 +1283,7 @@ TEST_CASE("inbound loop: two threads joining the loop at once neither race nor t
 // G-15: negotiated state read while initialize is handled
 // ===========================================================================
 
-TEST_CASE("client: negotiatedParameters() read while the initialize response is handled does not race", "[concurrency][gap][cm-prefix][GAP-N-402]")
+TEST_CASE("client: negotiatedParameters() read while the initialize response is handled does not race", "[concurrency][gap][GAP-N-402]")
 {
   const auto client = mcp::client::Client::create();
   const auto transport = std::make_shared<RecordingTransport>();
@@ -2002,10 +2002,11 @@ TEST_CASE("server: a task tools/call whose worker cannot be started is answered 
 }
 
 // ===========================================================================
-// G-23: initialize that timed out leaves the session initializing
+// G-23: initialize that timed out (owner decision Q9: the client is then
+// failed for good, because the server may still process that initialize)
 // ===========================================================================
 
-TEST_CASE("client: after an initialize request timed out the client can send initialize again", "[concurrency][gap][cm-prefix][GAP-P-409]")
+TEST_CASE("client: after an initialize request timed out later requests fail at once and stop() returns", "[concurrency][gap][GAP-P-409]")
 {
   const auto client = mcp::client::Client::create();
   const auto transport = std::make_shared<RecordingTransport>();
@@ -2018,24 +2019,36 @@ TEST_CASE("client: after an initialize request timed out the client can send ini
   REQUIRE(first.wait_for(kMustHappen) == std::future_status::ready);
   REQUIRE(std::holds_alternative<mcp::jsonrpc::ErrorResponse>(first.get()));
 
-  std::string refusal;
-  std::future<mcp::jsonrpc::Response> second;
-  try
+  const auto refusalOf = [](const std::function<void()> &call) -> std::string
   {
-    second = client->initialize();
-  }
-  catch (const std::exception &error)
-  {
-    refusal = error.what();
-  }
-  INFO("second initialize refused with: " << refusal);
-  REQUIRE(refusal.empty());
+    try
+    {
+      call();
+    }
+    catch (const mcp::lifecycle::session::LifecycleError &error)
+    {
+      return error.what();
+    }
+    return {};
+  };
 
-  // The second initialize went out and completes the handshake.
+  // Neither a second initialize nor any other request goes out: each is refused at once, and
+  // the refusal says why.
+  const std::string secondInitialize = refusalOf([&client]() -> void { static_cast<void>(client->initialize().get()); });
+  const std::string ping = refusalOf([&client]() -> void { static_cast<void>(client->sendRequest("ping", mcp::jsonrpc::JsonValue::object()).get()); });
+  INFO("second initialize refused with: " << secondInitialize);
+  INFO("ping refused with: " << ping);
+  CHECK(secondInitialize.find("ended without an answer from the server") != std::string::npos);
+  CHECK(secondInitialize.find("Request timed out.") != std::string::npos);
+  CHECK(ping.find("ended without an answer from the server") != std::string::npos);
+
   const std::vector<mcp::jsonrpc::Request> initializeRequests = transport->requestsFor("initialize");
-  REQUIRE(initializeRequests.size() == 2);
-  REQUIRE(client->handleResponse(mcp::jsonrpc::RequestContext {}, makeInitializeSuccess(initializeRequests.back().id)));
-  REQUIRE(second.wait_for(kMustHappen) == std::future_status::ready);
-  REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(second.get()));
-  client->stop();
+  REQUIRE(initializeRequests.size() == 1);
+  CHECK(transport->requestsFor("ping").empty());
+
+  // An answer of the server that arrives now no longer completes the handshake.
+  CHECK_FALSE(client->handleResponse(mcp::jsonrpc::RequestContext {}, makeInitializeSuccess(initializeRequests.front().id)));
+  CHECK_FALSE(client->negotiatedParameters().has_value());
+
+  REQUIRE(cm_support::completesWithin(kMustHappen, [client]() -> void { client->stop(); }));
 }

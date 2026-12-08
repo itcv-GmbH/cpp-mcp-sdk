@@ -221,7 +221,7 @@ public:
   // confirms a modern peer.
   auto activeProtocolMode() const noexcept -> ClientProtocolMode;
   // Version in use for per-request _meta (stateless), or nullopt until the
-  // probe resolves.
+  // probe resolves. The view stays valid for the life of the process.
   auto selectedProtocolVersion() const noexcept -> std::optional<std::string_view>;
 
   // Typed modern server/discover support. Sends the probe with the current

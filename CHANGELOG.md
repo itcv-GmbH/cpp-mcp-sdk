@@ -85,6 +85,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   on the client's side: the future of `dispatchSubscriptionListen()` resolves, the handler is removed, the slot is
   free and nothing of the request stays in flight. The failed send goes to the error reporter. Before, the exception
   left the subscription cancelled but registered, and every later cancel returned without effect.
+- **Session accessors**: `Session::negotiatedParameters()` and `Session::negotiatedProtocolVersion()` returned a
+  reference and a view into state that the handling of `initialize` wrote on another thread. They now refer to a
+  value that never changes and lives as long as the session: a negotiation publishes a new value, so a reference
+  taken before it still shows the state of then. `Client::selectedProtocolVersion()` returns a view that stays valid
+  for the life of the process.
 
 ### Deprecated
 - `RouterOptions::completionPool`, `RouterOptions::timeoutPool`, and `Router::applySharedPools()` are deprecated no-ops;
@@ -142,6 +147,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   that follows never overtakes it. When the notification cannot be sent, the request ends with the internal error
   "Failed to send notifications/initialized: …"; before, a `send()` that threw left it pending and the exception
   went to the caller of `Client::handleMessage()`.
+- `Client`: after an `initialize` request that ended without an answer from the server (a timeout, a transport
+  that closed), every later request of that client, a second `initialize` included, fails at once with a
+  `LifecycleError` that names the reason, and a late answer no longer completes the handshake. The server may still
+  process the first `initialize`, which the specification does not allow to cancel. Before, the session stayed in
+  the initializing state and later requests failed with "Client can only send 'ping' requests …". An `initialize`
+  that could not be sent at all may still be sent again; `Client::stop()` is not such an ending.
 - `transport::Transport::asyncSend(message, completion)`: what the SDK sends with. The default calls `send()` on the
   calling thread and completes before it returns, so a transport that only implements `send()` works unchanged. A
   transport that overrides it and reports a failure later fails the request the message carried

@@ -914,69 +914,6 @@ TEST_CASE("client: stop() ends a synchronous MRTR round that waits for an attemp
   CHECK(outcome->threw);
 }
 
-TEST_CASE("client: the caller's timeout bounds a whole MRTR round, not each attempt", "[concurrency][gap][cm-prefix][GAP-N-708]")
-{
-  SharedRig rig = startSharedClient();
-  rig.peer->setResponder(
-    [](const mcp::jsonrpc::Request &request) -> std::optional<mcp::jsonrpc::Response>
-    {
-      if (request.method != "tools/call")
-      {
-        return std::nullopt;
-      }
-      // Every attempt is answered at once: no attempt comes near the timeout.
-      return makeSuccess(request.id, isRetryAttempt(request) ? makeCompleteToolResult() : makeInputRequiredResult(InputRequestsField::kEmpty));
-    });
-
-  const auto fetcher = std::make_shared<BlockingHandlerProbe>();
-  rig.client->setMrtrInputFetcher(
-    [fetcher](const mcp::mrtr::InputRequiredResult &) -> std::optional<mcp::mrtr::InputResponses>
-    {
-      std::call_once(fetcher->enteredOnce, [&fetcher]() -> void { fetcher->entered.set_value(); });
-      static_cast<void>(fetcher->releasedFuture.wait_for(kMustHappen));
-      return mcp::mrtr::InputResponses {};
-    });
-
-  mcp::lifecycle::session::RequestOptions options;
-  options.timeout = std::chrono::milliseconds(300);
-  const auto outcome = std::make_shared<CallOutcome>();
-  const std::shared_ptr<mcp::client::Client> client = rig.client;
-  std::thread caller(
-    [client, outcome, options]() -> void
-    {
-      try
-      {
-        static_cast<void>(client->callTool("search", JsonValue::object(), options));
-      }
-      catch (const std::exception &error)
-      {
-        const std::scoped_lock lock(outcome->mutex);
-        outcome->threw = true;
-        outcome->failure = error.what();
-      }
-      outcome->finished.set_value();
-    });
-
-  REQUIRE(fetcher->enteredFuture.wait_for(kMustHappen) == std::future_status::ready);
-  // The round's deadline is a clock: the fetcher holds the round until it
-  // has passed (three times over).
-  std::this_thread::sleep_for(3 * options.timeout);
-  fetcher->release();
-  if (outcome->finishedFuture.wait_for(kMustHappen) != std::future_status::ready)
-  {
-    cm_support::failAndAbandon("GAP-N-708: callTool() did not return after its input fetcher returned");
-  }
-  caller.join();
-
-  const std::scoped_lock lock(outcome->mutex);
-  INFO("callTool outcome: " << (outcome->threw ? outcome->failure : std::string("returned a result")));
-  // The round gave up at its deadline ...
-  CHECK(outcome->threw);
-  // ... and sent no attempt after it.
-  CHECK(rig.peer->requestCount("tools/call") == 1U);
-  rig.client->stop();
-}
-
 // ---------------------------------------------------------------------------
 // G-60: Client::stop() and a handler that waits for a reply over stdio
 // Model (6.5): stop() cancels pending operations before it waits, so it

@@ -571,7 +571,7 @@ TEST_CASE("Client stop completes a pending async callback with an error and tear
   REQUIRE(callbackSawError.load());
 
   // A response that arrives afterwards finds no request and no callback.
-  REQUIRE_THROWS_AS(client->handleResponse(mcp::jsonrpc::RequestContext {}, makeSuccessfulInitializeResponse(initializeRequest.id)), mcp::lifecycle::session::LifecycleError);
+  REQUIRE_FALSE(client->handleResponse(mcp::jsonrpc::RequestContext {}, makeSuccessfulInitializeResponse(initializeRequest.id)));
   std::this_thread::sleep_for(std::chrono::milliseconds {150});
   REQUIRE(callbackCalls.load() == 1);
 

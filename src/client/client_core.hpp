@@ -342,6 +342,12 @@ private:
   /// An initialize request that ended without an answer of the peer while it was being sent
   /// was never under way: the session goes back to where a new initialize may be sent.
   auto forgetUnsentInitialize(const jsonrpc::RequestId &requestId, const jsonrpc::Response &response) -> void;
+  /// Records that the 'initialize' request @p requestId ended without an answer of the server,
+  /// for @p reason. Every later request of this client then fails at once (the server may
+  /// still process that initialize, which cannot be cancelled).
+  auto abandonInitialize(const jsonrpc::RequestId &requestId, std::string_view reason) -> void;
+  /// Why the 'initialize' request ended without an answer; empty when it did not.
+  auto abandonedInitialize() const -> std::optional<std::string>;
   auto sendRequestWithAuthCapture(std::string method, jsonrpc::JsonValue params, lifecycle::session::RequestOptions options, std::shared_ptr<SendAuthContextCapture> authCapture)
     -> std::future<jsonrpc::Response>;
   auto dispatchModernRequest(jsonrpc::Request request, lifecycle::session::RequestOptions options, std::shared_ptr<SendAuthContextCapture> authCapture = nullptr)
@@ -434,6 +440,8 @@ private:
   std::atomic<bool> subscriptionsEnabled_ {true};
   std::size_t maxConcurrentSubscriptions_ = kDefaultMaxConcurrentSubscriptions;
   std::optional<jsonrpc::RequestId> pendingInitializeRequestId_;
+  /// See abandonInitialize().
+  std::optional<std::string> initializeAbandoned_;
   std::int64_t nextRequestId_ = 1;
   sdk::ErrorReporter errorReporter_;
   std::shared_ptr<transport::Transport> transport_;

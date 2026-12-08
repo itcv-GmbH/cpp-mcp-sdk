@@ -1272,3 +1272,86 @@ TEST_CASE("client: no deferred deletion and no reaper thread exist after a clien
     CHECK(result.destroyedOn == result.handlerThread);
   }
 }
+
+TEST_CASE("client: session accessors are safe during initialize", "[concurrency][cm][CM-P-067]")
+{
+  const Rig rig;
+  std::future<Response> initialized = rig.client->initialize();
+  const std::vector<Request> sent = requestsFor(rig.peer->sent(), "initialize");
+  REQUIRE(sent.size() == 1);
+
+  // Reads every accessor of the negotiated state, over and over, while the answer is handled.
+  // Each value it sees is whole: the empty one, or the negotiated one.
+  const std::string_view negotiatedVersion = mcp::sdk::kProtocolVersion20251125;
+  std::atomic<bool> stopReading {false};
+  std::atomic<std::size_t> reads {0};
+  std::atomic<bool> whole {true};
+  std::thread reader(
+    [&rig, &stopReading, &reads, &whole, negotiatedVersion]() -> void
+    {
+      const std::shared_ptr<mcp::lifecycle::Session> session = rig.client->session();
+      while (!stopReading.load())
+      {
+        const auto parameters = rig.client->negotiatedParameters();
+        const auto version = rig.client->negotiatedProtocolVersion();
+        const auto serverCapabilities = rig.client->negotiatedServerCapabilities();
+        const auto clientCapabilities = rig.client->negotiatedClientCapabilities();
+        const auto &sessionParameters = session->negotiatedParameters();
+        const auto sessionVersion = session->negotiatedProtocolVersion();
+        static_cast<void>(rig.client->selectedProtocolVersion());
+        static_cast<void>(serverCapabilities);
+        static_cast<void>(clientCapabilities);
+
+        const bool allWhole = (!parameters.has_value() || parameters->protocolVersion() == negotiatedVersion) && (!version.has_value() || *version == negotiatedVersion)
+          && (!sessionParameters.has_value() || sessionParameters->protocolVersion() == negotiatedVersion) && (!sessionVersion.has_value() || *sessionVersion == negotiatedVersion);
+        if (!allWhole)
+        {
+          whole.store(false);
+        }
+        reads.fetch_add(1);
+      }
+    });
+
+  REQUIRE(eventually([&reads]() -> bool { return reads.load() > 0; }));
+  rig.peer->deliverResponse(makeSuccess(sent.front().id, makeInitializeResult()));
+  const bool answered = initialized.wait_for(kBound) == std::future_status::ready;
+  const std::size_t readsAtAnswer = reads.load();
+  const bool readAfterwards = eventually([&reads, readsAtAnswer]() -> bool { return reads.load() > readsAtAnswer + 100; });
+  stopReading.store(true);
+  reader.join();
+
+  REQUIRE(answered);
+  CHECK(readAfterwards);
+  CHECK(whole.load());
+  CHECK(rig.client->negotiatedProtocolVersion() == std::optional<std::string_view>(negotiatedVersion));
+  rig.client->stop();
+}
+
+TEST_CASE("client: an accessor never returns a view into state a later initialize replaces", "[concurrency][cm][CM-N-071]")
+{
+  const Rig rig;
+  const std::shared_ptr<mcp::lifecycle::Session> session = rig.client->session();
+
+  const std::optional<mcp::lifecycle::session::NegotiatedParameters> &before = session->negotiatedParameters();
+  REQUIRE_FALSE(before.has_value());
+
+  std::future<Response> initialized = rig.client->initialize();
+  const std::vector<Request> sent = requestsFor(rig.peer->sent(), "initialize");
+  REQUIRE(sent.size() == 1);
+  rig.peer->deliverResponse(makeSuccess(sent.front().id, makeInitializeResult()));
+  REQUIRE(initialized.wait_for(kBound) == std::future_status::ready);
+
+  // What an accessor returned is the state of that moment: the negotiation published a new
+  // value next to it instead of writing into it.
+  CHECK_FALSE(before.has_value());
+  const std::optional<mcp::lifecycle::session::NegotiatedParameters> &after = session->negotiatedParameters();
+  REQUIRE(after.has_value());
+  CHECK(&after != &before);
+
+  const std::optional<std::string_view> version = session->negotiatedProtocolVersion();
+  REQUIRE(version.has_value());
+  rig.client->stop();
+  // The view outlives the stop of the client; it lives as long as the session.
+  CHECK(*version == mcp::sdk::kProtocolVersion20251125);
+  CHECK(after->protocolVersion() == mcp::sdk::kProtocolVersion20251125);
+}

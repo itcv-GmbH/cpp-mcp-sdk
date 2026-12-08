@@ -452,6 +452,15 @@ auto NegotiatedParameters::instructions() const noexcept -> const std::optional<
   return instructions_;
 }
 
+/// The history a session starts with: before the first negotiation the current value is an
+/// empty one.
+static auto initialNegotiatedHistory() -> std::vector<std::unique_ptr<const std::optional<NegotiatedParameters>>>
+{
+  std::vector<std::unique_ptr<const std::optional<NegotiatedParameters>>> history;
+  history.push_back(std::make_unique<const std::optional<NegotiatedParameters>>());
+  return history;
+}
+
 // Session implementation
 Session::Session(SessionOptions options)
   : options_(std::move(options))
@@ -464,7 +473,15 @@ Session::Session(SessionOptions options)
         opts.runtime = runtimePtr;
         return opts;
       }())
+  , negotiatedHistory_(initialNegotiatedHistory())
+  , negotiatedParams_(negotiatedHistory_.front().get())
 {
+}
+
+auto Session::publishNegotiatedParameters(NegotiatedParameters parameters) -> void
+{
+  negotiatedHistory_.push_back(std::make_unique<const std::optional<NegotiatedParameters>>(std::move(parameters)));
+  negotiatedParams_ = negotiatedHistory_.back().get();
 }
 
 auto Session::registerRequestHandler(std::string method, jsonrpc::RequestHandler handler) -> void
@@ -648,11 +665,11 @@ auto Session::state() const noexcept -> SessionState
 auto Session::negotiatedProtocolVersion() const noexcept -> std::optional<std::string_view>
 {
   const std::scoped_lock lock(mutex_);
-  if (!negotiatedParams_)
+  if (!negotiatedParams_->has_value())
   {
     return std::nullopt;
   }
-  return negotiatedParams_->protocolVersion();
+  return (*negotiatedParams_)->protocolVersion();
 }
 
 auto Session::supportedProtocolVersions() const -> const std::vector<std::string> &
@@ -663,7 +680,7 @@ auto Session::supportedProtocolVersions() const -> const std::vector<std::string
 auto Session::negotiatedParameters() const -> const std::optional<NegotiatedParameters> &
 {
   const std::scoped_lock lock(mutex_);
-  return negotiatedParams_;
+  return *negotiatedParams_;
 }
 
 auto Session::setStatelessMode(bool enabled) -> void
@@ -749,7 +766,8 @@ auto Session::handleInitializeRequest(const jsonrpc::Request &request) -> jsonrp
   }
 
   // Store negotiated parameters
-  negotiatedParams_.emplace(*negotiatedVersion, clientCaps, configuredServerCapabilities_, clientInfo, configuredServerInfo_, configuredServerInstructions_);
+  publishNegotiatedParameters(
+    NegotiatedParameters(*negotiatedVersion, clientCaps, configuredServerCapabilities_, clientInfo, configuredServerInfo_, configuredServerInstructions_));
 
   // Transition to initialized state
   state_ = SessionState::kInitialized;
@@ -850,7 +868,7 @@ auto Session::acceptInitializeResponse(const jsonrpc::Response &response) -> voi
     clientInfo = *pendingClientInfo_;
   }
 
-  negotiatedParams_.emplace(serverVersion, std::move(clientCaps), serverCaps, std::move(clientInfo), serverInfo, std::move(instructions));
+  publishNegotiatedParameters(NegotiatedParameters(serverVersion, std::move(clientCaps), serverCaps, std::move(clientInfo), serverInfo, std::move(instructions)));
   pendingClientCapabilities_.reset();
   pendingClientInfo_.reset();
 
@@ -1026,7 +1044,7 @@ auto Session::checkCapability(std::string_view capability) const -> bool
 {
   const std::scoped_lock lock(mutex_);
 
-  if (!negotiatedParams_)
+  if (!negotiatedParams_->has_value())
   {
     return false;
   }
@@ -1034,13 +1052,13 @@ auto Session::checkCapability(std::string_view capability) const -> bool
   // Check client capabilities if we're the server
   if (role_ == SessionRole::kServer)
   {
-    return negotiatedParams_->clientCapabilities().hasCapability(capability);
+    return (*negotiatedParams_)->clientCapabilities().hasCapability(capability);
   }
 
   // Check server capabilities if we're the client
   if (role_ == SessionRole::kClient)
   {
-    return negotiatedParams_->serverCapabilities().hasCapability(capability);
+    return (*negotiatedParams_)->serverCapabilities().hasCapability(capability);
   }
 
   return false;
