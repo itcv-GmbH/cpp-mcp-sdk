@@ -245,9 +245,9 @@ Consequences that are part of the contract:
 
 ### 6.7 Client
 
-- `ClientCore` on the protocol strand. All state behind `Client::mutex_` moves there.
+- `ClientCore` keeps its state behind `Client::mutex_`, like the simplified router (decision D17; the first version of this plan put it on the protocol strand). The lock is never held while user code runs or a completion is delivered. The core waits in one place, on one `AsyncScope`. `Client` is a handle over the shared core.
 - Synchronous accessors that return references or views (`negotiatedParameters()`, `negotiatedProtocolVersion()`, `session.cpp:633-652`) read an immutable snapshot that is published once per negotiation and kept for the lifetime of the core (row G-15).
-- The version-mismatch retry, the MRTR rounds and the `server/discover` probe gate become completion chains. Requests issued while the probe runs are queued on the strand.
+- The version-mismatch retry, the MRTR rounds and the `server/discover` probe gate become completion chains. Requests issued while the probe runs are queued in the core.
 - The typed synchronous methods keep blocking their caller. That is always safe (M7) except on the driving thread of a manual runtime.
 - Subscriptions are operations in the scope. No thread per subscription.
 - `Transport` gains `asyncSend(Message, SendContext, Completion<void>)`. The default implementation runs the existing `send()` on the blocking executor, so user-written transports keep working. `SendContext` carries the cancel token, the auth capture and the per-request headers that thread-locals carry today.
@@ -544,7 +544,7 @@ A deviation is not an approved reduction in scope. Each one names its unlock pat
 | DEV-1 (pre-registered, not yet invoked) | On Windows, a stdin read that cannot be interrupted is abandoned at stop: the reader thread keeps only shared state and ends with the process | No verified way yet to cancel a synchronous console or pipe read from another thread | CM-01 and CM-07 for the stdio server on Windows | STD establishes whether `CancelIoEx`/`CancelSynchronousIo` works; if it does, DEV-1 is never invoked |
 | DEV-2 | A legacy `RequestHandler` whose future is not ready holds one blocking-executor thread. That work holds the router core and its runtime until the future is fulfilled. On a manual runtime a 1 ms timer looks at the future again instead | `std::future` has no continuation; the signature is public since before 0.2.5. A runtime destroyed while a thread is parked would wait for the user's future in its destructor | CM-02 for user-supplied legacy handlers only | The owner removes the future-returning handler type (decision D7) |
 | DEV-3 | The policy check is pattern-based | A semantic check needs a clang plugin | CM-01, CM-02, CM-04, CM-05, CM-18 are proved by the pattern record plus sanitizer lanes, not by a proof | A clang-tidy check, if the owner wants one |
-| DEV-4 | The router keeps its protocol state behind one mutex instead of on a strand. Rule M7 holds in substance: fulfilling a future never needs the handler executor | Eleven spot-check rounds ended in MISMATCH, and from round 5 on most findings were teardown defects in the router. Its synchronous public methods had to wait for the strand from every thread, and each case needed a gate of its own (Appendix F.5) | CM-04 and M7 for `src/jsonrpc/` | None planned. The policy record (`mutex: 1`, no `lock_ref_param`, no `manual_unlock`) shows that the lock is taken in one scope at a time and never handed on; the TSan lane and the round-12 review (Appendix F.6) found no user code under it. CLI and SRV decide in their own packages whether they follow this model |
+| DEV-4 | The router keeps its protocol state behind one mutex instead of on a strand, and so does the client (decision D17). Rule M7 holds in substance: fulfilling a future never needs the handler executor | Eleven spot-check rounds ended in MISMATCH, and from round 5 on most findings were teardown defects in the router. Its synchronous public methods had to wait for the strand from every thread, and each case needed a gate of its own (Appendix F.5). The client's public methods are synchronous too | CM-04 and M7 for `src/jsonrpc/` and `src/client/` | None planned. The policy record (`mutex: 1`, no `lock_ref_param`, no `manual_unlock`) shows that the router's lock is taken in one scope at a time and never handed on; the TSan lane and the round-12 review (Appendix F.6) found no user code under it. SRV decides in its own package whether it follows this model |
 
 Rows under a deviation can reach **locally exercised** at most until the unlock.
 
@@ -610,6 +610,8 @@ D1 to D15 were decided by the owner on 2026-12-06: every recommendation below wa
 | D14 | Consumer dry-run before the tag | Recommended this time: the handler threading contract changes. The earlier decision (none) was made for an additive release |
 | D15 | `boost::asio::any_io_executor` in the public `Runtime` API | Accept. Public headers already expose `boost::asio::thread_pool` |
 | D16 | The router after eleven failed M2 spot-checks | **Decided by the owner on 2026-12-08:** simplify the router instead of running a twelfth round on the strand-confined core. One state lock, one activity gate, one ordered callback queue (deviation DEV-4, Appendix F.5) |
+| D17 | Where the client keeps its state (package CLI) | **Decided by the owner on 2026-12-08:** like the simplified router: one lock that is never held while user code runs, one place that waits, a handle over a shared core. Not on a strand (DEV-4 extended to `src/client/`) |
+| D18 | Review of the round-12 fixes | **Decided by the owner on 2026-12-08:** one bounded check, limited to the round-12 fixes and their records, while CLI starts. A crash, race or deadlock it finds is fixed; remarks on wording go to REL (Appendix F.6) |
 
 Set by the implementer unless the owner objects:
 
@@ -1203,7 +1205,7 @@ Saved uncommitted in `.docs/requirements/concurrency-audit-2026-12-06/evidence-h
 
 ## Appendix F: M2 record — RT + RTR (2026-12-07)
 
-Branch `rt/work`, stacked directly atop `fix/concurrency-h0` (`3ffb0eb`). Commits `75ec9af..ad57218` implement packages **RT** and **RTR** jointly per section 10 (*"RT closes with RTR"*). Commits `465c559..d205347` replace the router core (section F.5); sections F.1 to F.4 describe the state before that and are kept as the record of rounds 1 to 11. Nothing is pushed.
+Branch `rt/work`, stacked directly atop `fix/concurrency-h0` (`3ffb0eb`). Commits `75ec9af..ad57218` implement packages **RT** and **RTR** jointly per section 10 (*"RT closes with RTR"*). Commits `465c559..d205347` replace the router core (section F.5); sections F.1 to F.4 describe the state before that and are kept as the record of rounds 1 to 11. Commits `3b97def..501228d` close the findings of round 12 (section F.6). Nothing is pushed.
 
 ### F.1 Packages, closed rows and scenarios activated
 
@@ -1369,3 +1371,89 @@ Coverage that replaces the twelve tags, in `tests/jsonrpc_router_model_test.cpp`
 - "(e) R9-3": the handler executor throws on the thread that calls `dispatchInbound()`; all 16 requests complete and no handler runs.
 
 **Spot-check.** Round 12 reviewed `d205347` and this section. Section F.6 records its findings and what was done about each.
+
+### F.6 Round 12 and what was done about it (2026-12-08)
+
+Commits: `3b97def` (router, its tests and headers, changelog, allow-list wording, the corrections to this plan, the report), `48f507a` (one `const` that clang-tidy asked for), `6209ba8` and `501228d` (two races in tests, found by the Linux lane; see below).
+
+**Round 12** (`.mydocs/plans/concurrency-model/m2-spot-check-round12.md`, unedited) reviewed `d205347`. Verdict: MISMATCH. It is the first round that found no use after free, no data race and no deadlock between router threads. The reviewer ran about 700 fresh adversarial runs on Release, ASan+UBSan and TSan, confirmed the reproducer table of F.5 tag by tag, and rebuilt its twelve refused-completion tags with admitted requests (72 of 72 runs pass). It reported eleven items.
+
+| ID | Finding | What was done |
+|---|---|---|
+| R12-1 | `stop()` and `~Router()` returned while a completion that was delivered through a `Responder`, or for a refused request, was still running | Fixed. Every completion is delivered inside a frame (`completeWith()`) |
+| R12-2 | Threads that keep calling the router keep `stop()` waiting; the known limit named one method only | Documented, not changed. Closing R12-1 means that a refused call holds a frame while its completion runs, so `stop()` waits for the calls that are in progress. `router.hpp` (`stop()`), the comment above `Router::Core` and the known limit in F.5 say so. A bound would need per-frame sequence numbers in `AsyncScope` |
+| R12-3 | On a manual runtime a pending legacy future blocked `poll()`, `waitForActiveCallbacks()` and `stopOutboundRequests()` | Fixed. A manual runtime has no thread to park, so a 1 ms timer looks at the future again. The waiting functions no longer poll (R12-4) |
+| R12-4 | On a manual runtime `quiesce()` polled from inside `poll()`; handlers that wait for the router nested until the stack overflowed | Fixed. `quiesce()` never drives the runtime. On a manual runtime it runs the queued callbacks on the calling thread; work that is posted and not yet polled holds no frame and sees the stop flags when it runs |
+| R12-5 | A legacy outbound id that was still in flight was accepted again after 65,536 newer ids and displaced the first request (present since RTR) | Fixed. An id that is in flight is refused in every mode |
+| R12-6 | After `Runtime::shutdown()` a `Completion` that is bound to another, live executor runs on the calling thread | Documented, not changed. The router cannot tell a completion bound to its own stopped runtime, which would be dropped, from one bound elsewhere. `router.hpp` and `completeWith()` say so. `Completion` is internal (`mcp::detail`) |
+| R12-7 | "Posted work carries weak references only" was false for the DEV-2 post | Changed and documented. A `Responder` now refers to the core weakly, so one that user code keeps holds nothing back. The work that parks a blocking thread on a legacy future holds the core on purpose: without it, destroying the runtime waits for the user's future. The reviewer's `a6a` reproducer showed that while the weak reference was being introduced. DEV-2 says so |
+| R12-8 | The threading documentation differed from the code: callbacks after shutdown, the sender for a late `tasks/cancel`, callbacks nested in a handler that waits | Corrected in `router.hpp`, `handler_types.hpp` and `CHANGELOG.md` |
+| R12-9 | "Leaf lock, no post under it" was not literally true: the scope's own lock and the arming and cancelling of a timer run under the mutex | Wording corrected in the comment above `Router::Core`, in section 6.6, in DEV-4 and in the allow-list justification |
+| R12-10 | Record rows without a file behind them; two weak tests | The rows of F.5 now say what the files show. The records below save the build output and every exit status (`capture-status.log`). The always-true `CHECK` bounds the report count; the comment of "(e) R9-3" no longer claims a race |
+| R12-11 | Observations | A response that overtakes the posted send now cancels that send. A waiting thread no longer runs a second handler on a manual runtime (R12-4). Unchanged, by design: requests wait for `stop()` on an adopted handler context that is stopped while I/O runs; a timeout admitted before `Runtime::shutdown()` completes at `stop()`; `dispatchRequest()` counts its handler as started at admission; a callback that cannot be queued for lack of memory runs out of order |
+
+**Behaviour that changed against `d205347`.** All of it concerns unreleased or internal API.
+- `stop()` and `~Router()` wait for completions that are delivered through a `Responder` and for refused requests.
+- On a manual runtime `stop()`, `stopOutboundRequests()` and `waitForActiveCallbacks()` do not poll. Queued callbacks run on the calling thread.
+- A `Responder` that is kept after `~Router()` does nothing and holds nothing.
+
+**Tests added** in `tests/jsonrpc_router_model_test.cpp`:
+- "router: stop waits for a completion delivered through a Responder or for a refused request" (R12-1).
+- "router: an outbound request id that is still in flight is refused however many ids were used since" (R12-5).
+- "router: on a manual runtime a pending legacy future does not hold up poll()" (R12-3).
+- "router: on a manual runtime handlers that wait for the router's callbacks run one after the other" (R12-4).
+- "router: a Responder that outlives the router does not keep the runtime alive" (R12-7).
+
+**Reviewer reproducers**, run on Release, ASan+UBSan and TSan on the tree that became `3b97def`. The later commits change one `const` in the HTTP server and two test files. Logs: `evidence-m2-501228d/reproducers-3b97def/`.
+
+| Suite | Runs passed at `d205347` | Runs passed at `3b97def` |
+|---|---|---|
+| `run_r3.py`, `run_r3_deep.py`, `run_r4_verify.py`, `run_r6.py`, `run_r11.py` | all (54, 18, 9, 30, 39) | all, unchanged |
+| `run_r7.py`, `run_r8.py`, `run_r9.py`, `run_r9_w2.py`, `run_r9_verify.py`, `run_r10.py` | 24 of 33, 24 of 36, 33 of 36, 6 of 9, 9 of 15, 36 of 51 | unchanged: the same 16 tags fail, for the reasons given in F.5 |
+| `run_r12.py --runs 3` (67 tags, 603 runs) | not run as one suite | 574 of 603 |
+
+The 29 failing runs of `run_r12.py` are four tags:
+- `r12-a21` (9 runs) records R12-6, which is documented and unchanged.
+- `r12-a15` (9 runs) expects the runtime to expire while the DEV-2 post is queued. The post holds the core on purpose (R12-7).
+- `r12-a6b` (9 runs): `poll()` no longer blocks (`firstPollBlocked…=0`). The test then expects the response without polling again; on a manual runtime the timer needs a poll.
+- `r12-a1-storm-dispatchRequest` (2 of 3 TSan runs) is R12-2.
+
+The tags of R12-1, R12-3 (`a6c`), R12-4, R12-5 and the manual-runtime observation (`a9a`, `a9b`, `a6c`, `a22`, `a22b`, `a11`, `a13`) pass in all 9 runs each.
+
+**Records.** Saved uncommitted in `.docs/requirements/concurrency-audit-2026-12-06/evidence-m2-501228d/` (taken at `501228d21b9d0e276411437137aed39f32dbde09`, `dirty: false`; only this plan update commit follows). They supersede the records of F.5. `capture-status.log` holds the commit, the dirty count before and after, and the exit status of every step.
+
+| Check | Result |
+|---|---|
+| macOS builds: Release (`build/cm`), auth-off, ASan+UBSan, TSan (`build-macos-*.log`, incremental) | exit 0 in all four; no warning or error line in the saved output |
+| macOS Release full gating suite (`ctest -LE "cm_prefix"`) | 124 of 124 pass (131 s) |
+| macOS ASan+UBSan full gating suite | 124 of 124 pass (82 s) |
+| macOS TSan full gating suite | 124 of 124 pass (72 s, 0 TSan warnings) |
+| macOS auth-off lane | 103 of 103 pass (114 s) |
+| `run_checks.py` and the 8 Python tooling unit-test suites | 7 of 7 checks pass; 264 unit tests pass |
+| Pre-RTR falsification (`pre-rtr-falsification.log`, copied from `evidence-m2-d205347/`) | unchanged |
+| macOS isolated scenarios (`L1-cm-isolated-macos`, `--verify`) | 186 run: all 79 active pass; all 107 `prefix` fail (101) or crash (6); `--verify` exits 0. Same result per scenario as at `d205347` |
+| macOS L6 TSan isolated scenarios (`L6-cm-isolated-tsan-macos`, `--verify`) | 4 `prefix` run, all 4 fail as expected; `--verify` exits 0 |
+| L8 200× TSan soak (the 8 RT+RTR suites) | 1600 of 1600 runs pass (1189 s, 0 TSan warnings) |
+| Linux GCC 14 (`ubuntu:24.04` container): incremental build | exit 0; no error line, no warning line other than deprecation warnings |
+| Linux GCC 14: full gating suite | 124 of 124 pass (110 s) |
+| Linux GCC 14: the two corrected tests, 50 times each (`ctest-linux-gcc14-fixed-tests-50x.log`) | 100 of 100 runs pass |
+| Linux GCC 14: isolated scenarios (`L1-cm-isolated-linux-gcc14`) | 186 run: all 79 active pass; 106 `prefix` fail (100) or crash (6); 1 `prefix` passes on libstdc++ (`GAP-P-806`, as before), which is why `--verify` exits 1. Same result per scenario as at `d205347` |
+| L9 full benchmark (`bench-macos-501228d21b9d0e276411437137aed39f32dbde09.json`) | 8 scenarios complete, 0 background errors, on the second run. The first run, straight after the isolated HTTP scenarios, failed its last scenario with `EADDRNOTAVAIL`: the benchmark opens one connection per request and the loopback ports had not drained (`bench-macos-first-run-port-exhaustion.txt`) |
+
+Benchmark at 64 concurrent requests, against `d205347` on the same machine. The HTTP figures were 6299 and 6197 req/s in a run at `48f507a`, so the differences are within what two runs differ by.
+
+| Scenario | req/s at `d205347` | req/s at `501228d` | p50 ms at `d205347` | p50 ms at `501228d` |
+|---|---|---|---|---|
+| stdio `ping` | 97470 | 102269 | 0.663 | 0.618 |
+| stdio `tools/call` | 55726 | 57413 | 1.157 | 1.113 |
+| HTTP `ping` | 6508 | 5923 | 9.726 | 10.609 |
+| HTTP `tools/call` | 5886 | 5526 | 10.778 | 11.255 |
+
+**Two test races that the Linux lane found.** Both are in tests, neither in the SDK. The failed runs are kept in `evidence-m2-501228d/linux-flaky-runs/`.
+- At `48f507a`, `mcp_sdk_test_coverage_server` ("coverage: modern tasks/cancel drives the 2026-07-28 observer branch through the registry") failed its wait and then ran into the ctest timeout. `BlockUntilReleased::release()` set its flag without the mutex, so a tool handler between its predicate check and its wait missed the wakeup; `~Server` then waited for that worker. The cause is read from the code; the failure was not reproduced on demand. `6209ba8` sets the flag under the mutex.
+- At `6209ba8`, `mcp_sdk_test_runtime` ("runtime: concurrent shutdown and concurrent execute drain all queued completions…") counted 0 and 1943 dropped completions instead of 2000. The test released the thread that blocks the queue before `Runtime::shutdown()` was certain to have begun; released first, that thread ran the queue. `501228d` makes this test and two tests with the same pattern wait for `isShutdown()`, and replaces an always-true count with "every completion is delivered once".
+- In the failed run at `48f507a` two `prefix` scenarios of the HTTP server ended differently than at `d205347` (`GAP-P-312` crashed instead of failing, `GAP-P-314` passed). They belong to package HSV, which is not implemented, and vary between runs; the run at `501228d` matches `d205347` again.
+
+**Review of these fixes.** Decided by the owner on 2026-12-08: one bounded check, limited to the round-12 fixes and their records. A crash, race or deadlock it finds is fixed; remarks on wording go to package REL. Its report is added to `.mydocs/plans/concurrency-model/` unedited.
+
+**Decision for package CLI**, by the owner on 2026-12-08: the client holds its state like the simplified router (one lock that is never held while user code runs, one place that waits, a handle over a shared core), not on a strand (decision D17).
