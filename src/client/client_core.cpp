@@ -50,6 +50,7 @@
 #include "mcp/util/task.hpp"
 #include "mcp/util/task_receiver.hpp"
 #include "mcp/util/task_status.hpp"
+#include "transport/http/http_client_runtime_access.hpp"
 
 namespace mcp::client
 {
@@ -109,16 +110,30 @@ public:
     bool clientStopped = false;
     try
     {
+      if (isClientStopped())
+      {
+        // A client that is stopping asks for the token of the session DELETE, which uses no
+        // context. Its stop() gives that DELETE up at its bound without waiting for this call,
+        // so the provider is called once here: a call that outlasts the stop is followed by
+        // no other call into the application.
+        token = state_->provider->accessToken();
+      }
       // Prefer an atomic (token, authorizationContext) snapshot when the
       // underlying provider implements it so concurrent rotations cannot pair
       // an old token with a new context key.
-      if (std::optional<TokenWithContext> snapshot = state_->provider->accessTokenWithContext(); snapshot.has_value())
+      else if (std::optional<TokenWithContext> snapshot = state_->provider->accessTokenWithContext(); snapshot.has_value())
       {
         if (context_.onTokenAcquired)
         {
           context_.onTokenAcquired(snapshot->authorizationContext);
         }
         token = std::move(snapshot->token);
+      }
+      else if (isClientStopped())
+      {
+        // That call stopped the client, or the client stopped while it ran: the provider is
+        // not called again.
+        clientStopped = true;
       }
       else
       {
@@ -128,16 +143,10 @@ public:
         // if a concurrent rotation may have torn the (token, context) pair.
         const std::uint64_t activeBefore = state_->activeUnauthorizedCalls.load(std::memory_order_acquire);
         const std::uint64_t completedBefore = state_->completedUnauthorizedCalls.load(std::memory_order_acquire);
-        // A client that is stopping still asks for the token of the session DELETE. Its stop()
-        // gives that DELETE up at its bound without waiting for this call.
-        const bool stoppedBefore = state_->clientStopped && state_->clientStopped();
         token = state_->provider->accessToken();
-        // The client has stopped, or that call stopped it: the provider is not called again,
-        // which could be a call into the application after stop() has returned. The DELETE
-        // uses no context.
-        const bool stoppedAfter = state_->clientStopped && state_->clientStopped();
-        clientStopped = stoppedAfter && !stoppedBefore;
-        if (!stoppedAfter)
+        // The same after this call: no call of the provider follows it on a stopped client.
+        clientStopped = isClientStopped();
+        if (!clientStopped)
         {
           const std::optional<std::string> context = state_->provider->authorizationContext();
           const std::uint64_t activeAfter = state_->activeUnauthorizedCalls.load(std::memory_order_acquire);
@@ -222,6 +231,8 @@ public:
   [[nodiscard]] auto authorizationContext() const -> std::optional<std::string> override { return state_->provider->authorizationContext(); }
 
 private:
+  [[nodiscard]] auto isClientStopped() const -> bool { return state_->clientStopped && state_->clientStopped(); }
+
   auto throwIfCancelled() const -> void
   {
     if (context_.isCancelled && context_.isCancelled())
@@ -465,6 +476,11 @@ auto Client::Core::connectHttp(const transport::http::HttpClientOptions &options
   { exchanges->asyncExecute(std::move(request), std::move(completion)); };
   // For what waits with a thread of its own: a response that is read whole needs no thread of the runtime.
   config.requestExecutor = [exchanges](const transport::http::ServerRequest &request) -> transport::http::ServerResponse { return exchanges->execute(request); };
+  // These exchanges call the resolver and the address policy of the application: the stop of
+  // the transport waits for such a call like for a hook it calls itself.
+  config.waitForExecutorCalls = [exchanges](const std::optional<std::chrono::steady_clock::time_point> &deadline) -> bool
+  { return transport::http::detail::HttpClientRuntimeAccess::waitForUserCode(*exchanges, deadline); };
+  config.isInExecutorCall = [exchanges]() -> bool { return transport::http::detail::HttpClientRuntimeAccess::isInUserCode(*exchanges); };
 
   connectHttpTransport(std::move(config));
 }

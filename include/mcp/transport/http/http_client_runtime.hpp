@@ -14,6 +14,11 @@ namespace mcp::transport::http
 
 using HttpRequestHandler = std::function<ServerResponse(const ServerRequest &)>;
 
+namespace detail
+{
+struct HttpClientRuntimeAccess;
+}  // namespace detail
+
 class MCP_SDK_EXPORT HttpClientRuntime
 {
 public:
@@ -38,7 +43,8 @@ public:
   /// Starts one exchange and returns at once. @p completion gets the response, or the failure
   /// with the exception execute() would have thrown, on a thread of the runtime's I/O executor;
   /// it must not block. The application's `dnsResolver` and `addressFilter` run on the
-  /// runtime's blocking executor. `request.cancellation` ends the exchange from any thread.
+  /// runtime's blocking executor. `request.cancellation` ends the exchange from any thread; an
+  /// exchange that was cancelled (also by cancelInFlight()) calls neither of the two again.
   auto asyncExecute(http::ServerRequest request, ::mcp::detail::Completion<http::ServerResponse> completion) const -> void;
 
   /// Aborts every exchange currently in flight on this runtime (resolve,
@@ -47,6 +53,8 @@ public:
   auto cancelInFlight() const noexcept -> void;
 
 private:
+  friend struct detail::HttpClientRuntimeAccess;
+
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };

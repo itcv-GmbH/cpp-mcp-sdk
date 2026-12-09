@@ -118,6 +118,8 @@ public:
     , reconnectDelay_(config.options.reconnectDelay)
     , listenRetryAttempts_(config.options.limits.maxRetryAttempts)
     , sessionTerminationTimeout_(config.options.sessionTerminationTimeout)
+    , waitForExecutorCalls_(config.waitForExecutorCalls)
+    , isInExecutorCall_(config.isInExecutorCall)
     , runtime_(config.runtime != nullptr ? config.runtime : runtime::Runtime::shared())
     , inboundMessageHandler_(config.inboundMessageHandler)
     , handlerStrand_(config.inboundMessageHandlerMayBlock ? std::optional<HandlerStrand>(boost::asio::make_strand(runtime_->handlerExecutor())) : std::nullopt)
@@ -223,6 +225,9 @@ public:
       ended = ended && waited->deliveries.joinUntil(deadline);
     }
     ended = ended && ClientAccess::waitForHookCalls(client_, deadline);
+    // The same for what the executor of the exchanges calls itself: the operations are
+    // cancelled, so their exchanges are, and a call that is in progress for one returns first.
+    ended = ended && waitForExecutorCalls(deadline);
     if (!ended)
     {
       return false;  // unfinished_ leaves the calls to the next stop
@@ -258,7 +263,7 @@ public:
 
   [[nodiscard]] auto isCallingThreadInside() const noexcept -> bool override
   {
-    if (ClientAccess::isInHookCall(client_))
+    if (ClientAccess::isInHookCall(client_) || isInExecutorCall())
     {
       return true;
     }
@@ -387,11 +392,12 @@ private:
 
   [[nodiscard]] static auto originOf(const std::shared_ptr<Run> &run) -> ClientAccess::Origin { return {run, &run->over}; }
 
-  /// True when the calling thread is inside a hook call, or inside a call that @p run or a
-  /// run before it made (the inbound handler, reconnectDelay, the error reporter).
+  /// True when the calling thread is inside a hook call, inside a call that the executor of
+  /// the exchanges made into the application, or inside a call that @p run or a run before it
+  /// made (the inbound handler, reconnectDelay, the error reporter).
   [[nodiscard]] auto isInsideCallOf(const Run &run) const noexcept -> bool
   {
-    if (ClientAccess::isInHookCall(client_))
+    if (ClientAccess::isInHookCall(client_) || isInExecutorCall())
     {
       return true;
     }
@@ -403,6 +409,30 @@ private:
       }
     }
     return false;
+  }
+
+  [[nodiscard]] auto waitForExecutorCalls(const std::optional<std::chrono::steady_clock::time_point> &deadline) const noexcept -> bool
+  {
+    try
+    {
+      return !waitForExecutorCalls_ || waitForExecutorCalls_(deadline);
+    }
+    catch (...)
+    {
+      return true;
+    }
+  }
+
+  [[nodiscard]] auto isInExecutorCall() const noexcept -> bool
+  {
+    try
+    {
+      return isInExecutorCall_ && isInExecutorCall_();
+    }
+    catch (...)
+    {
+      return false;
+    }
   }
 
   /// What the catch block this is called in caught, as text.
@@ -830,6 +860,10 @@ private:
   std::function<std::chrono::milliseconds(std::uint32_t)> reconnectDelay_;
   std::uint32_t listenRetryAttempts_;
   std::chrono::milliseconds sessionTerminationTimeout_;
+  /// For the calls into the application that the executor of the exchanges makes itself (see
+  /// HttpClientTransportConfig). Empty when it makes none.
+  std::function<bool(const std::optional<std::chrono::steady_clock::time_point> &)> waitForExecutorCalls_;
+  std::function<bool()> isInExecutorCall_;
   std::shared_ptr<runtime::Runtime> runtime_;
   /// Shared with the executor of the client, which the operations in flight keep alive.
   Running running_ = std::make_shared<std::atomic<bool>>(false);

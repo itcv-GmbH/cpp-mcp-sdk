@@ -3051,5 +3051,389 @@ TEST_CASE("http client: stop inside a RequestExecutor returns while a request ha
   CHECK(state->handlerSendThrew.load());
 }
 
+namespace
+{
+
+/// What a CountingProvider was asked, and the call the case holds back.
+struct ProviderCalls
+{
+  std::atomic<int> token {0};
+  std::atomic<int> withContext {0};
+  std::atomic<int> context {0};
+  /// The next accessTokenWithContext() call returns only when the case releases it.
+  std::atomic<bool> holdWithContext {false};
+  Latch held;
+  Latch release;
+  Latch heldReturned;
+};
+
+/// A provider that overrides accessTokenWithContext() and has no pair to give.
+class CountingProvider final : public mcp::auth::AccessTokenProvider
+{
+public:
+  explicit CountingProvider(std::shared_ptr<ProviderCalls> calls)
+    : calls_(std::move(calls))
+  {
+  }
+
+  [[nodiscard]] auto accessToken() -> std::optional<std::string> override
+  {
+    calls_->token.fetch_add(1);
+    return std::string("model-token");
+  }
+
+  auto handleUnauthorized(const mcp::auth::AccessTokenRejection & /*rejection*/) -> void override {}
+
+  [[nodiscard]] auto authorizationContext() const -> std::optional<std::string> override
+  {
+    calls_->context.fetch_add(1);
+    return std::string("model-context");
+  }
+
+  [[nodiscard]] auto accessTokenWithContext() -> std::optional<TokenWithContext> override
+  {
+    calls_->withContext.fetch_add(1);
+    if (calls_->holdWithContext.exchange(false))
+    {
+      calls_->held.open();
+      static_cast<void>(calls_->release.waitFor(kPeerSafety));
+      calls_->heldReturned.open();
+    }
+    return std::nullopt;
+  }
+
+private:
+  std::shared_ptr<ProviderCalls> calls_;
+};
+
+}  // namespace
+
+TEST_CASE("http client: the token of the session DELETE is asked for with one accessToken call of the provider", "[concurrency][cm]")
+{
+  const auto calls = std::make_shared<ProviderCalls>();
+  const ScopeExit cleanup([&calls]() -> void { calls->release.open(); });
+
+  const auto deletesWithToken = std::make_shared<std::atomic<int>>(0);
+  ScriptedPeer peer(
+    [deletesWithToken](const PeerRequest &request, const ScriptedPeer::Writer &write) -> void
+    {
+      if (request.method == "DELETE" && request.head.find("Bearer model-token") != std::string::npos)
+      {
+        deletesWithToken->fetch_add(1);
+      }
+      answerDefault(request, write);
+    });
+  const std::shared_ptr<Client> client = connectClient(peer.endpointUrl(),
+                                                       [calls](mcp_http::HttpClientOptions &options) -> void
+                                                       {
+                                                         options.accessTokenProvider = std::make_shared<CountingProvider>(calls);
+                                                         options.enableGetListen = false;
+                                                       });
+  REQUIRE(initializeClient(*client));
+
+  // An accessTokenWithContext() call for the DELETE would outlast the stop, and a call of
+  // accessToken() would follow it once stop() has returned.
+  calls->holdWithContext.store(true);
+  const int tokenCalls = calls->token.load();
+  const int withContextCalls = calls->withContext.load();
+  const int contextCalls = calls->context.load();
+  requireReturnsWithin(kMustHappen, [client]() -> void { client->stop(); }, [&calls]() -> void { calls->release.open(); }, "Client::stop() did not return");
+
+  CHECK(calls->token.load() == tokenCalls + 1);
+  CHECK(calls->withContext.load() == withContextCalls);
+  CHECK(calls->context.load() == contextCalls);
+  CHECK(deletesWithToken->load() == 1);
+}
+
+TEST_CASE("http client: a provider call that returns to a stopped client is followed by no other call of the provider", "[concurrency][cm]")
+{
+  const auto calls = std::make_shared<ProviderCalls>();
+  const ScopeExit cleanup([&calls]() -> void { calls->release.open(); });
+  ScriptedPeer peer([](const PeerRequest &request, const ScriptedPeer::Writer &write) -> void { answerDefault(request, write); });
+  const std::shared_ptr<Client> client = connectClient(peer.endpointUrl(),
+                                                       [calls](mcp_http::HttpClientOptions &options) -> void
+                                                       {
+                                                         options.accessTokenProvider = std::make_shared<CountingProvider>(calls);
+                                                         options.enableGetListen = false;
+                                                       });
+  REQUIRE(initializeClient(*client));
+
+  calls->holdWithContext.store(true);
+  const std::future<Response> pending = client->sendRequest("tools/list", JsonValue::object());
+  REQUIRE(calls->held.waitFor(kMustHappen));
+  const int tokenCalls = calls->token.load();
+  const int contextCalls = calls->context.load();
+
+  // The provider call is a hook that stop() waits for; with a timeout it gives up.
+  CHECK_FALSE(client->stop(std::chrono::milliseconds {100}));
+  calls->release.open();
+  REQUIRE(calls->heldReturned.waitFor(kMustHappen));
+  std::this_thread::sleep_for(std::chrono::milliseconds {200});
+  CHECK(calls->token.load() == tokenCalls);
+  CHECK(calls->context.load() == contextCalls);
+  CHECK(isReadyWithin(pending, kMustHappen));
+
+  client->stop();
+}
+
+namespace
+{
+
+/// What the resolver and the address filter of a client were asked, and the resolver call
+/// that the case holds back.
+struct AddressCalls
+{
+  /// The next dnsResolver call returns only when the case releases it.
+  std::atomic<bool> holdResolver {false};
+  /// Set by the case once the stop it looks at has returned.
+  std::atomic<bool> stopReturned {false};
+  std::atomic<int> filterCalls {0};
+  std::atomic<int> resolverCallsAfterStop {0};
+  std::atomic<int> filterCallsAfterStop {0};
+  Latch held;
+  Latch release;
+  Latch heldReturned;
+  /// What the held call does before it waits for the release. Set before the call is held.
+  std::function<void()> insideResolver;
+};
+
+/// A client over Client::connectHttp(HttpClientOptions) whose endpoint is a host name: every
+/// exchange asks the resolver for its address and then the filter.
+auto connectClientByName(const ScriptedPeer &peer, const std::shared_ptr<AddressCalls> &calls) -> std::shared_ptr<Client>
+{
+  std::string endpointUrl = peer.endpointUrl();
+  const std::string literal = "127.0.0.1";
+  endpointUrl.replace(endpointUrl.find(literal), literal.size(), "model-peer.test");
+  return connectClient(endpointUrl,
+                       [calls](mcp_http::HttpClientOptions &options) -> void
+                       {
+                         options.enableGetListen = false;
+                         options.dnsResolver = [calls](std::string_view) -> std::vector<std::string>
+                         {
+                           if (calls->stopReturned.load())
+                           {
+                             calls->resolverCallsAfterStop.fetch_add(1);
+                           }
+                           if (calls->holdResolver.exchange(false))
+                           {
+                             calls->held.open();
+                             if (calls->insideResolver)
+                             {
+                               calls->insideResolver();
+                             }
+                             static_cast<void>(calls->release.waitFor(kPeerSafety));
+                             calls->heldReturned.open();
+                           }
+                           return {"127.0.0.1"};
+                         };
+                         options.addressFilter = [calls](std::string_view) -> bool
+                         {
+                           calls->filterCalls.fetch_add(1);
+                           if (calls->stopReturned.load())
+                           {
+                             calls->filterCallsAfterStop.fetch_add(1);
+                           }
+                           return true;
+                         };
+                       });
+}
+
+}  // namespace
+
+TEST_CASE("http client: stop waits for a dnsResolver call on the blocking executor and the exchange it ended does not ask the filter", "[concurrency][cm]")
+{
+  bool timeoutFirst = false;
+  SECTION("stop from another thread")
+  {
+    timeoutFirst = false;
+  }
+  SECTION("stop with a timeout gives up first")
+  {
+    timeoutFirst = true;
+  }
+
+  const auto calls = std::make_shared<AddressCalls>();
+  const ScopeExit cleanup([&calls]() -> void { calls->release.open(); });
+  ScriptedPeer peer([](const PeerRequest &request, const ScriptedPeer::Writer &write) -> void { answerDefault(request, write); });
+  const std::shared_ptr<Client> client = connectClientByName(peer, calls);
+  REQUIRE(initializeClient(*client));
+
+  // The exchange of this request asks the resolver on the blocking executor of the runtime.
+  calls->holdResolver.store(true);
+  const std::future<Response> pending = client->sendRequest("tools/list", JsonValue::object());
+  REQUIRE(calls->held.waitFor(kMustHappen));
+
+  if (timeoutFirst)
+  {
+    CHECK_FALSE(client->stop(std::chrono::milliseconds {100}));
+  }
+
+  const auto stopReturned = std::make_shared<Latch>();
+  std::thread stopper(
+    [client, calls, stopReturned]() -> void
+    {
+      client->stop();
+      calls->stopReturned.store(true);
+      stopReturned->open();
+    });
+  const bool returnedWhileInside = stopReturned->waitFor(std::chrono::milliseconds {300});
+
+  const int filterCallsAtRelease = calls->filterCalls.load();
+  calls->release.open();
+  if (!stopReturned->waitFor(kMustHappen + mcp_http::detail::kDefaultSessionTerminationTimeout))
+  {
+    cm_support::failAndAbandon("Client::stop() did not return after the dnsResolver call it waited for had returned");
+  }
+  stopper.join();
+  REQUIRE(calls->heldReturned.waitFor(kMustHappen));
+  std::this_thread::sleep_for(std::chrono::milliseconds {200});
+
+  CHECK_FALSE(returnedWhileInside);
+  // One call of the filter since: for the exchange of the session DELETE, not for the one
+  // that the stop ended.
+  CHECK(calls->filterCalls.load() == filterCallsAtRelease + 1);
+  CHECK(calls->resolverCallsAfterStop.load() == 0);
+  CHECK(calls->filterCallsAfterStop.load() == 0);
+  CHECK(isReadyWithin(pending, kMustHappen));
+}
+
+TEST_CASE("http client: stop called inside dnsResolver returns while another thread is stopping the client", "[concurrency][cm]")
+{
+  struct Inside
+  {
+    std::weak_ptr<Client> client;
+    Latch otherStopStarted;
+    Latch stopReturned;
+  };
+  const auto inside = std::make_shared<Inside>();
+  const auto calls = std::make_shared<AddressCalls>();
+  // The held call returns as soon as its own stop has.
+  calls->release.open();
+  ScriptedPeer peer([](const PeerRequest &request, const ScriptedPeer::Writer &write) -> void { answerDefault(request, write); });
+  const std::shared_ptr<Client> client = connectClientByName(peer, calls);
+  REQUIRE(initializeClient(*client));
+
+  inside->client = client;
+  calls->insideResolver = [inside]() -> void
+  {
+    static_cast<void>(inside->otherStopStarted.waitFor(kMustHappen));
+    // The other stop has to reach the point where it waits for this call.
+    std::this_thread::sleep_for(std::chrono::milliseconds {200});
+    if (const std::shared_ptr<Client> owner = inside->client.lock())
+    {
+      owner->stop();
+    }
+    inside->stopReturned.open();
+  };
+  calls->holdResolver.store(true);
+  const std::future<Response> pending = client->sendRequest("tools/list", JsonValue::object());
+  REQUIRE(calls->held.waitFor(kMustHappen));
+
+  requireReturnsWithin(
+    kMustHappen + mcp_http::detail::kDefaultSessionTerminationTimeout,
+    [client, inside]() -> void
+    {
+      inside->otherStopStarted.open();
+      client->stop();
+    },
+    []() -> void {},
+    "Client::stop() did not return while dnsResolver was calling stop() too");
+
+  CHECK(inside->stopReturned.waitFor(kMustHappen));
+  CHECK(isReadyWithin(pending, kMustHappen));
+}
+
+TEST_CASE("http transport: a send made inside the executor call of a legacy HTTP+SSE send throws", "[concurrency][cm]")
+{
+  struct Inner
+  {
+    std::mutex mutex;
+    std::weak_ptr<mcp::transport::Transport> transport;
+    std::atomic<bool> threw {false};
+    Latch ended;
+  };
+  const auto inner = std::make_shared<Inner>();
+
+  // A legacy HTTP+SSE server: no Streamable HTTP endpoint at /mcp, an SSE stream that names /rpc.
+  const mcp_http::StreamableHttpClient::RequestExecutor executor = [inner](const mcp_http::ServerRequest &request) -> mcp_http::ServerResponse
+  {
+    mcp_http::ServerResponse response;
+    response.statusCode = 200;
+    if (request.method == mcp_http::ServerRequestMethod::kGet)
+    {
+      mcp_http::setHeader(response.headers, mcp_http::kHeaderContentType, "text/event-stream");
+      response.body = "event: endpoint\ndata: /rpc\n\n";
+      return response;
+    }
+    if (request.method != mcp_http::ServerRequestMethod::kPost)
+    {
+      return response;
+    }
+
+    const RpcFields fields = rpcFieldsOf(request.body);
+    if (request.path == "/mcp")
+    {
+      response.statusCode = 404;
+      return response;
+    }
+    if (fields.method == "test/outer")
+    {
+      // This call is made by a legacy send, which has the turn of the legacy sends.
+      std::shared_ptr<mcp::transport::Transport> owner;
+      {
+        const std::scoped_lock lock(inner->mutex);
+        owner = inner->transport.lock();
+      }
+      if (owner != nullptr)
+      {
+        try
+        {
+          owner->send(notificationMessage("notifications/test/inner"));
+        }
+        catch (const std::exception &)
+        {
+          inner->threw.store(true);
+        }
+      }
+      inner->ended.open();
+    }
+    if (!fields.id.has_value())
+    {
+      response.statusCode = 202;
+      return response;
+    }
+
+    mcp_http::setHeader(response.headers, mcp_http::kHeaderContentType, "application/json");
+    response.body = jsonRpcResultBody(*fields.id, fields.method == "initialize" ? initializeResult() : resultFor(fields.method));
+    return response;
+  };
+
+  mcp_http::StreamableHttpClientOptions options;
+  options.endpointUrl = "http://127.0.0.1:9/mcp";
+  options.enableLegacyHttpSseFallback = true;
+  options.enableGetListen = false;
+  REQUIRE(options.serializeExecutorCalls);
+  const std::shared_ptr<mcp::transport::Transport> transport =
+    mcp::transport::makeStreamableHttpClientTransport(std::move(options), executor, [](const mcp::jsonrpc::Message &) -> void {});
+  {
+    const std::scoped_lock lock(inner->mutex);
+    inner->transport = transport;
+  }
+
+  transport->start();
+  requireReturnsWithin(
+    kMustHappen,
+    [transport]() -> void
+    {
+      transport->send(requestMessage(1, "initialize"));
+      transport->send(requestMessage(2, "test/outer"));
+    },
+    []() -> void {},
+    "a send() made inside the executor call of a legacy HTTP+SSE send waited for that send");
+  CHECK(inner->ended.isOpen());
+  CHECK(inner->threw.load());
+  transport->stop();
+}
+
 // NOLINTEND(llvm-prefer-static-over-anonymous-namespace, readability-function-cognitive-complexity, cppcoreguidelines-avoid-magic-numbers,
 // readability-magic-numbers)

@@ -156,9 +156,9 @@ public:
   /// @p reason, whatever else is wrong with the request, and completes the pending ones whose
   /// handler has not started yet with the same error: those handlers do not run. A handler that
   /// has started goes on, and its request stays pending; a request that `dispatchRequest()`
-  /// admitted on a threaded runtime counts as started. It does not wait; the completions of
-  /// the requests it fails run on the calling thread. It leaves outbound requests and
-  /// notifications alone.
+  /// admitted on a threaded runtime counts as started. It does not wait: it completes the
+  /// requests it fails before it returns, on the calling thread unless the completion is bound
+  /// to an executor, where it then runs. It leaves outbound requests and notifications alone.
   auto stopInboundRequests(std::string_view reason = "Router stopped before request handler started.") -> std::size_t;
 
   /// Waits until all currently active router handlers, senders and callbacks finish and the queued

@@ -431,24 +431,26 @@ public:
   /// started is not handled, and the work of a task-augmented request that has not started is
   /// not run; the peer gets no notifications/tasks/status for that task. Nothing of what was
   /// going on calls into the application after stop() has returned, with one exception: a
-  /// token provider call for the HTTP transport's session DELETE that is still running when
-  /// the DELETE is given up (sessionTerminationTimeout) goes on, and no call follows it. A
-  /// call made on a stopped client fails: a request handed to handleRequest() is answered with
-  /// an error and reaches no handler, and the callback of a sendRequestAsync() made then gets
-  /// its error on the handler executor.
+  /// call of the token provider, of a RequestExecutor, of dnsResolver or of addressFilter for
+  /// the HTTP transport's session DELETE that is still running when the DELETE is given up
+  /// (at sessionTerminationTimeout, or at the end of the timeout of stop(timeout) when that
+  /// comes first) goes on, and no call follows it; the token of that DELETE is asked for with
+  /// accessToken() alone. A call made on a stopped client fails: a request handed to
+  /// handleRequest() is answered with an error and reaches no handler, and the callback of a
+  /// sendRequestAsync() made then gets its error on the handler executor.
   /// stop() may be called on every thread and more than once: the transport is stopped
   /// once, and each call returns when the client has stopped. A request handler, a notification
   /// handler (the handler of a listen() stream included), a response callback and the work of
   /// a task-augmented request may call stop(); it then does not wait for the handler or
   /// callback it was called from, nor for callbacks queued behind that one. stop() waits for a
-  /// hook of the HTTP transport that is being called: the token provider (apart from the
-  /// call named above), waitBeforeReconnect, reconnectDelay, a RequestExecutor, and
-  /// dnsResolver and addressFilter when they are called on the thread of sendNotification()
-  /// or of a legacy HTTP+SSE send. Called from inside such a hook, it does not wait for a stop
-  /// that another thread is running, because that stop waits for the hook. A call that waits
-  /// on its thread for a RequestExecutor that is busy (serializeExecutorCalls) ends with an
-  /// error when stop() begins, so a handler that makes such a call does not keep a stop()
-  /// waiting that the executor makes.
+  /// hook of the HTTP transport that is being called: the token provider, waitBeforeReconnect,
+  /// reconnectDelay, a RequestExecutor, dnsResolver and addressFilter (apart from the calls
+  /// for the DELETE named above). Called from inside such a hook, it does not wait for a stop
+  /// that another thread is running, because that stop waits for the hook. A
+  /// sendNotification(), or a send of the legacy HTTP+SSE fallback, that waits on its thread
+  /// for a RequestExecutor that is busy (serializeExecutorCalls) ends with an error when
+  /// stop() begins, so a handler that makes such a call does not keep a stop() waiting that
+  /// the executor makes.
   auto stop() -> void;
   /// stop() that waits no longer than @p timeout for the calls into the application that are
   /// running: handlers, callbacks, and the hooks of the HTTP transport that stop() waits for.

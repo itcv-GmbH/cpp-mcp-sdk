@@ -32,6 +32,7 @@
 #include <boost/beast/core.hpp>  // NOLINT(misc-include-cleaner)
 #include <boost/beast/http.hpp>  // NOLINT(misc-include-cleaner)
 
+#include "mcp/detail/async_scope.hpp"
 #include "mcp/detail/completion.hpp"
 #include "mcp/detail/url.hpp"
 #include "mcp/runtime/runtime.hpp"
@@ -39,6 +40,7 @@
 #include "mcp/transport/http/http_client_address_blocked_error.hpp"
 #include "mcp/transport/http/sse_stream_channel.hpp"
 #include "mcp/transport/http/sse_stream_source.hpp"
+#include "transport/http/http_client_runtime_access.hpp"
 #include "transport/http/runtime_internal.hpp"
 #include "transport/http/waiting_caller.hpp"
 #if MCP_SDK_ENABLE_TLS
@@ -296,6 +298,12 @@ public:
       // The lock was not taken; an entry does not throw.
     }
   }
+
+  /// Entered for every call of the application's resolver and address policy that an
+  /// exchange makes. The call looks inside it whether its exchange was cancelled, so whoever
+  /// has cancelled the exchanges and joined this knows that none of that code runs for them
+  /// (HttpClientRuntimeAccess::waitForUserCode()).
+  ::mcp::detail::AsyncScope userCode;
 
 private:
   std::mutex mutex_;
@@ -661,14 +669,21 @@ private:
   return candidates;
 }
 
-/// The application's address policy: the candidates it permits.
-[[nodiscard]] auto applyAddressFilter(const ClientConfig &config, const std::vector<tcp::endpoint> &candidates) -> std::vector<tcp::endpoint>
+/// The application's address policy: the candidates it permits. Once @p cancelRequested is
+/// set the policy is not asked again; what is returned then is not used.
+[[nodiscard]] auto applyAddressFilter(const ClientConfig &config, const std::vector<tcp::endpoint> &candidates, const std::atomic<bool> &cancelRequested)
+  -> std::vector<tcp::endpoint>
 {
   std::vector<tcp::endpoint> accepted;
   accepted.reserve(candidates.size());
   std::string firstRejected;
   for (const tcp::endpoint &candidate : candidates)
   {
+    if (cancelRequested.load())
+    {
+      return {};
+    }
+
     const std::string addressText = candidate.address().to_string();
     if (config.options.addressFilter(addressText))
     {
@@ -925,7 +940,8 @@ private:
   };
 
   /// The application's resolver and address policy are user code: they run on the blocking
-  /// executor, on a copy of the candidates, and hand their result back to the strand.
+  /// executor, on a copy of the candidates, and hand their result back to the strand. An
+  /// exchange that has been cancelled calls neither of them any more.
   auto runAddressPolicy(AddressSource source, std::uint16_t portNumber) -> void
   {
     runUserCode_(
@@ -934,13 +950,16 @@ private:
         std::exception_ptr failure;
         try
         {
-          if (source == AddressSource::kUserResolver)
+          // The cancellation is looked at inside the frame (see ExchangeRegistry::userCode).
+          const auto userCode = self->registry_->userCode.tryEnter();
+          const std::atomic<bool> &cancelRequested = *self->cancelRequested_;
+          if (source == AddressSource::kUserResolver && !cancelRequested.load())
           {
             candidates = resolveWithUserResolver(*self->config_, portNumber);
           }
-          if (self->config_->options.addressFilter)
+          if (self->config_->options.addressFilter && !cancelRequested.load())
           {
-            candidates = applyAddressFilter(*self->config_, candidates);
+            candidates = applyAddressFilter(*self->config_, candidates, cancelRequested);
           }
         }
         catch (...)
@@ -1444,6 +1463,16 @@ auto HttpClientRuntime::cancelInFlight() const noexcept -> void
   {
     impl_->registry_->cancelAll();
   }
+}
+
+auto detail::HttpClientRuntimeAccess::waitForUserCode(const HttpClientRuntime &runtime, const std::optional<std::chrono::steady_clock::time_point> &deadline) noexcept -> bool
+{
+  return runtime.impl_ == nullptr || runtime.impl_->registry_->userCode.joinUntil(deadline);
+}
+
+auto detail::HttpClientRuntimeAccess::isInUserCode(const HttpClientRuntime &runtime) noexcept -> bool
+{
+  return runtime.impl_ != nullptr && runtime.impl_->registry_->userCode.isCurrentThreadActive();
 }
 }  // namespace mcp::transport::http
 

@@ -86,8 +86,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     kept open therefore held back its own `notifications/cancelled` after a timeout and every later request, and a
     GET listen stream the server kept open held back every POST. Exchanges now run side by side.
   - `stop()` no longer waits without a bound for a server that does not answer the session DELETE, nor for a token
-    request that DELETE needs: after `sessionTerminationTimeout` it gives the DELETE up. A token provider call that
-    is still running then goes on until the provider returns; the provider is not called again after it.
+    request that DELETE needs: after `sessionTerminationTimeout` (or at the end of the timeout of
+    `Client::stop(timeout)`, when that comes first) it gives the DELETE up. A call of the token provider, of a
+    `RequestExecutor`, of `dnsResolver` or of `addressFilter` for that DELETE that is still running then goes on until
+    it returns; nothing of the application is called for the DELETE after it. A `Client` asks for the token of the
+    DELETE with `accessToken()` alone, and once it has stopped it makes no second call of the provider for a message.
   - The GET listen stream is opened again after a failure (`limits.maxRetryAttempts` times in a row,
     `defaultRetryMilliseconds` apart or as far apart as `reconnectDelay` says), after the server ended the session and
     the client initialized again, and after `stop()` and `start()`. Before, one failure ended it for the lifetime of
@@ -175,10 +178,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   the probe either; it runs when the runtime is polled.
 - `Client::stop()` is legal on every thread and never throws `std::logic_error`. When several threads call it, the
   transport is stopped once and each call returns when the client has stopped. It waits for a hook of the HTTP
-  transport that is being called (token provider, `waitBeforeReconnect`, `reconnectDelay`, a `RequestExecutor`, and
-  `dnsResolver` and `addressFilter` when they are called on the thread of `sendNotification()` or of a legacy HTTP+SSE
-  send). A call made from inside such a hook does not wait for a stop another thread is running, because that stop
-  waits for the hook.
+  transport that is being called (token provider, `waitBeforeReconnect`, `reconnectDelay`, a `RequestExecutor`,
+  `dnsResolver`, `addressFilter`), also when the runtime's blocking executor makes the call, and an exchange that
+  was cancelled calls neither `dnsResolver` nor `addressFilter` again. A call made from inside such a hook does not
+  wait for a stop another thread is running, because that stop waits for the hook.
 - `Client::stop()` gives up a request of the peer whose handler has not started yet: the handler does not run, also
   not after `stop()` has returned. Handlers that run are waited for, as before. The work of a task-augmented request
   that has not started is given up the same way, and a client that is stopping sends no `notifications/tasks/status`.

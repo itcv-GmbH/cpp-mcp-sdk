@@ -39,16 +39,18 @@ public:
   [[nodiscard]] virtual auto closeRequestStream(const jsonrpc::RequestId &requestId) noexcept -> bool = 0;
 
   /// True when the calling thread is inside a call this transport made: a hook of the
-  /// application (token provider, waitBeforeReconnect, a RequestExecutor that blocks) or the
-  /// inbound handler. stop() waits for such a call, unless it is itself called from inside it.
+  /// application (token provider, waitBeforeReconnect, a RequestExecutor that blocks), a call
+  /// that the executor of the exchanges made into the application
+  /// (HttpClientTransportConfig::isInExecutorCall) or the inbound handler. stop() waits for
+  /// such a call, unless it is itself called from inside it.
   [[nodiscard]] virtual auto isCallingThreadInside() const noexcept -> bool = 0;
 
   /// stop() that at @p deadline stops waiting for the calls this transport made into the
-  /// application (the inbound handler, the hooks, the error reporter); empty: never. False
-  /// when such a call was still running then. The transport has stopped all the same: nothing
-  /// is in flight and no further call starts, but the session DELETE has not been sent. The
-  /// next stopUntil() or stop() that is not itself made from inside such a call waits for
-  /// the call and sends the DELETE.
+  /// application (the inbound handler, the hooks, the error reporter, what the executor of the
+  /// exchanges calls); empty: never. False when such a call was still running then. The
+  /// transport has stopped all the same: nothing is in flight and no further call starts, but
+  /// the session DELETE has not been sent. The next stopUntil() or stop() that is not itself
+  /// made from inside such a call waits for the call and sends the DELETE.
   [[nodiscard]] virtual auto stopUntil(const std::optional<std::chrono::steady_clock::time_point> &deadline) noexcept -> bool = 0;
 };
 
@@ -68,6 +70,14 @@ struct HttpClientTransportConfig
   /// runtime, or the caller of send()) and must not block. True: from the runtime's threads it
   /// is called on the handler executor instead, one message at a time.
   bool inboundMessageHandlerMayBlock = false;
+  /// For an `asyncRequestExecutor` that itself calls into the application (the SDK's own
+  /// executor calls `dnsResolver` and `addressFilter`): returns once no such call is in
+  /// progress, or at the deadline when one is given (false then). An exchange that was
+  /// cancelled before must make no such call afterwards. stop() waits with it once it has
+  /// cancelled the operations. May be empty.
+  std::function<bool(const std::optional<std::chrono::steady_clock::time_point> &)> waitForExecutorCalls;
+  /// True when the calling thread is inside such a call. May be empty.
+  std::function<bool()> isInExecutorCall;
 };
 
 auto makeHttpClientTransport(HttpClientTransportConfig config) -> std::shared_ptr<HttpClientTransport>;
