@@ -222,3 +222,54 @@ thread is compared with the caller's thread), `client_test.cpp:612`, the seriali
 JWV-P-412 (thread comparisons against user executors only), TSK-P-781, TSK-N-921, `transport_http_runtime_test.cpp:336` (does not assert the thread count),
 `transport_threading_test.cpp:539` (accepts 202 or 404), `coverage_server_test.cpp:489`, `coverage_server_infra_test.cpp:639` (comment only, polls), TSK-17
 notification tests (negative and still true), and `examples/bidirectional_sampling_elicitation` (relies on the target behaviour, CM-10).
+
+## M3 outcome: rows of CLI, HCL and STD (client half)
+
+Recorded on 2026-12-09 for gate M3 (plan Appendix G). Every row above that names CLI, HCL or STD was compared with the tree: the case was looked up by its scenario
+tag, or by its title when it has none, and its body was compared with the body at `f9ef667`, comments and white space left out. "Planned" is the Fate column above.
+The registry case of every scenario below equals the Catch2 title.
+
+**HCL's decision on group A'.** `StreamableHttpClient::closeLiveStreams()` and `closeRequestStream()` stay public. They cancel the operations of one client, hold
+no thread, and the early-cancel and recently-completed id sets behind them stay as well. Only the two `Transport` virtuals are removed (Appendix C); the SDK's own
+HTTP transport cancels a listen through its private interface (`src/transport/http_client_transport.hpp`), and a transport of an application gets
+`notifications/cancelled`. By the rule stated in A', all 24 rows are "keep unchanged": each case has its old title and its old body, and none of the four
+conditional registry ids is retired.
+
+| Row | Planned | Done | Where the effect is asserted now |
+|---|---|---|---|
+| F1-P-611 | delete | rewritten, id kept | "Lifecycle: dropping the last shared_ptr<Client> inside a call the client made destroys the client"; CM-P-068, CM-N-072 |
+| F1-N-890 | delete | deleted, id retired | CM-N-065 (stop from each callback kind throws nothing and no callback starts afterwards), CM-N-072 |
+| F1-P-893 | delete | rewritten, id kept | "Lifecycle: a Client released by a static holder during static destruction is destroyed there" |
+| F1-P-972 | delete | rewritten, id kept | "Subscriptions: a listen stream that ends at once and a concurrent stop leave nothing that touches the client" |
+| F1-N-971 | rewrite | rewritten | "Lifecycle: stop from a response callback and stop from another thread stop the transport once". The `closeStreams` override and its count went with the virtual |
+| F1-N-614 | rewrite | rewritten | "Subscriptions: cancelSubscription sends no cancel for an id that was never opened or has ended" |
+| F1-P-615 | rewrite | rewritten | "Subscriptions: a cancel issued while the listen request is being sent ends the listen at once and follows the request on the wire". Fails when the cancel that follows the request is taken out |
+| F1-N-613 | rewrite | rewritten | "Subscriptions: a listen that times out before its request was sent leaves no stream without a cancel". Fails when the cancel that follows the request is taken out |
+| F1-P-895 | rewrite | rewritten | "Subscriptions: a cancelled listen frees its slot at once for a replacement listen" |
+| F1-N-645 (HCL) | delete | section 2 deleted, section 1 kept, id kept | "closeLiveStreams clears unconsumed early-cancelled request ids". Section 2 called `Transport::closeRequestStream` on the transport of `makeStreamableHttpClientTransport()`, which is gone. The transport's `stop()` clears the ids through the function that section 1 tests |
+| `InboundLoop` case (STD) | delete | deleted, no replacement | The class is gone. Its successor (`src/runtime/reader_thread.hpp`) is private, so no test may include it, and the one body the SDK gives it is `noexcept`: a read that fails becomes a report and a disconnect on the deliver strand (GAP-P-009 for a message over the size limit). The exception boundary around the body cannot be reached through the public API |
+| F1-N-892 | delete | rewritten, id kept: the contract inverted | "Lifecycle: Client::stop returns and stops the transport when a handler or the timeout path calls it"; CM-N-065 |
+| F1-P-891 | rewrite (title changes) | retitled, body unchanged | "Lifecycle: Client::stop returns only after a call of the error reporter on the timeout path has returned" |
+| F1-P-610 (STD) | rewrite (title changes) | rewritten | "Lifecycle: stop() and ~Client() wait for a user functor that is being destroyed after the stdio child exited" |
+| F1-P-894 | rewrite | rewritten, title kept | The handler's flag is awaited, not read at once |
+| F1-P-892 | keep unchanged | retitled, one section title changed, assertions unchanged | "Lifecycle: Client::stop destroys user functors with nothing locked and completes shutdown from a response callback" |
+| F1-P-372 | keep unchanged | unchanged | One comment corrected: it named `kClientAsyncWorkerCount`, which is gone |
+| `client_test.cpp`, URL elicitation completion | rewrite | rewritten, title kept | The handler's effect is awaited |
+| `coverage_server_infra_test.cpp:767` | rewrite | unchanged | Nothing to rewrite: `Session::sendRequestAsync()` is a compatibility wrapper that touches no transport and no thread. It calls the callback with the placeholder on the calling thread, as before |
+| `coverage_client_test.cpp:615` | rewrite | rewritten, title kept | See the row in group C |
+| `coverage_client_test.cpp:970` | rewrite | rewritten, retitled | "Coverage client: sendRequestAsync callback exceptions are reported and do not stop later callbacks" |
+| `destructor_safety_test.cpp:180` | keep unchanged | assertions changed (decision D19, Q12) | Title kept. The pending callback has run once, with an error, when the destructor returns, and does not run again |
+| `client_test.cpp:540` | keep unchanged | rewritten, retitled (D19, Q12) | "Client stop completes a pending async callback with an error and teardown does not hang" |
+| `client_test.cpp:580` | keep unchanged | rewritten, retitled (D19, Q12) | "Client destructor completes a pending async callback with an error without explicit stop" |
+| GAP-P-604 (group D, STD) | rewrite | rewritten, active | "contracts: a stdio client's request and notification handlers run on the handler executor" |
+| GAP-P-605, GAP-P-606 (group D, CLI and HCL) | rewrite | rewritten, active | "contracts: an HTTP client's handlers for messages in a POST response run on the handler executor, not on the caller's thread"; "... on the GET listen stream run on the handler executor" |
+
+Differences from the plan, in short: of the six ids that CLI and HCL were to retire, one is retired (F1-N-890). The other five were kept because the effect could
+still be tested in the same place (F1-P-611, F1-P-893, F1-P-972, F1-N-892, F1-N-645). The three cases of open item 4 changed with the owner's answer to Q12. The
+matrix cells of group D (`server-stdio/...`) belong to the server half of STD and stay for M4.
+
+Open items this closes: 1 (first sentence: the two `StreamableHttpClient` methods stay, see above; `Server::applySharedThreadPools` is SRV's) and 4 (answered by
+decision D19, Q12: `stop()` calls a pending callback once with an error before it returns).
+
+Not changed here, for REL (decision D18, wording): titles and comments of active scenarios outside the three packages that still say "completion pool", "timeout
+pool" or "timeout worker" (`gap_contracts_test.cpp`: GAP-P-601, GAP-P-602, GAP-P-603; `gap_router_test.cpp`: GAP-P-102, GAP-N-104 and the comments around them).

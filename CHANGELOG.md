@@ -119,6 +119,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `Router::isCurrentThreadAnyTimeoutWorker()` (superseded by `Router::stop()` and `Runtime` timers).
 - Unreleased `Client::waitForDeferredDeletions()`: a `Client` is destroyed by the thread that drops its last
   `std::shared_ptr<Client>`, and no reaper thread exists.
+- Unreleased `transport::Transport::closeStreams()` and `transport::Transport::closeRequestStream()`: a transport is
+  stopped with `stop()`, which ends its response streams, and only the SDK's own Streamable HTTP transport cancels a
+  `subscriptions/listen` by ending its response stream. A transport written by an application gets
+  `notifications/cancelled`, as before. `StreamableHttpClient::closeLiveStreams()` and `closeRequestStream()` stay.
 - `mcp::detail::InboundLoop` and its header `mcp/detail/inbound_loop.hpp`: no transport of the SDK starts a thread
   of its own for the peer's messages any more.
 

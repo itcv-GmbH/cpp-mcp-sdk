@@ -59,7 +59,7 @@
       ],
       "lane": "L1",
       "test": "mcp_sdk_test_transport_http_client",
-      "case": "closeLiveStreams and transport stop clear unconsumed early-cancelled request ids"
+      "case": "closeLiveStreams clears unconsumed early-cancelled request ids"
     },
     {
       "id": "F1-P-646",

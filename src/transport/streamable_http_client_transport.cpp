@@ -164,7 +164,7 @@ public:
 
     // Ends every operation in flight, before or after its response headers, and forgets the
     // request ids that were cancelled early; also when the transport did not run.
-    closeStreams();
+    client_.closeLiveStreams();
     if (run == nullptr)
     {
       return;
@@ -182,13 +182,7 @@ public:
 
   auto isRunning() const noexcept -> bool override { return running_->load(std::memory_order_acquire); }
 
-  auto closeStreams() noexcept -> void override
-  {
-    streamCloses_.fetch_add(1, std::memory_order_acq_rel);
-    client_.closeLiveStreams();
-  }
-
-  auto closeRequestStream(const jsonrpc::RequestId &requestId) noexcept -> bool override { return client_.closeRequestStream(requestId); }
+  [[nodiscard]] auto closeRequestStream(const jsonrpc::RequestId &requestId) noexcept -> bool override { return client_.closeRequestStream(requestId); }
 
   [[nodiscard]] auto isCallingThreadInside() const noexcept -> bool override
   {
@@ -284,9 +278,7 @@ private:
     ::mcp::detail::AsyncScope deliveries;
     /// True while the GET listen loop of this run is active.
     std::atomic<bool> listening {false};
-    /// The loop opens the stream anew instead of polling it. Only the loop touches this and the next.
-    bool reopen = false;
-    /// Failures of the loop in a row.
+    /// Failures of the loop in a row. Only the loop touches it.
     std::uint32_t listenFailures = 0;
   };
 
@@ -370,6 +362,13 @@ private:
       throw std::invalid_argument("StreamableHttpClient requires a request executor.");
     }
     return ClientAccess::make(std::move(config.options), guardExecutor(std::move(config.requestExecutor), running), runtime);
+  }
+
+  /// Whether @p run is the run in progress: false once stop() has taken it over.
+  [[nodiscard]] auto isCurrentRun(const std::shared_ptr<Run> &run) const -> bool
+  {
+    const std::scoped_lock lock(mutex_);
+    return run_ == run;
   }
 
   auto currentRun() const -> std::shared_ptr<Run>
@@ -477,7 +476,6 @@ private:
       return;
     }
 
-    run->reopen = false;
     run->listenFailures = 0;
     continueListenLoop(run);
   }
@@ -489,13 +487,13 @@ private:
   {
     try
     {
-      const bool opens = std::exchange(run->reopen, false) || !client_.hasActiveListenStream();
+      const bool opens = !client_.hasActiveListenStream();
       ListenCompletion completion(boost::asio::any_io_executor {},
-                                  [weakSelf = weakSelf_, run, opens, closes = streamCloses_.load(std::memory_order_acquire)](const ListenCompletion::Result &result) -> void
+                                  [weakSelf = weakSelf_, run, opens](const ListenCompletion::Result &result) -> void
                                   {
                                     if (const auto self = weakSelf.lock())
                                     {
-                                      self->onListenResult(run, opens, closes, result);
+                                      self->onListenResult(run, opens, result);
                                     }
                                   });
       if (opens)
@@ -514,7 +512,7 @@ private:
     }
   }
 
-  auto onListenResult(const std::shared_ptr<Run> &run, bool opened, std::uint64_t closesAtStart, const ListenCompletion::Result &result) noexcept -> void
+  auto onListenResult(const std::shared_ptr<Run> &run, bool opened, const ListenCompletion::Result &result) noexcept -> void
   {
     try
     {
@@ -526,17 +524,13 @@ private:
 
       if (const auto *error = std::get_if<ListenCompletion::Error>(&result); error != nullptr)
       {
-        // closeStreams() ends the stream on purpose: the loop then opens a new one. Anything
-        // else is reported, and the loop goes on where the stream was.
-        const bool closedOnPurpose = streamCloses_.load(std::memory_order_acquire) != closesAtStart;
-        if (closedOnPurpose)
+        // stop() ends the stream on purpose, and with it the run. Anything else is reported,
+        // and the loop goes on where the stream was.
+        if (!isCurrentRun(run))
         {
-          run->reopen = true;
+          return;
         }
-        else
-        {
-          reportLater(runtime_, run, errorReporter_, error->message);
-        }
+        reportLater(runtime_, run, errorReporter_, error->message);
         retryListenLoopLater(run);
         return;
       }
@@ -707,8 +701,6 @@ private:
   std::shared_ptr<Run> run_;
   /// The run that started last, also while stop() ends it. Guarded by mutex_.
   std::weak_ptr<Run> lastRun_;
-  /// Counts closeStreams(): tells a listen stream that was closed on purpose from one that failed.
-  std::atomic<std::uint64_t> streamCloses_ {0};
   InboundHandler inboundMessageHandler_;
   /// Set when the inbound handler is the application's: it is then called here from the runtime's threads.
   std::optional<HandlerStrand> handlerStrand_;

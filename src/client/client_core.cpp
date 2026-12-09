@@ -624,10 +624,9 @@ auto Client::Core::stopTransportAndRequests(const StoppedState &taken) -> void
 
   cancelSubscriptionsForStop(taken.transport, taken.drained.active);
 
-  // End long-lived HTTP response streams and stop the transport, so nothing of it runs any more.
+  // Stopping the transport ends its long-lived response streams, so nothing of it runs any more.
   if (taken.transport)
   {
-    taken.transport->closeStreams();
     taken.transport->stop();
   }
 

@@ -36,6 +36,7 @@
 #include "mcp/server/subscription.hpp"
 #include "mcp/transport/transport.hpp"
 #include "mcp/util/cancellation.hpp"
+#include "transport/http_client_transport.hpp"
 
 namespace mcp::client
 {
@@ -56,6 +57,15 @@ auto subscriptionIdKey(const jsonrpc::RequestId &id) -> std::string
   return std::get<std::string>(id);
 }
 }  // namespace detail
+
+/// Cancels request @p requestId by ending its response stream, which only the SDK's Streamable
+/// HTTP transport does (and only on 2026-07-28). False when the caller has to send
+/// `notifications/cancelled` instead.
+static auto closeRequestStream(const std::shared_ptr<transport::Transport> &transport, const jsonrpc::RequestId &requestId) noexcept -> bool
+{
+  const auto httpTransport = std::dynamic_pointer_cast<transport::detail::HttpClientTransport>(transport);
+  return httpTransport != nullptr && httpTransport->closeRequestStream(requestId);
+}
 
 auto Client::Core::drainActiveSubscriptionsLocked() -> DrainedSubscriptions
 {
@@ -95,7 +105,7 @@ auto Client::Core::cancelSubscriptionsForStop(const std::shared_ptr<transport::T
     {
       continue;
     }
-    if (transport && transport->closeRequestStream(subscription->id))
+    if (closeRequestStream(transport, subscription->id))
     {
       continue;
     }
@@ -336,7 +346,7 @@ auto Client::Core::cancelListenOnWire(const std::shared_ptr<transport::Transport
   // (and the server writes no final response for a subscription the client cancelled).
   try
   {
-    if (transport && transport->closeRequestStream(subscription.id))
+    if (closeRequestStream(transport, subscription.id))
     {
       return;
     }

@@ -922,7 +922,7 @@ TEST_CASE("Router destruction waits for an active timeout cancellation send", "[
   REQUIRE(std::get<mcp::jsonrpc::ErrorResponse>(timedOut).error.message == "Request timed out.");
 }
 
-TEST_CASE("Router can be destroyed from its own timeout handler on a dedicated timeout worker", "[jsonrpc][router]")
+TEST_CASE("Router can be destroyed from its own timeout handler", "[jsonrpc][router]")
 {
   static constexpr std::chrono::milliseconds kShortTimeout {50};
   static constexpr std::chrono::seconds kBoundWait {5};

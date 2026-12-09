@@ -29,6 +29,13 @@ public:
   /// asyncSend() with the token provider to use for this message; the one of the options when null.
   virtual auto asyncSend(jsonrpc::Message message, std::shared_ptr<auth::AccessTokenProvider> tokenProvider, ::mcp::detail::Completion<void> completion) -> void = 0;
 
+  /// Cancels request @p requestId the Streamable HTTP way (2026-07-28 cancellation.md: "Closing
+  /// the SSE response stream is the cancellation signal"): ends the response stream of that
+  /// request, also one whose response has not arrived yet. Returns false, and ends nothing,
+  /// when the negotiated revision does not cancel that way: the caller then sends
+  /// `notifications/cancelled`.
+  [[nodiscard]] virtual auto closeRequestStream(const jsonrpc::RequestId &requestId) noexcept -> bool = 0;
+
   /// True when the calling thread is inside a call this transport made: a hook of the
   /// application (token provider, waitBeforeReconnect, a RequestExecutor that blocks) or the
   /// inbound handler. stop() waits for such a call, unless it is itself called from inside it.

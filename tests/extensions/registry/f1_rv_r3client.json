@@ -9,7 +9,7 @@
       ],
       "lane": "L1",
       "test": "mcp_sdk_test_ext_framework_defects",
-      "case": "Lifecycle: Client::stop joins Router timeout worker so no timeout handler runs after stop returns"
+      "case": "Lifecycle: Client::stop returns only after a call of the error reporter on the timeout path has returned"
     },
     {
       "id": "F1-P-892",
@@ -69,7 +69,7 @@
       ],
       "lane": "L1",
       "test": "mcp_sdk_test_ext_framework_defects",
-      "case": "Subscriptions: HTTP and gated-worker cancel immediately free cap slot for replacement listen"
+      "case": "Subscriptions: a cancelled listen frees its slot at once for a replacement listen"
     }
   ]
 }
