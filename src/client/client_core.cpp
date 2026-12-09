@@ -438,6 +438,7 @@ auto Client::Core::connectHttp(const transport::http::HttpClientOptions &options
   config.options.legacyFallbackSsePath = options.legacyFallbackSsePath;
   config.options.enableGetListen = options.enableGetListen;
   config.options.sessionTerminationTimeout = options.sessionTerminationTimeout;
+  config.options.reconnectDelay = options.reconnectDelay;
   config.options.errorReporter = options.errorReporter;
   config.asyncRequestExecutor = [exchanges](transport::http::ServerRequest request, ::mcp::detail::Completion<transport::http::ServerResponse> completion) -> void
   { exchanges->asyncExecute(std::move(request), std::move(completion)); };

@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -113,6 +114,8 @@ public:
     : errorReporter_(config.options.errorReporter)
     , enableGetListen_(config.options.enableGetListen)
     , listenRetryDelay_(listenRetryDelayOf(config.options))
+    , longestListenRetryDelay_(longestListenRetryDelayOf(config.options))
+    , reconnectDelay_(config.options.reconnectDelay)
     , listenRetryAttempts_(config.options.limits.maxRetryAttempts)
     , sessionTerminationTimeout_(config.options.sessionTerminationTimeout)
     , runtime_(config.runtime != nullptr ? config.runtime : runtime::Runtime::shared())
@@ -338,6 +341,14 @@ private:
       delay = std::min(delay, options.limits.maxRetryDelayMilliseconds);
     }
     return std::chrono::milliseconds(delay);
+  }
+
+  /// The longest pause `reconnectDelay` can choose: `limits.maxRetryDelayMilliseconds`, and
+  /// without that limit what the `retry` field of a server could name.
+  static auto longestListenRetryDelayOf(const http::StreamableHttpClientOptions &options) -> std::chrono::milliseconds
+  {
+    const std::uint32_t limit = options.limits.maxRetryDelayMilliseconds;
+    return std::chrono::milliseconds(limit > 0 ? limit : std::numeric_limits<std::uint32_t>::max());
   }
 
   static auto makeClient(detail::HttpClientTransportConfig config, const std::shared_ptr<runtime::Runtime> &runtime, const Running &running) -> http::StreamableHttpClient
@@ -578,8 +589,51 @@ private:
       return;
     }
 
+    if (!reconnectDelay_)
+    {
+      continueListenLoopAfter(run, listenRetryDelay_);
+      return;
+    }
+
+    // The application says how long. It is asked where its code runs: this thread may be an
+    // I/O thread.
+    boost::asio::post(runtime_->blockingExecutor(),
+                      [weakSelf = weakSelf_, run, attempt = run->listenFailures]() -> void
+                      {
+                        if (const auto self = weakSelf.lock())
+                        {
+                          self->askReconnectDelay(run, attempt);
+                        }
+                      });
+  }
+
+  /// Asks the application for the pause after failure number @p attempt in a row, and goes on
+  /// with the loop after that pause. stop() waits for the call, and may be made inside it.
+  auto askReconnectDelay(const std::shared_ptr<Run> &run, std::uint32_t attempt) noexcept -> void
+  {
+    try
+    {
+      const auto delivery = run->deliveries.tryEnter();
+      if (!delivery.has_value())
+      {
+        return;  // the transport stopped: the run is over
+      }
+
+      const std::chrono::milliseconds chosen = reconnectDelay_(attempt);
+      continueListenLoopAfter(run, std::clamp(chosen, std::chrono::milliseconds::zero(), longestListenRetryDelay_));
+    }
+    catch (...)
+    {
+      endListenLoop(*run);
+      reportLater(runtime_, run, errorReporter_, caughtMessage());
+    }
+  }
+
+  /// Goes on with the loop once @p delay has passed, unless the transport has stopped by then.
+  auto continueListenLoopAfter(const std::shared_ptr<Run> &run, std::chrono::milliseconds delay) -> void
+  {
     const auto timer = std::make_shared<boost::asio::steady_timer>(runtime_->ioExecutor());
-    timer->expires_after(listenRetryDelay_);
+    timer->expires_after(delay);
     timer->async_wait(
       [weakSelf = weakSelf_, run, timer](const boost::system::error_code &) -> void
       {
@@ -640,6 +694,9 @@ private:
   ErrorReporter errorReporter_;
   std::atomic<bool> enableGetListen_ {false};
   std::chrono::milliseconds listenRetryDelay_;
+  std::chrono::milliseconds longestListenRetryDelay_;
+  /// The application's choice of the pause after a failure of the listen loop; may be empty.
+  std::function<std::chrono::milliseconds(std::uint32_t)> reconnectDelay_;
   std::uint32_t listenRetryAttempts_;
   std::chrono::milliseconds sessionTerminationTimeout_;
   std::shared_ptr<runtime::Runtime> runtime_;

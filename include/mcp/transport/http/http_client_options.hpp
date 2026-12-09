@@ -72,6 +72,9 @@ struct HttpClientOptions
   /// See StreamableHttpClientOptions::sessionTerminationTimeout.
   std::chrono::milliseconds sessionTerminationTimeout = detail::kDefaultSessionTerminationTimeout;
 
+  /// See StreamableHttpClientOptions::reconnectDelay.
+  std::function<std::chrono::milliseconds(std::uint32_t attempt)> reconnectDelay;
+
   /// Error reporter callback for background execution context failures.
   /// If not set, errors are silently suppressed.
   ErrorReporter errorReporter;
@@ -91,9 +94,11 @@ struct HttpClientOptions
   /// executor (on the caller's thread for `HttpClientRuntime::execute()`).
   /// Unset: `Client::connectHttp()` uses the runtime of the client, a HttpClientRuntime on its
   /// own `runtime::Runtime::shared()`. A response that is read whole needs no runtime when a
-  /// thread waits for it: `HttpClientRuntime::execute()`, a call of a `Client` that waits on the
-  /// calling thread (`sendNotification()`), and a send of the legacy HTTP+SSE fallback make the
-  /// exchange on that thread, `dnsResolver` and `addressFilter` included.
+  /// thread waits for the exchange itself: `HttpClientRuntime::execute()`, the exchange of a
+  /// notification that `Client::sendNotification()` sends, and the exchanges of a send of the
+  /// legacy HTTP+SSE fallback are made on that thread, `dnsResolver` and `addressFilter`
+  /// included. The requests of a `Client` (`sendRequest()`, the typed methods) are sent through
+  /// the runtime also when the caller waits for the answer.
   std::shared_ptr<runtime::Runtime> runtime;
 };
 

@@ -7,6 +7,7 @@
 // transport cases run makeStreamableHttpClientTransport() over an HttpClientRuntime against
 // the same peer.
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -17,6 +18,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -253,8 +255,10 @@ auto listenPeerScript(const std::shared_ptr<ListenPeerState> &state) -> Scripted
 
 constexpr std::uint32_t kListenRetryMilliseconds = 50;
 
-auto makePeerTransport(const ScriptedPeer &peer, const std::shared_ptr<Reports> &reports, std::uint32_t retryMilliseconds = kListenRetryMilliseconds)
-  -> std::shared_ptr<mcp::transport::Transport>
+auto makePeerTransport(const ScriptedPeer &peer,
+                       const std::shared_ptr<Reports> &reports,
+                       std::uint32_t retryMilliseconds = kListenRetryMilliseconds,
+                       const std::function<void(mcp_http::StreamableHttpClientOptions &)> &adjust = {}) -> std::shared_ptr<mcp::transport::Transport>
 {
   mcp_http::HttpClientOptions exchangeOptions;
   exchangeOptions.endpointUrl = peer.endpointUrl();
@@ -264,6 +268,10 @@ auto makePeerTransport(const ScriptedPeer &peer, const std::shared_ptr<Reports> 
   options.endpointUrl = peer.endpointUrl();
   options.defaultRetryMilliseconds = retryMilliseconds;
   options.errorReporter = reports->reporter();
+  if (adjust)
+  {
+    adjust(options);
+  }
   return mcp::transport::makeStreamableHttpClientTransport(
     std::move(options),
     [exchanges](const mcp_http::ServerRequest &request) -> mcp_http::ServerResponse { return exchanges->execute(request); },
@@ -275,6 +283,16 @@ auto initializeTransport(mcp::transport::Transport &transport, std::int64_t id) 
 {
   transport.send(requestMessage(id, "initialize"));
   transport.send(notificationMessage("notifications/initialized"));
+}
+
+/// The thread that runs what is posted to @p executor, for an executor of one thread.
+template<typename Executor>
+auto threadOf(const Executor &executor) -> std::thread::id
+{
+  const auto id = std::make_shared<std::promise<std::thread::id>>();
+  std::future<std::thread::id> posted = id->get_future();
+  boost::asio::post(executor, [id]() -> void { id->set_value(std::this_thread::get_id()); });
+  return posted.get();
 }
 
 }  // namespace
@@ -786,6 +804,217 @@ TEST_CASE("http client: no listen attempt starts after stop returned", "[concurr
   CHECK(state->getCount() == getsAtStop);
   CHECK(reports->count() == reportsAtStop);
   CHECK_FALSE(transport->isRunning());
+}
+
+// ---------------------------------------------------------------------------
+// reconnectDelay: the pause of the listen loop after a failure
+// ---------------------------------------------------------------------------
+
+TEST_CASE("http client: reconnectDelay is asked on the blocking executor with the number of the failure in a row", "[concurrency][cm]")
+{
+  // Two GETs fail; the third says that the server offers no listen stream, which ends the loop.
+  const auto state = std::make_shared<ListenPeerState>([](std::size_t index) -> GetAnswer { return index <= 2 ? GetAnswer::kFail : GetAnswer::kNotOffered; });
+  ScriptedPeer peer(listenPeerScript(state));
+
+  // One thread per executor: the thread a call arrives on says which executor made it. The
+  // failures themselves are found on the I/O thread.
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = makeRuntime(1, 1, 1);
+  const std::thread::id blockingThread = threadOf(runtime->blockingExecutor());
+
+  struct Asked
+  {
+    std::mutex mutex;
+    std::vector<std::uint32_t> attempts;
+    std::vector<std::thread::id> threads;
+  };
+  const auto asked = std::make_shared<Asked>();
+
+  mcp::lifecycle::session::SessionOptions sessionOptions;
+  sessionOptions.runtime = runtime;
+  const std::shared_ptr<Client> client = connectClient(
+    peer.endpointUrl(),
+    [asked](mcp_http::HttpClientOptions &options) -> void
+    {
+      options.reconnectDelay = [asked](std::uint32_t attempt) -> std::chrono::milliseconds
+      {
+        const std::scoped_lock lock(asked->mutex);
+        asked->attempts.push_back(attempt);
+        asked->threads.push_back(std::this_thread::get_id());
+        return std::chrono::milliseconds {1};
+      };
+    },
+    sessionOptions);
+  const ScopeExit cleanup([&client]() -> void { client->stop(); });
+
+  REQUIRE(initializeClient(*client));
+  REQUIRE(state->waitForGets(3, kMustHappen));
+
+  const std::scoped_lock lock(asked->mutex);
+  CHECK(asked->attempts == std::vector<std::uint32_t> {1, 2});
+  CHECK(asked->threads == std::vector<std::thread::id>(asked->threads.size(), blockingThread));
+}
+
+TEST_CASE("http client: the listen loop pauses as long as reconnectDelay says and no longer than limits.maxRetryDelayMilliseconds", "[concurrency][cm]")
+{
+  const auto reports = std::make_shared<Reports>();
+  const auto state = std::make_shared<ListenPeerState>([](std::size_t index) -> GetAnswer { return index <= 2 ? GetAnswer::kFail : GetAnswer::kNotOffered; });
+  ScriptedPeer peer(listenPeerScript(state));
+
+  SECTION("the answer of the hook, not the default")
+  {
+    // The default pause is a minute: a third GET within the bound came after the hook's pauses.
+    constexpr std::uint32_t kDefaultPauseMilliseconds = 60000;
+    const std::shared_ptr<mcp::transport::Transport> transport =
+      makePeerTransport(peer,
+                        reports,
+                        kDefaultPauseMilliseconds,
+                        [](mcp_http::StreamableHttpClientOptions &options) -> void
+                        { options.reconnectDelay = [](std::uint32_t) -> std::chrono::milliseconds { return std::chrono::milliseconds {1}; }; });
+    transport->start();
+    const ScopeExit cleanup([&transport]() -> void { transport->stop(); });
+
+    initializeTransport(*transport, 1);
+    CHECK(state->waitForGets(3, kMustHappen));
+  }
+
+  SECTION("an answer above the limit")
+  {
+    const std::shared_ptr<mcp::transport::Transport> transport =
+      makePeerTransport(peer,
+                        reports,
+                        kListenRetryMilliseconds,
+                        [](mcp_http::StreamableHttpClientOptions &options) -> void
+                        {
+                          options.limits.maxRetryDelayMilliseconds = 20;
+                          options.reconnectDelay = [](std::uint32_t) -> std::chrono::milliseconds { return std::chrono::hours {1}; };
+                        });
+    transport->start();
+    const ScopeExit cleanup([&transport]() -> void { transport->stop(); });
+
+    initializeTransport(*transport, 1);
+    CHECK(state->waitForGets(3, kMustHappen));
+  }
+}
+
+TEST_CASE("http client: the pause that reconnectDelay chose keeps no thread and does not delay stop", "[concurrency][cm]")
+{
+  const auto state = std::make_shared<ListenPeerState>([](std::size_t) -> GetAnswer { return GetAnswer::kFail; });
+  ScriptedPeer peer(listenPeerScript(state));
+
+  // One thread for the hooks of the application: the pause is not made on it.
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = makeRuntime(1, 1, 1);
+  const auto asked = std::make_shared<Latch>();
+  mcp::lifecycle::session::SessionOptions sessionOptions;
+  sessionOptions.runtime = runtime;
+  const std::shared_ptr<Client> client = connectClient(
+    peer.endpointUrl(),
+    [asked](mcp_http::HttpClientOptions &options) -> void
+    {
+      options.reconnectDelay = [asked](std::uint32_t) -> std::chrono::milliseconds
+      {
+        asked->open();
+        return std::chrono::seconds {30};
+      };
+    },
+    sessionOptions);
+
+  REQUIRE(initializeClient(*client));
+  REQUIRE(asked->waitFor(kMustHappen));
+
+  const auto ran = std::make_shared<Latch>();
+  boost::asio::post(runtime->blockingExecutor(), [ran]() -> void { ran->open(); });
+  CHECK(ran->waitFor(kMustHappen));
+
+  requireReturnsWithin(
+    mcp_http::detail::kDefaultSessionTerminationTimeout + kBound,
+    [client]() -> void { client->stop(); },
+    []() -> void {},
+    "Client::stop() waited for the pause of the listen loop");
+  CHECK(state->getCount() == 1);
+}
+
+TEST_CASE("http client: stop called inside reconnectDelay returns", "[concurrency][cm]")
+{
+  const auto state = std::make_shared<ListenPeerState>([](std::size_t) -> GetAnswer { return GetAnswer::kFail; });
+  ScriptedPeer peer(listenPeerScript(state));
+
+  struct Hook
+  {
+    std::mutex mutex;
+    std::weak_ptr<Client> client;
+    Latch stopReturned;
+  };
+  const auto hook = std::make_shared<Hook>();
+
+  mcp::lifecycle::session::SessionOptions sessionOptions;
+  sessionOptions.runtime = makeRuntime(1, 1, 1);
+  const std::shared_ptr<Client> client = connectClient(
+    peer.endpointUrl(),
+    [hook](mcp_http::HttpClientOptions &options) -> void
+    {
+      options.reconnectDelay = [hook](std::uint32_t) -> std::chrono::milliseconds
+      {
+        std::shared_ptr<Client> owner;
+        {
+          const std::scoped_lock lock(hook->mutex);
+          owner = hook->client.lock();
+        }
+        if (owner != nullptr)
+        {
+          owner->stop();
+        }
+        hook->stopReturned.open();
+        return std::chrono::milliseconds {1};
+      };
+    },
+    sessionOptions);
+  {
+    const std::scoped_lock lock(hook->mutex);
+    hook->client = client;
+  }
+
+  REQUIRE(initializeClient(*client));
+  if (!hook->stopReturned.waitFor(kMustHappen + mcp_http::detail::kDefaultSessionTerminationTimeout + kBound))
+  {
+    cm_support::failAndAbandon("Client::stop() called inside reconnectDelay did not return");
+  }
+
+  // The loop does not go on after the pause the hook chose: the client has stopped.
+  client->stop();
+  std::this_thread::sleep_for(std::chrono::milliseconds {100});
+  CHECK(state->getCount() == 1);
+}
+
+TEST_CASE("http client: what reconnectDelay throws is reported and ends the listen loop", "[concurrency][cm]")
+{
+  const auto reports = std::make_shared<Reports>();
+  const auto state = std::make_shared<ListenPeerState>([](std::size_t) -> GetAnswer { return GetAnswer::kFail; });
+  ScriptedPeer peer(listenPeerScript(state));
+  const std::shared_ptr<mcp::transport::Transport> transport =
+    makePeerTransport(peer,
+                      reports,
+                      kListenRetryMilliseconds,
+                      [](mcp_http::StreamableHttpClientOptions &options) -> void
+                      { options.reconnectDelay = [](std::uint32_t) -> std::chrono::milliseconds { throw std::runtime_error("no pause today"); }; });
+  transport->start();
+  const ScopeExit cleanup([&transport]() -> void { transport->stop(); });
+
+  initializeTransport(*transport, 1);
+  REQUIRE(state->waitForGets(1, kMustHappen));
+
+  // Two reports: the GET that failed, and what the hook threw.
+  REQUIRE(eventually([&reports]() -> bool { return reports->count() == 2; }));
+  {
+    const std::scoped_lock lock(reports->mutex);
+    const bool named =
+      std::any_of(reports->messages.begin(), reports->messages.end(), [](const std::string &message) -> bool { return message.find("no pause today") != std::string::npos; });
+    CHECK(named);
+  }
+
+  // With the default pause the next GET would have arrived by now.
+  std::this_thread::sleep_for(std::chrono::milliseconds {4 * kListenRetryMilliseconds});
+  CHECK(state->getCount() == 1);
+  CHECK(reports->count() == 2);
 }
 
 // ---------------------------------------------------------------------------
@@ -1536,6 +1765,58 @@ TEST_CASE("http client: a legacy HTTP+SSE handshake of the built-in executor com
   polling->store(false);
   poller.join();
   client->stop();
+}
+
+TEST_CASE("http client: stop returns while the peer holds the first GET of the legacy HTTP+SSE fallback", "[concurrency][cm]")
+{
+  struct PeerState
+  {
+    Latch getArrived;
+    Latch release;
+  };
+  const auto state = std::make_shared<PeerState>();
+  const ScriptedPeer peer(
+    [state](const PeerRequest &request, const ScriptedPeer::Writer &write) -> void
+    {
+      if (request.method == "GET")
+      {
+        // The GET that asks for the endpoint of the fallback is not answered.
+        state->getArrived.open();
+        static_cast<void>(state->release.waitFor(kPeerSafety));
+        return;
+      }
+      if (request.method == "POST" && request.target == "/mcp")
+      {
+        static_cast<void>(write(rawResponse(404, "Not Found")));
+        return;
+      }
+      answerDefault(request, write);
+    });
+  const ScopeExit cleanup([&state]() -> void { state->release.open(); });
+
+  mcp::lifecycle::session::SessionOptions sessionOptions;
+  sessionOptions.runtime = makeRuntime(1, 1, 1);
+  const std::shared_ptr<Client> client = connectClient(
+    peer.endpointUrl(),
+    [](mcp_http::HttpClientOptions &options) -> void
+    {
+      options.enableLegacyHttpSseFallback = true;
+      options.enableGetListen = false;
+    },
+    sessionOptions);
+
+  std::future<Response> initialized = client->initialize();
+  REQUIRE(state->getArrived.waitFor(kMustHappen));
+
+  // The send waits for that GET on a thread of the blocking executor. stop() ends the exchange.
+  requireReturnsWithin(
+    mcp_http::detail::kDefaultSessionTerminationTimeout + kBound,
+    [client]() -> void { client->stop(); },
+    [&state]() -> void { state->release.open(); },
+    "Client::stop() did not return while the peer held the first GET of the legacy fallback");
+  CHECK_FALSE(state->release.isOpen());
+  REQUIRE(isReadyWithin(initialized, kMustHappen));
+  CHECK(std::holds_alternative<mcp::jsonrpc::ErrorResponse>(initialized.get()));
 }
 
 // NOLINTEND(llvm-prefer-static-over-anonymous-namespace, readability-function-cognitive-complexity, cppcoreguidelines-avoid-magic-numbers,

@@ -65,7 +65,8 @@ struct StreamableHttpClientAccess
   /// Returns once no hook of the application (token provider, waitBeforeReconnect, a
   /// RequestExecutor that blocks) is being called. After closeLiveStreams() no further call
   /// starts for an operation in flight, other than for a terminateSession() whose
-  /// @p cancellation is not cancelled. A hook called on the calling thread is not waited for.
+  /// @p cancellation is not cancelled. A hook that the calling thread is itself inside of is
+  /// not waited for.
   static auto waitForHookCalls(StreamableHttpClient &client) noexcept -> void;
 
   /// True when the calling thread is inside a call of such a hook that waitForHookCalls() counts.

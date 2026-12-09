@@ -31,8 +31,25 @@ struct StreamableHttpClientOptions
   std::optional<bool> enableLegacyHttpSseFallback;
   std::string legacyFallbackPostPath = "/rpc";
   std::string legacyFallbackSsePath = "/events";
+  /// The wait before a GET that polls or resumes a response stream when the server named none
+  /// (the `retry` field of an SSE event), and the pause of the GET listen loop after a failure.
+  /// Zero means the default of one second; `limits.maxRetryDelayMilliseconds` caps it.
   std::uint32_t defaultRetryMilliseconds = detail::kDefaultRetryMilliseconds;
+  /// Makes the wait before a GET that polls or resumes a response stream instead of the SDK:
+  /// it is called with the delay in milliseconds and returns when the reconnect may go on. It
+  /// keeps a thread for that long: the calling thread of a synchronous call, else one of the
+  /// runtime's blocking executor.
   std::function<void(std::uint32_t)> waitBeforeReconnect;
+
+  /// Says how long the GET listen loop of the transport pauses after its @p attempt-th failure
+  /// in a row (1 for the first) before it tries again, for example for a backoff that grows.
+  /// Unset: `defaultRetryMilliseconds` each time. The answer is capped by
+  /// `limits.maxRetryDelayMilliseconds`, and the pause keeps no thread. It is called on the
+  /// runtime's blocking executor (on Runtime::manual() inside `poll()`). The transport's
+  /// stop() waits for a call that is in progress and may be made from inside it. What it
+  /// throws goes to `errorReporter` and ends the loop. A StreamableHttpClient that is used
+  /// without the transport has no such loop and never calls it.
+  std::function<std::chrono::milliseconds(std::uint32_t attempt)> reconnectDelay;
 
   /// How long the transport's stop() waits for the server to answer the HTTP DELETE that ends
   /// the session. After that the DELETE is given up and stop() returns. On Runtime::manual()

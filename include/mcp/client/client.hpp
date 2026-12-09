@@ -426,10 +426,12 @@ public:
   /// once, and each call returns when the client has stopped. A request handler, a notification
   /// handler (the handler of a listen() stream included), a response callback and the work of
   /// a task-augmented request may call stop(); it then does not wait for the handler or
-  /// callback it was called from, nor for callbacks queued behind that one. Called from inside
-  /// a hook of the HTTP transport (the token provider, waitBeforeReconnect, a RequestExecutor),
-  /// it does not wait for a stop that another thread is running, because that stop waits for
-  /// the hook.
+  /// callback it was called from, nor for callbacks queued behind that one. stop() waits for a
+  /// hook of the HTTP transport that is being called: the token provider, waitBeforeReconnect,
+  /// reconnectDelay, a RequestExecutor, and dnsResolver and addressFilter when they are called
+  /// on the thread of sendNotification() or of a legacy HTTP+SSE send. Called from inside such
+  /// a hook, it does not wait for a stop that another thread is running, because that stop
+  /// waits for the hook.
   auto stop() -> void;
   auto sendRequest(std::string method, jsonrpc::JsonValue params, lifecycle::session::RequestOptions options = {}) -> std::future<jsonrpc::Response>;
   auto sendRequestAsync(std::string method, jsonrpc::JsonValue params, const lifecycle::session::ResponseCallback &callback, lifecycle::session::RequestOptions options = {})

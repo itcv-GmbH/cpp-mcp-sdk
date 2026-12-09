@@ -23,6 +23,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **`sessionTerminationTimeout`** (`StreamableHttpClientOptions`, `HttpClientOptions`; 2 s by default): how long the
   transport's `stop()` waits for the server to answer the HTTP DELETE that ends the session. On `Runtime::manual()`
   `stop()` sends no DELETE, because it does not poll the runtime.
+- **`reconnectDelay`** (`StreamableHttpClientOptions`, `HttpClientOptions`): says how long the GET listen loop pauses
+  after its n-th failure in a row before it tries again, for example for a backoff that grows; unset, the pause is
+  `defaultRetryMilliseconds` each time. It is called on `Runtime::blockingExecutor()`, and the pause keeps no thread.
 - **`Session::handleInitializeResponse(response, onInitializedSent)`**: accepts the answer to `initialize` like the
   one-argument form and sends `notifications/initialized` through `Transport::asyncSend()` instead of waiting for
   the transport; the handler gets the outcome of that send, exactly once.
@@ -70,8 +73,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - `stop()` no longer waits without a bound for a server that does not answer the session DELETE, nor for a token
     request that DELETE needs: after `sessionTerminationTimeout` it gives the DELETE up.
   - The GET listen stream is opened again after a failure (`limits.maxRetryAttempts` times in a row,
-    `defaultRetryMilliseconds` apart), after the server ended the session and the client initialized again, and after
-    `stop()` and `start()`. Before, one failure ended it for the lifetime of the transport.
+    `defaultRetryMilliseconds` apart or as far apart as `reconnectDelay` says), after the server ended the session and
+    the client initialized again, and after `stop()` and `start()`. Before, one failure ended it for the lifetime of
+    the transport.
   - A GET that was in flight when a POST learned that the session had ended (HTTP 404) no longer installs a listen
     stream of that session.
   - In legacy HTTP+SSE mode `hasActiveListenStream()` no longer waits for a POST that is in flight.
@@ -143,9 +147,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   running: the request is sent when the probe has ended. On `Runtime::manual()`, `Client::start()` does not wait for
   the probe either; it runs when the runtime is polled.
 - `Client::stop()` is legal on every thread and never throws `std::logic_error`. When several threads call it, the
-  transport is stopped once and each call returns when the client has stopped. A call made from inside a hook of the
-  HTTP transport (token provider, `waitBeforeReconnect`, a `RequestExecutor`) does not wait for a stop another thread
-  is running, because that stop waits for the hook.
+  transport is stopped once and each call returns when the client has stopped. It waits for a hook of the HTTP
+  transport that is being called (token provider, `waitBeforeReconnect`, `reconnectDelay`, a `RequestExecutor`, and
+  `dnsResolver` and `addressFilter` when they are called on the thread of `sendNotification()` or of a legacy HTTP+SSE
+  send). A call made from inside such a hook does not wait for a stop another thread is running, because that stop
+  waits for the hook.
 - `Client::stop()` gives up a request of the peer whose handler has not started yet: the handler does not run, also
   not after `stop()` has returned. Handlers that run are waited for, as before. A request handed to
   `Client::handleRequest()` after `stop()` is answered with an error and reaches no handler.
@@ -162,10 +168,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   one that waits for a thread of the runtime. The turn of the executor calls is held while the executor runs. A
   legacy send is blocking code, as before: one that the runtime drives keeps one thread of the blocking executor from
   the moment it has its turn until it has ended (on `Runtime::manual()` it runs inside `poll()`).
-- `Client::connectHttp(HttpClientOptions)`: a call that waits on the calling thread (`Client::sendNotification()`), and
-  a legacy HTTP+SSE send, exchange a response that is read whole on the thread that waits, as
-  `HttpClientRuntime::execute()` does, with `dnsResolver` and `addressFilter` on that thread. No thread of the runtime
-  takes part, so such a call does not depend on what the runtime's threads are busy with.
+- `Client::connectHttp(HttpClientOptions)`: the exchange of a notification that `Client::sendNotification()` sends, and
+  the exchanges of a legacy HTTP+SSE send, are made on the thread that waits for them when the response is read whole,
+  as `HttpClientRuntime::execute()` does, with `dnsResolver` and `addressFilter` on that thread. No thread of the
+  runtime takes part in such an exchange, so it does not depend on what the runtime's threads are busy with. Requests
+  (`sendRequest()`, the typed methods) are sent through the runtime as before.
 - A request whose send was still due on the blocking executor when `Runtime::shutdown()` was called ends with an
   error at the shutdown instead of at `Client::stop()`.
 - Dropping the last `std::shared_ptr<Client>` inside a handler or callback stops the client there; what the client

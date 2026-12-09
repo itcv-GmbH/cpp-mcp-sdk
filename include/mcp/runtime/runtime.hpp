@@ -72,6 +72,9 @@ public:
   /// Stops owned execution contexts, joins owned threads (when called from outside),
   /// and drains operations submitted directly to `ioExecutor()`, `handlerExecutor()`, or
   /// `blockingExecutor()` so unexecuted and subsequently posted work is destroyed without running.
+  /// A thread that is inside a handler or a hook of the application, or inside a send of the
+  /// legacy HTTP+SSE fallback that waits for its peer, is joined when that has returned: stop
+  /// the clients and servers that use the runtime before the runtime.
   ///
   /// Boost.Asio's `execution_context::shutdown()` runs only when the runtime and all live
   /// executors/strands/timers referencing it are destroyed, so concurrent `strand` and

@@ -27,8 +27,9 @@ namespace mcp::transport
  *   two hooks are then called on the runtime's blocking executor.
  * - The GET listen stream is opened once `notifications/initialized` has been sent, and read
  *   the same way. After a failure it is tried again `limits.maxRetryAttempts` times in a row,
- *   `defaultRetryMilliseconds` apart; each failure is reported through the ErrorReporter of the
- *   options. A server that answers 405 is not asked again.
+ *   `defaultRetryMilliseconds` apart, or as far apart as `reconnectDelay` says; each failure is
+ *   reported through the ErrorReporter of the options. A server that answers 405 is not asked
+ *   again.
  * - For asyncSend() and the listen stream @p inboundMessageHandler is called on the runtime's
  *   handler executor, one message at a time, in the order of arrival.
  *
