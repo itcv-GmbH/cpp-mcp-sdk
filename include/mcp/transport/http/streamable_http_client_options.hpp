@@ -68,9 +68,12 @@ struct StreamableHttpClientOptions
   bool enableGetListen = true;
 
   /// When true (default), the calls of a RequestExecutor take turns: one runs at a time, and
-  /// no lock of the SDK is held while it runs. When false, several send() and listen calls
-  /// may be in the executor at once. Disable only if the executor is reentrant and does not
-  /// share mutable state across invocations.
+  /// no lock of the SDK is held while it runs. A call that waits on its thread for its turn
+  /// ends with the stream-termination error when its request is cancelled or the streams are
+  /// closed, and one that the executor itself makes on its thread fails at once: it would
+  /// wait for the call it is made in. When false, several send() and listen calls may be in
+  /// the executor at once. Disable only if the executor is reentrant and does not share
+  /// mutable state across invocations.
   bool serializeExecutorCalls = true;
 
   /// Error reporter callback for background execution context failures.
@@ -92,8 +95,8 @@ struct StreamableHttpClientOptions
   /// on the thread blocked in send(), and is not repeated in
   /// StreamableHttpSendResult::messages. Without a handler those messages are
   /// collected into StreamableHttpSendResult::messages, returned once send()
-  /// returns. StreamableHttpClientTransport sets it to its inbound message
-  /// handler.
+  /// returns. The transport of makeStreamableHttpClientTransport() leaves it unset and
+  /// hands the messages to its inbound message handler itself.
   std::function<void(const jsonrpc::Message &)> liveMessageHandler;
 };
 

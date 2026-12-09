@@ -3327,6 +3327,15 @@ TEST_CASE("router: stopInboundRequests fails what has not started and refuses wh
   std::future<Response> direct = router.dispatchRequest(RequestContext {}, makeRequest(5, "cm/hold"));
   REQUIRE(direct.wait_for(kBound) == std::future_status::ready);
   CHECK(errorMessageOf(direct.get()) == "inbound stopped");
+  // The refusal names the reason whatever else is wrong with the request: a method nobody
+  // handles, the id of a request refused before, the id of the request whose handler runs.
+  for (const std::pair<std::int64_t, std::string> &request : std::vector<std::pair<std::int64_t, std::string>> {{6, "cm/unknown"}, {5, "cm/hold"}, {1, "cm/hold"}})
+  {
+    CAPTURE(request.first, request.second);
+    std::future<Response> refused = router.dispatchRequest(RequestContext {}, makeRequest(request.first, request.second));
+    REQUIRE(refused.wait_for(kBound) == std::future_status::ready);
+    CHECK(errorMessageOf(refused.get()) == "inbound stopped");
+  }
   for (const std::int64_t id : {std::int64_t {2}, std::int64_t {3}, std::int64_t {4}})
   {
     CAPTURE(id);

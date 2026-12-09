@@ -44,11 +44,12 @@ namespace mcp::transport
  *
  * - attach(): Does not throw
  * - start(): Idempotent; does not throw
- * - stop(): Idempotent and noexcept. It ends what is in flight, returns only when no call of
- *   @p inboundMessageHandler, of a hook of the options or of their ErrorReporter is in progress
- *   or will start, and gives the server `sessionTerminationTimeout` to answer the DELETE that
- *   ends the session; a @p requestExecutor call for that DELETE which has not returned by
- *   then is left behind. Made from inside one of those calls, stop() does not wait for that
+ * - stop(): Idempotent and noexcept. It ends what is in flight, a call that waits for the turn
+ *   of @p requestExecutor included, returns only when no call of @p inboundMessageHandler, of
+ *   a hook of the options or of their ErrorReporter is in progress or will start, and gives
+ *   the server `sessionTerminationTimeout` to answer the DELETE that ends the session; a
+ *   @p requestExecutor call or a token provider call for that DELETE which has not returned
+ *   by then is left behind. Made from inside one of those calls, stop() does not wait for that
  *   call, and a stop() made after it has returned does not wait for it either. When the
  *   transport has been stopped already (by a stop() that is still waiting, or by a stop of
  *   client::Client that gave up at its timeout), a stop() made from inside one of those
@@ -57,7 +58,10 @@ namespace mcp::transport
  *   ended.
  * - isRunning() noexcept: Safe to call from any thread
  * - send() and asyncSend(): throw std::runtime_error if the transport is not running; send()
- *   also throws what the exchange failed with
+ *   also throws what the exchange failed with. A response that arrives once stop() has begun
+ *   is not handed to @p inboundMessageHandler; send() then returns without an error. A send()
+ *   made from inside the @p requestExecutor call it would have to wait for
+ *   (`serializeExecutorCalls`) throws instead of waiting.
  *
  * @param options Configuration options for the HTTP client
  * @param requestExecutor Function to execute HTTP requests

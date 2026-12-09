@@ -169,6 +169,9 @@ public:
       running_->store(false, std::memory_order_release);
       if (run != nullptr)
       {
+        // Before closeLiveStreams() below: an operation of this run that registers after that
+        // call is ended by this.
+        run->over.store(true, std::memory_order_release);
         pause = run->pause.lock();
         unfinished_ = run;
         sessionEndOwed_ = true;
@@ -298,7 +301,7 @@ public:
       live = [&handOver](const jsonrpc::Message &liveMessage) -> void { handOver(liveMessage); };
     }
 
-    const http::StreamableHttpSendResult sendResult = ClientAccess::send(client_, message, std::move(live));
+    const http::StreamableHttpSendResult sendResult = ClientAccess::send(client_, message, std::move(live), originOf(run));
     if (handler == nullptr)
     {
       return;
@@ -339,6 +342,7 @@ public:
           self->deliver(run, liveMessage);
         }
       },
+      originOf(run),
       SendCompletion(boost::asio::any_io_executor {},
                      [weakSelf = weakSelf_, run, sent, startsListening](const SendCompletion::Result &result) -> void
                      {
@@ -364,6 +368,8 @@ private:
     /// Entered by whatever hands a message of the server to the inbound handler from a thread
     /// of the runtime. stop() closes it and waits for what is inside.
     ::mcp::detail::AsyncScope deliveries;
+    /// True once a stop() has ended this run (ClientAccess::Origin of its operations).
+    std::atomic<bool> over {false};
     /// True while the GET listen loop of this run is active.
     std::atomic<bool> listening {false};
     /// False until the loop of this run has opened a stream: a run never polls the stream of
@@ -378,6 +384,8 @@ private:
     /// Set before the run is used and not changed afterwards.
     std::shared_ptr<Run> before;
   };
+
+  [[nodiscard]] static auto originOf(const std::shared_ptr<Run> &run) -> ClientAccess::Origin { return {run, &run->over}; }
 
   /// True when the calling thread is inside a hook call, or inside a call that @p run or a
   /// run before it made (the inbound handler, reconnectDelay, the error reporter).
@@ -613,11 +621,11 @@ private:
                                   });
       if (opens)
       {
-        ClientAccess::asyncOpenListenStream(client_, std::move(completion));
+        ClientAccess::asyncOpenListenStream(client_, originOf(run), std::move(completion));
       }
       else
       {
-        ClientAccess::asyncPollListenStream(client_, std::move(completion));
+        ClientAccess::asyncPollListenStream(client_, originOf(run), std::move(completion));
       }
     }
     catch (...)

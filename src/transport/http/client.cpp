@@ -464,6 +464,7 @@ static auto parseLegacySsePayload(std::string_view payload, std::size_t maxMessa
 
 using AsyncRequestExecutor = detail::StreamableHttpClientAccess::AsyncRequestExecutor;
 using LiveSink = detail::StreamableHttpClientAccess::LiveSink;
+using Origin = detail::StreamableHttpClientAccess::Origin;
 using ExchangeCompletion = ::mcp::detail::Completion<ServerResponse>;
 using ResponseHandler = std::function<void(ServerResponse)>;
 
@@ -485,13 +486,15 @@ static auto describeFailure(const std::exception_ptr &failure) -> std::string
 
 /// The turn of pieces of work of one client that must not overlap: the calls of a
 /// RequestExecutor under `serializeExecutorCalls`, and the sends of the legacy HTTP+SSE
-/// fallback. Two rules keep it from stalling. Work takes the turn when it runs, on the thread
+/// fallback. These rules keep it from stalling. Work takes the turn when it runs, on the thread
 /// it runs on, and needs no other thread of a runtime until it gives the turn up: the turn is
-/// never held by work that waits for a thread. And work whose thread waits for the turn (a call
+/// never held by work that waits for a thread. Work whose thread waits for the turn (a call
 /// of the synchronous API) is called whenever the turn is free, whoever else waits: it is never
-/// kept waiting by work that waits for a thread of a runtime. Work without a thread waits in
-/// the order of asking and is called one at a time; one that is called and is let go of
-/// instead (a runtime that was shut down) does not leave the others waiting.
+/// kept waiting by work that waits for a thread of a runtime. It is also called when it may
+/// have been cancelled (recallThreads()), so it ends then instead of waiting on. Such work
+/// never waits for a turn that its own thread has (isHeldByCallingThread()). Work without a
+/// thread waits in the order of asking and is called one at a time; one that is called and is
+/// let go of instead (a runtime that was shut down) does not leave the others waiting.
 class TurnTaking final : public std::enable_shared_from_this<TurnTaking>
 {
 public:
@@ -552,6 +555,32 @@ public:
     pump();
   }
 
+  /// Calls every waiter that has a thread now, also while the turn is taken: one whose work
+  /// was cancelled meanwhile ends it, the others wait again.
+  auto recallThreads() noexcept -> void
+  {
+    {
+      const std::scoped_lock lock(mutex_);
+      recall_ = true;
+    }
+    pump();
+  }
+
+  /// To be held by work that has the turn @p turn, on the thread it runs on, for as long as it
+  /// has it. Nothing when @p turn is null.
+  [[nodiscard]] auto enterHolding(const Turn &turn) -> std::optional<::mcp::detail::AsyncScope::Invocation>
+  {
+    if (turn == nullptr)
+    {
+      return std::nullopt;
+    }
+    return holding_.tryEnter();
+  }
+
+  /// True when the calling thread is inside the work that has the turn: a call that it makes
+  /// and that waits on this thread for the turn would wait for itself.
+  [[nodiscard]] auto isHeldByCallingThread() const noexcept -> bool { return holding_.isCurrentThreadActive(); }
+
 private:
   enum class Kind : std::uint8_t
   {
@@ -602,9 +631,11 @@ private:
   }
 
   /// While the turn is free: calls every waiter that has a thread, and the waiter without one
-  /// that has waited longest unless one that was called is still on its way. One thread at a
-  /// time runs the loop, and a call that comes while it runs makes it go round again: waiters
-  /// that are let go of one after the other, each in the call of the one before, do not nest.
+  /// that has waited longest unless one that was called is still on its way. After
+  /// recallThreads() the waiters that have a thread are called although the turn is taken. One
+  /// thread at a time runs the loop, and a call that comes while it runs makes it go round
+  /// again: waiters that are let go of one after the other, each in the call of the one
+  /// before, do not nest.
   auto pump() noexcept -> void
   {
     {
@@ -623,15 +654,16 @@ private:
       Waiter next;
       {
         const std::scoped_lock lock(mutex_);
-        if (!taken_)
+        if (!taken_ || recall_)
         {
           threads.swap(withThread_);
-          if (!waking_ && !waiting_.empty())
-          {
-            next = std::move(waiting_.front());
-            waiting_.pop_front();
-            waking_ = true;
-          }
+        }
+        recall_ = false;
+        if (!taken_ && !waking_ && !waiting_.empty())
+        {
+          next = std::move(waiting_.front());
+          waiting_.pop_front();
+          waking_ = true;
         }
         if (threads.empty() && !next && !repump_)
         {
@@ -687,6 +719,9 @@ private:
   bool waking_ = false;
   bool pumping_ = false;
   bool repump_ = false;
+  bool recall_ = false;
+  /// Holds a frame of the thread that has the turn (enterHolding()).
+  ::mcp::detail::AsyncScope holding_;
 };
 
 /// Who drives an operation of the client: the thread that waits in one of the client's public
@@ -1594,11 +1629,11 @@ struct StreamableHttpClient::Impl : std::enable_shared_from_this<StreamableHttpC
   class LiveStreamLease
   {
   public:
-    LiveStreamLease(Impl &impl, std::optional<jsonrpc::RequestId> requestId, bool longLived = false)
+    LiveStreamLease(Impl &impl, std::optional<jsonrpc::RequestId> requestId, bool longLived = false, const Origin &origin = nullptr)
       : impl_(&impl)
       , requestId_(std::move(requestId))
       , cancellation_(std::make_shared<RequestCancellation>())
-      , key_(impl.registerLiveStream(requestId_, cancellation_, longLived))
+      , key_(impl.registerLiveStream(requestId_, cancellation_, longLived, origin))
     {
     }
 
@@ -1720,8 +1755,11 @@ struct StreamableHttpClient::Impl : std::enable_shared_from_this<StreamableHttpC
 
   /// Adds a send()/listen() call's entry (LiveStreamLease) and returns its key.
   /// If closeRequestStream() already arrived for @p requestId before registration,
-  /// consumes that remembered id and marks the new entry closed at once.
-  auto registerLiveStream(std::optional<jsonrpc::RequestId> requestId, const std::shared_ptr<RequestCancellation> &cancellation, bool longLived) -> std::uint64_t
+  /// consumes that remembered id and marks the new entry closed at once. The same when
+  /// @p origin says that whoever started the operation has stopped: its closeLiveStreams()
+  /// may have come before this entry existed.
+  auto registerLiveStream(std::optional<jsonrpc::RequestId> requestId, const std::shared_ptr<RequestCancellation> &cancellation, bool longLived, const Origin &origin)
+    -> std::uint64_t
   {
     bool closeRequested = false;
     std::uint64_t key = 0;
@@ -1744,6 +1782,12 @@ struct StreamableHttpClient::Impl : std::enable_shared_from_this<StreamableHttpC
             closeRequested = true;
           }
         }
+      }
+      // Read under the lock: a closeLiveStreams() that follows the stop of the origin finds
+      // an entry that was added before the origin said so.
+      if (origin != nullptr && origin->load(std::memory_order_acquire))
+      {
+        closeRequested = true;
       }
 
       key = ++nextLiveStreamKey;
@@ -1782,6 +1826,14 @@ struct StreamableHttpClient::Impl : std::enable_shared_from_this<StreamableHttpC
     }
   }
 
+  /// To be called after operations were cancelled: those that wait for a turn with their
+  /// thread end then (Operation::runInTurn()).
+  auto recallTurnWaiters() const noexcept -> void
+  {
+    executorTurn->recallThreads();
+    legacyTurn->recallThreads();
+  }
+
   auto closeLiveStreams() noexcept -> void
   {
     listenCloseGeneration.fetch_add(1, std::memory_order_acq_rel);
@@ -1815,6 +1867,7 @@ struct StreamableHttpClient::Impl : std::enable_shared_from_this<StreamableHttpC
     }
 
     abortCollectedStreams(cancellations, sources);
+    recallTurnWaiters();
   }
 
   auto closeRequestStream(const jsonrpc::RequestId &requestId) noexcept -> bool
@@ -1884,6 +1937,7 @@ struct StreamableHttpClient::Impl : std::enable_shared_from_this<StreamableHttpC
     }
 
     abortCollectedStreams(cancellations, sources);
+    recallTurnWaiters();
     return matched || recentlyCompleted || recorded;
   }
 
@@ -1937,6 +1991,7 @@ struct StreamableHttpClient::Impl : std::enable_shared_from_this<StreamableHttpC
     }
 
     abortCollectedStreams(cancellations, sources);
+    recallTurnWaiters();
     return matched;
   }
 
@@ -2015,11 +2070,11 @@ struct StreamableHttpClient::Impl : std::enable_shared_from_this<StreamableHttpC
     /// Ends the operation as failed, unless it has ended.
     virtual auto fail(std::exception_ptr failure) noexcept -> void = 0;
 
+    /// True once the operation was cancelled, or its stream was closed on purpose.
+    [[nodiscard]] auto isCancelled() const -> bool { return (cancellation != nullptr && cancellation->isCancelled()) || (lease != nullptr && lease->isCloseRequested()); }
+
     /// Whether an exchange that failed is reported as the stream-termination error.
-    [[nodiscard]] virtual auto reportsFailedExchangeAsTerminated() const -> bool
-    {
-      return (lease != nullptr && lease->isCloseRequested()) || (cancellation != nullptr && cancellation->isCancelled());
-    }
+    [[nodiscard]] virtual auto reportsFailedExchangeAsTerminated() const -> bool { return isCancelled(); }
 
     /// True for the one caller that gets to end the operation.
     [[nodiscard]] auto claimEnd() noexcept -> bool { return !ended.exchange(true, std::memory_order_acq_rel); }
@@ -2045,8 +2100,10 @@ struct StreamableHttpClient::Impl : std::enable_shared_from_this<StreamableHttpC
     /// @p turns. The work asks for the turn when it has its thread, not before, and keeps the
     /// thread while it has the turn (see TurnTaking). When it finds the turn taken, work a
     /// runtime drives gives its thread back and is handed to one again when the turn is free;
-    /// work whose caller's thread waits is handed to that thread again. @p wake is what the
-    /// work holds when it was called back.
+    /// work whose caller's thread waits is handed to that thread again, also when the
+    /// operation may have been cancelled: it then ends instead of waiting for the turn. A call
+    /// whose thread waits and is the thread that has the turn fails. @p wake is what the work
+    /// holds when it was called back.
     auto runInTurn(const std::shared_ptr<TurnTaking> &turns, const std::shared_ptr<TurnWork> &work, TurnTaking::Wake wake = nullptr) -> void
     {
       driver->user(
@@ -2059,6 +2116,13 @@ struct StreamableHttpClient::Impl : std::enable_shared_from_this<StreamableHttpC
 
           try
           {
+            // Cancelled before it had the turn: the work is not run, and the wait is over.
+            if (self->isCancelled())
+            {
+              self->failExchange(std::make_exception_ptr(std::runtime_error(std::string(kSseStreamTerminatedError))));
+              return;
+            }
+
             if (TurnTaking::Turn turn = turns->tryTake(); turn != nullptr)
             {
               wake.reset();
@@ -2069,7 +2133,18 @@ struct StreamableHttpClient::Impl : std::enable_shared_from_this<StreamableHttpC
             // Other work has the turn. This work comes again when that has given it up.
             if (self->driver->hasThread())
             {
+              if (turns->isHeldByCallingThread())
+              {
+                throw std::runtime_error(
+                  "The call was made from inside the call it would have to wait for: a RequestExecutor call under serializeExecutorCalls, or a "
+                  "send of the legacy HTTP+SSE fallback.");
+              }
               turns->waitWithThread([self, turns, work]() -> void { self->runInTurnAgain(turns, work, nullptr); });
+              // A cancellation that came before the waiter was known did not call it.
+              if (self->isCancelled())
+              {
+                turns->recallThreads();
+              }
               return;
             }
             turns->wait([self, turns, work](TurnTaking::Wake woken) -> void { self->runInTurnAgain(turns, work, std::move(woken)); }, /*again=*/wake != nullptr);
@@ -2299,6 +2374,7 @@ struct StreamableHttpClient::Impl : std::enable_shared_from_this<StreamableHttpC
       try
       {
         const auto hookCall = enterHookCall();
+        const auto holding = impl->executorTurn->enterHolding(turn);
         throwIfCancelled(request);
         response = impl->requestExecutor(request);
       }
@@ -2363,6 +2439,8 @@ struct StreamableHttpClient::Impl : std::enable_shared_from_this<StreamableHttpC
     std::unique_ptr<LiveStreamLease> lease;
     /// The lease's, or the one the caller gave. May be null.
     std::shared_ptr<RequestCancellation> cancellation;
+    /// Who started the operation (StreamableHttpClientAccess::Origin). May be null.
+    Origin origin;
     std::atomic<bool> ended {false};
   };
 
@@ -2461,7 +2539,7 @@ struct StreamableHttpClient::Impl : std::enable_shared_from_this<StreamableHttpC
       {
         requestId = std::get<jsonrpc::Request>(message).id;
       }
-      lease = std::make_unique<LiveStreamLease>(*impl, requestId, impl->expectsLongLivedResponse(message));
+      lease = std::make_unique<LiveStreamLease>(*impl, requestId, impl->expectsLongLivedResponse(message), origin);
       cancellation = lease->cancellation();
       throwIfCloseRequested();
 
@@ -2486,8 +2564,9 @@ struct StreamableHttpClient::Impl : std::enable_shared_from_this<StreamableHttpC
     {
       runInTurn(impl->legacyTurn,
                 std::make_shared<TurnWork>(
-                  [operation = self(), beginFallback](const TurnTaking::Turn & /*until the send has ended*/) -> void
+                  [operation = self(), beginFallback](const TurnTaking::Turn &turn /*until the send has ended*/) -> void
                   {
+                    const auto holding = operation->impl->legacyTurn->enterHolding(turn);
                     try
                     {
                       if (beginFallback)
@@ -2860,7 +2939,7 @@ struct StreamableHttpClient::Impl : std::enable_shared_from_this<StreamableHttpC
 
     auto start() -> void
     {
-      lease = std::make_unique<LiveStreamLease>(*impl, std::nullopt);
+      lease = std::make_unique<LiveStreamLease>(*impl, std::nullopt, /*longLived=*/false, origin);
       cancellation = lease->cancellation();
       closeGeneration = impl->listenCloseGeneration.load(std::memory_order_acquire);
 
@@ -2958,7 +3037,7 @@ struct StreamableHttpClient::Impl : std::enable_shared_from_this<StreamableHttpC
     {
       // Registered before the wait, so closeLiveStreams() ends the reconnect delay at once
       // and no follow-up GET is issued.
-      lease = std::make_unique<LiveStreamLease>(*impl, std::nullopt);
+      lease = std::make_unique<LiveStreamLease>(*impl, std::nullopt, /*longLived=*/false, origin);
       cancellation = lease->cancellation();
 
       if (impl->legacyActive.load(std::memory_order_acquire))
@@ -3105,24 +3184,34 @@ struct StreamableHttpClient::Impl : std::enable_shared_from_this<StreamableHttpC
                         jsonrpc::Message message,
                         std::shared_ptr<auth::AccessTokenProvider> tokenProvider,
                         LiveSink liveSink,
-                        ::mcp::detail::Completion<StreamableHttpSendResult> completion) -> void
+                        ::mcp::detail::Completion<StreamableHttpSendResult> completion,
+                        Origin origin = nullptr) -> void
   {
     const auto operation =
       std::make_shared<SendOperation>(std::move(self), std::move(driver), std::move(tokenProvider), std::move(message), std::move(liveSink), std::move(completion));
+    operation->origin = std::move(origin);
     operation->guarded([operation]() -> void { operation->start(); })();
   }
 
-  static auto startOpenListen(std::shared_ptr<Impl> self, std::shared_ptr<OperationDriver> driver, ::mcp::detail::Completion<StreamableHttpListenResult> completion) -> void
+  static auto startOpenListen(std::shared_ptr<Impl> self,
+                              std::shared_ptr<OperationDriver> driver,
+                              ::mcp::detail::Completion<StreamableHttpListenResult> completion,
+                              Origin origin = nullptr) -> void
   {
     std::shared_ptr<auth::AccessTokenProvider> tokenProvider = self->options.accessTokenProvider;
     const auto operation = std::make_shared<OpenListenOperation>(std::move(self), std::move(driver), std::move(tokenProvider), std::move(completion));
+    operation->origin = std::move(origin);
     operation->guarded([operation]() -> void { operation->start(); })();
   }
 
-  static auto startPollListen(std::shared_ptr<Impl> self, std::shared_ptr<OperationDriver> driver, ::mcp::detail::Completion<StreamableHttpListenResult> completion) -> void
+  static auto startPollListen(std::shared_ptr<Impl> self,
+                              std::shared_ptr<OperationDriver> driver,
+                              ::mcp::detail::Completion<StreamableHttpListenResult> completion,
+                              Origin origin = nullptr) -> void
   {
     std::shared_ptr<auth::AccessTokenProvider> tokenProvider = self->options.accessTokenProvider;
     const auto operation = std::make_shared<PollListenOperation>(std::move(self), std::move(driver), std::move(tokenProvider), std::move(completion));
+    operation->origin = std::move(origin);
     operation->guarded([operation]() -> void { operation->start(); })();
   }
 
@@ -3226,7 +3315,7 @@ auto StreamableHttpClient::operator=(StreamableHttpClient &&other) noexcept -> S
 
 auto StreamableHttpClient::send(const jsonrpc::Message &message) -> StreamableHttpSendResult
 {
-  return detail::StreamableHttpClientAccess::send(*this, message, impl_->options.liveMessageHandler ? LiveSink(impl_->options.liveMessageHandler) : LiveSink {});
+  return detail::StreamableHttpClientAccess::send(*this, message, impl_->options.liveMessageHandler ? LiveSink(impl_->options.liveMessageHandler) : LiveSink {}, nullptr);
 }
 
 auto StreamableHttpClient::openListenStream() -> StreamableHttpListenResult
@@ -3286,17 +3375,18 @@ auto detail::StreamableHttpClientAccess::make(StreamableHttpClientOptions option
   return StreamableHttpClient(std::make_shared<StreamableHttpClient::Impl>(std::move(options), std::move(executor), AsyncRequestExecutor {}, std::move(runtime)));
 }
 
-auto detail::StreamableHttpClientAccess::send(StreamableHttpClient &client, const jsonrpc::Message &message, LiveSink liveSink) -> StreamableHttpSendResult
+auto detail::StreamableHttpClientAccess::send(StreamableHttpClient &client, const jsonrpc::Message &message, LiveSink liveSink, Origin origin) -> StreamableHttpSendResult
 {
   return StreamableHttpClient::Impl::runBlocking<StreamableHttpSendResult>(
-    [&impl = client.impl_, &message, &liveSink](std::shared_ptr<OperationDriver> driver, ::mcp::detail::Completion<StreamableHttpSendResult> completion) -> void
-    { StreamableHttpClient::Impl::startSend(impl, std::move(driver), message, impl->options.accessTokenProvider, std::move(liveSink), std::move(completion)); });
+    [&impl = client.impl_, &message, &liveSink, &origin](std::shared_ptr<OperationDriver> driver, ::mcp::detail::Completion<StreamableHttpSendResult> completion) -> void
+    { StreamableHttpClient::Impl::startSend(impl, std::move(driver), message, impl->options.accessTokenProvider, std::move(liveSink), std::move(completion), std::move(origin)); });
 }
 
 auto detail::StreamableHttpClientAccess::asyncSend(StreamableHttpClient &client,
                                                    jsonrpc::Message message,
                                                    std::shared_ptr<auth::AccessTokenProvider> tokenProvider,
                                                    LiveSink liveSink,
+                                                   Origin origin,
                                                    ::mcp::detail::Completion<StreamableHttpSendResult> completion) -> void
 {
   const std::shared_ptr<StreamableHttpClient::Impl> &impl = client.impl_;
@@ -3304,17 +3394,19 @@ auto detail::StreamableHttpClientAccess::asyncSend(StreamableHttpClient &client,
   {
     tokenProvider = impl->options.accessTokenProvider;
   }
-  StreamableHttpClient::Impl::startSend(impl, impl->runtimeDriver(), std::move(message), std::move(tokenProvider), std::move(liveSink), std::move(completion));
+  StreamableHttpClient::Impl::startSend(impl, impl->runtimeDriver(), std::move(message), std::move(tokenProvider), std::move(liveSink), std::move(completion), std::move(origin));
 }
 
-auto detail::StreamableHttpClientAccess::asyncOpenListenStream(StreamableHttpClient &client, ::mcp::detail::Completion<StreamableHttpListenResult> completion) -> void
+auto detail::StreamableHttpClientAccess::asyncOpenListenStream(StreamableHttpClient &client, Origin origin, ::mcp::detail::Completion<StreamableHttpListenResult> completion)
+  -> void
 {
-  StreamableHttpClient::Impl::startOpenListen(client.impl_, client.impl_->runtimeDriver(), std::move(completion));
+  StreamableHttpClient::Impl::startOpenListen(client.impl_, client.impl_->runtimeDriver(), std::move(completion), std::move(origin));
 }
 
-auto detail::StreamableHttpClientAccess::asyncPollListenStream(StreamableHttpClient &client, ::mcp::detail::Completion<StreamableHttpListenResult> completion) -> void
+auto detail::StreamableHttpClientAccess::asyncPollListenStream(StreamableHttpClient &client, Origin origin, ::mcp::detail::Completion<StreamableHttpListenResult> completion)
+  -> void
 {
-  StreamableHttpClient::Impl::startPollListen(client.impl_, client.impl_->runtimeDriver(), std::move(completion));
+  StreamableHttpClient::Impl::startPollListen(client.impl_, client.impl_->runtimeDriver(), std::move(completion), std::move(origin));
 }
 
 auto detail::StreamableHttpClientAccess::asyncTerminateSession(StreamableHttpClient &client,

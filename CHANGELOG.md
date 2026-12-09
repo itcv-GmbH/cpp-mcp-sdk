@@ -86,7 +86,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     kept open therefore held back its own `notifications/cancelled` after a timeout and every later request, and a
     GET listen stream the server kept open held back every POST. Exchanges now run side by side.
   - `stop()` no longer waits without a bound for a server that does not answer the session DELETE, nor for a token
-    request that DELETE needs: after `sessionTerminationTimeout` it gives the DELETE up.
+    request that DELETE needs: after `sessionTerminationTimeout` it gives the DELETE up. A token provider call that
+    is still running then goes on until the provider returns; the provider is not called again after it.
   - The GET listen stream is opened again after a failure (`limits.maxRetryAttempts` times in a row,
     `defaultRetryMilliseconds` apart or as far apart as `reconnectDelay` says), after the server ended the session and
     the client initialized again, and after `stop()` and `start()`. Before, one failure ended it for the lifetime of
@@ -179,8 +180,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   send). A call made from inside such a hook does not wait for a stop another thread is running, because that stop
   waits for the hook.
 - `Client::stop()` gives up a request of the peer whose handler has not started yet: the handler does not run, also
-  not after `stop()` has returned. Handlers that run are waited for, as before. A request handed to
-  `Client::handleRequest()` after `stop()` is answered with an error and reaches no handler.
+  not after `stop()` has returned. Handlers that run are waited for, as before. The work of a task-augmented request
+  that has not started is given up the same way, and a client that is stopping sends no `notifications/tasks/status`.
+  A request handed to `Client::handleRequest()` after `stop()` is answered with an error and reaches no handler.
 - The error reporter of a `Client` (`SessionOptions::errorReporter`) is called on `Runtime::handlerExecutor()`, in the
   queue of the notification handlers, whatever thread found the error, and it may call `Client::stop()`. A report
   whose turn comes after `stop()` has begun is dropped. Two exceptions: what `Client::create()` reports is reported
@@ -191,9 +193,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `StreamableHttpClient`: the calls of a `RequestExecutor` under `serializeExecutorCalls`, and the sends of the legacy
   HTTP+SSE fallback, take turns instead of waiting on a mutex. A call or send that the runtime drives holds no thread
   while it waits for its turn; a call of the synchronous API waits on the calling thread and is never kept waiting by
-  one that waits for a thread of the runtime. The turn of the executor calls is held while the executor runs. A
-  legacy send is blocking code, as before: one that the runtime drives keeps one thread of the blocking executor from
-  the moment it has its turn until it has ended (on `Runtime::manual()` it runs inside `poll()`).
+  one that waits for a thread of the runtime. The turn of the executor calls is held while the executor runs. A call
+  that waits on its thread for its turn ends with an error when its request is cancelled or the transport is stopped,
+  so a `stop()` made inside the executor is not kept waiting by a handler that sends; a call the executor itself
+  makes on its thread fails instead of waiting for the call it is made in. A legacy send is blocking code, as
+  before: one that the runtime drives keeps one thread of the blocking executor from the moment it has its turn
+  until it has ended (on `Runtime::manual()` it runs inside `poll()`).
 - `Client::connectHttp(HttpClientOptions)`: the exchange of a notification that `Client::sendNotification()` sends, and
   the exchanges of a legacy HTTP+SSE send, are made on the thread that waits for them when the response is read whole,
   as `HttpClientRuntime::execute()` does, with `dnsResolver` and `addressFilter` on that thread. No thread of the

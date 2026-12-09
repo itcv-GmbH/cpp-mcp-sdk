@@ -1749,6 +1749,13 @@ private:
     const std::string &sender = entry->sender;
 
     const std::scoped_lock lock(mutex_);
+    // Checked first: the refusal names the reason whatever else is wrong with the request, and
+    // the id is not remembered as seen.
+    if (inboundStopped_)
+    {
+      admission.rejection = detail::makeInternalErrorResponse(request.id, inboundStopReason_);
+      return admission;
+    }
     if (!detail::isStatelessRequestContext(context) && !seenRequestIdsBySender_.insert(sender, request.id))
     {
       admission.rejection = Response {makeErrorResponse(makeInvalidRequestError(std::nullopt, "Duplicate request id for sender within session."), request.id)};
@@ -1763,11 +1770,6 @@ private:
     if (closed_)
     {
       admission.rejection = detail::makeInternalErrorResponse(request.id, "Router is shutting down.");
-      return admission;
-    }
-    if (inboundStopped_)
-    {
-      admission.rejection = detail::makeInternalErrorResponse(request.id, inboundStopReason_);
       return admission;
     }
 

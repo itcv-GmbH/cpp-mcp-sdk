@@ -128,13 +128,16 @@ public:
         // if a concurrent rotation may have torn the (token, context) pair.
         const std::uint64_t activeBefore = state_->activeUnauthorizedCalls.load(std::memory_order_acquire);
         const std::uint64_t completedBefore = state_->completedUnauthorizedCalls.load(std::memory_order_acquire);
-        // A client that is stopping still asks for the token of the session DELETE; its stop()
-        // waits for this call.
+        // A client that is stopping still asks for the token of the session DELETE. Its stop()
+        // gives that DELETE up at its bound without waiting for this call.
         const bool stoppedBefore = state_->clientStopped && state_->clientStopped();
         token = state_->provider->accessToken();
-        // That call may have stopped the client: the provider is then not called again.
-        clientStopped = !stoppedBefore && state_->clientStopped && state_->clientStopped();
-        if (!clientStopped)
+        // The client has stopped, or that call stopped it: the provider is not called again,
+        // which could be a call into the application after stop() has returned. The DELETE
+        // uses no context.
+        const bool stoppedAfter = state_->clientStopped && state_->clientStopped();
+        clientStopped = stoppedAfter && !stoppedBefore;
+        if (!stoppedAfter)
         {
           const std::optional<std::string> context = state_->provider->authorizationContext();
           const std::uint64_t activeAfter = state_->activeUnauthorizedCalls.load(std::memory_order_acquire);

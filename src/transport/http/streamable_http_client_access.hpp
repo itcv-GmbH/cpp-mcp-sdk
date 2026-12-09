@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <functional>
 #include <memory>
@@ -30,6 +31,10 @@ struct StreamableHttpClientAccess
   /// Gets the server messages of a response stream that is read live, one by one, in order.
   /// It is called on a thread of the runtime's I/O executor and must not block.
   using LiveSink = std::function<void(jsonrpc::Message)>;
+  /// Who started an operation: true once that has stopped. An operation it started is then
+  /// ended like those its closeLiveStreams() ends, also one that registers only after that
+  /// call. May be null.
+  using Origin = std::shared_ptr<const std::atomic<bool>>;
 
   /// A client whose operations, started through this struct, run on @p runtime (the shared
   /// runtime when null). @p executor is called from several threads at once;
@@ -46,7 +51,7 @@ struct StreamableHttpClientAccess
 
   /// send() with @p liveSink in the place of `liveMessageHandler`: it is called on the calling
   /// thread, inside this call.
-  static auto send(StreamableHttpClient &client, const jsonrpc::Message &message, LiveSink liveSink) -> StreamableHttpSendResult;
+  static auto send(StreamableHttpClient &client, const jsonrpc::Message &message, LiveSink liveSink, Origin origin) -> StreamableHttpSendResult;
 
   /// send() without waiting. @p tokenProvider replaces the client's own provider for this
   /// message when set. The application's hooks (token provider, waitBeforeReconnect, a blocking
@@ -58,11 +63,12 @@ struct StreamableHttpClientAccess
                         jsonrpc::Message message,
                         std::shared_ptr<auth::AccessTokenProvider> tokenProvider,
                         LiveSink liveSink,
+                        Origin origin,
                         ::mcp::detail::Completion<StreamableHttpSendResult> completion) -> void;
 
   /// openListenStream() and pollListenStream() without waiting.
-  static auto asyncOpenListenStream(StreamableHttpClient &client, ::mcp::detail::Completion<StreamableHttpListenResult> completion) -> void;
-  static auto asyncPollListenStream(StreamableHttpClient &client, ::mcp::detail::Completion<StreamableHttpListenResult> completion) -> void;
+  static auto asyncOpenListenStream(StreamableHttpClient &client, Origin origin, ::mcp::detail::Completion<StreamableHttpListenResult> completion) -> void;
+  static auto asyncPollListenStream(StreamableHttpClient &client, Origin origin, ::mcp::detail::Completion<StreamableHttpListenResult> completion) -> void;
 
   /// terminateSession() without waiting. @p cancellation ends the DELETE from any thread;
   /// closeLiveStreams() does not.
