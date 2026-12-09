@@ -3226,16 +3226,7 @@ auto StreamableHttpClient::operator=(StreamableHttpClient &&other) noexcept -> S
 
 auto StreamableHttpClient::send(const jsonrpc::Message &message) -> StreamableHttpSendResult
 {
-  return Impl::runBlocking<StreamableHttpSendResult>(
-    [&impl = impl_, &message](std::shared_ptr<OperationDriver> driver, ::mcp::detail::Completion<StreamableHttpSendResult> completion) -> void
-    {
-      LiveSink liveSink;
-      if (impl->options.liveMessageHandler)
-      {
-        liveSink = impl->options.liveMessageHandler;
-      }
-      Impl::startSend(impl, std::move(driver), message, impl->options.accessTokenProvider, std::move(liveSink), std::move(completion));
-    });
+  return detail::StreamableHttpClientAccess::send(*this, message, impl_->options.liveMessageHandler ? LiveSink(impl_->options.liveMessageHandler) : LiveSink {});
 }
 
 auto StreamableHttpClient::openListenStream() -> StreamableHttpListenResult
@@ -3293,6 +3284,13 @@ auto detail::StreamableHttpClientAccess::make(StreamableHttpClientOptions option
   -> StreamableHttpClient
 {
   return StreamableHttpClient(std::make_shared<StreamableHttpClient::Impl>(std::move(options), std::move(executor), AsyncRequestExecutor {}, std::move(runtime)));
+}
+
+auto detail::StreamableHttpClientAccess::send(StreamableHttpClient &client, const jsonrpc::Message &message, LiveSink liveSink) -> StreamableHttpSendResult
+{
+  return StreamableHttpClient::Impl::runBlocking<StreamableHttpSendResult>(
+    [&impl = client.impl_, &message, &liveSink](std::shared_ptr<OperationDriver> driver, ::mcp::detail::Completion<StreamableHttpSendResult> completion) -> void
+    { StreamableHttpClient::Impl::startSend(impl, std::move(driver), message, impl->options.accessTokenProvider, std::move(liveSink), std::move(completion)); });
 }
 
 auto detail::StreamableHttpClientAccess::asyncSend(StreamableHttpClient &client,

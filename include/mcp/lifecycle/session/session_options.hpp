@@ -38,7 +38,9 @@ struct SessionOptions
   /// requests arrived, in one queue with the notification handlers and response callbacks. A
   /// serial handler that blocks holds back everything behind it, also the callback of a
   /// request it sent with sendRequestAsync(); the future of sendRequest() is not held back.
-  /// Client::handleRequest() runs its handler on the calling thread in either case.
+  /// Client::handleRequest() runs its handler on the calling thread in either case; on
+  /// runtime::Runtime::manual() the handler runs when the runtime is polled, with kSerial in
+  /// that queue.
   jsonrpc::HandlerConcurrency handlerConcurrency = jsonrpc::HandlerConcurrency::kConcurrent;
 };
 

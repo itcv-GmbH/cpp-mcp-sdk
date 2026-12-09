@@ -111,14 +111,15 @@ namespace mcp::client
  *   a time instead, in the order the requests arrived and in one queue with the notification
  *   handlers and response callbacks below, and so does the work of a task-augmented request. A
  *   handler that blocks then holds back everything behind it; it may still wait for the future
- *   of sendRequest(). handleRequest() is not part of that queue.
+ *   of sendRequest().
  * - Notification handlers (UrlElicitationCompletionHandler, the handlers of
  *   registerNotificationHandler() and the handlers of subscriptions/listen streams: listen(),
  *   listenTasks(), dispatchSubscriptionListen(), registerSubscriptionHandler()) run one at a
  *   time, in the order the notifications arrived, also for one passed to handleNotification()
  *   or handleMessage().
- * - handleRequest() runs the handler on the calling thread and returns its answer (on
- *   runtime::Runtime::manual(): when the runtime is polled).
+ * - handleRequest() runs the handler on the calling thread and returns its answer, also with
+ *   kSerial. On runtime::Runtime::manual() the handler runs when the runtime is polled
+ *   instead, with kSerial in the queue above.
  * - A ResponseCallback (sendRequestAsync) runs once, on the handler executor too, one at a time
  *   with the notification handlers and in the order the responses arrived. It gets an error
  *   response when the request could not be sent, timed out, or was still pending when stop()
@@ -451,7 +452,8 @@ public:
   /// handler is dropped, and the notification handlers and callbacks queued behind it run
   /// once it has returned. stop() and the destructor wait for them; the HTTP transport's
   /// session DELETE, which a stop that gave up waiting for a hook has not sent, is sent by
-  /// the stop() that finds the hook returned.
+  /// the stop() or destructor that finds the hook returned, unless that one is itself
+  /// called from inside a call the transport makes.
   /// It also returns false when the stop() of another thread was still stopping the
   /// transport and the pending requests at the end of @p timeout: that stop goes on, and
   /// this call has changed nothing.

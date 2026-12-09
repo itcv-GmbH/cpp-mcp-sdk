@@ -3241,3 +3241,108 @@ TEST_CASE("router: queueCallback runs callbacks in order, one at a time, and sto
   CHECK(reports.load(std::memory_order_acquire) == 1);
   rt->shutdown();
 }
+
+TEST_CASE("router: stopInboundRequests fails what has not started and refuses what arrives later and leaves a running handler alone", "[concurrency][cm]")
+{
+  mcp::runtime::RuntimeOptions rtOpts;
+  rtOpts.ioThreads = 1;
+  rtOpts.handlerThreads = 1;
+  rtOpts.blockingThreads = 1;
+  const auto rt = mcp::runtime::Runtime::create(rtOpts);
+
+  RouterOptions opts;
+  opts.runtime = rt;
+  Router router(opts);
+
+  struct Held
+  {
+    std::promise<void> enteredPromise;
+    std::promise<void> releasePromise;
+    std::shared_future<void> released = releasePromise.get_future().share();
+    std::atomic<int> calls {0};
+  };
+  const auto held = std::make_shared<Held>();
+  std::future<void> entered = held->enteredPromise.get_future();
+  router.registerAsyncRequestHandler("cm/hold",
+                                     [held](const RequestContext &, const Request &request, Responder responder) -> void
+                                     {
+                                       if (held->calls.fetch_add(1) == 0)
+                                       {
+                                         held->enteredPromise.set_value();
+                                         static_cast<void>(held->released.wait_for(kBound));
+                                       }
+                                       static_cast<void>(responder.respond(makeSuccess(request.id)));
+                                     });
+
+  struct Answers
+  {
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::vector<std::pair<std::int64_t, Response>> all;
+  };
+  const auto answers = std::make_shared<Answers>();
+  const auto dispatch = [&router, answers](std::int64_t id) -> void
+  {
+    router.dispatchInbound(RequestContext {},
+                           makeRequest(id, "cm/hold"),
+                           mcp::detail::Completion<Response>(
+                             [answers, id](mcp::detail::Completion<Response>::Result result) -> void
+                             {
+                               if (auto *response = std::get_if<Response>(&result))
+                               {
+                                 const std::scoped_lock lock(answers->mutex);
+                                 answers->all.emplace_back(id, std::move(*response));
+                               }
+                               answers->changed.notify_all();
+                             }));
+  };
+  const auto waitForAnswers = [answers](std::size_t count) -> bool
+  {
+    std::unique_lock<std::mutex> lock(answers->mutex);
+    return answers->changed.wait_for(lock, kBound, [&answers, count]() -> bool { return answers->all.size() >= count; });
+  };
+  const auto answerOf = [answers](std::int64_t id) -> std::optional<Response>
+  {
+    const std::scoped_lock lock(answers->mutex);
+    for (const auto &answer : answers->all)
+    {
+      if (answer.first == id)
+      {
+        return answer.second;
+      }
+    }
+    return std::nullopt;
+  };
+
+  dispatch(1);
+  REQUIRE(entered.wait_for(kBound) == std::future_status::ready);
+  dispatch(2);
+  dispatch(3);
+
+  // The handler of 1 runs; 2 and 3 wait for the one handler thread.
+  CHECK(router.stopInboundRequests("inbound stopped") == 2U);
+  REQUIRE(waitForAnswers(2));
+  dispatch(4);
+  REQUIRE(waitForAnswers(3));
+  std::future<Response> direct = router.dispatchRequest(RequestContext {}, makeRequest(5, "cm/hold"));
+  REQUIRE(direct.wait_for(kBound) == std::future_status::ready);
+  CHECK(errorMessageOf(direct.get()) == "inbound stopped");
+  for (const std::int64_t id : {std::int64_t {2}, std::int64_t {3}, std::int64_t {4}})
+  {
+    CAPTURE(id);
+    const std::optional<Response> answer = answerOf(id);
+    REQUIRE(answer.has_value());
+    CHECK(errorMessageOf(*answer) == "inbound stopped");
+  }
+  CHECK_FALSE(answerOf(1).has_value());
+
+  // The handler that had started answers its request as before.
+  held->releasePromise.set_value();
+  REQUIRE(waitForAnswers(4));
+  const std::optional<Response> first = answerOf(1);
+  REQUIRE(first.has_value());
+  CHECK(std::holds_alternative<SuccessResponse>(*first));
+  router.waitForActiveCallbacks();
+  CHECK(held->calls.load() == 1);
+  rt->shutdown();
+}

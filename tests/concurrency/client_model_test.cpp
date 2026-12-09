@@ -2549,3 +2549,82 @@ TEST_CASE("client: stop gives up the requests that wait behind a serial handler"
   CHECK(handlerStillInside);
   CHECK(held->calls.load() == 1);
 }
+
+TEST_CASE("client: stop sends no notifications/tasks/status for the task work it gives up", "[concurrency][cm]")
+{
+  mcp::lifecycle::session::SessionOptions options;
+  options.runtime = makeHandlerRuntime(2);
+  options.handlerConcurrency = mcp::jsonrpc::HandlerConcurrency::kSerial;
+  const auto peer = std::make_shared<ScriptedPeer>();
+  const std::shared_ptr<Client> client = Client::create(std::move(options));
+
+  mcp::lifecycle::session::SamplingCapability samplingCapability;
+  mcp::lifecycle::session::TasksCapability tasksCapability;
+  tasksCapability.list = true;
+  tasksCapability.cancel = true;
+  tasksCapability.samplingCreateMessage = true;
+  mcp::client::ClientInitializeConfiguration configuration;
+  configuration.capabilities = mcp::lifecycle::session::ClientCapabilities(std::nullopt, samplingCapability, std::nullopt, tasksCapability, std::nullopt);
+  client->setInitializeConfiguration(std::move(configuration));
+
+  const auto samplingCalls = std::make_shared<std::atomic<int>>(0);
+  client->setSamplingCreateMessageHandler(
+    [samplingCalls](const mcp::client::SamplingCreateMessageContext &, const JsonValue &) -> std::optional<JsonValue>
+    {
+      samplingCalls->fetch_add(1);
+      return std::nullopt;
+    });
+  const auto held = std::make_shared<HeldHandler>();
+  registerHeldHandler(*client, held);
+
+  peer->bind(client);
+  client->attachTransport(peer);
+  peer->setScript(
+    [](const Request &request) -> std::optional<Response>
+    {
+      if (request.method == "initialize")
+      {
+        return makeSuccess(request.id, makeInitializeResult());
+      }
+      return std::nullopt;
+    });
+  client->start();
+  std::future<Response> initialized = client->initialize();
+  REQUIRE(initialized.wait_for(kBound) == std::future_status::ready);
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(initialized.get()));
+
+  const auto statusNotifications = [&peer]() -> std::size_t
+  {
+    std::size_t count = 0;
+    for (const Message &message : peer->sent())
+    {
+      if (const auto *notification = std::get_if<Notification>(&message); notification != nullptr && notification->method == "notifications/tasks/status")
+      {
+        ++count;
+      }
+    }
+    return count;
+  };
+
+  // A handler holds the serial queue; the work of a task-augmented request waits behind it.
+  peer->deliver(Message {makeActRequest(1)});
+  REQUIRE(held->entered.wait_for(kBound) == std::future_status::ready);
+  Request create;
+  create.id = std::int64_t {2};
+  create.method = "sampling/createMessage";
+  create.params = JsonValue::parse(R"({"messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}],"maxTokens":16,"task":{}})");
+  const Response accepted = client->handleRequest(RequestContext {}, create).get();
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(accepted));
+  const std::size_t sentBeforeStop = statusNotifications();
+
+  // stop() fails the task whose work has not started. It tells the peer nothing about it: the
+  // thread that stops may be inside a call of the transport which that send would wait for.
+  std::thread stopper([client]() -> void { client->stop(); });
+  const bool transportStopped = eventually([&peer]() -> bool { return !peer->isRunning(); });
+  held->releasePromise.set_value();
+  stopper.join();
+
+  REQUIRE(transportStopped);
+  CHECK(statusNotifications() == sentBeforeStop);
+  CHECK(samplingCalls->load() == 0);
+}

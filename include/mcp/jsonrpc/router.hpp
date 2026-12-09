@@ -152,10 +152,12 @@ public:
   /// starts its handler when it admits the request.
   auto abortAllInboundRequests(std::string_view reason = "Router stopped before request handler completed.") -> std::size_t;
 
-  /// Completes every pending inbound request whose handler has not started yet with an internal
-  /// error carrying @p reason; those handlers do not run. A request whose handler has started is
-  /// left alone. Like `abortAllInboundRequests()`, it does not close the router.
-  auto abortUnstartedInboundRequests(std::string_view reason = "Router stopped before request handler started.") -> std::size_t;
+  /// Refuses every inbound request from now on, for good, with an internal error carrying
+  /// @p reason, and completes the pending ones whose handler has not started yet with the same
+  /// error: those handlers do not run. A handler that has started goes on, and its request stays
+  /// pending; a request that `dispatchRequest()` admitted on a threaded runtime counts as
+  /// started. It does not wait, and it leaves outbound requests and notifications alone.
+  auto stopInboundRequests(std::string_view reason = "Router stopped before request handler started.") -> std::size_t;
 
   /// Waits until all currently active router handlers, senders and callbacks finish and the queued
   /// callbacks have run, without permanently closing the router. The exceptions listed for

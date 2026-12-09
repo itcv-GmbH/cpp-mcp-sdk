@@ -1185,6 +1185,270 @@ TEST_CASE("http transport: stop called inside reconnectDelay and inside a Reques
   CHECK_FALSE(transport->isRunning());
 }
 
+TEST_CASE("http transport: a stop inside a call of an earlier run does not wait for a stop inside a RequestExecutor of the next run", "[concurrency][cm]")
+{
+  constexpr std::chrono::milliseconds kStopTimeout {100};
+  constexpr std::chrono::milliseconds kSecondStopDelay {100};
+  constexpr std::chrono::milliseconds kTermination {200};
+
+  const auto peerState = std::make_shared<ListenPeerState>([](std::size_t) -> GetAnswer { return GetAnswer::kFail; });
+  ScriptedPeer peer(listenPeerScript(peerState));
+
+  struct Calls
+  {
+    std::mutex mutex;
+    std::weak_ptr<mcp::transport::Transport> transport;
+    std::weak_ptr<Client> client;
+    Latch hookEntered;
+    Latch executorEntered;
+    Latch hookStopReturned;
+    Latch executorStopReturned;
+  };
+  const auto calls = std::make_shared<Calls>();
+  const ScopeExit cleanup([&calls]() -> void { calls->executorEntered.open(); });
+  const auto stopTransport = [calls]() -> void
+  {
+    std::shared_ptr<mcp::transport::Transport> transport;
+    {
+      const std::scoped_lock lock(calls->mutex);
+      transport = calls->transport.lock();
+    }
+    if (transport != nullptr)
+    {
+      transport->stop();
+    }
+  };
+
+  mcp_http::HttpClientOptions exchangeOptions;
+  exchangeOptions.endpointUrl = peer.endpointUrl();
+  const auto exchanges = std::make_shared<mcp_http::HttpClientRuntime>(std::move(exchangeOptions));
+
+  mcp_http::StreamableHttpClientOptions options;
+  options.endpointUrl = peer.endpointUrl();
+  options.defaultRetryMilliseconds = kListenRetryMilliseconds;
+  options.sessionTerminationTimeout = kTermination;
+  // The call of the first run: it is still inside when the transport runs again, and stops
+  // the transport a little after the executor of the second run did.
+  options.reconnectDelay = [calls, stopTransport, kSecondStopDelay](std::uint32_t) -> std::chrono::milliseconds
+  {
+    if (calls->hookEntered.isOpen())
+    {
+      return std::chrono::milliseconds {1};
+    }
+    calls->hookEntered.open();
+    static_cast<void>(calls->executorEntered.waitFor(kPeerSafety));
+    std::this_thread::sleep_for(kSecondStopDelay);
+    stopTransport();
+    calls->hookStopReturned.open();
+    return std::chrono::milliseconds {1};
+  };
+  const std::shared_ptr<mcp::transport::Transport> transport = mcp::transport::makeStreamableHttpClientTransport(
+    std::move(options),
+    [exchanges, calls, stopTransport](const mcp_http::ServerRequest &request) -> mcp_http::ServerResponse
+    {
+      if (request.body.find("test/block") == std::string::npos)
+      {
+        return exchanges->execute(request);
+      }
+      calls->executorEntered.open();
+      stopTransport();
+      calls->executorStopReturned.open();
+      throw std::runtime_error("the transport was stopped inside the executor");
+    },
+    [calls](const mcp::jsonrpc::Message &message) -> void
+    {
+      std::shared_ptr<Client> client;
+      {
+        const std::scoped_lock lock(calls->mutex);
+        client = calls->client.lock();
+      }
+      if (client != nullptr)
+      {
+        client->handleMessage(mcp::jsonrpc::RequestContext {}, message);
+      }
+    });
+
+  const std::shared_ptr<Client> client = Client::create();
+  {
+    const std::scoped_lock lock(calls->mutex);
+    calls->transport = transport;
+    calls->client = client;
+  }
+  client->attachTransport(transport);
+  client->start();
+  REQUIRE(initializeClient(*client));
+  REQUIRE(calls->hookEntered.waitFor(kMustHappen));
+
+  // The stop of the client gives up on the reconnectDelay call; the application then runs the
+  // transport again, with that call still inside.
+  const auto stopped = std::make_shared<std::atomic<int>>(-1);
+  requireReturnsWithin(
+    kBound,
+    [client, stopped, kStopTimeout]() -> void { stopped->store(client->stop(kStopTimeout) ? 1 : 0); },
+    [&calls]() -> void { calls->executorEntered.open(); },
+    "Client::stop(timeout) waited for a hook of the transport past its timeout");
+  REQUIRE(stopped->load() == 0);
+
+  transport->start();
+  std::thread sender(
+    [transport]() -> void
+    {
+      try
+      {
+        transport->send(requestMessage(2, "test/block"));
+      }
+      catch (const std::exception &)  // NOLINT(bugprone-empty-catch) - the executor throws once it has stopped the transport
+      {
+      }
+    });
+
+  // The executor's stop waits for the call of the first run; the stop made inside that call
+  // must not wait for the executor. The executor's stop then gives the DELETE up, which needs
+  // the turn its own call holds.
+  const std::chrono::milliseconds limit = kMustHappen + 2 * kTermination;
+  if (!calls->hookStopReturned.waitFor(limit) || !calls->executorStopReturned.waitFor(limit))
+  {
+    cm_support::failAndAbandon("a stop() inside reconnectDelay of an earlier run and a stop() inside the RequestExecutor waited for each other");
+  }
+  sender.join();
+  CHECK_FALSE(transport->isRunning());
+  client->stop();
+}
+
+TEST_CASE("http transport: stop waits for the inbound handler call that send makes and send hands over nothing after it", "[concurrency][cm]")
+{
+  struct Inbound
+  {
+    std::mutex mutex;
+    std::vector<std::string> calls;
+    Latch entered;
+    Latch release;
+  };
+  const auto inbound = std::make_shared<Inbound>();
+  const ScopeExit cleanup([&inbound]() -> void { inbound->release.open(); });
+
+  // The answer to test/two is an event stream that holds a notification and then the response.
+  ScriptedPeer peer(
+    [](const PeerRequest &request, const ScriptedPeer::Writer &write) -> void
+    {
+      if (!request.isPost("test/two") || !request.rpcId.has_value())
+      {
+        answerDefault(request, write);
+        return;
+      }
+      const std::string body =
+        "data: " + cm_http::jsonRpcNotificationBody("notifications/test/one", JsonValue::object()) + "\n\ndata: " + jsonRpcResultBody(*request.rpcId, JsonValue::object()) + "\n\n";
+      static_cast<void>(write(rawResponse(200, "OK", "Content-Type: text/event-stream\r\n", body)));
+    });
+
+  mcp_http::HttpClientOptions exchangeOptions;
+  exchangeOptions.endpointUrl = peer.endpointUrl();
+  const auto exchanges = std::make_shared<mcp_http::HttpClientRuntime>(std::move(exchangeOptions));
+
+  mcp_http::StreamableHttpClientOptions options;
+  options.endpointUrl = peer.endpointUrl();
+  options.enableGetListen = false;
+  const std::shared_ptr<mcp::transport::Transport> transport = mcp::transport::makeStreamableHttpClientTransport(
+    std::move(options),
+    [exchanges](const mcp_http::ServerRequest &request) -> mcp_http::ServerResponse { return exchanges->execute(request); },
+    [inbound](const mcp::jsonrpc::Message &message) -> void
+    {
+      const bool isNotification = std::holds_alternative<mcp::jsonrpc::Notification>(message);
+      {
+        const std::scoped_lock lock(inbound->mutex);
+        inbound->calls.emplace_back(isNotification ? "notification" : "response");
+      }
+      if (isNotification)
+      {
+        inbound->entered.open();
+        static_cast<void>(inbound->release.waitFor(kPeerSafety));
+      }
+    });
+
+  transport->start();
+  std::thread sender(
+    [transport]() -> void
+    {
+      try
+      {
+        transport->send(requestMessage(2, "test/two"));
+      }
+      catch (const std::exception &)  // NOLINT(bugprone-empty-catch) - the case looks at what the handler got
+      {
+      }
+    });
+  if (!inbound->entered.waitFor(kMustHappen))
+  {
+    cm_support::failAndAbandon("send() did not hand the notification of its response stream to the inbound handler");
+  }
+
+  const auto stopReturned = std::make_shared<Latch>();
+  std::thread stopper(
+    [transport, stopReturned]() -> void
+    {
+      transport->stop();
+      stopReturned->open();
+    });
+  const bool returnedWhileInside = stopReturned->waitFor(std::chrono::milliseconds {300});
+
+  inbound->release.open();
+  if (!stopReturned->waitFor(kMustHappen))
+  {
+    cm_support::failAndAbandon("stop() did not return after the inbound handler call of send() had returned");
+  }
+  stopper.join();
+  sender.join();
+
+  CHECK_FALSE(returnedWhileInside);
+  const std::scoped_lock lock(inbound->mutex);
+  CHECK(inbound->calls == std::vector<std::string> {"notification"});
+}
+
+TEST_CASE("http client: stop ends the session with a DELETE that carries the token of the provider", "[concurrency][cm]")
+{
+  class FixedProvider final : public mcp::auth::AccessTokenProvider
+  {
+  public:
+    [[nodiscard]] auto accessToken() -> std::optional<std::string> override { return std::string("model-token"); }
+
+    auto handleUnauthorized(const mcp::auth::AccessTokenRejection & /*rejection*/) -> void override {}
+
+    [[nodiscard]] auto authorizationContext() const -> std::optional<std::string> override { return std::string("model-context"); }
+  };
+
+  struct Deletes
+  {
+    std::atomic<int> count {0};
+    std::atomic<int> withToken {0};
+  };
+  const auto deletes = std::make_shared<Deletes>();
+  ScriptedPeer peer(
+    [deletes](const PeerRequest &request, const ScriptedPeer::Writer &write) -> void
+    {
+      if (request.method == "DELETE")
+      {
+        deletes->count.fetch_add(1);
+        if (request.head.find("Bearer model-token") != std::string::npos)
+        {
+          deletes->withToken.fetch_add(1);
+        }
+      }
+      answerDefault(request, write);
+    });
+
+  const std::shared_ptr<Client> client = connectClient(peer.endpointUrl(),
+                                                       [](mcp_http::HttpClientOptions &options) -> void
+                                                       {
+                                                         options.accessTokenProvider = std::make_shared<FixedProvider>();
+                                                         options.enableGetListen = false;
+                                                       });
+  REQUIRE(initializeClient(*client));
+
+  requireReturnsWithin(kMustHappen + kBound, [client]() -> void { client->stop(); }, []() -> void {}, "Client::stop() did not return");
+  CHECK(deletes->count.load() == 1);
+  CHECK(deletes->withToken.load() == 1);
+}
+
 TEST_CASE("http transport: a run opens its listen stream instead of polling the stream of the run before it", "[concurrency][cm]")
 {
   // Every GET is answered with a stream that ends and is to be polled a minute later. The

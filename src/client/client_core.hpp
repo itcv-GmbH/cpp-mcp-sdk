@@ -408,6 +408,9 @@ private:
   /// handler executor and stores its answer as the result of task @p taskId. A client that has
   /// stopped cancels the task instead.
   auto startTaskWork(const jsonrpc::RequestContext &context, const jsonrpc::Request &work, const std::string &taskId) -> void;
+  /// Sends `notifications/tasks/status` for @p task; what fails is reported. A client that is
+  /// stopping sends none.
+  auto sendTaskStatus(const util::Task &task) -> void;
 
   // Teardown invariant: stop() stops the transport, aborts in-flight requests, ends every
   // subscription and takes over what is still deferred. It returns once the deferred work,

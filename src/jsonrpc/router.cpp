@@ -459,6 +459,7 @@ private:
 
   static constexpr std::chrono::milliseconds kQuiesceSlice {1};
   static constexpr const char *kDefaultOutboundStopReason = "Router stopped before response was received.";
+  static constexpr const char *kDefaultInboundStopReason = "Router stopped before request handler started.";
   static constexpr const char *kInboundShutdownReason = "Router shutdown before request handler completed.";
 
 public:
@@ -1142,10 +1143,7 @@ public:
     return sweepInbound(reason.empty() ? std::string("Router stopped before request handler completed.") : std::string(reason));
   }
 
-  auto abortUnstartedInboundRequests(std::string_view reason) -> std::size_t
-  {
-    return sweepUnstartedInbound(reason.empty() ? std::string("Router stopped before request handler started.") : std::string(reason));
-  }
+  auto stopInboundRequests(std::string_view reason) -> std::size_t { return stopInbound(reason.empty() ? std::string(kDefaultInboundStopReason) : std::string(reason)); }
 
   auto waitForActiveCallbacks() noexcept -> void { quiesce(); }
 
@@ -1767,6 +1765,11 @@ private:
       admission.rejection = detail::makeInternalErrorResponse(request.id, "Router is shutting down.");
       return admission;
     }
+    if (inboundStopped_)
+    {
+      admission.rejection = detail::makeInternalErrorResponse(request.id, inboundStopReason_);
+      return admission;
+    }
 
     std::size_t activeInbound = 0;
     for (const auto &senderEntry : inboundRequestsBySender_)
@@ -2016,15 +2019,18 @@ private:
     return completedCount;
   }
 
-  /// Fails every pending inbound request whose handler has not started with @p reason; those
-  /// handlers never run. A request whose handler has started is left alone.
-  auto sweepUnstartedInbound(const std::string &reason) -> std::size_t
+  /// From now on every inbound request is refused with @p reason. Those whose handler has not
+  /// started are failed with it as well and their handlers never run; a request whose handler
+  /// has started is left alone.
+  auto stopInbound(const std::string &reason) -> std::size_t
   {
     const auto frame = activity_.tryEnter();
     // Destroyed after the lock is released: an entry holds its handler and its request.
     std::vector<std::shared_ptr<InboundEntry>> unstarted;
     {
       const std::scoped_lock lock(mutex_);
+      inboundStopped_ = true;
+      inboundStopReason_ = reason;
       for (const auto &senderEntry : inboundRequestsBySender_)
       {
         for (const auto &requestEntry : senderEntry.second)
@@ -2062,6 +2068,8 @@ private:
   bool closed_ = false;
   bool outboundStopped_ = false;
   std::string outboundStopReason_ = kDefaultOutboundStopReason;
+  bool inboundStopped_ = false;
+  std::string inboundStopReason_ = kDefaultInboundStopReason;
   SharedSender outboundMessageSender_;
   std::unordered_map<std::string, SharedRequestHandler> requestHandlers_;
   std::unordered_map<std::string, SharedNotificationHandler> notificationHandlers_;
@@ -2270,10 +2278,10 @@ auto Router::abortAllInboundRequests(std::string_view reason) -> std::size_t
   return core != nullptr ? core->abortAllInboundRequests(reason) : 0U;
 }
 
-auto Router::abortUnstartedInboundRequests(std::string_view reason) -> std::size_t
+auto Router::stopInboundRequests(std::string_view reason) -> std::size_t
 {
   const std::shared_ptr<Core> core = core_;
-  return core != nullptr ? core->abortUnstartedInboundRequests(reason) : 0U;
+  return core != nullptr ? core->stopInboundRequests(reason) : 0U;
 }
 
 auto Router::waitForActiveCallbacks() noexcept -> void

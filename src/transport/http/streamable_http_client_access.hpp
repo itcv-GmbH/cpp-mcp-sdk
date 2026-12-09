@@ -44,6 +44,10 @@ struct StreamableHttpClientAccess
   /// The same for an executor that blocks: it is called on the runtime's blocking executor.
   static auto make(StreamableHttpClientOptions options, StreamableHttpClient::RequestExecutor executor, std::shared_ptr<runtime::Runtime> runtime) -> StreamableHttpClient;
 
+  /// send() with @p liveSink in the place of `liveMessageHandler`: it is called on the calling
+  /// thread, inside this call.
+  static auto send(StreamableHttpClient &client, const jsonrpc::Message &message, LiveSink liveSink) -> StreamableHttpSendResult;
+
   /// send() without waiting. @p tokenProvider replaces the client's own provider for this
   /// message when set. The application's hooks (token provider, waitBeforeReconnect, a blocking
   /// executor) run on the runtime's blocking executor; `headerAnnotationProvider` runs inside

@@ -128,9 +128,12 @@ public:
         // if a concurrent rotation may have torn the (token, context) pair.
         const std::uint64_t activeBefore = state_->activeUnauthorizedCalls.load(std::memory_order_acquire);
         const std::uint64_t completedBefore = state_->completedUnauthorizedCalls.load(std::memory_order_acquire);
+        // A client that is stopping still asks for the token of the session DELETE; its stop()
+        // waits for this call.
+        const bool stoppedBefore = state_->clientStopped && state_->clientStopped();
         token = state_->provider->accessToken();
         // That call may have stopped the client: the provider is then not called again.
-        clientStopped = state_->clientStopped && state_->clientStopped();
+        clientStopped = !stoppedBefore && state_->clientStopped && state_->clientStopped();
         if (!clientStopped)
         {
           const std::optional<std::string> context = state_->provider->authorizationContext();
@@ -307,6 +310,14 @@ auto Client::Core::create(std::shared_ptr<lifecycle::Session> session, sdk::Erro
       }
       self->dispatchOutboundMessage(std::move(message));
     });
+  core->taskReceiver_->setStatusObserver(
+    [weakSelf = std::weak_ptr<Core>(core)](const jsonrpc::RequestContext &, const util::Task &task) -> void
+    {
+      if (const std::shared_ptr<Core> self = weakSelf.lock())
+      {
+        self->sendTaskStatus(task);
+      }
+    });
   core->registerInboundHandlers();
   return core;
 }
@@ -351,36 +362,38 @@ Client::Core::Core(std::shared_ptr<lifecycle::Session> session, sdk::ErrorReport
   extensionRegistry_.registerExtension(std::move(tasksExtension));
 
   taskReceiver_ = std::make_shared<util::TaskReceiver>(std::make_shared<util::InMemoryTaskStore>());
-  taskReceiver_->setStatusObserver(
-    [weakSession = std::weak_ptr<lifecycle::Session>(session_), errorReporter = errorReporter_](const jsonrpc::RequestContext &, const util::Task &task) -> void
-    {
-      const std::shared_ptr<lifecycle::Session> session = weakSession.lock();
-      if (!session)
-      {
-        return;
-      }
+}
 
-      const auto negotiatedParameters = session->negotiatedParameters();
-      if (!negotiatedParameters.has_value() || !negotiatedParameters->clientCapabilities().tasks().has_value())
-      {
-        return;
-      }
+auto Client::Core::sendTaskStatus(const util::Task &task) -> void
+{
+  // A client that is stopping sends nothing any more: stop() fails the task work it gives up
+  // on the thread that stops, which may be inside a hook of the transport that the send
+  // would wait for.
+  if (hasStopped())
+  {
+    return;
+  }
 
-      // After stop() nothing can be sent, and a failed send must not reach the error reporter then.
-      if (session->state() == lifecycle::session::SessionState::kStopped || !session->canSendNotification(kTasksStatusNotificationMethod))
-      {
-        return;
-      }
+  const auto negotiatedParameters = session_->negotiatedParameters();
+  if (!negotiatedParameters.has_value() || !negotiatedParameters->clientCapabilities().tasks().has_value())
+  {
+    return;
+  }
 
-      try
-      {
-        session->sendNotification(std::string(kTasksStatusNotificationMethod), util::taskToJson(task));
-      }
-      catch (const std::exception &error)
-      {
-        reportError(errorReporter, "Client::taskStatusObserver", error.what());
-      }
-    });
+  // After stop() nothing can be sent, and a failed send must not reach the error reporter then.
+  if (session_->state() == lifecycle::session::SessionState::kStopped || !session_->canSendNotification(kTasksStatusNotificationMethod))
+  {
+    return;
+  }
+
+  try
+  {
+    session_->sendNotification(std::string(kTasksStatusNotificationMethod), util::taskToJson(task));
+  }
+  catch (const std::exception &error)
+  {
+    reportError(errorReporter_, "Client::taskStatusObserver", error.what());
+  }
 }
 
 auto Client::Core::session() const noexcept -> const std::shared_ptr<lifecycle::Session> &
@@ -657,9 +670,10 @@ static auto waitForTransportCalls(const std::shared_ptr<transport::Transport> &t
 
 auto Client::Core::stopTransportAndRequests(const StoppedState &taken, const StopDeadline &deadline) -> bool
 {
-  // A request of the peer whose handler has not started is given up now: its handler does not
-  // run, however long the rest of the stop takes. A stopped client sends no answer for it.
-  static_cast<void>(router_.abortUnstartedInboundRequests("Client stopped before the request handler started."));
+  // The peer's requests are refused from here on, and one whose handler has not started is
+  // given up now: no request handler starts any more, however long the rest of the stop
+  // takes. A stopped client sends no answer for them.
+  static_cast<void>(router_.stopInboundRequests("Client stopped before the request handler started."));
 
   endUnstartedWork(taken.probeWaiters, taken.deferred);
 

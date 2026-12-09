@@ -279,20 +279,39 @@ public:
     const std::shared_ptr<Run> run = currentRun();
     const bool startsListening = startsListenLoop(*run, message);
 
-    const http::StreamableHttpSendResult sendResult = client_.send(message);
-    if (inboundMessageHandler_ == nullptr)
+    // Every call of the inbound handler is inside a frame of the run, like the calls made from
+    // the runtime's threads: stop() waits for a call that is in progress, and none starts
+    // after it. What the handler throws leaves through send().
+    const InboundHandler &handler = inboundMessageHandler_;
+    const auto handOver = [&run, &handler](const jsonrpc::Message &inboundMessage) -> void
+    {
+      if (const auto delivery = run->deliveries.tryEnter(); delivery.has_value())
+      {
+        handler(inboundMessage);
+      }
+    };
+
+    ClientAccess::LiveSink live;
+    if (handler != nullptr)
+    {
+      // What the exchange reads live reaches the handler as it arrives, on this thread.
+      live = [&handOver](const jsonrpc::Message &liveMessage) -> void { handOver(liveMessage); };
+    }
+
+    const http::StreamableHttpSendResult sendResult = ClientAccess::send(client_, message, std::move(live));
+    if (handler == nullptr)
     {
       return;
     }
 
     for (const jsonrpc::Message &inboundMessage : sendResult.messages)
     {
-      inboundMessageHandler_(inboundMessage);
+      handOver(inboundMessage);
     }
 
     if (sendResult.response.has_value())
     {
-      inboundMessageHandler_(toMessage(*sendResult.response));
+      handOver(toMessage(*sendResult.response));
     }
 
     if (startsListening)
@@ -441,8 +460,8 @@ private:
 
   static auto makeClient(detail::HttpClientTransportConfig config, const std::shared_ptr<runtime::Runtime> &runtime, const Running &running) -> http::StreamableHttpClient
   {
-    // What send() reads live reaches the inbound handler as it arrives, on the thread that waits in send().
-    config.options.liveMessageHandler = config.inboundMessageHandler;
+    // The transport hands live messages over itself (send(), asyncSend()), inside a frame of its run.
+    config.options.liveMessageHandler = nullptr;
     if (config.asyncRequestExecutor)
     {
       http::StreamableHttpClient::RequestExecutor onWaitingThread;

@@ -36,10 +36,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `kSerial` the handlers of the requests a peer sends to a `Client`, and those that `Router::dispatchInbound()`
   starts, run one at a time, in the order the requests arrived, in one queue with the notification handlers and
   response callbacks. The default, `kConcurrent`, runs handlers of different requests side by side.
-  `Client::handleRequest()` and `Router::dispatchRequest()` run their handler on the calling thread in either case.
+  `Client::handleRequest()` and `Router::dispatchRequest()` run their handler on the calling thread in either case
+  (on `Runtime::manual()`: when the runtime is polled, with `kSerial` in that queue).
 - **`Router::waitForActiveCallbacks(timeout)`**: `waitForActiveCallbacks()` that gives up after the timeout and says
-  whether router work was still running. **`Router::abortUnstartedInboundRequests()`**: answers the inbound requests
-  whose handler has not started with an error; those handlers do not run.
+  whether router work was still running. **`Router::stopInboundRequests()`**: refuses inbound requests from then on
+  and answers those whose handler has not started with an error; those handlers do not run.
 - **`Session::handleInitializeResponse(response, onInitializedSent)`**: accepts the answer to `initialize` like the
   one-argument form and sends `notifications/initialized` through `Transport::asyncSend()` instead of waiting for
   the transport; the handler gets the outcome of that send, exactly once.
