@@ -1286,7 +1286,9 @@ TEST_CASE("http client: executor calls that wait for their turn end when the run
     return response;
   };
 
-  const std::shared_ptr<mcp::runtime::Runtime> runtime = makeRuntime(1, 1, 1);
+  // Two threads for the hooks of the application: one is in the executor, the other gives
+  // every call that follows its first attempt, which finds the turn taken.
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = makeRuntime(1, 1, 2);
   mcp::lifecycle::session::SessionOptions sessionOptions;
   sessionOptions.runtime = runtime;
   const std::shared_ptr<Client> client = Client::create(sessionOptions);
@@ -1311,9 +1313,13 @@ TEST_CASE("http client: executor calls that wait for their turn end when the run
   {
     client->sendRequestAsync("test/queued", JsonValue::object(), [answered](const Response &) -> void { answered->fetch_add(1); });
   }
+  // Two hops through the blocking executor: every call has asked for the turn and waits for it.
+  const auto allWait = std::make_shared<Latch>();
+  boost::asio::post(runtime->blockingExecutor(), [runtime, allWait]() -> void { boost::asio::post(runtime->blockingExecutor(), [allWait]() -> void { allWait->open(); }); });
+  REQUIRE(allWait->waitFor(kMustHappen));
 
-  // None of the calls that wait gets a thread any more: each is let go of when its turn
-  // comes, which is when the one before it was let go of. That must not nest a thousand deep.
+  // None of the calls that wait gets a thread any more: each is let go of when it is called
+  // back, which is when the one before it was let go of. That must not nest a thousand deep.
   std::thread shutter([runtime]() -> void { runtime->shutdown(); });
   static_cast<void>(eventually([&runtime]() -> bool { return runtime->isShutdown(); }));
   state->release.open();
@@ -1325,6 +1331,115 @@ TEST_CASE("http client: executor calls that wait for their turn end when the run
   requireReturnsWithin(
     kMustHappen, [client]() -> void { client->stop(); }, []() -> void {}, "Client::stop() did not return after the runtime was shut down with executor calls waiting");
   CHECK(answered->load() == kQueued + 1);
+}
+
+TEST_CASE("http client: a synchronous call is not kept waiting by an executor call that waits for a thread of the runtime", "[concurrency][cm]")
+{
+  struct ExecutorState
+  {
+    Latch holdParked;
+    Latch releaseHold;
+  };
+  const auto state = std::make_shared<ExecutorState>();
+  const mcp_http::StreamableHttpClient::RequestExecutor executor = [state](const mcp_http::ServerRequest &request) -> mcp_http::ServerResponse
+  {
+    mcp_http::ServerResponse response;
+    if (request.method == mcp_http::ServerRequestMethod::kGet)
+    {
+      response.statusCode = 405;
+      return response;
+    }
+    response.statusCode = 200;
+    if (request.method != mcp_http::ServerRequestMethod::kPost)
+    {
+      return response;
+    }
+
+    const RpcFields fields = rpcFieldsOf(request.body);
+    if (!fields.id.has_value())
+    {
+      if (fields.method == "notifications/test/hold")
+      {
+        state->holdParked.open();
+        static_cast<void>(state->releaseHold.waitFor(kPeerSafety));
+      }
+      response.statusCode = 202;
+      return response;
+    }
+
+    mcp_http::setHeader(response.headers, mcp_http::kHeaderContentType, "application/json");
+    response.body = jsonRpcResultBody(*fields.id, fields.method == "initialize" ? initializeResult() : resultFor(fields.method));
+    return response;
+  };
+
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = makeRuntime(1, 1, 1);
+  mcp::lifecycle::session::SessionOptions sessionOptions;
+  sessionOptions.runtime = runtime;
+  const std::shared_ptr<Client> client = Client::create(sessionOptions);
+  mcp_http::StreamableHttpClientOptions options;
+  options.endpointUrl = "http://127.0.0.1:9/mcp";
+  options.enableGetListen = false;
+  REQUIRE(options.serializeExecutorCalls);
+  client->connectHttp(std::move(options), executor);
+  client->start();
+  REQUIRE(initializeClient(*client));
+
+  const auto notify = [client](const char *method) -> void
+  {
+    try
+    {
+      client->sendNotification(method, JsonValue::object());
+    }
+    catch (const std::exception &)  // NOLINT(bugprone-empty-catch)
+    {
+      // The case asks whether the call returns, not how.
+    }
+  };
+
+  // 1. A thread of the application has the turn of the executor calls: its call is in the executor.
+  std::thread holder([notify]() -> void { notify("notifications/test/hold"); });
+  const ScopeExit cleanup(
+    [&state, &holder, &client]() -> void
+    {
+      state->releaseHold.open();
+      if (holder.joinable())
+      {
+        holder.join();
+      }
+      client->stop();
+    });
+  REQUIRE(state->holdParked.waitFor(kMustHappen));
+
+  // 2. A call the runtime drives finds the turn taken and gives its thread back.
+  const auto pinged = std::make_shared<Latch>();
+  client->sendRequestAsync("ping", JsonValue::object(), [pinged](const Response &) -> void { pinged->open(); });
+  const auto pingWaits = std::make_shared<Latch>();
+  boost::asio::post(runtime->blockingExecutor(), [runtime, pingWaits]() -> void { boost::asio::post(runtime->blockingExecutor(), [pingWaits]() -> void { pingWaits->open(); }); });
+  REQUIRE(pingWaits->waitFor(kMustHappen));
+
+  // 3. Work of the application on the one blocking thread makes a synchronous call of its own.
+  const auto secondEntered = std::make_shared<Latch>();
+  const auto secondReturned = std::make_shared<Latch>();
+  boost::asio::post(runtime->blockingExecutor(),
+                    [notify, secondEntered, secondReturned]() -> void
+                    {
+                      secondEntered->open();
+                      notify("notifications/test/second");
+                      secondReturned->open();
+                    });
+  REQUIRE(secondEntered->waitFor(kMustHappen));
+  // Time for it to ask for the turn; without it the case still holds, with a turn that is free.
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+  // 4. The first call ends. The call of step 2 is handed to the blocking executor, whose one
+  // thread waits in the call of step 3: that call gets the turn without it.
+  state->releaseHold.open();
+  holder.join();
+  if (!secondReturned->waitFor(kMustHappen))
+  {
+    cm_support::failAndAbandon("a synchronous call waited for an executor call that waited for the thread the synchronous call was made on");
+  }
+  CHECK(pinged->waitFor(kMustHappen));
 }
 
 // NOLINTEND(llvm-prefer-static-over-anonymous-namespace, readability-function-cognitive-complexity, cppcoreguidelines-avoid-magic-numbers,
