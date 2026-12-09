@@ -1,3 +1,4 @@
+#include <chrono>
 #include <cstddef>
 #include <functional>
 #include <future>
@@ -284,6 +285,11 @@ auto Client::start() -> void
 auto Client::stop() -> void
 {
   core_->stop();
+}
+
+auto Client::stop(std::chrono::milliseconds timeout) -> bool
+{
+  return core_->stop(timeout);
 }
 
 auto Client::sendRequest(std::string method, jsonrpc::JsonValue params, lifecycle::session::RequestOptions options) -> std::future<jsonrpc::Response>

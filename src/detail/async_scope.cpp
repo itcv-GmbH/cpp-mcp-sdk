@@ -439,6 +439,18 @@ auto AsyncScope::join(std::chrono::milliseconds timeout) noexcept -> bool
   return joined;
 }
 
+auto AsyncScope::joinUntil(const std::optional<std::chrono::steady_clock::time_point> &deadline) noexcept -> bool
+{
+  if (!deadline.has_value())
+  {
+    join();
+    return true;
+  }
+
+  const auto left = std::chrono::ceil<std::chrono::milliseconds>(*deadline - std::chrono::steady_clock::now());
+  return join(std::max(left, std::chrono::milliseconds::zero()));
+}
+
 auto AsyncScope::onEmpty(std::function<void()> callback) -> void
 {
   if (!callback)

@@ -4,6 +4,7 @@
 #include <mcp/jsonrpc/encode_options.hpp>
 #include <mcp/jsonrpc/error_factories.hpp>
 #include <mcp/jsonrpc/error_response.hpp>
+#include <mcp/jsonrpc/handler_concurrency.hpp>
 #include <mcp/jsonrpc/handler_types.hpp>
 #include <mcp/jsonrpc/message.hpp>
 #include <mcp/jsonrpc/message_functions.hpp>

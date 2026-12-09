@@ -126,6 +126,9 @@ public:
   /// Timed variant of `join()`. Returns `true` if quiescent within @p timeout, `false` on timeout.
   [[nodiscard]] auto join(std::chrono::milliseconds timeout) noexcept -> bool;
 
+  /// `join()` when @p deadline is empty; otherwise `join()` for the time left until then.
+  [[nodiscard]] auto joinUntil(const std::optional<std::chrono::steady_clock::time_point> &deadline) noexcept -> bool;
+
   /// Registers @p callback to run once active count reaches zero after `close()` (or immediately
   /// if the scope is already empty).
   auto onEmpty(std::function<void()> callback) -> void;

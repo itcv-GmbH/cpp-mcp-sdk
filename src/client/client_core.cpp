@@ -1,6 +1,8 @@
 // NOLINTBEGIN(cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
 // jsoncons::JsonValue operator[] is a map lookup, not array indexing - safe by design
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <exception>
 #include <functional>
@@ -315,11 +317,14 @@ Client::Core::Core(std::shared_ptr<lifecycle::Session> session, sdk::ErrorReport
   , errorReporter_(makeReporter(reports_))
   , runtime_(session_ != nullptr && session_->runtime() != nullptr ? session_->runtime() : runtime::Runtime::shared())
   , router_(
-      [runtime = runtime_, errorReporter = errorReporter_]() -> jsonrpc::RouterOptions
+      [runtime = runtime_,
+       errorReporter = errorReporter_,
+       handlerConcurrency = session_ != nullptr ? session_->handlerConcurrency() : jsonrpc::HandlerConcurrency::kConcurrent]() -> jsonrpc::RouterOptions
       {
         jsonrpc::RouterOptions opts;
         opts.errorReporter = errorReporter;
         opts.runtime = runtime;
+        opts.handlerConcurrency = handlerConcurrency;
         return opts;
       }())
 {
@@ -618,17 +623,46 @@ auto Client::Core::beginStop(StoppedState &taken) -> std::optional<::mcp::detail
   return stopWork_.tryEnter();
 }
 
-auto Client::Core::stopTransportAndRequests(const StoppedState &taken) -> void
+/// The SDK's HTTP transport when @p transport is one, else null. It is the transport that
+/// calls hooks of the application, and it can be told when to stop waiting for them.
+static auto asHttpTransport(const std::shared_ptr<transport::Transport> &transport) noexcept -> std::shared_ptr<transport::detail::HttpClientTransport>
+{
+  return std::dynamic_pointer_cast<transport::detail::HttpClientTransport>(transport);
+}
+
+/// Stops @p transport. False: a call the SDK's HTTP transport made into the application was
+/// still running at @p deadline. Every other transport is stopped with its stop().
+static auto stopTransport(const std::shared_ptr<transport::Transport> &transport, const std::optional<std::chrono::steady_clock::time_point> &deadline) -> bool
+{
+  if (!transport)
+  {
+    return true;
+  }
+  if (const auto httpTransport = asHttpTransport(transport); httpTransport != nullptr)
+  {
+    return httpTransport->stopUntil(deadline);
+  }
+  transport->stop();
+  return true;
+}
+
+/// For a stop() after the one that stopped @p transport: waits for the calls into the
+/// application that a stop with a deadline gave up waiting for. Only the SDK's HTTP transport
+/// leaves such calls behind.
+static auto waitForTransportCalls(const std::shared_ptr<transport::Transport> &transport, const std::optional<std::chrono::steady_clock::time_point> &deadline) noexcept -> bool
+{
+  const auto httpTransport = asHttpTransport(transport);
+  return httpTransport == nullptr || httpTransport->stopUntil(deadline);
+}
+
+auto Client::Core::stopTransportAndRequests(const StoppedState &taken, const StopDeadline &deadline) -> bool
 {
   endUnstartedWork(taken.probeWaiters, taken.deferred);
 
   cancelSubscriptionsForStop(taken.transport, taken.drained.active);
 
   // Stopping the transport ends its long-lived response streams, so nothing of it runs any more.
-  if (taken.transport)
-  {
-    taken.transport->stop();
-  }
+  const bool transportEnded = stopTransport(taken.transport, deadline);
 
   // Abort any in-flight outbound router requests so everything that waits on a router
   // future wakes at once; this also cancels the armed timeout timers.
@@ -641,6 +675,7 @@ auto Client::Core::stopTransportAndRequests(const StoppedState &taken) -> void
   }
 
   session_->stop();
+  return transportEnded;
 }
 
 /// True when the calling thread is inside a call that @p transport made (a hook of the
@@ -651,37 +686,62 @@ static auto isCalledBy(const std::shared_ptr<transport::Transport> &transport) n
   return httpTransport != nullptr && httpTransport->isCallingThreadInside();
 }
 
+auto Client::Core::waitForRouter(const StopDeadline &deadline) noexcept -> bool
+{
+  if (!deadline.has_value())
+  {
+    router_.waitForActiveCallbacks();
+    return true;
+  }
+  const auto left = std::chrono::ceil<std::chrono::milliseconds>(*deadline - std::chrono::steady_clock::now());
+  return router_.waitForActiveCallbacks(std::max(left, std::chrono::milliseconds::zero()));
+}
+
 auto Client::Core::stop() -> void
+{
+  static_cast<void>(stopUntil(std::nullopt));
+}
+
+auto Client::Core::stop(std::chrono::milliseconds timeout) -> bool
+{
+  return stopUntil(std::chrono::steady_clock::now() + std::max(timeout, std::chrono::milliseconds::zero()));
+}
+
+auto Client::Core::stopUntil(const StopDeadline &deadline) -> bool
 {
   // Declared first: the handlers of the application it takes over are destroyed last, when
   // this call holds nothing and waits for nothing.
   StoppedState taken;
+  bool inTime = true;
   {
     // The first call stops the client and holds a frame of stopWork_ while it does. No lock is
     // held meanwhile: the transport's stop() waits for calls the transport made.
     const std::optional<::mcp::detail::AsyncScope::Invocation> stopping = beginStop(taken);
     if (stopping.has_value())
     {
-      stopTransportAndRequests(taken);
+      inTime = stopTransportAndRequests(taken, deadline);
     }
     else if (!isCalledBy(taken.transport))
     {
       // Another call is stopping the client: this one returns when that is done. A call the
       // transport made is the exception, because the stop that is running waits for that call.
-      stopWork_.join();
+      // A stop that gave up waiting has left the transport's calls into the application to
+      // the stops after it.
+      inTime = stopWork_.joinUntil(deadline) && waitForTransportCalls(taken.transport, deadline);
     }
   }
 
   // Deferred work that is running, and handlers and callbacks of the router, run on the
   // runtime's threads. Each may be inside this function too; a thread that waits here is not
   // waited for by the others. What they complete is queued before the last wait returns.
-  scope_.join();
-  router_.waitForActiveCallbacks();
+  inTime = inTime && scope_.joinUntil(deadline);
+  inTime = inTime && waitForRouter(deadline);
   // A request of the peer that was taken in before the stop and whose handler has not started
   // is given up: it is answered here, and its handler does not run. A handler that started
-  // while this call waited above is waited for below.
+  // while this call waited above is waited for below. One that still runs when a stop gives
+  // up waiting loses its request: what it answers later is dropped.
   static_cast<void>(router_.abortAllInboundRequests("Client stopped before the request handler completed."));
-  router_.waitForActiveCallbacks();
+  return inTime && waitForRouter(deadline);
 }
 
 auto Client::Core::destroy() noexcept -> void

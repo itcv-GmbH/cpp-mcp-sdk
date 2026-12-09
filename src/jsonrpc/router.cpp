@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -472,6 +473,7 @@ public:
   explicit Core(RouterOptions options)
     : runtime_(options.runtime != nullptr ? std::move(options.runtime) : runtime::Runtime::shared())
     , maxConcurrentInFlightRequests_(options.maxConcurrentInFlightRequests)
+    , handlerConcurrency_(options.handlerConcurrency)
     , errorReporter_(std::move(options.errorReporter))
   {
     static_cast<void>(detail::outOfMemoryExceptionPtr());
@@ -730,6 +732,20 @@ public:
     if (admission.rejection.has_value())
     {
       static_cast<void>(completeWith(completion, std::move(*admission.rejection)));
+      return;
+    }
+
+    if (handlerConcurrency_ == HandlerConcurrency::kSerial)
+    {
+      // The handler starts in the ordered callback queue, behind what is queued already.
+      enqueueCallback(
+        [weakEntry = std::weak_ptr<InboundEntry>(admission.entry)](Core &core) -> void
+        {
+          if (const auto entry = weakEntry.lock())
+          {
+            core.startInbound(entry);
+          }
+        });
       return;
     }
 
@@ -1127,6 +1143,8 @@ public:
 
   auto waitForActiveCallbacks() noexcept -> void { quiesce(); }
 
+  auto waitForActiveCallbacks(std::chrono::milliseconds timeout) noexcept -> bool { return quiesceUntil(std::chrono::steady_clock::now() + timeout); }
+
   /// Puts @p callback into the ordered callback queue, behind what is queued already.
   auto queueCallback(std::function<void()> callback) -> void
   {
@@ -1270,6 +1288,27 @@ private:
       if (activity_.join(kQuiesceSlice))
       {
         return;
+      }
+    }
+  }
+
+  /// quiesce() that gives up at @p deadline; false when other threads were still at work then.
+  auto quiesceUntil(std::chrono::steady_clock::time_point deadline) noexcept -> bool
+  {
+    for (;;)
+    {
+      if (runtime_->isManual() || isHandlerExecutorUnavailable() || runtime::RuntimeIoAccess::runningInHandlerThread(*runtime_))
+      {
+        runCallbacks();
+      }
+      const auto left = std::chrono::ceil<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+      if (activity_.join(std::clamp(left, std::chrono::milliseconds::zero(), kQuiesceSlice)))
+      {
+        return true;
+      }
+      if (left <= std::chrono::milliseconds::zero())
+      {
+        return false;
       }
     }
   }
@@ -1973,6 +2012,7 @@ private:
 
   std::shared_ptr<runtime::Runtime> runtime_;
   std::size_t maxConcurrentInFlightRequests_;
+  HandlerConcurrency handlerConcurrency_;
   ErrorReporter errorReporter_;
   Activity activity_;
 
@@ -2195,6 +2235,12 @@ auto Router::waitForActiveCallbacks() noexcept -> void
   {
     core->waitForActiveCallbacks();
   }
+}
+
+auto Router::waitForActiveCallbacks(std::chrono::milliseconds timeout) noexcept -> bool
+{
+  const std::shared_ptr<Core> core = core_;
+  return core == nullptr || core->waitForActiveCallbacks(timeout);
 }
 
 auto Router::queueCallback(std::function<void()> callback) -> void

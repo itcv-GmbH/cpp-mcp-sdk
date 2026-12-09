@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <functional>
 #include <future>
@@ -105,7 +106,12 @@ namespace mcp::client
  *   UrlElicitationHandler and the handlers of registerRequestHandler()) run for every request the
  *   peer sends, also for one passed to handleMessage(). Handlers of different requests may run at
  *   the same time. A handler may block, and may wait for the answer to a request it sends to the
- *   peer.
+ *   peer. With lifecycle::session::SessionOptions::handlerConcurrency set to
+ *   jsonrpc::HandlerConcurrency::kSerial they run one at a time instead, in the order the
+ *   requests arrived and in one queue with the notification handlers and response callbacks
+ *   below, and so does the work of a task-augmented request. A handler that blocks then holds
+ *   back everything behind it; it may still wait for the future of sendRequest(). Requests that
+ *   wait in that queue when stop() is called are handled before it returns, like notifications.
  * - Notification handlers (UrlElicitationCompletionHandler, the handlers of
  *   registerNotificationHandler() and the handlers of subscriptions/listen streams: listen(),
  *   listenTasks(), dispatchSubscriptionListen(), registerSubscriptionHandler()) run one at a
@@ -436,6 +442,20 @@ public:
   /// a hook, it does not wait for a stop that another thread is running, because that stop
   /// waits for the hook.
   auto stop() -> void;
+  /// stop() that waits no longer than @p timeout for the calls into the application that are
+  /// running: handlers, callbacks, and the hooks of the HTTP transport that stop() waits for.
+  /// Returns true when the client has stopped as after stop(). Returns false when such a call
+  /// was still running at the end of @p timeout. The transport and the session have stopped
+  /// then as well, every pending request has been answered with an error, and no request
+  /// handler starts any more. The call that is running goes on: the answer of a request
+  /// handler is dropped, and the notification handlers and callbacks queued behind it run
+  /// once it has returned. stop() and the destructor wait for them. After false the session
+  /// DELETE of the HTTP transport has not been sent.
+  /// @p timeout bounds what the call waits for, not what it runs itself: the stop() of a
+  /// transport of the application, the shutdown of a stdio child (transport::StdioClientOptions),
+  /// the session DELETE (at most as long as @p timeout leaves), and the queued callbacks that
+  /// a call on runtime::Runtime::manual() or on a thread of the handler executor runs.
+  [[nodiscard]] auto stop(std::chrono::milliseconds timeout) -> bool;
   auto sendRequest(std::string method, jsonrpc::JsonValue params, lifecycle::session::RequestOptions options = {}) -> std::future<jsonrpc::Response>;
   auto sendRequestAsync(std::string method, jsonrpc::JsonValue params, const lifecycle::session::ResponseCallback &callback, lifecycle::session::RequestOptions options = {})
     -> void;

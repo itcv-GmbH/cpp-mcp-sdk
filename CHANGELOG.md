@@ -27,6 +27,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   after its n-th failure in a row before it tries again, for example for a backoff that grows; unset, the pause is
   `defaultRetryMilliseconds` each time (one second with `HttpClientOptions`). It is called on the blocking executor of
   the runtime the transport runs on (for a `Client`: `SessionOptions::runtime`), and the pause keeps no thread.
+- **`Client::stop(std::chrono::milliseconds)`**: `stop()` that waits no longer than the timeout for the handlers,
+  callbacks and HTTP transport hooks of the application that are running. It returns `false` when one was still
+  running then: the transport and the session have stopped, every pending request has its error and no request
+  handler starts any more, while the call that runs goes on and `stop()` or the destructor waits for it. The timeout
+  does not bound the `stop()` of a transport of the application nor the shutdown of a stdio child.
+- **`jsonrpc::HandlerConcurrency`** (`SessionOptions::handlerConcurrency`, `RouterOptions::handlerConcurrency`): with
+  `kSerial` the request handlers of a `Client`, and those that `Router::dispatchInbound()` starts, run one at a time,
+  in the order the requests arrived, in one queue with the notification handlers and response callbacks. The default,
+  `kConcurrent`, runs handlers of different requests side by side.
+- **`Router::waitForActiveCallbacks(timeout)`**: `waitForActiveCallbacks()` that gives up after the timeout and says
+  whether router work was still running.
 - **`Session::handleInitializeResponse(response, onInitializedSent)`**: accepts the answer to `initialize` like the
   one-argument form and sends `notifications/initialized` through `Transport::asyncSend()` instead of waiting for
   the transport; the handler gets the outcome of that send, exactly once.

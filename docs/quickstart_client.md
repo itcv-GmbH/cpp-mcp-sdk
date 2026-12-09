@@ -46,7 +46,10 @@ Shutdown rules for `Client::stop()` and destruction:
 - `Client::stop()` stops the transport and the session, ends every subscription, answers every pending request with an error, and returns once the handlers and callbacks that were running have returned.
 - `Client::stop()` may be called on any thread, also from a request handler, a notification handler, the handler of a `listen()` stream, a `sendRequestAsync` response callback and the work of a task-augmented request. Called there, it does not wait for the call it was made from.
 - When several threads call `Client::stop()`, the transport is stopped once and each call returns when the client has stopped.
+- `Client::stop(timeout)` waits no longer than `timeout` for a handler, callback or transport hook of the application that is running. It returns `false` when one was still running: the client has stopped for everything else, and `Client::stop()` or the destructor waits for that call.
 - Dropping the last `std::shared_ptr<Client>` stops the client on that thread, also inside one of those calls. What the client holds (handlers, the transport) is destroyed once that call has returned.
+
+Request handlers of different requests may run at the same time. With `SessionOptions::handlerConcurrency = mcp::jsonrpc::HandlerConcurrency::kSerial` they run one at a time, in the order the requests arrived, in one queue with the notification handlers and response callbacks; a handler that blocks then holds back everything behind it.
 
 Protocol modes and lifecycle ordering:
 

@@ -143,13 +143,21 @@ public:
     }
 
     run_ = std::make_shared<Run>();
+    // Calls of an earlier run that a stop gave up waiting for are waited for with this run.
+    run_->before = std::move(unfinished_);
+    unfinished_ = nullptr;
     lastRun_ = run_;
     running_->store(true, std::memory_order_release);
   }
 
-  auto stop() noexcept -> void override
+  auto stop() noexcept -> void override { static_cast<void>(stopUntil(std::nullopt)); }
+
+  [[nodiscard]] auto stopUntil(const std::optional<std::chrono::steady_clock::time_point> &deadline) noexcept -> bool override
   {
+    // The run this call ends, and the run whose calls into the application it waits for:
+    // the same one, or one that an earlier call gave up waiting for.
     std::shared_ptr<Run> run;
+    std::shared_ptr<Run> ending;
     std::shared_ptr<boost::asio::steady_timer> pause;
     try
     {
@@ -160,7 +168,9 @@ public:
       if (run != nullptr)
       {
         pause = run->pause.lock();
+        unfinished_ = run;
       }
+      ending = unfinished_;
     }
     catch (...)
     {
@@ -183,19 +193,44 @@ public:
     // Ends every operation in flight, before or after its response headers, and forgets the
     // request ids that were cancelled early; also when the transport did not run.
     client_.closeLiveStreams();
-    if (run == nullptr)
+    if (ending == nullptr)
     {
-      return;
+      return true;
     }
 
-    // From here on no message of this run reaches the inbound handler from a runtime thread;
+    // From here on no message of the run reaches the inbound handler from a runtime thread;
     // a call that is in progress returns first. The same goes for the application's hooks:
     // every operation is cancelled, and a hook that is being called for one returns first.
-    run->deliveries.close();
-    run->deliveries.join();
-    ClientAccess::waitForHookCalls(client_);
+    bool ended = true;
+    for (Run *waited = ending.get(); waited != nullptr; waited = waited->before.get())
+    {
+      waited->deliveries.close();
+      ended = ended && waited->deliveries.joinUntil(deadline);
+    }
+    ended = ended && ClientAccess::waitForHookCalls(client_, deadline);
+    if (!ended)
+    {
+      return false;  // unfinished_ leaves the calls to the next stop
+    }
 
-    terminateSession();
+    try
+    {
+      const std::scoped_lock lock(mutex_);
+      if (unfinished_ == ending)
+      {
+        unfinished_ = nullptr;
+      }
+    }
+    catch (...)  // NOLINT(bugprone-empty-catch)
+    {
+      // The next stop then finds the calls ended.
+    }
+
+    if (run != nullptr)
+    {
+      terminateSession(deadline);
+    }
+    return true;
   }
 
   auto isRunning() const noexcept -> bool override { return running_->load(std::memory_order_acquire); }
@@ -304,6 +339,9 @@ private:
     /// The pause the loop is in after a failure. Guarded by the transport's mutex_; stop()
     /// cancels it.
     std::weak_ptr<boost::asio::steady_timer> pause;
+    /// A run before this one whose calls into the application a stop gave up waiting for.
+    /// Set before the run is used and not changed afterwards.
+    std::shared_ptr<Run> before;
   };
 
   /// What the catch block this is called in caught, as text.
@@ -676,8 +714,9 @@ private:
   }
 
   /// Ends the MCP session with an HTTP DELETE, when one was captured during initialize, and
-  /// gives the server `sessionTerminationTimeout` to answer.
-  auto terminateSession() noexcept -> void
+  /// gives the server `sessionTerminationTimeout` to answer, or the time left until
+  /// @p deadline when that is less.
+  auto terminateSession(const std::optional<std::chrono::steady_clock::time_point> &deadline) noexcept -> void
   {
     try
     {
@@ -703,7 +742,13 @@ private:
         cancellation,
         ::mcp::detail::Completion<bool>(boost::asio::any_io_executor {}, [lease](const ::mcp::detail::Completion<bool>::Result &) -> void { lease->release(); }));
 
-      static_cast<void>(pending.join(sessionTerminationTimeout_));
+      std::chrono::milliseconds bound = sessionTerminationTimeout_;
+      if (deadline.has_value())
+      {
+        const auto left = std::chrono::ceil<std::chrono::milliseconds>(*deadline - std::chrono::steady_clock::now());
+        bound = std::clamp(left, std::chrono::milliseconds::zero(), bound);
+      }
+      static_cast<void>(pending.join(bound));
 
       // Ends a DELETE the server has not answered. A token provider that is still being asked
       // for the token of that DELETE is not waited for: stop() is bounded.
@@ -732,6 +777,9 @@ private:
   std::shared_ptr<Run> run_;
   /// The run that started last, also while stop() ends it. Guarded by mutex_.
   std::weak_ptr<Run> lastRun_;
+  /// The run whose calls into the application a stop still has to wait for: the run that is
+  /// being stopped, or one that a stop with a deadline left behind. Guarded by mutex_.
+  std::shared_ptr<Run> unfinished_;
   InboundHandler inboundMessageHandler_;
   /// Set when the inbound handler is the application's: it is then called here from the runtime's threads.
   std::optional<HandlerStrand> handlerStrand_;

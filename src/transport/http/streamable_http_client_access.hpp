@@ -1,7 +1,9 @@
 #pragma once
 
+#include <chrono>
 #include <functional>
 #include <memory>
+#include <optional>
 
 #include "mcp/auth/access_token_provider.hpp"
 #include "mcp/detail/completion.hpp"
@@ -63,11 +65,11 @@ struct StreamableHttpClientAccess
   static auto asyncTerminateSession(StreamableHttpClient &client, std::shared_ptr<RequestCancellation> cancellation, ::mcp::detail::Completion<bool> completion) -> void;
 
   /// Returns once no hook of the application (token provider, waitBeforeReconnect, a
-  /// RequestExecutor that blocks) is being called. After closeLiveStreams() no further call
-  /// starts for an operation in flight, other than for a terminateSession() whose
-  /// @p cancellation is not cancelled. A hook that the calling thread is itself inside of is
-  /// not waited for.
-  static auto waitForHookCalls(StreamableHttpClient &client) noexcept -> void;
+  /// RequestExecutor that blocks) is being called, or at @p deadline when that is set and
+  /// comes first: false then. After closeLiveStreams() no further call starts for an
+  /// operation in flight, other than for a terminateSession() whose @p cancellation is not
+  /// cancelled. A hook that the calling thread is itself inside of is not waited for.
+  [[nodiscard]] static auto waitForHookCalls(StreamableHttpClient &client, const std::optional<std::chrono::steady_clock::time_point> &deadline) noexcept -> bool;
 
   /// True when the calling thread is inside a call of such a hook that waitForHookCalls() counts.
   [[nodiscard]] static auto isInHookCall(const StreamableHttpClient &client) noexcept -> bool;

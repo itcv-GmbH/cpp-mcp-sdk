@@ -143,6 +143,7 @@ public:
   explicit Session(session::SessionOptions options = {});
 
   [[nodiscard]] auto runtime() const noexcept -> const std::shared_ptr<runtime::Runtime> & { return options_.runtime; }
+  [[nodiscard]] auto handlerConcurrency() const noexcept -> jsonrpc::HandlerConcurrency { return options_.handlerConcurrency; }
 
   // Handler registration
   auto registerRequestHandler(std::string method, jsonrpc::RequestHandler handler) -> void;

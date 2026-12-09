@@ -3326,9 +3326,9 @@ auto detail::StreamableHttpClientAccess::asyncTerminateSession(StreamableHttpCli
   StreamableHttpClient::Impl::startTerminate(client.impl_, client.impl_->runtimeDriver(), std::move(cancellation), std::move(completion));
 }
 
-auto detail::StreamableHttpClientAccess::waitForHookCalls(StreamableHttpClient &client) noexcept -> void
+auto detail::StreamableHttpClientAccess::waitForHookCalls(StreamableHttpClient &client, const std::optional<std::chrono::steady_clock::time_point> &deadline) noexcept -> bool
 {
-  client.impl_->hookCalls.join();
+  return client.impl_->hookCalls.joinUntil(deadline);
 }
 
 auto detail::StreamableHttpClientAccess::isInHookCall(const StreamableHttpClient &client) noexcept -> bool

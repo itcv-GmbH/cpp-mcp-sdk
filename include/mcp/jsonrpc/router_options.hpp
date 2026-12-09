@@ -4,6 +4,7 @@
 #include <memory>
 
 #include <boost/asio/thread_pool.hpp>
+#include <mcp/jsonrpc/handler_concurrency.hpp>
 #include <mcp/runtime/runtime.hpp>
 #include <mcp/sdk/error_reporter.hpp>
 #include <mcp/security/limits.hpp>
@@ -47,6 +48,11 @@ struct RouterOptions
 
   /// Execution runtime used by this router. When empty, `runtime::Runtime::shared()` is used.
   std::shared_ptr<runtime::Runtime> runtime;
+
+  /// How the request handlers that `Router::dispatchInbound()` starts run: side by side on
+  /// `Runtime::handlerExecutor()`, or one at a time in the ordered callback queue, behind the
+  /// callbacks queued before them (see `Router::queueCallback()`).
+  HandlerConcurrency handlerConcurrency = HandlerConcurrency::kConcurrent;
 
   /// Deprecated no-op (retained for source compatibility; configure `runtime` instead).
   [[deprecated("Ignored; configure RouterOptions::runtime instead")]]

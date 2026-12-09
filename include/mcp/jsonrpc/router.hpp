@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <functional>
 #include <future>
@@ -37,8 +38,10 @@ namespace mcp::jsonrpc
  *   held while user code runs, so every method may be called from any thread, including from a
  *   handler or callback of the same router.
  * - Outbound request timeouts run on `Runtime::ioExecutor()`.
- * - `dispatchInbound()` invokes request handlers on `Runtime::handlerExecutor()`. A pending legacy
- *   `std::future` is awaited on `Runtime::blockingExecutor()`. On `Runtime::manual()` that is the
+ * - `dispatchInbound()` invokes request handlers on `Runtime::handlerExecutor()`: side by side,
+ *   or with `RouterOptions::handlerConcurrency = HandlerConcurrency::kSerial` one at a time in the
+ *   ordered queue of the callbacks below. A pending legacy `std::future` is awaited on
+ *   `Runtime::blockingExecutor()`. On `Runtime::manual()` that is the
  *   thread that polls: `Runtime::poll()` waits there until the future is ready, so a handler that
  *   answers later should be an `AsyncRequestHandler`. Synchronous `dispatchRequest()` invokes the
  *   handler inline on the calling thread on threaded runtimes and on `Runtime::handlerExecutor()`
@@ -153,6 +156,11 @@ public:
   /// callbacks have run, without permanently closing the router. The exceptions listed for
   /// `stop()` apply.
   auto waitForActiveCallbacks() noexcept -> void;
+
+  /// `waitForActiveCallbacks()` that gives up after @p timeout. Returns false when a handler,
+  /// sender or callback was still running then. Queued callbacks that this call runs itself
+  /// (see the class comment) are not bounded by @p timeout.
+  [[nodiscard]] auto waitForActiveCallbacks(std::chrono::milliseconds timeout) noexcept -> bool;
 
   /// Runs @p callback in the ordered callback queue of this router: one at a time, behind the
   /// response and progress callbacks queued before it, on `Runtime::handlerExecutor()`, under the

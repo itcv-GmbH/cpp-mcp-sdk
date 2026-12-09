@@ -1,7 +1,9 @@
 #pragma once
 
+#include <chrono>
 #include <functional>
 #include <memory>
+#include <optional>
 
 #include "mcp/auth/access_token_provider.hpp"
 #include "mcp/detail/completion.hpp"
@@ -40,6 +42,13 @@ public:
   /// application (token provider, waitBeforeReconnect, a RequestExecutor that blocks) or the
   /// inbound handler. stop() waits for such a call, unless it is itself called from inside it.
   [[nodiscard]] virtual auto isCallingThreadInside() const noexcept -> bool = 0;
+
+  /// stop() that at @p deadline stops waiting for the calls this transport made into the
+  /// application (the inbound handler, the hooks, the error reporter); empty: never. False
+  /// when such a call was still running then. The transport has stopped all the same: nothing
+  /// is in flight and no further call starts, but the session DELETE has not been sent. The
+  /// next stopUntil() or stop() waits for the call.
+  [[nodiscard]] virtual auto stopUntil(const std::optional<std::chrono::steady_clock::time_point> &deadline) noexcept -> bool = 0;
 };
 
 struct HttpClientTransportConfig

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -110,6 +111,8 @@ public:
 
   auto start() -> void;
   auto stop() -> void;
+  /// See Client::stop(std::chrono::milliseconds).
+  auto stop(std::chrono::milliseconds timeout) -> bool;
   auto sendRequest(std::string method, jsonrpc::JsonValue params, lifecycle::session::RequestOptions options = {}) -> std::future<jsonrpc::Response>;
   auto sendRequestAsync(std::string method, jsonrpc::JsonValue params, const lifecycle::session::ResponseCallback &callback, lifecycle::session::RequestOptions options = {})
     -> void;
@@ -417,8 +420,15 @@ private:
   /// Decides which stop() stops the client: the first one gets the frame of stopWork_ it holds
   /// while it does, and in @p taken what it has to end. Every call gets the transport.
   auto beginStop(StoppedState &taken) -> std::optional<::mcp::detail::AsyncScope::Invocation>;
-  /// The part of stop() that runs once.
-  auto stopTransportAndRequests(const StoppedState &taken) -> void;
+  /// When a stop() gives up waiting; empty: never.
+  using StopDeadline = std::optional<std::chrono::steady_clock::time_point>;
+  /// stop(): returns false when calls into the application were still running at @p deadline.
+  auto stopUntil(const StopDeadline &deadline) -> bool;
+  /// The part of stop() that runs once. False when the transport's calls into the application
+  /// had not ended at @p deadline; everything else is done all the same.
+  auto stopTransportAndRequests(const StoppedState &taken, const StopDeadline &deadline) -> bool;
+  /// waitForActiveCallbacks() of the router until @p deadline.
+  auto waitForRouter(const StopDeadline &deadline) noexcept -> bool;
   /// Set by the first stop(); guarded by mutex_.
   bool stopStarted_ = false;
   /// Holds the frame of the stop() that stops the client; the other calls of stop() join it.

@@ -2302,3 +2302,217 @@ TEST_CASE("client: a request handed to handleRequest() on a stopped client is an
     CHECK(calls->load() == 0);
   }
 }
+
+namespace
+{
+
+/// A started stateless client with the session options of the case, and its peer.
+struct OptionsRig
+{
+  std::shared_ptr<ScriptedPeer> peer = std::make_shared<ScriptedPeer>();
+  std::shared_ptr<Client> client;
+
+  explicit OptionsRig(mcp::lifecycle::session::SessionOptions options)
+    : client(Client::create(std::move(options)))
+  {
+    client->setProtocolMode(ClientProtocolMode::kStateless);
+    peer->bind(client);
+    client->attachTransport(peer);
+    peer->setScript(listeningScript(peer));
+    client->start();
+  }
+};
+
+/// A runtime with one I/O thread, one blocking thread and @p handlerThreads handler threads.
+auto makeHandlerRuntime(std::size_t handlerThreads) -> std::shared_ptr<mcp::runtime::Runtime>
+{
+  mcp::runtime::RuntimeOptions options;
+  options.ioThreads = 1;
+  options.handlerThreads = handlerThreads;
+  options.blockingThreads = 1;
+  return mcp::runtime::Runtime::create(options);
+}
+
+auto makeActRequest(std::int64_t number) -> Request
+{
+  Request request;
+  request.id = number;
+  request.method = std::string(kActRequestMethod);
+  request.params = JsonValue::object();
+  return request;
+}
+
+auto readyAnswer(const Request &request) -> std::future<Response>
+{
+  std::promise<Response> answer;
+  answer.set_value(makeSuccess(request.id, JsonValue::object()));
+  return answer.get_future();
+}
+
+/// A request handler that stays inside until the case releases it.
+struct HeldHandler
+{
+  std::promise<void> enteredPromise;
+  std::future<void> entered = enteredPromise.get_future();
+  std::promise<void> releasePromise;
+  std::shared_future<void> released = releasePromise.get_future().share();
+  std::atomic<int> calls {0};
+  std::atomic<bool> returned {false};
+};
+
+auto registerHeldHandler(Client &client, const std::shared_ptr<HeldHandler> &held) -> void
+{
+  client.registerRequestHandler(std::string(kActRequestMethod),
+                                [held](const RequestContext &, const Request &request) -> std::future<Response>
+                                {
+                                  if (held->calls.fetch_add(1) == 0)
+                                  {
+                                    held->enteredPromise.set_value();
+                                    static_cast<void>(held->released.wait_for(kBound));
+                                  }
+                                  held->returned.store(true);
+                                  return readyAnswer(request);
+                                });
+}
+
+}  // namespace
+
+TEST_CASE("client: with HandlerConcurrency::kSerial request handlers run one at a time in the order of arrival and in one queue with the notification handlers",
+          "[concurrency][cm]")
+{
+  constexpr int kRequests = 12;
+
+  // Four handler threads: without the option, handlers of different requests overlap.
+  mcp::lifecycle::session::SessionOptions options;
+  options.runtime = makeHandlerRuntime(4);
+  options.handlerConcurrency = mcp::jsonrpc::HandlerConcurrency::kSerial;
+  const OptionsRig rig(std::move(options));
+
+  struct Seen
+  {
+    std::mutex mutex;
+    /// The number of each request in the order its handler started; 0 for the notification.
+    std::vector<int> order;
+    int inside = 0;
+    int mostInside = 0;
+  };
+  const auto seen = std::make_shared<Seen>();
+  const auto handle = [seen](int what) -> void
+  {
+    {
+      const std::scoped_lock lock(seen->mutex);
+      seen->order.push_back(what);
+      seen->mostInside = std::max(seen->mostInside, ++seen->inside);
+    }
+    // Long enough for another handler thread to start the next handler.
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    const std::scoped_lock lock(seen->mutex);
+    --seen->inside;
+  };
+  rig.client->registerRequestHandler(std::string(kActRequestMethod),
+                                     [handle](const RequestContext &, const Request &request) -> std::future<Response>
+                                     {
+                                       handle(static_cast<int>(std::get<std::int64_t>(request.id)));
+                                       return readyAnswer(request);
+                                     });
+  rig.client->registerNotificationHandler(std::string(kActNotificationMethod), [handle](const RequestContext &, const Notification &) -> void { handle(0); });
+
+  std::vector<int> arrival;
+  for (int number = 1; number <= kRequests; ++number)
+  {
+    rig.peer->deliver(Message {makeActRequest(number)});
+    arrival.push_back(number);
+    if (number == kRequests / 2)
+    {
+      rig.peer->deliver(Message {makeNotification(std::string(kActNotificationMethod))});
+      arrival.push_back(0);
+    }
+  }
+
+  REQUIRE(eventually(
+    [&seen, &arrival]() -> bool
+    {
+      const std::scoped_lock lock(seen->mutex);
+      return seen->order.size() == arrival.size() && seen->inside == 0;
+    }));
+  {
+    const std::scoped_lock lock(seen->mutex);
+    CHECK(seen->order == arrival);
+    CHECK(seen->mostInside == 1);
+  }
+  rig.client->stop();
+}
+
+TEST_CASE("client: stop with a timeout returns false while a request handler runs and leaves the handler to the next stop", "[concurrency][cm]")
+{
+  constexpr std::chrono::milliseconds kStopTimeout {100};
+
+  mcp::lifecycle::session::SessionOptions options;
+  options.runtime = makeHandlerRuntime(2);
+  const OptionsRig rig(std::move(options));
+  const auto held = std::make_shared<HeldHandler>();
+  registerHeldHandler(*rig.client, held);
+
+  std::future<Response> pending = rig.client->sendRequest("test/unanswered", JsonValue::object());
+  rig.peer->deliver(Message {makeActRequest(1)});
+  REQUIRE(held->entered.wait_for(kBound) == std::future_status::ready);
+
+  const auto stopped = std::make_shared<std::atomic<int>>(-1);
+  if (!cm_support::completesWithin(kBound, [client = rig.client, stopped, kStopTimeout]() -> void { stopped->store(client->stop(kStopTimeout) ? 1 : 0); }))
+  {
+    cm_support::failAndAbandon("Client::stop(timeout) waited for a request handler past its timeout");
+  }
+  CHECK(stopped->load() == 0);
+  CHECK_FALSE(held->returned.load());
+
+  // The client has stopped for everything else: what was pending has its error, and a
+  // request that arrives now reaches no handler.
+  REQUIRE(pending.wait_for(kBound) == std::future_status::ready);
+  CHECK(std::holds_alternative<mcp::jsonrpc::ErrorResponse>(pending.get()));
+  rig.peer->deliver(Message {makeActRequest(2)});
+
+  // The next stop() waits for the handler: the application may free what the handler uses
+  // once it has returned.
+  const auto stopReturned = std::make_shared<std::promise<void>>();
+  std::future<void> returned = stopReturned->get_future();
+  std::thread stopper(
+    [client = rig.client, stopReturned]() -> void
+    {
+      client->stop();
+      stopReturned->set_value();
+    });
+  CHECK(returned.wait_for(std::chrono::milliseconds(200)) == std::future_status::timeout);
+
+  held->releasePromise.set_value();
+  if (returned.wait_for(kBound) != std::future_status::ready)
+  {
+    cm_support::failAndAbandon("Client::stop() did not return after the request handler it waited for had returned");
+  }
+  stopper.join();
+  CHECK(held->returned.load());
+  CHECK(held->calls.load() == 1);
+}
+
+TEST_CASE("client: stop with a timeout returns true once the request handler that ran has returned", "[concurrency][cm]")
+{
+  mcp::lifecycle::session::SessionOptions options;
+  options.runtime = makeHandlerRuntime(2);
+  const OptionsRig rig(std::move(options));
+  const auto held = std::make_shared<HeldHandler>();
+  registerHeldHandler(*rig.client, held);
+
+  rig.peer->deliver(Message {makeActRequest(1)});
+  REQUIRE(held->entered.wait_for(kBound) == std::future_status::ready);
+
+  std::thread releaser(
+    [held]() -> void
+    {
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      held->releasePromise.set_value();
+    });
+  const bool stopped = rig.client->stop(std::chrono::duration_cast<std::chrono::milliseconds>(kBound));
+  releaser.join();
+
+  CHECK(stopped);
+  CHECK(held->returned.load());
+}

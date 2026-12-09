@@ -4,6 +4,7 @@
 #include <string>
 #include <vector>
 
+#include <mcp/jsonrpc/handler_concurrency.hpp>
 #include <mcp/runtime/runtime.hpp>
 #include <mcp/sdk/error_reporter.hpp>
 #include <mcp/sdk/version.hpp>
@@ -31,6 +32,13 @@ struct SessionOptions
   /// subscription pools follow once core migration completes). When empty,
   /// `runtime::Runtime::shared()` is used.
   std::shared_ptr<runtime::Runtime> runtime;
+  /// How the request handlers of a client::Client run (the handlers it registers, its
+  /// built-in ones, and the work of a task-augmented request): at the same time, or with
+  /// jsonrpc::HandlerConcurrency::kSerial one at a time, in the order the requests arrived,
+  /// in one queue with the notification handlers and response callbacks. A serial handler
+  /// that blocks holds back everything behind it, also the callback of a request it sent
+  /// with sendRequestAsync(); the future of sendRequest() is not held back.
+  jsonrpc::HandlerConcurrency handlerConcurrency = jsonrpc::HandlerConcurrency::kConcurrent;
 };
 
 }  // namespace mcp::lifecycle::session

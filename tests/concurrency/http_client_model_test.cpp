@@ -993,6 +993,68 @@ TEST_CASE("http client: stop waits for a call of reconnectDelay that is in progr
   stopper.join();
 }
 
+TEST_CASE("http client: stop with a timeout returns false while reconnectDelay is being called and the next stop waits for the call", "[concurrency][cm]")
+{
+  constexpr std::chrono::milliseconds kStopTimeout {100};
+
+  const auto state = std::make_shared<ListenPeerState>([](std::size_t) -> GetAnswer { return GetAnswer::kFail; });
+  ScriptedPeer peer(listenPeerScript(state));
+
+  struct Hook
+  {
+    Latch entered;
+    Latch release;
+    std::atomic<bool> returned {false};
+  };
+  const auto hook = std::make_shared<Hook>();
+  const ScopeExit cleanup([&hook]() -> void { hook->release.open(); });
+
+  mcp::lifecycle::session::SessionOptions sessionOptions;
+  sessionOptions.runtime = makeRuntime(1, 1, 1);
+  const std::shared_ptr<Client> client = connectClient(
+    peer.endpointUrl(),
+    [hook](mcp_http::HttpClientOptions &options) -> void
+    {
+      options.reconnectDelay = [hook](std::uint32_t) -> std::chrono::milliseconds
+      {
+        hook->entered.open();
+        static_cast<void>(hook->release.waitFor(kPeerSafety));
+        hook->returned.store(true);
+        return std::chrono::milliseconds {1};
+      };
+    },
+    sessionOptions);
+
+  REQUIRE(initializeClient(*client));
+  REQUIRE(hook->entered.waitFor(kMustHappen));
+
+  const auto stopped = std::make_shared<std::atomic<int>>(-1);
+  requireReturnsWithin(
+    kBound,
+    [client, stopped, kStopTimeout]() -> void { stopped->store(client->stop(kStopTimeout) ? 1 : 0); },
+    [&hook]() -> void { hook->release.open(); },
+    "Client::stop(timeout) waited for a hook of the transport past its timeout");
+  CHECK(stopped->load() == 0);
+  CHECK_FALSE(hook->returned.load());
+
+  const auto stopReturned = std::make_shared<Latch>();
+  std::thread stopper(
+    [client, stopReturned]() -> void
+    {
+      client->stop();
+      stopReturned->open();
+    });
+  CHECK_FALSE(stopReturned->waitFor(std::chrono::milliseconds {300}));
+
+  hook->release.open();
+  if (!stopReturned->waitFor(kMustHappen + mcp_http::detail::kDefaultSessionTerminationTimeout))
+  {
+    cm_support::failAndAbandon("Client::stop() did not return after the reconnectDelay call it waited for had returned");
+  }
+  stopper.join();
+  CHECK(hook->returned.load());
+}
+
 TEST_CASE("http transport: a run opens its listen stream instead of polling the stream of the run before it", "[concurrency][cm]")
 {
   // Every GET is answered with a stream that ends and is to be polled a minute later. The
