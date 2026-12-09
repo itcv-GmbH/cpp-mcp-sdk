@@ -346,11 +346,11 @@ These hold in every package and are encoded in shared test fixtures (the teardow
 | H0 | The gap rows that need no new model, each with a falsifying regression | T0 | locally exercised on `fix/concurrency-h0` (Appendix E); not acceptance-verified: no CI record exists, because the branch is not pushed |
 | RT | `Runtime`, `AsyncScope`, `Completion`, `CancelSource`; two existing gates moved onto `AsyncScope` | T0 | locally exercised on `rt/work` (Appendix F); not acceptance-verified: no CI record exists, because the branch is not pushed |
 | RTR | Router core on a strand with completions | RT | locally exercised on `rt/work` (Appendix F); not acceptance-verified: no CI record exists, because the branch is not pushed |
-| CLI | Client core, session snapshots, `Transport::asyncSend` | RTR | missing |
-| HCL | Asynchronous HTTP client transport | CLI | missing |
+| CLI | Client core, session snapshots, `Transport::asyncSend` | RTR | locally exercised on `rt/work` (Appendix G). Gate M3 is not closed: the tenth independent check ended OPEN, and its finding is fixed but not reviewed again (G.4, G.6). Not acceptance-verified: no CI record exists, because the branch is not pushed |
+| HCL | Asynchronous HTTP client transport | CLI | as CLI (Appendix G) |
 | SRV | Server core, tasks, status-notification queue | RTR | missing |
 | HSV | HTTP server runtime, transport and runner with one registry | SRV | missing |
-| STD | stdio server runner, attach-mode transport, subprocess client transport | CLI, SRV | missing |
+| STD | stdio server runner, attach-mode transport, subprocess client transport | CLI, SRV | client half: as CLI (Appendix G), on POSIX only; its Windows paths were neither compiled nor run. Server half: missing |
 | AUX | Auth helpers and the other areas T0's audit added (section 8.11) | RT | missing |
 | REL | Docs, changelog, examples, API cleanup, release readiness | all | missing |
 
@@ -613,6 +613,8 @@ D1 to D15 were decided by the owner on 2026-12-06: every recommendation below wa
 | D17 | Where the client keeps its state (package CLI) | **Decided by the owner on 2026-12-08:** like the simplified router: one lock that is never held while user code runs, one place that waits, a handle over a shared core. Not on a strand (DEV-4 extended to `src/client/`) |
 | D18 | Review of the round-12 fixes | **Decided by the owner on 2026-12-08:** one bounded check, limited to the round-12 fixes and their records, while CLI starts. A crash, race or deadlock it finds is fixed; remarks on wording go to REL (Appendix F.6) |
 | D19 | Questions Q1, Q3, Q4, Q5, Q6, Q7, Q9 and Q12 of Appendix D.9 | **Decided by the owner on 2026-12-08:** the recommendation in every case. Q1: no second GET after a 405. Q3: replacing an availability callback and `clearHook` keep waiting for a running call. Q4: `ClientSubscription::cancel()` and `unregisterSubscriptionHandler` do not wait for a running handler; only `Client::stop()` does. Q5: dropping the last `ClientSubscription` leaves the subscription open. Q6: each attempt of a multi-round-trip request has its timeout; no deadline for the round. Q7: a bounded tail of a stdio child's stderr is kept. Q9: after an `initialize` that timed out the session is failed for good. Q12: `stop()` calls a pending `sendRequestAsync` callback once with an error before it returns |
+| D20 | Flow control for the messages a server sends to a client (remark M3-R4 of the first M3 check: the live SSE read chain hands every message to the router's ordered callback queue, which has no bound) | **Decided by the owner on 2026-12-09:** in M4, for the client and the server together. M3 closes without it |
+| D21 | When `Client::stop(std::chrono::milliseconds)` and `HandlerConcurrency` are built | **Decided by the owner on 2026-12-09:** the client parts in M3 (`165f453`); the server and runner parts follow in SRV and HSV |
 
 Set by the implementer unless the owner objects:
 
@@ -768,12 +770,15 @@ The first measurement was taken by the plan author on 2026-12-06 over the 87 tra
 | `jsonrpc::AsyncRequestHandler`, `jsonrpc::Responder` | new | added | RTR |
 | `Router::sendRequest(…, callback)` | new | added | RTR |
 | `Transport::asyncSend` with a default implementation | new | added | CLI |
-| `stop(std::chrono::milliseconds) -> bool` on client, server, runners | new | added | CLI, SRV, HSV |
-| `HandlerConcurrency` option | new | added (D5) | SRV, CLI |
+| `stop(std::chrono::milliseconds) -> bool` on client, server, runners | new | added; `Client::stop(timeout)` in M3 (D21) | CLI, SRV, HSV |
+| `HandlerConcurrency` option | new | added (D5); `SessionOptions` and `RouterOptions` in M3 (D21) | SRV, CLI |
 | `reconnectDelay`, `sessionTerminationTimeout` | new | added | HCL |
+| `HttpClientRuntime::asyncExecute(request, completion)` | new | added | HCL |
+| `Router::sendRequestInline`, `failOutboundRequest`, `queueCallback`, `queueNotification`, `stopInboundRequests`, `waitForActiveCallbacks(timeout)` | new | added | CLI |
+| `Session::handleInitializeResponse(response, onInitializedSent)` | new | added | CLI |
 | `Client::waitForDeferredDeletions()` | 0.3.0 only | removed | CLI |
 | `Router::stopTimeoutWorker()`, `isCurrentThreadTimeoutWorker()`, `isCurrentThreadAnyTimeoutWorker()` | 0.3.0 only | removed | RTR |
-| `Transport::closeStreams()`, `closeRequestStream()` | 0.3.0 only | removed; replaced by per-operation cancellation | CLI, HCL |
+| `Transport::closeStreams()`, `closeRequestStream()` | 0.3.0 only | removed; `stop()` ends the response streams, and the SDK's HTTP transport cancels a listen through a private interface. `StreamableHttpClient::closeLiveStreams()` and `closeRequestStream()` stay | CLI, HCL |
 | `Router::applySharedPools()`, `RouterOptions::timeoutPool`, `completionPool` | 0.2.5 | deprecated no-op, then removed (D7) | RTR |
 | Runner `sharedCompletionPool`, `sharedTimeoutPool` | 0.2.5 | deprecated no-op, then removed (D7) | HSV |
 | `StreamableHttpClientOptions::serializeExecutorCalls` | 0.2.5 | kept; applies to user executors only (D9) | HCL |
@@ -1468,3 +1473,210 @@ Benchmark at 64 concurrent requests, against `d205347` on the same machine. Two 
 - **Reproducers after the change**, on Release, ASan+UBSan and TSan. `run_r12.py --runs 3`: 574 of 603, the four tags named above. The reviewer's 26 new tags (`fixcheck_r12.cpp`): the tags that do not involve a pending legacy future on a manual runtime pass in every run. Four tags (`fc-c1`, `fc-c2`, `fc-c4`, `fc-d3`) poll a manual runtime while a legacy future is pending and fulfil it from the polling thread; they were written for the timer and now wait in `poll()`, which the thread samples show (`Runtime::poll → consumeLegacyFutureIntoResponder → future::get`). Of the extra tags, the deferred future (`fc-c5`) is answered on both runtimes in 9 of 9 runs and `fc-c6`, `fc-c6b` pass; `fc-c7` asks whether `poll()` returns with futures pending and was not run again.
 
 **Decision for package CLI**, by the owner on 2026-12-08: the client holds its state like the simplified router (one lock that is never held while user code runs, one place that waits, a handle over a shared core), not on a strand (decision D17).
+
+## Appendix G: M3 record — CLI, HCL, STD client half (2026-12-10)
+
+Branch `rt/work`, on top of the M2 record (`1e9a01b`). Commits `303aa6f..bd721d6` (40) implement packages **CLI** and **HCL** and the client half of **STD**, which close together (section 10). Nothing is pushed.
+
+**State.** The three effects that section 12 names for gate M3 are active scenarios and pass on every lane: 100 clients change the thread count by zero (`CM-P-069`), a client stops and is dropped step by step on a manual runtime (`CM-P-060`), and a timed-out HTTP request is cancelled while its exchange is still open (`CM-P-100`). Gate M3 is **not closed**. Ten independent checks reviewed the work (G.4). Nine ended OPEN, the tenth among them: its finding is fixed and its reproducers pass, but no reviewer has seen that fix or the commit after it. What closes the gate is a question for the owner (G.6).
+
+### G.1 Packages, closed rows and scenarios
+
+**CLI** (`db71534`, `4968116`, `4c40777`, `7bd69fe`, `b75ff39`, `81213c2`, `c9b8413`, `f7a7563`, `1d887a7`, `165f453`; two router additions in `303aa6f`):
+- `Client` is a handle over a shared `Client::Core` (decision D17). The core keeps its state behind one mutex, which is not held while code of the application runs.
+- A client owns no thread and no pool. Gone: both pools, `SubscriptionWorker`, `DeferredClientReaper`, `ClientOwnedThreadGuard` and the thread roles, `stopMutex_`, the 10 ms polling loop, `Client::waitForDeferredDeletions()`.
+- `sendRequest()` and `sendRequestAsync()` are completion chains, and so are the `server/discover` probe and a `subscriptions/listen` stream: no thread waits per request or per stream. The typed methods block their caller, as section 6.7 says.
+- Handlers of the peer's requests run on the handler executor. Notification handlers, response callbacks, the handlers of listen streams and the error reporter run one at a time, in wire order, in the router's ordered callback queue. With `HandlerConcurrency::kSerial` the request handlers run in that queue too.
+- `stop()` is legal on every thread and never throws `std::logic_error`. Dropping the last handle stops the client on that thread. `stop(timeout)` gives up waiting for a call into the application (D21).
+- `Session` publishes its negotiated state as immutable values (G-15). After an `initialize` that got no answer, every later request fails at once (G-23, D19/Q9).
+- `Transport::asyncSend()`, with a default that calls `send()`.
+
+**HCL** (`0ccd608`, `bc06309`, `ff22321`, `7f922a5`, `ebcb4e3`, `6801ad1`):
+- `HttpClientRuntime::asyncExecute()`: an exchange is one chain on a strand of the runtime's I/O executor with one deadline timer. No thread and no private `io_context` per exchange. `execute()` waits on the calling thread.
+- `StreamableHttpClient`: send, listen, resume and terminate are operations made of steps, and exchanges run side by side. The transport has no listen thread. The GET listen loop is a chain with a retry timer; it starts again after a failure, after re-initialisation and after `stop()` and `start()`.
+- `stop()` is bounded: the session DELETE gets `sessionTerminationTimeout`.
+- `reconnectDelay` chooses the pause of the listen loop.
+- `Transport::closeStreams()` and `closeRequestStream()` are removed. On 2026-07-28 the SDK's HTTP transport cancels a `subscriptions/listen` by ending its response stream.
+
+**STD, client half** (`73c922a`):
+- `StdioSubprocess` on POSIX: own close-on-exec pipes, reads and writes that do not block, a wake that ends every wait, no SIGPIPE, no stderr thread. The last 64 KiB of stderr are kept (D19/Q7).
+- The client transport has one thread. It reads the child's output and runs no code of the application (`runtime::detail::ReaderThread`). `stop()` no longer waits for the end of the child's output.
+- `mcp::detail::InboundLoop` is removed.
+- Windows keeps blocking streams and the stderr thread.
+
+**Scenarios.** 76 became active: 24 `CM` scenarios that were planned, 12 new ones for the stop table (`CM-P-110` to `CM-P-121`, G.4) and 40 `GAP` scenarios that were `prefix`. 11 were retired with what they tested: `GAP-N-401`, `GAP-P-406`, `GAP-P-407` (`InboundLoop`), `F1-N-890` (`waitForDeferredDeletions()`), and by decision D19 `GAP-P-230`, `GAP-P-231` (Q3), `GAP-N-703`, `GAP-N-704` (Q4), `GAP-N-706`, `GAP-P-706` (Q5) and `GAP-N-708` (Q6). In the packages GAP and CM the registry went from 79 active, 111 `prefix` and 60 planned scenarios to 153, 63 and 36. Two client scenarios stay planned: `CM-P-062` (the version-mismatch retry on a manual runtime) needs a second stateless revision, which the SDK does not know, and `CM-P-014` needs a server on an adopted context. Rows `CM-09` and `CM-11` have all their scenarios active and are `required` in `tests/extensions/rows.json` from this commit on.
+
+**Gap rows.** Scenario ids without the `GAP-` prefix.
+
+| Row | After M3 | Scenarios | What changed |
+|---|---|---|---|
+| G-03 | closed | P-201, P-202, P-204, P-205 activated | Exchanges run side by side. `serializeExecutorCalls` concerns a `RequestExecutor` of the application only; its calls take turns, and no lock is held across an exchange |
+| G-10 | closed | P-215, P-216 activated | The listen loop starts again after a failure, after re-initialisation and after `stop()` and `start()`. A 405 ends it (D19/Q1) |
+| G-11 | closed | N-401, P-406, P-407 retired | `InboundLoop` is removed |
+| G-12 | closed | P-210 activated | `stop()` gives the session DELETE `sessionTerminationTimeout` and joins no thread |
+| G-15 | closed | N-402, N-403 activated | Negotiated state is published as immutable values; client and server share `Session` |
+| G-23 | closed | P-409 activated | After an `initialize` without an answer every later request fails at once (D19/Q9) |
+| G-29 | closed | N-201, P-225 activated | No lock is held across an exchange. A POST that gets 404 bumps the listen epoch, so a GET of the ended session installs nothing |
+| G-32 | client side answered by D19/Q3 | P-230, P-231 retired | Replacing an availability callback and `clearHook` keep waiting for a call in progress. The thread-identity checks are unchanged (HSV) |
+| G-36 | closed | N-701, P-701 activated | The core is shared whoever owns the `Client` |
+| G-37 | closed | N-702, P-702 activated | A cancellation that cannot be sent still ends the stream on the client's side and is reported |
+| G-41, G-43, G-45 | answered by D19 (Q4, Q5, Q6) | N-703, N-704, N-706, P-706, N-708 retired; N-705, P-708 stay active | Only `stop()` waits for a running handler; dropping the last `ClientSubscription` leaves the subscription open; a round has no deadline of its own |
+| G-53 | closed for the transport | P-956 activated | The session DELETE and its token request are bounded by `sessionTerminationTimeout`. The built-in discovery fetcher (AUX) is unchanged |
+| G-58 | closed | P-001, P-002 activated | `stop()` ends a write in progress. A send writes what the child takes at once; the blocking executor waits for a child with a full pipe |
+| G-59 | closed | P-003, P-004, P-005 activated | Close-on-exec pipes. `stop()`, `waitForExit()` and `shutdown()` do not wait for the end of the child's output |
+| G-60 | closed | P-710 activated | Handlers no longer run on the thread that reads, so no reader is parked on a future when `stop()` joins it |
+| G-61 | closed | P-006 activated | A write to a child that closed its stdin fails with an error instead of SIGPIPE |
+| G-62 | closed | N-001, P-007 activated | No stderr thread on POSIX |
+| G-65 | closed | P-009 activated | A message over the size limit ends the transport and every request in flight with an error |
+| G-66 | closed by reading | none, as at T0 | One mutex guards the transport's current run |
+| G-68 | closed | P-010 activated | The last 64 KiB of stderr are kept (D19/Q7) |
+| G-69 | closed | N-712, P-712, P-713 activated | A `sendRequestAsync` callback that is pending at `stop()` is called once, with an error (D19/Q12) |
+| G-70 | closed | N-711 activated | The probe is a queue of waiting calls; no thread-identity check |
+| G-80, G-81, G-82 | closed | their cells of the teardown matrix pass (below) | The token wrapper asks for no context after a call that stopped the client. A later `stop()` joins the one that is stopping the client. The core is shared, and what the transport posts refers to it weakly |
+| G-04 | client side closed | P-411 activated; P-401, P-402, P-403 stay `prefix` | A client's handler may wait for the peer. The three that are left use the stdio server runner or the attach-mode transport (M4) |
+| G-44 | client side closed | N-707 activated; N-805 stays `prefix` | `client.hpp` says what `cancelSubscription` does. The registry comment is SRV's |
+| G-52 | transport side closed | P-954, P-955 activated; P-953 stays `prefix` | The DELETE of `stop()` and a cancel no longer wait without a bound for a token. The provider that waits on itself is AUX's |
+| G-67 | client half closed | N-004 activated; N-005 stays `prefix` | `stdio_subprocess.hpp` no longer calls its query methods thread-safe |
+| G-28, G-63, G-64, G-72, G-73, G-77 | open | `prefix`, or `prefix` cells of the matrix | Server half of STD (M4) |
+
+Three contract scenarios of row G-31 (H0, REL) became active as well (`GAP-N-606`, `GAP-N-607`, `GAP-N-608`): what they state holds now that handlers run on the handler executor.
+
+**Teardown matrix.** `cells_client.json` went from 52 passing and 210 `prefix` cells to 262 passing and none `prefix` (332 are not applicable, as before). Every applicable client cell passes on Release, ASan+UBSan and TSan. The gating case `CM-P-701` runs 334 cells in one process (48 router, 24 server, 262 client). `CM-P-702` stays `prefix`: 230 server cells are left for M4.
+
+**Tests removed or rewritten.** `removed-test-map.md`, section "M3 outcome", says what was done with every row of CLI, HCL and STD (client half).
+
+### G.2 Public API, policy allow-list and private interfaces
+
+**Public headers** (Appendix C has the rows).
+- Added: `Transport::asyncSend`; `Client::stop(std::chrono::milliseconds)`; `jsonrpc::HandlerConcurrency` with `SessionOptions::handlerConcurrency` and `RouterOptions::handlerConcurrency`; `Router::sendRequestInline`, `failOutboundRequest`, `queueCallback`, `queueNotification`, `stopInboundRequests` and `waitForActiveCallbacks(timeout)`; `Session::handleInitializeResponse(response, onInitializedSent)`; `HttpClientRuntime::asyncExecute`; `reconnectDelay` and `sessionTerminationTimeout` on `StreamableHttpClientOptions` and `HttpClientOptions`; `detail::AsyncScope::joinUntil`.
+- Removed: `Client::waitForDeferredDeletions()`, `Transport::closeStreams()` and `closeRequestStream()` (all three existed only in the withdrawn 0.3.0), and the installed header `mcp/detail/inbound_loop.hpp` (0.2.5). `client.hpp` no longer declares the client's private members, mutexes and pools.
+- Behaviour that changed without a signature: the contract table of Appendix C and the sections Changed and Fixed of `CHANGELOG.md`.
+
+**Allow-list.** 272 enforced matches in 117 entries at `1e9a01b`; 186 in 88 now.
+
+| Package that removes the entry | Matches at `1e9a01b` | Matches now |
+|---|---|---|
+| CLI | 71 | 0 |
+| HCL | 23 | 0 |
+| STD | 19 | 4 (the stdio server runner) |
+| keep | 11 | 34 |
+| SRV, HSV, AUX | 52, 66, 30 | unchanged |
+
+- The files of the client half held 99 matches and hold 23, all marked `keep`: 10 leaf mutexes, 5 lambdas that capture `this` and run before their function returns, 4 waits on a future and 1 condition variable in public blocking wrappers, and 3 threads (the reader of a stdio child; on Windows the two matches of the stderr reader). No `thread_pool`, `thread_local`, `.detach()`, thread-identity check or manual unlock is left there.
+- Five entries are new or reworded and wait for the owner's approval (section 14): `src/client/client_core.hpp` mutex 1 (the client's state; the members moved out of the public header, which the check does not scan), `src/client/client_subscriptions.cpp` future_wait 2 (the wait of `Client::listen` for the acknowledgment, in place of a condition variable, two mutexes and two manual unlocks), `src/runtime/reader_thread.hpp` thread 1, and `src/transport/http/waiting_caller.hpp` mutex 1 and condition_variable 1 (the wait of `HttpClientRuntime::execute()` and of the synchronous `StreamableHttpClient` methods on the caller's thread).
+
+**Private interfaces** (under `src/`, not installed): `Client::Core` (`src/client/client_core.hpp`); `transport::detail::HttpClientTransport` (`src/transport/http_client_transport.hpp`); `StreamableHttpClientAccess`, `HttpClientRuntimeAccess` and `WaitingCaller` (`src/transport/http/`); `posix_io` and `StdioSubprocessAccess` (`src/transport/`); `runtime::detail::ReaderThread` (`src/runtime/reader_thread.hpp`); `jsonrpc::detail::RouterAccess` (`src/jsonrpc/router_access.hpp`).
+
+### G.3 Records
+
+Saved uncommitted in `.docs/requirements/concurrency-audit-2026-12-06/evidence-m3-bd721d6/` (taken at `bd721d64384566c8a61d60f5e42989fb59f72529`, no dirty path before or after any step; only this plan commit follows, which also sets the two `required` flags). `capture-status.log` holds the commit, the dirty count and the exit status of every step.
+
+| Check | Result |
+|---|---|
+| macOS builds: Release (`build/cm`), auth-off, ASan+UBSan, TSan (incremental) | exit 0 in all four; no warning or error line in the saved output |
+| `clang-format --dry-run` over `src`, `include`, `tests/concurrency` | 67 findings, all in `src/schema/validator.cpp` (66) and `src/server/detail/helpers.cpp` (1). M3 changed neither file |
+| `run_checks.py` | 7 of 7 checks pass |
+| Python tooling tests | 8 suites pass: 247 unit tests and the 18 checks of the namespace-layout script |
+| macOS Release full gating suite (`ctest -LE "cm_prefix"`) | 140 of 140 pass (274 s) |
+| macOS auth-off lane | 119 of 119 pass (261 s) |
+| macOS ASan+UBSan full gating suite | 140 of 140 pass (215 s) |
+| macOS TSan full gating suite | 140 of 140 pass (267 s, 0 TSan warnings) |
+| macOS isolated scenarios (`L1-cm-isolated-macos`, `--verify`) | 210 run: all 149 active pass; all 61 `prefix` fail (59) or crash (2); `--verify` exits 0 |
+| macOS L6 TSan isolated scenarios (`--verify`) | 6 run: the 4 active pass, the 2 `prefix` fail; `--verify` exits 0 |
+| Teardown matrix, client cells (`run_cells.py --check`) | 262 of 262 on Release, on ASan+UBSan and on TSan (client-stdio 86, client-http-stateless 78, client-http-legacy 98); no mismatch |
+| Stop table, each cell in a process of its own (`stop-table/`) | 1397 of 1397 on Release, on ASan+UBSan and on TSan, with the binaries of this capture |
+| L8 200× TSan soak of the 11 client suites | 2200 of 2200 runs pass (2653 s, 0 TSan warnings) |
+| L9 full benchmark (`bench-macos-bd721d6….json`) | 8 scenarios complete, 0 background errors; numbers below |
+| Linux GCC 14 (`ubuntu:24.04` container): incremental build | exit 0; no error line, no warning line other than deprecation warnings |
+| Linux GCC 14: full gating suite | 140 of 140 pass (526 s) |
+| Linux GCC 14: isolated scenarios | 210 run: all 149 active pass; 60 `prefix` fail (58) or crash (2); 1 `prefix` passes on libstdc++ (`GAP-P-806`, as before), which is why `--verify` exits 1 |
+| Reviewer reproducers of the ten checks (`reproducers/`) | 231 tags, one run per build: 683 of 693 runs pass. The other 10 are four tags that fail as before; see G.4 |
+
+The soaked suites: `mcp_sdk_test_client`, `client_stateless`, `client_http_listen`, `client_model`, `http_client_model`, `stdio_model`, `transport_http_client`, `coverage_client`, `concurrency_gap_client`, `concurrency_gap_http_client`, `concurrency_gap_stdio_transport`. The stop table was not soaked. Each of its cells ran 18 times with the product code of `bd721d6` (8 times in plain macOS builds, 4 times each under ASan+UBSan and TSan, twice on Linux) and passed every time.
+
+Benchmark at 64 concurrent requests, on the same machine as the T0 baseline (`evidence-d3119df/`) and the M2 record (`c027cfa`). The load average was 12 during the run.
+
+| Scenario | req/s at T0 | req/s at M2 | req/s at `bd721d6` | p50 ms at T0 | p50 ms at M2 | p50 ms at `bd721d6` |
+|---|---|---|---|---|---|---|
+| stdio `ping` | 47185 | 103121 | 96212 | 1.277 | 0.612 | 0.667 |
+| stdio `tools/call` | 37064 | 58037 | 54479 | 1.696 | 1.079 | 1.182 |
+| HTTP `ping` | 5780 | 6019 | 18410 | 10.979 | 10.352 | 3.478 |
+| HTTP `tools/call` | 5645 | 5468 | 17830 | 11.330 | 11.462 | 3.567 |
+
+- With one request at a time, against T0: stdio `ping` 30909 → 29699 req/s and stdio `tools/call` 22447 → 21691 (4 % and 3 % less); HTTP `ping` 5520 → 6600 and HTTP `tools/call` 5452 → 5833.
+- Thread budget of the benchmark process. The first client starts the shared runtime: 26 threads on this 16-core machine (2 I/O, 16 handler, 8 blocking), where a client had 5 threads of its own at T0. Destroying the client changes nothing (T0: its 5 threads ended). Initializing an HTTP client adds 0 threads (T0: 6). Initializing a stdio client adds 1, the reader of the child (T0: 7). The HTTP server runner still adds 21 of its own (M4).
+
+### G.4 The checks of gate M3
+
+Each check was made by a reviewer that had seen neither the implementation session nor the earlier reports. Its report is in `.mydocs/plans/concurrency-model/`, unedited. A blocking finding is a crash, a data race, a deadlock or stall, or a call into the application after `stop()` returned. The reviewer reproduced each one on Release, ASan+UBSan and TSan, except M3-5, which was read. Each finding in code got a regression test that fails without its fix; M3-3 was a wrong statement in a header.
+
+| # | Report | Reviewed | Verdict | Blocking findings | Where they came from | Fixed in |
+|---|---|---|---|---|---|---|
+| 1 | `m3-spot-check.md` | `1d887a7` | OPEN | M3-1: a request of the peer that was taken in before `stop()` started its handler after `stop()` had returned. M3-2: the error reporter was called on I/O threads. M3-3: a wrong statement on how long the view of `selectedProtocolVersion()` lives. M3-4: work deferred after `Runtime::shutdown()` waited for `stop()`. M3-5: hooks of the application ran under two mutexes of the HTTP client | the rework | `4c21640` |
+| 2 | `m3-fix-check.md` | `4c21640` | OPEN | N1: the legacy HTTP+SSE fallback stalled on a turn held by work that needed the thread it blocked | the fix of M3-5 | `56f5903` |
+| 3 | `m3-turn-check.md` | `56f5903` | OPEN | T1: a synchronous call waited behind a call of the runtime that needed a thread of the blocking executor | the fix of N1 | `991dee4` |
+| 4 | `m3-turns-final-check.md` | `991dee4` | OPEN | F1: a legacy send kept its turn and a blocking thread while its exchange waited for a blocking thread. F2: on `Runtime::manual()` a legacy send waited inside `poll()` for an exchange that only this `poll()` could run | F1: the fix of T1. F2: older | `38c5116` |
+| 5 | `m3-last-check.md` | `38c5116` | MATCH | none (five remarks, taken in `7f922a5`) | | |
+| 6 | `m3-close-check.md` | `7f922a5`, `ebcb4e3` | OPEN | B1: `Client::stop()` waited for the server's answer to a `subscriptions/listen` over a transport of the application | exposed by removing the `Transport` virtuals | `6801ad1` |
+| 7 | `m3-seventh-check.md` | `6801ad1`, `165f453` | OPEN | D1: two `stop()` calls of the HTTP transport, one inside `reconnectDelay` and one inside a `RequestExecutor`, waited for each other | `stop(timeout)`, added in M3 | `9d37ee1` |
+| 8 | `m3-eighth-check.md` | `9d37ee1` | OPEN | B1: a `stop()` inside a `RequestExecutor` waited for good when task work had not started. B2: the transport's `stop()` did not cover the handler calls that `send()` makes | B1: the fix of D1. B2: older | `841b5b3` |
+| 9 | `m3-ninth-check.md` | `841b5b3` | OPEN | B3: a `stop()` inside the executor waited for a handler that waited in `send()` for the executor's turn. B4: the token wrapper called the provider after `stop()` had returned | the fixes of B2 and of remark N10 | `bd7a96a` |
+| 10 | `m3-tenth-check.md` | `bd7a96a` | OPEN | B5: the token wrapper called `accessToken()` after `accessTokenWithContext()` once `stop()` had returned | older | `03f8813` |
+
+**What the table shows.** Sixteen blocking findings in ten checks. Eight were in the rework or older. The other eight were made or exposed by a fix or an addition of M3 itself. The fifth check found nothing. Four changes followed it (`reconnectDelay`, the removal of the `Transport` virtuals, and by decision D21 `stop(timeout)` and `HandlerConcurrency`), and each of the five checks since found something: seven blocking findings, five of them made or exposed by those changes or by the fix of the round before. All seven are the same kind: `stop()` against a call into the application. `stop()` is promised to be legal inside every such call, to wait for all the others, and to be bounded. The HTTP client transport and the classes under it guard their calls with three scopes (`hookCalls`, `deliveries`, `userCode`) and several flags; the client core adds two scopes and the router one. Each fix added a piece, and the next check found two pieces that did not fit. No finding came back, and every earlier reproducer still passes (below); the findings got narrower without reaching zero.
+
+**Found without a reviewer.** While closing B5: `Client::stop()` did not wait for a `dnsResolver` or `addressFilter` call on the blocking executor, and an exchange it had cancelled still asked `addressFilter` (`03f8813`). By the stop table: see below.
+
+**The stop table** (`tests/concurrency/http_client_stop_table_test.cpp`, `bd721d6`) is what section 13 asks for when a defect is found: a matrix axis instead of one more test. It stops a `Client` over Streamable HTTP from outside and from every place where the SDK calls the application: request handler, notification handler, response callback, the error reporters of the session and of the transport, `reconnectDelay`, both calls of the token provider, `dnsResolver`, `addressFilter`, a `RequestExecutor` and `waitBeforeReconnect`. Each cell has one pending state: nothing, a request without an answer, a handler that is sending, a second call of one of these kinds that is held, or a held call that the session DELETE of this very stop needs. The actions are `stop()`, `stop(timeout)`, dropping the last handle, and two stops at once. That gives 1397 cells over three wirings: the SDK's own exchanges (542), a `RequestExecutor` of the application (509), and the same with `serializeExecutorCalls` (346). Every cell checks the effects its header lists: the stop waits for a held call, returns within a bound otherwise, leaves every future ready, lets nothing start afterwards, and ends the session with one DELETE where the rules call for one. The cells run as twelve CTest tests (`CM-P-110` to `CM-P-121`), and one at a time with `MCP_CM_STOP_CELL`.
+- Its first version (297 cells, the SDK's exchanges, one stop) passed on the three builds. With two fixes of `03f8813` taken out, 80 of the 297 cells failed.
+- Of the 153 cells with two stops at once, 63 did not return: two `stop()` calls made from inside two different calls into the application waited for each other, for example a request handler and an error reporter, or a handler and a hook of the transport. `bd721d6` counts the stops that wait (`stopsWaiting_`); a stop made from inside a call returns when another stop waits, which waits for the other calls and for the call this one was made from.
+- Not covered: the 2026-07-28 revision (no session; `subscriptions/listen`), the legacy HTTP+SSE fallback, `Runtime::manual()`, TLS, the calls of a task-augmented request, a held call together with two stops, three stops, and more than one pending state at a time. The reproducers of the checks and the teardown matrix cover parts of these, not their cross product.
+
+**Reviewer reproducers at `bd721d6`.** All 231 tags of the ten checks were run once per build (693 runs; logs in `reproducers/`). 683 pass. The other 10 are four tags, each with the result it had before:
+- `[m3-a4-async-after-stop]` (three builds): a `sendRequestAsync()` after `stop()` gets its callback with an error. Answered by documentation (M3-R1).
+- `[m3-a7-selected-version-view]` (ASan+UBSan): the reproducer reads the view after the session died, which `client.hpp` now forbids (M3-3).
+- `[ml-shutdown-legacy-inflight]` (three builds): `Runtime::shutdown()` does not return while a legacy send waits for a silent peer. Documented in `runtime.hpp` (remark M4 of the fifth check).
+- `[s8-router-cases]` (three builds): it reuses a router after `stopInboundRequests()`, which refuses for good since `841b5b3`; the ninth check does not count it. The set of the eighth check was built from the ninth check's copy, because the original calls a function that `841b5b3` replaced.
+
+Against the last earlier run of each tag, 422 results per tag and build are the same. One tag changed: `[tc-manual-sync-wake]` failed in its reviewer's last run (`56f5903`) and passes on the three builds.
+
+### G.5 Differences from the target model
+
+Section 6 is unchanged. This is where the code differs from it; decision D17 covers the first item only.
+
+- **Client state** is behind one mutex, not on a strand (D17, DEV-4).
+- **`Transport::asyncSend(message, completion)`** has no `SendContext` parameter. Its default calls `send()` on the calling thread, not on the blocking executor. The SDK calls it on the thread of the caller that sends, on a handler thread or on the blocking executor. The token provider and the headers of a message travel through the private `HttpClientTransport` interface.
+- **`HttpClientRuntime::asyncExecute(request, completion)`** has no cancel-token parameter. `request.cancellation` and `cancelInFlight()` end an exchange.
+- **`StreamableHttpClient` state** is not on a strand. One leaf mutex guards the listen state and the entries of the operations in flight, and `listenEpoch` and `listenCloseGeneration` are still there. The two mutexes that were held across exchanges are gone.
+- **`serializeExecutorCalls`** is turn-taking, not a queue on the blocking executor. A call that the runtime drives waits for its turn without a thread. A call whose thread waits (the synchronous API) is called whenever the turn is free.
+- **The legacy HTTP+SSE fallback** is blocking code. A send that the runtime drives keeps one thread of the blocking executor from the moment it has its turn until it has ended.
+- **Exchanges on the waiting thread.** An operation whose thread waits for it (a synchronous `StreamableHttpClient` method, `Client::sendNotification()`, a legacy send) makes its exchange on that thread, on a context of its own, when the response is read whole. It does not use the runtime's I/O executor.
+- **On `Runtime::manual()`** the transport's `stop()` sends no session DELETE, because it does not poll the runtime.
+- **The reader of a stdio child** is a private class that the client transport creates and joins (`runtime::detail::ReaderThread`), not a `Runtime::spawnReader()`. It hands each line to a strand on the I/O executor. A send writes on the calling thread what the child takes at once.
+- **Rule M6** ("one scope, one cancellation tree") does not hold for the HTTP client transport: three scopes and several flags (G.4).
+- **Windows.** The stdio client keeps blocking streams and a stderr thread, and a read or write in progress ends only when the child ends. This is the situation DEV-1 describes for the server. No Windows build of M3 exists.
+
+### G.6 What is open
+
+**For the owner.**
+1. **How gate M3 closes.** Section 13 keeps the adversarial review in the loop "until one round finds nothing". The fifth round found nothing; the changes made after it reopened the gate, and the five rounds since did not get there again (G.4). Two ways out:
+   - (a) Close M3 on the stop table and the records above, with no further review. The three scopes of the HTTP client transport stay, and a later change to that transport is likely to meet the same kind of interaction. M4 has to give the same guarantees for the HTTP server.
+   - (b) First replace the three scopes and their flags by one scope that every call into the application enters, as the router has, so that `stop()` is close, cancel, join. The stop table, the 231 reproducers and the suites are the safety net. Then one bounded check of that commit only.
+   The implementer recommends (b). No eleventh open-ended check is started in either case.
+2. **The five allow-list entries** of G.2 that wait for approval.
+3. **The differences of G.5**, to accept or to have changed.
+
+**Remarks of the checks that are not acted on.** Wording goes to REL, as decision D18 said for M2.
+- M3-R4: no bound on the callback queue that the live SSE reader fills. Decision D20: M4.
+- Sixth check: R2 (two rewritten tests pass under some mutants), R3 (a check in the listen loop's error branch that no test needs), R9 (the changelog calls the removed virtuals unreleased while the 0.3.0 section lists them), R10 (one deleted test section).
+- N14: no test for a second `stop(timeout)` that gives up while another thread still stops the client. N22, N26: what "started" means for the router, and that the router's refusal is not what stops a client's handlers in practice. N28, N30: two guards without a test of their own. N34: a legacy send that `stop()` cancels throws `Operation canceled`.
+- N27: a `stop()` made inside the `RequestExecutor` of a client with a session waits `sessionTerminationTimeout` and sends no DELETE.
+
+**Limits of the stop rules, read from the code and not run.**
+- A `stop()` that returns early because another `stop()` waits relies on that one. When that one is a `stop(timeout)` that gives up, nobody has waited; the next `stop()` or the destructor does. `client.hpp` says "the other `stop()` waits for them".
+- After a stop gave up, a `stop()` made inside a hook of the HTTP transport waits for handlers and callbacks, but for no other hook of the transport: the transport's own stop returns at once when it is called from inside one of its calls and did not end the run. `client.hpp` says that `stop()` waits for the calls that were left running.
+- Both belong to the combinations the stop table does not cover (a held call with two stops, three stops).
+
+**Not run anywhere.** Windows. GitLab CI (the branch is not pushed). The reviewer reproducers on Linux. The stop table under a soak.
+
+**Known artifact, not a finding.** Under ASan on macOS the forked child of a stdio spawn can die before `exec` (crash reports "crashed on child side of fork pre-exec", six on 2026-12-09 while the machine was loaded). The client then sees the end of the child's output at once. One lane run during M3 failed that way; the records above did not.
