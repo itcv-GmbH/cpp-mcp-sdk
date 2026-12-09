@@ -32,12 +32,13 @@ struct SessionOptions
   /// subscription pools follow once core migration completes). When empty,
   /// `runtime::Runtime::shared()` is used.
   std::shared_ptr<runtime::Runtime> runtime;
-  /// How the request handlers of a client::Client run (the handlers it registers, its
-  /// built-in ones, and the work of a task-augmented request): at the same time, or with
-  /// jsonrpc::HandlerConcurrency::kSerial one at a time, in the order the requests arrived,
-  /// in one queue with the notification handlers and response callbacks. A serial handler
-  /// that blocks holds back everything behind it, also the callback of a request it sent
-  /// with sendRequestAsync(); the future of sendRequest() is not held back.
+  /// How the handlers of the requests the peer sends to a client::Client run (the handlers it
+  /// registers, its built-in ones, and the work of a task-augmented request): at the same
+  /// time, or with jsonrpc::HandlerConcurrency::kSerial one at a time, in the order the
+  /// requests arrived, in one queue with the notification handlers and response callbacks. A
+  /// serial handler that blocks holds back everything behind it, also the callback of a
+  /// request it sent with sendRequestAsync(); the future of sendRequest() is not held back.
+  /// Client::handleRequest() runs its handler on the calling thread in either case.
   jsonrpc::HandlerConcurrency handlerConcurrency = jsonrpc::HandlerConcurrency::kConcurrent;
 };
 

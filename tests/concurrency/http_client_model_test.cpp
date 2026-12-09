@@ -997,8 +997,21 @@ TEST_CASE("http client: stop with a timeout returns false while reconnectDelay i
 {
   constexpr std::chrono::milliseconds kStopTimeout {100};
 
+  struct Deletes
+  {
+    std::atomic<int> count {0};
+  };
+  const auto deletes = std::make_shared<Deletes>();
   const auto state = std::make_shared<ListenPeerState>([](std::size_t) -> GetAnswer { return GetAnswer::kFail; });
-  ScriptedPeer peer(listenPeerScript(state));
+  ScriptedPeer peer(
+    [deletes, script = listenPeerScript(state)](const PeerRequest &request, const ScriptedPeer::Writer &write) -> void
+    {
+      if (request.method == "DELETE")
+      {
+        deletes->count.fetch_add(1);
+      }
+      script(request, write);
+    });
 
   struct Hook
   {
@@ -1036,6 +1049,7 @@ TEST_CASE("http client: stop with a timeout returns false while reconnectDelay i
     "Client::stop(timeout) waited for a hook of the transport past its timeout");
   CHECK(stopped->load() == 0);
   CHECK_FALSE(hook->returned.load());
+  CHECK(deletes->count.load() == 0);
 
   const auto stopReturned = std::make_shared<Latch>();
   std::thread stopper(
@@ -1053,6 +1067,122 @@ TEST_CASE("http client: stop with a timeout returns false while reconnectDelay i
   }
   stopper.join();
   CHECK(hook->returned.load());
+  // The stop that saw the hook return has ended the session.
+  CHECK(deletes->count.load() == 1);
+}
+
+TEST_CASE("http transport: stop called inside reconnectDelay and inside a RequestExecutor at once returns from both", "[concurrency][cm]")
+{
+  bool hookStopsFirst = true;
+  SECTION("the stop inside reconnectDelay comes first")
+  {
+    hookStopsFirst = true;
+  }
+  SECTION("the stop inside the RequestExecutor comes first")
+  {
+    hookStopsFirst = false;
+  }
+
+  const auto reports = std::make_shared<Reports>();
+  const auto peerState = std::make_shared<ListenPeerState>([](std::size_t) -> GetAnswer { return GetAnswer::kFail; });
+  ScriptedPeer peer(listenPeerScript(peerState));
+
+  struct Calls
+  {
+    std::mutex mutex;
+    std::weak_ptr<mcp::transport::Transport> transport;
+    Latch hookEntered;
+    Latch executorEntered;
+    Latch hookStopReturned;
+    Latch executorStopReturned;
+  };
+  const auto calls = std::make_shared<Calls>();
+  const auto stopTransport = [calls]() -> void
+  {
+    std::shared_ptr<mcp::transport::Transport> transport;
+    {
+      const std::scoped_lock lock(calls->mutex);
+      transport = calls->transport.lock();
+    }
+    if (transport != nullptr)
+    {
+      transport->stop();
+    }
+  };
+  // Each side waits until the other is inside its call too; the second one stops a little later.
+  constexpr std::chrono::milliseconds kSecondStopDelay {100};
+
+  mcp_http::HttpClientOptions exchangeOptions;
+  exchangeOptions.endpointUrl = peer.endpointUrl();
+  const auto exchanges = std::make_shared<mcp_http::HttpClientRuntime>(std::move(exchangeOptions));
+
+  mcp_http::StreamableHttpClientOptions options;
+  options.endpointUrl = peer.endpointUrl();
+  options.defaultRetryMilliseconds = kListenRetryMilliseconds;
+  options.errorReporter = reports->reporter();
+  options.reconnectDelay = [calls, stopTransport, hookStopsFirst, kSecondStopDelay](std::uint32_t) -> std::chrono::milliseconds
+  {
+    if (calls->hookEntered.isOpen())
+    {
+      return std::chrono::milliseconds {1};
+    }
+    calls->hookEntered.open();
+    static_cast<void>(calls->executorEntered.waitFor(kPeerSafety));
+    if (!hookStopsFirst)
+    {
+      std::this_thread::sleep_for(kSecondStopDelay);
+    }
+    stopTransport();
+    calls->hookStopReturned.open();
+    return std::chrono::milliseconds {1};
+  };
+  const std::shared_ptr<mcp::transport::Transport> transport = mcp::transport::makeStreamableHttpClientTransport(
+    std::move(options),
+    [exchanges, calls, stopTransport, hookStopsFirst, kSecondStopDelay](const mcp_http::ServerRequest &request) -> mcp_http::ServerResponse
+    {
+      if (request.body.find("test/block") == std::string::npos)
+      {
+        return exchanges->execute(request);
+      }
+      calls->executorEntered.open();
+      static_cast<void>(calls->hookEntered.waitFor(kPeerSafety));
+      if (hookStopsFirst)
+      {
+        std::this_thread::sleep_for(kSecondStopDelay);
+      }
+      stopTransport();
+      calls->executorStopReturned.open();
+      throw std::runtime_error("the transport was stopped inside the executor");
+    },
+    [](const mcp::jsonrpc::Message &) -> void {});
+  {
+    const std::scoped_lock lock(calls->mutex);
+    calls->transport = transport;
+  }
+
+  transport->start();
+  initializeTransport(*transport, 1);
+  std::thread sender(
+    [transport]() -> void
+    {
+      try
+      {
+        transport->send(requestMessage(2, "test/block"));
+      }
+      catch (const std::exception &)  // NOLINT(bugprone-empty-catch) - the executor throws once it has stopped the transport
+      {
+      }
+    });
+
+  // The stop that comes first waits for the call the other one is made in; the other one must
+  // not wait for the call the first is made in. One of them may wait for the session DELETE.
+  const std::chrono::milliseconds limit = kMustHappen + 2 * mcp_http::detail::kDefaultSessionTerminationTimeout;
+  if (!calls->hookStopReturned.waitFor(limit) || !calls->executorStopReturned.waitFor(limit))
+  {
+    cm_support::failAndAbandon("two stop() calls of the transport, inside reconnectDelay and inside the RequestExecutor, waited for each other");
+  }
+  sender.join();
+  CHECK_FALSE(transport->isRunning());
 }
 
 TEST_CASE("http transport: a run opens its listen stream instead of polling the stream of the run before it", "[concurrency][cm]")

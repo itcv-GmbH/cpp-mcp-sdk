@@ -657,6 +657,10 @@ static auto waitForTransportCalls(const std::shared_ptr<transport::Transport> &t
 
 auto Client::Core::stopTransportAndRequests(const StoppedState &taken, const StopDeadline &deadline) -> bool
 {
+  // A request of the peer whose handler has not started is given up now: its handler does not
+  // run, however long the rest of the stop takes. A stopped client sends no answer for it.
+  static_cast<void>(router_.abortUnstartedInboundRequests("Client stopped before the request handler started."));
+
   endUnstartedWork(taken.probeWaiters, taken.deferred);
 
   cancelSubscriptionsForStop(taken.transport, taken.drained.active);
@@ -725,9 +729,13 @@ auto Client::Core::stopUntil(const StopDeadline &deadline) -> bool
     {
       // Another call is stopping the client: this one returns when that is done. A call the
       // transport made is the exception, because the stop that is running waits for that call.
+      if (!stopWork_.joinUntil(deadline))
+      {
+        return false;  // the stop that is running goes on; this call has changed nothing
+      }
       // A stop that gave up waiting has left the transport's calls into the application to
       // the stops after it.
-      inTime = stopWork_.joinUntil(deadline) && waitForTransportCalls(taken.transport, deadline);
+      inTime = waitForTransportCalls(taken.transport, deadline);
     }
   }
 
@@ -736,10 +744,10 @@ auto Client::Core::stopUntil(const StopDeadline &deadline) -> bool
   // waited for by the others. What they complete is queued before the last wait returns.
   inTime = inTime && scope_.joinUntil(deadline);
   inTime = inTime && waitForRouter(deadline);
-  // A request of the peer that was taken in before the stop and whose handler has not started
-  // is given up: it is answered here, and its handler does not run. A handler that started
-  // while this call waited above is waited for below. One that still runs when a stop gives
-  // up waiting loses its request: what it answers later is dropped.
+  // A request of the peer that was taken in while the stop began and whose handler has not
+  // started is given up as well. A handler that started while this call waited above is
+  // waited for below. One that still runs when a stop gives up waiting loses its request:
+  // what it answers later is dropped.
   static_cast<void>(router_.abortAllInboundRequests("Client stopped before the request handler completed."));
   return inTime && waitForRouter(deadline);
 }

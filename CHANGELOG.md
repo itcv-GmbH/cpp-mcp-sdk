@@ -33,11 +33,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   handler starts any more, while the call that runs goes on and `stop()` or the destructor waits for it. The timeout
   does not bound the `stop()` of a transport of the application nor the shutdown of a stdio child.
 - **`jsonrpc::HandlerConcurrency`** (`SessionOptions::handlerConcurrency`, `RouterOptions::handlerConcurrency`): with
-  `kSerial` the request handlers of a `Client`, and those that `Router::dispatchInbound()` starts, run one at a time,
-  in the order the requests arrived, in one queue with the notification handlers and response callbacks. The default,
-  `kConcurrent`, runs handlers of different requests side by side.
+  `kSerial` the handlers of the requests a peer sends to a `Client`, and those that `Router::dispatchInbound()`
+  starts, run one at a time, in the order the requests arrived, in one queue with the notification handlers and
+  response callbacks. The default, `kConcurrent`, runs handlers of different requests side by side.
+  `Client::handleRequest()` and `Router::dispatchRequest()` run their handler on the calling thread in either case.
 - **`Router::waitForActiveCallbacks(timeout)`**: `waitForActiveCallbacks()` that gives up after the timeout and says
-  whether router work was still running.
+  whether router work was still running. **`Router::abortUnstartedInboundRequests()`**: answers the inbound requests
+  whose handler has not started with an error; those handlers do not run.
 - **`Session::handleInitializeResponse(response, onInitializedSent)`**: accepts the answer to `initialize` like the
   one-argument form and sends `notifications/initialized` through `Transport::asyncSend()` instead of waiting for
   the transport; the handler gets the outcome of that send, exactly once.

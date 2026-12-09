@@ -107,11 +107,11 @@ namespace mcp::client
  *   peer sends, also for one passed to handleMessage(). Handlers of different requests may run at
  *   the same time. A handler may block, and may wait for the answer to a request it sends to the
  *   peer. With lifecycle::session::SessionOptions::handlerConcurrency set to
- *   jsonrpc::HandlerConcurrency::kSerial they run one at a time instead, in the order the
- *   requests arrived and in one queue with the notification handlers and response callbacks
- *   below, and so does the work of a task-augmented request. A handler that blocks then holds
- *   back everything behind it; it may still wait for the future of sendRequest(). Requests that
- *   wait in that queue when stop() is called are handled before it returns, like notifications.
+ *   jsonrpc::HandlerConcurrency::kSerial the handlers of the requests the peer sends run one at
+ *   a time instead, in the order the requests arrived and in one queue with the notification
+ *   handlers and response callbacks below, and so does the work of a task-augmented request. A
+ *   handler that blocks then holds back everything behind it; it may still wait for the future
+ *   of sendRequest(). handleRequest() is not part of that queue.
  * - Notification handlers (UrlElicitationCompletionHandler, the handlers of
  *   registerNotificationHandler() and the handlers of subscriptions/listen streams: listen(),
  *   listenTasks(), dispatchSubscriptionListen(), registerSubscriptionHandler()) run one at a
@@ -449,8 +449,12 @@ public:
   /// then as well, every pending request has been answered with an error, and no request
   /// handler starts any more. The call that is running goes on: the answer of a request
   /// handler is dropped, and the notification handlers and callbacks queued behind it run
-  /// once it has returned. stop() and the destructor wait for them. After false the session
-  /// DELETE of the HTTP transport has not been sent.
+  /// once it has returned. stop() and the destructor wait for them; the HTTP transport's
+  /// session DELETE, which a stop that gave up waiting for a hook has not sent, is sent by
+  /// the stop() that finds the hook returned.
+  /// It also returns false when the stop() of another thread was still stopping the
+  /// transport and the pending requests at the end of @p timeout: that stop goes on, and
+  /// this call has changed nothing.
   /// @p timeout bounds what the call waits for, not what it runs itself: the stop() of a
   /// transport of the application, the shutdown of a stdio child (transport::StdioClientOptions),
   /// the session DELETE (at most as long as @p timeout leaves), and the queued callbacks that

@@ -45,8 +45,10 @@ namespace mcp::transport
  * - attach(): Does not throw
  * - start(): Idempotent; does not throw
  * - stop(): Idempotent and noexcept. It ends what is in flight, returns only when no call of
- *   @p inboundMessageHandler is in progress or will start, and gives the server
- *   `sessionTerminationTimeout` to answer the DELETE that ends the session.
+ *   @p inboundMessageHandler, of a hook of the options or of their ErrorReporter is in progress
+ *   or will start, and gives the server `sessionTerminationTimeout` to answer the DELETE that
+ *   ends the session. Made from inside such a call, it does not wait for that call; when
+ *   another stop() is already ending the transport, it then returns at once.
  * - isRunning() noexcept: Safe to call from any thread
  * - send() and asyncSend(): throw std::runtime_error if the transport is not running; send()
  *   also throws what the exchange failed with

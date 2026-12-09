@@ -2516,3 +2516,36 @@ TEST_CASE("client: stop with a timeout returns true once the request handler tha
   CHECK(stopped);
   CHECK(held->returned.load());
 }
+
+TEST_CASE("client: stop gives up the requests that wait behind a serial handler", "[concurrency][cm]")
+{
+  constexpr std::int64_t kQueued = 3;
+
+  mcp::lifecycle::session::SessionOptions options;
+  options.runtime = makeHandlerRuntime(2);
+  options.handlerConcurrency = mcp::jsonrpc::HandlerConcurrency::kSerial;
+  const OptionsRig rig(std::move(options));
+  const auto held = std::make_shared<HeldHandler>();
+  registerHeldHandler(*rig.client, held);
+
+  rig.peer->deliver(Message {makeActRequest(1)});
+  REQUIRE(held->entered.wait_for(kBound) == std::future_status::ready);
+  for (std::int64_t number = 2; number <= 1 + kQueued; ++number)
+  {
+    rig.peer->deliver(Message {makeActRequest(number)});
+  }
+
+  std::thread stopper([client = rig.client]() -> void { client->stop(); });
+
+  // Once the transport has stopped, the requests whose handler had not started are given up:
+  // the handler that runs is waited for, the others do not run when it returns.
+  const bool transportStopped = eventually([&rig]() -> bool { return !rig.peer->isRunning(); });
+  const bool handlerStillInside = !held->returned.load();
+
+  held->releasePromise.set_value();
+  stopper.join();
+
+  REQUIRE(transportStopped);
+  CHECK(handlerStillInside);
+  CHECK(held->calls.load() == 1);
+}

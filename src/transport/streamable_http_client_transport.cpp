@@ -146,6 +146,7 @@ public:
     // Calls of an earlier run that a stop gave up waiting for are waited for with this run.
     run_->before = std::move(unfinished_);
     unfinished_ = nullptr;
+    sessionEndOwed_ = false;
     lastRun_ = run_;
     running_->store(true, std::memory_order_release);
   }
@@ -155,7 +156,8 @@ public:
   [[nodiscard]] auto stopUntil(const std::optional<std::chrono::steady_clock::time_point> &deadline) noexcept -> bool override
   {
     // The run this call ends, and the run whose calls into the application it waits for:
-    // the same one, or one that an earlier call gave up waiting for.
+    // the same one, or one that an earlier call has not seen end (it is still waiting for
+    // them, or gave up at its deadline).
     std::shared_ptr<Run> run;
     std::shared_ptr<Run> ending;
     std::shared_ptr<boost::asio::steady_timer> pause;
@@ -169,6 +171,7 @@ public:
       {
         pause = run->pause.lock();
         unfinished_ = run;
+        sessionEndOwed_ = true;
       }
       ending = unfinished_;
     }
@@ -198,6 +201,15 @@ public:
       return true;
     }
 
+    // A call that did not end the run and is made from inside a call of the transport leaves
+    // the waiting to the stop that did, or to the next one from outside. Two calls of
+    // different kinds (a hook and the inbound handler, say) that each waited here for the
+    // other kind would wait for each other.
+    if (run == nullptr && isInsideCallOf(*ending))
+    {
+      return true;
+    }
+
     // From here on no message of the run reaches the inbound handler from a runtime thread;
     // a call that is in progress returns first. The same goes for the application's hooks:
     // every operation is cancelled, and a hook that is being called for one returns first.
@@ -213,6 +225,7 @@ public:
       return false;  // unfinished_ leaves the calls to the next stop
     }
 
+    bool endsSession = false;
     try
     {
       const std::scoped_lock lock(mutex_);
@@ -220,13 +233,16 @@ public:
       {
         unfinished_ = nullptr;
       }
+      // The DELETE is sent once, by the stop that sees the calls end: this one, or the one
+      // after a stop that gave up waiting.
+      endsSession = std::exchange(sessionEndOwed_, false);
     }
     catch (...)  // NOLINT(bugprone-empty-catch)
     {
-      // The next stop then finds the calls ended.
+      // The next stop then finds the calls ended, and ends the session.
     }
 
-    if (run != nullptr)
+    if (endsSession)
     {
       terminateSession(deadline);
     }
@@ -343,6 +359,24 @@ private:
     /// Set before the run is used and not changed afterwards.
     std::shared_ptr<Run> before;
   };
+
+  /// True when the calling thread is inside a hook call, or inside a call that @p run or a
+  /// run before it made (the inbound handler, reconnectDelay, the error reporter).
+  [[nodiscard]] auto isInsideCallOf(const Run &run) const noexcept -> bool
+  {
+    if (ClientAccess::isInHookCall(client_))
+    {
+      return true;
+    }
+    for (const Run *made = &run; made != nullptr; made = made->before.get())
+    {
+      if (made->deliveries.isCurrentThreadActive())
+      {
+        return true;
+      }
+    }
+    return false;
+  }
 
   /// What the catch block this is called in caught, as text.
   static auto caughtMessage() noexcept -> std::string
@@ -780,6 +814,9 @@ private:
   /// The run whose calls into the application a stop still has to wait for: the run that is
   /// being stopped, or one that a stop with a deadline left behind. Guarded by mutex_.
   std::shared_ptr<Run> unfinished_;
+  /// True from the stop that ends a run until a stop has sent the session DELETE for it (or
+  /// found none to send). Guarded by mutex_.
+  bool sessionEndOwed_ = false;
   InboundHandler inboundMessageHandler_;
   /// Set when the inbound handler is the application's: it is then called here from the runtime's threads.
   std::optional<HandlerStrand> handlerStrand_;

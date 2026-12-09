@@ -17,6 +17,7 @@
 #include <unordered_map>
 #include <utility>
 #include <variant>
+#include <vector>
 
 #include "mcp/jsonrpc/router.hpp"
 
@@ -1141,6 +1142,11 @@ public:
     return sweepInbound(reason.empty() ? std::string("Router stopped before request handler completed.") : std::string(reason));
   }
 
+  auto abortUnstartedInboundRequests(std::string_view reason) -> std::size_t
+  {
+    return sweepUnstartedInbound(reason.empty() ? std::string("Router stopped before request handler started.") : std::string(reason));
+  }
+
   auto waitForActiveCallbacks() noexcept -> void { quiesce(); }
 
   auto waitForActiveCallbacks(std::chrono::milliseconds timeout) noexcept -> bool { return quiesceUntil(std::chrono::steady_clock::now() + timeout); }
@@ -2010,6 +2016,42 @@ private:
     return completedCount;
   }
 
+  /// Fails every pending inbound request whose handler has not started with @p reason; those
+  /// handlers never run. A request whose handler has started is left alone.
+  auto sweepUnstartedInbound(const std::string &reason) -> std::size_t
+  {
+    const auto frame = activity_.tryEnter();
+    // Destroyed after the lock is released: an entry holds its handler and its request.
+    std::vector<std::shared_ptr<InboundEntry>> unstarted;
+    {
+      const std::scoped_lock lock(mutex_);
+      for (const auto &senderEntry : inboundRequestsBySender_)
+      {
+        for (const auto &requestEntry : senderEntry.second)
+        {
+          if (requestEntry.second->start.has_value())
+          {
+            unstarted.push_back(requestEntry.second);
+          }
+        }
+      }
+      for (const std::shared_ptr<InboundEntry> &entry : unstarted)
+      {
+        removeInboundLocked(*entry);
+      }
+    }
+
+    std::size_t completedCount = 0;
+    for (const std::shared_ptr<InboundEntry> &entry : unstarted)
+    {
+      if (completeWith(entry->completion, detail::makeInternalErrorResponse(entry->id, reason)))
+      {
+        ++completedCount;
+      }
+    }
+    return completedCount;
+  }
+
   std::shared_ptr<runtime::Runtime> runtime_;
   std::size_t maxConcurrentInFlightRequests_;
   HandlerConcurrency handlerConcurrency_;
@@ -2226,6 +2268,12 @@ auto Router::abortAllInboundRequests(std::string_view reason) -> std::size_t
 {
   const std::shared_ptr<Core> core = core_;
   return core != nullptr ? core->abortAllInboundRequests(reason) : 0U;
+}
+
+auto Router::abortUnstartedInboundRequests(std::string_view reason) -> std::size_t
+{
+  const std::shared_ptr<Core> core = core_;
+  return core != nullptr ? core->abortUnstartedInboundRequests(reason) : 0U;
 }
 
 auto Router::waitForActiveCallbacks() noexcept -> void

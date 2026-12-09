@@ -47,7 +47,8 @@ public:
   /// application (the inbound handler, the hooks, the error reporter); empty: never. False
   /// when such a call was still running then. The transport has stopped all the same: nothing
   /// is in flight and no further call starts, but the session DELETE has not been sent. The
-  /// next stopUntil() or stop() waits for the call.
+  /// next stopUntil() or stop() that is not itself made from inside such a call waits for
+  /// the call and sends the DELETE.
   [[nodiscard]] virtual auto stopUntil(const std::optional<std::chrono::steady_clock::time_point> &deadline) noexcept -> bool = 0;
 };
 
