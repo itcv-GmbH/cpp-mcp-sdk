@@ -485,12 +485,12 @@ static auto describeFailure(const std::exception_ptr &failure) -> std::string
 /// The turn of pieces of work of one client that must not overlap: the calls of a
 /// RequestExecutor under `serializeExecutorCalls`, and the sends of the legacy HTTP+SSE
 /// fallback. Two rules keep it from stalling. Work takes the turn when it runs, on the thread
-/// it runs on, and keeps that thread until it gives the turn up: the turn is never held by
-/// work that waits for a thread. And work whose thread waits for the turn (a call of the
-/// synchronous API) is called whenever the turn is free, whoever else waits: it is never kept
-/// waiting by work that waits for a thread of a runtime. Work without a thread waits in the
-/// order of asking and is called one at a time; one that is called and is let go of instead (a
-/// runtime that was shut down) does not leave the others waiting.
+/// it runs on, and needs no other thread of a runtime until it gives the turn up: the turn is
+/// never held by work that waits for a thread. And work whose thread waits for the turn (a call
+/// of the synchronous API) is called whenever the turn is free, whoever else waits: it is never
+/// kept waiting by work that waits for a thread of a runtime. Work without a thread waits in
+/// the order of asking and is called one at a time; one that is called and is let go of
+/// instead (a runtime that was shut down) does not leave the others waiting.
 class TurnTaking final : public std::enable_shared_from_this<TurnTaking>
 {
 public:
@@ -1302,7 +1302,7 @@ struct StreamableHttpClient::Impl : std::enable_shared_from_this<StreamableHttpC
   }
 
   /// Runs in the turn of a legacy send (legacyTurn), on the thread that has it.
-  auto beginLegacyFallback(const std::shared_ptr<auth::AccessTokenProvider> &tokenProvider) -> void
+  auto beginLegacyFallback(const std::shared_ptr<auth::AccessTokenProvider> &tokenProvider, const std::shared_ptr<RequestCancellation> &cancellation) -> void
   {
     if (legacyState.has_value())
     {
@@ -1314,7 +1314,9 @@ struct StreamableHttpClient::Impl : std::enable_shared_from_this<StreamableHttpC
     state.ssePath = resolveLegacyPath(options.legacyFallbackSsePath, kLegacyDefaultSsePath);
     state.retryMilliseconds = options.defaultRetryMilliseconds;
 
-    const ServerResponse eventsResponse = executeBlocking(makeLegacyGetRequest(state), tokenProvider);
+    ServerRequest endpointRequest = makeLegacyGetRequest(state);
+    endpointRequest.cancellation = cancellation;
+    const ServerResponse eventsResponse = executeBlocking(endpointRequest, tokenProvider);
     ParsedLegacySsePayload parsed = parseLegacySseResponse(eventsResponse, state);
     if (!parsed.firstEventWasEndpoint)
     {
@@ -2197,6 +2199,17 @@ struct StreamableHttpClient::Impl : std::enable_shared_from_this<StreamableHttpC
         return;
       }
 
+      // The SDK's own executor. An operation whose thread waits for it exchanges a response
+      // that is read whole on that thread, with no thread of the runtime: what waits with a
+      // thread (a synchronous call, a legacy send that has its turn) then depends on nothing
+      // the runtime's threads would have to do.
+      if (impl->requestExecutor && driver->hasThread() && !request->streamResponse)
+      {
+        // NOLINTNEXTLINE(clang-analyzer-cplusplus.NewDeleteLeaks) - std::function owns the lambda; the analyzer loses track through the move
+        driver->user([self = shared_from_this(), request, next = std::move(next)]() -> void { self->callBlockingExecutor(*request, next, nullptr); });
+        return;
+      }
+
       try
       {
         throwIfCancelled(*request);
@@ -2220,9 +2233,10 @@ struct StreamableHttpClient::Impl : std::enable_shared_from_this<StreamableHttpC
       }
     }
 
-    /// Calls the application's RequestExecutor. @p turn is the turn of such calls under
-    /// `serializeExecutorCalls` (Impl::executorTurn), null without it; it is given up when the
-    /// executor has returned, before the operation goes on.
+    /// Calls the executor that blocks: the application's RequestExecutor, or the SDK's own one
+    /// for an exchange on the calling thread. @p turn is the turn of the calls of the
+    /// application's executor under `serializeExecutorCalls` (Impl::executorTurn), null
+    /// otherwise; it is given up when the executor has returned, before the operation goes on.
     auto callBlockingExecutor(const ServerRequest &request, const ResponseHandler &next, TurnTaking::Turn turn) -> void
     {
       ServerResponse response;
@@ -2402,20 +2416,28 @@ struct StreamableHttpClient::Impl : std::enable_shared_from_this<StreamableHttpC
 
     /// The legacy HTTP+SSE transport is blocking code that handles one message at a time. A
     /// send runs where this operation runs the application's code, takes the turn
-    /// (Impl::legacyTurn) there, and keeps thread and turn until it has ended: its exchanges
-    /// are made from that thread. Only the send that has the turn touches Impl::legacyState.
+    /// (Impl::legacyTurn) there, and keeps thread and turn until it has ended and its outcome
+    /// has been delivered. Its exchanges are made from that thread and need no other one (see
+    /// executeOnce()). Only the send that has the turn touches Impl::legacyState.
     auto sendLegacy(bool beginFallback) -> void
     {
       runInTurn(impl->legacyTurn,
                 std::make_shared<TurnWork>(
                   [operation = self(), beginFallback](const TurnTaking::Turn & /*until the send has ended*/) -> void
                   {
-                    if (beginFallback)
+                    try
                     {
-                      operation->impl->beginLegacyFallback(operation->tokenProvider);
+                      if (beginFallback)
+                      {
+                        operation->impl->beginLegacyFallback(operation->tokenProvider, operation->cancellation);
+                      }
+                      operation->result = operation->impl->sendLegacy(operation->message, operation->tokenProvider, operation->cancellation);
+                      operation->complete();
                     }
-                    operation->result = operation->impl->sendLegacy(operation->message, operation->tokenProvider, operation->cancellation);
-                    operation->complete();
+                    catch (...)
+                    {
+                      operation->fail(std::current_exception());
+                    }
                   }));
     }
 
@@ -3080,7 +3102,10 @@ struct StreamableHttpClient::Impl : std::enable_shared_from_this<StreamableHttpC
   }
 
   StreamableHttpClientOptions options;
+  /// The application's executor, or, together with `asyncExecutor`, the SDK's own executor as
+  /// a call that blocks and needs no thread of a runtime for a response that is read whole.
   RequestExecutor requestExecutor;
+  /// The SDK's own executor. `serializeExecutorCalls` does not apply to it.
   AsyncRequestExecutor asyncExecutor;
   /// The turn of the calls of `requestExecutor` when `serializeExecutorCalls` is set: one runs
   /// at a time, where its operation runs the application's code, and no lock is held meanwhile.
@@ -3193,9 +3218,12 @@ auto StreamableHttpClient::closeRequestStream(const jsonrpc::RequestId &requestI
   return impl_ && impl_->closeRequestStream(requestId);
 }
 
-auto detail::StreamableHttpClientAccess::make(StreamableHttpClientOptions options, AsyncRequestExecutor executor, std::shared_ptr<runtime::Runtime> runtime) -> StreamableHttpClient
+auto detail::StreamableHttpClientAccess::make(StreamableHttpClientOptions options,
+                                              AsyncRequestExecutor executor,
+                                              StreamableHttpClient::RequestExecutor onWaitingThread,
+                                              std::shared_ptr<runtime::Runtime> runtime) -> StreamableHttpClient
 {
-  return StreamableHttpClient(std::make_shared<StreamableHttpClient::Impl>(std::move(options), StreamableHttpClient::RequestExecutor {}, std::move(executor), std::move(runtime)));
+  return StreamableHttpClient(std::make_shared<StreamableHttpClient::Impl>(std::move(options), std::move(onWaitingThread), std::move(executor), std::move(runtime)));
 }
 
 auto detail::StreamableHttpClientAccess::make(StreamableHttpClientOptions options, StreamableHttpClient::RequestExecutor executor, std::shared_ptr<runtime::Runtime> runtime)

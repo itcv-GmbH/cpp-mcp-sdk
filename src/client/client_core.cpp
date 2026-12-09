@@ -441,6 +441,8 @@ auto Client::Core::connectHttp(const transport::http::HttpClientOptions &options
   config.options.errorReporter = options.errorReporter;
   config.asyncRequestExecutor = [exchanges](transport::http::ServerRequest request, ::mcp::detail::Completion<transport::http::ServerResponse> completion) -> void
   { exchanges->asyncExecute(std::move(request), std::move(completion)); };
+  // For what waits with a thread of its own: a response that is read whole needs no thread of the runtime.
+  config.requestExecutor = [exchanges](const transport::http::ServerRequest &request) -> transport::http::ServerResponse { return exchanges->execute(request); };
 
   connectHttpTransport(std::move(config));
 }

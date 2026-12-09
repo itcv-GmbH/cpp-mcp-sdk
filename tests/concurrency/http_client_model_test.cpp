@@ -1442,5 +1442,101 @@ TEST_CASE("http client: a synchronous call is not kept waiting by an executor ca
   CHECK(pinged->waitFor(kMustHappen));
 }
 
+/// A legacy HTTP+SSE server: no Streamable HTTP endpoint at /mcp, and an SSE answer that names
+/// /rpc, where the messages are posted.
+static auto legacyPeerScript() -> ScriptedPeer::Script
+{
+  return [](const PeerRequest &request, const ScriptedPeer::Writer &write) -> void
+  {
+    if (request.method == "GET")
+    {
+      static_cast<void>(write(rawResponse(200, "OK", "Content-Type: text/event-stream\r\n", "event: endpoint\ndata: /rpc\n\n")));
+      return;
+    }
+    if (request.method == "POST" && request.target == "/mcp")
+    {
+      static_cast<void>(write(rawResponse(404, "Not Found")));
+      return;
+    }
+    answerDefault(request, write);
+  };
+}
+
+TEST_CASE("http client: a legacy HTTP+SSE send of the built-in executor needs no second blocking thread for the address filter", "[concurrency][cm]")
+{
+  const ScriptedPeer peer(legacyPeerScript());
+
+  // One thread for the hooks of the application. The legacy send has it; its exchanges, the
+  // address filter included, must not need another one.
+  mcp::lifecycle::session::SessionOptions sessionOptions;
+  sessionOptions.runtime = makeRuntime(1, 1, 1);
+  const auto filterCalls = std::make_shared<std::atomic<int>>(0);
+  const std::shared_ptr<Client> client = connectClient(
+    peer.endpointUrl(),
+    [filterCalls](mcp_http::HttpClientOptions &options) -> void
+    {
+      options.enableLegacyHttpSseFallback = true;
+      options.enableGetListen = false;
+      options.addressFilter = [filterCalls](std::string_view) -> bool
+      {
+        filterCalls->fetch_add(1);
+        return true;
+      };
+    },
+    sessionOptions);
+
+  std::future<Response> initialized = client->initialize();
+  if (!isReadyWithin(initialized, kMustHappen))
+  {
+    cm_support::failAndAbandon("a legacy send waited on the blocking executor for work it had handed to the blocking executor");
+  }
+  CHECK(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(initialized.get()));
+  CHECK(filterCalls->load() > 0);
+  client->stop();
+}
+
+TEST_CASE("http client: a legacy HTTP+SSE handshake of the built-in executor completes on a manual runtime that another thread polls", "[concurrency][cm]")
+{
+  const ScriptedPeer peer(legacyPeerScript());
+
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = mcp::runtime::Runtime::manual();
+  mcp::lifecycle::session::SessionOptions sessionOptions;
+  sessionOptions.runtime = runtime;
+  const std::shared_ptr<Client> client = connectClient(
+    peer.endpointUrl(),
+    [](mcp_http::HttpClientOptions &options) -> void
+    {
+      options.enableLegacyHttpSseFallback = true;
+      options.enableGetListen = false;
+    },
+    sessionOptions);
+
+  // The application only polls. The legacy send runs inside poll() and must not wait there
+  // for anything that only a poll could run.
+  const auto polling = std::make_shared<std::atomic<bool>>(true);
+  std::thread poller(
+    [runtime, polling]() -> void
+    {
+      while (polling->load())
+      {
+        if (runtime->poll() == 0U)
+        {
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+      }
+    });
+
+  std::future<Response> initialized = client->initialize();
+  if (!isReadyWithin(initialized, kMustHappen))
+  {
+    cm_support::failAndAbandon("a legacy send inside poll() waited for an exchange that only poll() could run");
+  }
+  CHECK(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(initialized.get()));
+
+  polling->store(false);
+  poller.join();
+  client->stop();
+}
+
 // NOLINTEND(llvm-prefer-static-over-anonymous-namespace, readability-function-cognitive-complexity, cppcoreguidelines-avoid-magic-numbers,
 // readability-magic-numbers)

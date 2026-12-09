@@ -90,8 +90,10 @@ struct HttpClientOptions
   /// response run: on its I/O executor, with `dnsResolver` and `addressFilter` on its blocking
   /// executor (on the caller's thread for `HttpClientRuntime::execute()`).
   /// Unset: `Client::connectHttp()` uses the runtime of the client, a HttpClientRuntime on its
-  /// own `runtime::Runtime::shared()`. `HttpClientRuntime::execute()` of a response that is
-  /// read whole needs no runtime.
+  /// own `runtime::Runtime::shared()`. A response that is read whole needs no runtime when a
+  /// thread waits for it: `HttpClientRuntime::execute()`, a call of a `Client` that waits on the
+  /// calling thread (`sendNotification()`), and a send of the legacy HTTP+SSE fallback make the
+  /// exchange on that thread, `dnsResolver` and `addressFilter` included.
   std::shared_ptr<runtime::Runtime> runtime;
 };
 

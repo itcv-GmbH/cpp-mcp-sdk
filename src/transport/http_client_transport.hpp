@@ -38,7 +38,9 @@ public:
 struct HttpClientTransportConfig
 {
   http::StreamableHttpClientOptions options;
-  /// The executor of the HTTP exchanges: one of the two.
+  /// The executor of the HTTP exchanges: the application's `requestExecutor`, or the SDK's own
+  /// `asyncRequestExecutor`. With the latter, `requestExecutor` may name the same executor as
+  /// a call that blocks (see StreamableHttpClientAccess::make()).
   http::StreamableHttpClient::RequestExecutor requestExecutor;
   http::detail::StreamableHttpClientAccess::AsyncRequestExecutor asyncRequestExecutor;
   /// Where the transport's operations and timers run; null: the shared runtime.

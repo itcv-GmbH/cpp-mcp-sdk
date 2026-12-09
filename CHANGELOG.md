@@ -159,8 +159,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `StreamableHttpClient`: the calls of a `RequestExecutor` under `serializeExecutorCalls`, and the sends of the legacy
   HTTP+SSE fallback, take turns instead of waiting on a mutex. A call or send that the runtime drives holds no thread
   while it waits for its turn; a call of the synchronous API waits on the calling thread and is never kept waiting by
-  one that waits for a thread of the runtime. The turn of the executor calls is held while the executor runs, and
-  the turn of the legacy sends for a whole send, on one thread, as before.
+  one that waits for a thread of the runtime. The turn of the executor calls is held while the executor runs. A
+  legacy send is blocking code, as before: one that the runtime drives keeps one thread of the blocking executor from
+  the moment it has its turn until it has ended (on `Runtime::manual()` it runs inside `poll()`).
+- `Client::connectHttp(HttpClientOptions)`: a call that waits on the calling thread (`Client::sendNotification()`), and
+  a legacy HTTP+SSE send, exchange a response that is read whole on the thread that waits, as
+  `HttpClientRuntime::execute()` does, with `dnsResolver` and `addressFilter` on that thread. No thread of the runtime
+  takes part, so such a call does not depend on what the runtime's threads are busy with.
 - A request whose send was still due on the blocking executor when `Runtime::shutdown()` was called ends with an
   error at the shutdown instead of at `Client::stop()`.
 - Dropping the last `std::shared_ptr<Client>` inside a handler or callback stops the client there; what the client

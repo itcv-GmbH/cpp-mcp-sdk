@@ -346,7 +346,12 @@ private:
     config.options.liveMessageHandler = config.inboundMessageHandler;
     if (config.asyncRequestExecutor)
     {
-      return ClientAccess::make(std::move(config.options), guardExecutor(std::move(config.asyncRequestExecutor), running), runtime);
+      http::StreamableHttpClient::RequestExecutor onWaitingThread;
+      if (config.requestExecutor)
+      {
+        onWaitingThread = guardExecutor(std::move(config.requestExecutor), running);
+      }
+      return ClientAccess::make(std::move(config.options), guardExecutor(std::move(config.asyncRequestExecutor), running), std::move(onWaitingThread), runtime);
     }
 
     if (!config.requestExecutor)

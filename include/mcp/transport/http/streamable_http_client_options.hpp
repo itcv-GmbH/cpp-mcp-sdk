@@ -37,7 +37,9 @@ struct StreamableHttpClientOptions
   /// How long the transport's stop() waits for the server to answer the HTTP DELETE that ends
   /// the session. After that the DELETE is given up and stop() returns. On Runtime::manual()
   /// stop() sends no DELETE: nothing would run the exchange while stop() waits, and stop() does
-  /// not poll the runtime. The session then ends when the server gives it up.
+  /// not poll the runtime. The session then ends when the server gives it up. The same holds
+  /// for a stop() that a RequestExecutor makes under `serializeExecutorCalls`: the DELETE
+  /// would need the executor that is making the call, so stop() returns after this timeout.
   std::chrono::milliseconds sessionTerminationTimeout = detail::kDefaultSessionTerminationTimeout;
 
   // Enable GET SSE listen behavior for server-initiated messages.
@@ -48,10 +50,10 @@ struct StreamableHttpClientOptions
   // will fall back to POST-based message retrieval.
   bool enableGetListen = true;
 
-  /// When true (default), all RequestExecutor calls are serialized via an
-  /// internal mutex. When false, multiple send()/listen() calls may invoke
-  /// the executor concurrently. Disable only if the executor is reentrant
-  /// and does not share mutable state across invocations.
+  /// When true (default), the calls of a RequestExecutor take turns: one runs at a time, and
+  /// no lock of the SDK is held while it runs. When false, several send() and listen calls
+  /// may be in the executor at once. Disable only if the executor is reentrant and does not
+  /// share mutable state across invocations.
   bool serializeExecutorCalls = true;
 
   /// Error reporter callback for background execution context failures.

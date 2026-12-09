@@ -31,8 +31,14 @@ struct StreamableHttpClientAccess
 
   /// A client whose operations, started through this struct, run on @p runtime (the shared
   /// runtime when null). @p executor is called from several threads at once;
-  /// `serializeExecutorCalls` does not apply to it.
-  static auto make(StreamableHttpClientOptions options, AsyncRequestExecutor executor, std::shared_ptr<runtime::Runtime> runtime) -> StreamableHttpClient;
+  /// `serializeExecutorCalls` does not apply to it. @p onWaitingThread is the same executor as
+  /// a call that blocks and needs no thread of a runtime for a response that is read whole
+  /// (HttpClientRuntime::execute()); may be empty. With it, an operation whose thread waits for
+  /// it (a synchronous method, a legacy HTTP+SSE send) makes such exchanges on that thread.
+  static auto make(StreamableHttpClientOptions options,
+                   AsyncRequestExecutor executor,
+                   StreamableHttpClient::RequestExecutor onWaitingThread,
+                   std::shared_ptr<runtime::Runtime> runtime) -> StreamableHttpClient;
   /// The same for an executor that blocks: it is called on the runtime's blocking executor.
   static auto make(StreamableHttpClientOptions options, StreamableHttpClient::RequestExecutor executor, std::shared_ptr<runtime::Runtime> runtime) -> StreamableHttpClient;
 
