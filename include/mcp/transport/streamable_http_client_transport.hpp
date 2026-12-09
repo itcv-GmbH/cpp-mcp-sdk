@@ -32,6 +32,13 @@ namespace mcp::transport
  *   again.
  * - For asyncSend() and the listen stream @p inboundMessageHandler is called on the runtime's
  *   handler executor, one message at a time, in the order of arrival.
+ * - On 2026-07-28 a `notifications/cancelled` for a `subscriptions/listen` request that is in
+ *   flight ends the response stream of that request instead of being posted
+ *   (http::StreamableHttpClient::send()).
+ *
+ * Client::connectHttp() writes the protocol revision the client uses into the header state of
+ * its transport. A Client that gets this transport through attachTransport() does not: for a
+ * 2026-07-28 server, set the revision in `options.headerState` before.
  *
  * @section Exceptions
  *

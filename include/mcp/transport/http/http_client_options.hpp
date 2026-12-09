@@ -72,7 +72,10 @@ struct HttpClientOptions
   /// See StreamableHttpClientOptions::sessionTerminationTimeout.
   std::chrono::milliseconds sessionTerminationTimeout = detail::kDefaultSessionTerminationTimeout;
 
-  /// See StreamableHttpClientOptions::reconnectDelay.
+  /// Says how long the GET listen loop pauses after its @p attempt-th failure in a row (see
+  /// StreamableHttpClientOptions::reconnectDelay). Unset: one second each time. A Client
+  /// calls it on the blocking executor of its own runtime
+  /// (lifecycle::session::SessionOptions::runtime), whatever `runtime` below names.
   std::function<std::chrono::milliseconds(std::uint32_t attempt)> reconnectDelay;
 
   /// Error reporter callback for background execution context failures.

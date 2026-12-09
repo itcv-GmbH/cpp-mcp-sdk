@@ -309,12 +309,15 @@ public:
   auto unregisterSubscriptionHandler(const std::string &subscriptionId) -> void;
   // Cancels an active listen stream: on 2026-07-28 Streamable HTTP by closing
   // its response stream (the cancellation signal there), otherwise via
-  // notifications/cancelled, after which the server closes the stream. The
-  // stream ends on this side at once, whether or not the cancellation reaches
-  // the server: the future from dispatchSubscriptionListen resolves, the
-  // subscription handler is removed and the slot is free. A cancellation that
-  // cannot be sent goes to the error reporter. Like unregisterSubscriptionHandler(),
-  // it does not wait for a handler call that is in progress.
+  // notifications/cancelled, after which the server closes the stream. A
+  // transport of the application gets notifications/cancelled; when it sends
+  // through the SDK's Streamable HTTP transport, that notification closes the
+  // response stream instead of being posted. The stream ends on this side at
+  // once, whether or not the cancellation reaches the server: the future from
+  // dispatchSubscriptionListen resolves, the subscription handler is removed
+  // and the slot is free. A cancellation that cannot be sent goes to the error
+  // reporter. Like unregisterSubscriptionHandler(), it does not wait for a
+  // handler call that is in progress.
   auto cancelSubscription(const jsonrpc::RequestId &subscriptionId) -> void;
 
   // Subscriptions: opens a long-lived `subscriptions/listen` stream

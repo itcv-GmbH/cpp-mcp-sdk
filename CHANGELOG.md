@@ -25,7 +25,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `stop()` sends no DELETE, because it does not poll the runtime.
 - **`reconnectDelay`** (`StreamableHttpClientOptions`, `HttpClientOptions`): says how long the GET listen loop pauses
   after its n-th failure in a row before it tries again, for example for a backoff that grows; unset, the pause is
-  `defaultRetryMilliseconds` each time. It is called on `Runtime::blockingExecutor()`, and the pause keeps no thread.
+  `defaultRetryMilliseconds` each time (one second with `HttpClientOptions`). It is called on the blocking executor of
+  the runtime the transport runs on (for a `Client`: `SessionOptions::runtime`), and the pause keeps no thread.
 - **`Session::handleInitializeResponse(response, onInitializedSent)`**: accepts the answer to `initialize` like the
   one-argument form and sends `notifications/initialized` through `Transport::asyncSend()` instead of waiting for
   the transport; the handler gets the outcome of that send, exactly once.
@@ -79,6 +80,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - A GET that was in flight when a POST learned that the session had ended (HTTP 404) no longer installs a listen
     stream of that session.
   - In legacy HTTP+SSE mode `hasActiveListenStream()` no longer waits for a POST that is in flight.
+  - On 2026-07-28 a `notifications/cancelled` that names a `subscriptions/listen` request still in flight ends the
+    response stream of that request and is not posted, whoever sends it through the transport or
+    `StreamableHttpClient::send()`. A transport of an application that sends through the SDK's transport posted it
+    before: under `serializeExecutorCalls` that send waited for the server's answer to the listen, and
+    `Client::stop()`, `cancelSubscription()`, `ClientSubscription::cancel()` and a `listen()` that had timed out
+    waited with it; and the SDK's server kept the stream open.
   - Listen-loop failures reach `errorReporter` also when moving the options into the client empties
     `options.errorReporter` (always on libstdc++ and MSVC; on libc++ when the reporter exceeds the small-object buffer
     of `std::function`).
@@ -122,7 +129,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Unreleased `transport::Transport::closeStreams()` and `transport::Transport::closeRequestStream()`: a transport is
   stopped with `stop()`, which ends its response streams, and only the SDK's own Streamable HTTP transport cancels a
   `subscriptions/listen` by ending its response stream. A transport written by an application gets
-  `notifications/cancelled`, as before. `StreamableHttpClient::closeLiveStreams()` and `closeRequestStream()` stay.
+  `notifications/cancelled`, as before; when it hands that notification to the SDK's Streamable HTTP transport, the
+  stream ends too (see Fixed). `StreamableHttpClient::closeLiveStreams()` and `closeRequestStream()` stay.
 - `mcp::detail::InboundLoop` and its header `mcp/detail/inbound_loop.hpp`: no transport of the SDK starts a thread
   of its own for the peer's messages any more.
 

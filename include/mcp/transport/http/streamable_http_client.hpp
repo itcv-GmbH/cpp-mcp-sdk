@@ -54,6 +54,11 @@ public:
   StreamableHttpClient(StreamableHttpClient &&other) noexcept;
   auto operator=(StreamableHttpClient &&other) noexcept -> StreamableHttpClient &;
 
+  /// Sends @p message and waits for its answer. On 2026-07-28 a `notifications/cancelled`
+  /// that names a `subscriptions/listen` request of this client that is still in flight is
+  /// not posted: it ends the response stream of that request, also one its response has yet
+  /// to open, which is the cancellation there (see closeRequestStream()). It does not wait
+  /// for the executor call of that request.
   auto send(const jsonrpc::Message &message) -> StreamableHttpSendResult;
   auto openListenStream() -> StreamableHttpListenResult;
   auto pollListenStream() -> StreamableHttpListenResult;

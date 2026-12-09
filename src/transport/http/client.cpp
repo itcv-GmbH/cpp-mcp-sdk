@@ -52,6 +52,7 @@
 #include "mcp/transport/http/streamable_http_client_options.hpp"
 #include "mcp/transport/http/streamable_http_listen_result.hpp"
 #include "mcp/transport/http/streamable_http_send_result.hpp"
+#include "mcp/util/cancellation.hpp"
 #include "transport/http/streamable_http_client_access.hpp"
 #include "transport/http/waiting_caller.hpp"
 
@@ -1582,6 +1583,8 @@ struct StreamableHttpClient::Impl : std::enable_shared_from_this<StreamableHttpC
     std::shared_ptr<RequestCancellation> cancellation;
     std::shared_ptr<SseStreamSource> source;
     bool closeRequested = false;
+    /// The response of the request is a stream that stays open (expectsLongLivedResponse()).
+    bool longLived = false;
   };
 
   /// Keeps a send()/listen() call's entry registered while it executes and
@@ -1591,11 +1594,11 @@ struct StreamableHttpClient::Impl : std::enable_shared_from_this<StreamableHttpC
   class LiveStreamLease
   {
   public:
-    LiveStreamLease(Impl &impl, std::optional<jsonrpc::RequestId> requestId)
+    LiveStreamLease(Impl &impl, std::optional<jsonrpc::RequestId> requestId, bool longLived = false)
       : impl_(&impl)
       , requestId_(std::move(requestId))
       , cancellation_(std::make_shared<RequestCancellation>())
-      , key_(impl.registerLiveStream(requestId_, cancellation_))
+      , key_(impl.registerLiveStream(requestId_, cancellation_, longLived))
     {
     }
 
@@ -1718,7 +1721,7 @@ struct StreamableHttpClient::Impl : std::enable_shared_from_this<StreamableHttpC
   /// Adds a send()/listen() call's entry (LiveStreamLease) and returns its key.
   /// If closeRequestStream() already arrived for @p requestId before registration,
   /// consumes that remembered id and marks the new entry closed at once.
-  auto registerLiveStream(std::optional<jsonrpc::RequestId> requestId, const std::shared_ptr<RequestCancellation> &cancellation) -> std::uint64_t
+  auto registerLiveStream(std::optional<jsonrpc::RequestId> requestId, const std::shared_ptr<RequestCancellation> &cancellation, bool longLived) -> std::uint64_t
   {
     bool closeRequested = false;
     std::uint64_t key = 0;
@@ -1744,7 +1747,7 @@ struct StreamableHttpClient::Impl : std::enable_shared_from_this<StreamableHttpC
       }
 
       key = ++nextLiveStreamKey;
-      liveStreams.push_back(LiveStreamEntry {key, std::move(requestId), cancellation, nullptr, closeRequested});
+      liveStreams.push_back(LiveStreamEntry {key, std::move(requestId), cancellation, nullptr, closeRequested, longLived});
     }
 
     if (closeRequested && cancellation)
@@ -1882,6 +1885,59 @@ struct StreamableHttpClient::Impl : std::enable_shared_from_this<StreamableHttpC
 
     abortCollectedStreams(cancellations, sources);
     return matched || recentlyCompleted || recorded;
+  }
+
+  /// 2026-07-28 "Transport-Specific Cancellation": on Streamable HTTP a request whose response
+  /// stream stays open (`subscriptions/listen`) is cancelled by ending that stream, and no
+  /// `notifications/cancelled` is expected. True when @p message is that notification for such
+  /// a request of this client that is still in flight: its stream has then been ended, also one
+  /// that its response has yet to open, and the notification is not to be posted. So whoever
+  /// sends the notification through this client cancels the listen, also a sender that knows
+  /// nothing of closeRequestStream(), and without waiting for an executor call that the listen
+  /// is still inside of.
+  [[nodiscard]] auto endsStreamOfCancelledRequest(const jsonrpc::Message &message) noexcept -> bool
+  {
+    std::vector<std::shared_ptr<RequestCancellation>> cancellations;
+    std::vector<std::shared_ptr<SseStreamSource>> sources;
+    bool matched = false;
+    try
+    {
+      const auto *notification = std::get_if<jsonrpc::Notification>(&message);
+      if (notification == nullptr || notification->method != ::mcp::util::cancellation::kCancelledNotificationMethod || !isModernNegotiated())
+      {
+        return false;
+      }
+      const std::optional<::mcp::util::cancellation::CancelledNotification> cancelled = ::mcp::util::cancellation::parseCancelledNotification(*notification);
+      if (!cancelled.has_value())
+      {
+        return false;
+      }
+
+      const std::scoped_lock lock(mutex);
+      for (LiveStreamEntry &entry : liveStreams)
+      {
+        if (entry.longLived && entry.requestId == cancelled->requestId)
+        {
+          matched = true;
+          entry.closeRequested = true;
+          if (entry.cancellation)
+          {
+            cancellations.push_back(entry.cancellation);
+          }
+          if (entry.source)
+          {
+            sources.push_back(entry.source);
+          }
+        }
+      }
+    }
+    catch (...)
+    {
+      // Out of memory: what was collected is still ended below.
+    }
+
+    abortCollectedStreams(cancellations, sources);
+    return matched;
   }
 
   /// Modern `subscriptions/listen` answers with a stream that stays open for
@@ -2391,6 +2447,13 @@ struct StreamableHttpClient::Impl : std::enable_shared_from_this<StreamableHttpC
 
     auto start() -> void
     {
+      // Nothing is posted for the cancellation of a listen that is still in flight.
+      if (impl->endsStreamOfCancelledRequest(message))
+      {
+        succeed(StreamableHttpSendResult {});
+        return;
+      }
+
       // Registered before the request is built (which may call headerAnnotationProvider), so
       // closeRequestStream()/closeLiveStreams() never hit a stale recentlyCompletedRequestIds
       // entry for a reused id.
@@ -2398,7 +2461,7 @@ struct StreamableHttpClient::Impl : std::enable_shared_from_this<StreamableHttpC
       {
         requestId = std::get<jsonrpc::Request>(message).id;
       }
-      lease = std::make_unique<LiveStreamLease>(*impl, requestId);
+      lease = std::make_unique<LiveStreamLease>(*impl, requestId, impl->expectsLongLivedResponse(message));
       cancellation = lease->cancellation();
       throwIfCloseRequested();
 

@@ -31,12 +31,16 @@
 #include <mcp/auth/access_token_provider.hpp>
 #include <mcp/auth/access_token_rejection.hpp>
 #include <mcp/client/client.hpp>
+#include <mcp/client/client_protocol_mode.hpp>
+#include <mcp/detail/completion.hpp>
 #include <mcp/jsonrpc/all.hpp>
 #include <mcp/lifecycle/session/request_options.hpp>
 #include <mcp/lifecycle/session/session_options.hpp>
 #include <mcp/runtime/runtime.hpp>
 #include <mcp/runtime/runtime_options.hpp>
 #include <mcp/sdk/error_reporter.hpp>
+#include <mcp/sdk/meta.hpp>
+#include <mcp/sdk/version.hpp>
 #include <mcp/transport/http/header_utils.hpp>
 #include <mcp/transport/http/http_client_options.hpp>
 #include <mcp/transport/http/http_client_runtime.hpp>
@@ -47,6 +51,7 @@
 #include <mcp/transport/http/streamable_http_client_options.hpp>
 #include <mcp/transport/streamable_http_client_transport.hpp>
 #include <mcp/transport/transport.hpp>
+#include <mcp/util/cancellation.hpp>
 
 #include "cm_http_peer.hpp"
 #include "cm_support.hpp"
@@ -189,6 +194,9 @@ enum class GetAnswer : std::uint8_t
   kHold,
   /// 405: the server offers no GET stream. Ends the listen loop for good.
   kNotOffered,
+  /// A stream with one event that names its id and a long retry time, and then ends: the
+  /// loop keeps the stream and polls it only after that time.
+  kEnds,
 };
 
 /// What a peer of the transport cases saw, and how it answers the GETs of the listen stream.
@@ -245,6 +253,9 @@ auto listenPeerScript(const std::shared_ptr<ListenPeerState> &state) -> Scripted
         return;
       case GetAnswer::kHold:
         static_cast<void>(state->releaseHeld.waitFor(kPeerSafety));
+        return;
+      case GetAnswer::kEnds:
+        write(rawResponse(200, "OK", "Content-Type: text/event-stream\r\n", "id: " + std::to_string(index) + "\nretry: 60000\ndata:\n\n"));
         return;
       case GetAnswer::kNotOffered:
         break;
@@ -931,6 +942,91 @@ TEST_CASE("http client: the pause that reconnectDelay chose keeps no thread and 
     []() -> void {},
     "Client::stop() waited for the pause of the listen loop");
   CHECK(state->getCount() == 1);
+}
+
+TEST_CASE("http client: stop waits for a call of reconnectDelay that is in progress", "[concurrency][cm]")
+{
+  const auto state = std::make_shared<ListenPeerState>([](std::size_t) -> GetAnswer { return GetAnswer::kFail; });
+  ScriptedPeer peer(listenPeerScript(state));
+
+  struct Hook
+  {
+    Latch entered;
+    Latch release;
+  };
+  const auto hook = std::make_shared<Hook>();
+  const ScopeExit cleanup([&hook]() -> void { hook->release.open(); });
+
+  mcp::lifecycle::session::SessionOptions sessionOptions;
+  sessionOptions.runtime = makeRuntime(1, 1, 1);
+  const std::shared_ptr<Client> client = connectClient(
+    peer.endpointUrl(),
+    [hook](mcp_http::HttpClientOptions &options) -> void
+    {
+      options.reconnectDelay = [hook](std::uint32_t) -> std::chrono::milliseconds
+      {
+        hook->entered.open();
+        static_cast<void>(hook->release.waitFor(kPeerSafety));
+        return std::chrono::milliseconds {1};
+      };
+    },
+    sessionOptions);
+
+  REQUIRE(initializeClient(*client));
+  REQUIRE(hook->entered.waitFor(kMustHappen));
+
+  // The application may free what the hook uses once stop() has returned.
+  const auto stopped = std::make_shared<Latch>();
+  std::thread stopper(
+    [client, stopped]() -> void
+    {
+      client->stop();
+      stopped->open();
+    });
+  CHECK_FALSE(stopped->waitFor(std::chrono::milliseconds {300}));
+
+  hook->release.open();
+  if (!stopped->waitFor(kMustHappen + mcp_http::detail::kDefaultSessionTerminationTimeout))
+  {
+    cm_support::failAndAbandon("Client::stop() did not return after the reconnectDelay call it waited for had returned");
+  }
+  stopper.join();
+}
+
+TEST_CASE("http transport: a run opens its listen stream instead of polling the stream of the run before it", "[concurrency][cm]")
+{
+  // Every GET is answered with a stream that ends and is to be polled a minute later. The
+  // DELETE of stop() is refused, so nothing tells the client that the session has ended.
+  const auto reports = std::make_shared<Reports>();
+  const auto state = std::make_shared<ListenPeerState>([](std::size_t) -> GetAnswer { return GetAnswer::kEnds; });
+  ScriptedPeer peer(
+    [script = listenPeerScript(state)](const PeerRequest &request, const ScriptedPeer::Writer &write) -> void
+    {
+      if (request.method == "DELETE")
+      {
+        static_cast<void>(write(rawResponse(405, "Method Not Allowed")));
+        return;
+      }
+      script(request, write);
+    });
+  const std::shared_ptr<mcp::transport::Transport> transport = makePeerTransport(peer, reports);
+
+  transport->start();
+  const ScopeExit cleanup([&transport]() -> void { transport->stop(); });
+  initializeTransport(*transport, 1);
+  REQUIRE(state->waitForGets(1, kMustHappen));
+  // The stream has ended, and the loop waits for the time to poll it.
+  std::this_thread::sleep_for(std::chrono::milliseconds {2 * kListenRetryMilliseconds});
+
+  transport->stop();
+  transport->start();
+  initializeTransport(*transport, 2);
+
+  // A poll of the stream stop() ended would fail without a GET, be reported, and cost a pause.
+  REQUIRE(state->waitForGets(2, kMustHappen));
+  std::this_thread::sleep_for(std::chrono::milliseconds {2 * kListenRetryMilliseconds});
+  CHECK(reports->count() == 0);
+  CHECK(state->getCount() == 2);
 }
 
 TEST_CASE("http client: stop called inside reconnectDelay returns", "[concurrency][cm]")
@@ -1817,6 +1913,242 @@ TEST_CASE("http client: stop returns while the peer holds the first GET of the l
   CHECK_FALSE(state->release.isOpen());
   REQUIRE(isReadyWithin(initialized, kMustHappen));
   CHECK(std::holds_alternative<mcp::jsonrpc::ErrorResponse>(initialized.get()));
+}
+
+// ---------------------------------------------------------------------------
+// 2026-07-28: a subscriptions/listen is cancelled by ending its response stream
+// ---------------------------------------------------------------------------
+
+namespace
+{
+
+constexpr std::int64_t kListenId = 7;
+
+/// What a 2026-07-28 peer saw of the subscriptions/listen request it got.
+struct ListenCancelPeerState
+{
+  /// The listen is answered with a stream that stays open; otherwise it gets no answer.
+  std::atomic<bool> opensStream {false};
+  Latch listenArrived;
+  Latch listenClosedByClient;
+  /// Makes the peer give the listen up.
+  Latch release;
+  std::atomic<int> cancelsPosted {0};
+};
+
+auto listenCancelScript(const std::shared_ptr<ListenCancelPeerState> &state) -> ScriptedPeer::Script
+{
+  return [state](const PeerRequest &request, const ScriptedPeer::Writer &write) -> void
+  {
+    if (request.isPost("server/discover"))
+    {
+      JsonValue result = JsonValue::object();
+      result["resultType"] = std::string(mcp::sdk::kResultTypeComplete);
+      result["supportedVersions"] = JsonValue::array();
+      result["supportedVersions"].push_back(std::string(mcp::sdk::kProtocolVersion20260728));
+      result["capabilities"] = JsonValue::object();
+      static_cast<void>(write(rawJsonRpcResult(request, std::move(result))));
+      return;
+    }
+
+    if (request.isPost("subscriptions/listen"))
+    {
+      if (state->opensStream.load())
+      {
+        static_cast<void>(write(kOpenEventStreamHead));
+        static_cast<void>(write(chunk("data: " + cm_http::jsonRpcNotificationBody("notifications/test/stream", JsonValue::object()) + "\n\n")));
+      }
+      state->listenArrived.open();
+
+      const auto deadline = std::chrono::steady_clock::now() + kPeerSafety;
+      while (!state->release.isOpen() && std::chrono::steady_clock::now() < deadline)
+      {
+        if (write.clientClosedWithin(std::chrono::milliseconds {10}))
+        {
+          state->listenClosedByClient.open();
+          return;
+        }
+      }
+      return;
+    }
+
+    if (request.isPost("notifications/cancelled"))
+    {
+      state->cancelsPosted.fetch_add(1);
+    }
+    answerDefault(request, write);
+  };
+}
+
+/// makeStreamableHttpClientTransport() on 2026-07-28, over an HttpClientRuntime against @p peer.
+auto makeModernPeerTransport(const ScriptedPeer &peer, std::function<void(const mcp::jsonrpc::Message &)> inbound, bool serializeExecutorCalls = true)
+  -> std::shared_ptr<mcp::transport::Transport>
+{
+  mcp_http::HttpClientOptions exchangeOptions;
+  exchangeOptions.endpointUrl = peer.endpointUrl();
+  const auto exchanges = std::make_shared<mcp_http::HttpClientRuntime>(std::move(exchangeOptions));
+
+  mcp_http::StreamableHttpClientOptions options;
+  options.endpointUrl = peer.endpointUrl();
+  options.enableGetListen = false;
+  options.serializeExecutorCalls = serializeExecutorCalls;
+  options.headerState->setProtocolVersion(mcp::sdk::kProtocolVersion20260728);
+  return mcp::transport::makeStreamableHttpClientTransport(
+    std::move(options), [exchanges](const mcp_http::ServerRequest &request) -> mcp_http::ServerResponse { return exchanges->execute(request); }, std::move(inbound));
+}
+
+auto cancelledMessage(std::int64_t id) -> mcp::jsonrpc::Message
+{
+  return mcp::jsonrpc::Message {mcp::util::cancellation::makeCancelledNotification(mcp::jsonrpc::RequestId {id})};
+}
+
+/// A transport of an application that sends through the SDK's Streamable HTTP transport.
+class ForwardingTransport final : public mcp::transport::Transport
+{
+public:
+  explicit ForwardingTransport(std::shared_ptr<mcp::transport::Transport> inner)
+    : inner_(std::move(inner))
+  {
+  }
+
+  auto attach(std::weak_ptr<mcp::lifecycle::Session> session) -> void override { inner_->attach(std::move(session)); }
+  auto start() -> void override { inner_->start(); }
+  auto stop() noexcept -> void override { inner_->stop(); }
+  auto isRunning() const noexcept -> bool override { return inner_->isRunning(); }
+  auto send(mcp::jsonrpc::Message message) -> void override { inner_->send(std::move(message)); }
+  auto asyncSend(mcp::jsonrpc::Message message, mcp::detail::Completion<void> completion) -> void override { inner_->asyncSend(std::move(message), std::move(completion)); }
+
+private:
+  std::shared_ptr<mcp::transport::Transport> inner_;
+};
+
+}  // namespace
+
+TEST_CASE("http transport: notifications/cancelled for a subscriptions/listen in flight ends its stream and is not posted", "[concurrency][cm]")
+{
+  const auto state = std::make_shared<ListenCancelPeerState>();
+  SECTION("while the server withholds its answer")
+  {
+    state->opensStream.store(false);
+  }
+  SECTION("once the stream is open")
+  {
+    state->opensStream.store(true);
+  }
+
+  ScriptedPeer peer(listenCancelScript(state));
+  const auto streamed = std::make_shared<Latch>();
+  const std::shared_ptr<mcp::transport::Transport> transport = makeModernPeerTransport(peer, [streamed](const mcp::jsonrpc::Message &) -> void { streamed->open(); });
+  transport->start();
+  const ScopeExit cleanup(
+    [&state, &transport]() -> void
+    {
+      state->release.open();
+      transport->stop();
+    });
+
+  const auto ended = std::make_shared<std::promise<bool>>();
+  std::future<bool> listenFailed = ended->get_future();
+  transport->asyncSend(requestMessage(kListenId, "subscriptions/listen"),
+                       mcp::detail::Completion<void>([ended](const mcp::detail::Completion<void>::Result &result) -> void
+                                                     { ended->set_value(std::holds_alternative<mcp::detail::Completion<void>::Error>(result)); }));
+  REQUIRE(state->listenArrived.waitFor(kMustHappen));
+  if (state->opensStream.load())
+  {
+    REQUIRE(streamed->waitFor(kMustHappen));
+  }
+
+  // The executor calls take turns (serializeExecutorCalls), and the one of the listen has the
+  // turn until its answer comes: a cancellation that had to be posted would wait for that.
+  requireReturnsWithin(
+    kBound,
+    [transport]() -> void { transport->send(cancelledMessage(kListenId)); },
+    [&state]() -> void { state->release.open(); },
+    "the cancellation of a listen waited for the server's answer to the listen");
+
+  CHECK(state->listenClosedByClient.waitFor(kMustHappen));
+  REQUIRE(listenFailed.wait_for(kMustHappen) == std::future_status::ready);
+  CHECK(listenFailed.get());
+  CHECK(state->cancelsPosted.load() == 0);
+}
+
+TEST_CASE("http transport: notifications/cancelled for a request whose answer is no stream is posted", "[concurrency][cm]")
+{
+  struct PeerState
+  {
+    Latch arrived;
+    Latch release;
+    std::atomic<int> cancelsPosted {0};
+  };
+  const auto state = std::make_shared<PeerState>();
+  ScriptedPeer peer(
+    [state](const PeerRequest &request, const ScriptedPeer::Writer &write) -> void
+    {
+      if (request.isPost("tools/list"))
+      {
+        state->arrived.open();
+        static_cast<void>(state->release.waitFor(kPeerSafety));
+      }
+      else if (request.isPost("notifications/cancelled"))
+      {
+        state->cancelsPosted.fetch_add(1);
+      }
+      answerDefault(request, write);
+    });
+
+  // Without turns, so that the notification does not wait for the request it names.
+  const std::shared_ptr<mcp::transport::Transport> transport = makeModernPeerTransport(peer, [](const mcp::jsonrpc::Message &) -> void {}, /*serializeExecutorCalls=*/false);
+  transport->start();
+  const ScopeExit cleanup(
+    [&state, &transport]() -> void
+    {
+      state->release.open();
+      transport->stop();
+    });
+
+  constexpr std::int64_t kRequestId = 8;
+  transport->asyncSend(requestMessage(kRequestId, "tools/list"), mcp::detail::Completion<void>([](const mcp::detail::Completion<void>::Result &) -> void {}));
+  REQUIRE(state->arrived.waitFor(kMustHappen));
+
+  transport->send(cancelledMessage(kRequestId));
+  CHECK(state->cancelsPosted.load() == 1);
+}
+
+TEST_CASE("http client: stop returns while the server withholds the answer to a listen sent through a transport of the application", "[concurrency][cm]")
+{
+  const auto state = std::make_shared<ListenCancelPeerState>();
+  ScriptedPeer peer(listenCancelScript(state));
+  const ScopeExit cleanup([&state]() -> void { state->release.open(); });
+
+  const std::shared_ptr<Client> client = Client::create();
+  client->setProtocolMode(mcp::client::ClientProtocolMode::kStateless);
+  client->attachTransport(std::make_shared<ForwardingTransport>(makeModernPeerTransport(peer,
+                                                                                        [weakClient = std::weak_ptr<Client>(client)](const mcp::jsonrpc::Message &message) -> void
+                                                                                        {
+                                                                                          if (const std::shared_ptr<Client> owner = weakClient.lock())
+                                                                                          {
+                                                                                            owner->handleMessage(mcp::jsonrpc::RequestContext {}, message);
+                                                                                          }
+                                                                                        })));
+  client->start();
+
+  JsonValue params = JsonValue::object();
+  params["notifications"] = JsonValue::object();
+  params["notifications"]["toolsListChanged"] = true;
+  auto listen = client->dispatchSubscriptionListen(std::move(params));
+  REQUIRE(state->listenArrived.waitFor(kMustHappen));
+
+  // stop() cancels the listen with notifications/cancelled, which a transport of the
+  // application sends like any other message.
+  requireReturnsWithin(
+    mcp_http::detail::kDefaultSessionTerminationTimeout + kBound,
+    [client]() -> void { client->stop(); },
+    [&state]() -> void { state->release.open(); },
+    "Client::stop() waited for the server's answer to a listen");
+
+  CHECK(state->listenClosedByClient.waitFor(kMustHappen));
+  CHECK(state->cancelsPosted.load() == 0);
+  CHECK(listen.second.wait_for(kMustHappen) == std::future_status::ready);
 }
 
 // NOLINTEND(llvm-prefer-static-over-anonymous-namespace, readability-function-cognitive-complexity, cppcoreguidelines-avoid-magic-numbers,

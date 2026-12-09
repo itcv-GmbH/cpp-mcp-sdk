@@ -150,16 +150,34 @@ public:
   auto stop() noexcept -> void override
   {
     std::shared_ptr<Run> run;
+    std::shared_ptr<boost::asio::steady_timer> pause;
     try
     {
       const std::scoped_lock lock(mutex_);
       run = std::move(run_);
       run_ = nullptr;
       running_->store(false, std::memory_order_release);
+      if (run != nullptr)
+      {
+        pause = run->pause.lock();
+      }
     }
     catch (...)
     {
       // The lock could not be taken: the streams are still ended below.
+    }
+
+    // The listen loop of this run pauses for nothing any more.
+    if (pause != nullptr)
+    {
+      try
+      {
+        pause->cancel();
+      }
+      catch (...)  // NOLINT(bugprone-empty-catch)
+      {
+        // The pause then ends by itself; the run is over by then.
+      }
     }
 
     // Ends every operation in flight, before or after its response headers, and forgets the
@@ -278,8 +296,14 @@ private:
     ::mcp::detail::AsyncScope deliveries;
     /// True while the GET listen loop of this run is active.
     std::atomic<bool> listening {false};
-    /// Failures of the loop in a row. Only the loop touches it.
+    /// False until the loop of this run has opened a stream: a run never polls the stream of
+    /// the run before it. Only the loop touches this and the next.
+    bool listenOpened = false;
+    /// Failures of the loop in a row.
     std::uint32_t listenFailures = 0;
+    /// The pause the loop is in after a failure. Guarded by the transport's mutex_; stop()
+    /// cancels it.
+    std::weak_ptr<boost::asio::steady_timer> pause;
   };
 
   /// What the catch block this is called in caught, as text.
@@ -487,7 +511,7 @@ private:
   {
     try
     {
-      const bool opens = !client_.hasActiveListenStream();
+      const bool opens = !std::exchange(run->listenOpened, true) || !client_.hasActiveListenStream();
       ListenCompletion completion(boost::asio::any_io_executor {},
                                   [weakSelf = weakSelf_, run, opens](const ListenCompletion::Result &result) -> void
                                   {
@@ -627,14 +651,21 @@ private:
   auto continueListenLoopAfter(const std::shared_ptr<Run> &run, std::chrono::milliseconds delay) -> void
   {
     const auto timer = std::make_shared<boost::asio::steady_timer>(runtime_->ioExecutor());
+    const std::scoped_lock lock(mutex_);
+    if (run_ != run)
+    {
+      return;  // stop() has taken the run over
+    }
+
+    run->pause = timer;
     timer->expires_after(delay);
     timer->async_wait(
-      [weakSelf = weakSelf_, run, timer](const boost::system::error_code &) -> void
+      [weakSelf = weakSelf_, run, timer](const boost::system::error_code &error) -> void
       {
         const auto self = weakSelf.lock();
-        if (self == nullptr)
+        if (error || self == nullptr)
         {
-          return;
+          return;  // stop() ended the pause, or the transport is gone
         }
 
         if (const auto delivery = run->deliveries.tryEnter(); delivery.has_value())
