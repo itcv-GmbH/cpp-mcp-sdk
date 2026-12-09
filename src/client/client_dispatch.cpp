@@ -404,12 +404,53 @@ auto Client::Core::defer(DeferredWork work) -> void
     return;
   }
 
+  // Travels with the post that runs one piece of deferred work. A runtime that is shut down
+  // lets go of what was posted to it, without a word: the work then runs where that happens
+  // rather than wait for stop().
+  struct Post
+  {
+    explicit Post(std::weak_ptr<Core> coreIn) noexcept
+      : core(std::move(coreIn))
+    {
+    }
+    ~Post()
+    {
+      if (ran.load(std::memory_order_acquire))
+      {
+        return;
+      }
+      try
+      {
+        if (const std::shared_ptr<Core> self = core.lock())
+        {
+          self->runDeferred();
+        }
+      }
+      catch (...)
+      {
+        suppressException();
+      }
+    }
+
+    Post(const Post &) = delete;
+    auto operator=(const Post &) -> Post & = delete;
+    Post(Post &&) = delete;
+    auto operator=(Post &&) -> Post & = delete;
+
+    std::weak_ptr<Core> core;
+    std::atomic<bool> ran {false};
+  };
+
+  bool handedOver = false;
   try
   {
+    const auto post = std::make_shared<Post>(weak_from_this());
+    handedOver = true;
     boost::asio::post(runtime_->blockingExecutor(),
-                      [weakSelf = weak_from_this()]() -> void
+                      [post]() -> void
                       {
-                        if (const std::shared_ptr<Core> self = weakSelf.lock())
+                        post->ran.store(true, std::memory_order_release);
+                        if (const std::shared_ptr<Core> self = post->core.lock())
                         {
                           self->runDeferred();
                         }
@@ -417,15 +458,11 @@ auto Client::Core::defer(DeferredWork work) -> void
   }
   catch (...)
   {
-    // Not posted: the work runs here rather than wait for stop().
-    runDeferred();
-    return;
-  }
-
-  if (runtime_->isShutdown())
-  {
-    // A runtime that has been shut down drops what is posted to it, without a word.
-    runDeferred();
+    if (!handedOver)
+    {
+      // Nothing was posted and nothing stands in for it: the work runs here.
+      runDeferred();
+    }
   }
 }
 
@@ -929,6 +966,15 @@ auto Client::Core::registerNotificationHandler(std::string method, jsonrpc::Noti
 
 auto Client::Core::handleRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> std::future<jsonrpc::Response>
 {
+  // Once stop() has begun the application's handlers are no longer reached, also not by a
+  // request handed over here. The frame makes stop() wait for a handler this call runs.
+  const auto admitted = scope_.tryEnter();
+  if (!admitted.has_value())
+  {
+    std::promise<jsonrpc::Response> refused;
+    refused.set_value(jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "Client is stopped."), request.id));
+    return refused.get_future();
+  }
   return router_.dispatchRequest(context, request);
 }
 
@@ -1260,9 +1306,10 @@ struct Client::Core::OutboundSend
   {
     kSending,  ///< dispatchOutboundMessage() has not returned and the transport has not completed
     kReturned,  ///< dispatchOutboundMessage() returned first: the completion acts on a failure
-    kCompletedFirst,  ///< the transport completed first: dispatchOutboundMessage() throws `failure`
-    kDroppedFirst,  ///< the transport let go of the completion first, without completing
     kThrew,  ///< asyncSend() threw and kept the completion: what that completes with is ignored
+    kCompleting,  ///< the transport completed first and its completion is ending the send
+    kCompletedFirst,  ///< that completion has ended the send: dispatchOutboundMessage() throws `failure`
+    kDroppedFirst,  ///< the transport let go of the completion first, without completing
   };
 
   std::shared_ptr<transport::Transport> transport;
@@ -1279,8 +1326,8 @@ struct Client::Core::OutboundSend
   /// Moved out of the client's table for the send.
   std::shared_ptr<SendAuthContextCapture> authCapture;
   std::atomic<Phase> phase {Phase::kSending};
-  /// Written by the completion before `phase` leaves kSending; read by
-  /// dispatchOutboundMessage() only after it has seen kCompletedFirst.
+  /// Written by the completion while `phase` is kCompleting; read by dispatchOutboundMessage()
+  /// only after it has seen kCompletedFirst.
   std::exception_ptr failure;
 };
 
@@ -1347,25 +1394,43 @@ auto Client::Core::finishOutboundSend(const OutboundSend &send, std::exception_p
 
 auto Client::Core::onOutboundSendCompleted(const std::shared_ptr<OutboundSend> &send, const std::exception_ptr &failure, bool dropped) -> void
 {
-  if (dropped)
+  // The completion claims the send before it does anything with it, so that it and
+  // dispatchOutboundMessage() never both end the send.
+  OutboundSend::Phase seen = OutboundSend::Phase::kSending;
+  const bool first = send->phase.compare_exchange_strong(seen, dropped ? OutboundSend::Phase::kDroppedFirst : OutboundSend::Phase::kCompleting);
+  if (first && dropped)
   {
     // A completion let go inside the call that got it usually means that call throws:
     // dispatchOutboundMessage() then knows the reason.
-    OutboundSend::Phase expected = OutboundSend::Phase::kSending;
-    if (send->phase.compare_exchange_strong(expected, OutboundSend::Phase::kDroppedFirst))
-    {
-      return;
-    }
+    return;
   }
-  if (send->phase.load() == OutboundSend::Phase::kThrew)
+  if (!first && seen != OutboundSend::Phase::kReturned)
   {
     return;  // asyncSend() threw: dispatchOutboundMessage() has ended the send with that
   }
 
   const std::exception_ptr reported = finishOutboundSend(*send, failure);
-  send->failure = reported;
-  OutboundSend::Phase expected = OutboundSend::Phase::kSending;
-  if (send->phase.compare_exchange_strong(expected, OutboundSend::Phase::kCompletedFirst) || reported == nullptr)
+  if (first)
+  {
+    send->failure = reported;
+    seen = OutboundSend::Phase::kCompleting;
+    if (send->phase.compare_exchange_strong(seen, OutboundSend::Phase::kCompletedFirst))
+    {
+      return;  // dispatchOutboundMessage() reads `failure`
+    }
+    if (seen == OutboundSend::Phase::kThrew)
+    {
+      // asyncSend() threw meanwhile and dispatchOutboundMessage() reports that: nothing of
+      // this completion's outcome stays behind.
+      if (send->requestId.has_value())
+      {
+        static_cast<void>(takeAuthorizationFailure(*send->requestId));
+      }
+      return;
+    }
+    // dispatchOutboundMessage() returned meanwhile: a failure is reported from here.
+  }
+  if (reported == nullptr)
   {
     return;
   }
@@ -1474,8 +1539,9 @@ auto Client::Core::dispatchOutboundMessage(jsonrpc::Message message) -> void
     thrown = std::current_exception();
   }
 
-  OutboundSend::Phase phase = OutboundSend::Phase::kSending;
-  if (send->phase.compare_exchange_strong(phase, thrown == nullptr ? OutboundSend::Phase::kReturned : OutboundSend::Phase::kThrew))
+  const OutboundSend::Phase mine = thrown == nullptr ? OutboundSend::Phase::kReturned : OutboundSend::Phase::kThrew;
+  OutboundSend::Phase seen = OutboundSend::Phase::kSending;
+  if (send->phase.compare_exchange_strong(seen, mine))
   {
     if (thrown == nullptr)
     {
@@ -1485,12 +1551,26 @@ auto Client::Core::dispatchOutboundMessage(jsonrpc::Message message) -> void
     std::rethrow_exception(finishOutboundSend(*send, thrown));
   }
 
-  if (phase == OutboundSend::Phase::kDroppedFirst)
+  if (seen == OutboundSend::Phase::kCompleting && send->phase.compare_exchange_strong(seen, mine))
+  {
+    // The completion runs on another thread right now and ends the send. A call that returned
+    // leaves a failure to it; a call that caught what asyncSend() threw reports that, and the
+    // completion then reports nothing.
+    if (thrown == nullptr)
+    {
+      return;
+    }
+    bool authorizationFailure = false;
+    std::rethrow_exception(classifySendFailure(thrown, authorizationFailure));
+  }
+
+  if (seen == OutboundSend::Phase::kDroppedFirst)
   {
     const std::exception_ptr unsent = thrown != nullptr ? thrown : std::make_exception_ptr(std::runtime_error("The transport dropped the message without sending it."));
     std::rethrow_exception(finishOutboundSend(*send, unsent));
   }
 
+  // The transport completed before asyncSend() returned or threw: what it completed with decides.
   if (send->failure != nullptr)
   {
     std::rethrow_exception(send->failure);

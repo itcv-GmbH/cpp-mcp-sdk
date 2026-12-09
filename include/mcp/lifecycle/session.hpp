@@ -226,9 +226,10 @@ private:
   session::SessionState state_ = session::SessionState::kCreated;
   session::SessionRole role_ = session::SessionRole::kClient;
   bool statelessMode_ = false;
-  /// Every negotiated state of this session, oldest first, after the empty value it starts
-  /// with. None is changed or destroyed before the session is, so what an accessor returned
-  /// stays valid.
+  /// The empty value a session starts with and, behind it, the one it negotiated. Neither is
+  /// changed or destroyed before the session is, so what an accessor returned stays valid. A
+  /// session negotiates once: after a handshake that succeeded its state never returns to
+  /// kCreated, so no third value is ever added.
   std::vector<std::unique_ptr<const std::optional<session::NegotiatedParameters>>> negotiatedHistory_;
   /// The current one: the last of negotiatedHistory_. Never null.
   const std::optional<session::NegotiatedParameters> *negotiatedParams_ = nullptr;

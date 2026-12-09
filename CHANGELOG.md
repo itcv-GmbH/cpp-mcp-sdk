@@ -147,15 +147,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   HTTP transport (token provider, `waitBeforeReconnect`, a `RequestExecutor`) does not wait for a stop another thread
   is running, because that stop waits for the hook.
 - `Client::stop()` gives up a request of the peer whose handler has not started yet: the handler does not run, also
-  not after `stop()` has returned. Handlers that run are waited for, as before.
+  not after `stop()` has returned. Handlers that run are waited for, as before. A request handed to
+  `Client::handleRequest()` after `stop()` is answered with an error and reaches no handler.
 - The error reporter of a `Client` (`SessionOptions::errorReporter`) is called on `Runtime::handlerExecutor()`, in the
   queue of the notification handlers, whatever thread found the error, and it may call `Client::stop()`. A report
-  whose turn comes after `stop()` has begun is dropped. The error reporter of the Streamable HTTP client transport
-  (`StreamableHttpClientOptions::errorReporter`, `HttpClientOptions::errorReporter`) is called on the handler
-  executor too.
+  whose turn comes after `stop()` has begun is dropped. Two exceptions: what `Client::create()` reports is reported
+  on the calling thread, and once the runtime has been shut down a report is made on the thread of the application
+  that ran into the error (what a thread of the stdio transport finds is then not reported). The error reporter of
+  the Streamable HTTP client transport (`StreamableHttpClientOptions::errorReporter`,
+  `HttpClientOptions::errorReporter`) is called on the handler executor too.
 - `StreamableHttpClient`: the calls of a `RequestExecutor` under `serializeExecutorCalls`, and the sends of the legacy
-  HTTP+SSE fallback, run one at a time from a queue. No lock of the SDK is held while the executor, the token
-  provider or `waitBeforeReconnect` runs.
+  HTTP+SSE fallback, take turns. A call that waits for its turn holds no thread and no lock, and no lock of the SDK
+  is held while the executor, the token provider or `waitBeforeReconnect` runs. A send of the legacy fallback no
+  longer holds a thread of the blocking executor while it waits for its exchanges.
+- A request whose send was still due on the blocking executor when `Runtime::shutdown()` was called ends with an
+  error at the shutdown instead of at `Client::stop()`.
 - Dropping the last `std::shared_ptr<Client>` inside a handler or callback stops the client there; what the client
   holds is destroyed once that call has returned. The handler of a `subscriptions/listen` stream that ended is
   destroyed on `Runtime::handlerExecutor()`, not on the thread that read the end of the stream.

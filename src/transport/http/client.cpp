@@ -482,132 +482,173 @@ static auto describeFailure(const std::exception_ptr &failure) -> std::string
   }
 }
 
-/// Runs pieces of work of one client one at a time, in the order they were handed over: the
-/// calls of a RequestExecutor under `serializeExecutorCalls`, and legacy HTTP+SSE sends. A
-/// piece runs where its Runner puts it (a thread that may block and run the application's
-/// code). Whoever hands a piece over while another runs does not wait and holds no lock: the
-/// piece that ends starts the next one.
-class OneAtATime final : public std::enable_shared_from_this<OneAtATime>
+/// The turn of pieces of work of one client that must not overlap: the calls of a
+/// RequestExecutor under `serializeExecutorCalls`, and the sends of the legacy HTTP+SSE
+/// fallback. Nobody waits for the turn with a thread or under a lock. Who finds it taken is
+/// called back when it is free, in the order of asking, and asks again; who is called back
+/// and is let go of instead (a runtime that was shut down) does not leave the others waiting.
+class TurnTaking final : public std::enable_shared_from_this<TurnTaking>
 {
 public:
-  using Work = std::function<void()>;
-  using Runner = std::function<void(Work)>;
+  /// The turn. It is given up when the last copy goes.
+  using Turn = std::shared_ptr<void>;
+  /// What a waiter that was called back holds until it has the turn or waits again. While one
+  /// is held no other waiter is called back.
+  using Wake = std::shared_ptr<void>;
+  using Waiter = std::function<void(Wake)>;
 
-  auto run(Runner runner, Work work) -> void
+  /// The turn when it is free, else null. For work that already has the thread it runs on:
+  /// it does not queue behind the waiters, which have none yet.
+  [[nodiscard]] auto tryTake() -> Turn
   {
     {
       const std::scoped_lock lock(mutex_);
-      waiting_.push_back(Piece {std::move(runner), std::move(work)});
-      if (busy_)
+      if (taken_)
       {
-        return;
+        return nullptr;
       }
-      busy_ = true;
+      taken_ = true;
     }
-    startNext();
+    return token(Kind::kTurn);
+  }
+
+  /// Calls @p waiter once the turn is free and those who waited before it were called: at
+  /// once on the calling thread, or on the thread that gives the turn up. @p waiter must not
+  /// block. @p again says that it was called back before and found the turn taken: it keeps
+  /// its place.
+  auto wait(Waiter waiter, bool again = false) -> void
+  {
+    {
+      const std::scoped_lock lock(mutex_);
+      if (again)
+      {
+        waiting_.push_front(std::move(waiter));
+      }
+      else
+      {
+        waiting_.push_back(std::move(waiter));
+      }
+    }
+    pump();
   }
 
 private:
-  struct Piece
+  enum class Kind : std::uint8_t
   {
-    Runner runner;
-    Work work;
+    kTurn,
+    kWake,
   };
 
-  /// Held by the piece whose turn it is. The turn ends when the piece has run, and also when
-  /// its runner lets go of it unrun, so the pieces behind it are not left waiting.
-  class Turn
+  struct Token
   {
-  public:
-    explicit Turn(std::shared_ptr<OneAtATime> queue)
-      : queue_(std::move(queue))
+    Token(std::shared_ptr<TurnTaking> ownerIn, Kind kindIn) noexcept
+      : owner(std::move(ownerIn))
+      , kind(kindIn)
     {
     }
-    ~Turn() { end(); }
+    ~Token() { owner->gone(kind); }
 
-    Turn(const Turn &) = delete;
-    auto operator=(const Turn &) -> Turn & = delete;
-    Turn(Turn &&) = delete;
-    auto operator=(Turn &&) -> Turn & = delete;
+    Token(const Token &) = delete;
+    auto operator=(const Token &) -> Token & = delete;
+    Token(Token &&) = delete;
+    auto operator=(Token &&) -> Token & = delete;
 
-    auto end() noexcept -> void
-    {
-      if (!ended_.exchange(true, std::memory_order_acq_rel))
-      {
-        queue_->startNext();
-      }
-    }
-
-  private:
-    std::shared_ptr<OneAtATime> queue_;
-    std::atomic<bool> ended_ {false};
+    std::shared_ptr<TurnTaking> owner;
+    Kind kind;
   };
 
-  /// Ends the turn when the piece returns or throws.
-  struct TurnEnd
-  {
-    explicit TurnEnd(Turn &turnToEnd) noexcept
-      : turn(turnToEnd)
-    {
-    }
-    ~TurnEnd() { turn.end(); }
-
-    TurnEnd(const TurnEnd &) = delete;
-    auto operator=(const TurnEnd &) -> TurnEnd & = delete;
-    TurnEnd(TurnEnd &&) = delete;
-    auto operator=(TurnEnd &&) -> TurnEnd & = delete;
-
-    Turn &turn;
-  };
-
-  auto startNext() noexcept -> void
+  /// The token of a flag that has just been set; the flag is cleared again when there is no
+  /// memory for the token.
+  auto token(Kind kind) -> std::shared_ptr<void>
   {
     try
     {
-      Piece piece;
-      {
-        const std::scoped_lock lock(mutex_);
-        if (waiting_.empty())
-        {
-          busy_ = false;
-          return;
-        }
-        piece = std::move(waiting_.front());
-        waiting_.pop_front();
-      }
-
-      std::shared_ptr<Turn> turn;
-      try
-      {
-        turn = std::make_shared<Turn>(shared_from_this());
-      }
-      catch (...)
-      {
-        // Out of memory: this piece is lost, and the next one handed over starts the queue again.
-        const std::scoped_lock lock(mutex_);
-        busy_ = false;
-        throw;
-      }
-
-      // From here on the turn ends with the piece: when it has run, and also when its runner
-      // throws or lets go of it unrun.
-      piece.runner(
-        [turn, work = std::move(piece.work)]() -> void
-        {
-          const TurnEnd end(*turn);
-          work();
-        });
+      return std::make_shared<Token>(shared_from_this(), kind);
     }
-    catch (...)  // NOLINT(bugprone-empty-catch)
+    catch (...)
     {
-      // The piece is gone; a turn it had has ended with it.
+      gone(kind);
+      throw;
     }
   }
 
-  /// Guards the two members below. Nothing is called under it.
+  auto gone(Kind kind) noexcept -> void
+  {
+    {
+      const std::scoped_lock lock(mutex_);
+      (kind == Kind::kTurn ? taken_ : waking_) = false;
+    }
+    pump();
+  }
+
+  /// Calls the waiter that has waited longest when the turn is free and no waiter that was
+  /// called is on its way. One thread at a time runs the loop, and a call that comes while it
+  /// runs makes it go round again: waiters that are let go of one after the other, each in the
+  /// call of the one before, do not nest.
+  auto pump() noexcept -> void
+  {
+    {
+      const std::scoped_lock lock(mutex_);
+      if (pumping_)
+      {
+        repump_ = true;
+        return;
+      }
+      pumping_ = true;
+    }
+
+    for (;;)
+    {
+      Waiter next;
+      {
+        const std::scoped_lock lock(mutex_);
+        if (!taken_ && !waking_ && !waiting_.empty())
+        {
+          next = std::move(waiting_.front());
+          waiting_.pop_front();
+          waking_ = true;
+        }
+        else if (!repump_)
+        {
+          pumping_ = false;
+          return;
+        }
+        repump_ = false;
+      }
+
+      if (next)
+      {
+        try
+        {
+          Wake wake;
+          try
+          {
+            wake = std::make_shared<Token>(shared_from_this(), Kind::kWake);
+          }
+          catch (...)
+          {
+            // No memory for the token: this waiter is let go of, and the loop goes round again.
+            const std::scoped_lock lock(mutex_);
+            waking_ = false;
+            throw;
+          }
+          next(std::move(wake));
+        }
+        catch (...)  // NOLINT(bugprone-empty-catch)
+        {
+          // The waiter is gone, and so is what it was called with: the loop goes round again.
+        }
+      }
+    }
+  }
+
+  /// Guards the members below. Nothing is called under it.
   std::mutex mutex_;
-  std::deque<Piece> waiting_;
-  bool busy_ = false;
+  std::deque<Waiter> waiting_;
+  bool taken_ = false;
+  bool waking_ = false;
+  bool pumping_ = false;
+  bool repump_ = false;
 };
 
 /// Who drives an operation of the client: the thread that waits in one of the client's public
@@ -1218,36 +1259,6 @@ struct StreamableHttpClient::Impl : std::enable_shared_from_this<StreamableHttpC
     }
   }
 
-  /// Runs in the turn of a legacy send (legacySends).
-  auto beginLegacyFallback(const std::shared_ptr<auth::AccessTokenProvider> &tokenProvider) -> void
-  {
-    if (legacyState.has_value())
-    {
-      return;
-    }
-
-    LegacyState state;
-    state.postPath = resolveLegacyPath(options.legacyFallbackPostPath, kLegacyDefaultPostPath);
-    state.ssePath = resolveLegacyPath(options.legacyFallbackSsePath, kLegacyDefaultSsePath);
-    state.retryMilliseconds = options.defaultRetryMilliseconds;
-
-    const ServerResponse eventsResponse = executeBlocking(makeLegacyGetRequest(state), tokenProvider);
-    ParsedLegacySsePayload parsed = parseLegacySseResponse(eventsResponse, state);
-    if (!parsed.firstEventWasEndpoint)
-    {
-      throw std::runtime_error("Legacy fallback expected initial SSE endpoint event.");
-    }
-
-    if (parsed.endpoint.has_value())
-    {
-      state.postPath = resolveLegacyPath(*parsed.endpoint, state.postPath);
-    }
-
-    state.bufferedMessages = std::move(parsed.messages);
-    legacyState = std::move(state);
-    legacyActive.store(true, std::memory_order_release);
-  }
-
   auto shouldAttemptLegacyFallback(const jsonrpc::Message &message, const ServerResponse &response) const -> bool
   {
     return legacyFallbackEnabled && !legacyActive.load(std::memory_order_acquire) && isInitializeRequest(message) && isLegacyFallbackStatus(response.statusCode);
@@ -1319,170 +1330,6 @@ struct StreamableHttpClient::Impl : std::enable_shared_from_this<StreamableHttpC
     }
     populateResponseStreamMetadata(result, streamState);
     resumeLease.markCompleted();
-    return result;
-  }
-
-  /// Runs in the turn of a legacy send (legacySends).
-  auto waitForLegacyResponse(const jsonrpc::RequestId &requestId,
-                             StreamableHttpSendResult &result,
-                             const std::shared_ptr<auth::AccessTokenProvider> &tokenProvider,
-                             const std::shared_ptr<RequestCancellation> &cancellation) -> void
-  {
-    if (!legacyState.has_value())
-    {
-      throw std::runtime_error("Legacy fallback state was not initialized.");
-    }
-
-    LegacyState &state = legacyState.value();
-    const std::uint32_t maxAttempts = options.limits.maxRetryAttempts;
-    for (std::uint32_t attempt = 0; attempt < maxAttempts; ++attempt)
-    {
-      if (cancellation && cancellation->isCancelled())
-      {
-        throw std::runtime_error(std::string(kSseStreamTerminatedError));
-      }
-
-      if (attempt > 0 && !waitForReconnect(state.retryMilliseconds, cancellation))
-      {
-        throw std::runtime_error(std::string(kSseStreamTerminatedError));
-      }
-
-      ServerRequest legacyGetRequest = makeLegacyGetRequest(state);
-      legacyGetRequest.cancellation = cancellation;
-      ServerResponse eventsResponse;
-      try
-      {
-        eventsResponse = executeBlocking(legacyGetRequest, tokenProvider);
-      }
-      catch (...)
-      {
-        if (cancellation && cancellation->isCancelled())
-        {
-          throw std::runtime_error(std::string(kSseStreamTerminatedError));
-        }
-        throw;
-      }
-      result.statusCode = eventsResponse.statusCode;
-
-      ParsedLegacySsePayload parsed = parseLegacySseResponse(eventsResponse, state);
-      if (parsed.endpoint.has_value())
-      {
-        state.postPath = resolveLegacyPath(*parsed.endpoint, state.postPath);
-      }
-
-      appendMessagesAndCaptureResponse(result, std::move(parsed.messages), requestId);
-      if (result.response.has_value())
-      {
-        return;
-      }
-    }
-
-    throw std::runtime_error("Exceeded configured legacy SSE retry attempts without receiving a matching JSON-RPC response.");
-  }
-
-  /// Runs in the turn of a legacy send (legacySends).
-  // NOLINTNEXTLINE(readability-function-cognitive-complexity) - Complex legacy protocol handling
-  auto sendLegacy(const jsonrpc::Message &message, const std::shared_ptr<auth::AccessTokenProvider> &tokenProvider, const std::shared_ptr<RequestCancellation> &cancellation)
-    -> StreamableHttpSendResult
-  {
-    if (!legacyState.has_value())
-    {
-      throw std::runtime_error("Legacy HTTP+SSE fallback is not initialized.");
-    }
-
-    LegacyState &legacy = legacyState.value();
-
-    StreamableHttpSendResult result;
-    const std::optional<jsonrpc::RequestId> awaitedRequestId = isRequestMessage(message) ? std::optional<jsonrpc::RequestId>(std::get<jsonrpc::Request>(message).id) : std::nullopt;
-
-    appendMessagesAndCaptureResponse(result, std::move(legacy.bufferedMessages), awaitedRequestId);
-    legacy.bufferedMessages.clear();
-
-    if (awaitedRequestId.has_value() && result.response.has_value())
-    {
-      result.statusCode = kStatusOk;
-      return result;
-    }
-
-    ServerRequest legacyPostRequest = makeLegacyPostRequest(message, legacy.postPath);
-    legacyPostRequest.cancellation = cancellation;
-    const ServerResponse response = executeBlocking(legacyPostRequest, tokenProvider);
-    captureSessionFromInitializeResponse(message, response);
-    result.statusCode = response.statusCode;
-    if (isNotificationOrResponse(message))
-    {
-      if (response.statusCode != kStatusAccepted && response.statusCode != kStatusOk)
-      {
-        throw unexpectedStatus(response, "202 or 200");
-      }
-
-      if (response.statusCode == kStatusOk && responseContentType(response) == ResponseContentType::kSse)
-      {
-        ParsedLegacySsePayload parsed = parseLegacySseResponse(response, legacy);
-        if (parsed.endpoint.has_value())
-        {
-          legacy.postPath = resolveLegacyPath(*parsed.endpoint, legacy.postPath);
-        }
-
-        appendMessagesAndCaptureResponse(result, std::move(parsed.messages), std::nullopt);
-      }
-
-      return result;
-    }
-
-    if (!isRequestMessage(message))
-    {
-      throw std::runtime_error("Unsupported JSON-RPC message kind for legacy HTTP+SSE send.");
-    }
-
-    const auto requestId = std::get<jsonrpc::Request>(message).id;
-    if (response.statusCode != kStatusAccepted && response.statusCode != kStatusOk)
-    {
-      throw unexpectedStatus(response, "202 or 200");
-    }
-
-    if (response.statusCode == kStatusOk)
-    {
-      const ResponseContentType contentType = responseContentType(response);
-      if (contentType == ResponseContentType::kJson)
-      {
-        if (response.body.size() > options.limits.maxMessageSizeBytes)
-        {
-          throw std::runtime_error("JSON response exceeds configured max message size.");
-        }
-
-        const jsonrpc::Message bodyMessage = jsonrpc::parseMessage(response.body);
-        const std::optional<jsonrpc::Response> parsedResponse = asResponse(bodyMessage);
-        if (!parsedResponse.has_value())
-        {
-          throw std::runtime_error("application/json response did not contain a JSON-RPC response object.");
-        }
-
-        result.response = parsedResponse;
-        return result;
-      }
-
-      if (contentType == ResponseContentType::kSse)
-      {
-        ParsedLegacySsePayload parsed = parseLegacySseResponse(response, legacy);
-        if (parsed.endpoint.has_value())
-        {
-          legacy.postPath = resolveLegacyPath(*parsed.endpoint, legacy.postPath);
-        }
-
-        appendMessagesAndCaptureResponse(result, std::move(parsed.messages), requestId);
-        if (result.response.has_value())
-        {
-          return result;
-        }
-      }
-      else if (!response.body.empty())
-      {
-        throw std::runtime_error("Legacy HTTP+SSE request response used an unsupported content type.");
-      }
-    }
-
-    waitForLegacyResponse(requestId, result, tokenProvider, cancellation);
     return result;
   }
 
@@ -1897,10 +1744,27 @@ struct StreamableHttpClient::Impl : std::enable_shared_from_this<StreamableHttpC
       return impl->hookCalls.tryEnter();
     }
 
-    /// Puts a piece of a OneAtATime queue where this operation runs the application's code.
-    [[nodiscard]] auto piecesGoToDriver() const -> OneAtATime::Runner
+    /// Runs @p call, a call of the application's RequestExecutor under `serializeExecutorCalls`,
+    /// where this operation runs the application's code, and when no other such call of the
+    /// client runs. The call asks for the turn (Impl::executorTurn) when it has its thread, not
+    /// before: a call that waits for a thread holds nothing another call needs. @p wake is set
+    /// when the call was called back after it had found the turn taken.
+    auto callInTurn(const std::shared_ptr<std::function<void()>> &call, TurnTaking::Wake wake) -> void
     {
-      return [operationDriver = driver](OneAtATime::Work piece) -> void { operationDriver->user(std::move(piece)); };
+      driver->user(
+        [self = shared_from_this(), call, wake = std::move(wake)]() mutable -> void
+        {
+          const bool again = wake != nullptr;
+          if (const TurnTaking::Turn turn = self->impl->executorTurn->tryTake(); turn != nullptr)
+          {
+            wake.reset();
+            (*call)();
+            return;
+          }
+
+          // Another call runs. This one gives its thread back and comes again when that one has ended.
+          self->impl->executorTurn->wait([self, call](TurnTaking::Wake woken) -> void { self->callInTurn(call, std::move(woken)); }, again);
+        });
     }
 
     /// @p step as a callable for a driver or an executor: it does nothing once the operation
@@ -1970,6 +1834,7 @@ struct StreamableHttpClient::Impl : std::enable_shared_from_this<StreamableHttpC
         return;
       }
 
+      // NOLINTNEXTLINE(clang-analyzer-cplusplus.NewDeleteLeaks) - std::function owns the lambda; the analyzer loses track through the move
       driver->user([self = shared_from_this(), prepared, next = std::move(next)]() -> void { self->authorizeAndExecute(prepared, next); });
     }
 
@@ -2054,7 +1919,7 @@ struct StreamableHttpClient::Impl : std::enable_shared_from_this<StreamableHttpC
         std::function<void()> call = [self = shared_from_this(), request, next = std::move(next)]() -> void { self->callBlockingExecutor(*request, next); };
         if (impl->options.serializeExecutorCalls)
         {
-          impl->executorCalls->run(piecesGoToDriver(), std::move(call));
+          callInTurn(std::make_shared<std::function<void()>>(std::move(call)), nullptr);
         }
         else
         {
@@ -2091,7 +1956,7 @@ struct StreamableHttpClient::Impl : std::enable_shared_from_this<StreamableHttpC
       ServerResponse response;
       try
       {
-        // Under `serializeExecutorCalls` this is a piece of Impl::executorCalls.
+        // Under `serializeExecutorCalls` this call has the turn (Impl::executorTurn).
         const auto hookCall = enterHookCall();
         throwIfCancelled(request);
         response = impl->requestExecutor(request);
@@ -2110,6 +1975,7 @@ struct StreamableHttpClient::Impl : std::enable_shared_from_this<StreamableHttpC
     /// makes it.
     auto backoff(std::uint32_t retryMilliseconds, std::function<void(bool)> next) -> void
     {
+      // NOLINTNEXTLINE(clang-analyzer-cplusplus.NewDeleteLeaks) - std::function owns the lambda; the analyzer loses track through the move
       std::function<void(bool)> step = [self = shared_from_this(), next = std::move(next)](bool waited) -> void { self->guarded([&next, waited]() -> void { next(waited); })(); };
       if (cancellation->isCancelled())
       {
@@ -2154,6 +2020,8 @@ struct StreamableHttpClient::Impl : std::enable_shared_from_this<StreamableHttpC
     std::unique_ptr<LiveStreamLease> lease;
     /// The lease's, or the one the caller gave. May be null.
     std::shared_ptr<RequestCancellation> cancellation;
+    /// The turn of a legacy send (Impl::legacyTurn); it goes when the operation ends.
+    TurnTaking::Turn turn;
     std::atomic<bool> ended {false};
   };
 
@@ -2176,6 +2044,7 @@ struct StreamableHttpClient::Impl : std::enable_shared_from_this<StreamableHttpC
       }
 
       this->lease.reset();
+      this->turn.reset();
       completion.complete(std::move(value));
     }
 
@@ -2190,6 +2059,7 @@ struct StreamableHttpClient::Impl : std::enable_shared_from_this<StreamableHttpC
       {
         onFailure();
         this->lease.reset();
+        this->turn.reset();
         completion.fail(Completion::Error::failed(describeFailure(failure), failure));
       }
       catch (...)
@@ -2261,21 +2131,224 @@ struct StreamableHttpClient::Impl : std::enable_shared_from_this<StreamableHttpC
       exchange(std::move(request), [operation = self()](const ServerResponse &response) -> void { operation->onPostResponse(response); });
     }
 
-    /// The legacy HTTP+SSE transport is blocking code that handles one message at a time: a
-    /// send is a piece of Impl::legacySends.
-    auto sendLegacy(bool beginFallback) -> void
+    /// The legacy HTTP+SSE transport handles one message at a time. A send asks for the turn
+    /// (Impl::legacyTurn), holds no thread while it waits for it, and keeps it until it ends.
+    /// Only the send that has the turn touches Impl::legacyState.
+    auto sendLegacy(bool beginFallback, bool again = false) -> void
     {
-      impl->legacySends->run(piecesGoToDriver(),
-                             guarded(
-                               [operation = self(), beginFallback]() -> void
-                               {
-                                 if (beginFallback)
-                                 {
-                                   operation->impl->beginLegacyFallback(operation->tokenProvider);
-                                 }
-                                 operation->result = operation->impl->sendLegacy(operation->message, operation->tokenProvider, operation->cancellation);
-                                 operation->complete();
-                               }));
+      impl->legacyTurn->wait(
+        [operation = self(), beginFallback](const TurnTaking::Wake &) -> void
+        {
+          if (operation->ended.load(std::memory_order_acquire))
+          {
+            return;
+          }
+
+          operation->turn = operation->impl->legacyTurn->tryTake();
+          if (operation->turn == nullptr)
+          {
+            operation->sendLegacy(beginFallback, /*again=*/true);
+            return;
+          }
+          operation->driver->resume(operation->guarded([operation, beginFallback]() -> void { operation->beginLegacySend(beginFallback); }));
+        },
+        again);
+    }
+
+    /// The first step of a legacy send that has the turn.
+    auto beginLegacySend(bool beginFallback) -> void
+    {
+      throwIfCloseRequested();
+      if (!beginFallback || impl->legacyState.has_value())
+      {
+        postLegacy();
+        return;
+      }
+
+      // The fallback begins: the SSE stream names the endpoint the messages are posted to.
+      const auto state = std::make_shared<LegacyState>();
+      state->postPath = impl->resolveLegacyPath(impl->options.legacyFallbackPostPath, kLegacyDefaultPostPath);
+      state->ssePath = impl->resolveLegacyPath(impl->options.legacyFallbackSsePath, kLegacyDefaultSsePath);
+      state->retryMilliseconds = impl->options.defaultRetryMilliseconds;
+
+      ServerRequest request = impl->makeLegacyGetRequest(*state);
+      request.cancellation = cancellation;
+      exchange(std::move(request), [operation = self(), state](const ServerResponse &response) -> void { operation->onLegacyEndpoint(response, *state); });
+    }
+
+    auto onLegacyEndpoint(const ServerResponse &response, LegacyState &state) -> void
+    {
+      ParsedLegacySsePayload parsed = impl->parseLegacySseResponse(response, state);
+      if (!parsed.firstEventWasEndpoint)
+      {
+        throw std::runtime_error("Legacy fallback expected initial SSE endpoint event.");
+      }
+
+      if (parsed.endpoint.has_value())
+      {
+        state.postPath = impl->resolveLegacyPath(*parsed.endpoint, state.postPath);
+      }
+
+      state.bufferedMessages = std::move(parsed.messages);
+      impl->legacyState = std::move(state);
+      impl->legacyActive.store(true, std::memory_order_release);
+      postLegacy();
+    }
+
+    /// The state of the legacy fallback, for the send that has the turn.
+    [[nodiscard]] auto legacyState() const -> LegacyState &
+    {
+      if (!impl->legacyState.has_value())
+      {
+        throw std::runtime_error("Legacy HTTP+SSE fallback is not initialized.");
+      }
+      return *impl->legacyState;
+    }
+
+    /// Posts the message, unless what the SSE stream delivered before already answers it.
+    auto postLegacy() -> void
+    {
+      LegacyState &legacy = legacyState();
+      appendMessagesAndCaptureResponse(result, std::move(legacy.bufferedMessages), requestId);
+      legacy.bufferedMessages.clear();
+      if (requestId.has_value() && result.response.has_value())
+      {
+        result.statusCode = kStatusOk;
+        complete();
+        return;
+      }
+
+      ServerRequest request = impl->makeLegacyPostRequest(message, legacy.postPath);
+      request.cancellation = cancellation;
+      exchange(std::move(request), [operation = self()](const ServerResponse &response) -> void { operation->onLegacyPostResponse(response); });
+    }
+
+    /// Takes what an SSE answer of the legacy transport carries: its messages, and among them
+    /// the response to @p awaited.
+    auto takeLegacyEvents(const ServerResponse &response, const std::optional<jsonrpc::RequestId> &awaited) -> void
+    {
+      LegacyState &legacy = legacyState();
+      ParsedLegacySsePayload parsed = impl->parseLegacySseResponse(response, legacy);
+      if (parsed.endpoint.has_value())
+      {
+        legacy.postPath = impl->resolveLegacyPath(*parsed.endpoint, legacy.postPath);
+      }
+
+      appendMessagesAndCaptureResponse(result, std::move(parsed.messages), awaited);
+    }
+
+    // NOLINTNEXTLINE(readability-function-cognitive-complexity) - one branch per kind of answer
+    auto onLegacyPostResponse(const ServerResponse &response) -> void
+    {
+      impl->captureSessionFromInitializeResponse(message, response);
+      result.statusCode = response.statusCode;
+      if (response.statusCode != kStatusAccepted && response.statusCode != kStatusOk)
+      {
+        throw unexpectedStatus(response, "202 or 200");
+      }
+
+      if (isNotificationOrResponse(message))
+      {
+        if (response.statusCode == kStatusOk && responseContentType(response) == ResponseContentType::kSse)
+        {
+          takeLegacyEvents(response, std::nullopt);
+        }
+
+        complete();
+        return;
+      }
+
+      if (!isRequestMessage(message))
+      {
+        throw std::runtime_error("Unsupported JSON-RPC message kind for legacy HTTP+SSE send.");
+      }
+
+      if (response.statusCode == kStatusOk)
+      {
+        const ResponseContentType contentType = responseContentType(response);
+        if (contentType == ResponseContentType::kJson)
+        {
+          if (response.body.size() > impl->options.limits.maxMessageSizeBytes)
+          {
+            throw std::runtime_error("JSON response exceeds configured max message size.");
+          }
+
+          const jsonrpc::Message bodyMessage = jsonrpc::parseMessage(response.body);
+          const std::optional<jsonrpc::Response> parsedResponse = asResponse(bodyMessage);
+          if (!parsedResponse.has_value())
+          {
+            throw std::runtime_error("application/json response did not contain a JSON-RPC response object.");
+          }
+
+          result.response = parsedResponse;
+          complete();
+          return;
+        }
+
+        if (contentType == ResponseContentType::kSse)
+        {
+          takeLegacyEvents(response, requestId);
+          if (result.response.has_value())
+          {
+            complete();
+            return;
+          }
+        }
+        else if (!response.body.empty())
+        {
+          throw std::runtime_error("Legacy HTTP+SSE request response used an unsupported content type.");
+        }
+      }
+
+      pollLegacy(0);
+    }
+
+    /// Asks the SSE stream for the response to the request: attempt @p attempt of
+    /// `limits.maxRetryAttempts`, each one after the first a retry delay later.
+    auto pollLegacy(std::uint32_t attempt) -> void
+    {
+      if (attempt >= impl->options.limits.maxRetryAttempts)
+      {
+        throw std::runtime_error("Exceeded configured legacy SSE retry attempts without receiving a matching JSON-RPC response.");
+      }
+      if (cancellation->isCancelled())
+      {
+        throw std::runtime_error(std::string(kSseStreamTerminatedError));
+      }
+
+      if (attempt == 0)
+      {
+        getLegacyEvents(attempt);
+        return;
+      }
+
+      backoff(legacyState().retryMilliseconds,
+              [operation = self(), attempt](bool waited) -> void
+              {
+                if (!waited)
+                {
+                  throw std::runtime_error(std::string(kSseStreamTerminatedError));
+                }
+                operation->getLegacyEvents(attempt);
+              });
+    }
+
+    auto getLegacyEvents(std::uint32_t attempt) -> void
+    {
+      ServerRequest request = impl->makeLegacyGetRequest(legacyState());
+      request.cancellation = cancellation;
+      exchange(std::move(request),
+               [operation = self(), attempt](const ServerResponse &response) -> void
+               {
+                 operation->result.statusCode = response.statusCode;
+                 operation->takeLegacyEvents(response, operation->requestId);
+                 if (operation->result.response.has_value())
+                 {
+                   operation->complete();
+                   return;
+                 }
+                 operation->pollLegacy(attempt + 1);
+               });
     }
 
     /// The operation has its result.
@@ -2941,9 +3014,9 @@ struct StreamableHttpClient::Impl : std::enable_shared_from_this<StreamableHttpC
   StreamableHttpClientOptions options;
   RequestExecutor requestExecutor;
   AsyncRequestExecutor asyncExecutor;
-  /// The calls of `requestExecutor`, when `serializeExecutorCalls` is set: one at a time, each
-  /// where its operation runs the application's code, and no lock is held meanwhile.
-  std::shared_ptr<OneAtATime> executorCalls = std::make_shared<OneAtATime>();
+  /// The turn of the calls of `requestExecutor` when `serializeExecutorCalls` is set: one runs
+  /// at a time, where its operation runs the application's code, and no lock is held meanwhile.
+  std::shared_ptr<TurnTaking> executorTurn = std::make_shared<TurnTaking>();
   /// Where the operations run that nothing waits for; null: the shared runtime.
   std::shared_ptr<runtime::Runtime> runtime;
   /// Entered for every call of a hook of the application (token provider, waitBeforeReconnect,
@@ -2952,8 +3025,8 @@ struct StreamableHttpClient::Impl : std::enable_shared_from_this<StreamableHttpC
   mutable ::mcp::detail::AsyncScope hookCalls;
   bool legacyFallbackEnabled = false;
   std::optional<ParsedHttpEndpointUrl> parsedBaseEndpoint;
-  /// The legacy HTTP+SSE transport handles one message at a time: its sends, one at a time.
-  std::shared_ptr<OneAtATime> legacySends = std::make_shared<OneAtATime>();
+  /// The turn of the sends of the legacy HTTP+SSE transport, which handles one message at a time.
+  std::shared_ptr<TurnTaking> legacyTurn = std::make_shared<TurnTaking>();
   /// Touched only by the legacy send whose turn it is.
   std::optional<LegacyState> legacyState;
   /// Set together with legacyState; the fallback is never left.

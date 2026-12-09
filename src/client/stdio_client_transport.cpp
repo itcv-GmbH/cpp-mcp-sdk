@@ -109,6 +109,30 @@ static auto sendFailure(std::string_view message) -> SendCompletion::Error
   return SendCompletion::Error::failed(std::string(message), std::make_exception_ptr(std::runtime_error(std::string(message))));
 }
 
+/// What a thread of the transport reports with. Such a thread runs no code of the application,
+/// also not once the runtime has been shut down, when a report is made where it is raised:
+/// the report goes to the handler executor, and a runtime that was shut down lets go of it.
+static auto reporterForThreads(const std::shared_ptr<runtime::Runtime> &runtime, const ErrorReporter &reporter) -> ErrorReporter
+{
+  if (!reporter)
+  {
+    return {};
+  }
+
+  return [runtime, reporter](const ErrorEvent &event) -> void
+  {
+    try
+    {
+      boost::asio::post(runtime->handlerExecutor(),
+                        [reporter, component = std::string(event.component()), message = std::string(event.message())]() -> void { reportError(reporter, component, message); });
+    }
+    catch (...)  // NOLINT(bugprone-empty-catch)
+    {
+      // Not posted: nobody is told.
+    }
+  };
+}
+
 /// On the deliver strand: a line of the child.
 static auto deliverLine(StdioChannel &channel, const StdioCallbacks &callbacks, const std::string &line) -> void
 {
@@ -490,7 +514,7 @@ private:
     spawnOptions.argv.insert(spawnOptions.argv.end(), options_.arguments.begin(), options_.arguments.end());
     spawnOptions.envOverrides = options_.environment;
     spawnOptions.stderrMode = transport::StdioClientStderrMode::kCapture;
-    spawnOptions.errorReporter = callbacks_->errorReporter;
+    spawnOptions.errorReporter = reporterForThreads(runtime_, callbacks_->errorReporter);
 
     transport::StdioSubprocess subprocess = transport::StdioTransport::spawnSubprocess(spawnOptions);
     if (!subprocess.valid())
@@ -504,7 +528,7 @@ private:
     {
       run.reader = std::make_unique<runtime::detail::ReaderThread>([channel = run.channel, callbacks = callbacks_]() -> void { readChild(channel, callbacks); },
                                                                    [channel = run.channel]() -> void { SubprocessAccess::interrupt(channel->subprocess); },
-                                                                   callbacks_->errorReporter);
+                                                                   reporterForThreads(runtime_, callbacks_->errorReporter));
     }
     catch (...)
     {

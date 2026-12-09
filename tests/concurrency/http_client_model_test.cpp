@@ -1166,5 +1166,166 @@ TEST_CASE("http client: stop() in a token provider returns while another thread 
   CHECK(isReadyWithin(pending, kMustHappen));
 }
 
+TEST_CASE("http client: the legacy HTTP+SSE fallback completes while another executor call waits behind the initialize POST", "[concurrency][cm]")
+{
+  struct PeerState
+  {
+    Latch initializeParked;
+    Latch releaseInitialize;
+  };
+  const auto state = std::make_shared<PeerState>();
+  // A legacy HTTP+SSE server: no Streamable HTTP endpoint at /mcp, an SSE stream that names /rpc.
+  const mcp_http::StreamableHttpClient::RequestExecutor executor = [state](const mcp_http::ServerRequest &request) -> mcp_http::ServerResponse
+  {
+    mcp_http::ServerResponse response;
+    response.statusCode = 200;
+    if (request.method == mcp_http::ServerRequestMethod::kGet)
+    {
+      mcp_http::setHeader(response.headers, mcp_http::kHeaderContentType, "text/event-stream");
+      response.body = "event: endpoint\ndata: /rpc\n\n";
+      return response;
+    }
+    if (request.method != mcp_http::ServerRequestMethod::kPost)
+    {
+      return response;
+    }
+
+    const RpcFields fields = rpcFieldsOf(request.body);
+    if (request.path == "/mcp")
+    {
+      if (fields.method == "initialize")
+      {
+        state->initializeParked.open();
+        static_cast<void>(state->releaseInitialize.waitFor(kPeerSafety));
+      }
+      response.statusCode = 404;
+      return response;
+    }
+    if (!fields.id.has_value())
+    {
+      response.statusCode = 202;
+      return response;
+    }
+
+    mcp_http::setHeader(response.headers, mcp_http::kHeaderContentType, "application/json");
+    response.body = jsonRpcResultBody(*fields.id, fields.method == "initialize" ? initializeResult() : resultFor(fields.method));
+    return response;
+  };
+
+  // One thread for the hooks of the application: whatever waits for another call of the
+  // executor must not hold it.
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = makeRuntime(1, 1, 1);
+  mcp::lifecycle::session::SessionOptions sessionOptions;
+  sessionOptions.runtime = runtime;
+  const std::shared_ptr<Client> client = Client::create(sessionOptions);
+  mcp_http::StreamableHttpClientOptions options;
+  options.endpointUrl = "http://127.0.0.1:9/mcp";
+  options.enableLegacyHttpSseFallback = true;
+  options.enableGetListen = false;
+  REQUIRE(options.serializeExecutorCalls);
+  client->connectHttp(std::move(options), executor);
+  client->start();
+  const ScopeExit cleanup(
+    [&state, &client]() -> void
+    {
+      state->releaseInitialize.open();
+      client->stop();
+    });
+
+  std::future<Response> initialized = client->initialize();
+  REQUIRE(state->initializeParked.waitFor(kMustHappen));
+  // Allowed while the session initializes. Its call of the executor waits for the POST that is
+  // parked, and is due before the calls the fallback makes.
+  std::future<Response> pinged = client->sendRequest("ping", JsonValue::object());
+  state->releaseInitialize.open();
+
+  REQUIRE(isReadyWithin(initialized, kMustHappen));
+  CHECK(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(initialized.get()));
+  CHECK(isReadyWithin(pinged, kMustHappen));
+}
+
+TEST_CASE("http client: executor calls that wait for their turn end when the runtime is shut down", "[concurrency][cm]")
+{
+  // As many as the router keeps in flight at most, less the one that is parked.
+  constexpr int kQueued = 1000;
+
+  struct ExecutorState
+  {
+    Latch parked;
+    Latch release;
+  };
+  const auto state = std::make_shared<ExecutorState>();
+  const mcp_http::StreamableHttpClient::RequestExecutor executor = [state](const mcp_http::ServerRequest &request) -> mcp_http::ServerResponse
+  {
+    mcp_http::ServerResponse response;
+    if (request.method == mcp_http::ServerRequestMethod::kGet)
+    {
+      response.statusCode = 405;
+      return response;
+    }
+    response.statusCode = 200;
+    if (request.method != mcp_http::ServerRequestMethod::kPost)
+    {
+      return response;
+    }
+
+    const RpcFields fields = rpcFieldsOf(request.body);
+    if (!fields.id.has_value())
+    {
+      response.statusCode = 202;
+      return response;
+    }
+    if (fields.method == "test/park")
+    {
+      state->parked.open();
+      static_cast<void>(state->release.waitFor(kPeerSafety));
+    }
+
+    mcp_http::setHeader(response.headers, mcp_http::kHeaderContentType, "application/json");
+    response.body = jsonRpcResultBody(*fields.id, fields.method == "initialize" ? initializeResult() : resultFor(fields.method));
+    return response;
+  };
+
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = makeRuntime(1, 1, 1);
+  mcp::lifecycle::session::SessionOptions sessionOptions;
+  sessionOptions.runtime = runtime;
+  const std::shared_ptr<Client> client = Client::create(sessionOptions);
+  mcp_http::StreamableHttpClientOptions options;
+  options.endpointUrl = "http://127.0.0.1:9/mcp";
+  options.enableGetListen = false;
+  REQUIRE(options.serializeExecutorCalls);
+  client->connectHttp(std::move(options), executor);
+  client->start();
+  const ScopeExit cleanup(
+    [&state, &client]() -> void
+    {
+      state->release.open();
+      client->stop();
+    });
+  REQUIRE(initializeClient(*client));
+
+  const auto answered = std::make_shared<std::atomic<int>>(0);
+  client->sendRequestAsync("test/park", JsonValue::object(), [answered](const Response &) -> void { answered->fetch_add(1); });
+  REQUIRE(state->parked.waitFor(kMustHappen));
+  for (int index = 0; index < kQueued; ++index)
+  {
+    client->sendRequestAsync("test/queued", JsonValue::object(), [answered](const Response &) -> void { answered->fetch_add(1); });
+  }
+
+  // None of the calls that wait gets a thread any more: each is let go of when its turn
+  // comes, which is when the one before it was let go of. That must not nest a thousand deep.
+  std::thread shutter([runtime]() -> void { runtime->shutdown(); });
+  static_cast<void>(eventually([&runtime]() -> bool { return runtime->isShutdown(); }));
+  state->release.open();
+  if (!cm_support::completesWithin(kMustHappen, [&shutter]() -> void { shutter.join(); }))
+  {
+    cm_support::failAndAbandon("Runtime::shutdown() did not return after the executor call it waited for had returned");
+  }
+
+  requireReturnsWithin(
+    kMustHappen, [client]() -> void { client->stop(); }, []() -> void {}, "Client::stop() did not return after the runtime was shut down with executor calls waiting");
+  CHECK(answered->load() == kQueued + 1);
+}
+
 // NOLINTEND(llvm-prefer-static-over-anonymous-namespace, readability-function-cognitive-complexity, cppcoreguidelines-avoid-magic-numbers,
 // readability-magic-numbers)

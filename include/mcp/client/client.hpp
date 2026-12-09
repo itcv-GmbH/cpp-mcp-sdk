@@ -111,14 +111,18 @@ namespace mcp::client
  *   listenTasks(), dispatchSubscriptionListen(), registerSubscriptionHandler()) run one at a
  *   time, in the order the notifications arrived, also for one passed to handleNotification()
  *   or handleMessage().
- * - handleRequest() runs the handler on the calling thread and returns its answer.
+ * - handleRequest() runs the handler on the calling thread and returns its answer (on
+ *   runtime::Runtime::manual(): when the runtime is polled).
  * - A ResponseCallback (sendRequestAsync) runs once, on the handler executor too, one at a time
  *   with the notification handlers and in the order the responses arrived. It gets an error
  *   response when the request could not be sent, timed out, or was still pending when stop()
  *   ran; stop() returns after the callback has run.
  * - The ErrorReporter of the session options is called on the handler executor as well, in the
  *   queue of the notification handlers, whatever thread found the error. A report whose turn
- *   comes after stop() has begun is dropped.
+ *   comes after stop() has begun is dropped. Two exceptions: what create() reports while it
+ *   builds the client is reported on the calling thread; and once the runtime has been shut
+ *   down no handler executor is left, so a report is then made on the thread of the
+ *   application that ran into the error, like every callback that is still queued.
  *
  * @section Exceptions
  *
@@ -415,7 +419,8 @@ public:
   /// and response callbacks that run. What the peer sent before and has not reached a handler
   /// yet either reaches it before stop() returns or never: a request whose handler has not
   /// started is not handled. Nothing of what was going on calls into the application after
-  /// stop() has returned. A call made on a stopped client fails; the callback of a
+  /// stop() has returned. A call made on a stopped client fails: a request handed to
+  /// handleRequest() is answered with an error and reaches no handler, and the callback of a
   /// sendRequestAsync() made then gets its error on the handler executor.
   /// stop() may be called on every thread and more than once: the transport is stopped
   /// once, and each call returns when the client has stopped. A request handler, a notification

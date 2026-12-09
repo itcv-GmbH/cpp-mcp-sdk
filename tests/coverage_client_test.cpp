@@ -733,31 +733,23 @@ TEST_CASE("Coverage client: sampling task workers report rejections and failures
     REQUIRE(pollUntil([&] { return unknownExceptionReports() == 1U; }));
   }
 
-  SECTION("Managed posts are refused after stop(): the task is cancelled, not hung")
+  SECTION("A task-augmented request handed over after stop() is refused instead of creating a task")
   {
+    const auto handlerCalls = std::make_shared<std::atomic<int>>(0);
     client->setSamplingCreateMessageHandler(
-      [](const mcp::client::SamplingCreateMessageContext &, const mcp::jsonrpc::JsonValue &) -> std::optional<mcp::jsonrpc::JsonValue>
+      [handlerCalls](const mcp::client::SamplingCreateMessageContext &, const mcp::jsonrpc::JsonValue &) -> std::optional<mcp::jsonrpc::JsonValue>
       {
-        mcp::jsonrpc::JsonValue result = mcp::jsonrpc::JsonValue::object();
-        result["role"] = "assistant";
-        result["model"] = "m";
-        result["content"] = mcp::jsonrpc::JsonValue::parse(R"({"type":"text","text":"ok"})");
-        return result;
+        handlerCalls->fetch_add(1);
+        return std::nullopt;
       });
 
     client->stop();
 
-    const auto accepted = client->handleRequest(mcp::jsonrpc::RequestContext {}, makeCreate(9331, withTask(basicSamplingParams(), mcp::jsonrpc::JsonValue::object()))).get();
-    const auto *accept = std::get_if<mcp::jsonrpc::SuccessResponse>(&accepted);
-    REQUIRE(accept != nullptr);
-    REQUIRE(accept->result.contains("task"));
-    const std::string taskId = accept->result["task"]["taskId"].as<std::string>();
-
-    const auto terminal = client->handleRequest(mcp::jsonrpc::RequestContext {}, createTaskResult(9332, taskId)).get();
-    const auto *error = std::get_if<mcp::jsonrpc::ErrorResponse>(&terminal);
+    const auto refused = client->handleRequest(mcp::jsonrpc::RequestContext {}, makeCreate(9331, withTask(basicSamplingParams(), mcp::jsonrpc::JsonValue::object()))).get();
+    const auto *error = std::get_if<mcp::jsonrpc::ErrorResponse>(&refused);
     REQUIRE(error != nullptr);
-    REQUIRE(error->error.message == "Task cancelled because client is stopping.");
-    REQUIRE(taskStatusOf(client, taskId) == "cancelled");
+    REQUIRE(error->error.message == "Client is stopped.");
+    REQUIRE(handlerCalls->load() == 0);
   }
 }
 
