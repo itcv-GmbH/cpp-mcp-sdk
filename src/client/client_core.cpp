@@ -21,6 +21,7 @@
 
 #include "client/client_internal.hpp"
 #include "client/client_result_parsing.hpp"
+#include "jsonrpc/router_access.hpp"
 #include "mcp/auth/access_token_provider.hpp"
 #include "mcp/auth/access_token_rejection.hpp"
 #include "mcp/ext/extension_descriptor.hpp"
@@ -633,6 +634,8 @@ struct Client::Core::StoppedState
   std::shared_ptr<transport::Transport> transport;
   std::vector<ProbeWaiter> probeWaiters;
   std::deque<DeferredWork> deferred;
+  /// True when this call is counted in stopsWaiting_.
+  bool waits = false;
 };
 
 auto Client::Core::beginStop(StoppedState &taken) -> std::optional<::mcp::detail::AsyncScope::Invocation>
@@ -652,6 +655,10 @@ auto Client::Core::beginStop(StoppedState &taken) -> std::optional<::mcp::detail
   taken.deferred.swap(deferred_);
   taken.probeWaiters.swap(probeWaiters_);
   taken.drained = drainActiveSubscriptionsLocked();
+  // Under the same lock as stopStarted_: no other call of stop() finds the client stopping
+  // and nobody waiting.
+  ++stopsWaiting_;
+  taken.waits = true;
   return stopWork_.tryEnter();
 }
 
@@ -749,6 +756,31 @@ auto Client::Core::stopUntil(const StopDeadline &deadline) -> bool
   // Declared first: the handlers of the application it takes over are destroyed last, when
   // this call holds nothing and waits for nothing.
   StoppedState taken;
+  /// Takes this call out of stopsWaiting_ again when it returns.
+  struct Waiting
+  {
+    Core *core;
+    StoppedState *state;
+
+    Waiting(Core &coreIn, StoppedState &stateIn) noexcept
+      : core(&coreIn)
+      , state(&stateIn)
+    {
+    }
+    Waiting(const Waiting &) = delete;
+    Waiting(Waiting &&) = delete;
+    auto operator=(const Waiting &) -> Waiting & = delete;
+    auto operator=(Waiting &&) -> Waiting & = delete;
+    ~Waiting()
+    {
+      if (state->waits)
+      {
+        const std::scoped_lock lock(core->mutex_);
+        --core->stopsWaiting_;
+      }
+    }
+  };
+  const Waiting waiting(*this, taken);
   bool inTime = true;
   {
     // The first call stops the client and holds a frame of stopWork_ while it does. No lock is
@@ -758,13 +790,28 @@ auto Client::Core::stopUntil(const StopDeadline &deadline) -> bool
     {
       inTime = stopTransportAndRequests(taken, deadline);
     }
-    else if (!isCalledBy(taken.transport))
+    else
     {
-      // Another call is stopping the client: this one returns when that is done. A call the
-      // transport made is the exception, because the stop that is running waits for that call.
-      if (!stopWork_.joinUntil(deadline))
+      // Another call is stopping the client, or has stopped it: this one returns when that is
+      // done. A call the transport made is the exception, because the stop that is running
+      // waits for that call.
+      const bool calledByTransport = isCalledBy(taken.transport);
+      if (!calledByTransport && !stopWork_.joinUntil(deadline))
       {
         return false;  // the stop that is running goes on; this call has changed nothing
+      }
+      // A stop made from inside a call into the application waits for no other such call
+      // while another stop does: that stop waits for the call this one is made from, so this
+      // one must not wait for whatever that stop is made from.
+      const bool insideCall = calledByTransport || scope_.isCurrentThreadActive() || jsonrpc::detail::RouterAccess::isCallingThreadInside(router_);
+      {
+        const std::scoped_lock lock(mutex_);
+        if (insideCall && stopsWaiting_ > 0)
+        {
+          return true;
+        }
+        ++stopsWaiting_;
+        taken.waits = true;
       }
       // A stop that gave up waiting has left the transport's calls into the application to
       // the stops after it.

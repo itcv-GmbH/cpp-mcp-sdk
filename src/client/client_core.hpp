@@ -421,7 +421,8 @@ private:
   /// What errorReporter_ is: calls report() once the core exists.
   static auto makeReporter(const std::shared_ptr<Reports> &reports) -> sdk::ErrorReporter;
   /// Decides which stop() stops the client: the first one gets the frame of stopWork_ it holds
-  /// while it does, and in @p taken what it has to end. Every call gets the transport.
+  /// while it does, and in @p taken what it has to end. Every call gets the transport, and
+  /// learns whether another call of stop() is in progress.
   auto beginStop(StoppedState &taken) -> std::optional<::mcp::detail::AsyncScope::Invocation>;
   /// When a stop() gives up waiting; empty: never.
   using StopDeadline = std::optional<std::chrono::steady_clock::time_point>;
@@ -434,6 +435,10 @@ private:
   auto waitForRouter(const StopDeadline &deadline) noexcept -> bool;
   /// Set by the first stop(); guarded by mutex_.
   bool stopStarted_ = false;
+  /// The calls of stop() that wait for the calls into the application: the one that stops the
+  /// client and every later one, except those that stopUntil() lets return because another
+  /// one waits. Guarded by mutex_.
+  std::size_t stopsWaiting_ = 0;
   /// Holds the frame of the stop() that stops the client; the other calls of stop() join it.
   ::mcp::detail::AsyncScope stopWork_;
   mutable std::mutex mutex_;

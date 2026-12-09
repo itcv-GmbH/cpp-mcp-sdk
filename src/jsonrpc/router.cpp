@@ -27,6 +27,7 @@
 #include <boost/system/error_code.hpp>
 #include <jsoncons/json.hpp>
 
+#include "jsonrpc/router_access.hpp"
 #include "mcp/detail/async_scope.hpp"
 #include "mcp/detail/cancel_source.hpp"
 #include "mcp/detail/completion.hpp"
@@ -1148,6 +1149,9 @@ public:
   auto waitForActiveCallbacks() noexcept -> void { quiesce(); }
 
   auto waitForActiveCallbacks(std::chrono::milliseconds timeout) noexcept -> bool { return quiesceUntil(std::chrono::steady_clock::now() + timeout); }
+
+  /// True when the calling thread is inside a handler or a queued callback that this core runs.
+  [[nodiscard]] auto isCallingThreadInside() const noexcept -> bool { return activity_.isCurrentThreadActive(); }
 
   /// Puts @p callback into the ordered callback queue, behind what is queued already.
   auto queueCallback(std::function<void()> callback) -> void
@@ -2324,6 +2328,12 @@ auto Router::emitProgress(const RequestContext &context, const RequestId &progre
 {
   const std::shared_ptr<Core> core = core_;
   return core != nullptr && core->emitProgress(context, progressToken, progress, total, std::move(message));
+}
+
+auto detail::RouterAccess::isCallingThreadInside(const Router &router) noexcept -> bool
+{
+  const std::shared_ptr<Router::Core> core = router.core_;
+  return core != nullptr && core->isCallingThreadInside();
 }
 
 }  // namespace mcp::jsonrpc

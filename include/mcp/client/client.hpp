@@ -445,8 +445,10 @@ public:
   /// callback it was called from, nor for callbacks queued behind that one. stop() waits for a
   /// hook of the HTTP transport that is being called: the token provider, waitBeforeReconnect,
   /// reconnectDelay, a RequestExecutor, dnsResolver and addressFilter (apart from the calls
-  /// for the DELETE named above). Called from inside such a hook, it does not wait for a stop
-  /// that another thread is running, because that stop waits for the hook. A
+  /// for the DELETE named above). A stop() made from inside a handler, a callback or such a
+  /// hook while another call of stop() is waiting waits for no call into the application:
+  /// the other stop() waits for them, and for the call this one was made from (two stops
+  /// made from inside two such calls would else wait for each other). A
   /// sendNotification(), or a send of the legacy HTTP+SSE fallback, that waits on its thread
   /// for a RequestExecutor that is busy (serializeExecutorCalls) ends with an error when
   /// stop() begins, so a handler that makes such a call does not keep a stop() waiting that
@@ -462,7 +464,8 @@ public:
   /// once it has returned. stop() and the destructor wait for them; the HTTP transport's
   /// session DELETE, which a stop that gave up waiting for a hook has not sent, is sent by
   /// the stop() or destructor that finds the hook returned, unless that one is itself
-  /// called from inside a call the transport makes.
+  /// called from inside a call the transport makes. A call that returns without waiting
+  /// because another stop() waits (see stop()) returns true.
   /// It also returns false when the stop() of another thread was still stopping the
   /// transport and the pending requests at the end of @p timeout: that stop goes on, and
   /// this call has changed nothing.

@@ -26,6 +26,11 @@
 namespace mcp::jsonrpc
 {
 
+namespace detail
+{
+struct RouterAccess;
+}  // namespace detail
+
 /**
  * @brief JSON-RPC message routing and dispatch over a `mcp::runtime::Runtime`.
  *
@@ -188,6 +193,8 @@ public:
                     std::optional<std::string> message = std::nullopt) -> bool;
 
 private:
+  friend struct detail::RouterAccess;
+
   class Core;
   std::shared_ptr<Core> core_;
 };

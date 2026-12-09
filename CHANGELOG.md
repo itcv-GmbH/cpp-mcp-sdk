@@ -180,8 +180,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   transport is stopped once and each call returns when the client has stopped. It waits for a hook of the HTTP
   transport that is being called (token provider, `waitBeforeReconnect`, `reconnectDelay`, a `RequestExecutor`,
   `dnsResolver`, `addressFilter`), also when the runtime's blocking executor makes the call, and an exchange that
-  was cancelled calls neither `dnsResolver` nor `addressFilter` again. A call made from inside such a hook does not
-  wait for a stop another thread is running, because that stop waits for the hook.
+  was cancelled calls neither `dnsResolver` nor `addressFilter` again. A `stop()` made from inside a handler, a
+  callback or such a hook while another `stop()` is waiting waits for no call into the application: the other
+  `stop()` waits for them and for the call this one was made from.
 - `Client::stop()` gives up a request of the peer whose handler has not started yet: the handler does not run, also
   not after `stop()` has returned. Handlers that run are waited for, as before. The work of a task-augmented request
   that has not started is given up the same way, and a client that is stopping sends no `notifications/tasks/status`.

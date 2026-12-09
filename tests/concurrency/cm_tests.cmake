@@ -109,6 +109,39 @@ mcp_add_cm_test(mcp_sdk_test_client_model concurrency/client_model_test.cpp)
 
 # Package HCL: HTTP client transport (plan section 8.8; registry package CM).
 mcp_add_cm_test(mcp_sdk_test_http_client_model concurrency/http_client_model_test.cpp)
+# The stop table: every call into the application against every other one (plan section 13).
+# Its parts are hidden cases; each is a CTest test of its own, so that ctest runs them side by
+# side (a part takes up to a minute in a plain build, several times that under a sanitizer).
+mcp_add_cm_test(mcp_sdk_test_http_client_stop_table concurrency/http_client_stop_table_test.cpp)
+add_test(NAME mcp_sdk_test_http_client_stop_table_builtin_stop COMMAND mcp_sdk_test_http_client_stop_table "[stop-table-builtin-stop]")
+add_test(NAME mcp_sdk_test_http_client_stop_table_builtin_timeout COMMAND mcp_sdk_test_http_client_stop_table "[stop-table-builtin-timeout]")
+add_test(NAME mcp_sdk_test_http_client_stop_table_builtin_drop COMMAND mcp_sdk_test_http_client_stop_table "[stop-table-builtin-drop]")
+add_test(NAME mcp_sdk_test_http_client_stop_table_builtin_two COMMAND mcp_sdk_test_http_client_stop_table "[stop-table-builtin-two]")
+add_test(NAME mcp_sdk_test_http_client_stop_table_executor_stop COMMAND mcp_sdk_test_http_client_stop_table "[stop-table-executor-stop]")
+add_test(NAME mcp_sdk_test_http_client_stop_table_executor_timeout COMMAND mcp_sdk_test_http_client_stop_table "[stop-table-executor-timeout]")
+add_test(NAME mcp_sdk_test_http_client_stop_table_executor_drop COMMAND mcp_sdk_test_http_client_stop_table "[stop-table-executor-drop]")
+add_test(NAME mcp_sdk_test_http_client_stop_table_executor_two COMMAND mcp_sdk_test_http_client_stop_table "[stop-table-executor-two]")
+add_test(NAME mcp_sdk_test_http_client_stop_table_turns_stop COMMAND mcp_sdk_test_http_client_stop_table "[stop-table-turns-stop]")
+add_test(NAME mcp_sdk_test_http_client_stop_table_turns_timeout COMMAND mcp_sdk_test_http_client_stop_table "[stop-table-turns-timeout]")
+add_test(NAME mcp_sdk_test_http_client_stop_table_turns_drop COMMAND mcp_sdk_test_http_client_stop_table "[stop-table-turns-drop]")
+add_test(NAME mcp_sdk_test_http_client_stop_table_turns_two COMMAND mcp_sdk_test_http_client_stop_table "[stop-table-turns-two]")
+set_tests_properties(
+    mcp_sdk_test_http_client_stop_table_builtin_stop
+    mcp_sdk_test_http_client_stop_table_builtin_timeout
+    mcp_sdk_test_http_client_stop_table_builtin_drop
+    mcp_sdk_test_http_client_stop_table_builtin_two
+    mcp_sdk_test_http_client_stop_table_executor_stop
+    mcp_sdk_test_http_client_stop_table_executor_timeout
+    mcp_sdk_test_http_client_stop_table_executor_drop
+    mcp_sdk_test_http_client_stop_table_executor_two
+    mcp_sdk_test_http_client_stop_table_turns_stop
+    mcp_sdk_test_http_client_stop_table_turns_timeout
+    mcp_sdk_test_http_client_stop_table_turns_drop
+    mcp_sdk_test_http_client_stop_table_turns_two
+    PROPERTIES
+        LABELS "cm;stop_table;mode_legacy"
+        TIMEOUT 1800
+)
 
 # Package STD: stdio transports (plan section 8.11; registry package CM).
 mcp_add_cm_test(mcp_sdk_test_stdio_model concurrency/stdio_model_test.cpp)
