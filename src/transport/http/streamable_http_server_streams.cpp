@@ -91,15 +91,26 @@ auto StreamableHttpServer::Impl::streamBufferEvents() const -> std::size_t
   return limit == 0 ? std::numeric_limits<std::size_t>::max() : limit;
 }
 
-auto StreamableHttpServer::Impl::reportStreamNotOpened(const std::optional<std::string> &chosenStreamId, std::unique_lock<std::mutex> &lock) const -> void
+auto StreamableHttpServer::Impl::reportStreamNotOpened(const std::optional<std::string> &chosenStreamId) const -> void
 {
-  const StreamClosedHandler handler = streamClosedHandler;
-  if (!chosenStreamId.has_value() || !handler)
+  if (!chosenStreamId.has_value())
   {
     return;
   }
 
-  lock.unlock();
+  StreamClosedHandler handler;
+  {
+    const std::scoped_lock lock(mutex);
+    handler = streamClosedHandler;
+  }
+
+  if (!handler)
+  {
+    return;
+  }
+
+  // The stream-closed handler is user code: it runs with no transport lock
+  // held and may call back into the transport (row G-26).
   try
   {
     handler(*chosenStreamId);
@@ -108,7 +119,6 @@ auto StreamableHttpServer::Impl::reportStreamNotOpened(const std::optional<std::
   {
     // The request is refused either way.
   }
-  lock.lock();
 }
 
 auto StreamableHttpServer::Impl::upsertSession(std::string sessionId, SessionLookupState state, std::optional<std::string> negotiatedProtocolVersion) -> void

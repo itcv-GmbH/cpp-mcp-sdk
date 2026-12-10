@@ -526,7 +526,7 @@ TEST_CASE("http server: a verification task the executor kept after throwing sti
   CHECK_FALSE(lateTaskThrew.load());
 }
 
-TEST_CASE("http server: a verification waiting on its executor does not block other calls into the transport", "[concurrency][gap][cm-prefix][GAP-N-301]")
+TEST_CASE("http server: a verification waiting on its executor does not block other calls into the transport", "[concurrency][gap][GAP-N-301]")
 {
   auto kept = std::make_shared<KeptTasks>();
   mcp_http::StreamableHttpServerOptions options;
@@ -561,7 +561,7 @@ TEST_CASE("http server: a verification waiting on its executor does not block ot
 
 // --- G-26: callbacks under the transport lock --------------------------------------------------
 
-TEST_CASE("http server: a required-scopes resolver may call back into the transport", "[concurrency][gap][cm-prefix][GAP-P-303]")
+TEST_CASE("http server: a required-scopes resolver may call back into the transport", "[concurrency][gap][GAP-P-303]")
 {
   auto reentry = std::make_shared<Reentry>();
   mcp_http::StreamableHttpServerOptions options;
@@ -590,7 +590,7 @@ TEST_CASE("http server: a required-scopes resolver may call back into the transp
   CHECK(reentry->result() == std::optional<std::string> {"unknown"});
 }
 
-TEST_CASE("http server: a token verifier may call back into the transport", "[concurrency][gap][cm-prefix][GAP-P-304]")
+TEST_CASE("http server: a token verifier may call back into the transport", "[concurrency][gap][GAP-P-304]")
 {
   auto reentry = std::make_shared<Reentry>();
   auto verifier = std::make_shared<RecordingVerifier>(
@@ -614,7 +614,7 @@ TEST_CASE("http server: a token verifier may call back into the transport", "[co
   CHECK(reentry->result() == std::optional<std::string> {"0"});
 }
 
-TEST_CASE("http server: a stream-opened handler may call back into the transport", "[concurrency][gap][cm-prefix][GAP-P-305]")
+TEST_CASE("http server: a stream-opened handler may call back into the transport", "[concurrency][gap][GAP-P-305]")
 {
   auto reentry = std::make_shared<Reentry>();
   mcp_http::StreamableHttpServer server;
@@ -656,7 +656,7 @@ TEST_CASE("http server: a request refused with 409 for a stream id in use leaves
   CHECK(server.enqueueServerMessageToStream("listen-dup", changeNotification()));
 }
 
-TEST_CASE("http server: a throwing stream-opened handler still reports the stream as not opened", "[concurrency][gap][cm-prefix][GAP-P-308]")
+TEST_CASE("http server: a throwing stream-opened handler still reports the stream as not opened", "[concurrency][gap][GAP-P-308]")
 {
   const ClosedReports closed;
   mcp_http::StreamableHttpServer server;
@@ -675,7 +675,7 @@ TEST_CASE("http server: a throwing stream-opened handler still reports the strea
   CHECK(closed.ids() == std::vector<std::string> {"listen-throw"});
 }
 
-TEST_CASE("http server: a throwing stream-opened handler leaves no stream record behind", "[concurrency][gap][cm-prefix][GAP-N-302]")
+TEST_CASE("http server: a throwing stream-opened handler leaves no stream record behind", "[concurrency][gap][GAP-N-302]")
 {
   mcp_http::StreamableHttpServer server;
   server.setRequestHandler(listenHandler("listen-leak"));

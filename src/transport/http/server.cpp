@@ -194,12 +194,21 @@ auto StreamableHttpServer::Impl::handleGet(const ServerRequest &request, Authori
     return statusResponse(kStatusMethodNotAllowed);
   }
 
-  RequestValidationResult validation = validate(request, RequestKind::kOther, options.http.requireSessionId);
+  RequestValidationResult validation;
+  {
+    // The session resolver reads the transport's session table: the lock is
+    // held for the lookup only.
+    const std::scoped_lock lock(mutex);
+    validation = validate(request, RequestKind::kOther, options.http.requireSessionId);
+  }
+
   if (!validation.accepted)
   {
     return rejectValidation(validation);
   }
 
+  // The scopes resolver and the token verifier are user code: they run with
+  // no transport lock held and may call back into the transport (row G-26).
   const std::optional<ServerResponse> authorizationRejection = authorizeRequest(request, validation, pass);
   if (authorizationRejection.has_value())
   {
@@ -209,6 +218,7 @@ auto StreamableHttpServer::Impl::handleGet(const ServerRequest &request, Authori
   const auto lastEventId = getHeader(request.headers, kHeaderLastEventId);
   if (!lastEventId.has_value())
   {
+    const std::scoped_lock lock(mutex);
     StreamState &stream = createStream(validation.sessionId, StreamKind::kGet);
     emitPendingMessages(stream);
 
@@ -227,6 +237,7 @@ auto StreamableHttpServer::Impl::handleGet(const ServerRequest &request, Authori
     return jsonResponse(kStatusBadRequest, makeJsonRpcErrorBody("Invalid Last-Event-ID"));
   }
 
+  const std::scoped_lock lock(mutex);
   const auto streamIt = streams.find(eventCursor->streamId);
   if (streamIt == streams.end())
   {
@@ -281,12 +292,21 @@ auto StreamableHttpServer::Impl::handleDelete(const ServerRequest &request, Auth
   }
 
   const bool sessionRequired = true;
-  RequestValidationResult validation = validate(request, RequestKind::kOther, sessionRequired);
+  RequestValidationResult validation;
+  {
+    // The session resolver reads the transport's session table: the lock is
+    // held for the lookup only.
+    const std::scoped_lock lock(mutex);
+    validation = validate(request, RequestKind::kOther, sessionRequired);
+  }
+
   if (!validation.accepted)
   {
     return rejectValidation(validation);
   }
 
+  // The scopes resolver and the token verifier are user code: they run with
+  // no transport lock held and may call back into the transport (row G-26).
   const std::optional<ServerResponse> authorizationRejection = authorizeRequest(request, validation, pass);
   if (authorizationRejection.has_value())
   {
@@ -298,13 +318,17 @@ auto StreamableHttpServer::Impl::handleDelete(const ServerRequest &request, Auth
     return jsonResponse(kStatusBadRequest, makeJsonRpcErrorBody("Missing required MCP-Session-Id"));
   }
 
-  const auto session = sessions.find(*validation.sessionId);
-  if (session == sessions.end())
   {
-    return statusResponse(kStatusNotFound);
+    const std::scoped_lock lock(mutex);
+    const auto session = sessions.find(*validation.sessionId);
+    if (session == sessions.end())
+    {
+      return statusResponse(kStatusNotFound);
+    }
+
+    removeSession(*validation.sessionId);
   }
 
-  removeSession(*validation.sessionId);
   return statusResponse(kStatusNoContent);
 }
 
@@ -339,8 +363,7 @@ auto StreamableHttpServer::Impl::addRoute(HttpRoute route) -> void
   }
 }
 
-auto StreamableHttpServer::Impl::handleRoute(const HttpRoute &route, const ServerRequest &request, std::unique_lock<std::mutex> &lock, AuthorizationPass &pass) const
-  -> ServerResponse
+auto StreamableHttpServer::Impl::handleRoute(const HttpRoute &route, const ServerRequest &request, AuthorizationPass &pass) const -> ServerResponse
 {
   if (request.method == ServerRequestMethod::kOptions)
   {
@@ -370,30 +393,42 @@ auto StreamableHttpServer::Impl::handleRoute(const HttpRoute &route, const Serve
     RequestValidationResult validation;
     validation.accepted = true;
     validation.statusCode = detail::kHttpStatusOk;
+    // The scopes resolver and the token verifier are user code: they run
+    // with no transport lock held and may call back into the transport
+    // (row G-26).
     if (std::optional<ServerResponse> authorizationRejection = authorizeRequest(request, validation, pass); authorizationRejection.has_value())
     {
       return *authorizationRejection;
     }
   }
 
-  const std::function<ServerResponse(const ServerRequest &)> handler = route.handler;
-  lock.unlock();
-  return handler(request);
+  // The route handler is user code: it runs with no transport lock held.
+  return route.handler(request);
 }
 
 auto StreamableHttpServer::Impl::handleRequest(const ServerRequest &request, AuthorizationPass &pass) -> ServerResponse
 {
-  std::unique_lock<std::mutex> lock(mutex);
-
+  // The transport mutex is a leaf: it is held for a routing-table lookup and
+  // never across a handler, the authorization user code, or a wait (row G-26).
   const std::optional<ServerResponse> protectedResourceMetadataResponse = handleProtectedResourceMetadataRequest(request);
   if (protectedResourceMetadataResponse.has_value())
   {
     return *protectedResourceMetadataResponse;
   }
 
-  if (const auto route = routes.find(pathWithoutQuery(request.path)); route != routes.end())
+  std::optional<HttpRoute> route;
   {
-    return handleRoute(route->second, request, lock, pass);
+    const std::scoped_lock lock(mutex);
+    const auto found = routes.find(pathWithoutQuery(request.path));
+    if (found != routes.end())
+    {
+      route = found->second;
+    }
+  }
+
+  if (route.has_value())
+  {
+    return handleRoute(*route, request, pass);
   }
 
   if (legacyCompatibility.enabled)
@@ -405,7 +440,7 @@ auto StreamableHttpServer::Impl::handleRequest(const ServerRequest &request, Aut
 
     if (request.path == legacyCompatibility.postEndpointPath)
     {
-      return request.method == ServerRequestMethod::kPost ? handleLegacyPost(request, lock, pass) : statusResponse(kStatusMethodNotAllowed);
+      return request.method == ServerRequestMethod::kPost ? handleLegacyPost(request, pass) : statusResponse(kStatusMethodNotAllowed);
     }
   }
 
@@ -417,7 +452,7 @@ auto StreamableHttpServer::Impl::handleRequest(const ServerRequest &request, Aut
   switch (request.method)
   {
     case ServerRequestMethod::kPost:
-      return handlePost(request, lock, pass);
+      return handlePost(request, pass);
     case ServerRequestMethod::kGet:
       return handleGet(request, pass);
     case ServerRequestMethod::kDelete:

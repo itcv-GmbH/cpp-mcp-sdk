@@ -54,6 +54,12 @@ public:
   auto setOutboundMessageSender(jsonrpc::OutboundMessageSender sender) -> void;
 
   auto handleRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> std::future<jsonrpc::Response>;
+  /// The completion-driven twin of handleRequest (SRV plan line, first
+  /// consumer: the HTTP runner's request path). The response is delivered
+  /// through @p completion via the Router's completion machinery instead of a
+  /// future, so the caller never waits. handleRequest (future) stays for
+  /// blocking callers.
+  auto asyncHandleRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request, ::mcp::detail::Completion<jsonrpc::Response> completion) -> void;
   auto handleNotification(const jsonrpc::RequestContext &context, const jsonrpc::Notification &notification) -> void;
   auto handleResponse(const jsonrpc::RequestContext &context, const jsonrpc::Response &response) -> bool;
 
@@ -118,6 +124,10 @@ private:
   auto configureSessionInitialization() -> void;
   auto registerCoreHandlers() -> void;
   auto handleModernRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request, const detail::ModernRequestMeta &meta) -> std::future<jsonrpc::Response>;
+  auto asyncHandleModernRequest(const jsonrpc::RequestContext &context,
+                                const jsonrpc::Request &request,
+                                const detail::ModernRequestMeta &meta,
+                                ::mcp::detail::Completion<jsonrpc::Response> completion) -> void;
   auto handleDiscoverRequest(const jsonrpc::Request &request) -> jsonrpc::Response;
   auto respondModernDecorated(jsonrpc::Response response, const jsonrpc::Request &request, jsonrpc::Responder responder) const -> void;
   auto handleToolsListRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response;

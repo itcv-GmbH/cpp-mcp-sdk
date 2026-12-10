@@ -247,7 +247,7 @@ struct StreamableHttpServer::Impl
   /// Tells whoever tracks the handler-chosen stream id @p chosenStreamId
   /// (StreamClosedHandler) that its stream could not be opened. Runs the
   /// handler outside the transport lock.
-  auto reportStreamNotOpened(const std::optional<std::string> &chosenStreamId, std::unique_lock<std::mutex> &lock) const -> void;
+  auto reportStreamNotOpened(const std::optional<std::string> &chosenStreamId) const -> void;
 
   auto initializeLegacyCompatibilityConfiguration() -> void;
   auto initializeAuthorizationConfiguration() -> void;
@@ -347,14 +347,13 @@ struct StreamableHttpServer::Impl
   auto rejectByOriginPolicy(const ServerRequest &request) const -> std::optional<ServerResponse>;
 
   auto handleModernPost(const ServerRequest &request,
-                        std::unique_lock<std::mutex> &lock,
                         const jsonrpc::Message &message,
                         const ModernRequestMetadata &metadata,
                         const std::optional<std::string> &headerVersion,
                         AuthorizationPass &pass) -> ServerResponse;
 
-  auto handlePost(const ServerRequest &request, std::unique_lock<std::mutex> &lock, AuthorizationPass &pass) -> ServerResponse;
-  auto handleLegacyPost(const ServerRequest &request, std::unique_lock<std::mutex> &lock, AuthorizationPass &pass) -> ServerResponse;
+  auto handlePost(const ServerRequest &request, AuthorizationPass &pass) -> ServerResponse;
+  auto handleLegacyPost(const ServerRequest &request, AuthorizationPass &pass) -> ServerResponse;
   auto handleLegacyGet(const ServerRequest &request, AuthorizationPass &pass) -> ServerResponse;
   auto handleGet(const ServerRequest &request, AuthorizationPass &pass) -> ServerResponse;
   auto handleDelete(const ServerRequest &request, AuthorizationPass &pass) -> ServerResponse;
@@ -363,7 +362,7 @@ struct StreamableHttpServer::Impl
   static auto pathWithoutQuery(std::string_view target) -> std::string_view;
 
   auto addRoute(HttpRoute route) -> void;
-  auto handleRoute(const HttpRoute &route, const ServerRequest &request, std::unique_lock<std::mutex> &lock, AuthorizationPass &pass) const -> ServerResponse;
+  auto handleRoute(const HttpRoute &route, const ServerRequest &request, AuthorizationPass &pass) const -> ServerResponse;
   auto handleRequest(const ServerRequest &request, AuthorizationPass &pass) -> ServerResponse;
 
   /// Pushes a message to a specific stream. While a stateless request is

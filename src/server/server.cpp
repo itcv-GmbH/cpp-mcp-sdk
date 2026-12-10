@@ -831,6 +831,101 @@ auto Server::Core::handleModernRequest(const jsonrpc::RequestContext &context, c
   return router_.dispatchRequest(modernContext, request);
 }
 
+auto Server::Core::asyncHandleRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request, ::mcp::detail::Completion<jsonrpc::Response> completion) -> void
+{
+  const detail::ModernRequestMeta meta = detail::parseModernRequestMeta(request.params);
+  if (meta.present)
+  {
+    asyncHandleModernRequest(context, request, meta, std::move(completion));
+    return;
+  }
+
+  // Legacy envelope (no per-request `_meta` version): mirror handleRequest's
+  // lifecycle and state machine exactly, delivering the outcome through the
+  // completion instead of a future.
+  jsonrpc::RequestContext legacyContext = context;
+  if (legacyContext.protocolVersion == mcp::sdk::kProtocolVersion20260728)
+  {
+    // A default/transport context must never look modern for legacy
+    // dispatch: pin to the negotiated legacy revision (or the legacy latest).
+    legacyContext.protocolVersion = session_->negotiatedProtocolVersion().value_or(mcp::sdk::kProtocolVersion20251125);
+  }
+
+  if (!session_->canHandleRequest(request.method))
+  {
+    static_cast<void>(completion.tryComplete(detail::makeLifecycleRejectedResponse(request.id, request.method)));
+    return;
+  }
+
+  if (!isMethodServed(legacyContext, request.method))
+  {
+    static_cast<void>(completion.tryComplete(detail::makeMethodNotFoundResponse(request.id, request.method)));
+    return;
+  }
+
+  applyExtensionContext(legacyContext, request.params, std::nullopt);
+  router_.dispatchInbound(legacyContext, request, std::move(completion));
+}
+
+auto Server::Core::asyncHandleModernRequest(const jsonrpc::RequestContext &context,
+                                            const jsonrpc::Request &request,
+                                            const detail::ModernRequestMeta &meta,
+                                            ::mcp::detail::Completion<jsonrpc::Response> completion) -> void
+{
+  // Subscriptions: `subscriptions/listen` is a long-lived stream and must not
+  // be dispatched through the Router. Mirror handleModernRequest's fallback.
+  if (request.method == kSubscriptionsListenMethod)
+  {
+    static_cast<void>(
+      completion.tryComplete(detail::makeInvalidParamsResponse(request.id, "subscriptions/listen requires a stream-capable transport; use Server::openSubscriptionStream")));
+    return;
+  }
+
+  // Each request is validated independently against the 2026-07-28 revision;
+  // no session state is consulted on this path.
+  if (meta.protocolVersion != mcp::sdk::kProtocolVersion20260728)
+  {
+    static_cast<void>(completion.tryComplete(detail::makeUnsupportedProtocolVersionResponse(request.id, meta.protocolVersion)));
+    return;
+  }
+
+  if (!meta.validCapabilities)
+  {
+    static_cast<void>(completion.tryComplete(detail::makeInvalidParamsResponse(request.id, "Modern requests require object _meta.io.modelcontextprotocol/clientCapabilities")));
+    return;
+  }
+
+  if (!meta.validLogLevel)
+  {
+    static_cast<void>(completion.tryComplete(detail::makeInvalidParamsResponse(request.id, "Unrecognized _meta.io.modelcontextprotocol/logLevel")));
+    return;
+  }
+
+  if (detail::isRemovedModernMethod(request.method))
+  {
+    static_cast<void>(completion.tryComplete(detail::makeMethodNotFoundResponse(request.id, request.method)));
+    return;
+  }
+
+  jsonrpc::RequestContext modernContext = context;
+  modernContext.protocolVersion = std::string(mcp::sdk::kProtocolVersion20260728);
+  modernContext.sessionId.reset();
+  modernContext.clientCapabilities = meta.clientCapabilities;
+  modernContext.clientInfo = meta.clientInfo;
+  modernContext.logLevel = meta.logLevel;
+
+  // Under the 2026-07-28 revision extension methods (e.g. tasks/get) are
+  // gated by their extension, not by the legacy core capability map.
+  if (!isMethodServed(modernContext, request.method))
+  {
+    static_cast<void>(completion.tryComplete(detail::makeMethodNotFoundResponse(request.id, request.method)));
+    return;
+  }
+
+  applyExtensionContext(modernContext, request.params, meta.clientCapabilities);
+  router_.dispatchInbound(modernContext, request, std::move(completion));
+}
+
 auto Server::Core::respondModernDecorated(jsonrpc::Response response, const jsonrpc::Request &request, jsonrpc::Responder responder) const -> void
 {
   if (detail::isModernRequest(request.params))

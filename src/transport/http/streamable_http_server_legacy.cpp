@@ -242,16 +242,24 @@ auto StreamableHttpServer::Impl::legacySseResponse(const std::vector<mcp::http::
   return response;
 }
 
-auto StreamableHttpServer::Impl::handleLegacyPost(const ServerRequest &request, std::unique_lock<std::mutex> &lock, AuthorizationPass &pass) -> ServerResponse
+auto StreamableHttpServer::Impl::handleLegacyPost(const ServerRequest &request, AuthorizationPass &pass) -> ServerResponse
 {
-  ServerResponse modernResponse = handlePost(request, lock, pass);
+  ServerResponse modernResponse = handlePost(request, pass);
   if (modernResponse.statusCode >= kStatusBadRequest)
   {
     return modernResponse;
   }
 
   const std::optional<std::string> sessionId = legacySessionIdForRequest(request);
-  if (!appendLegacyMessagesFromResponse(sessionId, modernResponse))
+  bool appended = false;
+  {
+    // Appending to the legacy event buffer writes the transport's legacy
+    // session state: the lock is held for the append only.
+    const std::scoped_lock lock(mutex);
+    appended = appendLegacyMessagesFromResponse(sessionId, modernResponse);
+  }
+
+  if (!appended)
   {
     return jsonResponse(kStatusBadRequest, makeJsonRpcErrorBody("Legacy SSE response exceeds configured message limits."));
   }
@@ -263,12 +271,21 @@ auto StreamableHttpServer::Impl::handleLegacyPost(const ServerRequest &request, 
 
 auto StreamableHttpServer::Impl::handleLegacyGet(const ServerRequest &request, AuthorizationPass &pass) -> ServerResponse
 {
-  RequestValidationResult validation = validate(request, RequestKind::kOther, options.http.requireSessionId);
+  RequestValidationResult validation;
+  {
+    // The session resolver reads the transport's session table: the lock is
+    // held for the lookup only.
+    const std::scoped_lock lock(mutex);
+    validation = validate(request, RequestKind::kOther, options.http.requireSessionId);
+  }
+
   if (!validation.accepted)
   {
     return rejectValidation(validation);
   }
 
+  // The scopes resolver and the token verifier are user code: they run with
+  // no transport lock held and may call back into the transport (row G-26).
   const std::optional<ServerResponse> authorizationRejection = authorizeRequest(request, validation, pass);
   if (authorizationRejection.has_value())
   {
@@ -288,24 +305,30 @@ auto StreamableHttpServer::Impl::handleLegacyGet(const ServerRequest &request, A
     replayCursor = *parsedCursor;
   }
 
-  LegacySessionEventBuffer &buffer = legacyEventsBySession[sessionKey(validation.sessionId)];
-  if (lastEventId.has_value() && !buffer.events.empty())
-  {
-    const std::uint64_t oldestRetainedCursor = buffer.events.front().cursor;
-    if (replayCursor < oldestRetainedCursor && replayCursor != oldestRetainedCursor - 1)
-    {
-      return jsonResponse(kStatusConflict, makeJsonRpcErrorBody("Last-Event-ID is outside the retained SSE buffer window."));
-    }
-  }
-
   std::vector<mcp::http::sse::Event> events;
-  if (!lastEventId.has_value())
   {
-    events.push_back(makeLegacyEndpointEvent(legacyCompatibility.postEndpointPath));
+    // The legacy event buffer is transport state: the lock is held for the
+    // read.
+    const std::scoped_lock lock(mutex);
+    LegacySessionEventBuffer &buffer = legacyEventsBySession[sessionKey(validation.sessionId)];
+    if (lastEventId.has_value() && !buffer.events.empty())
+    {
+      const std::uint64_t oldestRetainedCursor = buffer.events.front().cursor;
+      if (replayCursor < oldestRetainedCursor && replayCursor != oldestRetainedCursor - 1)
+      {
+        return jsonResponse(kStatusConflict, makeJsonRpcErrorBody("Last-Event-ID is outside the retained SSE buffer window."));
+      }
+    }
+
+    if (!lastEventId.has_value())
+    {
+      events.push_back(makeLegacyEndpointEvent(legacyCompatibility.postEndpointPath));
+    }
+
+    std::vector<mcp::http::sse::Event> replay = replayLegacyFromCursor(buffer, replayCursor);
+    events.insert(events.end(), replay.begin(), replay.end());
   }
 
-  std::vector<mcp::http::sse::Event> replay = replayLegacyFromCursor(buffer, replayCursor);
-  events.insert(events.end(), replay.begin(), replay.end());
   return legacySseResponse(events);
 }
 
