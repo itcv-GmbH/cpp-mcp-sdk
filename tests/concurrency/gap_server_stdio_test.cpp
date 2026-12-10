@@ -851,7 +851,7 @@ private:
 // G-04: a handler that awaits a reply from the peer on a single-reader transport
 // ===========================================================================
 
-TEST_CASE("stdio server: a tool that waits for the client's sampling reply gets it and its result reaches the client", "[concurrency][gap][cm-prefix][GAP-P-401]")
+TEST_CASE("stdio server: a tool that waits for the client's sampling reply gets it and its result reaches the client", "[concurrency][gap][GAP-P-401]")
 {
   LineSource source;
   LineSink sink;
@@ -879,7 +879,7 @@ TEST_CASE("stdio server: a tool that waits for the client's sampling reply gets 
   REQUIRE(firstText(std::get<mcp::jsonrpc::SuccessResponse>(*toolResult).result) == kSampledText);
 }
 
-TEST_CASE("stdio server: tasks/result for a task whose worker waits for a client reply returns the task result", "[concurrency][gap][cm-prefix][GAP-P-402]")
+TEST_CASE("stdio server: tasks/result for a task whose worker waits for a client reply returns the task result", "[concurrency][gap][GAP-P-402]")
 {
   LineSource source;
   LineSink sink;
@@ -1058,6 +1058,132 @@ TEST_CASE("client: a request handler that waits for the server's reply over a si
 }
 
 // ===========================================================================
+// D5: handlers run concurrently by default on stdio, serial by option
+// ===========================================================================
+
+TEST_CASE("stdio server: request handlers run concurrently by default and one at a time with HandlerConcurrency::kSerial", "[concurrency][gap]")
+{
+  // "cm/block" enters, asks the peer for a reply and waits for it; "cm/probe"
+  // enters and records whether the blocking handler has already finished. The
+  // modes differ in whether the probe can run while the block still waits:
+  // concurrently the probe runs beside the block - its reply is pushed only
+  // after the probe entered, so the block cannot have finished; serially the
+  // probe waits in the ordered callback queue until the block finished, so it
+  // records the finished state.
+  struct Witness
+  {
+    std::atomic<bool> blockFinished {false};
+    std::atomic<bool> probeSawFinished {false};
+    std::promise<void> blockEntered;
+    std::promise<void> probeEntered;
+    std::once_flag blockEnteredOnce;
+    std::once_flag probeEnteredOnce;
+  };
+
+  const auto runMode = [](bool serial) -> void
+  {
+    const auto witness = std::make_shared<Witness>();
+
+    const auto factory = [witness, serial]() -> std::shared_ptr<mcp::server::Server>
+    {
+      mcp::server::ServerConfiguration configuration;
+      if (serial)
+      {
+        configuration.sessionOptions.handlerConcurrency = mcp::jsonrpc::HandlerConcurrency::kSerial;
+      }
+      auto server = mcp::server::Server::create(std::move(configuration));
+      const std::weak_ptr<mcp::server::Server> weakServer = server;
+
+      server->registerRequestHandler("cm/block",
+                                     [witness, weakServer](const mcp::jsonrpc::RequestContext &context, const mcp::jsonrpc::Request &request) -> std::future<mcp::jsonrpc::Response>
+                                     {
+                                       std::call_once(witness->blockEnteredOnce, [witness]() -> void { witness->blockEntered.set_value(); });
+
+                                       mcp::jsonrpc::SuccessResponse response;
+                                       response.id = request.id;
+                                       response.result = mcp::jsonrpc::JsonValue::object();
+                                       response.result["reply"] = false;
+
+                                       if (const std::shared_ptr<mcp::server::Server> owner = weakServer.lock())
+                                       {
+                                         mcp::jsonrpc::Request ping;
+                                         ping.id = std::string("cm-ping");
+                                         ping.method = "cm/ping";
+                                         ping.params = mcp::jsonrpc::JsonValue::object();
+                                         mcp::jsonrpc::OutboundRequestOptions options;
+                                         options.timeout = kPeerReplyBound;
+                                         const mcp::jsonrpc::Response reply = owner->sendRequest(context, std::move(ping), std::move(options)).get();
+                                         response.result["reply"] = std::holds_alternative<mcp::jsonrpc::SuccessResponse>(reply);
+                                       }
+                                       witness->blockFinished.store(true);
+
+                                       std::promise<mcp::jsonrpc::Response> answer;
+                                       answer.set_value(mcp::jsonrpc::Response {std::move(response)});
+                                       return answer.get_future();
+                                     });
+
+      server->registerRequestHandler("cm/probe",
+                                     [witness](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Request &request) -> std::future<mcp::jsonrpc::Response>
+                                     {
+                                       witness->probeSawFinished.store(witness->blockFinished.load());
+                                       std::call_once(witness->probeEnteredOnce, [witness]() -> void { witness->probeEntered.set_value(); });
+
+                                       mcp::jsonrpc::SuccessResponse response;
+                                       response.id = request.id;
+                                       response.result = mcp::jsonrpc::JsonValue::object();
+                                       std::promise<mcp::jsonrpc::Response> answer;
+                                       answer.set_value(mcp::jsonrpc::Response {std::move(response)});
+                                       return answer.get_future();
+                                     });
+      return server;
+    };
+
+    LineSource source;
+    LineSink sink;
+    std::istream input(&source);
+    std::ostream output(&sink);
+    std::ostringstream errors;
+
+    mcp::server::StdioServerRunner runner(factory);
+    std::thread reader([&runner, &input, &output, &errors]() -> void { runner.run(input, output, errors); });
+    const JoinOnExit joinOnExit(source, reader);
+
+    completeLegacyHandshake(source, sink);
+
+    source.push(R"({"jsonrpc":"2.0","id":10,"method":"cm/block","params":{}})");
+    REQUIRE(witness->blockEntered.get_future().wait_for(kMustHappen) == std::future_status::ready);
+    REQUIRE(sink.waitFor(kMustHappen, isRequestFor("cm/ping")).has_value());
+
+    source.push(R"({"jsonrpc":"2.0","id":11,"method":"cm/probe","params":{}})");
+    if (!serial)
+    {
+      // Concurrent: the probe runs beside the still-waiting block.
+      REQUIRE(witness->probeEntered.get_future().wait_for(kMustHappen) == std::future_status::ready);
+      CHECK_FALSE(witness->probeSawFinished.load());
+    }
+
+    // Release the block: the peer answers the request it asked for.
+    mcp::jsonrpc::SuccessResponse pingReply;
+    pingReply.id = mcp::jsonrpc::RequestId {std::string("cm-ping")};
+    pingReply.result = mcp::jsonrpc::JsonValue::object();
+    source.push(mcp::jsonrpc::serializeMessage(mcp::jsonrpc::Message {std::move(pingReply)}));
+
+    if (serial)
+    {
+      // Serial: the probe waited in the ordered queue until the block finished.
+      REQUIRE(witness->probeEntered.get_future().wait_for(kMustHappen) == std::future_status::ready);
+      CHECK(witness->probeSawFinished.load());
+    }
+
+    REQUIRE(sink.waitFor(kMustHappen, isResponseTo(mcp::jsonrpc::RequestId {std::int64_t {10}})).has_value());
+    REQUIRE(sink.waitFor(kMustHappen, isResponseTo(mcp::jsonrpc::RequestId {std::int64_t {11}})).has_value());
+  };
+
+  runMode(false);
+  runMode(true);
+}
+
+// ===========================================================================
 // G-28: StdioServerRunner::stop() and CombinedServerRunner::stop()
 // ===========================================================================
 
@@ -1213,10 +1339,17 @@ TEST_CASE("stdio server: dropping the last runner handle from a handler on the r
 #ifdef _WIN32
   SKIP("POSIX descriptors; Windows follows DEV-1");
 #else
-  // G-77 self-drop shape: the request handler runs on the read thread and holds the
-  // last runner handle. Dropping it there must not join the running read (that
-  // would deadlock the read thread), must not touch freed state (AddressSanitizer
-  // pins the lifetimes), and run() must end cleanly.
+  // G-77 self-drop shape: the handler runs on the read thread and holds the
+  // last runner handle. Dropping it there must not join the running read
+  // (that would deadlock the read thread), must not touch freed state
+  // (AddressSanitizer pins the lifetimes), and run() must end cleanly.
+  //
+  // The drop travels as a NOTIFICATION: notification handlers run inline on
+  // the read thread (which keeps the self-drop shape), and notifications are
+  // not gated by the session lifecycle - so the case does not depend on the
+  // initialize/initialized ordering, which the runner's concurrent dispatch
+  // (D5) no longer serializes. A request trigger would race the async
+  // initialize handler for the session state and could be lifecycle-refused.
   std::shared_ptr<mcp::server::StdioServerRunner> handle;
   std::promise<void> factoryDone;
   std::promise<void> dropped;
@@ -1230,16 +1363,13 @@ TEST_CASE("stdio server: dropping the last runner handle from a handler on the r
     std::shared_ptr<mcp::server::Server> server = makeMinimalServer();
     const auto holder = std::make_shared<RunnerHolder>();
     holder->runner = handle;  // the copy the handler holds
-    server->registerRequestHandler("drop/self",
-                                   [holder, &dropped](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Request &request) -> std::future<mcp::jsonrpc::Response>
-                                   {
-                                     // The last handle, dropped on the read thread itself.
-                                     holder->runner.reset();
-                                     dropped.set_value();
-                                     const auto response = std::make_shared<std::promise<mcp::jsonrpc::Response> >();
-                                     response->set_value(mcp::jsonrpc::Response {mcp::jsonrpc::makeSuccessResponse(request.id, mcp::jsonrpc::JsonValue::object())});
-                                     return response->get_future();
-                                   });
+    server->registerNotificationHandler("drop/self",
+                                        [holder, &dropped](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Notification &) -> void
+                                        {
+                                          // The last handle, dropped on the read thread itself.
+                                          holder->runner.reset();
+                                          dropped.set_value();
+                                        });
     factoryDone.set_value();
     return server;
   };
@@ -1276,10 +1406,11 @@ TEST_CASE("stdio server: dropping the last runner handle from a handler on the r
     factoryCompleted = factoryDone.get_future().wait_for(kMustHappen) == std::future_status::ready;
     handle.reset();
 
-    // The full handshake brings the session to operating; the request then runs the
-    // handler that drops the last handle on the read thread.
+    // The handshake, then the notification that drops the last handle on the
+    // read thread. The notification runs inline whatever the session state
+    // is, so the handshake ordering does not decide this case.
     dropWritten = pipe.writeLine(makeLegacyInitializeLine()) && pipe.writeLine(R"({"jsonrpc":"2.0","method":"notifications/initialized"})")
-      && pipe.writeLine(R"({"jsonrpc":"2.0","id":7,"method":"drop/self","params":{}})");
+      && pipe.writeLine(R"({"jsonrpc":"2.0","method":"drop/self"})");
     dropHappened = dropped.get_future().wait_for(kMustHappen) == std::future_status::ready;
     runReturned = returned.wait_for(kStopBound) == std::future_status::ready;
 

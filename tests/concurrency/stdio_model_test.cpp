@@ -26,6 +26,7 @@
 #include <mcp/lifecycle/session/session_options.hpp>
 #include <mcp/runtime/runtime.hpp>
 #include <mcp/runtime/runtime_options.hpp>
+#include <mcp/server/call_tool_result.hpp>
 #include <mcp/transport/all.hpp>
 
 #include "cm_support.hpp"
@@ -337,6 +338,84 @@ printf '%s\n' 'the-last-line' >&2)",
   CHECK(std::string_view(kept).substr(kept.size() - lastLine.size()) == lastLine);
   CHECK(subprocess.shutdown());
 #endif
+}
+
+TEST_CASE("stdio: a tool handler that awaits sampling gets the reply over a real subprocess", "[concurrency][cm]")
+{
+  // The child runs a real stdio server whose "ask" tool awaits the client's
+  // sampling reply: the tool result arrives only when the child's reader read
+  // the reply while the tool was still waiting for it (G-04/CM-10 over a real
+  // subprocess - plan section 8.11). The registry id of this case is assigned
+  // by the STD acceptance slice (the planned CM-P-230 entry names it).
+  mcp::client::ClientInitializeConfiguration initializeConfiguration;
+  mcp::lifecycle::session::SamplingCapability samplingCapability;
+  samplingCapability.context = true;
+  initializeConfiguration.capabilities = mcp::lifecycle::session::ClientCapabilities(std::nullopt, std::move(samplingCapability), std::nullopt, std::nullopt, std::nullopt);
+
+  const auto client = mcp::client::Client::create();
+  client->setInitializeConfiguration(std::move(initializeConfiguration));
+
+  // The client answers the server's sampling request with the sampled text.
+  client->registerRequestHandler("sampling/createMessage",
+                                 [](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Request &request) -> std::future<mcp::jsonrpc::Response>
+                                 {
+                                   mcp::jsonrpc::SuccessResponse response;
+                                   response.id = request.id;
+                                   response.result = mcp::jsonrpc::JsonValue::object();
+                                   response.result["role"] = "assistant";
+                                   mcp::jsonrpc::JsonValue content = mcp::jsonrpc::JsonValue::object();
+                                   content["type"] = "text";
+                                   content["text"] = "sampled";
+                                   mcp::jsonrpc::JsonValue contentArray = mcp::jsonrpc::JsonValue::array();
+                                   contentArray.push_back(std::move(content));
+                                   response.result["content"] = std::move(contentArray);
+                                   response.result["model"] = "cm10-model";
+                                   std::promise<mcp::jsonrpc::Response> promise;
+                                   promise.set_value(mcp::jsonrpc::Response {std::move(response)});
+                                   return promise.get_future();
+                                 });
+
+  mcp::transport::StdioClientOptions stdioOptions;
+  stdioOptions.executablePath = MCP_TEST_STDIO_SAMPLING_SERVER_PATH;
+  REQUIRE_NOTHROW(client->connectStdio(stdioOptions));
+
+  struct StopOnExit
+  {
+    explicit StopOnExit(std::shared_ptr<mcp::client::Client> clientIn)
+      : client(std::move(clientIn))
+    {
+    }
+    StopOnExit(const StopOnExit &) = delete;
+    auto operator=(const StopOnExit &) -> StopOnExit & = delete;
+    ~StopOnExit() { client->stop(); }
+
+    std::shared_ptr<mcp::client::Client> client;
+  };
+  const StopOnExit stopOnExit(client);
+
+  REQUIRE_NOTHROW(client->start());
+
+  // The legacy handshake: the client initializes before its first request (the
+  // fixture server's session state machine refuses everything else first).
+  auto initializeFuture = client->initialize();
+  REQUIRE(initializeFuture.wait_for(kBound) == std::future_status::ready);
+  REQUIRE_NOTHROW(initializeFuture.get());
+
+  // tools/call "ask": the server's tool awaits the sampling handler above;
+  // the result arrives only when the child read the reply while the tool
+  // waited for it.
+  mcp::lifecycle::session::RequestOptions requestOptions;
+  requestOptions.timeout = kBound;
+  const mcp::server::CallToolResult result = client->callTool("ask", mcp::jsonrpc::JsonValue::object(), std::move(requestOptions));
+  CHECK_FALSE(result.isError);
+
+  std::string text;
+  if (result.content.is_array() && !result.content.empty() && result.content.at(0).is_object() && result.content.at(0).contains("text")
+      && result.content.at(0).at("text").is_string())
+  {
+    text = result.content.at(0).at("text").as<std::string>();
+  }
+  CHECK(text == "sampled");
 }
 
 // NOLINTEND(llvm-prefer-static-over-anonymous-namespace, readability-function-cognitive-complexity, cppcoreguidelines-avoid-magic-numbers,

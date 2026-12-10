@@ -14,6 +14,7 @@
 set(_mcp_cm_test_definitions
     MCP_TEST_STDIO_SUBPROCESS_HELPER_PATH="$<TARGET_FILE:mcp_sdk_test_stdio_subprocess_server>"
     MCP_TEST_MATRIX_STDIO_SERVER_PATH="$<TARGET_FILE:mcp_sdk_test_matrix_stdio_server>"
+    MCP_TEST_STDIO_SAMPLING_SERVER_PATH="$<TARGET_FILE:mcp_sdk_test_concurrency_sampling_server>"
     MCP_TEST_TLS_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures"
     MCP_TEST_SOURCE_ROOT="${PROJECT_SOURCE_DIR}"
 )
@@ -27,7 +28,7 @@ function(mcp_add_cm_test TEST_NAME)
     )
     target_include_directories(${TEST_NAME} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/concurrency")
     target_compile_definitions(${TEST_NAME} PRIVATE ${_mcp_cm_test_definitions})
-    add_dependencies(${TEST_NAME} mcp_sdk_test_stdio_subprocess_server mcp_sdk_test_matrix_stdio_server)
+    add_dependencies(${TEST_NAME} mcp_sdk_test_stdio_subprocess_server mcp_sdk_test_matrix_stdio_server mcp_sdk_test_concurrency_sampling_server)
 
     if(WIN32 AND BUILD_SHARED_LIBS)
         add_custom_command(TARGET ${TEST_NAME} POST_BUILD

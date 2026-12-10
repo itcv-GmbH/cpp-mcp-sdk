@@ -180,6 +180,10 @@ Server::Core::Core(std::shared_ptr<lifecycle::Session> session, ServerConfigurat
         jsonrpc::RouterOptions opts;
         opts.errorReporter = configuration_.sessionOptions.errorReporter;
         opts.runtime = resolveServerRuntime(configuration_);
+        // D5: request handlers run concurrently by default; the session's
+        // handlerConcurrency option (SessionOptions::handlerConcurrency, the
+        // client's mirror) selects HandlerConcurrency::kSerial.
+        opts.handlerConcurrency = session_ != nullptr ? session_->handlerConcurrency() : jsonrpc::HandlerConcurrency::kConcurrent;
         if (configuration_.routerOptionsOverride.has_value())
         {
           const auto &overrideOpts = *configuration_.routerOptionsOverride;

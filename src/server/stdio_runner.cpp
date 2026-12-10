@@ -18,6 +18,7 @@
 #include "mcp/server/stdio_runner.hpp"
 
 #include "mcp/detail/async_scope.hpp"
+#include "mcp/detail/completion.hpp"
 #include "mcp/jsonrpc/encode_options.hpp"
 #include "mcp/jsonrpc/error_factories.hpp"
 #include "mcp/jsonrpc/error_response.hpp"
@@ -117,6 +118,14 @@ private:
   std::shared_ptr<StdioOutputChannel> outputChannel_;
 };
 
+/// Writes a response through the output channel. Request dispatch completes the
+/// response on another thread (G-04: the reader never parks on the handler's
+/// answer), so every writer serializes on the channel.
+auto writeResponse(const std::shared_ptr<StdioOutputChannel> &outputChannel, const jsonrpc::Response &response) -> void
+{
+  static_cast<void>(std::visit([&outputChannel](const auto &typedResponse) -> void { static_cast<void>(outputChannel->write(jsonrpc::Message {typedResponse})); }, response));
+}
+
 struct StdioServerRunner::Impl
 {
   explicit Impl(ServerFactory serverFactoryIn, StdioServerRunnerOptions optionsIn)
@@ -143,6 +152,13 @@ struct StdioServerRunner::Impl
   /// another thread waits for run() to end. The core outlives the handle through run()'s shared
   /// reference and destructs there.
   ::mcp::detail::AsyncScope runScope;
+
+  /// G-04: the in-flight request dispatches. Every kickoff takes a lease of this
+  /// scope and the completion carries it until its answer is delivered. run()
+  /// closes and joins the scope at its end, after cancelling the server's work,
+  /// so every request the reader processed is answered on the channel before the
+  /// guards stop the server and close it.
+  mutable ::mcp::detail::AsyncScope dispatchScope;
 
   /// Stops the read loop and wakes a read blocked on the stdin descriptor. Idempotent.
   auto requestStop() noexcept -> void
@@ -524,6 +540,19 @@ auto StdioServerRunner::run(std::istream &input, std::ostream &output, std::ostr
     }
   }
 
+  // G-04 end-of-run settle: close the dispatch scope (the read loop ended; no
+  // new dispatch starts), cancel the server's work first - a handler awaiting a
+  // peer reply gets its outbound request ended instead of waiting for a reply
+  // the ended stream can no longer carry - then wait for the in-flight
+  // dispatches to deliver their answers. Every request the reader processed
+  // before the loop ended is answered on the channel before the guards stop the
+  // server and close it. A handler that blocks beyond the cancellation is
+  // waited for without a bound, as stop() waits for a running callback
+  // (decision D8).
+  core->dispatchScope.close();
+  core->cancelServerWork();
+  core->dispatchScope.join();
+
   // Guard destructors stop the server first, then close the output channel.
 }
 
@@ -546,16 +575,35 @@ auto StdioServerRunner::Impl::processMessage(const jsonrpc::Message &message,
         return;
       }
 
-      const jsonrpc::Response response = server->handleRequest(context, request).get();
-      // Write response - convert Response variant to Message variant
-      if (std::holds_alternative<jsonrpc::SuccessResponse>(response))
+      // G-04: dispatch off the reader thread. The reader never parks on the
+      // handler's answer (the HTTP runner's kickoff pattern), so a handler that
+      // awaits a peer reply gets the peer's line read, answered and delivered
+      // while it waits. The answer is written by the thread that completes it;
+      // responses may complete out of order (id-correlated JSON-RPC) and the
+      // output channel serializes the bytes.
+      const jsonrpc::RequestId requestId = request.id;
+      // The dispatch holds a lease of the run-end settle scope until its answer
+      // is delivered (run() joins the scope before it stops the server and
+      // closes the channel). The lease rides the completion in a shared holder:
+      // the completion is a std::function target, which must stay copyable.
+      const std::shared_ptr<::mcp::detail::AsyncScope::Lease> dispatchLease = std::make_shared<::mcp::detail::AsyncScope::Lease>();
+      if (std::optional<::mcp::detail::AsyncScope::Lease> lease = dispatchScope.tryAcquire())
       {
-        static_cast<void>(outputChannel->write(jsonrpc::Message {std::get<jsonrpc::SuccessResponse>(response)}));
+        *dispatchLease = std::move(*lease);
       }
-      else
-      {
-        static_cast<void>(outputChannel->write(jsonrpc::Message {std::get<jsonrpc::ErrorResponse>(response)}));
-      }
+      ::mcp::detail::Completion<jsonrpc::Response> completion(
+        [outputChannel, requestId, dispatchLease](::mcp::detail::Completion<jsonrpc::Response>::Result result) -> void
+        {
+          if (std::holds_alternative<jsonrpc::Response>(result))
+          {
+            writeResponse(outputChannel, std::get<jsonrpc::Response>(result));
+            return;
+          }
+          // The request was answered with an error (dropped, cancelled or
+          // stopped): the peer still gets an answer.
+          writeResponse(outputChannel, jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "Internal error"), requestId));
+        });
+      server->core_->asyncHandleRequest(context, request, std::move(completion));
     }
     catch (const std::exception &error)
     {

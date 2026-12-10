@@ -249,34 +249,45 @@ TEST_CASE("StdioServerRunner handles malformed JSON with parse error", "[server]
   mcp::server::StdioServerRunner runner(createMinimalServer);
   runner.run(input, output, stderrOutput);
 
-  // Parse stdout - should contain two JSON-RPC messages:
-  // 1. initialize response
-  // 2. parse error response for invalid JSON
+  // Parse stdout - should contain exactly two JSON-RPC messages. Assert them
+  // as a multiset, not by position: the initialize response is written by the
+  // dispatch completion thread while the parse error is written inline by the
+  // reader, so under concurrent dispatch (D5) their arrival order is not
+  // guaranteed:
+  // 1. initialize response (SuccessResponse)
+  // 2. parse error response for invalid JSON (ErrorResponse, kParseError)
   const std::string outputStr = output.str();
   REQUIRE_FALSE(outputStr.empty());
 
   std::istringstream outputLines(outputStr);
   std::string line;
-
-  // First line: initialize response
-  REQUIRE(std::getline(outputLines, line));
-  REQUIRE_FALSE(line.empty());
+  std::size_t messageCount = 0;
+  std::size_t successCount = 0;
+  std::size_t parseErrorCount = 0;
+  while (std::getline(outputLines, line))
   {
+    if (line.empty())
+    {
+      continue;
+    }
+    ++messageCount;
     const auto message = mcp::jsonrpc::parseMessage(line);
-    REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(message));
+    if (std::holds_alternative<mcp::jsonrpc::SuccessResponse>(message))
+    {
+      ++successCount;
+    }
+    else if (std::holds_alternative<mcp::jsonrpc::ErrorResponse>(message))
+    {
+      const auto &errorResponse = std::get<mcp::jsonrpc::ErrorResponse>(message);
+      // Parse error should have hasUnknownId == true (id: null)
+      REQUIRE(errorResponse.hasUnknownId);
+      REQUIRE(errorResponse.error.code == static_cast<std::int64_t>(mcp::JsonRpcErrorCode::kParseError));
+      ++parseErrorCount;
+    }
   }
-
-  // Second line: parse error response
-  REQUIRE(std::getline(outputLines, line));
-  REQUIRE_FALSE(line.empty());
-  {
-    const auto message = mcp::jsonrpc::parseMessage(line);
-    REQUIRE(std::holds_alternative<mcp::jsonrpc::ErrorResponse>(message));
-    const auto &errorResponse = std::get<mcp::jsonrpc::ErrorResponse>(message);
-    // Parse error should have hasUnknownId == true (id: null)
-    REQUIRE(errorResponse.hasUnknownId);
-    REQUIRE(errorResponse.error.code == static_cast<std::int64_t>(mcp::JsonRpcErrorCode::kParseError));
-  }
+  REQUIRE(messageCount == 2);
+  REQUIRE(successCount == 1);
+  REQUIRE(parseErrorCount == 1);
 }
 
 TEST_CASE("StdioServerRunner never writes diagnostics to stdout", "[server][stdio_runner]")
@@ -735,7 +746,14 @@ TEST_CASE("StdioServerRunner serializes outbound sender, catch-all error, and su
   std::thread runnerThread([&runner, &input, &output, &stderrOutput]() -> void { runner.run(input, output, stderrOutput); });
   RunnerShutdownGuard shutdownGuard {source, runnerThread};
 
+  // The handshake is sequential, as a spec-compliant client sends it and as
+  // every other peer in this repository does: the peer waits for the initialize
+  // response before notifications/initialized. The runner's request handlers
+  // run concurrently now (D5), so the initialize handler and the inline
+  // notification handler are no longer serialized by the read loop; the session
+  // state machine advances in handshake order either way.
   source.push(makeInitializeRequestJson());
+  REQUIRE(outputBuffer.waitForSubstring("serverInfo"));
   source.push(makeInitializedNotificationJson());
   source.push(makeModernListenRequestJson());
   REQUIRE(outputBuffer.waitForSubstring("notifications/subscriptions/acknowledged"));

@@ -404,6 +404,10 @@ mcp_add_ext_test(mcp_sdk_test_ext_tasks_wire ext_tasks_wire_test.cpp ext_tasks)
 mcp_add_ext_test(mcp_sdk_test_ext_tasks_server ext_tasks_server_test.cpp ext_tasks)
 mcp_add_ext_test(mcp_sdk_test_ext_tasks_client ext_tasks_client_test.cpp ext_tasks)
 
+# Subprocess stdio fixture for the CM-10 stdio witness: a real server whose
+# "ask" tool awaits the client's sampling reply (concurrency/stdio_model_test.cpp).
+mcp_add_test_no_catch2(mcp_sdk_test_concurrency_sampling_server concurrency/stdio_sampling_server.cpp)
+
 include(concurrency/cm_tests.cmake)
 
 if(MCP_SDK_INTEGRATION_TESTS)
