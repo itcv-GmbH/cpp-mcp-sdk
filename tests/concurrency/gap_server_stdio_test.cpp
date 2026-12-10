@@ -1232,7 +1232,7 @@ TEST_CASE("server: notifications handled while initialize is handled read the ne
 // G-22: task status observer runs under the notification lock
 // ===========================================================================
 
-TEST_CASE("tasks: cancelling task B completes while the status observer is still delivering task A", "[concurrency][gap][cm-prefix][GAP-P-408]")
+TEST_CASE("tasks: cancelling task B completes while the status observer is still delivering task A", "[concurrency][gap][GAP-P-408]")
 {
   auto store = std::make_shared<mcp::util::InMemoryTaskStore>();
   mcp::util::TaskReceiver receiver(store);

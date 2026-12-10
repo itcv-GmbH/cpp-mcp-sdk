@@ -2162,59 +2162,95 @@ auto TaskReceiver::notifyStatusObserver(const jsonrpc::RequestContext &context, 
 
   // A mutation and its notification are not one atomic step: two threads that change the
   // same task (a tasks/update handler and the task's worker) can arrive here in the opposite
-  // order. Deliveries are serialized, and each one reports the task as the store holds it now,
-  // so a subscriber never receives an older state after a newer one. The mutex is recursive
-  // because an observer may change a task itself.
-  const std::scoped_lock lock(statusNotifyMutex_);
-  const TaskRecordResult current = store_->getTask(result.task.taskId, authContextForRequest(context));
-  const bool haveCurrent = current.error == TaskStoreError::kNone;
-  const Task &task = haveCurrent ? current.task : result.task;
-  const std::uint64_t revision = haveCurrent ? current.revision : result.revision;
-
-  // Track per-task notification progress. Stores that populate a monotonic
-  // revision let us detect every sub-second mutation while still dropping stale
-  // or already-reported states (even if the task expired before getTask).
-  // Custom stores that leave revision == 0 fall back to a full state
-  // fingerprint covering status, statusMessage, lastUpdatedAt, ttl,
-  // pollInterval, inputRequests, result and error, plus a sticky terminal flag.
-  const bool terminal = isTerminalTaskStatus(task.status);
-  const auto known = notifiedTaskStates_.find(task.taskId);
-  if (revision > 0)
+  // order. Deliveries are serialized in mutation order, and each one reports the task as the
+  // store holds it now, so a subscriber never receives an older state after a newer one.
+  bool becomeDrainer = false;
   {
-    if (known == notifiedTaskStates_.end())
+    const std::scoped_lock lock(statusNotifyMutex_);
+    const TaskRecordResult current = store_->getTask(result.task.taskId, authContextForRequest(context));
+    const bool haveCurrent = current.error == TaskStoreError::kNone;
+    const Task &task = haveCurrent ? current.task : result.task;
+    const std::uint64_t revision = haveCurrent ? current.revision : result.revision;
+
+    // Track per-task notification progress. Stores that populate a monotonic
+    // revision let us detect every sub-second mutation while still dropping stale
+    // or already-reported states (even if the task expired before getTask).
+    // Custom stores that leave revision == 0 fall back to a full state
+    // fingerprint covering status, statusMessage, lastUpdatedAt, ttl,
+    // pollInterval, inputRequests, result and error, plus a sticky terminal flag.
+    const bool terminal = isTerminalTaskStatus(task.status);
+    const auto known = notifiedTaskStates_.find(task.taskId);
+    if (revision > 0)
     {
-      rememberNotifiedTaskStateLocked(task.taskId, NotifiedTaskState {revision, {}, terminal});
+      if (known == notifiedTaskStates_.end())
+      {
+        rememberNotifiedTaskStateLocked(task.taskId, NotifiedTaskState {revision, {}, terminal});
+      }
+      else
+      {
+        if (revision <= known->second.revision)
+        {
+          return;
+        }
+        known->second.revision = revision;
+        known->second.fingerprint.clear();
+        known->second.terminal = known->second.terminal || terminal;
+      }
     }
     else
     {
-      if (revision <= known->second.revision)
+      std::string fingerprint = detail::buildTaskNotificationFingerprint(task);
+      if (known == notifiedTaskStates_.end())
       {
-        return;
+        rememberNotifiedTaskStateLocked(task.taskId, NotifiedTaskState {0, std::move(fingerprint), terminal});
       }
-      known->second.revision = revision;
-      known->second.fingerprint.clear();
-      known->second.terminal = known->second.terminal || terminal;
-    }
-  }
-  else
-  {
-    std::string fingerprint = detail::buildTaskNotificationFingerprint(task);
-    if (known == notifiedTaskStates_.end())
-    {
-      rememberNotifiedTaskStateLocked(task.taskId, NotifiedTaskState {0, std::move(fingerprint), terminal});
-    }
-    else
-    {
-      if (known->second.revision > 0 || known->second.terminal || known->second.fingerprint == fingerprint)
+      else
       {
-        return;
+        if (known->second.revision > 0 || known->second.terminal || known->second.fingerprint == fingerprint)
+        {
+          return;
+        }
+        known->second.fingerprint = std::move(fingerprint);
+        known->second.terminal = terminal;
       }
-      known->second.fingerprint = std::move(fingerprint);
-      known->second.terminal = terminal;
+    }
+
+    // Queue the notification instead of calling the sink here. The observer can block
+    // (a peer that does not read), and the delivery must not hold this lock: the first
+    // thread to queue becomes the drainer and delivers the queue in mutation order.
+    statusNotifyQueue_.push_back(PendingStatusNotification {context, task});
+    if (!statusNotifyDraining_)
+    {
+      statusNotifyDraining_ = true;
+      becomeDrainer = true;
     }
   }
 
-  statusObserver_(context, task);
+  if (becomeDrainer)
+  {
+    drainStatusNotifications();
+  }
+}
+
+auto TaskReceiver::drainStatusNotifications() -> void
+{
+  while (true)
+  {
+    PendingStatusNotification pending;
+    {
+      const std::scoped_lock lock(statusNotifyMutex_);
+      if (statusNotifyQueue_.empty())
+      {
+        statusNotifyDraining_ = false;
+        return;
+      }
+      pending = std::move(statusNotifyQueue_.front());
+      statusNotifyQueue_.pop_front();
+    }
+    // The sink runs outside statusNotifyMutex_: a blocked peer delays this drainer
+    // only, never another task's mutation, a cancel, or Server::stop.
+    statusObserver_(pending.context, pending.task);
+  }
 }
 
 auto TaskReceiver::requestTaskInput(const jsonrpc::RequestContext &context,
