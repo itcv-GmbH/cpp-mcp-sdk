@@ -147,11 +147,15 @@ TEST_CASE("Intersection honors only server-supported types", "[subscriptions][fi
 
 TEST_CASE("Open publishes acknowledgment as first message with subscriptionId", "[subscriptions][registry]")
 {
+  // The completion state is declared before the registry: locals are destroyed in
+  // reverse declaration order, and the registry destructor completes open
+  // subscriptions (plan G-39), so its completion call must not outlive the
+  // objects the completion captures.
+  std::optional<mcp::jsonrpc::Response> completionResult;
+  std::optional<std::string> completionCalled;
   mcp::server::SubscriptionRegistry registry;
   auto sink = std::make_shared<RecordingSink>();
   std::vector<mcp::jsonrpc::Message> ackOut;
-  std::optional<mcp::jsonrpc::Response> completionResult;
-  std::optional<std::string> completionCalled;
 
   const mcp::jsonrpc::RequestId id = std::int64_t {7};
   const auto error = registry.open(id,
