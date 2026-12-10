@@ -1,7 +1,7 @@
 // Coverage-targeted suite: server infrastructure paths.
 //
 // Exercises previously never-executed windows in:
-//   - src/server/stdio_runner.cpp           (response routing, EOF/oversize frames, stop()/startAsync(),
+//   - src/server/stdio_runner.cpp           (response routing, EOF/oversize frames, stop(),
 //                                            move operations, listen error)
 //   - src/server/streamable_http_runner.cpp (legacy response routing, session-cap eviction, move ops, options())
 //   - src/jsonrpc/router.cpp                (unregisterHandler, sync handler throw, in-flight cap, request timeout,
@@ -311,20 +311,18 @@ TEST_CASE("StdioRunner stop() is idempotent and preempts the input loop entirely
   REQUIRE(factoryState.count == 1);
 }
 
-TEST_CASE("StdioRunner startAsync drives run() over rebound stdin and honors stop()", "[coverage][server-infra]")
+TEST_CASE("StdioRunner run() over rebound stdin terminates on EOF and creates one server", "[coverage][server-infra]")
 {
   FactoryState factoryState;
   mcp::server::StdioServerRunner runner([&factoryState]() -> std::shared_ptr<mcp::server::Server> { return factoryState.create(); });
 
-  // Rebind std::cin with an immediately-EOF buffer so startAsync's run()
-  // (which reads std::cin) terminates deterministically on any host.
+  // Rebind std::cin with an immediately-EOF buffer so run() (which reads stdin)
+  // terminates deterministically on any host.
   std::stringbuf eofBuffer;
   std::streambuf *original = std::cin.rdbuf(&eofBuffer);
-  std::thread worker;
   try
   {
-    worker = runner.startAsync();
-    worker.join();
+    runner.run(std::cin, std::cout, std::cerr);
   }
   catch (...)
   {

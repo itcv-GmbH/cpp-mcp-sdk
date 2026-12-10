@@ -4,7 +4,7 @@
 // -------
 // server-stdio: a mcp::server::Server behind a StdioServerRunner. The runner's read loop,
 //   StdioServerRunner::run(std::istream &, std::ostream &, std::ostream &), runs on a thread the cell
-//   starts (what startAsync() does with std::cin). Substituted: the descriptors only. The peer writes
+//   starts (an application thread's read loop; startAsync() is gone). Substituted: the descriptors only. The peer writes
 //   lines into an in-process stream and ends it with end of file instead of a pipe on fd 0, because the
 //   test binary reports on stdout and cannot hand fd 0/1 to one cell; the subprocess helpers would put
 //   the object into another process, out of reach of the cell's callback counter. Read loop, output
@@ -1024,7 +1024,8 @@ auto runServerStdioCell(const Cell &cell) -> CellOutcome
     }
   };
 
-  // The read loop: StdioServerRunner::run on a thread of the cell, as startAsync() runs it.
+  // The read loop: StdioServerRunner::run on a thread of the cell, as an application
+  // thread runs it (startAsync is gone; the cell owns the thread).
   const auto runReturned = std::make_shared<std::promise<void>>();
   std::future<void> runFinished = runReturned->get_future();
   std::thread reader(

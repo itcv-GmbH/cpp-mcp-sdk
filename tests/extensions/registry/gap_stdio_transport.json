@@ -16,9 +16,9 @@
     {"id": "GAP-N-004", "polarity": "negative", "rows": ["GAP-67"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_stdio_transport", "case": "stdio subprocess header: isRunning() is not documented as a thread-safe query"},
     {"id": "GAP-N-005", "polarity": "negative", "rows": ["GAP-67"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_stdio_transport", "case": "stdio transport header: run(), attach() and routeIncomingLine() are not documented as thread-safe", "state": "prefix"},
     {"id": "GAP-P-010", "polarity": "positive", "rows": ["GAP-68"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_stdio_transport", "case": "stdio client: the child's stderr output is not kept in memory"},
-    {"id": "GAP-P-011", "polarity": "positive", "rows": ["GAP-72"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_stdio_transport", "case": "combined server: HTTP is stopped when the stdio part of start() throws", "state": "prefix"},
-    {"id": "GAP-P-012", "polarity": "positive", "rows": ["GAP-72"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_stdio_transport", "case": "combined server: destroying the runner while start() waits in stdio makes start() return", "state": "prefix"},
-    {"id": "GAP-P-013", "polarity": "positive", "rows": ["GAP-72"], "lane": "L6", "test": "mcp_sdk_test_concurrency_gap_stdio_transport", "case": "combined server: one SimpleServer builds the servers of stdio and of two HTTP sessions", "state": "prefix"},
+    {"id": "GAP-P-011", "polarity": "positive", "rows": ["GAP-72"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_stdio_transport", "case": "combined server: HTTP is stopped when the stdio part of start() throws"},
+    {"id": "GAP-P-012", "polarity": "positive", "rows": ["GAP-72"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_stdio_transport", "case": "combined server: destroying the runner while start() waits in stdio makes start() return"},
+    {"id": "GAP-P-013", "polarity": "positive", "rows": ["GAP-72"], "lane": "L6", "test": "mcp_sdk_test_concurrency_gap_stdio_transport", "case": "combined server: one SimpleServer builds the servers of stdio and of two HTTP sessions"},
     {"id": "GAP-P-014", "polarity": "positive", "rows": ["GAP-73"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_stdio_transport", "case": "stdio attach: a response that fails framing validation still answers its request", "state": "prefix"}
   ]
 }

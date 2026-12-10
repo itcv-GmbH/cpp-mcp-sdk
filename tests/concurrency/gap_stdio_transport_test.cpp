@@ -1095,7 +1095,7 @@ cat >/dev/null)"));
 // G-72: CombinedServerRunner
 // ===========================================================================
 
-TEST_CASE("combined server: HTTP is stopped when the stdio part of start() throws", "[concurrency][gap][cm-prefix][GAP-P-011]")
+TEST_CASE("combined server: HTTP is stopped when the stdio part of start() throws", "[concurrency][gap][GAP-P-011]")
 {
   // The HTTP runner builds its first server when it starts; the second call
   // comes from the stdio runner and fails.
@@ -1139,7 +1139,7 @@ TEST_CASE("combined server: HTTP is stopped when the stdio part of start() throw
   REQUIRE_FALSE(httpRunningAfterStart);
 }
 
-TEST_CASE("combined server: destroying the runner while start() waits in stdio makes start() return", "[concurrency][gap][cm-prefix][GAP-P-012]")
+TEST_CASE("combined server: destroying the runner while start() waits in stdio makes start() return", "[concurrency][gap][GAP-P-012]")
 {
 #ifdef _WIN32
   SKIP("POSIX descriptors; Windows follows DEV-1");
@@ -1182,7 +1182,7 @@ TEST_CASE("combined server: destroying the runner while start() waits in stdio m
 #endif
 }
 
-TEST_CASE("combined server: one SimpleServer builds the servers of stdio and of two HTTP sessions", "[concurrency][gap][cm-prefix][GAP-P-013]")
+TEST_CASE("combined server: one SimpleServer builds the servers of stdio and of two HTTP sessions", "[concurrency][gap][GAP-P-013]")
 {
   // Holds the stdio runner's build inside SimpleServer::build() until the
   // second HTTP session's build is inside it too, so the two calls overlap.

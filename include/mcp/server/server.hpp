@@ -202,6 +202,9 @@ private:
   friend class SimpleServer;
   // The runner cancels its servers' tasks and ends their outbound requests before it joins its HTTP I/O threads.
   friend class StreamableHttpServerRunner;
+  // The stdio runner ends its server's tasks and outbound requests the same way at stop() and
+  // at destruction (STD-1), before it waits for a read loop still running on another thread.
+  friend class StdioServerRunner;
 
   /// State and work of a `Server`. The public `Server` is a handle over one
   /// shared `Core`; work that outlives a call refers to the core, never to

@@ -16,6 +16,11 @@ class StreamableHttpServerRunner;
 class MCP_SDK_EXPORT CombinedServerRunner final
 {
 public:
+  /// Builds both halves over ONE @p serverFactory: the two halves never build servers
+  /// concurrently (the factory invocation is serialized, G-72). A user factory must not
+  /// call back into the CombinedServerRunner API - the serialization lock is not
+  /// recursive. A blocking factory delays the other half's start for its duration -
+  /// inherent to serializing the two halves' builds.
   CombinedServerRunner(ServerFactory serverFactory, CombinedServerRunnerOptions options);
 
   ~CombinedServerRunner();

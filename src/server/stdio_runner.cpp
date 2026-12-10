@@ -1,20 +1,23 @@
+#include <array>
 #include <atomic>
+#include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <exception>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <utility>
 #include <variant>
 #include <vector>
 
 #include "mcp/server/stdio_runner.hpp"
 
-#include "mcp/detail/thread_boundary.hpp"
+#include "mcp/detail/async_scope.hpp"
 #include "mcp/jsonrpc/encode_options.hpp"
 #include "mcp/jsonrpc/error_factories.hpp"
 #include "mcp/jsonrpc/error_response.hpp"
@@ -32,11 +35,24 @@
 #include "mcp/server/stdio_server_runner_options.hpp"
 #include "mcp/server/subscription.hpp"
 #include "mcp/server/subscription_registry.hpp"
+#include "server/server_core.hpp"
+#ifndef _WIN32
+#  include <poll.h>
+#  include <unistd.h>
+
+#  include "transport/posix_io.hpp"
+#endif
 
 namespace
 {
 
 constexpr std::string_view kName = "StdioServerRunner";  // NOLINT(llvm-prefer-static-over-anonymous-namespace)
+
+/// Bound on ~StdioServerRunner waiting for a run() that is still reading on another thread (G-77
+/// bounded destroy). A self-drop on the read thread never waits; this bounds the other-thread case.
+/// The bound stays well under the 2 s a teardown caller allows for the runner to go away: the wake
+/// ends a real-fd read at once, so the bound only caps a read the given stream cannot interrupt.
+constexpr std::chrono::milliseconds kRunJoinLimit {1000};
 
 }  // namespace
 
@@ -111,8 +127,49 @@ struct StdioServerRunner::Impl
 
   ServerFactory serverFactory;
   StdioServerRunnerOptions options;
+#ifndef _WIN32
+  ::mcp::transport::detail::posix_io::Wake wake;
+#endif
   std::shared_ptr<Server> server;
+  /// Set with release ordering once run() has assigned `server` (exactly once). stop() and the
+  /// destructor read `server` from other threads; the acquire load in cancelServerWork pairs
+  /// with this store.
+  std::atomic<bool> serverReady {false};
   std::atomic<bool> stopRequested {false};
+
+  /// G-77: run() liveness. run() enters one frame of this scope for its whole duration; the
+  /// last handle's destructor stops the core and joins the scope with a bound - a drop on the
+  /// read thread itself excludes its own frame from the join and returns at once, a drop from
+  /// another thread waits for run() to end. The core outlives the handle through run()'s shared
+  /// reference and destructs there.
+  ::mcp::detail::AsyncScope runScope;
+
+  /// Stops the read loop and wakes a read blocked on the stdin descriptor. Idempotent.
+  auto requestStop() noexcept -> void
+  {
+    stopRequested.store(true);
+#ifndef _WIN32
+    wake.raise();
+#endif
+  }
+
+  /// Ends the held server's tasks and outbound requests - the parity of the HTTP runner's stop,
+  /// which answers in-flight work before it returns. Idempotent; contained: teardown must not throw.
+  auto cancelServerWork() noexcept -> void
+  {
+    if (!serverReady.load(std::memory_order_acquire))
+    {
+      return;
+    }
+    try
+    {
+      server->core_->cancelTasksThenStopOutboundRequests();
+    }
+    catch (...)
+    {
+      reportCurrentException(options.errorReporter, "StdioServerRunner::stop");
+    }
+  }
 
   /// Subscriptions: long-lived `subscriptions/listen` handling that never
   /// blocks the input loop (the listen request stays open until cancelled or
@@ -180,19 +237,121 @@ StdioServerRunner::StdioServerRunner(ServerFactory serverFactory)
 }
 
 StdioServerRunner::StdioServerRunner(ServerFactory serverFactory, StdioServerRunnerOptions options)
-  : impl_(std::make_unique<Impl>(std::move(serverFactory), std::move(options)))
+  : impl_(std::make_shared<Impl>(std::move(serverFactory), std::move(options)))
 {
 }
 
-StdioServerRunner::~StdioServerRunner() = default;
+StdioServerRunner::~StdioServerRunner()
+{
+  // G-77: stop the core, end its in-flight work, and wait (bounded) for run() to end, with the
+  // scope's frame-chain self-join exemption: a drop on the read thread itself excludes its own
+  // frame and returns at once - the core outlives the handle through run()'s shared reference
+  // and destructs there when run() returns.
+  if (impl_ != nullptr)
+  {
+    impl_->requestStop();
+    impl_->cancelServerWork();
+    static_cast<void>(impl_->runScope.join(kRunJoinLimit));
+  }
+}
 
 StdioServerRunner::StdioServerRunner(StdioServerRunner &&other) noexcept = default;
 
 auto StdioServerRunner::operator=(StdioServerRunner &&other) noexcept -> StdioServerRunner & = default;
 
+#ifndef _WIN32
+namespace
+{
+
+/// Size of the read chunk the descriptor buffer pulls per poll cycle.
+constexpr std::size_t kReadChunkBytes = 4096;
+
+/// Reads the stdin descriptor with poll() so stop() can interrupt a blocked read while the peer
+/// keeps its end open and sends nothing (G-28). It waits on the descriptor and on the runner's wake
+/// pipe and returns end-of-file once either is ready, feeding std::getline the way a pipe-backed
+/// file buffer would so the read loop's frame semantics are preserved.
+// NOLINTBEGIN(bugprone-signed-bitwise, hicpp-signed-bitwise) - poll(2) revents are short
+class StdioDescriptorInputBuffer final : public std::streambuf
+{
+public:
+  StdioDescriptorInputBuffer(int descriptor, const ::mcp::transport::detail::posix_io::Wake &wake, const std::atomic<bool> &stopRequestedIn)
+    : descriptor_(descriptor)
+    , wake_(&wake)
+    , stopRequested_(&stopRequestedIn)
+  {
+  }
+
+protected:
+  auto underflow() -> int_type override
+  {
+    for (;;)
+    {
+      if (stopRequested_->load(std::memory_order_acquire) || wake_->isRaised())
+      {
+        return traits_type::eof();
+      }
+
+      struct pollfd descriptors[2];  // NOLINT(cppcoreguidelines-avoid-c-arrays, modernize-avoid-c-arrays) - poll(2) API
+      descriptors[0] = {descriptor_, POLLIN, 0};
+      descriptors[1] = {wake_->readable().get(), POLLIN, 0};
+      const int ready = ::poll(descriptors, 2, -1);  // NOLINT(cppcoreguidelines-pro-bounds-array-to-pointer-decay) - poll(2) API
+      if (ready < 0)
+      {
+        if (errno == EINTR)
+        {
+          continue;
+        }
+        return traits_type::eof();
+      }
+      if ((descriptors[1].revents & POLLIN) != 0)
+      {
+        return traits_type::eof();
+      }
+      if ((descriptors[0].revents & POLLIN) != 0)
+      {
+        const auto count = ::read(descriptor_, buffer_.data(), buffer_.size());
+        if (count > 0)
+        {
+          char *const data = buffer_.data();
+          setg(data, data, data + static_cast<std::size_t>(count));  // NOLINT(cppcoreguidelines-pro-bounds-pointer-arithmetic) - the streambuf get area ends one past the chunk
+          return traits_type::to_int_type(*data);
+        }
+        if (count == 0 || (errno != EINTR && errno != EAGAIN))
+        {
+          return traits_type::eof();
+        }
+        continue;
+      }
+      if ((descriptors[0].revents & (POLLHUP | POLLERR | POLLNVAL)) != 0)
+      {
+        return traits_type::eof();
+      }
+    }
+  }
+
+private:
+  int descriptor_;
+  const ::mcp::transport::detail::posix_io::Wake *wake_;
+  const std::atomic<bool> *stopRequested_;
+  std::array<char, kReadChunkBytes> buffer_ {};
+};
+// NOLINTEND(bugprone-signed-bitwise, hicpp-signed-bitwise)
+
+}  // namespace
+#endif
+
 auto StdioServerRunner::run() -> void
 {
+#ifndef _WIN32
+  // G-28 (POSIX): read the stdin descriptor through poll so stop() interrupts a blocked read.
+  StdioDescriptorInputBuffer descriptorInput(STDIN_FILENO, impl_->wake, impl_->stopRequested);
+  std::istream descriptorStream(&descriptorInput);
+  run(descriptorStream, std::cout, std::cerr);
+#else
+  // DEV-1 (Windows): an uninterruptible stdin read is abandoned at stop - the reader thread holds
+  // only shared state and ends with the process. The getline path stays.
   run(std::cin, std::cout, std::cerr);
+#endif
 }
 
 namespace
@@ -272,33 +431,52 @@ private:
 
 auto StdioServerRunner::run(std::istream &input, std::ostream &output, std::ostream &errorStream) -> void
 {
+  // G-77: hold a shared reference so the core outlives the handle; dropping the last handle
+  // (even from this read thread) must not destroy the core while run() still uses it.
+  const std::shared_ptr<Impl> core = impl_;
+  // G-77: the run's liveness is one frame of the core's scope. A handle destructor joining
+  // from another thread waits for this frame; a drop on this thread excludes its own frame
+  // from the join and returns at once. The frame ends on every exit path (exceptions too).
+  const std::optional<::mcp::detail::AsyncScope::Invocation> runFrame = core->runScope.tryEnter();
+
   // Shared synchronized output channel: closed last (after ServerStopGuard
   // stops the server and gracefully closes open subscriptions).
   const auto outputChannel = std::make_shared<StdioOutputChannel>(output);
   const OutputChannelGuard channelGuard(outputChannel);
   // Create exactly one Server instance via the factory
-  impl_->server = impl_->serverFactory();
+  core->server = core->serverFactory();
+  core->serverReady.store(true, std::memory_order_release);
 
   // Set up the outbound message sender to write serialized JSON-RPC through
   // the same synchronized output channel as responses and subscriptions.
-  impl_->server->setOutboundMessageSender([outputChannel](const jsonrpc::RequestContext &, const jsonrpc::Message &message) -> void
-                                          { static_cast<void>(outputChannel->write(message)); });
+  core->server->setOutboundMessageSender([outputChannel](const jsonrpc::RequestContext &, const jsonrpc::Message &message) -> void
+                                         { static_cast<void>(outputChannel->write(message)); });
 
   // Call server->start() before processing messages
-  impl_->server->start();
+  core->server->start();
 
   // RAII guard ensures server->stop() is called on all exit paths (including exceptions)
-  const ServerStopGuard stopGuard(impl_->server);
-  const auto &limits = impl_->options.transportOptions.limits;
+  const ServerStopGuard stopGuard(core->server);
+  const auto &limits = core->options.transportOptions.limits;
   const auto maxMessageSize = limits.maxMessageSizeBytes;
 
   const jsonrpc::RequestContext context {};
 
   std::string line;
 
-  // Input loop: read lines until EOF or stop requested
-  while (!impl_->stopRequested.load() && std::getline(input, line))
+  // Input loop: read lines until EOF or stop requested. The stop flag is checked before the read
+  // and again before dispatch: a line that arrived after the stop was requested ends the run
+  // without starting anything.
+  while (!core->stopRequested.load())
   {
+    if (!std::getline(input, line))
+    {
+      break;
+    }
+    if (core->stopRequested.load())
+    {
+      break;
+    }
     // Ignore empty lines
     if (line.empty())
     {
@@ -326,21 +504,21 @@ auto StdioServerRunner::run(std::istream &input, std::ostream &output, std::ostr
     {
       const jsonrpc::Message message = jsonrpc::parseMessage(line);
 
-      impl_->processMessage(message, context, outputChannel, errorStream);
+      core->processMessage(message, context, outputChannel, errorStream);
     }
     catch (const std::exception &error)
     {
-      impl_->writeError(error, errorStream);
+      core->writeError(error, errorStream);
       // Report error through error reporter if configured
-      reportError(impl_->options.errorReporter, "StdioServerRunner", error.what());
+      reportError(core->options.errorReporter, "StdioServerRunner", error.what());
       // Emit parse error response with fixed non-sensitive message
       static_cast<void>(outputChannel->write(jsonrpc::Message {jsonrpc::makeUnknownIdErrorResponse(jsonrpc::makeParseError(std::nullopt, "Parse error"))}));
     }
     catch (...)
     {
-      impl_->writeError("Unknown exception", errorStream);
+      core->writeError("Unknown exception", errorStream);
       // Report unknown exception through error reporter if configured
-      reportError(impl_->options.errorReporter, "StdioServerRunner", "Unknown exception");
+      reportError(core->options.errorReporter, "StdioServerRunner", "Unknown exception");
       // Emit parse error response with fixed non-sensitive message
       static_cast<void>(outputChannel->write(jsonrpc::Message {jsonrpc::makeUnknownIdErrorResponse(jsonrpc::makeParseError(std::nullopt, "Parse error"))}));
     }
@@ -464,14 +642,14 @@ auto StdioServerRunner::Impl::processMessage(const jsonrpc::Message &message,
   }
 }
 
-auto StdioServerRunner::startAsync() -> std::thread
-{
-  return std::thread(mcp::detail::threadBoundary([this]() -> void { run(); }, impl_->options.errorReporter, "StdioServerRunner"));
-}
-
 auto StdioServerRunner::stop() noexcept -> void
 {
-  impl_->stopRequested.store(true);
+  // G-28: set the stop flag and raise the wake so a read loop blocked on the stdin descriptor
+  // is interrupted even while the peer keeps its end open and sends nothing.
+  impl_->requestStop();
+  // The parity of the HTTP runner's stop: the held server's tasks and outbound requests are
+  // ended before stop() returns, so no in-flight work outlives the stop.
+  impl_->cancelServerWork();
 }
 
 auto StdioServerRunner::options() const -> const StdioServerRunnerOptions &

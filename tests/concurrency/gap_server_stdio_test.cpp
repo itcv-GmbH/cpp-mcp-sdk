@@ -588,6 +588,14 @@ public:
     return ::write(writeFd_, kPartialFrame.data(), kPartialFrame.size()) == static_cast<ssize_t>(kPartialFrame.size());
   }
 
+  /// Writes one framed line to the peer's end: the runner reads it as input.
+  [[nodiscard]] auto writeLine(std::string_view line) const -> bool
+  {
+    std::string framed(line);
+    framed.push_back('\n');
+    return ::write(writeFd_, framed.data(), framed.size()) == static_cast<ssize_t>(framed.size());
+  }
+
   /// True once the reader took every byte out of the pipe.
   [[nodiscard]] auto waitUntilConsumed(std::chrono::milliseconds limit) const -> bool
   {
@@ -1053,7 +1061,7 @@ TEST_CASE("client: a request handler that waits for the server's reply over a si
 // G-28: StdioServerRunner::stop() and CombinedServerRunner::stop()
 // ===========================================================================
 
-TEST_CASE("stdio server: stop() makes a run() that waits for input on stdin return", "[concurrency][gap][cm-prefix][GAP-P-404]")
+TEST_CASE("stdio server: stop() makes a run() that waits for input on stdin return", "[concurrency][gap][GAP-P-404]")
 {
 #ifdef _WIN32
   SKIP("POSIX descriptors; Windows follows DEV-1");
@@ -1086,7 +1094,7 @@ TEST_CASE("stdio server: stop() makes a run() that waits for input on stdin retu
     runner.stop();
     returnedAfterStop = returned.wait_for(kStopBound) == std::future_status::ready;
 
-    // Today only end of file ends the read.
+    // The stop wake ended the read; closing the peer's end is cleanup for the join.
     pipe.closeWriter();
     reader.join();
   }
@@ -1097,7 +1105,7 @@ TEST_CASE("stdio server: stop() makes a run() that waits for input on stdin retu
 #endif
 }
 
-TEST_CASE("combined server: stop() stops HTTP and makes the stdio run waiting for input return", "[concurrency][gap][cm-prefix][GAP-P-405]")
+TEST_CASE("combined server: stop() stops HTTP and makes the stdio run waiting for input return", "[concurrency][gap][GAP-P-405]")
 {
 #ifdef _WIN32
   SKIP("POSIX descriptors; Windows follows DEV-1");
@@ -1147,6 +1155,144 @@ TEST_CASE("combined server: stop() stops HTTP and makes the stdio run waiting fo
   REQUIRE_FALSE(startError);
   REQUIRE(httpStoppedAfterStop);
   REQUIRE(returnedAfterStop);
+#endif
+}
+
+TEST_CASE("stdio server: stop() returns while the peer keeps its end open and sends nothing", "[concurrency][gap]")
+{
+#ifdef _WIN32
+  SKIP("POSIX descriptors; Windows follows DEV-1");
+#else
+  // The acceptance witness of the G-28 fix: the peer never sends a byte and never
+  // closes its end, yet stop() ends the run. The variant with the reader provably
+  // inside its read (a consumed partial frame) is GAP-P-404 above.
+  bool runStarted = false;
+  bool returnedAfterStop = false;
+  std::exception_ptr runError;
+  {
+    StdinPipe pipe;  // The peer keeps its end open and sends nothing at all.
+    std::promise<void> started;
+    mcp::server::StdioServerRunner runner(
+      [&started]() -> std::shared_ptr<mcp::server::Server>
+      {
+        started.set_value();
+        return makeMinimalServer();
+      });
+    std::promise<void> returnedPromise;
+    std::future<void> returned = returnedPromise.get_future();
+    std::thread reader(
+      [&runner, &returnedPromise, &runError]() -> void
+      {
+        try
+        {
+          runner.run();
+        }
+        catch (...)
+        {
+          runError = std::current_exception();
+        }
+        returnedPromise.set_value();
+      });
+
+    runStarted = started.get_future().wait_for(kMustHappen) == std::future_status::ready;
+    runner.stop();
+    returnedAfterStop = returned.wait_for(kStopBound) == std::future_status::ready;
+
+    pipe.closeWriter();
+    reader.join();
+  }
+
+  REQUIRE(runStarted);
+  REQUIRE_FALSE(runError);
+  REQUIRE(returnedAfterStop);
+#endif
+}
+
+TEST_CASE("stdio server: dropping the last runner handle from a handler on the read thread ends run cleanly", "[concurrency][gap]")
+{
+#ifdef _WIN32
+  SKIP("POSIX descriptors; Windows follows DEV-1");
+#else
+  // G-77 self-drop shape: the request handler runs on the read thread and holds the
+  // last runner handle. Dropping it there must not join the running read (that
+  // would deadlock the read thread), must not touch freed state (AddressSanitizer
+  // pins the lifetimes), and run() must end cleanly.
+  std::shared_ptr<mcp::server::StdioServerRunner> handle;
+  std::promise<void> factoryDone;
+  std::promise<void> dropped;
+  /// The holder the handler's capture shares: the handler drops the last handle through it.
+  struct RunnerHolder
+  {
+    std::shared_ptr<mcp::server::StdioServerRunner> runner;
+  };
+  auto factory = [&handle, &factoryDone, &dropped]() -> std::shared_ptr<mcp::server::Server>
+  {
+    std::shared_ptr<mcp::server::Server> server = makeMinimalServer();
+    const auto holder = std::make_shared<RunnerHolder>();
+    holder->runner = handle;  // the copy the handler holds
+    server->registerRequestHandler("drop/self",
+                                   [holder, &dropped](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Request &request) -> std::future<mcp::jsonrpc::Response>
+                                   {
+                                     // The last handle, dropped on the read thread itself.
+                                     holder->runner.reset();
+                                     dropped.set_value();
+                                     const auto response = std::make_shared<std::promise<mcp::jsonrpc::Response> >();
+                                     response->set_value(mcp::jsonrpc::Response {mcp::jsonrpc::makeSuccessResponse(request.id, mcp::jsonrpc::JsonValue::object())});
+                                     return response->get_future();
+                                   });
+    factoryDone.set_value();
+    return server;
+  };
+
+  bool factoryCompleted = false;
+  bool dropWritten = false;
+  bool dropHappened = false;
+  bool runReturned = false;
+  std::exception_ptr runError;
+  std::weak_ptr<mcp::server::StdioServerRunner> handleWatch;
+  {
+    StdinPipe pipe;
+    handle = std::make_shared<mcp::server::StdioServerRunner>(factory);
+    handleWatch = handle;
+
+    std::promise<void> returnedPromise;
+    std::future<void> returned = returnedPromise.get_future();
+    std::thread reader(
+      [&handle, &returnedPromise, &runError]() -> void
+      {
+        try
+        {
+          handle->run();
+        }
+        catch (...)
+        {
+          runError = std::current_exception();
+        }
+        returnedPromise.set_value();
+      });
+
+    // The factory copied the handle on the read thread; the test's own reference is
+    // released, so the handler's copy becomes the last handle.
+    factoryCompleted = factoryDone.get_future().wait_for(kMustHappen) == std::future_status::ready;
+    handle.reset();
+
+    // The full handshake brings the session to operating; the request then runs the
+    // handler that drops the last handle on the read thread.
+    dropWritten = pipe.writeLine(makeLegacyInitializeLine()) && pipe.writeLine(R"({"jsonrpc":"2.0","method":"notifications/initialized"})")
+      && pipe.writeLine(R"({"jsonrpc":"2.0","id":7,"method":"drop/self","params":{}})");
+    dropHappened = dropped.get_future().wait_for(kMustHappen) == std::future_status::ready;
+    runReturned = returned.wait_for(kStopBound) == std::future_status::ready;
+
+    pipe.closeWriter();
+    reader.join();
+  }
+
+  REQUIRE(factoryCompleted);
+  REQUIRE(dropWritten);
+  REQUIRE(dropHappened);
+  REQUIRE_FALSE(runError);
+  REQUIRE(runReturned);
+  REQUIRE(handleWatch.expired());
 #endif
 }
 
