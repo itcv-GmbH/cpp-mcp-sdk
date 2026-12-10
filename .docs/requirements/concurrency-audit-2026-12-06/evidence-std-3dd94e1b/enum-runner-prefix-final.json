@@ -1,0 +1,650 @@
+{
+  "commit": "3dd94e1b79fa4cefbf63876a7e4306d9de89d989",
+  "lane": "L1-cm-matrix",
+  "started_at": "2026-12-10T22:50:00+00:00",
+  "finished_at": "2026-12-10T22:51:59+00:00",
+  "cells": [
+    {
+      "id": "runner-stateful/idle/external-thread/stop",
+      "result": "pass",
+      "duration_ms": 242,
+      "detail": "(a) 0/0 ready at stop, 0/0 after the frame; (b) external-thread 0 ms; (c) counter 0 -> 0 -> 0"
+    },
+    {
+      "id": "runner-stateful/idle/external-thread/drop",
+      "result": "pass",
+      "duration_ms": 239,
+      "detail": "(a) 0/0 ready at stop, 0/0 after the frame; (b) external-thread 0 ms; (c) counter 0 -> 0 -> 0"
+    },
+    {
+      "id": "runner-stateful/idle/request-handler/stop",
+      "result": "timeout",
+      "duration_ms": 10035,
+      "detail": "hang in teardown matrix cell runner-stateful/idle/request-handler/stop: the stop did not return on every origin"
+    },
+    {
+      "id": "runner-stateful/idle/request-handler/drop",
+      "result": "timeout",
+      "duration_ms": 10038,
+      "detail": "hang in teardown matrix cell runner-stateful/idle/request-handler/drop: the drop did not return on every origin"
+    },
+    {
+      "id": "runner-stateful/idle/progress-callback/stop",
+      "result": "pass",
+      "duration_ms": 232,
+      "detail": "(a) 1/1 ready at stop, 1/1 after the frame; (b) progress-callback 0 ms; (c) counter 1 -> 1 -> 1"
+    },
+    {
+      "id": "runner-stateful/idle/progress-callback/drop",
+      "result": "pass",
+      "duration_ms": 228,
+      "detail": "(a) 1/1 ready at stop, 1/1 after the frame; (b) progress-callback 0 ms; (c) counter 1 -> 1 -> 1"
+    },
+    {
+      "id": "runner-stateful/idle/token-provider-or-verifier/drop",
+      "result": "fail",
+      "duration_ms": 231,
+      "detail": "(c) the callback counter moved after the stop returned: 3 -> 4 (quiesced) -> 4 (released); late callbacks: http error reporter: HttpServerRuntime"
+    },
+    {
+      "id": "runner-stateful/idle/task-work-function/stop",
+      "result": "pass",
+      "duration_ms": 232,
+      "detail": "(a) 0/0 ready at stop, 0/0 after the frame; (b) task-work-function 0 ms; (c) counter 1 -> 1 -> 1"
+    },
+    {
+      "id": "runner-stateful/idle/task-work-function/drop",
+      "result": "pass",
+      "duration_ms": 234,
+      "detail": "(a) 0/0 ready at stop, 0/0 after the frame; (b) task-work-function 0 ms; (c) counter 1 -> 1 -> 1"
+    },
+    {
+      "id": "runner-stateful/idle/two-origins-at-once/drop",
+      "result": "pass",
+      "duration_ms": 229,
+      "detail": "(a) 0/0 ready at stop, 1/1 after the frame; (b) notification-handler 0 ms external-thread 0 ms; (c) counter 1 -> 1 -> 1"
+    },
+    {
+      "id": "runner-stateful/request-in-flight/external-thread/stop",
+      "result": "pass",
+      "duration_ms": 233,
+      "detail": "(a) 1/1 ready at stop, 0/0 after the frame; (b) external-thread 0 ms; (c) counter 0 -> 0 -> 0"
+    },
+    {
+      "id": "runner-stateful/request-in-flight/external-thread/drop",
+      "result": "pass",
+      "duration_ms": 227,
+      "detail": "(a) 1/1 ready at stop, 0/0 after the frame; (b) external-thread 0 ms; (c) counter 0 -> 0 -> 0"
+    },
+    {
+      "id": "runner-stateful/request-in-flight/request-handler/stop",
+      "result": "timeout",
+      "duration_ms": 10027,
+      "detail": "hang in teardown matrix cell runner-stateful/request-in-flight/request-handler/stop: the stop did not return on every origin"
+    },
+    {
+      "id": "runner-stateful/request-in-flight/request-handler/drop",
+      "result": "timeout",
+      "duration_ms": 10025,
+      "detail": "hang in teardown matrix cell runner-stateful/request-in-flight/request-handler/drop: the drop did not return on every origin"
+    },
+    {
+      "id": "runner-stateful/request-in-flight/progress-callback/stop",
+      "result": "pass",
+      "duration_ms": 234,
+      "detail": "(a) 2/2 ready at stop, 1/1 after the frame; (b) progress-callback 0 ms; (c) counter 1 -> 1 -> 1"
+    },
+    {
+      "id": "runner-stateful/request-in-flight/progress-callback/drop",
+      "result": "pass",
+      "duration_ms": 229,
+      "detail": "(a) 2/2 ready at stop, 1/1 after the frame; (b) progress-callback 0 ms; (c) counter 1 -> 1 -> 1"
+    },
+    {
+      "id": "runner-stateful/request-in-flight/token-provider-or-verifier/drop",
+      "result": "fail",
+      "duration_ms": 236,
+      "detail": "(c) the callback counter moved after the stop returned: 3 -> 4 (quiesced) -> 4 (released); late callbacks: http error reporter: HttpServerRuntime"
+    },
+    {
+      "id": "runner-stateful/request-in-flight/task-work-function/stop",
+      "result": "pass",
+      "duration_ms": 235,
+      "detail": "(a) 1/1 ready at stop, 0/0 after the frame; (b) task-work-function 0 ms; (c) counter 1 -> 1 -> 1"
+    },
+    {
+      "id": "runner-stateful/request-in-flight/task-work-function/drop",
+      "result": "pass",
+      "duration_ms": 232,
+      "detail": "(a) 1/1 ready at stop, 0/0 after the frame; (b) task-work-function 0 ms; (c) counter 1 -> 1 -> 1"
+    },
+    {
+      "id": "runner-stateful/request-in-flight/two-origins-at-once/stop",
+      "result": "pass",
+      "duration_ms": 226,
+      "detail": "(a) 2/2 ready at stop, 1/1 after the frame; (b) external-thread 0 ms notification-handler 0 ms; (c) counter 1 -> 1 -> 1"
+    },
+    {
+      "id": "runner-stateful/request-in-flight/two-origins-at-once/drop",
+      "result": "pass",
+      "duration_ms": 230,
+      "detail": "(a) 1/1 ready at stop, 1/1 after the frame; (b) notification-handler 0 ms external-thread 0 ms; (c) counter 1 -> 1 -> 1"
+    },
+    {
+      "id": "runner-stateful/request-in-flight-with-timeout/external-thread/stop",
+      "result": "pass",
+      "duration_ms": 1227,
+      "detail": "(a) 1/1 ready at stop, 0/0 after the frame; (b) external-thread 0 ms; (c) counter 0 -> 0 -> 0"
+    },
+    {
+      "id": "runner-stateful/request-in-flight-with-timeout/external-thread/drop",
+      "result": "pass",
+      "duration_ms": 1229,
+      "detail": "(a) 1/1 ready at stop, 0/0 after the frame; (b) external-thread 0 ms; (c) counter 0 -> 0 -> 0"
+    },
+    {
+      "id": "runner-stateful/request-in-flight-with-timeout/request-handler/stop",
+      "result": "timeout",
+      "duration_ms": 10024,
+      "detail": "hang in teardown matrix cell runner-stateful/request-in-flight-with-timeout/request-handler/stop: the stop did not return on every origin"
+    },
+    {
+      "id": "runner-stateful/request-in-flight-with-timeout/request-handler/drop",
+      "result": "timeout",
+      "duration_ms": 10026,
+      "detail": "hang in teardown matrix cell runner-stateful/request-in-flight-with-timeout/request-handler/drop: the drop did not return on every origin"
+    },
+    {
+      "id": "runner-stateful/request-in-flight-with-timeout/progress-callback/stop",
+      "result": "pass",
+      "duration_ms": 1237,
+      "detail": "(a) 2/2 ready at stop, 1/1 after the frame; (b) progress-callback 0 ms; (c) counter 1 -> 1 -> 1"
+    },
+    {
+      "id": "runner-stateful/request-in-flight-with-timeout/progress-callback/drop",
+      "result": "pass",
+      "duration_ms": 1231,
+      "detail": "(a) 2/2 ready at stop, 1/1 after the frame; (b) progress-callback 0 ms; (c) counter 1 -> 1 -> 1"
+    },
+    {
+      "id": "runner-stateful/request-in-flight-with-timeout/token-provider-or-verifier/drop",
+      "result": "fail",
+      "duration_ms": 1234,
+      "detail": "(c) the callback counter moved after the stop returned: 3 -> 4 (quiesced) -> 4 (released); late callbacks: http error reporter: HttpServerRuntime"
+    },
+    {
+      "id": "runner-stateful/request-in-flight-with-timeout/task-work-function/stop",
+      "result": "pass",
+      "duration_ms": 1237,
+      "detail": "(a) 1/1 ready at stop, 0/0 after the frame; (b) task-work-function 0 ms; (c) counter 1 -> 1 -> 1"
+    },
+    {
+      "id": "runner-stateful/request-in-flight-with-timeout/task-work-function/drop",
+      "result": "pass",
+      "duration_ms": 1244,
+      "detail": "(a) 1/1 ready at stop, 0/0 after the frame; (b) task-work-function 0 ms; (c) counter 1 -> 1 -> 1"
+    },
+    {
+      "id": "runner-stateful/request-in-flight-with-timeout/two-origins-at-once/stop",
+      "result": "fail",
+      "duration_ms": 1228,
+      "detail": "(a) the future of the outbound request to the silent peer was not ready when the stop on external-thread returned"
+    },
+    {
+      "id": "runner-stateful/request-in-flight-with-timeout/two-origins-at-once/drop",
+      "result": "pass",
+      "duration_ms": 1232,
+      "detail": "(a) 1/1 ready at stop, 1/1 after the frame; (b) notification-handler 0 ms external-thread 0 ms; (c) counter 1 -> 1 -> 1"
+    },
+    {
+      "id": "runner-stateful/task-running/external-thread/stop",
+      "result": "pass",
+      "duration_ms": 233,
+      "detail": "(a) 0/0 ready at stop, 0/0 after the frame; (b) external-thread 0 ms; (c) counter 1 -> 1 -> 1"
+    },
+    {
+      "id": "runner-stateful/task-running/external-thread/drop",
+      "result": "pass",
+      "duration_ms": 236,
+      "detail": "(a) 0/0 ready at stop, 0/0 after the frame; (b) external-thread 0 ms; (c) counter 1 -> 1 -> 1"
+    },
+    {
+      "id": "runner-stateful/task-running/request-handler/stop",
+      "result": "timeout",
+      "duration_ms": 10034,
+      "detail": "hang in teardown matrix cell runner-stateful/task-running/request-handler/stop: the stop did not return on every origin"
+    },
+    {
+      "id": "runner-stateful/task-running/request-handler/drop",
+      "result": "timeout",
+      "duration_ms": 10037,
+      "detail": "hang in teardown matrix cell runner-stateful/task-running/request-handler/drop: the drop did not return on every origin"
+    },
+    {
+      "id": "runner-stateful/task-running/progress-callback/stop",
+      "result": "pass",
+      "duration_ms": 237,
+      "detail": "(a) 1/1 ready at stop, 1/1 after the frame; (b) progress-callback 0 ms; (c) counter 2 -> 2 -> 2"
+    },
+    {
+      "id": "runner-stateful/task-running/progress-callback/drop",
+      "result": "pass",
+      "duration_ms": 236,
+      "detail": "(a) 1/1 ready at stop, 1/1 after the frame; (b) progress-callback 0 ms; (c) counter 2 -> 2 -> 2"
+    },
+    {
+      "id": "runner-stateful/task-running/token-provider-or-verifier/drop",
+      "result": "fail",
+      "duration_ms": 231,
+      "detail": "(c) the callback counter moved after the stop returned: 5 -> 6 (quiesced) -> 6 (released); late callbacks: http error reporter: HttpServerRuntime"
+    },
+    {
+      "id": "runner-stateful/task-running/task-work-function/stop",
+      "result": "pass",
+      "duration_ms": 229,
+      "detail": "(a) 0/0 ready at stop, 0/0 after the frame; (b) task-work-function 0 ms; (c) counter 2 -> 2 -> 2"
+    },
+    {
+      "id": "runner-stateful/task-running/task-work-function/drop",
+      "result": "pass",
+      "duration_ms": 232,
+      "detail": "(a) 0/0 ready at stop, 0/0 after the frame; (b) task-work-function 0 ms; (c) counter 2 -> 2 -> 2"
+    },
+    {
+      "id": "runner-stateful/task-running/two-origins-at-once/drop",
+      "result": "pass",
+      "duration_ms": 235,
+      "detail": "(a) 0/0 ready at stop, 1/1 after the frame; (b) notification-handler 0 ms external-thread 0 ms; (c) counter 2 -> 2 -> 2"
+    },
+    {
+      "id": "runner-stateful/task-awaiting-input/external-thread/stop",
+      "result": "pass",
+      "duration_ms": 234,
+      "detail": "(a) 0/0 ready at stop, 0/0 after the frame; (b) external-thread 0 ms; (c) counter 1 -> 1 -> 1"
+    },
+    {
+      "id": "runner-stateful/task-awaiting-input/external-thread/drop",
+      "result": "pass",
+      "duration_ms": 228,
+      "detail": "(a) 0/0 ready at stop, 0/0 after the frame; (b) external-thread 0 ms; (c) counter 1 -> 1 -> 1"
+    },
+    {
+      "id": "runner-stateful/task-awaiting-input/request-handler/stop",
+      "result": "timeout",
+      "duration_ms": 10035,
+      "detail": "hang in teardown matrix cell runner-stateful/task-awaiting-input/request-handler/stop: the stop did not return on every origin"
+    },
+    {
+      "id": "runner-stateful/task-awaiting-input/request-handler/drop",
+      "result": "timeout",
+      "duration_ms": 10035,
+      "detail": "hang in teardown matrix cell runner-stateful/task-awaiting-input/request-handler/drop: the drop did not return on every origin"
+    },
+    {
+      "id": "runner-stateful/task-awaiting-input/progress-callback/stop",
+      "result": "pass",
+      "duration_ms": 236,
+      "detail": "(a) 1/1 ready at stop, 1/1 after the frame; (b) progress-callback 0 ms; (c) counter 2 -> 2 -> 2"
+    },
+    {
+      "id": "runner-stateful/task-awaiting-input/progress-callback/drop",
+      "result": "pass",
+      "duration_ms": 237,
+      "detail": "(a) 1/1 ready at stop, 1/1 after the frame; (b) progress-callback 0 ms; (c) counter 2 -> 2 -> 2"
+    },
+    {
+      "id": "runner-stateful/task-awaiting-input/token-provider-or-verifier/drop",
+      "result": "fail",
+      "duration_ms": 233,
+      "detail": "(c) the callback counter moved after the stop returned: 5 -> 6 (quiesced) -> 6 (released); late callbacks: http error reporter: HttpServerRuntime"
+    },
+    {
+      "id": "runner-stateful/task-awaiting-input/task-work-function/stop",
+      "result": "pass",
+      "duration_ms": 228,
+      "detail": "(a) 0/0 ready at stop, 0/0 after the frame; (b) task-work-function 0 ms; (c) counter 2 -> 2 -> 2"
+    },
+    {
+      "id": "runner-stateful/task-awaiting-input/task-work-function/drop",
+      "result": "pass",
+      "duration_ms": 230,
+      "detail": "(a) 0/0 ready at stop, 0/0 after the frame; (b) task-work-function 0 ms; (c) counter 2 -> 2 -> 2"
+    },
+    {
+      "id": "runner-stateful/task-awaiting-input/two-origins-at-once/drop",
+      "result": "pass",
+      "duration_ms": 231,
+      "detail": "(a) 0/0 ready at stop, 1/1 after the frame; (b) notification-handler 0 ms external-thread 0 ms; (c) counter 2 -> 2 -> 2"
+    },
+    {
+      "id": "runner-stateful/legacy-handler-future-pending/external-thread/stop",
+      "result": "timeout",
+      "duration_ms": 10032,
+      "detail": "hang in teardown matrix cell runner-stateful/legacy-handler-future-pending/external-thread/stop: the stop on the external thread did not return"
+    },
+    {
+      "id": "runner-stateful/legacy-handler-future-pending/external-thread/drop",
+      "result": "timeout",
+      "duration_ms": 10026,
+      "detail": "hang in teardown matrix cell runner-stateful/legacy-handler-future-pending/external-thread/drop: the drop on the external thread did not return"
+    },
+    {
+      "id": "runner-stateful/legacy-handler-future-pending/request-handler/stop",
+      "result": "timeout",
+      "duration_ms": 10033,
+      "detail": "hang in teardown matrix cell runner-stateful/legacy-handler-future-pending/request-handler/stop: the stop did not return on every origin"
+    },
+    {
+      "id": "runner-stateful/legacy-handler-future-pending/request-handler/drop",
+      "result": "timeout",
+      "duration_ms": 10030,
+      "detail": "hang in teardown matrix cell runner-stateful/legacy-handler-future-pending/request-handler/drop: the drop did not return on every origin"
+    },
+    {
+      "id": "runner-stateful/legacy-handler-future-pending/notification-handler/stop",
+      "result": "timeout",
+      "duration_ms": 10032,
+      "detail": "hang in teardown matrix cell runner-stateful/legacy-handler-future-pending/notification-handler/stop: the stop did not return on every origin"
+    },
+    {
+      "id": "runner-stateful/legacy-handler-future-pending/notification-handler/drop",
+      "result": "timeout",
+      "duration_ms": 10032,
+      "detail": "hang in teardown matrix cell runner-stateful/legacy-handler-future-pending/notification-handler/drop: the drop did not return on every origin"
+    },
+    {
+      "id": "runner-stateful/legacy-handler-future-pending/progress-callback/stop",
+      "result": "timeout",
+      "duration_ms": 10030,
+      "detail": "hang in teardown matrix cell runner-stateful/legacy-handler-future-pending/progress-callback/stop: the stop did not return on every origin"
+    },
+    {
+      "id": "runner-stateful/legacy-handler-future-pending/progress-callback/drop",
+      "result": "timeout",
+      "duration_ms": 10033,
+      "detail": "hang in teardown matrix cell runner-stateful/legacy-handler-future-pending/progress-callback/drop: the drop did not return on every origin"
+    },
+    {
+      "id": "runner-stateful/legacy-handler-future-pending/token-provider-or-verifier/stop",
+      "result": "timeout",
+      "duration_ms": 10031,
+      "detail": "hang in teardown matrix cell runner-stateful/legacy-handler-future-pending/token-provider-or-verifier/stop: the stop did not return on every origin"
+    },
+    {
+      "id": "runner-stateful/legacy-handler-future-pending/token-provider-or-verifier/drop",
+      "result": "timeout",
+      "duration_ms": 10029,
+      "detail": "hang in teardown matrix cell runner-stateful/legacy-handler-future-pending/token-provider-or-verifier/drop: the drop did not return on every origin"
+    },
+    {
+      "id": "runner-stateful/legacy-handler-future-pending/task-work-function/stop",
+      "result": "timeout",
+      "duration_ms": 10041,
+      "detail": "hang in teardown matrix cell runner-stateful/legacy-handler-future-pending/task-work-function/stop: the stop did not return on every origin"
+    },
+    {
+      "id": "runner-stateful/legacy-handler-future-pending/task-work-function/drop",
+      "result": "timeout",
+      "duration_ms": 10034,
+      "detail": "hang in teardown matrix cell runner-stateful/legacy-handler-future-pending/task-work-function/drop: the drop did not return on every origin"
+    },
+    {
+      "id": "runner-stateful/legacy-handler-future-pending/two-origins-at-once/stop",
+      "result": "timeout",
+      "duration_ms": 10044,
+      "detail": "hang in teardown matrix cell runner-stateful/legacy-handler-future-pending/two-origins-at-once/stop: the stop did not return on every origin"
+    },
+    {
+      "id": "runner-stateful/legacy-handler-future-pending/two-origins-at-once/drop",
+      "result": "timeout",
+      "duration_ms": 10026,
+      "detail": "hang in teardown matrix cell runner-stateful/legacy-handler-future-pending/two-origins-at-once/drop: the drop did not return on every origin"
+    },
+    {
+      "id": "runner-stateless/idle/external-thread/stop",
+      "result": "pass",
+      "duration_ms": 224,
+      "detail": "(a) 0/0 ready at stop, 0/0 after the frame; (b) external-thread 0 ms; (c) counter 0 -> 0 -> 0"
+    },
+    {
+      "id": "runner-stateless/idle/external-thread/drop",
+      "result": "pass",
+      "duration_ms": 221,
+      "detail": "(a) 0/0 ready at stop, 0/0 after the frame; (b) external-thread 0 ms; (c) counter 0 -> 0 -> 0"
+    },
+    {
+      "id": "runner-stateless/idle/request-handler/stop",
+      "result": "timeout",
+      "duration_ms": 10022,
+      "detail": "hang in teardown matrix cell runner-stateless/idle/request-handler/stop: the stop did not return on every origin"
+    },
+    {
+      "id": "runner-stateless/idle/request-handler/drop",
+      "result": "timeout",
+      "duration_ms": 10023,
+      "detail": "hang in teardown matrix cell runner-stateless/idle/request-handler/drop: the drop did not return on every origin"
+    },
+    {
+      "id": "runner-stateless/idle/token-provider-or-verifier/drop",
+      "result": "fail",
+      "duration_ms": 222,
+      "detail": "(c) the callback counter moved after the stop returned: 1 -> 2 (quiesced) -> 2 (released); late callbacks: http error reporter: HttpServerRuntime"
+    },
+    {
+      "id": "runner-stateless/idle/task-work-function/stop",
+      "result": "pass",
+      "duration_ms": 220,
+      "detail": "(a) 0/0 ready at stop, 0/0 after the frame; (b) task-work-function 0 ms; (c) counter 2 -> 2 -> 2"
+    },
+    {
+      "id": "runner-stateless/idle/task-work-function/drop",
+      "result": "pass",
+      "duration_ms": 219,
+      "detail": "(a) 0/0 ready at stop, 0/0 after the frame; (b) task-work-function 0 ms; (c) counter 2 -> 2 -> 2"
+    },
+    {
+      "id": "runner-stateless/idle/two-origins-at-once/drop",
+      "result": "pass",
+      "duration_ms": 218,
+      "detail": "(a) 0/0 ready at stop, 1/1 after the frame; (b) notification-handler 0 ms external-thread 0 ms; (c) counter 1 -> 1 -> 1"
+    },
+    {
+      "id": "runner-stateless/subscription-open/request-handler/stop",
+      "result": "timeout",
+      "duration_ms": 10023,
+      "detail": "hang in teardown matrix cell runner-stateless/subscription-open/request-handler/stop: the stop did not return on every origin"
+    },
+    {
+      "id": "runner-stateless/subscription-open/request-handler/drop",
+      "result": "timeout",
+      "duration_ms": 10018,
+      "detail": "hang in teardown matrix cell runner-stateless/subscription-open/request-handler/drop: the drop did not return on every origin"
+    },
+    {
+      "id": "runner-stateless/subscription-open/token-provider-or-verifier/drop",
+      "result": "fail",
+      "duration_ms": 233,
+      "detail": "(c) the callback counter moved after the stop returned: 2 -> 3 (quiesced) -> 3 (released); late callbacks: http error reporter: HttpServerRuntime"
+    },
+    {
+      "id": "runner-stateless/subscription-open/two-origins-at-once/drop",
+      "result": "pass",
+      "duration_ms": 232,
+      "detail": "(a) 0/0 ready at stop, 2/2 after the frame; (b) notification-handler 0 ms external-thread 0 ms; (c) counter 1 -> 1 -> 1"
+    },
+    {
+      "id": "runner-stateless/task-running/external-thread/stop",
+      "result": "pass",
+      "duration_ms": 227,
+      "detail": "(a) 0/0 ready at stop, 0/0 after the frame; (b) external-thread 0 ms; (c) counter 3 -> 3 -> 3"
+    },
+    {
+      "id": "runner-stateless/task-running/external-thread/drop",
+      "result": "pass",
+      "duration_ms": 230,
+      "detail": "(a) 0/0 ready at stop, 0/0 after the frame; (b) external-thread 0 ms; (c) counter 3 -> 3 -> 3"
+    },
+    {
+      "id": "runner-stateless/task-running/request-handler/stop",
+      "result": "timeout",
+      "duration_ms": 10027,
+      "detail": "hang in teardown matrix cell runner-stateless/task-running/request-handler/stop: the stop did not return on every origin"
+    },
+    {
+      "id": "runner-stateless/task-running/request-handler/drop",
+      "result": "timeout",
+      "duration_ms": 10024,
+      "detail": "hang in teardown matrix cell runner-stateless/task-running/request-handler/drop: the drop did not return on every origin"
+    },
+    {
+      "id": "runner-stateless/task-running/token-provider-or-verifier/drop",
+      "result": "fail",
+      "duration_ms": 227,
+      "detail": "(c) the callback counter moved after the stop returned: 5 -> 6 (quiesced) -> 6 (released); late callbacks: http error reporter: HttpServerRuntime"
+    },
+    {
+      "id": "runner-stateless/task-running/task-work-function/stop",
+      "result": "pass",
+      "duration_ms": 219,
+      "detail": "(a) 0/0 ready at stop, 0/0 after the frame; (b) task-work-function 0 ms; (c) counter 5 -> 5 -> 5"
+    },
+    {
+      "id": "runner-stateless/task-running/task-work-function/drop",
+      "result": "pass",
+      "duration_ms": 238,
+      "detail": "(a) 0/0 ready at stop, 0/0 after the frame; (b) task-work-function 0 ms; (c) counter 5 -> 5 -> 5"
+    },
+    {
+      "id": "runner-stateless/task-running/two-origins-at-once/stop",
+      "result": "fail",
+      "duration_ms": 230,
+      "detail": "(c) the callback counter moved after the stop returned: 3 -> 4 (quiesced) -> 4 (released); late callbacks: task cancel callback"
+    },
+    {
+      "id": "runner-stateless/task-running/two-origins-at-once/drop",
+      "result": "pass",
+      "duration_ms": 236,
+      "detail": "(a) 0/0 ready at stop, 1/1 after the frame; (b) notification-handler 0 ms external-thread 0 ms; (c) counter 4 -> 4 -> 4"
+    },
+    {
+      "id": "runner-stateless/task-awaiting-input/external-thread/stop",
+      "result": "pass",
+      "duration_ms": 221,
+      "detail": "(a) 0/0 ready at stop, 0/0 after the frame; (b) external-thread 0 ms; (c) counter 2 -> 2 -> 2"
+    },
+    {
+      "id": "runner-stateless/task-awaiting-input/external-thread/drop",
+      "result": "pass",
+      "duration_ms": 226,
+      "detail": "(a) 0/0 ready at stop, 0/0 after the frame; (b) external-thread 0 ms; (c) counter 2 -> 2 -> 2"
+    },
+    {
+      "id": "runner-stateless/task-awaiting-input/request-handler/stop",
+      "result": "timeout",
+      "duration_ms": 10024,
+      "detail": "hang in teardown matrix cell runner-stateless/task-awaiting-input/request-handler/stop: the stop did not return on every origin"
+    },
+    {
+      "id": "runner-stateless/task-awaiting-input/request-handler/drop",
+      "result": "timeout",
+      "duration_ms": 10021,
+      "detail": "hang in teardown matrix cell runner-stateless/task-awaiting-input/request-handler/drop: the drop did not return on every origin"
+    },
+    {
+      "id": "runner-stateless/task-awaiting-input/token-provider-or-verifier/drop",
+      "result": "fail",
+      "duration_ms": 236,
+      "detail": "(c) the callback counter moved after the stop returned: 4 -> 5 (quiesced) -> 5 (released); late callbacks: http error reporter: HttpServerRuntime"
+    },
+    {
+      "id": "runner-stateless/task-awaiting-input/task-work-function/stop",
+      "result": "pass",
+      "duration_ms": 231,
+      "detail": "(a) 0/0 ready at stop, 0/0 after the frame; (b) task-work-function 0 ms; (c) counter 4 -> 4 -> 4"
+    },
+    {
+      "id": "runner-stateless/task-awaiting-input/task-work-function/drop",
+      "result": "pass",
+      "duration_ms": 232,
+      "detail": "(a) 0/0 ready at stop, 0/0 after the frame; (b) task-work-function 0 ms; (c) counter 4 -> 4 -> 4"
+    },
+    {
+      "id": "runner-stateless/task-awaiting-input/two-origins-at-once/drop",
+      "result": "pass",
+      "duration_ms": 241,
+      "detail": "(a) 0/0 ready at stop, 1/1 after the frame; (b) notification-handler 0 ms external-thread 0 ms; (c) counter 3 -> 3 -> 3"
+    },
+    {
+      "id": "runner-stateless/legacy-handler-future-pending/external-thread/stop",
+      "result": "timeout",
+      "duration_ms": 10048,
+      "detail": "hang in teardown matrix cell runner-stateless/legacy-handler-future-pending/external-thread/stop: the stop on the external thread did not return"
+    },
+    {
+      "id": "runner-stateless/legacy-handler-future-pending/external-thread/drop",
+      "result": "timeout",
+      "duration_ms": 10040,
+      "detail": "hang in teardown matrix cell runner-stateless/legacy-handler-future-pending/external-thread/drop: the drop on the external thread did not return"
+    },
+    {
+      "id": "runner-stateless/legacy-handler-future-pending/request-handler/stop",
+      "result": "timeout",
+      "duration_ms": 10044,
+      "detail": "hang in teardown matrix cell runner-stateless/legacy-handler-future-pending/request-handler/stop: the stop did not return on every origin"
+    },
+    {
+      "id": "runner-stateless/legacy-handler-future-pending/request-handler/drop",
+      "result": "timeout",
+      "duration_ms": 10023,
+      "detail": "hang in teardown matrix cell runner-stateless/legacy-handler-future-pending/request-handler/drop: the drop did not return on every origin"
+    },
+    {
+      "id": "runner-stateless/legacy-handler-future-pending/notification-handler/stop",
+      "result": "timeout",
+      "duration_ms": 10031,
+      "detail": "hang in teardown matrix cell runner-stateless/legacy-handler-future-pending/notification-handler/stop: the stop did not return on every origin"
+    },
+    {
+      "id": "runner-stateless/legacy-handler-future-pending/notification-handler/drop",
+      "result": "timeout",
+      "duration_ms": 10026,
+      "detail": "hang in teardown matrix cell runner-stateless/legacy-handler-future-pending/notification-handler/drop: the drop did not return on every origin"
+    },
+    {
+      "id": "runner-stateless/legacy-handler-future-pending/token-provider-or-verifier/stop",
+      "result": "timeout",
+      "duration_ms": 10019,
+      "detail": "hang in teardown matrix cell runner-stateless/legacy-handler-future-pending/token-provider-or-verifier/stop: the stop did not return on every origin"
+    },
+    {
+      "id": "runner-stateless/legacy-handler-future-pending/token-provider-or-verifier/drop",
+      "result": "timeout",
+      "duration_ms": 10028,
+      "detail": "hang in teardown matrix cell runner-stateless/legacy-handler-future-pending/token-provider-or-verifier/drop: the drop did not return on every origin"
+    },
+    {
+      "id": "runner-stateless/legacy-handler-future-pending/task-work-function/stop",
+      "result": "timeout",
+      "duration_ms": 10038,
+      "detail": "hang in teardown matrix cell runner-stateless/legacy-handler-future-pending/task-work-function/stop: the stop did not return on every origin"
+    },
+    {
+      "id": "runner-stateless/legacy-handler-future-pending/task-work-function/drop",
+      "result": "timeout",
+      "duration_ms": 10037,
+      "detail": "hang in teardown matrix cell runner-stateless/legacy-handler-future-pending/task-work-function/drop: the drop did not return on every origin"
+    },
+    {
+      "id": "runner-stateless/legacy-handler-future-pending/two-origins-at-once/stop",
+      "result": "timeout",
+      "duration_ms": 10025,
+      "detail": "hang in teardown matrix cell runner-stateless/legacy-handler-future-pending/two-origins-at-once/stop: the stop did not return on every origin"
+    },
+    {
+      "id": "runner-stateless/legacy-handler-future-pending/two-origins-at-once/drop",
+      "result": "timeout",
+      "duration_ms": 10028,
+      "detail": "hang in teardown matrix cell runner-stateless/legacy-handler-future-pending/two-origins-at-once/drop: the drop did not return on every origin"
+    }
+  ]
+}

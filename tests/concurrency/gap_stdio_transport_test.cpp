@@ -947,7 +947,7 @@ TEST_CASE("stdio attach: a response that fails framing validation still answers 
   REQUIRE(answered);
 }
 
-TEST_CASE("stdio attach: concurrent loop and sender writes produce whole frames only", "[concurrency][gap]")
+TEST_CASE("stdio attach: concurrent loop and sender writes produce whole frames only", "[concurrency][gap][GAP-N-404]")
 {
   // G-63 stress: the read loop's writes (answers from the completing threads,
   // parse errors from the loop) and the router's outbound sender (notification

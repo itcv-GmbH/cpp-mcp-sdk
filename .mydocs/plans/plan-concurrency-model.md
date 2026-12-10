@@ -1803,3 +1803,131 @@ From the commit messages `6904d202..29a0ddfc`:
 3. **The 51 intermittent matrix cells** and the **44+12 failing/non-deferred cells** of H.2: promote after diagnosis, or rewrite their reasons.
 
 **Not run anywhere.** Windows. GitLab CI. The sanitizer matrix runs of the non-promoted cells. The Linux lane.
+
+## Appendix I: STD record — stdio server half, acceptance package (2026-12-11)
+
+Branch `rt/work`, on the STD-3 base (`3dd94e1b`). Commits `42e52234..3dd94e1b` (3) implement the STD server half; the acceptance package (STD-4) adds the falsification, the promotion enumeration, the registry ids of the slice witnesses, the benchmark record, the M4 gate checklist and this record, uncommitted until the review pass. Nothing is pushed. The STD client half has its own record (Appendix G, `73c922a`); the rows it closed (G-11, G-58, G-59, G-61, G-62, G-65, G-66, G-68 and the client halves of G-04 and G-67) are not repeated here.
+
+**State.** The STD acceptance items of section 8.11 are active scenarios and pass: `StdioServerRunner::stop()` returns while the peer keeps its end open and sends nothing (`GAP-P-412`; POSIX, Windows per DEV-1), `CombinedServerRunner::stop()` stops both transports (`GAP-P-405`), and the CM-10 scenario over a real subprocess (`CM-P-230`, activated by this package). The server-stdio teardown family is 84 of 84 passing. Gate M4 is **not closed**: the CI-lane requirement of the done definition (section 17) is deferred to the owner because the branch is unpushed, and the declaration is the owner's (I.6).
+
+### I.1 Packages, closed rows and scenarios
+
+**Slices** (each committed after an independent parent re-verification; the design notes of each ruling are in the session record, quoted here by commit):
+- `42e52234` (STD-1): lifecycle and teardown. G-28: `stop()` interrupts a blocked POSIX read (poll on the descriptor plus the wake pipe through a poll-based streambuf; the 3-arg `run()` keeps the getline path for substituted streams and re-checks the stop flag after getline); G-77: `StdioServerRunner` is a handle over a shared Impl core (bounded destroy, self-drop on the read thread without self-join, move/move-assign shared_ptr transfers); G-72: `CombinedServerRunner::stop()` stops both halves, a throwing `runStdio` rolls the HTTP half back (Q8 all-or-nothing), the destructor order is stdio-stop -> join -> HTTP-stop, and a `FactoryGate` serializes the shared `ServerFactory` invocation (owner-approved allow-list entry); `startAsync()` removed (API change); Windows DEV-1 invoked. 56 matrix cells promoted.
+- `2bcf2678` (STD-2): the request path. G-04 server half: the reader never parks on a handler answer - requests dispatch through the HSV-landed kickoff pattern and the completing thread writes the answer through the serialized output channel; D5: request handlers run concurrently by default, serial by `HandlerConcurrency::kSerial`; the CM-10 fixture over a real subprocess (`stdio_sampling_server.cpp`). P-401/402 activated + promoted; the 8 G-04 matrix cells promoted; the 2 vacuous cells re-recorded honestly. P-403 deferred to STD-3 (the async attach attempt drew a TSan G-63-class race; clean revert).
+- `3dd94e1b` (STD-3): attach mode. G-63: one OutputChannel serializes every stdio write (serialization and framing validation outside the lock); G-64: a TransportScopeGuard uninstalls the router sender and closes the channel on every exit path; `:238` async dispatch with a settle-scope lease (the completing thread writes the answer; every admitted request is answered before `run()`/`attach()`/`routeIncomingLine()` returns); G-73: gated parse errors for the embedded-newline and invalid-UTF-8 reject paths + a correlated internal error for a response that fails framing validation. N-002/N-003/N-005/P-014/P-403 promoted; the G-63 interleaving stress witness added.
+
+**STD-4 (this package)**: the falsification at `6995aaf3` (I.3); the promotion enumeration over all three tables and the registry (I.2); the registry ids of the four slice witnesses that had none - `GAP-P-412` (the STD-1 acceptance witness "stop() returns while the peer keeps its end open and sends nothing", row G-28), `GAP-P-413` (the STD-1 drop-on-read-thread pin, row G-77, L6: the defect is ASan-visible), `GAP-P-414` (the STD-2 D5 witness, row G-04) and `GAP-N-404` (the STD-3 G-63 stress witness, row G-63 - registered although the spec listed only the first three; the enumeration discipline "catch anything the slices left behind" covers it); the activation of `CM-P-230` (planned -> active, the literal case name of the STD-2 fixture); the benchmark record (I.3); this record. The one promotion the enumeration offered failed its stability protocol and is marked intermittent instead (I.2).
+
+**Gap rows.** Scenario ids without the `GAP-` prefix. Falsification: every row below was re-run against the pre-package commit `6995aaf3` (the HSV acceptance commit, STD-1's base) in a temporary worktree with its own builds and failed, crashed or abandoned for its row's reason (`pre-std-falsification.log`, I.3). The witnesses the STD slices created did not exist pre-STD and are recorded as such, not as gaps.
+
+| Row | After STD | Scenarios | What changed |
+|---|---|---|---|
+| G-04 (server half) | closed | P-401, P-402, P-403 activated + promoted; the 8 legacy-handler-future-pending cells promoted; new P-414 (D5 pin) | The reader never parks: requests dispatch off the reader thread, the completing thread answers through the serialized channel; handlers run concurrently by default (D5), serial by option. The client half closed with SRV/CLI (P-411, Appendix G) |
+| G-28 | closed | P-404, P-405 activated + promoted; the 18 stop-interrupt cells promoted; new P-412 (acceptance witness) | `stop()` interrupts a blocked POSIX read (poll + wake pipe); the 3-arg `run()` keeps the getline path and re-checks the stop flag after getline; Windows: DEV-1 invoked (the uninterruptible read is abandoned at stop) |
+| G-63 | closed | N-002 promoted; new N-404 (stress witness) | One OutputChannel serializes every stdio write; the lock is held only around the stream write |
+| G-64 | closed | N-003 promoted (ASan-verified) | The TransportScopeGuard uninstalls the sender and closes the channel on every exit path; a late send writes nothing; the dangling `&serverStdin` capture is gone |
+| G-67 (rest) | closed | N-005 promoted; the `stdio_transport.hpp` sentence rewritten | The header no longer calls `run()`/`attach()`/`routeIncomingLine()` thread-safe: each call owns the streams it is given and they are not safe to run concurrently on the same streams. The `simple_server.hpp` "safe for dual-transport runners" sentence: resolved by CODE - STD-1's FactoryGate makes it true (P-013 activated with the fix); the sentence stands |
+| G-72 | closed | P-011, P-012, P-013 activated (P-013 TSan) | `stop()` stops both halves; a throwing start rolls the HTTP half back; the destructor cannot destroy a running core; the shared factory invocation is serialized |
+| G-73 | closed | P-014 promoted | Framing-validated rejects emit the gated parse error; a response that fails framing validation answers its request with a correlated internal error |
+| G-77 | closed | the 38 drop cells promoted (4 ASan-marked; the 4 legacy-handler-future-pending drops rode STD-2's G-04 promotion - the falsification ran all 42 drops); new P-413 (drop pin, L6) | The runner is a handle over a shared core: a drop on the read thread returns at once (frame-chain self-exemption), a drop from another thread waits bounded (kRunJoinLimit 1000 ms, safe give-up), move/move-assign transfer the core |
+| CM-10 (stdio) | proved | CM-P-230 activated | A tool that awaits the client's sampling reply gets its result over a real subprocess (the fixture `stdio_sampling_server.cpp`; the tool result arrives only if the child's reader read the reply while the tool waited) |
+
+**Scenarios promoted or activated at the slices**: P-401/402 (STD-2), P-404/405 + P-011/012/013 (STD-1), N-002/N-003/N-005/P-014 + P-403 (STD-3). **At STD-4**: no matrix cell (I.2); the four witness registrations and the CM-P-230 activation above. The 64 server-stdio matrix cells: 56 promoted by STD-1, 8 by STD-2 (I.2).
+
+**Rejected during implementation** (recorded, from the slice reports): STD-1 - internal `build()` thread-safety in `SimpleServer` instead of the combined-runner FactoryGate (deeper but a broader public-contract change that would preempt the G-67 sentence decision); STD-2 - the async attach dispatch of P-403 tried before G-63 serialization (TSan caught the G-63-class race; clean revert; STD-3 mandates serialization first); STD-3 - no rejected alternative was recorded; its four invariant rulings are all KEEP (I.5).
+
+### I.2 Teardown matrix
+
+**The server-stdio family** (84 cells: 64 promoted by the slices + the 20 that passed before STD): 84/84 on the plain build (STD-2 verified x6 consecutive + ASan + TSan; STD-4 re-runs the family at the final state, I.3). The 2 vacuous-pass cells (`legacy-handler-future-pending` x {external-thread, task-work-function}/stop) were re-recorded honestly by STD-2 (the reasons removed - the pass is no longer because of the G-04 park) and re-verified by STD-4 individually: both pass with the effects judged (0/0 futures, 0 ms stop, counter fenced).
+
+**The STD-4 enumeration** (`run_cells.py --status prefix` over all three tables, plain build): server-stdio holds 0 prefix cells (nothing to run); the router and client tables hold none either; the 107 remaining prefix cells are the runner objects (66 stateful + 41 stateless). Results: pass=52, timeout=44, fail=11. The 52 passes are the 51 intermittent-marked cells (README: kept out of the gating run whatever they do) plus ONE unmarked cell - `runner-stateful/request-in-flight/two-origins-at-once/stop` (the enumeration's single "promote it"). Its x5 stability protocol FAILED: 3 pass, 2 fail - the failure is effect (a) (the future of the outbound request to the silent peer was not ready when the stop on external-thread returned), timing-decided; the H5 observed ("crash: SIGABRT") and its G-13 reason are stale (G-13 closed by HSV). Per the README it is marked `intermittent` (hand edit; the text names the observed failure, the 2-of-5 frequency and the undiagnosed root cause) and stays `prefix`; it joins the H.5 fresh-diagnosis backlog. The 44 timeouts (the request-handler origin, 18 - the non-deferred states of both runners plus the stateless subscription-open; the legacy-handler-future-pending family, 26) and the 11 fails (token-provider-or-verifier/drop, 9; two-origins-at-once/stop, 2) keep their H5 statuses; their reasons are the stale ones H.5 already flagged (fresh diagnosis needed; out of STD scope).
+
+**Registry `state: prefix` entries** (enumerated, none promoted - none is STD's): gap_auth_flow 6 (G-46, G-52, G-55, G-57) and gap_auth_jwks 13 (G-47 to G-51, G-56) - AUX scope; gap_server_subscriptions 2 (N-805: the registry comment is SRV's per G.1; P-806: G-71, AUX scope); cm_matrix 1 (CM-P-702, the ratchet - fails by construction while prefix cells remain, open == 107).
+
+**Post-promotion counts** (unchanged by STD-4 except the intermittent mark): cells_server - server-stdio 84 pass / 0 prefix / 114 na; runner-stateful 32 / 66 / 100; runner-stateless 31 / 41 / 126. cells_client - client-stdio 86 / 0 / 112; client-http-stateless 78 / 0 / 120; client-http-legacy 98 / 0 / 100. cells_router - 48 / 0 / 150. The gating case `CM-P-701` runs 457 pass cells in one process (48 router + 147 server + 262 client); `CM-P-702` stays prefix by construction (107 open cells).
+
+### I.3 Records
+
+Saved in `.docs/requirements/concurrency-audit-2026-12-06/evidence-std-3dd94e1b/`, taken at `3dd94e1b79fa4cefbf63876a7e4306d9de89d989` with the uncommitted STD-4 edits in the tree (registry entries, the intermittent mark, the activated CM-P-230 tag, this record); nothing is pushed. `capture-status.log` holds the commit, the dirty state and the exit status of every step.
+
+The L9 record is the final-state run `bench-macos-3dd94e1b79fa4cefbf63876a7e4306d9de89d989.json` + `bench-macos-std.txt` (separate build dir `build/bench`, Release, MCP_SDK_BENCHMARKS=ON): 8 scenarios complete, 0 background errors, run FIRST of the HTTP lanes (loopback port rule).
+
+| Scenario | req/s at T0 | req/s at HSV | req/s at STD | p50 ms at T0 | p50 ms at HSV | p50 ms at STD |
+|---|---|---|---|---|---|---|
+| stdio `ping` @64 | 47185 | 94392 | 97343 | 1.277 | 0.677 | 0.632 |
+| stdio `tools/call` @64 | 37064 | 56069 | 92856 | 1.696 | 1.127 | 0.690 |
+| HTTP `ping` @64 | 5780 | 21573 | 21699 | 10.979 | 2.812 | 2.874 |
+| HTTP `tools/call` @64 | 5645 | 20107 | 21250 | 11.330 | 3.109 | 2.874 |
+
+One request at a time, against T0: stdio `ping` 30909 -> 28878 (-7%), stdio `tools/call` 22447 -> 25951 (+16%), HTTP `ping` 5520 -> 6753, HTTP `tools/call` 5452 -> 6433 - within the run-to-run variance the HSV record already documented for @1 (STD did not change the HTTP path; its @1 movement is machine state).
+
+- **D12 (CM-17), stdio @64 - the scenarios STD changed**: `ping` 97343 >= 42466 (+106% vs T0) and p50 0.632 <= 1.405 (-50%); `tools/call` 92856 >= 33358 (+151%) and p50 0.690 <= 1.866 (-59%). **Within threshold with a wide margin.** The tools/call jump vs HSV (+66%) is the D5 concurrent-handler change showing at c64: the pre-STD serial `.get()` park was the bottleneck and the echo tool's work is trivial, so concurrency scales now. HTTP @64 is recorded for comparison (unchanged vs HSV within variance: ping +0.6%, tools/call +5.7%).
+- **Thread budget - delta vs the HSV record: zero at every point** (process start 1; idle client 27, delta +26 = the shared runtime: 2 I/O, 16 handler, 8 blocking; idle client destroyed 27; HTTP runner idle 31, +4; HTTP client initialized 31, +0; stdio client initialized 32, +1 = the client transport's one reader thread; after teardown 27, +26 - the shared runtime's threads persist until process exit, the runner's 4 and the reader's 1 are reclaimed). The stdio server's handler concurrency lives in the child process (the tool does not count subprocess threads); the parent-side budget is unchanged. Teardown: stdio client 0.017 s, HTTP client 0.002 s, HTTP runner 0.002 s (HSV: 0.016/0.002/0.002).
+- **RuntimeOptions defaults - decision: KEEP (re-affirmed from HSV).** The stdio numbers moved UP, not down; D12 passes by a factor of 2.3-2.8 in throughput at 64 concurrent; the thread budget is unchanged; the defaults are runtime-wide (the stdio `run()` threading interacts with no default: the handler executor is the runtime's).
+- **Deviations.** Load averages at start 38.83/28.67/21.10 and at end 13.58/22.85/19.65 - a shared machine (other users' processes dominated during the builds; the HSV final-state run started at 14.18/10.96/16.48). Despite the load, the stdio numbers are above the HSV record. The L9 "fixed runner" does not exist (plan D.5): the ad-hoc `bench-macos-<sha>.json` record is the pattern. The CI-lane requirement is deferred to the owner (branch unpushed).
+
+| Check | Result |
+|---|---|
+| Falsification at `6995aaf3` (temporary worktree, own builds) | `pre-std-falsification.log`: 12/12 registry subjects fail, crash or abandon for their row's reason; the 64 prefix cells: 38 crash + 17 fail + 8 timeout + 1 timing-artifact pass (5/5 targeted re-runs fail - reported, not papered over); the 4 sanitizer-marked cells crash heap-use-after-free under ASan; 18/18 guards pass; the witnesses the slices created are recorded as not existing pre-STD |
+| Promotion enumeration (107 prefix cells, all three tables) | pass=52 (51 intermittent-marked), timeout=44, fail=11; the one unmarked candidate fails its x5 stability protocol (3/5) -> marked intermittent, not promoted (`enum-runner-prefix-final.json` + `.log`) |
+| The 2 vacuous cells | re-verified individually: both pass with the effects judged (STD-2's honest re-recording holds) |
+| Matrix server-stdio family | 84/84 x3 plain, 84/84 ASan, 84/84 TSan; the 64 slice-promoted cells x5 consecutive = 320/320 plain |
+| Witnesses x3 | gap_server_stdio (1240 assertions/14 cases), gap_stdio_transport (563-585/20), stdio_model (34/5), server_stdio_runner (75/10): all pass x3 |
+| Contract suites x3 | destructor_safety (19 assertions/2 cases) and transport_http_deferred (56 assertions/6 cases) pass x3 unmodified |
+| Green list (`ctest -LE cm_prefix`, final state) | 142 of 142 pass (733.48 s); the teardown-matrix gating case runs the 457 pass cells in one process (260.82 s) |
+| `run_checks.py` | 7 of 7; concurrency policy: 129 enforced matches agree with 65 allow-list entries (the STD delta: -1 entry, -1 match; the stdio.cpp mutex raise folds into the existing entry, it does not add) |
+| clang-format | clean on every edited C++ file (the registry/matrix JSONs are not format-gated) |
+| L9 benchmark (full run, FIRST of the HTTP lanes) | final-state record `bench-macos-3dd94e1b79fa4cefbf63876a7e4306d9de89d989.json` + `bench-macos-std.txt`: 8 scenarios complete, 0 background errors |
+| ASan + TSan spots (touched binaries) | gap_server_stdio, gap_stdio_transport, stdio_model, server_stdio_runner: clean under ASan and under TSan (no reports), final state |
+
+### I.4 Named behaviour changes of the STD slices
+
+From the commit messages `42e52234..3dd94e1b`:
+1. (STD-1) A line that arrives after `stop()` ends the run without starting anything: the read loop re-checks the stop flag after `getline` and before dispatch (the matrix "nothing may start" expectation, made real for substituted streams too).
+2. (STD-1) `StdioServerRunner::startAsync()` is REMOVED (Appendix C material): applications run `run()` on their own thread; `stop()` interrupts the read. The only in-tree user was reshaped; no docs mentioned it.
+3. (STD-1) `StdioServerRunner::stop()` cancels the held server's tasks and outbound requests before returning (parity with the HTTP runner's stop, G-02 semantics).
+4. (STD-1) Windows: DEV-1 INVOKED - an uninterruptible stdin read is abandoned at stop (the reader thread holds only shared state and ends with the process); no unverified `CancelIoEx`/`CancelSynchronousIo` code shipped.
+5. (STD-2) stdio request handlers run CONCURRENTLY by default (plan risk R2; migration: `SessionOptions::handlerConcurrency = HandlerConcurrency::kSerial`); the old serialization was the `.get()` park, now gone.
+6. (STD-2) Responses may complete out of order (id-correlated JSON-RPC is legal; the output channel serializes bytes; the relative order of a response vs a subscription notification is not deterministic).
+7. (STD-2) A dispatch whose completion is not a Response still writes an internal-error response carrying the request id (CM-06 exactly-once).
+8. (STD-3) Framing-validated rejects (embedded newlines, invalid UTF-8) emit the gated parse error like the other reject paths - previously they were log-only in `stdio.cpp`. The separate unterminated-EOF inconsistency (log-only in `stdio.cpp` while the runner emits) is recorded in I.5.
+9. (STD-3) A response that fails framing validation answers its request with a correlated internal error - previously the peer got an unknown-id parse error and the original request never got its reply.
+10. (STD-3) The router's outbound sender is uninstalled and the output channel closed on every exit path of `run()`/`attach()`/`routeIncomingLine()`: a late send writes nothing and a retained writer cannot touch a stream that has ended.
+11. (STD-3) `stdio_transport.hpp` no longer documents `run()`/`attach()`/`routeIncomingLine()` as thread-safe: each call owns the streams it is given; concurrent calls on the same streams are not safe (G-67).
+
+### I.5 Residual backlog
+
+- **Unterminated EOF frames** (STD-3 flag, recorded by STD-4): they stay log-only in `stdio.cpp` while the runner emits a parse error - a pre-existing inconsistency between the two read paths, pinned by a test, out of STD-3's scope; STD-4 did not change it (spec ruling). Candidate for a future slice.
+- **The 1000 ms join bound** (STD-1): `~StdioServerRunner` gives up safely on a user callback longer than 1 s (the core survives via `run()`'s reference); unbounded waits would violate the CM-02 wrapper discipline. KEEP.
+- **Post-getline discard semantics** (STD-1): for custom/substituted streams a line read after the stop flag is set ends the run without dispatch - the named change 1. KEEP.
+- **Move-assign/destructor racing a `start()` that has not begun** (STD-1): user-contract ordered; the bounded join covers the ordered case. Documented.
+- **Combined move-assign during `runStdio()`** (STD-1): covered by `~StdioServerRunner`'s join, same bounded semantics. Documented.
+- **The end-of-run settle join is unbounded** (STD-2, STD-3): the D8 contract - a misbehaving handler past cancellation stalls the settle; the precedent is HSV's ruling D. KEEP.
+- **The tryAcquire-failure branch** (STD-2): pure defense (loop and close are sequential on the run thread). KEEP.
+- **D5 wiring is transport-shared** (STD-2): `Server::Core::Core` carries the handler-concurrency option for every transport; the HTTP path is unchanged and its tests green. Documented.
+- **The sender-invocation window is timing-ordered, no quiesce enforcement** (STD-3): empirically stable x3 + ASan + TSan + the stress witness. KEEP.
+- **The allocation-failure injection is intercepted by the ASan allocator** (STD-3): pre-existing, the case passes. Documented.
+- **The runner matrix cells** (H.5, re-confirmed by the STD-4 enumeration): 44 timeouts + 11 fails keep their stale H5 reasons and need a fresh diagnosis; the one newly-varying cell (`runner-stateful/request-in-flight/two-origins-at-once/stop`) is marked intermittent (I.2) and joins the same backlog. Out of STD scope.
+- **CM-P-231/CM-P-232 stay planned**: their content (StdioServerRunner stop with the peer silent; CombinedServerRunner stop stops both) is covered by the GAP witnesses P-412/P-405; activating or retiring the planned CM entries is not STD-4's spec - noted for the owner.
+
+### I.6 What is open
+
+**M4 gate checklist** (the done definition of section 17, local scope; the GitLab-CI requirement is the owner's - I.6 item 1):
+
+- [x] **CM-10 over stdio** (the M4 observables of section 12: "a tool that awaits sampling works over stdio"): `CM-P-230` active and passing at `3dd94e1b` + this package; the HTTP witness `GAP-P-517` (Appendix H). The other two M4 observables were ticked by HSV: the CM-12 effects (`GAP-P-514/515`) and `ping` keeping answering while every handler thread is blocked (`GAP-P-516`).
+- [x] **CM rows acceptance-verified from the named commit**: CM-01/CM-02 (STD-1: stop legal from every thread, bounded destroy), CM-06 (STD-2: exactly-once answers), CM-07/CM-08 (the server-stdio matrix family, 84/84), CM-10 (above), CM-15 (the thread budget of the STD-4 benchmark record), CM-17 (the STD-4 benchmark record, within D12), CM-18 (the policy check at the final state, 7/7). CM-03/CM-12 (HSV); CM-04/CM-05 (L7 policy, run_checks); CM-13/CM-14/CM-16 stay planned (other packages).
+- [x] **Every Appendix A row STD-owned closed by a failed-before regression or a recorded reason**: G-04 (server half), G-28, G-63, G-64, G-67 (rest), G-72, G-73, G-77 - all falsified at `6995aaf3` (I.1, `pre-std-falsification.log`); G-11, G-58, G-59, G-61, G-62, G-65, G-66, G-68 closed by the STD client half (Appendix G) or by removal (G-11).
+- [x] **Policy record vs the Appendix B target for the STD files**: `stdio_runner.cpp` thread entries DELETED (2 -> 0: no `std::thread` outside `src/runtime/` for the file) and its `this_capture` entry DELETED (1 -> 0); `combined_runner.cpp` mutex 1 (owner-approved STD-1 ruling, leaf-listed with the lock discipline at the site); `stdio.cpp` mutex 2 (the OutputChannel leaf, owner-approved STD-3 fold), thread 2 + this_capture 1 (the Windows stderr-reader leaf, keep). Enforced matches 129 agree with 65 allow-list entries (the STD delta: -1 entry, -1 match; the raise folds, not adds).
+- [x] **Benchmark within D12 at the final commit**: the STD-4 record (I.3).
+- [ ] **The CI-lane requirement of the done definition** (section 17: "every lane of section 9.1 has a passing record for that commit on GitLab CI"): DEFERRED TO OWNER - `rt/work` is unpushed; the push/CI strategy question is parked with the user (the same deferral as H.6 item 1).
+- [ ] **The owner's M4 declaration**: the STD half is complete; M4's remaining blockers are exactly the two unchecked items above.
+
+The remaining done-definition items are not M4's: the thread-safety sections and `docs/concurrency.md` (REL, M5 - STD-3's header rewrite is evidence-backed), the policy record EQUALING the Appendix B target (the final allow-list after AUX/REL; M4 only holds the ratchet, recorded above), and the M5 declaration itself.
+
+**For the owner.**
+1. **The CI-lane requirement** cannot be met while `rt/work` is unpushed. The push/CI strategy question is parked with the user.
+2. **Gate M4** needs the owner's declaration on top of this record; the STD server half is complete (G-04 server half, G-28, G-63, G-64, G-67 rest, G-72, G-73, G-77 and the server-stdio cells closed; the CM-10 stdio scenario active).
+3. **The runner matrix cells** (I.2): 44 timeouts + 11 fails keep their stale reasons; the one intermittent-marked STD-4 cell joins them. Promote after diagnosis, or rewrite their reasons.
+
+**Not run anywhere.** Windows (DEV-1 semantics are reasoned, not executed). GitLab CI. The Linux lane. The sanitizer matrix runs of the non-promoted cells.

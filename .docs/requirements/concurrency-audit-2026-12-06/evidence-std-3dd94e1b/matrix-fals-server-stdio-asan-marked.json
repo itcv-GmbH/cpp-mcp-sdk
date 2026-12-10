@@ -1,0 +1,32 @@
+{
+  "commit": "6995aaf396c1eb6f638366b145efd4a5cccdc9b7",
+  "lane": "L6-cm-matrix-asan",
+  "started_at": "2026-12-10T22:49:37+00:00",
+  "finished_at": "2026-12-10T22:49:48+00:00",
+  "cells": [
+    {
+      "id": "server-stdio/idle/notification-handler/drop",
+      "result": "crash",
+      "duration_ms": 10952,
+      "detail": "AddressSanitizer: heap-use-after-free (READ of size 8)"
+    },
+    {
+      "id": "server-stdio/subscription-open/notification-handler/drop",
+      "result": "crash",
+      "duration_ms": 10973,
+      "detail": "AddressSanitizer: heap-use-after-free (READ of size 8)"
+    },
+    {
+      "id": "server-stdio/task-awaiting-input/notification-handler/drop",
+      "result": "crash",
+      "duration_ms": 10971,
+      "detail": "AddressSanitizer: heap-use-after-free (READ of size 8)"
+    },
+    {
+      "id": "server-stdio/legacy-handler-future-pending/external-thread/drop",
+      "result": "crash",
+      "duration_ms": 10944,
+      "detail": "AddressSanitizer: heap-use-after-free (READ of size 8)"
+    }
+  ]
+}

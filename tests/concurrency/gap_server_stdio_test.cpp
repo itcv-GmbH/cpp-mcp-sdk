@@ -1061,7 +1061,7 @@ TEST_CASE("client: a request handler that waits for the server's reply over a si
 // D5: handlers run concurrently by default on stdio, serial by option
 // ===========================================================================
 
-TEST_CASE("stdio server: request handlers run concurrently by default and one at a time with HandlerConcurrency::kSerial", "[concurrency][gap]")
+TEST_CASE("stdio server: request handlers run concurrently by default and one at a time with HandlerConcurrency::kSerial", "[concurrency][gap][GAP-P-414]")
 {
   // "cm/block" enters, asks the peer for a reply and waits for it; "cm/probe"
   // enters and records whether the blocking handler has already finished. The
@@ -1284,7 +1284,7 @@ TEST_CASE("combined server: stop() stops HTTP and makes the stdio run waiting fo
 #endif
 }
 
-TEST_CASE("stdio server: stop() returns while the peer keeps its end open and sends nothing", "[concurrency][gap]")
+TEST_CASE("stdio server: stop() returns while the peer keeps its end open and sends nothing", "[concurrency][gap][GAP-P-412]")
 {
 #ifdef _WIN32
   SKIP("POSIX descriptors; Windows follows DEV-1");
@@ -1334,7 +1334,7 @@ TEST_CASE("stdio server: stop() returns while the peer keeps its end open and se
 #endif
 }
 
-TEST_CASE("stdio server: dropping the last runner handle from a handler on the read thread ends run cleanly", "[concurrency][gap]")
+TEST_CASE("stdio server: dropping the last runner handle from a handler on the read thread ends run cleanly", "[concurrency][gap][GAP-P-413]")
 {
 #ifdef _WIN32
   SKIP("POSIX descriptors; Windows follows DEV-1");

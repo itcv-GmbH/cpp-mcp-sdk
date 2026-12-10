@@ -340,13 +340,13 @@ printf '%s\n' 'the-last-line' >&2)",
 #endif
 }
 
-TEST_CASE("stdio: a tool handler that awaits sampling gets the reply over a real subprocess", "[concurrency][cm]")
+TEST_CASE("stdio: a tool handler that awaits sampling gets the reply over a real subprocess", "[concurrency][cm][CM-P-230]")
 {
   // The child runs a real stdio server whose "ask" tool awaits the client's
   // sampling reply: the tool result arrives only when the child's reader read
   // the reply while the tool was still waiting for it (G-04/CM-10 over a real
-  // subprocess - plan section 8.11). The registry id of this case is assigned
-  // by the STD acceptance slice (the planned CM-P-230 entry names it).
+  // subprocess - plan section 8.11). The registry entry is CM-P-230 (activated
+  // by the STD acceptance slice).
   mcp::client::ClientInitializeConfiguration initializeConfiguration;
   mcp::lifecycle::session::SamplingCapability samplingCapability;
   samplingCapability.context = true;

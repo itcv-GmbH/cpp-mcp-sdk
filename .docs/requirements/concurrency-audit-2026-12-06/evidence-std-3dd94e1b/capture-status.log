@@ -1,0 +1,46 @@
+== STD-4 acceptance package capture; commit 3dd94e1b79fa4cefbf63876a7e4306d9de89d989 (rt/work); tree carries the uncommitted STD-4 edits (4 registry JSONs, 3 test files, cells_server.json intermittent mark, evidence dir, plan Appendix I); nothing pushed
+steps: falsification, promotion, registry, bench, re-verification
+
+--- falsification (pre-STD base 6995aaf3 = the HSV acceptance commit, STD-1's base) ---
+git worktree add /Users/ben/Development/ordis/mcp/.worktrees/pre-std-fals 6995aaf3 exit=0
+cmake configure build/fals (Release, toolchain /Users/ben/Development/ordis/mcp/build/dev/conan_generators) exit=0
+cmake --build build/fals --target gap_server_stdio gap_stdio_transport teardown_matrix exit=0 (39.85 s, ccache)
+cmake configure build/fals-asan (MCP_SDK_SANITIZER=address) exit=0; build same targets exit=0
+cmake configure build/fals-tsan (MCP_SDK_SANITIZER=thread) exit=0; build gap_stdio_transport exit=0
+python3 tmp/std4/falsify_std.py plain pre-std-falsification.log exit=0: 10/10 registry subjects fail/abandon for their row's reason
+python3 tmp/std4/falsify_std.py guards pre-std-falsification.log exit=0: 18/18 guards pass
+run_cells.py --build-dir build/fals --object server-stdio --status prefix --check --jobs 4 --timeout 60 exit=1 (expected: the one "promote it" MISMATCH; 64 cells: crash=38 fail=17 timeout=8 pass=1); record matrix-fals-server-stdio-release.json
+the 1 pass (server-stdio/task-awaiting-input/progress-callback/stop): 5/5 targeted re-runs FAIL (effect (c)); a timing artifact of the pre-STD race, reported as a finding, not papered over
+falsify_std.py asan exit=0: GAP-N-003 fails under ASan (a send after attach() returned WROTE to the attached stream)
+falsify_std.py tsan exit=0: GAP-P-013 fails under TSan (data race in SimpleServer::build + stdioAnswered false)
+run_cells.py --build-dir build/fals-asan --status prefix --cell x4 exit=0: the 4 sanitizer-marked cells crash heap-use-after-free under ASan; record matrix-fals-server-stdio-asan-marked.json
+witnesses created BY the slices do not exist pre-STD (verified in the 6995aaf3 sources): the drop pin (STD-1), the D5 witness (STD-2), the CM-10 subprocess witness (STD-2), the G-63 stress witness (STD-3) - recorded as such
+machine load during the runs: 5-min 68.19 -> 56.06 (shared machine; every harness bound is wall-clock, the classification is load-independent)
+git worktree remove pre-std-fals exit=0 (at package end)
+
+--- promotion + re-verification ---
+build/cm incremental rebuild (3 test files, scenario-id tags only) exit=0
+the 2 vacuous cells re-verified individually (run_cells --status pass --cell x2) exit=0: both pass with the effects judged (0/0 futures, 0 ms stop, counter fenced); STD-2's honest re-recording holds
+run_cells.py --build-dir build/cm --status prefix --check --jobs 4 --timeout 60 exit=1 (expected: the one "promote it" line); 107 cells over all three tables: pass=52 timeout=44 fail=11; record enum-runner-prefix-final.json + .log
+the 52 passes are the 51 intermittent-marked cells (README: never promoted whatever they do) + ONE unmarked: runner-stateful/request-in-flight/two-origins-at-once/stop
+its x5 stability protocol FAILED (3 pass, 2 fail; effect (a): the outbound-request future not ready when the external-thread stop returned; the H5 observed "crash: SIGABRT" and its G-13 reason are stale) -> NOT promoted; hand edit: intermittent mark + honest observed (reason kept, stale-flagged per H5); verified: [CM-N-701] pass, single-cell run_cells no MISMATCH
+registry state:prefix entries enumerated (gap_auth_flow 6, gap_auth_jwks 13, gap_server_subscriptions 2, cm_matrix 1 = the ratchet): none is STD's; none promoted (reasons in Appendix I.2)
+registry work: GAP-P-412/P-413/P-414/N-404 entries + case tags; CM-P-230 planned->active + tag; check_extension_scenarios.py exit=0
+post-promotion counts: server-stdio 84/0/114, runner-stateful 32/66/100, runner-stateless 31/41/126; client-stdio 86/0/112, client-http-stateless 78/0/120, client-http-legacy 98/0/100; router 48/0/150; CM-P-701 runs 457 pass cells; the ratchet (CM-P-702, ctest #163) stays open==107 by construction - its failure is never a regression signal
+
+--- benchmark (FIRST, before the HTTP re-verification lanes; loopback port exhaustion) ---
+cmake configure build/bench (Release, MCP_SDK_BENCHMARKS=ON) exit=0; build mcp_sdk_bench_roundtrip exit=0 (40.7 s)
+mcp_sdk_bench_roundtrip --out bench-macos-3dd94e1b79fa....json --commit 3dd94e1b79fa... exit=0: 8 scenarios, 0 background errors
+load averages at start 38.83/28.67/21.10, at end 13.58/22.85/19.65 (a shared machine; other users' processes dominated during the builds)
+D12 (stdio @64, the scenarios STD changed): ping 97343 >= 42466 and p50 0.632 <= 1.405; tools/call 92856 >= 33358 and p50 0.690 <= 1.866 - within threshold with a wide margin; thread-budget delta vs the HSV record: zero at every point; RuntimeOptions defaults re-affirmed KEEP
+
+--- re-verification (final state) ---
+build/cm ninja -n: no work to do; build/cm-asan + build/cm-tsan (Makefile) rebuilt the 5 targets exit=0 (19.6 s / 13.1 s)
+run_checks.py exit=0 (7/7); check_extension_scenarios.py exit=0; clang-format --dry-run -Werror on the 3 edited test files exit=0
+witnesses x3 (plain): gap_server_stdio 1240 assertions/14 cases, gap_stdio_transport 563-585/20 (the stress witness's count varies by design), stdio_model 34/5, server_stdio_runner 75/10 - 12/12 runs exit=0
+contracts x3: destructor_safety 19/2, transport_http_deferred 56/6 - 6/6 runs exit=0 unmodified
+matrix server-stdio family (run_cells --status pass --object server-stdio): 84/84 x3 plain, 84/84 ASan, 84/84 TSan; the 64 slice-promoted cells x5 consecutive = 320/320 plain
+ASan/TSan spots (touched binaries): gap_server_stdio, gap_stdio_transport, stdio_model, server_stdio_runner - clean under both (exit=0, no reports); the drop pin GAP-P-413 (ASan-mandatory) passes
+ctest --test-dir build/cm -LE cm_prefix --output-on-failure exit=0: 100% tests passed out of 142, Total Test time 733.48 s; the teardown-matrix gating case runs the 457 pass cells in one process: Passed 260.82 s; load averages at start 6.46/12.69/15.85, at end 10.26/8.43/10.96
+the tree at the end of the capture: 8 modified files (3 test files, 4 registry/matrix JSONs, the plan's Appendix I) + the untracked evidence directory; nothing committed, nothing pushed
+tmp/ scratch decision: CLEANED at package end (the formal evidence dir supersedes the ~114 scratch files of STD-1/2/3 and this slice's own tmp/std4/)

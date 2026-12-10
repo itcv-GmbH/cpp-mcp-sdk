@@ -91,7 +91,7 @@
     {"id": "CM-P-191", "polarity": "positive", "rows": ["CM-01", "CM-15"], "lane": "L1", "state": "planned", "test": "mcp_sdk_test_http_server_model", "case": "runner: 100 sessions created and ended change the process thread count by zero"},
     {"id": "CM-N-192", "polarity": "negative", "rows": ["CM-03"], "lane": "L1", "state": "planned", "test": "mcp_sdk_test_http_server_model", "case": "http server: no user code runs on an I/O thread"},
 
-    {"id": "CM-P-230", "polarity": "positive", "rows": ["CM-10"], "lane": "L1", "state": "planned", "test": "mcp_sdk_test_stdio_model", "case": "stdio: a tool handler that awaits sampling gets the reply over a real subprocess"},
+    {"id": "CM-P-230", "polarity": "positive", "rows": ["CM-10"], "lane": "L1", "test": "mcp_sdk_test_stdio_model", "case": "stdio: a tool handler that awaits sampling gets the reply over a real subprocess"},
     {"id": "CM-P-231", "polarity": "positive", "rows": ["CM-07"], "lane": "L1", "state": "planned", "test": "mcp_sdk_test_stdio_model", "case": "stdio: StdioServerRunner stop returns while the peer keeps its end open"},
     {"id": "CM-P-232", "polarity": "positive", "rows": ["CM-07"], "lane": "L1", "state": "planned", "test": "mcp_sdk_test_stdio_model", "case": "stdio: CombinedServerRunner stop stops both transports"},
     {"id": "CM-N-233", "polarity": "negative", "rows": ["CM-03"], "lane": "L1", "test": "mcp_sdk_test_stdio_model", "case": "stdio: the reader thread never runs a handler"},
