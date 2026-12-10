@@ -587,7 +587,7 @@ TEST_CASE("registry: destroying the registry completes each open subscription ex
 // final response comes last; nothing for that subscription follows it.
 // ---------------------------------------------------------------------------
 
-TEST_CASE("registry: a notification snapshotted before close is not written after the final response", "[concurrency][gap][cm-prefix][GAP-N-803]")
+TEST_CASE("registry: a notification snapshotted before close is not written after the final response", "[concurrency][gap][GAP-N-803]")
 {
   SubscriptionRegistry registry;
 
@@ -622,7 +622,7 @@ TEST_CASE("registry: a notification snapshotted before close is not written afte
   CHECK(finalAt + 1 == stream.size());
 }
 
-TEST_CASE("server: stop between open and the ack write does not put the final response ahead of the ack", "[concurrency][gap][cm-prefix][GAP-N-804]")
+TEST_CASE("server: stop between open and the ack write does not put the final response ahead of the ack", "[concurrency][gap][GAP-N-804]")
 {
   const std::shared_ptr<mcp::server::Server> server = makeServer();
   const auto sink = std::make_shared<RecordingSink>();
@@ -657,7 +657,7 @@ TEST_CASE("server: stop between open and the ack write does not put the final re
 // do not wait for a user write that is in progress.
 // ---------------------------------------------------------------------------
 
-TEST_CASE("registry: close called from a thread a sink write waits on returns while that write is in progress", "[concurrency][gap][cm-prefix][GAP-P-804]")
+TEST_CASE("registry: close called from a thread a sink write waits on returns while that write is in progress", "[concurrency][gap][GAP-P-804]")
 {
   SubscriptionRegistry registry;
   const auto sink = std::make_shared<HandOffSink>();
@@ -693,7 +693,7 @@ TEST_CASE("registry: close called from a thread a sink write waits on returns wh
   CHECK(isSuccessFor(stream[2], listenId));
 }
 
-TEST_CASE("registry: activate called from a thread a sink write waits on returns while that write is in progress", "[concurrency][gap][cm-prefix][GAP-P-805]")
+TEST_CASE("registry: activate called from a thread a sink write waits on returns while that write is in progress", "[concurrency][gap][GAP-P-805]")
 {
   SubscriptionRegistry registry;
   const auto sink = std::make_shared<HandOffSink>();

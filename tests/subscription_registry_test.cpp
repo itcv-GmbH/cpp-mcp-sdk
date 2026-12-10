@@ -1025,7 +1025,9 @@ TEST_CASE("SubscriptionRegistry::activate does not deadlock when re-entered from
 
   REQUIRE(registry.activate(id));
   REQUIRE(sink->reentered);
-  REQUIRE_FALSE(sink->nestedActivateReturned);
+  // The re-entered activate defers to the drain in progress: it returns at
+  // once (no deadlock) and reports that the entry will become deliverable.
+  REQUIRE(sink->nestedActivateReturned);
   REQUIRE(registry.isActive(id));
   REQUIRE(sink->messages.size() == 2);
 

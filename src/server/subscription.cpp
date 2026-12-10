@@ -9,7 +9,6 @@
 #include <optional>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -295,10 +294,12 @@ auto SubscriptionRegistry::activateIfIdle(const jsonrpc::RequestId &requestId, s
       if (entry.pendingMessages.empty())
       {
         entry.state = EntryState::kActive;
+        entry.activated = true;
       }
       else
       {
         entry.state = EntryState::kActivating;
+        entry.activated = true;
         needsDrain = true;
       }
     }
@@ -324,7 +325,57 @@ auto SubscriptionRegistry::failOverflowedSubscription(const jsonrpc::RequestId &
   }
 }
 
-auto SubscriptionRegistry::clearDrainingKeys(const std::vector<Key> &keys, std::size_t startIndex) noexcept -> void
+auto SubscriptionRegistry::performClosing(const ClosingEntry &entry) -> void
+{
+  if (entry.kind == ClosingKind::kAborted)
+  {
+    // No message may precede the acknowledgment (or the stream write that
+    // failed ended the entry): the completion decides the outcome, aborted.
+    if (entry.completion)
+    {
+      entry.completion(std::nullopt);
+    }
+    return;
+  }
+  if (entry.kind == ClosingKind::kOverflowed)
+  {
+    failOverflowedSubscription(entry.requestId, entry.sink, entry.completion);
+    return;
+  }
+
+  // Server-initiated graceful teardown: the cancelled notification, then the
+  // final empty result, then the completion with that response.
+  const std::shared_ptr<SubscriptionSink> &sink = entry.sink;
+  const Completion &completion = entry.completion;
+  jsonrpc::Notification cancelled;
+  cancelled.method = std::string(kCancelledNotificationMethod);
+  jsonrpc::JsonValue cancelledParams = jsonrpc::JsonValue::object();
+  cancelledParams[kRequestIdParamKey] = requestIdToJson(entry.requestId);
+  cancelled.params = std::move(cancelledParams);
+  if (sink)
+  {
+    static_cast<void>(sink->write(jsonrpc::Message(std::move(cancelled))));
+  }
+
+  jsonrpc::JsonValue result = jsonrpc::JsonValue::object();
+  result["resultType"] = std::string(kResultTypeComplete);
+  jsonrpc::JsonValue meta = jsonrpc::JsonValue::object();
+  meta[kSubscriptionIdMetaKey] = requestIdToJson(entry.requestId);
+  result[kMetaParamKey] = std::move(meta);
+
+  const jsonrpc::Response finalResponse {jsonrpc::makeSuccessResponse(entry.requestId, std::move(result))};
+  if (sink)
+  {
+    std::visit([&sink](const auto &response) -> void { static_cast<void>(sink->write(jsonrpc::Message {response})); }, finalResponse);
+  }
+
+  if (completion)
+  {
+    completion(finalResponse);
+  }
+}
+
+auto SubscriptionRegistry::clearDrainingFlags(const std::vector<Key> &keys, std::size_t startIndex) noexcept -> void
 {
   if (startIndex >= keys.size())
   {
@@ -337,173 +388,134 @@ auto SubscriptionRegistry::clearDrainingKeys(const std::vector<Key> &keys, std::
     if (it != subscriptions_.end())
     {
       it->second.draining = false;
-      it->second.drainThreadId = std::thread::id {};
     }
   }
-  drainCv_.notify_all();
 }
 
-auto SubscriptionRegistry::cancelOnDrainWriteFailure(const Key &key) -> void
+auto SubscriptionRegistry::finishDrainWriteFailure(const Key &key) -> void
 {
-  Completion cancelledCompletion;
+  // The sink write failed: the stream is gone. An entry close() deferred to
+  // this drain still owes its completion; the failed write cannot deliver
+  // the closing messages, so the completion decides the outcome.
+  std::optional<ClosingEntry> deferred;
   {
     const std::scoped_lock lock(mutex_);
     const auto it = subscriptions_.find(key);
-    if (it != subscriptions_.end())
+    if (it == subscriptions_.end())
     {
-      it->second.draining = false;
-      it->second.drainThreadId = std::thread::id {};
-      if (!it->second.closed)
-      {
-        it->second.closed = true;
-        cancelledCompletion = std::move(it->second.completion);
-        subscriptions_.erase(it);
-      }
+      return;
     }
-    drainCv_.notify_all();
-  }
-  if (cancelledCompletion)
-  {
-    cancelledCompletion(std::nullopt);
-  }
-}
-
-auto SubscriptionRegistry::waitForDrains(const std::vector<Key> &keysToWait) -> bool
-{
-  bool anyActivated = false;
-  const std::thread::id currentThreadId = std::this_thread::get_id();
-  std::unique_lock<std::mutex> lock(mutex_);
-  for (const Key &key : keysToWait)
-  {
-    drainCv_.wait(lock,
-                  [this, &key, currentThreadId]() -> bool
-                  {
-                    const auto it = subscriptions_.find(key);
-                    return it == subscriptions_.end() || it->second.closed || !it->second.draining || it->second.drainThreadId == currentThreadId;
-                  });
-    const auto it = subscriptions_.find(key);
-    if (it != subscriptions_.end() && !it->second.closed && it->second.state == EntryState::kActive)
+    Entry &entry = it->second;
+    if (entry.closed)
     {
-      anyActivated = true;
+      deferred = ClosingEntry {
+        key.second,
+        std::move(entry.sink),
+        std::move(entry.completion),
+        entry.state == EntryState::kOverflowed ? ClosingKind::kOverflowed : ClosingKind::kGraceful,
+      };
     }
+    else
+    {
+      entry.closed = true;
+      deferred = ClosingEntry {key.second, nullptr, std::move(entry.completion), ClosingKind::kAborted};
+    }
+    subscriptions_.erase(it);
   }
-  return anyActivated;
+  if (deferred.has_value())
+  {
+    performClosing(*deferred);
+  }
 }
 
 auto SubscriptionRegistry::drainPendingKey(const Key &key) -> bool
 {
-  const std::vector<Key> singleKey {key};
-  struct DrainGuard
-  {
-    SubscriptionRegistry *registry = nullptr;
-    const std::vector<Key> *keys = nullptr;
-    bool active = true;
-
-    DrainGuard(SubscriptionRegistry *registryIn, const std::vector<Key> *keysIn) noexcept
-      : registry(registryIn)
-      , keys(keysIn)
-    {
-    }
-    DrainGuard(const DrainGuard &) = delete;
-    auto operator=(const DrainGuard &) -> DrainGuard & = delete;
-    DrainGuard(DrainGuard &&) = delete;
-    auto operator=(DrainGuard &&) -> DrainGuard & = delete;
-
-    ~DrainGuard() noexcept
-    {
-      if (active)
-      {
-        registry->clearDrainingKeys(*keys, 0);
-      }
-    }
-  };
-  DrainGuard drainGuard(this, &singleKey);
-
-  std::optional<std::pair<std::shared_ptr<SubscriptionSink>, Completion>> overflowToFail;
+  // Drains the pending buffer of @p key into its sink. Returns true when the
+  // entry is active at return. Every other exit finishes the entry itself:
+  // a close this drain reconciled (performClosing), an overflow (error
+  // response), a failed write (finishDrainWriteFailure), or a cancellation
+  // that removed the entry (nothing owed). The `draining` flag is cleared
+  // only with the transition to active; every other exit removes the entry,
+  // so no drain outlives the entry it drains.
   while (true)
   {
     std::shared_ptr<SubscriptionSink> sink;
     std::deque<jsonrpc::Message> batch;
+    std::optional<ClosingEntry> deferred;
     {
       const std::scoped_lock lock(mutex_);
       const auto it = subscriptions_.find(key);
       if (it == subscriptions_.end())
       {
-        drainGuard.active = false;
-        drainCv_.notify_all();
         return false;
       }
       Entry &entry = it->second;
       if (entry.closed)
       {
-        entry.draining = false;
-        entry.drainThreadId = std::thread::id {};
-        drainGuard.active = false;
-        drainCv_.notify_all();
-        return false;
+        // close() must not wait for the write in progress on this stream, so
+        // it deferred its closing here: perform it now, after the messages
+        // written before the close, on this thread.
+        deferred = ClosingEntry {
+          key.second,
+          std::move(entry.sink),
+          std::move(entry.completion),
+          entry.state == EntryState::kOverflowed ? ClosingKind::kOverflowed : ClosingKind::kGraceful,
+        };
+        subscriptions_.erase(it);
       }
-      if (entry.state == EntryState::kOverflowed)
+      else if (entry.state == EntryState::kOverflowed)
       {
         entry.closed = true;
-        entry.draining = false;
-        entry.drainThreadId = std::thread::id {};
-        overflowToFail.emplace(std::move(entry.sink), std::move(entry.completion));
+        deferred = ClosingEntry {key.second, std::move(entry.sink), std::move(entry.completion), ClosingKind::kOverflowed};
         subscriptions_.erase(it);
-        drainGuard.active = false;
-        drainCv_.notify_all();
-        break;
       }
-      if (entry.pendingMessages.empty())
+      else if (entry.pendingMessages.empty())
       {
-        entry.draining = false;
-        entry.drainThreadId = std::thread::id {};
         entry.state = EntryState::kActive;
-        drainGuard.active = false;
-        drainCv_.notify_all();
+        entry.draining = false;
         return true;
       }
-      sink = entry.sink;
-      batch.swap(entry.pendingMessages);
+      else
+      {
+        sink = entry.sink;
+        batch.swap(entry.pendingMessages);
+      }
     }
 
-    for (const jsonrpc::Message &msg : batch)
+    if (deferred.has_value())
     {
-      if (!sink || !sink->write(msg))
+      performClosing(*deferred);
+      return false;
+    }
+
+    for (const jsonrpc::Message &message : batch)
+    {
+      if (!sink || !sink->write(message))
       {
-        drainGuard.active = false;
-        cancelOnDrainWriteFailure(key);
+        finishDrainWriteFailure(key);
         return false;
       }
       const std::scoped_lock lock(mutex_);
       const auto it = subscriptions_.find(key);
       if (it == subscriptions_.end() || it->second.closed || it->second.state == EntryState::kOverflowed)
       {
+        // The entry was cancelled, closed or overflowed while the write ran:
+        // stop writing this batch; the loop above reconciles whatever is
+        // left (a deferred closing, nothing owed, or the overflow error).
         break;
       }
     }
+    // The batch was written in full (or the entry changed under it): loop to
+    // pick up anything buffered meanwhile, or finish as active.
   }
-
-  if (overflowToFail.has_value())
-  {
-    failOverflowedSubscription(key.second, overflowToFail->first, overflowToFail->second);
-  }
-  return false;
 }
 
 auto SubscriptionRegistry::activate(const jsonrpc::RequestId &requestId, std::optional<std::string_view> stream) -> bool
 {
-  struct OverflowEntry
-  {
-    jsonrpc::RequestId requestId;
-    std::shared_ptr<SubscriptionSink> sink;
-    Completion completion;
-  };
-
   std::vector<Key> keysToDrain;
-  std::vector<Key> keysToWait;
-  std::vector<OverflowEntry> overflowedEntries;
+  std::vector<ClosingEntry> overflowedEntries;
   bool anyActivated = false;
-  const std::thread::id currentThreadId = std::this_thread::get_id();
+  bool anyDeferred = false;
   {
     const std::scoped_lock lock(mutex_);
     for (auto it = subscriptions_.begin(); it != subscriptions_.end();)
@@ -521,12 +533,12 @@ auto SubscriptionRegistry::activate(const jsonrpc::RequestId &requestId, std::op
         if (!entry.draining)
         {
           entry.closed = true;
-          overflowedEntries.push_back(OverflowEntry {key.second, std::move(entry.sink), std::move(entry.completion)});
+          overflowedEntries.push_back(ClosingEntry {key.second, std::move(entry.sink), std::move(entry.completion), ClosingKind::kOverflowed});
           it = subscriptions_.erase(it);
-          drainCv_.notify_all();
           continue;
         }
-        keysToWait.push_back(key);
+        // The drain in progress fails this entry with the overflow error; it
+        // never becomes deliverable.
         ++it;
         continue;
       }
@@ -534,21 +546,25 @@ auto SubscriptionRegistry::activate(const jsonrpc::RequestId &requestId, std::op
       if (entry.state == EntryState::kActive || (entry.state == EntryState::kPending && entry.pendingMessages.empty()))
       {
         entry.state = EntryState::kActive;
+        entry.activated = true;
         anyActivated = true;
         ++it;
         continue;
       }
 
       entry.state = EntryState::kActivating;
+      entry.activated = true;
       if (!entry.draining)
       {
         entry.draining = true;
-        entry.drainThreadId = currentThreadId;
         keysToDrain.push_back(key);
       }
       else
       {
-        keysToWait.push_back(key);
+        // A concurrent activate is draining this entry right now, and that
+        // drain may be waiting on this thread's sink code: never wait for
+        // it. The entry becomes deliverable when that drain finishes.
+        anyDeferred = true;
       }
       ++it;
     }
@@ -572,7 +588,9 @@ auto SubscriptionRegistry::activate(const jsonrpc::RequestId &requestId, std::op
     RemainingDrainsGuard(RemainingDrainsGuard &&) = delete;
     auto operator=(RemainingDrainsGuard &&) -> RemainingDrainsGuard & = delete;
 
-    ~RemainingDrainsGuard() noexcept { registry->clearDrainingKeys(*keys, *nextIndex); }
+    /// A sink write that throws ends the drains here: the entries left must
+    /// not stay marked draining with no drain running.
+    ~RemainingDrainsGuard() noexcept { registry->clearDrainingFlags(*keys, *nextIndex); }
   };
   const RemainingDrainsGuard remainingGuard(this, &keysToDrain, &nextDrainIndex);
 
@@ -581,12 +599,12 @@ auto SubscriptionRegistry::activate(const jsonrpc::RequestId &requestId, std::op
     anyActivated = drainPendingKey(keysToDrain[nextDrainIndex]) || anyActivated;
   }
 
-  for (const OverflowEntry &overflowed : overflowedEntries)
+  for (const ClosingEntry &overflowed : overflowedEntries)
   {
-    failOverflowedSubscription(overflowed.requestId, overflowed.sink, overflowed.completion);
+    performClosing(overflowed);
   }
 
-  return waitForDrains(keysToWait) || anyActivated;
+  return anyActivated || anyDeferred;
 }
 
 auto SubscriptionRegistry::isActive(const jsonrpc::RequestId &requestId, std::optional<std::string_view> stream) const -> bool
@@ -657,6 +675,17 @@ auto SubscriptionRegistry::dispatchNotification(const std::function<bool(const E
 
   for (const DirectDelivery &job : directJobs)
   {
+    {
+      const std::scoped_lock lock(mutex_);
+      const auto it = subscriptions_.find(job.key);
+      if (it == subscriptions_.end() || it->second.closed)
+      {
+        // The subscription closed (or was cancelled) between this snapshot
+        // and the write: its final response, if any, is already on the
+        // stream. Drop the delivery instead of writing it after the final.
+        continue;
+      }
+    }
     if (job.sink)
     {
       const bool delivered = job.sink->write(job.message);
@@ -689,7 +718,6 @@ auto SubscriptionRegistry::cancelMatching(const std::function<bool(const Key &, 
       completions.push_back(std::move(it->second.completion));
       it = subscriptions_.erase(it);
     }
-    drainCv_.notify_all();
   }
   for (const Completion &completion : completions)
   {
@@ -723,91 +751,55 @@ auto SubscriptionRegistry::cancelStream(std::string_view stream) -> bool
 
 auto SubscriptionRegistry::close(const jsonrpc::RequestId &requestId, std::optional<std::string_view> stream) -> bool
 {
-  struct ClosingEntry
-  {
-    jsonrpc::RequestId requestId;
-    std::shared_ptr<SubscriptionSink> sink;
-    Completion completion;
-    bool overflowed = false;
-  };
-
   std::vector<ClosingEntry> closing;
-  const std::thread::id currentThreadId = std::this_thread::get_id();
+  bool matched = false;
   {
-    std::unique_lock<std::mutex> lock(mutex_);
-    std::vector<Key> claimedKeys;
-    for (auto &[key, entry] : subscriptions_)
+    const std::scoped_lock lock(mutex_);
+    for (auto it = subscriptions_.begin(); it != subscriptions_.end();)
     {
-      if (entry.closed || !matches(key, requestId, stream))
+      Entry &entry = it->second;
+      if (entry.closed || !matches(it->first, requestId, stream))
       {
+        ++it;
         continue;
       }
       entry.closed = true;
-      claimedKeys.push_back(key);
-    }
-
-    if (!claimedKeys.empty())
-    {
-      drainCv_.notify_all();
-    }
-
-    for (const Key &key : claimedKeys)
-    {
-      drainCv_.wait(lock,
-                    [this, &key, currentThreadId]() -> bool
-                    {
-                      const auto it = subscriptions_.find(key);
-                      return it == subscriptions_.end() || !it->second.draining || it->second.drainThreadId == currentThreadId;
-                    });
-      const auto it = subscriptions_.find(key);
-      if (it != subscriptions_.end())
+      matched = true;
+      if (entry.draining)
       {
-        closing.push_back(ClosingEntry {it->first.second, std::move(it->second.sink), std::move(it->second.completion), it->second.state == EntryState::kOverflowed});
-        subscriptions_.erase(it);
+        // A drain is writing this stream right now and may be waiting on
+        // this thread's sink code: close() never waits for it. The drain
+        // reconciles `closed` at its next lock acquisition and performs the
+        // closing there, in this stream's order.
+        ++it;
+        continue;
       }
+
+      ClosingKind kind = ClosingKind::kGraceful;
+      if (entry.state == EntryState::kOverflowed)
+      {
+        // An overflowed entry ends with the overflow error response whether
+        // or not the subscription was activated.
+        kind = ClosingKind::kOverflowed;
+      }
+      else if (!entry.activated)
+      {
+        // The acknowledgment, which must be the first message on the stream,
+        // has not been delivered: no stream message may precede it. End the
+        // entry like a cancellation: no messages, the completion aborted.
+        kind = ClosingKind::kAborted;
+      }
+      closing.push_back(ClosingEntry {it->first.second, std::move(entry.sink), std::move(entry.completion), kind});
+      it = subscriptions_.erase(it);
     }
   }
 
   std::exception_ptr firstException;
-  for (const auto &closingEntry : closing)
+  for (const ClosingEntry &closingEntry : closing)
   {
     try
     {
-      if (closingEntry.overflowed)
-      {
-        failOverflowedSubscription(closingEntry.requestId, closingEntry.sink, closingEntry.completion);
-        continue;
-      }
-
-      const std::shared_ptr<SubscriptionSink> &sink = closingEntry.sink;
-      const Completion &completion = closingEntry.completion;
-      // Server-initiated teardown: cancelled notification, then final response.
-      jsonrpc::Notification cancelled;
-      cancelled.method = std::string(kCancelledNotificationMethod);
-      jsonrpc::JsonValue cancelledParams = jsonrpc::JsonValue::object();
-      cancelledParams[kRequestIdParamKey] = requestIdToJson(closingEntry.requestId);
-      cancelled.params = std::move(cancelledParams);
-      if (sink)
-      {
-        static_cast<void>(sink->write(jsonrpc::Message(std::move(cancelled))));
-      }
-
-      jsonrpc::JsonValue result = jsonrpc::JsonValue::object();
-      result["resultType"] = std::string(kResultTypeComplete);
-      jsonrpc::JsonValue meta = jsonrpc::JsonValue::object();
-      meta[kSubscriptionIdMetaKey] = requestIdToJson(closingEntry.requestId);
-      result[kMetaParamKey] = std::move(meta);
-
-      const jsonrpc::Response finalResponse {jsonrpc::makeSuccessResponse(closingEntry.requestId, std::move(result))};
-      if (sink)
-      {
-        std::visit([&sink](const auto &response) -> void { static_cast<void>(sink->write(jsonrpc::Message {response})); }, finalResponse);
-      }
-
-      if (completion)
-      {
-        completion(finalResponse);
-      }
+      performClosing(closingEntry);
     }
     catch (...)
     {
@@ -823,7 +815,7 @@ auto SubscriptionRegistry::close(const jsonrpc::RequestId &requestId, std::optio
     std::rethrow_exception(firstException);
   }
 
-  return !closing.empty();
+  return matched;
 }
 
 auto SubscriptionRegistry::closeAll() -> std::size_t
