@@ -512,7 +512,7 @@ TEST_CASE("server: stop releases a pending outbound request while a subscription
 // no subscription is left open, and every completion has run exactly once.
 // ---------------------------------------------------------------------------
 
-TEST_CASE("server: a listen opened after stop registers no subscription", "[concurrency][gap][cm-prefix][GAP-N-801]")
+TEST_CASE("server: a listen opened after stop registers no subscription", "[concurrency][gap][GAP-N-801]")
 {
   const std::shared_ptr<mcp::server::Server> server = makeServer();
   server->stop();
@@ -527,7 +527,7 @@ TEST_CASE("server: a listen opened after stop registers no subscription", "[conc
   CHECK(server->subscriptionRegistry()->activeCount() == 0);
 }
 
-TEST_CASE("server: a listen opened while stop is closing subscriptions is not left open", "[concurrency][gap][cm-prefix][GAP-N-802]")
+TEST_CASE("server: a listen opened while stop is closing subscriptions is not left open", "[concurrency][gap][GAP-N-802]")
 {
   const std::shared_ptr<mcp::server::Server> server = makeServer();
 
@@ -563,7 +563,7 @@ TEST_CASE("server: a listen opened while stop is closing subscriptions is not le
   CHECK(completionsA->load() == 1);
 }
 
-TEST_CASE("registry: destroying the registry completes each open subscription exactly once", "[concurrency][gap][cm-prefix][GAP-P-803]")
+TEST_CASE("registry: destroying the registry completes each open subscription exactly once", "[concurrency][gap][GAP-P-803]")
 {
   auto registry = std::make_unique<SubscriptionRegistry>();
   const auto completions = std::make_shared<std::atomic<int>>(0);

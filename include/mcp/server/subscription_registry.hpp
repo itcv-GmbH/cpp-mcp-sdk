@@ -57,7 +57,10 @@ public:
   using Completion = std::function<void(std::optional<jsonrpc::Response>)>;
 
   SubscriptionRegistry() = default;
-  ~SubscriptionRegistry() = default;
+  /// Runs the completion of every subscription still open — aborted, with no
+  /// message — so destruction never strands a completion the class contract
+  /// promises exactly once. closeAll has already completed what it closed.
+  ~SubscriptionRegistry();
   SubscriptionRegistry(const SubscriptionRegistry &) = delete;
   auto operator=(const SubscriptionRegistry &) -> SubscriptionRegistry & = delete;
   SubscriptionRegistry(SubscriptionRegistry &&) = delete;
@@ -142,6 +145,10 @@ public:
   /// Returns the number of subscriptions closed.
   auto closeAll() -> std::size_t;
 
+  /// Clears the stopped state that closeAll set, so a restarted server
+  /// accepts new subscriptions again. Idempotent.
+  auto reopen() -> void;
+
   /// Deliver `notifications/tools/list_changed` to opted-in subscriptions.
   auto notifyToolsListChanged() -> std::size_t;
   /// Deliver `notifications/prompts/list_changed` to opted-in subscriptions.
@@ -199,6 +206,10 @@ private:
   mutable std::mutex mutex_;
   std::condition_variable drainCv_;
   std::map<Key, Entry> subscriptions_;
+  // Set by closeAll, cleared by reopen(). While set, open() refuses a new
+  // subscription: plan 6.6 refuses a request that arrives after close before
+  // anything is written to it.
+  bool stopped_ = false;
 };
 
 }  // namespace mcp::server

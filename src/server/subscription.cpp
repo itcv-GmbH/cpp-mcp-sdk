@@ -251,6 +251,10 @@ auto SubscriptionRegistry::open(const jsonrpc::RequestId &requestId,
 
   {
     const std::scoped_lock lock(mutex_);
+    if (stopped_)
+    {
+      return jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "Server is shutting down; no new subscriptions"), requestId);
+    }
     Key key {entry.scope.stream, requestId};
     if (subscriptions_.find(key) != subscriptions_.end())
     {
@@ -827,6 +831,7 @@ auto SubscriptionRegistry::closeAll() -> std::size_t
   std::vector<Key> keys;
   {
     const std::scoped_lock lock(mutex_);
+    stopped_ = true;
     keys.reserve(subscriptions_.size());
     for (const auto &[key, entry] : subscriptions_)
     {
@@ -859,6 +864,45 @@ auto SubscriptionRegistry::closeAll() -> std::size_t
     std::rethrow_exception(firstException);
   }
   return closed;
+}
+
+auto SubscriptionRegistry::reopen() -> void
+{
+  const std::scoped_lock lock(mutex_);
+  stopped_ = false;
+}
+
+SubscriptionRegistry::~SubscriptionRegistry()
+{
+  // Abort every subscription still open. The completion contract promises
+  // exactly one outcome, and destruction is the last chance to deliver it;
+  // closeAll has already completed what it closed. No message is written.
+  std::vector<Completion> completions;
+  {
+    const std::scoped_lock lock(mutex_);
+    for (auto &item : subscriptions_)
+    {
+      Entry &entry = item.second;
+      entry.closed = true;
+      completions.push_back(std::move(entry.completion));
+    }
+    subscriptions_.clear();
+  }
+  for (const Completion &completion : completions)
+  {
+    if (completion)
+    {
+      try
+      {
+        completion(std::nullopt);
+      }
+      catch (...)
+      {
+        // The destructor is noexcept and the registry has no error reporter:
+        // a completion that throws can neither propagate nor be reported.
+      }
+    }
+  }
 }
 
 auto SubscriptionRegistry::notifyToolsListChanged() -> std::size_t

@@ -357,6 +357,12 @@ auto Server::Core::start() -> void
     // done, and the work started from now on is tracked in this epoch.
     taskEpochs_.push_back(tasksScope_.createChild());
   }
+  // closeAll stopped the registry during the previous stop(); a restart
+  // accepts subscriptions again.
+  if (subscriptionRegistry_)
+  {
+    subscriptionRegistry_->reopen();
+  }
 }
 
 auto Server::Core::stop() -> void
