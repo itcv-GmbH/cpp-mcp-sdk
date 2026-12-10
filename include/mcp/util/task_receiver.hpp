@@ -12,6 +12,7 @@
 #include <string_view>
 #include <unordered_map>
 
+#include <mcp/detail/completion.hpp>
 #include <mcp/export.hpp>
 #include <mcp/jsonrpc/all.hpp>
 #include <mcp/sdk/error_reporter.hpp>
@@ -90,6 +91,12 @@ public:
 
   auto handleTasksGetRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response;
   auto handleTasksResultRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response;
+  /// The `tasks/result` that parks no thread: it registers @p completion with
+  /// the task store and calls it with the response once the task reaches a
+  /// terminal state (or at once when the outcome is already known).
+  auto handleTasksResultRequestAsync(const jsonrpc::RequestContext &context,
+                                     const jsonrpc::Request &request,
+                                     ::mcp::detail::Completion<jsonrpc::Response> completion) -> void;
   auto handleTasksListRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response;
   auto handleTasksCancelRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response;
 

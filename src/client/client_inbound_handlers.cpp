@@ -122,7 +122,17 @@ auto Client::Core::registerInboundHandlers() -> void
   router_.registerAsyncRequestHandler(std::string(kSamplingCreateMessageMethod), requestHandler(&Core::answerSamplingCreateMessage));
   router_.registerAsyncRequestHandler(std::string(kElicitationCreateMethod), requestHandler(&Core::answerElicitationCreate));
   router_.registerAsyncRequestHandler(std::string(kTasksGetMethod), requestHandler(&Core::answerTasksGet));
-  router_.registerAsyncRequestHandler(std::string(kTasksResultMethod), requestHandler(&Core::answerTasksResult));
+  router_.registerAsyncRequestHandler(std::string(kTasksResultMethod),
+                                      [weakSelf = weak_from_this()](const jsonrpc::RequestContext &context, const jsonrpc::Request &request, jsonrpc::Responder responder) -> void
+                                      {
+                                        const std::shared_ptr<Core> self = weakSelf.lock();
+                                        if (!self)
+                                        {
+                                          static_cast<void>(responder.respond(jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "Client was destroyed before the request was handled"), request.id)));
+                                          return;
+                                        }
+                                        self->answerTasksResultAsync(context, request, std::move(responder));
+                                      });
   router_.registerAsyncRequestHandler(std::string(kTasksListMethod), requestHandler(&Core::answerTasksList));
   router_.registerAsyncRequestHandler(std::string(kTasksCancelMethod), requestHandler(&Core::answerTasksCancel));
   router_.registerNotificationHandler(std::string(kElicitationCompleteNotificationMethod),
@@ -533,15 +543,29 @@ auto Client::Core::answerTasksGet(const jsonrpc::RequestContext &context, const 
   return taskReceiver_->handleTasksGetRequest(context, request);
 }
 
-auto Client::Core::answerTasksResult(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response
+auto Client::Core::answerTasksResultAsync(const jsonrpc::RequestContext &context, const jsonrpc::Request &request, jsonrpc::Responder responder) -> void
 {
   const auto negotiatedCapabilities = negotiatedClientCapabilities();
   if (!negotiatedCapabilities.has_value() || !negotiatedCapabilities->tasks().has_value())
   {
-    return jsonrpc::makeErrorResponse(jsonrpc::makeMethodNotFoundError(std::nullopt, "Tasks are not supported by this client"), request.id);
+    static_cast<void>(responder.respond(jsonrpc::makeErrorResponse(jsonrpc::makeMethodNotFoundError(std::nullopt, "Tasks are not supported by this client"), request.id)));
+    return;
   }
 
-  return taskReceiver_->handleTasksResultRequest(context, request);
+  const auto sharedResponder = std::make_shared<jsonrpc::Responder>(std::move(responder));
+  auto completion = ::mcp::detail::Completion<jsonrpc::Response>(
+    runtime_->handlerExecutor(),
+    [sharedResponder, request](::mcp::detail::Completion<jsonrpc::Response>::Result result) -> void
+    {
+      if (std::holds_alternative<::mcp::detail::Completion<jsonrpc::Response>::Error>(result))
+      {
+        static_cast<void>((*sharedResponder).respond(jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "The task result was dropped before it could be delivered"), request.id)));
+        return;
+      }
+      static_cast<void>((*sharedResponder).respond(std::move(std::get<jsonrpc::Response>(result))));
+    });
+
+  taskReceiver_->handleTasksResultRequestAsync(context, request, std::move(completion));
 }
 
 auto Client::Core::answerTasksList(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response

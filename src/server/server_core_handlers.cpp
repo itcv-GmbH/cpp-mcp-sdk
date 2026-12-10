@@ -211,7 +211,7 @@ auto Server::Core::registerCoreHandlers() -> void
 
   router_.registerAsyncRequestHandler(std::string(detail::kTasksResultMethod),
                                       [this](const jsonrpc::RequestContext &context, const jsonrpc::Request &request, jsonrpc::Responder responder) -> void
-                                      { respondModernDecorated(handleTasksResultRequest(context, request), request, std::move(responder)); });
+                                      { handleTasksResultRequestAsync(context, request, std::move(responder)); });
 
   router_.registerAsyncRequestHandler(std::string(detail::kTasksListMethod),
                                       [this](const jsonrpc::RequestContext &context, const jsonrpc::Request &request, jsonrpc::Responder responder) -> void

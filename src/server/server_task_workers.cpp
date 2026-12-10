@@ -351,14 +351,37 @@ auto Server::Core::handleTasksGetRequest(const jsonrpc::RequestContext &context,
   return taskReceiver_->handleTasksGetRequest(context, request);
 }
 
-auto Server::Core::handleTasksResultRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response
+auto Server::Core::handleTasksResultRequestAsync(const jsonrpc::RequestContext &context, const jsonrpc::Request &request, jsonrpc::Responder responder) -> void
 {
   if (!taskReceiver_)
   {
-    return jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "Task receiver is unavailable"), request.id);
+    static_cast<void>(responder.respond(jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "Task receiver is unavailable"), request.id)));
+    return;
   }
 
-  return taskReceiver_->handleTasksResultRequest(context, request);
+  // The completion outlives this call and fires from the task store, so it
+  // captures the decoration data it needs instead of `this`: a task store or
+  // runtime that outlives the server still answers a pending tasks/result.
+  const auto serverInfo = configuration_.serverInfo;
+  const auto sharedResponder = std::make_shared<jsonrpc::Responder>(std::move(responder));
+  auto completion = ::mcp::detail::Completion<jsonrpc::Response>(
+    runtime_->handlerExecutor(),
+    [serverInfo, request, sharedResponder](::mcp::detail::Completion<jsonrpc::Response>::Result result) -> void
+    {
+      if (std::holds_alternative<::mcp::detail::Completion<jsonrpc::Response>::Error>(result))
+      {
+        static_cast<void>((*sharedResponder).respond(jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "The task result was dropped before it could be delivered"), request.id)));
+        return;
+      }
+      jsonrpc::Response response = std::move(std::get<jsonrpc::Response>(result));
+      if (detail::isModernRequest(request.params))
+      {
+        detail::decorateModernResponse(response, serverInfo);
+      }
+      static_cast<void>((*sharedResponder).respond(std::move(response)));
+    });
+
+  taskReceiver_->handleTasksResultRequestAsync(context, request, std::move(completion));
 }
 
 auto Server::Core::handleTasksListRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response

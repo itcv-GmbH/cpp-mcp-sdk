@@ -35,6 +35,9 @@ public:
   auto cancelTask(std::string_view taskId, std::optional<std::string> statusMessage, JsonRpcError cancellationError, const std::optional<std::string> &authContext)
     -> TaskRecordResult override;
   auto waitForTaskTerminal(std::string_view taskId, const std::optional<std::string> &authContext) -> TaskTerminalResult override;
+  auto onTaskTerminal(std::string_view taskId,
+                      const std::optional<std::string> &authContext,
+                      ::mcp::detail::Completion<TaskTerminalResult> completion) -> void override;
   auto setTaskInputRequired(std::string_view taskId,
                             jsonrpc::JsonValue inputRequests,
                             std::optional<std::string> requestState,

@@ -269,6 +269,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   other, and a `stop()` from outside waits for task work that is not itself stopping. A task whose work was posted but
   never ran — the runtime was shut down first — ends `failed`. A task-augmented `tools/call` after `stop()` is
   refused: its task ends `cancelled` at once and its work never runs.
+- `tasks/result` for a task that is still running no longer occupies the thread that handles the request while it
+  waits: the handler registers a completion with the task store and returns, and the answer arrives when the task
+  reaches a terminal state. The new `TaskStore::onTaskTerminal()` hook delivers that completion; its default blocks on
+  `waitForTaskTerminal()`, so a store that does not override it keeps the behaviour of a blocking wait.
 
 ## [0.3.0] - 2026-12-05
 

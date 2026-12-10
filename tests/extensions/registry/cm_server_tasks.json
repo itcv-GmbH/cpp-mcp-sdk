@@ -25,6 +25,14 @@
       "lane": "L1",
       "test": "mcp_sdk_test_server_task_model",
       "case": "server: a task-augmented tools/call after stop() is refused and its task ends cancelled"
+    },
+    {
+      "id": "CM-P-125",
+      "polarity": "positive",
+      "rows": ["CM-02"],
+      "lane": "L1",
+      "test": "mcp_sdk_test_server_task_model",
+      "case": "server: tasks/result for a running task parks no thread while it waits"
     }
   ]
 }

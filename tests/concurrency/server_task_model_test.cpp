@@ -385,3 +385,83 @@ TEST_CASE("server: a task-augmented tools/call after stop() is refused and its t
   REQUIRE(store->waitForStatus(taskId, TaskStatus::kCancelled));
   REQUIRE(worksRun.load() == 0);
 }
+
+TEST_CASE("server: tasks/result for a running task parks no thread while it waits", "[concurrency][cm][CM-P-125]")
+{
+  const auto store = std::make_shared<ObservedTaskStore>();
+  // tasks/result exists only for legacy (2025-11-25) sessions: the blocking
+  // result method was removed from the 2026-07-28 revision, so the legacy
+  // tasks capability must be present for the method to be served.
+  const auto server = tsk_test::makeServer(store,
+                                           true,
+                                           [](mcp::server::ServerConfiguration &configuration) -> void
+                                           {
+                                             mcp::lifecycle::session::TasksCapability tasks;
+                                             tasks.list = true;
+                                             tasks.cancel = true;
+                                             configuration.capabilities = mcp::lifecycle::session::ServerCapabilities(
+                                               std::nullopt, std::nullopt, std::nullopt, std::nullopt, mcp::lifecycle::session::ToolsCapability {}, tasks, std::nullopt);
+                                             configuration.capabilities.setExtension(std::string(mcp::util::kTasksExtensionId));
+                                           });
+  const auto gate = std::make_shared<tsk_test::Gate>();
+
+  tsk_test::registerTool(
+    *server,
+    "slow_task",
+    [gate](const ToolCallContext &) -> CallToolResult
+    {
+      return CallToolResult::runAsTask(
+        [gate](ToolTaskContext &) -> CallToolResult
+        {
+          gate->wait();
+          return CallToolResult::text("slow done");
+        });
+    },
+    std::string("required"));
+
+  // A legacy session, so the legacy tasks/result dispatch is served.
+  mcp::jsonrpc::Request initialize;
+  initialize.id = std::int64_t {0};
+  initialize.method = "initialize";
+  initialize.params = JsonValue::parse(R"({"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"legacy","version":"1.0.0"}})");
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(server->handleRequest({}, initialize).get()));
+  mcp::jsonrpc::Notification initialized;
+  initialized.method = "notifications/initialized";
+  server->handleNotification({}, initialized);
+
+  // The task's work blocks on the gate, so the task is not terminal. Task
+  // creation goes through the stateless modern tools/call path.
+  const std::string taskId = taskIdOf(tsk_test::callTool(*server, 1, "slow_task"));
+
+  // tasks/result goes out on a thread of its own: the call returns while the
+  // task is still running, and the answer arrives once the task is terminal.
+  // The old handler waited on the task store's condition variable inside the
+  // call, so the call did not return until the task ended.
+  std::atomic<bool> callReturned {false};
+  std::future<Response> resultFuture;
+  std::thread fireThread(
+    [&]()
+    {
+      mcp::jsonrpc::Request resultRequest;
+      resultRequest.id = std::int64_t {2};
+      resultRequest.method = "tasks/result";
+      resultRequest.params = JsonValue::object();
+      (*resultRequest.params)["taskId"] = taskId;
+      resultFuture = server->handleRequest({}, resultRequest);
+      callReturned.store(true);
+    });
+
+  const bool callReturnedInTime = waitUntil([&]() -> bool { return callReturned.load(); }, std::chrono::seconds(5));
+
+  // Unblock the task work and reap the firing thread even when the wait timed
+  // out, so a failing run does not leave a blocked thread joinable.
+  gate->open();
+  fireThread.join();
+
+  REQUIRE(callReturnedInTime);
+
+  const Response resultResponse = std::move(resultFuture.get());
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(resultResponse));
+  const JsonValue result = tsk_test::successResult(resultResponse);
+  REQUIRE(result["content"][0]["text"].as<std::string>() == "slow done");
+}

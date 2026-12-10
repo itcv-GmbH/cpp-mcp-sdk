@@ -400,7 +400,7 @@ private:
   auto answerSamplingCreateMessage(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response;
   auto answerElicitationCreate(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response;
   auto answerTasksGet(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response;
-  auto answerTasksResult(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response;
+  auto answerTasksResultAsync(const jsonrpc::RequestContext &context, const jsonrpc::Request &request, jsonrpc::Responder responder) -> void;
   auto answerTasksList(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response;
   auto answerTasksCancel(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response;
   auto onElicitationComplete(const jsonrpc::RequestContext &context, const jsonrpc::Notification &notification) -> void;
