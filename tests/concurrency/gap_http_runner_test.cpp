@@ -28,6 +28,8 @@
 #include <mcp/auth/oauth_token_verifier.hpp>
 #include <mcp/http/all.hpp>
 #include <mcp/jsonrpc/all.hpp>
+#include <mcp/runtime/runtime.hpp>
+#include <mcp/runtime/runtime_options.hpp>
 #include <mcp/sdk/meta.hpp>
 #include <mcp/sdk/version.hpp>
 #include <mcp/server.hpp>
@@ -1328,4 +1330,297 @@ TEST_CASE("http runner: stop() also ends the outbound requests of a server publi
   CHECK(stopReturnedInTime);
   REQUIRE(hooks->statelessAskReturned.waitFor(kMustHappen));
   CHECK(hooks->statelessAskError.load());
+}
+
+// ---- CM-03: the I/O-thread watchdog -----------------------------------------
+
+namespace
+{
+
+/// The runner runtime of the CM-03 watchdog: a small handler pool, so that 2x
+/// its size in blocked handlers saturates the chain-invocation path if that
+/// path blocks.
+auto makeCm03Runtime(std::size_t handlerThreads) -> std::shared_ptr<mcp::runtime::Runtime>
+{
+  mcp::runtime::RuntimeOptions options;
+  options.ioThreads = 2;
+  options.handlerThreads = handlerThreads;
+  return mcp::runtime::Runtime::create(options);
+}
+
+/// What the CM-03 watchdog reports to the case: how many "test/block" handlers
+/// entered, plus the responders they captured (released by the case).
+struct Cm03State
+{
+  std::atomic<std::size_t> entered {0};
+  std::mutex mutex;
+  std::vector<std::pair<mcp::jsonrpc::RequestId, mcp::jsonrpc::Responder>> responders;
+};
+
+/// A server whose "test/block" handler captures its responder and does not
+/// answer: the request stays in flight until the case releases it. The handler
+/// returns at once, so it holds no handler-executor thread while blocked.
+auto makeCm03Server(const std::shared_ptr<Cm03State> &state) -> std::shared_ptr<mcp::server::Server>
+{
+  mcp::server::ServerConfiguration configuration;
+  configuration.capabilities =
+    mcp::lifecycle::session::ServerCapabilities(std::nullopt, std::nullopt, std::nullopt, std::nullopt, mcp::lifecycle::session::ToolsCapability {}, std::nullopt, std::nullopt);
+  auto server = mcp::server::Server::create(std::move(configuration));
+  server->registerAsyncRequestHandler("test/block",
+                                      [state](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Request &request, mcp::jsonrpc::Responder responder) -> void
+                                      {
+                                        state->entered.fetch_add(1);
+                                        const std::scoped_lock lock(state->mutex);
+                                        state->responders.emplace_back(request.id, std::move(responder));
+                                      });
+  return server;
+}
+
+/// Releases the captured responders when the scope ends, so a case that fails
+/// half way still completes the blocked requests (each abandoned responder
+/// delivers an internal error). Declared after the runner: it runs before the
+/// runner's stop() joins.
+class ReleaseCm03RespondersOnExit
+{
+public:
+  explicit ReleaseCm03RespondersOnExit(std::shared_ptr<Cm03State> state)
+    : state_(std::move(state))
+  {
+  }
+
+  ~ReleaseCm03RespondersOnExit()
+  {
+    const std::scoped_lock lock(state_->mutex);
+    for (auto &[id, responder] : state_->responders)
+    {
+      mcp::jsonrpc::SuccessResponse response;
+      response.id = id;
+      response.result = JsonValue::object();
+      responder.respond(mcp::jsonrpc::Response {std::move(response)});
+    }
+    state_->responders.clear();
+  }
+
+  ReleaseCm03RespondersOnExit(const ReleaseCm03RespondersOnExit &) = delete;
+  auto operator=(const ReleaseCm03RespondersOnExit &) -> ReleaseCm03RespondersOnExit & = delete;
+
+private:
+  std::shared_ptr<Cm03State> state_;
+};
+
+auto makeMethodCallJson(std::int64_t id, std::string_view method) -> std::string
+{
+  return R"({"jsonrpc":"2.0","id":)" + std::to_string(id) + R"(,"method":")" + std::string(method) + R"(","params":{}})";
+}
+
+/// Waits until @p predicate holds, for at most kMustHappen.
+template<typename Predicate>
+auto cm03Eventually(Predicate predicate) -> bool
+{
+  const auto deadline = std::chrono::steady_clock::now() + kMustHappen;
+  while (!predicate())
+  {
+    if (std::chrono::steady_clock::now() >= deadline)
+    {
+      return false;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds {5});
+  }
+  return true;
+}
+
+}  // namespace
+
+TEST_CASE("http runner: ping keeps answering while 2x handlerThreads server handlers are blocked", "[concurrency][gap][GAP-P-516]")
+{
+  constexpr std::size_t kHandlerThreads = 2;
+  const std::size_t kBlocked = 2 * kHandlerThreads;
+
+  const auto state = std::make_shared<Cm03State>();
+  mcp::server::StreamableHttpServerRunnerOptions options = makeRunnerOptions(true);
+  options.runtime = makeCm03Runtime(kHandlerThreads);
+  mcp::server::StreamableHttpServerRunner runner([state]() -> std::shared_ptr<mcp::server::Server> { return makeCm03Server(state); }, std::move(options));
+  runner.start();
+  const ReleaseCm03RespondersOnExit releaseResponders(state);
+  const std::string url = endpointUrl(runner);
+  const std::string sessionId = initializeSession(url);
+
+  // 2x handlerThreads requests whose handlers capture their responders and do
+  // not answer: they are in flight (blocked) without holding handler-executor
+  // threads.
+  std::vector<std::unique_ptr<Exchange>> blocked;
+  blocked.reserve(kBlocked);
+  for (std::size_t i = 0; i < kBlocked; ++i)
+  {
+    blocked.push_back(std::make_unique<Exchange>(url, makePost(makeMethodCallJson(static_cast<std::int64_t>(100) + static_cast<std::int64_t>(i), "test/block"), sessionId)));
+  }
+
+  // Every blocked handler entered: the request path deferred each one instead
+  // of blocking its chain-invocation thread on the unanswered handler.
+  REQUIRE(cm03Eventually([state]() -> bool { return state->entered.load() >= kBlocked; }));
+
+  // The watchdog: a ping is answered while all of them are blocked.
+  Exchange ping(url, makePost(makePingJson(99), sessionId));
+  REQUIRE(ping.waitFor(kMustHappen));
+  CHECK(isSuccessFor(ping.get(), 99));
+
+  // Release the blocked handlers; their requests complete.
+  {
+    const std::scoped_lock lock(state->mutex);
+    for (auto &[id, responder] : state->responders)
+    {
+      mcp::jsonrpc::SuccessResponse response;
+      response.id = id;
+      response.result = JsonValue::object();
+      responder.respond(mcp::jsonrpc::Response {std::move(response)});
+    }
+    state->responders.clear();
+  }
+  for (std::unique_ptr<Exchange> &exchange : blocked)
+  {
+    REQUIRE(exchange->waitFor(kMustHappen));
+  }
+
+  runner.stop();
+}
+
+// ---- CM-10: a handler that awaits a peer's request gets its result -----------
+
+namespace
+{
+
+constexpr std::string_view kSampledText = "sampled-from-client";
+
+/// What the CM-10 case reports to the test: the handler sent its sampling
+/// request and now awaits the client's reply.
+struct Cm10Hooks
+{
+  Gate samplingSent;
+};
+
+/// The text of the first content block of a sampling reply.
+auto firstSamplingText(const JsonValue &result) -> std::string
+{
+  if (result.contains("content") && result["content"].is_array() && result["content"].size() > 0)
+  {
+    const JsonValue &content = result["content"][0];
+    if (content.contains("text") && content["text"].is_string())
+    {
+      return content["text"].as<std::string>();
+    }
+  }
+  return std::string {};
+}
+
+/// A server whose "ask-sampling" tool sends sampling/createMessage to the
+/// client and waits for its reply inline, like examples/bidirectional_sampling_elicitation.
+/// When the client answers, the tool returns the sampled text.
+auto makeCm10Server(const std::shared_ptr<Cm10Hooks> &hooks) -> std::shared_ptr<mcp::server::Server>
+{
+  mcp::server::ServerConfiguration configuration;
+  configuration.capabilities =
+    mcp::lifecycle::session::ServerCapabilities(std::nullopt, std::nullopt, std::nullopt, std::nullopt, mcp::lifecycle::session::ToolsCapability {}, std::nullopt, std::nullopt);
+  auto server = mcp::server::Server::create(std::move(configuration));
+  const std::weak_ptr<mcp::server::Server> self = server;
+
+  server->registerTool(makeToolDefinition("ask-sampling"),
+                       [hooks, self](const mcp::server::ToolCallContext &context) -> mcp::server::CallToolResult
+                       {
+                         const std::shared_ptr<mcp::server::Server> owner = self.lock();
+                         if (!owner)
+                         {
+                           return mcp::server::CallToolResult::errorText("server gone");
+                         }
+
+                         mcp::jsonrpc::Request sampling;
+                         sampling.id = std::string("sampling-1");
+                         sampling.method = "sampling/createMessage";
+                         sampling.params = JsonValue::object();
+                         (*sampling.params)["messages"] = JsonValue::array();
+                         (*sampling.params)["maxTokens"] = std::int64_t {16};
+
+                         std::future<mcp::jsonrpc::Response> reply = owner->sendRequest(context.requestContext, std::move(sampling));
+                         hooks->samplingSent.open();
+                         const mcp::jsonrpc::Response answer = reply.get();
+
+                         if (std::holds_alternative<mcp::jsonrpc::ErrorResponse>(answer))
+                         {
+                           return mcp::server::CallToolResult::errorText("sampling failed");
+                         }
+                         return mcp::server::CallToolResult::text(firstSamplingText(std::get<mcp::jsonrpc::SuccessResponse>(answer).result));
+                       });
+
+  return server;
+}
+
+/// The client's answer to the sampling request: the sampled text.
+auto makeSamplingReplyJson(std::string_view id, std::string_view text) -> std::string
+{
+  return R"({"jsonrpc":"2.0","id":")" + std::string(id) + R"(","result":{"role":"assistant","model":"cm10","content":[{"type":"text","text":")" + std::string(text) + R"("}]}})";
+}
+
+/// The sampling/createMessage request carried by an SSE body, if any.
+auto findSamplingRequest(const std::string &body) -> std::optional<mcp::jsonrpc::Request>
+{
+  for (const mcp::http::sse::Event &event : mcp::http::sse::parseEvents(body))
+  {
+    if (event.data.empty())
+    {
+      continue;
+    }
+    try
+    {
+      const std::optional<mcp::jsonrpc::Message> message = mcp::jsonrpc::parseMessage(event.data);
+      if (message.has_value() && std::holds_alternative<mcp::jsonrpc::Request>(*message))
+      {
+        const mcp::jsonrpc::Request &request = std::get<mcp::jsonrpc::Request>(*message);
+        if (request.method == "sampling/createMessage")
+        {
+          return request;
+        }
+      }
+    }
+    catch (const std::exception &)
+    {
+      continue;
+    }
+  }
+  return std::nullopt;
+}
+
+}  // namespace
+
+TEST_CASE("http runner: a tools/call handler awaiting sampling/createMessage gets its tool result over HTTP", "[concurrency][gap][GAP-P-517]")
+{
+  const auto hooks = std::make_shared<Cm10Hooks>();
+  mcp::server::StreamableHttpServerRunnerOptions options = makeRunnerOptions(true);
+  mcp::server::StreamableHttpServerRunner runner([hooks]() -> std::shared_ptr<mcp::server::Server> { return makeCm10Server(hooks); }, std::move(options));
+  runner.start();
+  const std::string url = endpointUrl(runner);
+  const std::string sessionId = initializeSession(url);
+
+  // The tools/call POST stays open while its handler awaits the sampling reply
+  // (the request path deferred it instead of blocking a thread on the wait).
+  Exchange ask(url, makePost(makeToolCallJson(2, "ask-sampling"), sessionId));
+  REQUIRE(hooks->samplingSent.waitFor(kMustHappen));
+
+  // The sampling request reaches the client over the session's GET stream.
+  const mcp_http::ServerResponse listen = execute(url, makeGet(sessionId));
+  REQUIRE(listen.statusCode == kHttpOk);
+  const std::optional<mcp::jsonrpc::Request> sampling = findSamplingRequest(listen.body);
+  REQUIRE(sampling.has_value());
+
+  // The client answers the sampling; the handler wakes and completes the POST.
+  const mcp_http::ServerResponse reply = execute(url, makePost(makeSamplingReplyJson("sampling-1", kSampledText), sessionId));
+  REQUIRE(reply.statusCode == kHttpAccepted);
+
+  // The tool result arrives in the (now completed) tools/call POST and carries
+  // the sampled text: the reply was read while the tool was still awaiting it.
+  REQUIRE(ask.waitFor(kMustHappen));
+  const mcp_http::ServerResponse toolResult = ask.get();
+  INFO("tools/call response: " << describe(toolResult));
+  REQUIRE(isSuccessFor(toolResult, 2));
+  CHECK(toolResult.body.find(kSampledText) != std::string::npos);
+
+  runner.stop();
 }

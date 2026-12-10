@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -223,6 +224,14 @@ struct SessionRegistry final : public transport::http::SessionDirectory
   std::shared_ptr<Server> statelessServer;
   /// Reserved by the thread creating the stateless server (single-flight).
   bool statelessCreating = false;
+  /// Requests deferred while the stateless server is being created
+  /// (single-flight; ruling 5 of the request-path reshape): each re-enters its
+  /// request's dispatch when the publication is decided, so the request path
+  /// never waits on the publication condition variable. Guarded by mutex; the
+  /// creator consumes them. The re-entries run on the creator's thread while
+  /// the runner is alive (the publication is decided inside the creator's
+  /// handler), so their captures stay valid.
+  std::vector<std::function<void()>> statelessReentries;
   /// The server start() built to run the start validators before binding.
   /// The first server a request needs is this one, so a runner creates no
   /// more servers than before.
@@ -855,6 +864,11 @@ struct StreamableHttpServerRunner::Impl
   /// statelessCreating reservation. The user's factory and Server::start()
   /// run outside every lock (row G-24); a request that finds the reservation
   /// taken waits for the publication on its own thread.
+  ///
+  /// This is the blocking form: callers that must have a server synchronously
+  /// and cannot defer (notifications, responses, the listen seam). The request
+  /// path uses loadStatelessServerForRequest, which defers instead of waiting
+  /// (ruling 5: the request path never blocks on the publication).
   auto loadStatelessServer() -> std::shared_ptr<Server>
   {
     const std::shared_ptr<SessionRegistry> registry = sessionRegistry;
@@ -880,6 +894,15 @@ struct StreamableHttpServerRunner::Impl
       registry->statelessPublished.wait(lock, [registry]() -> bool { return registry->statelessServer != nullptr || !registry->statelessCreating; });
     }
 
+    return createAndPublishStatelessServer();
+  }
+
+  /// The creator's work: build, wire and start the stateless server outside
+  /// every lock (row G-24), then publish it. Throws if creation fails; the
+  /// statelessCreating reservation is cleared so another request can retry.
+  auto createAndPublishStatelessServer() -> std::shared_ptr<Server>
+  {
+    const std::shared_ptr<SessionRegistry> registry = sessionRegistry;
     std::shared_ptr<Server> candidate;
     try
     {
@@ -934,6 +957,75 @@ struct StreamableHttpServerRunner::Impl
     return published;
   }
 
+  /// Runs the requests deferred while the stateless server was being created.
+  /// The creator calls it when the publication is decided (success or failure):
+  /// on success they proceed with the published server, on failure the first
+  /// retries the creation. Runs on the creator's thread while the runner is
+  /// alive, so the re-entries' captures stay valid.
+  auto runStatelessReentries() -> void
+  {
+    const std::shared_ptr<SessionRegistry> registry = sessionRegistry;
+    std::vector<std::function<void()>> reentries;
+    {
+      const std::scoped_lock lock(registry->mutex);
+      reentries.swap(registry->statelessReentries);
+    }
+    for (std::function<void()> &reentry : reentries)
+    {
+      reentry();
+    }
+  }
+
+  /// The request-path form of loadStatelessServer (ruling 5): returns the
+  /// published server, or - when another thread is creating it - registers the
+  /// request's re-entry and returns nullptr, so the request defers instead of
+  /// blocking its thread on the publication condition variable. The creator
+  /// runs the re-entries when the publication is decided.
+  auto loadStatelessServerForRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request, const transport::http::StreamableRequestResume &resume)
+    -> std::shared_ptr<Server>
+  {
+    const std::shared_ptr<SessionRegistry> registry = sessionRegistry;
+    {
+      const std::scoped_lock lock(registry->mutex);
+      if (registry->statelessServer != nullptr)
+      {
+        return registry->statelessServer;
+      }
+      if (registry->statelessCreating)
+      {
+        // Creation in progress: defer this request. Its re-entry re-enters the
+        // dispatch when the publication is decided; a returned error result
+        // (the retry failed) is delivered through the resume, a deferred one
+        // (the kickoff) is delivered by the completion.
+        registry->statelessReentries.push_back(
+          [this, context, request, resume]() -> void
+          {
+            std::optional<transport::http::StreamableRequestResult> result = handleDeferrableRequest(context, request, resume);
+            if (result.has_value())
+            {
+              resume(std::move(*result));
+            }
+          });
+        return nullptr;
+      }
+      registry->statelessCreating = true;
+    }
+
+    // This request is the creator: the factory and start() run outside every
+    // lock (row G-24).
+    try
+    {
+      std::shared_ptr<Server> published = createAndPublishStatelessServer();
+      runStatelessReentries();
+      return published;
+    }
+    catch (...)
+    {
+      runStatelessReentries();
+      throw;
+    }
+  }
+
   /// The server for the next session, single or stateless instance: the one
   /// start() validated if it is still unused, otherwise a new one.
   // NOLINTNEXTLINE(readability-make-member-function-const) - takes the spare server out of the registry
@@ -958,15 +1050,18 @@ struct StreamableHttpServerRunner::Impl
   // acknowledgment travels in preResponseMessages — the transport writes it
   // as the stream's first event — and subsequent notifications are pushed
   // through the stream-backed sink.
-  auto handleListenStreamRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> transport::http::StreamableRequestResult
+  auto handleListenStreamRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request, const transport::http::StreamableRequestResume &resume)
+    -> std::optional<transport::http::StreamableRequestResult>
   {
     transport::http::StreamableRequestResult result;
 
-    const std::shared_ptr<Server> statelessServerInstance = loadStatelessServer();
+    // Single-flight (ruling 5): a listen request that arrives while the
+    // stateless server is being created defers - its re-entry is registered -
+    // instead of blocking its thread on the publication condition variable.
+    const std::shared_ptr<Server> statelessServerInstance = loadStatelessServerForRequest(context, request, resume);
     if (!statelessServerInstance)
     {
-      result.response = jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "Server unavailable"), request.id);
-      return result;
+      return std::nullopt;
     }
 
     // Each listen POST has its own transport stream (context.streamId): two
@@ -1086,11 +1181,65 @@ struct StreamableHttpServerRunner::Impl
     }
   }
 
-  // NOLINTNEXTLINE(readability-function-cognitive-complexity)
-  auto handleRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> transport::http::StreamableRequestResult
+  /// Dispatches a request to @p server and defers its answer: the completion
+  /// runs when the server's handler completes (on the server's executor), builds
+  /// the streamable result, commits or abandons a new session's reservation, and
+  /// resumes the deferred request. Nothing blocks: the I/O and handler-executor
+  /// threads are freed at dispatch, the user handler runs on the server's
+  /// handler executor, and the resume delivers.
+  ///
+  /// The completion is delivered inline (it carries no executor) and fires
+  /// during stop() - the router's destroy fails in-flight requests - or when
+  /// the handler completes; both are before the runner is torn down, so
+  /// capturing @c this is safe.
+  auto kickOffServerRequest(const std::shared_ptr<Server> &server,
+                            const jsonrpc::RequestContext &context,
+                            const jsonrpc::Request &request,
+                            const transport::http::StreamableRequestResume &resume,
+                            const std::shared_ptr<SessionRegistry::Session> &newSession) -> void
   {
-    transport::http::StreamableRequestResult result;
+    const jsonrpc::RequestId requestId = request.id;
+    ::mcp::detail::Completion<jsonrpc::Response> completion(
+      [this, resume, requestId, newSession, server](::mcp::detail::Completion<jsonrpc::Response>::Result result) -> void
+      {
+        transport::http::StreamableRequestResult streamableResult;
+        if (std::holds_alternative<jsonrpc::Response>(result))
+        {
+          streamableResult.response = std::get<jsonrpc::Response>(result);
+        }
+        else
+        {
+          // The request was answered with an error (dropped, cancelled or
+          // stopped): the peer still gets an answer.
+          streamableResult.response = jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "Internal error"), requestId);
+        }
 
+        // New session: an error response abandons the reservation; a success
+        // commits it. A commit that races stop() ends the server's waits and
+        // stops it off this thread.
+        if (newSession != nullptr)
+        {
+          const bool isError = !streamableResult.response.has_value() || std::holds_alternative<jsonrpc::ErrorResponse>(*streamableResult.response);
+          if (isError)
+          {
+            abandonSession(newSession);
+          }
+          else if (!commitSession(newSession))
+          {
+            server->core_->cancelTasksThenStopOutboundRequests();
+            stopScheduler->schedule(server);
+          }
+        }
+
+        resume(std::move(streamableResult));
+      });
+    server->core_->asyncHandleRequest(context, request, std::move(completion));
+  }
+
+  // NOLINTNEXTLINE(readability-function-cognitive-complexity)
+  auto handleDeferrableRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request, const transport::http::StreamableRequestResume &resume)
+    -> std::optional<transport::http::StreamableRequestResult>
+  {
     const bool requireSessionId = options.transportOptions.http.requireSessionId;
     const std::optional<std::string> routingSessionId = requireSessionId ? context.sessionId : std::nullopt;
 
@@ -1105,17 +1254,27 @@ struct StreamableHttpServerRunner::Impl
         // block a Router completion worker; open the request-scoped stream.
         if (request.method == kSubscriptionsListenMethod)
         {
-          return handleListenStreamRequest(context, request);
+          return handleListenStreamRequest(context, request, resume);
         }
 
-        const std::shared_ptr<Server> statelessServerInstance = loadStatelessServer();
+        // Single-flight (ruling 5): a request that finds the stateless server
+        // being created defers (its re-entry is registered) instead of waiting
+        // on the publication.
+        const std::shared_ptr<Server> statelessServerInstance = loadStatelessServerForRequest(context, request, resume);
+        if (statelessServerInstance == nullptr)
+        {
+          return std::nullopt;
+        }
+
         if (const std::optional<std::string> violation = statelessServerInstance->validateRequestHeaders(context, request); violation.has_value())
         {
+          transport::http::StreamableRequestResult result;
           result.response = jsonrpc::makeErrorResponse(jsonrpc::makeHeaderMismatchError(std::nullopt, *violation), request.id);
           return result;
         }
-        result.response = statelessServerInstance->handleRequest(context, request).get();
-        return result;
+
+        kickOffServerRequest(statelessServerInstance, context, request, resume, /*newSession=*/nullptr);
+        return std::nullopt;
       }
 
       const bool isInitializeRequest = (request.method == "initialize");
@@ -1125,6 +1284,7 @@ struct StreamableHttpServerRunner::Impl
       {
         if (!routingSessionId.has_value())
         {
+          transport::http::StreamableRequestResult result;
           result.response = jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "Session ID is required"), request.id);
           return result;
         }
@@ -1135,8 +1295,8 @@ struct StreamableHttpServerRunner::Impl
         if (server != nullptr)
         {
           evictStaleSessions();
-          result.response = server->handleRequest(context, request).get();
-          return result;
+          kickOffServerRequest(server, context, request, resume, /*newSession=*/nullptr);
+          return std::nullopt;
         }
 
         // New session path — only initialize may create
@@ -1144,6 +1304,7 @@ struct StreamableHttpServerRunner::Impl
         {
           // Evict other stale sessions, then report missing/expired session
           evictStaleSessions();
+          transport::http::StreamableRequestResult result;
           result.response = jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "Session not initialized"), request.id);
           return result;
         }
@@ -1151,6 +1312,7 @@ struct StreamableHttpServerRunner::Impl
         // maxSessionCount == 0 means "deny all new sessions"
         if (options.maxSessionCount.has_value() && *options.maxSessionCount == 0)
         {
+          transport::http::StreamableRequestResult result;
           result.response = jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "Maximum session count reached"), request.id);
           return result;
         }
@@ -1162,12 +1324,14 @@ struct StreamableHttpServerRunner::Impl
         const std::shared_ptr<SessionRegistry::Session> session = reserveSession(*routingSessionId);
         if (session == nullptr)
         {
+          transport::http::StreamableRequestResult result;
           result.response = jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "Maximum session count reached"), request.id);
           return result;
         }
 
         // Transactional create: build/start/initialize outside the registry,
-        // commit on success, discard the reservation on any failure.
+        // commit on success (in the completion, when the answer arrives),
+        // discard the reservation on any failure.
         std::shared_ptr<Server> sessionServer;
         try
         {
@@ -1209,31 +1373,10 @@ struct StreamableHttpServerRunner::Impl
           throw;
         }
 
-        try
-        {
-          result.response = sessionServer->handleRequest(context, request).get();
-        }
-        catch (...)
-        {
-          abandonSession(session);
-          throw;
-        }
-
-        if (!result.response.has_value() || std::holds_alternative<jsonrpc::ErrorResponse>(*result.response))
-        {
-          abandonSession(session);
-          return result;
-        }
-
-        if (!commitSession(session))
-        {
-          // stop() raced the creation: the entry already left the registry.
-          // End the server's waits like a server published during stop, and
-          // stop it off the request thread.
-          sessionServer->core_->cancelTasksThenStopOutboundRequests();
-          stopScheduler->schedule(sessionServer);
-        }
-        return result;
+        // The commit/abandon of the reservation happens in the completion,
+        // when the answer arrives (the response decides it).
+        kickOffServerRequest(sessionServer, context, request, resume, session);
+        return std::nullopt;
       }
 
       // --- Single-server mode ---
@@ -1242,6 +1385,7 @@ struct StreamableHttpServerRunner::Impl
       {
         if (!isInitializeRequest)
         {
+          transport::http::StreamableRequestResult result;
           result.response = jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "Server not initialized"), request.id);
           return result;
         }
@@ -1290,17 +1434,20 @@ struct StreamableHttpServerRunner::Impl
         }
       }
 
-      result.response = server->handleRequest(context, request).get();
+      kickOffServerRequest(server, context, request, resume, /*newSession=*/nullptr);
+      return std::nullopt;
     }
     catch (const std::exception &error)
     {
-      // The reason (for example a start validator refusing a server) goes to
-      // the operator, not to the peer.
+      // Ruling 3: a throw before the kickoff is answered here (an error
+      // result), not left open to the deferred-request timeout; handlePost
+      // also catches as a backstop. The reason (for example a start validator
+      // refusing a server) goes to the operator, not to the peer.
       sdk::reportError(options.transportOptions.http.errorReporter, kName, error.what());
+      transport::http::StreamableRequestResult result;
       result.response = jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "Internal error"), request.id);
+      return result;
     }
-
-    return result;
   }
 
   auto handleNotification(const jsonrpc::RequestContext &context, const jsonrpc::Notification &notification) -> bool
@@ -1499,8 +1646,10 @@ auto StreamableHttpServerRunner::start() -> void
   Impl *const impl = impl_.get();
 
   // Set up handlers on the streamable server
-  impl->streamableServer.setRequestHandler([impl](const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> transport::http::StreamableRequestResult
-                                           { return impl->handleRequest(context, request); });
+  impl->streamableServer.setDeferrableRequestHandler([impl](const jsonrpc::RequestContext &context,
+                                                            const jsonrpc::Request &request,
+                                                            const transport::http::StreamableRequestResume &resume) -> std::optional<transport::http::StreamableRequestResult>
+                                                     { return impl->handleDeferrableRequest(context, request, resume); });
 
   impl->streamableServer.setNotificationHandler([impl](const jsonrpc::RequestContext &context, const jsonrpc::Notification &notification) -> bool
                                                 { return impl->handleNotification(context, notification); });
@@ -1543,46 +1692,36 @@ auto StreamableHttpServerRunner::start() -> void
     }
   };
 
-  // Set up the runtime to delegate to the streamable server.
-  if (!impl->options.transportOptions.http.authorization.has_value())
-  {
-    impl->runtime.setRequestHandler(
-      [impl, afterResponse](const transport::http::ServerRequest &request) -> transport::http::ServerResponse
+  // Set up the runtime to delegate to the streamable server. The request path
+  // never blocks: the frame-holding deferral form keeps a deferred request's
+  // answer delivery (its handler-scope frame) until the server's handler
+  // completes, so stop() waits for the delivery instead of settling the wait
+  // under a running handler (ruling D). A request whose bearer token cannot be
+  // verified at once is deferred by the same mechanism: no I/O worker waits
+  // for the verifier, and the request continues on one when the result is in.
+  impl->runtime.setFrameHoldingDeferrableRequestHandler(
+    [impl, afterResponse](const std::shared_ptr<const transport::http::ServerRequest> &request,
+                          const transport::http::HttpResumeFunction &resume) -> std::optional<transport::http::ServerResponse>
+    {
+      const transport::http::HttpResumeFunction resumeThenCleanUp = [request, resume, afterResponse](transport::http::HttpResponseContinuation continuation) -> void
       {
-        transport::http::ServerResponse response = impl->streamableServer.handleRequest(request);
-        afterResponse(request, response);
-        return response;
-      });
-  }
-  else
-  {
-    // A request whose bearer token cannot be verified at once is deferred: no
-    // I/O worker waits for the verifier, and the request continues on one
-    // when the result is in.
-    impl->runtime.setDeferrableRequestHandler(
-      [impl, afterResponse](const std::shared_ptr<const transport::http::ServerRequest> &request,
-                            const transport::http::HttpResumeFunction &resume) -> std::optional<transport::http::ServerResponse>
+        resume(
+          [request, afterResponse, continuation = std::move(continuation)]() -> transport::http::ServerResponse
+          {
+            transport::http::ServerResponse deferredResponse = continuation();
+            afterResponse(*request, deferredResponse);
+            return deferredResponse;
+          });
+      };
+
+      std::optional<transport::http::ServerResponse> response = impl->streamableServer.handleRequestDeferrable(request, resumeThenCleanUp);
+      if (response.has_value())
       {
-        const transport::http::HttpResumeFunction resumeThenCleanUp = [request, resume, afterResponse](transport::http::HttpResponseContinuation continuation) -> void
-        {
-          resume(
-            [request, afterResponse, continuation = std::move(continuation)]() -> transport::http::ServerResponse
-            {
-              transport::http::ServerResponse deferredResponse = continuation();
-              afterResponse(*request, deferredResponse);
-              return deferredResponse;
-            });
-        };
+        afterResponse(*request, *response);
+      }
 
-        std::optional<transport::http::ServerResponse> response = impl->streamableServer.handleRequestDeferrable(request, resumeThenCleanUp);
-        if (response.has_value())
-        {
-          afterResponse(*request, *response);
-        }
-
-        return response;
-      });
-  }
+      return response;
+    });
 
   // Start the runtime
   impl->runtime.start();

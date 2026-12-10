@@ -328,6 +328,17 @@ auto guardedHandlerCall(const HttpServerOptions &options, Call &&call) -> declty
   }
 }
 
+/// The 503 of a request refused at shutdown: its handler-scope token could not
+/// be acquired because stop() already closed the scope.
+auto makeShuttingDownResponse() -> http::ServerResponse
+{
+  http::ServerResponse shuttingDown;
+  shuttingDown.statusCode = static_cast<std::uint16_t>(beast_http::status::service_unavailable);
+  shuttingDown.body = "Server is shutting down.";
+  http::setHeader(shuttingDown.headers, http::kHeaderContentType, "text/plain");
+  return shuttingDown;
+}
+
 /// Writes an open SSE response whose later events arrive through
 /// SseStreamResponse::live: `Transfer-Encoding: chunked`, status, headers and
 /// the initial body at once, then one chunk per batch of bytes the source
@@ -680,6 +691,13 @@ private:
 struct SessionRequestHandler
 {
   http::HttpDeferrableRequestHandler call;
+  /// True for the frame-holding deferral form (setFrameHoldingDeferrableRequestHandler):
+  /// a deferred request holds a handler-scope lease across the deferral, so
+  /// cancel() skips while the answer of the request's in-flight handler has
+  /// not been delivered yet and stop() waits for that delivery (ruling D of
+  /// the request-path reshape: cancel never settles a deferred wait out from
+  /// under a running handler).
+  bool holdsFrameAcrossDeferral = false;
 };
 
 /// Lets a session wait, without a thread, for a response its handler produces
@@ -693,6 +711,12 @@ struct SessionRequestHandler
 /// the session's cancel() (HttpServerRuntime::stop) something to abort. The
 /// first of resume, deadline and cancel settles the request; the others then
 /// do nothing.
+///
+/// A frame-holding deferral (SessionRequestHandler::holdsFrameAcrossDeferral)
+/// additionally holds a handler-scope lease across the deferral: handlerActive_
+/// stays set until the answer is delivered, so cancel() skips while the
+/// request's handler is still running and stop() waits for the delivery
+/// instead of settling the wait out from under it.
 template<typename Derived>
 class DeferredResponseWaiter
 {
@@ -723,8 +747,10 @@ protected:
     };
   }
 
-  /// Called once the handler returned no response.
-  auto awaitDeferredResponse(unsigned httpVersion) -> void
+  /// Called once the handler returned no response. @p holdLease is the
+  /// handler-scope lease of a frame-holding deferral (empty otherwise): it is
+  /// kept by the session while the wait stands and released with the delivery.
+  auto awaitDeferredResponse(unsigned httpVersion, std::optional<::mcp::detail::AsyncScope::Lease> holdLease) -> void
   {
     Derived &session = derived();
     if (session.cancelled_)
@@ -740,10 +766,15 @@ protected:
       http::HttpResponseContinuation continuation = std::move(*pendingResume_);
       pendingResume_.reset();
       deferredPhase_ = DeferredPhase::kSettled;
+      endDeferredHold();
       session.sendResponse(httpVersion, guardedHandlerCall(session.options_, continuation));
       return;
     }
 
+    // The wait stands: a frame-holding lease stays with the session until the
+    // answer is delivered (or the wait times out), so cancel() skips while it
+    // is held and stop() waits for the delivery.
+    deferredHoldLease_ = std::move(holdLease);
     deferredPhase_ = DeferredPhase::kWaiting;
     deferredHttpVersion_ = httpVersion;
     deferredTimer_.emplace(session.strand_);
@@ -765,8 +796,10 @@ protected:
   }
 
   /// True while a handler invocation for this request is in flight (its
-  /// handlerScope frame is held). Set on the session strand when the request is
-  /// dispatched, cleared by the invocation's completion on the strand, and
+  /// handlerScope frame is held), and - for a frame-holding deferral - while
+  /// the deferred answer has not been delivered yet. Set on the session strand
+  /// when the request is dispatched, cleared by the invocation's completion
+  /// (a plain deferral) or by the delivery (a frame-holding deferral), and
   /// checked by cancel() on the strand: cancel() must not close the connection
   /// or settle a deferred wait under a held frame, so it skips while set.
   bool handlerActive_ = false;
@@ -781,6 +814,15 @@ private:
 
   auto derived() noexcept -> Derived & { return static_cast<Derived &>(*this); }
 
+  /// Ends a frame-holding deferral: the delivery (or the timeout) clears the
+  /// in-flight mark and releases the lease stop() waits for. A plain deferral
+  /// holds nothing, so this is a no-op for it.
+  auto endDeferredHold() noexcept -> void
+  {
+    handlerActive_ = false;
+    deferredHoldLease_.reset();
+  }
+
   auto onDeferredResume(unsigned httpVersion, http::HttpResponseContinuation continuation) -> void
   {
     if (deferredPhase_ == DeferredPhase::kWaiting)
@@ -790,11 +832,14 @@ private:
       deferredTimer_->cancel();
       if (!continuation)
       {
+        endDeferredHold();
         session.sendResponse(httpVersion, deferredFailureResponse(beast_http::status::internal_server_error, "Internal server error"));
         return;
       }
 
-      session.sendResponse(httpVersion, guardedHandlerCall(session.options_, continuation));
+      http::ServerResponse response = guardedHandlerCall(session.options_, continuation);
+      endDeferredHold();
+      session.sendResponse(httpVersion, std::move(response));
       return;
     }
 
@@ -830,7 +875,9 @@ private:
 
     deferredPhase_ = DeferredPhase::kSettled;
     reportError(session.options_.errorReporter, "HttpServerRuntime", "Deferred request was not resumed before deferredRequestTimeout");
-    session.sendResponse(deferredHttpVersion_, deferredFailureResponse(beast_http::status::service_unavailable, "Request processing timed out."));
+    http::ServerResponse response = deferredFailureResponse(beast_http::status::service_unavailable, "Request processing timed out.");
+    endDeferredHold();
+    session.sendResponse(deferredHttpVersion_, std::move(response));
   }
 
   static auto deferredFailureResponse(beast_http::status status, std::string_view message) -> http::ServerResponse
@@ -851,6 +898,9 @@ private:
   /// if the handler answered at once it is destroyed unrun. Strand-confined;
   /// only the first resume is kept.
   std::optional<http::HttpResponseContinuation> pendingResume_;
+  /// The handler-scope lease of a frame-holding deferral, kept while its wait
+  /// stands so cancel() skips and stop() waits for the delivery. Strand-confined.
+  std::optional<::mcp::detail::AsyncScope::Lease> deferredHoldLease_;
 };
 
 class PlainSession
@@ -1075,53 +1125,87 @@ private:
     // once without establishing a deferred wait - so a resume the handler called
     // while it ran finds no wait and is dropped - and a nullopt answer
     // establishes the wait there, so resumes from any thread count (first
-    // wins). The handlerScope frame is acquired inside the posted invocation, so
+    // wins). The handlerScope token is acquired inside the posted invocation, so
     // a request whose invocation has not run when stop() closed the scope is
     // refused there (503 delivered on the strand) and no user code runs after
     // stop() returned. handlerActive_ marks the in-flight invocation on the
     // strand so cancel() never closes the connection or settles a wait under a
     // held frame.
+    //
+    // The frame-holding deferral form (holdsFrameAcrossDeferral) takes a
+    // movable lease instead of the stack frame: the lease outlives the
+    // invocation and is kept by the wait across the deferral, so cancel()
+    // skips (handlerActive_ stays set) and stop() waits for the answer's
+    // delivery instead of settling the wait under the request's running
+    // handler (ruling D).
     handlerActive_ = true;
     const auto resume = makeResumeFunction(httpVersion);
+    const bool holdFrame = requestHandler_.holdsFrameAcrossDeferral;
     const auto self = shared_from_this();
     asio::post(shared_->runtime->handlerExecutor(),
-               [self, translated, resume, httpVersion]() mutable -> void
+               [self, translated, resume, httpVersion, holdFrame]() mutable -> void
                {
                  std::optional<http::ServerResponse> response;
-                 const std::optional<::mcp::detail::AsyncScope::Invocation> frame = self->shared_->handlerScope.tryEnter();
-                 if (frame.has_value())
+                 std::optional<::mcp::detail::AsyncScope::Lease> holdLease;
+                 if (holdFrame)
                  {
-                   response = guardedHandlerCall(self->options_,
-                                                 [self, translated, resume]() -> std::optional<http::ServerResponse> { return self->requestHandler_.call(translated, resume); });
+                   // Frame-holding form: a movable lease stands in for the stack
+                   // frame; it outlives the invocation and is kept by the wait
+                   // across the deferral, so cancel() skips and stop() waits for
+                   // the delivery (ruling D).
+                   holdLease = self->shared_->handlerScope.tryAcquire();
+                   if (holdLease.has_value())
+                   {
+                     response = guardedHandlerCall(self->options_,
+                                                   [self, translated, resume]() -> std::optional<http::ServerResponse> { return self->requestHandler_.call(translated, resume); });
+                   }
+                   else
+                   {
+                     response = makeShuttingDownResponse();
+                   }
                  }
                  else
                  {
-                   http::ServerResponse shuttingDown;
-                   shuttingDown.statusCode = static_cast<std::uint16_t>(beast_http::status::service_unavailable);
-                   shuttingDown.body = "Server is shutting down.";
-                   http::setHeader(shuttingDown.headers, http::kHeaderContentType, "text/plain");
-                   response = std::move(shuttingDown);
+                   // Plain form: the stack-pinned Invocation frame covers the
+                   // handler call (it lives for the scope of this branch).
+                   const std::optional<::mcp::detail::AsyncScope::Invocation> frame = self->shared_->handlerScope.tryEnter();
+                   if (frame.has_value())
+                   {
+                     response = guardedHandlerCall(self->options_,
+                                                   [self, translated, resume]() -> std::optional<http::ServerResponse> { return self->requestHandler_.call(translated, resume); });
+                   }
+                   else
+                   {
+                     response = makeShuttingDownResponse();
+                   }
                  }
                  asio::post(self->strand_,
-                            [self, response = std::move(response), httpVersion]() mutable -> void
+                            [self, response = std::move(response), httpVersion, holdLease = std::move(holdLease)]() mutable -> void
                             {
-                              self->handlerActive_ = false;
                               if (response.has_value())
                               {
+                                self->handlerActive_ = false;
                                 self->sendResponse(httpVersion, std::move(*response));
+                                return;
                               }
-                              else if (self->cancelled_)
+                              if (self->cancelled_)
                               {
                                 // Shutting down and the handler deferred: the wait was
                                 // never established. Fail the request by closing it.
+                                self->handlerActive_ = false;
                                 beast::error_code ec;
                                 self->stream_.socket().cancel(ec);
                                 self->finish();
+                                return;
                               }
-                              else
+                              // Deferred: a plain deferral ends the in-flight mark here;
+                              // a frame-holding deferral keeps it (the delivery clears
+                              // it) and moves the lease into the wait.
+                              if (!holdLease.has_value())
                               {
-                                self->awaitDeferredResponse(httpVersion);
+                                self->handlerActive_ = false;
                               }
+                              self->awaitDeferredResponse(httpVersion, std::move(holdLease));
                             });
                });
     return std::nullopt;
@@ -1412,53 +1496,87 @@ private:
     // once without establishing a deferred wait - so a resume the handler called
     // while it ran finds no wait and is dropped - and a nullopt answer
     // establishes the wait there, so resumes from any thread count (first
-    // wins). The handlerScope frame is acquired inside the posted invocation, so
+    // wins). The handlerScope token is acquired inside the posted invocation, so
     // a request whose invocation has not run when stop() closed the scope is
     // refused there (503 delivered on the strand) and no user code runs after
     // stop() returned. handlerActive_ marks the in-flight invocation on the
     // strand so cancel() never closes the connection or settles a wait under a
     // held frame.
+    //
+    // The frame-holding deferral form (holdsFrameAcrossDeferral) takes a
+    // movable lease instead of the stack frame: the lease outlives the
+    // invocation and is kept by the wait across the deferral, so cancel()
+    // skips (handlerActive_ stays set) and stop() waits for the answer's
+    // delivery instead of settling the wait under the request's running
+    // handler (ruling D).
     handlerActive_ = true;
     const auto resume = makeResumeFunction(httpVersion);
+    const bool holdFrame = requestHandler_.holdsFrameAcrossDeferral;
     const auto self = shared_from_this();
     asio::post(shared_->runtime->handlerExecutor(),
-               [self, translated, resume, httpVersion]() mutable -> void
+               [self, translated, resume, httpVersion, holdFrame]() mutable -> void
                {
                  std::optional<http::ServerResponse> response;
-                 const std::optional<::mcp::detail::AsyncScope::Invocation> frame = self->shared_->handlerScope.tryEnter();
-                 if (frame.has_value())
+                 std::optional<::mcp::detail::AsyncScope::Lease> holdLease;
+                 if (holdFrame)
                  {
-                   response = guardedHandlerCall(self->options_,
-                                                 [self, translated, resume]() -> std::optional<http::ServerResponse> { return self->requestHandler_.call(translated, resume); });
+                   // Frame-holding form: a movable lease stands in for the stack
+                   // frame; it outlives the invocation and is kept by the wait
+                   // across the deferral, so cancel() skips and stop() waits for
+                   // the delivery (ruling D).
+                   holdLease = self->shared_->handlerScope.tryAcquire();
+                   if (holdLease.has_value())
+                   {
+                     response = guardedHandlerCall(self->options_,
+                                                   [self, translated, resume]() -> std::optional<http::ServerResponse> { return self->requestHandler_.call(translated, resume); });
+                   }
+                   else
+                   {
+                     response = makeShuttingDownResponse();
+                   }
                  }
                  else
                  {
-                   http::ServerResponse shuttingDown;
-                   shuttingDown.statusCode = static_cast<std::uint16_t>(beast_http::status::service_unavailable);
-                   shuttingDown.body = "Server is shutting down.";
-                   http::setHeader(shuttingDown.headers, http::kHeaderContentType, "text/plain");
-                   response = std::move(shuttingDown);
+                   // Plain form: the stack-pinned Invocation frame covers the
+                   // handler call (it lives for the scope of this branch).
+                   const std::optional<::mcp::detail::AsyncScope::Invocation> frame = self->shared_->handlerScope.tryEnter();
+                   if (frame.has_value())
+                   {
+                     response = guardedHandlerCall(self->options_,
+                                                   [self, translated, resume]() -> std::optional<http::ServerResponse> { return self->requestHandler_.call(translated, resume); });
+                   }
+                   else
+                   {
+                     response = makeShuttingDownResponse();
+                   }
                  }
                  asio::post(self->strand_,
-                            [self, response = std::move(response), httpVersion]() mutable -> void
+                            [self, response = std::move(response), httpVersion, holdLease = std::move(holdLease)]() mutable -> void
                             {
-                              self->handlerActive_ = false;
                               if (response.has_value())
                               {
+                                self->handlerActive_ = false;
                                 self->sendResponse(httpVersion, std::move(*response));
+                                return;
                               }
-                              else if (self->cancelled_)
+                              if (self->cancelled_)
                               {
                                 // Shutting down and the handler deferred: the wait was
                                 // never established. Fail the request by closing it.
+                                self->handlerActive_ = false;
                                 beast::error_code ec;
                                 beast::get_lowest_layer(self->stream_).socket().cancel(ec);
                                 self->finish();
+                                return;
                               }
-                              else
+                              // Deferred: a plain deferral ends the in-flight mark here;
+                              // a frame-holding deferral keeps it (the delivery clears
+                              // it) and moves the lease into the wait.
+                              if (!holdLease.has_value())
                               {
-                                self->awaitDeferredResponse(httpVersion);
+                                self->handlerActive_ = false;
                               }
+                              self->awaitDeferredResponse(httpVersion, std::move(holdLease));
                             });
                });
     return std::nullopt;
@@ -1510,6 +1628,14 @@ struct HttpServerRuntime::Impl : public std::enable_shared_from_this<HttpServerR
   {
     const std::scoped_lock lock(mutex_);
     requestHandler_.call = std::move(handler);
+    requestHandler_.holdsFrameAcrossDeferral = false;
+  }
+
+  auto setFrameHoldingDeferrableRequestHandler(http::HttpDeferrableRequestHandler handler) -> void
+  {
+    const std::scoped_lock lock(mutex_);
+    requestHandler_.call = std::move(handler);
+    requestHandler_.holdsFrameAcrossDeferral = true;
   }
 
   auto start() -> void
@@ -1855,6 +1981,16 @@ auto HttpServerRuntime::setDeferrableRequestHandler(HttpDeferrableRequestHandler
   }
 
   impl_->setDeferrableRequestHandler(std::move(handler));
+}
+
+auto HttpServerRuntime::setFrameHoldingDeferrableRequestHandler(HttpDeferrableRequestHandler handler) -> void
+{
+  if (!impl_)
+  {
+    throw std::logic_error("HttpServerRuntime::setFrameHoldingDeferrableRequestHandler() called on a moved-from runtime");
+  }
+
+  impl_->setFrameHoldingDeferrableRequestHandler(std::move(handler));
 }
 
 auto HttpServerRuntime::start() -> void

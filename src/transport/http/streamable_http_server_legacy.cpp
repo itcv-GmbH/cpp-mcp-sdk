@@ -242,31 +242,55 @@ auto StreamableHttpServer::Impl::legacySseResponse(const std::vector<mcp::http::
   return response;
 }
 
-auto StreamableHttpServer::Impl::handleLegacyPost(const ServerRequest &request, AuthorizationPass &pass) -> ServerResponse
+auto StreamableHttpServer::Impl::handleLegacyPost(const ServerRequest &request, AuthorizationPass &pass, const HttpResumeFunction &streamableResume)
+  -> std::optional<ServerResponse>
 {
-  ServerResponse modernResponse = handlePost(request, pass);
-  if (modernResponse.statusCode >= kStatusBadRequest)
+  // The legacy wrap: buffer the modern response into the legacy event buffer
+  // (the legacy GET drains it later) and answer 202, propagating the session
+  // and protocol headers. It is captured by value so a deferred answer - which
+  // outlives this frame - is wrapped the same way a synchronous one is.
+  const std::optional<std::string> legacySessionId = legacySessionIdForRequest(request);
+  const auto legacyWrap = [this, legacySessionId](ServerResponse modern) -> ServerResponse
   {
-    return modernResponse;
+    if (modern.statusCode >= kStatusBadRequest)
+    {
+      return modern;
+    }
+
+    bool appended = false;
+    {
+      // Appending to the legacy event buffer writes the transport's legacy
+      // session state: the lock is held for the append only.
+      const std::scoped_lock lock(mutex);
+      appended = appendLegacyMessagesFromResponse(legacySessionId, modern);
+    }
+
+    if (!appended)
+    {
+      return jsonResponse(kStatusBadRequest, makeJsonRpcErrorBody("Legacy SSE response exceeds configured message limits."));
+    }
+
+    ServerResponse accepted = statusResponse(kStatusAccepted);
+    propagateSessionAndProtocolHeaders(modern, accepted);
+    return accepted;
+  };
+
+  // The answer channel wraps the deferred construction in the legacy wrap, so
+  // a deferred answer is buffered and answered 202 exactly like a synchronous
+  // one. The legacy POST therefore stays open until its handler completes -
+  // what the synchronous path did by blocking - without holding a thread.
+  const HttpResumeFunction legacyChannel = [streamableResume, legacyWrap](HttpResponseContinuation continuation) -> void
+  { streamableResume([continuation, legacyWrap]() -> ServerResponse { return legacyWrap(continuation()); }); };
+
+  std::optional<ServerResponse> modernResponse = handlePost(request, pass, legacyChannel);
+  if (!modernResponse.has_value())
+  {
+    // Deferred: the eventual answer arrives through legacyChannel and the
+    // stored resume.
+    return std::nullopt;
   }
 
-  const std::optional<std::string> sessionId = legacySessionIdForRequest(request);
-  bool appended = false;
-  {
-    // Appending to the legacy event buffer writes the transport's legacy
-    // session state: the lock is held for the append only.
-    const std::scoped_lock lock(mutex);
-    appended = appendLegacyMessagesFromResponse(sessionId, modernResponse);
-  }
-
-  if (!appended)
-  {
-    return jsonResponse(kStatusBadRequest, makeJsonRpcErrorBody("Legacy SSE response exceeds configured message limits."));
-  }
-
-  ServerResponse accepted = statusResponse(kStatusAccepted);
-  propagateSessionAndProtocolHeaders(modernResponse, accepted);
-  return accepted;
+  return legacyWrap(*modernResponse);
 }
 
 auto StreamableHttpServer::Impl::handleLegacyGet(const ServerRequest &request, AuthorizationPass &pass) -> ServerResponse

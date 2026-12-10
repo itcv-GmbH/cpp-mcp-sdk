@@ -350,10 +350,11 @@ struct StreamableHttpServer::Impl
                         const jsonrpc::Message &message,
                         const ModernRequestMetadata &metadata,
                         const std::optional<std::string> &headerVersion,
-                        AuthorizationPass &pass) -> ServerResponse;
+                        AuthorizationPass &pass,
+                        const HttpResumeFunction &streamableResume) -> std::optional<ServerResponse>;
 
-  auto handlePost(const ServerRequest &request, AuthorizationPass &pass) -> ServerResponse;
-  auto handleLegacyPost(const ServerRequest &request, AuthorizationPass &pass) -> ServerResponse;
+  auto handlePost(const ServerRequest &request, AuthorizationPass &pass, const HttpResumeFunction &streamableResume) -> std::optional<ServerResponse>;
+  auto handleLegacyPost(const ServerRequest &request, AuthorizationPass &pass, const HttpResumeFunction &streamableResume) -> std::optional<ServerResponse>;
   auto handleLegacyGet(const ServerRequest &request, AuthorizationPass &pass) -> ServerResponse;
   auto handleGet(const ServerRequest &request, AuthorizationPass &pass) -> ServerResponse;
   auto handleDelete(const ServerRequest &request, AuthorizationPass &pass) -> ServerResponse;
@@ -363,7 +364,7 @@ struct StreamableHttpServer::Impl
 
   auto addRoute(HttpRoute route) -> void;
   auto handleRoute(const HttpRoute &route, const ServerRequest &request, AuthorizationPass &pass) const -> ServerResponse;
-  auto handleRequest(const ServerRequest &request, AuthorizationPass &pass) -> ServerResponse;
+  auto handleRequest(const ServerRequest &request, AuthorizationPass &pass, const HttpResumeFunction &streamableResume) -> std::optional<ServerResponse>;
 
   /// Pushes a message to a specific stream. While a stateless request is
   /// still being handled its stream is pending: notifications are buffered
@@ -391,6 +392,10 @@ struct StreamableHttpServer::Impl
 
   StreamableHttpServerOptions options;
   StreamableRequestHandler requestHandler;
+  /// The deferrable request-handler form (setDeferrableRequestHandler): wins
+  /// over requestHandler when both are set. The runner's request path installs
+  /// it so its session lookup and asyncHandleRequest kickoff never block.
+  StreamableDeferrableRequestHandler deferrableRequestHandler;
   StreamableNotificationHandler notificationHandler;
   StreamableResponseHandler responseHandler;
   StreamOpenedHandler streamOpenedHandler;

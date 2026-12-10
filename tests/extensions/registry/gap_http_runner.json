@@ -182,6 +182,26 @@
       "lane": "L1",
       "test": "mcp_sdk_test_concurrency_gap_http_runner",
       "case": "http runner: stop() also ends the outbound requests of a server published after it took its snapshot"
+    },
+    {
+      "id": "GAP-P-516",
+      "polarity": "positive",
+      "rows": [
+        "CM-03"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_http_runner",
+      "case": "http runner: ping keeps answering while 2x handlerThreads server handlers are blocked"
+    },
+    {
+      "id": "GAP-P-517",
+      "polarity": "positive",
+      "rows": [
+        "CM-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_http_runner",
+      "case": "http runner: a tools/call handler awaiting sampling/createMessage gets its tool result over HTTP"
     }
   ]
 }

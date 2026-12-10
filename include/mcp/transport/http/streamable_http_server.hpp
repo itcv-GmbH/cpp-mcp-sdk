@@ -28,6 +28,23 @@ using StreamableRequestHandler = std::function<StreamableRequestResult(const jso
 using StreamableNotificationHandler = std::function<bool(const jsonrpc::RequestContext &, const jsonrpc::Notification &)>;
 using StreamableResponseHandler = std::function<bool(const jsonrpc::RequestContext &, const jsonrpc::Response &)>;
 
+/// Hands a deferred streamable request its eventual result. The result runs
+/// through the same response-construction path a synchronous result takes
+/// (status mapping, session upsert, SSE streams, legacy buffering), so there is
+/// no duplicate mapping. May be called from any thread; only the first call
+/// counts - the stored resume's first-wins covers resume vs timeout vs cancel,
+/// and a call for a request already answered, timed out or gone is ignored.
+using StreamableRequestResume = std::function<void(StreamableRequestResult)>;
+
+/// A request handler that may answer later (StreamableHttpServer::setDeferrableRequestHandler):
+/// it returns std::nullopt to defer the request and hands its result to
+/// @p resume when the answer is ready. Nothing blocks: the I/O thread is freed
+/// at dispatch and the answer is delivered through the stored resume. The
+/// runner's request path installs this form so its session lookup and
+/// ServerCore::asyncHandleRequest kickoff never block a thread.
+using StreamableDeferrableRequestHandler =
+  std::function<std::optional<StreamableRequestResult>(const jsonrpc::RequestContext &, const jsonrpc::Request &, StreamableRequestResume)>;
+
 /// Invoked under the transport lock immediately after a stateless POST SSE
 /// stream with a handler-chosen id is created and its initial (ack) events
 /// are queued — before any other delivery can reach the stream, so nothing
@@ -62,6 +79,14 @@ public:
   auto setResponseHandler(StreamableResponseHandler handler) -> void;
   auto setStreamOpenedHandler(StreamOpenedHandler handler) -> void;
   auto setStreamClosedHandler(StreamClosedHandler handler) -> void;
+
+  /// Installs a request handler that may defer: it returns std::nullopt to
+  /// hand the request to @p resume (a StreamableRequestResume) later. Replaces
+  /// a handler set with setRequestHandler(); the two forms are mutually
+  /// exclusive (the deferrable form wins when both are set). Used with
+  /// handleRequestDeferrable() (the stored resume) or handleRequest() (whose
+  /// caller blocks until the deferred answer arrives).
+  auto setDeferrableRequestHandler(StreamableDeferrableRequestHandler handler) -> void;
 
   /// Registers an extra `GET` route next to the MCP endpoint (see HttpRoute).
   /// Throws std::invalid_argument for an invalid, colliding or duplicate path

@@ -37,6 +37,14 @@ public:
   /// Installs a handler that may answer a request later without holding an I/O worker.
   /// Replaces a handler set with setRequestHandler().
   auto setDeferrableRequestHandler(HttpDeferrableRequestHandler handler) -> void;
+  /// Installs a deferrable handler whose deferred request holds its handler-scope
+  /// frame across the deferral: while the answer of a deferred request has not
+  /// been delivered, stop() waits for that delivery instead of settling the wait
+  /// (cancel skips), so an answer an in-flight handler produces is never lost to
+  /// teardown. Bounded by the deferral's own completion and by
+  /// HttpServerOptions::deferredRequestTimeout. Replaces a handler set with
+  /// setDeferrableRequestHandler(). The runner's request path installs this form.
+  auto setFrameHoldingDeferrableRequestHandler(HttpDeferrableRequestHandler handler) -> void;
   auto start() -> void;
   auto stop() noexcept -> void;
   [[nodiscard]] auto isRunning() const noexcept -> bool;

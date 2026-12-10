@@ -658,20 +658,45 @@ auto StreamableHttpServer::handleRequestDeferrable(const std::shared_ptr<const S
     throw std::invalid_argument("handleRequestDeferrable requires a request and a resume function");
   }
 
-  // The second pass waits for the verifier if it has to verify again, so it
-  // always ends with a response.
+  // The second pass runs inside the verification continuation (an I/O worker of
+  // the request's connection). If the streamable handler defers there, this
+  // thread waits for the deferred answer - bounded by the handler's own
+  // completion, and the frame-holding lease keeps stop() from settling the wait
+  // under it. The answer channel runs the response construction on the answering
+  // thread and fulfils the promise. A handler that answers at once never waits.
   const DeferredRequestPass secondPass = [impl = impl_.get()](const ServerRequest &deferredRequest, const DeferredVerification &verified) -> ServerResponse
   {
     AuthorizationPass pass;
     pass.verified = &verified;
-    return impl->handleRequest(deferredRequest, pass);
+
+    auto promise = std::make_shared<std::promise<ServerResponse>>();
+    std::future<ServerResponse> answer = promise->get_future();
+    const HttpResumeFunction streamableResume = [promise](HttpResponseContinuation continuation) -> void
+    {
+      try
+      {
+        promise->set_value(continuation());
+      }
+      catch (...)
+      {
+        promise->set_exception(std::current_exception());
+      }
+    };
+
+    std::optional<ServerResponse> response = impl->handleRequest(deferredRequest, pass, streamableResume);
+    if (response.has_value())
+    {
+      return std::move(*response);
+    }
+
+    return answer.get();
   };
 
   AuthorizationPass pass;
   pass.request = &request;
   pass.resume = &resume;
   pass.secondPass = &secondPass;
-  ServerResponse response = impl_->handleRequest(*request, pass);
+  std::optional<ServerResponse> response = impl_->handleRequest(*request, pass, resume);
   if (pass.deferred)
   {
     return std::nullopt;

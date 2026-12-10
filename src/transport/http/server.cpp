@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -406,7 +407,7 @@ auto StreamableHttpServer::Impl::handleRoute(const HttpRoute &route, const Serve
   return route.handler(request);
 }
 
-auto StreamableHttpServer::Impl::handleRequest(const ServerRequest &request, AuthorizationPass &pass) -> ServerResponse
+auto StreamableHttpServer::Impl::handleRequest(const ServerRequest &request, AuthorizationPass &pass, const HttpResumeFunction &streamableResume) -> std::optional<ServerResponse>
 {
   // The transport mutex is a leaf: it is held for a routing-table lookup and
   // never across a handler, the authorization user code, or a wait (row G-26).
@@ -440,7 +441,11 @@ auto StreamableHttpServer::Impl::handleRequest(const ServerRequest &request, Aut
 
     if (request.path == legacyCompatibility.postEndpointPath)
     {
-      return request.method == ServerRequestMethod::kPost ? handleLegacyPost(request, pass) : statusResponse(kStatusMethodNotAllowed);
+      if (request.method == ServerRequestMethod::kPost)
+      {
+        return handleLegacyPost(request, pass, streamableResume);
+      }
+      return statusResponse(kStatusMethodNotAllowed);
     }
   }
 
@@ -452,7 +457,7 @@ auto StreamableHttpServer::Impl::handleRequest(const ServerRequest &request, Aut
   switch (request.method)
   {
     case ServerRequestMethod::kPost:
-      return handlePost(request, pass);
+      return handlePost(request, pass, streamableResume);
     case ServerRequestMethod::kGet:
       return handleGet(request, pass);
     case ServerRequestMethod::kDelete:
@@ -479,6 +484,12 @@ auto StreamableHttpServer::setRequestHandler(StreamableRequestHandler handler) -
 {
   const std::scoped_lock lock(impl_->mutex);
   impl_->requestHandler = std::move(handler);
+}
+
+auto StreamableHttpServer::setDeferrableRequestHandler(StreamableDeferrableRequestHandler handler) -> void
+{
+  const std::scoped_lock lock(impl_->mutex);
+  impl_->deferrableRequestHandler = std::move(handler);
 }
 
 auto StreamableHttpServer::setNotificationHandler(StreamableNotificationHandler handler) -> void
@@ -545,7 +556,33 @@ auto StreamableHttpServer::setSessionDirectory(std::shared_ptr<SessionDirectory>
 auto StreamableHttpServer::handleRequest(const ServerRequest &request) -> ServerResponse
 {
   AuthorizationPass pass;
-  return impl_->handleRequest(request, pass);
+
+  // A deferrable handler (setDeferrableRequestHandler) may hand its answer to
+  // the resume later. The synchronous contract blocks its caller, so the answer
+  // channel runs the response construction on the answering thread and fulfils
+  // the promise; this caller waits for it. A handler that answers at once never
+  // reaches the wait.
+  auto promise = std::make_shared<std::promise<ServerResponse>>();
+  std::future<ServerResponse> answer = promise->get_future();
+  const HttpResumeFunction streamableResume = [promise](HttpResponseContinuation continuation) -> void
+  {
+    try
+    {
+      promise->set_value(continuation());
+    }
+    catch (...)
+    {
+      promise->set_exception(std::current_exception());
+    }
+  };
+
+  std::optional<ServerResponse> response = impl_->handleRequest(request, pass, streamableResume);
+  if (response.has_value())
+  {
+    return std::move(*response);
+  }
+
+  return answer.get();
 }
 
 auto StreamableHttpServer::enqueueServerMessage(const jsonrpc::Message &message, const std::optional<std::string> &sessionId) -> bool
