@@ -1,0 +1,318 @@
+Test project /Users/ben/Development/ordis/mcp/.worktrees/rt/build/cm
+        Start   1: mcp_sdk_test_smoke
+  1/141 Test   #1: mcp_sdk_test_smoke .....................................   Passed    0.34 sec
+        Start   2: mcp_sdk_test_pinned_mirror
+  2/141 Test   #2: mcp_sdk_test_pinned_mirror .............................   Passed    0.33 sec
+        Start   3: mcp_sdk_test_conformance_lifecycle
+  3/141 Test   #3: mcp_sdk_test_conformance_lifecycle .....................   Passed    0.35 sec
+        Start   4: mcp_sdk_test_conformance_capabilities
+  4/141 Test   #4: mcp_sdk_test_conformance_capabilities ..................   Passed    0.35 sec
+        Start   5: mcp_sdk_test_conformance_stdio_transport
+  5/141 Test   #5: mcp_sdk_test_conformance_stdio_transport ...............   Passed    0.36 sec
+        Start   6: mcp_sdk_test_conformance_streamable_http_transport
+  6/141 Test   #6: mcp_sdk_test_conformance_streamable_http_transport .....   Passed    0.47 sec
+        Start   7: mcp_sdk_test_conformance_legacy_client
+  7/141 Test   #7: mcp_sdk_test_conformance_legacy_client .................   Passed    0.51 sec
+        Start   8: mcp_sdk_test_conformance_legacy_server
+  8/141 Test   #8: mcp_sdk_test_conformance_legacy_server .................   Passed    0.40 sec
+        Start   9: mcp_sdk_test_conformance_tasks
+  9/141 Test   #9: mcp_sdk_test_conformance_tasks .........................   Passed    0.38 sec
+        Start  10: mcp_sdk_test_conformance_authorization
+ 10/141 Test  #10: mcp_sdk_test_conformance_authorization .................   Passed    0.41 sec
+        Start  11: mcp_sdk_test_revision_matrix
+ 11/141 Test  #11: mcp_sdk_test_revision_matrix ...........................   Passed    1.65 sec
+        Start  12: mcp_sdk_test_modern_conformance
+ 12/141 Test  #12: mcp_sdk_test_modern_conformance ........................   Passed    0.65 sec
+        Start  13: mcp_sdk_test_matrix_stdio_server
+ 13/141 Test  #13: mcp_sdk_test_matrix_stdio_server .......................   Passed    0.01 sec
+        Start  14: mcp_sdk_test_jsonrpc_messages
+ 14/141 Test  #14: mcp_sdk_test_jsonrpc_messages ..........................   Passed    0.34 sec
+        Start  15: mcp_sdk_test_jsonrpc_meta
+ 15/141 Test  #15: mcp_sdk_test_jsonrpc_meta ..............................   Passed    0.35 sec
+        Start  16: mcp_sdk_test_jsonrpc_router
+ 16/141 Test  #16: mcp_sdk_test_jsonrpc_router ............................   Passed    0.50 sec
+        Start  17: mcp_sdk_test_jsonrpc_router_concurrency
+ 17/141 Test  #17: mcp_sdk_test_jsonrpc_router_concurrency ................   Passed    0.45 sec
+        Start  18: mcp_sdk_test_schema_validator
+ 18/141 Test  #18: mcp_sdk_test_schema_validator ..........................   Passed    0.39 sec
+        Start  19: mcp_sdk_test_schema_validation
+ 19/141 Test  #19: mcp_sdk_test_schema_validation .........................   Passed    0.38 sec
+        Start  20: mcp_sdk_test_schema_builder
+ 20/141 Test  #20: mcp_sdk_test_schema_builder ............................   Passed    0.30 sec
+        Start  21: mcp_sdk_test_lifecycle
+ 21/141 Test  #21: mcp_sdk_test_lifecycle .................................   Passed    0.36 sec
+        Start  22: mcp_sdk_test_detail_initialize_codec
+ 22/141 Test  #22: mcp_sdk_test_detail_initialize_codec ...................   Passed    0.34 sec
+        Start  23: mcp_sdk_test_detail_thread_boundary
+ 23/141 Test  #23: mcp_sdk_test_detail_thread_boundary ....................   Passed    0.30 sec
+        Start  24: mcp_sdk_test_client
+ 24/141 Test  #24: mcp_sdk_test_client ....................................   Passed    1.47 sec
+        Start  25: mcp_sdk_test_client_stateless
+ 25/141 Test  #25: mcp_sdk_test_client_stateless ..........................   Passed    1.03 sec
+        Start  26: mcp_sdk_test_client_http_listen
+ 26/141 Test  #26: mcp_sdk_test_client_http_listen ........................   Passed    0.46 sec
+        Start  27: mcp_sdk_test_server
+ 27/141 Test  #27: mcp_sdk_test_server ....................................   Passed    0.36 sec
+        Start  28: mcp_sdk_test_server_modern
+ 28/141 Test  #28: mcp_sdk_test_server_modern .............................   Passed    0.43 sec
+        Start  29: mcp_sdk_test_uri_template_matcher
+ 29/141 Test  #29: mcp_sdk_test_uri_template_matcher ......................   Passed    0.37 sec
+        Start  30: mcp_sdk_test_server_factories
+ 30/141 Test  #30: mcp_sdk_test_server_factories ..........................   Passed    0.31 sec
+        Start  31: mcp_sdk_test_server_simple_server
+ 31/141 Test  #31: mcp_sdk_test_server_simple_server ......................   Passed    0.39 sec
+        Start  32: mcp_sdk_test_tasks
+ 32/141 Test  #32: mcp_sdk_test_tasks .....................................   Passed    0.41 sec
+        Start  33: mcp_sdk_test_mrtr
+ 33/141 Test  #33: mcp_sdk_test_mrtr ......................................   Passed    0.40 sec
+        Start  34: mcp_sdk_test_runtime_limits
+ 34/141 Test  #34: mcp_sdk_test_runtime_limits ............................   Passed    0.38 sec
+        Start  35: mcp_sdk_test_auth_protected_resource_metadata
+ 35/141 Test  #35: mcp_sdk_test_auth_protected_resource_metadata ..........   Passed    0.53 sec
+        Start  36: mcp_sdk_test_auth_client_registration
+ 36/141 Test  #36: mcp_sdk_test_auth_client_registration ..................   Passed    0.53 sec
+        Start  37: mcp_sdk_test_auth_oauth_client
+ 37/141 Test  #37: mcp_sdk_test_auth_oauth_client .........................   Passed    0.64 sec
+        Start  38: mcp_sdk_test_auth_oauth_client_jose
+ 38/141 Test  #38: mcp_sdk_test_auth_oauth_client_jose ....................   Passed    0.56 sec
+        Start  39: mcp_sdk_test_auth_oauth_client_token_endpoint
+ 39/141 Test  #39: mcp_sdk_test_auth_oauth_client_token_endpoint ..........   Passed    0.46 sec
+        Start  40: mcp_sdk_test_auth_oauth_client_metadata
+ 40/141 Test  #40: mcp_sdk_test_auth_oauth_client_metadata ................   Passed    0.40 sec
+        Start  41: mcp_sdk_test_auth_oauth_client_token_provider
+ 41/141 Test  #41: mcp_sdk_test_auth_oauth_client_token_provider ..........   Passed    0.60 sec
+        Start  42: mcp_sdk_test_auth_oauth_client_credentials
+ 42/141 Test  #42: mcp_sdk_test_auth_oauth_client_credentials .............   Passed    1.63 sec
+        Start  43: mcp_sdk_test_auth_oauth_client_enterprise
+ 43/141 Test  #43: mcp_sdk_test_auth_oauth_client_enterprise ..............   Passed    0.60 sec
+        Start  44: mcp_sdk_test_auth_oauth_client_jwt_structure
+ 44/141 Test  #44: mcp_sdk_test_auth_oauth_client_jwt_structure ...........   Passed    0.53 sec
+        Start  45: mcp_sdk_test_auth_oauth_client_jwt_signature
+ 45/141 Test  #45: mcp_sdk_test_auth_oauth_client_jwt_signature ...........   Passed    0.70 sec
+        Start  46: mcp_sdk_test_auth_oauth_client_jwt_claims
+ 46/141 Test  #46: mcp_sdk_test_auth_oauth_client_jwt_claims ..............   Passed    0.65 sec
+        Start  47: mcp_sdk_test_auth_oauth_client_jwt_jwks
+ 47/141 Test  #47: mcp_sdk_test_auth_oauth_client_jwt_jwks ................   Passed    2.48 sec
+        Start  48: mcp_sdk_test_auth_oauth_client_jwt_server
+ 48/141 Test  #48: mcp_sdk_test_auth_oauth_client_jwt_server ..............   Passed    1.04 sec
+        Start  49: mcp_sdk_test_auth_oauth_client_jwt_ported_pyjwt
+ 49/141 Test  #49: mcp_sdk_test_auth_oauth_client_jwt_ported_pyjwt ........   Passed    0.85 sec
+        Start  50: mcp_sdk_test_auth_oauth_client_jwt_ported_jose
+ 50/141 Test  #50: mcp_sdk_test_auth_oauth_client_jwt_ported_jose .........   Passed    0.68 sec
+        Start  51: mcp_sdk_test_auth_oauth_client_jwt_ported_jwtcpp
+ 51/141 Test  #51: mcp_sdk_test_auth_oauth_client_jwt_ported_jwtcpp .......   Passed    0.59 sec
+        Start  52: mcp_sdk_test_transport_stdio
+ 52/141 Test  #52: mcp_sdk_test_transport_stdio ...........................   Passed    0.61 sec
+        Start  53: mcp_sdk_test_transport_http_live_stream
+ 53/141 Test  #53: mcp_sdk_test_transport_http_live_stream ................   Passed    3.79 sec
+        Start  54: mcp_sdk_test_stdio_subprocess_server
+ 54/141 Test  #54: mcp_sdk_test_stdio_subprocess_server ...................   Passed    0.01 sec
+        Start  55: mcp_sdk_test_transport_stdio_subprocess
+ 55/141 Test  #55: mcp_sdk_test_transport_stdio_subprocess ................   Passed    0.53 sec
+        Start  56: mcp_sdk_test_transport_http_common
+ 56/141 Test  #56: mcp_sdk_test_transport_http_common .....................   Passed    0.38 sec
+        Start  57: mcp_sdk_test_transport_http_common_integration
+ 57/141 Test  #57: mcp_sdk_test_transport_http_common_integration .........   Passed    0.35 sec
+        Start  58: mcp_sdk_test_transport_http_server
+ 58/141 Test  #58: mcp_sdk_test_transport_http_server .....................   Passed    0.45 sec
+        Start  59: mcp_sdk_test_transport_http_client
+ 59/141 Test  #59: mcp_sdk_test_transport_http_client .....................   Passed    2.16 sec
+        Start  60: mcp_sdk_test_transport_http_sse
+ 60/141 Test  #60: mcp_sdk_test_transport_http_sse ........................   Passed    0.36 sec
+        Start  61: mcp_sdk_test_transport_http_headers
+ 61/141 Test  #61: mcp_sdk_test_transport_http_headers ....................   Passed    0.36 sec
+        Start  62: mcp_sdk_test_transport_http_tls
+ 62/141 Test  #62: mcp_sdk_test_transport_http_tls ........................   Passed    0.43 sec
+        Start  63: mcp_sdk_test_util_cancellation
+ 63/141 Test  #63: mcp_sdk_test_util_cancellation .........................   Passed    0.31 sec
+        Start  64: mcp_sdk_test_util_progress
+ 64/141 Test  #64: mcp_sdk_test_util_progress .............................   Passed    0.32 sec
+        Start  65: mcp_sdk_test_schema_pinned_schema
+ 65/141 Test  #65: mcp_sdk_test_schema_pinned_schema ......................   Passed    0.33 sec
+        Start  66: mcp_sdk_test_sdk_version
+ 66/141 Test  #66: mcp_sdk_test_sdk_version ...............................   Passed    0.30 sec
+        Start  67: mcp_sdk_test_security_crypto_random
+ 67/141 Test  #67: mcp_sdk_test_security_crypto_random ....................   Passed    0.33 sec
+        Start  68: mcp_sdk_test_security_limits
+ 68/141 Test  #68: mcp_sdk_test_security_limits ...........................   Passed    0.30 sec
+        Start  69: mcp_sdk_test_transport_http_deferred
+ 69/141 Test  #69: mcp_sdk_test_transport_http_deferred ...................   Passed    0.37 sec
+        Start  70: mcp_sdk_test_transport_http_runtime
+ 70/141 Test  #70: mcp_sdk_test_transport_http_runtime ....................   Passed    1.11 sec
+        Start  71: mcp_sdk_test_auth_oauth_client_disabled
+ 71/141 Test  #71: mcp_sdk_test_auth_oauth_client_disabled ................   Passed    0.47 sec
+        Start  72: mcp_sdk_test_detail_ascii
+ 72/141 Test  #72: mcp_sdk_test_detail_ascii ..............................   Passed    0.30 sec
+        Start  73: mcp_sdk_test_detail_base64url
+ 73/141 Test  #73: mcp_sdk_test_detail_base64url ..........................   Passed    0.31 sec
+        Start  74: mcp_sdk_test_detail_url
+ 74/141 Test  #74: mcp_sdk_test_detail_url ................................   Passed    0.31 sec
+        Start  75: mcp_sdk_test_server_stdio_runner
+ 75/141 Test  #75: mcp_sdk_test_server_stdio_runner .......................   Passed    0.86 sec
+        Start  76: mcp_sdk_test_subscription_registry
+ 76/141 Test  #76: mcp_sdk_test_subscription_registry .....................   Passed    0.42 sec
+        Start  77: mcp_sdk_test_server_streamable_http_runner
+ 77/141 Test  #77: mcp_sdk_test_server_streamable_http_runner .............   Passed    5.29 sec
+        Start  78: mcp_sdk_test_server_combined_runner
+ 78/141 Test  #78: mcp_sdk_test_server_combined_runner ....................   Passed    0.50 sec
+        Start  79: mcp_sdk_test_transport_threading
+ 79/141 Test  #79: mcp_sdk_test_transport_threading .......................   Passed    0.54 sec
+        Start  80: mcp_sdk_test_concurrency_concurrent_routing
+ 80/141 Test  #80: mcp_sdk_test_concurrency_concurrent_routing ............   Passed    0.45 sec
+        Start  81: mcp_sdk_test_concurrency_exception_containment
+ 81/141 Test  #81: mcp_sdk_test_concurrency_exception_containment .........   Passed    0.64 sec
+        Start  82: mcp_sdk_test_concurrency_idempotent_lifecycle
+ 82/141 Test  #82: mcp_sdk_test_concurrency_idempotent_lifecycle ..........   Passed    0.77 sec
+        Start  83: mcp_sdk_test_concurrency_destructor_safety
+ 83/141 Test  #83: mcp_sdk_test_concurrency_destructor_safety .............   Passed    0.24 sec
+        Start  84: mcp_sdk_test_coverage_tasks
+ 84/141 Test  #84: mcp_sdk_test_coverage_tasks ............................   Passed    1.42 sec
+        Start  85: mcp_sdk_test_coverage_prm_auth
+ 85/141 Test  #85: mcp_sdk_test_coverage_prm_auth .........................   Passed    0.54 sec
+        Start  86: mcp_sdk_test_coverage_mrtr_codec
+ 86/141 Test  #86: mcp_sdk_test_coverage_mrtr_codec .......................   Passed    0.35 sec
+        Start  87: mcp_sdk_test_coverage_transport
+ 87/141 Test  #87: mcp_sdk_test_coverage_transport ........................   Passed    0.54 sec
+        Start  88: mcp_sdk_test_coverage_server
+ 88/141 Test  #88: mcp_sdk_test_coverage_server ...........................   Passed    0.40 sec
+        Start  89: mcp_sdk_test_coverage_server_infra
+ 89/141 Test  #89: mcp_sdk_test_coverage_server_infra .....................   Passed    0.59 sec
+        Start  90: mcp_sdk_test_coverage_client
+ 90/141 Test  #90: mcp_sdk_test_coverage_client ...........................   Passed    0.58 sec
+        Start  91: mcp_sdk_test_ext_framework_defects
+ 91/141 Test  #91: mcp_sdk_test_ext_framework_defects .....................   Passed    2.00 sec
+        Start  92: mcp_sdk_test_ext_framework_server
+ 92/141 Test  #92: mcp_sdk_test_ext_framework_server ......................   Passed    0.48 sec
+        Start  93: mcp_sdk_test_ext_framework_client
+ 93/141 Test  #93: mcp_sdk_test_ext_framework_client ......................   Passed    0.48 sec
+        Start  94: mcp_sdk_test_ext_framework_http
+ 94/141 Test  #94: mcp_sdk_test_ext_framework_http ........................   Passed    0.49 sec
+        Start  95: mcp_sdk_test_ext_apps_server
+ 95/141 Test  #95: mcp_sdk_test_ext_apps_server ...........................   Passed    0.46 sec
+        Start  96: mcp_sdk_test_ext_apps_client
+ 96/141 Test  #96: mcp_sdk_test_ext_apps_client ...........................   Passed    0.58 sec
+        Start  97: mcp_sdk_test_ext_server_card_model
+ 97/141 Test  #97: mcp_sdk_test_ext_server_card_model .....................   Passed    0.34 sec
+        Start  98: mcp_sdk_test_ext_server_card_server
+ 98/141 Test  #98: mcp_sdk_test_ext_server_card_server ....................   Passed    0.47 sec
+        Start  99: mcp_sdk_test_ext_server_card_client
+ 99/141 Test  #99: mcp_sdk_test_ext_server_card_client ....................   Passed    1.31 sec
+        Start 100: mcp_sdk_test_detail_blocked_address
+100/141 Test #100: mcp_sdk_test_detail_blocked_address ....................   Passed    0.53 sec
+        Start 101: mcp_sdk_test_ext_skills_frontmatter
+101/141 Test #101: mcp_sdk_test_ext_skills_frontmatter ....................   Passed    0.39 sec
+        Start 102: mcp_sdk_test_ext_skills_server
+102/141 Test #102: mcp_sdk_test_ext_skills_server .........................   Passed    0.49 sec
+        Start 103: mcp_sdk_test_ext_skills_client
+103/141 Test #103: mcp_sdk_test_ext_skills_client .........................   Passed    0.62 sec
+        Start 104: mcp_sdk_test_ext_tasks_wire
+104/141 Test #104: mcp_sdk_test_ext_tasks_wire ............................   Passed    0.75 sec
+        Start 105: mcp_sdk_test_ext_tasks_server
+105/141 Test #105: mcp_sdk_test_ext_tasks_server ..........................   Passed    0.66 sec
+        Start 106: mcp_sdk_test_ext_tasks_client
+106/141 Test #106: mcp_sdk_test_ext_tasks_client ..........................   Passed    1.03 sec
+        Start 107: mcp_sdk_test_concurrency_gap_router
+107/141 Test #107: mcp_sdk_test_concurrency_gap_router ....................   Passed    0.14 sec
+        Start 109: mcp_sdk_test_concurrency_gap_http_client
+108/141 Test #109: mcp_sdk_test_concurrency_gap_http_client ...............   Passed    4.50 sec
+        Start 111: mcp_sdk_test_concurrency_gap_http_server
+109/141 Test #111: mcp_sdk_test_concurrency_gap_http_server ...............   Passed    0.03 sec
+        Start 113: mcp_sdk_test_concurrency_gap_http_runner
+110/141 Test #113: mcp_sdk_test_concurrency_gap_http_runner ...............   Passed    1.29 sec
+        Start 115: mcp_sdk_test_concurrency_gap_server_stdio
+111/141 Test #115: mcp_sdk_test_concurrency_gap_server_stdio ..............   Passed    0.61 sec
+        Start 117: mcp_sdk_test_concurrency_gap_contracts
+112/141 Test #117: mcp_sdk_test_concurrency_gap_contracts .................   Passed    0.63 sec
+        Start 119: mcp_sdk_test_concurrency_gap_client
+113/141 Test #119: mcp_sdk_test_concurrency_gap_client ....................   Passed    2.42 sec
+        Start 121: mcp_sdk_test_concurrency_gap_server_subscriptions
+114/141 Test #121: mcp_sdk_test_concurrency_gap_server_subscriptions ......   Passed    0.35 sec
+        Start 123: mcp_sdk_test_concurrency_gap_stdio_transport
+115/141 Test #123: mcp_sdk_test_concurrency_gap_stdio_transport ...........   Passed    4.88 sec
+        Start 125: mcp_sdk_test_concurrency_gap_auth_jwks
+116/141 Test #125: mcp_sdk_test_concurrency_gap_auth_jwks .................   Passed    0.42 sec
+        Start 127: mcp_sdk_test_concurrency_gap_auth_flow
+117/141 Test #127: mcp_sdk_test_concurrency_gap_auth_flow .................   Passed    6.93 sec
+        Start 129: mcp_sdk_test_detail_async_scope
+118/141 Test #129: mcp_sdk_test_detail_async_scope ........................   Passed    0.37 sec
+        Start 131: mcp_sdk_test_detail_completion
+119/141 Test #131: mcp_sdk_test_detail_completion .........................   Passed    0.30 sec
+        Start 133: mcp_sdk_test_detail_cancel_source
+120/141 Test #133: mcp_sdk_test_detail_cancel_source ......................   Passed    0.33 sec
+        Start 135: mcp_sdk_test_runtime
+121/141 Test #135: mcp_sdk_test_runtime ...................................   Passed    0.46 sec
+        Start 137: mcp_sdk_test_jsonrpc_router_model
+122/141 Test #137: mcp_sdk_test_jsonrpc_router_model ......................   Passed    0.62 sec
+        Start 139: mcp_sdk_test_client_model
+123/141 Test #139: mcp_sdk_test_client_model ..............................   Passed    1.61 sec
+        Start 141: mcp_sdk_test_http_client_model
+124/141 Test #141: mcp_sdk_test_http_client_model .........................   Passed   10.12 sec
+        Start 143: mcp_sdk_test_http_client_stop_table
+125/141 Test #143: mcp_sdk_test_http_client_stop_table ....................   Passed    0.43 sec
+        Start 145: mcp_sdk_test_http_client_stop_table_builtin_stop
+126/141 Test #145: mcp_sdk_test_http_client_stop_table_builtin_stop .......   Passed   46.52 sec
+        Start 146: mcp_sdk_test_http_client_stop_table_builtin_timeout
+127/141 Test #146: mcp_sdk_test_http_client_stop_table_builtin_timeout ....   Passed   60.94 sec
+        Start 147: mcp_sdk_test_http_client_stop_table_builtin_drop
+128/141 Test #147: mcp_sdk_test_http_client_stop_table_builtin_drop .......   Passed   45.00 sec
+        Start 148: mcp_sdk_test_http_client_stop_table_builtin_two
+129/141 Test #148: mcp_sdk_test_http_client_stop_table_builtin_two ........   Passed    7.36 sec
+        Start 149: mcp_sdk_test_http_client_stop_table_executor_stop
+130/141 Test #149: mcp_sdk_test_http_client_stop_table_executor_stop ......   Passed   40.61 sec
+        Start 150: mcp_sdk_test_http_client_stop_table_executor_timeout
+131/141 Test #150: mcp_sdk_test_http_client_stop_table_executor_timeout ...   Passed   56.20 sec
+        Start 151: mcp_sdk_test_http_client_stop_table_executor_drop
+132/141 Test #151: mcp_sdk_test_http_client_stop_table_executor_drop ......   Passed   39.28 sec
+        Start 152: mcp_sdk_test_http_client_stop_table_executor_two
+133/141 Test #152: mcp_sdk_test_http_client_stop_table_executor_two .......   Passed    7.42 sec
+        Start 153: mcp_sdk_test_http_client_stop_table_turns_stop
+134/141 Test #153: mcp_sdk_test_http_client_stop_table_turns_stop .........   Passed   31.65 sec
+        Start 154: mcp_sdk_test_http_client_stop_table_turns_timeout
+135/141 Test #154: mcp_sdk_test_http_client_stop_table_turns_timeout ......   Passed   38.44 sec
+        Start 155: mcp_sdk_test_http_client_stop_table_turns_drop
+136/141 Test #155: mcp_sdk_test_http_client_stop_table_turns_drop .........   Passed   30.05 sec
+        Start 156: mcp_sdk_test_http_client_stop_table_turns_two
+137/141 Test #156: mcp_sdk_test_http_client_stop_table_turns_two ..........   Passed    5.13 sec
+        Start 157: mcp_sdk_test_stdio_model
+138/141 Test #157: mcp_sdk_test_stdio_model ...............................   Passed    0.90 sec
+        Start 159: mcp_sdk_test_server_task_model
+139/141 Test #159: mcp_sdk_test_server_task_model .........................   Passed    0.89 sec
+        Start 161: mcp_sdk_test_concurrency_teardown_matrix
+140/141 Test #161: mcp_sdk_test_concurrency_teardown_matrix ...............   Passed  212.12 sec
+        Start 163: mcp_sdk_bench_roundtrip
+141/141 Test #163: mcp_sdk_bench_roundtrip ................................   Passed    0.76 sec
+
+100% tests passed out of 141
+
+Label Time Summary:
+auth                  =  11.78 sec*proc (14 tests)
+benchmark             =   0.76 sec*proc (1 test)
+client                =   1.03 sec*proc (1 test)
+cm                    = 658.92 sec*proc (34 tests)
+concurrency           = 253.42 sec*proc (28 tests)
+conformance           =   4.73 sec*proc (8 tests)
+ext                   =  22.32 sec*proc (29 tests)
+ext_apps              =   1.04 sec*proc (2 tests)
+ext_au0               =   2.03 sec*proc (4 tests)
+ext_ema               =   0.60 sec*proc (1 test)
+ext_framework         =   3.44 sec*proc (4 tests)
+ext_jwv               =   7.52 sec*proc (8 tests)
+ext_occ               =   1.63 sec*proc (1 test)
+ext_server_card       =   2.12 sec*proc (3 tests)
+ext_skills            =   1.49 sec*proc (3 tests)
+ext_tasks             =   2.44 sec*proc (3 tests)
+jsonrpc               =   0.35 sec*proc (1 test)
+mode_legacy           = 724.40 sec*proc (134 tests)
+mode_stateless        = 316.30 sec*proc (119 tests)
+modern_conformance    =   0.65 sec*proc (1 test)
+mrtr                  =   0.40 sec*proc (1 test)
+revision_matrix       =   1.65 sec*proc (1 test)
+schema                =   0.38 sec*proc (1 test)
+server                =   0.43 sec*proc (1 test)
+stateless             =   1.03 sec*proc (1 test)
+stop_table            = 408.59 sec*proc (12 tests)
+subscriptions         =   0.42 sec*proc (1 test)
+tasks                 =   0.41 sec*proc (1 test)
+transport             =   0.36 sec*proc (1 test)
+
+Total Test time (real) = 728.55 sec

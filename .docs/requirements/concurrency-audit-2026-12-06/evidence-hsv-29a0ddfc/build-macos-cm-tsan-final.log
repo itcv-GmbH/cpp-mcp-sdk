@@ -1,0 +1,264 @@
+[  2%] Built target mcp_test_sanitizer_suppressions
+[  2%] Built target generate_test_certs
+[  2%] Built target mcp_test_macos_quiet_crash_signals
+[  2%] Building CXX object CMakeFiles/mcp_sdk.dir/src/jsonrpc/router.cpp.o
+[  2%] Linking CXX static library libmcp_sdk.a
+[ 26%] Built target mcp_sdk
+[ 26%] Linking CXX executable mcp_sdk_test_pinned_mirror
+[ 26%] Linking CXX executable mcp_sdk_test_conformance_capabilities
+[ 26%] Linking CXX executable mcp_sdk_test_conformance_streamable_http_transport
+[ 26%] Linking CXX executable mcp_sdk_test_conformance_lifecycle
+[ 26%] Linking CXX executable mcp_sdk_test_conformance_stdio_transport
+[ 26%] Linking CXX executable mcp_sdk_test_conformance_legacy_client
+[ 27%] Linking CXX executable mcp_sdk_test_conformance_legacy_server
+[ 27%] Linking CXX executable mcp_sdk_test_smoke
+[ 28%] Built target mcp_sdk_test_pinned_mirror
+[ 28%] Built target mcp_sdk_test_smoke
+[ 28%] Built target mcp_sdk_test_conformance_legacy_server
+[ 28%] Built target mcp_sdk_test_conformance_stdio_transport
+[ 29%] Built target mcp_sdk_test_conformance_capabilities
+[ 29%] Built target mcp_sdk_test_conformance_lifecycle
+[ 30%] Built target mcp_sdk_test_conformance_streamable_http_transport
+[ 31%] Built target mcp_sdk_test_conformance_legacy_client
+[ 32%] Linking CXX executable mcp_sdk_test_revision_matrix
+[ 32%] Linking CXX executable mcp_sdk_test_conformance_tasks
+[ 33%] Linking CXX executable mcp_sdk_test_conformance_authorization
+[ 34%] Linking CXX executable mcp_sdk_test_modern_conformance
+[ 34%] Linking CXX executable mcp_sdk_test_matrix_stdio_server
+[ 34%] Linking CXX executable mcp_sdk_test_jsonrpc_messages
+[ 34%] Linking CXX executable mcp_sdk_test_jsonrpc_meta
+[ 34%] Linking CXX executable mcp_sdk_test_jsonrpc_router
+[ 34%] Built target mcp_sdk_test_conformance_tasks
+[ 35%] Built target mcp_sdk_test_jsonrpc_messages
+[ 35%] Built target mcp_sdk_test_conformance_authorization
+[ 36%] Built target mcp_sdk_test_matrix_stdio_server
+[ 36%] Built target mcp_sdk_test_jsonrpc_meta
+[ 36%] Built target mcp_sdk_test_jsonrpc_router
+[ 36%] Built target mcp_sdk_test_modern_conformance
+[ 36%] Built target mcp_sdk_test_revision_matrix
+[ 37%] Linking CXX executable mcp_sdk_test_jsonrpc_router_concurrency
+[ 37%] Linking CXX executable mcp_sdk_test_schema_validation
+[ 37%] Linking CXX executable mcp_sdk_test_schema_validator
+[ 37%] Linking CXX executable mcp_sdk_test_schema_builder
+[ 38%] Linking CXX executable mcp_sdk_test_detail_initialize_codec
+[ 39%] Linking CXX executable mcp_sdk_test_lifecycle
+[ 39%] Linking CXX executable mcp_sdk_test_detail_thread_boundary
+[ 40%] Linking CXX executable mcp_sdk_test_client
+[ 40%] Built target mcp_sdk_test_jsonrpc_router_concurrency
+[ 40%] Built target mcp_sdk_test_schema_validation
+[ 41%] Built target mcp_sdk_test_schema_validator
+[ 41%] Linking CXX executable mcp_sdk_test_client_stateless
+[ 41%] Built target mcp_sdk_test_lifecycle
+[ 41%] Built target mcp_sdk_test_schema_builder
+[ 41%] Built target mcp_sdk_test_detail_thread_boundary
+[ 41%] Built target mcp_sdk_test_detail_initialize_codec
+[ 41%] Linking CXX executable mcp_sdk_test_client_http_listen
+[ 41%] Linking CXX executable mcp_sdk_test_server
+[ 41%] Linking CXX executable mcp_sdk_test_uri_template_matcher
+[ 41%] Linking CXX executable mcp_sdk_test_server_modern
+[ 41%] Linking CXX executable mcp_sdk_test_server_factories
+[ 41%] Built target mcp_sdk_test_client
+[ 41%] Linking CXX executable mcp_sdk_test_server_simple_server
+[ 41%] Linking CXX executable mcp_sdk_test_tasks
+[ 41%] Built target mcp_sdk_test_client_stateless
+[ 42%] Built target mcp_sdk_test_uri_template_matcher
+[ 42%] Built target mcp_sdk_test_server
+[ 42%] Built target mcp_sdk_test_server_factories
+[ 43%] Built target mcp_sdk_test_server_modern
+[ 43%] Built target mcp_sdk_test_server_simple_server
+[ 43%] Built target mcp_sdk_test_client_http_listen
+[ 43%] Linking CXX executable mcp_sdk_test_mrtr
+[ 44%] Linking CXX executable mcp_sdk_test_runtime_limits
+[ 44%] Linking CXX executable mcp_sdk_test_auth_client_registration
+[ 44%] Linking CXX executable mcp_sdk_test_auth_protected_resource_metadata
+[ 44%] Linking CXX executable mcp_sdk_test_auth_oauth_client
+[ 44%] Linking CXX executable mcp_sdk_test_auth_oauth_client_jose
+[ 44%] Linking CXX executable mcp_sdk_test_auth_oauth_client_token_endpoint
+[ 45%] Built target mcp_sdk_test_tasks
+[ 45%] Linking CXX executable mcp_sdk_test_auth_oauth_client_metadata
+[ 45%] Built target mcp_sdk_test_runtime_limits
+[ 45%] Built target mcp_sdk_test_mrtr
+[ 46%] Built target mcp_sdk_test_auth_protected_resource_metadata
+[ 47%] Built target mcp_sdk_test_auth_oauth_client_token_endpoint
+[ 47%] Built target mcp_sdk_test_auth_oauth_client_jose
+[ 47%] Built target mcp_sdk_test_auth_client_registration
+[ 48%] Built target mcp_sdk_test_auth_oauth_client
+[ 48%] Linking CXX executable mcp_sdk_test_auth_oauth_client_token_provider
+[ 48%] Linking CXX executable mcp_sdk_test_auth_oauth_client_credentials
+[ 49%] Linking CXX executable mcp_sdk_test_auth_oauth_client_jwt_structure
+[ 50%] Linking CXX executable mcp_sdk_test_auth_oauth_client_enterprise
+[ 50%] Linking CXX executable mcp_sdk_test_auth_oauth_client_jwt_signature
+[ 51%] Linking CXX executable mcp_sdk_test_auth_oauth_client_jwt_claims
+[ 51%] Linking CXX executable mcp_sdk_test_auth_oauth_client_jwt_jwks
+[ 51%] Built target mcp_sdk_test_auth_oauth_client_metadata
+[ 52%] Linking CXX executable mcp_sdk_test_auth_oauth_client_jwt_server
+[ 52%] Built target mcp_sdk_test_auth_oauth_client_jwt_structure
+[ 52%] Built target mcp_sdk_test_auth_oauth_client_token_provider
+[ 52%] Built target mcp_sdk_test_auth_oauth_client_jwt_claims
+[ 52%] Built target mcp_sdk_test_auth_oauth_client_jwt_signature
+[ 52%] Built target mcp_sdk_test_auth_oauth_client_jwt_jwks
+[ 52%] Built target mcp_sdk_test_auth_oauth_client_enterprise
+[ 52%] Built target mcp_sdk_test_auth_oauth_client_credentials
+[ 52%] Linking CXX executable mcp_sdk_test_auth_oauth_client_jwt_ported_jose
+[ 52%] Linking CXX executable mcp_sdk_test_auth_oauth_client_jwt_ported_pyjwt
+[ 52%] Linking CXX executable mcp_sdk_test_auth_oauth_client_jwt_ported_jwtcpp
+[ 52%] Linking CXX executable mcp_sdk_test_transport_stdio
+[ 52%] Linking CXX executable mcp_sdk_test_transport_http_live_stream
+[ 53%] Linking CXX executable mcp_sdk_test_stdio_subprocess_server
+[ 54%] Linking CXX executable mcp_sdk_test_transport_stdio_subprocess
+[ 54%] Built target mcp_sdk_test_auth_oauth_client_jwt_server
+[ 54%] Built target mcp_sdk_test_auth_oauth_client_jwt_ported_jwtcpp
+[ 55%] Built target mcp_sdk_test_auth_oauth_client_jwt_ported_pyjwt
+[ 56%] Built target mcp_sdk_test_auth_oauth_client_jwt_ported_jose
+[ 56%] Built target mcp_sdk_test_stdio_subprocess_server
+[ 56%] Built target mcp_sdk_test_transport_stdio
+[ 56%] Built target mcp_sdk_test_transport_stdio_subprocess
+[ 56%] Linking CXX executable mcp_sdk_test_transport_http_common
+[ 56%] Built target mcp_sdk_test_transport_http_live_stream
+[ 57%] Linking CXX executable mcp_sdk_test_transport_http_common_integration
+[ 57%] Linking CXX executable mcp_sdk_test_transport_http_client
+[ 57%] Linking CXX executable mcp_sdk_test_transport_http_server
+[ 57%] Linking CXX executable mcp_sdk_test_transport_http_sse
+[ 58%] Linking CXX executable mcp_sdk_test_transport_http_headers
+[ 59%] Linking CXX executable mcp_sdk_test_transport_http_tls
+[ 59%] Linking CXX executable mcp_sdk_test_util_cancellation
+[ 60%] Built target mcp_sdk_test_transport_http_common
+[ 60%] Built target mcp_sdk_test_transport_http_common_integration
+[ 61%] Built target mcp_sdk_test_transport_http_sse
+[ 61%] Built target mcp_sdk_test_transport_http_server
+[ 61%] Built target mcp_sdk_test_transport_http_client
+[ 61%] Linking CXX executable mcp_sdk_test_util_progress
+[ 61%] Built target mcp_sdk_test_transport_http_headers
+[ 62%] Linking CXX executable mcp_sdk_test_schema_pinned_schema
+[ 62%] Linking CXX executable mcp_sdk_test_security_crypto_random
+[ 62%] Linking CXX executable mcp_sdk_test_sdk_version
+[ 62%] Built target mcp_sdk_test_transport_http_tls
+[ 62%] Built target mcp_sdk_test_util_cancellation
+[ 63%] Linking CXX executable mcp_sdk_test_security_limits
+[ 63%] Linking CXX executable mcp_sdk_test_transport_http_deferred
+[ 63%] Linking CXX executable mcp_sdk_test_auth_oauth_client_disabled
+[ 63%] Linking CXX executable mcp_sdk_test_transport_http_runtime
+[ 63%] Built target mcp_sdk_test_schema_pinned_schema
+[ 64%] Built target mcp_sdk_test_util_progress
+[ 65%] Built target mcp_sdk_test_security_crypto_random
+[ 65%] Built target mcp_sdk_test_sdk_version
+[ 65%] Built target mcp_sdk_test_security_limits
+[ 66%] Linking CXX executable mcp_sdk_test_detail_url
+[ 66%] Linking CXX executable mcp_sdk_test_detail_base64url
+[ 66%] Linking CXX executable mcp_sdk_test_detail_ascii
+[ 66%] Linking CXX executable mcp_sdk_test_server_stdio_runner
+[ 66%] Linking CXX executable mcp_sdk_test_subscription_registry
+[ 66%] Built target mcp_sdk_test_transport_http_deferred
+[ 67%] Built target mcp_sdk_test_auth_oauth_client_disabled
+[ 68%] Built target mcp_sdk_test_transport_http_runtime
+[ 69%] Linking CXX executable mcp_sdk_test_server_streamable_http_runner
+[ 70%] Linking CXX executable mcp_sdk_test_server_combined_runner
+[ 70%] Linking CXX executable mcp_sdk_test_transport_threading
+[ 71%] Built target mcp_sdk_test_server_stdio_runner
+[ 71%] Built target mcp_sdk_test_detail_url
+[ 71%] Built target mcp_sdk_test_detail_ascii
+[ 71%] Built target mcp_sdk_test_detail_base64url
+[ 71%] Built target mcp_sdk_test_subscription_registry
+[ 72%] Linking CXX executable mcp_sdk_test_concurrency_concurrent_routing
+[ 72%] Linking CXX executable mcp_sdk_test_concurrency_exception_containment
+[ 73%] Linking CXX executable mcp_sdk_test_concurrency_idempotent_lifecycle
+[ 73%] Linking CXX executable mcp_sdk_test_concurrency_destructor_safety
+[ 73%] Linking CXX executable mcp_sdk_test_coverage_tasks
+[ 73%] Built target mcp_sdk_test_server_combined_runner
+[ 73%] Built target mcp_sdk_test_server_streamable_http_runner
+[ 73%] Built target mcp_sdk_test_concurrency_concurrent_routing
+[ 73%] Built target mcp_sdk_test_transport_threading
+[ 74%] Linking CXX executable mcp_sdk_test_coverage_mrtr_codec
+[ 74%] Linking CXX executable mcp_sdk_test_coverage_prm_auth
+[ 74%] Linking CXX executable mcp_sdk_test_coverage_server
+[ 75%] Linking CXX executable mcp_sdk_test_coverage_transport
+[ 75%] Built target mcp_sdk_test_concurrency_idempotent_lifecycle
+[ 76%] Built target mcp_sdk_test_concurrency_exception_containment
+[ 77%] Built target mcp_sdk_test_coverage_tasks
+[ 77%] Built target mcp_sdk_test_concurrency_destructor_safety
+[ 77%] Linking CXX executable mcp_sdk_test_coverage_client
+[ 77%] Linking CXX executable mcp_sdk_test_coverage_server_infra
+[ 77%] Linking CXX executable mcp_sdk_test_ext_framework_defects
+[ 77%] Linking CXX executable mcp_sdk_test_ext_framework_server
+[ 77%] Built target mcp_sdk_test_coverage_mrtr_codec
+[ 78%] Built target mcp_sdk_test_coverage_server
+[ 78%] Built target mcp_sdk_test_coverage_prm_auth
+[ 78%] Linking CXX executable mcp_sdk_test_ext_framework_client
+[ 78%] Built target mcp_sdk_test_coverage_transport
+[ 78%] Linking CXX executable mcp_sdk_test_ext_framework_http
+[ 79%] Linking CXX executable mcp_sdk_test_ext_apps_server
+[ 79%] Built target mcp_sdk_test_coverage_client
+[ 80%] Built target mcp_sdk_test_ext_framework_server
+[ 80%] Linking CXX executable mcp_sdk_test_ext_apps_client
+[ 80%] Built target mcp_sdk_test_coverage_server_infra
+[ 81%] Linking CXX executable mcp_sdk_test_ext_server_card_model
+[ 81%] Linking CXX executable mcp_sdk_test_ext_server_card_server
+[ 82%] Built target mcp_sdk_test_ext_framework_defects
+[ 83%] Linking CXX executable mcp_sdk_test_ext_server_card_client
+[ 83%] Linking CXX executable mcp_sdk_test_detail_blocked_address
+[ 83%] Built target mcp_sdk_test_ext_framework_client
+[ 83%] Built target mcp_sdk_test_ext_framework_http
+[ 83%] Built target mcp_sdk_test_ext_apps_server
+[ 83%] Built target mcp_sdk_test_ext_server_card_model
+[ 83%] Built target mcp_sdk_test_ext_apps_client
+[ 83%] Linking CXX executable mcp_sdk_test_ext_skills_frontmatter
+[ 83%] Built target mcp_sdk_test_ext_server_card_server
+[ 84%] Linking CXX executable mcp_sdk_test_ext_tasks_wire
+[ 84%] Built target mcp_sdk_test_detail_blocked_address
+[ 84%] Linking CXX executable mcp_sdk_test_ext_skills_client
+[ 84%] Linking CXX executable mcp_sdk_test_ext_skills_server
+[ 84%] Built target mcp_sdk_test_ext_server_card_client
+[ 85%] Linking CXX executable mcp_sdk_test_ext_tasks_server
+[ 85%] Linking CXX executable mcp_sdk_test_ext_tasks_client
+[ 85%] Linking CXX executable mcp_sdk_test_concurrency_gap_router
+[ 86%] Linking CXX executable mcp_sdk_test_concurrency_gap_http_client
+[ 87%] Built target mcp_sdk_test_ext_skills_frontmatter
+[ 87%] Built target mcp_sdk_test_ext_skills_server
+[ 87%] Built target mcp_sdk_test_ext_tasks_server
+[ 87%] Built target mcp_sdk_test_ext_tasks_wire
+[ 87%] Built target mcp_sdk_test_ext_skills_client
+[ 87%] Built target mcp_sdk_test_concurrency_gap_router
+[ 87%] Linking CXX executable mcp_sdk_test_concurrency_gap_http_runner
+[ 87%] Linking CXX executable mcp_sdk_test_concurrency_gap_http_server
+[ 88%] Built target mcp_sdk_test_concurrency_gap_http_client
+[ 88%] Built target mcp_sdk_test_ext_tasks_client
+[ 88%] Linking CXX executable mcp_sdk_test_concurrency_gap_server_stdio
+[ 89%] Linking CXX executable mcp_sdk_test_concurrency_gap_server_subscriptions
+[ 90%] Linking CXX executable mcp_sdk_test_concurrency_gap_contracts
+[ 90%] Linking CXX executable mcp_sdk_test_concurrency_gap_client
+[ 90%] Linking CXX executable mcp_sdk_test_concurrency_gap_auth_jwks
+[ 90%] Linking CXX executable mcp_sdk_test_concurrency_gap_stdio_transport
+[ 91%] Built target mcp_sdk_test_concurrency_gap_http_server
+[ 91%] Linking CXX executable mcp_sdk_test_concurrency_gap_auth_flow
+[ 91%] Built target mcp_sdk_test_concurrency_gap_http_runner
+[ 91%] Built target mcp_sdk_test_concurrency_gap_server_subscriptions
+[ 92%] Built target mcp_sdk_test_concurrency_gap_server_stdio
+[ 92%] Built target mcp_sdk_test_concurrency_gap_contracts
+[ 92%] Built target mcp_sdk_test_concurrency_gap_client
+[ 93%] Built target mcp_sdk_test_concurrency_gap_auth_jwks
+[ 93%] Linking CXX executable mcp_sdk_test_detail_completion
+[ 94%] Linking CXX executable mcp_sdk_test_detail_async_scope
+[ 94%] Built target mcp_sdk_test_concurrency_gap_stdio_transport
+[ 94%] Linking CXX executable mcp_sdk_test_detail_cancel_source
+[ 94%] Linking CXX executable mcp_sdk_test_runtime
+[ 94%] Linking CXX executable mcp_sdk_test_jsonrpc_router_model
+[ 95%] Linking CXX executable mcp_sdk_test_client_model
+[ 96%] Linking CXX executable mcp_sdk_test_http_client_model
+[ 96%] Built target mcp_sdk_test_concurrency_gap_auth_flow
+[ 97%] Built target mcp_sdk_test_detail_async_scope
+[ 97%] Built target mcp_sdk_test_detail_completion
+[ 97%] Built target mcp_sdk_test_detail_cancel_source
+[ 98%] Built target mcp_sdk_test_runtime
+[ 98%] Linking CXX executable mcp_sdk_test_http_client_stop_table
+[ 98%] Linking CXX executable mcp_sdk_test_stdio_model
+[ 98%] Linking CXX executable mcp_sdk_test_server_task_model
+[ 98%] Built target mcp_sdk_test_client_model
+[ 98%] Linking CXX executable mcp_sdk_test_concurrency_teardown_matrix
+[ 98%] Built target mcp_sdk_test_jsonrpc_router_model
+[ 99%] Linking CXX executable mcp_sdk_bench_roundtrip
+[ 99%] Built target mcp_sdk_test_http_client_model
+[ 99%] Built target mcp_sdk_test_server_task_model
+[ 99%] Built target mcp_sdk_test_http_client_stop_table
+[ 99%] Built target mcp_sdk_test_stdio_model
+[100%] Built target mcp_sdk_test_concurrency_teardown_matrix
+[100%] Built target mcp_sdk_bench_roundtrip

@@ -1,0 +1,386 @@
+{
+  "commit": "29a0ddfc41237b7eb60e5709a82349c8db236b6b",
+  "lane": "L6-cm-matrix-asan",
+  "started_at": "2026-12-10T16:21:13+00:00",
+  "finished_at": "2026-12-10T16:21:35+00:00",
+  "cells": [
+    {
+      "id": "runner-stateful/idle/notification-handler/stop",
+      "result": "pass",
+      "duration_ms": 1195,
+      "detail": "(a) 0/0 ready at stop, 1/1 after the frame; (b) notification-handler 0 ms; (c) counter 1 -> 1 -> 1"
+    },
+    {
+      "id": "runner-stateful/idle/notification-handler/drop",
+      "result": "pass",
+      "duration_ms": 1190,
+      "detail": "(a) 0/0 ready at stop, 1/1 after the frame; (b) notification-handler 0 ms; (c) counter 1 -> 1 -> 1"
+    },
+    {
+      "id": "runner-stateful/idle/token-provider-or-verifier/stop",
+      "result": "pass",
+      "duration_ms": 1190,
+      "detail": "(a) 0/0 ready at stop, 1/1 after the frame; (b) token-provider-or-verifier 0 ms; (c) counter 3 -> 3 -> 3"
+    },
+    {
+      "id": "runner-stateful/idle/two-origins-at-once/stop",
+      "result": "pass",
+      "duration_ms": 1191,
+      "detail": "(a) 0/0 ready at stop, 1/1 after the frame; (b) external-thread 0 ms notification-handler 0 ms; (c) counter 1 -> 1 -> 1"
+    },
+    {
+      "id": "runner-stateful/request-in-flight/notification-handler/stop",
+      "result": "pass",
+      "duration_ms": 321,
+      "detail": "(a) 1/1 ready at stop, 1/1 after the frame; (b) notification-handler 0 ms; (c) counter 1 -> 1 -> 1"
+    },
+    {
+      "id": "runner-stateful/request-in-flight/notification-handler/drop",
+      "result": "pass",
+      "duration_ms": 316,
+      "detail": "(a) 1/1 ready at stop, 1/1 after the frame; (b) notification-handler 0 ms; (c) counter 1 -> 1 -> 1"
+    },
+    {
+      "id": "runner-stateful/request-in-flight/token-provider-or-verifier/stop",
+      "result": "pass",
+      "duration_ms": 319,
+      "detail": "(a) 1/1 ready at stop, 1/1 after the frame; (b) token-provider-or-verifier 0 ms; (c) counter 3 -> 3 -> 3"
+    },
+    {
+      "id": "runner-stateful/request-in-flight-with-timeout/notification-handler/stop",
+      "result": "pass",
+      "duration_ms": 1296,
+      "detail": "(a) 1/1 ready at stop, 1/1 after the frame; (b) notification-handler 0 ms; (c) counter 1 -> 1 -> 1"
+    },
+    {
+      "id": "runner-stateful/request-in-flight-with-timeout/notification-handler/drop",
+      "result": "pass",
+      "duration_ms": 1291,
+      "detail": "(a) 1/1 ready at stop, 1/1 after the frame; (b) notification-handler 0 ms; (c) counter 1 -> 1 -> 1"
+    },
+    {
+      "id": "runner-stateful/request-in-flight-with-timeout/token-provider-or-verifier/stop",
+      "result": "pass",
+      "duration_ms": 1293,
+      "detail": "(a) 1/1 ready at stop, 1/1 after the frame; (b) token-provider-or-verifier 0 ms; (c) counter 3 -> 3 -> 3"
+    },
+    {
+      "id": "runner-stateful/deferred-token-verification-pending/external-thread/stop",
+      "result": "pass",
+      "duration_ms": 317,
+      "detail": "(a) 0/0 ready at stop, 1/1 after the frame; (b) external-thread 0 ms; (c) counter 5 -> 5 -> 5"
+    },
+    {
+      "id": "runner-stateful/deferred-token-verification-pending/external-thread/drop",
+      "result": "pass",
+      "duration_ms": 321,
+      "detail": "(a) 0/0 ready at stop, 1/1 after the frame; (b) external-thread 0 ms; (c) counter 5 -> 5 -> 5"
+    },
+    {
+      "id": "runner-stateful/deferred-token-verification-pending/request-handler/stop",
+      "result": "pass",
+      "duration_ms": 350,
+      "detail": "(a) 0/0 ready at stop, 2/2 after the frame; (b) request-handler 0 ms; (c) counter 8 -> 8 -> 8"
+    },
+    {
+      "id": "runner-stateful/deferred-token-verification-pending/request-handler/drop",
+      "result": "pass",
+      "duration_ms": 345,
+      "detail": "(a) 0/0 ready at stop, 2/2 after the frame; (b) request-handler 0 ms; (c) counter 8 -> 8 -> 8"
+    },
+    {
+      "id": "runner-stateful/deferred-token-verification-pending/notification-handler/stop",
+      "result": "pass",
+      "duration_ms": 346,
+      "detail": "(a) 0/0 ready at stop, 2/2 after the frame; (b) notification-handler 0 ms; (c) counter 8 -> 8 -> 8"
+    },
+    {
+      "id": "runner-stateful/deferred-token-verification-pending/notification-handler/drop",
+      "result": "pass",
+      "duration_ms": 346,
+      "detail": "(a) 0/0 ready at stop, 2/2 after the frame; (b) notification-handler 0 ms; (c) counter 8 -> 8 -> 8"
+    },
+    {
+      "id": "runner-stateful/deferred-token-verification-pending/progress-callback/stop",
+      "result": "pass",
+      "duration_ms": 342,
+      "detail": "(a) 1/1 ready at stop, 2/2 after the frame; (b) progress-callback 0 ms; (c) counter 8 -> 8 -> 8"
+    },
+    {
+      "id": "runner-stateful/deferred-token-verification-pending/progress-callback/drop",
+      "result": "pass",
+      "duration_ms": 344,
+      "detail": "(a) 1/1 ready at stop, 2/2 after the frame; (b) progress-callback 0 ms; (c) counter 8 -> 8 -> 8"
+    },
+    {
+      "id": "runner-stateful/deferred-token-verification-pending/token-provider-or-verifier/stop",
+      "result": "pass",
+      "duration_ms": 320,
+      "detail": "(a) 0/0 ready at stop, 2/2 after the frame; (b) token-provider-or-verifier 0 ms; (c) counter 7 -> 7 -> 7"
+    },
+    {
+      "id": "runner-stateful/deferred-token-verification-pending/token-provider-or-verifier/drop",
+      "result": "pass",
+      "duration_ms": 316,
+      "detail": "(a) 0/0 ready at stop, 2/2 after the frame; (b) token-provider-or-verifier 0 ms; (c) counter 7 -> 7 -> 7"
+    },
+    {
+      "id": "runner-stateful/deferred-token-verification-pending/task-work-function/stop",
+      "result": "pass",
+      "duration_ms": 343,
+      "detail": "(a) 0/0 ready at stop, 1/1 after the frame; (b) task-work-function 0 ms; (c) counter 8 -> 8 -> 8"
+    },
+    {
+      "id": "runner-stateful/deferred-token-verification-pending/task-work-function/drop",
+      "result": "pass",
+      "duration_ms": 346,
+      "detail": "(a) 0/0 ready at stop, 1/1 after the frame; (b) task-work-function 0 ms; (c) counter 8 -> 8 -> 8"
+    },
+    {
+      "id": "runner-stateful/deferred-token-verification-pending/two-origins-at-once/stop",
+      "result": "pass",
+      "duration_ms": 341,
+      "detail": "(a) 0/0 ready at stop, 2/2 after the frame; (b) external-thread 0 ms notification-handler 0 ms; (c) counter 8 -> 8 -> 8"
+    },
+    {
+      "id": "runner-stateful/deferred-token-verification-pending/two-origins-at-once/drop",
+      "result": "pass",
+      "duration_ms": 349,
+      "detail": "(a) 0/0 ready at stop, 2/2 after the frame; (b) notification-handler 0 ms external-thread 0 ms; (c) counter 8 -> 8 -> 8"
+    },
+    {
+      "id": "runner-stateful/task-running/notification-handler/stop",
+      "result": "pass",
+      "duration_ms": 345,
+      "detail": "(a) 0/0 ready at stop, 1/1 after the frame; (b) notification-handler 0 ms; (c) counter 2 -> 2 -> 2"
+    },
+    {
+      "id": "runner-stateful/task-running/notification-handler/drop",
+      "result": "pass",
+      "duration_ms": 342,
+      "detail": "(a) 0/0 ready at stop, 1/1 after the frame; (b) notification-handler 0 ms; (c) counter 2 -> 2 -> 2"
+    },
+    {
+      "id": "runner-stateful/task-running/token-provider-or-verifier/stop",
+      "result": "pass",
+      "duration_ms": 345,
+      "detail": "(a) 0/0 ready at stop, 1/1 after the frame; (b) token-provider-or-verifier 0 ms; (c) counter 5 -> 5 -> 5"
+    },
+    {
+      "id": "runner-stateful/task-running/two-origins-at-once/stop",
+      "result": "pass",
+      "duration_ms": 351,
+      "detail": "(a) 0/0 ready at stop, 1/1 after the frame; (b) external-thread 0 ms notification-handler 0 ms; (c) counter 2 -> 2 -> 2"
+    },
+    {
+      "id": "runner-stateful/task-awaiting-input/notification-handler/stop",
+      "result": "pass",
+      "duration_ms": 345,
+      "detail": "(a) 0/0 ready at stop, 1/1 after the frame; (b) notification-handler 0 ms; (c) counter 2 -> 2 -> 2"
+    },
+    {
+      "id": "runner-stateful/task-awaiting-input/notification-handler/drop",
+      "result": "pass",
+      "duration_ms": 344,
+      "detail": "(a) 0/0 ready at stop, 1/1 after the frame; (b) notification-handler 0 ms; (c) counter 2 -> 2 -> 2"
+    },
+    {
+      "id": "runner-stateful/task-awaiting-input/token-provider-or-verifier/stop",
+      "result": "pass",
+      "duration_ms": 345,
+      "detail": "(a) 0/0 ready at stop, 1/1 after the frame; (b) token-provider-or-verifier 0 ms; (c) counter 5 -> 5 -> 5"
+    },
+    {
+      "id": "runner-stateful/task-awaiting-input/two-origins-at-once/stop",
+      "result": "pass",
+      "duration_ms": 346,
+      "detail": "(a) 0/0 ready at stop, 1/1 after the frame; (b) external-thread 0 ms notification-handler 0 ms; (c) counter 2 -> 2 -> 2"
+    },
+    {
+      "id": "runner-stateless/idle/notification-handler/stop",
+      "result": "pass",
+      "duration_ms": 263,
+      "detail": "(a) 0/0 ready at stop, 1/1 after the frame; (b) notification-handler 0 ms; (c) counter 1 -> 1 -> 1"
+    },
+    {
+      "id": "runner-stateless/idle/notification-handler/drop",
+      "result": "pass",
+      "duration_ms": 262,
+      "detail": "(a) 0/0 ready at stop, 1/1 after the frame; (b) notification-handler 0 ms; (c) counter 1 -> 1 -> 1"
+    },
+    {
+      "id": "runner-stateless/idle/token-provider-or-verifier/stop",
+      "result": "pass",
+      "duration_ms": 264,
+      "detail": "(a) 0/0 ready at stop, 1/1 after the frame; (b) token-provider-or-verifier 0 ms; (c) counter 1 -> 1 -> 1"
+    },
+    {
+      "id": "runner-stateless/idle/two-origins-at-once/stop",
+      "result": "pass",
+      "duration_ms": 266,
+      "detail": "(a) 0/0 ready at stop, 1/1 after the frame; (b) external-thread 0 ms notification-handler 0 ms; (c) counter 1 -> 1 -> 1"
+    },
+    {
+      "id": "runner-stateless/subscription-open/external-thread/stop",
+      "result": "pass",
+      "duration_ms": 266,
+      "detail": "(a) 0/0 ready at stop, 1/1 after the frame; (b) external-thread 0 ms; (c) counter 0 -> 0 -> 0"
+    },
+    {
+      "id": "runner-stateless/subscription-open/external-thread/drop",
+      "result": "pass",
+      "duration_ms": 266,
+      "detail": "(a) 0/0 ready at stop, 1/1 after the frame; (b) external-thread 0 ms; (c) counter 0 -> 0 -> 0"
+    },
+    {
+      "id": "runner-stateless/subscription-open/notification-handler/stop",
+      "result": "pass",
+      "duration_ms": 292,
+      "detail": "(a) 0/0 ready at stop, 2/2 after the frame; (b) notification-handler 0 ms; (c) counter 1 -> 1 -> 1"
+    },
+    {
+      "id": "runner-stateless/subscription-open/notification-handler/drop",
+      "result": "pass",
+      "duration_ms": 291,
+      "detail": "(a) 0/0 ready at stop, 2/2 after the frame; (b) notification-handler 0 ms; (c) counter 1 -> 1 -> 1"
+    },
+    {
+      "id": "runner-stateless/subscription-open/token-provider-or-verifier/stop",
+      "result": "pass",
+      "duration_ms": 290,
+      "detail": "(a) 0/0 ready at stop, 2/2 after the frame; (b) token-provider-or-verifier 0 ms; (c) counter 2 -> 2 -> 2"
+    },
+    {
+      "id": "runner-stateless/subscription-open/task-work-function/stop",
+      "result": "pass",
+      "duration_ms": 293,
+      "detail": "(a) 0/0 ready at stop, 1/1 after the frame; (b) task-work-function 0 ms; (c) counter 2 -> 2 -> 2"
+    },
+    {
+      "id": "runner-stateless/subscription-open/task-work-function/drop",
+      "result": "pass",
+      "duration_ms": 297,
+      "detail": "(a) 0/0 ready at stop, 1/1 after the frame; (b) task-work-function 0 ms; (c) counter 2 -> 2 -> 2"
+    },
+    {
+      "id": "runner-stateless/subscription-open/two-origins-at-once/stop",
+      "result": "pass",
+      "duration_ms": 288,
+      "detail": "(a) 0/0 ready at stop, 2/2 after the frame; (b) external-thread 0 ms notification-handler 0 ms; (c) counter 1 -> 1 -> 1"
+    },
+    {
+      "id": "runner-stateless/deferred-token-verification-pending/external-thread/stop",
+      "result": "pass",
+      "duration_ms": 263,
+      "detail": "(a) 0/0 ready at stop, 1/1 after the frame; (b) external-thread 0 ms; (c) counter 1 -> 1 -> 1"
+    },
+    {
+      "id": "runner-stateless/deferred-token-verification-pending/external-thread/drop",
+      "result": "pass",
+      "duration_ms": 264,
+      "detail": "(a) 0/0 ready at stop, 1/1 after the frame; (b) external-thread 0 ms; (c) counter 1 -> 1 -> 1"
+    },
+    {
+      "id": "runner-stateless/deferred-token-verification-pending/request-handler/stop",
+      "result": "crash",
+      "duration_ms": 16957,
+      "detail": "AddressSanitizer: heap-use-after-free (READ of size 1) at has_value optional:448 <- mcp::server::detail::decorateModernSuccessResponse helpers.cpp:964 <- mcp::server::Server::Core::respondModernDecorated server.cpp:933"
+    },
+    {
+      "id": "runner-stateless/deferred-token-verification-pending/request-handler/drop",
+      "result": "crash",
+      "duration_ms": 16749,
+      "detail": "AddressSanitizer: heap-use-after-free (READ of size 1) at has_value optional:448 <- mcp::server::detail::decorateModernSuccessResponse helpers.cpp:964 <- mcp::server::Server::Core::respondModernDecorated server.cpp:933"
+    },
+    {
+      "id": "runner-stateless/deferred-token-verification-pending/notification-handler/stop",
+      "result": "pass",
+      "duration_ms": 290,
+      "detail": "(a) 0/0 ready at stop, 2/2 after the frame; (b) notification-handler 0 ms; (c) counter 4 -> 4 -> 4"
+    },
+    {
+      "id": "runner-stateless/deferred-token-verification-pending/notification-handler/drop",
+      "result": "pass",
+      "duration_ms": 287,
+      "detail": "(a) 0/0 ready at stop, 2/2 after the frame; (b) notification-handler 0 ms; (c) counter 4 -> 4 -> 4"
+    },
+    {
+      "id": "runner-stateless/deferred-token-verification-pending/token-provider-or-verifier/stop",
+      "result": "pass",
+      "duration_ms": 262,
+      "detail": "(a) 0/0 ready at stop, 2/2 after the frame; (b) token-provider-or-verifier 0 ms; (c) counter 3 -> 3 -> 3"
+    },
+    {
+      "id": "runner-stateless/deferred-token-verification-pending/token-provider-or-verifier/drop",
+      "result": "pass",
+      "duration_ms": 264,
+      "detail": "(a) 0/0 ready at stop, 2/2 after the frame; (b) token-provider-or-verifier 0 ms; (c) counter 3 -> 3 -> 3"
+    },
+    {
+      "id": "runner-stateless/deferred-token-verification-pending/task-work-function/stop",
+      "result": "pass",
+      "duration_ms": 288,
+      "detail": "(a) 0/0 ready at stop, 1/1 after the frame; (b) task-work-function 0 ms; (c) counter 5 -> 5 -> 5"
+    },
+    {
+      "id": "runner-stateless/deferred-token-verification-pending/task-work-function/drop",
+      "result": "pass",
+      "duration_ms": 289,
+      "detail": "(a) 0/0 ready at stop, 1/1 after the frame; (b) task-work-function 0 ms; (c) counter 5 -> 5 -> 5"
+    },
+    {
+      "id": "runner-stateless/deferred-token-verification-pending/two-origins-at-once/stop",
+      "result": "pass",
+      "duration_ms": 288,
+      "detail": "(a) 0/0 ready at stop, 2/2 after the frame; (b) external-thread 0 ms notification-handler 0 ms; (c) counter 4 -> 4 -> 4"
+    },
+    {
+      "id": "runner-stateless/deferred-token-verification-pending/two-origins-at-once/drop",
+      "result": "pass",
+      "duration_ms": 290,
+      "detail": "(a) 0/0 ready at stop, 2/2 after the frame; (b) notification-handler 0 ms external-thread 0 ms; (c) counter 4 -> 4 -> 4"
+    },
+    {
+      "id": "runner-stateless/task-running/notification-handler/stop",
+      "result": "pass",
+      "duration_ms": 292,
+      "detail": "(a) 0/0 ready at stop, 1/1 after the frame; (b) notification-handler 0 ms; (c) counter 4 -> 4 -> 4"
+    },
+    {
+      "id": "runner-stateless/task-running/notification-handler/drop",
+      "result": "pass",
+      "duration_ms": 292,
+      "detail": "(a) 0/0 ready at stop, 1/1 after the frame; (b) notification-handler 0 ms; (c) counter 4 -> 4 -> 4"
+    },
+    {
+      "id": "runner-stateless/task-running/token-provider-or-verifier/stop",
+      "result": "pass",
+      "duration_ms": 293,
+      "detail": "(a) 0/0 ready at stop, 1/1 after the frame; (b) token-provider-or-verifier 0 ms; (c) counter 5 -> 5 -> 5"
+    },
+    {
+      "id": "runner-stateless/task-awaiting-input/notification-handler/stop",
+      "result": "pass",
+      "duration_ms": 286,
+      "detail": "(a) 0/0 ready at stop, 1/1 after the frame; (b) notification-handler 0 ms; (c) counter 3 -> 3 -> 3"
+    },
+    {
+      "id": "runner-stateless/task-awaiting-input/notification-handler/drop",
+      "result": "pass",
+      "duration_ms": 290,
+      "detail": "(a) 0/0 ready at stop, 1/1 after the frame; (b) notification-handler 0 ms; (c) counter 3 -> 3 -> 3"
+    },
+    {
+      "id": "runner-stateless/task-awaiting-input/token-provider-or-verifier/stop",
+      "result": "pass",
+      "duration_ms": 289,
+      "detail": "(a) 0/0 ready at stop, 1/1 after the frame; (b) token-provider-or-verifier 0 ms; (c) counter 4 -> 4 -> 4"
+    },
+    {
+      "id": "runner-stateless/task-awaiting-input/two-origins-at-once/stop",
+      "result": "pass",
+      "duration_ms": 286,
+      "detail": "(a) 0/0 ready at stop, 1/1 after the frame; (b) external-thread 0 ms notification-handler 0 ms; (c) counter 3 -> 3 -> 3"
+    }
+  ]
+}

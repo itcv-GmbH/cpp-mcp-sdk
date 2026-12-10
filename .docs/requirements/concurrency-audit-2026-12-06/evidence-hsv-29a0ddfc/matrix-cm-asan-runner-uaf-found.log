@@ -1,0 +1,68 @@
+pass       1195 ms  [pass] runner-stateful/idle/notification-handler/stop  (a) 0/0 ready at stop, 1/1 after the frame; (b) notification-handler 0 ms; (c) counter 1 -> 1 -> 1
+pass       1190 ms  [pass] runner-stateful/idle/notification-handler/drop  (a) 0/0 ready at stop, 1/1 after the frame; (b) notification-handler 0 ms; (c) counter 1 -> 1 -> 1
+pass       1190 ms  [pass] runner-stateful/idle/token-provider-or-verifier/stop  (a) 0/0 ready at stop, 1/1 after the frame; (b) token-provider-or-verifier 0 ms; (c) counter 3 -> 3 -> 3
+pass       1191 ms  [pass] runner-stateful/idle/two-origins-at-once/stop  (a) 0/0 ready at stop, 1/1 after the frame; (b) external-thread 0 ms notification-handler 0 ms; (c) counter 1 -> 1 -> 1
+pass        321 ms  [pass] runner-stateful/request-in-flight/notification-handler/stop  (a) 1/1 ready at stop, 1/1 after the frame; (b) notification-handler 0 ms; (c) counter 1 -> 1 -> 1
+pass        316 ms  [pass] runner-stateful/request-in-flight/notification-handler/drop  (a) 1/1 ready at stop, 1/1 after the frame; (b) notification-handler 0 ms; (c) counter 1 -> 1 -> 1
+pass        319 ms  [pass] runner-stateful/request-in-flight/token-provider-or-verifier/stop  (a) 1/1 ready at stop, 1/1 after the frame; (b) token-provider-or-verifier 0 ms; (c) counter 3 -> 3 -> 3
+pass       1296 ms  [pass] runner-stateful/request-in-flight-with-timeout/notification-handler/stop  (a) 1/1 ready at stop, 1/1 after the frame; (b) notification-handler 0 ms; (c) counter 1 -> 1 -> 1
+pass       1291 ms  [pass] runner-stateful/request-in-flight-with-timeout/notification-handler/drop  (a) 1/1 ready at stop, 1/1 after the frame; (b) notification-handler 0 ms; (c) counter 1 -> 1 -> 1
+pass       1293 ms  [pass] runner-stateful/request-in-flight-with-timeout/token-provider-or-verifier/stop  (a) 1/1 ready at stop, 1/1 after the frame; (b) token-provider-or-verifier 0 ms; (c) counter 3 -> 3 -> 3
+pass        317 ms  [pass] runner-stateful/deferred-token-verification-pending/external-thread/stop  (a) 0/0 ready at stop, 1/1 after the frame; (b) external-thread 0 ms; (c) counter 5 -> 5 -> 5
+pass        321 ms  [pass] runner-stateful/deferred-token-verification-pending/external-thread/drop  (a) 0/0 ready at stop, 1/1 after the frame; (b) external-thread 0 ms; (c) counter 5 -> 5 -> 5
+pass        350 ms  [pass] runner-stateful/deferred-token-verification-pending/request-handler/stop  (a) 0/0 ready at stop, 2/2 after the frame; (b) request-handler 0 ms; (c) counter 8 -> 8 -> 8
+pass        345 ms  [pass] runner-stateful/deferred-token-verification-pending/request-handler/drop  (a) 0/0 ready at stop, 2/2 after the frame; (b) request-handler 0 ms; (c) counter 8 -> 8 -> 8
+pass        346 ms  [pass] runner-stateful/deferred-token-verification-pending/notification-handler/stop  (a) 0/0 ready at stop, 2/2 after the frame; (b) notification-handler 0 ms; (c) counter 8 -> 8 -> 8
+pass        346 ms  [pass] runner-stateful/deferred-token-verification-pending/notification-handler/drop  (a) 0/0 ready at stop, 2/2 after the frame; (b) notification-handler 0 ms; (c) counter 8 -> 8 -> 8
+pass        342 ms  [pass] runner-stateful/deferred-token-verification-pending/progress-callback/stop  (a) 1/1 ready at stop, 2/2 after the frame; (b) progress-callback 0 ms; (c) counter 8 -> 8 -> 8
+pass        344 ms  [pass] runner-stateful/deferred-token-verification-pending/progress-callback/drop  (a) 1/1 ready at stop, 2/2 after the frame; (b) progress-callback 0 ms; (c) counter 8 -> 8 -> 8
+pass        320 ms  [pass] runner-stateful/deferred-token-verification-pending/token-provider-or-verifier/stop  (a) 0/0 ready at stop, 2/2 after the frame; (b) token-provider-or-verifier 0 ms; (c) counter 7 -> 7 -> 7
+pass        316 ms  [pass] runner-stateful/deferred-token-verification-pending/token-provider-or-verifier/drop  (a) 0/0 ready at stop, 2/2 after the frame; (b) token-provider-or-verifier 0 ms; (c) counter 7 -> 7 -> 7
+pass        343 ms  [pass] runner-stateful/deferred-token-verification-pending/task-work-function/stop  (a) 0/0 ready at stop, 1/1 after the frame; (b) task-work-function 0 ms; (c) counter 8 -> 8 -> 8
+pass        346 ms  [pass] runner-stateful/deferred-token-verification-pending/task-work-function/drop  (a) 0/0 ready at stop, 1/1 after the frame; (b) task-work-function 0 ms; (c) counter 8 -> 8 -> 8
+pass        341 ms  [pass] runner-stateful/deferred-token-verification-pending/two-origins-at-once/stop  (a) 0/0 ready at stop, 2/2 after the frame; (b) external-thread 0 ms notification-handler 0 ms; (c) counter 8 -> 8 -> 8
+pass        349 ms  [pass] runner-stateful/deferred-token-verification-pending/two-origins-at-once/drop  (a) 0/0 ready at stop, 2/2 after the frame; (b) notification-handler 0 ms external-thread 0 ms; (c) counter 8 -> 8 -> 8
+pass        345 ms  [pass] runner-stateful/task-running/notification-handler/stop  (a) 0/0 ready at stop, 1/1 after the frame; (b) notification-handler 0 ms; (c) counter 2 -> 2 -> 2
+pass        342 ms  [pass] runner-stateful/task-running/notification-handler/drop  (a) 0/0 ready at stop, 1/1 after the frame; (b) notification-handler 0 ms; (c) counter 2 -> 2 -> 2
+pass        345 ms  [pass] runner-stateful/task-running/token-provider-or-verifier/stop  (a) 0/0 ready at stop, 1/1 after the frame; (b) token-provider-or-verifier 0 ms; (c) counter 5 -> 5 -> 5
+pass        351 ms  [pass] runner-stateful/task-running/two-origins-at-once/stop  (a) 0/0 ready at stop, 1/1 after the frame; (b) external-thread 0 ms notification-handler 0 ms; (c) counter 2 -> 2 -> 2
+pass        345 ms  [pass] runner-stateful/task-awaiting-input/notification-handler/stop  (a) 0/0 ready at stop, 1/1 after the frame; (b) notification-handler 0 ms; (c) counter 2 -> 2 -> 2
+pass        344 ms  [pass] runner-stateful/task-awaiting-input/notification-handler/drop  (a) 0/0 ready at stop, 1/1 after the frame; (b) notification-handler 0 ms; (c) counter 2 -> 2 -> 2
+pass        345 ms  [pass] runner-stateful/task-awaiting-input/token-provider-or-verifier/stop  (a) 0/0 ready at stop, 1/1 after the frame; (b) token-provider-or-verifier 0 ms; (c) counter 5 -> 5 -> 5
+pass        346 ms  [pass] runner-stateful/task-awaiting-input/two-origins-at-once/stop  (a) 0/0 ready at stop, 1/1 after the frame; (b) external-thread 0 ms notification-handler 0 ms; (c) counter 2 -> 2 -> 2
+pass        263 ms  [pass] runner-stateless/idle/notification-handler/stop  (a) 0/0 ready at stop, 1/1 after the frame; (b) notification-handler 0 ms; (c) counter 1 -> 1 -> 1
+pass        262 ms  [pass] runner-stateless/idle/notification-handler/drop  (a) 0/0 ready at stop, 1/1 after the frame; (b) notification-handler 0 ms; (c) counter 1 -> 1 -> 1
+pass        264 ms  [pass] runner-stateless/idle/token-provider-or-verifier/stop  (a) 0/0 ready at stop, 1/1 after the frame; (b) token-provider-or-verifier 0 ms; (c) counter 1 -> 1 -> 1
+pass        266 ms  [pass] runner-stateless/idle/two-origins-at-once/stop  (a) 0/0 ready at stop, 1/1 after the frame; (b) external-thread 0 ms notification-handler 0 ms; (c) counter 1 -> 1 -> 1
+pass        266 ms  [pass] runner-stateless/subscription-open/external-thread/stop  (a) 0/0 ready at stop, 1/1 after the frame; (b) external-thread 0 ms; (c) counter 0 -> 0 -> 0
+pass        266 ms  [pass] runner-stateless/subscription-open/external-thread/drop  (a) 0/0 ready at stop, 1/1 after the frame; (b) external-thread 0 ms; (c) counter 0 -> 0 -> 0
+pass        292 ms  [pass] runner-stateless/subscription-open/notification-handler/stop  (a) 0/0 ready at stop, 2/2 after the frame; (b) notification-handler 0 ms; (c) counter 1 -> 1 -> 1
+pass        291 ms  [pass] runner-stateless/subscription-open/notification-handler/drop  (a) 0/0 ready at stop, 2/2 after the frame; (b) notification-handler 0 ms; (c) counter 1 -> 1 -> 1
+pass        290 ms  [pass] runner-stateless/subscription-open/token-provider-or-verifier/stop  (a) 0/0 ready at stop, 2/2 after the frame; (b) token-provider-or-verifier 0 ms; (c) counter 2 -> 2 -> 2
+pass        293 ms  [pass] runner-stateless/subscription-open/task-work-function/stop  (a) 0/0 ready at stop, 1/1 after the frame; (b) task-work-function 0 ms; (c) counter 2 -> 2 -> 2
+pass        297 ms  [pass] runner-stateless/subscription-open/task-work-function/drop  (a) 0/0 ready at stop, 1/1 after the frame; (b) task-work-function 0 ms; (c) counter 2 -> 2 -> 2
+pass        288 ms  [pass] runner-stateless/subscription-open/two-origins-at-once/stop  (a) 0/0 ready at stop, 2/2 after the frame; (b) external-thread 0 ms notification-handler 0 ms; (c) counter 1 -> 1 -> 1
+pass        263 ms  [pass] runner-stateless/deferred-token-verification-pending/external-thread/stop  (a) 0/0 ready at stop, 1/1 after the frame; (b) external-thread 0 ms; (c) counter 1 -> 1 -> 1
+pass        264 ms  [pass] runner-stateless/deferred-token-verification-pending/external-thread/drop  (a) 0/0 ready at stop, 1/1 after the frame; (b) external-thread 0 ms; (c) counter 1 -> 1 -> 1
+crash     16957 ms  [pass] runner-stateless/deferred-token-verification-pending/request-handler/stop  AddressSanitizer: heap-use-after-free (READ of size 1) at has_value optional:448 <- mcp::server::detail::decorateModernSuccessResponse helpers.cpp:964 <- mcp::server::Server::Core::respondModernDecorated server.cpp:933
+crash     16749 ms  [pass] runner-stateless/deferred-token-verification-pending/request-handler/drop  AddressSanitizer: heap-use-after-free (READ of size 1) at has_value optional:448 <- mcp::server::detail::decorateModernSuccessResponse helpers.cpp:964 <- mcp::server::Server::Core::respondModernDecorated server.cpp:933
+pass        290 ms  [pass] runner-stateless/deferred-token-verification-pending/notification-handler/stop  (a) 0/0 ready at stop, 2/2 after the frame; (b) notification-handler 0 ms; (c) counter 4 -> 4 -> 4
+pass        287 ms  [pass] runner-stateless/deferred-token-verification-pending/notification-handler/drop  (a) 0/0 ready at stop, 2/2 after the frame; (b) notification-handler 0 ms; (c) counter 4 -> 4 -> 4
+pass        262 ms  [pass] runner-stateless/deferred-token-verification-pending/token-provider-or-verifier/stop  (a) 0/0 ready at stop, 2/2 after the frame; (b) token-provider-or-verifier 0 ms; (c) counter 3 -> 3 -> 3
+pass        264 ms  [pass] runner-stateless/deferred-token-verification-pending/token-provider-or-verifier/drop  (a) 0/0 ready at stop, 2/2 after the frame; (b) token-provider-or-verifier 0 ms; (c) counter 3 -> 3 -> 3
+pass        288 ms  [pass] runner-stateless/deferred-token-verification-pending/task-work-function/stop  (a) 0/0 ready at stop, 1/1 after the frame; (b) task-work-function 0 ms; (c) counter 5 -> 5 -> 5
+pass        289 ms  [pass] runner-stateless/deferred-token-verification-pending/task-work-function/drop  (a) 0/0 ready at stop, 1/1 after the frame; (b) task-work-function 0 ms; (c) counter 5 -> 5 -> 5
+pass        288 ms  [pass] runner-stateless/deferred-token-verification-pending/two-origins-at-once/stop  (a) 0/0 ready at stop, 2/2 after the frame; (b) external-thread 0 ms notification-handler 0 ms; (c) counter 4 -> 4 -> 4
+pass        290 ms  [pass] runner-stateless/deferred-token-verification-pending/two-origins-at-once/drop  (a) 0/0 ready at stop, 2/2 after the frame; (b) notification-handler 0 ms external-thread 0 ms; (c) counter 4 -> 4 -> 4
+pass        292 ms  [pass] runner-stateless/task-running/notification-handler/stop  (a) 0/0 ready at stop, 1/1 after the frame; (b) notification-handler 0 ms; (c) counter 4 -> 4 -> 4
+pass        292 ms  [pass] runner-stateless/task-running/notification-handler/drop  (a) 0/0 ready at stop, 1/1 after the frame; (b) notification-handler 0 ms; (c) counter 4 -> 4 -> 4
+pass        293 ms  [pass] runner-stateless/task-running/token-provider-or-verifier/stop  (a) 0/0 ready at stop, 1/1 after the frame; (b) token-provider-or-verifier 0 ms; (c) counter 5 -> 5 -> 5
+pass        286 ms  [pass] runner-stateless/task-awaiting-input/notification-handler/stop  (a) 0/0 ready at stop, 1/1 after the frame; (b) notification-handler 0 ms; (c) counter 3 -> 3 -> 3
+pass        290 ms  [pass] runner-stateless/task-awaiting-input/notification-handler/drop  (a) 0/0 ready at stop, 1/1 after the frame; (b) notification-handler 0 ms; (c) counter 3 -> 3 -> 3
+pass        289 ms  [pass] runner-stateless/task-awaiting-input/token-provider-or-verifier/stop  (a) 0/0 ready at stop, 1/1 after the frame; (b) token-provider-or-verifier 0 ms; (c) counter 4 -> 4 -> 4
+pass        286 ms  [pass] runner-stateless/task-awaiting-input/two-origins-at-once/stop  (a) 0/0 ready at stop, 1/1 after the frame; (b) external-thread 0 ms notification-handler 0 ms; (c) counter 3 -> 3 -> 3
+
+63 cells (address build, lane L6-cm-matrix-asan): crash=2, pass=61
+MISMATCH runner-stateless/deferred-token-verification-pending/request-handler/stop: status pass, observed crash: AddressSanitizer: heap-use-after-free (READ of size 1) at has_value optional:448 <- mcp::server::detail::decorateModernSuccessResponse helpers.cpp:964 <- mcp::server::Server::Core::respondModernDecorated server.cpp:933
+MISMATCH runner-stateless/deferred-token-verification-pending/request-handler/drop: status pass, observed crash: AddressSanitizer: heap-use-after-free (READ of size 1) at has_value optional:448 <- mcp::server::detail::decorateModernSuccessResponse helpers.cpp:964 <- mcp::server::Server::Core::respondModernDecorated server.cpp:933
+wrote .docs/requirements/concurrency-audit-2026-12-06/evidence-hsv-29a0ddfc/matrix-cm-asan-runner-pass.json

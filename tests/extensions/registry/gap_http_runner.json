@@ -212,6 +212,26 @@
       "lane": "L1",
       "test": "mcp_sdk_test_concurrency_gap_http_runner",
       "case": "http runner: stop() settles a deferred token verification and a kept verification task never calls the verifier after the stop returned"
+    },
+    {
+      "id": "GAP-P-518",
+      "polarity": "positive",
+      "rows": [
+        "F1-03"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_http_runner",
+      "case": "http runner: the notification 202 confirms routing, not handler completion"
+    },
+    {
+      "id": "GAP-P-519",
+      "polarity": "positive",
+      "rows": [
+        "F1-03"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_http_runner",
+      "case": "http runner: a throwing notification handler is reported after the 202 and the POST is never refused"
     }
   ]
 }

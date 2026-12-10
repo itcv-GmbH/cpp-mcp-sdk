@@ -428,6 +428,16 @@ private:
     bool taskAugmented = false;
     bool cancelled = false;
     bool removed = false;
+    /// True when dispatchInbound() posted the handler to the handler executor (the
+    /// async path); false for the synchronous dispatchRequest() path, whose handler
+    /// runs on the caller's stack. sweepInbound() leaves only an async entry whose
+    /// handler is still running alone - see its comment.
+    bool asyncDispatch = false;
+    /// True while runInboundHandler() is invoking this entry's handler. An async entry
+    /// whose handler is still running must not be completed by a sweep made from that
+    /// handler's own stop(): the completion's captures would be released while the
+    /// handler's stack is still unwinding through them.
+    bool handlerRunning = false;
     std::optional<RequestId> progressToken;
     std::optional<double> lastEmittedProgress;
     std::optional<InboundStart> start;
@@ -1750,6 +1760,7 @@ private:
     entry->method = request.method;
     entry->taskAugmented = util::cancellation::isTaskAugmentedRequest(request);
     entry->progressToken = util::progress::extractProgressToken(request);
+    entry->asyncDispatch = queuedStart.has_value();
     const std::string &sender = entry->sender;
 
     const std::scoped_lock lock(mutex_);
@@ -1871,21 +1882,6 @@ private:
     }
   }
 
-  auto takeInboundLocked() noexcept -> InboundSenderMap
-  {
-    for (const auto &senderEntry : inboundRequestsBySender_)
-    {
-      for (const auto &requestEntry : senderEntry.second)
-      {
-        requestEntry.second->removed = true;
-      }
-    }
-    InboundSenderMap taken = std::move(inboundRequestsBySender_);
-    inboundRequestsBySender_.clear();
-    inboundRequestIdsByProgressTokenBySender_.clear();
-    return taken;
-  }
-
   auto findInboundByProgressTokenLocked(const std::string &sender, const RequestId &progressToken) -> InboundEntry *
   {
     const auto tokensIt = inboundRequestIdsByProgressTokenBySender_.find(sender);
@@ -1962,6 +1958,10 @@ private:
       rejectInbound(entry, "Failed to dispatch inbound request.");
       return;
     }
+    {
+      const std::scoped_lock lock(mutex_);
+      entry->handlerRunning = true;
+    }
     try
     {
       handler(context, request, std::move(responder));
@@ -1970,6 +1970,10 @@ private:
     {
       static_cast<void>(responder.respond(detail::makeInternalErrorResponse(request.id, "Request handler threw an exception.")));
       reportCurrentException(errorReporter_, "Router::dispatchRequest(sync handler)");
+    }
+    {
+      const std::scoped_lock lock(mutex_);
+      entry->handlerRunning = false;
     }
   }
 
@@ -2002,24 +2006,54 @@ private:
     static_cast<void>(completeWith(entry->completion, detail::makeInternalErrorResponse(entry->id, std::move(message))));
   }
 
-  /// Fails every pending inbound request with @p reason. Handlers that have not started never run.
+  /// Fails every pending inbound request with @p reason, except an async entry whose
+  /// handler is still running (handlerRunning). An async entry whose handler has not
+  /// started never runs and is failed here; one whose handler has started and returned
+  /// is failed here too. Only a handler that is still running is left alone, because a
+  /// sweep made from that handler's own stop() would release whatever the completion
+  /// captures - on the runner's request path, the server reference - while the handler's
+  /// stack is still unwinding through it: the use-after-free the H5 ASan verification
+  /// found (respondModernDecorated reading configuration_.serverInfo after stopAllServers
+  /// had freed the stateless server). The running handler answers the request instead -
+  /// plan 6.5 waits for a running user callback and delivers its answer after stop()
+  /// returned (GAP-P-320). The synchronous path keeps failing its pending requests here,
+  /// as before.
   auto sweepInbound(const std::string &reason) -> std::size_t
   {
     const auto frame = activity_.tryEnter();
-    InboundSenderMap swept;
+    // Released after the lock is gone: an entry holds its handler and its request.
+    std::vector<std::shared_ptr<InboundEntry>> swept;
     {
       const std::scoped_lock lock(mutex_);
-      swept = takeInboundLocked();
+      for (const auto &senderEntry : inboundRequestsBySender_)
+      {
+        for (const auto &requestEntry : senderEntry.second)
+        {
+          const std::shared_ptr<InboundEntry> &entry = requestEntry.second;
+          // An async entry whose handler is still running is left alone: that handler
+          // answers the request after stop() returned (plan 6.5 / GAP-P-320), and a
+          // sweep made from the handler's own stop() must not release the completion's
+          // captures while its stack is still unwinding. The synchronous path, and an
+          // async entry whose handler has started and returned or not yet started, is
+          // failed here.
+          if (entry->asyncDispatch && entry->handlerRunning)
+          {
+            continue;
+          }
+          swept.push_back(entry);
+        }
+      }
+      for (const std::shared_ptr<InboundEntry> &entry : swept)
+      {
+        removeInboundLocked(*entry);
+      }
     }
     std::size_t completedCount = 0;
-    for (const auto &senderEntry : swept)
+    for (const std::shared_ptr<InboundEntry> &entry : swept)
     {
-      for (const auto &requestEntry : senderEntry.second)
+      if (completeWith(entry->completion, detail::makeInternalErrorResponse(entry->id, reason)))
       {
-        if (completeWith(requestEntry.second->completion, detail::makeInternalErrorResponse(requestEntry.first, reason)))
-        {
-          ++completedCount;
-        }
+        ++completedCount;
       }
     }
     return completedCount;

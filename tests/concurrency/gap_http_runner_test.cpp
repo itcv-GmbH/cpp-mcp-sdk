@@ -1776,3 +1776,177 @@ TEST_CASE("http runner: stop() settles a deferred token verification and a kept 
   const int callsAfterRelease = verifierCalls->load();
   CHECK(callsAfterRelease == callsAtStop);
 }
+
+namespace
+{
+
+/// What the two notification-semantics pins (GAP-P-518/519) report to their
+/// case: handler entry, the release gate, completion, and error reports.
+struct NotificationPinState
+{
+  Gate entered;
+  Gate release;
+  std::atomic<bool> completed {false};
+  std::mutex reportsMutex;
+  std::vector<std::string> reports;
+
+  auto record(std::string report) -> void
+  {
+    const std::scoped_lock lock(reportsMutex);
+    reports.push_back(std::move(report));
+  }
+
+  auto reportCount() -> std::size_t
+  {
+    const std::scoped_lock lock(reportsMutex);
+    return reports.size();
+  }
+
+  auto joinedReports() -> std::string
+  {
+    const std::scoped_lock lock(reportsMutex);
+    std::string joined;
+    for (const std::string &report : reports)
+    {
+      joined += report + "\n";
+    }
+    return joined;
+  }
+};
+
+/// Opens the pin's release gate when the scope ends, so a case that fails
+/// half way does not leave its handler parked on the backstop. Declare it
+/// after the runner: it runs before the runner is destroyed.
+class ReleaseNotificationPinOnExit
+{
+public:
+  explicit ReleaseNotificationPinOnExit(std::shared_ptr<NotificationPinState> state)
+    : state_(std::move(state))
+  {
+  }
+
+  ~ReleaseNotificationPinOnExit() { state_->release.open(); }
+
+  ReleaseNotificationPinOnExit(const ReleaseNotificationPinOnExit &) = delete;
+  auto operator=(const ReleaseNotificationPinOnExit &) -> ReleaseNotificationPinOnExit & = delete;
+
+private:
+  std::shared_ptr<NotificationPinState> state_;
+};
+
+constexpr std::string_view kPinMethod518 = "test/pin-518";
+constexpr std::string_view kPinMethod519 = "test/pin-519";
+
+auto makeNotificationJson(std::string_view method) -> std::string
+{
+  return R"({"jsonrpc":"2.0","method":")" + std::string(method) + R"(","params":{}})";
+}
+
+auto makePinServerConfiguration() -> mcp::server::ServerConfiguration
+{
+  mcp::server::ServerConfiguration configuration;
+  configuration.capabilities =
+    mcp::lifecycle::session::ServerCapabilities(std::nullopt, std::nullopt, std::nullopt, std::nullopt, mcp::lifecycle::session::ToolsCapability {}, std::nullopt, std::nullopt);
+  return configuration;
+}
+
+}  // namespace
+
+TEST_CASE("http runner: the notification 202 confirms routing, not handler completion", "[concurrency][gap][GAP-P-518]")
+{
+  // HSV named behavior change (29a0ddfc): the notification handler execution
+  // is posted as its own guarded task; the 202 is the routing decision and
+  // arrives while the handler has not run to completion (fire-and-forget).
+  const auto state = std::make_shared<NotificationPinState>();
+  mcp::server::StreamableHttpServerRunnerOptions options = makeRunnerOptions(true);
+  mcp::server::StreamableHttpServerRunner runner(
+    [state]() -> std::shared_ptr<mcp::server::Server>
+    {
+      auto server = mcp::server::Server::create(makePinServerConfiguration());
+      server->registerNotificationHandler(std::string(kPinMethod518),
+                                          [state](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Notification &) -> void
+                                          {
+                                            state->entered.open();
+                                            static_cast<void>(state->release.waitFor(kHandlerBackstop));
+                                            state->completed.store(true);
+                                          });
+      return server;
+    },
+    std::move(options));
+  runner.start();
+  const ReleaseNotificationPinOnExit releaseOnExit(state);
+  const std::string url = endpointUrl(runner);
+  const std::string sessionId = initializeSession(url);
+
+  // The POST is answered while its handler is still blocked on the release
+  // gate: the 202 does not wait for handler completion.
+  Exchange post(url, makePost(makeNotificationJson(kPinMethod518), sessionId));
+  REQUIRE(post.waitFor(kMustHappen));
+  const mcp_http::ServerResponse response = post.get();
+  INFO("notification POST: " << describe(response));
+  REQUIRE(response.statusCode == kHttpAccepted);
+
+  // The posted task ran the handler (it entered) and the handler has not
+  // completed: the release gate is still closed, so completion is impossible
+  // until the case opens it - after the 202 arrived.
+  REQUIRE(state->entered.waitFor(kMustHappen));
+  CHECK_FALSE(state->completed.load());
+
+  state->release.open();
+  REQUIRE(cm03Eventually([state]() -> bool { return state->completed.load(); }));
+
+  runner.stop();
+}
+
+TEST_CASE("http runner: a throwing notification handler is reported after the 202 and the POST is never refused", "[concurrency][gap][GAP-P-519]")
+{
+  // HSV named behavior change (29a0ddfc): an exception thrown while the
+  // server routes and runs a notification is reported through the error
+  // reporter instead of turning the POST into a 400 (F1-03: notifications
+  // cannot be refused). The handler throws only after the case releases it -
+  // after the 202 arrived - so the report is causally after the response.
+  const auto state = std::make_shared<NotificationPinState>();
+  mcp::server::StreamableHttpServerRunnerOptions options = makeRunnerOptions(true);
+  mcp::server::StreamableHttpServerRunner runner(
+    [state]() -> std::shared_ptr<mcp::server::Server>
+    {
+      mcp::server::ServerConfiguration configuration = makePinServerConfiguration();
+      configuration.sessionOptions.errorReporter = [state](const mcp::sdk::ErrorEvent &event) -> void
+      { state->record(std::string(event.component()) + ": " + std::string(event.message())); };
+      auto server = mcp::server::Server::create(std::move(configuration));
+      server->registerNotificationHandler(std::string(kPinMethod519),
+                                          [state](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Notification &) -> void
+                                          {
+                                            state->entered.open();
+                                            static_cast<void>(state->release.waitFor(kHandlerBackstop));
+                                            throw std::runtime_error("pin-519 handler throw");
+                                          });
+      return server;
+    },
+    std::move(options));
+  runner.start();
+  const ReleaseNotificationPinOnExit releaseOnExit(state);
+  const std::string url = endpointUrl(runner);
+  const std::string sessionId = initializeSession(url);
+
+  // The POST is accepted: a throwing notification handler never turns the
+  // response into a 400.
+  Exchange post(url, makePost(makeNotificationJson(kPinMethod519), sessionId));
+  REQUIRE(post.waitFor(kMustHappen));
+  const mcp_http::ServerResponse response = post.get();
+  INFO("notification POST: " << describe(response));
+  REQUIRE(response.statusCode == kHttpAccepted);
+
+  // The handler ran and parks just before its throw; the case releases it
+  // only now, after the 202 arrived.
+  REQUIRE(state->entered.waitFor(kMustHappen));
+  state->release.open();
+
+  // The throw is reported through the error reporter - not swallowed, not
+  // mapped to a 400.
+  REQUIRE(cm03Eventually([state]() -> bool { return state->reportCount() > 0; }));
+  INFO("reports:\n" << state->joinedReports());
+  CHECK(state->joinedReports().find("pin-519 handler throw") != std::string::npos);
+
+  runner.stop();
+}

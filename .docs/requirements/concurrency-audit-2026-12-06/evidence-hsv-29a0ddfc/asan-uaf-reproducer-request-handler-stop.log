@@ -1,0 +1,220 @@
+Filters: [cm-matrix-cell]
+Randomness seeded to: 172308754
+=================================================================
+==57011==ERROR: AddressSanitizer: heap-use-after-free on address 0x61b000002508 at pc 0x00010291a20c bp 0x00016eec17f0 sp 0x00016eec17e8
+READ of size 1 at 0x61b000002508 thread T39
+    #0 0x00010291a208 in has_value optional:448
+    #1 0x00010291a208 in mcp::server::detail::decorateModernSuccessResponse(mcp::jsonrpc::SuccessResponse&, std::__1::optional<mcp::lifecycle::session::Implementation> const&) helpers.cpp:964
+    #2 0x00010293a124 in mcp::server::Server::Core::respondModernDecorated(std::__1::variant<mcp::jsonrpc::SuccessResponse, mcp::jsonrpc::ErrorResponse>, mcp::jsonrpc::Request const&, mcp::jsonrpc::Responder) const server.cpp:933
+    #3 0x000102954938 in operator() server_core_handlers.cpp:178
+    #4 0x000102954938 in __invoke<(lambda at /Users/ben/Development/ordis/mcp/.worktrees/rt/src/server/server_core_handlers.cpp:177:39) &, const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Request &, mcp::jsonrpc::Responder> invoke.h:90
+    #5 0x000102954938 in __call<(lambda at /Users/ben/Development/ordis/mcp/.worktrees/rt/src/server/server_core_handlers.cpp:177:39) &, const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Request &, mcp::jsonrpc::Responder> invoke.h:350
+    #6 0x000102954938 in __invoke_r<void, (lambda at /Users/ben/Development/ordis/mcp/.worktrees/rt/src/server/server_core_handlers.cpp:177:39) &, const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Request &, mcp::jsonrpc::Responder> invoke.h:356
+    #7 0x000102954938 in std::__1::__function::__func<mcp::server::Server::Core::registerCoreHandlers()::$_7, void (mcp::jsonrpc::RequestContext const&, mcp::jsonrpc::Request const&, mcp::jsonrpc::Responder)>::operator()(mcp::jsonrpc::RequestContext const&, mcp::jsonrpc::Request const&, mcp::jsonrpc::Responder&&) function.h:172
+    #8 0x0001026a3334 in mcp::jsonrpc::Router::Core::runInboundHandler(std::__1::shared_ptr<mcp::jsonrpc::Router::Core::InboundEntry> const&, std::__1::function<void (mcp::jsonrpc::RequestContext const&, mcp::jsonrpc::Request const&, mcp::jsonrpc::Responder)> const&, mcp::jsonrpc::RequestContext const&, mcp::jsonrpc::Request const&) router.cpp:1967
+    #9 0x0001026ceec4 in mcp::jsonrpc::Router::Core::startInbound(std::__1::shared_ptr<mcp::jsonrpc::Router::Core::InboundEntry> const&) router.cpp:1949
+    #10 0x0001026cfcc8 in mcp::jsonrpc::Router::Core::dispatchInbound(mcp::jsonrpc::RequestContext const&, mcp::jsonrpc::Request const&, mcp::detail::Completion<std::__1::variant<mcp::jsonrpc::SuccessResponse, mcp::jsonrpc::ErrorResponse>>)::'lambda'()::operator()() const router.cpp:764
+    #11 0x0001026d0498 in operator() bind_handler.hpp:56
+    #12 0x0001026d0498 in void boost::asio::detail::executor_function::complete<boost::asio::detail::binder0<mcp::jsonrpc::Router::Core::dispatchInbound(mcp::jsonrpc::RequestContext const&, mcp::jsonrpc::Request const&, mcp::detail::Completion<std::__1::variant<mcp::jsonrpc::SuccessResponse, mcp::jsonrpc::ErrorResponse>>)::'lambda'()>, std::__1::allocator<void>>(boost::asio::detail::executor_function::impl_base*, bool) executor_function.hpp:113
+    #13 0x0001028a9678 in operator() executor_function.hpp:61
+    #14 0x0001028a9678 in void mcp::runtime::Runtime::State::OwnedExecutor::execute<boost::asio::detail::executor_function>(boost::asio::detail::executor_function&&) const::'lambda'()::operator()() runtime.cpp:312
+    #15 0x0001028a9a40 in boost::asio::detail::executor_op<void mcp::runtime::Runtime::State::OwnedExecutor::execute<boost::asio::detail::executor_function>(boost::asio::detail::executor_function&&) const::'lambda'(), std::__1::allocator<void>, boost::asio::detail::scheduler_operation>::do_complete(void*, boost::asio::detail::scheduler_operation*, boost::system::error_code const&, unsigned long) executor_op.hpp:70
+    #16 0x00010259f1b4 in complete scheduler_operation.hpp:40
+    #17 0x00010259f1b4 in boost::asio::detail::scheduler::do_run_one(boost::asio::detail::conditionally_enabled_mutex::scoped_lock&, boost::asio::detail::scheduler_thread_info&, boost::system::error_code const&) scheduler.ipp:501
+    #18 0x00010259e374 in boost::asio::detail::scheduler::run(boost::system::error_code&) scheduler.ipp:217
+    #19 0x000102893790 in run io_context.ipp:63
+    #20 0x000102893790 in operator() runtime.cpp:517
+    #21 0x000102893790 in operator() thread_boundary.hpp:34
+    #22 0x000102893790 in __invoke<(lambda at /Users/ben/Development/ordis/mcp/.worktrees/rt/include/mcp/detail/thread_boundary.hpp:30:10)> invoke.h:90
+    #23 0x000102893790 in __thread_execute<std::__1::unique_ptr<std::__1::__thread_struct, std::__1::default_delete<std::__1::__thread_struct> >, (lambda at /Users/ben/Development/ordis/mcp/.worktrees/rt/include/mcp/detail/thread_boundary.hpp:30:10), 0UL> thread.h:161
+    #24 0x000102893790 in _ZNSt3__114__thread_proxyB9nqe220106INS_5tupleIJNS_10unique_ptrINS_15__thread_structENS_14default_deleteIS3_EEEEZN3mcp6detail14threadBoundaryIZNS7_7runtime7Runtime11WorkerGroup16spawnPoolWorkersERKNS_10shared_ptrINSB_5StateEEERNSA_12_GLOBAL__N_116ManagedIoContextEmPKcRNS_6vectorINS_6threadENS_9allocatorISO_EEEERNSN_INSD_INS_6atomicIbEEEENSP_ISV_EEEEEUlvE_EEDaT_NS_8functionIFvRKNS7_3sdk10ErrorEventEEEENS_17basic_string_viewIcNS_11char_traitsIcEEEEEUlvE_EEEEEPvS1F_ thread.h:169
+    #25 0x0001060d5e64 in asan_thread_start(void*)+0x4c (libclang_rt.asan_osx_dynamic.dylib:arm64e+0x3de64)
+    #26 0x0001a0829cfc in _pthread_start+0x84 (libsystem_pthread.dylib:arm64e+0x6cfc)
+    #27 0x0001a0824ce8 in thread_start+0x4 (libsystem_pthread.dylib:arm64e+0x1ce8)
+
+0x61b000002508 is located 392 bytes inside of 1424-byte region [0x61b000002380,0x61b000002910)
+freed by thread T39 here:
+    #0 0x0001060e8558 in _ZdlPv+0x74 (libclang_rt.asan_osx_dynamic.dylib:arm64e+0x50558)
+    #1 0x000102926fa4 in __release_shared shared_count.h:101
+    #2 0x000102926fa4 in ~shared_ptr shared_ptr.h:503
+    #3 0x000102926fa4 in ~shared_ptr shared_ptr.h:501
+    #4 0x000102926fa4 in mcp::server::Server::~Server() server.cpp:130
+    #5 0x0001029f3718 in __release_shared shared_count.h:65
+    #6 0x0001029f3718 in __release_shared shared_count.h:100
+    #7 0x0001029f3718 in ~shared_ptr shared_ptr.h:503
+    #8 0x0001029f3718 in ~shared_ptr shared_ptr.h:501
+    #9 0x0001029f3718 in mcp::server::StreamableHttpServerRunner::Impl::stopAllServers() streamable_http_runner.cpp:712
+    #10 0x0001029f2d80 in mcp::server::StreamableHttpServerRunner::stop() streamable_http_runner.cpp:1817
+    #11 0x000102626c24 in operator() function.h:273
+    #12 0x000102626c24 in operator() function.h:754
+    #13 0x000102626c24 in (anonymous namespace)::fireStop((anonymous namespace)::Rig&, std::__1::basic_string_view<char, std::__1::char_traits<char>>, (anonymous namespace)::Slot) matrix_server.cpp:356
+    #14 0x000102626798 in operator() matrix_server.cpp:723
+    #15 0x000102626798 in __invoke<(lambda at /Users/ben/Development/ordis/mcp/.worktrees/rt/tests/concurrency/teardown_matrix/matrix_server.cpp:718:24) &, const mcp::server::ToolCallContext &> invoke.h:90
+    #16 0x000102626798 in __call<(lambda at /Users/ben/Development/ordis/mcp/.worktrees/rt/tests/concurrency/teardown_matrix/matrix_server.cpp:718:24) &, const mcp::server::ToolCallContext &> invoke.h:342
+    #17 0x000102626798 in __invoke_r<mcp::server::CallToolResult, (lambda at /Users/ben/Development/ordis/mcp/.worktrees/rt/tests/concurrency/teardown_matrix/matrix_server.cpp:718:24) &, const mcp::server::ToolCallContext &> invoke.h:356
+    #18 0x000102626798 in std::__1::__function::__func<(anonymous namespace)::makeServer(std::__1::shared_ptr<(anonymous namespace)::Rig> const&)::$_1, mcp::server::CallToolResult (mcp::server::ToolCallContext const&)>::operator()(mcp::server::ToolCallContext const&) function.h:172
+    #19 0x000102910484 in operator() function.h:273
+    #20 0x000102910484 in operator() function.h:754
+    #21 0x000102910484 in mcp::server::detail::executeToolCall(mcp::jsonrpc::RequestContext const&, std::__1::variant<long long, std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char>>> const&, std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char>> const&, mcp::server::ToolDefinition const&, std::__1::function<mcp::server::CallToolResult (mcp::server::ToolCallContext const&)> const&, jsoncons::basic_json<char, jsoncons::sorted_policy, std::__1::allocator<char>>, std::__1::optional<std::__1::map<std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char>>, jsoncons::basic_json<char, jsoncons::sorted_policy, std::__1::allocator<char>>, std::__1::less<std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char>>>, std::__1::allocator<std::__1::pair<std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char>> const, jsoncons::basic_json<char, jsoncons::sorted_policy, std::__1::allocator<char>>>>>>, std::__1::optional<std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char>>>, std::__1::optional<mcp::server::ToolTaskLaunch>*) helpers.cpp:477
+    #22 0x0001029a4e34 in mcp::server::Server::Core::handleToolsCallRequest(mcp::jsonrpc::RequestContext const&, mcp::jsonrpc::Request const&) server_tools.cpp:590
+    #23 0x000102954918 in operator() server_core_handlers.cpp:178
+    #24 0x000102954918 in __invoke<(lambda at /Users/ben/Development/ordis/mcp/.worktrees/rt/src/server/server_core_handlers.cpp:177:39) &, const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Request &, mcp::jsonrpc::Responder> invoke.h:90
+    #25 0x000102954918 in __call<(lambda at /Users/ben/Development/ordis/mcp/.worktrees/rt/src/server/server_core_handlers.cpp:177:39) &, const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Request &, mcp::jsonrpc::Responder> invoke.h:350
+    #26 0x000102954918 in __invoke_r<void, (lambda at /Users/ben/Development/ordis/mcp/.worktrees/rt/src/server/server_core_handlers.cpp:177:39) &, const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Request &, mcp::jsonrpc::Responder> invoke.h:356
+    #27 0x000102954918 in std::__1::__function::__func<mcp::server::Server::Core::registerCoreHandlers()::$_7, void (mcp::jsonrpc::RequestContext const&, mcp::jsonrpc::Request const&, mcp::jsonrpc::Responder)>::operator()(mcp::jsonrpc::RequestContext const&, mcp::jsonrpc::Request const&, mcp::jsonrpc::Responder&&) function.h:172
+    #28 0x0001026a3334 in mcp::jsonrpc::Router::Core::runInboundHandler(std::__1::shared_ptr<mcp::jsonrpc::Router::Core::InboundEntry> const&, std::__1::function<void (mcp::jsonrpc::RequestContext const&, mcp::jsonrpc::Request const&, mcp::jsonrpc::Responder)> const&, mcp::jsonrpc::RequestContext const&, mcp::jsonrpc::Request const&) router.cpp:1967
+    #29 0x0001026ceec4 in mcp::jsonrpc::Router::Core::startInbound(std::__1::shared_ptr<mcp::jsonrpc::Router::Core::InboundEntry> const&) router.cpp:1949
+    #30 0x0001026cfcc8 in mcp::jsonrpc::Router::Core::dispatchInbound(mcp::jsonrpc::RequestContext const&, mcp::jsonrpc::Request const&, mcp::detail::Completion<std::__1::variant<mcp::jsonrpc::SuccessResponse, mcp::jsonrpc::ErrorResponse>>)::'lambda'()::operator()() const router.cpp:764
+    #31 0x0001026d0498 in operator() bind_handler.hpp:56
+    #32 0x0001026d0498 in void boost::asio::detail::executor_function::complete<boost::asio::detail::binder0<mcp::jsonrpc::Router::Core::dispatchInbound(mcp::jsonrpc::RequestContext const&, mcp::jsonrpc::Request const&, mcp::detail::Completion<std::__1::variant<mcp::jsonrpc::SuccessResponse, mcp::jsonrpc::ErrorResponse>>)::'lambda'()>, std::__1::allocator<void>>(boost::asio::detail::executor_function::impl_base*, bool) executor_function.hpp:113
+    #33 0x0001028a9678 in operator() executor_function.hpp:61
+    #34 0x0001028a9678 in void mcp::runtime::Runtime::State::OwnedExecutor::execute<boost::asio::detail::executor_function>(boost::asio::detail::executor_function&&) const::'lambda'()::operator()() runtime.cpp:312
+    #35 0x0001028a9a40 in boost::asio::detail::executor_op<void mcp::runtime::Runtime::State::OwnedExecutor::execute<boost::asio::detail::executor_function>(boost::asio::detail::executor_function&&) const::'lambda'(), std::__1::allocator<void>, boost::asio::detail::scheduler_operation>::do_complete(void*, boost::asio::detail::scheduler_operation*, boost::system::error_code const&, unsigned long) executor_op.hpp:70
+    #36 0x00010259f1b4 in complete scheduler_operation.hpp:40
+    #37 0x00010259f1b4 in boost::asio::detail::scheduler::do_run_one(boost::asio::detail::conditionally_enabled_mutex::scoped_lock&, boost::asio::detail::scheduler_thread_info&, boost::system::error_code const&) scheduler.ipp:501
+    #38 0x00010259e374 in boost::asio::detail::scheduler::run(boost::system::error_code&) scheduler.ipp:217
+    #39 0x000102893790 in run io_context.ipp:63
+    #40 0x000102893790 in operator() runtime.cpp:517
+    #41 0x000102893790 in operator() thread_boundary.hpp:34
+    #42 0x000102893790 in __invoke<(lambda at /Users/ben/Development/ordis/mcp/.worktrees/rt/include/mcp/detail/thread_boundary.hpp:30:10)> invoke.h:90
+    #43 0x000102893790 in __thread_execute<std::__1::unique_ptr<std::__1::__thread_struct, std::__1::default_delete<std::__1::__thread_struct> >, (lambda at /Users/ben/Development/ordis/mcp/.worktrees/rt/include/mcp/detail/thread_boundary.hpp:30:10), 0UL> thread.h:161
+    #44 0x000102893790 in _ZNSt3__114__thread_proxyB9nqe220106INS_5tupleIJNS_10unique_ptrINS_15__thread_structENS_14default_deleteIS3_EEEEZN3mcp6detail14threadBoundaryIZNS7_7runtime7Runtime11WorkerGroup16spawnPoolWorkersERKNS_10shared_ptrINSB_5StateEEERNSA_12_GLOBAL__N_116ManagedIoContextEmPKcRNS_6vectorINS_6threadENS_9allocatorISO_EEEERNSN_INSD_INS_6atomicIbEEEENSP_ISV_EEEEEUlvE_EEDaT_NS_8functionIFvRKNS7_3sdk10ErrorEventEEEENS_17basic_string_viewIcNS_11char_traitsIcEEEEEUlvE_EEEEEPvS1F_ thread.h:169
+    #45 0x0001060d5e64 in asan_thread_start(void*)+0x4c (libclang_rt.asan_osx_dynamic.dylib:arm64e+0x3de64)
+    #46 0x0001a0829cfc in _pthread_start+0x84 (libsystem_pthread.dylib:arm64e+0x6cfc)
+    #47 0x0001a0824ce8 in thread_start+0x4 (libsystem_pthread.dylib:arm64e+0x1ce8)
+
+previously allocated by thread T0 here:
+    #0 0x0001060e8150 in _Znwm+0x74 (libclang_rt.asan_osx_dynamic.dylib:arm64e+0x50150)
+    #1 0x00010293f5d0 in __libcpp_allocate<std::__1::__shared_ptr_emplace<mcp::server::Server::Core, std::__1::allocator<mcp::server::Server::Core> > > allocate.h:60
+    #2 0x00010293f5d0 in allocate allocator.h:92
+    #3 0x00010293f5d0 in allocate allocator_traits.h:259
+    #4 0x00010293f5d0 in __allocation_guard<std::__1::allocator<mcp::server::Server::Core> > allocation_guard.h:55
+    #5 0x00010293f5d0 in __allocation_guard<std::__1::allocator<mcp::server::Server::Core> > allocation_guard.h:56
+    #6 0x00010293f5d0 in std::__1::shared_ptr<mcp::server::Server::Core> std::__1::allocate_shared[abi:nqe220106]<mcp::server::Server::Core, std::__1::allocator<mcp::server::Server::Core>, std::__1::shared_ptr<mcp::lifecycle::Session>, mcp::server::ServerConfiguration, 0>(std::__1::allocator<mcp::server::Server::Core> const&, std::__1::shared_ptr<mcp::lifecycle::Session>&&, mcp::server::ServerConfiguration&&) shared_ptr.h:683
+    #7 0x00010293f32c in make_shared<mcp::server::Server::Core, std::__1::shared_ptr<mcp::lifecycle::Session>, mcp::server::ServerConfiguration, 0> shared_ptr.h:692
+    #8 0x00010293f32c in Server server.cpp:120
+    #9 0x00010293f32c in Server server.cpp:121
+    #10 0x00010293f32c in void std::__1::allocator<mcp::server::Server>::construct[abi:nqe220106]<mcp::server::Server, std::__1::shared_ptr<mcp::lifecycle::Session>, mcp::server::ServerConfiguration>(mcp::server::Server*, std::__1::shared_ptr<mcp::lifecycle::Session>&&, mcp::server::ServerConfiguration&&) allocator.h:141
+    #11 0x00010293eeb4 in construct<mcp::server::Server, std::__1::shared_ptr<mcp::lifecycle::Session>, mcp::server::ServerConfiguration, 0> allocator_traits.h:296
+    #12 0x00010293eeb4 in __shared_ptr_emplace<std::__1::shared_ptr<mcp::lifecycle::Session>, mcp::server::ServerConfiguration, std::__1::allocator<mcp::server::Server>, 0> shared_ptr.h:161
+    #13 0x00010293eeb4 in __shared_ptr_emplace<std::__1::shared_ptr<mcp::lifecycle::Session>, mcp::server::ServerConfiguration, std::__1::allocator<mcp::server::Server>, 0> shared_ptr.h:158
+    #14 0x00010293eeb4 in std::__1::shared_ptr<mcp::server::Server> std::__1::allocate_shared[abi:nqe220106]<mcp::server::Server, std::__1::allocator<mcp::server::Server>, std::__1::shared_ptr<mcp::lifecycle::Session>, mcp::server::ServerConfiguration, 0>(std::__1::allocator<mcp::server::Server> const&, std::__1::shared_ptr<mcp::lifecycle::Session>&&, mcp::server::ServerConfiguration&&) shared_ptr.h:684
+    #15 0x000102926040 in make_shared<mcp::server::Server, std::__1::shared_ptr<mcp::lifecycle::Session>, mcp::server::ServerConfiguration, 0> shared_ptr.h:692
+    #16 0x000102926040 in mcp::server::Server::create(mcp::server::ServerConfiguration) server.cpp:111
+    #17 0x00010261d4ec in (anonymous namespace)::makeServer(std::__1::shared_ptr<(anonymous namespace)::Rig> const&) matrix_server.cpp:714
+    #18 0x00010265b5a4 in operator() matrix_server.cpp:1713
+    #19 0x00010265b5a4 in __invoke<(lambda at /Users/ben/Development/ordis/mcp/.worktrees/rt/tests/concurrency/teardown_matrix/matrix_server.cpp:1711:5) &> invoke.h:90
+    #20 0x00010265b5a4 in __call<(lambda at /Users/ben/Development/ordis/mcp/.worktrees/rt/tests/concurrency/teardown_matrix/matrix_server.cpp:1711:5) &> invoke.h:342
+    #21 0x00010265b5a4 in __invoke_r<std::__1::shared_ptr<mcp::server::Server>, (lambda at /Users/ben/Development/ordis/mcp/.worktrees/rt/tests/concurrency/teardown_matrix/matrix_server.cpp:1711:5) &> invoke.h:356
+    #22 0x00010265b5a4 in std::__1::__function::__func<(anonymous namespace)::runRunnerCell(cm_matrix::Cell const&, (anonymous namespace)::Protocol)::$_3, std::__1::shared_ptr<mcp::server::Server> ()>::operator()() function.h:172
+    #23 0x0001029f425c in operator() function.h:273
+    #24 0x0001029f425c in operator() function.h:754
+    #25 0x0001029f425c in buildServer streamable_http_runner.cpp:1045
+    #26 0x0001029f425c in mcp::server::StreamableHttpServerRunner::start() streamable_http_runner.cpp:1671
+    #27 0x00010264059c in (anonymous namespace)::runRunnerCell(cm_matrix::Cell const&, (anonymous namespace)::Protocol) matrix_server.cpp:1731
+    #28 0x000102606020 in (anonymous namespace)::runRunnerStateless(cm_matrix::Cell const&) matrix_server.cpp:2135
+    #29 0x00010251d278 in operator() function.h:273
+    #30 0x00010251d278 in operator() function.h:754
+    #31 0x00010251d278 in cm_matrix::runCell(cm_matrix::Cell const&) matrix.hpp:842
+    #32 0x000102491610 in runAndReport matrix_test.cpp:152
+    #33 0x000102491610 in CATCH2_INTERNAL_TEST_4() matrix_test.cpp:227
+    #34 0x00010331f554 in Catch::RunContext::runCurrentTest()+0xf0 (mcp_sdk_test_concurrency_teardown_matrix:arm64+0x100e93554)
+    #35 0x00010331f090 in Catch::RunContext::runTest(Catch::TestCaseHandle const&)+0x174 (mcp_sdk_test_concurrency_teardown_matrix:arm64+0x100e93090)
+    #36 0x0001032fb2e8 in Catch::(anonymous namespace)::TestGroup::execute()+0x84 (mcp_sdk_test_concurrency_teardown_matrix:arm64+0x100e6f2e8)
+    #37 0x0001032fa7a8 in Catch::Session::runInternal()+0x47c (mcp_sdk_test_concurrency_teardown_matrix:arm64+0x100e6e7a8)
+    #38 0x0001032fa28c in Catch::Session::run()+0x20 (mcp_sdk_test_concurrency_teardown_matrix:arm64+0x100e6e28c)
+    #39 0x0001032dc92c in main+0x50 (mcp_sdk_test_concurrency_teardown_matrix:arm64+0x100e5092c)
+    #40 0x0001a0453e7c in start+0x1a1c (dyld:arm64e+0x31e7c)
+
+Thread T39 created by T0 here:
+    #0 0x0001060d126c in pthread_create+0x60 (libclang_rt.asan_osx_dynamic.dylib:arm64e+0x3926c)
+    #1 0x000102892fd4 in __libcpp_thread_create pthread.h:182
+    #2 0x000102892fd4 in thread<(lambda at /Users/ben/Development/ordis/mcp/.worktrees/rt/include/mcp/detail/thread_boundary.hpp:30:10), 0> thread.h:221
+    #3 0x000102892fd4 in thread<(lambda at /Users/ben/Development/ordis/mcp/.worktrees/rt/include/mcp/detail/thread_boundary.hpp:30:10), 0> thread.h:212
+    #4 0x000102892fd4 in construct<std::__1::thread, (lambda at /Users/ben/Development/ordis/mcp/.worktrees/rt/include/mcp/detail/thread_boundary.hpp:30:10)> allocator.h:141
+    #5 0x000102892fd4 in void std::__1::allocator_traits<std::__1::allocator<std::__1::thread>>::construct[abi:nqe220106]<std::__1::thread, auto mcp::detail::threadBoundary<mcp::runtime::Runtime::WorkerGroup::spawnPoolWorkers(std::__1::shared_ptr<mcp::runtime::Runtime::State> const&, mcp::runtime::(anonymous namespace)::ManagedIoContext&, unsigned long, char const*, std::__1::vector<std::__1::thread, std::__1::allocator<std::__1::thread>>&, std::__1::vector<std::__1::shared_ptr<std::__1::atomic<bool>>, std::__1::allocator<std::__1::shared_ptr<std::__1::atomic<bool>>>>&)::'lambda'()>(mcp::runtime::Runtime::WorkerGroup::spawnPoolWorkers(std::__1::shared_ptr<mcp::runtime::Runtime::State> const&, mcp::runtime::(anonymous namespace)::ManagedIoContext&, unsigned long, char const*, std::__1::vector<std::__1::thread, std::__1::allocator<std::__1::thread>>&, std::__1::vector<std::__1::shared_ptr<std::__1::atomic<bool>>, std::__1::allocator<std::__1::shared_ptr<std::__1::atomic<bool>>>>&)::'lambda'(), std::__1::function<void (mcp::sdk::ErrorEvent const&)>, std::__1::basic_string_view<char, std::__1::char_traits<char>>)::'lambda'(), 0>(std::__1::allocator<std::__1::thread>&, std::__1::function*, auto mcp::detail::threadBoundary<mcp::runtime::Runtime::WorkerGroup::spawnPoolWorkers(std::__1::shared_ptr<mcp::runtime::Runtime::State> const&, mcp::runtime::(anonymous namespace)::ManagedIoContext&, unsigned long, char const*, std::__1::vector<std::__1::thread, std::__1::allocator<std::__1::thread>>&, std::__1::vector<std::__1::shared_ptr<std::__1::atomic<bool>>, std::__1::allocator<std::__1::shared_ptr<std::__1::atomic<bool>>>>&)::'lambda'()>(mcp::runtime::Runtime::WorkerGroup::spawnPoolWorkers(std::__1::shared_ptr<mcp::runtime::Runtime::State> const&, mcp::runtime::(anonymous namespace)::ManagedIoContext&, unsigned long, char const*, std::__1::vector<std::__1::thread, std::__1::allocator<std::__1::thread>>&, std::__1::vector<std::__1::shared_ptr<std::__1::atomic<bool>>, std::__1::allocator<std::__1::shared_ptr<std::__1::atomic<bool>>>>&)::'lambda'(), std::__1::function<void (mcp::sdk::ErrorEvent const&)>, std::__1::basic_string_view<char, std::__1::char_traits<char>>)::'lambda'()&&) allocator_traits.h:296
+    #6 0x000102892724 in __emplace_back_assume_capacity<(lambda at /Users/ben/Development/ordis/mcp/.worktrees/rt/include/mcp/detail/thread_boundary.hpp:30:10)> vector.h:483
+    #7 0x000102892724 in std::__1::thread& std::__1::vector<std::__1::thread, std::__1::allocator<std::__1::thread>>::emplace_back<auto mcp::detail::threadBoundary<mcp::runtime::Runtime::WorkerGroup::spawnPoolWorkers(std::__1::shared_ptr<mcp::runtime::Runtime::State> const&, mcp::runtime::(anonymous namespace)::ManagedIoContext&, unsigned long, char const*, std::__1::vector<std::__1::thread, std::__1::allocator<std::__1::thread>>&, std::__1::vector<std::__1::shared_ptr<std::__1::atomic<bool>>, std::__1::allocator<std::__1::shared_ptr<std::__1::atomic<bool>>>>&)::'lambda'()>(mcp::runtime::Runtime::WorkerGroup::spawnPoolWorkers(std::__1::shared_ptr<mcp::runtime::Runtime::State> const&, mcp::runtime::(anonymous namespace)::ManagedIoContext&, unsigned long, char const*, std::__1::vector<std::__1::thread, std::__1::allocator<std::__1::thread>>&, std::__1::vector<std::__1::shared_ptr<std::__1::atomic<bool>>, std::__1::allocator<std::__1::shared_ptr<std::__1::atomic<bool>>>>&)::'lambda'(), std::__1::function<void (mcp::sdk::ErrorEvent const&)>, std::__1::basic_string_view<char, std::__1::char_traits<char>>)::'lambda'()>(auto mcp::detail::threadBoundary<mcp::runtime::Runtime::WorkerGroup::spawnPoolWorkers(std::__1::shared_ptr<mcp::runtime::Runtime::State> const&, mcp::runtime::(anonymous namespace)::ManagedIoContext&, unsigned long, char const*, std::__1::vector<std::__1::thread, std::__1::allocator<std::__1::thread>>&, std::__1::vector<std::__1::shared_ptr<std::__1::atomic<bool>>, std::__1::allocator<std::__1::shared_ptr<std::__1::atomic<bool>>>>&)::'lambda'()>(mcp::runtime::Runtime::WorkerGroup::spawnPoolWorkers(std::__1::shared_ptr<mcp::runtime::Runtime::State> const&, mcp::runtime::(anonymous namespace)::ManagedIoContext&, unsigned long, char const*, std::__1::vector<std::__1::thread, std::__1::allocator<std::__1::thread>>&, std::__1::vector<std::__1::shared_ptr<std::__1::atomic<bool>>, std::__1::allocator<std::__1::shared_ptr<std::__1::atomic<bool>>>>&)::'lambda'(), std::__1::function<void (mcp::sdk::ErrorEvent const&)>, std::__1::basic_string_view<char, std::__1::char_traits<char>>)::'lambda'()&&)::'lambda'()::operator()() const vector.h:1146
+    #8 0x000102887cc4 in __if_likely_else<(lambda at /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk/usr/include/c++/v1/__vector/vector.h:1145:7), (lambda at /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk/usr/include/c++/v1/__vector/vector.h:1149:7)> vector.h
+    #9 0x000102887cc4 in emplace_back<(lambda at /Users/ben/Development/ordis/mcp/.worktrees/rt/include/mcp/detail/thread_boundary.hpp:30:10)> vector.h:1143
+    #10 0x000102887cc4 in mcp::runtime::Runtime::WorkerGroup::spawnPoolWorkers(std::__1::shared_ptr<mcp::runtime::Runtime::State> const&, mcp::runtime::(anonymous namespace)::ManagedIoContext&, unsigned long, char const*, std::__1::vector<std::__1::thread, std::__1::allocator<std::__1::thread>>&, std::__1::vector<std::__1::shared_ptr<std::__1::atomic<bool>>, std::__1::allocator<std::__1::shared_ptr<std::__1::atomic<bool>>>>&) runtime.cpp:508
+    #11 0x000102885e7c in mcp::runtime::Runtime::create(mcp::runtime::RuntimeOptions) runtime.cpp:822
+    #12 0x00010288927c in SharedRuntimeHolder runtime.cpp:542
+    #13 0x00010288927c in mcp::runtime::Runtime::WorkerGroup::SharedRuntimeHolder::SharedRuntimeHolder() runtime.cpp:543
+    #14 0x00010288910c in mcp::runtime::Runtime::shared() runtime.cpp:839
+    #15 0x000102703158 in mcp::jsonrpc::Router::Core::Core(mcp::jsonrpc::RouterOptions) router.cpp:477
+    #16 0x000102702c60 in Core router.cpp:481
+    #17 0x000102702c60 in construct<mcp::jsonrpc::Router::Core, mcp::jsonrpc::RouterOptions> allocator.h:141
+    #18 0x000102702c60 in construct<mcp::jsonrpc::Router::Core, mcp::jsonrpc::RouterOptions, 0> allocator_traits.h:296
+    #19 0x000102702c60 in __shared_ptr_emplace<mcp::jsonrpc::RouterOptions, std::__1::allocator<mcp::jsonrpc::Router::Core>, 0> shared_ptr.h:161
+    #20 0x000102702c60 in __shared_ptr_emplace<mcp::jsonrpc::RouterOptions, std::__1::allocator<mcp::jsonrpc::Router::Core>, 0> shared_ptr.h:158
+    #21 0x000102702c60 in std::__1::shared_ptr<mcp::jsonrpc::Router::Core> std::__1::allocate_shared[abi:nqe220106]<mcp::jsonrpc::Router::Core, std::__1::allocator<mcp::jsonrpc::Router::Core>, mcp::jsonrpc::RouterOptions, 0>(std::__1::allocator<mcp::jsonrpc::Router::Core> const&, mcp::jsonrpc::RouterOptions&&) shared_ptr.h:684
+    #22 0x00010267d394 in make_shared<mcp::jsonrpc::Router::Core, mcp::jsonrpc::RouterOptions, 0> shared_ptr.h:692
+    #23 0x00010267d394 in Router router.cpp:2099
+    #24 0x00010267d394 in mcp::jsonrpc::Router::Router(mcp::jsonrpc::RouterOptions) router.cpp:2100
+    #25 0x0001028bcc90 in mcp::lifecycle::Session::Session(mcp::lifecycle::session::SessionOptions) session.cpp:468
+    #26 0x00010293e6c4 in construct<mcp::lifecycle::Session, mcp::lifecycle::session::SessionOptions &> allocator.h:141
+    #27 0x00010293e6c4 in construct<mcp::lifecycle::Session, mcp::lifecycle::session::SessionOptions &, 0> allocator_traits.h:296
+    #28 0x00010293e6c4 in __shared_ptr_emplace<mcp::lifecycle::session::SessionOptions &, std::__1::allocator<mcp::lifecycle::Session>, 0> shared_ptr.h:161
+    #29 0x00010293e6c4 in __shared_ptr_emplace<mcp::lifecycle::session::SessionOptions &, std::__1::allocator<mcp::lifecycle::Session>, 0> shared_ptr.h:158
+    #30 0x00010293e6c4 in std::__1::shared_ptr<mcp::lifecycle::Session> std::__1::allocate_shared[abi:nqe220106]<mcp::lifecycle::Session, std::__1::allocator<mcp::lifecycle::Session>, mcp::lifecycle::session::SessionOptions&, 0>(std::__1::allocator<mcp::lifecycle::Session> const&, mcp::lifecycle::session::SessionOptions&) shared_ptr.h:684
+    #31 0x00010292602c in make_shared<mcp::lifecycle::Session, mcp::lifecycle::session::SessionOptions &, 0> shared_ptr.h:692
+    #32 0x00010292602c in mcp::server::Server::create(mcp::server::ServerConfiguration) server.cpp:110
+    #33 0x00010261d4ec in (anonymous namespace)::makeServer(std::__1::shared_ptr<(anonymous namespace)::Rig> const&) matrix_server.cpp:714
+    #34 0x00010265b5a4 in operator() matrix_server.cpp:1713
+    #35 0x00010265b5a4 in __invoke<(lambda at /Users/ben/Development/ordis/mcp/.worktrees/rt/tests/concurrency/teardown_matrix/matrix_server.cpp:1711:5) &> invoke.h:90
+    #36 0x00010265b5a4 in __call<(lambda at /Users/ben/Development/ordis/mcp/.worktrees/rt/tests/concurrency/teardown_matrix/matrix_server.cpp:1711:5) &> invoke.h:342
+    #37 0x00010265b5a4 in __invoke_r<std::__1::shared_ptr<mcp::server::Server>, (lambda at /Users/ben/Development/ordis/mcp/.worktrees/rt/tests/concurrency/teardown_matrix/matrix_server.cpp:1711:5) &> invoke.h:356
+    #38 0x00010265b5a4 in std::__1::__function::__func<(anonymous namespace)::runRunnerCell(cm_matrix::Cell const&, (anonymous namespace)::Protocol)::$_3, std::__1::shared_ptr<mcp::server::Server> ()>::operator()() function.h:172
+    #39 0x0001029f425c in operator() function.h:273
+    #40 0x0001029f425c in operator() function.h:754
+    #41 0x0001029f425c in buildServer streamable_http_runner.cpp:1045
+    #42 0x0001029f425c in mcp::server::StreamableHttpServerRunner::start() streamable_http_runner.cpp:1671
+    #43 0x00010264059c in (anonymous namespace)::runRunnerCell(cm_matrix::Cell const&, (anonymous namespace)::Protocol) matrix_server.cpp:1731
+    #44 0x000102606020 in (anonymous namespace)::runRunnerStateless(cm_matrix::Cell const&) matrix_server.cpp:2135
+    #45 0x00010251d278 in operator() function.h:273
+    #46 0x00010251d278 in operator() function.h:754
+    #47 0x00010251d278 in cm_matrix::runCell(cm_matrix::Cell const&) matrix.hpp:842
+    #48 0x000102491610 in runAndReport matrix_test.cpp:152
+    #49 0x000102491610 in CATCH2_INTERNAL_TEST_4() matrix_test.cpp:227
+    #50 0x00010331f554 in Catch::RunContext::runCurrentTest()+0xf0 (mcp_sdk_test_concurrency_teardown_matrix:arm64+0x100e93554)
+    #51 0x00010331f090 in Catch::RunContext::runTest(Catch::TestCaseHandle const&)+0x174 (mcp_sdk_test_concurrency_teardown_matrix:arm64+0x100e93090)
+    #52 0x0001032fb2e8 in Catch::(anonymous namespace)::TestGroup::execute()+0x84 (mcp_sdk_test_concurrency_teardown_matrix:arm64+0x100e6f2e8)
+    #53 0x0001032fa7a8 in Catch::Session::runInternal()+0x47c (mcp_sdk_test_concurrency_teardown_matrix:arm64+0x100e6e7a8)
+    #54 0x0001032fa28c in Catch::Session::run()+0x20 (mcp_sdk_test_concurrency_teardown_matrix:arm64+0x100e6e28c)
+    #55 0x0001032dc92c in main+0x50 (mcp_sdk_test_concurrency_teardown_matrix:arm64+0x100e5092c)
+    #56 0x0001a0453e7c in start+0x1a1c (dyld:arm64e+0x31e7c)
+
+SUMMARY: AddressSanitizer: heap-use-after-free optional:448 in has_value
+Shadow bytes around the buggy address:
+  0x61b000002280: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x61b000002300: fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa fa
+  0x61b000002380: fd fd fd fd fd fd fd fd fd fd fd fd fd fd fd fd
+  0x61b000002400: fd fd fd fd fd fd fd fd fd fd fd fd fd fd fd fd
+  0x61b000002480: fd fd fd fd fd fd fd fd fd fd fd fd fd fd fd fd
+=>0x61b000002500: fd[fd]fd fd fd fd fd fd fd fd fd fd fd fd fd fd
+  0x61b000002580: fd fd fd fd fd fd fd fd fd fd fd fd fd fd fd fd
+  0x61b000002600: fd fd fd fd fd fd fd fd fd fd fd fd fd fd fd fd
+  0x61b000002680: fd fd fd fd fd fd fd fd fd fd fd fd fd fd fd fd
+  0x61b000002700: fd fd fd fd fd fd fd fd fd fd fd fd fd fd fd fd
+  0x61b000002780: fd fd fd fd fd fd fd fd fd fd fd fd fd fd fd fd
+Shadow byte legend (one shadow byte represents 8 application bytes):
+  Addressable:           00
+  Partially addressable: 01 02 03 04 05 06 07 
+  Heap left redzone:       fa
+  Freed heap region:       fd
+  Stack left redzone:      f1
+  Stack mid redzone:       f2
+  Stack right redzone:     f3
+  Stack after return:      f5
+  Stack use after scope:   f8
+  Global redzone:          f9
+  Global init order:       f6
+  Poisoned by user:        f7
+  Container overflow:      fc
+  Array cookie:            ac
+  Intra object redzone:    bb
+  ASan internal:           fe
+  Left alloca redzone:     ca
+  Right alloca redzone:    cb
+==57011==ABORTING

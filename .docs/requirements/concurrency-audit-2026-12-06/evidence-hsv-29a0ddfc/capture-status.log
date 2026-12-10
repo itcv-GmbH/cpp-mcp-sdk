@@ -1,0 +1,67 @@
+== HSV acceptance package (H5) capture; commit 29a0ddfc41237b7eb60e5709a82349c8db236b6b (rt/work); tree carries the uncommitted H5 edits (pins, promotion, plan record); nothing pushed
+steps: falsification, promotion, pins, bench, re-verification
+
+--- falsification (pre-HSV base 59ab3c2d = parent of 6904d202) ---
+git worktree add .worktrees/pre-hsv-fals 59ab3c2d exit=0
+cmake configure build/fals (Release, toolchain build/dev/conan_generators) exit=0
+cmake --build build/fals --target gap_http_server gap_http_runner teardown_matrix exit=0 (43 s)
+python3 /tmp/falsify_hsv.py pre-hsv-falsification.log exit=0: 30 witnesses + 26 cells; 19 falsification subjects all fail/crash/abandon pre-HSV; 26/26 deferred-token cells fail/crash/abandon; 10 guards pass
+GAP-P-504 re-run by tag "[GAP-P-504]" exit=0 pass (the driver's name-based invocation split on the comma in the case title: harness artifact, correction appended to the log)
+git worktree remove .worktrees/pre-hsv-fals exit=0
+
+--- promotion ---
+run_cells.py --build-dir build/cm --status prefix --object runner-stateful --object runner-stateless --check --jobs 4 --timeout 60 exit=1 (expected: 59 "promote it" MISMATCH lines; 166 cells: pass=110 fail=12 timeout=44)
+cells_server.json: 26 deferred-token cells + 33 enumeration-promoted cells -> status pass (59 cells; hand edit via run_cells.write_table layout)
+gap_http_server.json: GAP-P-316/319/320 drop "state": "prefix" (targeted line edit)
+gap_http_server_test.cpp: [cm-prefix] tag removed from the three TEST_CASEs
+check_extension_scenarios.py exit=0 (registry consistent with tests)
+gap_http_runner.json + gap_http_runner_test.cpp: GAP-P-518/519 pins added (active, no cm-prefix)
+ctest --test-dir build/cm -LE cm_prefix --output-on-failure exit=0: 100% tests passed out of 141, Total Test time 680.03 s (the teardown-matrix gating case CM-P-701 runs the 393 pass cells - 48 router + 83 server + 262 client - in one process: Passed 212.25 s; gap_http_server's main entry now carries the three promoted cases: 23 cases / 134 assertions)
+python3 /tmp/h5_stability.py all exit=0 (build/h5_stability.log): stability rep1-5 all pass=10 (the 10 previously-timing cells x5 consecutive = 50/50); GAP-P-316/319/320, GAP-N-303/304/504, GAP-P-518/519 x3 each pass; destructor_safety x3 (19 assertions/2 cases), transport_http_deferred x3 (56 assertions/6 cases)
+clang-format --dry-run -Werror on the two edited C++ files exit=0 after formatting
+run_checks.py exit=0 (7/7); check_concurrency_policy.py: 130 enforced matches agree with 66 allow-list entries
+check_extension_scenarios.py exit=0 after the pins
+
+--- pins + format + checks ---
+clang-format -i tests/concurrency/gap_http_runner_test.cpp tests/concurrency/gap_http_server_test.cpp; re-check --dry-run -Werror exit=0
+cmake --build build/cm (all targets, incremental) exit=0
+run_checks.py exit=0 (7/7; concurrency policy: 130 enforced matches agree with 66 allow-list entries - unchanged by the HSV slices)
+
+--- benchmark (FIRST, before the HTTP re-verification lanes; loopback port exhaustion) ---
+mcp_sdk_bench_roundtrip --out bench-macos-29a0ddfc41237b7eb60e5709a82349c8db236b6b.json --commit 29a0ddfc... exit=0
+load averages at start 8.93/26.69/35.79, at end 7.10/21.52/32.85 (the falsification and enumeration runs had just finished; 5/15-min averages are their tail)
+
+--- re-verification ---
+run_cells.py --build-dir build/cm --status pass --object runner-stateful --object runner-stateless --check --jobs 4 --timeout 60 x3: exit=0 x3, 63/63 pass each run
+python3 /tmp/h5_stability.py all exit=0: 10 previously-timing cells x5 consecutive = 50/50; GAP-P-316/319/320, GAP-N-303/304/504, GAP-P-518/519 x3 each pass; destructor_safety x3 (19 assertions/2 cases) and transport_http_deferred x3 (56 assertions/6 cases) pass
+cmake --build build/cm-asan + build/cm-tsan (gap targets, for the sanitizer spots) exit=0
+
+--- H5 product fix: the sweep use-after-free (found by the ASan verification of the promoted cells) ---
+ASan matrix run (build/cm-asan, 63 promoted cells) exit=1: 61 pass, 2 CRASH - runner-stateless/deferred-token-verification-pending/request-handler/{stop,drop}: AddressSanitizer heap-use-after-free (READ of size 1) in decorateModernSuccessResponse helpers.cpp:964 via respondModernDecorated server.cpp:933 (the tools/call core-handler wrapper, [this] capture, server_core_handlers.cpp:177); reproducer: asan-uaf-reproducer-request-handler-stop.log; deterministic 6/6
+the two cells demoted to prefix + sanitizer:address (hand edit); ASan matrix re-run (61 pass cells) exit=0: 61/61
+owner ruling: FIX-FIRST, scoped, 45-minute timebox
+family audit: the only post-handler server-state read on the invocation's unwind path is configuration_.serverInfo (respondModernDecorated); the router machinery is protected by the posted lambda's strong Router::Core reference; handleToolsCallRequest reads no server state after the user handler; the completion's server capture is released by invokeHandlerOnce MOVING the handler out (completion.hpp:178) when sweepInbound completes the stopper's own entry during stop
+fix (src/jsonrpc/router.cpp): sweepInbound now completes only entries whose handler has not started; a started entry is left alone and its running handler answers it after stop() returned (the router's own stopInbound principle); dead takeInboundLocked removed
+verification after the fix: the two cells plain pass; ASan 12/12 clean (6/6 crash gone); TSan 6/6 clean; re-promoted (status pass) per the ruling
+
+--- final-state re-verification (after the fix; product code changed) ---
+clang-format --dry-run -Werror src/jsonrpc/router.cpp exit=0
+cmake --build build/cm (full) exit=0; build/cm-asan + build/cm-tsan (full) exit=0
+bench final-state run (FIRST HTTP lane) exit=0: HTTP ping@64 21573/2.812ms, HTTP tools/call@64 20107/3.109ms, stdio ping@64 94392/0.677ms, stdio tools/call@64 56069/1.127ms; 0 background errors; load 14.18/10.96/16.48 at start
+post-fix prefix enumeration (run_cells --status prefix, 107 cells) exit=0: fail=12 pass=51 (all intermittent-marked, never promoted) timeout=44; no new promotion candidates
+matrix pass cells (63) x3: exit=0 x3, 63/63 each run (build/h5_matrix_pass2_x*.log)
+fix attempt 1 (sweepInbound leaves entries whose handler has started alone) broke 4 pinned test binaries: jsonrpc_router, gap_router, jsonrpc_router_model, teardown_matrix (router/legacy-handler-future-pending cells) - the synchronous dispatchRequest path (pending handler future + stop/destroy) must keep failing its entries, and an async entry whose handler has already returned must still be swept
+fix attempt 2 (final): two InboundEntry flags - asyncDispatch (set at admission from the queued start) and handlerRunning (set/cleared under the mutex around the handler invocation in runInboundHandler); sweepInbound leaves alone only asyncDispatch && handlerRunning; dead takeInboundLocked removed
+the 4 previously-failing binaries pass with the final fix; the two UAF cells pass on plain
+matrix pass cells (63) x3 (build/cm, final fix): exit=0 x3, 63/63 each run (build/h5_matrix_pass3_x*.log)
+python3 /tmp/h5_stability.py all (final fix) exit=0: 10 cells x5 = 50/50; witnesses GAP-P-316/319/320, GAP-N-303/304/504, pins GAP-P-518/519 x3; destructor_safety x3 + transport_http_deferred x3
+cmake --build build/cm-asan + build/cm-tsan (final fix) exit=0, no errors
+ctest --test-dir build/cm -LE cm_prefix --output-on-failure (final fix) exit=0: 100% tests passed out of 141, Total Test time 728.55 s (ctest-macos-release-finalstate.log)
+run_cells ASan matrix (build/cm-asan, 63 pass cells, final fix) exit=0: 63/63 (matrix-cm-asan-runner-finalstate.log + matrix-cm-asan-runner-pass-finalstate.json)
+run_cells TSan matrix (build/cm-tsan, 63 pass cells, final fix) exit=0: 63/63 (matrix-cm-tsan-runner-finalstate.log + matrix-cm-tsan-runner-pass-finalstate.json)
+the two UAF cells under ASan (build/cm-asan, final fix) x6: 0 failures / 12 runs, no AddressSanitizer report (the 6/6 crash is gone)
+ASan spots (build/cm-asan): gap_http_runner exit=0 clean, gap_http_server exit=0 clean
+TSan spots (build/cm-tsan): gap_http_runner exit=0 clean, gap_http_server exit=0 clean
+run_checks.py (final state) exit=0: 7/7; check_concurrency_policy.py: 130 enforced matches agree with 66 allow-list entries (the fix adds no entry)
+clang-format --dry-run -Werror src/jsonrpc/router.cpp exit=0
+the tree at the end of the capture: 6 modified files (src/jsonrpc/router.cpp, the two gap test files, the two registry JSONs, cells_server.json) + this untracked evidence directory; nothing committed, nothing pushed

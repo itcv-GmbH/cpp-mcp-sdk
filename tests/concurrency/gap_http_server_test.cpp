@@ -838,7 +838,7 @@ TEST_CASE("http runtime: move-assigning over a running runtime stops it before r
   CHECK(reply.body == "new");
 }
 
-TEST_CASE("http runtime: a stop called from the runtime's single I/O thread returns and the port is released", "[concurrency][gap][cm-prefix][GAP-P-319]")
+TEST_CASE("http runtime: a stop called from the runtime's single I/O thread returns and the port is released", "[concurrency][gap][GAP-P-319]")
 {
   // G-13 residual (single I/O thread): stop() dispatches the acceptor close to the
   // accept strand and used to wait for it on the handler-scope join. A caller that is
@@ -898,7 +898,7 @@ TEST_CASE("http runtime: a stop called from the runtime's single I/O thread retu
   CHECK(reply.wait_for(kClientTimeout + kWait) == std::future_status::ready);
 }
 
-TEST_CASE("http runtime: a stop called from inside a frame-holding handler returns and the handler's answer is delivered", "[concurrency][gap][cm-prefix][GAP-P-320]")
+TEST_CASE("http runtime: a stop called from inside a frame-holding handler returns and the handler's answer is delivered", "[concurrency][gap][GAP-P-320]")
 {
   // G-13 family (frame-hold self-join, H3b backlog invariant 3): the frame-holding
   // deferral form holds a handler-scope lease across the deferral; a stop() called
@@ -1132,7 +1132,7 @@ auto probeWhileParked(std::size_t ioThreads) -> ParkedProbe
 // The single-I/O-thread claim is real since the re-point: the runtime runs its I/O on one
 // thread, yet a parked handler (off the I/O thread) does not stop the second connection
 // from being accepted and answered.
-TEST_CASE("http runtime: with one I/O thread a second connection is answered while another connection's handler is parked", "[concurrency][gap][cm-prefix][GAP-P-316]")
+TEST_CASE("http runtime: with one I/O thread a second connection is answered while another connection's handler is parked", "[concurrency][gap][GAP-P-316]")
 {
   const ParkedProbe probe = probeWhileParked(1U);
   REQUIRE(probe.parkedEntered);

@@ -1,0 +1,227 @@
+pass        239 ms  [prefix] runner-stateful/idle/external-thread/stop  (a) 0/0 ready at stop, 0/0 after the frame; (b) external-thread 0 ms; (c) counter 0 -> 0 -> 0
+pass        234 ms  [prefix] runner-stateful/idle/external-thread/drop  (a) 0/0 ready at stop, 0/0 after the frame; (b) external-thread 0 ms; (c) counter 0 -> 0 -> 0
+timeout   10045 ms  [prefix] runner-stateful/idle/request-handler/stop  hang in teardown matrix cell runner-stateful/idle/request-handler/stop: the stop did not return on every origin
+timeout   10038 ms  [prefix] runner-stateful/idle/request-handler/drop  hang in teardown matrix cell runner-stateful/idle/request-handler/drop: the drop did not return on every origin
+pass        243 ms  [prefix] runner-stateful/idle/notification-handler/stop  (a) 0/0 ready at stop, 1/1 after the frame; (b) notification-handler 0 ms; (c) counter 1 -> 1 -> 1
+pass        232 ms  [prefix] runner-stateful/idle/notification-handler/drop  (a) 0/0 ready at stop, 1/1 after the frame; (b) notification-handler 0 ms; (c) counter 1 -> 1 -> 1
+pass        247 ms  [prefix] runner-stateful/idle/progress-callback/stop  (a) 1/1 ready at stop, 1/1 after the frame; (b) progress-callback 0 ms; (c) counter 1 -> 1 -> 1
+pass        244 ms  [prefix] runner-stateful/idle/progress-callback/drop  (a) 1/1 ready at stop, 1/1 after the frame; (b) progress-callback 0 ms; (c) counter 1 -> 1 -> 1
+pass        243 ms  [prefix] runner-stateful/idle/token-provider-or-verifier/stop  (a) 0/0 ready at stop, 1/1 after the frame; (b) token-provider-or-verifier 0 ms; (c) counter 3 -> 3 -> 3
+fail        238 ms  [prefix] runner-stateful/idle/token-provider-or-verifier/drop  (c) the callback counter moved after the stop returned: 3 -> 4 (quiesced) -> 4 (released); late callbacks: http error reporter: HttpServerRuntime
+pass        246 ms  [prefix] runner-stateful/idle/task-work-function/stop  (a) 0/0 ready at stop, 0/0 after the frame; (b) task-work-function 0 ms; (c) counter 1 -> 1 -> 1
+pass        251 ms  [prefix] runner-stateful/idle/task-work-function/drop  (a) 0/0 ready at stop, 0/0 after the frame; (b) task-work-function 0 ms; (c) counter 1 -> 1 -> 1
+pass        242 ms  [prefix] runner-stateful/idle/two-origins-at-once/stop  (a) 0/0 ready at stop, 1/1 after the frame; (b) external-thread 0 ms notification-handler 0 ms; (c) counter 1 -> 1 -> 1
+pass        235 ms  [prefix] runner-stateful/idle/two-origins-at-once/drop  (a) 0/0 ready at stop, 1/1 after the frame; (b) notification-handler 0 ms external-thread 0 ms; (c) counter 1 -> 1 -> 1
+pass        232 ms  [prefix] runner-stateful/request-in-flight/external-thread/stop  (a) 1/1 ready at stop, 0/0 after the frame; (b) external-thread 0 ms; (c) counter 0 -> 0 -> 0
+pass        226 ms  [prefix] runner-stateful/request-in-flight/external-thread/drop  (a) 1/1 ready at stop, 0/0 after the frame; (b) external-thread 0 ms; (c) counter 0 -> 0 -> 0
+timeout   10030 ms  [prefix] runner-stateful/request-in-flight/request-handler/stop  hang in teardown matrix cell runner-stateful/request-in-flight/request-handler/stop: the stop did not return on every origin
+timeout   10030 ms  [prefix] runner-stateful/request-in-flight/request-handler/drop  hang in teardown matrix cell runner-stateful/request-in-flight/request-handler/drop: the drop did not return on every origin
+pass        256 ms  [prefix] runner-stateful/request-in-flight/notification-handler/stop  (a) 1/1 ready at stop, 1/1 after the frame; (b) notification-handler 0 ms; (c) counter 1 -> 1 -> 1
+pass        247 ms  [prefix] runner-stateful/request-in-flight/notification-handler/drop  (a) 1/1 ready at stop, 1/1 after the frame; (b) notification-handler 0 ms; (c) counter 1 -> 1 -> 1
+pass        252 ms  [prefix] runner-stateful/request-in-flight/progress-callback/stop  (a) 2/2 ready at stop, 1/1 after the frame; (b) progress-callback 0 ms; (c) counter 1 -> 1 -> 1
+pass        245 ms  [prefix] runner-stateful/request-in-flight/progress-callback/drop  (a) 2/2 ready at stop, 1/1 after the frame; (b) progress-callback 0 ms; (c) counter 1 -> 1 -> 1
+pass        243 ms  [prefix] runner-stateful/request-in-flight/token-provider-or-verifier/stop  (a) 1/1 ready at stop, 1/1 after the frame; (b) token-provider-or-verifier 0 ms; (c) counter 3 -> 3 -> 3
+fail        240 ms  [prefix] runner-stateful/request-in-flight/token-provider-or-verifier/drop  (c) the callback counter moved after the stop returned: 3 -> 4 (quiesced) -> 4 (released); late callbacks: http error reporter: HttpServerRuntime
+pass        248 ms  [prefix] runner-stateful/request-in-flight/task-work-function/stop  (a) 1/1 ready at stop, 0/0 after the frame; (b) task-work-function 0 ms; (c) counter 1 -> 1 -> 1
+pass        253 ms  [prefix] runner-stateful/request-in-flight/task-work-function/drop  (a) 1/1 ready at stop, 0/0 after the frame; (b) task-work-function 0 ms; (c) counter 1 -> 1 -> 1
+fail        238 ms  [prefix] runner-stateful/request-in-flight/two-origins-at-once/stop  (a) the future of the outbound request to the silent peer was not ready when the stop on external-thread returned
+pass        230 ms  [prefix] runner-stateful/request-in-flight/two-origins-at-once/drop  (a) 1/1 ready at stop, 1/1 after the frame; (b) notification-handler 0 ms external-thread 0 ms; (c) counter 1 -> 1 -> 1
+pass       1229 ms  [prefix] runner-stateful/request-in-flight-with-timeout/external-thread/stop  (a) 1/1 ready at stop, 0/0 after the frame; (b) external-thread 0 ms; (c) counter 0 -> 0 -> 0
+pass       1222 ms  [prefix] runner-stateful/request-in-flight-with-timeout/external-thread/drop  (a) 1/1 ready at stop, 0/0 after the frame; (b) external-thread 0 ms; (c) counter 0 -> 0 -> 0
+timeout   10029 ms  [prefix] runner-stateful/request-in-flight-with-timeout/request-handler/stop  hang in teardown matrix cell runner-stateful/request-in-flight-with-timeout/request-handler/stop: the stop did not return on every origin
+timeout   10025 ms  [prefix] runner-stateful/request-in-flight-with-timeout/request-handler/drop  hang in teardown matrix cell runner-stateful/request-in-flight-with-timeout/request-handler/drop: the drop did not return on every origin
+pass       1241 ms  [prefix] runner-stateful/request-in-flight-with-timeout/notification-handler/stop  (a) 1/1 ready at stop, 1/1 after the frame; (b) notification-handler 0 ms; (c) counter 1 -> 1 -> 1
+pass       1234 ms  [prefix] runner-stateful/request-in-flight-with-timeout/notification-handler/drop  (a) 1/1 ready at stop, 1/1 after the frame; (b) notification-handler 0 ms; (c) counter 1 -> 1 -> 1
+pass       1234 ms  [prefix] runner-stateful/request-in-flight-with-timeout/progress-callback/stop  (a) 2/2 ready at stop, 1/1 after the frame; (b) progress-callback 0 ms; (c) counter 1 -> 1 -> 1
+pass       1231 ms  [prefix] runner-stateful/request-in-flight-with-timeout/progress-callback/drop  (a) 2/2 ready at stop, 1/1 after the frame; (b) progress-callback 0 ms; (c) counter 1 -> 1 -> 1
+pass       1233 ms  [prefix] runner-stateful/request-in-flight-with-timeout/token-provider-or-verifier/stop  (a) 1/1 ready at stop, 1/1 after the frame; (b) token-provider-or-verifier 0 ms; (c) counter 3 -> 3 -> 3
+fail       1235 ms  [prefix] runner-stateful/request-in-flight-with-timeout/token-provider-or-verifier/drop  (c) the callback counter moved after the stop returned: 3 -> 4 (quiesced) -> 4 (released); late callbacks: http error reporter: HttpServerRuntime
+pass       1233 ms  [prefix] runner-stateful/request-in-flight-with-timeout/task-work-function/stop  (a) 1/1 ready at stop, 0/0 after the frame; (b) task-work-function 0 ms; (c) counter 1 -> 1 -> 1
+pass       1236 ms  [prefix] runner-stateful/request-in-flight-with-timeout/task-work-function/drop  (a) 1/1 ready at stop, 0/0 after the frame; (b) task-work-function 0 ms; (c) counter 1 -> 1 -> 1
+fail       1238 ms  [prefix] runner-stateful/request-in-flight-with-timeout/two-origins-at-once/stop  (a) the future of the outbound request to the silent peer was not ready when the stop on external-thread returned
+pass       1225 ms  [prefix] runner-stateful/request-in-flight-with-timeout/two-origins-at-once/drop  (a) 1/1 ready at stop, 1/1 after the frame; (b) notification-handler 0 ms external-thread 0 ms; (c) counter 1 -> 1 -> 1
+pass        254 ms  [prefix] runner-stateful/deferred-token-verification-pending/external-thread/stop  (a) 0/0 ready at stop, 1/1 after the frame; (b) external-thread 0 ms; (c) counter 5 -> 5 -> 5
+pass        242 ms  [prefix] runner-stateful/deferred-token-verification-pending/external-thread/drop  (a) 0/0 ready at stop, 1/1 after the frame; (b) external-thread 0 ms; (c) counter 5 -> 5 -> 5
+pass        246 ms  [prefix] runner-stateful/deferred-token-verification-pending/request-handler/stop  (a) 0/0 ready at stop, 2/2 after the frame; (b) request-handler 0 ms; (c) counter 8 -> 8 -> 8
+pass        249 ms  [prefix] runner-stateful/deferred-token-verification-pending/request-handler/drop  (a) 0/0 ready at stop, 2/2 after the frame; (b) request-handler 0 ms; (c) counter 8 -> 8 -> 8
+pass        243 ms  [prefix] runner-stateful/deferred-token-verification-pending/notification-handler/stop  (a) 0/0 ready at stop, 2/2 after the frame; (b) notification-handler 0 ms; (c) counter 8 -> 8 -> 8
+pass        240 ms  [prefix] runner-stateful/deferred-token-verification-pending/notification-handler/drop  (a) 0/0 ready at stop, 2/2 after the frame; (b) notification-handler 0 ms; (c) counter 8 -> 8 -> 8
+pass        249 ms  [prefix] runner-stateful/deferred-token-verification-pending/progress-callback/stop  (a) 1/1 ready at stop, 2/2 after the frame; (b) progress-callback 0 ms; (c) counter 8 -> 8 -> 8
+pass        246 ms  [prefix] runner-stateful/deferred-token-verification-pending/progress-callback/drop  (a) 1/1 ready at stop, 2/2 after the frame; (b) progress-callback 0 ms; (c) counter 8 -> 8 -> 8
+pass        254 ms  [prefix] runner-stateful/deferred-token-verification-pending/token-provider-or-verifier/stop  (a) 0/0 ready at stop, 2/2 after the frame; (b) token-provider-or-verifier 0 ms; (c) counter 7 -> 7 -> 7
+pass        250 ms  [prefix] runner-stateful/deferred-token-verification-pending/token-provider-or-verifier/drop  (a) 0/0 ready at stop, 2/2 after the frame; (b) token-provider-or-verifier 0 ms; (c) counter 7 -> 7 -> 7
+pass        252 ms  [prefix] runner-stateful/deferred-token-verification-pending/task-work-function/stop  (a) 0/0 ready at stop, 1/1 after the frame; (b) task-work-function 0 ms; (c) counter 8 -> 8 -> 8
+pass        245 ms  [prefix] runner-stateful/deferred-token-verification-pending/task-work-function/drop  (a) 0/0 ready at stop, 1/1 after the frame; (b) task-work-function 0 ms; (c) counter 8 -> 8 -> 8
+pass        250 ms  [prefix] runner-stateful/deferred-token-verification-pending/two-origins-at-once/stop  (a) 0/0 ready at stop, 2/2 after the frame; (b) external-thread 0 ms notification-handler 0 ms; (c) counter 8 -> 8 -> 8
+pass        254 ms  [prefix] runner-stateful/deferred-token-verification-pending/two-origins-at-once/drop  (a) 0/0 ready at stop, 2/2 after the frame; (b) notification-handler 0 ms external-thread 0 ms; (c) counter 8 -> 8 -> 8
+pass        246 ms  [prefix] runner-stateful/task-running/external-thread/stop  (a) 0/0 ready at stop, 0/0 after the frame; (b) external-thread 0 ms; (c) counter 1 -> 1 -> 1
+pass        236 ms  [prefix] runner-stateful/task-running/external-thread/drop  (a) 0/0 ready at stop, 0/0 after the frame; (b) external-thread 0 ms; (c) counter 1 -> 1 -> 1
+timeout   10049 ms  [prefix] runner-stateful/task-running/request-handler/stop  hang in teardown matrix cell runner-stateful/task-running/request-handler/stop: the stop did not return on every origin
+timeout   10050 ms  [prefix] runner-stateful/task-running/request-handler/drop  hang in teardown matrix cell runner-stateful/task-running/request-handler/drop: the drop did not return on every origin
+pass        250 ms  [prefix] runner-stateful/task-running/notification-handler/stop  (a) 0/0 ready at stop, 1/1 after the frame; (b) notification-handler 0 ms; (c) counter 2 -> 2 -> 2
+pass        249 ms  [prefix] runner-stateful/task-running/notification-handler/drop  (a) 0/0 ready at stop, 1/1 after the frame; (b) notification-handler 0 ms; (c) counter 2 -> 2 -> 2
+pass        252 ms  [prefix] runner-stateful/task-running/progress-callback/stop  (a) 1/1 ready at stop, 1/1 after the frame; (b) progress-callback 0 ms; (c) counter 2 -> 2 -> 2
+pass        252 ms  [prefix] runner-stateful/task-running/progress-callback/drop  (a) 1/1 ready at stop, 1/1 after the frame; (b) progress-callback 0 ms; (c) counter 2 -> 2 -> 2
+pass        248 ms  [prefix] runner-stateful/task-running/token-provider-or-verifier/stop  (a) 0/0 ready at stop, 1/1 after the frame; (b) token-provider-or-verifier 0 ms; (c) counter 5 -> 5 -> 5
+fail        247 ms  [prefix] runner-stateful/task-running/token-provider-or-verifier/drop  (c) the callback counter moved after the stop returned: 5 -> 6 (quiesced) -> 6 (released); late callbacks: http error reporter: HttpServerRuntime
+pass        238 ms  [prefix] runner-stateful/task-running/task-work-function/stop  (a) 0/0 ready at stop, 0/0 after the frame; (b) task-work-function 0 ms; (c) counter 2 -> 2 -> 2
+pass        237 ms  [prefix] runner-stateful/task-running/task-work-function/drop  (a) 0/0 ready at stop, 0/0 after the frame; (b) task-work-function 0 ms; (c) counter 2 -> 2 -> 2
+pass        238 ms  [prefix] runner-stateful/task-running/two-origins-at-once/stop  (a) 0/0 ready at stop, 1/1 after the frame; (b) external-thread 0 ms notification-handler 0 ms; (c) counter 2 -> 2 -> 2
+pass        243 ms  [prefix] runner-stateful/task-running/two-origins-at-once/drop  (a) 0/0 ready at stop, 1/1 after the frame; (b) notification-handler 0 ms external-thread 0 ms; (c) counter 2 -> 2 -> 2
+pass        235 ms  [prefix] runner-stateful/task-awaiting-input/external-thread/stop  (a) 0/0 ready at stop, 0/0 after the frame; (b) external-thread 0 ms; (c) counter 1 -> 1 -> 1
+pass        233 ms  [prefix] runner-stateful/task-awaiting-input/external-thread/drop  (a) 0/0 ready at stop, 0/0 after the frame; (b) external-thread 0 ms; (c) counter 1 -> 1 -> 1
+timeout   10031 ms  [prefix] runner-stateful/task-awaiting-input/request-handler/stop  hang in teardown matrix cell runner-stateful/task-awaiting-input/request-handler/stop: the stop did not return on every origin
+timeout   10026 ms  [prefix] runner-stateful/task-awaiting-input/request-handler/drop  hang in teardown matrix cell runner-stateful/task-awaiting-input/request-handler/drop: the drop did not return on every origin
+pass        274 ms  [prefix] runner-stateful/task-awaiting-input/notification-handler/stop  (a) 0/0 ready at stop, 1/1 after the frame; (b) notification-handler 0 ms; (c) counter 2 -> 2 -> 2
+pass        271 ms  [prefix] runner-stateful/task-awaiting-input/notification-handler/drop  (a) 0/0 ready at stop, 1/1 after the frame; (b) notification-handler 0 ms; (c) counter 2 -> 2 -> 2
+pass        257 ms  [prefix] runner-stateful/task-awaiting-input/progress-callback/stop  (a) 1/1 ready at stop, 1/1 after the frame; (b) progress-callback 0 ms; (c) counter 2 -> 2 -> 2
+pass        249 ms  [prefix] runner-stateful/task-awaiting-input/progress-callback/drop  (a) 1/1 ready at stop, 1/1 after the frame; (b) progress-callback 0 ms; (c) counter 2 -> 2 -> 2
+pass        250 ms  [prefix] runner-stateful/task-awaiting-input/token-provider-or-verifier/stop  (a) 0/0 ready at stop, 1/1 after the frame; (b) token-provider-or-verifier 0 ms; (c) counter 5 -> 5 -> 5
+fail        241 ms  [prefix] runner-stateful/task-awaiting-input/token-provider-or-verifier/drop  (c) the callback counter moved after the stop returned: 5 -> 6 (quiesced) -> 6 (released); late callbacks: http error reporter: HttpServerRuntime
+pass        246 ms  [prefix] runner-stateful/task-awaiting-input/task-work-function/stop  (a) 0/0 ready at stop, 0/0 after the frame; (b) task-work-function 0 ms; (c) counter 2 -> 2 -> 2
+pass        236 ms  [prefix] runner-stateful/task-awaiting-input/task-work-function/drop  (a) 0/0 ready at stop, 0/0 after the frame; (b) task-work-function 0 ms; (c) counter 2 -> 2 -> 2
+pass        248 ms  [prefix] runner-stateful/task-awaiting-input/two-origins-at-once/stop  (a) 0/0 ready at stop, 1/1 after the frame; (b) external-thread 0 ms notification-handler 0 ms; (c) counter 2 -> 2 -> 2
+pass        237 ms  [prefix] runner-stateful/task-awaiting-input/two-origins-at-once/drop  (a) 0/0 ready at stop, 1/1 after the frame; (b) notification-handler 0 ms external-thread 0 ms; (c) counter 2 -> 2 -> 2
+timeout   10042 ms  [prefix] runner-stateful/legacy-handler-future-pending/external-thread/stop  hang in teardown matrix cell runner-stateful/legacy-handler-future-pending/external-thread/stop: the stop on the external thread did not return
+timeout   10040 ms  [prefix] runner-stateful/legacy-handler-future-pending/external-thread/drop  hang in teardown matrix cell runner-stateful/legacy-handler-future-pending/external-thread/drop: the drop on the external thread did not return
+timeout   10032 ms  [prefix] runner-stateful/legacy-handler-future-pending/request-handler/stop  hang in teardown matrix cell runner-stateful/legacy-handler-future-pending/request-handler/stop: the stop did not return on every origin
+timeout   10039 ms  [prefix] runner-stateful/legacy-handler-future-pending/request-handler/drop  hang in teardown matrix cell runner-stateful/legacy-handler-future-pending/request-handler/drop: the drop did not return on every origin
+timeout   10045 ms  [prefix] runner-stateful/legacy-handler-future-pending/notification-handler/stop  hang in teardown matrix cell runner-stateful/legacy-handler-future-pending/notification-handler/stop: the stop did not return on every origin
+timeout   10034 ms  [prefix] runner-stateful/legacy-handler-future-pending/notification-handler/drop  hang in teardown matrix cell runner-stateful/legacy-handler-future-pending/notification-handler/drop: the drop did not return on every origin
+timeout   10058 ms  [prefix] runner-stateful/legacy-handler-future-pending/progress-callback/stop  hang in teardown matrix cell runner-stateful/legacy-handler-future-pending/progress-callback/stop: the stop did not return on every origin
+timeout   10048 ms  [prefix] runner-stateful/legacy-handler-future-pending/progress-callback/drop  hang in teardown matrix cell runner-stateful/legacy-handler-future-pending/progress-callback/drop: the drop did not return on every origin
+timeout   10053 ms  [prefix] runner-stateful/legacy-handler-future-pending/token-provider-or-verifier/stop  hang in teardown matrix cell runner-stateful/legacy-handler-future-pending/token-provider-or-verifier/stop: the stop did not return on every origin
+timeout   10044 ms  [prefix] runner-stateful/legacy-handler-future-pending/token-provider-or-verifier/drop  hang in teardown matrix cell runner-stateful/legacy-handler-future-pending/token-provider-or-verifier/drop: the drop did not return on every origin
+timeout   10046 ms  [prefix] runner-stateful/legacy-handler-future-pending/task-work-function/stop  hang in teardown matrix cell runner-stateful/legacy-handler-future-pending/task-work-function/stop: the stop did not return on every origin
+timeout   10053 ms  [prefix] runner-stateful/legacy-handler-future-pending/task-work-function/drop  hang in teardown matrix cell runner-stateful/legacy-handler-future-pending/task-work-function/drop: the drop did not return on every origin
+timeout   10026 ms  [prefix] runner-stateful/legacy-handler-future-pending/two-origins-at-once/stop  hang in teardown matrix cell runner-stateful/legacy-handler-future-pending/two-origins-at-once/stop: the stop did not return on every origin
+timeout   10026 ms  [prefix] runner-stateful/legacy-handler-future-pending/two-origins-at-once/drop  hang in teardown matrix cell runner-stateful/legacy-handler-future-pending/two-origins-at-once/drop: the drop did not return on every origin
+pass        249 ms  [prefix] runner-stateless/idle/external-thread/stop  (a) 0/0 ready at stop, 0/0 after the frame; (b) external-thread 0 ms; (c) counter 0 -> 0 -> 0
+pass        234 ms  [prefix] runner-stateless/idle/external-thread/drop  (a) 0/0 ready at stop, 0/0 after the frame; (b) external-thread 0 ms; (c) counter 0 -> 0 -> 0
+timeout   10024 ms  [prefix] runner-stateless/idle/request-handler/stop  hang in teardown matrix cell runner-stateless/idle/request-handler/stop: the stop did not return on every origin
+timeout   10024 ms  [prefix] runner-stateless/idle/request-handler/drop  hang in teardown matrix cell runner-stateless/idle/request-handler/drop: the drop did not return on every origin
+pass        223 ms  [prefix] runner-stateless/idle/notification-handler/stop  (a) 0/0 ready at stop, 1/1 after the frame; (b) notification-handler 0 ms; (c) counter 1 -> 1 -> 1
+pass        225 ms  [prefix] runner-stateless/idle/notification-handler/drop  (a) 0/0 ready at stop, 1/1 after the frame; (b) notification-handler 0 ms; (c) counter 1 -> 1 -> 1
+pass        231 ms  [prefix] runner-stateless/idle/token-provider-or-verifier/stop  (a) 0/0 ready at stop, 1/1 after the frame; (b) token-provider-or-verifier 0 ms; (c) counter 1 -> 1 -> 1
+fail        238 ms  [prefix] runner-stateless/idle/token-provider-or-verifier/drop  (c) the callback counter moved after the stop returned: 1 -> 2 (quiesced) -> 2 (released); late callbacks: http error reporter: HttpServerRuntime
+pass        246 ms  [prefix] runner-stateless/idle/task-work-function/stop  (a) 0/0 ready at stop, 0/0 after the frame; (b) task-work-function 0 ms; (c) counter 2 -> 2 -> 2
+pass        241 ms  [prefix] runner-stateless/idle/task-work-function/drop  (a) 0/0 ready at stop, 0/0 after the frame; (b) task-work-function 0 ms; (c) counter 2 -> 2 -> 2
+pass        230 ms  [prefix] runner-stateless/idle/two-origins-at-once/stop  (a) 0/0 ready at stop, 1/1 after the frame; (b) external-thread 0 ms notification-handler 0 ms; (c) counter 1 -> 1 -> 1
+pass        231 ms  [prefix] runner-stateless/idle/two-origins-at-once/drop  (a) 0/0 ready at stop, 1/1 after the frame; (b) notification-handler 0 ms external-thread 0 ms; (c) counter 1 -> 1 -> 1
+timeout   10033 ms  [prefix] runner-stateless/subscription-open/request-handler/stop  hang in teardown matrix cell runner-stateless/subscription-open/request-handler/stop: the stop did not return on every origin
+timeout   10022 ms  [prefix] runner-stateless/subscription-open/request-handler/drop  hang in teardown matrix cell runner-stateless/subscription-open/request-handler/drop: the drop did not return on every origin
+pass        255 ms  [prefix] runner-stateless/subscription-open/notification-handler/stop  (a) 0/0 ready at stop, 2/2 after the frame; (b) notification-handler 0 ms; (c) counter 1 -> 1 -> 1
+pass        244 ms  [prefix] runner-stateless/subscription-open/notification-handler/drop  (a) 0/0 ready at stop, 2/2 after the frame; (b) notification-handler 0 ms; (c) counter 1 -> 1 -> 1
+pass        232 ms  [prefix] runner-stateless/subscription-open/token-provider-or-verifier/stop  (a) 0/0 ready at stop, 2/2 after the frame; (b) token-provider-or-verifier 0 ms; (c) counter 2 -> 2 -> 2
+fail        226 ms  [prefix] runner-stateless/subscription-open/token-provider-or-verifier/drop  (c) the callback counter moved after the stop returned: 2 -> 3 (quiesced) -> 3 (released); late callbacks: http error reporter: HttpServerRuntime
+pass        232 ms  [prefix] runner-stateless/subscription-open/two-origins-at-once/stop  (a) 0/0 ready at stop, 2/2 after the frame; (b) external-thread 0 ms notification-handler 0 ms; (c) counter 1 -> 1 -> 1
+pass        220 ms  [prefix] runner-stateless/subscription-open/two-origins-at-once/drop  (a) 0/0 ready at stop, 2/2 after the frame; (b) notification-handler 0 ms external-thread 0 ms; (c) counter 1 -> 1 -> 1
+pass        238 ms  [prefix] runner-stateless/deferred-token-verification-pending/external-thread/stop  (a) 0/0 ready at stop, 1/1 after the frame; (b) external-thread 0 ms; (c) counter 1 -> 1 -> 1
+pass        235 ms  [prefix] runner-stateless/deferred-token-verification-pending/external-thread/drop  (a) 0/0 ready at stop, 1/1 after the frame; (b) external-thread 0 ms; (c) counter 1 -> 1 -> 1
+pass        237 ms  [prefix] runner-stateless/deferred-token-verification-pending/request-handler/stop  (a) 0/0 ready at stop, 2/2 after the frame; (b) request-handler 0 ms; (c) counter 4 -> 4 -> 4
+pass        235 ms  [prefix] runner-stateless/deferred-token-verification-pending/request-handler/drop  (a) 0/0 ready at stop, 2/2 after the frame; (b) request-handler 0 ms; (c) counter 4 -> 4 -> 4
+pass        238 ms  [prefix] runner-stateless/deferred-token-verification-pending/notification-handler/stop  (a) 0/0 ready at stop, 2/2 after the frame; (b) notification-handler 0 ms; (c) counter 4 -> 4 -> 4
+pass        235 ms  [prefix] runner-stateless/deferred-token-verification-pending/notification-handler/drop  (a) 0/0 ready at stop, 2/2 after the frame; (b) notification-handler 0 ms; (c) counter 4 -> 4 -> 4
+pass        230 ms  [prefix] runner-stateless/deferred-token-verification-pending/token-provider-or-verifier/stop  (a) 0/0 ready at stop, 2/2 after the frame; (b) token-provider-or-verifier 0 ms; (c) counter 3 -> 3 -> 3
+pass        232 ms  [prefix] runner-stateless/deferred-token-verification-pending/token-provider-or-verifier/drop  (a) 0/0 ready at stop, 2/2 after the frame; (b) token-provider-or-verifier 0 ms; (c) counter 3 -> 3 -> 3
+pass        232 ms  [prefix] runner-stateless/deferred-token-verification-pending/task-work-function/stop  (a) 0/0 ready at stop, 1/1 after the frame; (b) task-work-function 0 ms; (c) counter 5 -> 5 -> 5
+pass        226 ms  [prefix] runner-stateless/deferred-token-verification-pending/task-work-function/drop  (a) 0/0 ready at stop, 1/1 after the frame; (b) task-work-function 0 ms; (c) counter 5 -> 5 -> 5
+pass        249 ms  [prefix] runner-stateless/deferred-token-verification-pending/two-origins-at-once/stop  (a) 0/0 ready at stop, 2/2 after the frame; (b) external-thread 0 ms notification-handler 0 ms; (c) counter 4 -> 4 -> 4
+pass        239 ms  [prefix] runner-stateless/deferred-token-verification-pending/two-origins-at-once/drop  (a) 0/0 ready at stop, 2/2 after the frame; (b) notification-handler 0 ms external-thread 0 ms; (c) counter 4 -> 4 -> 4
+pass        255 ms  [prefix] runner-stateless/task-running/external-thread/stop  (a) 0/0 ready at stop, 0/0 after the frame; (b) external-thread 0 ms; (c) counter 3 -> 3 -> 3
+pass        245 ms  [prefix] runner-stateless/task-running/external-thread/drop  (a) 0/0 ready at stop, 0/0 after the frame; (b) external-thread 0 ms; (c) counter 3 -> 3 -> 3
+timeout   10030 ms  [prefix] runner-stateless/task-running/request-handler/stop  hang in teardown matrix cell runner-stateless/task-running/request-handler/stop: the stop did not return on every origin
+timeout   10027 ms  [prefix] runner-stateless/task-running/request-handler/drop  hang in teardown matrix cell runner-stateless/task-running/request-handler/drop: the drop did not return on every origin
+pass        235 ms  [prefix] runner-stateless/task-running/notification-handler/stop  (a) 0/0 ready at stop, 1/1 after the frame; (b) notification-handler 0 ms; (c) counter 4 -> 4 -> 4
+pass        224 ms  [prefix] runner-stateless/task-running/notification-handler/drop  (a) 0/0 ready at stop, 1/1 after the frame; (b) notification-handler 0 ms; (c) counter 4 -> 4 -> 4
+pass        235 ms  [prefix] runner-stateless/task-running/token-provider-or-verifier/stop  (a) 0/0 ready at stop, 1/1 after the frame; (b) token-provider-or-verifier 0 ms; (c) counter 5 -> 5 -> 5
+fail        226 ms  [prefix] runner-stateless/task-running/token-provider-or-verifier/drop  (c) the callback counter moved after the stop returned: 5 -> 6 (quiesced) -> 6 (released); late callbacks: http error reporter: HttpServerRuntime
+pass        227 ms  [prefix] runner-stateless/task-running/task-work-function/stop  (a) 0/0 ready at stop, 0/0 after the frame; (b) task-work-function 0 ms; (c) counter 5 -> 5 -> 5
+pass        228 ms  [prefix] runner-stateless/task-running/task-work-function/drop  (a) 0/0 ready at stop, 0/0 after the frame; (b) task-work-function 0 ms; (c) counter 5 -> 5 -> 5
+fail        249 ms  [prefix] runner-stateless/task-running/two-origins-at-once/stop  (c) the callback counter moved after the stop returned: 3 -> 4 (quiesced) -> 4 (released); late callbacks: task cancel callback
+pass        240 ms  [prefix] runner-stateless/task-running/two-origins-at-once/drop  (a) 0/0 ready at stop, 1/1 after the frame; (b) notification-handler 0 ms external-thread 0 ms; (c) counter 4 -> 4 -> 4
+pass        236 ms  [prefix] runner-stateless/task-awaiting-input/external-thread/stop  (a) 0/0 ready at stop, 0/0 after the frame; (b) external-thread 0 ms; (c) counter 2 -> 2 -> 2
+pass        226 ms  [prefix] runner-stateless/task-awaiting-input/external-thread/drop  (a) 0/0 ready at stop, 0/0 after the frame; (b) external-thread 0 ms; (c) counter 2 -> 2 -> 2
+timeout   10032 ms  [prefix] runner-stateless/task-awaiting-input/request-handler/stop  hang in teardown matrix cell runner-stateless/task-awaiting-input/request-handler/stop: the stop did not return on every origin
+timeout   10032 ms  [prefix] runner-stateless/task-awaiting-input/request-handler/drop  hang in teardown matrix cell runner-stateless/task-awaiting-input/request-handler/drop: the drop did not return on every origin
+pass        246 ms  [prefix] runner-stateless/task-awaiting-input/notification-handler/stop  (a) 0/0 ready at stop, 1/1 after the frame; (b) notification-handler 0 ms; (c) counter 3 -> 3 -> 3
+pass        241 ms  [prefix] runner-stateless/task-awaiting-input/notification-handler/drop  (a) 0/0 ready at stop, 1/1 after the frame; (b) notification-handler 0 ms; (c) counter 3 -> 3 -> 3
+pass        242 ms  [prefix] runner-stateless/task-awaiting-input/token-provider-or-verifier/stop  (a) 0/0 ready at stop, 1/1 after the frame; (b) token-provider-or-verifier 0 ms; (c) counter 4 -> 4 -> 4
+fail        231 ms  [prefix] runner-stateless/task-awaiting-input/token-provider-or-verifier/drop  (c) the callback counter moved after the stop returned: 4 -> 5 (quiesced) -> 5 (released); late callbacks: http error reporter: HttpServerRuntime
+pass        227 ms  [prefix] runner-stateless/task-awaiting-input/task-work-function/stop  (a) 0/0 ready at stop, 0/0 after the frame; (b) task-work-function 0 ms; (c) counter 4 -> 4 -> 4
+pass        226 ms  [prefix] runner-stateless/task-awaiting-input/task-work-function/drop  (a) 0/0 ready at stop, 0/0 after the frame; (b) task-work-function 0 ms; (c) counter 4 -> 4 -> 4
+pass        235 ms  [prefix] runner-stateless/task-awaiting-input/two-origins-at-once/stop  (a) 0/0 ready at stop, 1/1 after the frame; (b) external-thread 0 ms notification-handler 0 ms; (c) counter 3 -> 3 -> 3
+pass        239 ms  [prefix] runner-stateless/task-awaiting-input/two-origins-at-once/drop  (a) 0/0 ready at stop, 1/1 after the frame; (b) notification-handler 0 ms external-thread 0 ms; (c) counter 3 -> 3 -> 3
+timeout   10022 ms  [prefix] runner-stateless/legacy-handler-future-pending/external-thread/stop  hang in teardown matrix cell runner-stateless/legacy-handler-future-pending/external-thread/stop: the stop on the external thread did not return
+timeout   10023 ms  [prefix] runner-stateless/legacy-handler-future-pending/external-thread/drop  hang in teardown matrix cell runner-stateless/legacy-handler-future-pending/external-thread/drop: the drop on the external thread did not return
+timeout   10027 ms  [prefix] runner-stateless/legacy-handler-future-pending/request-handler/stop  hang in teardown matrix cell runner-stateless/legacy-handler-future-pending/request-handler/stop: the stop did not return on every origin
+timeout   10028 ms  [prefix] runner-stateless/legacy-handler-future-pending/request-handler/drop  hang in teardown matrix cell runner-stateless/legacy-handler-future-pending/request-handler/drop: the drop did not return on every origin
+timeout   10022 ms  [prefix] runner-stateless/legacy-handler-future-pending/notification-handler/stop  hang in teardown matrix cell runner-stateless/legacy-handler-future-pending/notification-handler/stop: the stop did not return on every origin
+timeout   10017 ms  [prefix] runner-stateless/legacy-handler-future-pending/notification-handler/drop  hang in teardown matrix cell runner-stateless/legacy-handler-future-pending/notification-handler/drop: the drop did not return on every origin
+timeout   10044 ms  [prefix] runner-stateless/legacy-handler-future-pending/token-provider-or-verifier/stop  hang in teardown matrix cell runner-stateless/legacy-handler-future-pending/token-provider-or-verifier/stop: the stop did not return on every origin
+timeout   10041 ms  [prefix] runner-stateless/legacy-handler-future-pending/token-provider-or-verifier/drop  hang in teardown matrix cell runner-stateless/legacy-handler-future-pending/token-provider-or-verifier/drop: the drop did not return on every origin
+timeout   10029 ms  [prefix] runner-stateless/legacy-handler-future-pending/task-work-function/stop  hang in teardown matrix cell runner-stateless/legacy-handler-future-pending/task-work-function/stop: the stop did not return on every origin
+timeout   10028 ms  [prefix] runner-stateless/legacy-handler-future-pending/task-work-function/drop  hang in teardown matrix cell runner-stateless/legacy-handler-future-pending/task-work-function/drop: the drop did not return on every origin
+timeout   10024 ms  [prefix] runner-stateless/legacy-handler-future-pending/two-origins-at-once/stop  hang in teardown matrix cell runner-stateless/legacy-handler-future-pending/two-origins-at-once/stop: the stop did not return on every origin
+timeout   10030 ms  [prefix] runner-stateless/legacy-handler-future-pending/two-origins-at-once/drop  hang in teardown matrix cell runner-stateless/legacy-handler-future-pending/two-origins-at-once/drop: the drop did not return on every origin
+
+166 cells (plain build, lane L1-cm-matrix): fail=12, pass=110, timeout=44
+MISMATCH runner-stateful/idle/notification-handler/stop: status prefix but it passes: promote it
+MISMATCH runner-stateful/idle/notification-handler/drop: status prefix but it passes: promote it
+MISMATCH runner-stateful/idle/token-provider-or-verifier/stop: status prefix but it passes: promote it
+MISMATCH runner-stateful/idle/two-origins-at-once/stop: status prefix but it passes: promote it
+MISMATCH runner-stateful/request-in-flight/notification-handler/stop: status prefix but it passes: promote it
+MISMATCH runner-stateful/request-in-flight/notification-handler/drop: status prefix but it passes: promote it
+MISMATCH runner-stateful/request-in-flight/token-provider-or-verifier/stop: status prefix but it passes: promote it
+MISMATCH runner-stateful/request-in-flight-with-timeout/notification-handler/stop: status prefix but it passes: promote it
+MISMATCH runner-stateful/request-in-flight-with-timeout/notification-handler/drop: status prefix but it passes: promote it
+MISMATCH runner-stateful/request-in-flight-with-timeout/token-provider-or-verifier/stop: status prefix but it passes: promote it
+MISMATCH runner-stateful/deferred-token-verification-pending/external-thread/stop: status prefix but it passes: promote it
+MISMATCH runner-stateful/deferred-token-verification-pending/external-thread/drop: status prefix but it passes: promote it
+MISMATCH runner-stateful/deferred-token-verification-pending/request-handler/stop: status prefix but it passes: promote it
+MISMATCH runner-stateful/deferred-token-verification-pending/request-handler/drop: status prefix but it passes: promote it
+MISMATCH runner-stateful/deferred-token-verification-pending/notification-handler/stop: status prefix but it passes: promote it
+MISMATCH runner-stateful/deferred-token-verification-pending/notification-handler/drop: status prefix but it passes: promote it
+MISMATCH runner-stateful/deferred-token-verification-pending/progress-callback/stop: status prefix but it passes: promote it
+MISMATCH runner-stateful/deferred-token-verification-pending/progress-callback/drop: status prefix but it passes: promote it
+MISMATCH runner-stateful/deferred-token-verification-pending/token-provider-or-verifier/stop: status prefix but it passes: promote it
+MISMATCH runner-stateful/deferred-token-verification-pending/token-provider-or-verifier/drop: status prefix but it passes: promote it
+MISMATCH runner-stateful/deferred-token-verification-pending/task-work-function/stop: status prefix but it passes: promote it
+MISMATCH runner-stateful/deferred-token-verification-pending/task-work-function/drop: status prefix but it passes: promote it
+MISMATCH runner-stateful/deferred-token-verification-pending/two-origins-at-once/stop: status prefix but it passes: promote it
+MISMATCH runner-stateful/deferred-token-verification-pending/two-origins-at-once/drop: status prefix but it passes: promote it
+MISMATCH runner-stateful/task-running/notification-handler/stop: status prefix but it passes: promote it
+MISMATCH runner-stateful/task-running/notification-handler/drop: status prefix but it passes: promote it
+MISMATCH runner-stateful/task-running/token-provider-or-verifier/stop: status prefix but it passes: promote it
+MISMATCH runner-stateful/task-running/two-origins-at-once/stop: status prefix but it passes: promote it
+MISMATCH runner-stateful/task-awaiting-input/notification-handler/stop: status prefix but it passes: promote it
+MISMATCH runner-stateful/task-awaiting-input/notification-handler/drop: status prefix but it passes: promote it
+MISMATCH runner-stateful/task-awaiting-input/token-provider-or-verifier/stop: status prefix but it passes: promote it
+MISMATCH runner-stateful/task-awaiting-input/two-origins-at-once/stop: status prefix but it passes: promote it
+MISMATCH runner-stateless/idle/notification-handler/stop: status prefix but it passes: promote it
+MISMATCH runner-stateless/idle/notification-handler/drop: status prefix but it passes: promote it
+MISMATCH runner-stateless/idle/token-provider-or-verifier/stop: status prefix but it passes: promote it
+MISMATCH runner-stateless/idle/two-origins-at-once/stop: status prefix but it passes: promote it
+MISMATCH runner-stateless/subscription-open/notification-handler/stop: status prefix but it passes: promote it
+MISMATCH runner-stateless/subscription-open/notification-handler/drop: status prefix but it passes: promote it
+MISMATCH runner-stateless/subscription-open/token-provider-or-verifier/stop: status prefix but it passes: promote it
+MISMATCH runner-stateless/subscription-open/two-origins-at-once/stop: status prefix but it passes: promote it
+MISMATCH runner-stateless/deferred-token-verification-pending/external-thread/stop: status prefix but it passes: promote it
+MISMATCH runner-stateless/deferred-token-verification-pending/external-thread/drop: status prefix but it passes: promote it
+MISMATCH runner-stateless/deferred-token-verification-pending/request-handler/stop: status prefix but it passes: promote it
+MISMATCH runner-stateless/deferred-token-verification-pending/request-handler/drop: status prefix but it passes: promote it
+MISMATCH runner-stateless/deferred-token-verification-pending/notification-handler/stop: status prefix but it passes: promote it
+MISMATCH runner-stateless/deferred-token-verification-pending/notification-handler/drop: status prefix but it passes: promote it
+MISMATCH runner-stateless/deferred-token-verification-pending/token-provider-or-verifier/stop: status prefix but it passes: promote it
+MISMATCH runner-stateless/deferred-token-verification-pending/token-provider-or-verifier/drop: status prefix but it passes: promote it
+MISMATCH runner-stateless/deferred-token-verification-pending/task-work-function/stop: status prefix but it passes: promote it
+MISMATCH runner-stateless/deferred-token-verification-pending/task-work-function/drop: status prefix but it passes: promote it
+MISMATCH runner-stateless/deferred-token-verification-pending/two-origins-at-once/stop: status prefix but it passes: promote it
+MISMATCH runner-stateless/deferred-token-verification-pending/two-origins-at-once/drop: status prefix but it passes: promote it
+MISMATCH runner-stateless/task-running/notification-handler/stop: status prefix but it passes: promote it
+MISMATCH runner-stateless/task-running/notification-handler/drop: status prefix but it passes: promote it
+MISMATCH runner-stateless/task-running/token-provider-or-verifier/stop: status prefix but it passes: promote it
+MISMATCH runner-stateless/task-awaiting-input/notification-handler/stop: status prefix but it passes: promote it
+MISMATCH runner-stateless/task-awaiting-input/notification-handler/drop: status prefix but it passes: promote it
+MISMATCH runner-stateless/task-awaiting-input/token-provider-or-verifier/stop: status prefix but it passes: promote it
+MISMATCH runner-stateless/task-awaiting-input/two-origins-at-once/stop: status prefix but it passes: promote it

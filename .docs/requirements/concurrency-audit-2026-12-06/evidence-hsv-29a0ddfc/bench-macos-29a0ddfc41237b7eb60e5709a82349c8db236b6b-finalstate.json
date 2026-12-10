@@ -1,0 +1,165 @@
+{
+    "tool": "mcp_sdk_bench_roundtrip", 
+    "commit": "29a0ddfc41237b7eb60e5709a82349c8db236b6b", 
+    "compiler": "Apple LLVM 21.0.0 (clang-2100.4.1.1)", 
+    "build_type": "Release", 
+    "os": "Darwin 27.0.0 arm64", 
+    "hardware_concurrency": 16, 
+    "started_at": "2026-12-10T16:29:19Z", 
+    "quick": false, 
+    "request_deadline_seconds": 30, 
+    "background_errors": 0, 
+    "http_time_wait_pause_seconds": 92.999969667, 
+    "runs": [
+        {
+            "transport": "stdio", 
+            "method": "ping", 
+            "concurrency": 1, 
+            "requests": 5000, 
+            "warmup_requests": 500, 
+            "seconds": 0.168854834, 
+            "throughput_rps": 29611.233990493867, 
+            "latency_ms": {
+                "p50": 0.032042, 
+                "p95": 0.04375, 
+                "p99": 0.064708, 
+                "max": 0.111584
+            }, 
+            "peak_process_threads": 33
+        }, 
+        {
+            "transport": "stdio", 
+            "method": "ping", 
+            "concurrency": 64, 
+            "requests": 20000, 
+            "warmup_requests": 1000, 
+            "seconds": 0.211881834, 
+            "throughput_rps": 94392.235626958, 
+            "latency_ms": {
+                "p50": 0.677083, 
+                "p95": 0.736, 
+                "p99": 0.765, 
+                "max": 0.938542
+            }, 
+            "peak_process_threads": 96
+        }, 
+        {
+            "transport": "stdio", 
+            "method": "tools/call", 
+            "concurrency": 1, 
+            "requests": 5000, 
+            "warmup_requests": 500, 
+            "seconds": 0.225030083, 
+            "throughput_rps": 22219.25145892605, 
+            "latency_ms": {
+                "p50": 0.04275, 
+                "p95": 0.062042, 
+                "p99": 0.077708, 
+                "max": 0.126833
+            }, 
+            "peak_process_threads": 33
+        }, 
+        {
+            "transport": "stdio", 
+            "method": "tools/call", 
+            "concurrency": 64, 
+            "requests": 20000, 
+            "warmup_requests": 1000, 
+            "seconds": 0.356706041, 
+            "throughput_rps": 56068.57664628114, 
+            "latency_ms": {
+                "p50": 1.127334, 
+                "p95": 1.255583, 
+                "p99": 1.3135, 
+                "max": 1.441959
+            }, 
+            "peak_process_threads": 96
+        }, 
+        {
+            "transport": "http", 
+            "method": "ping", 
+            "concurrency": 1, 
+            "requests": 5000, 
+            "warmup_requests": 500, 
+            "seconds": 0.848429, 
+            "throughput_rps": 5893.2450446649045, 
+            "latency_ms": {
+                "p50": 0.157625, 
+                "p95": 0.227708, 
+                "p99": 0.276042, 
+                "max": 5.9755
+            }, 
+            "peak_process_threads": 33
+        }, 
+        {
+            "transport": "http", 
+            "method": "ping", 
+            "concurrency": 64, 
+            "requests": 20000, 
+            "warmup_requests": 1000, 
+            "seconds": 0.9270815, 
+            "throughput_rps": 21573.076369229675, 
+            "latency_ms": {
+                "p50": 2.811875, 
+                "p95": 3.618791, 
+                "p99": 4.095292, 
+                "max": 26.535417
+            }, 
+            "peak_process_threads": 96
+        }, 
+        {
+            "transport": "http", 
+            "method": "tools/call", 
+            "concurrency": 1, 
+            "requests": 5000, 
+            "warmup_requests": 500, 
+            "seconds": 0.816026625, 
+            "throughput_rps": 6127.251056299787, 
+            "latency_ms": {
+                "p50": 0.156125, 
+                "p95": 0.208708, 
+                "p99": 0.238167, 
+                "max": 1.5775
+            }, 
+            "peak_process_threads": 33
+        }, 
+        {
+            "transport": "http", 
+            "method": "tools/call", 
+            "concurrency": 64, 
+            "requests": 20000, 
+            "warmup_requests": 1000, 
+            "seconds": 0.9946805, 
+            "throughput_rps": 20106.95896823151, 
+            "latency_ms": {
+                "p50": 3.109167, 
+                "p95": 3.801541, 
+                "p99": 4.059833, 
+                "max": 11.828834
+            }, 
+            "peak_process_threads": 96
+        }
+    ], 
+    "thread_budget": {
+        "process_start": 1, 
+        "idle_client": 27, 
+        "idle_client_destroyed": 27, 
+        "http_runner_idle": 31, 
+        "http_client_initialized": 31, 
+        "stdio_client_initialized": 32, 
+        "after_teardown": 27, 
+        "deltas": {
+            "idle_client": 26, 
+            "idle_client_destroyed": 26, 
+            "http_runner_idle": 4, 
+            "http_client_initialized": 0, 
+            "stdio_client_initialized": 1, 
+            "after_teardown": 26
+        }
+    }, 
+    "teardown_seconds": {
+        "stdio_client": 0.016415, 
+        "http_client": 0.001553333, 
+        "http_runner": 0.001981458
+    }
+}
