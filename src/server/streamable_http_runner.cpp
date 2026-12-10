@@ -165,9 +165,27 @@ private:
 
 struct StreamableHttpServerRunner::Impl
 {
+  /// Passes the runner's runtime down to the transport unless the transport
+  /// already carries one. When no runtime is given anywhere, workerThreadCount
+  /// (if set) creates a private runtime with that many I/O threads.
+  static auto wireRunnerRuntime(StreamableHttpServerRunnerOptions options) -> StreamableHttpServerRunnerOptions
+  {
+    if (!options.transportOptions.http.runtime && options.runtime)
+    {
+      options.transportOptions.http.runtime = options.runtime;
+    }
+    if (!options.transportOptions.http.runtime && options.transportOptions.http.workerThreadCount > 0)
+    {
+      runtime::RuntimeOptions runtimeOptions;
+      runtimeOptions.ioThreads = options.transportOptions.http.workerThreadCount;
+      options.transportOptions.http.runtime = runtime::Runtime::create(runtimeOptions);
+    }
+    return options;
+  }
+
   explicit Impl(ServerFactory serverFactoryIn, StreamableHttpServerRunnerOptions optionsIn)
     : serverFactory(std::move(serverFactoryIn))
-    , options(std::move(optionsIn))
+    , options(wireRunnerRuntime(std::move(optionsIn)))
     , streamableServer(options.transportOptions)
     , runtime(options.transportOptions.http)
   {

@@ -31,8 +31,8 @@ public:
   /// empty.
   auto operator=(HttpServerRuntime &&other) noexcept -> HttpServerRuntime &;
 
-  /// Installs a handler that answers every request before it returns; it runs on an I/O
-  /// worker. Replaces a handler set with setDeferrableRequestHandler().
+  /// Installs a handler that answers every request before it returns; it runs on a runtime
+  /// I/O thread. Replaces a handler set with setDeferrableRequestHandler().
   auto setRequestHandler(HttpRequestHandler handler) -> void;
   /// Installs a handler that may answer a request later without holding an I/O worker.
   /// Replaces a handler set with setRequestHandler().
@@ -44,7 +44,7 @@ public:
 
 private:
   struct Impl;
-  std::unique_ptr<Impl> impl_;
+  std::shared_ptr<Impl> impl_;
 };
 
 }  // namespace mcp::transport::http
