@@ -28,11 +28,12 @@
 #include "mcp/server/log_level.hpp"
 #include "mcp/server/pagination_window.hpp"
 #include "mcp/util/task_status.hpp"
+#include "server/server_core.hpp"
 
 namespace mcp::server
 {
 
-auto Server::emitLogMessage(const jsonrpc::RequestContext &context, LogLevel level, jsonrpc::JsonValue data, std::optional<std::string> logger) -> bool
+auto Server::Core::emitLogMessage(const jsonrpc::RequestContext &context, LogLevel level, jsonrpc::JsonValue data, std::optional<std::string> logger) -> bool
 {
   if (!configuration_.capabilities.hasCapability("logging"))
   {
@@ -95,7 +96,7 @@ auto Server::emitLogMessage(const jsonrpc::RequestContext &context, LogLevel lev
   return true;
 }
 
-auto Server::logLevel() const -> LogLevel
+auto Server::Core::logLevel() const -> LogLevel
 {
   const std::scoped_lock lock(utilityMutex_);
   return logLevel_;
@@ -133,7 +134,7 @@ auto Server::paginateList(ListEndpoint endpoint, const std::optional<std::string
   return window;
 }
 
-auto Server::configureSessionInitialization() -> void
+auto Server::Core::configureSessionInitialization() -> void
 {
   if (!configuration_.serverInfo.has_value())
   {
@@ -143,7 +144,7 @@ auto Server::configureSessionInitialization() -> void
   session_->configureServerInitialization(configuration_.capabilities, *configuration_.serverInfo, configuration_.instructions);
 }
 
-auto Server::registerCoreHandlers() -> void
+auto Server::Core::registerCoreHandlers() -> void
 {
   router_.registerAsyncRequestHandler(std::string(detail::kInitializeMethod),
                                       [this](const jsonrpc::RequestContext &, const jsonrpc::Request &request, jsonrpc::Responder responder) -> void
@@ -228,12 +229,12 @@ auto Server::registerCoreHandlers() -> void
                                       { respondModernDecorated(handleTasksUpdateRequest(context, request), request, std::move(responder)); });
 }
 
-auto Server::isModernRequestContext(const jsonrpc::RequestContext &context) noexcept -> bool
+auto Server::Core::isModernRequestContext(const jsonrpc::RequestContext &context) noexcept -> bool
 {
   return context.protocolVersion == std::string_view(mcp::sdk::kProtocolVersion20260728);
 }
 
-auto Server::cacheControlFor(const jsonrpc::RequestContext &context, const std::optional<CacheControl> &configured) -> std::optional<CacheControl>
+auto Server::Core::cacheControlFor(const jsonrpc::RequestContext &context, const std::optional<CacheControl> &configured) -> std::optional<CacheControl>
 {
   // Caching hints are modern-only: legacy results must not carry ttlMs /
   // cacheScope. Modern results always carry hints (defaulting to ttl 0 /
@@ -245,7 +246,7 @@ auto Server::cacheControlFor(const jsonrpc::RequestContext &context, const std::
   return configured.value_or(CacheControl {});
 }
 
-auto Server::applyCacheControl(jsonrpc::JsonValue &result, const jsonrpc::RequestContext &context, const std::optional<CacheControl> &configured) -> void
+auto Server::Core::applyCacheControl(jsonrpc::JsonValue &result, const jsonrpc::RequestContext &context, const std::optional<CacheControl> &configured) -> void
 {
   const std::optional<CacheControl> cacheControl = cacheControlFor(context, configured);
   if (!cacheControl.has_value())
@@ -257,7 +258,7 @@ auto Server::applyCacheControl(jsonrpc::JsonValue &result, const jsonrpc::Reques
   result["cacheScope"] = std::string(cacheScopeToString(cacheControl->scope));
 }
 
-auto Server::handleLoggingSetLevelRequest(const jsonrpc::Request &request) -> jsonrpc::Response
+auto Server::Core::handleLoggingSetLevelRequest(const jsonrpc::Request &request) -> jsonrpc::Response
 {
   if (!request.params.has_value() || !request.params->is_object())
   {
@@ -287,7 +288,7 @@ auto Server::handleLoggingSetLevelRequest(const jsonrpc::Request &request) -> js
   return response;
 }
 
-auto Server::handleDiscoverRequest(const jsonrpc::Request &request) -> jsonrpc::Response
+auto Server::Core::handleDiscoverRequest(const jsonrpc::Request &request) -> jsonrpc::Response
 {
   jsonrpc::SuccessResponse response;
   response.id = request.id;
@@ -315,7 +316,7 @@ auto Server::handleDiscoverRequest(const jsonrpc::Request &request) -> jsonrpc::
   return response;
 }
 
-auto Server::isMethodEnabledByCapability(std::string_view method) const -> bool
+auto Server::Core::isMethodEnabledByCapability(std::string_view method) const -> bool
 {
   if (method == detail::kResourcesSubscribeMethod || method == detail::kResourcesUnsubscribeMethod)
   {
@@ -346,7 +347,7 @@ auto Server::isMethodEnabledByCapability(std::string_view method) const -> bool
   return configuration_.capabilities.hasCapability(*capability);
 }
 
-auto Server::isCoreRequestMethod(std::string_view method) -> bool
+auto Server::Core::isCoreRequestMethod(std::string_view method) -> bool
 {
   return method == detail::kInitializeMethod || method == detail::kPingMethod || method == detail::kDiscoverMethod;
 }

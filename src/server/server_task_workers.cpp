@@ -37,7 +37,7 @@
 namespace mcp::server
 {
 
-auto Server::cancelTaskWorkerTargets(const std::vector<std::pair<jsonrpc::RequestContext, std::string>> &targets) -> void
+auto Server::Core::cancelTaskWorkerTargets(const std::vector<std::pair<jsonrpc::RequestContext, std::string>> &targets) -> void
 {
   if (!taskReceiver_)
   {
@@ -65,7 +65,7 @@ auto Server::cancelTaskWorkerTargets(const std::vector<std::pair<jsonrpc::Reques
   }
 }
 
-auto Server::joinTaskWorkersOnStop() -> void
+auto Server::Core::joinTaskWorkersOnStop() -> void
 {
   const std::shared_ptr<TaskWorkerState> state = taskWorkers_;
   const std::thread::id currentThreadId = std::this_thread::get_id();
@@ -161,21 +161,21 @@ auto Server::joinTaskWorkersOnStop() -> void
   }
 }
 
-auto Server::TaskWorkerState::launchModernToolTask(Server &server,
-                                                   const jsonrpc::RequestContext &context,
-                                                   const jsonrpc::RequestId &requestId,
-                                                   const std::string &toolName,
-                                                   std::shared_ptr<const ToolDefinition> definitionShared,
-                                                   jsonrpc::JsonValue arguments,
-                                                   ToolTaskLaunch launch) -> jsonrpc::Response
+auto Server::Core::TaskWorkerState::launchModernToolTask(Core &core,
+                                                         const jsonrpc::RequestContext &context,
+                                                         const jsonrpc::RequestId &requestId,
+                                                         const std::string &toolName,
+                                                         std::shared_ptr<const ToolDefinition> definitionShared,
+                                                         jsonrpc::JsonValue arguments,
+                                                         ToolTaskLaunch launch) -> jsonrpc::Response
 {
-  if (!server.taskReceiver_ || !definitionShared)
+  if (!core.taskReceiver_ || !definitionShared)
   {
     return jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "Task receiver is unavailable"), requestId);
   }
 
   util::TaskCreateOptions createOptions;
-  createOptions.ttl = launch.options.ttlMs.has_value() ? launch.options.ttlMs : server.configuration_.defaultTaskTtl;
+  createOptions.ttl = launch.options.ttlMs.has_value() ? launch.options.ttlMs : core.configuration_.defaultTaskTtl;
   createOptions.pollInterval = launch.options.pollIntervalMs;
   createOptions.statusMessage = launch.options.statusMessage;
   // The task is durably created before the CreateTaskResult is returned
@@ -183,7 +183,7 @@ auto Server::TaskWorkerState::launchModernToolTask(Server &server,
   util::CreateTaskResult createTaskResult;
   try
   {
-    createTaskResult = server.taskReceiver_->createTask(context, std::move(createOptions));
+    createTaskResult = core.taskReceiver_->createTask(context, std::move(createOptions));
   }
   catch (const std::exception &error)
   {
@@ -196,15 +196,15 @@ auto Server::TaskWorkerState::launchModernToolTask(Server &server,
   bool spawned = false;
   try
   {
-    server.taskReceiver_->trackCancellation(taskId);
+    core.taskReceiver_->trackCancellation(taskId);
 
     std::string workerTaskId = taskId;
     std::string workerToolName = toolName;
     jsonrpc::RequestContext backgroundContext = context;
-    const std::shared_ptr<util::TaskReceiver> taskReceiver = server.taskReceiver_;
-    const std::shared_ptr<TaskWorkerState> workersState = server.taskWorkers_;
+    const std::shared_ptr<util::TaskReceiver> taskReceiver = core.taskReceiver_;
+    const std::shared_ptr<TaskWorkerState> workersState = core.taskWorkers_;
     spawned = TaskWorkerState::spawn(
-      server.taskWorkers_,
+      core.taskWorkers_,
       taskId,
       context,
       [taskId = std::move(workerTaskId),
@@ -270,13 +270,13 @@ auto Server::TaskWorkerState::launchModernToolTask(Server &server,
   }
   catch (...)
   {
-    sdk::reportCurrentException(server.configuration_.sessionOptions.errorReporter, "Server::launchToolTask(task worker)");
-    TaskWorkerState::endUnstartedTask(*server.taskReceiver_, server.configuration_.taskStore, context, taskId, TaskWorkerState::UnstartedTask::kWorkerNotStarted);
+    sdk::reportCurrentException(core.configuration_.sessionOptions.errorReporter, "Server::launchToolTask(task worker)");
+    TaskWorkerState::endUnstartedTask(*core.taskReceiver_, core.configuration_.taskStore, context, taskId, TaskWorkerState::UnstartedTask::kWorkerNotStarted);
     return jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, std::string(TaskWorkerState::kWorkerNotStartedMessage)), requestId);
   }
   if (!spawned)
   {
-    TaskWorkerState::endUnstartedTask(*server.taskReceiver_, server.configuration_.taskStore, context, taskId, TaskWorkerState::UnstartedTask::kServerStopping);
+    TaskWorkerState::endUnstartedTask(*core.taskReceiver_, core.configuration_.taskStore, context, taskId, TaskWorkerState::UnstartedTask::kServerStopping);
   }
 
   jsonrpc::SuccessResponse response;
@@ -285,17 +285,17 @@ auto Server::TaskWorkerState::launchModernToolTask(Server &server,
   return response;
 }
 
-auto Server::launchToolTask(const jsonrpc::RequestContext &context,
-                            const jsonrpc::RequestId &requestId,
-                            const std::string &toolName,
-                            const ToolDefinition &definition,
-                            jsonrpc::JsonValue arguments,
-                            ToolTaskLaunch launch) -> jsonrpc::Response
+auto Server::Core::launchToolTask(const jsonrpc::RequestContext &context,
+                                  const jsonrpc::RequestId &requestId,
+                                  const std::string &toolName,
+                                  const ToolDefinition &definition,
+                                  jsonrpc::JsonValue arguments,
+                                  ToolTaskLaunch launch) -> jsonrpc::Response
 {
   return TaskWorkerState::launchModernToolTask(*this, context, requestId, toolName, std::make_shared<const ToolDefinition>(definition), std::move(arguments), std::move(launch));
 }
 
-auto Server::handleTasksGetRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response
+auto Server::Core::handleTasksGetRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response
 {
   if (!taskReceiver_)
   {
@@ -312,7 +312,7 @@ auto Server::handleTasksGetRequest(const jsonrpc::RequestContext &context, const
   return taskReceiver_->handleTasksGetRequest(context, request);
 }
 
-auto Server::handleTasksResultRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response
+auto Server::Core::handleTasksResultRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response
 {
   if (!taskReceiver_)
   {
@@ -322,7 +322,7 @@ auto Server::handleTasksResultRequest(const jsonrpc::RequestContext &context, co
   return taskReceiver_->handleTasksResultRequest(context, request);
 }
 
-auto Server::handleTasksListRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response
+auto Server::Core::handleTasksListRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response
 {
   if (!taskReceiver_)
   {
@@ -332,7 +332,7 @@ auto Server::handleTasksListRequest(const jsonrpc::RequestContext &context, cons
   return taskReceiver_->handleTasksListRequest(context, request);
 }
 
-auto Server::handleTasksUpdateRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response
+auto Server::Core::handleTasksUpdateRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response
 {
   if (!taskReceiver_)
   {
@@ -350,7 +350,7 @@ auto Server::handleTasksUpdateRequest(const jsonrpc::RequestContext &context, co
   return taskReceiver_->handleTasksUpdateRequest(context, request);
 }
 
-auto Server::handleTasksCancelRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response
+auto Server::Core::handleTasksCancelRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response
 {
   if (!taskReceiver_)
   {

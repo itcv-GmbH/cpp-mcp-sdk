@@ -202,107 +202,13 @@ private:
   friend class SimpleServer;
   // The runner cancels its servers' tasks and ends their outbound requests before it joins its HTTP I/O threads.
   friend class StreamableHttpServerRunner;
-  struct TaskStatusObserverState;
 
-  auto configureSessionInitialization() -> void;
-  auto registerCoreHandlers() -> void;
-  auto handleModernRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request, const detail::ModernRequestMeta &meta) -> std::future<jsonrpc::Response>;
-  auto handleDiscoverRequest(const jsonrpc::Request &request) -> jsonrpc::Response;
-  auto respondModernDecorated(jsonrpc::Response response, const jsonrpc::Request &request, jsonrpc::Responder responder) const -> void;
-  auto handleToolsListRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response;
-  auto handleToolsCallRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response;
-  /// Tasks extension (2026-07-28): creates the task of a tools/call answered
-  /// with a task (durably, before the response), starts @p launch's work on
-  /// a worker and returns the `CreateTaskResult` response.
-  auto launchToolTask(const jsonrpc::RequestContext &context,
-                      const jsonrpc::RequestId &requestId,
-                      const std::string &toolName,
-                      const ToolDefinition &definition,
-                      jsonrpc::JsonValue arguments,
-                      ToolTaskLaunch launch) -> jsonrpc::Response;
-  auto handleResourcesListRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response;
-  auto handleResourcesReadRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response;
-  auto handleResourceTemplatesListRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response;
-  auto handleResourcesSubscribeRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response;
-  auto handleResourcesUnsubscribeRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response;
-  auto handlePromptsListRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response;
-  auto handlePromptsGetRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response;
-  auto handleTasksGetRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response;
-  auto handleTasksResultRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response;
-  auto handleTasksListRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response;
-  auto handleTasksCancelRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response;
-  // TasksExtension: `tasks/update` (2026-07-28 extension) input responses.
-  auto handleTasksUpdateRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response;
-  auto handleLoggingSetLevelRequest(const jsonrpc::Request &request) -> jsonrpc::Response;
-  auto handleCompletionCompleteRequest(const jsonrpc::Request &request) -> jsonrpc::Response;
-
-  auto isMethodEnabledByCapability(std::string_view method) const -> bool;
-  /// Capability and extension gating for @p method under the request's
-  /// revision (F1-03): a method bound to an extension is served only while
-  /// the extension is enabled; on modern requests the extension check
-  /// replaces the core capability check for bound methods.
-  auto isMethodServed(const jsonrpc::RequestContext &context, std::string_view method) const -> bool;
-  /// Sets RequestContext::requestMeta and ::clientExtensions (F1-01, F1-05,
-  /// F1-08). @p modernCapabilities is the request's
-  /// `_meta.io.modelcontextprotocol/clientCapabilities` for modern
-  /// requests, std::nullopt for legacy ones (negotiated capabilities apply).
-  auto applyExtensionContext(jsonrpc::RequestContext &context, const std::optional<jsonrpc::JsonValue> &params, const std::optional<jsonrpc::JsonValue> &modernCapabilities) const
-    -> void;
-  static auto isCoreRequestMethod(std::string_view method) -> bool;
-  static auto isModernRequestContext(const jsonrpc::RequestContext &context) noexcept -> bool;
-  static auto cacheControlFor(const jsonrpc::RequestContext &context, const std::optional<CacheControl> &configured) -> std::optional<CacheControl>;
-  auto shouldSortToolsByName(const jsonrpc::RequestContext &context) const -> bool;
-  static auto applyCacheControl(jsonrpc::JsonValue &result, const jsonrpc::RequestContext &context, const std::optional<CacheControl> &configured) -> void;
-
-  /// Computes the `SubscriptionFilter` describing what this server can honor
-  /// from its declared capabilities (tools.listChanged, prompts.listChanged,
-  /// resources.listChanged, resources.subscribe).
-  auto supportedSubscriptionFilter() const -> SubscriptionFilter;
-  /// Handles a modern `notifications/cancelled` referencing a listen request:
-  /// cancels only subscriptions the notifying caller opened.
-  auto handleSubscriptionCancelled(const jsonrpc::RequestContext &context, const jsonrpc::Notification &notification) -> void;
-
-  struct TaskWorkerState;
-  auto cancelTaskWorkerTargets(const std::vector<std::pair<jsonrpc::RequestContext, std::string>> &targets) -> void;
-  auto joinTaskWorkersOnStop() -> void;
-  /// Refuses new task workers and cancels the tasks of the running ones,
-  /// then completes every pending outbound request (sendRequest) with an
-  /// error and refuses later ones, so a worker released by its aborted
-  /// request finds its task terminal. A step of stop(); safe to repeat and
-  /// to call while handlers run.
-  auto cancelTasksThenStopOutboundRequests() -> void;
-
-  std::shared_ptr<Session> session_;
-  ServerConfiguration configuration_;
-  jsonrpc::Router router_;
-  mutable std::mutex utilityMutex_;
-  mutable std::mutex toolsMutex_;
-  mutable std::mutex resourcesMutex_;
-  mutable std::mutex promptsMutex_;
-  CompletionHandler completionHandler_;
-  std::vector<RegisteredTool> tools_;
-  std::vector<RegisteredResource> resources_;
-  std::vector<RegisteredResourceTemplate> resourceTemplates_;
-  std::vector<ResourceSubscription> resourceSubscriptions_;
-  std::vector<RegisteredPrompt> prompts_;
-  std::shared_ptr<TaskStatusObserverState> taskStatusObserverState_;
-  std::shared_ptr<util::TaskReceiver> taskReceiver_;
-  LogLevel logLevel_ = LogLevel::kDebug;
-
-  std::shared_ptr<runtime::Runtime> runtime_;
-
-  /// Modern `subscriptions/listen` bookkeeping (streaming change
-  /// notifications for 2026-07-28+ peers).
-  std::shared_ptr<SubscriptionRegistry> subscriptionRegistry_;
-
-  /// Extensions this server implements (see extensionRegistry()).
-  ext::ExtensionRegistry extensionRegistry_;
-
-  /// Start-time checks by name (setStartValidator); guarded by utilityMutex_.
-  std::map<std::string, StartValidator, std::less<>> startValidators_;
-
-  /// Managed task worker threads (joined on stop() / ~Server()).
-  std::shared_ptr<TaskWorkerState> taskWorkers_;
+  /// State and work of a `Server`. The public `Server` is a handle over one
+  /// shared `Core`; work that outlives a call refers to the core, never to
+  /// the handle. The core is declared in src/server/server_core.hpp (private
+  /// to the library).
+  class Core;
+  std::shared_ptr<Core> core_;
 };
 
 }  // namespace mcp::server

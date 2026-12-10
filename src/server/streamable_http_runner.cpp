@@ -41,6 +41,7 @@
 #include "mcp/transport/http/server_response.hpp"
 #include "mcp/transport/http/streamable_http_server.hpp"
 #include "mcp/transport/http/streamable_request_result.hpp"
+#include "server/server_core.hpp"
 
 namespace
 {
@@ -376,7 +377,7 @@ struct StreamableHttpServerRunner::Impl
     {
       if (server)
       {
-        server->cancelTasksThenStopOutboundRequests();
+        server->core_->cancelTasksThenStopOutboundRequests();
       }
     }
   }
@@ -684,7 +685,7 @@ struct StreamableHttpServerRunner::Impl
 
     if (publishedWhileStopping)
     {
-      published->cancelTasksThenStopOutboundRequests();
+      published->core_->cancelTasksThenStopOutboundRequests();
     }
     return published;
   }
@@ -994,7 +995,7 @@ struct StreamableHttpServerRunner::Impl
 
         if (publishedWhileStopping)
         {
-          server->cancelTasksThenStopOutboundRequests();
+          server->core_->cancelTasksThenStopOutboundRequests();
         }
 
         if (!committed)
@@ -1066,7 +1067,7 @@ struct StreamableHttpServerRunner::Impl
         }
         else if (publishedWhileStopping)
         {
-          candidate->cancelTasksThenStopOutboundRequests();
+          candidate->core_->cancelTasksThenStopOutboundRequests();
         }
       }
 

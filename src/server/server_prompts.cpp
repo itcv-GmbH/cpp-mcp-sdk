@@ -34,17 +34,18 @@
 #include "mcp/server/prompt_handler.hpp"
 #include "mcp/server/registered_prompt.hpp"
 #include "mcp/server/subscription_registry.hpp"
+#include "server/server_core.hpp"
 
 namespace mcp::server
 {
 
-auto Server::setCompletionHandler(CompletionHandler handler) -> void
+auto Server::Core::setCompletionHandler(CompletionHandler handler) -> void
 {
   const std::scoped_lock lock(utilityMutex_);
   completionHandler_ = std::move(handler);
 }
 
-auto Server::registerPrompt(PromptDefinition definition, PromptHandler handler) -> void
+auto Server::Core::registerPrompt(PromptDefinition definition, PromptHandler handler) -> void
 {
   if (handler == nullptr)
   {
@@ -87,7 +88,7 @@ auto Server::registerPrompt(PromptDefinition definition, PromptHandler handler) 
   static_cast<void>(notifyPromptsListChanged());
 }
 
-auto Server::unregisterPrompt(std::string_view name) -> bool
+auto Server::Core::unregisterPrompt(std::string_view name) -> bool
 {
   bool removed = false;
 
@@ -110,7 +111,7 @@ auto Server::unregisterPrompt(std::string_view name) -> bool
   return removed;
 }
 
-auto Server::notifyPromptsListChanged(const jsonrpc::RequestContext &context) -> bool
+auto Server::Core::notifyPromptsListChanged(const jsonrpc::RequestContext &context) -> bool
 {
   // Subscriptions: deliver to modern subscriptions/listen streams that opted
   // in, independent of the legacy per-session path below.
@@ -137,7 +138,7 @@ auto Server::notifyPromptsListChanged(const jsonrpc::RequestContext &context) ->
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
-auto Server::handlePromptsListRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response
+auto Server::Core::handlePromptsListRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response
 {
   std::optional<jsonrpc::Response> errorResponse;
 
@@ -222,7 +223,7 @@ auto Server::handlePromptsListRequest(const jsonrpc::RequestContext &context, co
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
-auto Server::handlePromptsGetRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request)
+auto Server::Core::handlePromptsGetRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request)
   -> jsonrpc::Response  // NOLINT(readability-function-cognitive-complexity)
 {
   if (!request.params.has_value() || !request.params->is_object())
@@ -353,7 +354,7 @@ auto Server::handlePromptsGetRequest(const jsonrpc::RequestContext &context, con
   return response;
 }
 
-auto Server::handleCompletionCompleteRequest(const jsonrpc::Request &request) -> jsonrpc::Response  // NOLINT(readability-function-cognitive-complexity)
+auto Server::Core::handleCompletionCompleteRequest(const jsonrpc::Request &request) -> jsonrpc::Response  // NOLINT(readability-function-cognitive-complexity)
 {
   if (!request.params.has_value() || !request.params->is_object())
   {

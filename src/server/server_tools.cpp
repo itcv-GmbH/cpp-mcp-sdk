@@ -61,7 +61,7 @@
 namespace mcp::server
 {
 
-auto Server::registerTool(ToolDefinition definition, ToolHandler handler) -> void
+auto Server::Core::registerTool(ToolDefinition definition, ToolHandler handler) -> void
 {
   if (handler == nullptr)
   {
@@ -123,7 +123,7 @@ auto Server::registerTool(ToolDefinition definition, ToolHandler handler) -> voi
   }
 }
 
-auto Server::unregisterTool(std::string_view name) -> bool
+auto Server::Core::unregisterTool(std::string_view name) -> bool
 {
   bool removed = false;
 
@@ -184,7 +184,7 @@ static auto toHeaderList(const jsonrpc::RequestContext &context) -> transport::h
   return headers;
 }
 
-auto Server::validateToolParameterHeaders(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) const -> std::optional<std::string>
+auto Server::Core::validateToolParameterHeaders(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) const -> std::optional<std::string>
 {
   if (request.method != "tools/call" || context.transportHeaders.empty() || !request.params.has_value() || !request.params->is_object())
   {
@@ -224,7 +224,7 @@ auto Server::validateToolParameterHeaders(const jsonrpc::RequestContext &context
   return violations.front();
 }
 
-auto Server::validateRequestHeaders(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) const -> std::optional<std::string>
+auto Server::Core::validateRequestHeaders(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) const -> std::optional<std::string>
 {
   if (context.transportHeaders.empty())
   {
@@ -266,7 +266,7 @@ auto Server::validateRequestHeaders(const jsonrpc::RequestContext &context, cons
   return transport::http::validateMcpNameHeader(headers, request.method, bodyValue);
 }
 
-auto Server::toolDefinitions() const -> std::vector<ToolDefinition>
+auto Server::Core::toolDefinitions() const -> std::vector<ToolDefinition>
 {
   const std::scoped_lock lock(toolsMutex_);
   std::vector<ToolDefinition> definitions;
@@ -278,7 +278,7 @@ auto Server::toolDefinitions() const -> std::vector<ToolDefinition>
   return definitions;
 }
 
-auto Server::notifyToolsListChanged(const jsonrpc::RequestContext &context) -> bool
+auto Server::Core::notifyToolsListChanged(const jsonrpc::RequestContext &context) -> bool
 {
   // Subscriptions: deliver to modern subscriptions/listen streams that opted
   // in, independent of the legacy per-session path below.
@@ -304,7 +304,7 @@ auto Server::notifyToolsListChanged(const jsonrpc::RequestContext &context) -> b
   return true;
 }
 
-auto Server::shouldSortToolsByName(const jsonrpc::RequestContext &context) const -> bool
+auto Server::Core::shouldSortToolsByName(const jsonrpc::RequestContext &context) const -> bool
 {
   if (configuration_.toolListOrdering.has_value())
   {
@@ -315,7 +315,7 @@ auto Server::shouldSortToolsByName(const jsonrpc::RequestContext &context) const
   return isModernRequestContext(context);
 }
 
-auto Server::handleToolsListRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response
+auto Server::Core::handleToolsListRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response
 {
   std::optional<jsonrpc::Response> errorResponse;
 
@@ -469,7 +469,7 @@ static auto runToolHandlerInTask(const ToolHandler &handler, ToolTaskContext &ta
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
-auto Server::handleToolsCallRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request)
+auto Server::Core::handleToolsCallRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request)
   -> jsonrpc::Response  // NOLINT(readability-function-cognitive-complexity)
 {
   if (!request.params.has_value() || !request.params->is_object())

@@ -29,11 +29,12 @@
 #include "mcp/server/server.hpp"
 #include "mcp/util/task_receiver.hpp"
 #include "mcp/util/task_status.hpp"
+#include "server/server_core.hpp"
 
 namespace mcp::server
 {
 
-struct Server::TaskWorkerState
+struct Server::Core::TaskWorkerState
 {
   struct Entry
   {
@@ -55,7 +56,7 @@ struct Server::TaskWorkerState
   std::unordered_map<std::string, std::shared_ptr<const ToolDefinition>> toolDefinitions;
   std::deque<std::shared_ptr<const ToolDefinition>> retiredToolDefinitions;
 
-  static auto launchModernToolTask(Server &server,
+  static auto launchModernToolTask(Core &core,
                                    const jsonrpc::RequestContext &context,
                                    const jsonrpc::RequestId &requestId,
                                    const std::string &toolName,

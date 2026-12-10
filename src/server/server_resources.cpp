@@ -36,11 +36,12 @@
 #include "mcp/server/resource_subscription.hpp"
 #include "mcp/server/resource_template_definition.hpp"
 #include "mcp/server/subscription_registry.hpp"
+#include "server/server_core.hpp"
 
 namespace mcp::server
 {
 
-auto Server::canReadResource(std::string_view uri) const -> bool
+auto Server::Core::canReadResource(std::string_view uri) const -> bool
 {
   const std::scoped_lock lock(resourcesMutex_);
   const bool exact =
@@ -52,7 +53,7 @@ auto Server::canReadResource(std::string_view uri) const -> bool
                    { return detail::matchUriTemplate(registeredTemplate.definition.uriTemplate, uri).matched; });
 }
 
-auto Server::registerResource(ResourceDefinition definition, ResourceReadHandler handler) -> void
+auto Server::Core::registerResource(ResourceDefinition definition, ResourceReadHandler handler) -> void
 {
   if (handler == nullptr)
   {
@@ -83,7 +84,7 @@ auto Server::registerResource(ResourceDefinition definition, ResourceReadHandler
   }
 }
 
-auto Server::unregisterResource(std::string_view uri) -> bool
+auto Server::Core::unregisterResource(std::string_view uri) -> bool
 {
   bool removed = false;
   bool listed = false;
@@ -115,7 +116,7 @@ auto Server::unregisterResource(std::string_view uri) -> bool
   return removed;
 }
 
-auto Server::registerResourceTemplate(ResourceTemplateDefinition definition, ResourceReadHandler handler) -> void
+auto Server::Core::registerResourceTemplate(ResourceTemplateDefinition definition, ResourceReadHandler handler) -> void
 {
   if (handler == nullptr)
   {
@@ -145,7 +146,7 @@ auto Server::registerResourceTemplate(ResourceTemplateDefinition definition, Res
   static_cast<void>(notifyResourcesListChanged());
 }
 
-auto Server::unregisterResourceTemplate(std::string_view uriTemplate) -> bool
+auto Server::Core::unregisterResourceTemplate(std::string_view uriTemplate) -> bool
 {
   bool removed = false;
 
@@ -170,7 +171,7 @@ auto Server::unregisterResourceTemplate(std::string_view uriTemplate) -> bool
   return removed;
 }
 
-auto Server::notifyResourceUpdated(std::string uri, const jsonrpc::RequestContext &context) -> bool
+auto Server::Core::notifyResourceUpdated(std::string uri, const jsonrpc::RequestContext &context) -> bool
 {
   // Subscriptions: deliver to modern subscriptions/listen streams watching
   // this URI, independent of the legacy per-session path below.
@@ -211,7 +212,7 @@ auto Server::notifyResourceUpdated(std::string uri, const jsonrpc::RequestContex
   return true;
 }
 
-auto Server::notifyResourcesListChanged(const jsonrpc::RequestContext &context) -> bool
+auto Server::Core::notifyResourcesListChanged(const jsonrpc::RequestContext &context) -> bool
 {
   // Subscriptions: deliver to modern subscriptions/listen streams that opted
   // in, independent of the legacy per-session path below.
@@ -237,7 +238,7 @@ auto Server::notifyResourcesListChanged(const jsonrpc::RequestContext &context) 
   return true;
 }
 
-auto Server::handleResourcesListRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response
+auto Server::Core::handleResourcesListRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response
 {
   std::optional<jsonrpc::Response> errorResponse;
 
@@ -312,7 +313,7 @@ auto Server::handleResourcesListRequest(const jsonrpc::RequestContext &context, 
 // Resource resolution intentionally covers exact resources, URI templates,
 // handler failures, and content serialization in one protocol boundary.
 // NOLINTBEGIN(readability-function-cognitive-complexity)
-auto Server::handleResourcesReadRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request)
+auto Server::Core::handleResourcesReadRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request)
   -> jsonrpc::Response  // NOLINT(readability-function-cognitive-complexity)
 {
   if (!request.params.has_value() || !request.params->is_object())
@@ -428,7 +429,7 @@ auto Server::handleResourcesReadRequest(const jsonrpc::RequestContext &context, 
 }
 // NOLINTEND(readability-function-cognitive-complexity)
 
-auto Server::handleResourceTemplatesListRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response
+auto Server::Core::handleResourceTemplatesListRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response
 {
   std::optional<jsonrpc::Response> errorResponse;
 
@@ -493,7 +494,7 @@ auto Server::handleResourceTemplatesListRequest(const jsonrpc::RequestContext &c
     cacheControlFor(context, configuration_.resourceTemplatesListCacheControl));
 }
 
-auto Server::handleResourcesSubscribeRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response
+auto Server::Core::handleResourcesSubscribeRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response
 {
   if (!request.params.has_value() || !request.params->is_object())
   {
@@ -549,7 +550,7 @@ auto Server::handleResourcesSubscribeRequest(const jsonrpc::RequestContext &cont
   return response;
 }
 
-auto Server::handleResourcesUnsubscribeRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response
+auto Server::Core::handleResourcesUnsubscribeRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response
 {
   if (!request.params.has_value() || !request.params->is_object())
   {

@@ -26,16 +26,17 @@
 #include "mcp/server/subscription_sink.hpp"
 #include "mcp/util/task_receiver.hpp"
 #include "mcp/util/task_store_error.hpp"
+#include "server/server_core.hpp"
 
 namespace mcp::server
 {
 
-auto Server::subscriptionRegistry() const noexcept -> const std::shared_ptr<SubscriptionRegistry> &
+auto Server::Core::subscriptionRegistry() const noexcept -> const std::shared_ptr<SubscriptionRegistry> &
 {
   return subscriptionRegistry_;
 }
 
-auto Server::supportedSubscriptionFilter() const -> SubscriptionFilter
+auto Server::Core::supportedSubscriptionFilter() const -> SubscriptionFilter
 {
   SubscriptionFilter supported;
 
@@ -70,11 +71,11 @@ auto Server::supportedSubscriptionFilter() const -> SubscriptionFilter
   return supported;
 }
 
-auto Server::openSubscriptionStream(const jsonrpc::RequestContext &context,
-                                    const jsonrpc::Request &request,
-                                    std::shared_ptr<SubscriptionSink> sink,
-                                    std::vector<jsonrpc::Message> &ackOut,
-                                    SubscriptionRegistry::Completion completion) -> std::optional<jsonrpc::Response>
+auto Server::Core::openSubscriptionStream(const jsonrpc::RequestContext &context,
+                                          const jsonrpc::Request &request,
+                                          std::shared_ptr<SubscriptionSink> sink,
+                                          std::vector<jsonrpc::Message> &ackOut,
+                                          SubscriptionRegistry::Completion completion) -> std::optional<jsonrpc::Response>
 {
   if (request.method != kSubscriptionsListenMethod)
   {
@@ -147,7 +148,7 @@ auto Server::openSubscriptionStream(const jsonrpc::RequestContext &context,
   return subscriptionRegistry_->open(request.id, *requested, supported, std::move(sink), ackOut, std::move(completion), std::move(agreedTaskIds), std::move(scope));
 }
 
-auto Server::handleSubscriptionCancelled(const jsonrpc::RequestContext &context, const jsonrpc::Notification &notification) -> void
+auto Server::Core::handleSubscriptionCancelled(const jsonrpc::RequestContext &context, const jsonrpc::Notification &notification) -> void
 {
   if (!notification.params.has_value() || !notification.params->is_object() || !notification.params->contains("requestId"))
   {

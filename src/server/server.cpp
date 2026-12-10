@@ -48,6 +48,7 @@
 #include "mcp/util/task.hpp"
 #include "mcp/util/task_receiver.hpp"
 #include "mcp/util/task_status.hpp"
+#include "server/server_core.hpp"
 #include "server/server_internal.hpp"
 
 namespace mcp::server
@@ -72,26 +73,13 @@ static auto extensionStartValidators() -> ExtensionStartValidators &
   return registry;
 }
 
-struct Server::TaskStatusObserverState
+struct Server::Core::TaskStatusObserverState
 {
   std::weak_ptr<lifecycle::Session> session;
   bool emitTaskStatusNotifications = false;
   mutable std::mutex mutex;
   jsonrpc::OutboundMessageSender outboundMessageSender;
 };
-
-auto Server::create(lifecycle::session::SessionOptions options) -> std::shared_ptr<Server>
-{
-  ServerConfiguration configuration;
-  configuration.sessionOptions = std::move(options);
-  return create(std::move(configuration));
-}
-
-auto Server::create(ServerConfiguration configuration) -> std::shared_ptr<Server>
-{
-  auto session = std::make_shared<lifecycle::Session>(configuration.sessionOptions);
-  return std::make_shared<Server>(std::move(session), std::move(configuration));
-}
 
 static auto resolveServerRuntime(const ServerConfiguration &configuration) -> std::shared_ptr<runtime::Runtime>
 {
@@ -110,12 +98,80 @@ static auto resolveServerRuntime(const ServerConfiguration &configuration) -> st
   return runtime::Runtime::shared();
 }
 
+auto Server::create(lifecycle::session::SessionOptions options) -> std::shared_ptr<Server>
+{
+  ServerConfiguration configuration;
+  configuration.sessionOptions = std::move(options);
+  return create(std::move(configuration));
+}
+
+auto Server::create(ServerConfiguration configuration) -> std::shared_ptr<Server>
+{
+  auto session = std::make_shared<lifecycle::Session>(configuration.sessionOptions);
+  return std::make_shared<Server>(std::move(session), std::move(configuration));
+}
+
 Server::Server(std::shared_ptr<lifecycle::Session> session)
   : Server(std::move(session), ServerConfiguration {})
 {
 }
 
-Server::Server(std::shared_ptr<lifecycle::Session> session, ServerConfiguration configuration)  // NOLINT(readability-function-cognitive-complexity)
+Server::Server(std::shared_ptr<lifecycle::Session> session, ServerConfiguration configuration)
+  : core_(std::make_shared<Core>(std::move(session), std::move(configuration)))
+{
+}
+
+Server::~Server() noexcept
+{
+  if (core_)
+  {
+    core_->destroy();
+  }
+}
+
+auto Server::start() -> void
+{
+  validateStart();
+  core_->start();
+}
+
+auto Server::stop() -> void
+{
+  core_->stop();
+}
+
+auto Server::validateStart() const -> void
+{
+  std::map<std::string, StartValidator, std::less<>> validators = core_->startValidatorSnapshot();
+
+  std::map<std::string, StartValidator, std::less<>> extensionValidators;
+  {
+    ExtensionStartValidators &registry = extensionStartValidators();
+    const std::scoped_lock lock(registry.mutex);
+    extensionValidators = registry.validators;
+  }
+
+  // An extension's validator runs for a server that advertises the
+  // extension, unless the server installed its own under that name.
+  for (auto &[extensionId, validator] : extensionValidators)
+  {
+    if (validators.count(extensionId) == 0 && core_->isExtensionEnabled(extensionId))
+    {
+      validators.emplace(extensionId, std::move(validator));
+    }
+  }
+
+  for (const auto &entry : validators)
+  {
+    entry.second(*this);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Server::Core
+// ---------------------------------------------------------------------------
+
+Server::Core::Core(std::shared_ptr<lifecycle::Session> session, ServerConfiguration configuration)  // NOLINT(readability-function-cognitive-complexity)
   : session_(std::move(session))
   , configuration_(std::move(configuration))
   , router_(
@@ -264,48 +320,7 @@ Server::Server(std::shared_ptr<lifecycle::Session> session, ServerConfiguration 
   registerCoreHandlers();
 }
 
-auto Server::configuration() const noexcept -> const ServerConfiguration &
-{
-  return configuration_;
-}
-
-auto Server::session() const noexcept -> const std::shared_ptr<lifecycle::Session> &
-{
-  return session_;
-}
-
-auto Server::validateStart() const -> void
-{
-  std::map<std::string, StartValidator, std::less<>> validators;
-  {
-    const std::scoped_lock lock(utilityMutex_);
-    validators = startValidators_;
-  }
-
-  std::map<std::string, StartValidator, std::less<>> extensionValidators;
-  {
-    ExtensionStartValidators &registry = extensionStartValidators();
-    const std::scoped_lock lock(registry.mutex);
-    extensionValidators = registry.validators;
-  }
-
-  // An extension's validator runs for a server that advertises the
-  // extension, unless the server installed its own under that name.
-  for (auto &[extensionId, validator] : extensionValidators)
-  {
-    if (validators.count(extensionId) == 0 && isExtensionEnabled(extensionId))
-    {
-      validators.emplace(extensionId, std::move(validator));
-    }
-  }
-
-  for (const auto &entry : validators)
-  {
-    entry.second(*this);
-  }
-}
-
-Server::~Server() noexcept
+auto Server::Core::destroy() noexcept -> void
 {
   try
   {
@@ -362,9 +377,8 @@ Server::~Server() noexcept
   router_.stop("Server destroyed before response was received.");
 }
 
-auto Server::start() -> void
+auto Server::Core::start() -> void
 {
-  validateStart();
   session_->setRole(lifecycle::session::SessionRole::kServer);
   session_->start();
   if (taskWorkers_)
@@ -374,7 +388,7 @@ auto Server::start() -> void
   }
 }
 
-auto Server::stop() -> void
+auto Server::Core::stop() -> void
 {
   if (taskWorkers_)
   {
@@ -410,7 +424,13 @@ auto Server::stop() -> void
   session_->stop();
 }
 
-auto Server::cancelTasksThenStopOutboundRequests() -> void
+auto Server::Core::startValidatorSnapshot() const -> std::map<std::string, StartValidator, std::less<>>
+{
+  const std::scoped_lock lock(utilityMutex_);
+  return startValidators_;
+}
+
+auto Server::Core::cancelTasksThenStopOutboundRequests() -> void
 {
   // Mark every in-flight task cancelled before anything a worker waits on is
   // released: a worker that returns once its outbound request is aborted must
@@ -433,7 +453,227 @@ auto Server::cancelTasksThenStopOutboundRequests() -> void
   router_.stopOutboundRequests("Server is shutting down.");
 }
 
+// ---------------------------------------------------------------------------
+// The Server handle: every method forwards to the core.
+// ---------------------------------------------------------------------------
+
+auto Server::configuration() const noexcept -> const ServerConfiguration &
+{
+  return core_->configuration();
+}
+
+auto Server::session() const noexcept -> const std::shared_ptr<lifecycle::Session> &
+{
+  return core_->session();
+}
+
 auto Server::registerRequestHandler(std::string method, jsonrpc::RequestHandler handler) -> void
+{
+  core_->registerRequestHandler(std::move(method), std::move(handler));
+}
+
+auto Server::registerRequestHandler(std::string method, jsonrpc::AsyncRequestHandler handler) -> void
+{
+  core_->registerRequestHandler(std::move(method), std::move(handler));
+}
+
+auto Server::registerAsyncRequestHandler(std::string method, jsonrpc::AsyncRequestHandler handler) -> void
+{
+  core_->registerAsyncRequestHandler(std::move(method), std::move(handler));
+}
+
+auto Server::registerNotificationHandler(std::string method, jsonrpc::NotificationHandler handler) -> void
+{
+  core_->registerNotificationHandler(std::move(method), std::move(handler));
+}
+
+auto Server::setOutboundMessageSender(jsonrpc::OutboundMessageSender sender) -> void
+{
+  core_->setOutboundMessageSender(std::move(sender));
+}
+
+auto Server::handleRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> std::future<jsonrpc::Response>
+{
+  return core_->handleRequest(context, request);
+}
+
+auto Server::handleNotification(const jsonrpc::RequestContext &context, const jsonrpc::Notification &notification) -> void
+{
+  core_->handleNotification(context, notification);
+}
+
+auto Server::handleResponse(const jsonrpc::RequestContext &context, const jsonrpc::Response &response) -> bool
+{
+  return core_->handleResponse(context, response);
+}
+
+auto Server::validateToolParameterHeaders(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) const -> std::optional<std::string>
+{
+  return core_->validateToolParameterHeaders(context, request);
+}
+
+auto Server::validateRequestHeaders(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) const -> std::optional<std::string>
+{
+  return core_->validateRequestHeaders(context, request);
+}
+
+auto Server::extensionRegistry() noexcept -> ext::ExtensionRegistry &
+{
+  return core_->extensionRegistry();
+}
+
+auto Server::extensionRegistry() const noexcept -> const ext::ExtensionRegistry &
+{
+  return core_->extensionRegistry();
+}
+
+auto Server::isExtensionEnabled(std::string_view extensionId) const -> bool
+{
+  return core_->isExtensionEnabled(extensionId);
+}
+
+auto Server::setStartValidator(std::string name, StartValidator validator) -> void
+{
+  core_->setStartValidator(std::move(name), std::move(validator));
+}
+
+auto Server::setExtensionStartValidator(std::string extensionId, StartValidator validator) -> void
+{
+  ExtensionStartValidators &registry = extensionStartValidators();
+  const std::scoped_lock lock(registry.mutex);
+  if (validator == nullptr)
+  {
+    static_cast<void>(registry.validators.erase(extensionId));
+    return;
+  }
+
+  registry.validators[std::move(extensionId)] = std::move(validator);
+}
+
+auto Server::toolDefinitions() const -> std::vector<ToolDefinition>
+{
+  return core_->toolDefinitions();
+}
+
+auto Server::canReadResource(std::string_view uri) const -> bool
+{
+  return core_->canReadResource(uri);
+}
+
+auto Server::sendRequest(const jsonrpc::RequestContext &context, jsonrpc::Request request, jsonrpc::OutboundRequestOptions options) -> std::future<jsonrpc::Response>
+{
+  return core_->sendRequest(context, std::move(request), std::move(options));
+}
+
+auto Server::sendNotification(const jsonrpc::RequestContext &context, jsonrpc::Notification notification) -> void
+{
+  core_->sendNotification(context, std::move(notification));
+}
+
+auto Server::setCompletionHandler(CompletionHandler handler) -> void
+{
+  core_->setCompletionHandler(std::move(handler));
+}
+
+auto Server::registerTool(ToolDefinition definition, ToolHandler handler) -> void
+{
+  core_->registerTool(std::move(definition), std::move(handler));
+}
+
+auto Server::unregisterTool(std::string_view name) -> bool
+{
+  return core_->unregisterTool(name);
+}
+
+auto Server::notifyToolsListChanged(const jsonrpc::RequestContext &context) -> bool
+{
+  return core_->notifyToolsListChanged(context);
+}
+
+auto Server::registerResource(ResourceDefinition definition, ResourceReadHandler handler) -> void
+{
+  core_->registerResource(std::move(definition), std::move(handler));
+}
+
+auto Server::unregisterResource(std::string_view uri) -> bool
+{
+  return core_->unregisterResource(uri);
+}
+
+auto Server::registerResourceTemplate(ResourceTemplateDefinition definition, ResourceReadHandler handler) -> void
+{
+  core_->registerResourceTemplate(std::move(definition), std::move(handler));
+}
+
+auto Server::unregisterResourceTemplate(std::string_view uriTemplate) -> bool
+{
+  return core_->unregisterResourceTemplate(uriTemplate);
+}
+
+auto Server::registerPrompt(PromptDefinition definition, PromptHandler handler) -> void
+{
+  core_->registerPrompt(std::move(definition), std::move(handler));
+}
+
+auto Server::unregisterPrompt(std::string_view name) -> bool
+{
+  return core_->unregisterPrompt(name);
+}
+
+auto Server::notifyPromptsListChanged(const jsonrpc::RequestContext &context) -> bool
+{
+  return core_->notifyPromptsListChanged(context);
+}
+
+auto Server::notifyResourceUpdated(std::string uri, const jsonrpc::RequestContext &context) -> bool
+{
+  return core_->notifyResourceUpdated(std::move(uri), context);
+}
+
+auto Server::notifyResourcesListChanged(const jsonrpc::RequestContext &context) -> bool
+{
+  return core_->notifyResourcesListChanged(context);
+}
+
+auto Server::emitLogMessage(const jsonrpc::RequestContext &context, LogLevel level, jsonrpc::JsonValue data, std::optional<std::string> logger) -> bool
+{
+  return core_->emitLogMessage(context, level, std::move(data), std::move(logger));
+}
+
+auto Server::logLevel() const -> LogLevel
+{
+  return core_->logLevel();
+}
+
+auto Server::openSubscriptionStream(const jsonrpc::RequestContext &context,
+                                    const jsonrpc::Request &request,
+                                    std::shared_ptr<SubscriptionSink> sink,
+                                    std::vector<jsonrpc::Message> &ackOut,
+                                    SubscriptionRegistry::Completion completion) -> std::optional<jsonrpc::Response>
+{
+  return core_->openSubscriptionStream(context, request, std::move(sink), ackOut, std::move(completion));
+}
+
+auto Server::subscriptionRegistry() const noexcept -> const std::shared_ptr<SubscriptionRegistry> &
+{
+  return core_->subscriptionRegistry();
+}
+
+// ---------------------------------------------------------------------------
+// Core bodies that used to live in the Server class.
+// ---------------------------------------------------------------------------
+
+auto Server::Core::configuration() const noexcept -> const ServerConfiguration &
+{
+  return configuration_;
+}
+
+auto Server::Core::session() const noexcept -> const std::shared_ptr<lifecycle::Session> &
+{
+  return session_;
+}
+
+auto Server::Core::registerRequestHandler(std::string method, jsonrpc::RequestHandler handler) -> void
 {
   if (handler == nullptr)
   {
@@ -448,12 +688,12 @@ auto Server::registerRequestHandler(std::string method, jsonrpc::RequestHandler 
   registerAsyncRequestHandler(std::move(method), router_.adaptRequestHandler(std::move(handler)));
 }
 
-auto Server::registerRequestHandler(std::string method, jsonrpc::AsyncRequestHandler handler) -> void
+auto Server::Core::registerRequestHandler(std::string method, jsonrpc::AsyncRequestHandler handler) -> void
 {
   registerAsyncRequestHandler(std::move(method), std::move(handler));
 }
 
-auto Server::registerAsyncRequestHandler(std::string method, jsonrpc::AsyncRequestHandler handler) -> void
+auto Server::Core::registerAsyncRequestHandler(std::string method, jsonrpc::AsyncRequestHandler handler) -> void
 {
   if (handler == nullptr)
   {
@@ -490,7 +730,7 @@ auto Server::registerAsyncRequestHandler(std::string method, jsonrpc::AsyncReque
     });
 }
 
-auto Server::registerNotificationHandler(std::string method, jsonrpc::NotificationHandler handler) -> void
+auto Server::Core::registerNotificationHandler(std::string method, jsonrpc::NotificationHandler handler) -> void
 {
   if (handler == nullptr)
   {
@@ -505,7 +745,7 @@ auto Server::registerNotificationHandler(std::string method, jsonrpc::Notificati
   router_.registerNotificationHandler(std::move(method), std::move(handler));
 }
 
-auto Server::setOutboundMessageSender(jsonrpc::OutboundMessageSender sender) -> void
+auto Server::Core::setOutboundMessageSender(jsonrpc::OutboundMessageSender sender) -> void
 {
   if (taskStatusObserverState_)
   {
@@ -516,7 +756,7 @@ auto Server::setOutboundMessageSender(jsonrpc::OutboundMessageSender sender) -> 
   router_.setOutboundMessageSender(std::move(sender));
 }
 
-auto Server::handleRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> std::future<jsonrpc::Response>
+auto Server::Core::handleRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> std::future<jsonrpc::Response>
 {
   const detail::ModernRequestMeta meta = detail::parseModernRequestMeta(request.params);
   if (meta.present)
@@ -548,7 +788,8 @@ auto Server::handleRequest(const jsonrpc::RequestContext &context, const jsonrpc
   return router_.dispatchRequest(legacyContext, request);
 }
 
-auto Server::handleModernRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request, const detail::ModernRequestMeta &meta) -> std::future<jsonrpc::Response>
+auto Server::Core::handleModernRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request, const detail::ModernRequestMeta &meta)
+  -> std::future<jsonrpc::Response>
 {
   // Subscriptions: `subscriptions/listen` is a long-lived stream and must not
   // be dispatched through the Router (whose completion workers block on the
@@ -600,7 +841,7 @@ auto Server::handleModernRequest(const jsonrpc::RequestContext &context, const j
   return router_.dispatchRequest(modernContext, request);
 }
 
-auto Server::respondModernDecorated(jsonrpc::Response response, const jsonrpc::Request &request, jsonrpc::Responder responder) const -> void
+auto Server::Core::respondModernDecorated(jsonrpc::Response response, const jsonrpc::Request &request, jsonrpc::Responder responder) const -> void
 {
   if (detail::isModernRequest(request.params))
   {
@@ -609,7 +850,7 @@ auto Server::respondModernDecorated(jsonrpc::Response response, const jsonrpc::R
   static_cast<void>(responder.respond(std::move(response)));
 }
 
-auto Server::handleNotification(const jsonrpc::RequestContext &context, const jsonrpc::Notification &notification) -> void
+auto Server::Core::handleNotification(const jsonrpc::RequestContext &context, const jsonrpc::Notification &notification) -> void
 {
   // Subscriptions: `notifications/cancelled` carries only params.requestId
   // (the modern spec form has no `_meta`), so it cannot be routed by the
@@ -663,12 +904,12 @@ auto Server::handleNotification(const jsonrpc::RequestContext &context, const js
   router_.dispatchNotification(legacyContext, notification);
 }
 
-auto Server::handleResponse(const jsonrpc::RequestContext &context, const jsonrpc::Response &response) -> bool
+auto Server::Core::handleResponse(const jsonrpc::RequestContext &context, const jsonrpc::Response &response) -> bool
 {
   return router_.dispatchResponse(context, response);
 }
 
-auto Server::sendRequest(const jsonrpc::RequestContext &context, jsonrpc::Request request, jsonrpc::OutboundRequestOptions options) -> std::future<jsonrpc::Response>
+auto Server::Core::sendRequest(const jsonrpc::RequestContext &context, jsonrpc::Request request, jsonrpc::OutboundRequestOptions options) -> std::future<jsonrpc::Response>
 {
   // 2026-07-28: a server never sends JSON-RPC requests (stdio.md "The server
   // MUST NOT write JSON-RPC requests to stdout"; streamable-http.md "MUST
@@ -688,22 +929,22 @@ auto Server::sendRequest(const jsonrpc::RequestContext &context, jsonrpc::Reques
   return router_.sendRequest(context, std::move(request), std::move(options));
 }
 
-auto Server::sendNotification(const jsonrpc::RequestContext &context, jsonrpc::Notification notification) -> void
+auto Server::Core::sendNotification(const jsonrpc::RequestContext &context, jsonrpc::Notification notification) -> void
 {
   router_.sendNotification(context, std::move(notification));
 }
 
-auto Server::extensionRegistry() noexcept -> ext::ExtensionRegistry &
+auto Server::Core::extensionRegistry() noexcept -> ext::ExtensionRegistry &
 {
   return extensionRegistry_;
 }
 
-auto Server::extensionRegistry() const noexcept -> const ext::ExtensionRegistry &
+auto Server::Core::extensionRegistry() const noexcept -> const ext::ExtensionRegistry &
 {
   return extensionRegistry_;
 }
 
-auto Server::isExtensionEnabled(std::string_view extensionId) const -> bool
+auto Server::Core::isExtensionEnabled(std::string_view extensionId) const -> bool
 {
   const std::optional<sdk::ExtensionsMap> &extensions = configuration_.capabilities.extensions();
   if (extensions.has_value())
@@ -720,7 +961,7 @@ auto Server::isExtensionEnabled(std::string_view extensionId) const -> bool
   return extensionId == mcp::sdk::kExtensionTasksId && configuration_.capabilities.tasks().has_value();
 }
 
-auto Server::setStartValidator(std::string name, StartValidator validator) -> void
+auto Server::Core::setStartValidator(std::string name, StartValidator validator) -> void
 {
   if (validator == nullptr)
   {
@@ -731,20 +972,7 @@ auto Server::setStartValidator(std::string name, StartValidator validator) -> vo
   startValidators_[std::move(name)] = std::move(validator);
 }
 
-auto Server::setExtensionStartValidator(std::string extensionId, StartValidator validator) -> void
-{
-  ExtensionStartValidators &registry = extensionStartValidators();
-  const std::scoped_lock lock(registry.mutex);
-  if (validator == nullptr)
-  {
-    static_cast<void>(registry.validators.erase(extensionId));
-    return;
-  }
-
-  registry.validators[std::move(extensionId)] = std::move(validator);
-}
-
-auto Server::isMethodServed(const jsonrpc::RequestContext &context, std::string_view method) const -> bool
+auto Server::Core::isMethodServed(const jsonrpc::RequestContext &context, std::string_view method) const -> bool
 {
   const std::optional<std::string> boundExtension = extensionRegistry_.extensionForMethod(method);
   if (!boundExtension.has_value())
@@ -760,9 +988,9 @@ auto Server::isMethodServed(const jsonrpc::RequestContext &context, std::string_
   return isModernRequestContext(context) || isMethodEnabledByCapability(method);
 }
 
-auto Server::applyExtensionContext(jsonrpc::RequestContext &context,
-                                   const std::optional<jsonrpc::JsonValue> &params,
-                                   const std::optional<jsonrpc::JsonValue> &modernCapabilities) const -> void
+auto Server::Core::applyExtensionContext(jsonrpc::RequestContext &context,
+                                         const std::optional<jsonrpc::JsonValue> &params,
+                                         const std::optional<jsonrpc::JsonValue> &modernCapabilities) const -> void
 {
   context.requestMeta.reset();
   if (params.has_value() && params->is_object() && params->contains("_meta") && (*params)["_meta"].is_object())
