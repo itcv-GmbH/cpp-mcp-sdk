@@ -270,7 +270,6 @@ auto makeRuntimeOptions() -> mcp_http::HttpServerOptions
   mcp_http::HttpServerOptions options;
   options.endpoint.bindAddress = "127.0.0.1";
   options.endpoint.port = 0;
-  options.workerThreadCount = 2;
   return options;
 }
 

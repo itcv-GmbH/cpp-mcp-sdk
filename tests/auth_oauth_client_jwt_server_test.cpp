@@ -796,7 +796,6 @@ TEST_CASE("JWV HTTP server answers other requests while more token verifications
   runtimeOptions.endpoint.bindAddress = "127.0.0.1";
   runtimeOptions.endpoint.bindLocalhostOnly = true;
   runtimeOptions.endpoint.port = 0;
-  runtimeOptions.workerThreadCount = 1U;
   mcp_http::HttpServerRuntime runtime(runtimeOptions);
   runtime.setDeferrableRequestHandler(
     [server](const std::shared_ptr<const mcp_http::ServerRequest> &request, const mcp_http::HttpResumeFunction &resume) -> std::optional<mcp_http::ServerResponse>

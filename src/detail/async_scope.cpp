@@ -180,7 +180,7 @@ AsyncScope::Invocation::~Invocation() noexcept
     }
   }
 
-  if (state_ != nullptr)
+  if (state_ != nullptr && !frame_.holdTransferred)
   {
     state_->releaseOne(frame_.joinDepth > 0);
   }
@@ -228,6 +228,13 @@ auto AsyncScope::adopt(Lease &&lease) noexcept -> std::optional<Invocation>
     return std::nullopt;
   }
   return std::optional<Invocation>(std::in_place, ConstructTag {}, std::move(owned.state_));
+}
+
+auto AsyncScope::transferToLease(Invocation &invocation) noexcept -> Lease
+{
+  const std::shared_ptr<State> state = invocation.state_;
+  invocation.frame_.holdTransferred = true;
+  return Lease(state);
 }
 
 AsyncScope::AsyncScope()

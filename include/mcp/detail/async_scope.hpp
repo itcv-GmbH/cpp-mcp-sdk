@@ -36,6 +36,9 @@ private:
     State *state = nullptr;
     Frame *previous = nullptr;
     std::uint32_t joinDepth = 0;
+    /// True once transferToLease() moved this frame's hold into a Lease: the
+    /// destructor no longer releases the count (the lease owns it).
+    bool holdTransferred = false;
   };
   struct ConstructTag
   {
@@ -56,6 +59,7 @@ public:
     auto operator=(Invocation &&) -> Invocation & = delete;
 
   private:
+    friend class AsyncScope;
     std::shared_ptr<State> state_;
     Frame frame_;
   };
@@ -110,6 +114,13 @@ public:
   /// Transfers an active `Lease` into a stack-pinned `Invocation` on the calling thread,
   /// even if `close()` has already been called. Returns `std::nullopt` if @p lease is empty.
   [[nodiscard]] static auto adopt(Lease &&lease) noexcept -> std::optional<Invocation>;
+
+  /// Transfers the hold of an active `Invocation` into a movable `Lease` of this scope.
+  /// The frame keeps its place on the calling thread's stack but no longer owns the hold:
+  /// its destructor neither releases the count nor unmarks a join (the lease owns the
+  /// count from now on). The transfer succeeds even after `close()`: the hold was
+  /// acquired before the close, so a frame-holding deferral keeps its hold across it.
+  [[nodiscard]] auto transferToLease(Invocation &invocation) noexcept -> Lease;
 
   /// Closes the scope and all live child scopes. Idempotent, thread-safe, non-blocking.
   auto close() noexcept -> void;

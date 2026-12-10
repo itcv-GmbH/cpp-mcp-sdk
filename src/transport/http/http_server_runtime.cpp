@@ -34,6 +34,7 @@
 #include "mcp/transport/http/deferrable_request_handler.hpp"
 #include "mcp/transport/http/header_utils.hpp"
 #include "mcp/transport/http/sse_stream_source.hpp"
+#include "runtime/runtime_io_access.hpp"
 #include "transport/http/deferred_settle_record.hpp"
 #include "transport/http/runtime_internal.hpp"
 #if MCP_SDK_ENABLE_TLS
@@ -146,6 +147,11 @@ struct ServerSharedState
   /// Tracks the running request-handler frames so stop() can wait for them without
   /// self-joining. Replaced at each start().
   ::mcp::detail::AsyncScope handlerScope;
+  /// Tracks the acceptor close dispatched by stop(): stop() waits for the close only
+  /// when the caller can yield to run it (a caller running an I/O handler of the
+  /// runtime is the thread the queued close needs, and waiting for it would block
+  /// that very thread). Replaced at each start().
+  ::mcp::detail::AsyncScope acceptScope;
   /// The runtime every Asio operation hangs off. Set at start().
   std::shared_ptr<runtime::Runtime> runtime;
 };
@@ -1208,12 +1214,15 @@ private:
     // strand so cancel() never closes the connection or settles a wait under a
     // held frame.
     //
-    // The frame-holding deferral form (holdsFrameAcrossDeferral) takes a
-    // movable lease instead of the stack frame: the lease outlives the
-    // invocation and is kept by the wait across the deferral, so cancel()
-    // skips (handlerActive_ stays set) and stop() waits for the answer's
-    // delivery instead of settling the wait under the request's running
-    // handler (ruling D).
+    // The frame-holding deferral form (holdsFrameAcrossDeferral) covers the
+    // handler invocation with a stack frame - so a stop() called from inside
+    // the handler excludes the caller's own frame instead of self-joining on
+    // the request's hold (the G-13 self-join family) - and transfers the
+    // frame's hold into a movable lease when the invocation ends: the lease
+    // outlives the invocation and is kept by the wait across the deferral, so
+    // cancel() skips (handlerActive_ stays set) and stop() waits for the
+    // answer's delivery instead of settling the wait under the request's
+    // running handler (ruling D).
     handlerActive_ = true;
     const auto resume = makeResumeFunction(httpVersion);
     const bool holdFrame = requestHandler_.holdsFrameAcrossDeferral;
@@ -1233,15 +1242,17 @@ private:
                  std::optional<::mcp::detail::AsyncScope::Lease> holdLease;
                  if (holdFrame)
                  {
-                   // Frame-holding form: a movable lease stands in for the stack
-                   // frame; it outlives the invocation and is kept by the wait
-                   // across the deferral, so cancel() skips and stop() waits for
-                   // the delivery (ruling D).
-                   holdLease = self->shared_->handlerScope.tryAcquire();
-                   if (holdLease.has_value())
+                   // Frame-holding form: the stack frame covers the handler
+                   // invocation (a stop() from inside the handler excludes it),
+                   // and the frame's hold is transferred into the lease the
+                   // deferral keeps: it outlives the invocation, so cancel()
+                   // skips and stop() waits for the delivery (ruling D).
+                   std::optional<::mcp::detail::AsyncScope::Invocation> frame = self->shared_->handlerScope.tryEnter();
+                   if (frame.has_value())
                    {
                      response = guardedHandlerCall(self->options_,
                                                    [self, translated, resume]() -> std::optional<http::ServerResponse> { return self->requestHandler_.call(translated, resume); });
+                     holdLease = self->shared_->handlerScope.transferToLease(*frame);
                    }
                    else
                    {
@@ -1608,12 +1619,15 @@ private:
     // strand so cancel() never closes the connection or settles a wait under a
     // held frame.
     //
-    // The frame-holding deferral form (holdsFrameAcrossDeferral) takes a
-    // movable lease instead of the stack frame: the lease outlives the
-    // invocation and is kept by the wait across the deferral, so cancel()
-    // skips (handlerActive_ stays set) and stop() waits for the answer's
-    // delivery instead of settling the wait under the request's running
-    // handler (ruling D).
+    // The frame-holding deferral form (holdsFrameAcrossDeferral) covers the
+    // handler invocation with a stack frame - so a stop() called from inside
+    // the handler excludes the caller's own frame instead of self-joining on
+    // the request's hold (the G-13 self-join family) - and transfers the
+    // frame's hold into a movable lease when the invocation ends: the lease
+    // outlives the invocation and is kept by the wait across the deferral, so
+    // cancel() skips (handlerActive_ stays set) and stop() waits for the
+    // answer's delivery instead of settling the wait under the request's
+    // running handler (ruling D).
     handlerActive_ = true;
     const auto resume = makeResumeFunction(httpVersion);
     const bool holdFrame = requestHandler_.holdsFrameAcrossDeferral;
@@ -1633,15 +1647,17 @@ private:
                  std::optional<::mcp::detail::AsyncScope::Lease> holdLease;
                  if (holdFrame)
                  {
-                   // Frame-holding form: a movable lease stands in for the stack
-                   // frame; it outlives the invocation and is kept by the wait
-                   // across the deferral, so cancel() skips and stop() waits for
-                   // the delivery (ruling D).
-                   holdLease = self->shared_->handlerScope.tryAcquire();
-                   if (holdLease.has_value())
+                   // Frame-holding form: the stack frame covers the handler
+                   // invocation (a stop() from inside the handler excludes it),
+                   // and the frame's hold is transferred into the lease the
+                   // deferral keeps: it outlives the invocation, so cancel()
+                   // skips and stop() waits for the delivery (ruling D).
+                   std::optional<::mcp::detail::AsyncScope::Invocation> frame = self->shared_->handlerScope.tryEnter();
+                   if (frame.has_value())
                    {
                      response = guardedHandlerCall(self->options_,
                                                    [self, translated, resume]() -> std::optional<http::ServerResponse> { return self->requestHandler_.call(translated, resume); });
+                     holdLease = self->shared_->handlerScope.transferToLease(*frame);
                    }
                    else
                    {
@@ -1842,6 +1858,10 @@ struct HttpServerRuntime::Impl : public std::enable_shared_from_this<HttpServerR
       // A fresh handler-frame scope for this run; the previous one was closed
       // by stop(). The sessions register their request-handler frames in it.
       shared_->handlerScope = ::mcp::detail::AsyncScope {};
+      // A fresh accept scope for this run; the previous one was closed by
+      // stop(): a close handler it still has queued holds the old scope's
+      // lease, released when that handler completes.
+      shared_->acceptScope = ::mcp::detail::AsyncScope {};
 
       closing_.store(false);
       running_.store(true);
@@ -1887,12 +1907,12 @@ struct HttpServerRuntime::Impl : public std::enable_shared_from_this<HttpServerR
       // Close the accept scope: no new session is accepted. The close runs on
       // the accept strand, serialized with the chain's re-arm; the pending
       // accept observes operation_aborted and the chain terminates. A scope
-      // lease tracks the dispatched close so the join below waits for it —
-      // that is what releases the bound port before stop() returns.
+      // lease tracks the dispatched close; stop() waits for it below, but only
+      // when the caller can yield to run it (see the join at the end).
       const std::shared_ptr<Impl> self = shared_from_this();
       if (acceptStrand_)
       {
-        std::optional<::mcp::detail::AsyncScope::Lease> closeLease = shared_->handlerScope.tryAcquire();
+        std::optional<::mcp::detail::AsyncScope::Lease> closeLease = shared_->acceptScope.tryAcquire();
         try
         {
           asio::dispatch(*acceptStrand_,
@@ -1933,13 +1953,35 @@ struct HttpServerRuntime::Impl : public std::enable_shared_from_this<HttpServerR
     // lifecycleMutex_ is released here: a leaf mutex for the start/stop
     // transition, never held across the join below (rule M4).
 
-    // Wait for the acceptor close and for the running request-handler frames.
+    // Wait for the running request-handler frames and deferrals (ruling D):
     // join() excludes stack frames on the calling thread, so stop() called
-    // from within a handler does not self-join. SDK operations are
-    // cancellable, so the wait is bounded. No thread is joined and no fixed
-    // duration is waited.
+    // from within a handler does not self-join - and a frame-holding
+    // invocation covers its handler with a frame too, so a stop() called from
+    // inside it returns as well (the hold it transferred to a lease is waited
+    // for like any other). SDK operations are cancellable, so the wait is
+    // bounded. No thread is joined and no fixed duration is waited.
     shared_->handlerScope.close();
     shared_->handlerScope.join();
+
+    // Wait for the acceptor close - but only when the caller can yield to run
+    // it. The close is queued on the accept strand over the runtime's I/O
+    // executor: a caller that is itself running an I/O handler of that runtime
+    // is the thread the queued close needs, and waiting for it would block the
+    // very thread that has to deliver the close (the G-13 single-I/O-thread
+    // residual). Such a caller skips the wait; the close runs when its thread
+    // next yields to the event loop. Every other caller keeps the
+    // port-release-before-return guarantee.
+    // Caveat: a start() issued immediately after such a stop races the
+    // still-queued close, which reads acceptor_ when it runs and would see the
+    // new run's acceptor. Single-I/O-thread configurations inline the close
+    // during dispatch (Asio can_dispatch), and no existing configuration
+    // restarts from an I/O handler; closing the window would need
+    // strand-serialized start/stop or a run-generation token.
+    shared_->acceptScope.close();
+    if (!runtime::RuntimeIoAccess::runningInIoThread(*shared_->runtime))
+    {
+      shared_->acceptScope.join();
+    }
   }
 
   [[nodiscard]] auto isRunning() const noexcept -> bool { return running_.load(); }

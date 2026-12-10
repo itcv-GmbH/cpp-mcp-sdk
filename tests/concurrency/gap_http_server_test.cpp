@@ -327,7 +327,8 @@ auto runtimeOptions() -> mcp_http::HttpServerOptions
   options.endpoint.bindAddress = "127.0.0.1";
   options.endpoint.bindLocalhostOnly = true;
   options.endpoint.port = 0;
-  options.workerThreadCount = 1U;
+  // workerThreadCount is runner-only since the runtime migration: the standalone
+  // runtime takes its I/O thread count from the runtime it is given.
   return options;
 }
 
@@ -734,13 +735,7 @@ TEST_CASE("http runtime: stop() called from a request handler returns and the ru
 
 TEST_CASE("http runtime: stop() called from a request handler while another handler runs returns after that handler finished", "[concurrency][gap][GAP-P-312]")
 {
-  // The standalone runtime runs on the process-default runtime (two I/O threads by
-  // default); workerThreadCount is runner-only since the runtime migration. With a
-  // single I/O thread the second request below would not be served at all while the
-  // first handler is parked.
-  mcp_http::HttpServerOptions options = runtimeOptions();
-  options.workerThreadCount = 2U;
-  mcp_http::HttpServerRuntime runtime(options);
+  mcp_http::HttpServerRuntime runtime(runtimeOptions());
   auto parkedEntered = std::make_shared<std::promise<void>>();
   auto stopperEntered = std::make_shared<std::promise<void>>();
   // Set when the stopping handler's stop() returned, to whether the parked handler had finished by then.
@@ -843,6 +838,104 @@ TEST_CASE("http runtime: move-assigning over a running runtime stops it before r
   CHECK(reply.body == "new");
 }
 
+TEST_CASE("http runtime: a stop called from the runtime's single I/O thread returns and the port is released", "[concurrency][gap][cm-prefix][GAP-P-319]")
+{
+  // G-13 residual (single I/O thread): stop() dispatches the acceptor close to the
+  // accept strand and used to wait for it on the handler-scope join. A caller that is
+  // itself running an I/O handler of the runtime is the thread the queued close needs:
+  // waiting for it blocked the very thread that had to deliver the close, so the stop
+  // self-deadlocked. The legal configuration is a standalone runtime on exactly one I/O
+  // thread; the stop reaches that thread through a resume continuation, which the
+  // session strand (the runtime's single I/O thread) runs.
+  mcp::runtime::RuntimeOptions runtimeConfig;
+  runtimeConfig.ioThreads = 1;
+  const std::shared_ptr<mcp::runtime::Runtime> ioRuntime = mcp::runtime::Runtime::create(runtimeConfig);
+
+  mcp_http::HttpServerOptions options = runtimeOptions();
+  options.runtime = ioRuntime;
+  mcp_http::HttpServerRuntime runtime(options);
+  // Declared after the runtime: the single-I/O runtime outlives every operation of it.
+  auto stopReturned = std::make_shared<std::promise<void>>();
+  std::future<void> stopReturnedSignal = stopReturned->get_future();
+  runtime.setDeferrableRequestHandler(
+    [&runtime, stopReturned](const std::shared_ptr<const mcp_http::ServerRequest> &, const mcp_http::HttpResumeFunction &resume) -> std::optional<mcp_http::ServerResponse>
+    {
+      // The resume posts the continuation to the session strand, so it runs on the
+      // runtime's single I/O thread - the stop below is called from that thread.
+      resume(
+        [&runtime, stopReturned]() -> mcp_http::ServerResponse
+        {
+          runtime.stop();
+          stopReturned->set_value();
+          return textResponse(200, "stopped");
+        });
+      return std::nullopt;
+    });
+  runtime.start();
+
+  std::future<Reply> reply = postAsync(runtime.localPort());
+  if (stopReturnedSignal.wait_for(kStopBound) != std::future_status::ready)
+  {
+    cm_support::failAndAbandon("stop() called from the single I/O thread did not return: it waits for the acceptor close that only that thread can run");
+  }
+
+  CHECK_FALSE(runtime.isRunning());
+
+  // The dispatched close runs when the I/O thread next yields to the event loop: the
+  // port stops accepting within the bound.
+  bool portReleased = false;
+  const auto deadline = std::chrono::steady_clock::now() + kStopBound;
+  while (std::chrono::steady_clock::now() < deadline)
+  {
+    if (!connectionAccepted(runtime.localPort()))
+    {
+      portReleased = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  CHECK(portReleased);
+  CHECK(reply.wait_for(kClientTimeout + kWait) == std::future_status::ready);
+}
+
+TEST_CASE("http runtime: a stop called from inside a frame-holding handler returns and the handler's answer is delivered", "[concurrency][gap][cm-prefix][GAP-P-320]")
+{
+  // G-13 family (frame-hold self-join, H3b backlog invariant 3): the frame-holding
+  // deferral form holds a handler-scope lease across the deferral; a stop() called
+  // from inside the handler used to wait for that lease and self-deadlock (the
+  // deferred-token matrix cells' origin family). The invocation now covers its
+  // handler with a stack frame, so the stop's join excludes the caller's own frame
+  // and returns; the handler's own request is then answered: its delivery proceeds
+  // (cancel() skips the in-flight invocation).
+  mcp_http::HttpServerRuntime runtime(runtimeOptions());
+  auto stopReturned = std::make_shared<std::promise<void>>();
+  std::future<void> stopReturnedSignal = stopReturned->get_future();
+  runtime.setFrameHoldingDeferrableRequestHandler(
+    [&runtime, stopReturned](const std::shared_ptr<const mcp_http::ServerRequest> &, const mcp_http::HttpResumeFunction &) -> std::optional<mcp_http::ServerResponse>
+    {
+      runtime.stop();
+      stopReturned->set_value();
+      return textResponse(200, "stopping");
+    });
+  runtime.start();
+
+  std::future<Reply> reply = postAsync(runtime.localPort());
+  if (stopReturnedSignal.wait_for(kStopBound) != std::future_status::ready)
+  {
+    cm_support::failAndAbandon("stop() called from inside a frame-holding handler did not return: it waits for the caller's own handler-scope lease");
+  }
+
+  CHECK_FALSE(runtime.isRunning());
+
+  // The handler's own request is answered after the stop: its delivery proceeds.
+  REQUIRE(reply.wait_for(kClientTimeout + kWait) == std::future_status::ready);
+  // future::get() moves the value out and empties the future: read it once.
+  const Reply received = reply.get();
+  CHECK(received.answered);
+  CHECK(received.status == 200U);
+  CHECK(received.body == "stopping");
+}
+
 // --- G-74: stop() latency ---------------------------------------------------------------------
 
 namespace
@@ -857,11 +950,11 @@ constexpr std::chrono::milliseconds kPromptStop {1500};
 /// test cannot force, so each case repeats the cycle and fails on the first late stop.
 constexpr int kStopCycles = 5;
 
-/// The runtime's default worker count (hardware concurrency), as a runner uses it.
+/// The default options of a standalone runtime: workerThreadCount is runner-only since
+/// the runtime migration, so the default (0) governs nothing here.
 auto defaultWorkerOptions() -> mcp_http::HttpServerOptions
 {
   mcp_http::HttpServerOptions options = runtimeOptions();
-  options.workerThreadCount = 0U;
   return options;
 }
 
@@ -988,10 +1081,16 @@ private:
 
 /// Parks the handler of a first connection on a latch, then sends a request on a second
 /// connection and records whether it is answered while the first handler is still parked.
-auto probeWhileParked(std::size_t workerThreadCount) -> ParkedProbe
+/// The server runs on an explicit runtime with @p ioThreads I/O threads: workerThreadCount
+/// is runner-only since the runtime migration, so a standalone runtime takes its I/O thread
+/// count from the runtime it is given (the G-76 re-point).
+auto probeWhileParked(std::size_t ioThreads) -> ParkedProbe
 {
+  mcp::runtime::RuntimeOptions runtimeConfig;
+  runtimeConfig.ioThreads = ioThreads;
+  const std::shared_ptr<mcp::runtime::Runtime> ioRuntime = mcp::runtime::Runtime::create(runtimeConfig);
   mcp_http::HttpServerOptions options = runtimeOptions();
-  options.workerThreadCount = workerThreadCount;
+  options.runtime = ioRuntime;
   mcp_http::HttpServerRuntime runtime(options);
   // Declared after the runtime: on any exit the latch opens before the runtime's stop() joins.
   ReleaseLatch release;
@@ -1030,7 +1129,10 @@ auto probeWhileParked(std::size_t workerThreadCount) -> ParkedProbe
 
 }  // namespace
 
-TEST_CASE("http runtime: with one worker a second connection is answered while another connection's handler is parked", "[concurrency][gap][cm-prefix][GAP-P-316]")
+// The single-I/O-thread claim is real since the re-point: the runtime runs its I/O on one
+// thread, yet a parked handler (off the I/O thread) does not stop the second connection
+// from being accepted and answered.
+TEST_CASE("http runtime: with one I/O thread a second connection is answered while another connection's handler is parked", "[concurrency][gap][cm-prefix][GAP-P-316]")
 {
   const ParkedProbe probe = probeWhileParked(1U);
   REQUIRE(probe.parkedEntered);
@@ -1041,7 +1143,7 @@ TEST_CASE("http runtime: with one worker a second connection is answered while a
   CHECK(probe.parked.body == "parked");
 }
 
-TEST_CASE("http runtime: with two workers a second connection is answered while another connection's handler is parked", "[concurrency][gap][GAP-P-317]")
+TEST_CASE("http runtime: with two I/O threads a second connection is answered while another connection's handler is parked", "[concurrency][gap][GAP-P-317]")
 {
   const ParkedProbe probe = probeWhileParked(2U);
   REQUIRE(probe.parkedEntered);

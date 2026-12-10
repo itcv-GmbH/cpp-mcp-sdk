@@ -1113,6 +1113,28 @@ auto RuntimeIoAccess::runningInHandlerThread(const Runtime &runtime) noexcept ->
   return false;
 }
 
+auto RuntimeIoAccess::runningInIoThread(const Runtime &runtime) noexcept -> bool
+{
+  if (runtime.state_ == nullptr)
+  {
+    return false;
+  }
+  // Manual and owned runtimes drive their handlers on ioContext (manual: the thread
+  // that calls poll(); owned: the I/O workers); adopted runtimes on the caller's.
+  if (runtime.state_->ioContext != nullptr)
+  {
+    return runtime.state_->ioContext->get_executor().running_in_this_thread();
+  }
+  if (runtime.state_->mode == Runtime::State::Mode::kAdopted)
+  {
+    // The adopted I/O executor carries no frame scope of its own (only the handler
+    // wrapper does), so the executor's own answer decides.
+    const detail::AsyncScope unframed;
+    return isExecutorRunningInCurrentThread(runtime.state_->adoptedIo, unframed);
+  }
+  return false;
+}
+
 auto RuntimeIoAccess::isHandlerStopped(const Runtime &runtime) noexcept -> bool
 {
   if (runtime.state_ == nullptr || runtime.state_->shutDown.load(std::memory_order_acquire))

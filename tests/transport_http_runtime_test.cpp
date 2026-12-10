@@ -343,12 +343,16 @@ TEST_CASE("HttpServerRuntime rejects incomplete TLS configuration", "[transport]
 // Async thread pool and connection admission tests
 // ---------------------------------------------------------------------------
 
-TEST_CASE("HttpServerRuntime worker thread count is configurable", "[transport][http][runtime][async]")
+// workerThreadCount is runner-only since the runtime migration: a standalone runtime
+// takes its I/O thread count from the runtime it is given (RuntimeOptions of an injected
+// runtime), or from the process-shared runtime when none is. The runner-side sizing is
+// witnessed by the runner tests (server_streamable_http_runner_test, gap_http_runner_test)
+// and the injected-runtime sizing by the re-pointed GAP-P-316/317.
+TEST_CASE("HttpServerRuntime runs on the process runtime by default and on the runtime it is given", "[transport][http][runtime][async]")
 {
-  SECTION("default workerThreadCount uses hardware_concurrency")
+  SECTION("default options serve on the process runtime")
   {
     mcp_http::HttpServerOptions options = makeServerOptions();
-    options.workerThreadCount = 0;  // Default
     mcp_transport::http::HttpServerRuntime server(options);
     server.setRequestHandler(makeOkResponseHandler());
     REQUIRE_NOTHROW(server.start());
@@ -358,22 +362,14 @@ TEST_CASE("HttpServerRuntime worker thread count is configurable", "[transport][
     server.stop();
   }
 
-  SECTION("explicit worker count of 1")
+  SECTION("an injected runtime with one I/O thread serves")
   {
-    mcp_http::HttpServerOptions options = makeServerOptions();
-    options.workerThreadCount = 1;
-    mcp_transport::http::HttpServerRuntime server(options);
-    server.setRequestHandler(makeOkResponseHandler());
-    REQUIRE_NOTHROW(server.start());
-    const auto response = sendRawPost(server.localPort(), kShortIoTimeout);
-    REQUIRE(response.result() == beast_http::status::ok);
-    server.stop();
-  }
+    mcp::runtime::RuntimeOptions runtimeConfig;
+    runtimeConfig.ioThreads = 1;
+    const std::shared_ptr<mcp::runtime::Runtime> ioRuntime = mcp::runtime::Runtime::create(runtimeConfig);
 
-  SECTION("explicit worker count of 4")
-  {
     mcp_http::HttpServerOptions options = makeServerOptions();
-    options.workerThreadCount = 4;
+    options.runtime = ioRuntime;
     mcp_transport::http::HttpServerRuntime server(options);
     server.setRequestHandler(makeOkResponseHandler());
     REQUIRE_NOTHROW(server.start());
@@ -560,7 +556,6 @@ TEST_CASE("HttpServerRuntime concurrent request handling", "[transport][http][ru
 {
   constexpr std::size_t kConcurrentRequests = 16;
   mcp_http::HttpServerOptions options = makeServerOptions();
-  options.workerThreadCount = 4;
   mcp_transport::http::HttpServerRuntime server(options);
 
   std::atomic<std::size_t> requestCount {0};
@@ -616,7 +611,6 @@ TEST_CASE("HttpServerRuntime graceful shutdown under concurrent load", "[transpo
 {
   constexpr std::size_t kConnectionCount = 20;
   mcp_http::HttpServerOptions options = makeServerOptions();
-  options.workerThreadCount = 4;
   mcp_transport::http::HttpServerRuntime server(options);
 
   server.setRequestHandler(
@@ -694,7 +688,6 @@ TEST_CASE("HttpServerRuntime TLS request handling", "[transport][http][runtime][
   tlsConfig.certificateChainFile = std::string(kTlsDir) + "/tls-localhost-cert.pem";
   tlsConfig.privateKeyFile = std::string(kTlsDir) + "/tls-localhost-key.pem";
   serverOptions.tls = std::move(tlsConfig);
-  serverOptions.workerThreadCount = 4;
 
   mcp_transport::http::HttpServerRuntime server(serverOptions);
   server.setRequestHandler(makeOkResponseHandler());
@@ -1807,7 +1800,6 @@ TEST_CASE("HttpClientRuntime::asyncExecute runs exchanges side by side on one I/
   const std::shared_future<void> slowReleased = releaseSlow->get_future().share();
 
   mcp_http::HttpServerOptions serverOptions = makeServerOptions();
-  serverOptions.workerThreadCount = 4;
   serverOptions.connectionIoTimeout = std::chrono::milliseconds {0};
   mcp_transport::http::HttpServerRuntime server(serverOptions);
   server.setRequestHandler(

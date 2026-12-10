@@ -273,3 +273,14 @@ decision D19, Q12: `stop()` calls a pending callback once with an error before i
 
 Not changed here, for REL (decision D18, wording): titles and comments of active scenarios outside the three packages that still say "completion pool", "timeout
 pool" or "timeout worker" (`gap_contracts_test.cpp`: GAP-P-601, GAP-P-602, GAP-P-603; `gap_router_test.cpp`: GAP-P-102, GAP-N-104 and the comments around them).
+
+## HSV H1-residual follow-up: workerThreadCount test re-points (2026-12-10)
+
+`HttpServerOptions::workerThreadCount` is runner-only since the runtime migration (H1): a standalone `HttpServerRuntime`
+ignores it and the runner consumes it (it sizes the runner's private runtime). The tests bound to the old meaning:
+
+| Row | Planned | Done | Where the effect is asserted now |
+|---|---|---|---|
+| `transport_http_runtime_test.cpp:346` "HttpServerRuntime worker thread count is configurable" | rewrite (title changes) | rewritten | "HttpServerRuntime runs on the process runtime by default and on the runtime it is given": the default section asserts the standalone runtime serves on the process runtime; the injected section asserts `Runtime{ioThreads=1}` sizing. Runner-side sizing stays witnessed by the live runner tests (`server_streamable_http_runner_test.cpp`, `gap_http_runner_test.cpp`) |
+| GAP-P-316, GAP-P-317 (G-76) | re-point | re-pointed, titles changed | "http runtime: with one I/O thread a second connection is answered while another connection's handler is parked" / "... with two I/O threads ...": `probeWhileParked` builds an explicit `Runtime{ioThreads=N}` (workerThreadCount is a dead knob on the standalone path). The rows stay proved by the parked-handler probe |
+| Standalone `workerThreadCount` assignments (`transport_http_deferred_test.cpp`, `transport_http_live_stream_test.cpp`, `transport_http_runtime_test.cpp`, `auth_oauth_client_jwt_server_test.cpp`, `gap_http_server_test.cpp`) | dead knob | removed | No assertion depended on them (the knob governs nothing on the standalone path); the live runner-side uses are untouched |
