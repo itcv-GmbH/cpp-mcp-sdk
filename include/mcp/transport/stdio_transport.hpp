@@ -22,15 +22,19 @@ namespace mcp::transport
  *
  * This header defines STDIO transport types with the following thread-safety classifications:
  *
- * @par StdioTransport - Thread-compatible (deprecated instance methods)
+ * @par StdioTransport - Static methods (deprecated instance methods)
  *
  * The StdioTransport class has deprecated instance-based methods in favor of static methods.
- *
- * Static methods (thread-safe):
- * - run() - Blocking, runs until EOF
- * - attach() - Blocking, runs until EOF
- * - routeIncomingLine() - Thread-safe
- * - spawnSubprocess() - Thread-safe
+ * The static methods carry no shared SDK state, but each call owns the streams it is
+ * given for the duration of the call; they are not safe to run concurrently on the
+ * same streams:
+ * - run() - Blocking, runs until EOF on std::cin/std::cout; only one invocation per
+ *   process, since both streams are fixed.
+ * - attach() - Blocking, runs until EOF; the attached streams and the router's outbound
+ *   sender belong to the call. Writes to the output stream are serialized while the call
+ *   runs, and the sender is uninstalled when the call returns.
+ * - routeIncomingLine() - Routes a single line; the output stream belongs to the call.
+ * - spawnSubprocess() - Thread-safe: every call spawns an independent child.
  *
  * @par Concurrency Rules:
  * 1. For static StdioTransport::run(), only one invocation should be active per process

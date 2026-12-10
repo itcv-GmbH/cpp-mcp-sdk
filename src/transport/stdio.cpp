@@ -61,6 +61,8 @@
 #  endif
 #endif
 
+#include "mcp/detail/async_scope.hpp"
+#include "mcp/detail/completion.hpp"
 #include "mcp/jsonrpc/encode_options.hpp"
 #include "mcp/jsonrpc/error_factories.hpp"
 #include "mcp/jsonrpc/error_response.hpp"
@@ -203,28 +205,170 @@ static auto logDiagnostic(std::ostream *stderrOutput, bool allowStderrLogs, std:
   stderrOutput->flush();
 }
 
-static auto writeFramedMessage(std::ostream &output, const jsonrpc::Message &message) -> void
+/// A serialized channel over a stdio output stream (G-63). Every writer of the
+/// stream - the input loop's responses and parse errors, and the outbound
+/// message sender that any router thread may invoke - writes through this one
+/// lock, so frames never interleave. The stream is owned by the caller;
+/// closing the channel refuses later writes, so a writer retained past the
+/// transport call cannot touch a stream that has ended (G-64).
+class OutputChannel final
 {
-  jsonrpc::EncodeOptions encodeOptions;
-  encodeOptions.disallowEmbeddedNewlines = true;
-
-  const std::string serializedMessage = jsonrpc::serializeMessage(message, encodeOptions);
-  if (containsFramingNewline(serializedMessage))
+public:
+  explicit OutputChannel(std::ostream &output)
+    : output_(&output)
   {
-    throw jsonrpc::MessageValidationError("Serialized JSON-RPC message contains embedded newlines.");
   }
 
-  if (!isValidUtf8(serializedMessage))
+  /// Serializes, framing-validates and writes @p message as one line. Throws
+  /// MessageValidationError when the message cannot be framed. A write after
+  /// close() is refused: the transport call this channel served has ended.
+  auto write(const jsonrpc::Message &message) -> void
   {
-    throw jsonrpc::MessageValidationError("Serialized JSON-RPC message is not valid UTF-8.");
+    jsonrpc::EncodeOptions encodeOptions;
+    encodeOptions.disallowEmbeddedNewlines = true;
+
+    const std::string serializedMessage = jsonrpc::serializeMessage(message, encodeOptions);
+    if (containsFramingNewline(serializedMessage))
+    {
+      throw jsonrpc::MessageValidationError("Serialized JSON-RPC message contains embedded newlines.");
+    }
+
+    if (!isValidUtf8(serializedMessage))
+    {
+      throw jsonrpc::MessageValidationError("Serialized JSON-RPC message is not valid UTF-8.");
+    }
+
+    const std::scoped_lock lock(mutex_);
+    if (output_ == nullptr)
+    {
+      return;
+    }
+
+    *output_ << serializedMessage << '\n';
+    output_->flush();
   }
 
-  output << serializedMessage << '\n';
-  output.flush();
+  /// Refuses later writes: the transport call this channel served has ended.
+  auto close() noexcept -> void
+  {
+    const std::scoped_lock lock(mutex_);
+    output_ = nullptr;
+  }
+
+private:
+  std::mutex mutex_;
+  std::ostream *output_;
+};
+
+/// Writes @p response as one framed line through @p channel.
+auto writeResponse(const std::shared_ptr<OutputChannel> &channel, const jsonrpc::Response &response) -> void
+{
+  std::visit([&channel](const auto &typedResponse) -> void { channel->write(jsonrpc::Message {typedResponse}); }, response);
 }
 
-static auto dispatchInboundMessage(jsonrpc::Router &router, const jsonrpc::Message &message, std::ostream &output, std::ostream *stderrOutput, const StdioAttachOptions &options)
-  -> void
+/// G-73 correlation limit: when a request's answer cannot be delivered as
+/// written - the answer failed framing validation, or the dispatch ended
+/// without one - the request still gets an answer: an internal error
+/// correlated with its (recoverable) request id.
+auto writeCorrelatedError(const std::shared_ptr<OutputChannel> &channel, const jsonrpc::RequestId &requestId) -> void
+{
+  try
+  {
+    writeResponse(channel, jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "Internal error"), requestId));
+  }
+  catch (const std::exception &)
+  {
+    // The error response itself could not be framed; there is nothing left to do.
+  }
+}
+
+/// G-73: emits the unknown-id parse error for a rejected inbound line, gated on
+/// emitParseErrors. The line cannot be correlated with a request (it failed
+/// framing validation or did not parse), so per JSON-RPC convention the error
+/// carries no id. A server-to-client request whose answer was this line is not
+/// completed here; it ends on its own timeout.
+auto emitUnknownIdParseError(const std::shared_ptr<OutputChannel> &channel,
+                             std::ostream *stderrOutput,
+                             const StdioAttachOptions &options,
+                             const std::optional<std::string> &detail,
+                             std::string_view failureLabel) -> void
+{
+  if (!options.emitParseErrors)
+  {
+    return;
+  }
+
+  try
+  {
+    const jsonrpc::ErrorResponse parseError =
+      detail.has_value() ? jsonrpc::makeUnknownIdErrorResponse(jsonrpc::makeParseError(std::nullopt, *detail)) : jsonrpc::makeUnknownIdErrorResponse(jsonrpc::makeParseError());
+    channel->write(jsonrpc::Message {parseError});
+  }
+  catch (const std::exception &writeError)
+  {
+    logDiagnostic(stderrOutput, options.allowStderrLogs, std::string("stdio transport failed writing ") + std::string(failureLabel) + std::string(": ") + writeError.what());
+  }
+}
+
+/// RAII guard: closes and joins the dispatch scope when the transport loop
+/// ends, on every exit path, so every request the loop admitted is answered on
+/// the channel before run()/attach() returns (the G-04 settle).
+class DispatchSettleGuard final
+{
+public:
+  explicit DispatchSettleGuard(::mcp::detail::AsyncScope &scopeIn)
+    : scope_(scopeIn)
+  {
+  }
+
+  ~DispatchSettleGuard()
+  {
+    scope_.close();
+    scope_.join();
+  }
+
+  DispatchSettleGuard(const DispatchSettleGuard &) = delete;
+  auto operator=(const DispatchSettleGuard &) -> DispatchSettleGuard & = delete;
+  DispatchSettleGuard(DispatchSettleGuard &&) = delete;
+  auto operator=(DispatchSettleGuard &&) -> DispatchSettleGuard & = delete;
+
+private:
+  ::mcp::detail::AsyncScope &scope_;
+};
+
+/// G-64: scopes the outbound sender and the output channel to one transport
+/// call (run()/attach()). When the call ends, on every exit path, the sender is
+/// uninstalled and the channel closed: a late send finds no sender and writes
+/// nothing, and a retained writer cannot touch a stream that has ended.
+class TransportScopeGuard final
+{
+public:
+  TransportScopeGuard(jsonrpc::Router &routerIn, std::shared_ptr<OutputChannel> channelIn)
+    : router_(routerIn)
+    , channel_(std::move(channelIn))
+  {
+  }
+
+  ~TransportScopeGuard()
+  {
+    router_.setOutboundMessageSender({});
+    channel_->close();
+  }
+
+  TransportScopeGuard(const TransportScopeGuard &) = delete;
+  auto operator=(const TransportScopeGuard &) -> TransportScopeGuard & = delete;
+  TransportScopeGuard(TransportScopeGuard &&) = delete;
+  auto operator=(TransportScopeGuard &&) -> TransportScopeGuard & = delete;
+
+private:
+  jsonrpc::Router &router_;
+  std::shared_ptr<OutputChannel> channel_;
+};
+
+static auto dispatchInboundMessage(jsonrpc::Router &router,
+                                   const jsonrpc::Message &message,
+                                   const std::shared_ptr<OutputChannel> &channel,
+                                   ::mcp::detail::AsyncScope &dispatchScope) -> void
 {
   const jsonrpc::RequestContext context;
 
@@ -232,18 +376,44 @@ static auto dispatchInboundMessage(jsonrpc::Router &router, const jsonrpc::Messa
   {
     const auto &request = std::get<jsonrpc::Request>(message);
 
-    jsonrpc::Response response;
-    try
+    // G-04: dispatch off the reading thread. The reader never parks on the
+    // handler's answer (the STD-2 kickoff pattern), so a handler that awaits a
+    // peer reply gets the peer's line read, answered and delivered while it
+    // waits. The answer is written by the thread that completes it; responses
+    // may complete out of order (id-correlated JSON-RPC) and the channel
+    // serializes the bytes.
+    const jsonrpc::RequestId requestId = request.id;
+    // The dispatch holds a lease of the settle scope until its answer is
+    // delivered (the loop joins the scope before it returns). The lease rides
+    // the completion in a shared holder: the completion is a std::function
+    // target, which must stay copyable.
+    const std::shared_ptr<::mcp::detail::AsyncScope::Lease> dispatchLease = std::make_shared<::mcp::detail::AsyncScope::Lease>();
+    if (std::optional<::mcp::detail::AsyncScope::Lease> lease = dispatchScope.tryAcquire())
     {
-      response = router.dispatchRequest(context, request).get();
+      *dispatchLease = std::move(*lease);
     }
-    catch (const std::exception &error)
-    {
-      logDiagnostic(stderrOutput, options.allowStderrLogs, std::string("stdio transport request dispatch failed: ") + error.what());
-      response = jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "Request dispatch failed."), request.id);
-    }
-
-    std::visit([&output](const auto &typedResponse) -> void { writeFramedMessage(output, jsonrpc::Message {typedResponse}); }, response);
+    ::mcp::detail::Completion<jsonrpc::Response> completion(
+      [channel, requestId, dispatchLease](::mcp::detail::Completion<jsonrpc::Response>::Result result) -> void
+      {
+        if (std::holds_alternative<jsonrpc::Response>(result))
+        {
+          try
+          {
+            writeResponse(channel, std::get<jsonrpc::Response>(result));
+          }
+          catch (const std::exception &)
+          {
+            // G-73: the answer failed framing validation; the request still
+            // gets its reply, correlated with its id.
+            writeCorrelatedError(channel, requestId);
+          }
+          return;
+        }
+        // The request was answered with an error (dropped, cancelled or
+        // stopped): the peer still gets an answer.
+        writeCorrelatedError(channel, requestId);
+      });
+    router.dispatchInbound(context, request, std::move(completion));
     return;
   }
 
@@ -260,7 +430,12 @@ static auto dispatchInboundMessage(jsonrpc::Router &router, const jsonrpc::Messa
   static_cast<void>(router.dispatchResponse(context, response));
 }
 
-static auto routeLine(jsonrpc::Router &router, std::string_view line, std::ostream &output, std::ostream *stderrOutput, const StdioAttachOptions &options) -> bool
+static auto routeLine(jsonrpc::Router &router,
+                      std::string_view line,
+                      const std::shared_ptr<OutputChannel> &channel,
+                      std::ostream *stderrOutput,
+                      const StdioAttachOptions &options,
+                      ::mcp::detail::AsyncScope &dispatchScope) -> bool
 {
   std::string normalizedLine(line);
   if (!normalizedLine.empty() && normalizedLine.back() == '\r')
@@ -271,12 +446,14 @@ static auto routeLine(jsonrpc::Router &router, std::string_view line, std::ostre
   if (containsFramingNewline(normalizedLine))
   {
     logDiagnostic(stderrOutput, options.allowStderrLogs, "stdio transport rejected line containing framing newlines.");
+    emitUnknownIdParseError(channel, stderrOutput, options, "Message contains embedded framing newlines.", "framing parse error");
     return false;
   }
 
   if (!isValidUtf8(normalizedLine))
   {
     logDiagnostic(stderrOutput, options.allowStderrLogs, "stdio transport rejected non UTF-8 input.");
+    emitUnknownIdParseError(channel, stderrOutput, options, "Message is not valid UTF-8.", "UTF-8 parse error");
     return false;
   }
 
@@ -285,52 +462,30 @@ static auto routeLine(jsonrpc::Router &router, std::string_view line, std::ostre
     logDiagnostic(stderrOutput,
                   options.allowStderrLogs,
                   "stdio transport rejected message exceeding max message size limit (" + std::to_string(options.limits.maxMessageSizeBytes) + " bytes).");
-
-    if (options.emitParseErrors)
-    {
-      try
-      {
-        const jsonrpc::ErrorResponse parseError = jsonrpc::makeUnknownIdErrorResponse(jsonrpc::makeParseError(std::nullopt, "Message exceeds configured max message size."));
-        writeFramedMessage(output, jsonrpc::Message {parseError});
-      }
-      catch (const std::exception &writeError)
-      {
-        logDiagnostic(stderrOutput, options.allowStderrLogs, std::string("stdio transport failed writing oversize parse error: ") + writeError.what());
-      }
-    }
-
+    emitUnknownIdParseError(channel, stderrOutput, options, "Message exceeds configured max message size.", "oversize parse error");
     return false;
   }
 
   try
   {
     const jsonrpc::Message message = jsonrpc::parseMessage(normalizedLine);
-    dispatchInboundMessage(router, message, output, stderrOutput, options);
+    dispatchInboundMessage(router, message, channel, dispatchScope);
     return true;
   }
   catch (const std::exception &error)
   {
     logDiagnostic(stderrOutput, options.allowStderrLogs, std::string("stdio transport parse failed: ") + error.what());
-
-    if (options.emitParseErrors)
-    {
-      try
-      {
-        const jsonrpc::ErrorResponse parseError = jsonrpc::makeUnknownIdErrorResponse(jsonrpc::makeParseError());
-        writeFramedMessage(output, jsonrpc::Message {parseError});
-      }
-      catch (const std::exception &writeError)
-      {
-        logDiagnostic(stderrOutput, options.allowStderrLogs, std::string("stdio transport failed writing parse error: ") + writeError.what());
-      }
-    }
-
+    emitUnknownIdParseError(channel, stderrOutput, options, std::nullopt, "parse error");
     return false;
   }
 }
 
-static auto routeFramedInput(jsonrpc::Router &router, std::istream &input, std::ostream &output, std::ostream *stderrOutput, const StdioAttachOptions &options) -> void
+static auto routeFramedInput(
+  jsonrpc::Router &router, std::istream &input, const std::shared_ptr<OutputChannel> &channel, std::ostream *stderrOutput, const StdioAttachOptions &options) -> void
 {
+  ::mcp::detail::AsyncScope dispatchScope;
+  const DispatchSettleGuard settleGuard(dispatchScope);
+
   std::string line;
   while (std::getline(input, line))
   {
@@ -340,7 +495,7 @@ static auto routeFramedInput(jsonrpc::Router &router, std::istream &input, std::
       return;
     }
 
-    static_cast<void>(routeLine(router, line, output, stderrOutput, options));
+    static_cast<void>(routeLine(router, line, channel, stderrOutput, options, dispatchScope));
   }
 }
 
@@ -1164,22 +1319,47 @@ auto StdioTransport::run(jsonrpc::Router &router, StdioServerOptions options) ->
   attachOptions.emitParseErrors = true;
   attachOptions.limits = options.limits;
 
-  router.setOutboundMessageSender([](const jsonrpc::RequestContext &, const jsonrpc::Message &outboundMessage) -> void { detail::writeFramedMessage(std::cout, outboundMessage); });
+  // G-63: one serialized channel over the output stream. The outbound sender
+  // (any router thread) and the input loop (responses, parse errors) both
+  // write through it, so frames never interleave.
+  const auto channel = std::make_shared<detail::OutputChannel>(std::cout);
+  router.setOutboundMessageSender([channel](const jsonrpc::RequestContext &, const jsonrpc::Message &outboundMessage) -> void { channel->write(outboundMessage); });
 
-  detail::routeFramedInput(router, std::cin, std::cout, options.allowStderrLogs ? &std::cerr : nullptr, attachOptions);
+  // G-64: scope the sender and the channel to this call. On every exit path
+  // the sender is uninstalled and the channel closed, so a late send writes
+  // nothing and a retained writer cannot touch std::cout after the call ends.
+  const detail::TransportScopeGuard scopeGuard(router, channel);
+
+  detail::routeFramedInput(router, std::cin, channel, options.allowStderrLogs ? &std::cerr : nullptr, attachOptions);
 }
 
 auto StdioTransport::attach(jsonrpc::Router &router, std::istream &serverStdout, std::ostream &serverStdin, StdioAttachOptions options) -> void
 {
-  router.setOutboundMessageSender([&serverStdin](const jsonrpc::RequestContext &, const jsonrpc::Message &outboundMessage) -> void
-                                  { detail::writeFramedMessage(serverStdin, outboundMessage); });
+  // G-63: one serialized channel over the attached output stream. The outbound
+  // sender (any router thread) and the input loop (responses, parse errors)
+  // both write through it, so frames never interleave.
+  const auto channel = std::make_shared<detail::OutputChannel>(serverStdin);
+  router.setOutboundMessageSender([channel](const jsonrpc::RequestContext &, const jsonrpc::Message &outboundMessage) -> void { channel->write(outboundMessage); });
 
-  detail::routeFramedInput(router, serverStdout, serverStdin, options.allowStderrLogs ? &std::cerr : nullptr, options);
+  // G-64: scope the sender and the channel to this call. On every exit path
+  // the sender is uninstalled and the channel closed, so a late send writes
+  // nothing and a retained writer cannot touch the attached stream after the
+  // call ends.
+  const detail::TransportScopeGuard scopeGuard(router, channel);
+
+  detail::routeFramedInput(router, serverStdout, channel, options.allowStderrLogs ? &std::cerr : nullptr, options);
 }
 
 auto StdioTransport::routeIncomingLine(jsonrpc::Router &router, std::string_view line, std::ostream &output, std::ostream *stderrOutput, StdioAttachOptions options) -> bool
 {
-  return detail::routeLine(router, line, output, stderrOutput, options);
+  const auto channel = std::make_shared<detail::OutputChannel>(output);
+  ::mcp::detail::AsyncScope dispatchScope;
+  const bool routed = detail::routeLine(router, line, channel, stderrOutput, options, dispatchScope);
+  // One-shot contract: a request routed here is answered before the call
+  // returns (the settle), as with the synchronous dispatch it replaces.
+  dispatchScope.close();
+  dispatchScope.join();
+  return routed;
 }
 
 auto StdioTransport::spawnSubprocess(const StdioSubprocessSpawnOptions &options) -> StdioSubprocess

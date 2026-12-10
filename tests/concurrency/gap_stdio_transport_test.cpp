@@ -840,7 +840,7 @@ TEST_CASE("stdio subprocess: shutdown() succeeds after the host reaped the child
 // G-63, G-64, G-73: StdioTransport::attach()
 // ===========================================================================
 
-TEST_CASE("stdio attach: a frame sent through the router does not interleave with a response being written", "[concurrency][gap][cm-prefix][GAP-N-002]")
+TEST_CASE("stdio attach: a frame sent through the router does not interleave with a response being written", "[concurrency][gap][GAP-N-002]")
 {
   mcp::jsonrpc::Router router;
   router.registerRequestHandler("ping", answerPing);
@@ -893,7 +893,7 @@ TEST_CASE("stdio attach: a frame sent through the router does not interleave wit
   CHECK(isWholeMessage(lines[1]));
 }
 
-TEST_CASE("stdio attach: a send after attach() returned writes nothing to the attached stream", "[concurrency][gap][cm-prefix][GAP-N-003]")
+TEST_CASE("stdio attach: a send after attach() returned writes nothing to the attached stream", "[concurrency][gap][GAP-N-003]")
 {
   std::ostringstream output;
   mcp::jsonrpc::Router router;
@@ -915,7 +915,7 @@ TEST_CASE("stdio attach: a send after attach() returned writes nothing to the at
   REQUIRE(output.str().empty());
 }
 
-TEST_CASE("stdio attach: a response that fails framing validation still answers its request", "[concurrency][gap][cm-prefix][GAP-P-014]")
+TEST_CASE("stdio attach: a response that fails framing validation still answers its request", "[concurrency][gap][GAP-P-014]")
 {
   mcp::jsonrpc::Router router;
   router.registerRequestHandler("invalid_text",
@@ -945,6 +945,102 @@ TEST_CASE("stdio attach: a response that fails framing validation still answers 
   }
   INFO("output: " << output.str());
   REQUIRE(answered);
+}
+
+TEST_CASE("stdio attach: concurrent loop and sender writes produce whole frames only", "[concurrency][gap]")
+{
+  // G-63 stress: the read loop's writes (answers from the completing threads,
+  // parse errors from the loop) and the router's outbound sender (notification
+  // frames from the sender threads) all write the same stream at the same time.
+  // The serialized channel must keep every frame whole.
+  mcp::jsonrpc::Router router;
+  router.registerRequestHandler("ping", answerPing);
+
+  LineSource source;
+  std::istream input(&source);
+  TextSink sink;
+  std::ostream output(&sink);
+  mcp::transport::StdioAttachOptions options;
+  options.allowStderrLogs = false;
+  options.emitParseErrors = true;
+
+  std::thread reader([&router, &input, &output, &options]() -> void { mcp::transport::StdioTransport::attach(router, input, output, options); });
+
+  // Confirm the transport is live and writing before the senders start.
+  source.push(R"({"jsonrpc":"2.0","id":1,"method":"ping"})");
+  REQUIRE(sink.waitFor("\n", kMustHappen));
+
+  // The sender path: hammer the router's outbound sender while the loop writes.
+  std::atomic<bool> stopSenders {false};
+  std::vector<std::thread> senders;
+  for (int senderIndex = 0; senderIndex < 4; ++senderIndex)
+  {
+    senders.emplace_back(
+      [&router, &stopSenders, senderIndex]() -> void
+      {
+        for (int i = 0; !stopSenders.load(); ++i)
+        {
+          router.sendNotification(mcp::jsonrpc::RequestContext {}, makeNotification("stress/" + std::to_string(senderIndex) + "/" + std::to_string(i)));
+        }
+      });
+  }
+
+  // The loop path: requests (answers) and rejected lines (parse errors).
+  for (int id = 2; id <= 21; ++id)
+  {
+    source.push(R"({"jsonrpc":"2.0","id":)" + std::to_string(id) + R"(,"method":"ping"})");
+  }
+  for (int i = 0; i < 10; ++i)
+  {
+    source.push("not-json");
+  }
+  source.push(R"({"jsonrpc":"2.0","id":99,"method":"ping"})");
+
+  // The last answer proves the loop has read every pushed line; the first
+  // sender frame proves the sender path is writing too.
+  REQUIRE(sink.waitFor("\"id\":99", kMustHappen));
+  REQUIRE(sink.waitFor("stress/", kMustHappen));
+
+  stopSenders.store(true);
+  for (std::thread &sender : senders)
+  {
+    sender.join();
+  }
+  source.close();
+  reader.join();
+
+  // Every frame that reached the stream is whole - no interleaving.
+  const std::vector<std::string> frames = splitLines(sink.contents());
+  REQUIRE_FALSE(frames.empty());
+  int successResponses = 0;
+  int parseErrors = 0;
+  int notifications = 0;
+  for (const std::string &frame : frames)
+  {
+    INFO("frame: " << frame);
+    REQUIRE(isWholeMessage(frame));
+    const mcp::jsonrpc::Message message = mcp::jsonrpc::parseMessage(frame);
+    if (std::holds_alternative<mcp::jsonrpc::SuccessResponse>(message))
+    {
+      successResponses++;
+    }
+    else if (const auto *error = std::get_if<mcp::jsonrpc::ErrorResponse>(&message))
+    {
+      REQUIRE(error->error.code == -32700);
+      parseErrors++;
+    }
+    else if (std::holds_alternative<mcp::jsonrpc::Notification>(message))
+    {
+      notifications++;
+    }
+    else
+    {
+      FAIL("unexpected frame in the stress output");
+    }
+  }
+  REQUIRE(successResponses == 22);  // id 1, ids 2..21, and id 99
+  REQUIRE(parseErrors == 10);
+  REQUIRE(notifications > 0);
 }
 
 // ===========================================================================
@@ -1020,7 +1116,7 @@ TEST_CASE("stdio subprocess header: isRunning() is not documented as a thread-sa
 #endif
 }
 
-TEST_CASE("stdio transport header: run(), attach() and routeIncomingLine() are not documented as thread-safe", "[concurrency][gap][cm-prefix][GAP-N-005]")
+TEST_CASE("stdio transport header: run(), attach() and routeIncomingLine() are not documented as thread-safe", "[concurrency][gap][GAP-N-005]")
 {
   const std::string header = readRepositoryFile("include/mcp/transport/stdio_transport.hpp");
   REQUIRE_FALSE(header.empty());

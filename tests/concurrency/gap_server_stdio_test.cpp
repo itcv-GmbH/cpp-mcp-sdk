@@ -915,7 +915,7 @@ TEST_CASE("stdio server: tasks/result for a task whose worker waits for a client
   REQUIRE(firstText(std::get<mcp::jsonrpc::SuccessResponse>(*taskResult).result) == kSampledText);
 }
 
-TEST_CASE("stdio client: a request handler that waits for the server's reply gets it and its response reaches the server", "[concurrency][gap][cm-prefix][GAP-P-403]")
+TEST_CASE("stdio client: a request handler that waits for the server's reply gets it and its response reaches the server", "[concurrency][gap][GAP-P-403]")
 {
   LineSource serverStdout;
   LineSink serverStdin;
