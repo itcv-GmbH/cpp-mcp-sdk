@@ -6,6 +6,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -1623,4 +1624,155 @@ TEST_CASE("http runner: a tools/call handler awaiting sampling/createMessage get
   CHECK(toolResult.body.find(kSampledText) != std::string::npos);
 
   runner.stop();
+}
+
+namespace
+{
+
+/// A verification executor that keeps the next submitted task unrun until the
+/// case releases it (the matrix cell's ParkingExecutor): the request defers,
+/// its deferred wait is established, and the task stays parked. A task
+/// submitted while nothing is held runs inline.
+class KeptVerificationTask
+{
+public:
+  auto submit(std::function<void()> task) -> void
+  {
+    {
+      const std::scoped_lock lock(mutex_);
+      if (holdNext_)
+      {
+        held_ = std::move(task);
+        holdNext_ = false;
+      }
+      else
+      {
+        queued_.push_back(std::move(task));
+      }
+    }
+    changed_.notify_all();
+  }
+
+  /// The next task submitted is kept instead of run.
+  auto holdNext() -> void
+  {
+    const std::scoped_lock lock(mutex_);
+    holdNext_ = true;
+  }
+
+  auto waitHeld(std::chrono::milliseconds limit) -> bool
+  {
+    std::unique_lock lock(mutex_);
+    return changed_.wait_for(lock, limit, [this]() -> bool { return static_cast<bool>(held_); });
+  }
+
+  /// Runs the kept task now (the matrix cell releases it after the stop);
+  /// with nothing kept it runs the first task queued in the meantime.
+  auto release() -> void
+  {
+    std::function<void()> task;
+    {
+      const std::scoped_lock lock(mutex_);
+      task = std::move(held_);
+      held_ = nullptr;
+      if (!task && !queued_.empty())
+      {
+        task = std::move(queued_.front());
+        queued_.erase(queued_.begin());
+      }
+    }
+    if (task)
+    {
+      task();
+    }
+  }
+
+private:
+  std::mutex mutex_;
+  std::condition_variable changed_;
+  std::function<void()> held_;
+  std::vector<std::function<void()>> queued_;
+  bool holdNext_ = false;
+};
+
+/// A verifier that counts its calls - the matrix effect-(c) counter - and
+/// accepts every token.
+class CountingVerifier final : public mcp::auth::OAuthTokenVerifier
+{
+public:
+  explicit CountingVerifier(std::shared_ptr<std::atomic<int>> calls)
+    : calls_(std::move(calls))
+  {
+  }
+
+  auto verifyToken(const mcp::auth::OAuthTokenVerificationRequest &request) const -> mcp::auth::OAuthTokenVerificationResult override
+  {
+    calls_->fetch_add(1);
+    mcp::auth::OAuthTokenVerificationResult result;
+    result.status = mcp::auth::OAuthTokenVerificationStatus::kValid;
+    result.audienceBound = true;
+    result.authorizationContext.taskIsolationKey = "principal-a";
+    return result;
+  }
+
+private:
+  std::shared_ptr<std::atomic<int>> calls_;
+};
+
+}  // namespace
+
+TEST_CASE("http runner: stop() settles a deferred token verification and a kept verification task never calls the verifier after the stop returned",
+          "[concurrency][gap][GAP-N-504]")
+{
+  // The matrix effect-(c) counter: every call the user's verifier receives.
+  auto verifierCalls = std::make_shared<std::atomic<int>>(0);
+  auto kept = std::make_shared<KeptVerificationTask>();
+
+  mcp::server::StreamableHttpServerRunnerOptions options = makeRunnerOptions(false);
+  mcp::auth::OAuthServerAuthorizationOptions authorization;
+  authorization.tokenVerifier = std::make_shared<CountingVerifier>(verifierCalls);
+  authorization.protectedResourceMetadata.resource = "https://mcp.example.com/mcp";
+  authorization.protectedResourceMetadata.authorizationServers = {"https://auth.example.com"};
+  authorization.tokenVerificationExecutor = [kept](std::function<void()> task) -> void { kept->submit(std::move(task)); };
+  options.transportOptions.http.authorization = std::move(authorization);
+
+  mcp::server::StreamableHttpServerRunner runner(
+    []() -> std::shared_ptr<mcp::server::Server>
+    {
+      mcp::server::ServerConfiguration configuration;
+      configuration.capabilities = mcp::lifecycle::session::ServerCapabilities(
+        std::nullopt, std::nullopt, std::nullopt, std::nullopt, mcp::lifecycle::session::ToolsCapability {}, std::nullopt, std::nullopt);
+      return mcp::server::Server::create(std::move(configuration));
+    },
+    std::move(options));
+
+  runner.start();
+  const std::string url = endpointUrl(runner);
+
+  // The request defers: its verification task is kept, its deferred wait is
+  // established, and the verifier has not been called.
+  kept->holdNext();
+  Exchange parked(url, withBearer(makeModernPost(1, "tools/call", "witness-tool"), kGoodToken));
+  REQUIRE(kept->waitHeld(kMustHappen));
+  const int callsBeforeStop = verifierCalls->load();
+  CHECK(callsBeforeStop == 0);
+
+  // stop() settles the deferred wait with a stop-error answer through the held
+  // resume chain and returns promptly: the kept task is never run, so the
+  // 30 s deferredRequestTimeout bound is not waited out.
+  if (!cm_support::completesWithin(kMustHappen, [&runner]() -> void { runner.stop(); }))
+  {
+    cm_support::failAndAbandon("runner.stop() did not return while a token verification was pending");
+  }
+
+  // The settle delivered the stop-error answer to the peer.
+  CHECK(parked.waitFor(kMustHappen));
+  const int callsAtStop = verifierCalls->load();
+  CHECK(callsAtStop == callsBeforeStop);
+
+  // Release the kept task after the stop: its resume-gate made the settle a
+  // no-op for the verifier, and the gate makes the task skip the verifier.
+  kept->release();
+  const int callsAfterRelease = verifierCalls->load();
+  CHECK(callsAfterRelease == callsAtStop);
 }

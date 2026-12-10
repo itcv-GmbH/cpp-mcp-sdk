@@ -25,6 +25,7 @@
 #include "mcp/transport/http/request_validation_result.hpp"
 #include "mcp/transport/http/server_request.hpp"
 #include "mcp/transport/http/server_response.hpp"
+#include "transport/http/deferred_settle_record.hpp"
 #include "transport/http/streamable_http_server_impl.hpp"
 
 namespace mcp::transport::http
@@ -525,9 +526,31 @@ auto StreamableHttpServer::Impl::verifyWithoutWaiting(const auth::OAuthServerAut
     }
 
     const auto pending = std::make_shared<PendingVerification>(std::move(completion));
+
+    // Row G-79: mark this request's deferred wait server-settleable and hand
+    // the stop path the resume to settle it through, so stop() answers it with
+    // a stop error instead of waiting for this task. The task captures the
+    // record and checks its gate before calling the verifier: once stop() has
+    // settled the request, the kept task never calls the user's verifier. The
+    // record exists only on the frame-holding request path (the runner).
+    std::shared_ptr<detail::DeferredSettleRecord> settleRecord;
+    if (pass.request != nullptr && (*pass.request)->deferredSettle != nullptr)
+    {
+      settleRecord = (*pass.request)->deferredSettle;
+      settleRecord->serverSettleable = true;
+      settleRecord->settleResume = *pass.resume;
+    }
+
     authorization.tokenVerificationExecutor(
-      [verifier = authorization.tokenVerifier, verificationRequest, pending]() -> void
+      [verifier = authorization.tokenVerifier, verificationRequest, pending, settleRecord]() -> void
       {
+        if (settleRecord != nullptr && settleRecord->verifierGate.load())
+        {
+          // Row G-79: stop() settled this request; the verifier is never called.
+          pending->complete(std::nullopt);
+          return;
+        }
+
         std::optional<auth::OAuthTokenVerificationResult> result;
         try
         {

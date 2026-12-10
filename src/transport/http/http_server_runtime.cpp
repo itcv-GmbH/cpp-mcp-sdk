@@ -34,6 +34,7 @@
 #include "mcp/transport/http/deferrable_request_handler.hpp"
 #include "mcp/transport/http/header_utils.hpp"
 #include "mcp/transport/http/sse_stream_source.hpp"
+#include "transport/http/deferred_settle_record.hpp"
 #include "transport/http/runtime_internal.hpp"
 #if MCP_SDK_ENABLE_TLS
 #  include <boost/asio/ssl.hpp>  // NOLINT(misc-include-cleaner)
@@ -750,13 +751,34 @@ protected:
   /// Called once the handler returned no response. @p holdLease is the
   /// handler-scope lease of a frame-holding deferral (empty otherwise): it is
   /// kept by the session while the wait stands and released with the delivery.
-  auto awaitDeferredResponse(unsigned httpVersion, std::optional<::mcp::detail::AsyncScope::Lease> holdLease) -> void
+  /// @p settleRecord is the request's settle record (frame-holding form only,
+  /// null otherwise): when the authorization step marked it server-settleable,
+  /// the request's wait may be settled by the stop path with a stop-error
+  /// answer instead of waiting for the kept verification task (row G-79).
+  auto awaitDeferredResponse(unsigned httpVersion, std::optional<::mcp::detail::AsyncScope::Lease> holdLease, std::shared_ptr<detail::DeferredSettleRecord> settleRecord) -> void
   {
     Derived &session = derived();
+    const bool serverSettleable = settleRecord != nullptr && settleRecord->serverSettleable && static_cast<bool>(settleRecord->settleResume);
+    if (serverSettleable)
+    {
+      serverSettleable_ = true;
+      settleRecord_ = std::move(settleRecord);
+    }
+
     if (session.cancelled_)
     {
-      session.finish();
-      return;
+      if (!serverSettleable_)
+      {
+        session.finish();
+        return;
+      }
+
+      // stop() ran before this wait was established. The request is
+      // server-settleable: settle it through the held resume chain with a
+      // stop-error answer (the verifier gate flips first, row G-79). The
+      // settle queues its resume on this strand; establishing the wait below
+      // is what that queued resume then settles.
+      settleServerSettleableWait();
     }
 
     if (pendingResume_)
@@ -793,6 +815,42 @@ protected:
     deferredPhase_ = DeferredPhase::kSettled;
     deferredCancelled_ = true;
     deferredTimer_->cancel();
+  }
+
+  /// True when this session's deferred wait is a server-settleable
+  /// verification wait (row G-79) that cancel() settles with a stop-error
+  /// answer instead of skipping under the held frame.
+  auto settleServerSettleableWaitOnCancel() -> bool
+  {
+    if (!serverSettleable_ || deferredPhase_ != DeferredPhase::kWaiting)
+    {
+      return false;
+    }
+
+    settleServerSettleableWait();
+    return true;
+  }
+
+  /// Settles a server-settleable wait with a stop-error answer (row G-79).
+  /// Flips the verification task's gate first, so a task the executor kept
+  /// never calls the user's verifier, then settles through the held
+  /// (runner-wrapped) resume chain: the resume queues its continuation on the
+  /// session strand, which settles the wait (first-wins), runs afterResponse,
+  /// delivers the stop-error answer and releases the frame-holding lease, so
+  /// stop()'s join returns without the parked task ever running. Runs on the
+  /// strand.
+  auto settleServerSettleableWait() -> void
+  {
+    if (settleRecord_ == nullptr)
+    {
+      return;
+    }
+
+    settleRecord_->verifierGate.store(true);
+    if (settleRecord_->settleResume)
+    {
+      settleRecord_->settleResume([]() -> http::ServerResponse { return makeShuttingDownResponse(); });
+    }
   }
 
   /// True while a handler invocation for this request is in flight (its
@@ -901,6 +959,14 @@ private:
   /// The handler-scope lease of a frame-holding deferral, kept while its wait
   /// stands so cancel() skips and stop() waits for the delivery. Strand-confined.
   std::optional<::mcp::detail::AsyncScope::Lease> deferredHoldLease_;
+  /// Row G-79: this request's deferred wait is server-settleable - the
+  /// authorization step deferred it for token verification and handed over the
+  /// resume to settle it through. Strand-confined; set when the wait is
+  /// established from the request's settle record.
+  bool serverSettleable_ = false;
+  /// Row G-79: the request's settle record. The stop path flips its verifier
+  /// gate and settles the wait through its held resume. Strand-confined.
+  std::shared_ptr<detail::DeferredSettleRecord> settleRecord_;
 };
 
 class PlainSession
@@ -936,6 +1002,16 @@ public:
                      [self = shared_from_this()]() noexcept -> void
                      {
                        self->cancelled_ = true;
+                       if (self->settleServerSettleableWaitOnCancel())
+                       {
+                         // Row G-79: this request's wait is server-settleable
+                         // (token verification pending). Settle it with a
+                         // stop-error answer instead of skipping under the held
+                         // frame: the settle queues its resume on the strand,
+                         // which delivers the answer and releases the
+                         // frame-holding lease so stop()'s join returns.
+                         return;
+                       }
                        if (self->handlerActive_)
                        {
                          // A handler invocation is in flight (its frame is held):
@@ -1141,6 +1217,14 @@ private:
     handlerActive_ = true;
     const auto resume = makeResumeFunction(httpVersion);
     const bool holdFrame = requestHandler_.holdsFrameAcrossDeferral;
+    if (holdFrame)
+    {
+      // Row G-79: the frame-holding request path carries a settle record from
+      // the authorization step to this request's deferred wait: the stop path
+      // settles a verification-pending wait through it (a stop-error answer)
+      // instead of waiting for the kept verification task.
+      translated->deferredSettle = std::make_shared<detail::DeferredSettleRecord>();
+    }
     const auto self = shared_from_this();
     asio::post(shared_->runtime->handlerExecutor(),
                [self, translated, resume, httpVersion, holdFrame]() mutable -> void
@@ -1179,8 +1263,17 @@ private:
                      response = makeShuttingDownResponse();
                    }
                  }
+                 // Row G-79: pick up the settle record the authorization step
+                 // may have filled (frame-holding form only). Read here, on the
+                 // handler-executor thread right after the handler returned; the
+                 // strand post below orders the read against the session strand.
+                 std::shared_ptr<detail::DeferredSettleRecord> settleRecord;
+                 if (holdFrame && translated->deferredSettle != nullptr)
+                 {
+                   settleRecord = translated->deferredSettle;
+                 }
                  asio::post(self->strand_,
-                            [self, response = std::move(response), httpVersion, holdLease = std::move(holdLease)]() mutable -> void
+                            [self, response = std::move(response), httpVersion, holdLease = std::move(holdLease), settleRecord]() mutable -> void
                             {
                               if (response.has_value())
                               {
@@ -1188,7 +1281,8 @@ private:
                                 self->sendResponse(httpVersion, std::move(*response));
                                 return;
                               }
-                              if (self->cancelled_)
+                              const bool serverSettleable = settleRecord != nullptr && settleRecord->serverSettleable && static_cast<bool>(settleRecord->settleResume);
+                              if (self->cancelled_ && !serverSettleable)
                               {
                                 // Shutting down and the handler deferred: the wait was
                                 // never established. Fail the request by closing it.
@@ -1200,12 +1294,13 @@ private:
                               }
                               // Deferred: a plain deferral ends the in-flight mark here;
                               // a frame-holding deferral keeps it (the delivery clears
-                              // it) and moves the lease into the wait.
+                              // it) and moves the lease into the wait. A cancelled
+                              // server-settleable wait is settled by awaitDeferredResponse.
                               if (!holdLease.has_value())
                               {
                                 self->handlerActive_ = false;
                               }
-                              self->awaitDeferredResponse(httpVersion, std::move(holdLease));
+                              self->awaitDeferredResponse(httpVersion, std::move(holdLease), std::move(settleRecord));
                             });
                });
     return std::nullopt;
@@ -1264,6 +1359,16 @@ public:
                      [self = shared_from_this()]() noexcept -> void
                      {
                        self->cancelled_ = true;
+                       if (self->settleServerSettleableWaitOnCancel())
+                       {
+                         // Row G-79: this request's wait is server-settleable
+                         // (token verification pending). Settle it with a
+                         // stop-error answer instead of skipping under the held
+                         // frame: the settle queues its resume on the strand,
+                         // which delivers the answer and releases the
+                         // frame-holding lease so stop()'s join returns.
+                         return;
+                       }
                        if (self->handlerActive_)
                        {
                          // A handler invocation is in flight (its frame is held):
@@ -1512,6 +1617,14 @@ private:
     handlerActive_ = true;
     const auto resume = makeResumeFunction(httpVersion);
     const bool holdFrame = requestHandler_.holdsFrameAcrossDeferral;
+    if (holdFrame)
+    {
+      // Row G-79: the frame-holding request path carries a settle record from
+      // the authorization step to this request's deferred wait: the stop path
+      // settles a verification-pending wait through it (a stop-error answer)
+      // instead of waiting for the kept verification task.
+      translated->deferredSettle = std::make_shared<detail::DeferredSettleRecord>();
+    }
     const auto self = shared_from_this();
     asio::post(shared_->runtime->handlerExecutor(),
                [self, translated, resume, httpVersion, holdFrame]() mutable -> void
@@ -1550,8 +1663,17 @@ private:
                      response = makeShuttingDownResponse();
                    }
                  }
+                 // Row G-79: pick up the settle record the authorization step
+                 // may have filled (frame-holding form only). Read here, on the
+                 // handler-executor thread right after the handler returned; the
+                 // strand post below orders the read against the session strand.
+                 std::shared_ptr<detail::DeferredSettleRecord> settleRecord;
+                 if (holdFrame && translated->deferredSettle != nullptr)
+                 {
+                   settleRecord = translated->deferredSettle;
+                 }
                  asio::post(self->strand_,
-                            [self, response = std::move(response), httpVersion, holdLease = std::move(holdLease)]() mutable -> void
+                            [self, response = std::move(response), httpVersion, holdLease = std::move(holdLease), settleRecord]() mutable -> void
                             {
                               if (response.has_value())
                               {
@@ -1559,7 +1681,8 @@ private:
                                 self->sendResponse(httpVersion, std::move(*response));
                                 return;
                               }
-                              if (self->cancelled_)
+                              const bool serverSettleable = settleRecord != nullptr && settleRecord->serverSettleable && static_cast<bool>(settleRecord->settleResume);
+                              if (self->cancelled_ && !serverSettleable)
                               {
                                 // Shutting down and the handler deferred: the wait was
                                 // never established. Fail the request by closing it.
@@ -1571,12 +1694,13 @@ private:
                               }
                               // Deferred: a plain deferral ends the in-flight mark here;
                               // a frame-holding deferral keeps it (the delivery clears
-                              // it) and moves the lease into the wait.
+                              // it) and moves the lease into the wait. A cancelled
+                              // server-settleable wait is settled by awaitDeferredResponse.
                               if (!holdLease.has_value())
                               {
                                 self->handlerActive_ = false;
                               }
-                              self->awaitDeferredResponse(httpVersion, std::move(holdLease));
+                              self->awaitDeferredResponse(httpVersion, std::move(holdLease), std::move(settleRecord));
                             });
                });
     return std::nullopt;

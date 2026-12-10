@@ -6,10 +6,11 @@
 #include <optional>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <utility>
 
 #include "mcp/transport/http/sse_stream_channel.hpp"
+
+#include "mcp/detail/async_scope.hpp"
 
 namespace mcp::transport::http
 {
@@ -105,15 +106,15 @@ auto SseStreamChannel::setAvailabilityCallback(std::function<void()> callback) -
   PendingCallback pending;
   {
     std::unique_lock lock(mutex_);
-    const std::thread::id selfId = std::this_thread::get_id();
     const std::uint64_t newGeneration = ++callbackGeneration_;
     previous = std::exchange(callback_, {});
     notifyPending_ = false;
 
-    if (activeRunner_.has_value() && *activeRunner_ == selfId)
+    if (callbackScope_.isCurrentThreadActive())
     {
-      // Re-entrant replacement on the active runner: hand off to the enclosing
-      // loop without recursing or deadlocking on ourselves.
+      // Re-entrant replacement from inside the running callback: this thread
+      // owns the loop, so hand the replacement to the enclosing loop instead
+      // of waiting on ourselves or recursing into another run.
       if (callback)
       {
         callback_ = std::move(callback);
@@ -122,15 +123,21 @@ auto SseStreamChannel::setAvailabilityCallback(std::function<void()> callback) -
     }
     else
     {
-      callbackDone_.wait(lock, [this, newGeneration]() -> bool { return !activeRunner_.has_value() || activeGeneration_ >= newGeneration; });
+      // D19/Q3: a cross-thread replacement or clear waits for the posted
+      // call's completion - bounded by the callback's own completion, not by
+      // thread identity - before installing.
+      while (loopActive_ && loopGeneration_ < newGeneration)
+      {
+        callbackDone_.wait(lock);
+      }
       if (callbackGeneration_ == newGeneration && callback)
       {
         if (closed_ || finished_)
         {
           // Ended channels never retain a callback; invoke once immediately.
           pending = std::move(callback);
-          activeRunner_ = selfId;
-          activeGeneration_ = newGeneration;
+          loopActive_ = true;
+          loopGeneration_ = newGeneration;
           notifyPending_ = false;
         }
         else
@@ -139,8 +146,8 @@ auto SseStreamChannel::setAvailabilityCallback(std::function<void()> callback) -
           if (!buffer_.empty())
           {
             pending = callback_;
-            activeRunner_ = selfId;
-            activeGeneration_ = newGeneration;
+            loopActive_ = true;
+            loopGeneration_ = newGeneration;
             notifyPending_ = false;
           }
         }
@@ -188,12 +195,11 @@ auto SseStreamChannel::closeLocked(PendingCallback &dropped) -> PendingCallback
     return {};
   }
 
-  const std::thread::id selfId = std::this_thread::get_id();
-  if (activeRunner_.has_value())
+  if (loopActive_)
   {
-    if (*activeRunner_ == selfId)
+    if (callbackScope_.isCurrentThreadActive())
     {
-      // Re-entrant close() from the active callback: drop the stored callback
+      // Re-entrant close() from the running callback: drop the stored callback
       // (destroyed outside mutex_) and suppress extra runs.
       notifyPending_ = false;
       dropped = std::exchange(callback_, {});
@@ -206,8 +212,8 @@ auto SseStreamChannel::closeLocked(PendingCallback &dropped) -> PendingCallback
     return {};
   }
 
-  activeRunner_ = selfId;
-  activeGeneration_ = callbackGeneration_;
+  loopActive_ = true;
+  loopGeneration_ = callbackGeneration_;
   notifyPending_ = false;
   return std::exchange(callback_, {});
 }
@@ -232,14 +238,14 @@ auto SseStreamChannel::scheduleCallbackLocked() -> PendingCallback
     return {};
   }
 
-  if (activeRunner_.has_value())
+  if (loopActive_)
   {
     notifyPending_ = true;
     return {};
   }
 
-  activeRunner_ = std::this_thread::get_id();
-  activeGeneration_ = callbackGeneration_;
+  loopActive_ = true;
+  loopGeneration_ = callbackGeneration_;
   notifyPending_ = false;
   if (closed_ || finished_)
   {
@@ -283,7 +289,7 @@ auto SseStreamChannel::runCallbackLoop(PendingCallback current) -> void
             dropped = std::exchange(self->callback_, {});
           }
           self->notifyPending_ = false;
-          self->activeRunner_.reset();
+          self->loopActive_ = false;
           self->callbackDone_.notify_all();
         }
         dropped = {};
@@ -327,8 +333,16 @@ auto SseStreamChannel::runCallbackLoop(PendingCallback current) -> void
 
   while (true)
   {
-    current();
-    // Destroy the invoked copy outside mutex_ before releasing activeRunner_ so
+    {
+      // The stack-pinned frame marks this thread as the callback's runner for
+      // the duration of the call, so a re-entrant setAvailabilityCallback() or
+      // close() on this thread hands off instead of waiting on itself. The
+      // channel never closes its scope, so the frame is always taken.
+      const std::optional<::mcp::detail::AsyncScope::Invocation> frame = callbackScope_.tryEnter();
+      static_cast<void>(frame);
+      current();
+    }
+    // Destroy the invoked copy outside mutex_ before releasing loopActive_ so
     // cross-thread setAvailabilityCallback() sees captures already released.
     current = {};
 
@@ -336,14 +350,14 @@ auto SseStreamChannel::runCallbackLoop(PendingCallback current) -> void
     if (!notifyPending_ || !callback_)
     {
       notifyPending_ = false;
-      activeRunner_.reset();
+      loopActive_ = false;
       callbackDone_.notify_all();
       runnerGuard.armed = false;
       return;
     }
 
     notifyPending_ = false;
-    activeGeneration_ = callbackGeneration_;
+    loopGeneration_ = callbackGeneration_;
     if (closed_ || finished_)
     {
       current = std::exchange(callback_, {});

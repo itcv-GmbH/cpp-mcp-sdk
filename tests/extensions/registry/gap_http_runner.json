@@ -202,6 +202,16 @@
       "lane": "L1",
       "test": "mcp_sdk_test_concurrency_gap_http_runner",
       "case": "http runner: a tools/call handler awaiting sampling/createMessage gets its tool result over HTTP"
+    },
+    {
+      "id": "GAP-N-504",
+      "polarity": "negative",
+      "rows": [
+        "GAP-02"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_http_runner",
+      "case": "http runner: stop() settles a deferred token verification and a kept verification task never calls the verifier after the stop returned"
     }
   ]
 }
