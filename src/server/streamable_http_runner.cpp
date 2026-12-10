@@ -1450,6 +1450,47 @@ struct StreamableHttpServerRunner::Impl
     }
   }
 
+  // Posts the notification handler execution (server->handleNotification -> Router ->
+  // user handler) as its own guarded handler-executor task. handleNotification keeps
+  // the accept/reject decision synchronous (session routing only), so the 202 confirms
+  // routing, not handler completion - a notification is fire-and-forget. Keeping the
+  // handler off the deferred second-pass stack is the deferred-notification drop fix:
+  // a self-drop from inside the handler then unwinds only its own posted task (the
+  // server/transportHandle/value captures), never crossing the hop/secondPass/
+  // handleRequest frames that reach the raw transportImpl the synchronous ~Runner frees.
+  // The guard frame is acquired INSIDE the posted task (executor thread); every throw
+  // is reported through the error reporter, never propagated out of the task.
+  auto postNotificationHandler(const std::shared_ptr<Server> &server, const jsonrpc::RequestContext &context, const jsonrpc::Notification &notification) const -> void
+  {
+    const std::shared_ptr<runtime::Runtime> asioRuntime = runtime.effectiveRuntime();
+    if (!asioRuntime)
+    {
+      // handleNotification runs while the runtime is up; an empty effective runtime
+      // here is a wiring fault. Never fall back to inline execution on the hop stack.
+      sdk::reportError(options.transportOptions.http.errorReporter, kName, "notification handler post found no effective runtime");
+      return;
+    }
+    const auto handle = transportHandle;
+    const auto errorReporter = options.transportOptions.http.errorReporter;
+    boost::asio::post(asioRuntime->handlerExecutor(),
+                      [handle, server, context, notification, errorReporter]() -> void
+                      {
+                        try
+                        {
+                          static_cast<void>(handle->use(
+                            [&](transport::http::StreamableHttpServer &) -> bool
+                            {
+                              server->handleNotification(context, notification);
+                              return true;
+                            }));
+                        }
+                        catch (const std::exception &error)
+                        {
+                          sdk::reportError(errorReporter, kName, error.what());
+                        }
+                      });
+  }
+
   auto handleNotification(const jsonrpc::RequestContext &context, const jsonrpc::Notification &notification) -> bool
   {
     const bool requireSessionId = options.transportOptions.http.requireSessionId;
@@ -1461,7 +1502,7 @@ struct StreamableHttpServerRunner::Impl
       if (transport::http::isModernProtocolVersion(context.protocolVersion))
       {
         const std::shared_ptr<Server> statelessServerInstance = loadStatelessServer();
-        statelessServerInstance->handleNotification(context, notification);
+        postNotificationHandler(statelessServerInstance, context, notification);
         return true;
       }
 
@@ -1491,7 +1532,7 @@ struct StreamableHttpServerRunner::Impl
         }
       }
 
-      server->handleNotification(context, notification);
+      postNotificationHandler(server, context, notification);
       return true;
     }
     catch (const std::exception &)
@@ -1721,6 +1762,23 @@ auto StreamableHttpServerRunner::start() -> void
       }
 
       return response;
+    });
+
+  // Guarded hop for the deferred second pass (HSV notification ruling). The second pass -
+  // and the late tool-handler answer that arrives through the same resume chain - runs on the
+  // handler executor under the transport guard, the guard frame acquired INSIDE the posted
+  // task. ~Impl closes the handle, whose join waits for in-flight guards before the runner
+  // chain is destroyed. A closed handle refuses use(), so a hop that starts during shutdown
+  // drops - its wait is cancel-settleable at stop (first-wins).
+  impl->runtime.setGuardedSecondPassHop(
+    [transportHandle = impl->transportHandle](std::function<void()> body)
+    {
+      transportHandle->use(
+        [body = std::move(body)](transport::http::StreamableHttpServer &) -> bool
+        {
+          body();
+          return true;
+        });
     });
 
   // Start the runtime

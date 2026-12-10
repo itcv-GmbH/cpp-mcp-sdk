@@ -35,6 +35,16 @@ struct DeferredSettleRecord
   /// verifier, so no verifier call starts once stop() has settled the request.
   /// Written on the session strand, read by the verification task's thread.
   std::atomic<bool> verifierGate {false};
+
+  /// Set by the authorization second pass when the streamable handler defers
+  /// inside it (second-pass restructure): the second pass returns without an
+  /// answer instead of blocking on it, and the delivery path re-establishes
+  /// the wait so the eventual streamableResume - delivered through the resume
+  /// chain - or the cancel-settle completes it. Written and checked-and-cleared
+  /// on the session strand (the second pass runs inside the delivered
+  /// continuation), so a plain strand-confined handshake; atomic for the shared
+  /// record's cross-thread readers.
+  std::atomic<bool> reDeferred {false};
 };
 
 }  // namespace mcp::transport::http::detail

@@ -682,27 +682,48 @@ auto StreamableHttpServer::handleRequestDeferrable(const std::shared_ptr<const S
   }
 
   // The second pass runs inside the verification continuation (an I/O worker of
-  // the request's connection). If the streamable handler defers there, this
-  // thread waits for the deferred answer - bounded by the handler's own
-  // completion, and the frame-holding lease keeps stop() from settling the wait
-  // under it. The answer channel runs the response construction on the answering
-  // thread and fulfils the promise. A handler that answers at once never waits.
-  const DeferredRequestPass secondPass = [impl = impl_.get()](const ServerRequest &deferredRequest, const DeferredVerification &verified) -> ServerResponse
+  // the request's connection). A frame-holding request (the runner) carries a
+  // settle record, so the second pass must NOT block on the deferred answer:
+  // blocking holds the strand - and the stopper's own request hold - while the
+  // streamable handler runs, and a handler that calls stop() from inside would
+  // then wait for itself (the deferred-token stop hang). The second pass
+  // instead propagates the deferral: it flags the settle record and returns,
+  // the delivery path re-establishes the transport wait, and the eventual
+  // streamableResume delivers the answer straight through the resume chain
+  // (first-wins against the cancel-settle at stop). A request without a settle
+  // record has no re-deferral channel and keeps the bounded wait below. A
+  // handler that answers at once never defers.
+  const DeferredRequestPass secondPass = [impl = impl_.get(), resume](const ServerRequest &deferredRequest, const DeferredVerification &verified) -> ServerResponse
   {
     AuthorizationPass pass;
     pass.verified = &verified;
 
+    // Re-defer only when the transport wait is server-settleable (the runner's
+    // settle record carries a settle resume): the re-established wait is then
+    // settleable by cancel at stop. Without a settle record there is no
+    // re-deferral channel, so the bounded wait below stands.
+    const bool reDeferable =
+      deferredRequest.deferredSettle != nullptr && deferredRequest.deferredSettle->serverSettleable && static_cast<bool>(deferredRequest.deferredSettle->settleResume);
     auto promise = std::make_shared<std::promise<ServerResponse>>();
     std::future<ServerResponse> answer = promise->get_future();
-    const HttpResumeFunction streamableResume = [promise](HttpResponseContinuation continuation) -> void
+    const HttpResumeFunction streamableResume = [resume, promise, reDeferable](HttpResponseContinuation continuation) -> void
     {
-      try
+      if (reDeferable)
       {
-        promise->set_value(continuation());
+        // Deliver the answer straight through the session's resume chain; the
+        // re-established transport wait receives it on the strand.
+        resume(std::move(continuation));
       }
-      catch (...)
+      else
       {
-        promise->set_exception(std::current_exception());
+        try
+        {
+          promise->set_value(continuation());
+        }
+        catch (...)
+        {
+          promise->set_exception(std::current_exception());
+        }
       }
     };
 
@@ -712,7 +733,17 @@ auto StreamableHttpServer::handleRequestDeferrable(const std::shared_ptr<const S
       return std::move(*response);
     }
 
-    return answer.get();
+    if (reDeferable)
+    {
+      // The handler deferred: propagate the deferral instead of blocking. The
+      // delivery path re-establishes the wait; the eventual streamableResume
+      // (or the cancel-settle at stop) completes it.
+      deferredRequest.deferredSettle->reDeferred.store(true);
+      return ServerResponse {};
+    }
+
+    ServerResponse answered = answer.get();
+    return answered;
   };
 
   AuthorizationPass pass;

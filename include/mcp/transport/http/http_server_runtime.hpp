@@ -14,6 +14,11 @@ namespace mcp::transport::http
 {
 
 using HttpRequestHandler = std::function<ServerResponse(const ServerRequest &)>;
+/// A runner-injected guarded hop for the deferred second pass: the runner supplies it and it
+/// runs @p body on the handler executor under the runner's transport guard, the guard frame
+/// acquired inside the posted task. An empty hop (no runner installed one) makes the transport
+/// run a deferred continuation inline, exactly as before.
+using GuardedSecondPassHop = std::function<void(std::function<void()>)>;
 
 class MCP_SDK_EXPORT HttpServerRuntime
 {
@@ -45,10 +50,20 @@ public:
   /// HttpServerOptions::deferredRequestTimeout. Replaces a handler set with
   /// setDeferrableRequestHandler(). The runner's request path installs this form.
   auto setFrameHoldingDeferrableRequestHandler(HttpDeferrableRequestHandler handler) -> void;
+  /// Installs the runner-injected guarded hop the delivery path uses for a deferred second
+  /// pass (see GuardedSecondPassHop). Setup-time injection; the runner owns the hook.
+  auto setGuardedSecondPassHop(GuardedSecondPassHop hop) -> void;
   auto start() -> void;
   auto stop() noexcept -> void;
   [[nodiscard]] auto isRunning() const noexcept -> bool;
   [[nodiscard]] auto localPort() const noexcept -> std::uint16_t;
+  /// The runtime the running server's Asio operations hang off: the application's
+  /// (HttpServerOptions::runtime), else the process-shared default, resolved at
+  /// start(). The runner posts notification handler execution to its
+  /// handlerExecutor() - the same executor its sessions' deferred second passes
+  /// run on - keeping a posted handler on the transport guard's and the
+  /// per-producer FIFO's executor. Empty before start().
+  [[nodiscard]] auto effectiveRuntime() const -> std::shared_ptr<runtime::Runtime>;
 
 private:
   struct Impl;

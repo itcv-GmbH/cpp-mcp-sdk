@@ -154,6 +154,12 @@ struct ServerSharedState
   ::mcp::detail::AsyncScope acceptScope;
   /// The runtime every Asio operation hangs off. Set at start().
   std::shared_ptr<runtime::Runtime> runtime;
+  /// Runner-injected guarded hop for the deferred second pass (HSV notification ruling):
+  /// runs @p body on the handler executor under the runner's transport guard, the guard
+  /// frame acquired INSIDE the posted task (AsyncScope frames are thread-bound). Empty
+  /// for a runtime no runner installed one on (standalone): the delivery path then runs
+  /// the continuation inline, exactly as before. Set at setup time, droppable afterwards.
+  std::function<void(std::function<void()>)> guardedSecondPassHop;
 };
 
 #if MCP_SDK_ENABLE_TLS
@@ -764,11 +770,11 @@ protected:
   auto awaitDeferredResponse(unsigned httpVersion, std::optional<::mcp::detail::AsyncScope::Lease> holdLease, std::shared_ptr<detail::DeferredSettleRecord> settleRecord) -> void
   {
     Derived &session = derived();
-    const bool serverSettleable = settleRecord != nullptr && settleRecord->serverSettleable && static_cast<bool>(settleRecord->settleResume);
+    settleRecord_ = std::move(settleRecord);
+    const bool serverSettleable = settleRecord_ != nullptr && settleRecord_->serverSettleable && static_cast<bool>(settleRecord_->settleResume);
     if (serverSettleable)
     {
       serverSettleable_ = true;
-      settleRecord_ = std::move(settleRecord);
     }
 
     if (session.cancelled_)
@@ -779,35 +785,78 @@ protected:
         return;
       }
 
-      // stop() ran before this wait was established. The request is
-      // server-settleable: settle it through the held resume chain with a
-      // stop-error answer (the verifier gate flips first, row G-79). The
-      // settle queues its resume on this strand; establishing the wait below
-      // is what that queued resume then settles.
       settleServerSettleableWait();
     }
 
     if (pendingResume_)
     {
-      // A resume already arrived while the handler ran: the request turned out
-      // deferred, so deliver it now instead of establishing a wait.
       http::HttpResponseContinuation continuation = std::move(*pendingResume_);
       pendingResume_.reset();
-      deferredPhase_ = DeferredPhase::kSettled;
-      endDeferredHold();
-      session.sendResponse(httpVersion, guardedHandlerCall(session.options_, continuation));
+      // Shape (b): the wait must be STANDING (kWaiting + settleable) while the hopped
+      // second pass runs - the delivery path no longer settles it inline. Establish the
+      // wait (hold + timer) here; the hop result lands in finishHoppedDelivery, which
+      // drops into an already-settled wait (cancel at stop) first-wins.
+      deferredHoldLease_ = std::move(holdLease);
+      deferredPhase_ = DeferredPhase::kWaiting;
+      deferredHttpVersion_ = httpVersion;
+      deferredTimer_.emplace(session.strand_);
+      deferredTimer_->expires_at(timerDeadlineAfter(session.options_.deferredRequestTimeout));
+      deferredTimer_->async_wait(asio::bind_executor(session.strand_, [self = session.shared_from_this()](beast::error_code ec) -> void { self->onDeferredTimer(ec); }));
+      deliverSecondPass(std::move(continuation), httpVersion);
       return;
     }
 
-    // The wait stands: a frame-holding lease stays with the session until the
-    // answer is delivered (or the wait times out), so cancel() skips while it
-    // is held and stop() waits for the delivery.
     deferredHoldLease_ = std::move(holdLease);
     deferredPhase_ = DeferredPhase::kWaiting;
     deferredHttpVersion_ = httpVersion;
     deferredTimer_.emplace(session.strand_);
     deferredTimer_->expires_at(timerDeadlineAfter(session.options_.deferredRequestTimeout));
     deferredTimer_->async_wait(asio::bind_executor(session.strand_, [self = session.shared_from_this()](beast::error_code ec) -> void { self->onDeferredTimer(ec); }));
+  }
+
+  /// Delivers a deferred second-pass continuation. With the runner-injected guarded hop
+  /// installed, the continuation runs on the handler executor under the runner's transport
+  /// guard (acquired inside the posted task) and its result is posted back to this strand;
+  /// without a hop (standalone runtime) it runs inline on the strand exactly as before.
+  /// The wait is already standing (kWaiting) when this is called - the delivery path
+  /// established it - so a stop's cancel can settle it while the hopped pass runs.
+  auto deliverSecondPass(http::HttpResponseContinuation continuation, unsigned httpVersion) -> void
+  {
+    Derived &session = derived();
+    const auto self = session.shared_from_this();
+    const auto completion = [self, httpVersion](http::ServerResponse result)
+    { asio::post(self->strand_, [self, httpVersion, result]() mutable { self->finishHoppedDelivery(httpVersion, std::move(result)); }); };
+    if (session.shared_->guardedSecondPassHop)
+    {
+      auto body = [continuation = std::move(continuation), completion = std::move(completion)]() mutable { completion(continuation()); };
+      const auto hook = session.shared_->guardedSecondPassHop;
+      asio::post(session.shared_->runtime->handlerExecutor(), [hook, body]() { hook(std::move(body)); });
+    }
+    else
+    {
+      http::ServerResponse result = guardedHandlerCall(session.options_, continuation);
+      finishHoppedDelivery(httpVersion, std::move(result));
+    }
+  }
+
+  /// Strand-side completion of the hopped second pass. Finalizes the standing wait: a
+  /// re-deferring second pass leaves it standing (a later streamableResume - or the
+  /// cancel-settle at stop - completes it); otherwise the answer is delivered. A result
+  /// arriving after cancel already settled the wait is dropped (first-wins, no throw).
+  auto finishHoppedDelivery(unsigned httpVersion, http::ServerResponse result) -> void
+  {
+    if (deferredPhase_ != DeferredPhase::kWaiting)
+    {
+      return;
+    }
+    if (settleRecord_ != nullptr && settleRecord_->reDeferred.exchange(false))
+    {
+      return;
+    }
+    deferredPhase_ = DeferredPhase::kSettled;
+    deferredTimer_->cancel();
+    endDeferredHold();
+    derived().sendResponse(httpVersion, std::move(result));
   }
 
   /// Part of the session's cancel(); runs on the strand.
@@ -892,18 +941,20 @@ private:
     if (deferredPhase_ == DeferredPhase::kWaiting)
     {
       Derived &session = derived();
-      deferredPhase_ = DeferredPhase::kSettled;
-      deferredTimer_->cancel();
       if (!continuation)
       {
+        deferredPhase_ = DeferredPhase::kSettled;
+        deferredTimer_->cancel();
         endDeferredHold();
         session.sendResponse(httpVersion, deferredFailureResponse(beast_http::status::internal_server_error, "Internal server error"));
         return;
       }
 
-      http::ServerResponse response = guardedHandlerCall(session.options_, continuation);
-      endDeferredHold();
-      session.sendResponse(httpVersion, std::move(response));
+      // Shape (b): the wait already stands (kWaiting). Deliver the continuation through
+      // the guarded hop; its result lands in finishHoppedDelivery, which keeps the wait
+      // standing on a re-deferral or delivers the answer (dropping into an
+      // already-settled wait first-wins).
+      deliverSecondPass(std::move(continuation), httpVersion);
       return;
     }
 
@@ -1010,20 +1061,10 @@ public:
                        self->cancelled_ = true;
                        if (self->settleServerSettleableWaitOnCancel())
                        {
-                         // Row G-79: this request's wait is server-settleable
-                         // (token verification pending). Settle it with a
-                         // stop-error answer instead of skipping under the held
-                         // frame: the settle queues its resume on the strand,
-                         // which delivers the answer and releases the
-                         // frame-holding lease so stop()'s join returns.
                          return;
                        }
                        if (self->handlerActive_)
                        {
-                         // A handler invocation is in flight (its frame is held):
-                         // do not close the connection or settle a wait under it.
-                         // The invocation delivers its answer on the strand and
-                         // the connection closes with the delivery.
                          return;
                        }
                        self->cancelLiveResponse();
@@ -1778,6 +1819,17 @@ struct HttpServerRuntime::Impl : public std::enable_shared_from_this<HttpServerR
     requestHandler_.holdsFrameAcrossDeferral = true;
   }
 
+  /// Installs (or clears) the runner-injected guarded hop for the deferred second pass.
+  /// Setup-time injection: the runner owns the hook (it captures the transport guard),
+  /// the transport only invokes it. An empty hook makes the delivery path run the
+  /// continuation inline as before.
+  auto setGuardedSecondPassHop(std::function<void(std::function<void()>)> hop) -> void { shared_->guardedSecondPassHop = std::move(hop); }
+
+  /// The effective runtime the running server's Asio operations hang off
+  /// (resolved at start): empty before start(). The runner reads it to post
+  /// notification handler execution to the handlerExecutor() its sessions use.
+  auto effectiveRuntime() const -> std::shared_ptr<runtime::Runtime> { return shared_->runtime; }
+
   auto start() -> void
   {
     const std::scoped_lock lifecycleLock(lifecycleMutex_);
@@ -2159,6 +2211,16 @@ auto HttpServerRuntime::setFrameHoldingDeferrableRequestHandler(HttpDeferrableRe
   impl_->setFrameHoldingDeferrableRequestHandler(std::move(handler));
 }
 
+auto HttpServerRuntime::setGuardedSecondPassHop(std::function<void(std::function<void()>)> hop) -> void
+{
+  if (!impl_)
+  {
+    throw std::logic_error("HttpServerRuntime::setGuardedSecondPassHop() called on a moved-from runtime");
+  }
+
+  impl_->setGuardedSecondPassHop(std::move(hop));
+}
+
 auto HttpServerRuntime::start() -> void
 {
   if (!impl_)
@@ -2185,6 +2247,11 @@ auto HttpServerRuntime::isRunning() const noexcept -> bool
 auto HttpServerRuntime::localPort() const noexcept -> std::uint16_t
 {
   return impl_ ? impl_->localPort() : std::uint16_t {0};
+}
+
+auto HttpServerRuntime::effectiveRuntime() const -> std::shared_ptr<runtime::Runtime>
+{
+  return impl_ ? impl_->effectiveRuntime() : nullptr;
 }
 
 }  // namespace mcp::transport::http
