@@ -812,6 +812,20 @@ auto StreamableHttpServer::Impl::handlePost(const ServerRequest &request, std::u
     lock.unlock();
     try
     {
+      // Admit the request through the session directory outside the transport
+      // lock. A session request the directory refuses — a session that is gone,
+      // closing, or stopped — is answered 404 without reaching the handler.
+      std::optional<SessionAdmission> admission;
+      if (requestKind != RequestKind::kInitialize && context.sessionId.has_value())
+      {
+        admission = sessionDirectory->admit(*context.sessionId);
+        if (!admission.has_value())
+        {
+          lock.lock();
+          return statusResponse(kStatusNotFound);
+        }
+      }
+
       requestResult = requestHandlerCopy(context, typedRequest);
     }
     catch (...)

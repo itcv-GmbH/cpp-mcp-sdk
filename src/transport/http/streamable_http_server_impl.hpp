@@ -210,6 +210,15 @@ auto normalizeEndpointPath(std::string path) -> std::string;
 auto sessionKey(const std::optional<std::string> &sessionId) -> std::string;
 auto makeJsonRpcErrorBody(std::string message) -> std::string;
 auto makeRetryGuidanceEvent(std::uint32_t retryMilliseconds) -> mcp::http::sse::Event;
+
+// The built-in session directory of a transport used without a runner: it
+// admits every request, which keeps the transport's own semantics
+// (kActive-or-unknown from its own table, no eviction).
+class DefaultSessionDirectory final : public SessionDirectory
+{
+public:
+  auto admit(std::string_view /*sessionId*/) -> std::optional<SessionAdmission> override { return SessionAdmission {}; }
+};
 }  // namespace detail
 
 struct StreamableHttpServer::Impl
@@ -391,6 +400,9 @@ struct StreamableHttpServer::Impl
   std::shared_ptr<LiveTailCloseRelay> liveTailCloseRelay = std::make_shared<LiveTailCloseRelay>();
   std::uint64_t nextStreamOrdinal = 0;
 
+  /// The session directory request routing admits through (a runner attaches
+  /// its registry); the built-in default admits every request.
+  std::shared_ptr<SessionDirectory> sessionDirectory = std::make_shared<detail::DefaultSessionDirectory>();
   std::unordered_map<std::string, SessionResolution> sessions;
   std::unordered_map<std::string, StreamState> streams;
   std::vector<std::string> streamOrder;

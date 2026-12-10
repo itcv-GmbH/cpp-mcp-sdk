@@ -501,6 +501,12 @@ auto StreamableHttpServer::sessionState(std::string_view sessionId) const -> Ses
   return impl_->sessionResolver(sessionId).state;
 }
 
+auto StreamableHttpServer::setSessionDirectory(std::shared_ptr<SessionDirectory> directory) -> void
+{
+  const std::scoped_lock lock(impl_->mutex);
+  impl_->sessionDirectory = directory != nullptr ? std::move(directory) : std::make_shared<detail::DefaultSessionDirectory>();
+}
+
 auto StreamableHttpServer::handleRequest(const ServerRequest &request) -> ServerResponse
 {
   AuthorizationPass pass;

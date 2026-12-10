@@ -15,6 +15,7 @@
 #include <mcp/transport/http/request_validation_options.hpp>
 #include <mcp/transport/http/server_request.hpp>
 #include <mcp/transport/http/server_response.hpp>
+#include <mcp/transport/http/session_directory.hpp>
 #include <mcp/transport/http/session_lookup_state.hpp>
 #include <mcp/transport/http/session_resolution.hpp>
 #include <mcp/transport/http/streamable_http_server_options.hpp>
@@ -75,6 +76,12 @@ public:
   /// The state of a session, kUnknown for one the transport does not hold (never created,
   /// or removed by an accepted DELETE or removeSession()).
   [[nodiscard]] auto sessionState(std::string_view sessionId) const -> SessionLookupState;
+
+  /// Attaches the session directory the transport admits requests through
+  /// (SessionDirectory). Passing nullptr restores the built-in default: the
+  /// transport admits every request and serves session state from its own
+  /// table.
+  auto setSessionDirectory(std::shared_ptr<SessionDirectory> directory) -> void;
 
   /// Handles one HTTP request and returns its response. With authorization configured this
   /// waits on the calling thread for the token verifier.

@@ -1,10 +1,10 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
-#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -39,6 +39,8 @@
 #include "mcp/transport/http/http_server_runtime.hpp"
 #include "mcp/transport/http/server_request.hpp"
 #include "mcp/transport/http/server_response.hpp"
+#include "mcp/transport/http/session_admission.hpp"
+#include "mcp/transport/http/session_directory.hpp"
 #include "mcp/transport/http/streamable_http_server.hpp"
 #include "mcp/transport/http/streamable_request_result.hpp"
 #include "server/server_core.hpp"
@@ -138,6 +140,186 @@ private:
   std::shared_ptr<TransportHandle> transport_;
 };
 
+/// The runner's session state machine (plan 6.8, HSV): one entry per
+/// session, Creating -> Active -> Closing -> (removed from the registry).
+/// This is the registry the transport reaches through SessionDirectory; it
+/// also owns the single-server and stateless instances, the start() spare,
+/// and the stateless single-flight reservation.
+///
+/// Its mutex is a leaf: never held across user code, completions, executor
+/// posts or waits, and never seen by the transport — the runner mutates the
+/// registry first, then posts to the transport (mutate-then-post).
+struct SessionRegistry final : public transport::http::SessionDirectory
+{
+  enum class State : std::uint8_t
+  {
+    kCreating,
+    kActive,
+    kClosing,
+  };
+
+  struct Session
+  {
+    std::string id;
+    /// Guarded by SessionRegistry::mutex.
+    State state = State::kCreating;
+    /// Tracks the admitted requests: a session with any request in flight is
+    /// protected from eviction and idle expiry, and removes itself once the
+    /// scope empties.
+    ::mcp::detail::AsyncScope scope;
+    std::shared_ptr<Server> server;
+    std::shared_ptr<SessionOutboundGate> outboundGate;
+    /// Set at admission and at completion; read under SessionRegistry::mutex.
+    std::atomic<std::chrono::steady_clock::time_point> lastActivity {};
+    /// Mirrors the scope's active count (admitted requests in flight) for
+    /// the lock-free emptiness check of eviction and idle expiry.
+    std::atomic<std::size_t> inFlight {0};
+  };
+
+  explicit SessionRegistry(std::optional<std::chrono::milliseconds> idleTimeoutIn, std::optional<std::size_t> maxCountIn)
+    : idleTimeout(idleTimeoutIn)
+    , maxCount(maxCountIn)
+  {
+  }
+
+  /// Admits one request of a session (SessionDirectory): the request keeps
+  /// the session's scope occupied until its admission is dropped, and marks
+  /// the session in flight. A session that is gone, closing or stopped
+  /// refuses the request. The scope's own counter lock is taken under the
+  /// registry mutex; an AsyncScope never takes the registry mutex (its
+  /// onEmpty callbacks run outside their own lock), so the nesting cannot
+  /// cycle.
+  auto admit(std::string_view sessionId) -> std::optional<transport::http::SessionAdmission> override
+  {
+    const std::scoped_lock lock(mutex);
+    const auto it = sessions.find(std::string(sessionId));
+    if (it == sessions.end() || it->second->state == State::kClosing)
+    {
+      return std::nullopt;
+    }
+
+    const std::shared_ptr<Session> session = it->second;
+    auto lease = session->scope.tryAcquire();
+    if (!lease.has_value())
+    {
+      return std::nullopt;
+    }
+
+    session->inFlight.fetch_add(1);
+    session->lastActivity.store(std::chrono::steady_clock::now());
+    return transport::http::SessionAdmission(std::move(*lease),
+                                             [session]() -> void
+                                             {
+                                               session->inFlight.fetch_sub(1);
+                                               session->lastActivity.store(std::chrono::steady_clock::now());
+                                             });
+  }
+
+  std::mutex mutex;
+  /// Signals the publication (or the failure) of the stateless server creation.
+  std::condition_variable statelessPublished;
+  std::unordered_map<std::string, std::shared_ptr<Session>> sessions;
+  std::shared_ptr<Server> singleServer;
+  std::shared_ptr<Server> statelessServer;
+  /// Reserved by the thread creating the stateless server (single-flight).
+  bool statelessCreating = false;
+  /// The server start() built to run the start validators before binding.
+  /// The first server a request needs is this one, so a runner creates no
+  /// more servers than before.
+  std::shared_ptr<Server> spareServer;
+  /// Set when stop() takes its snapshot of the servers in
+  /// cancelTasksThenStopOutboundRequestsOfAllServers(); cleared by start().
+  /// A server published while it is set gets the same treatment right after
+  /// its publication, so no server misses it.
+  bool serversStopping = false;
+  const std::optional<std::chrono::milliseconds> idleTimeout;
+  const std::optional<std::size_t> maxCount;
+};
+
+/// Offloads Server::stop() of closing sessions off the HTTP I/O threads (the
+/// session-stop pool) and shuts the pool down at runner stop. Shared: the
+/// registry's onEmpty callbacks can schedule a stop after the runner is gone.
+struct ServerStopScheduler
+{
+  auto schedule(std::shared_ptr<Server> server) -> void
+  {
+    if (!server)
+    {
+      return;
+    }
+
+    bool runInline = false;
+    {
+      const std::scoped_lock lock(mutex);
+      if (shutDown)
+      {
+        runInline = true;
+      }
+      else
+      {
+        if (!pool)
+        {
+          pool = std::make_unique<boost::asio::thread_pool>(kSessionStopWorkerCount);
+        }
+        boost::asio::post(*pool,
+                          [server = std::move(server)]() mutable -> void
+                          {
+                            try
+                            {
+                              server->stop();
+                            }
+                            catch (...)
+                            {
+                              ::detail::suppressException();
+                            }
+                          });
+        return;
+      }
+    }
+
+    if (runInline)
+    {
+      try
+      {
+        server->stop();
+      }
+      catch (...)
+      {
+        ::detail::suppressException();
+      }
+    }
+  }
+
+  auto markShutDown() -> void
+  {
+    const std::scoped_lock lock(mutex);
+    shutDown = true;
+  }
+
+  auto rearm() -> void
+  {
+    const std::scoped_lock lock(mutex);
+    shutDown = false;
+  }
+
+  auto joinIfStarted() -> void
+  {
+    std::unique_ptr<boost::asio::thread_pool> poolToJoin;
+    {
+      const std::scoped_lock lock(mutex);
+      poolToJoin = std::move(pool);
+    }
+    if (poolToJoin)
+    {
+      poolToJoin->join();
+    }
+  }
+
+  std::mutex mutex;
+  bool shutDown = false;
+  std::unique_ptr<boost::asio::thread_pool> pool;
+};
+
 /// Subscriptions: pushes subscription-stream messages through the transport's
 /// request-scoped SSE stream. The transport writes the acknowledgment (from
 /// preResponseMessages) under its own lock when creating the stream, so any
@@ -189,6 +371,9 @@ struct StreamableHttpServerRunner::Impl
     , streamableServer(options.transportOptions)
     , runtime(options.transportOptions.http)
   {
+    sessionRegistry = std::make_shared<SessionRegistry>(options.idleSessionTimeout, options.maxSessionCount);
+    streamableServer.setSessionDirectory(sessionRegistry);
+
     for (const transport::http::HttpRoute &route : options.routes)
     {
       streamableServer.addRoute(route);
@@ -217,13 +402,6 @@ struct StreamableHttpServerRunner::Impl
   auto operator=(const Impl &) -> Impl & = delete;
   auto operator=(Impl &&) -> Impl & = delete;
 
-  struct SessionEntry
-  {
-    std::shared_ptr<Server> server;
-    std::shared_ptr<SessionOutboundGate> outboundGate;
-    std::chrono::steady_clock::time_point lastActivity;
-  };
-
   ServerFactory serverFactory;
   StreamableHttpServerRunnerOptions options;
   transport::http::StreamableHttpServer streamableServer;
@@ -231,17 +409,12 @@ struct StreamableHttpServerRunner::Impl
   std::shared_ptr<TransportHandle> transportHandle = std::make_shared<TransportHandle>(streamableServer);
   std::atomic<bool> running {false};
 
-  // The server start() built to run the start validators before binding.
-  // The first server a request needs is this one, so a runner creates no
-  // more servers than before (guarded by spareMutex).
-  std::mutex spareMutex;
-  std::shared_ptr<Server> spareServer;
-
-  // Per-session server instances (used when requireSessionId == true)
-  std::map<std::string, SessionEntry> sessionServers;
-
-  // Single server instance (used when requireSessionId == false)
-  std::shared_ptr<Server> singleServer;
+  // The runner's session registry (plan 6.8, HSV): the state machine of every
+  // session, the single-server and stateless instances, the start() spare, and
+  // the stateless single-flight reservation. Attached to the transport as its
+  // SessionDirectory. Shared: the registry's onEmpty callbacks that remove a
+  // Closing session can run after the runner is gone.
+  std::shared_ptr<SessionRegistry> sessionRegistry;
 
   // Subscriptions: listen streams whose transport stream has not been created
   // yet (streamId -> owning subscription registry + listen request id). The
@@ -251,118 +424,158 @@ struct StreamableHttpServerRunner::Impl
   // drain asynchronously on completionPool.
   mutable std::mutex pendingActivationMutex;
   std::unordered_map<std::string, std::pair<std::weak_ptr<SubscriptionRegistry>, jsonrpc::RequestId>> pendingActivations;
-  // Single shared server instance for stateless ("modern", 2026-07-28+)
-  // requests. Modern requests are dispatched per request by their carried
-  // revision and never create sessions; one instance serves all modern
-  // peers concurrently (the runner also owns the shared completion/timeout
-  // pools, so worker counts stay O(1)).
-  std::shared_ptr<Server> statelessServer;
 
   // Shared thread pools — O(1) thread count regardless of session count
   std::shared_ptr<boost::asio::thread_pool> completionPool;
 
-  mutable std::mutex sessionMutex;
+  // Offloads Server::stop() of closing sessions off the HTTP I/O threads so
+  // joining a session's task workers never stalls unrelated sessions; joined
+  // during stopAllServers() before transport teardown. Shared: the registry's
+  // onEmpty callbacks can schedule a stop after the runner is gone.
+  std::shared_ptr<ServerStopScheduler> stopScheduler = std::make_shared<ServerStopScheduler>();
 
-  // Set (under sessionMutex) when stop() takes its snapshot of the servers
-  // in cancelTasksThenStopOutboundRequestsOfAllServers(); cleared by start().
-  // A server published while it is set gets the same treatment right after
-  // its publication, so no server misses it.
-  bool serversStopping = false;
-
-  // Dedicated lazy pool for stopping evicted/deleted per-session servers off
-  // the HTTP I/O threads so joining a session's task workers never stalls
-  // unrelated sessions. Joined during stopAllServers() before transport teardown.
-  std::mutex stopPoolMutex;
-  bool stopPoolShutDown = false;
-  std::unique_ptr<boost::asio::thread_pool> sessionStopPool;
-
-  auto scheduleServerStop(std::shared_ptr<Server> server) -> void
+  /// Closes an active session of the registry: an accepted DELETE, or a 404
+  /// for a session the transport no longer serves. The session stops
+  /// accepting requests, its transport state goes, and its server stops once
+  /// the scope empties. A session that is gone, closing or unknown: nothing
+  /// to do.
+  auto closeSession(const std::string &sessionId) -> void
   {
-    if (!server)
+    std::shared_ptr<SessionRegistry::Session> session;
     {
+      const std::scoped_lock lock(sessionRegistry->mutex);
+      const auto it = sessionRegistry->sessions.find(sessionId);
+      if (it == sessionRegistry->sessions.end())
+      {
+        return;
+      }
+      session = it->second;
+      if (session->state != SessionRegistry::State::kActive)
+      {
+        return;
+      }
+      session->state = SessionRegistry::State::kClosing;
+    }
+    finishClosing(session, /*removeEntryWhenEmpty=*/true);
+  }
+
+  /// Finishes a Closing session outside the registry mutex: close the
+  /// outbound gate, drop the session's transport state, and stop the server
+  /// once the session's scope empties. With @p removeEntryWhenEmpty the
+  /// registry entry is removed by that completion; otherwise the entry is
+  /// already out of the registry and the server stops at once.
+  auto finishClosing(const std::shared_ptr<SessionRegistry::Session> &session, bool removeEntryWhenEmpty) -> void
+  {
+    if (session->outboundGate != nullptr)
+    {
+      session->outboundGate->close();
+    }
+
+    // The transport no longer serves the session: its streams, queued
+    // messages and legacy buffers go with it. Mutate-then-post: outside the
+    // registry mutex — the transport never sees the registry mutex.
+    streamableServer.removeSession(session->id);
+
+    const std::shared_ptr<Server> server = session->server;
+    if (!removeEntryWhenEmpty)
+    {
+      stopScheduler->schedule(server);
       return;
     }
 
-    bool runInline = false;
-    {
-      const std::scoped_lock lock(stopPoolMutex);
-      if (stopPoolShutDown)
+    const std::shared_ptr<SessionRegistry> registry = sessionRegistry;
+    const std::shared_ptr<ServerStopScheduler> scheduler = stopScheduler;
+    session->scope.onEmpty(
+      [registry, session, server, scheduler]() mutable -> void
       {
-        runInline = true;
-      }
-      else
-      {
-        if (!sessionStopPool)
+        std::shared_ptr<Server> serverToStop;
         {
-          sessionStopPool = std::make_unique<boost::asio::thread_pool>(kSessionStopWorkerCount);
+          const std::scoped_lock lock(registry->mutex);
+          const auto it = registry->sessions.find(session->id);
+          if (it != registry->sessions.end() && it->second == session)
+          {
+            registry->sessions.erase(it);
+            serverToStop = server;
+          }
         }
-        boost::asio::post(*sessionStopPool,
-                          [server = std::move(server)]() mutable -> void
-                          {
-                            try
-                            {
-                              server->stop();
-                            }
-                            catch (...)
-                            {
-                              ::detail::suppressException();
-                            }
-                          });
-        return;
-      }
-    }
-
-    if (runInline)
-    {
-      try
-      {
-        server->stop();
-      }
-      catch (...)
-      {
-        ::detail::suppressException();
-      }
-    }
+        if (serverToStop != nullptr)
+        {
+          scheduler->schedule(std::move(serverToStop));
+        }
+      });
+    session->scope.close();
   }
 
-  auto removeServer(const std::string &sessionId) -> void
+  /// Discards a session whose creation failed: the entry leaves the registry,
+  /// the outbound gate closes and the server stops off the request thread.
+  /// The session never reached the transport (its initialize did not
+  /// succeed), so the removeSession() of finishClosing() is a no-op.
+  auto abandonSession(const std::shared_ptr<SessionRegistry::Session> &session) -> void
   {
-    std::shared_ptr<Server> serverToStop;
-    std::shared_ptr<SessionOutboundGate> gateToClose;
     {
-      const std::scoped_lock lock(sessionMutex);
-      const auto it = sessionServers.find(sessionId);
-      if (it != sessionServers.end())
+      const std::scoped_lock lock(sessionRegistry->mutex);
+      const auto it = sessionRegistry->sessions.find(session->id);
+      if (it != sessionRegistry->sessions.end() && it->second == session)
       {
-        serverToStop = std::move(it->second.server);
-        gateToClose = std::move(it->second.outboundGate);
-        sessionServers.erase(it);
+        sessionRegistry->sessions.erase(it);
       }
     }
-
-    // Close the session's outbound gate before removing transport state so
-    // nothing its still-stopping server emits can re-create pending queues
-    // or deliver stale notifications to a later session.
-    if (gateToClose)
-    {
-      gateToClose->close();
-    }
-
-    // Clear transport-level session/stream state immediately so subsequent
-    // requests see 404 without waiting on offloaded task-worker joins.
-    streamableServer.removeSession(sessionId);
-
-    // Offload server->stop() off the HTTP worker thread so joining any
-    // in-flight task workers cannot stall other sessions.
-    scheduleServerStop(std::move(serverToStop));
+    finishClosing(session, /*removeEntryWhenEmpty=*/false);
   }
 
-  auto removeServer(const std::optional<std::string> &sessionId) -> void
+  /// Commits a created session: Creating -> Active. Returns false when the
+  /// entry already left the registry (stop() raced the creation).
+  // NOLINTNEXTLINE(readability-make-member-function-const) - writes the session state in the shared registry
+  auto commitSession(const std::shared_ptr<SessionRegistry::Session> &session) -> bool
   {
-    if (sessionId.has_value())
+    bool publishedWhileStopping = false;
     {
-      removeServer(*sessionId);
+      const std::scoped_lock lock(sessionRegistry->mutex);
+      const auto it = sessionRegistry->sessions.find(session->id);
+      if (it == sessionRegistry->sessions.end() || it->second != session)
+      {
+        return false;
+      }
+      session->state = SessionRegistry::State::kActive;
+      publishedWhileStopping = sessionRegistry->serversStopping;
     }
+
+    if (publishedWhileStopping)
+    {
+      session->server->core_->cancelTasksThenStopOutboundRequests();
+    }
+    return true;
+  }
+
+  /// Reserves a Creating slot for a new session. Frees capacity first (idle
+  /// and LRU eviction down to maxSessionCount - 1); the slot counts against
+  /// maxSessionCount and is never evicted while creating (row G-07).
+  /// Returns nullptr when no slot is available.
+  auto reserveSession(const std::string &sessionId) -> std::shared_ptr<SessionRegistry::Session>
+  {
+    if (sessionRegistry->maxCount.has_value() && *sessionRegistry->maxCount > 0)
+    {
+      evictStaleSessions(*sessionRegistry->maxCount - 1);
+    }
+    else
+    {
+      evictStaleSessions();
+    }
+
+    const std::scoped_lock lock(sessionRegistry->mutex);
+    if (sessionRegistry->maxCount.has_value() && sessionRegistry->sessions.size() >= *sessionRegistry->maxCount)
+    {
+      return nullptr;
+    }
+
+    auto session = std::make_shared<SessionRegistry::Session>();
+    session->id = sessionId;
+    session->lastActivity.store(std::chrono::steady_clock::now());
+    if (!sessionRegistry->sessions.emplace(sessionId, session).second)
+    {
+      return nullptr;
+    }
+    return session;
   }
 
   /// Cancels the tasks of every server the runner holds, then completes
@@ -371,24 +584,22 @@ struct StreamableHttpServerRunner::Impl
   /// waits on a peer's reply on an HTTP I/O thread returns and the runtime
   /// can join that thread. Servers keep serving otherwise, except that they
   /// start no new task worker; stopAllServers() stops them afterwards.
+  // NOLINTNEXTLINE(readability-make-member-function-const) - sets the registry stopping flag and cancels the servers' tasks
   auto cancelTasksThenStopOutboundRequestsOfAllServers() -> void
   {
     std::vector<std::shared_ptr<Server>> servers;
     {
-      const std::scoped_lock lock(sessionMutex);
-      serversStopping = true;
-      servers.reserve(sessionServers.size() + 3);
-      for (const auto &pair : sessionServers)
+      const std::scoped_lock lock(sessionRegistry->mutex);
+      sessionRegistry->serversStopping = true;
+      servers.reserve(sessionRegistry->sessions.size() + 3);
+      for (const auto &[sessionId, session] : sessionRegistry->sessions)
       {
-        servers.push_back(pair.second.server);
+        static_cast<void>(sessionId);
+        servers.push_back(session->server);
       }
-      servers.push_back(singleServer);
-      servers.push_back(statelessServer);
-    }
-
-    {
-      const std::scoped_lock lock(spareMutex);
-      servers.push_back(spareServer);
+      servers.push_back(sessionRegistry->singleServer);
+      servers.push_back(sessionRegistry->statelessServer);
+      servers.push_back(sessionRegistry->spareServer);
     }
 
     for (const std::shared_ptr<Server> &server : servers)
@@ -402,52 +613,49 @@ struct StreamableHttpServerRunner::Impl
 
   auto stopAllServers() -> void
   {
+    std::vector<std::shared_ptr<SessionRegistry::Session>> sessions;
     std::vector<std::shared_ptr<Server>> serversToStop;
-    std::vector<std::shared_ptr<SessionOutboundGate>> gatesToClose;
     std::shared_ptr<Server> singleServerToStop;
     std::shared_ptr<Server> statelessServerToStop;
-    std::unique_ptr<boost::asio::thread_pool> stopPoolToJoin;
 
     {
-      const std::scoped_lock lock(sessionMutex);
+      const std::scoped_lock lock(sessionRegistry->mutex);
 
-      // Collect all per-session servers and their outbound gates
-      serversToStop.reserve(sessionServers.size());
-      gatesToClose.reserve(sessionServers.size());
-      for (auto &pair : sessionServers)
+      // Collect every session and its server.
+      sessions.reserve(sessionRegistry->sessions.size());
+      serversToStop.reserve(sessionRegistry->sessions.size());
+      for (auto &[sessionId, session] : sessionRegistry->sessions)
       {
-        serversToStop.push_back(std::move(pair.second.server));
-        gatesToClose.push_back(std::move(pair.second.outboundGate));
+        static_cast<void>(sessionId);
+        if (session->state == SessionRegistry::State::kActive)
+        {
+          session->state = SessionRegistry::State::kClosing;
+        }
+        sessions.push_back(session);
+        serversToStop.push_back(session->server);
       }
-      sessionServers.clear();
+      sessionRegistry->sessions.clear();
 
-      // Collect single server
-      singleServerToStop = singleServer;
-      singleServer.reset();
-
-      // Collect stateless server
-      statelessServerToStop = statelessServer;
-      statelessServer.reset();
+      singleServerToStop = std::exchange(sessionRegistry->singleServer, nullptr);
+      statelessServerToStop = std::exchange(sessionRegistry->statelessServer, nullptr);
+      sessionRegistry->spareServer.reset();
     }
 
-    {
-      const std::scoped_lock lock(spareMutex);
-      spareServer.reset();
-    }
+    // Later schedules run inline: the pool is shut down before the servers
+    // stop, and joined after them.
+    stopScheduler->markShutDown();
 
+    // Close every session's outbound gate and drop its transport state
+    // (streams, queued messages, legacy buffers) outside the registry mutex.
+    // The entries are already out of the registry, so a deferred onEmpty
+    // callback of one of these sessions is a no-op.
+    for (const auto &session : sessions)
     {
-      const std::scoped_lock lock(stopPoolMutex);
-      stopPoolShutDown = true;
-      stopPoolToJoin = std::move(sessionStopPool);
-    }
-
-    // Close per-session outbound gates before stopping servers outside lock
-    for (const auto &gate : gatesToClose)
-    {
-      if (gate)
+      if (session->outboundGate != nullptr)
       {
-        gate->close();
+        session->outboundGate->close();
       }
+      streamableServer.removeSession(session->id);
     }
 
     // Stop all per-session servers outside lock
@@ -491,215 +699,233 @@ struct StreamableHttpServerRunner::Impl
 
     // Wait for any previously-offloaded DELETE/eviction server stops to finish
     // before returning from runner shutdown / destroying transportHandle.
-    if (stopPoolToJoin)
-    {
-      stopPoolToJoin->join();
-    }
+    stopScheduler->joinIfStarted();
   }
-  /// Evict idle and/or over-capacity sessions.
-  /// @param excludeSessionId When set, that session is never idle-evicted or LRU-evicted
-  ///        (used for the session currently being served so a concurrent request cannot
-  ///        kill it between lookup and handler dispatch).
-  /// @param targetMax When set, LRU-evict down to this count instead of options.maxSessionCount.
-  ///        Used to free a slot before accepting a new session (targetMax = maxSessionCount - 1).
+  /// Evict idle and/or over-capacity sessions. Only sessions with an empty
+  /// scope (no admitted request in flight) are candidates: a session with a
+  /// request in flight is never evicted, and a Creating session counts
+  /// against maxSessionCount but is never evicted (rows G-06, G-07).
+  /// @param targetMax When set, LRU-evict down to this count instead of
+  ///        options.maxSessionCount (used to free a slot before reserving a
+  ///        new session).
   // NOLINTNEXTLINE(readability-function-cognitive-complexity)
-  auto evictStaleSessions(const std::optional<std::string> &excludeSessionId = std::nullopt, std::optional<std::size_t> targetMax = std::nullopt) -> void
+  auto evictStaleSessions(std::optional<std::size_t> targetMax = std::nullopt) -> void
   {
-    const bool hasIdleTimeout = options.idleSessionTimeout.has_value();
-    const std::optional<std::size_t> effectiveMax = targetMax.has_value() ? targetMax : options.maxSessionCount;
-    const bool hasMaxCount = effectiveMax.has_value();
+    const bool hasIdleTimeout = sessionRegistry->idleTimeout.has_value();
+    const std::optional<std::size_t> effectiveMax = targetMax.has_value() ? targetMax : sessionRegistry->maxCount;
 
-    if (!hasIdleTimeout && !hasMaxCount)
+    if (!hasIdleTimeout && !effectiveMax.has_value())
     {
       return;
     }
 
-    struct EvictedSession
-    {
-      std::string sessionId;
-      std::shared_ptr<Server> server;
-      std::shared_ptr<SessionOutboundGate> outboundGate;
-    };
-
+    std::vector<std::shared_ptr<SessionRegistry::Session>> closing;
     const auto now = std::chrono::steady_clock::now();
-    std::vector<EvictedSession> evictedServers;
 
     {
-      const std::scoped_lock lock(sessionMutex);
+      const std::scoped_lock lock(sessionRegistry->mutex);
 
-      // Phase 1: Collect idle-expired sessions (never the excluded active session)
+      // Phase 1: collect idle-expired sessions.
       if (hasIdleTimeout)
       {
-        for (auto it = sessionServers.begin(); it != sessionServers.end();)
+        for (const auto &[sessionId, session] : sessionRegistry->sessions)
         {
-          if (excludeSessionId.has_value() && it->first == *excludeSessionId)
+          static_cast<void>(sessionId);
+          if (session->state != SessionRegistry::State::kActive || session->inFlight.load() != 0)
           {
-            ++it;
             continue;
           }
 
-          const auto idleDuration = now - it->second.lastActivity;
-          if (idleDuration >= *options.idleSessionTimeout)
+          const auto idleDuration = now - session->lastActivity.load();
+          if (idleDuration >= *sessionRegistry->idleTimeout)
           {
-            evictedServers.push_back(EvictedSession {it->first, std::move(it->second.server), std::move(it->second.outboundGate)});
-            it = sessionServers.erase(it);
-          }
-          else
-          {
-            ++it;
+            session->state = SessionRegistry::State::kClosing;
+            closing.push_back(session);
           }
         }
       }
 
-      // Phase 2: If still over capacity, evict LRU excess (skip excluded session)
-      if (hasMaxCount && sessionServers.size() > *effectiveMax)
+      // Phase 2: if still over capacity, evict the least-recently-active excess.
+      if (effectiveMax.has_value() && sessionRegistry->sessions.size() > *effectiveMax)
       {
-        const std::size_t excess = sessionServers.size() - *effectiveMax;
+        const std::size_t excess = sessionRegistry->sessions.size() - *effectiveMax;
 
-        std::vector<std::pair<std::string, std::chrono::steady_clock::time_point>> sorted;
-        sorted.reserve(sessionServers.size());
-        for (const auto &[sessionId, entry] : sessionServers)
+        std::vector<std::pair<std::chrono::steady_clock::time_point, std::shared_ptr<SessionRegistry::Session>>> sorted;
+        sorted.reserve(sessionRegistry->sessions.size());
+        for (const auto &[sessionId, session] : sessionRegistry->sessions)
         {
-          if (excludeSessionId.has_value() && sessionId == *excludeSessionId)
+          static_cast<void>(sessionId);
+          if (session->state != SessionRegistry::State::kActive || session->inFlight.load() != 0)
           {
             continue;
           }
-          sorted.emplace_back(sessionId, entry.lastActivity);
+          sorted.emplace_back(session->lastActivity.load(), session);
         }
 
-        // Only the oldest `excess` entries are needed
+        // Only the oldest `excess` candidates are needed.
+        const auto byOldestActivity = [](const auto &left, const auto &right) -> bool { return left.first < right.first; };
         if (sorted.size() > excess)
         {
-          std::partial_sort(sorted.begin(),
-                            sorted.begin() + static_cast<std::ptrdiff_t>(excess),
-                            sorted.end(),
-                            [](const auto &left, const auto &right) -> bool { return left.second < right.second; });
+          std::partial_sort(sorted.begin(), sorted.begin() + static_cast<std::ptrdiff_t>(excess), sorted.end(), byOldestActivity);
         }
         else
         {
-          std::sort(sorted.begin(), sorted.end(), [](const auto &left, const auto &right) -> bool { return left.second < right.second; });
+          std::sort(sorted.begin(), sorted.end(), byOldestActivity);
         }
 
         for (std::size_t i = 0; i < excess && i < sorted.size(); ++i)
         {
-          const auto mapIt = sessionServers.find(sorted[i].first);
-          if (mapIt != sessionServers.end())
-          {
-            evictedServers.push_back(EvictedSession {mapIt->first, std::move(mapIt->second.server), std::move(mapIt->second.outboundGate)});
-            sessionServers.erase(mapIt);
-          }
+          sorted[i].second->state = SessionRegistry::State::kClosing;
+          closing.push_back(sorted[i].second);
         }
       }
-    }  // release sessionMutex
+    }  // release the registry mutex
 
-    // Close each evicted session's outbound gate before removing transport
-    // state, then offload server stop so HTTP threads never stall on joins.
-    for (auto &evicted : evictedServers)
+    // Close each evicted session's outbound gate before removing its transport
+    // state, and offload the server stop so HTTP threads never stall on joins.
+    for (const auto &session : closing)
     {
-      if (evicted.outboundGate)
-      {
-        evicted.outboundGate->close();
-      }
-      streamableServer.removeSession(evicted.sessionId);
-      scheduleServerStop(std::move(evicted.server));
+      finishClosing(session, /*removeEntryWhenEmpty=*/true);
     }
   }
 
-  /// Resolve an existing per-session server under the session mutex.
-  /// Applies idle expiry for this session before refreshing lastActivity so an
-  /// already-expired session is not revived by the request that discovered it.
-  /// Returns nullptr when the session is missing or idle-expired (and removed).
-  auto resolveExistingSession(const std::string &sessionId) -> std::shared_ptr<Server>
+  /// Resolve an existing session's server under the registry mutex. Applies
+  /// idle expiry for this session before refreshing its activity, so an
+  /// already-expired session is not revived by the request that discovered
+  /// it; a session with a request in flight (a non-empty scope) is never
+  /// expired. Returns nullptr when the session is missing, creating or
+  /// closing (and cleans up an expired one).
+  auto resolveSession(const std::string &sessionId) -> std::shared_ptr<Server>
   {
-    std::shared_ptr<Server> expiredServer;
-    std::shared_ptr<SessionOutboundGate> expiredGate;
+    std::shared_ptr<SessionRegistry::Session> expired;
+    std::shared_ptr<Server> resolved;
     {
-      const std::scoped_lock lock(sessionMutex);
-      const auto it = sessionServers.find(sessionId);
-      if (it == sessionServers.end())
+      const std::scoped_lock lock(sessionRegistry->mutex);
+      const auto it = sessionRegistry->sessions.find(sessionId);
+      if (it == sessionRegistry->sessions.end())
       {
         return nullptr;
       }
 
-      if (options.idleSessionTimeout.has_value())
+      const std::shared_ptr<SessionRegistry::Session> session = it->second;
+      if (session->state == SessionRegistry::State::kActive)
       {
-        const auto idleDuration = std::chrono::steady_clock::now() - it->second.lastActivity;
-        if (idleDuration >= *options.idleSessionTimeout)
+        if (sessionRegistry->idleTimeout.has_value() && session->inFlight.load() == 0)
         {
-          expiredServer = std::move(it->second.server);
-          expiredGate = std::move(it->second.outboundGate);
-          sessionServers.erase(it);
+          const auto idleDuration = std::chrono::steady_clock::now() - session->lastActivity.load();
+          if (idleDuration >= *sessionRegistry->idleTimeout)
+          {
+            expired = session;
+            session->state = SessionRegistry::State::kClosing;
+            sessionRegistry->sessions.erase(it);
+          }
+        }
+
+        if (!expired)
+        {
+          session->lastActivity.store(std::chrono::steady_clock::now());
+          resolved = session->server;
         }
       }
-
-      if (!expiredServer)
-      {
-        it->second.lastActivity = std::chrono::steady_clock::now();
-        return it->second.server;
-      }
     }
 
-    // Finish idle-expiry cleanup outside the lock without stalling HTTP threads.
-    if (expiredGate)
+    if (expired != nullptr)
     {
-      expiredGate->close();
+      // The scope was empty (checked under the mutex) and the entry is
+      // already out of the registry: finish the cleanup directly.
+      finishClosing(expired, /*removeEntryWhenEmpty=*/false);
     }
-    streamableServer.removeSession(sessionId);
-    scheduleServerStop(std::move(expiredServer));
-    return nullptr;
+    return resolved;
   }
 
-  auto loadSingleServer() -> std::shared_ptr<Server>
+  auto loadSingleServer() const -> std::shared_ptr<Server>
   {
-    const std::scoped_lock lock(sessionMutex);
-    return singleServer;
+    const std::scoped_lock lock(sessionRegistry->mutex);
+    return sessionRegistry->singleServer;
   }
 
   /// Returns the shared stateless ("modern") server instance, creating and
   /// publishing it race-safely on first use. One instance serves all modern
   /// requests concurrently; server-side outbound messages target the
-  /// request-scoped SSE stream via context.streamId when set, else fall back
-  /// to session-keyed delivery.
+  /// request-scoped SSE stream via context.streamId (a message without one
+  /// has no target and is dropped — row G-25).
+  ///
+  /// Single-flight creation (the concurrency suite asserts factoryCount == 1
+  /// under 8 simultaneous first requests) comes from the registry state: the
+  /// statelessCreating reservation. The user's factory and Server::start()
+  /// run outside every lock (row G-24); a request that finds the reservation
+  /// taken waits for the publication on its own thread.
   auto loadStatelessServer() -> std::shared_ptr<Server>
   {
-    // Single-flight creation: the factory may be expensive and must run
-    // exactly once (the concurrency suite asserts factoryCount == 1 under 8
-    // simultaneous first requests). Constructing and starting under
-    // sessionMutex is what guarantees that; the critical section covers only
-    // the one-time bootstrap, never steady-state request handling.
-    std::shared_ptr<Server> published;
-    bool publishedWhileStopping = false;
+    const std::shared_ptr<SessionRegistry> registry = sessionRegistry;
+    for (;;)
     {
-      const std::scoped_lock lock(sessionMutex);
-      if (statelessServer)
       {
-        return statelessServer;
+        const std::scoped_lock lock(registry->mutex);
+        if (registry->statelessServer != nullptr)
+        {
+          return registry->statelessServer;
+        }
+        if (!registry->statelessCreating)
+        {
+          registry->statelessCreating = true;
+          break;
+        }
       }
 
-      auto candidate = createServerWithSharedPools();
+      // Another thread is creating: wait for the publication. The creator
+      // runs the factory and start() outside every lock, so publication
+      // cannot happen under this mutex.
+      std::unique_lock lock(registry->mutex);
+      registry->statelessPublished.wait(lock, [registry]() -> bool { return registry->statelessServer != nullptr || !registry->statelessCreating; });
+    }
+
+    std::shared_ptr<Server> candidate;
+    try
+    {
+      candidate = createServerWithSharedPools();
+      const std::shared_ptr<TransportHandle> handle = transportHandle;
       candidate->setOutboundMessageSender(
-        [handle = transportHandle](const jsonrpc::RequestContext &msgContext, const jsonrpc::Message &message) -> void
+        [handle](const jsonrpc::RequestContext &msgContext, const jsonrpc::Message &message) -> void
         {
           // Server-initiated messages are best-effort: a stream that is gone
           // (terminated, expired, overflowed) or a closed runner drops them.
-          static_cast<void>(handle->use(
-            [&msgContext, &message](transport::http::StreamableHttpServer &server) -> bool
-            {
-              if (msgContext.streamId.has_value())
-              {
-                return server.enqueueServerMessageToStream(*msgContext.streamId, message);
-              }
-
-              return server.enqueueServerMessage(message, msgContext.sessionId);
-            }));
+          // A stateless message is addressed to its request stream; without
+          // one it has no target on the wire — the modern revision has no
+          // session and no session-less GET stream — so it is dropped instead
+          // of queued under the key a session-less legacy GET drains
+          // (row G-25).
+          if (!msgContext.streamId.has_value())
+          {
+            return;
+          }
+          static_cast<void>(handle->use([&msgContext, &message](transport::http::StreamableHttpServer &server) -> bool
+                                        { return server.enqueueServerMessageToStream(*msgContext.streamId, message); }));
         });
 
       // Start BEFORE publishing so concurrent handlers never observe an unstarted server.
       candidate->start();
-      statelessServer = std::move(candidate);
-      published = statelessServer;
-      publishedWhileStopping = serversStopping;
     }
+    catch (...)
+    {
+      {
+        const std::scoped_lock lock(registry->mutex);
+        registry->statelessCreating = false;
+      }
+      registry->statelessPublished.notify_all();
+      throw;
+    }
+
+    std::shared_ptr<Server> published;
+    bool publishedWhileStopping = false;
+    {
+      const std::scoped_lock lock(registry->mutex);
+      registry->statelessServer = std::move(candidate);
+      published = registry->statelessServer;
+      registry->statelessCreating = false;
+      publishedWhileStopping = registry->serversStopping;
+    }
+    registry->statelessPublished.notify_all();
 
     if (publishedWhileStopping)
     {
@@ -710,13 +936,14 @@ struct StreamableHttpServerRunner::Impl
 
   /// The server for the next session, single or stateless instance: the one
   /// start() validated if it is still unused, otherwise a new one.
+  // NOLINTNEXTLINE(readability-make-member-function-const) - takes the spare server out of the registry
   auto createServerWithSharedPools() -> std::shared_ptr<Server>
   {
     {
-      const std::scoped_lock lock(spareMutex);
-      if (spareServer)
+      const std::scoped_lock lock(sessionRegistry->mutex);
+      if (sessionRegistry->spareServer != nullptr)
       {
-        return std::exchange(spareServer, nullptr);
+        return std::exchange(sessionRegistry->spareServer, nullptr);
       }
     }
 
@@ -849,8 +1076,8 @@ struct StreamableHttpServerRunner::Impl
 
     std::shared_ptr<Server> server;
     {
-      const std::scoped_lock lock(sessionMutex);
-      server = statelessServer;
+      const std::scoped_lock lock(sessionRegistry->mutex);
+      server = sessionRegistry->statelessServer;
     }
 
     if (server && server->subscriptionRegistry())
@@ -902,12 +1129,12 @@ struct StreamableHttpServerRunner::Impl
           return result;
         }
 
-        // Prefer existing session: resolve under lock (idle-expiry + activity refresh)
+        // Prefer existing session: resolve (idle expiry + activity refresh)
         // before opportunistic eviction of *other* sessions.
-        server = resolveExistingSession(*routingSessionId);
-        if (server)
+        server = resolveSession(*routingSessionId);
+        if (server != nullptr)
         {
-          evictStaleSessions(routingSessionId);
+          evictStaleSessions();
           result.response = server->handleRequest(context, request).get();
           return result;
         }
@@ -928,109 +1155,83 @@ struct StreamableHttpServerRunner::Impl
           return result;
         }
 
-        // Free a slot when already at capacity (LRU down to max-1), then create
-        if (options.maxSessionCount.has_value())
+        // Reserve the session in the registry. Single-flight comes from the
+        // reserved Creating slot — it counts against maxSessionCount and is
+        // never evicted while creating (row G-07); the factory and start()
+        // below run outside every lock (row G-24).
+        const std::shared_ptr<SessionRegistry::Session> session = reserveSession(*routingSessionId);
+        if (session == nullptr)
         {
-          evictStaleSessions(std::nullopt, *options.maxSessionCount > 0 ? std::optional<std::size_t>(*options.maxSessionCount - 1) : std::optional<std::size_t>(0));
-          {
-            const std::scoped_lock lock(sessionMutex);
-            if (sessionServers.size() >= *options.maxSessionCount)
-            {
-              result.response = jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "Maximum session count reached"), request.id);
-              return result;
-            }
-          }
-        }
-        else
-        {
-          evictStaleSessions();
+          result.response = jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "Maximum session count reached"), request.id);
+          return result;
         }
 
-        // Transactional create: build/start/initialize outside the map, commit on success
-        server = createServerWithSharedPools();
-        const auto outboundGate = std::make_shared<SessionOutboundGate>(transportHandle);
-        server->setOutboundMessageSender(
-          [handle = outboundGate, sessionId = *routingSessionId](const jsonrpc::RequestContext &msgContext, const jsonrpc::Message &message) -> void
-          {
-            // NOLINTNEXTLINE(misc-const-correctness)
-            std::optional<std::string> targetSessionId = msgContext.sessionId.has_value() ? msgContext.sessionId : sessionId;
-            // Server-initiated messages are best-effort.
-            static_cast<void>(
-              handle->use([&message, &targetSessionId](transport::http::StreamableHttpServer &server) -> bool { return server.enqueueServerMessage(message, targetSessionId); }));
-          });
-
-        server->start();
-
+        // Transactional create: build/start/initialize outside the registry,
+        // commit on success, discard the reservation on any failure.
+        std::shared_ptr<Server> sessionServer;
         try
         {
-          result.response = server->handleRequest(context, request).get();
+          sessionServer = createServerWithSharedPools();
+          const std::shared_ptr<SessionOutboundGate> gate = std::make_shared<SessionOutboundGate>(transportHandle);
+          {
+            const std::scoped_lock lock(sessionRegistry->mutex);
+            session->server = sessionServer;
+            session->outboundGate = gate;
+          }
+
+          // The sender captures the entry, not the id string: its gate closes
+          // when the session closes, so a reused id can never reach this
+          // server's messages again (plan 6.8). The entry reference is weak —
+          // a strong one would pin the server through the entry the sender
+          // lives in.
+          const std::weak_ptr<SessionRegistry::Session> weakSession = session;
+          sessionServer->setOutboundMessageSender(
+            [gate, weakSession](const jsonrpc::RequestContext &msgContext, const jsonrpc::Message &message) -> void
+            {
+              // Server-initiated messages are best-effort: an entry that left
+              // the registry drops them.
+              const std::shared_ptr<SessionRegistry::Session> entry = weakSession.lock();
+              if (!entry)
+              {
+                return;
+              }
+              // NOLINTNEXTLINE(misc-const-correctness)
+              std::optional<std::string> targetSessionId = msgContext.sessionId.has_value() ? msgContext.sessionId : entry->id;
+              static_cast<void>(
+                gate->use([&message, &targetSessionId](transport::http::StreamableHttpServer &server) -> bool { return server.enqueueServerMessage(message, targetSessionId); }));
+            });
+
+          sessionServer->start();
         }
         catch (...)
         {
-          outboundGate->close();
-          try
-          {
-            server->stop();
-          }
-          catch (...)
-          {
-            ::detail::suppressException();
-          }
+          abandonSession(session);
+          throw;
+        }
+
+        try
+        {
+          result.response = sessionServer->handleRequest(context, request).get();
+        }
+        catch (...)
+        {
+          abandonSession(session);
           throw;
         }
 
         if (!result.response.has_value() || std::holds_alternative<jsonrpc::ErrorResponse>(*result.response))
         {
-          outboundGate->close();
-          try
-          {
-            server->stop();
-          }
-          catch (...)
-          {
-            ::detail::suppressException();
-          }
+          abandonSession(session);
           return result;
         }
 
-        // Commit only if no other thread won the race for this session id.
-        // If concurrent creates pushed us over max, roll our insert back.
-        bool committed = false;
-        bool overCapacity = false;
-        bool publishedWhileStopping = false;
+        if (!commitSession(session))
         {
-          const std::scoped_lock lock(sessionMutex);
-          auto [it, inserted] = sessionServers.try_emplace(*routingSessionId, SessionEntry {server, outboundGate, std::chrono::steady_clock::now()});
-          committed = inserted;
-          if (inserted && options.maxSessionCount.has_value() && sessionServers.size() > *options.maxSessionCount)
-          {
-            sessionServers.erase(it);
-            overCapacity = true;
-            committed = false;
-          }
-          publishedWhileStopping = committed && serversStopping;
-        }
-
-        if (publishedWhileStopping)
-        {
-          server->core_->cancelTasksThenStopOutboundRequests();
-        }
-
-        if (!committed)
-        {
-          outboundGate->close();
-          try
-          {
-            server->stop();
-          }
-          catch (...)
-          {
-            ::detail::suppressException();
-          }
-          if (overCapacity)
-          {
-            result.response = jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "Maximum session count reached"), request.id);
-          }
+          // stop() raced the creation: the entry already left the registry.
+          // End the server's waits like a server published during stop, and
+          // stop it off the request thread.
+          sessionServer->core_->cancelTasksThenStopOutboundRequests();
+          stopScheduler->schedule(sessionServer);
         }
         return result;
       }
@@ -1058,17 +1259,17 @@ struct StreamableHttpServerRunner::Impl
 
         bool publishedWhileStopping = false;
         {
-          const std::scoped_lock lock(sessionMutex);
-          if (singleServer)
+          const std::scoped_lock lock(sessionRegistry->mutex);
+          if (sessionRegistry->singleServer != nullptr)
           {
             // Another thread published first — use theirs and discard ours
-            server = singleServer;
+            server = sessionRegistry->singleServer;
           }
           else
           {
-            singleServer = candidate;
+            sessionRegistry->singleServer = candidate;
             server = candidate;
-            publishedWhileStopping = serversStopping;
+            publishedWhileStopping = sessionRegistry->serversStopping;
           }
         }
 
@@ -1126,13 +1327,13 @@ struct StreamableHttpServerRunner::Impl
           return false;
         }
 
-        server = resolveExistingSession(*routingSessionId);
+        server = resolveSession(*routingSessionId);
         if (!server)
         {
           evictStaleSessions();
           return false;
         }
-        evictStaleSessions(routingSessionId);
+        evictStaleSessions();
       }
       else
       {
@@ -1175,13 +1376,13 @@ struct StreamableHttpServerRunner::Impl
           return false;
         }
 
-        server = resolveExistingSession(*routingSessionId);
+        server = resolveSession(*routingSessionId);
         if (!server)
         {
           evictStaleSessions();
           return false;
         }
-        evictStaleSessions(routingSessionId);
+        evictStaleSessions();
       }
       else
       {
@@ -1266,13 +1467,10 @@ auto StreamableHttpServerRunner::start() -> void
     return;
   }
 
+  impl_->stopScheduler->rearm();
   {
-    const std::scoped_lock lock(impl_->stopPoolMutex);
-    impl_->stopPoolShutDown = false;
-  }
-  {
-    const std::scoped_lock lock(impl_->sessionMutex);
-    impl_->serversStopping = false;
+    const std::scoped_lock lock(impl_->sessionRegistry->mutex);
+    impl_->sessionRegistry->serversStopping = false;
   }
   // A server that would refuse to start (Server::validateStart) stops the
   // runner's start before it accepts connections; the reason reaches the
@@ -1291,8 +1489,8 @@ auto StreamableHttpServerRunner::start() -> void
       throw;
     }
 
-    const std::scoped_lock lock(impl_->spareMutex);
-    impl_->spareServer = std::move(probe);
+    const std::scoped_lock lock(impl_->sessionRegistry->mutex);
+    impl_->sessionRegistry->spareServer = std::move(probe);
   }
 
   // The callbacks capture the state, not this runner object: a move hands
@@ -1341,7 +1539,7 @@ auto StreamableHttpServerRunner::start() -> void
     const std::string_view sessionId = transport::http::detail::trimAsciiWhitespace(*sessionIdHeader);
     if (transport::http::isValidSessionId(sessionId) && impl->streamableServer.sessionState(sessionId) != transport::http::SessionLookupState::kActive)
     {
-      impl->removeServer(std::string(sessionId));
+      impl->closeSession(std::string(sessionId));
     }
   };
 

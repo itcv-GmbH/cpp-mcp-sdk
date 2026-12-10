@@ -664,7 +664,7 @@ TEST_CASE("http runner: stop() returns while a handler awaits a client reply wit
 
 // ---- G-06 -----------------------------------------------------------------------
 
-TEST_CASE("http runner: a request that runs longer than idleSessionTimeout keeps its session answering", "[concurrency][gap][cm-prefix][GAP-P-502]")
+TEST_CASE("http runner: a request that runs longer than idleSessionTimeout keeps its session answering", "[concurrency][gap][GAP-P-502]")
 {
   const auto hooks = std::make_shared<Hooks>();
   mcp::server::StreamableHttpServerRunnerOptions options = makeRunnerOptions(true);
@@ -698,7 +698,7 @@ TEST_CASE("http runner: a request that runs longer than idleSessionTimeout keeps
   runner.stop();
 }
 
-TEST_CASE("http runner: a session with a request in flight is not evicted to make room for a new session", "[concurrency][gap][cm-prefix][GAP-P-503]")
+TEST_CASE("http runner: a session with a request in flight is not evicted to make room for a new session", "[concurrency][gap][GAP-P-503]")
 {
   const auto hooks = std::make_shared<Hooks>();
   mcp::server::StreamableHttpServerRunnerOptions options = makeRunnerOptions(true);
@@ -749,6 +749,46 @@ TEST_CASE("http runner: a session deleted while its POST was in flight leaves no
   CHECK(run.pendingSessionCount == 0);
 }
 
+TEST_CASE("http runner: a DELETE during an in-flight POST completes the POST, leaves no stream or queue state, and 404s the next request", "[concurrency][gap][GAP-P-514]")
+{
+  const auto hooks = std::make_shared<Hooks>();
+  hooks->notifyAfterHold.store(true);
+  mcp::server::StreamableHttpServerRunner runner(makeFactory(hooks), makeRunnerOptions(true));
+  runner.start();
+  const ReleaseOnExit release(hooks);
+  const std::string url = endpointUrl(runner);
+  const std::string sessionId = initializeSession(url);
+
+  // CM-12 (row GAP-06): the POST is in flight — its handler holds the
+  // session — and the session is deleted while the handler runs.
+  Exchange held(url, makePost(makeToolCallJson(2, "hold"), sessionId));
+  REQUIRE(hooks->holdEntered.waitFor(kMustHappen));
+
+  Exchange deletion(url, makeDelete(sessionId));
+  REQUIRE(deletion.waitFor(kMustHappen));
+  REQUIRE(deletion.get().statusCode == kHttpNoContent);
+
+  hooks->holdRelease.open();
+  REQUIRE(held.waitFor(kMustHappen));
+  // The POST completed with its answer: the registry transition does not
+  // abort an exchange in flight.
+  CHECK(isAnswerFor(held.get(), 2));
+  CHECK(hooks->afterHoldNotificationCalled.load());
+
+  // No stream or queue state exists for the id afterwards, in either layer:
+  // the late notification of the closing session was dropped, not queued.
+  CHECK(runner.streamCount() == 0);
+  CHECK(runner.pendingSessionCount() == 0);
+
+  // The next request with the id gets 404, and a fresh session still
+  // initializes: the deleted session left the registry completely.
+  CHECK(execute(url, makePost(makePingJson(3), sessionId)).statusCode == kHttpNotFound);
+  const std::string freshSessionId = initializeSession(url);
+  CHECK(isSuccessFor(execute(url, makePost(makePingJson(4), freshSessionId)), 4));
+
+  runner.stop();
+}
+
 // ---- G-07 -----------------------------------------------------------------------
 
 TEST_CASE("http runner: two overlapping initialize requests with maxSessionCount 1 leave exactly one session and refuse the other", "[concurrency][gap][GAP-P-505]")
@@ -791,9 +831,60 @@ TEST_CASE("http runner: two overlapping initialize requests with maxSessionCount
   runner.stop();
 }
 
+TEST_CASE("http runner: maxSessionCount 1 with two concurrent initialize requests leaves exactly one session and no orphan in either layer", "[concurrency][gap][GAP-P-515]")
+{
+  const auto hooks = std::make_shared<Hooks>();
+  hooks->blockedFactoryCall.store(2);
+  mcp::server::StreamableHttpServerRunnerOptions options = makeRunnerOptions(true);
+  options.maxSessionCount = 1;
+  mcp::server::StreamableHttpServerRunner runner(makeFactory(hooks), std::move(options));
+  runner.start();
+  const ReleaseOnExit release(hooks);
+  const std::string url = endpointUrl(runner);
+
+  // The stateless request takes the server start() validated, so the next
+  // session needs factory call 2 — which blocks and holds its Creating slot
+  // while the second initialize arrives (CM-12, row GAP-07).
+  static_cast<void>(execute(url, makeModernPost(10, "ping")));
+  REQUIRE(hooks->factoryCalls.load() == 1);
+
+  Exchange first(url, makePost(makeInitializeJson(1)));
+  REQUIRE(hooks->factoryEntered.waitFor(kMustHappen));
+
+  // The second initialize is refused: the reserved Creating slot counts
+  // against maxSessionCount and is never evicted.
+  Exchange second(url, makePost(makeInitializeJson(1)));
+  REQUIRE(second.waitFor(kMustHappen));
+  const mcp_http::ServerResponse secondResponse = second.get();
+
+  hooks->factoryRelease.open();
+  REQUIRE(first.waitFor(kMustHappen));
+  const mcp_http::ServerResponse firstResponse = first.get();
+
+  // Exactly one session: the creator won the id, the refused one carries an
+  // error and no id.
+  const std::optional<std::string> firstId = sessionIdOf(firstResponse);
+  REQUIRE(firstId.has_value());
+  CHECK_FALSE(sessionIdOf(secondResponse).has_value());
+  CHECK(isErrorResponse(secondResponse));
+
+  // No orphan in the registry layer: the refused request built no server of
+  // its own (the factory ran exactly twice: the start() spare and the winner).
+  CHECK(hooks->factoryCalls.load() == 2);
+
+  // No orphan in the transport layer: the refused session left no record,
+  // and the winner serves normally.
+  CHECK(runner.pendingSessionCount() == 0);
+  CHECK(runner.streamCount() == 0);
+  REQUIRE(execute(url, makePost(makeInitializedJson(), *firstId)).statusCode == kHttpAccepted);
+  CHECK(isSuccessFor(execute(url, makePost(makePingJson(3), *firstId)), 3));
+
+  runner.stop();
+}
+
 // ---- G-08 -----------------------------------------------------------------------
 
-TEST_CASE("http runner: after stop() and start() a session id of the first run gets HTTP 404", "[concurrency][gap][cm-prefix][GAP-P-506]")
+TEST_CASE("http runner: after stop() and start() a session id of the first run gets HTTP 404", "[concurrency][gap][GAP-P-506]")
 {
   const auto hooks = std::make_shared<Hooks>();
   mcp::server::StreamableHttpServerRunner runner(makeFactory(hooks), makeRunnerOptions(true));
@@ -812,7 +903,7 @@ TEST_CASE("http runner: after stop() and start() a session id of the first run g
   runner.stop();
 }
 
-TEST_CASE("http runner: stop() leaves no stream record or queued message of its sessions in the transport", "[concurrency][gap][cm-prefix][GAP-N-502]")
+TEST_CASE("http runner: stop() leaves no stream record or queued message of its sessions in the transport", "[concurrency][gap][GAP-N-502]")
 {
   const auto hooks = std::make_shared<Hooks>();
   mcp::server::StreamableHttpServerRunner runner(makeFactory(hooks), makeRunnerOptions(true));
@@ -870,21 +961,21 @@ TEST_CASE("http runner: destroying a moved-from runner leaves the moved-to runne
 
 // ---- G-24 -----------------------------------------------------------------------
 
-TEST_CASE("http runner: a request of an existing session is answered while the user's server factory is blocked", "[concurrency][gap][cm-prefix][GAP-P-509]")
+TEST_CASE("http runner: a request of an existing session is answered while the user's server factory is blocked", "[concurrency][gap][GAP-P-509]")
 {
   const BlockedFactoryRun run = probeWhileStatelessFactoryBlocked([](const std::string &sessionId) -> mcp_http::ServerRequest { return makePost(makePingJson(3), sessionId); });
   CHECK(run.answeredInTime);
   CHECK(run.status == kHttpOk);
 }
 
-TEST_CASE("http runner: a DELETE is answered while the user's server factory is blocked", "[concurrency][gap][cm-prefix][GAP-P-510]")
+TEST_CASE("http runner: a DELETE is answered while the user's server factory is blocked", "[concurrency][gap][GAP-P-510]")
 {
   const BlockedFactoryRun run = probeWhileStatelessFactoryBlocked([](const std::string &sessionId) -> mcp_http::ServerRequest { return makeDelete(sessionId); });
   CHECK(run.answeredInTime);
   CHECK(run.status == kHttpNoContent);
 }
 
-TEST_CASE("http runner: a request with an unknown session id gets 404 while the user's server factory is blocked", "[concurrency][gap][cm-prefix][GAP-P-511]")
+TEST_CASE("http runner: a request with an unknown session id gets 404 while the user's server factory is blocked", "[concurrency][gap][GAP-P-511]")
 {
   const BlockedFactoryRun run =
     probeWhileStatelessFactoryBlocked([](const std::string &) -> mcp_http::ServerRequest { return makePost(makePingJson(3), std::string(kUnknownSessionId)); });
@@ -894,7 +985,7 @@ TEST_CASE("http runner: a request with an unknown session id gets 404 while the 
 
 // ---- G-25 -----------------------------------------------------------------------
 
-TEST_CASE("http runner: a message the stateless server sends outside any request does not reach a session-less legacy GET", "[concurrency][gap][cm-prefix][GAP-N-503]")
+TEST_CASE("http runner: a message the stateless server sends outside any request does not reach a session-less legacy GET", "[concurrency][gap][GAP-N-503]")
 {
   const auto hooks = std::make_shared<Hooks>();
   mcp::server::StreamableHttpServerRunner runner(makeFactory(hooks), makeRunnerOptions(false));
