@@ -373,10 +373,15 @@ auto Server::Core::stop() -> void
     }
   }
 
+  // Cancel tasks and abort outbound requests before touching subscriptions:
+  // closeAll writes to sinks synchronously, and a peer that stopped reading
+  // blocks there, so cancellation must not wait behind it (plan 6.5: an
+  // in-progress write does not hold back the cancellation of other work).
+  cancelTasksThenStopOutboundRequests();
+
   // Subscriptions: close every open listen stream gracefully (cancelled
-  // notification + final empty result) before cancelling workers and stopping
-  // the session. Exceptions from custom sinks/completions must never skip
-  // outbound request abort or worker joining.
+  // notification + final empty result). Exceptions from custom sinks or
+  // completions must never skip the worker joining below.
   if (subscriptionRegistry_)
   {
     try
@@ -388,8 +393,6 @@ auto Server::Core::stop() -> void
       reportCurrentException(configuration_.sessionOptions.errorReporter, "Server::stop(closeAll)");
     }
   }
-
-  cancelTasksThenStopOutboundRequests();
 
   // Wait for the task work in flight. join() does not wait for frames on
   // stacks that are themselves inside stop(), so a task work that stops the
@@ -840,6 +843,11 @@ auto Server::Core::handleNotification(const jsonrpc::RequestContext &context, co
   if (notification.method == kCancelledNotificationMethod)
   {
     handleSubscriptionCancelled(context, notification);
+    // Route it to the Router as well: the Router marks the inbound request
+    // cancelled (so in-flight progress is suppressed) and runs any user
+    // handler registered for the method (G-35). It carries only
+    // params.requestId, so the legacy path applies; unknown ids are ignored.
+    router_.dispatchNotification(context, notification);
     return;
   }
 

@@ -424,7 +424,7 @@ auto docCommentBefore(const std::string &source, std::string_view declaration) -
 // as the subscription registry.
 // ---------------------------------------------------------------------------
 
-TEST_CASE("server: a notifications/cancelled reaches the handler registered for that method", "[concurrency][gap][cm-prefix][GAP-P-801]")
+TEST_CASE("server: a notifications/cancelled reaches the handler registered for that method", "[concurrency][gap][GAP-P-801]")
 {
   const std::shared_ptr<mcp::server::Server> server = makeServer();
   initialize(*server);
@@ -469,7 +469,7 @@ TEST_CASE("server: a notifications/cancelled reaches the handler registered for 
 // cancellation of the other operations (outbound requests, tasks).
 // ---------------------------------------------------------------------------
 
-TEST_CASE("server: stop releases a pending outbound request while a subscription sink write is blocked", "[concurrency][gap][cm-prefix][GAP-P-802]")
+TEST_CASE("server: stop releases a pending outbound request while a subscription sink write is blocked", "[concurrency][gap][GAP-P-802]")
 {
   const std::shared_ptr<mcp::server::Server> server = makeServer();
   server->setOutboundMessageSender([](const mcp::jsonrpc::RequestContext &, Message) -> void {});

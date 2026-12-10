@@ -1,8 +1,8 @@
 {
   "package": "GAP",
   "scenarios": [
-    {"id": "GAP-P-801", "polarity": "positive", "rows": ["GAP-35"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_server_subscriptions", "case": "server: a notifications/cancelled reaches the handler registered for that method", "state": "prefix"},
-    {"id": "GAP-P-802", "polarity": "positive", "rows": ["GAP-38"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_server_subscriptions", "case": "server: stop releases a pending outbound request while a subscription sink write is blocked", "state": "prefix"},
+    {"id": "GAP-P-801", "polarity": "positive", "rows": ["GAP-35"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_server_subscriptions", "case": "server: a notifications/cancelled reaches the handler registered for that method"},
+    {"id": "GAP-P-802", "polarity": "positive", "rows": ["GAP-38"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_server_subscriptions", "case": "server: stop releases a pending outbound request while a subscription sink write is blocked"},
     {"id": "GAP-N-801", "polarity": "negative", "rows": ["GAP-39"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_server_subscriptions", "case": "server: a listen opened after stop registers no subscription", "state": "prefix"},
     {"id": "GAP-N-802", "polarity": "negative", "rows": ["GAP-39"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_server_subscriptions", "case": "server: a listen opened while stop is closing subscriptions is not left open", "state": "prefix"},
     {"id": "GAP-P-803", "polarity": "positive", "rows": ["GAP-39"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_server_subscriptions", "case": "registry: destroying the registry completes each open subscription exactly once", "state": "prefix"},
