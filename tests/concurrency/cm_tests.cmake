@@ -146,6 +146,11 @@ set_tests_properties(
 # Package STD: stdio transports (plan section 8.11; registry package CM).
 mcp_add_cm_test(mcp_sdk_test_stdio_model concurrency/stdio_model_test.cpp)
 
+# Package SRV: server core and task execution (plan section 8.9; registry package CM).
+mcp_add_cm_test(mcp_sdk_test_server_task_model concurrency/server_task_model_test.cpp)
+# The task fixtures (ext_tasks_test_support.hpp) live next to the tasks suite.
+target_include_directories(mcp_sdk_test_server_task_model PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+
 # Teardown matrix (plan section 9.2; registry package CM).
 mcp_add_cm_test(mcp_sdk_test_concurrency_teardown_matrix
     concurrency/teardown_matrix/matrix_test.cpp

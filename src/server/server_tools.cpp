@@ -654,8 +654,7 @@ auto Server::Core::handleToolsCallRequest(const jsonrpc::RequestContext &context
     jsonrpc::RequestContext backgroundContext = context;
     const std::shared_ptr<util::TaskReceiver> taskReceiver = taskReceiver_;
     const std::shared_ptr<TaskWorkerState> workersState = taskWorkers_;
-    spawned = TaskWorkerState::spawn(
-      taskWorkers_,
+    spawned = startTaskWorker(
       createdTaskId,
       context,
       [taskId = createdTaskId,

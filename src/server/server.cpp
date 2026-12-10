@@ -331,42 +331,10 @@ auto Server::Core::destroy() noexcept -> void
     // Destructor must not throw.
   }
 
-  // If the last shared_ptr<Server> was dropped from inside one of this server's
-  // own task workers, stop() intentionally left workers unjoined to avoid
-  // self-deadlock. Detach the current worker thread (whose outer wrapper owns
-  // only shared_ptr<TaskWorkerState>) and join any remaining peer workers.
   if (taskWorkers_)
   {
-    const std::thread::id currentId = std::this_thread::get_id();
-    std::vector<std::shared_ptr<TaskWorkerState::Entry>> remaining;
-    {
-      const std::scoped_lock lock(taskWorkers_->mutex);
-      remaining.swap(taskWorkers_->entries);
-    }
-    for (const std::shared_ptr<TaskWorkerState::Entry> &entry : remaining)
-    {
-      if (!entry || !entry->thread.joinable())
-      {
-        continue;
-      }
-      if (entry->thread.get_id() == currentId)
-      {
-        entry->thread.detach();
-      }
-      else
-      {
-        try
-        {
-          entry->thread.join();
-        }
-        catch (...)
-        {
-          // Destructor must not throw.
-        }
-      }
-    }
-    // Gate any post-destruction epilogue work on a detached self-destructing
-    // worker and release the server's errorReporter before ~Server() returns.
+    // Gate any epilogue work that completes after this point and release the
+    // server's errorReporter before ~Server() returns.
     taskWorkers_->markDestroyed();
   }
 
@@ -385,6 +353,9 @@ auto Server::Core::start() -> void
   {
     const std::scoped_lock lock(taskWorkers_->mutex);
     taskWorkers_->stopping = false;
+    // A new epoch of task work: what the previous stop() closed and joined is
+    // done, and the work started from now on is tracked in this epoch.
+    taskEpochs_.push_back(tasksScope_.createChild());
   }
 }
 
@@ -394,6 +365,12 @@ auto Server::Core::stop() -> void
   {
     const std::scoped_lock lock(taskWorkers_->mutex);
     taskWorkers_->stopping = true;
+    // No task work starts any more: every epoch refuses a new lease from here
+    // on. What is in flight is cancelled below and joined after it.
+    for (::mcp::detail::AsyncScope &epoch : taskEpochs_)
+    {
+      epoch.close();
+    }
   }
 
   // Subscriptions: close every open listen stream gracefully (cancelled
@@ -414,9 +391,13 @@ auto Server::Core::stop() -> void
 
   cancelTasksThenStopOutboundRequests();
 
-  if (taskWorkers_)
+  // Wait for the task work in flight. join() does not wait for frames on
+  // stacks that are themselves inside stop(), so a task work that stops the
+  // server does not wait for itself, and two task works that stop at the same
+  // time do not wait for each other.
+  for (::mcp::detail::AsyncScope &epoch : taskEpochs_)
   {
-    joinTaskWorkersOnStop();
+    epoch.join();
   }
 
   static_cast<void>(router_.abortAllInboundRequests("Server is shutting down."));

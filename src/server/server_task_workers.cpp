@@ -4,12 +4,13 @@
 #include <mutex>
 #include <optional>
 #include <string>
-#include <thread>
 #include <utility>
 #include <variant>
 #include <vector>
 
 #include "mcp/server/server.hpp"
+
+#include <boost/asio/post.hpp>
 
 #include "mcp/jsonrpc/error_factories.hpp"
 #include "mcp/jsonrpc/error_response.hpp"
@@ -65,100 +66,139 @@ auto Server::Core::cancelTaskWorkerTargets(const std::vector<std::pair<jsonrpc::
   }
 }
 
-auto Server::Core::joinTaskWorkersOnStop() -> void
+/// What the posted task work carries beyond the work itself. Its destructor
+/// ends the task when the work was posted but never ran: the runtime was shut
+/// down and the queued work was destroyed without being executed.
+struct Server::Core::PostedTaskState
+{
+  std::shared_ptr<util::TaskReceiver> taskReceiver;
+  std::shared_ptr<util::TaskStore> taskStore;
+  /// The scalar routing fields only, as in the cancel entry: jsoncons
+  /// destructors in RequestContext allocate inside noexcept destructions.
+  jsonrpc::RequestContext context;
+  std::string taskId;
+  std::atomic<bool> ran {false};
+  PostedTaskState() = default;
+
+  PostedTaskState(const PostedTaskState &) = delete;
+  auto operator=(const PostedTaskState &) -> PostedTaskState & = delete;
+  PostedTaskState(PostedTaskState &&) = delete;
+  auto operator=(PostedTaskState &&) -> PostedTaskState & = delete;
+
+  ~PostedTaskState()
+  {
+    if (ran.load(std::memory_order_acquire))
+    {
+      return;
+    }
+    try
+    {
+      TaskWorkerState::endUnstartedTask(*taskReceiver, taskStore, context, taskId, TaskWorkerState::UnstartedTask::kWorkerNotStarted);
+    }
+    catch (...)
+    {
+      // Contained: queued handlers are destroyed during shutdown.
+    }
+  }
+};
+
+auto Server::Core::startTaskWorker(std::string taskId, const jsonrpc::RequestContext &context, std::function<void()> work) -> bool
 {
   const std::shared_ptr<TaskWorkerState> state = taskWorkers_;
-  const std::thread::id currentThreadId = std::this_thread::get_id();
+  if (!state)
+  {
+    return false;
+  }
 
-  bool calledFromWorker = false;
-  std::vector<std::pair<jsonrpc::RequestContext, std::string>> selfCancelTargets;
+  std::optional<::mcp::detail::AsyncScope::Lease> lease;
   {
     const std::scoped_lock lock(state->mutex);
-    state->stopping = true;
-    calledFromWorker = state->isWorkerThreadLocked(currentThreadId);
-    if (calledFromWorker)
+    if (state->stopping)
     {
-      state->collectCancelTargetsLocked(selfCancelTargets);
+      return false;
     }
-  }
-
-  if (calledFromWorker)
-  {
-    // Never join from inside a task worker (avoids both self-deadlock and
-    // mutual deadlock between two workers calling stop() concurrently).
-    cancelTaskWorkerTargets(selfCancelTargets);
-    return;
-  }
-
-  while (true)
-  {
-    std::vector<std::shared_ptr<TaskWorkerState::Entry>> workersToStop;
-    std::vector<std::pair<jsonrpc::RequestContext, std::string>> cancelTargets;
-    std::vector<std::thread::id> joinedIds;
+    if (taskEpochs_.empty())
     {
-      std::unique_lock<std::mutex> lock(state->mutex);
-      state->stopping = true;
-      state->extractStopBatchLocked(workersToStop, cancelTargets, joinedIds);
-      if (workersToStop.empty())
-      {
-        if (state->joiningThreadIds.empty())
-        {
-          break;
-        }
-        state->joinCv.wait(lock, [&state]() -> bool { return state->joiningThreadIds.empty(); });
-        continue;
-      }
+      // The server was never started: the work still has an epoch to be
+      // tracked in, and stop() closes and joins it.
+      taskEpochs_.push_back(tasksScope_.createChild());
+    }
+    lease = taskEpochs_.back().tryAcquire();
+    if (!lease.has_value())
+    {
+      return false;
     }
 
-    struct BatchJoinGuard
-    {
-      TaskWorkerState *state = nullptr;
-      std::vector<std::shared_ptr<TaskWorkerState::Entry>> *workersToStop = nullptr;
-      std::vector<std::thread::id> *joinedIds = nullptr;
-      const ErrorReporter *errorReporter = nullptr;
-
-      BatchJoinGuard(TaskWorkerState *stateIn,
-                     std::vector<std::shared_ptr<TaskWorkerState::Entry>> *workersIn,
-                     std::vector<std::thread::id> *joinedIdsIn,
-                     const ErrorReporter *errorReporterIn) noexcept
-        : state(stateIn)
-        , workersToStop(workersIn)
-        , joinedIds(joinedIdsIn)
-        , errorReporter(errorReporterIn)
-      {
-      }
-      BatchJoinGuard(const BatchJoinGuard &) = delete;
-      auto operator=(const BatchJoinGuard &) -> BatchJoinGuard & = delete;
-      BatchJoinGuard(BatchJoinGuard &&) = delete;
-      auto operator=(BatchJoinGuard &&) -> BatchJoinGuard & = delete;
-
-      ~BatchJoinGuard() noexcept
-      {
-        for (const std::shared_ptr<TaskWorkerState::Entry> &entry : *workersToStop)
-        {
-          if (entry && entry->thread.joinable())
-          {
-            try
-            {
-              entry->thread.join();
-            }
-            catch (...)
-            {
-              reportCurrentException(*errorReporter, "Server::stop(join)");
-            }
-          }
-        }
-        if (!joinedIds->empty())
-        {
-          const std::scoped_lock lock(state->mutex);
-          state->clearJoinedIdsLocked(*joinedIds);
-        }
-      }
-    };
-    const BatchJoinGuard batchGuard(state.get(), &workersToStop, &joinedIds, &configuration_.sessionOptions.errorReporter);
-
-    cancelTaskWorkerTargets(cancelTargets);
+    const auto entry = std::make_shared<TaskWorkerState::Entry>();
+    entry->taskId = taskId;
+    // Retain only the scalar routing fields read by cancelTask / status
+    // observers; jsoncons::json destructors in RequestContext allocate inside
+    // noexcept flatten_and_destroy() when nested objects are present.
+    entry->context.protocolVersion = context.protocolVersion;
+    entry->context.sessionId = context.sessionId;
+    entry->context.authContext = context.authContext;
+    entry->context.logLevel = context.logLevel;
+    entry->context.streamId = context.streamId;
+    state->entries.push_back(entry);
   }
+
+  const auto posted = std::make_shared<PostedTaskState>();
+  posted->taskReceiver = taskReceiver_;
+  posted->taskStore = configuration_.taskStore;
+  posted->taskId = std::move(taskId);
+  posted->context.protocolVersion = context.protocolVersion;
+  posted->context.sessionId = context.sessionId;
+  posted->context.authContext = context.authContext;
+  posted->context.logLevel = context.logLevel;
+  posted->context.streamId = context.streamId;
+  // NOLINTNEXTLINE(clang-analyzer-cplusplus.NewDeleteLeaks) - the handler frees the function when destroyed, ran or not; asio::post's transfer is opaque to the analyzer.
+  auto body = [lease = std::move(lease), state, posted, workSlot = std::optional<std::function<void()>>(std::in_place, std::move(work))]() mutable noexcept -> void
+  {
+    posted->ran.store(true, std::memory_order_release);
+    // The frame marks this thread's work as in scope for join(), so a stop()
+    // made inside the work does not wait for itself. adopt() succeeds even
+    // after the epoch closed; the lease is never empty here.
+    const auto frame = ::mcp::detail::AsyncScope::adopt(std::move(*lease));
+    static_cast<void>(frame);
+    try
+    {
+      (*workSlot)();
+    }
+    catch (...)
+    {
+      state->reportCurrentException("ServerToolTask");
+    }
+    // Destroy the captured work state (which may hold the last Server
+    // reference) only after the epilogue has finished, and before the entry
+    // is removed: removal is what stop() and the cancel path observe.
+    try
+    {
+      workSlot.reset();
+    }
+    catch (...)
+    {
+      state->reportCurrentException("ServerToolTask");
+    }
+    {
+      const std::scoped_lock lock(state->mutex);
+      state->removeEntryLocked(posted->taskId);
+    }
+  };
+
+  try
+  {
+    boost::asio::post(runtime_->handlerExecutor(), std::move(body));
+  }
+  catch (...)
+  {
+    // The work never runs and no one else will end the task: hand that
+    // responsibility to the caller's unstarted-task path, then report.
+    posted->ran.store(true, std::memory_order_release);
+    const std::scoped_lock lock(state->mutex);
+    state->removeEntryLocked(posted->taskId);
+    throw;
+  }
+  return true;
 }
 
 auto Server::Core::TaskWorkerState::launchModernToolTask(Core &core,
@@ -203,8 +243,7 @@ auto Server::Core::TaskWorkerState::launchModernToolTask(Core &core,
     jsonrpc::RequestContext backgroundContext = context;
     const std::shared_ptr<util::TaskReceiver> taskReceiver = core.taskReceiver_;
     const std::shared_ptr<TaskWorkerState> workersState = core.taskWorkers_;
-    spawned = TaskWorkerState::spawn(
-      core.taskWorkers_,
+    spawned = core.startTaskWorker(
       taskId,
       context,
       [taskId = std::move(workerTaskId),

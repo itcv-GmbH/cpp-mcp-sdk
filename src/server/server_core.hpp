@@ -16,6 +16,7 @@
 #include <utility>
 #include <vector>
 
+#include <mcp/detail/async_scope.hpp>
 #include <mcp/runtime/runtime.hpp>
 
 #include "mcp/server/server.hpp"
@@ -23,7 +24,7 @@
 namespace mcp::server
 {
 
-class Server::Core
+class Server::Core : public std::enable_shared_from_this<Server::Core>
 {
 public:
   Core(std::shared_ptr<lifecycle::Session> session, ServerConfiguration configuration);
@@ -112,6 +113,7 @@ private:
 
   struct TaskWorkerState;
   struct TaskStatusObserverState;
+  struct PostedTaskState;
 
   auto configureSessionInitialization() -> void;
   auto registerCoreHandlers() -> void;
@@ -168,7 +170,10 @@ private:
   auto handleSubscriptionCancelled(const jsonrpc::RequestContext &context, const jsonrpc::Notification &notification) -> void;
 
   auto cancelTaskWorkerTargets(const std::vector<std::pair<jsonrpc::RequestContext, std::string>> &targets) -> void;
-  auto joinTaskWorkersOnStop() -> void;
+  /// Runs @p work on the handler executor as scope-tracked task work. Returns
+  /// false, without running it, while the server stops or the scope is closed;
+  /// the caller then ends the task itself.
+  auto startTaskWorker(std::string taskId, const jsonrpc::RequestContext &context, std::function<void()> work) -> bool;
 
   std::shared_ptr<lifecycle::Session> session_;
   ServerConfiguration configuration_;
@@ -199,8 +204,15 @@ private:
   /// Start-time checks by name (setStartValidator); guarded by utilityMutex_.
   std::map<std::string, StartValidator, std::less<>> startValidators_;
 
-  /// Managed task worker threads (joined on stop() / ~Server()).
+  /// Bookkeeping of the task work in flight (the work itself runs on the
+  /// handler executor; the entries are what stop() cancels).
   std::shared_ptr<TaskWorkerState> taskWorkers_;
+
+  /// The lifetime scope of the task work. Each start() opens one child epoch;
+  /// stop() closes and joins every epoch, so a server that is stopped and
+  /// started again tracks its task work in a fresh epoch.
+  ::mcp::detail::AsyncScope tasksScope_;
+  std::vector<::mcp::detail::AsyncScope> taskEpochs_;
 };
 
 }  // namespace mcp::server

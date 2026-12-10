@@ -261,6 +261,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `shutdown()`. A child that writes more than a pipe holds while nobody is in one of them waits until somebody is.
 - Documentation: the default of `sharedCompletionPool` is a fixed pool of 4 workers; `client.hpp` no longer names a
   `SessionOptions::threading` option, which never existed.
+- Task work of a task-augmented `tools/call` no longer runs on a thread of its own: it runs as scope-tracked work on
+  `Runtime::handlerExecutor()` of the server's runtime (the shared runtime when unset) and keeps occupying the handler
+  thread it runs on; `ToolTaskContext` calls that wait by design (`requestInput()`, `waitForCancellation()`) are woken
+  by cancellation. `Server::stop()` closes the task epochs and joins them: a `stop()` made from inside a task work
+  function returns without waiting for its own frame, two task works that stop at the same time do not wait for each
+  other, and a `stop()` from outside waits for task work that is not itself stopping. A task whose work was posted but
+  never ran — the runtime was shut down first — ends `failed`. A task-augmented `tools/call` after `stop()` is
+  refused: its task ends `cancelled` at once and its work never runs.
 
 ## [0.3.0] - 2026-12-05
 

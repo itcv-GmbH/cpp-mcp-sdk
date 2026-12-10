@@ -1,0 +1,30 @@
+{
+  "$comment": "SRV task-execution scenarios (plan section 8.9 acceptance; package CM). CM-P-122 falsifies a thread per task (500 distinct work threads against a bound of the handler pool); CM-P-123 and CM-P-124 characterise the stop guarantees the rework makes total.",
+  "package": "CM",
+  "scenarios": [
+    {
+      "id": "CM-P-122",
+      "polarity": "positive",
+      "rows": ["CM-01", "CM-15"],
+      "lane": "L1",
+      "test": "mcp_sdk_test_server_task_model",
+      "case": "server: 500 concurrent task-augmented tools/call requests run with no thread beyond the runtime's"
+    },
+    {
+      "id": "CM-P-123",
+      "polarity": "positive",
+      "rows": ["CM-07"],
+      "lane": "L1",
+      "test": "mcp_sdk_test_server_task_model",
+      "case": "server: stop() from a task work function returns, ends the task, and waits for no frame that is not stopping"
+    },
+    {
+      "id": "CM-P-124",
+      "polarity": "positive",
+      "rows": ["CM-07"],
+      "lane": "L1",
+      "test": "mcp_sdk_test_server_task_model",
+      "case": "server: a task-augmented tools/call after stop() is refused and its task ends cancelled"
+    }
+  ]
+}
