@@ -44,6 +44,22 @@ struct ThrowingExec
   auto query(boost::asio::execution::context_t c) const noexcept -> boost::asio::io_context & { return boost::asio::query(inner, c); }
   static constexpr auto query(boost::asio::execution::blocking_t) noexcept -> boost::asio::execution::blocking_t::never_t { return boost::asio::execution::blocking.never; }
   auto require(boost::asio::execution::blocking_t::never_t) const noexcept -> ThrowingExec { return *this; }
+  // The context_as query and the identity preferences below exist for the
+  // MSVC/C++17 fallback path: Asio's deduced traits are off there (asio
+  // detail/config.hpp), so the free-dispatch fallback that resolved these in
+  // deduced builds is not detected - the members must exist explicitly. They
+  // return exactly what the fallback resolved to before (the context, and the
+  // unchanged executor).
+  auto query(boost::asio::execution::context_as_t<boost::asio::execution_context &> /*prop*/) const noexcept -> boost::asio::execution_context &
+  {
+    return query(boost::asio::execution::context_t {});
+  }
+
+  auto prefer(boost::asio::execution::prefer_only<boost::asio::execution::blocking_t::possibly_t> /*prop*/) const noexcept -> ThrowingExec { return *this; }
+  auto prefer(boost::asio::execution::prefer_only<boost::asio::execution::outstanding_work_t::tracked_t> /*prop*/) const noexcept -> ThrowingExec { return *this; }
+  auto prefer(boost::asio::execution::prefer_only<boost::asio::execution::outstanding_work_t::untracked_t> /*prop*/) const noexcept -> ThrowingExec { return *this; }
+  auto prefer(boost::asio::execution::prefer_only<boost::asio::execution::relationship_t::fork_t> /*prop*/) const noexcept -> ThrowingExec { return *this; }
+  auto prefer(boost::asio::execution::prefer_only<boost::asio::execution::relationship_t::continuation_t> /*prop*/) const noexcept -> ThrowingExec { return *this; }
 
   template<typename Fn>
   auto execute(Fn &&fn) const -> void
@@ -152,6 +168,179 @@ private:
 };
 
 }  // namespace
+
+namespace boost::asio::traits
+{
+
+// Fallback-path specializations for the two executors above (the documented
+// pattern: Boost.Asio "Proposed Standard Executors", "Traits for Deducing
+// Conformance to the Executor Concept"). Asio turns its expression-SFINAE trait
+// deduction off on MSVC/C++17 (asio detail/config.hpp); there these types need
+// explicit specializations or any_io_executor's constructor SFINAE-rejects them.
+// The guards keep them out of the deduced builds (GCC, Clang, MSVC C++20).
+// Each specialization mirrors exactly what the member it describes does.
+
+#if !defined(BOOST_ASIO_HAS_DEDUCED_EXECUTE_MEMBER_TRAIT)
+template<typename Function>
+struct execute_member<ThrowingExec, Function>
+{
+  static constexpr bool is_valid = true;
+  static constexpr bool is_noexcept = false;
+  typedef void result_type;
+};
+
+template<typename InnerExecutor, typename Function>
+struct execute_member<CountingExecutor<InnerExecutor>, Function>
+{
+  static constexpr bool is_valid = true;
+  static constexpr bool is_noexcept = false;
+  typedef void result_type;
+};
+#endif  // !defined(BOOST_ASIO_HAS_DEDUCED_EXECUTE_MEMBER_TRAIT)
+
+#if !defined(BOOST_ASIO_HAS_DEDUCED_EQUALITY_COMPARABLE_TRAIT)
+template<>
+struct equality_comparable<ThrowingExec>
+{
+  static constexpr bool is_valid = true;
+  static constexpr bool is_noexcept = true;
+};
+
+template<typename InnerExecutor>
+struct equality_comparable<CountingExecutor<InnerExecutor>>
+{
+  static constexpr bool is_valid = true;
+  static constexpr bool is_noexcept = true;
+};
+#endif  // !defined(BOOST_ASIO_HAS_DEDUCED_EQUALITY_COMPARABLE_TRAIT)
+
+#if !defined(BOOST_ASIO_HAS_DEDUCED_QUERY_MEMBER_TRAIT)
+template<>
+struct query_member<ThrowingExec, boost::asio::execution::context_as_t<boost::asio::execution_context &>>
+{
+  static constexpr bool is_valid = true;
+  static constexpr bool is_noexcept = true;
+  typedef boost::asio::execution_context &result_type;
+};
+
+template<typename InnerExecutor>
+struct query_member<CountingExecutor<InnerExecutor>, boost::asio::execution::context_as_t<boost::asio::execution_context &>>
+{
+  static constexpr bool is_valid = true;
+  static constexpr bool is_noexcept = boost::asio::is_nothrow_query<const InnerExecutor &, boost::asio::execution::context_as_t<boost::asio::execution_context &>>::value;
+  typedef boost::asio::query_result_t<const InnerExecutor &, boost::asio::execution::context_as_t<boost::asio::execution_context &>> result_type;
+};
+#endif  // !defined(BOOST_ASIO_HAS_DEDUCED_QUERY_MEMBER_TRAIT)
+
+#if !defined(BOOST_ASIO_HAS_DEDUCED_REQUIRE_MEMBER_TRAIT)
+template<>
+struct require_member<ThrowingExec, boost::asio::execution::blocking_t::never_t>
+{
+  static constexpr bool is_valid = true;
+  static constexpr bool is_noexcept = true;
+  typedef ThrowingExec result_type;
+};
+
+template<typename InnerExecutor>
+struct require_member<CountingExecutor<InnerExecutor>, boost::asio::execution::blocking_t::never_t>
+{
+  static constexpr bool is_valid = true;
+  static constexpr bool is_noexcept = false;
+  typedef CountingExecutor<std::decay_t<boost::asio::require_result_t<const InnerExecutor &, boost::asio::execution::blocking_t::never_t>>> result_type;
+};
+#endif  // !defined(BOOST_ASIO_HAS_DEDUCED_REQUIRE_MEMBER_TRAIT)
+
+#if !defined(BOOST_ASIO_HAS_DEDUCED_PREFER_MEMBER_TRAIT)
+template<>
+struct prefer_member<ThrowingExec, boost::asio::execution::prefer_only<boost::asio::execution::blocking_t::possibly_t>>
+{
+  static constexpr bool is_valid = true;
+  static constexpr bool is_noexcept = true;
+  typedef ThrowingExec result_type;
+};
+
+template<>
+struct prefer_member<ThrowingExec, boost::asio::execution::prefer_only<boost::asio::execution::outstanding_work_t::tracked_t>>
+{
+  static constexpr bool is_valid = true;
+  static constexpr bool is_noexcept = true;
+  typedef ThrowingExec result_type;
+};
+
+template<>
+struct prefer_member<ThrowingExec, boost::asio::execution::prefer_only<boost::asio::execution::outstanding_work_t::untracked_t>>
+{
+  static constexpr bool is_valid = true;
+  static constexpr bool is_noexcept = true;
+  typedef ThrowingExec result_type;
+};
+
+template<>
+struct prefer_member<ThrowingExec, boost::asio::execution::prefer_only<boost::asio::execution::relationship_t::fork_t>>
+{
+  static constexpr bool is_valid = true;
+  static constexpr bool is_noexcept = true;
+  typedef ThrowingExec result_type;
+};
+
+template<>
+struct prefer_member<ThrowingExec, boost::asio::execution::prefer_only<boost::asio::execution::relationship_t::continuation_t>>
+{
+  static constexpr bool is_valid = true;
+  static constexpr bool is_noexcept = true;
+  typedef ThrowingExec result_type;
+};
+
+template<typename InnerExecutor>
+struct prefer_member<CountingExecutor<InnerExecutor>, boost::asio::execution::prefer_only<boost::asio::execution::blocking_t::possibly_t>>
+{
+  static constexpr bool is_valid = true;
+  static constexpr bool is_noexcept = false;
+  typedef CountingExecutor<std::decay_t<boost::asio::prefer_result_t<const InnerExecutor &, boost::asio::execution::prefer_only<boost::asio::execution::blocking_t::possibly_t>>>>
+    result_type;
+};
+
+template<typename InnerExecutor>
+struct prefer_member<CountingExecutor<InnerExecutor>, boost::asio::execution::prefer_only<boost::asio::execution::outstanding_work_t::tracked_t>>
+{
+  static constexpr bool is_valid = true;
+  static constexpr bool is_noexcept = false;
+  typedef CountingExecutor<
+    std::decay_t<boost::asio::prefer_result_t<const InnerExecutor &, boost::asio::execution::prefer_only<boost::asio::execution::outstanding_work_t::tracked_t>>>>
+    result_type;
+};
+
+template<typename InnerExecutor>
+struct prefer_member<CountingExecutor<InnerExecutor>, boost::asio::execution::prefer_only<boost::asio::execution::outstanding_work_t::untracked_t>>
+{
+  static constexpr bool is_valid = true;
+  static constexpr bool is_noexcept = false;
+  typedef CountingExecutor<
+    std::decay_t<boost::asio::prefer_result_t<const InnerExecutor &, boost::asio::execution::prefer_only<boost::asio::execution::outstanding_work_t::untracked_t>>>>
+    result_type;
+};
+
+template<typename InnerExecutor>
+struct prefer_member<CountingExecutor<InnerExecutor>, boost::asio::execution::prefer_only<boost::asio::execution::relationship_t::fork_t>>
+{
+  static constexpr bool is_valid = true;
+  static constexpr bool is_noexcept = false;
+  typedef CountingExecutor<std::decay_t<boost::asio::prefer_result_t<const InnerExecutor &, boost::asio::execution::prefer_only<boost::asio::execution::relationship_t::fork_t>>>>
+    result_type;
+};
+
+template<typename InnerExecutor>
+struct prefer_member<CountingExecutor<InnerExecutor>, boost::asio::execution::prefer_only<boost::asio::execution::relationship_t::continuation_t>>
+{
+  static constexpr bool is_valid = true;
+  static constexpr bool is_noexcept = false;
+  typedef CountingExecutor<
+    std::decay_t<boost::asio::prefer_result_t<const InnerExecutor &, boost::asio::execution::prefer_only<boost::asio::execution::relationship_t::continuation_t>>>>
+    result_type;
+};
+#endif  // !defined(BOOST_ASIO_HAS_DEDUCED_PREFER_MEMBER_TRAIT)
+
+}  // namespace boost::asio::traits
 
 TEST_CASE("router: 1000 concurrent inbound requests with async handlers complete on the runtime's threads only", "[concurrency][cm][router][CM-P-030]")
 {

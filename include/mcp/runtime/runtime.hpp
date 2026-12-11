@@ -26,6 +26,13 @@ namespace mcp::runtime
 class MCP_SDK_EXPORT Runtime
 {
 public:
+  /// Implementation state (pimpl) - incomplete in this header. The name is public so
+  /// src/runtime/runtime.cpp can name the executors nested in it: Asio turns its
+  /// deduced executor traits off on MSVC/C++17, and there the boost::asio::traits
+  /// specializations at the end of that file need the type names (pipelines
+  /// 32671/32677/32683). Incomplete here, so nothing outside can use it.
+  struct State;
+
   /// Creates a private multi-threaded runtime configured by @p options.
   [[nodiscard]] static auto create(RuntimeOptions options = {}) -> std::shared_ptr<Runtime>;
 
@@ -88,7 +95,6 @@ public:
 private:
   friend struct RuntimeIoAccess;
 
-  struct State;
   struct WorkerGroup;
   Runtime(std::shared_ptr<State> state, std::unique_ptr<WorkerGroup> workers) noexcept;
 

@@ -25,6 +25,8 @@
 #include <boost/asio/prefer.hpp>
 #include <boost/asio/query.hpp>
 #include <boost/asio/require.hpp>
+#include <boost/asio/traits/equality_comparable.hpp>
+#include <boost/asio/traits/execute_member.hpp>
 #include <boost/asio/traits/query_member.hpp>
 #include <boost/system/error_code.hpp>
 #include <mcp/sdk/error_reporter.hpp>
@@ -465,27 +467,6 @@ struct Runtime::State
     std::shared_ptr<State> state_;
     detail::AsyncScope *activeScope_ = nullptr;
   };
-
-  // ---- TEMPORARY MSVC clause diagnostic (probe round 1; revert after the Windows lane reports) ----
-  using DiagWrapper = AdoptedExecutorWrapper<boost::asio::any_io_executor>;
-  using DiagProps = boost::asio::any_io_executor::supportable_properties_type;
-  static_assert(boost::asio::execution::is_executor<OwnedExecutor>::value, "DIAG-A1: is_executor<OwnedExecutor> is FALSE");
-  static_assert(boost::asio::execution::is_executor<DiagWrapper>::value, "DIAG-A2: is_executor<AdoptedExecutorWrapper> is FALSE");
-  static_assert(boost::asio::execution::detail::is_valid_target_executor<OwnedExecutor, DiagProps>::value, "DIAG-A3: is_valid_target_executor<OwnedExecutor> is FALSE");
-  static_assert(boost::asio::execution::detail::is_valid_target_executor<DiagWrapper, DiagProps>::value, "DIAG-A4: is_valid_target_executor<DiagWrapper> is FALSE");
-  static_assert(boost::asio::can_query<const OwnedExecutor &, boost::asio::execution::context_as_t<boost::asio::execution_context &>>::value, "DIAG-B1: can_query context_as is FALSE");
-  static_assert(boost::asio::can_require<const OwnedExecutor &, boost::asio::execution::blocking_t::never_t>::value, "DIAG-B2: can_require blocking_never is FALSE");
-  static_assert(boost::asio::can_prefer<const OwnedExecutor &, boost::asio::execution::blocking_t::never_t>::value, "DIAG-B3: can_prefer blocking_never is FALSE");
-  static_assert(boost::asio::can_prefer<const OwnedExecutor &, boost::asio::execution::prefer_only<boost::asio::execution::blocking_t::possibly_t>>::value, "DIAG-B4: can_prefer prefer_only_possibly is FALSE");
-  static_assert(boost::asio::can_prefer<const OwnedExecutor &, boost::asio::execution::prefer_only<boost::asio::execution::outstanding_work_t::tracked_t>>::value, "DIAG-B5: can_prefer prefer_only_tracked is FALSE");
-  static_assert(boost::asio::can_prefer<const OwnedExecutor &, boost::asio::execution::prefer_only<boost::asio::execution::outstanding_work_t::untracked_t>>::value, "DIAG-B6: can_prefer prefer_only_untracked is FALSE");
-  static_assert(boost::asio::can_prefer<const OwnedExecutor &, boost::asio::execution::prefer_only<boost::asio::execution::relationship_t::fork_t>>::value, "DIAG-B7: can_prefer prefer_only_fork is FALSE");
-  static_assert(boost::asio::can_prefer<const OwnedExecutor &, boost::asio::execution::prefer_only<boost::asio::execution::relationship_t::continuation_t>>::value, "DIAG-B8: can_prefer prefer_only_continuation is FALSE");
-  static_assert(boost::asio::can_query<const DiagWrapper &, boost::asio::execution::context_as_t<boost::asio::execution_context &>>::value, "DIAG-C1: wrapper can_query context_as is FALSE");
-  static_assert(boost::asio::can_prefer<const DiagWrapper &, boost::asio::execution::prefer_only<boost::asio::execution::outstanding_work_t::tracked_t>>::value, "DIAG-C2: wrapper can_prefer prefer_only_tracked is FALSE");
-  static_assert(boost::asio::traits::query_member<OwnedExecutor, boost::asio::execution::context_as_t<boost::asio::execution_context &>>::is_valid, "DIAG-D1: query_member context_as is FALSE");
-  static_assert(boost::asio::traits::prefer_member<OwnedExecutor, boost::asio::execution::prefer_only<boost::asio::execution::outstanding_work_t::tracked_t>>::is_valid, "DIAG-D2: prefer_member prefer_only_tracked is FALSE");
-  static_assert(boost::asio::traits::require_member<OwnedExecutor, boost::asio::execution::blocking_t::never_t>::is_valid, "DIAG-D3: require_member blocking_never is FALSE");
 };
 struct Runtime::WorkerGroup
 {
@@ -915,33 +896,6 @@ auto Runtime::adopt(boost::asio::any_io_executor ioExec, boost::asio::any_io_exe
   return std::shared_ptr<Runtime>(new Runtime(std::move(state), nullptr));
 }
 
-auto Runtime::ioExecutor() const -> boost::asio::any_io_executor
-{
-  if (state_->mode == State::Mode::kAdopted)
-  {
-    return State::AdoptedExecutorWrapper<boost::asio::any_io_executor>(state_->adoptedIo, state_);
-  }
-  return State::OwnedExecutor(state_, State::OwnedPoolKind::kIo);
-}
-
-auto Runtime::handlerExecutor() const -> boost::asio::any_io_executor
-{
-  if (state_->mode == State::Mode::kAdopted)
-  {
-    return State::AdoptedExecutorWrapper<boost::asio::any_io_executor>(state_->adoptedHandlers, state_, &state_->adoptedHandlerFrames);
-  }
-  return State::OwnedExecutor(state_, State::OwnedPoolKind::kHandler);
-}
-
-auto Runtime::blockingExecutor() const -> boost::asio::any_io_executor
-{
-  if (state_->mode == State::Mode::kAdopted)
-  {
-    return State::AdoptedExecutorWrapper<boost::asio::any_io_executor>(state_->adoptedBlocking, state_);
-  }
-  return State::OwnedExecutor(state_, State::OwnedPoolKind::kBlocking);
-}
-
 auto Runtime::isManual() const noexcept -> bool
 {
   return state_ != nullptr && state_->mode == State::Mode::kManual;
@@ -1205,5 +1159,260 @@ auto RuntimeIoAccess::isHandlerStopped(const Runtime &runtime) noexcept -> bool
   }
   return false;
 }
+
+}  // namespace mcp::runtime
+
+namespace boost::asio::traits
+{
+
+// Fallback-path specializations for the two executors nested in Runtime::State.
+//
+// Asio gates its expression-SFINAE trait deduction on MSVC to C++20 mode (asio
+// detail/config.hpp: BOOST_ASIO_HAS_WORKING_EXPRESSION_SFINAE needs _MSC_VER >= 1929
+// AND _MSVC_LANG >= 202000). The SDK is C++17 on MSVC, so there every detection
+// trait (query_member, require_member, prefer_member, execute_member,
+// equality_comparable) falls back to the user-specialisation path - which Asio
+// fills in for its own types but not for ours. Without these specializations
+// is_executor is false for both executors and any_io_executor's polymorphic
+// constructor SFINAE-rejects them: the MSVC-only C2440 of pipelines 32671/32677
+// and the all-false clause map of 32683. Forcing the deduced path on MSVC/C++17
+// instead breaks Asio's own machinery (pipeline 32686: C3889 in
+// strand_executor_service, C2665 in io_object_impl, C2664 for io_context's own
+// executor) - Asio's C++20 gate on MSVC is a real workaround, not conservatism.
+//
+// Each specialization mirrors exactly what the member it describes does. The
+// guards keep them out of the deduced builds (GCC, Clang, MSVC C++20), where
+// Asio deduces the same facts from the members themselves. Documented pattern:
+// Boost.Asio "Proposed Standard Executors", section "Traits for Deducing
+// Conformance to the Executor Concept".
+
+using RuntimeOwnedExecutor = mcp::runtime::Runtime::State::OwnedExecutor;
+using RuntimeAdoptedExecutor = mcp::runtime::Runtime::State::AdoptedExecutorWrapper<boost::asio::any_io_executor>;
+
+#if !defined(BOOST_ASIO_HAS_DEDUCED_EXECUTE_MEMBER_TRAIT)
+template<typename Function>
+struct execute_member<RuntimeOwnedExecutor, Function>
+{
+  static constexpr bool is_valid = true;
+  static constexpr bool is_noexcept = false;
+  typedef void result_type;
+};
+
+template<typename Function>
+struct execute_member<RuntimeAdoptedExecutor, Function>
+{
+  static constexpr bool is_valid = true;
+  static constexpr bool is_noexcept = false;
+  typedef void result_type;
+};
+#endif  // !defined(BOOST_ASIO_HAS_DEDUCED_EXECUTE_MEMBER_TRAIT)
+
+#if !defined(BOOST_ASIO_HAS_DEDUCED_EQUALITY_COMPARABLE_TRAIT)
+template<>
+struct equality_comparable<RuntimeOwnedExecutor>
+{
+  static constexpr bool is_valid = true;
+  static constexpr bool is_noexcept = true;
+};
+
+template<>
+struct equality_comparable<RuntimeAdoptedExecutor>
+{
+  static constexpr bool is_valid = true;
+  static constexpr bool is_noexcept = true;
+};
+#endif  // !defined(BOOST_ASIO_HAS_DEDUCED_EQUALITY_COMPARABLE_TRAIT)
+
+#if !defined(BOOST_ASIO_HAS_DEDUCED_QUERY_MEMBER_TRAIT)
+template<>
+struct query_member<RuntimeOwnedExecutor, boost::asio::execution::context_as_t<boost::asio::execution_context &>>
+{
+  static constexpr bool is_valid = true;
+  static constexpr bool is_noexcept = true;
+  typedef boost::asio::execution_context &result_type;
+};
+
+template<>
+struct query_member<RuntimeAdoptedExecutor, boost::asio::execution::context_as_t<boost::asio::execution_context &>>
+{
+  static constexpr bool is_valid = true;
+  static constexpr bool is_noexcept = false;
+  typedef boost::asio::query_result_t<const boost::asio::any_io_executor &, boost::asio::execution::context_as_t<boost::asio::execution_context &>> result_type;
+};
+#endif  // !defined(BOOST_ASIO_HAS_DEDUCED_QUERY_MEMBER_TRAIT)
+
+#if !defined(BOOST_ASIO_HAS_DEDUCED_REQUIRE_MEMBER_TRAIT)
+template<>
+struct require_member<RuntimeOwnedExecutor, boost::asio::execution::blocking_t::never_t>
+{
+  static constexpr bool is_valid = true;
+  static constexpr bool is_noexcept = true;
+  typedef RuntimeOwnedExecutor result_type;
+};
+
+template<>
+struct require_member<RuntimeAdoptedExecutor, boost::asio::execution::blocking_t::never_t>
+{
+  static constexpr bool is_valid = true;
+  static constexpr bool is_noexcept = false;
+  typedef RuntimeAdoptedExecutor result_type;
+};
+#endif  // !defined(BOOST_ASIO_HAS_DEDUCED_REQUIRE_MEMBER_TRAIT)
+
+#if !defined(BOOST_ASIO_HAS_DEDUCED_PREFER_MEMBER_TRAIT)
+// The five prefer_only properties of any_io_executor's supportable set. The owned
+// executor's members copy itself (the blocking preference clears blockingNever;
+// the outstanding-work preferences and the relationship preferences copy the
+// flag); the wrapper's forwarding templates return the wrapper around the inner
+// result - any_io_executor for every property in the set.
+template<>
+struct prefer_member<RuntimeOwnedExecutor, boost::asio::execution::prefer_only<boost::asio::execution::blocking_t::possibly_t>>
+{
+  static constexpr bool is_valid = true;
+  static constexpr bool is_noexcept = true;
+  typedef RuntimeOwnedExecutor result_type;
+};
+
+template<>
+struct prefer_member<RuntimeOwnedExecutor, boost::asio::execution::prefer_only<boost::asio::execution::outstanding_work_t::tracked_t>>
+{
+  static constexpr bool is_valid = true;
+  static constexpr bool is_noexcept = true;
+  typedef RuntimeOwnedExecutor result_type;
+};
+
+template<>
+struct prefer_member<RuntimeOwnedExecutor, boost::asio::execution::prefer_only<boost::asio::execution::outstanding_work_t::untracked_t>>
+{
+  static constexpr bool is_valid = true;
+  static constexpr bool is_noexcept = true;
+  typedef RuntimeOwnedExecutor result_type;
+};
+
+template<>
+struct prefer_member<RuntimeOwnedExecutor, boost::asio::execution::prefer_only<boost::asio::execution::relationship_t::fork_t>>
+{
+  static constexpr bool is_valid = true;
+  static constexpr bool is_noexcept = true;
+  typedef RuntimeOwnedExecutor result_type;
+};
+
+template<>
+struct prefer_member<RuntimeOwnedExecutor, boost::asio::execution::prefer_only<boost::asio::execution::relationship_t::continuation_t>>
+{
+  static constexpr bool is_valid = true;
+  static constexpr bool is_noexcept = true;
+  typedef RuntimeOwnedExecutor result_type;
+};
+
+template<>
+struct prefer_member<RuntimeAdoptedExecutor, boost::asio::execution::prefer_only<boost::asio::execution::blocking_t::possibly_t>>
+{
+  static constexpr bool is_valid = true;
+  static constexpr bool is_noexcept = false;
+  typedef RuntimeAdoptedExecutor result_type;
+};
+
+template<>
+struct prefer_member<RuntimeAdoptedExecutor, boost::asio::execution::prefer_only<boost::asio::execution::outstanding_work_t::tracked_t>>
+{
+  static constexpr bool is_valid = true;
+  static constexpr bool is_noexcept = false;
+  typedef RuntimeAdoptedExecutor result_type;
+};
+
+template<>
+struct prefer_member<RuntimeAdoptedExecutor, boost::asio::execution::prefer_only<boost::asio::execution::outstanding_work_t::untracked_t>>
+{
+  static constexpr bool is_valid = true;
+  static constexpr bool is_noexcept = false;
+  typedef RuntimeAdoptedExecutor result_type;
+};
+
+template<>
+struct prefer_member<RuntimeAdoptedExecutor, boost::asio::execution::prefer_only<boost::asio::execution::relationship_t::fork_t>>
+{
+  static constexpr bool is_valid = true;
+  static constexpr bool is_noexcept = false;
+  typedef RuntimeAdoptedExecutor result_type;
+};
+
+template<>
+struct prefer_member<RuntimeAdoptedExecutor, boost::asio::execution::prefer_only<boost::asio::execution::relationship_t::continuation_t>>
+{
+  static constexpr bool is_valid = true;
+  static constexpr bool is_noexcept = false;
+  typedef RuntimeAdoptedExecutor result_type;
+};
+#endif  // !defined(BOOST_ASIO_HAS_DEDUCED_PREFER_MEMBER_TRAIT)
+
+}  // namespace boost::asio::traits
+
+// The executor-returning methods and the clause probes follow the specializations:
+// an explicit specialization must be declared before the instantiation point that
+// uses it, and the conversions below are the first uses.
+namespace mcp::runtime
+{
+
+auto Runtime::ioExecutor() const -> boost::asio::any_io_executor
+{
+  if (state_->mode == State::Mode::kAdopted)
+  {
+    return State::AdoptedExecutorWrapper<boost::asio::any_io_executor>(state_->adoptedIo, state_);
+  }
+  return State::OwnedExecutor(state_, State::OwnedPoolKind::kIo);
+}
+
+auto Runtime::handlerExecutor() const -> boost::asio::any_io_executor
+{
+  if (state_->mode == State::Mode::kAdopted)
+  {
+    return State::AdoptedExecutorWrapper<boost::asio::any_io_executor>(state_->adoptedHandlers, state_, &state_->adoptedHandlerFrames);
+  }
+  return State::OwnedExecutor(state_, State::OwnedPoolKind::kHandler);
+}
+
+auto Runtime::blockingExecutor() const -> boost::asio::any_io_executor
+{
+  if (state_->mode == State::Mode::kAdopted)
+  {
+    return State::AdoptedExecutorWrapper<boost::asio::any_io_executor>(state_->adoptedBlocking, state_);
+  }
+  return State::OwnedExecutor(state_, State::OwnedPoolKind::kBlocking);
+}
+
+// ---- TEMPORARY MSVC clause diagnostic (probe round 1; revert after the Windows lane reports) ----
+using DiagWrapper = Runtime::State::AdoptedExecutorWrapper<boost::asio::any_io_executor>;
+using DiagProps = boost::asio::any_io_executor::supportable_properties_type;
+static_assert(boost::asio::execution::is_executor<Runtime::State::OwnedExecutor>::value, "DIAG-A1: is_executor<OwnedExecutor> is FALSE");
+static_assert(boost::asio::execution::is_executor<DiagWrapper>::value, "DIAG-A2: is_executor<AdoptedExecutorWrapper> is FALSE");
+static_assert(boost::asio::execution::detail::is_valid_target_executor<Runtime::State::OwnedExecutor, DiagProps>::value,
+              "DIAG-A3: is_valid_target_executor<OwnedExecutor> is FALSE");
+static_assert(boost::asio::execution::detail::is_valid_target_executor<DiagWrapper, DiagProps>::value, "DIAG-A4: is_valid_target_executor<DiagWrapper> is FALSE");
+static_assert(boost::asio::can_query<const Runtime::State::OwnedExecutor &, boost::asio::execution::context_as_t<boost::asio::execution_context &>>::value,
+              "DIAG-B1: can_query context_as is FALSE");
+static_assert(boost::asio::can_require<const Runtime::State::OwnedExecutor &, boost::asio::execution::blocking_t::never_t>::value, "DIAG-B2: can_require blocking_never is FALSE");
+static_assert(boost::asio::can_prefer<const Runtime::State::OwnedExecutor &, boost::asio::execution::blocking_t::never_t>::value, "DIAG-B3: can_prefer blocking_never is FALSE");
+static_assert(boost::asio::can_prefer<const Runtime::State::OwnedExecutor &, boost::asio::execution::prefer_only<boost::asio::execution::blocking_t::possibly_t>>::value,
+              "DIAG-B4: can_prefer prefer_only_possibly is FALSE");
+static_assert(boost::asio::can_prefer<const Runtime::State::OwnedExecutor &, boost::asio::execution::prefer_only<boost::asio::execution::outstanding_work_t::tracked_t>>::value,
+              "DIAG-B5: can_prefer prefer_only_tracked is FALSE");
+static_assert(boost::asio::can_prefer<const Runtime::State::OwnedExecutor &, boost::asio::execution::prefer_only<boost::asio::execution::outstanding_work_t::untracked_t>>::value,
+              "DIAG-B6: can_prefer prefer_only_untracked is FALSE");
+static_assert(boost::asio::can_prefer<const Runtime::State::OwnedExecutor &, boost::asio::execution::prefer_only<boost::asio::execution::relationship_t::fork_t>>::value,
+              "DIAG-B7: can_prefer prefer_only_fork is FALSE");
+static_assert(boost::asio::can_prefer<const Runtime::State::OwnedExecutor &, boost::asio::execution::prefer_only<boost::asio::execution::relationship_t::continuation_t>>::value,
+              "DIAG-B8: can_prefer prefer_only_continuation is FALSE");
+static_assert(boost::asio::can_query<const DiagWrapper &, boost::asio::execution::context_as_t<boost::asio::execution_context &>>::value,
+              "DIAG-C1: wrapper can_query context_as is FALSE");
+static_assert(boost::asio::can_prefer<const DiagWrapper &, boost::asio::execution::prefer_only<boost::asio::execution::outstanding_work_t::tracked_t>>::value,
+              "DIAG-C2: wrapper can_prefer prefer_only_tracked is FALSE");
+static_assert(boost::asio::traits::query_member<Runtime::State::OwnedExecutor, boost::asio::execution::context_as_t<boost::asio::execution_context &>>::is_valid,
+              "DIAG-D1: query_member context_as is FALSE");
+static_assert(
+  boost::asio::traits::prefer_member<Runtime::State::OwnedExecutor, boost::asio::execution::prefer_only<boost::asio::execution::outstanding_work_t::tracked_t>>::is_valid,
+  "DIAG-D2: prefer_member prefer_only_tracked is FALSE");
+static_assert(boost::asio::traits::require_member<Runtime::State::OwnedExecutor, boost::asio::execution::blocking_t::never_t>::is_valid,
+              "DIAG-D3: require_member blocking_never is FALSE");
 
 }  // namespace mcp::runtime
