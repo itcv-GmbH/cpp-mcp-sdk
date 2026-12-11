@@ -147,7 +147,10 @@ TEST_CASE("[cm-runtime-child-exit]", "[.][cm-runtime-child-exit]")
   std::promise<void> done;
   auto future = done.get_future();
   boost::asio::post(runtime->handlerExecutor(), []() -> void { std::exit(0); });
-  static_cast<void>(future.wait_for(std::chrono::seconds {5}));
+  // The wait only keeps the child inside the test case while exit(0) is in flight: a loaded CI
+  // runner can starve the handler executor past a short wait, and exit(0) then lands during
+  // static destruction (SIGSEGV in pipelines 32686 and 32692).
+  static_cast<void>(future.wait_for(std::chrono::seconds {15}));
 }
 
 TEST_CASE("runtime: runOne on a manual runtime runs exactly one callable", "[concurrency][cm][CM-P-007]")

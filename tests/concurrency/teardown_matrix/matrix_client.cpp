@@ -179,7 +179,9 @@ using tcp = boost::asio::ip::tcp;
 /// records why it did not (a setup problem) and stops the client from a test thread to clean up.
 constexpr std::chrono::milliseconds kOriginReachBound {3000};
 /// Bound for each setup step (peer connected, request seen by the peer, handler entered).
-constexpr std::chrono::milliseconds kSetupBound {5000};
+/// 15 s: a loaded CI runner (ctest runs the test binaries in parallel) can need longer than 5 s
+/// for a cold stdio relay child to start and answer the initialize handshake.
+constexpr std::chrono::milliseconds kSetupBound {15000};
 /// A held HTTP exchange gives up after this long, so a forgotten one cannot keep a thread forever.
 constexpr std::chrono::milliseconds kParkLimit {2 * cm_matrix::kHangLimit};
 /// The timeout Client::start() arms for its server/discover probe (src/client/client_internal.hpp:64).
