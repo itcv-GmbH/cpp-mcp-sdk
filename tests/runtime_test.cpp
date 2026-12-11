@@ -144,13 +144,26 @@ TEST_CASE("[cm-runtime-child-exit]", "[.][cm-runtime-child-exit]")
   timer->expires_after(std::chrono::seconds {60});
   timer->async_wait([timer](const boost::system::error_code &) -> void {});
 
+  // Exit ticket: the handler thread takes it to end the process with status 0. The promise
+  // is never fulfilled: the wait only keeps the child inside the test case while exit(0)
+  // is in flight. If the wait expires, the test case disarms the ticket, so a handler
+  // thread starved past the wait cannot call exit(0) during static destruction (the
+  // SIGSEGV loaded CI hosts showed in pipelines 32686 through 32699).
+  auto exitTicket = std::make_shared<std::atomic<int>>(0);
+  boost::asio::post(runtime->handlerExecutor(),
+                    [exitTicket]() -> void
+                    {
+                      int armed = 0;
+                      if (exitTicket->compare_exchange_strong(armed, 1))
+                      {
+                        std::exit(0);
+                      }
+                    });
   std::promise<void> done;
   auto future = done.get_future();
-  boost::asio::post(runtime->handlerExecutor(), []() -> void { std::exit(0); });
-  // The wait only keeps the child inside the test case while exit(0) is in flight: a loaded CI
-  // runner can starve the handler executor past a short wait, and exit(0) then lands during
-  // static destruction (SIGSEGV in pipelines 32686 and 32692).
   static_cast<void>(future.wait_for(std::chrono::seconds {15}));
+  int armed = 0;
+  static_cast<void>(exitTicket->compare_exchange_strong(armed, 2));
 }
 
 TEST_CASE("runtime: runOne on a manual runtime runs exactly one callable", "[concurrency][cm][CM-P-007]")
