@@ -17,6 +17,23 @@
 
 namespace
 {
+// ctest arms Catch2's Bazel JUnit reporting through these keys. Armed, this binary hangs
+// before the first cell completes (repro: mac and qemu x86_64 with the keys set;
+// 457/457 cells without them). The matrix reports through ctest's junit, so strip the
+// keys before the Catch2 session sees them; static initialization runs before main.
+struct StripBazelReportEnv
+{
+  StripBazelReportEnv()
+  {
+    unsetenv("BAZEL_TEST");
+    unsetenv("XML_OUTPUT_FILE");
+  }
+};
+const StripBazelReportEnv kStripBazelReportEnv;
+}  // namespace
+
+namespace
+{
 
 using cm_matrix::Cell;
 using cm_matrix::CellStatus;
