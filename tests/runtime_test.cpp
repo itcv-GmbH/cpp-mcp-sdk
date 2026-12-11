@@ -216,21 +216,26 @@ TEST_CASE("runtime: exit from a handler thread ends the process with status 0", 
 
 TEST_CASE("runtime: the last reference to a private runtime is dropped on one of its own threads", "[concurrency][cm][CM-P-011]")
 {
-  std::promise<void> handlerCompleted;
-  auto completedFuture = handlerCompleted.get_future();
+  // The promise lives on the heap: a handler thread starved past the wait below would
+  // otherwise set_value() into a destroyed stack promise once the case ends — the SIGSEGV
+  // the x86_64 CI runners showed on every pipeline. The wait is a latency budget, not a
+  // hang guard: the drop happens on the runtime's own thread whenever the scheduler gets
+  // to it.
+  auto handlerCompleted = std::make_shared<std::promise<void>>();
+  auto completedFuture = handlerCompleted->get_future();
 
   {
     auto runtime = mcp::runtime::Runtime::create();
     boost::asio::post(runtime->handlerExecutor(),
-                      [rt = std::move(runtime), &handlerCompleted]() mutable -> void
+                      [rt = std::move(runtime), handlerCompleted]() mutable -> void
                       {
                         // Release the sole external shared_ptr<Runtime> directly on a handler worker thread.
                         rt.reset();
-                        handlerCompleted.set_value();
+                        handlerCompleted->set_value();
                       });
   }
 
-  REQUIRE(completedFuture.wait_for(std::chrono::seconds {5}) == std::future_status::ready);
+  REQUIRE(completedFuture.wait_for(std::chrono::seconds {60}) == std::future_status::ready);
 
   // Creating another runtime afterward reaps the finished retired worker group cleanly.
   auto followUp = mcp::runtime::Runtime::create();

@@ -38,6 +38,17 @@
 # CONAN_HOME is isolated per job inside the project dir: the Conan cache is
 # not concurrency-safe, and the macOS/Windows runners are shared across
 # projects.
+#
+# Pipeline efficiency (2026-12-11): the Linux docker lanes restore the Conan
+# home and a ccache store from the job cache (keyed on conanfile.py), so
+# boost and unchanged translation units are not rebuilt per job; the macOS and
+# Windows shell runners keep their machine-local stores. Unit-test lanes run
+# through tools/ci/run_ctest_lane.sh, which narrows ctest to the tests the
+# push's change set affects (tools/ci/select_tests.py; library or contract
+# changes keep the full suite). Lane gates skip the heavy lanes on docs-only
+# pushes; evidence:collect runs only on pipelines whose change set forces the
+# full suite (tag, default branch, first push, or a non-test change), so
+# test-only intermediate pushes do not produce an evidence record.
 
 variables:
   CONAN_HOME: "$CI_PROJECT_DIR/.conan"
@@ -91,16 +102,55 @@ lint:codebase-checks:
 # against the pinned profile).
 # ---------------------------------------------------------------------------
 
+# Lane gating: rules anchors shared by the lanes. The first push of a branch
+# has no base commit to compare against; it runs everything.
+.gate-guard-rule: &gate-guard
+  if: $CI_COMMIT_BEFORE_SHA == "" || $CI_COMMIT_BEFORE_SHA == "0000000000000000000000000000000000000000"
+  when: always
+
+# A push runs the lane when its change set touches code, tests or the build
+# contract; a docs-only push skips the heavy lanes.
+.code-change-gate:
+  rules: &code-change-rules
+    - *gate-guard
+    - changes:
+        - src/**/*
+        - include/**/*
+        - cmake/**/*
+        - tests/**/*
+        - examples/**/*
+        - "**/CMakeLists.txt"
+        - CMakeLists.txt
+        - conanfile.py
+        - tools/**/*
+        - .gitlab-ci.yml
+        - VERSION
+      when: always
+
 .linux-base:
   image: ubuntu:24.04
   tags: [linux, docker, 8gb]
+  variables:
+    CCACHE_DIR: "$CI_PROJECT_DIR/.ccache"
+    CCACHE_COMPILERCHECK: content
+    CCACHE_MAXSIZE: 1G
+    CMAKE_CXX_COMPILER_LAUNCHER: ccache
+  # Ephemeral docker containers: the cache is per-job restore, never a shared
+  # machine directory (the shell runners keep their stores on the machine).
+  cache:
+    - key:
+        files: [conanfile.py]
+      paths: [.conan]
+    - key:
+        files: [conanfile.py]
+      paths: [.ccache]
   before_script:
     - apt-get update -qq
     # g++ gives the stock-GCC jobs (coverage) a compiler; the gcc-14 jobs
     # layer gcc-14/g++-14 on top. make is required: several Conan recipes
     # (e.g. openssl) configure with the "Unix Makefiles" generator even when
     # Ninja is installed.
-    - apt-get install -y -qq --no-install-recommends git ca-certificates g++ make pkg-config cmake ninja-build python3-pip
+    - apt-get install -y -qq --no-install-recommends git ca-certificates g++ make pkg-config cmake ninja-build python3-pip ccache
     - python3 -m pip install -q --break-system-packages conan==2.31.2
     # Compile jobs from the VM's memory: 3 GB for the one heavy source, one
     # more job per further 1.2 GB, at most four (four on 8 GB, one on 4 GB).
@@ -126,6 +176,7 @@ build:linux:gcc-14:
   extends: .linux-gcc-base
   stage: build
   timeout: 90m
+  rules: *code-change-rules
   script:
     - conan profile detect --force
     - rm -rf build/ci/catch2-junit-linux build/ci/evidence-meta
@@ -145,8 +196,8 @@ build:linux:gcc-14:
     - started_at="$(date -u +%FT%TZ)"
     - rc=0
     - >-
-      ctest --test-dir build/ci -C Release --output-on-failure --no-tests=error --parallel 1
-      --output-junit "$CI_PROJECT_DIR/build/ci/junit-release.xml" || rc=$?
+      bash tools/ci/run_ctest_lane.sh --config Release
+      --junit "$CI_PROJECT_DIR/build/ci/junit-release.xml" --parallel 1 || rc=$?
     - >-
       python3 tools/extensions/collect_ci_evidence.py write-meta
       --lane L1-unit-linux
@@ -180,6 +231,7 @@ build:linux:gcc-14:debug:
   extends: .linux-gcc-base
   stage: build
   timeout: 90m
+  rules: *code-change-rules
   script:
     - conan profile detect --force
     - rm -rf build/ci/catch2-junit-linux-debug build/ci/evidence-meta
@@ -196,8 +248,8 @@ build:linux:gcc-14:debug:
     - started_at="$(date -u +%FT%TZ)"
     - rc=0
     - >-
-      ctest --test-dir build/ci -C Debug --output-on-failure --no-tests=error --parallel 1
-      --output-junit "$CI_PROJECT_DIR/build/ci/junit-debug.xml" || rc=$?
+      bash tools/ci/run_ctest_lane.sh --config Debug
+      --junit "$CI_PROJECT_DIR/build/ci/junit-debug.xml" --parallel 1 || rc=$?
     - >-
       python3 tools/extensions/collect_ci_evidence.py write-meta
       --lane L1-unit-linux-debug
@@ -225,6 +277,7 @@ build:linux:auth-off:
   extends: .linux-gcc-base
   stage: build
   timeout: 90m
+  rules: *code-change-rules
   script:
     - conan profile detect --force
     - rm -rf build/ci/catch2-junit-auth-off build/ci/evidence-meta
@@ -245,9 +298,9 @@ build:linux:auth-off:
       --output-on-failure --no-tests=error
       --output-junit "$CI_PROJECT_DIR/build/ci/junit-auth-off-disabled.xml" || rc=$?
     - >-
-      ctest --test-dir build/ci -C Release --output-on-failure --no-tests=error --parallel 1
-      -E "authorization|mcp_sdk_test_auth_oauth_client"
-      --output-junit "$CI_PROJECT_DIR/build/ci/junit-auth-off-core.xml" || rc=$?
+      bash tools/ci/run_ctest_lane.sh --config Release
+      --junit "$CI_PROJECT_DIR/build/ci/junit-auth-off-core.xml" --parallel 1 --
+      -E "authorization|mcp_sdk_test_auth_oauth_client" || rc=$?
     - >-
       python3 tools/extensions/collect_ci_evidence.py write-meta
       --lane L2-auth-off
@@ -283,6 +336,21 @@ coverage:linux:gcc:
   extends: .linux-base
   stage: build
   timeout: 90m
+  # Coverage measures the library: a test-only push would skew the baseline,
+  # so this lane runs on code/contract changes only.
+  rules:
+    - *gate-guard
+    - changes:
+        - src/**/*
+        - include/**/*
+        - cmake/**/*
+        - "**/CMakeLists.txt"
+        - CMakeLists.txt
+        - conanfile.py
+        - tools/**/*
+        - .gitlab-ci.yml
+        - VERSION
+      when: always
   before_script:
     - !reference [.linux-base, before_script]
     - apt-get install -y -qq --no-install-recommends lcov
@@ -316,6 +384,7 @@ coverage:linux:gcc:
   extends: .linux-gcc-base
   stage: build
   timeout: 90m
+  rules: *code-change-rules
   script:
     - conan profile detect --force
     - rm -rf "build/ci/catch2-junit-sanitize-$SANITIZER" build/ci/evidence-meta
@@ -333,8 +402,8 @@ coverage:linux:gcc:
     - started_at="$(date -u +%FT%TZ)"
     - rc=0
     - >-
-      $TEST_WRAPPER ctest --test-dir build/ci -C Release --output-on-failure --no-tests=error --parallel 1
-      --output-junit "$CI_PROJECT_DIR/build/ci/junit-sanitize-$SANITIZER.xml" || rc=$?
+      bash tools/ci/run_ctest_lane.sh --config Release
+      --junit "$CI_PROJECT_DIR/build/ci/junit-sanitize-$SANITIZER.xml" --parallel 1 || rc=$?
     - >-
       python3 tools/extensions/collect_ci_evidence.py write-meta
       --lane "L6-sanitize-$SANITIZER"
@@ -383,6 +452,20 @@ interop:linux:python-reference:
   extends: .linux-gcc-base
   stage: build
   timeout: 90m
+  rules:
+    - *gate-guard
+    - changes:
+        - src/**/*
+        - include/**/*
+        - cmake/**/*
+        - "**/CMakeLists.txt"
+        - CMakeLists.txt
+        - conanfile.py
+        - tools/**/*
+        - .gitlab-ci.yml
+        - VERSION
+        - tests/integration/**/*
+      when: always
   before_script:
     - !reference [.linux-gcc-base, before_script]
     # The setup tests create virtual environments; Ubuntu's python3 needs
@@ -465,6 +548,20 @@ interop:linux:typescript:
   extends: .linux-node-base
   stage: build
   timeout: 90m
+  rules:
+    - *gate-guard
+    - changes:
+        - src/**/*
+        - include/**/*
+        - cmake/**/*
+        - "**/CMakeLists.txt"
+        - CMakeLists.txt
+        - conanfile.py
+        - tools/**/*
+        - .gitlab-ci.yml
+        - VERSION
+        - tests/interop_ts/**/*
+      when: always
   script:
     - conan profile detect --force
     - >-
@@ -516,6 +613,20 @@ conformance:linux:official:
   extends: .linux-node-base
   stage: build
   timeout: 90m
+  rules:
+    - *gate-guard
+    - changes:
+        - src/**/*
+        - include/**/*
+        - cmake/**/*
+        - "**/CMakeLists.txt"
+        - CMakeLists.txt
+        - conanfile.py
+        - tools/**/*
+        - .gitlab-ci.yml
+        - VERSION
+        - tests/conformance_official/**/*
+      when: always
   script:
     - conan profile detect --force
     - >-
@@ -568,6 +679,7 @@ build:macos:
   stage: build
   tags: [macos, build]
   timeout: 90m
+  rules: *code-change-rules
   before_script:
     - python3 -m pip install --user --break-system-packages conan==2.31.2 cmake ninja
     - export PATH="$(python3 -c 'import site; print(site.USER_BASE + "/bin")'):$PATH"
@@ -587,8 +699,8 @@ build:macos:
     - started_at="$(date -u +%FT%TZ)"
     - rc=0
     - >-
-      ctest --test-dir build/ci -C Release --output-on-failure --no-tests=error --parallel 1
-      --output-junit "$CI_PROJECT_DIR/build/ci/junit-macos.xml" || rc=$?
+      bash tools/ci/run_ctest_lane.sh --config Release
+      --junit "$CI_PROJECT_DIR/build/ci/junit-macos.xml" --parallel 1 || rc=$?
     - >-
       python3 tools/extensions/collect_ci_evidence.py write-meta
       --lane L1-unit-macos
@@ -616,6 +728,9 @@ build:windows:msvc:
   stage: build
   tags: [windows, build]
   timeout: 90m
+  # The Windows runners have no Python on PATH (conan arrives as a portable
+  # zip), so the selection script cannot run there: gated, but always full.
+  rules: *code-change-rules
   before_script:
     - $ErrorActionPreference = 'Stop'
     - $conanBin = Join-Path $env:CI_PROJECT_DIR 'conan-bin'
@@ -713,6 +828,20 @@ e2e:linux:keycloak:
   extends: .linux-gcc-base
   stage: build
   timeout: 90m
+  rules:
+    - *gate-guard
+    - changes:
+        - src/**/*
+        - include/**/*
+        - cmake/**/*
+        - "**/CMakeLists.txt"
+        - CMakeLists.txt
+        - conanfile.py
+        - tools/**/*
+        - .gitlab-ci.yml
+        - VERSION
+        - tests/idp_e2e/**/*
+      when: always
   services:
     - name: quay.io/keycloak/keycloak:26.8.2
       alias: keycloak
@@ -768,6 +897,24 @@ evidence:collect:
   image: python:3.12-slim
   tags: [linux, docker]
   timeout: 15m
+  # The evidence record is the plan's gate artifact and is assembled from
+  # full lane runs: a pipeline whose change set only touches tests runs
+  # selected tests and skips this job; tag, default-branch, first-push and
+  # non-test-change pipelines always assemble the record.
+  rules:
+    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - *gate-guard
+    - changes:
+        - src/**/*
+        - include/**/*
+        - cmake/**/*
+        - "**/CMakeLists.txt"
+        - CMakeLists.txt
+        - conanfile.py
+        - tools/**/*
+        - .gitlab-ci.yml
+        - VERSION
   needs:
     - job: build:linux:gcc-14
       artifacts: true
