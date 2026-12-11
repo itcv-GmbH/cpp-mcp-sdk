@@ -34,8 +34,8 @@ fi
 SELECTION="$(python3 tools/ci/select_tests.py)" || { echo "run_ctest_lane: selection failed; running the full suite"; SELECTION="ALL"; }
 FILTER=()
 if [[ "$SELECTION" != "ALL" && -n "$SELECTION" ]]; then
-  FILTER=(-R "$(paste -sd'|' <<<"$SELECTION")")
-  echo "run_ctest_lane: selected tests: $(paste -sd',' <<<"$SELECTION")"
+  FILTER=(-R "${SELECTION//$'\n'/|}")
+  echo "run_ctest_lane: selected tests: ${SELECTION//$'\n'/,}"
 else
   echo "run_ctest_lane: full suite (selection: ${SELECTION:-empty})"
 fi
