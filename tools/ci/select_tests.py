@@ -27,8 +27,9 @@ ROOT = Path(__file__).resolve().parents[2]
 
 # Every test executable links the library, so a change here affects all of them.
 LIBRARY_PATHS = ("src/", "include/", "cmake/")
-# Build/contract files: a change here can affect any test (graph, targets, checks).
-CONTRACT_PATHS = ("CMakeLists.txt", "conanfile.py", "VERSION", ".gitlab-ci.yml", "tools/")
+# Build/contract paths: a change here can affect any test (graph, targets, checks, tooling).
+CONTRACT_DIRS = ("tools/",)
+CONTRACT_FILES = ("CMakeLists.txt", "conanfile.py", "VERSION", ".gitlab-ci.yml")
 
 REGISTRATIONS = (
     # mcp_add_test(<target> <sources...>) — tests/CMakeLists.txt.
@@ -83,7 +84,7 @@ def main() -> int:
         print("ALL")
         return 0
     for path in files:
-        if path.startswith(LIBRARY_PATHS) or path.endswith(CONTRACT_PATHS) or path == ".gitlab-ci.yml":
+        if path.startswith(LIBRARY_PATHS + CONTRACT_DIRS) or path.endswith(CONTRACT_FILES):
             print("ALL")
             return 0
     affected: set[str] = set()
