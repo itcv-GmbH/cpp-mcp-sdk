@@ -1398,7 +1398,26 @@ private:
       callbackRunActive_ = true;
     }
 
-    const auto frame = lease.has_value() ? Activity::adopt(std::move(*lease)) : activity_.tryEnter();
+    // No conditional expression over std::optional<Invocation>: Invocation is stack-pinned
+    // (copy and move deleted), and MSVC materializes the conditional expression's result
+    // through the deleted copy constructor. Each branch direct-initializes the frame instead
+    // (guaranteed copy elision); the frame marks this thread active for the drain's duration.
+    if (lease.has_value())
+    {
+      const std::optional<Activity::Invocation> frame = Activity::adopt(std::move(*lease));
+      static_cast<void>(frame);
+      drainQueuedCallbacks();
+      return;
+    }
+    const std::optional<Activity::Invocation> frame = activity_.tryEnter();
+    static_cast<void>(frame);
+    drainQueuedCallbacks();
+  }
+
+  /// Drains the queued callbacks on this thread until the queue empties. The caller holds the
+  /// activity frame and the run flag for the duration of the drain.
+  auto drainQueuedCallbacks() noexcept -> void
+  {
     for (;;)
     {
       QueuedCallback callback;

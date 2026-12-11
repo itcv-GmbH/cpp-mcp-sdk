@@ -255,6 +255,14 @@ struct Runtime::State
       return boost::asio::execution::outstanding_work_t::untracked;
     }
 
+    // Direct context_as member: the concept detection resolves on a plain member instead of
+    // the static-query/free fallback chain. Returns this executor's context, exactly as
+    // query(context_t) does.
+    [[nodiscard]] auto query(boost::asio::execution::context_as_t<boost::asio::execution_context &> /*prop*/) const noexcept -> boost::asio::execution_context &
+    {
+      return *contextPtr();
+    }
+
     [[nodiscard]] auto require(boost::asio::execution::blocking_t::never_t /*prop*/) const noexcept -> OwnedExecutor
     {
       return {state_, poolKind_, /*blockingNever=*/true, continuation_};
@@ -292,6 +300,23 @@ struct Runtime::State
       return {state_, poolKind_, blockingNever_, /*continuation=*/true};
     }
     [[nodiscard]] auto prefer(boost::asio::execution::outstanding_work_t::untracked_t prop) const noexcept -> OwnedExecutor { return require(prop); }
+
+    // Direct prefer_only members for the any_io_executor supportable set: the concept
+    // detection resolves on a plain member (the path every MSVC-built executor takes)
+    // instead of the prefer_only friend fallback. Each returns exactly what the free
+    // dispatch resolved to before: prefer(possibly) for blocking, the identity for
+    // tracked (not requirable here), prefer(untracked).
+    [[nodiscard]] auto prefer(boost::asio::execution::prefer_only<boost::asio::execution::blocking_t::possibly_t> /*prop*/) const noexcept -> OwnedExecutor
+    {
+      return require(boost::asio::execution::blocking_t::possibly);
+    }
+
+    [[nodiscard]] auto prefer(boost::asio::execution::prefer_only<boost::asio::execution::outstanding_work_t::tracked_t> /*prop*/) const noexcept -> OwnedExecutor { return *this; }
+
+    [[nodiscard]] auto prefer(boost::asio::execution::prefer_only<boost::asio::execution::outstanding_work_t::untracked_t> /*prop*/) const noexcept -> OwnedExecutor
+    {
+      return require(boost::asio::execution::outstanding_work_t::untracked);
+    }
 
     template<typename Function>
     auto execute(Function &&function) const -> void
@@ -377,26 +402,28 @@ struct Runtime::State
     {
     }
 
+    // No dependent noexcept specifiers on the three forwarding templates below: MSVC and
+    // clang evaluate noexcept on function templates in detection contexts unreliably
+    // (Asio excludes them for the same reason on its prefer_only friends). The
+    // annotations were informational - nothing in the SDK consumes is_nothrow_* on executors.
     template<typename Property>
-    auto query(const Property &property) const noexcept(boost::asio::is_nothrow_query<const InnerExecutor &, Property>::value)
+    auto query(const Property &property) const
       -> std::enable_if_t<boost::asio::can_query<const InnerExecutor &, Property>::value, boost::asio::query_result_t<const InnerExecutor &, Property>>
     {
       return boost::asio::query(inner_, property);
     }
 
     template<typename Property>
-    auto require(const Property &property) const noexcept(boost::asio::is_nothrow_require<const InnerExecutor &, Property>::value)
-      -> std::enable_if_t<boost::asio::can_require<const InnerExecutor &, Property>::value,
-                          AdoptedExecutorWrapper<std::decay_t<boost::asio::require_result_t<const InnerExecutor &, Property>>>>
+    auto require(const Property &property) const -> std::enable_if_t<boost::asio::can_require<const InnerExecutor &, Property>::value,
+                                                                     AdoptedExecutorWrapper<std::decay_t<boost::asio::require_result_t<const InnerExecutor &, Property>>>>
     {
       using NextInner = std::decay_t<boost::asio::require_result_t<const InnerExecutor &, Property>>;
       return AdoptedExecutorWrapper<NextInner>(boost::asio::require(inner_, property), state_, activeScope_);
     }
 
     template<typename Property>
-    auto prefer(const Property &property) const noexcept(boost::asio::is_nothrow_prefer<const InnerExecutor &, Property>::value)
-      -> std::enable_if_t<boost::asio::can_prefer<const InnerExecutor &, Property>::value,
-                          AdoptedExecutorWrapper<std::decay_t<boost::asio::prefer_result_t<const InnerExecutor &, Property>>>>
+    auto prefer(const Property &property) const -> std::enable_if_t<boost::asio::can_prefer<const InnerExecutor &, Property>::value,
+                                                                    AdoptedExecutorWrapper<std::decay_t<boost::asio::prefer_result_t<const InnerExecutor &, Property>>>>
     {
       using NextInner = std::decay_t<boost::asio::prefer_result_t<const InnerExecutor &, Property>>;
       return AdoptedExecutorWrapper<NextInner>(boost::asio::prefer(inner_, property), state_, activeScope_);
