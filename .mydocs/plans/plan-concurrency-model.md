@@ -2006,3 +2006,39 @@ removal). Pipelines: 32671 (diagnosed, cancelled per fail-fast), 32677, 32683, 3
 - The CI-lane item of the done definition is met by the recording pipeline for the final
   commit (this appendix's tree) once green - the I.6 unchecked item resolves to that record.
 - The only remaining M4 blocker is the owner's declaration.
+
+## Appendix K: CI stabilization record (2026-12-11)
+
+Session record of the fixes that closed the red lanes on `rt/work`, with the verification
+that stood behind each; open items are listed at the end. Pipeline numbers cited are the
+GitLab instance records that showed the defect or the fix.
+
+### K.1 Closed defects
+
+| Commit | Defect | Root cause | Verification |
+|---|---|---|---|
+| `0cb3fd72` | MSVC C2065 in `client_model_test.cpp` | Local-struct default member initializer referencing an enclosing constant; MSVC name lookup does not resolve it | MSVC CI: compiles, links, test passes |
+| `70f5b822` | GAP-P-318 silent double bind on Windows | Winsock `SO_REUSEADDR` permits a second LISTEN bind; `SO_EXCLUSIVEADDRUSE` is the POSIX-equivalent exclusive option | MSVC CI lane green |
+| `7bef6a76`, `c54a673b` | Child-exit SIGSEGV under handler starvation | Armed exit ticket plus heap promise; latency budget instead of a hang guard | Child cases green under coverage and load probes |
+| `10c6b622` | CM-P-011 SIGSEGV on x86_64 | Unsequenced operands: the `post()` executor read and the move capture of the same shared_ptr; MSVC and gcc x86_64 evaluate the capture first | WinDbg break-on-AV frame at `runtime.cpp:1368`; 0/20 on the SSH laptop; MSVC CI runtime lane green |
+| `05cfa6c2` | Child-exit SIGSEGV on every platform when ctest arms its report env | `BAZEL_TEST`/`XML_OUTPUT_FILE` arm Catch2's bazel writer in the inherited child env; the child's handler-thread `exit(0)` races it | Parent case with the keys set: mac 0/10, arm64 0/5, qemu x86_64 0/10; linux CI child-exit green on pipeline 32747 |
+| `1b0d778f` | Teardown matrix hang/timeout on CI | The same armed env hangs the matrix binary before the first cell completes (0 cells in 900 s on mac and qemu x86_64 with the keys; 457/457 in 264 s without); the binary now strips the keys at static initialization, and `collect_ci_evidence` resolves case scenarios at ctest test level for lanes reporting no per-case XML | Matrix with the keys set: 457 cells, rc=0; registry checker and evidence tooling pass |
+| `c54a673b`, `4abeb6ee`, `922b2d62`, `717bf7d2`, `651e6913`, `4fa717f6`, `4ec85b73` | CI cost and wrapper defects | Per-job dependency and compile rebuilds (boost from source every job); whole-suite runs on every push; selection prefix/paste/bash-3.2 defects in the new lane wrapper | Cache upload/restore visible in lane traces; selection verified on synthetic change sets; wrapper verified under `/bin/bash` 3.2 |
+
+### K.2 Verification harnesses added this session
+
+- qemu x86_64 containers (env on/off, 2-CPU vs 8-CPU controls) for platform-shaped defects.
+- WinDbg break-on-AV launch mode on the SSH Windows laptop for x86_64 fault frames.
+- Starvation and load probes (CPU burners, nice-starvation, concurrent child spawns) for
+  starvation-shaped defects.
+
+### K.3 Open items (not closed by this session)
+
+- TSan lane: `client_stateless` reports a race on `HttpStatusError` (copied on the main
+  thread, destroyed on a worker via `RuntimeDriver::resume` / `Operation::deliver`,
+  `client.cpp:812` and `:2224`); two OpenSSL `CRYPTO_THREAD_lock_free` races (the known
+  TSan/OpenSSL interaction class); a `stdio_model` assertion at `stdio_model_test.cpp:338`
+  under TSan.
+- Pipeline duration: the owner-approved M3-phase exception (about 40 minutes) stands.
+- Matrix lanes on CI: local verification complete; the confirming pipeline runs after the
+  next push.
