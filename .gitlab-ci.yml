@@ -145,7 +145,7 @@ build:linux:gcc-14:
     - started_at="$(date -u +%FT%TZ)"
     - rc=0
     - >-
-      ctest --test-dir build/ci -C Release --output-on-failure --no-tests=error --parallel 2
+      ctest --test-dir build/ci -C Release --output-on-failure --no-tests=error --parallel 1
       --output-junit "$CI_PROJECT_DIR/build/ci/junit-release.xml" || rc=$?
     - >-
       python3 tools/extensions/collect_ci_evidence.py write-meta
@@ -196,7 +196,7 @@ build:linux:gcc-14:debug:
     - started_at="$(date -u +%FT%TZ)"
     - rc=0
     - >-
-      ctest --test-dir build/ci -C Debug --output-on-failure --no-tests=error --parallel 2
+      ctest --test-dir build/ci -C Debug --output-on-failure --no-tests=error --parallel 1
       --output-junit "$CI_PROJECT_DIR/build/ci/junit-debug.xml" || rc=$?
     - >-
       python3 tools/extensions/collect_ci_evidence.py write-meta
@@ -245,7 +245,7 @@ build:linux:auth-off:
       --output-on-failure --no-tests=error
       --output-junit "$CI_PROJECT_DIR/build/ci/junit-auth-off-disabled.xml" || rc=$?
     - >-
-      ctest --test-dir build/ci -C Release --output-on-failure --no-tests=error --parallel 2
+      ctest --test-dir build/ci -C Release --output-on-failure --no-tests=error --parallel 1
       -E "authorization|mcp_sdk_test_auth_oauth_client"
       --output-junit "$CI_PROJECT_DIR/build/ci/junit-auth-off-core.xml" || rc=$?
     - >-
@@ -333,7 +333,7 @@ coverage:linux:gcc:
     - started_at="$(date -u +%FT%TZ)"
     - rc=0
     - >-
-      $TEST_WRAPPER ctest --test-dir build/ci -C Release --output-on-failure --no-tests=error --parallel 2
+      $TEST_WRAPPER ctest --test-dir build/ci -C Release --output-on-failure --no-tests=error --parallel 1
       --output-junit "$CI_PROJECT_DIR/build/ci/junit-sanitize-$SANITIZER.xml" || rc=$?
     - >-
       python3 tools/extensions/collect_ci_evidence.py write-meta
@@ -587,7 +587,7 @@ build:macos:
     - started_at="$(date -u +%FT%TZ)"
     - rc=0
     - >-
-      ctest --test-dir build/ci -C Release --output-on-failure --no-tests=error --parallel 2
+      ctest --test-dir build/ci -C Release --output-on-failure --no-tests=error --parallel 1
       --output-junit "$CI_PROJECT_DIR/build/ci/junit-macos.xml" || rc=$?
     - >-
       python3 tools/extensions/collect_ci_evidence.py write-meta
@@ -660,7 +660,7 @@ build:windows:msvc:
       $startedAt = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
       $prevNativeErr = if (Test-Path variable:PSNativeCommandUseErrorActionPreference) { $PSNativeCommandUseErrorActionPreference } else { $null }
       if ($null -ne $prevNativeErr) { $PSNativeCommandUseErrorActionPreference = $false }
-      ctest --test-dir build/ci -C Release --output-on-failure --no-tests=error --parallel 2 --output-junit "$env:CI_PROJECT_DIR\build\ci\junit-windows.xml"
+      ctest --test-dir build/ci -C Release --output-on-failure --no-tests=error --parallel 1 --output-junit "$env:CI_PROJECT_DIR\build\ci\junit-windows.xml"
       $rc = $LASTEXITCODE
       if ($null -ne $prevNativeErr) { $PSNativeCommandUseErrorActionPreference = $prevNativeErr }
       $finishedAt = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
