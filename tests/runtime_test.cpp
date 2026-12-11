@@ -216,17 +216,19 @@ TEST_CASE("runtime: exit from a handler thread ends the process with status 0", 
 
 TEST_CASE("runtime: the last reference to a private runtime is dropped on one of its own threads", "[concurrency][cm][CM-P-011]")
 {
-  // The promise lives on the heap: a handler thread starved past the wait below would
-  // otherwise set_value() into a destroyed stack promise once the case ends — the SIGSEGV
-  // the x86_64 CI runners showed on every pipeline. The wait is a latency budget, not a
-  // hang guard: the drop happens on the runtime's own thread whenever the scheduler gets
-  // to it.
+  // The promise lives on the heap so a late set_value() from the handler thread can never
+  // write into a destroyed stack object; the wait is a latency budget, not a hang guard.
   auto handlerCompleted = std::make_shared<std::promise<void>>();
   auto completedFuture = handlerCompleted->get_future();
 
   {
     auto runtime = mcp::runtime::Runtime::create();
-    boost::asio::post(runtime->handlerExecutor(),
+    // Fetch the executor before the post: the lambda capture below moves `runtime`, and a
+    // compiler that evaluates that capture first (MSVC and gcc on x86_64 do) would leave
+    // handlerExecutor() reading a moved-from shared_ptr - the SIGSEGV every x86_64 lane
+    // showed. Sequencing the read here removes the unsequenced operand pair.
+    auto handlerExec = runtime->handlerExecutor();
+    boost::asio::post(handlerExec,
                       [rt = std::move(runtime), handlerCompleted]() mutable -> void
                       {
                         // Release the sole external shared_ptr<Runtime> directly on a handler worker thread.
