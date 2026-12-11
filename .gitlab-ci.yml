@@ -881,6 +881,36 @@ e2e:linux:keycloak:
     paths:
       - build/ci/junit-idp-e2e.xml
 
+# Temporary diagnostic lane (remove once it has delivered): gdb batch capture of
+# the child-exit SIGSEGV on a real x86_64 host under load. The child case runs
+# under gdb with -g symbols (codegen unchanged, so the race still fires) while
+# burners reproduce the host contention the plain lanes see.
+diag:linux:child-exit-gdb:
+  extends: .linux-gcc-base
+  stage: build
+  timeout: 30m
+  rules:
+    - if: $CI_COMMIT_BRANCH == "rt/work"
+  script:
+    - apt-get install -y -qq --no-install-recommends gdb
+    - >-
+      conan install . --output-folder=build/dev -o "&:with_tests=True"
+      -s compiler=gcc -s compiler.version=14 -s arch=x86_64 -s build_type=Release
+      --build=missing
+    - >-
+      cmake --fresh -S . -B build/ci
+      -DCMAKE_TOOLCHAIN_FILE=build/dev/conan_generators/conan_toolchain.cmake
+      -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS=-g
+    - cmake --build build/ci --target mcp_sdk_test_runtime --parallel "$CMAKE_BUILD_PARALLEL_LEVEL"
+    - |
+      for i in $(seq 1 10); do
+        for b in 1 2 3 4 5 6 7 8; do (yes >/dev/null 2>&1 &); done
+        gdb -batch -ex "run [cm-runtime-child-exit]" -ex "bt 40" -ex "info threads" \
+          ./build/ci/tests/mcp_sdk_test_runtime 2>&1 | tail -70
+        pkill -x yes >/dev/null 2>&1 || true
+        sleep 1
+      done
+
 # ---------------------------------------------------------------------------
 # Evidence record assembly and verification (plan section 4).
 # Builds one immutable evidence record per lane via tools/extensions/make_evidence.py
