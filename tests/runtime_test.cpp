@@ -24,8 +24,43 @@
 #include <mcp/detail/completion.hpp>
 #include <mcp/runtime/runtime.hpp>
 
+#if !defined(_WIN32)
+extern char **environ;  // POSIX global; Darwin's <unistd.h> leaves it undeclared in C++ mode
+#endif
 namespace
 {
+
+#if !defined(_WIN32)
+auto childEnvWithoutReportKeys() -> std::vector<char *>
+{
+  // ctest arms Catch2's Bazel JUnit writer through these keys; a child reports its
+  // outcome as an exit code only, and the writer racing a child exit(0) from a handler
+  // thread is the SIGSEGV every lane showed since pipeline 32686. Strip the keys from
+  // the child's environment so the child never arms the writer.
+  static const char *const drop[] = {"BAZEL_TEST", "XML_OUTPUT_FILE"};
+  std::vector<char *> envp;
+  for (char **entry = environ; *entry != nullptr; ++entry)
+  {
+    const std::string_view name {*entry};
+    bool dropped = false;
+    for (const char *key : drop)
+    {
+      const auto keyLength = std::char_traits<char>::length(key);
+      if (name.size() > keyLength && name[keyLength] == '=' && name.compare(0, keyLength, key) == 0)
+      {
+        dropped = true;
+        break;
+      }
+    }
+    if (!dropped)
+    {
+      envp.push_back(*entry);
+    }
+  }
+  envp.push_back(nullptr);
+  return envp;
+}
+#endif
 
 auto runChildTestCase(const char *tagSelector) -> int
 {
@@ -46,7 +81,8 @@ auto runChildTestCase(const char *tagSelector) -> int
       const_cast<char *>(tagSelector),
       nullptr,
     };
-    ::execv(MCP_TEST_RUNTIME_SELF_PATH, argv);
+    auto envp = childEnvWithoutReportKeys();
+    ::execve(MCP_TEST_RUNTIME_SELF_PATH, argv, envp.data());
     _exit(127);
   }
 
