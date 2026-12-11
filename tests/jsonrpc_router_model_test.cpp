@@ -397,7 +397,7 @@ TEST_CASE("router: 1000 concurrent inbound requests with async handlers complete
     router.dispatchInbound(context,
                            makeRequest(id, "cm/async"),
                            mcp::detail::Completion<Response>(
-                             [id, &completedCount, &matchedMarkers, &allDonePromise](mcp::detail::Completion<Response>::Result result) -> void
+                             [id, &completedCount, &matchedMarkers, &allDonePromise, kTotalRequests](mcp::detail::Completion<Response>::Result result) -> void
                              {
                                if (const auto *resp = std::get_if<Response>(&result))
                                {

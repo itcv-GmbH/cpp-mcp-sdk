@@ -584,7 +584,7 @@ TEST_CASE("http client: no exchange waits for another exchange on the built-in p
   bool allOpenAtOnce = false;
   {
     std::unique_lock lock(state->mutex);
-    allOpenAtOnce = state->changed.wait_for(lock, kMustHappen, [&state]() -> bool { return state->parked == kRequests; });
+    allOpenAtOnce = state->changed.wait_for(lock, kMustHappen, [&state, kRequests]() -> bool { return state->parked == kRequests; });
   }
   CHECK(allOpenAtOnce);
   CHECK_FALSE(state->release.isOpen());
@@ -1656,7 +1656,7 @@ TEST_CASE("http client: a live SSE stream with a slow consumer stays within the 
   };
   const auto state = std::make_shared<PeerState>();
   ScriptedPeer peer(
-    [state](const PeerRequest &request, const ScriptedPeer::Writer &write) -> void
+    [state, kPadding, kEvents](const PeerRequest &request, const ScriptedPeer::Writer &write) -> void
     {
       if (request.method != "POST")
       {
@@ -1727,7 +1727,7 @@ TEST_CASE("http client: a live SSE stream with a slow consumer stays within the 
   std::string pending = std::move(response.body);
   std::size_t next = 0;
   bool inOrder = true;
-  const auto consume = [&pending, &next, &inOrder]() -> void
+  const auto consume = [&pending, &next, &inOrder, kPadding]() -> void
   {
     std::size_t end = 0;
     while ((end = pending.find("\n\n")) != std::string::npos)
@@ -1858,7 +1858,7 @@ TEST_CASE("http client: a user RequestExecutor with serializeExecutorCalls is ne
   const int listCallsWhileHeld = state->listCalls.load();
 
   state->releaseFirstList.open();
-  const bool allAnswered = eventually([&answered]() -> bool { return answered->load() == kRequests; });
+  const bool allAnswered = eventually([&answered, kRequests]() -> bool { return answered->load() == kRequests; });
 
   CHECK(blockingExecutorFree);
   CHECK(listCallsWhileHeld == 1);

@@ -1458,7 +1458,7 @@ TEST_CASE("http runner: ping keeps answering while 2x handlerThreads server hand
 
   // Every blocked handler entered: the request path deferred each one instead
   // of blocking its chain-invocation thread on the unanswered handler.
-  REQUIRE(cm03Eventually([state]() -> bool { return state->entered.load() >= kBlocked; }));
+  REQUIRE(cm03Eventually([state, kBlocked]() -> bool { return state->entered.load() >= kBlocked; }));
 
   // The watchdog: a ping is answered while all of them are blocked.
   Exchange ping(url, makePost(makePingJson(99), sessionId));

@@ -588,7 +588,7 @@ TEST_CASE("client: 1000 outstanding sendRequestAsync requests use no thread per 
   }
 
   REQUIRE(eventually(
-    [&outcomes]() -> bool
+    [&outcomes, kAnswered]() -> bool
     {
       const std::scoped_lock lock(outcomes->mutex);
       return outcomes->successOrder.size() == static_cast<std::size_t>(kAnswered);
