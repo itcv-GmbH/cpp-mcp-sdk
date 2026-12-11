@@ -31,7 +31,7 @@ if [[ -z "$CONFIG" || -z "$JUNIT" ]]; then
   exit 2
 fi
 
-SELECTION="$(python3 tools/ci/select_tests.py)"
+SELECTION="$(python3 tools/ci/select_tests.py)" || { echo "run_ctest_lane: selection failed; running the full suite"; SELECTION="ALL"; }
 FILTER=()
 if [[ "$SELECTION" != "ALL" && -n "$SELECTION" ]]; then
   FILTER=(-R "$(paste -sd'|' <<<"$SELECTION")")

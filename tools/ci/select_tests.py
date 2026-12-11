@@ -15,6 +15,8 @@ Change-set base, in order: CI_COMMIT_BEFORE_SHA (branch push), CI_MERGE_REQUEST_
 DIFF_BASE_SHA (merge request), HEAD~1..HEAD (local dry run).
 """
 
+from __future__ import annotations
+
 import os
 import re
 import subprocess
