@@ -21,6 +21,15 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 if(MSVC)
     # Enable /bigobj to handle large object files
     add_compile_options(/bigobj)
+    # Asio gates the expression-SFINAE trait deduction (BOOST_ASIO_HAS_WORKING_
+    # EXPRESSION_SFINAE) on MSVC to C++20 mode (asio detail/config.hpp). The SDK's
+    # library and tests are C++17, where every detection trait falls back to the
+    # user-specialisation path - empty for the SDK's executors - and their
+    # conversion to boost::asio::any_io_executor is SFINAE-rejected (MSVC-only
+    # C2440, pipelines 32671/32677). VS2022 (19.4x) handles the expression SFINAE
+    # the deduced traits use - the path GCC and Clang take in C++17 - so force it
+    # on for every target: the trait results must not vary between TUs (ODR).
+    add_compile_definitions(BOOST_ASIO_HAS_WORKING_EXPRESSION_SFINAE=1)
     # C++ standard is controlled per-target via CMAKE_CXX_STANDARD /
     # target CXX_STANDARD properties; a hard-coded /std: flag here would
     # override per-target standards (e.g. examples built at C++20).
