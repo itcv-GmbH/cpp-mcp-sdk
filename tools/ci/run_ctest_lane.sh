@@ -44,7 +44,7 @@ CMD=(ctest --test-dir build/ci -C "$CONFIG" --output-on-failure --no-tests=error
 if [[ -n "$PARALLEL" ]]; then
   CMD+=(--parallel "$PARALLEL")
 fi
-CMD+=(--output-junit "$JUNIT" "${FILTER[@]}" ${EXTRA[@]+"${EXTRA[@]}"})
+CMD+=(--output-junit "$JUNIT" ${FILTER[@]+"${FILTER[@]}"} ${EXTRA[@]+"${EXTRA[@]}"})
 
 if [[ $DRY_RUN -eq 1 ]]; then
   printf '%q ' "${TEST_WRAPPER:+$TEST_WRAPPER}" "${CMD[@]}"
