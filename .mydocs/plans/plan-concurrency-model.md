@@ -1931,3 +1931,78 @@ The remaining done-definition items are not M4's: the thread-safety sections and
 3. **The runner matrix cells** (I.2): 44 timeouts + 11 fails keep their stale reasons; the one intermittent-marked STD-4 cell joins them. Promote after diagnosis, or rewrite their reasons.
 
 **Not run anywhere.** Windows (DEV-1 semantics are reasoned, not executed). GitLab CI. The Linux lane. The sanitizer matrix runs of the non-promoted cells.
+
+## Appendix J: MSVC portability record (post-STD, 2026-12-11)
+
+The first push of `rt/work` (owner decision: push now, full lane set, record the passing
+pipeline for M4) reached the Windows lane for the first time in the rework's life: the
+rework-era code had never been compiled by MSVC (the Windows-green pipelines 31878/31902
+predate the RT package). Five rounds followed. Commits in order: `ec646a02` (round-1 members
+and the router ternary), `f02f3c69` (clause probes), `b92e77ca` (macro, reverted),
+`4ce4a238` (fallback-path specializations), `ce378e27` (lambda captures), `6d89d080` (probe
+removal). Pipelines: 32671 (diagnosed, cancelled per fail-fast), 32677, 32683, 32686,
+32689, 32692; the recording pipeline for the final commit follows in the project's CI history.
+
+### J.1 Root cause 1 - Asio's MSVC/C++17 trait gate
+- Asio defines `BOOST_ASIO_HAS_WORKING_EXPRESSION_SFINAE` on MSVC only for
+  `_MSC_VER >= 1929 && _MSVC_LANG >= 202000` (asio detail/config.hpp). The SDK is C++17 on
+  MSVC, so every detection trait (`query_member`, `require_member`, `prefer_member`,
+  `execute_member`, `equality_comparable`) falls back to the user-specialisation path -
+  empty for SDK and test executors. `is_executor` is false and `any_io_executor`'s
+  polymorphic constructor SFINAE-rejects `OwnedExecutor`/`AdoptedExecutorWrapper`: the
+  C2440 on the six executor-return sites.
+- Probe round (`f02f3c69`, pipeline 32683): all 17 static_assert clauses FALSE on MSVC,
+  TRUE on clang - the whole detection layer was off, not a member issue.
+- Forcing the deduced path by macro (`b92e77ca`, pipeline 32686) breaks Asio's own machinery
+  on MSVC/C++17 (C3889 strand_executor_service, C2665 io_object_impl, C2664 for io_context's
+  own executor) - the C++20 gate is a real workaround. Reverted.
+- Fix (`4ce4a238`): explicit trait specializations - the pattern Asio documents in
+  std_executors.html ("Traits for Deducing Conformance to the Executor Concept") - guarded
+  by `BOOST_ASIO_HAS_DEDUCED_*_TRAIT` (out of the GCC/Clang/MSVC-C++20 builds), for
+  `Runtime::State`'s `OwnedExecutor` + `AdoptedExecutorWrapper` (runtime.cpp) and the
+  test's `ThrowingExec` + `CountingExecutor` (jsonrpc_router_model_test.cpp). Each mirrors
+  exactly what the member it describes does. Ordering trap: an explicit specialization must
+  precede its instantiation point - the three executor methods moved after the
+  specialization block; `Runtime::State`'s forward declaration is public in runtime.hpp
+  (still incomplete there).
+
+### J.2 Root cause 2 - the MSVC legacy lambda processor (C3493)
+- MSVC's legacy lambda processor rejects a lambda reference to a function-local
+  constexpr/inline variable when the lambda has no default capture mode (C3493) - a known
+  MSVC deviation (VS Developer Community: fixed behind `/experimental:newLambdaProcessor`);
+  gcc and clang accept it (the reference is non-odr-used per the inline-variable rule).
+- Pipeline 32689 - the first MSVC compile of the rework-era test TUs: 8 C3493 sites plus
+  2 C2064 cascades across 4 TUs. Fix (`ce378e27`): explicit value captures in the seven
+  affected lambdas - the convention those files already used for kStopTimeout/kTermination.
+- Deliberately not "fixed": file-scope constants and function-local `static constexpr`
+  (static storage - no capture needed per the standard, and explicit capture of a
+  non-automatic-storage entity is ill-formed; verified against clang).
+
+### J.3 Named behaviour changes (all portability-only; no intended semantic change)
+1. (`ec646a02`) router.cpp `runCallbacks()`: the conditional expression over
+   `std::optional<AsyncScope::Invocation>` became if/else + `drainQueuedCallbacks()` -
+   MSVC materialises the conditional's result through the deleted copy constructor (C2280).
+2. (`ec646a02`) `OwnedExecutor` direct members for the prefer_only/context_as properties;
+   the `AdoptedExecutorWrapper` forwarding templates lost their dependent noexcept
+   specifiers (annotation-only; nothing in the SDK consumes `is_nothrow_*` on executors).
+3. (`4ce4a238`) runtime.hpp: `Runtime::State`'s forward declaration is public (the name
+   only; the type stays incomplete in the header).
+4. (`4ce4a238`) `ThrowingExec` (test): explicit context_as query member and five identity
+   prefer_only members - exactly what the deduced-mode free-dispatch fallback resolved to.
+
+### J.4 Verification
+- Local fallback harness: `-DBOOST_ASIO_DISABLE_WORKING_EXPRESSION_SFINAE` reproduces the
+  MSVC trait configuration on clang (`build/fallback`): green list 141/141 (the one-test
+  delta vs the normal lane is bench_roundtrip, configure-only). Normal clang: green list
+  142/142; the four affected test binaries pass; clang-format clean.
+- MSVC: pipeline 32689 proved the specialization fix (the library compiled fully - no
+  C2440, no probe failures). The recording pipeline for the final commit is the M4 CI-lane
+  record once green; the owner reviews it before the declaration.
+- Diagnostic technique kept for the record: temporary static_assert probes pushed to the
+  failing lane and read from the job trace (~25 min/round), plus a local harness that
+  reproduces the failing compiler's trait configuration before spending a pipeline round.
+
+### J.5 M4 state after this appendix
+- The CI-lane item of the done definition is met by the recording pipeline for the final
+  commit (this appendix's tree) once green - the I.6 unchecked item resolves to that record.
+- The only remaining M4 blocker is the owner's declaration.
