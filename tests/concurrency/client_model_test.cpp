@@ -546,10 +546,12 @@ TEST_CASE("client: 1000 outstanding sendRequestAsync requests use no thread per 
   {
     std::mutex mutex;
     std::vector<int> successOrder;
-    std::vector<int> calls = std::vector<int>(static_cast<std::size_t>(kRequests), 0);
+    std::vector<int> calls;
     int errors = 0;
   };
   const auto outcomes = std::make_shared<Outcomes>();
+  // Sized here, not in the struct: MSVC misses the enclosing constant in a local struct's NSDMI.
+  outcomes->calls.assign(static_cast<std::size_t>(kRequests), 0);
 
   for (int index = 0; index < kRequests; ++index)
   {
