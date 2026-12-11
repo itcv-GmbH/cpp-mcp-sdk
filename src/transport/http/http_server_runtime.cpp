@@ -1865,13 +1865,28 @@ struct HttpServerRuntime::Impl : public std::enable_shared_from_this<HttpServerR
         throw std::runtime_error("HTTP server failed to open listen socket.");
       }
 
-      // Enable SO_REUSEADDR to allow rebinding to the same port after server stops
+      // Allow rebinding to the same port after the server stops. Windows' SO_REUSEADDR
+      // would additionally let a second listener bind a port that is already in use, which
+      // this runtime must not allow; SO_EXCLUSIVEADDRUSE is the platform equivalent of
+      // POSIX SO_REUSEADDR (rebind across TIME_WAIT, exclusive while bound). Asio has no
+      // option for it, so it goes through the native handle. A failure is not fatal, as
+      // on POSIX the option is best-effort.
+#if defined(_WIN32)
+      {
+        int const exclusiveAddressUse = 1;
+        static_cast<void>(::setsockopt(static_cast<SOCKET>(acceptor_->native_handle()),
+                                       SOL_SOCKET,
+                                       SO_EXCLUSIVEADDRUSE,
+                                       reinterpret_cast<const char *>(&exclusiveAddressUse),
+                                       static_cast<int>(sizeof(exclusiveAddressUse))));
+      }
+#else
       acceptor_->set_option(asio::socket_base::reuse_address(true), error);
       if (error)
       {
-        // Proceed — some platforms (e.g. Windows with certain socket types)
-        // may not support this option, but the server still functions.
+        // Proceed — some platforms may not support this option, but the server still functions.
       }
+#endif
 
       const auto bindAddress = options_.endpoint.bindLocalhostOnly ? asio::ip::address_v4::loopback() : asio::ip::make_address_v4(options_.endpoint.bindAddress);
       acceptor_->bind(tcp::endpoint {bindAddress, options_.endpoint.port}, error);
