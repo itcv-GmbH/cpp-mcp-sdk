@@ -38,9 +38,12 @@ extern "C" auto __tsan_default_suppressions() -> const char *
 // NOLINTBEGIN(bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp,readability-identifier-naming)
 extern "C" auto __lsan_default_suppressions() -> const char *
 {
-  return "fun:CRYPTO_malloc\n"
-         "fun:ERR_vset_error\n"
-         "fun:ossl_provider_set_operation_bit\n";
+  // LeakSanitizer suppressions carry the leak: prefix; the fun: syntax belongs to the
+  // other sanitizer runtimes and gcc's libasan rejects it, failing the run on its first
+  // leak.
+  return "leak:CRYPTO_malloc\n"
+         "leak:ERR_vset_error\n"
+         "leak:ossl_provider_set_operation_bit\n";
 }
 // NOLINTEND(bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp,readability-identifier-naming)
 #endif
