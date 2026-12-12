@@ -474,7 +474,7 @@ Named behaviour changes: a request for a session that is `Closing` gets 404; aft
 
 **STD.** Files: `src/server/stdio_runner.cpp`, `src/transport/stdio.cpp`, `src/client/stdio_client_transport.cpp`, `src/detail/inbound_loop.cpp` and its header (deleted). Closes G-04, G-11 (rest), G-28; CM-10 on stdio. Acceptance: the CM-10 scenario over a real subprocess; `StdioServerRunner::stop()` returns while the peer keeps its end open and sends nothing (POSIX gating; Windows per DEV-1); `CombinedServerRunner::stop()` stops both transports.
 
-**AUX.** Written in T0 from its audits (`.docs/requirements/concurrency-audit-2026-12-06/auth-helpers.md`, `mrtr-subscriptions.md`, `stdio-ext-residue.md`). The scope below is the implementer's proposal; the owner approves it when AUX starts.
+**AUX.** Written in T0 from its audits (`.docs/requirements/concurrency-audit-2026-12-06/auth-helpers.md`, `mrtr-subscriptions.md`, `stdio-ext-residue.md`). The scope below is the implementer's proposal; the owner approves it when AUX starts. **Approved by the owner on 2026-12-12 (D22); AUX starts on the post-M4 branch (D25).**
 
 - `src/auth/jwt_jwks_cache.cpp`, its header and its options: the `Worker` threads go and retrievals run on the runtime; waiters become completions with a cancellation slot; a retrieval gets its own deadline; the clock and the wait hook leave the cache mutex; the two helpers that take a lock by reference go. Closes G-48, G-49, G-50, G-51 and the auth half of G-47.
 - `src/auth/loopback_receiver.cpp`: handle and core, so destruction is a `stop()`; `stop()` completes the waiter; one promise per wait. Closes G-46, G-55.
@@ -615,6 +615,11 @@ D1 to D15 were decided by the owner on 2026-12-06: every recommendation below wa
 | D19 | Questions Q1, Q3, Q4, Q5, Q6, Q7, Q9 and Q12 of Appendix D.9 | **Decided by the owner on 2026-12-08:** the recommendation in every case. Q1: no second GET after a 405. Q3: replacing an availability callback and `clearHook` keep waiting for a running call. Q4: `ClientSubscription::cancel()` and `unregisterSubscriptionHandler` do not wait for a running handler; only `Client::stop()` does. Q5: dropping the last `ClientSubscription` leaves the subscription open. Q6: each attempt of a multi-round-trip request has its timeout; no deadline for the round. Q7: a bounded tail of a stdio child's stderr is kept. Q9: after an `initialize` that timed out the session is failed for good. Q12: `stop()` calls a pending `sendRequestAsync` callback once with an error before it returns |
 | D20 | Flow control for the messages a server sends to a client (remark M3-R4 of the first M3 check: the live SSE read chain hands every message to the router's ordered callback queue, which has no bound) | **Decided by the owner on 2026-12-09:** in M4, for the client and the server together. M3 closes without it |
 | D21 | When `Client::stop(std::chrono::milliseconds)` and `HandlerConcurrency` are built | **Decided by the owner on 2026-12-09:** the client parts in M3 (`165f453`); the server and runner parts follow in SRV and HSV |
+| D22 | Close-out round 1: the AUX scope and the four open AUX questions | **Decided by the owner on 2026-12-12 (ratification form):** the AUX scope of section 8.11 is approved as written. Q10: yes - a lookup is bounded by `fetchTimeout` even when a custom fetcher misbehaves (GAP-P-905 stands), no - no second retrieval starts against an overrunning one (GAP-P-907 is deleted). Q11: the two verification executors do not share a thread until AUX removes the question (GAP-P-909 is deleted; GAP-P-910 keeps the no-hang check). Q13: yes - one registration per issuer, every caller ends on the stored client (GAP-N-953 stands). Q14: the question disappears with section 6.2; the documented behaviour stands and GAP-N-901 is deleted. AUX executes the scenario fates when it starts (D25). |
+| D23 | D20 revisited (flow control for the messages a server sends to a client) | **Decided by the owner on 2026-12-12:** deferred to the residual ledger (Appendix M, L-1) with an unlock path; D20's "in M4" placement is superseded. M4 and M5 close without it. |
+| D24 | Residual disposition for the close-out | **Decided by the owner on 2026-12-12:** the residual ledger of Appendix M governs. The stale runner-cell reasons are rewritten to ledger pointers now; the 107-cell diagnosis moves to the post-merge backlog; the CM-P-702 ratchet is retired (exhaustive coverage is backlog, not a done criterion); the K.3 open items are accepted with records and unlock paths. |
+| D25 | Close-out topology | **Decided by the owner on 2026-12-12:** Path A. One full-lane CI record on the rt/work tip; the owner declares M4; rt/work merges to main. AUX and REL then run on a fresh branch; a second full-lane record closes M5; the second merge lands it. D3's per-gate merging returns as two merges. |
+| D26 | Version and release shape at close | **Decided by the owner on 2026-12-12:** the version stays 0.3.0 and D2 is amended - the model ships in 0.3.0, not in a following minor. **No release is created:** no tag, no Conan publish, no GitHub release until the owner separately authorizes one; merging to main is not a release. D14's consumer dry-run stays recommended before any future tag. |
 
 Set by the implementer unless the owner objects:
 
@@ -1115,6 +1120,8 @@ Each question holds scenarios that stay prefix until it is answered. "Recommenda
 | Q14 | May the SDK destroy a user-supplied executor on one of that executor's own threads when the last owner lets go there? | G-50 | GAP-N-901 | Today's header documents it. With section 6.2 the SDK no longer owns such executors, so the question disappears; until then keep the documented behaviour and delete the case |
 
 **Answers (decision D19, owner, 2026-12-08).** Q1, Q3, Q4, Q5, Q6, Q7, Q9 and Q12 are answered with the recommendation in the table. What follows for the scenarios is done by the package that owns the row: CLI deletes GAP-N-703, GAP-N-704, GAP-P-706, GAP-N-706 and GAP-N-708 and states the answers to Q4 and Q5 in `client.hpp` and `client_subscription.hpp`; CLI rewords GAP-P-409 (Q9) and closes GAP-P-712 and GAP-N-712 with the entry in Appendix C (Q12); HCL deletes GAP-P-230 and GAP-P-231 (Q3); STD keeps GAP-P-010 (Q7). Q2, Q8, Q10, Q11, Q13 and Q14 belong to RTR, to the server half of STD and to AUX; they are still open.
+
+**Ratification (decision D22, owner, 2026-12-12).** Q10, Q11, Q13 and Q14 are answered with the recommendation in the table above; AUX executes the scenario fates when it starts: GAP-P-907, GAP-P-909 and GAP-N-901 are deleted, GAP-P-905, GAP-P-910 and GAP-N-953 stand. Q2 and Q8 were not part of the ratification; their rows stand as recorded in Appendix A and D.4.
 
 ### D.10 State of T0 after the reviews
 
@@ -1810,6 +1817,8 @@ From the commit messages `6904d202..29a0ddfc`:
 
 **Not run anywhere.** Windows. GitLab CI. The sanitizer matrix runs of the non-promoted cells. The Linux lane.
 
+**Dispositioned (2026-12-12).** Items 1-3 above: D25 sets the close-out path (the CI-lane record and the declarations), Appendix M L-2 and L-3 carry the matrix-cell backlog and the ratchet retirement, and the push/CI question stays parked with the owner.
+
 ## Appendix I: STD record — stdio server half, acceptance package (2026-12-11)
 
 Branch `rt/work`, on the STD-3 base (`3dd94e1b`). Commits `42e52234..3dd94e1b` (3) implement the STD server half; the acceptance package (STD-4) adds the falsification, the promotion enumeration, the registry ids of the slice witnesses, the benchmark record, the M4 gate checklist and this record, uncommitted until the review pass. Nothing is pushed. The STD client half has its own record (Appendix G, `73c922a`); the rows it closed (G-11, G-58, G-59, G-61, G-62, G-65, G-66, G-68 and the client halves of G-04 and G-67) are not repeated here.
@@ -1937,6 +1946,8 @@ The remaining done-definition items are not M4's: the thread-safety sections and
 3. **The runner matrix cells** (I.2): 44 timeouts + 11 fails keep their stale reasons; the one intermittent-marked STD-4 cell joins them. Promote after diagnosis, or rewrite their reasons.
 
 **Not run anywhere.** Windows (DEV-1 semantics are reasoned, not executed). GitLab CI. The Linux lane. The sanitizer matrix runs of the non-promoted cells.
+
+**Dispositioned (2026-12-12).** D25 sets the close-out path; the runner-matrix backlog is Appendix M L-2; the ratchet retirement is L-3.
 
 ## Appendix J: MSVC portability record (post-STD, 2026-12-11)
 
@@ -2117,3 +2128,18 @@ verification items - PASSED on 2026-12-12 for `rt/work` at `c189d2de`.
 
 **Scope of the declaration**: it covers M3's implementation and verification items. M4's
 declaration items remain future work; the hygiene package for the exit-leak classes was completed on 2026-12-12 after the declaration (K.1 rows `c4410cd9` through `5b397454`), with the recorded residuals in K.3.
+
+## Appendix M: residual ledger (owner dispositions, 2026-12-12)
+
+Decided by the owner on 2026-12-12 (D23, D24), after the convergence rules entered the
+planning discipline: findings that do not block the close-out are recorded here with a
+disposition and an unlock path. A ledger entry is a scheduled decision, not a silent
+demotion, and no entry reopens a closed row by itself.
+
+| ID | Item | Disposition | Unlock path |
+|---|---|---|---|
+| L-1 | D20: flow control for the messages a server sends to a client. The ordered callback queue (`Router::enqueueCallback`, `src/jsonrpc/router.cpp`) has no bound; remark M3-R4 | Deferred (D23); D20's "in M4" placement is superseded; M4 and M5 close without it | A named follow-up package or a new owner decision |
+| L-2 | The 107 runner matrix prefix cells (`cells_server.json`; STD-4 enumeration: 52 pass - 51 intermittent-marked plus one unmarked cell that failed its x5 protocol - 44 timeouts and 11 fails). Their reasons cited pre-HSV mechanisms (G-13, G-74, G-33, G-02) that are closed | Reasons rewritten to ledger pointers in the close-out hygiene commit; the outcomes in `observed`/`intermittent` stand as dated records; diagnosis deferred to the post-merge backlog | A diagnosis session promotes a cell (reason rewritten from findings, status `pass`, x5 protocol) or rewrites its reason; `run_cells.py --status prefix` enumerates |
+| L-3 | The CM-P-702 ratchet ("no cell is left to do") | Retired with its registry scenario and test case (D24): exhaustive coverage is backlog, not a done criterion. The active guards remain CM-N-701 (table integrity) and CM-P-701 (the 457 pass cells) | Re-add the ratchet when the L-2 backlog empties or the owner chooses exhaustive coverage as a done criterion |
+| L-4 | The K.3 open items: the unlisted-type exception handover window (the router futures, the `HttpClientRuntime` blocking wrapper); `AdoptedExecutorWrapper` strong retention; the `~Client`-cancellation matrix gap; the pipeline-duration exception | Accepted with records (D24); none blocks the close-out | Handover: extend the dispatch table or audit the two sites. Retention: a weak-capture pass on adopted mode. Cancellation gap: the dedicated destroy cell. Duration: per-pipeline owner exceptions |
+| L-5 | The H.5/I.5 documented caveats (the frame-hold self-join edge family, the restart race at the skip-join site, synchronous `handleRequest` with a deferrable handler, the in-flight-task gate race, the EOF-frame inconsistency) | Remain documented caveats at their code sites; no owner action | Each names its own follow-up slice in H.5/I.5 |
