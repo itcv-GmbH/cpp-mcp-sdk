@@ -2023,6 +2023,9 @@ GitLab instance records that showed the defect or the fix.
 | `10c6b622` | CM-P-011 SIGSEGV on x86_64 | Unsequenced operands: the `post()` executor read and the move capture of the same shared_ptr; MSVC and gcc x86_64 evaluate the capture first | WinDbg break-on-AV frame at `runtime.cpp:1368`; 0/20 on the SSH laptop; MSVC CI runtime lane green |
 | `05cfa6c2` | Child-exit SIGSEGV on every platform when ctest arms its report env | `BAZEL_TEST`/`XML_OUTPUT_FILE` arm Catch2's bazel writer in the inherited child env; the child's handler-thread `exit(0)` races it | Parent case with the keys set: mac 0/10, arm64 0/5, qemu x86_64 0/10; linux CI child-exit green on pipeline 32747 |
 | `1b0d778f` | Teardown matrix hang/timeout on CI | The same armed env hangs the matrix binary before the first cell completes (0 cells in 900 s on mac and qemu x86_64 with the keys; 457/457 in 264 s without); the binary now strips the keys at static initialization, and `collect_ci_evidence` resolves case scenarios at ctest test level for lanes reporting no per-case XML | Matrix with the keys set: 457 cells, rc=0; registry checker and evidence tooling pass |
+| `84bb2423` | Windows lane C3861 on `unsetenv`; the attach-interleaving flake | MSVC has no `unsetenv` (the CRT drops a variable on `putenv` with an empty value); the attach test raced the channel close: `attach()` ends at EOF and closes the channel, so under load the close could beat the concurrent sender's lock acquisition and its notification vanished | Windows branch uses `_putenv`; a gated input source holds EOF until the sender's write has landed; 80/80 under load clean |
+| `f64932c1` | ASan heap-use-after-free on the pending-request-stream map and a Windows SIGSEGV in the same teardown-matrix cell (pipeline 32774) | The deferred and async answer channels captured the raw Impl (or `impl_.get()`); a drop or stop with an answer pending let the answer run after the Impl died | Impl shared-owned; every cross-thread capture holds a keep-alive reference until the answer has run; matrix 457/457 on Release and ASan with no ASan report |
+| `44304eb3` | TSan race on `HttpStatusError` (`client_stateless`); the `stdio_model` tail ending mid-line under TSan; the OpenSSL atexit lock-free races | The sync handoff and the client-layer crossings rethrew or stored an exception object the settling thread could free while the caller's catch bound it; POSIX `waitForExit` reported an exit before the child's last stderr bytes were ingested; OpenSSL frees its global locks from atexit while a runtime thread releases an SSL object | Caller-owned copies at every client-layer crossing (the `CapturedException` precedent) and a caller-thread rethrow at the transport handoff; `markExited` drains the stderr end; the TSan hook suppresses the OpenSSL patterns; targeted TSan runs clean |
 | `c54a673b`, `4abeb6ee`, `922b2d62`, `717bf7d2`, `651e6913`, `4fa717f6`, `4ec85b73` | CI cost and wrapper defects | Per-job dependency and compile rebuilds (boost from source every job); whole-suite runs on every push; selection prefix/paste/bash-3.2 defects in the new lane wrapper | Cache upload/restore visible in lane traces; selection verified on synthetic change sets; wrapper verified under `/bin/bash` 3.2 |
 
 ### K.2 Verification harnesses added this session
@@ -2034,11 +2037,10 @@ GitLab instance records that showed the defect or the fix.
 
 ### K.3 Open items (not closed by this session)
 
-- TSan lane: `client_stateless` reports a race on `HttpStatusError` (copied on the main
-  thread, destroyed on a worker via `RuntimeDriver::resume` / `Operation::deliver`,
-  `client.cpp:812` and `:2224`); two OpenSSL `CRYPTO_THREAD_lock_free` races (the known
-  TSan/OpenSSL interaction class); a `stdio_model` assertion at `stdio_model_test.cpp:338`
-  under TSan.
+- Residual of the exception-handoff class outside the client layer: the jsonrpc router
+  futures and the `HttpClientRuntime` blocking wrapper
+  (`src/transport/http/http_client_runtime.cpp:1391`) still cross a stored exception
+  object; no red lane exercises them; recorded, not fixed.
 - Pipeline duration: the owner-approved M3-phase exception (about 40 minutes) stands.
 - Matrix lanes on CI: local verification complete; the confirming pipeline runs after the
   next push.
