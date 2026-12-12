@@ -1744,13 +1744,27 @@ auto StreamableHttpServerRunner::start() -> void
     [impl, afterResponse](const std::shared_ptr<const transport::http::ServerRequest> &request,
                           const transport::http::HttpResumeFunction &resume) -> std::optional<transport::http::ServerResponse>
     {
-      const transport::http::HttpResumeFunction resumeThenCleanUp = [request, resume, afterResponse](transport::http::HttpResponseContinuation continuation) -> void
+      // Invariant: the settle record must not strongly own the request its
+      // deferredSettle points back to; a deferred request's graph must be
+      // reclaimable at teardown. The authorization path stores this resume
+      // function in the deferred request's settle record
+      // (DeferredSettleRecord::settleResume, row G-79) while the request's
+      // deferredSettle points back at the record, so a strong request capture
+      // would close a cycle that outlives both and leak the request graph and
+      // the session's memory (LeakSanitizer). The capture is weak: when the
+      // request is already reclaimed by the time the continuation runs, there
+      // is nothing left to evict or close for it.
+      const std::weak_ptr<const transport::http::ServerRequest> requestWeak = request;
+      const transport::http::HttpResumeFunction resumeThenCleanUp = [requestWeak, resume, afterResponse](transport::http::HttpResponseContinuation continuation) -> void
       {
         resume(
-          [request, afterResponse, continuation = std::move(continuation)]() -> transport::http::ServerResponse
+          [requestWeak, afterResponse, continuation = std::move(continuation)]() -> transport::http::ServerResponse
           {
             transport::http::ServerResponse deferredResponse = continuation();
-            afterResponse(*request, deferredResponse);
+            if (const std::shared_ptr<const transport::http::ServerRequest> request = requestWeak.lock())
+            {
+              afterResponse(*request, deferredResponse);
+            }
             return deferredResponse;
           });
       };
