@@ -40,6 +40,32 @@ else
   echo "run_ctest_lane: full suite (selection: ${SELECTION:-empty})"
 fi
 
+# A lane's configuration may not register every selected test (auth-off does not build
+# the auth-enabled test binaries), and an empty match would fail the lane on
+# --no-tests=error. Keep the selection to the tests this build directory registers;
+# run nothing when none of them exist here.
+if [[ -n "${FILTER[*]:-}" ]]; then
+  SELECTED_LIST="$(mktemp)"
+  REGISTERED_LIST="$(mktemp)"
+  KEPT_LIST="$(mktemp)"
+  printf '%s\n' "$SELECTION" > "$SELECTED_LIST"
+  ctest --test-dir build/ci -C "$CONFIG" -N 2>/dev/null \
+    | sed -n 's/^[[:space:]]*Test[[:space:]]*#[0-9]*:[[:space:]]*//p' > "$REGISTERED_LIST" || true
+  if [[ -s "$REGISTERED_LIST" ]]; then
+    grep -F -x -f "$REGISTERED_LIST" "$SELECTED_LIST" > "$KEPT_LIST" || true
+    if [[ ! -s "$KEPT_LIST" ]]; then
+      echo "run_ctest_lane: none of the selected tests exist in this configuration; nothing to run"
+      rm -f "$SELECTED_LIST" "$REGISTERED_LIST" "$KEPT_LIST"
+      exit 0
+    fi
+    SELECTION="$(tr '\n' '|' < "$KEPT_LIST")"
+    SELECTION="${SELECTION%|}"
+    FILTER=(-R "$SELECTION")
+    echo "run_ctest_lane: selected tests: $(tr '\n' ',' < "$KEPT_LIST" | sed 's/,$//')"
+  fi
+  rm -f "$SELECTED_LIST" "$REGISTERED_LIST" "$KEPT_LIST"
+fi
+
 CMD=(ctest --test-dir build/ci -C "$CONFIG" --output-on-failure --no-tests=error)
 if [[ -n "$PARALLEL" ]]; then
   CMD+=(--parallel "$PARALLEL")
