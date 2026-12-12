@@ -2027,6 +2027,11 @@ GitLab instance records that showed the defect or the fix.
 | `f64932c1` | ASan heap-use-after-free on the pending-request-stream map and a Windows SIGSEGV in the same teardown-matrix cell (pipeline 32774) | The deferred and async answer channels captured the raw Impl (or `impl_.get()`); a drop or stop with an answer pending let the answer run after the Impl died | Impl shared-owned; every cross-thread capture holds a keep-alive reference until the answer has run; matrix 457/457 on Release and ASan with no ASan report |
 | `44304eb3` | TSan race on `HttpStatusError` (`client_stateless`); the `stdio_model` tail ending mid-line under TSan; the OpenSSL atexit lock-free races | The sync handoff and the client-layer crossings rethrew or stored an exception object the settling thread could free while the caller's catch bound it; POSIX `waitForExit` reported an exit before the child's last stderr bytes were ingested; OpenSSL frees its global locks from atexit while a runtime thread releases an SSL object | Caller-owned copies at every client-layer crossing (the `CapturedException` precedent) and a caller-thread rethrow at the transport handoff; `markExited` drains the stderr end; the TSan hook suppresses the OpenSSL patterns; targeted TSan runs clean |
 | `9744493b` | TSan thread leaks in `mcp_sdk_test_auth_oauth_client_jwt_server` (pipeline 32776) | The test's resume stand-in captured its state strongly: state -> continuation -> the server's secondPass -> the resume function closed the loop, keeping the server Impl, the token verifier and the JWKS caches (with their worker threads) alive at process exit, so no joining destructor ever ran | The stand-in captures the state weakly, mirroring the runtime's resume; the TSan full binary runs clean three consecutive times; the product JWKS cache is untouched - its joins are correct once destruction reaches it |
+| `c4410cd9` | the LSan hook's `fun:` specs broke every gcc leak report | gcc-14's libasan rejects the `fun:` syntax in `__lsan_default_suppressions` and fails the run on its first leak; LeakSanitizer's format is `leak:` (probed in an ubuntu 24.04 container) | The hook carries `leak:` specs; probed: parses, wildcards match, exit 0 |
+| `32afdc5e` | the runtime exit leaks of `client_model` (discover-vs-shutdown) and `runtime_test` (pending graph, shutdown race) | `OwnedExecutor` held `shared_ptr<State>`; a timer completion queued into a stopped context trapped in the scheduler op queue holding that edge, pinning State, the contexts and the queue for the process lifetime | The executor holds `weak_ptr<State>` (stale copies drop, `contextPtr()` yields an inert context, equality compares locked States); container ASan+LSan: the leak case 0 bytes, `runtime` and `client_model` exit 0, original test coverage kept |
+| `6b454c8b` | the address lane died on GCC's vptr check in `gap_router` | the dynamic-type-cache check false-positives under combined ASan+UBSan: a member call through `any_executor`'s impl_base on freshly created objects, single-threaded, ASan silent, fault site moving with the heap layout (GCC sanitizer 67258/67515 class) | The GNU address lane drops `-fsanitize=vptr` with the rationale in `cmake/Sanitizers.cmake`; verified in-container: 131242 assertions pass under ASan with leak detection on; clang keeps the check |
+| `3f831e11` | the settle record's resume captured the deferred request strongly: a cycle outliving both kept the request graph and the session's memory to exit (`gap_http_runner` GAP-N-504 and the 26 deferred-token-verification matrix cells) | `DeferredSettleRecord::settleResume` (the runner's resumeThenCleanUp, row G-79) strong-captured the translated ServerRequest while the request's `deferredSettle` points back at the record | weak request capture, locked inside the continuation (skip the eviction when the request is gone); container ASan: `gap_http_runner` 23/23 with 0 leaks, the deferred matrix cells clean |
+| `5b397454` | the matrix token-provider lambda captured the rig strongly: a cycle surviving the cell and the process exit | the rig holds the provider and the client's transport options hold it too | weak rig capture with a lock guard; the 26 token cells exit 0 with leak detection on |
 | `c54a673b`, `4abeb6ee`, `922b2d62`, `717bf7d2`, `651e6913`, `4fa717f6`, `4ec85b73` | CI cost and wrapper defects | Per-job dependency and compile rebuilds (boost from source every job); whole-suite runs on every push; selection prefix/paste/bash-3.2 defects in the new lane wrapper | Cache upload/restore visible in lane traces; selection verified on synthetic change sets; wrapper verified under `/bin/bash` 3.2 |
 
 ### K.2 Verification harnesses added this session
@@ -2043,14 +2048,13 @@ GitLab instance records that showed the defect or the fix.
   settling thread's release; the jsonrpc router futures and the `HttpClientRuntime` blocking
   wrapper (`src/transport/http/http_client_runtime.cpp:1391`) do not hand over caller-owned
   copies at all. No red lane exercises those sites; recorded, not fixed.
-- Address-sanitizer exit leaks beyond the two classes fixed above (router model cycle,
-  OpenSSL internals), bisected to pre-date this session (first leaking commit `8b499954`,
-  byte-identical set failing the full-suite lane since `b92e77ca`): queued beast read handlers
-  holding sessions past process exit in `gap_http_runner` and the hang-tolerant abandoned
-  cells of the teardown matrix; the intentional pending runtime graph and the shutdown race
-  in `runtime_test`; the discover-vs-shutdown graph in `client_model`; and the UBSan invalid
-  vptr in `gap_router`. Recorded with holder chains and fix proposals; a hygiene package, not
-  a regression of this session.
+- Address-sanitizer hygiene package completed after the declaration (`c4410cd9`,
+  `32afdc5e`, `6b454c8b`, `3f831e11`, `5b397454`): every exit-leak class and the vptr
+  false-positive are closed above. Remaining recorded items: `AdoptedExecutorWrapper` (adopted
+  mode) still holds `shared_ptr<State>` and captures a strong keep-alive into posted handlers -
+  a non-cyclic retention edge, flagged by the executor fix's author, not touched; the unlisted
+  -type handover window and the two non-client handover sites above; the pipeline-duration
+  exception below.
 - Pipeline duration: the owner-approved M3-phase exception (about 40 minutes) stands.
 - Matrix lanes on CI: local verification complete; the confirming pipeline runs after the
   next push.
@@ -2076,4 +2080,4 @@ verification items - PASSED on 2026-12-12 for `rt/work` at `c189d2de`.
   `gap_router` vptr, and the owner-approved pipeline-duration exception for the M3 phase.
 
 **Scope of the declaration**: it covers M3's implementation and verification items. M4's
-declaration items and the hygiene package for the classes above remain future work.
+declaration items remain future work; the hygiene package for the exit-leak classes was completed on 2026-12-12 after the declaration (K.1 rows `c4410cd9` through `5b397454`), with the recorded residuals in K.3.
