@@ -14,6 +14,8 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
+#include <typeinfo>
 #include <utility>
 #include <variant>
 
@@ -80,6 +82,66 @@ auto describeException(const std::exception_ptr &failure) -> std::string
   {
     return "unknown error";
   }
+}
+
+/// See the declaration in client_internal.hpp. The exact-type checks matter: a type derived
+/// from one of the listed ones - the application's own provider error, say - is not one of
+/// them, and is handed over as it is so its dynamic type reaches the caller.
+// NOLINTNEXTLINE(misc-no-recursion) - the wrapper's cause is cloned by the same dispatch; a recorded cause is never another wrapper (classifySendFailure unwraps before recording).
+auto handoffException(const std::exception_ptr &failure) -> std::exception_ptr
+{
+  try
+  {
+    std::rethrow_exception(failure);
+  }
+  catch (const AuthorizationFailure &marked)
+  {
+    if (typeid(marked) == typeid(AuthorizationFailure))
+    {
+      return std::make_exception_ptr(AuthorizationFailure(handoffException(marked.cause())));
+    }
+  }
+  catch (const transport::http::HttpStatusError &error)
+  {
+    if (typeid(error) == typeid(transport::http::HttpStatusError))
+    {
+      return std::make_exception_ptr(transport::http::HttpStatusError(error));
+    }
+  }
+  catch (const std::invalid_argument &error)
+  {
+    if (typeid(error) == typeid(std::invalid_argument))
+    {
+      return std::make_exception_ptr(std::invalid_argument(error));
+    }
+  }
+  catch (const std::system_error &error)
+  {
+    if (typeid(error) == typeid(std::system_error))
+    {
+      return std::make_exception_ptr(std::system_error(error));
+    }
+  }
+  catch (const std::logic_error &error)
+  {
+    if (typeid(error) == typeid(std::logic_error))
+    {
+      return std::make_exception_ptr(std::logic_error(error));
+    }
+  }
+  catch (const std::runtime_error &error)
+  {
+    if (typeid(error) == typeid(std::runtime_error))
+    {
+      return std::make_exception_ptr(std::runtime_error(error));
+    }
+  }
+  catch (...)
+  {
+  }
+
+  // Not one of the listed types: handed over as it is.
+  return failure;
 }
 
 // Opaque, non-reversible fingerprint of the transport credentials used to
@@ -376,7 +438,7 @@ static auto fulfilResponsePromise(std::promise<jsonrpc::Response> &promise, cons
   {
     if (outcome->failure != nullptr)
     {
-      promise.set_exception(outcome->failure);
+      promise.set_exception(detail::handoffException(outcome->failure));
       return;
     }
     promise.set_value(outcome->response);
@@ -384,7 +446,7 @@ static auto fulfilResponsePromise(std::promise<jsonrpc::Response> &promise, cons
   }
 
   const auto &error = std::get<1>(result);
-  promise.set_exception(error.exception != nullptr ? error.exception : std::make_exception_ptr(std::runtime_error(error.message)));
+  promise.set_exception(error.exception != nullptr ? detail::handoffException(error.exception) : std::make_exception_ptr(std::runtime_error(error.message)));
 }
 
 auto Client::Core::defer(DeferredWork work) -> void

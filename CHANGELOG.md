@@ -47,6 +47,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- **Synchronous HTTP client calls** (`send()`, `openListenStream()`, `pollListenStream()`,
+  `terminateSession()` and the blocking exchanges): the exception they hand over is now an
+  object the caller owns. The operation that stored it can end on a thread of a runtime while
+  the caller's catch frame binds it - a thread sanitizer found the caller copying an
+  exception object a worker thread was freeing - so the transport now rethrows a fresh object
+  created on the calling thread instead of the stored one. `transport::http::HttpStatusError`,
+  `std::invalid_argument`, `std::logic_error`, `std::runtime_error` and `std::system_error`
+  reach the caller as themselves; any other `std::exception` - the token provider's own
+  exception included - reaches the caller as `std::runtime_error` with the same `what()`; any
+  other exception reaches the caller as `std::runtime_error("unknown exception")`.
+  The same handover now covers the client-layer crossings a synchronous call waits on: the
+  era probe's verdict that `start()` and the first requests wait for, `discover()`, the
+  response futures of `sendRequest()`, `initialize()` and `callTool()`, and the future of
+  `subscriptions/listen`. There, an exception of a listed type - the ones above, plus the
+  client's internal `AuthorizationFailure` wrapper, whose original exception is copied with
+  it - reaches the waiting caller as a fresh object the settling thread no longer references;
+  a type the SDK does not list - the application's own provider error, say - keeps reaching
+  the caller as itself.
 - **HTTP server authorization**: when `tokenVerificationExecutor` drops a verification task,
   `StreamableHttpServer::handleRequest()` refuses the token (401) instead of waiting forever, and a task the executor
   runs late no longer writes to freed memory.

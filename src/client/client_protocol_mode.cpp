@@ -556,7 +556,7 @@ auto Client::Core::discoverPeer(lifecycle::session::RequestOptions options) -> D
                           return;
                         }
                         const auto &error = std::get<DiscoverCompletion::Error>(result);
-                        promise->set_exception(error.exception != nullptr ? error.exception : std::make_exception_ptr(std::runtime_error(error.message)));
+                        promise->set_exception(error.exception != nullptr ? detail::handoffException(error.exception) : std::make_exception_ptr(std::runtime_error(error.message)));
                       }));
   // The caller's own thread waits. The exchange completes on the threads that deliver its responses.
   return discoverFuture.get();
@@ -799,7 +799,9 @@ auto Client::Core::awaitProtocolMode() -> ProbeGateOutcome
     {
       if (verdict.failure != nullptr)
       {
-        promise->set_exception(verdict.failure);
+        // The failure crosses the promise as an exception the waiting caller can catch
+        // independently of the thread that settles the probe (see handoffException).
+        promise->set_exception(detail::handoffException(verdict.failure));
         return;
       }
       promise->set_value(verdict.outcome);

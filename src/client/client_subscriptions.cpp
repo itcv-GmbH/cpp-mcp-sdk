@@ -248,7 +248,7 @@ auto Client::Core::dispatchSubscriptionListen(jsonrpc::JsonValue params,
                                                   {
                                                     if (failure != nullptr)
                                                     {
-                                                      resultPromise->set_exception(failure);
+                                                      resultPromise->set_exception(detail::handoffException(failure));
                                                       return;
                                                     }
 

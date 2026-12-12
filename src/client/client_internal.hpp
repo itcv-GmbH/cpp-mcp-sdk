@@ -176,6 +176,14 @@ namespace detail
 auto describeException(const std::exception_ptr &failure) -> std::string;
 auto makeAuthContextFingerprint(const std::string &token) -> std::string;
 
+/// An exception the caller can catch independently of the thread that hands it over: the
+/// listed types (the SDK's own and the standard-library ones; see the definition in
+/// client_dispatch.cpp) are copied into a fresh object that the handing-over thread no
+/// longer references once the promise holds it; any other exception is handed over as it
+/// is, so its dynamic type reaches the caller - the application's own provider error types
+/// must arrive as themselves.
+auto handoffException(const std::exception_ptr &failure) -> std::exception_ptr;
+
 // Defined in client_subscriptions.cpp.
 auto subscriptionIdKey(const jsonrpc::RequestId &id) -> std::string;
 

@@ -620,6 +620,28 @@ public:
     }
     return false;
   }
+
+  /// Takes in what remains of the child's output in @p source, up to the pipe's end. True once
+  /// the child's stderr has ended. False when the pipe holds nothing to read for now: a writer
+  /// the child left behind can end the drain as well, so the wait for exit stays bounded.
+  auto drainToEnd(const detail::posix_io::Descriptor &source) -> bool
+  {
+    const std::scoped_lock lock(mutex_);
+    std::array<char, kChunkBytes> chunk {};
+    for (;;)
+    {
+      const detail::posix_io::IoResult result = detail::posix_io::readSome(source, chunk.data(), chunk.size());
+      if (result.status == detail::posix_io::IoStatus::kEnded)
+      {
+        return true;
+      }
+      if (result.status != detail::posix_io::IoStatus::kDone)
+      {
+        return false;
+      }
+      appendLocked(std::string_view(chunk.data(), result.bytes));
+    }
+  }
 #endif
 
   [[nodiscard]] auto text() const -> std::string
@@ -819,7 +841,14 @@ struct StdioSubprocess::Impl
     stdinClosed = true;
   }
 
-  auto markExited() -> void { exitCode = process.exit_code(); }
+  /// Records the exit and takes in the end of the child's stderr: the child can write between
+  /// the last poll drain and the exit check that saw it end, so the wait for exit reports an
+  /// exit only once everything the child wrote is in the tail.
+  auto markExited() -> void
+  {
+    exitCode = process.exit_code();
+    drainStderrToEnd();
+  }
 
   auto interrupt() noexcept -> void { wake.raise(); }
 
@@ -828,6 +857,14 @@ struct StdioSubprocess::Impl
   auto drainStderr() -> void
   {
     if (stderrOpen() && stderrTail.drain(stderrRead))
+    {
+      stderrEnded.store(true, std::memory_order_release);
+    }
+  }
+
+  auto drainStderrToEnd() -> void
+  {
+    if (stderrOpen() && stderrTail.drainToEnd(stderrRead))
     {
       stderrEnded.store(true, std::memory_order_release);
     }

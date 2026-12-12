@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <variant>
@@ -481,6 +482,51 @@ static auto describeFailure(const std::exception_ptr &failure) -> std::string
   catch (...)
   {
     return "unknown exception";
+  }
+}
+
+/// Rethrows @p failure so that the object the caller's catch frame binds is a fresh one,
+/// created on the caller's thread. The operation that stored @p failure can end on a thread
+/// of a runtime while the caller copies the object it catches: handing over the stored
+/// object itself lets the caller read what a worker thread frees. The caller's own copy of
+/// @p failure keeps the stored object alive through the dispatch below, which throws a
+/// fresh object: the SDK and standard-library exception types listed reach the caller as
+/// themselves, any other std::exception reaches the caller as std::runtime_error with the
+/// same what(), and any other exception reaches the caller as std::runtime_error("unknown
+/// exception").
+[[noreturn]] static auto rethrowForCaller(const std::exception_ptr &failure) -> void
+{
+  try
+  {
+    std::rethrow_exception(failure);
+  }
+  catch (const HttpStatusError &error)
+  {
+    throw HttpStatusError(error);
+  }
+  catch (const std::invalid_argument &error)
+  {
+    throw std::invalid_argument(error);
+  }
+  catch (const std::system_error &error)
+  {
+    throw std::system_error(error);
+  }
+  catch (const std::logic_error &error)
+  {
+    throw std::logic_error(error);
+  }
+  catch (const std::runtime_error &error)
+  {
+    throw std::runtime_error(error);
+  }
+  catch (const std::exception &error)
+  {
+    throw std::runtime_error(error.what());
+  }
+  catch (...)
+  {
+    throw std::runtime_error("unknown exception");
   }
 }
 
@@ -1167,7 +1213,12 @@ struct StreamableHttpClient::Impl : std::enable_shared_from_this<StreamableHttpC
     const typename Completion::Error &error = std::get<typename Completion::Error>(result);
     if (error.exception != nullptr)
     {
-      std::rethrow_exception(error.exception);
+      // The caller frame holds its own copy of the stored pointer: the operation that
+      // stored the exception can end on a thread of a runtime while the caller's catch
+      // frame binds the object. rethrowForCaller() then throws a fresh object, created
+      // on this thread, so the caller never binds the stored one.
+      const std::exception_ptr failure = error.exception;
+      rethrowForCaller(failure);
     }
     throw std::runtime_error(error.message);
   }
