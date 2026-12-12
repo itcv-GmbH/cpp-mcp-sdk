@@ -1676,11 +1676,22 @@ auto buildClient(const std::shared_ptr<ClientRig> &rig) -> bool
   options.errorReporter = makeCounterReporter(counter, "HTTP transport error reporter: ");
   if (rig->cell.origin == cm_matrix::kOriginTokenProviderOrVerifier)
   {
+    // The provider must not be the rig's last strong reference: the rig holds the
+    // provider and the client's transport options hold it too, so a strong rig
+    // capture closes a cycle that survives the cell and the process exit
+    // (LeakSanitizer). The lambda locks weakly: the origin fires only while the
+    // rig is alive, and the rig is alive for the whole cell.
+    const std::weak_ptr<ClientRig> rigWeak = rig;
     rig->tokenProvider = std::make_shared<MatrixTokenProvider>(counter,
-                                                               [rig]() -> void
+                                                               [rigWeak]() -> void
                                                                {
-                                                                 rig->tracker.entered();
-                                                                 fireStop(*rig, cm_matrix::kOriginTokenProviderOrVerifier, HandleSlot::kPrimary);
+                                                                 const std::shared_ptr<ClientRig> cell = rigWeak.lock();
+                                                                 if (!cell)
+                                                                 {
+                                                                   return;
+                                                                 }
+                                                                 cell->tracker.entered();
+                                                                 fireStop(*cell, cm_matrix::kOriginTokenProviderOrVerifier, HandleSlot::kPrimary);
                                                                });
     options.accessTokenProvider = rig->tokenProvider;
   }
