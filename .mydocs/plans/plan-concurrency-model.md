@@ -2054,3 +2054,26 @@ GitLab instance records that showed the defect or the fix.
 - Pipeline duration: the owner-approved M3-phase exception (about 40 minutes) stands.
 - Matrix lanes on CI: local verification complete; the confirming pipeline runs after the
   next push.
+
+## Appendix L: M3 gate declaration (2026-12-12)
+
+The owner declared gate M3 - the concurrency and lifetime model's implementation and
+verification items - PASSED on 2026-12-12 for `rt/work` at `c189d2de`.
+
+**Basis of the declaration** (the session record is Appendix K):
+
+- Local gates per the lane definitions: full Release 141/141; auth-off 120/120 under the CI
+  lane selection; teardown matrix 457/457 on Release and ASan with no ASan report; targeted
+  ThreadSanitizer runs clean (`client_stateless` whole-binary and targeted, `client_model`,
+  `http_client_model`, `stdio_model`, the TLS and conformance-streamable binaries); the
+  repository checks and the evidence tooling green.
+- CI: every lane green across pipelines 32776-32781 except the address-sanitizer
+  full-suite selections over the pre-existing exit-leak hygiene classes (bisected to
+  `8b499954`, byte-identical set failing since `b92e77ca`; holder chains and fix proposals in
+  K.3); pipeline 32781's address-sanitizer lane (test selection) green.
+- Residuals and open items: K.3 - the unlisted-type handover window, the router futures and
+  the `HttpClientRuntime` blocking wrapper, the address-sanitizer hygiene classes, the
+  `gap_router` vptr, and the owner-approved pipeline-duration exception for the M3 phase.
+
+**Scope of the declaration**: it covers M3's implementation and verification items. M4's
+declaration items and the hygiene package for the classes above remain future work.
