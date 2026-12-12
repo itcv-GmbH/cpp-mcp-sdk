@@ -82,6 +82,39 @@ def _parse_xml(path: Path) -> ET.Element:
         raise EvidenceError(f"{path}: cannot parse JUnit XML: {exc}") from exc
 
 
+def _parse_catch2_documents(path: Path) -> ET.Element:
+    """The root of one Catch2 JUnit file for a lane.
+
+    Catch2's bazel writer appends one document per session that ends in the process; a
+    test that forks inside its session (an abort probe) leaves the child's partial
+    aborted-session document ahead of the parent's complete one, and the concatenation is
+    not a single XML document. The last document is the complete session and the earlier
+    ones are ignored; a file that cannot be parsed into any document still raises."""
+    try:
+        return ET.parse(str(path)).getroot()
+    except OSError as exc:
+        raise EvidenceError(f"{path}: cannot read JUnit XML: {exc}") from exc
+    except ET.ParseError as exc:
+        # The writer's documents need not carry their <testsuites> wrapper when a forked
+        # session interleaves them: split on the close tag, drop junk around each segment,
+        # and keep the last document - the parent's complete session.
+        text = path.read_text(encoding="utf-8", errors="replace")
+        roots = []
+        for segment in text.split("</testsuites>"):
+            cleaned = segment[segment.find("<"):]
+            if not cleaned:
+                continue
+            if cleaned.startswith("<testsuites") and "</testsuites>" not in cleaned:
+                cleaned += "</testsuites>"
+            try:
+                roots.append(ET.fromstring(cleaned))
+            except ET.ParseError:
+                continue
+        if not roots:
+            raise EvidenceError(f"{path}: cannot parse JUnit XML: {exc}") from exc
+        return roots[-1]
+
+
 def _suites(root: ET.Element) -> Iterable[ET.Element]:
     return [root] if root.tag == "testsuite" else root.iter("testsuite")
 
@@ -119,7 +152,8 @@ def load_catch2_junit(paths: Sequence[Path]) -> Dict[str, List[Tuple[str, Result
     """CTest test name (the executable name) -> [(Catch2 testcase name, result)]."""
     collected: Dict[str, List[Tuple[str, Result]]] = {}
     for path in _xml_files(paths):
-        for suite in _suites(_parse_xml(path)):
+        # A fork-in-session file holds the complete session last (see the helper).
+        for suite in _suites(_parse_catch2_documents(path)):
             test = suite.get("name", "")
             if test.lower().endswith(".exe"):
                 test = test[:-4]
