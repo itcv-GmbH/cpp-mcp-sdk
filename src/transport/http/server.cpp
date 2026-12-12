@@ -470,7 +470,7 @@ auto StreamableHttpServer::Impl::handleRequest(const ServerRequest &request, Aut
 }
 
 StreamableHttpServer::StreamableHttpServer(StreamableHttpServerOptions options)
-  : impl_(std::make_unique<Impl>(std::move(options)))
+  : impl_(std::make_shared<Impl>(std::move(options)))
 {
 }
 

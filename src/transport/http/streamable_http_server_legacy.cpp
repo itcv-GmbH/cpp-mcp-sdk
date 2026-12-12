@@ -250,8 +250,11 @@ auto StreamableHttpServer::Impl::handleLegacyPost(const ServerRequest &request, 
   // and protocol headers. It is captured by value so a deferred answer - which
   // outlives this frame - is wrapped the same way a synchronous one is.
   const std::optional<std::string> legacySessionId = legacySessionIdForRequest(request);
-  const auto legacyWrap = [this, legacySessionId](ServerResponse modern) -> ServerResponse
+  const auto legacyWrap = [this, keepAlive = shared_from_this(), legacySessionId](ServerResponse modern) -> ServerResponse
   {
+    // The wrap is captured by the answer channel: the keep-alive reference holds
+    // the Impl until the wrapped answer has run.
+    static_cast<void>(keepAlive);
     if (modern.statusCode >= kStatusBadRequest)
     {
       return modern;

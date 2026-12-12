@@ -693,7 +693,7 @@ auto StreamableHttpServer::handleRequestDeferrable(const std::shared_ptr<const S
   // (first-wins against the cancel-settle at stop). A request without a settle
   // record has no re-deferral channel and keeps the bounded wait below. A
   // handler that answers at once never defers.
-  const DeferredRequestPass secondPass = [impl = impl_.get(), resume](const ServerRequest &deferredRequest, const DeferredVerification &verified) -> ServerResponse
+  const DeferredRequestPass secondPass = [impl = impl_, resume](const ServerRequest &deferredRequest, const DeferredVerification &verified) -> ServerResponse
   {
     AuthorizationPass pass;
     pass.verified = &verified;

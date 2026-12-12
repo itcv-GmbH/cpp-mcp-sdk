@@ -221,7 +221,7 @@ public:
 };
 }  // namespace detail
 
-struct StreamableHttpServer::Impl
+struct StreamableHttpServer::Impl final : std::enable_shared_from_this<StreamableHttpServer::Impl>
 {
   explicit Impl(StreamableHttpServerOptions options);
   Impl(const Impl &) = delete;

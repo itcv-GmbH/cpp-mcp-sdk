@@ -542,8 +542,11 @@ auto StreamableHttpServer::Impl::handleModernPost(const ServerRequest &request,
   // messages the handler sent while it ran are written ahead of its response.
   // The record is erased whether the answer is delivered now or later, so a
   // delivery abandoned unrun leaves no record behind once the handler answered.
-  auto drainPending = [this, requestStreamId](StreamableRequestResult &requestResult) -> void
+  auto drainPending = [this, keepAlive = shared_from_this(), requestStreamId](StreamableRequestResult &requestResult) -> void
   {
+    // The deferred answer outlives this frame: the keep-alive reference holds the
+    // Impl (and with it every member the drain touches) until the resume ends.
+    static_cast<void>(keepAlive);
     const std::scoped_lock lock(mutex);
     const auto pendingStream = pendingRequestStreams.find(requestStreamId);
     if (pendingStream != pendingRequestStreams.end())
@@ -558,8 +561,9 @@ auto StreamableHttpServer::Impl::handleModernPost(const ServerRequest &request,
   // The response construction of a streamable result: the single path a
   // synchronous result and a deferred delivery both run through, so there is no
   // duplicate status mapping. The result's preResponseMessages are drained in.
-  auto buildResult = [this, requestStreamId](StreamableRequestResult requestResult) -> ServerResponse
+  auto buildResult = [this, keepAlive = shared_from_this(), requestStreamId](StreamableRequestResult requestResult) -> ServerResponse
   {
+    static_cast<void>(keepAlive);
     const bool shouldUseSse = requestResult.useSse || !requestResult.preResponseMessages.empty();
     if (!shouldUseSse)
     {
@@ -977,8 +981,9 @@ auto StreamableHttpServer::Impl::handlePost(const ServerRequest &request, Author
   // synchronous result and a deferred delivery both run through, so there is no
   // duplicate status mapping. It holds the admission (the shared holder) until
   // it runs.
-  auto buildResult = [this, generatedSessionId, sessionIdForStream = validation.sessionId, admissionHolder](StreamableRequestResult requestResult) -> ServerResponse
+  auto buildResult = [this, keepAlive = shared_from_this(), generatedSessionId, sessionIdForStream = validation.sessionId, admissionHolder](StreamableRequestResult requestResult) -> ServerResponse
   {
+    static_cast<void>(keepAlive);
     static_cast<void>(admissionHolder);
     const bool shouldUseSse = requestResult.useSse || !requestResult.preResponseMessages.empty();
     if (!shouldUseSse)
