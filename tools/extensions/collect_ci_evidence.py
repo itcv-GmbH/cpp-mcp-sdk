@@ -57,6 +57,31 @@ CMAKE_COMPILER_ID_RE = re.compile(r'set\(CMAKE_CXX_COMPILER_ID\s+"([^"]+)"\)')
 CMAKE_COMPILER_VERSION_RE = re.compile(r'set\(CMAKE_CXX_COMPILER_VERSION\s+"([^"]+)"\)')
 
 
+# CTest entries whose runs never produce per-case Catch2 XML, so their case-bound
+# scenarios resolve at the CTest entry level (see collect_and_verify): the teardown
+# matrix binary strips the bazel report env at static initialization, and the stop
+# table's split registrations in tests/concurrency/cm_tests.cmake are bare add_test
+# entries - each runs one hidden case and carries no report env. The names are stable
+# CTest identifiers; a rename turns the evidence gate red loudly, never silently.
+CTEST_LEVEL_ENTRIES = frozenset(
+    {
+        "mcp_sdk_test_concurrency_teardown_matrix",
+        "mcp_sdk_test_http_client_stop_table_builtin_stop",
+        "mcp_sdk_test_http_client_stop_table_builtin_timeout",
+        "mcp_sdk_test_http_client_stop_table_builtin_drop",
+        "mcp_sdk_test_http_client_stop_table_builtin_two",
+        "mcp_sdk_test_http_client_stop_table_executor_stop",
+        "mcp_sdk_test_http_client_stop_table_executor_timeout",
+        "mcp_sdk_test_http_client_stop_table_executor_drop",
+        "mcp_sdk_test_http_client_stop_table_executor_two",
+        "mcp_sdk_test_http_client_stop_table_turns_stop",
+        "mcp_sdk_test_http_client_stop_table_turns_timeout",
+        "mcp_sdk_test_http_client_stop_table_turns_drop",
+        "mcp_sdk_test_http_client_stop_table_turns_two",
+    }
+)
+
+
 def detect_compiler(build_dir: Path) -> str:
     """Read compiler id and version from CMake's generated CMakeCXXCompiler.cmake."""
     pattern = str(build_dir / "CMakeFiles" / "*" / "CMakeCXXCompiler.cmake")
@@ -219,13 +244,23 @@ def collect_and_verify(
         ctest = load_ctest_junit(ctest_paths)
         catch2 = load_catch2_junit(catch2_paths)
         conformance = load_conformance(conformance_paths)
-        if not catch2:
-            # A lane that reports no per-case Catch2 XML at all (the teardown matrix strips
-            # the bazel report env its binary hangs under) resolves its case scenarios at
-            # the ctest test level: the executable passing covers the cases.
-            for scenario in scenarios:
-                if scenario.case is not None and scenario.test not in catch2:
-                    catch2[scenario.test] = [(scenario.case, ctest.get(scenario.test, Result("not-run", 0)))]
+        # Case-bound scenarios on CTest entries that never produce per-case Catch2 XML
+        # (CTEST_LEVEL_ENTRIES) resolve at the entry level: the entry's exact CTest
+        # result covers every case it ran. Each scenario appends its own entry, so the
+        # two matrix cases sharing one entry both resolve; the old lane-wide fallback
+        # missed mixed lanes entirely, and its assignment kept only one of the two. A
+        # missing entry stays not-run (resolve() records the absent case itself); a
+        # failed or skipped entry stays non-passing. Every other binding - and any
+        # CTest-level entry that did produce XML in this lane - keeps strict
+        # case-level Catch2 resolution.
+        real_catch2 = set(catch2)
+        for scenario in scenarios:
+            if scenario.case is None or scenario.test not in CTEST_LEVEL_ENTRIES:
+                continue
+            entry = ctest.get(scenario.test)
+            if entry is None or scenario.test in real_catch2:
+                continue
+            catch2.setdefault(scenario.test, []).append((scenario.case, entry))
         loaded_ctest[lane] = ctest
         loaded_catch2[lane] = catch2
 

@@ -66,6 +66,16 @@ CATCH2_L2_XML = """<?xml version="1.0" encoding="UTF-8"?>
 </testsuites>
 """
 
+CTEST_L1_MIXED_XML = """<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="(empty)" tests="3" failures="1">
+  <testcase name="mcp_sdk_test_ext_tasks" classname="mcp_sdk_test_ext_tasks" time="0.2" status="run"/>
+  <testcase name="mcp_sdk_test_concurrency_teardown_matrix" classname="mcp_sdk_test_concurrency_teardown_matrix" time="4.5" status="run"/>
+  <testcase name="mcp_sdk_test_http_client_stop_table_turns_drop" classname="mcp_sdk_test_http_client_stop_table_turns_drop" time="1.0" status="fail">
+    <failure message="effect (a)"/>
+  </testcase>
+</testsuite>
+"""
+
 
 class TempRepo:
     def __init__(self):
@@ -268,6 +278,88 @@ class CollectCiEvidenceTests(unittest.TestCase):
             require_ctest_passes=[],
         )
         self.assertTrue(any("L6-sanitize-address" in p and "TSK-N-001" in p and "not-run" in p for p in problems), problems)
+
+    def test_ctest_level_entries_resolve_on_mixed_lanes(self):
+        # The pipeline 32801 shape: a mixed lane whose Catch2 XML covers the plain test
+        # but never the CTest-level entries; both matrix cases share one CTest entry;
+        # one split entry failed; one binding's entry is missing from the JUnit.
+        self.repo.write(
+            "tests/extensions/registry/fixture_ctest_level.json",
+            json.dumps(
+                {
+                    "package": "TSK",
+                    "scenarios": [
+                        {"id": "TSK-P-900", "polarity": "positive", "rows": ["TSK-01"], "lane": "L1", "test": "mcp_sdk_test_concurrency_teardown_matrix", "case": "fixture: matrix case one"},
+                        {"id": "TSK-P-901", "polarity": "positive", "rows": ["TSK-01"], "lane": "L1", "test": "mcp_sdk_test_concurrency_teardown_matrix", "case": "fixture: matrix case two"},
+                        {"id": "TSK-N-902", "polarity": "negative", "rows": ["TSK-01"], "lane": "L1", "test": "mcp_sdk_test_http_client_stop_table_turns_drop", "case": "fixture: failing entry case"},
+                        {"id": "TSK-P-903", "polarity": "positive", "rows": ["TSK-01"], "lane": "L1", "test": "mcp_sdk_test_http_client_stop_table_turns_two", "case": "fixture: missing entry case"},
+                        {"id": "TSK-N-904", "polarity": "negative", "rows": ["TSK-01"], "lane": "L1", "test": "mcp_sdk_test_ext_tasks", "case": "fixture: absent case"},
+                    ],
+                }
+            ),
+        )
+        self.repo.write(
+            "tests/fixture_ctest_level.cpp",
+            'TEST_CASE("fixture: matrix case one", "[TSK-P-900]") {}\n'
+            'TEST_CASE("fixture: matrix case two", "[TSK-P-901]") {}\n'
+            'TEST_CASE("fixture: failing entry case", "[TSK-N-902]") {}\n'
+            'TEST_CASE("fixture: missing entry case", "[TSK-P-903]") {}\n'
+            'TEST_CASE("fixture: absent case", "[TSK-N-904]") {}\n',
+        )
+        cmake_path = self.repo.root / "tests" / "CMakeLists.txt"
+        cmake_path.write_text(
+            cmake_path.read_text(encoding="utf-8")
+            + "add_test(NAME mcp_sdk_test_concurrency_teardown_matrix COMMAND x)\n"
+            + "add_test(NAME mcp_sdk_test_http_client_stop_table_turns_drop COMMAND x)\n"
+            + "add_test(NAME mcp_sdk_test_http_client_stop_table_turns_two COMMAND x)\n",
+            encoding="utf-8",
+        )
+        self.repo.write("build/ci/junit-l1.xml", CTEST_L1_MIXED_XML)
+        self.repo.write("build/ci/catch2-l1/mcp_sdk_test_ext_tasks.xml", CATCH2_L1_XML)
+        write_meta_file(
+            out=self.meta_dir / "L1-unit-linux.json",
+            lane="L1-unit-linux",
+            compiler="GNU 14.2.0",
+            os_name="Ubuntu 24.04",
+            started_at="2026-12-13T10:00:00Z",
+            finished_at="2026-12-13T10:01:00Z",
+            exit_code=1,
+            peer_versions={},
+            ctest_junit=["build/ci/junit-l1.xml"],
+            catch2_junit=["build/ci/catch2-l1"],
+            conformance=[],
+        )
+        problems, _, written = collect_and_verify(
+            root=self.repo.root,
+            meta_dir=self.meta_dir,
+            out_dir=self.out_dir,
+            commit=COMMIT,
+            host="gitlab",
+            expected_lanes=["L1-unit-linux"],
+            known_gaps=[],
+            verify_l1_catch2_lanes=[],
+            require_catch2_lanes=[],
+            require_ctest_passes=[],
+        )
+        l1 = json.loads((self.out_dir / f"L1-unit-linux-{COMMIT}.json").read_text())
+        self.assertEqual(
+            {s["id"]: s["result"] for s in l1["scenarios"]},
+            {
+                "TSK-P-001": "pass",
+                "TSK-N-001": "pass",
+                "TSK-P-900": "pass",
+                "TSK-P-901": "pass",
+                "TSK-N-902": "fail",
+                "TSK-P-903": "not-run",
+                "TSK-N-904": "not-run",
+            },
+        )
+        self.assertTrue(any("exit_code is 1" in p for p in problems), problems)
+        for scenario_id in ("TSK-N-902", "TSK-P-903", "TSK-N-904"):
+            self.assertTrue(any(scenario_id in p for p in problems), (scenario_id, problems))
+        for scenario_id in ("TSK-P-900", "TSK-P-901"):
+            self.assertFalse(any(scenario_id in p for p in problems), (scenario_id, problems))
+        self.assertEqual(len(written), 1)
 
     def test_missing_expected_lane_fails(self):
         self._populate_green_lanes()
