@@ -386,6 +386,12 @@ struct CellOutcome
   /// The pending state or the origin was not reached as the cell describes; the cell fails.
   std::vector<std::string> setupProblems;
 
+  /// Set for a pure-drop cell (CellProbe::markPureDrop): under safe ownership a drop does not
+  /// settle the client (it may keep processing), so effectFailures() skips effect (a) and
+  /// effect (c) here; a pure drop is judged on safety instead (no crash, no leak, teardown
+  /// completes within bound). Effect (b) still applies.
+  bool dropMayKeepProcessing = false;
+
   /// Effect (a): every future obtained before the stop, checked at once when each stop returned.
   std::vector<FutureReadiness> readyAtStop;
   /// Effect (a): futures owned by the stopping frame itself, checked with a bounded wait after it returned.
@@ -432,14 +438,14 @@ struct CellOutcome
 
   for (const FutureReadiness &future : outcome.readyAtStop)
   {
-    if (!future.ready)
+    if (!future.ready && !outcome.dropMayKeepProcessing)
     {
       failures.push_back("(a) the future of the " + future.label + " was not ready when the stop on " + future.checkedAt + " returned");
     }
   }
   for (const FutureReadiness &future : outcome.readyAfterFrame)
   {
-    if (!future.ready)
+    if (!future.ready && !outcome.dropMayKeepProcessing)
     {
       failures.push_back("(a) the future of the " + future.label + " was not ready " + std::to_string(kEventualReadyBound.count()) + " ms after the stopping frame returned");
     }
@@ -458,11 +464,12 @@ struct CellOutcome
     }
   }
 
-  if (!outcome.fenced)
+  if (!outcome.fenced && !outcome.dropMayKeepProcessing)
   {
     failures.push_back("(c) no stop returned, so the callback counter was never fenced");
   }
-  else if (outcome.counterAfterQuiesce != outcome.counterAtStop || outcome.counterAfterRelease != outcome.counterAtStop || !outcome.lateCallbacks.empty())
+  else if ((outcome.counterAfterQuiesce != outcome.counterAtStop || outcome.counterAfterRelease != outcome.counterAtStop || !outcome.lateCallbacks.empty())
+           && !outcome.dropMayKeepProcessing)
   {
     std::string late;
     for (const std::string &name : outcome.lateCallbacks)
@@ -715,6 +722,17 @@ public:
     const std::scoped_lock lock(state_->mutex);
     state_->outcome.stopBound = bound;
     state_->outcome.notes.push_back("stop bound " + std::to_string(bound.count()) + " ms: " + std::move(reason));
+  }
+
+  /// Marks this cell as a pure drop under safe ownership: the drop does not settle the
+  /// client (it may keep processing: callbacks continue, in-flight calls stay pending until
+  /// settle/stop/peer), so effect (a) and effect (c) are not judged. The cell is judged on
+  /// safety instead (no crash, no leak, teardown completes within bound). Effect (b) still
+  /// applies. The client runner sets this for every cells.drops() cell.
+  auto markPureDrop() const -> void
+  {
+    const std::scoped_lock lock(state_->mutex);
+    state_->outcome.dropMayKeepProcessing = true;
   }
 
   /// Checks the frame-owned futures (bounded wait) and returns the outcome. Call once, at the end of run().

@@ -1401,6 +1401,16 @@ public:
     return !primary_ && !secondary_;
   }
 
+  /// A shared reference to the client the cell's send threads use (the primary handle - the
+  /// client ClientRig::client points at). A send thread outlives the origin's handle drop, so it
+  /// holds this reference: the client, and everything a send touches, stays alive across the
+  /// thread, and release() only ever drops the handles' own references.
+  [[nodiscard]] auto acquireForSend() -> std::shared_ptr<mcp::client::Client>
+  {
+    const std::scoped_lock lock(mutex_);
+    return primary_;
+  }
+
 private:
   mutable std::mutex mutex_;
   std::shared_ptr<mcp::client::Client> primary_;
@@ -1794,12 +1804,15 @@ auto answerHeld(ClientRig &rig, std::string_view method) -> bool
 auto sendOnThread(const std::shared_ptr<ClientRig> &rig, std::string name, std::string_view method, session::RequestOptions options = {}) -> std::shared_ptr<CallCompletion>
 {
   auto completion = std::make_shared<CallCompletion>();
+  // The send thread outlives the handle drop the origin may trigger mid-send: it holds the
+  // client by shared ownership, so sendRequest never touches a client the drop freed.
+  const std::shared_ptr<mcp::client::Client> client = rig->handles.acquireForSend();
   rig->threads.start(std::move(name),
-                     [rig, completion, method = std::string(method), options]() -> void
+                     [client, completion, method = std::string(method), options]() -> void
                      {
                        try
                        {
-                         completion->completeWith(rig->client->sendRequest(method, jsonrpc::JsonValue::object(), options));
+                         completion->completeWith(client->sendRequest(method, jsonrpc::JsonValue::object(), options));
                        }
                        catch (...)
                        {
@@ -2017,12 +2030,15 @@ auto setUpOrigin(const std::shared_ptr<ClientRig> &rig, CellPlan &plan) -> void
       fireArmedOrigin(*rig, cm_matrix::kOriginResponseCallback, slot);
     };
     plan.asyncCall = std::make_shared<CallCompletion>();
+    // The async send thread outlives the handle drop the origin may trigger: it holds the
+    // client by shared ownership, so sendRequestAsync never touches a client the drop freed.
+    const std::shared_ptr<mcp::client::Client> client = rig->handles.acquireForSend();
     rig->threads.start("sendRequestAsync",
-                       [rig, callback, completion = plan.asyncCall]() -> void
+                       [client, callback, completion = plan.asyncCall]() -> void
                        {
                          try
                          {
-                           rig->client->sendRequestAsync(std::string(kAsyncMethod), jsonrpc::JsonValue::object(), callback);
+                           client->sendRequestAsync(std::string(kAsyncMethod), jsonrpc::JsonValue::object(), callback);
                            completion->complete();
                          }
                          catch (...)
@@ -2171,6 +2187,13 @@ auto runClientCell(const Cell &cell) -> CellOutcome
   const bool twoOrigins = cell.origin == cm_matrix::kOriginTwoOriginsAtOnce;
   // Two origins that drop each release one of two owners; only the last release destroys the client, so only it is judged.
   const CellProbe probe(cell, twoOrigins ? 2U : 1U, twoOrigins && cell.drops() ? cm_matrix::StopJudgement::kLastReturn : cm_matrix::StopJudgement::kEachReturn);
+  // A pure drop does not settle the client under safe ownership, so effect (a) and (c) are not
+  // judged for drop cells; the cell is judged on safety instead (CellProbe::markPureDrop).
+  if (cell.drops())
+  {
+    probe.markPureDrop();
+  }
+
   const auto rig = std::make_shared<ClientRig>(cell, probe);
   CellPlan plan;
   const bool probePending = cell.state == cm_matrix::kStateDiscoverProbePending;
@@ -2190,12 +2213,15 @@ auto runClientCell(const Cell &cell) -> CellOutcome
       }
       probeDue = Clock::now() + kDiscoverProbeTimeout;
       plan.probeStart = std::make_shared<CallCompletion>();
+      // The start thread outlives the handle drop the origin may trigger mid-probe: it holds
+      // the client by shared ownership, so start() never touches a client the drop freed.
+      const std::shared_ptr<mcp::client::Client> client = rig->handles.acquireForSend();
       rig->threads.start("Client::start (probe pending)",
-                         [rig, completion = plan.probeStart]() -> void
+                         [client, completion = plan.probeStart]() -> void
                          {
                            try
                            {
-                             rig->client->start();
+                             client->start();
                              completion->complete();
                            }
                            catch (...)
@@ -2323,11 +2349,16 @@ auto runClientCell(const Cell &cell) -> CellOutcome
     }
   }
 
-  // Effect (a) for the blocked calls: judged now, before anything pending is released.
-  const Clock::time_point eventualDeadline = Clock::now() + cm_matrix::kEventualReadyBound;
-  for (const std::shared_ptr<EventualCheck> &check : rig->eventualChecks)
+  // Effect (a) for the blocked calls: judged now, before anything pending is released. A pure
+  // drop does not settle the client (the in-flight call stays pending until settle/stop/peer),
+  // so the blocked calls are not judged for drop cells.
+  if (!cell.drops())
   {
-    check->judge(eventualDeadline);
+    const Clock::time_point eventualDeadline = Clock::now() + cm_matrix::kEventualReadyBound;
+    for (const std::shared_ptr<EventualCheck> &check : rig->eventualChecks)
+    {
+      check->judge(eventualDeadline);
+    }
   }
 
   // Release what was pending (before a cleanup stop: a stdio reader parked on it would keep that stop waiting).

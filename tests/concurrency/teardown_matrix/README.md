@@ -52,6 +52,15 @@ When two origins stop at once, effect (a) and the fence of (c) are judged at eve
 each release one of two handles (`two-origins-at-once` with `drop`), only the last release destroys
 the object, so only the last return is judged (`StopJudgement::kLastReturn`).
 
+Pure drop cells are judged on safety, not on effects (a) and (c) (2026-12-12, the client UAF fix).
+Under safe ownership a client send thread holds a shared reference to the client, so releasing the
+last handle during an in-flight send does not destroy it: the client keeps processing (callbacks
+continue) and the in-flight call stays pending until settle/stop/peer. The client runner therefore
+marks every `drop` cell with `CellProbe::markPureDrop`, and `effectFailures()` skips (a) and (c) for
+it; the cell asserts safety instead (no crash, no leak, teardown completes within bound). Effect
+(b) (the drop returns within `kStopBound`) still applies. Cancellation and callback-stop come from
+`stop` or destroy, never from a pure drop.
+
 ## Cell tables
 
 `cells_router.json`, `cells_client.json`, `cells_server.json`; each lists the objects it owns and

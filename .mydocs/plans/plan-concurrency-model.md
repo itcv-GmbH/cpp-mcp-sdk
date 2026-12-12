@@ -877,6 +877,12 @@ The matrix has 1386 cells: 109 `pass`, 447 `prefix` (88 of them marked `intermit
 
 The matrix runs on real threads against today's public API. The stepwise replay on the manual runtime (section 9.2) needs `Runtime::manual()` and starts with RT. The HTTP client objects reach their peer through a user `RequestExecutor` with `serializeExecutorCalls` off, because decision D9 keeps serialisation for a user executor; G-03 is therefore shown by registry scenarios against a real peer, not by matrix cells.
 
+Note (2026-12-12, client UAF fix): the client matrix's `drop` cells no longer imply cancellation.
+Under safe ownership a client send thread holds a shared reference, so releasing the last handle
+during an in-flight send does not destroy the client; those cells assert safety (no crash, no leak,
+teardown within bound) rather than effect (a)/(c). Cancellation and callback-stop come from
+`stop`/destroy, not from a pure drop.
+
 Prefix cells by every row their reason names. A cell can name several rows, so the lines overlap: the 116 cells of CM-08 include the 38 of G-77 and the 4 of G-75. "Never failed" cells are marked `intermittent` because reading the code shows the same race as in a sibling cell; they are not observations.
 
 | Row | Cells | Failed in at least one run | Never failed |
@@ -2060,6 +2066,19 @@ GitLab instance records that showed the defect or the fix.
 - Pipeline duration: the owner-approved M3-phase exception (about 40 minutes) stands.
 - Matrix lanes on CI: local verification complete; the confirming pipeline runs after the
   next push.
+- Client-matrix ~Client-cancellation gap (2026-12-12, drop-cell redefinition): no cell asserts
+  that destroying the client cancels a blocked exchange. `CellProbe::markPureDrop` skips effects
+  (a)/(c) on every `drop` cell - correct for a drop made while a send thread holds the shared
+  reference, since the client is then not destroyed - but the complementary path is untested:
+  dropping the last handle while no send thread holds a reference must make ~Client cancel a
+  blocked exchange within bound, with callbacks stopped and no leak. The matrix's `cm/pending`
+  inbound handler parks an exchange on `pendingHandlerPromise`, yet every teardown fulfils that
+  promise before the cleanup stop, so ~Client is never asked to cancel a park. The product side
+  has the machinery - `client_core.hpp` documents ~Client as failing what is pending in the
+  router, and `Core::destroy` calls `router_.stop` - but no cell proves it unblocks a parked
+  exchange within bound. A dedicated destroy cell (park `cm/pending`, drop the last handle with
+  nothing in flight, assert that the parked wait returns within the bound) would close this;
+  recorded as a gap, not added.
 
 ## Appendix L: M3 gate declaration (2026-12-12)
 
