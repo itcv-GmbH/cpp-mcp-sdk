@@ -222,10 +222,14 @@ struct Runtime::State
   // Compact 24-byte executor for owned/manual runtimes so it fits inside
   // boost::asio::any_io_executor's small-object buffer (sizeof(shared_ptr<void>) + sizeof(void*))
   // and never heap-allocates during prefer()/require() inside strand_executor_service::post().
+  // Holds State weakly: executor copies can outlive the runtime (an operation already queued
+  // into a stopped context keeps one), and a queued operation must not extend the runtime's
+  // life - a strong copy would pin State -> io_context -> scheduler -> op_queue_ -> operation
+  // forever. execute() locks State and drops the work once it is gone.
   class OwnedExecutor
   {
   public:
-    OwnedExecutor(std::shared_ptr<State> state, OwnedPoolKind poolKind, bool blockingNever = false, bool continuation = false) noexcept
+    OwnedExecutor(std::weak_ptr<State> state, OwnedPoolKind poolKind, bool blockingNever = false, bool continuation = false) noexcept
       : state_(std::move(state))
       , poolKind_(poolKind)
       , blockingNever_(blockingNever)
@@ -324,28 +328,32 @@ struct Runtime::State
     template<typename Function>
     auto execute(Function &&function) const -> void
     {
-      if (state_ == nullptr)
+      const auto state = state_.lock();
+      if (!state)
       {
+        // State is gone: this is a stale executor copy (for example, one held by an
+        // operation already queued into a stopped context). Drop the work - a queued
+        // operation must not extend the runtime's life.
         const auto dropped = std::forward<Function>(function);
         static_cast<void>(dropped);
         return;
       }
-      auto wrapped = [weakState = std::weak_ptr<State>(state_), workFn = std::forward<Function>(function)]() mutable -> void
+      auto wrapped = [weakState = state_, workFn = std::forward<Function>(function)]() mutable -> void
       {
-        const auto state = weakState.lock();
-        if (!state || state->shutDown.load(std::memory_order_acquire))
+        const auto live = weakState.lock();
+        if (!live || live->shutDown.load(std::memory_order_acquire))
         {
           return;
         }
         workFn();
       };
       {
-        const auto fence = state_->executeFence.tryEnter();
-        if (!fence.has_value() || state_->shutDown.load(std::memory_order_acquire))
+        const auto fence = state->executeFence.tryEnter();
+        if (!fence.has_value() || state->shutDown.load(std::memory_order_acquire))
         {
           return;
         }
-        const auto inner = contextPtr()->get_executor();
+        const auto inner = contextPtr(state)->get_executor();
         if (blockingNever_ && continuation_)
         {
           boost::asio::require(inner, boost::asio::execution::blocking_t::never, boost::asio::execution::relationship_t::continuation).execute(std::move(wrapped));
@@ -367,26 +375,49 @@ struct Runtime::State
 
     auto operator==(const OwnedExecutor &rhs) const noexcept -> bool
     {
-      return state_ == rhs.state_ && poolKind_ == rhs.poolKind_ && blockingNever_ == rhs.blockingNever_ && continuation_ == rhs.continuation_;
+      // weak_ptr has no operator==: compare the locked State instead, which reproduces
+      // the shared_ptr equality this executor had before - same control block, or both
+      // gone (two stale copies of a dead runtime compare equal).
+      const auto lhsState = state_.lock();
+      const auto rhsState = rhs.state_.lock();
+      return lhsState == rhsState && poolKind_ == rhs.poolKind_ && blockingNever_ == rhs.blockingNever_ && continuation_ == rhs.continuation_;
     }
 
     auto operator!=(const OwnedExecutor &rhs) const noexcept -> bool { return !(*this == rhs); }
 
   private:
+    // Returns the context this executor posts to. Only the query(context) members use the
+    // no-argument form, and they must return a reference even for a stale copy whose State
+    // is already gone: in that case they point at a process-wide inert context instead.
+    // Nothing posts through the inert context - execute() drops work once State is gone.
     [[nodiscard]] auto contextPtr() const noexcept -> ManagedIoContext *
     {
-      if (state_->mode == Mode::kManual || poolKind_ == OwnedPoolKind::kIo)
+      const auto state = state_.lock();
+      if (state == nullptr)
       {
-        return state_->ioContext.get();
+        static ManagedIoContext inertContext;
+        return &inertContext;
+      }
+      return contextPtr(state);
+    }
+
+    [[nodiscard]] auto contextPtr(const std::shared_ptr<State> &state) const noexcept -> ManagedIoContext *
+    {
+      if (state->mode == Mode::kManual || poolKind_ == OwnedPoolKind::kIo)
+      {
+        return state->ioContext.get();
       }
       if (poolKind_ == OwnedPoolKind::kHandler)
       {
-        return state_->handlerContext.get();
+        return state->handlerContext.get();
       }
-      return state_->blockingContext.get();
+      return state->blockingContext.get();
     }
 
-    std::shared_ptr<State> state_;
+    // Weak on purpose (see the class comment): an executor copy must never extend the
+    // runtime's life. sizeof(weak_ptr) == sizeof(shared_ptr), so the SBO static_assert
+    // below still holds.
+    std::weak_ptr<State> state_;
     OwnedPoolKind poolKind_ = OwnedPoolKind::kIo;
     bool blockingNever_ = false;
     bool continuation_ = false;
