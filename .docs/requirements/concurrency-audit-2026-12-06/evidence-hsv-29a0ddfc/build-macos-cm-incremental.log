@@ -1,2 +1,0 @@
-[1/2] Building CXX object tests/CMakeFiles/mcp_sdk_test_concurrency_gap_http_server.dir/concurrency/gap_http_server_test.cpp.o
-[2/2] Linking CXX executable tests/mcp_sdk_test_concurrency_gap_http_server

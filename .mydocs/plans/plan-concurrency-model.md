@@ -2088,6 +2088,10 @@ GitLab instance records that showed the defect or the fix.
   this plan and in the tracked spot-check reports. Citations to those paths in historical
   records are now references to records that existed at the time and no longer do; the six
   audit reports remain (cited as plan inputs) and the directory stays uncommitted per D10.
+  Two of the captures (`evidence-hsv-29a0ddfc`, `evidence-std-3dd94e1b`) were tracked on
+  `rt/work` - the HSV and STD acceptance commits carry their files - so the untracked
+  deletion did not remove them and the consolidation checkout restored them; a follow-up
+  commit removes them from the tree under the same decision, and git history retains them.
 - Same decision earlier the day: the untracked `tmp/` scratch (11 GB) was deleted, and eight
   stale worktrees with their branches (`t0/runtime-split`, `h0/a`-`h0/d`) were removed.
 
