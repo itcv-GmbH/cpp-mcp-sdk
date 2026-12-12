@@ -2080,6 +2080,17 @@ GitLab instance records that showed the defect or the fix.
   nothing in flight, assert that the parked wait returns within the bound) would close this;
   recorded as a gap, not added.
 
+### K.4 Record cleanup (owner decision, 2026-12-12)
+
+- The raw evidence captures under `.docs/requirements/concurrency-audit-2026-12-06/evidence-*`
+  (20 dirs, ~22 MB) were deleted on the owner's decision: every gate is closed, the product sits
+  ahead of the commits they recorded, and each round's conclusions and key numbers are quoted in
+  this plan and in the tracked spot-check reports. Citations to those paths in historical
+  records are now references to records that existed at the time and no longer do; the six
+  audit reports remain (cited as plan inputs) and the directory stays uncommitted per D10.
+- Same decision earlier the day: the untracked `tmp/` scratch (11 GB) was deleted, and eight
+  stale worktrees with their branches (`t0/runtime-split`, `h0/a`-`h0/d`) were removed.
+
 ## Appendix L: M3 gate declaration (2026-12-12)
 
 The owner declared gate M3 - the concurrency and lifetime model's implementation and
