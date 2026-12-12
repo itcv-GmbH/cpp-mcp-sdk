@@ -2075,7 +2075,11 @@ GitLab instance records that showed the defect or the fix.
   a non-cyclic retention edge, flagged by the executor fix's author, not touched; the unlisted
   -type handover window and the two non-client handover sites above; the pipeline-duration
   exception below.
-- Pipeline duration: the owner-approved M3-phase exception (about 40 minutes) stands.
+- Pipeline duration: the owner-approved M3-phase exception (about 40 minutes) stands, and on
+  2026-12-13 the owner persisted a standing exception for push pipelines as well: they run
+  to the Windows MSVC tail (about 40-50 minutes; the shared laptop runner is the structural
+  long pole - pipeline 32845: 8 of 9 lanes green within 12 minutes, the Windows build about
+  35). Per-job fail-fast monitoring still applies.
 - Matrix lanes on CI: local verification complete; the confirming pipeline runs after the
   next push.
 - Client-matrix ~Client-cancellation gap (2026-12-12, drop-cell redefinition): no cell asserts
