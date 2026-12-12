@@ -2043,6 +2043,14 @@ GitLab instance records that showed the defect or the fix.
   settling thread's release; the jsonrpc router futures and the `HttpClientRuntime` blocking
   wrapper (`src/transport/http/http_client_runtime.cpp:1391`) do not hand over caller-owned
   copies at all. No red lane exercises those sites; recorded, not fixed.
+- Address-sanitizer exit leaks beyond the two classes fixed above (router model cycle,
+  OpenSSL internals), bisected to pre-date this session (first leaking commit `8b499954`,
+  byte-identical set failing the full-suite lane since `b92e77ca`): queued beast read handlers
+  holding sessions past process exit in `gap_http_runner` and the hang-tolerant abandoned
+  cells of the teardown matrix; the intentional pending runtime graph and the shutdown race
+  in `runtime_test`; the discover-vs-shutdown graph in `client_model`; and the UBSan invalid
+  vptr in `gap_router`. Recorded with holder chains and fix proposals; a hygiene package, not
+  a regression of this session.
 - Pipeline duration: the owner-approved M3-phase exception (about 40 minutes) stands.
 - Matrix lanes on CI: local verification complete; the confirming pipeline runs after the
   next push.

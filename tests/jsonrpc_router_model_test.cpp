@@ -1077,14 +1077,21 @@ TEST_CASE("Router stop and destruction after Runtime::shutdown complete cleanly 
       std::promise<void> releaseFirstPromise;
       auto releaseFirst = releaseFirstPromise.get_future();
 
+      // A registered handler must not hold the last strong reference to the Router: the
+      // Core's handler registry holds the handler, so a strong capture closes a cycle the
+      // destructor can never break and the graph survives to process exit.
+      const std::weak_ptr<Router> routerWeak = router;
       router->registerAsyncRequestHandler("stop-here",
-                                          [router, &firstEnteredPromise, &releaseFirst](const RequestContext &, const Request &req, Responder responder) -> void
+                                          [routerWeak, &firstEnteredPromise, &releaseFirst](const RequestContext &, const Request &req, Responder responder) -> void
                                           {
                                             if (req.id == RequestId {std::int64_t {1}})
                                             {
                                               firstEnteredPromise.set_value();
                                               releaseFirst.wait();
-                                              router->stop("stopped from single handler thread");
+                                              if (const auto self = routerWeak.lock())
+                                              {
+                                                self->stop("stopped from single handler thread");
+                                              }
                                             }
                                             static_cast<void>(responder.respond(makeSuccess(req.id)));
                                           });
@@ -1188,10 +1195,16 @@ TEST_CASE("Router stop and destruction after Runtime::shutdown complete cleanly 
     opts.runtime = rt;
     auto router = std::make_shared<Router>(opts);
     router->setOutboundMessageSender([](const RequestContext &, const Message &) -> void {});
+    // Weak for the same invariant as block 1b: the handler must not be the Router's last
+    // holder, or the registry cycle survives to process exit.
+    const std::weak_ptr<Router> routerWeak = router;
     router->registerAsyncRequestHandler("cm/pool-self-stop",
-                                        [router](const RequestContext &, const Request &req, Responder responder) -> void
+                                        [routerWeak](const RequestContext &, const Request &req, Responder responder) -> void
                                         {
-                                          router->stop("self-stop on adopted 1-thread thread_pool");
+                                          if (const auto self = routerWeak.lock())
+                                          {
+                                            self->stop("self-stop on adopted 1-thread thread_pool");
+                                          }
                                           static_cast<void>(responder.respond(makeSuccess(req.id, 1)));
                                         });
 

@@ -1,5 +1,6 @@
-// ThreadSanitizer suppressions that every test executable carries. They take effect in a
-// thread-sanitizer build only; elsewhere nothing calls the hook.
+// Sanitizer suppressions that every test executable carries: ThreadSanitizer race patterns
+// and LeakSanitizer frames for OpenSSL-internal exit state. They take effect in the matching
+// sanitizer build only; elsewhere nothing calls the hooks.
 //
 // The reference count of an exception object lives in the C++ ABI library, which is not
 // instrumented. When a std::exception_ptr crosses threads (an operation fails on a thread of the
@@ -28,4 +29,19 @@ extern "C" auto __tsan_default_suppressions() -> const char *
 }
 // NOLINTEND(bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp,readability-identifier-naming)
 
+// LeakSanitizer (Linux address-sanitizer builds): OpenSSL keeps global and per-thread state
+// that only its own atexit path frees; a run that ends while that state is live reports
+// allocations whose stacks are OpenSSL frames only. The SDK is not the holder of those
+// objects, so they must not fail the leak check.
+#if defined(__linux__)
+// The hook name is fixed by the sanitizer runtime.
+// NOLINTBEGIN(bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp,readability-identifier-naming)
+extern "C" auto __lsan_default_suppressions() -> const char *
+{
+  return "fun:CRYPTO_malloc\n"
+         "fun:ERR_vset_error\n"
+         "fun:ossl_provider_set_operation_bit\n";
+}
+// NOLINTEND(bugprone-reserved-identifier,cert-dcl37-c,cert-dcl51-cpp,readability-identifier-naming)
+#endif
 #endif
