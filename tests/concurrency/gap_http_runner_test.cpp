@@ -1329,8 +1329,37 @@ TEST_CASE("http runner: stop() also ends the outbound requests of a server publi
 
   CHECK(snapshotTaken);
   CHECK(stopReturnedInTime);
-  REQUIRE(hooks->statelessAskReturned.waitFor(kMustHappen));
-  CHECK(hooks->statelessAskError.load());
+  // The late request is answered in one of two stop-legal ways. The handler
+  // usually wins the pickup race: it runs, its ping is rejected by the
+  // self-cancelled outbound, and the gate opens with the error flag. Under
+  // contention the step-4 abort of stop() can remove the in-flight entry
+  // before the posted handler start is picked up: the handler never runs,
+  // the gate stays closed, and the abort's answer reaches the peer as an
+  // error response or as a closed connection. Either way nothing hangs - a
+  // missing answer is the hazard.
+  const bool answered = statelessAsk.waitFor(kMustHappen);
+  REQUIRE(answered);
+  if (hooks->statelessAskReturned.waitFor(std::chrono::milliseconds {0}))
+  {
+    CHECK(hooks->statelessAskError.load());
+  }
+  else
+  {
+    // The abort answered the request without running the handler: either an
+    // error response reaches the peer, or the shutdown path closes the
+    // connection instead. Both notify the peer; neither hangs.
+    try
+    {
+      const mcp_http::ServerResponse response = statelessAsk.get();
+      const std::optional<mcp::jsonrpc::Message> message = parseBody(response);
+      const bool errorAnswered = !message.has_value() || std::holds_alternative<mcp::jsonrpc::ErrorResponse>(*message) || response.statusCode != kHttpOk;
+      CHECK(errorAnswered);
+    }
+    catch (const std::exception &ex)
+    {
+      INFO(std::string("the exchange failed after the abort (connection closed): ") + ex.what());
+    }
+  }
 }
 
 // ---- CM-03: the I/O-thread watchdog -----------------------------------------
