@@ -52,11 +52,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   object the caller owns. The operation that stored it can end on a thread of a runtime while
   the caller's catch frame binds it - a thread sanitizer found the caller copying an
   exception object a worker thread was freeing - so the transport now rethrows a fresh object
-  created on the calling thread instead of the stored one. `transport::http::HttpStatusError`,
-  `std::invalid_argument`, `std::logic_error`, `std::runtime_error` and `std::system_error`
-  reach the caller as themselves; any other `std::exception` - the token provider's own
-  exception included - reaches the caller as `std::runtime_error` with the same `what()`; any
-  other exception reaches the caller as `std::runtime_error("unknown exception")`.
+  The listed types - the SDK's own error types (the auth error types,
+  `transport::http::HttpStatusError`), `std::invalid_argument`, `std::logic_error`,
+  `std::runtime_error` and `std::system_error` - reach the caller as themselves, matched by
+  exact type only; every other type, the application's own included, crosses as it is so its
+  dynamic type reaches the caller, and keeps the residual window the client-layer handover
+  documents.
   The same handover now covers the client-layer crossings a synchronous call waits on: the
   era probe's verdict that `start()` and the first requests wait for, `discover()`, the
   response futures of `sendRequest()`, `initialize()` and `callTool()`, and the future of

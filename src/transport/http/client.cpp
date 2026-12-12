@@ -13,7 +13,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
-#include <thread>
+#include <typeinfo>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -26,6 +26,12 @@
 
 #include "mcp/auth/access_token_provider.hpp"
 #include "mcp/auth/access_token_rejection.hpp"
+#include "mcp/auth/authorization_discovery_error.hpp"
+#include "mcp/auth/client_registration_error.hpp"
+#include "mcp/auth/enterprise_authorization_error.hpp"
+#include "mcp/auth/loopback_receiver_error.hpp"
+#include "mcp/auth/oauth_client_error.hpp"
+#include "mcp/auth/oauth_token_endpoint_error.hpp"
 #include "mcp/detail/async_scope.hpp"
 #include "mcp/detail/completion.hpp"
 #include "mcp/detail/parsed_absolute_url.hpp"
@@ -485,48 +491,116 @@ static auto describeFailure(const std::exception_ptr &failure) -> std::string
   }
 }
 
-/// Rethrows @p failure so that the object the caller's catch frame binds is a fresh one,
-/// created on the caller's thread. The operation that stored @p failure can end on a thread
-/// of a runtime while the caller copies the object it catches: handing over the stored
+/// Rethrows @p failure so that the object the caller's catch frame binds is a fresh one for
+/// the types this dispatch lists: the operation that stored @p failure can end on a thread of
+/// a runtime while the caller copies the object it catches, and handing over the stored
 /// object itself lets the caller read what a worker thread frees. The caller's own copy of
-/// @p failure keeps the stored object alive through the dispatch below, which throws a
-/// fresh object: the SDK and standard-library exception types listed reach the caller as
-/// themselves, any other std::exception reaches the caller as std::runtime_error with the
-/// same what(), and any other exception reaches the caller as std::runtime_error("unknown
-/// exception").
+/// @p failure keeps the stored object alive through the dispatch below. The listed types -
+/// the SDK's own error types, transport::http::HttpStatusError and the common std subtypes -
+/// reach the caller as fresh copies of themselves, matched by exact type only: a type derived
+/// from a listed one (the application's own provider error, say) is not one of them and is
+/// handed over as it is, so its dynamic type reaches the caller; every type not listed crosses
+/// as it is for the same reason. The residual window those hand-overs keep - the caller binds
+/// an object the settling thread may free - is the limitation the client-layer handover
+/// documents, and this dispatch keeps the two symmetric.
 [[noreturn]] static auto rethrowForCaller(const std::exception_ptr &failure) -> void
 {
   try
   {
     std::rethrow_exception(failure);
   }
+  catch (const auth::EnterpriseAuthorizationError &error)
+  {
+    if (typeid(error) == typeid(auth::EnterpriseAuthorizationError))
+    {
+      throw auth::EnterpriseAuthorizationError(error);
+    }
+    throw;
+  }
+  catch (const auth::OAuthTokenEndpointError &error)
+  {
+    if (typeid(error) == typeid(auth::OAuthTokenEndpointError))
+    {
+      throw auth::OAuthTokenEndpointError(error);
+    }
+    throw;
+  }
+  catch (const auth::OAuthClientError &error)
+  {
+    if (typeid(error) == typeid(auth::OAuthClientError))
+    {
+      throw auth::OAuthClientError(error);
+    }
+    throw;
+  }
+  catch (const auth::AuthorizationDiscoveryError &error)
+  {
+    if (typeid(error) == typeid(auth::AuthorizationDiscoveryError))
+    {
+      throw auth::AuthorizationDiscoveryError(error);
+    }
+    throw;
+  }
+  catch (const auth::ClientRegistrationError &error)
+  {
+    if (typeid(error) == typeid(auth::ClientRegistrationError))
+    {
+      throw auth::ClientRegistrationError(error);
+    }
+    throw;
+  }
+  catch (const auth::LoopbackReceiverError &error)
+  {
+    if (typeid(error) == typeid(auth::LoopbackReceiverError))
+    {
+      throw auth::LoopbackReceiverError(error);
+    }
+    throw;
+  }
   catch (const HttpStatusError &error)
   {
-    throw HttpStatusError(error);
+    if (typeid(error) == typeid(HttpStatusError))
+    {
+      throw HttpStatusError(error);
+    }
+    throw;
   }
   catch (const std::invalid_argument &error)
   {
-    throw std::invalid_argument(error);
-  }
-  catch (const std::system_error &error)
-  {
-    throw std::system_error(error);
+    if (typeid(error) == typeid(std::invalid_argument))
+    {
+      throw std::invalid_argument(error);
+    }
+    throw;
   }
   catch (const std::logic_error &error)
   {
-    throw std::logic_error(error);
+    if (typeid(error) == typeid(std::logic_error))
+    {
+      throw std::logic_error(error);
+    }
+    throw;
+  }
+  catch (const std::system_error &error)
+  {
+    if (typeid(error) == typeid(std::system_error))
+    {
+      throw std::system_error(error);
+    }
+    throw;
   }
   catch (const std::runtime_error &error)
   {
-    throw std::runtime_error(error);
-  }
-  catch (const std::exception &error)
-  {
-    throw std::runtime_error(error.what());
+    if (typeid(error) == typeid(std::runtime_error))
+    {
+      throw std::runtime_error(error);
+    }
+    throw;
   }
   catch (...)
   {
-    throw std::runtime_error("unknown exception");
+    // Not listed: handed over as it is, so its dynamic type reaches the caller.
+    throw;
   }
 }
 

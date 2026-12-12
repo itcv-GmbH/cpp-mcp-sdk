@@ -2037,10 +2037,11 @@ GitLab instance records that showed the defect or the fix.
 
 ### K.3 Open items (not closed by this session)
 
-- Residual of the exception-handoff class outside the client layer: the jsonrpc router
-  futures and the `HttpClientRuntime` blocking wrapper
-  (`src/transport/http/http_client_runtime.cpp:1391`) still cross a stored exception
-  object; no red lane exercises them; recorded, not fixed.
+- Residual of the exception-handover class: types the dispatch does not list cross as the
+  stored object (dynamic type preserved), so a caller binding them can still race the
+  settling thread's release; the jsonrpc router futures and the `HttpClientRuntime` blocking
+  wrapper (`src/transport/http/http_client_runtime.cpp:1391`) do not hand over caller-owned
+  copies at all. No red lane exercises those sites; recorded, not fixed.
 - Pipeline duration: the owner-approved M3-phase exception (about 40 minutes) stands.
 - Matrix lanes on CI: local verification complete; the confirming pipeline runs after the
   next push.

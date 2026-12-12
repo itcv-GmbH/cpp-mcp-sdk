@@ -160,15 +160,15 @@ namespace mcp::client
  *   reports such a failure of its probe the same way. The response future of sendRequest()
  *   holds that exception rather than a -32603 error response. In legacy mode a send failure
  *   stays a -32603 error response whose data names the cause.
- * - The synchronous calls of the HTTP transport hand over an exception the caller owns: the
- *   object that reaches a catch frame is a fresh copy created on the calling thread, never
- *   the object the transport operation stored, so a caller that catches by reference never
- *   races the release of the stored one by the thread the operation ended on. The fresh
- *   object has the type the caller can catch: transport::http::HttpStatusError,
- *   std::invalid_argument, std::logic_error, std::runtime_error and std::system_error reach
- *   the caller as themselves; any other std::exception - the provider's own exception
- *   included - reaches the caller as std::runtime_error with the same what(); any other
- *   exception reaches the caller as std::runtime_error("unknown exception").
+ * - The synchronous calls of the HTTP transport hand over an exception the caller owns for
+ *   the listed types: the object that reaches a catch frame is a fresh copy created on the
+ *   calling thread, never the object the transport operation stored, so a caller that catches
+ *   by reference never races the release of the stored one by the thread the operation ended
+ *   on. The listed types - the SDK's own error types (the auth error types,
+ *   transport::http::HttpStatusError and the common std subtypes) - reach the caller as
+ *   themselves, matched by exact type only; every other type, the application's own included,
+ *   crosses as it is so its dynamic type reaches the caller, and keeps the residual window the
+ *   client-layer handover documents.
  *
  * @subsection Operation Methods (noexcept)
  * - session() noexcept
