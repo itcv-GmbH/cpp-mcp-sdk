@@ -1704,8 +1704,15 @@ auto StreamableHttpServerRunner::start() -> void
   impl->streamableServer.setStreamOpenedHandler([impl](const std::string &streamId) -> void { impl->onStreamOpened(streamId); });
   impl->streamableServer.setStreamClosedHandler([impl](const std::string &streamId) -> void { impl->onStreamClosed(streamId); });
 
-  // What follows every answered HTTP request.
-  const auto afterResponse = [impl](const transport::http::ServerRequest &answered, const transport::http::ServerResponse &response) -> void
+  // What follows every answered HTTP request. The deferred form runs it from a
+  // continuation that may outlive the request, so it takes the request's answered
+  // method and session header - copied when the resume is built, while the request is
+  // alive - instead of the request itself: a weak request capture that skipped the
+  // eviction made the behavior depend on when the request was reclaimed, and a strong
+  // one closed the settle-record cycle (row G-79, LeakSanitizer).
+  const auto afterResponse = [impl](transport::http::ServerRequestMethod answeredMethod,
+                                    const std::optional<std::string> &answeredSessionHeader,
+                                    const transport::http::ServerResponse &response) -> void
   {
     // Opportunistic eviction on each HTTP request
     impl->evictStaleSessions();
@@ -1715,18 +1722,17 @@ auto StreamableHttpServerRunner::start() -> void
     // The transport is asked instead of the status being trusted, because a DELETE it
     // refused (401, 403, 405) and a 404 for another reason (an unknown path) leave the
     // session in use.
-    if (answered.method != transport::http::ServerRequestMethod::kDelete && response.statusCode != transport::http::detail::kHttpStatusNotFound)
+    if (answeredMethod != transport::http::ServerRequestMethod::kDelete && response.statusCode != transport::http::detail::kHttpStatusNotFound)
     {
       return;
     }
 
-    const auto sessionIdHeader = transport::http::getHeader(answered.headers, transport::http::kHeaderMcpSessionId);
-    if (!sessionIdHeader.has_value())
+    if (!answeredSessionHeader.has_value())
     {
       return;
     }
 
-    const std::string_view sessionId = transport::http::detail::trimAsciiWhitespace(*sessionIdHeader);
+    const std::string_view sessionId = transport::http::detail::trimAsciiWhitespace(*answeredSessionHeader);
     if (transport::http::isValidSessionId(sessionId) && impl->streamableServer.sessionState(sessionId) != transport::http::SessionLookupState::kActive)
     {
       impl->closeSession(std::string(sessionId));
@@ -1749,22 +1755,20 @@ auto StreamableHttpServerRunner::start() -> void
       // reclaimable at teardown. The authorization path stores this resume
       // function in the deferred request's settle record
       // (DeferredSettleRecord::settleResume, row G-79) while the request's
-      // deferredSettle points back at the record, so a strong request capture
-      // would close a cycle that outlives both and leak the request graph and
-      // the session's memory (LeakSanitizer). The capture is weak: when the
-      // request is already reclaimed by the time the continuation runs, there
-      // is nothing left to evict or close for it.
-      const std::weak_ptr<const transport::http::ServerRequest> requestWeak = request;
-      const transport::http::HttpResumeFunction resumeThenCleanUp = [requestWeak, resume, afterResponse](transport::http::HttpResponseContinuation continuation) -> void
+      // deferredSettle points back at the record, so the resume chain must not
+      // capture the request at all. The continuation takes the request's answered
+      // method and session header - copied here, while the request is alive - so
+      // the post-response eviction runs unconditionally, whatever the request's
+      // lifetime turns out to be.
+      const transport::http::ServerRequestMethod answeredMethod = request->method;
+      const std::optional<std::string> answeredSessionHeader = transport::http::getHeader(request->headers, transport::http::kHeaderMcpSessionId);
+      const transport::http::HttpResumeFunction resumeThenCleanUp = [answeredMethod, answeredSessionHeader, resume, afterResponse](transport::http::HttpResponseContinuation continuation) -> void
       {
         resume(
-          [requestWeak, afterResponse, continuation = std::move(continuation)]() -> transport::http::ServerResponse
+          [answeredMethod, answeredSessionHeader, afterResponse, continuation = std::move(continuation)]() -> transport::http::ServerResponse
           {
             transport::http::ServerResponse deferredResponse = continuation();
-            if (const std::shared_ptr<const transport::http::ServerRequest> request = requestWeak.lock())
-            {
-              afterResponse(*request, deferredResponse);
-            }
+            afterResponse(answeredMethod, answeredSessionHeader, deferredResponse);
             return deferredResponse;
           });
       };
@@ -1772,7 +1776,7 @@ auto StreamableHttpServerRunner::start() -> void
       std::optional<transport::http::ServerResponse> response = impl->streamableServer.handleRequestDeferrable(request, resumeThenCleanUp);
       if (response.has_value())
       {
-        afterResponse(*request, *response);
+        afterResponse(request->method, transport::http::getHeader(request->headers, transport::http::kHeaderMcpSessionId), *response);
       }
 
       return response;
