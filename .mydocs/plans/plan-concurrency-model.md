@@ -2052,6 +2052,7 @@ GitLab instance records that showed the defect or the fix.
 | `14e3c190` | the weak request capture made the post-response eviction timing-dependent: under coverage-slowed timing the continuation ran after the request was reclaimed and skipped the eviction and the session close | the settle record must not own the request, so the resume chain holds no request reference at all; the continuation carries the answered method and session header, copied when the resume is built while the request is alive | eviction runs unconditionally whatever the request's lifetime; the cycle stays broken; the affected binaries pass (server runner, combined runner, gap http runner, matrix 457/457) |
 | `5800b414` | the coverage lane timed out while still making progress (pipelines 32787, 32792, 32797) | the suite under coverage instrumentation runs 3-4x slower on the 4 GB autoscaler VM than on an unconstrained host (measured: 12.75 min for one legacy mode on a current-code container build versus ~40 min per mode on the VM; pipeline 32773 ran both modes in 79 min with less contention) | the job timeout rises to 150m with the measurements in the lane comment; the container repro of current code completed 135/135 legacy tests in 12.75 min |
 | `c54a673b`, `4abeb6ee`, `922b2d62`, `717bf7d2`, `651e6913`, `4fa717f6`, `4ec85b73` | CI cost and wrapper defects | Per-job dependency and compile rebuilds (boost from source every job); whole-suite runs on every push; selection prefix/paste/bash-3.2 defects in the new lane wrapper | Cache upload/restore visible in lane traces; selection verified on synthetic change sets; wrapper verified under `/bin/bash` 3.2 |
+| `3489c82e` | GAP-P-513 flaked red in the auth-off lane overnight (pipeline 32837, job `build:linux:auth-off`; two CI runs Dec 12-13; container repro 16/1000 at a 30 s bound and 3/500 at 5 s under a 2-CPU limit) | The case over-specified the stop race: when `stop()`'s step-4 abort removes the in-flight late-request entry before the posted handler start is picked up, the product legitimately answers the peer - an error response or a closed connection - without running the tool handler; the case demanded the handler ran and saw the rejection (gate open), which is unsatisfiable in that ordering, while the hazard it guards (a hang) is covered by both orderings | Probe-instrumented capture: 3 byte-identical red timelines vs the green baseline (missing handler-ping trio; the completion on the stopper thread = the abort path); the fixed case accepts all three stop-legal outcomes; container red->green: 0/1000 iterations and 0/20 full-binary runs on ubuntu 24.04 arm64, auth-off configuration, `--cpus 2` |
 
 ### K.2 Verification harnesses added this session
 
@@ -2090,6 +2091,14 @@ GitLab instance records that showed the defect or the fix.
   exchange within bound. A dedicated destroy cell (park `cm/pending`, drop the last handle with
   nothing in flight, assert that the parked wait returns within the bound) would close this;
   recorded as a gap, not added.
+- Shutdown delivery race (2026-12-13, found while closing out GAP-P-513): in some abort
+  orderings the peer is answered by a closed connection instead of the error response - the
+  abort's completion resume can race the deferred-wait establishment (the resume-dropped
+  window documented at `http_server_runtime.cpp:1248-1251`), or the cancelled-defer-close
+  path fails the request outright. The peer is notified either way and nothing hangs; the
+  fixed case accepts the close as a valid stop answer. The delivery semantics (re-delivering
+  a produced answer into a wait established after the resume, or settling before the close)
+  are untouched - recorded, not fixed.
 
 ### K.4 Record cleanup (owner decision, 2026-12-12)
 
