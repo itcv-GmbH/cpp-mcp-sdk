@@ -419,6 +419,49 @@ private:
   std::size_t writtenWhileHeld_ = 0U;
 };
 
+/// Input that hands out one line, then holds EOF until release(): the transport
+/// call reading it cannot end while the test still writes, so a concurrent sender
+/// cannot race the channel close that attach() performs when it ends at EOF.
+class GatedSource final : public std::streambuf
+{
+public:
+  explicit GatedSource(std::string line)
+    : line_(std::move(line))
+  {
+  }
+
+  auto release() -> void
+  {
+    {
+      const std::scoped_lock lock(mutex_);
+      released_ = true;
+    }
+    cv_.notify_all();
+  }
+
+protected:
+  auto underflow() -> int_type override
+  {
+    if (fed_)
+    {
+      std::unique_lock lock(mutex_);
+      cv_.wait(lock, [this]() -> bool { return released_; });
+      return traits_type::eof();
+    }
+
+    fed_ = true;
+    setg(line_.data(), line_.data(), line_.data() + line_.size());
+    return traits_type::to_int_type(*gptr());
+  }
+
+private:
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  std::string line_;
+  bool fed_ = false;
+  bool released_ = false;
+};
+
 // ---------------------------------------------------------------------------
 // Scripted subprocesses (POSIX)
 // ---------------------------------------------------------------------------
@@ -846,7 +889,8 @@ TEST_CASE("stdio attach: a frame sent through the router does not interleave wit
   router.registerRequestHandler("ping", answerPing);
   GatedSink sink;
   std::ostream output(&sink);
-  std::istringstream input(std::string(R"({"jsonrpc":"2.0","id":1,"method":"ping"})") + "\n");
+  GatedSource source(std::string(R"({"jsonrpc":"2.0","id":1,"method":"ping"})") + "\n");
+  std::istream input(&source);
   mcp::transport::StdioAttachOptions options;
   options.allowStderrLogs = false;
 
@@ -882,6 +926,9 @@ TEST_CASE("stdio attach: a frame sent through the router does not interleave wit
   const bool overlapped = sink.waitForOverlap(kOverlapWindow);
   sink.release();
   sender.join();
+  // EOF only once the sender's write has landed: attach() ends at EOF and closes
+  // the channel, so the concurrent sender must not race that close.
+  source.release();
   reader.join();
 
   const std::vector<std::string> lines = splitLines(sink.contents());

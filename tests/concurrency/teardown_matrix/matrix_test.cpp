@@ -23,11 +23,17 @@ namespace
 // keys before the Catch2 session sees them; static initialization runs before main.
 struct StripBazelReportEnv
 {
-  StripBazelReportEnv()
-  {
-    unsetenv("BAZEL_TEST");
-    unsetenv("XML_OUTPUT_FILE");
-  }
+ StripBazelReportEnv()
+ {
+ #if defined(_WIN32)
+   // The MSVC CRT drops a variable when putenv receives an empty value.
+   _putenv("BAZEL_TEST=");
+   _putenv("XML_OUTPUT_FILE=");
+ #else
+   unsetenv("BAZEL_TEST");
+   unsetenv("XML_OUTPUT_FILE");
+ #endif
+ }
 };
 const StripBazelReportEnv kStripBazelReportEnv;
 }  // namespace
