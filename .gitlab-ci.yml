@@ -335,7 +335,12 @@ build:linux:auth-off:
 coverage:linux:gcc:
   extends: .linux-base
   stage: build
-  timeout: 90m
+  # The suite under coverage instrumentation runs 3-4x slower on the 4 GB autoscaler
+  # VM than on an unconstrained host (measured: 12.75 min for one mode locally, ~40
+  # min per mode on the VM; pipeline 32773 ran both modes in 79 min with less
+  # contention). 90m killed the lane while it was still making progress; 150m covers
+  # the measured constrained-VM duration with headroom.
+  timeout: 150m
   # Coverage measures the library: a test-only push would skew the baseline,
   # so this lane runs on code/contract changes only.
   rules:
