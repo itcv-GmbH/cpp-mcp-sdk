@@ -620,6 +620,7 @@ D1 to D15 were decided by the owner on 2026-12-06: every recommendation below wa
 | D24 | Residual disposition for the close-out | **Decided by the owner on 2026-12-12:** the residual ledger of Appendix M governs. The stale runner-cell reasons are rewritten to ledger pointers now; the 107-cell diagnosis moves to the post-merge backlog; the CM-P-702 ratchet is retired (exhaustive coverage is backlog, not a done criterion); the K.3 open items are accepted with records and unlock paths. |
 | D25 | Close-out topology | **Decided by the owner on 2026-12-12:** Path A. One full-lane CI record on the rt/work tip; the owner declares M4; rt/work merges to main. AUX and REL then run on a fresh branch; a second full-lane record closes M5; the second merge lands it. D3's per-gate merging returns as two merges. |
 | D26 | Version and release shape at close | **Decided by the owner on 2026-12-12:** the version stays 0.3.0 and D2 is amended - the model ships in 0.3.0, not in a following minor. **No release is created:** no tag, no Conan publish, no GitHub release until the owner separately authorizes one; merging to main is not a release. D14's consumer dry-run stays recommended before any future tag. |
+| D27 | Order of the M4 close-out after the CI record was re-read (K.5) | **Decided by the owner on 2026-12-18:** the evidence gate is fixed first and checked by a local replay; `rt/work` then merges to `main` before the M4 declaration; the pipeline of that merge is the first full-suite record on every lane, and the owner declares M4 on it. D25's order (declaration, then merge) is reversed for this merge only. A full pipeline that includes the coverage lane may take about 90 minutes; per-job fail-fast applies. Pipelines confirm, they do not iterate: everything that can run locally is green locally before a push, and small changes are batched instead of pushed one by one. |
 
 Set by the implementer unless the owner objects:
 
@@ -2118,6 +2119,30 @@ GitLab instance records that showed the defect or the fix.
   commit removes them from the tree under the same decision, and git history retains them.
 - Same decision earlier the day: the untracked `tmp/` scratch (11 GB) was deleted, and eight
   stale worktrees with their branches (`t0/runtime-split`, `h0/a`-`h0/d`) were removed.
+
+### K.5 The CI record at the `rt/work` tip, re-read (2026-12-18)
+
+- Pipeline 32845 (`bdd0d146`) is not a full-suite record. Its change set touched one test
+  file, so `tools/ci/run_ctest_lane.sh` ran only that test on each lane (the Linux Release
+  lane's ctest ran for two seconds), and the interop, conformance, coverage and evidence jobs
+  did not start.
+- The last full-suite run of every lane is pipeline 32801 (`f4088b48`): green except
+  `sanitize:linux:address` (the teardown matrix; fixed by `d9139ddc`, whose address-sanitizer
+  lane ran the matrix green in pipeline 32822) and `evidence:collect`. `src/`, `include/`,
+  `cmake/` and the build files are unchanged from `f4088b48` to the tip; tests, the evidence
+  collector and this plan moved.
+- `evidence:collect` never passed on `rt/work`. Replayed locally with the tip's collector over
+  the lane artifacts of pipeline 32801, it reported 22 problems: three from the matrix failure
+  above, and 19 scenarios that the Windows lane reports as skipped because their tests need a
+  POSIX shell child, POSIX descriptors or signals, or the process thread count, which the test
+  helper does not measure on Windows.
+- Fix: an active registry scenario may name the record lanes on which its test skips itself,
+  each with a reason (`"not_applicable": {"L1-unit-windows": "..."}`). The gate accepts
+  `skipped` only on a named lane, still requires a pass on another lane, and reports a pass on
+  a named lane as a stale declaration. The 19 scenarios carry the declaration. The same replay
+  then reports the three matrix problems of `f4088b48` and nothing else.
+- No commit of `rt/work` has a green full-suite record on every lane yet; the pipeline of the
+  merge to `main` is the first run that can produce one (D27).
 
 ## Appendix L: M3 gate declaration (2026-12-12)
 
