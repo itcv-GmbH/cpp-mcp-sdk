@@ -30,14 +30,27 @@ namespace mcp::auth::jwt
 /// now < exp + leeway; "nbf", when present, needs now >= nbf - leeway; "sub" is required;
 /// the subject authorizer runs; finally the required scopes are compared with "scope".
 ///
-/// Thread-safe. verifyToken() and verify() wait on the calling thread for a key retrieval
-/// the token needs. verifyTokenAsync() never does (JwksCache::resolveAsync), which is what
-/// the HTTP server uses: a request whose token needs a retrieval holds no I/O worker.
+/// Thread-safe. verifyToken() and verify() wait on the calling thread for a key retrieval the
+/// token needs (JwksCache::resolve): without a refresh executor that thread itself runs a
+/// retrieval that has not started yet, with one the retrieval runs there. A wait for a retrieval
+/// running elsewhere ends at the cache's `fetchTimeout` or when the cache is destroyed. A
+/// retrieval the calling thread runs ends within `fetchTimeout` with the built-in fetcher and
+/// the system name resolution, which also give up at once when the cache is destroyed. A custom
+/// `httpFetcher` that ignores its deadline, or a custom `dnsResolver` (which receives none), is
+/// bounded neither by `fetchTimeout` nor by the cache's destruction: the call returns only when
+/// it does. verifyTokenAsync() never waits (JwksCache::resolveAsync), which is what the HTTP
+/// server uses: a request whose token needs a retrieval is parked and holds no thread meanwhile.
+/// Where the server calls verifyToken() instead (on a token verification executor, in the
+/// synchronous StreamableHttpServer::handleRequest(), or for a resumed request it cannot park
+/// again) that thread waits.
 ///
-/// A verification that waits for a retrieval finishes on the thread that ran it, possibly
-/// after this verifier is destroyed when the cache has a `refreshExecutor`: `clock`,
-/// `subjectAuthorizer` and `diagnostics` must own the state they use. The cache itself is
-/// released by the verifier's destructor, on the destroying thread.
+/// A verification that waits for a retrieval finishes on the thread that ends the retrieval
+/// (the one that ran it, or that destroyed its task unrun, which can be the thread destroying
+/// the cache, see JwksCache) or on the handler executor of the cache's runtime when the
+/// retrieval overruns its `fetchTimeout`, possibly after this verifier and its cache are
+/// destroyed: `clock`, `subjectAuthorizer` and `diagnostics` must own the state they use. Its
+/// callback may release the verifier's last owner. The cache itself is released by the
+/// verifier's destructor, on the destroying thread.
 class MCP_SDK_EXPORT AccessTokenVerifier final : public OAuthAsyncTokenVerifier
 {
 public:
@@ -54,7 +67,7 @@ public:
   [[nodiscard]] auto verifyToken(const OAuthTokenVerificationRequest &request) const -> OAuthTokenVerificationResult override;
 
   /// The OAuthAsyncTokenVerifier entry point used by the HTTP server. Never throws. A
-  /// deferred result arrives on the thread that ran the key retrieval.
+  /// deferred result arrives on the thread that answers the key lookup (see the class comment).
   [[nodiscard]] auto verifyTokenAsync(const OAuthTokenVerificationRequest &request, OAuthTokenVerificationCallback completion) const
     -> std::optional<OAuthTokenVerificationResult> override;
 

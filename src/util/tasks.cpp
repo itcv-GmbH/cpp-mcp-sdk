@@ -2324,7 +2324,10 @@ auto TaskReceiver::handleTasksUpdateRequest(const jsonrpc::RequestContext &conte
   // tasks.md "Task Update Requests": keys that are not outstanding,
   // "including keys that were never issued", are ignored whatever their
   // value; the value of an outstanding key must be an InputResponse.
-  static const schema::Validator inputResponseValidator = schema::Validator::loadTasksExtensionSchema();
+  // Never destroyed, like every process-wide validator: while the process exits it validates against a definition
+  // compiled before while the bounded compiled-schema cache still holds it. A definition the cache has evicted, like
+  // one never compiled, needs a compile, which is refused once the schema library's statics are being destroyed.
+  static const schema::Validator *const inputResponseValidator = std::make_unique<const schema::Validator>(schema::Validator::loadTasksExtensionSchema()).release();
   const jsonrpc::JsonValue &received = (*request.params)["inputResponses"];
   const std::optional<jsonrpc::JsonValue> &outstanding = current.task.inputRequests;
   jsonrpc::JsonValue accepted = jsonrpc::JsonValue::object();
@@ -2335,7 +2338,7 @@ auto TaskReceiver::handleTasksUpdateRequest(const jsonrpc::RequestContext &conte
       continue;
     }
 
-    if (!inputResponseValidator.validateInstance(entry.value(), "InputResponse").valid)
+    if (!inputResponseValidator->validateInstance(entry.value(), "InputResponse").valid)
     {
       return detail::makeInvalidParamsResponse(request.id, "tasks/update: the response to input request '" + std::string(entry.key()) + "' is not a valid InputResponse");
     }

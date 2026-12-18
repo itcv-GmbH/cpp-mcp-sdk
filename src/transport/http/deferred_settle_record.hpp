@@ -1,16 +1,21 @@
 #pragma once
 
 #include <atomic>
+#include <cstdint>
 #include <memory>
 
 #include "mcp/transport/http/deferrable_request_handler.hpp"
+#include "mcp/transport/http/header_utils.hpp"
+#include "mcp/transport/http/server_response.hpp"
 
 // Private to the HTTP runtime sources (http_server_runtime.cpp) and the
 // Streamable HTTP authorization sources (streamable_http_server_authorization.cpp):
 // the per-request settle record the frame-holding request path carries from the
-// authorization step to the runtime's deferred wait (row G-79). ServerRequest
-// forward-declares the type; only a shared_ptr reference travels through the
-// public header, so the definition stays out of it.
+// authorization step to the runtime's deferred wait (row G-79), the result a
+// second pass returns when it deferred the request again, and the answers both
+// sources give in place of a handler's. ServerRequest forward-declares the
+// record; only a shared_ptr reference travels through the public header, so the
+// definition stays out of it.
 
 namespace mcp::transport::http::detail
 {
@@ -30,21 +35,70 @@ struct DeferredSettleRecord
   /// strand; the strand post that carries the record orders the two.
   HttpResumeFunction settleResume;
 
-  /// Flipped by the stop path's settle before it settles (row G-79): a
-  /// verification task the executor kept checks it before calling the user's
-  /// verifier, so no verifier call starts once stop() has settled the request.
-  /// Written on the session strand, read by the verification task's thread.
+  /// Set on the session strand by the stop path's settle before it settles
+  /// (row G-79), and by the hand-over of a continuation of the request that
+  /// got no handler-scope hold because stop() had closed that scope, before it
+  /// is handed over. A verification task the executor kept checks it before
+  /// calling the user's verifier, so no verifier call starts once it is set;
+  /// a pass over the request checks it before authorizing the request and
+  /// then answers that the server is shutting down, so no handler starts
+  /// either. Read by the verification task's thread and by the thread that
+  /// runs the pass.
   std::atomic<bool> verifierGate {false};
-
-  /// Set by the authorization second pass when the streamable handler defers
-  /// inside it (second-pass restructure): the second pass returns without an
-  /// answer instead of blocking on it, and the delivery path re-establishes
-  /// the wait so the eventual streamableResume - delivered through the resume
-  /// chain - or the cancel-settle completes it. Written and checked-and-cleared
-  /// on the session strand (the second pass runs inside the delivered
-  /// continuation), so a plain strand-confined handshake; atomic for the shared
-  /// record's cross-thread readers.
-  std::atomic<bool> reDeferred {false};
 };
+
+/// Status of the result a second pass returns when it deferred its request again instead of
+/// answering it (a repeated verification, or a handler that defers). 0 is no HTTP status code
+/// (RFC 9110 section 15 defines 100 to 599), so no answer carries it. The result travels the
+/// pass's own delivery, never a shared flag: the deferred wait of a request the authorization step
+/// made server-settleable drops a result with this status and keeps standing, so the answer
+/// delivered through the resume chain, the stop path's settle or the deadline still completes it,
+/// in whatever order the results reach the connection. Only a pass produces it: an application
+/// result enters the delivery through applicationAnswer().
+inline constexpr std::uint16_t kReDeferredStatus = 0U;
+
+[[nodiscard]] inline auto reDeferredResult() -> ServerResponse
+{
+  ServerResponse result;
+  result.statusCode = kReDeferredStatus;
+  return result;
+}
+
+[[nodiscard]] inline auto isReDeferredResult(const ServerResponse &result) noexcept -> bool
+{
+  return result.statusCode == kReDeferredStatus;
+}
+
+/// An application's result as the answer it gives: a status 0, which is no HTTP status code,
+/// becomes 500 as for a handler that failed. Applied where application results enter the
+/// delivery - a second pass's handler result before the deferred wait reads it, and every
+/// response before it is written - so no application result reads as the re-deferral marker and
+/// no status 0 reaches the wire.
+[[nodiscard]] inline auto applicationAnswer(ServerResponse result) -> ServerResponse
+{
+  if (!isReDeferredResult(result))
+  {
+    return result;
+  }
+
+  constexpr std::uint16_t kInternalServerError = 500U;
+  ServerResponse failed;
+  failed.statusCode = kInternalServerError;
+  failed.body = "Internal server error";
+  setHeader(failed.headers, kHeaderContentType, "text/plain");
+  return failed;
+}
+
+/// The answer to a request the server no longer serves: stop() closed it to new work, or the
+/// server a deferred request continues on is gone.
+[[nodiscard]] inline auto shuttingDownResponse() -> ServerResponse
+{
+  constexpr std::uint16_t kServiceUnavailable = 503U;
+  ServerResponse shuttingDown;
+  shuttingDown.statusCode = kServiceUnavailable;
+  shuttingDown.body = "Server is shutting down.";
+  setHeader(shuttingDown.headers, kHeaderContentType, "text/plain");
+  return shuttingDown;
+}
 
 }  // namespace mcp::transport::http::detail

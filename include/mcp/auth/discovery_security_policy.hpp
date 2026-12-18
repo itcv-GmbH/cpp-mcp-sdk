@@ -23,7 +23,8 @@ struct DiscoverySecurityPolicy
   /// Deadline of each discovery retrieval, redirects included, from the first connection to
   /// the last body byte. Every hop is sent with the time left, which the built-in fetcher
   /// enforces and a custom fetcher receives as DiscoveryHttpRequest::timeout; no hop is sent
-  /// once it has passed. Zero disables it.
+  /// once it has passed. The system DNS check of a hop that a custom fetcher sends counts
+  /// against it as well. Zero disables it.
   std::chrono::milliseconds requestTimeout = kDefaultDiscoveryRequestTimeout;
 };
 

@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -17,12 +18,11 @@
 
 #include "mcp/auth/oauth_client.hpp"
 
-#include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/address.hpp>
-#include <boost/asio/ip/tcp.hpp>
 #include <openssl/evp.h>
 #include <openssl/sha.h>
 
+#include "auth/bounded_exchange.hpp"
 #include "mcp/auth/detail/token_endpoint_policy.hpp"
 #include "mcp/detail/ascii.hpp"
 #include "mcp/detail/base64url.hpp"
@@ -845,27 +845,22 @@ auto InMemoryOAuthTokenStorage::save(std::string resource, OAuthAccessToken toke
 namespace
 {
 
+/// Bound of the system DNS lookup of a token endpoint host: the policy carries no request
+/// timeout, and the lookup must not outlast the token requests it guards.
+constexpr std::chrono::milliseconds kTokenEndpointResolutionTimeout {30000};
+
 auto resolveTokenHostWithSystemDns(std::string_view host) -> std::vector<std::string>
 {
-  boost::asio::io_context ioContext;
-  boost::asio::ip::tcp::resolver resolver(ioContext);
-
-  boost::system::error_code error;
-  const auto endpoints = resolver.resolve(std::string(host), std::string {}, error);
-  if (error)
+  detail::HostResolution resolution;
+  resolution.timeout = kTokenEndpointResolutionTimeout;
+  try
   {
-    throw OAuthClientError(OAuthClientErrorCode::kNetworkFailure, "Failed to resolve token endpoint host '" + std::string(host) + "': " + error.message());
+    return detail::resolveHost(host, resolution);
   }
-
-  std::vector<std::string> addresses;
-  for (const auto &endpoint : endpoints)
+  catch (const std::exception &error)
   {
-    addresses.push_back(endpoint.endpoint().address().to_string());
+    throw OAuthClientError(OAuthClientErrorCode::kNetworkFailure, "Failed to resolve token endpoint host '" + std::string(host) + "': " + error.what());
   }
-
-  std::sort(addresses.begin(), addresses.end());
-  addresses.erase(std::unique(addresses.begin(), addresses.end()), addresses.end());
-  return addresses;
 }
 
 }  // namespace

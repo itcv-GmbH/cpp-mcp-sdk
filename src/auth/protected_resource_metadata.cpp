@@ -10,10 +10,9 @@
 #include <utility>
 #include <vector>
 
-#include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/address.hpp>
-#include <boost/asio/ip/tcp.hpp>
 
+#include "auth/bounded_exchange.hpp"
 #include "mcp/auth/authorization_discovery_error.hpp"
 #include "mcp/auth/authorization_discovery_request.hpp"
 #include "mcp/auth/authorization_discovery_result.hpp"
@@ -34,7 +33,6 @@
 #include "mcp/transport/http/header.hpp"
 #include "mcp/transport/http/http_client_address_blocked_error.hpp"
 #include "mcp/transport/http/http_client_options.hpp"
-#include "mcp/transport/http/http_client_runtime.hpp"
 #include "mcp/transport/http/server_request.hpp"
 
 // NOLINTBEGIN(llvm-prefer-static-over-anonymous-namespace, readability-function-cognitive-complexity, cppcoreguidelines-avoid-magic-numbers,
@@ -561,27 +559,27 @@ auto resolveRedirectUrl(const ParsedUrl &currentUrl, std::string_view locationHe
 
 using mcp::detail::isBlockedAddress;
 
-auto resolveHostWithSystemDns(std::string_view host) -> std::vector<std::string>
+/// The addresses of @p host: the application's resolver when it has one, else the system
+/// resolver, which @p timeout (not positive: none) and @p stop bound.
+auto resolveDiscoveryHost(std::string_view host, const DiscoveryDnsResolver &resolver, std::chrono::milliseconds timeout, const mcp::detail::CancelToken &stop)
+  -> std::vector<std::string>
 {
-  boost::asio::io_context ioContext;
-  boost::asio::ip::tcp::resolver resolver(ioContext);
-
-  boost::system::error_code error;
-  const auto endpoints = resolver.resolve(std::string(host), std::string {}, error);
-  if (error)
+  if (resolver)
   {
-    throw AuthorizationDiscoveryError(AuthorizationDiscoveryErrorCode::kNetworkFailure, "Failed to resolve discovery host '" + std::string(host) + "': " + error.message());
+    return resolver(host);
   }
 
-  std::vector<std::string> addresses;
-  for (const auto &endpoint : endpoints)
+  detail::HostResolution resolution;
+  resolution.timeout = timeout;
+  resolution.stop = stop;
+  try
   {
-    addresses.push_back(endpoint.endpoint().address().to_string());
+    return detail::resolveHost(host, resolution);
   }
-
-  std::sort(addresses.begin(), addresses.end());
-  addresses.erase(std::unique(addresses.begin(), addresses.end()), addresses.end());
-  return addresses;
+  catch (const std::exception &error)
+  {
+    throw AuthorizationDiscoveryError(AuthorizationDiscoveryErrorCode::kNetworkFailure, "Failed to resolve discovery host '" + std::string(host) + "': " + error.what());
+  }
 }
 
 auto validateHostAddressabilityWithoutDns(const ParsedUrl &url, const DiscoverySecurityPolicy &policy) -> bool
@@ -611,14 +609,18 @@ auto validateHostAddressabilityWithoutDns(const ParsedUrl &url, const DiscoveryS
   return true;
 }
 
-auto validateHostAddressability(const ParsedUrl &url, const DiscoveryDnsResolver &resolver, const DiscoverySecurityPolicy &policy) -> void
+auto validateHostAddressability(const ParsedUrl &url,
+                                const DiscoveryDnsResolver &resolver,
+                                const DiscoverySecurityPolicy &policy,
+                                std::chrono::milliseconds timeout,
+                                const mcp::detail::CancelToken &stop) -> void
 {
   if (!validateHostAddressabilityWithoutDns(url, policy))
   {
     return;
   }
 
-  const auto resolvedAddresses = resolver(url.host);
+  const auto resolvedAddresses = resolveDiscoveryHost(url.host, resolver, timeout, stop);
   if (resolvedAddresses.empty())
   {
     throw AuthorizationDiscoveryError(AuthorizationDiscoveryErrorCode::kNetworkFailure, "Discovery DNS resolution produced no addresses");
@@ -639,8 +641,11 @@ auto validateHostAddressability(const ParsedUrl &url, const DiscoveryDnsResolver
     }
   }
 }
-auto defaultHttpFetcher(const DiscoveryHttpRequest &request, std::string_view host, const DiscoveryDnsResolver &dnsResolver, const DiscoverySecurityPolicy &policy)
-  -> DiscoveryHttpResponse
+auto defaultHttpFetcher(const DiscoveryHttpRequest &request,
+                        std::string_view host,
+                        const DiscoveryDnsResolver &dnsResolver,
+                        const DiscoverySecurityPolicy &policy,
+                        const mcp::detail::CancelToken &stop) -> DiscoveryHttpResponse
 {
   if (!mcp::detail::equalsIgnoreCaseAscii(mcp::detail::trimAsciiWhitespace(request.method), "GET"))
   {
@@ -668,8 +673,7 @@ auto defaultHttpFetcher(const DiscoveryHttpRequest &request, std::string_view ho
   transport::http::ServerResponse runtimeResponse;
   try
   {
-    const transport::http::HttpClientRuntime runtime(std::move(options));
-    runtimeResponse = runtime.execute(runtimeRequest);
+    runtimeResponse = detail::exchangeHttp(std::move(options), std::move(runtimeRequest), stop);
   }
   catch (const transport::http::HttpClientAddressBlockedError &error)
   {
@@ -706,20 +710,41 @@ auto retrievalDeadline(std::chrono::milliseconds timeout) -> std::optional<std::
   return start + timeout;
 }
 
+/// The time left of a retrieval until @p deadline, or @p configured when it has none. Nothing is
+/// sent once the deadline has passed.
+auto timeLeft(const std::optional<std::chrono::steady_clock::time_point> &deadline, std::chrono::milliseconds configured) -> std::chrono::milliseconds
+{
+  if (!deadline.has_value())
+  {
+    return configured;
+  }
+
+  const auto left = std::chrono::ceil<std::chrono::milliseconds>(*deadline - std::chrono::steady_clock::now());
+  if (left.count() <= 0)
+  {
+    throw AuthorizationDiscoveryError(AuthorizationDiscoveryErrorCode::kNetworkFailure, "Discovery request deadline exceeded");
+  }
+  return left;
+}
+
 auto executeDiscoveryGet(std::string initialUrl,
                          const DiscoveryHttpFetcher &fetcher,
                          const DiscoveryDnsResolver &resolver,
                          const DiscoverySecurityPolicy &policy,
-                         std::size_t maxResponseBytes = 0) -> DiscoveryHttpResponse
+                         std::size_t maxResponseBytes,
+                         const mcp::detail::CancelToken &stop) -> DiscoveryHttpResponse
 {
-  const DiscoveryDnsResolver preflightResolver =
-    resolver ? resolver : DiscoveryDnsResolver([](std::string_view host) -> std::vector<std::string> { return resolveHostWithSystemDns(host); });
   const std::optional<std::chrono::steady_clock::time_point> deadline = retrievalDeadline(policy.requestTimeout);
   std::size_t redirects = 0;
   ParsedUrl currentUrl = parseAbsoluteUrl(initialUrl, true);
 
   while (true)
   {
+    if (stop.isCancelled())
+    {
+      throw AuthorizationDiscoveryError(AuthorizationDiscoveryErrorCode::kNetworkFailure, "Discovery request was stopped");
+    }
+
     if (policy.requireHttps && currentUrl.scheme != "https" && !isOptedInLoopbackHttp(currentUrl, policy.allowLoopbackHttp))
     {
       throw AuthorizationDiscoveryError(AuthorizationDiscoveryErrorCode::kSecurityPolicyViolation, "Discovery URLs must use HTTPS");
@@ -727,7 +752,8 @@ auto executeDiscoveryGet(std::string initialUrl,
 
     if (fetcher)
     {
-      validateHostAddressability(currentUrl, preflightResolver, policy);
+      // The DNS check counts against the retrieval's deadline.
+      validateHostAddressability(currentUrl, resolver, policy, timeLeft(deadline, policy.requestTimeout), stop);
     }
     else
     {
@@ -740,17 +766,9 @@ auto executeDiscoveryGet(std::string initialUrl,
     request.method = "GET";
     request.url = serializeUrl(currentUrl);
     // Each hop gets the time left of the retrieval, and none is sent once it has passed.
-    request.timeout = policy.requestTimeout;
-    if (deadline.has_value())
-    {
-      request.timeout = std::chrono::ceil<std::chrono::milliseconds>(*deadline - std::chrono::steady_clock::now());
-      if (request.timeout.count() <= 0)
-      {
-        throw AuthorizationDiscoveryError(AuthorizationDiscoveryErrorCode::kNetworkFailure, "Discovery request deadline exceeded");
-      }
-    }
+    request.timeout = timeLeft(deadline, policy.requestTimeout);
     request.maxResponseBytes = maxResponseBytes;
-    const DiscoveryHttpResponse response = fetcher ? fetcher(request) : defaultHttpFetcher(request, currentUrl.host, resolver, policy);
+    const DiscoveryHttpResponse response = fetcher ? fetcher(request) : defaultHttpFetcher(request, currentUrl.host, resolver, policy, stop);
 
     if (!isRedirectStatusCode(response.statusCode))
     {
@@ -1175,10 +1193,25 @@ auto fetchDiscoveryResource(const std::string &url,
                             const DiscoverySecurityPolicy &policy,
                             std::size_t maxResponseBytes) -> DiscoveryHttpResponse
 {
-  return executeDiscoveryGet(url, fetcher, resolver, policy, maxResponseBytes);
+  return executeDiscoveryGet(url, fetcher, resolver, policy, maxResponseBytes, {});
+}
+
+auto detail::fetchDiscoveryResource(const std::string &url,
+                                    const DiscoveryHttpFetcher &fetcher,
+                                    const DiscoveryDnsResolver &resolver,
+                                    const DiscoverySecurityPolicy &policy,
+                                    std::size_t maxResponseBytes,
+                                    const mcp::detail::CancelToken &stop) -> DiscoveryHttpResponse
+{
+  return executeDiscoveryGet(url, fetcher, resolver, policy, maxResponseBytes, stop);
 }
 
 auto discoverAuthorizationMetadata(const AuthorizationDiscoveryRequest &request) -> AuthorizationDiscoveryResult
+{
+  return detail::discoverAuthorizationMetadata(request, {});
+}
+
+auto detail::discoverAuthorizationMetadata(const AuthorizationDiscoveryRequest &request, const mcp::detail::CancelToken &stop) -> AuthorizationDiscoveryResult
 {
   if (mcp::detail::trimAsciiWhitespace(request.mcpEndpointUrl).empty())
   {
@@ -1216,7 +1249,7 @@ auto discoverAuthorizationMetadata(const AuthorizationDiscoveryRequest &request)
       throw AuthorizationDiscoveryError(AuthorizationDiscoveryErrorCode::kInvalidInput, "WWW-Authenticate resource_metadata must not be empty");
     }
 
-    const DiscoveryHttpResponse metadataResponse = executeDiscoveryGet(std::string(challengeUrl), httpFetcher, dnsResolver, policy);
+    const DiscoveryHttpResponse metadataResponse = executeDiscoveryGet(std::string(challengeUrl), httpFetcher, dnsResolver, policy, 0, stop);
     if (metadataResponse.statusCode != kHttpStatusOk)
     {
       throw AuthorizationDiscoveryError(AuthorizationDiscoveryErrorCode::kNotFound, "Protected resource metadata fetch failed using WWW-Authenticate resource_metadata URL");
@@ -1235,7 +1268,7 @@ auto discoverAuthorizationMetadata(const AuthorizationDiscoveryRequest &request)
     bool metadataResolved = false;
     for (const std::string &candidateUrl : metadataCandidates)
     {
-      const DiscoveryHttpResponse metadataResponse = executeDiscoveryGet(candidateUrl, httpFetcher, dnsResolver, policy);
+      const DiscoveryHttpResponse metadataResponse = executeDiscoveryGet(candidateUrl, httpFetcher, dnsResolver, policy, 0, stop);
       if (metadataResponse.statusCode == kHttpStatusNotFound)
       {
         continue;
@@ -1275,7 +1308,7 @@ auto discoverAuthorizationMetadata(const AuthorizationDiscoveryRequest &request)
       DiscoveryHttpResponse authorizationMetadataResponse;
       try
       {
-        authorizationMetadataResponse = executeDiscoveryGet(metadataEndpoint, httpFetcher, dnsResolver, policy);
+        authorizationMetadataResponse = executeDiscoveryGet(metadataEndpoint, httpFetcher, dnsResolver, policy, 0, stop);
       }
       catch (const AuthorizationDiscoveryError &error)
       {

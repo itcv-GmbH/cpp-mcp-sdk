@@ -1,6 +1,6 @@
 // The JWT verifier behind the Streamable HTTP server: JWV-01 (opt-in), JWV-07 (insufficient_scope
 // challenge), JWV-08 (invalid_token challenge, fail closed) and JWV-12 (verification and key
-// retrieval on the verification executor, not the I/O thread) of plan section 6.8.
+// retrieval off the I/O thread) of plan section 6.8.
 
 #include <atomic>
 #include <chrono>
@@ -21,15 +21,19 @@
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/address_v4.hpp>
 #include <boost/asio/ip/tcp.hpp>
+#include <boost/asio/post.hpp>
 #include <boost/beast/core.hpp>
 #include <boost/beast/http.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <mcp/auth/all.hpp>
 #include <mcp/auth/jwt/all.hpp>
 #include <mcp/jsonrpc/all.hpp>
+#include <mcp/runtime/runtime.hpp>
+#include <mcp/runtime/runtime_options.hpp>
 #include <mcp/transport/all.hpp>
 
 #include "auth_oauth_client_jwt_test_support.hpp"
+#include "concurrency/cm_runner_form.hpp"
 
 // NOLINTBEGIN(llvm-prefer-static-over-anonymous-namespace, readability-function-cognitive-complexity, cppcoreguidelines-avoid-magic-numbers,
 // readability-magic-numbers)
@@ -433,6 +437,78 @@ auto httpExchange(std::uint16_t port, boost::beast::http::verb verb, const std::
   }
 }
 
+/// A deferring request handler that keeps the resume of the request it defers; the case answers
+/// it. The handler shares the kept resume, and a kept resume reaches the server that keeps the
+/// handler: the destructor drops it, which ends that cycle.
+class KeptRequest
+{
+public:
+  KeptRequest() = default;
+  KeptRequest(const KeptRequest &) = delete;
+  KeptRequest(KeptRequest &&) = delete;
+  auto operator=(const KeptRequest &) -> KeptRequest & = delete;
+  auto operator=(KeptRequest &&) -> KeptRequest & = delete;
+
+  ~KeptRequest()
+  {
+    mcp_http::StreamableRequestResume dropped;
+    const std::scoped_lock lock(state_->mutex);
+    dropped.swap(state_->resume);
+  }
+
+  [[nodiscard]] auto handler() const -> mcp_http::StreamableDeferrableRequestHandler
+  {
+    const std::shared_ptr<State> state = state_;
+    return [state](const mcp::jsonrpc::RequestContext & /*context*/,
+                   const mcp::jsonrpc::Request &request,
+                   mcp_http::StreamableRequestResume resume) -> std::optional<mcp_http::StreamableRequestResult>
+    {
+      {
+        const std::scoped_lock lock(state->mutex);
+        state->request = request;
+        state->resume = std::move(resume);
+      }
+      state->arrived.notify_all();
+      return std::nullopt;
+    };
+  }
+
+  /// Waits (at most five seconds) until the handler deferred a request.
+  [[nodiscard]] auto awaitDeferred() const -> bool
+  {
+    std::unique_lock<std::mutex> lock(state_->mutex);
+    return state_->arrived.wait_for(lock, std::chrono::seconds(5), [this]() -> bool { return static_cast<bool>(state_->resume); });
+  }
+
+  /// Answers the kept request with an empty result, on the calling thread.
+  auto answer() const -> void
+  {
+    mcp_http::StreamableRequestResume resume;
+    mcp_http::StreamableRequestResult result;
+    {
+      const std::scoped_lock lock(state_->mutex);
+      resume = state_->resume;
+      mcp::jsonrpc::SuccessResponse response;
+      response.id = state_->request.id;
+      response.result = mcp::jsonrpc::JsonValue::object();
+      result.response = response;
+    }
+
+    resume(result);
+  }
+
+private:
+  struct State
+  {
+    std::mutex mutex;
+    std::condition_variable arrived;
+    mcp::jsonrpc::Request request;
+    mcp_http::StreamableRequestResume resume;
+  };
+
+  std::shared_ptr<State> state_ = std::make_shared<State>();
+};
+
 }  // namespace
 
 // ------------------------------------------------------------------------------ positive
@@ -518,6 +594,7 @@ TEST_CASE("JWV verification and a slow JWKS fetch run on the verification execut
   REQUIRE(response.statusCode == 200);
   REQUIRE(executorLog->workers.size() == 1U);
   REQUIRE(fixture.endpoint.threads() == std::vector<std::thread::id> {executorLog->workers.front()});
+  REQUIRE(noneOf(fixture.endpoint.threads(), {std::this_thread::get_id()}));
 }
 
 TEST_CASE("JWV answers a request whose key is cached while the refresh executor's refresh stalls", "[jwv][JWV-P-405][JWV-12]")
@@ -1057,6 +1134,51 @@ TEST_CASE("JWV verification still waiting when its verifier is destroyed complet
   REQUIRE(completions->results.size() == 1U);
   REQUIRE(completions->results.front().has_value());
   REQUIRE(completions->results.front()->status == mcp::auth::OAuthTokenVerificationStatus::kValid);
+}
+
+// On the runner's request form, a request whose asynchronous verification had to wait comes back
+// in a second pass on the handler executor. When its handler defers, the pass defers the request
+// again instead of waiting for the handler's answer on that thread: with a single handler thread,
+// another request is answered while the handler still holds its answer.
+TEST_CASE("JWV second pass after an asynchronous verification does not hold the only handler thread while its handler defers", "[jwv][JWV-12]")
+{
+  mcp::runtime::RuntimeOptions oneHandlerThread;
+  oneHandlerThread.handlerThreads = 1U;
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = mcp::runtime::Runtime::create(oneHandlerThread);
+  mcp_http::StreamableHttpServerOptions options;
+  options.http.authorization = authorizationOptions(std::make_shared<SlowApplicationVerifier>(false));
+  const auto server = std::make_shared<mcp_http::StreamableHttpServer>(options);
+  const KeptRequest kept;
+  server->setDeferrableRequestHandler(kept.handler());
+
+  std::future<unsigned> deferred;
+  std::future<unsigned> other;
+  mcp_http::HttpServerOptions runtimeOptions;
+  runtimeOptions.endpoint.bindAddress = "127.0.0.1";
+  runtimeOptions.endpoint.bindLocalhostOnly = true;
+  runtimeOptions.endpoint.port = 0;
+  runtimeOptions.runtime = runtime;
+  mcp_http::HttpServerRuntime httpRuntime(runtimeOptions);
+  cm_support::installRunnerForm(httpRuntime, server);
+  httpRuntime.start();
+  const std::uint16_t port = httpRuntime.localPort();
+
+  const std::string body = bearerRequest(std::nullopt, 91).body;
+  deferred = std::async(std::launch::async, [port, body]() -> unsigned { return httpExchange(port, boost::beast::http::verb::post, "/mcp", std::string("opaque"), body); });
+  // The second pass ran the handler, which deferred the request.
+  REQUIRE(kept.awaitDeferred());
+
+  // Dispatched to the only handler thread, and refused there for its missing token.
+  other = std::async(std::launch::async, [port, body]() -> unsigned { return httpExchange(port, boost::beast::http::verb::post, "/mcp", std::nullopt, body); });
+  const bool otherAnsweredWhileDeferred = other.wait_for(std::chrono::seconds(3)) == std::future_status::ready;
+  kept.answer();
+
+  REQUIRE(deferred.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+  REQUIRE(deferred.get() == 200U);
+  REQUIRE(other.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+  REQUIRE(other.get() == 401U);
+  REQUIRE(otherAnsweredWhileDeferred);
+  httpRuntime.stop();
 }
 
 // NOLINTEND(llvm-prefer-static-over-anonymous-namespace, readability-function-cognitive-complexity, cppcoreguidelines-avoid-magic-numbers,

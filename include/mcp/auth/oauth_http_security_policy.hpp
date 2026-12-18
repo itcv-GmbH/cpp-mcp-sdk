@@ -25,7 +25,9 @@ struct OAuthHttpSecurityPolicy
   /// authorization server runs on a private network.
   bool allowPrivateAndLocalAddresses = false;
   /// Optional DNS resolver used for token endpoint SSRF address validation and by the
-  /// built-in token HTTP executor at connect time. When unset, system DNS is used.
+  /// built-in token HTTP executor at connect time. When unset, system DNS is used; a lookup
+  /// for the address validation ends after 30 seconds at most (for a client registration,
+  /// after ResolveClientRegistrationRequest::requestTimeout).
   DiscoveryDnsResolver dnsResolver;
 };
 

@@ -2,6 +2,7 @@
 #include <array>
 #include <cstdint>
 #include <exception>
+#include <initializer_list>
 #include <list>
 #include <memory>
 #include <mutex>
@@ -9,24 +10,36 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "mcp/schema/validator.hpp"
 
+#include <jsoncons/conv_error.hpp>
 #include <jsoncons/utility/uri.hpp>
+#include <jsoncons_ext/jsonpointer/jsonpointer_error.hpp>
 #include <jsoncons_ext/jsonschema/common/validator.hpp>
+#include <jsoncons_ext/jsonschema/draft201909/schema_draft201909.hpp>
+#include <jsoncons_ext/jsonschema/draft201909/schema_validator_factory_201909.hpp>
+#include <jsoncons_ext/jsonschema/draft202012/schema_draft202012.hpp>
+#include <jsoncons_ext/jsonschema/draft202012/schema_validator_factory_202012.hpp>
+#include <jsoncons_ext/jsonschema/draft4/schema_draft4.hpp>
+#include <jsoncons_ext/jsonschema/draft6/schema_draft6.hpp>
+#include <jsoncons_ext/jsonschema/draft7/schema_draft7.hpp>
 #include <jsoncons_ext/jsonschema/evaluation_options.hpp>
 #include <jsoncons_ext/jsonschema/json_schema.hpp>
 #include <jsoncons_ext/jsonschema/json_schema_factory.hpp>
 #include <jsoncons_ext/jsonschema/validation_message.hpp>
 
+#include "mcp/detail/async_scope.hpp"
 #include "mcp/schema/detail/pinned_schema.hpp"
 #include "mcp/schema/format_diagnostics.hpp"
 #include "mcp/schema/tool_schema_kind.hpp"
 #include "mcp/schema/validation_diagnostic.hpp"
 #include "mcp/schema/validation_result.hpp"
+#include "schema/json_schema_statics.hpp"
 
 namespace mcp::schema
 {
@@ -49,6 +62,16 @@ constexpr std::string_view kTasksExtensionSchemaUpstreamUrl =
   "https://raw.githubusercontent.com/modelcontextprotocol/ext-tasks/cc9aaac1047a9440b07486e38f37060bbebeef4c/schema/2026-07-28/schema.json";
 constexpr std::string_view kTasksExtensionSchemaUpstreamRef = "ext-tasks/2026-07-28";
 constexpr std::string_view kTasksExtensionSchemaSha256 = "bf30afb7ac251e3e22c037b7a685f60ef6603031b5484c0d08b1fa0bbe86d460";
+
+// JSON Schema dialect identifiers as jsoncons::jsonschema::schema_version spells
+// them. They are literals because those accessors copy function-local statics
+// that static destruction destroys, and a validation can run while the process
+// exits.
+constexpr std::string_view kDialectDraft4 = "http://json-schema.org/draft-04/schema#";
+constexpr std::string_view kDialectDraft6 = "http://json-schema.org/draft-06/schema#";
+constexpr std::string_view kDialectDraft7 = "http://json-schema.org/draft-07/schema#";
+constexpr std::string_view kDialectDraft201909 = "https://json-schema.org/draft/2019-09/schema";
+constexpr std::string_view kDialectDraft202012 = "https://json-schema.org/draft/2020-12/schema";
 
 static auto makeInvalidResult(std::string message, std::string instanceLocation = {}, std::string evaluationPath = {}, std::string schemaLocation = {}) -> ValidationResult
 {
@@ -79,29 +102,29 @@ static auto canonicalDialectIdentifier(const std::string &dialectIdentifier) -> 
 {
   const std::string normalized = normalizeDialectIdentifier(dialectIdentifier);
 
-  if (normalized == normalizeDialectIdentifier(jsoncons::jsonschema::schema_version::draft4()))
+  if (normalized == normalizeDialectIdentifier(std::string(kDialectDraft4)))
   {
-    return jsoncons::jsonschema::schema_version::draft4();
+    return std::string(kDialectDraft4);
   }
 
-  if (normalized == normalizeDialectIdentifier(jsoncons::jsonschema::schema_version::draft6()))
+  if (normalized == normalizeDialectIdentifier(std::string(kDialectDraft6)))
   {
-    return jsoncons::jsonschema::schema_version::draft6();
+    return std::string(kDialectDraft6);
   }
 
-  if (normalized == normalizeDialectIdentifier(jsoncons::jsonschema::schema_version::draft7()) || normalized == "https://json-schema.org/draft-07/schema")
+  if (normalized == normalizeDialectIdentifier(std::string(kDialectDraft7)) || normalized == "https://json-schema.org/draft-07/schema")
   {
-    return jsoncons::jsonschema::schema_version::draft7();
+    return std::string(kDialectDraft7);
   }
 
-  if (normalized == normalizeDialectIdentifier(jsoncons::jsonschema::schema_version::draft201909()))
+  if (normalized == normalizeDialectIdentifier(std::string(kDialectDraft201909)))
   {
-    return jsoncons::jsonschema::schema_version::draft201909();
+    return std::string(kDialectDraft201909);
   }
 
-  if (normalized == normalizeDialectIdentifier(jsoncons::jsonschema::schema_version::draft202012()))
+  if (normalized == normalizeDialectIdentifier(std::string(kDialectDraft202012)))
   {
-    return jsoncons::jsonschema::schema_version::draft202012();
+    return std::string(kDialectDraft202012);
   }
 
   return {};
@@ -111,7 +134,7 @@ static auto resolveDialect(const JsonValue &schemaObject) -> ValidationResult
 {
   ValidationResult result;
   result.valid = true;
-  result.effectiveDialect = jsoncons::jsonschema::schema_version::draft202012();
+  result.effectiveDialect = std::string(kDialectDraft202012);
 
   if (!schemaObject.contains("$schema"))
   {
@@ -139,6 +162,21 @@ static auto resolveDialect(const JsonValue &schemaObject) -> ValidationResult
 // deterministic external $ref resolution, and resource budgets.
 // ============================================================================
 
+/// Parses @p text as a URI without throwing. A malformed URI yields std::nullopt, not the
+/// std::system_error of jsoncons' throwing constructor, whose message reads the URI error
+/// category: a function-local static that is destroyed while the process exits, when a
+/// validation still scans its schema.
+static auto parseUri(std::string_view text) -> std::optional<jsoncons::uri>
+{
+  std::error_code error;
+  jsoncons::uri parsed = jsoncons::uri::parse(text, error);
+  if (error)
+  {
+    return std::nullopt;
+  }
+  return parsed;
+}
+
 auto splitFragment(const std::string &uriString) -> std::pair<std::string, std::string>
 {
   const std::size_t hashPosition = uriString.find('#');
@@ -149,14 +187,11 @@ auto splitFragment(const std::string &uriString) -> std::pair<std::string, std::
 
   std::string documentPart = uriString.substr(0, hashPosition);
   std::string fragment = uriString.substr(hashPosition + 1);
-  try
+  // Malformed URI: keep the raw fragment; jsoncons reports precise details
+  // at compile time if the reference is genuinely unresolvable.
+  if (const std::optional<jsoncons::uri> parsed = parseUri(uriString); parsed.has_value())
   {
-    fragment = jsoncons::uri(uriString).fragment();
-  }
-  catch (const std::exception &)
-  {
-    // Malformed URI: keep the raw fragment; jsoncons reports precise details
-    // at compile time if the reference is genuinely unresolvable.
+    fragment = parsed->fragment();
   }
 
   return {std::move(documentPart), std::move(fragment)};
@@ -169,23 +204,35 @@ auto resolveUriReference(const std::string &baseUri, const std::string &referenc
     return baseUri;
   }
 
+  // Malformed URIs come from untrusted schemas and must surface as
+  // validation diagnostics, never as exceptions.
+  const std::optional<jsoncons::uri> parsedReference = parseUri(reference);
+  if (!parsedReference.has_value())
+  {
+    return std::nullopt;
+  }
+
+  if (baseUri.empty())
+  {
+    // No base URI to resolve against (no rootDocumentUri, no $id): keep the
+    // reference as-is. jsoncons::uri("") is invalid, and fragment-only or
+    // absolute references need no resolution; relative references are
+    // diagnosed by the caller.
+    return parsedReference->string();
+  }
+
+  const std::optional<jsoncons::uri> parsedBase = parseUri(baseUri);
+  if (!parsedBase.has_value())
+  {
+    return std::nullopt;
+  }
+
   try
   {
-    if (baseUri.empty())
-    {
-      // No base URI to resolve against (no rootDocumentUri, no $id): keep the
-      // reference as-is. jsoncons::uri("") is invalid, and fragment-only or
-      // absolute references need no resolution; relative references are
-      // diagnosed by the caller.
-      return jsoncons::uri(reference).string();
-    }
-
-    return jsoncons::uri(baseUri).resolve(reference).string();
+    return parsedBase->resolve(*parsedReference).string();
   }
   catch (const std::exception &)
   {
-    // Malformed URIs come from untrusted schemas and must surface as
-    // validation diagnostics, never as exceptions.
     return std::nullopt;
   }
 }
@@ -313,19 +360,11 @@ auto scanSchemaNode(SchemaScanState &scan,
         return;
       }
       memberBaseUri = *resolvedId;
-      try
+      if (const std::optional<jsoncons::uri> parsedId = parseUri(memberBaseUri); parsedId.has_value() && parsedId->is_absolute() && !parsedId->has_fragment())
       {
-        const jsoncons::uri parsedId(memberBaseUri);
-        if (parsedId.is_absolute() && !parsedId.has_fragment())
-        {
-          // Register the embedded resource so refs targeting this $id are
-          // recognized as same-schema references rather than external ones.
-          scan.documents.try_emplace(memberBaseUri, node);
-        }
-      }
-      catch (const std::exception &)
-      {
-        // Malformed $id: keep the previous base; refs fail with diagnostics.
+        // Register the embedded resource so refs targeting this $id are
+        // recognized as same-schema references rather than external ones.
+        scan.documents.try_emplace(memberBaseUri, node);
       }
     }
 
@@ -400,18 +439,14 @@ auto processSchemaReference(SchemaScanState &scan,
     return;
   }
 
-  bool isAbsoluteUri = false;
-  try
-  {
-    isAbsoluteUri = jsoncons::uri(documentUri).is_absolute();
-  }
-  catch (const std::exception &)
+  const std::optional<jsoncons::uri> parsedDocumentUri = parseUri(documentUri);
+  if (!parsedDocumentUri.has_value())
   {
     scan.errorMessage = "Invalid $ref URI '" + resolvedReference + "'.";
     return;
   }
 
-  if (!isAbsoluteUri)
+  if (!parsedDocumentUri->is_absolute())
   {
     scan.errorMessage = "Relative $ref '" + resolvedReference + "' cannot be resolved without a base URI.";
     return;
@@ -507,17 +542,10 @@ auto scanSchemaWithBudgets(const JsonValue &rootSchema, const SchemaValidationOp
       const std::optional<std::string> resolvedId = resolveUriReference(rootBaseUri, idValue.as<std::string>());
       if (resolvedId.has_value())
       {
-        try
+        // Malformed $id: keep the previous base; refs fail with diagnostics.
+        if (const std::optional<jsoncons::uri> parsedId = parseUri(*resolvedId); parsedId.has_value() && parsedId->is_absolute() && !parsedId->has_fragment())
         {
-          const jsoncons::uri parsedId(*resolvedId);
-          if (parsedId.is_absolute() && !parsedId.has_fragment())
-          {
-            rootBaseUri = *resolvedId;
-          }
-        }
-        catch (const std::exception &)
-        {
-          // Malformed $id: keep the previous base; refs fail with diagnostics.
+          rootBaseUri = *resolvedId;
         }
       }
     }
@@ -548,13 +576,70 @@ auto scanSchemaWithBudgets(const JsonValue &rootSchema, const SchemaValidationOp
 // documents (keyed by document identity + definition name, avoiding a
 // 170+ KB serialization per lookup); the schema pool serves arbitrary tool
 // schemas (keyed by the serialized documents).
+
+/// Admits schema compiles while the jsoncons statics a compile reads exist.
+/// Never destroyed, so a compile that starts after the sentinel below is
+/// destroyed can still ask it. The static pointer keeps it reachable until exit.
+static auto schemaCompileScope() -> ::mcp::detail::AsyncScope &
+{
+  static ::mcp::detail::AsyncScope *const scope = std::make_unique<::mcp::detail::AsyncScope>().release();
+  return *scope;
+}
+
+/// constructJsonSchemaStatics() constructs it right after the jsoncons statics,
+/// so static destruction destroys it just before them ([basic.start.term]). Its
+/// destructor closes schemaCompileScope(): a compile that starts from then on is
+/// refused. Except on Windows it also waits for the compiles in progress, so a
+/// compile either finishes before those statics are destroyed or is refused. On
+/// Windows it does not wait: there the C runtime holds its exit lock while it runs
+/// static destructors, and a compile that registers a static object waits for
+/// that lock; in a DLL the other threads are terminated before the DLL's static
+/// destructors run, possibly inside a compile. A compile already running when the
+/// statics are destroyed is therefore not waited for on Windows.
+class SchemaCompileSentinel
+{
+public:
+  SchemaCompileSentinel()
+    : scope_(schemaCompileScope())
+  {
+  }
+
+  ~SchemaCompileSentinel()
+  {
+    scope_.close();
+#if defined(_WIN32)
+    // Not joined: see the class comment.
+#else
+    scope_.join();
+#endif
+  }
+
+  SchemaCompileSentinel(const SchemaCompileSentinel &) = delete;
+  auto operator=(const SchemaCompileSentinel &) -> SchemaCompileSentinel & = delete;
+  SchemaCompileSentinel(SchemaCompileSentinel &&) = delete;
+  auto operator=(SchemaCompileSentinel &&) -> SchemaCompileSentinel & = delete;
+
+private:
+  ::mcp::detail::AsyncScope &scope_;
+};
+
 class CompiledSchemaCache
 {
 public:
+  /// The cache is never destroyed, so a schema it holds validates at any time
+  /// while the process exits. It is bounded (least recently used entries are
+  /// evicted): a schema it no longer holds needs a compile, which is refused once
+  /// the statics a compile reads are being destroyed. Its construction first
+  /// constructs those statics and the sentinel. The static pointer keeps it
+  /// reachable until exit.
   static auto instance() -> CompiledSchemaCache &
   {
-    static CompiledSchemaCache cache;
-    return cache;
+    static CompiledSchemaCache *const cache = []() -> CompiledSchemaCache *
+    {
+      detail::constructJsonSchemaStatics();
+      return std::make_unique<CompiledSchemaCache>().release();
+    }();
+    return *cache;
   }
 
   /// Compiles `schemaObject` (or returns a previously compiled entry) under
@@ -598,11 +683,11 @@ public:
     }
 
     JsonValue definitionSchema = JsonValue::object();
-    definitionSchema["$schema"] = jsoncons::jsonschema::schema_version::draft202012();
+    definitionSchema["$schema"] = std::string(kDialectDraft202012);
     definitionSchema["$defs"] = schemaDocument.at("$defs");
     definitionSchema["$ref"] = "#/$defs/" + std::string(definitionName);
 
-    std::shared_ptr<JsonSchema> compiled = compile(definitionSchema, jsoncons::jsonschema::schema_version::draft202012(), {}, nullptr, errorMessage);
+    std::shared_ptr<JsonSchema> compiled = compile(definitionSchema, std::string(kDialectDraft202012), {}, nullptr, errorMessage);
     if (compiled == nullptr)
     {
       return nullptr;
@@ -669,6 +754,14 @@ private:
                       const std::shared_ptr<const std::unordered_map<std::string, JsonValue>> &documents,
                       std::string &errorMessage) -> std::shared_ptr<JsonSchema>
   {
+    // The sentinel closes the scope just before the statics the compile reads are destroyed.
+    const std::optional<::mcp::detail::AsyncScope::Invocation> admitted = schemaCompileScope().tryEnter();
+    if (!admitted.has_value())
+    {
+      errorMessage = "Schema compilation is unavailable while the process exits.";
+      return nullptr;
+    }
+
     const jsoncons::jsonschema::resolve_uri_type<JsonValue> resolver = [documents](const jsoncons::uri &uri) -> JsonValue
     {
       if (documents == nullptr)
@@ -770,6 +863,71 @@ auto compileSchemaWithBudgets(const JsonValue &schemaObject,
 {
   return CompiledSchemaCache::instance().getOrCompile(schemaObject, effectiveDialect, options, scan, errorMessage);
 }
+
+namespace detail
+{
+
+// The function-local statics of jsoncons 1.7.0 known to be read by a compile or
+// an evaluation, each constructed here, then the sentinel that refuses a compile
+// once they are about to be destroyed.
+auto constructJsonSchemaStatics() -> void
+{
+  static const bool constructed = []() -> bool
+  {
+    // schema_version::draft4() to draft202012(), which evaluation_options' default
+    // constructor, every schema factory and the meta-schema resolver read, and
+    // whatever else a dialect's factory reads on an object schema (the known-keyword
+    // sets of drafts 4, 6 and 7).
+    for (const std::string_view dialect : {kDialectDraft4, kDialectDraft6, kDialectDraft7, kDialectDraft201909, kDialectDraft202012})
+    {
+      JsonValue schema = JsonValue::object();
+      schema["$schema"] = std::string(dialect);
+      schema["type"] = "object";
+      static_cast<void>(jsoncons::jsonschema::make_json_schema(std::move(schema), jsoncons::jsonschema::evaluation_options {}));
+    }
+
+    // The meta-schemas that resolve a reference to a dialect's own URI.
+    static_cast<void>(jsoncons::jsonschema::draft4::schema_draft4<JsonValue>::get_schema());
+    static_cast<void>(jsoncons::jsonschema::draft6::schema_draft6<JsonValue>::get_schema());
+    static_cast<void>(jsoncons::jsonschema::draft7::schema_draft7<JsonValue>::get_schema());
+    static_cast<void>(jsoncons::jsonschema::draft201909::schema_draft201909<JsonValue>::get_schema());
+    static_cast<void>(jsoncons::jsonschema::draft202012::schema_draft202012<JsonValue>::get_schema());
+
+    // The vocabulary identifiers that a meta-schema's $vocabulary is matched against.
+    using Factory201909 = jsoncons::jsonschema::draft201909::schema_validator_factory_201909<JsonValue>;
+    using Factory202012 = jsoncons::jsonschema::draft202012::schema_validator_factory_202012<JsonValue>;
+    static_cast<void>(Factory201909::applicator_id());
+    static_cast<void>(Factory201909::unevaluated_id());
+    static_cast<void>(Factory201909::validation_id());
+    static_cast<void>(Factory201909::format_annotation_id());
+    static_cast<void>(Factory202012::applicator_id());
+    static_cast<void>(Factory202012::unevaluated_id());
+    static_cast<void>(Factory202012::validation_id());
+    static_cast<void>(Factory202012::format_annotation_id());
+
+    // The null value that JsonValue::null() returns (the reference resolver returns
+    // it) and the empty object that a const operator[] returns for a missing key.
+    static_cast<void>(JsonValue::null());
+    const JsonValue emptyObject;
+    static_cast<void>(emptyObject["$schema"]);
+
+    // The error category of the URI errors that a malformed $id or $ref raises.
+    static_cast<void>(jsoncons::uri_error_category());
+    // The error category of a JSON pointer that does not parse, which a plain-name
+    // fragment ("#name") is.
+    static_cast<void>(jsoncons::jsonpointer::jsonpointer_error_category());
+    // The error category of a failed conversion, such as a non-array "required".
+    static_cast<void>(jsoncons::conv_error_category());
+
+    // Last, so destroyed first: no compile starts once these statics are being destroyed.
+    static const SchemaCompileSentinel sentinel;
+    static_cast<void>(sentinel);
+    return true;
+  }();
+  static_cast<void>(constructed);
+}
+
+}  // namespace detail
 
 auto isModernInputSchemaRoot(const JsonValue &schemaObject) -> bool
 {
@@ -960,22 +1118,24 @@ static auto patchUpstreamElicitNumberTypes(JsonValue &document) -> void
   patchElicitResultContentTypes(definitions);
 }
 
+/// Never destroyed, like the compiled-schema cache that compiles from it: a
+/// validation can run while the process exits.
 static auto tasksExtensionSchemaDocument() -> const JsonValue &
 {
-  static const JsonValue document = []() -> JsonValue
+  static const JsonValue *const document = []() -> const JsonValue *
   {
     try
     {
-      JsonValue parsed = JsonValue::parse(std::string(detail::pinnedTasksExtensionSchemaJson()));
-      patchUpstreamElicitNumberTypes(parsed);
-      return parsed;
+      auto parsed = std::make_unique<JsonValue>(JsonValue::parse(std::string(detail::pinnedTasksExtensionSchemaJson())));
+      patchUpstreamElicitNumberTypes(*parsed);
+      return parsed.release();
     }
     catch (const std::exception &exception)
     {
       throw std::runtime_error(std::string("Failed to parse embedded tasks extension schema: ") + exception.what());
     }
   }();
-  return document;
+  return *document;
 }
 
 static auto validateAgainstExtensionDefinition(const JsonValue &instance, std::string_view definitionName) -> ValidationResult
@@ -1003,7 +1163,7 @@ static auto validateAgainstExtensionDefinition(const JsonValue &instance, std::s
 
   ValidationResult result;
   result.valid = true;
-  result.effectiveDialect = jsoncons::jsonschema::schema_version::draft202012();
+  result.effectiveDialect = std::string(kDialectDraft202012);
 
   compiledSchema->validate(instance,
                            [&result](const jsoncons::jsonschema::validation_message &message) -> WalkResult
@@ -1123,7 +1283,7 @@ auto Validator::validateInstance(const JsonValue &instance, std::string_view def
 
   ValidationResult result;
   result.valid = true;
-  result.effectiveDialect = jsoncons::jsonschema::schema_version::draft202012();
+  result.effectiveDialect = std::string(kDialectDraft202012);
 
   compiledSchema->validate(instance,
                            [&result](const jsoncons::jsonschema::validation_message &message) -> WalkResult

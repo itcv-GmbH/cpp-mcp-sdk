@@ -42,10 +42,6 @@ struct JwksCache::Impl
 {
 };
 
-struct JwksCache::Worker
-{
-};
-
 struct AccessTokenVerifier::Impl
 {
 };

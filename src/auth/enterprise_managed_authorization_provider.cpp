@@ -329,15 +329,15 @@ auto EnterpriseAuthorizationError::response() const noexcept -> const std::optio
   return response_;
 }
 
-struct EnterpriseManagedAuthorizationProvider::Impl
+namespace
 {
-  explicit Impl(EnterpriseManagedAuthorizationOptions options)
-    : identity(requireOptions(std::move(options)))
-    , session(
-        std::move(identity.resourceAuthorization),
-        std::string(kFlowName),
-        [this](const GrantTarget &target, const OAuthResourceAuthorizationOptions &resourceOptions) -> OAuthTokenResult { return acquire(target, resourceOptions); },
-        detail::ResourceAuthorizationSession::AuthorizationServerFallbackPolicy::kPortableClientOnly)
+
+/// The grant's state. The session stores the grant closure, and the closure owns this state, so
+/// a token acquisition in flight keeps it alive after its provider is gone.
+struct EnterpriseGrant
+{
+  explicit EnterpriseGrant(EnterpriseManagedAuthorizationOptions options)
+    : identity(std::move(options))
   {
   }
 
@@ -484,8 +484,28 @@ struct EnterpriseManagedAuthorizationProvider::Impl
   }
 
   EnterpriseManagedAuthorizationOptions identity;
+  /// Leaf lock over `grant`: held only to copy, compare or replace it, never while a token
+  /// request or the identity assertion callback runs.
   std::mutex grantMutex;
   std::optional<IdentityGrant> grant;
+};
+
+}  // namespace
+
+struct EnterpriseManagedAuthorizationProvider::Impl
+{
+  explicit Impl(EnterpriseManagedAuthorizationOptions options)
+    : grantState(std::make_shared<EnterpriseGrant>(requireOptions(std::move(options))))
+    , session(
+        std::move(grantState->identity.resourceAuthorization),
+        std::string(kFlowName),
+        [state = grantState](const GrantTarget &target, const OAuthResourceAuthorizationOptions &resourceOptions) -> OAuthTokenResult
+        { return state->acquire(target, resourceOptions); },
+        detail::ResourceAuthorizationSession::AuthorizationServerFallbackPolicy::kPortableClientOnly)
+  {
+  }
+
+  std::shared_ptr<EnterpriseGrant> grantState;
   detail::ResourceAuthorizationSession session;
 };
 

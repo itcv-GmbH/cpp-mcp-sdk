@@ -22,6 +22,13 @@ inline constexpr std::chrono::milliseconds kDefaultTokenRequestTimeout {30000};
 /// interaction: the endpoint, the credentials registered with the server's authorization
 /// server, and the HTTP plumbing for discovery and token requests. Shared by
 /// OAuthClientCredentialsProvider and EnterpriseManagedAuthorizationProvider.
+///
+/// A provider shares one discovery among concurrent challenges and one token acquisition among
+/// concurrent token requests. A caller that finds one in flight waits for it on its own thread
+/// without a deadline of its own: the discovery and the acquisition are bounded by the requests
+/// they send (discoverySecurityPolicy.requestTimeout, tokenRequestTimeout), and the user code
+/// they call (a custom fetcher, resolver or token executor, an identity assertion callback) by
+/// itself. Destroying the provider ends every wait.
 struct OAuthResourceAuthorizationOptions
 {
   /// Streamable HTTP endpoint of the MCP server (http or https only: the providers serve
@@ -48,7 +55,7 @@ struct OAuthResourceAuthorizationOptions
   /// Sends token endpoint requests. When empty, a built-in HTTP/1.1 client is used.
   OAuthHttpRequestExecutor tokenHttpExecutor;
   /// Deadline of each request of the built-in token executor, from connecting to the last
-  /// response byte. Ignored when tokenHttpExecutor is set. Must be positive.
+  /// response byte; a custom tokenHttpExecutor is not bounded by it. Must be positive.
   std::chrono::milliseconds tokenRequestTimeout = kDefaultTokenRequestTimeout;
   /// Fetches discovery documents. When empty, the built-in fetcher is used (bounded by
   /// discoverySecurityPolicy.requestTimeout).

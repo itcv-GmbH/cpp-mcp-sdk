@@ -24,16 +24,28 @@ struct OAuthServerAuthorizationOptions
   ///   is parked meanwhile.
   /// - Any other verifier runs on the I/O worker, which should then return quickly.
   ///
+  /// A parked request whose verification no longer matches it when it resumes (its session or
+  /// the required scopes changed meanwhile) is verified again the same way, at most once, when the
+  /// runtime can park it again (HttpServerRuntime::setFrameHoldingDeferrableRequestHandler(), the
+  /// runner's request path); otherwise the thread that resumes it waits for verifyToken(). A
+  /// repeated verification that still does not match the request is answered 401 with
+  /// `error="invalid_token"`, the same answer as for a verification that could not complete.
+  ///
   /// A parked request waits at most HttpServerOptions::deferredRequestTimeout.
   std::shared_ptr<const OAuthTokenVerifier> tokenVerifier;
 
   /// Optional executor for bearer-token verification (for example a thread pool's post).
   /// When set, tokenVerifier->verifyToken() runs on this executor for every request, also
-  /// for an OAuthAsyncTokenVerifier, and no I/O worker waits for it. A task the executor
-  /// drops refuses the token. Each task shares ownership of `tokenVerifier`, so a task that
-  /// outlives the server may destroy the verifier on an executor thread.
-  /// StreamableHttpServer::handleRequest(), which cannot park a request, waits on the
-  /// calling thread for the task instead.
+  /// for an OAuthAsyncTokenVerifier, and no I/O worker waits for it. With the built-in
+  /// jwt::AccessTokenVerifier and a JwksCache without a refresh executor, a key retrieval the
+  /// token needs runs on the executor's thread unless it has started elsewhere already. The
+  /// cache's `fetchTimeout` then bounds the task, unless a custom `httpFetcher` ignores its
+  /// deadline or a custom `dnsResolver` (which receives none) blocks: the task then holds the
+  /// thread until it returns, also after the cache is destroyed. A task the executor drops
+  /// refuses the token. Each task shares ownership of `tokenVerifier`, so a task that outlives
+  /// the server may destroy the verifier on an executor thread.
+  /// StreamableHttpServer::handleRequest(), which cannot park a request, waits on the calling
+  /// thread for the task instead.
   std::function<void(std::function<void()>)> tokenVerificationExecutor;
 
   OAuthProtectedResourceMetadata protectedResourceMetadata;

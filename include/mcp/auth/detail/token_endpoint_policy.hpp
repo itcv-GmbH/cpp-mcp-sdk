@@ -51,6 +51,8 @@ enum class CachingTokenProviderSyncPoint : std::uint8_t
   kWaiterAfterAttach,
   kWaiterAfterWake,
   kLeaderAfterCommitBeforeNotify,
+  /// A waiter's acquisitionWaitTimeout passed; it has not withdrawn from the acquisition yet.
+  kWaiterAfterWaitTimeout,
 };
 
 /// Installs or clears (empty callable) the process-wide test synchronization hook for

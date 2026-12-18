@@ -24,7 +24,13 @@ namespace mcp::ext::server_card
  * fresh copy (`Cache-Control: max-age`) is returned without a request; a
  * stale copy with an `ETag` is revalidated with `If-None-Match` and reused on
  * `304`; `no-store` is never cached and `no-cache` is always revalidated.
- * Thread-safe.
+ * Thread-safe. Its calls may be made from any thread, a thread of a runtime or
+ * the one that drives a manual runtime included, and while the process exits:
+ * the SDK's fetcher exchanges on the calling thread. A system DNS lookup runs
+ * on a lookup thread of `runtime::Runtime::shared()` (which it creates when
+ * there is none yet), and the policy's request deadline bounds the wait for
+ * it; once the shared runtime has ended at process exit, the lookup runs on
+ * the calling thread and the system resolver alone bounds it.
  */
 class MCP_SDK_EXPORT ServerCardClient
 {

@@ -95,6 +95,13 @@ CachingAccessTokenProvider::CachingAccessTokenProvider(CachingAccessTokenProvide
   throwAuthDisabled();
 }
 
+CachingAccessTokenProvider::CachingAccessTokenProvider(CachingAccessTokenProviderOptions /*options*/, std::chrono::milliseconds /*acquisitionWaitTimeout*/)
+{
+  throwAuthDisabled();
+}
+
+CachingAccessTokenProvider::~CachingAccessTokenProvider() = default;
+
 auto CachingAccessTokenProvider::accessToken() -> std::optional<std::string>
 {
   throwAuthDisabled();
@@ -116,6 +123,11 @@ auto CachingAccessTokenProvider::authorizationContext() const -> std::optional<s
 }
 
 auto CachingAccessTokenProvider::rebind(std::string /*issuer*/, std::function<OAuthTokenResult()> /*acquireToken*/) -> void
+{
+  throwAuthDisabled();
+}
+
+auto CachingAccessTokenProvider::stop() -> void
 {
   throwAuthDisabled();
 }

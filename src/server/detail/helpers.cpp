@@ -6,6 +6,7 @@
 #include <exception>
 #include <future>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -536,10 +537,14 @@ auto validateJsonInstanceAgainstSchema(const jsonrpc::JsonValue &schemaObject, c
   return result;
 }
 
+// Never destroyed: while the process exits, a tool validates against schemas
+// compiled before while the bounded compiled-schema cache still holds them. A
+// schema the cache has evicted, like one never compiled, needs a compile, which
+// is refused once the schema library's statics are being destroyed.
 auto mcpSchemaValidator() -> const schema::Validator &
 {
-  static const schema::Validator validator = schema::Validator::loadPinnedMcpSchema();
-  return validator;
+  static const schema::Validator *const validator = std::make_unique<const schema::Validator>(schema::Validator::loadPinnedMcpSchema()).release();
+  return *validator;
 }
 
 auto makeLifecycleRejectedResponse(const jsonrpc::RequestId &requestId, std::string_view method) -> jsonrpc::Response

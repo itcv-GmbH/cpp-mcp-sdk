@@ -210,6 +210,10 @@ mcp_add_test(mcp_sdk_test_runtime_limits runtime_limits_test.cpp)
 mcp_add_test(mcp_sdk_test_auth_protected_resource_metadata auth_protected_resource_metadata_test.cpp)
 mcp_add_test(mcp_sdk_test_auth_client_registration auth_client_registration_test.cpp)
 mcp_add_test(mcp_sdk_test_auth_oauth_client auth_oauth_client_test.cpp)
+# Bounded name resolution and HTTP exchange of the authorization requests: the helper is
+# private to the library (src/auth/bounded_exchange.hpp).
+mcp_add_test(mcp_sdk_test_auth_bounded_exchange auth_bounded_exchange_test.cpp)
+target_include_directories(mcp_sdk_test_auth_bounded_exchange PRIVATE "${PROJECT_SOURCE_DIR}/src")
 # AU0 OAuth foundation (JOSE, token endpoint client, AS metadata, token provider).
 # Built only with MCP_SDK_ENABLE_AUTH, and named under mcp_sdk_test_auth_oauth_client so the
 # auth-off CI job's exclusion pattern also covers them.

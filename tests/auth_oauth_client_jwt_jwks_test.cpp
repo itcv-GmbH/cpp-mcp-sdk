@@ -1,8 +1,10 @@
 // JWV-09 (JWKS retrieval, cache, refetch throttle, outage rule) of plan section 6.8, plus the
-// cache side of JWV-12 (retrievals run on the calling thread).
+// cache side of JWV-12 (where retrievals run).
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -22,12 +24,15 @@
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/address_v4.hpp>
 #include <boost/asio/ip/tcp.hpp>
+#include <boost/asio/post.hpp>
 #include <boost/asio/read_until.hpp>
 #include <boost/asio/streambuf.hpp>
 #include <boost/asio/write.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <mcp/auth/discovery_header.hpp>
 #include <mcp/auth/jwt/all.hpp>
+#include <mcp/runtime/runtime.hpp>
+#include <mcp/runtime/runtime_options.hpp>
 #include <mcp/transport/all.hpp>
 
 #include "auth_oauth_client_jwt_test_support.hpp"
@@ -166,7 +171,7 @@ auto verifyWithin(const std::shared_ptr<jwt::AccessTokenVerifier> &verifier, con
 
 /// A loopback HTTP peer that accepts one connection, reads the request head, writes `answer`
 /// and then keeps the connection open without sending anything more. Later connections wait
-/// in the kernel backlog unanswered.
+/// in the kernel backlog unanswered. awaitRequest() reports when the request head was read.
 class StallingLoopbackServer
 {
 public:
@@ -187,7 +192,13 @@ public:
 
         boost::asio::streambuf head;
         boost::asio::read_until(socket_, head, "\r\n\r\n", error);
-        if (!error && !reply.empty())
+        if (error)
+        {
+          return;
+        }
+
+        requestRead_.set_value();
+        if (!reply.empty())
         {
           boost::asio::write(socket_, boost::asio::buffer(reply), error);
         }
@@ -216,11 +227,16 @@ public:
 
   [[nodiscard]] auto uri() const -> std::string { return "http://127.0.0.1:" + std::to_string(acceptor_.local_endpoint().port()) + "/jwks"; }
 
+  /// Waits (at most five seconds) until the peer has read the head of the first request.
+  [[nodiscard]] auto awaitRequest() const -> bool { return requestReadFuture_.wait_for(std::chrono::seconds(5)) == std::future_status::ready; }
+
 private:
   boost::asio::io_context io_;
   boost::asio::ip::tcp::acceptor acceptor_;
   boost::asio::ip::tcp::socket socket_;
   std::atomic<bool> accepted_ {false};
+  std::promise<void> requestRead_;
+  std::future<void> requestReadFuture_ = requestRead_.get_future();
   std::thread worker_;
 };
 
@@ -357,7 +373,11 @@ TEST_CASE("JWV uses a JWK's n and e and ignores its x5c chain", "[jwv][JWV-P-307
 
 TEST_CASE("JWV retrieves keys on the thread that calls verify", "[jwv][JWV-P-308][JWV-12]")
 {
+  // Also when a thread of the runtime's blocking executor is free.
+  mcp::runtime::RuntimeOptions oneBlockingThread;
+  oneBlockingThread.blockingThreads = 1U;
   VerifierFixture fixture;
+  fixture.cacheOptions.runtime = mcp::runtime::Runtime::create(oneBlockingThread);
   fixture.build();
   const std::shared_ptr<jwt::AccessTokenVerifier> verifier = fixture.verifier;
   const std::string tokenText = rsaToken();
@@ -373,6 +393,430 @@ TEST_CASE("JWV retrieves keys on the thread that calls verify", "[jwv][JWV-P-308
 
   requireAccepted(**outcome);
   REQUIRE(fixture.endpoint.threads() == std::vector<std::thread::id> {*callerThread});
+}
+
+namespace
+{
+
+/// Occupies every thread of a runtime's blocking executor until release() or destruction, so
+/// that a task queued there cannot start meanwhile.
+class HeldBlockingThreads
+{
+public:
+  HeldBlockingThreads(const std::shared_ptr<mcp::runtime::Runtime> &runtime, std::size_t threads)
+  {
+    for (std::size_t index = 0; index < threads; ++index)
+    {
+      auto entered = std::make_shared<std::promise<void>>();
+      entered_.push_back(entered->get_future());
+      boost::asio::post(runtime->blockingExecutor(),
+                        [entered, released = released_]() -> void
+                        {
+                          entered->set_value();
+                          released.wait();
+                        });
+    }
+  }
+
+  HeldBlockingThreads(const HeldBlockingThreads &) = delete;
+  HeldBlockingThreads(HeldBlockingThreads &&) = delete;
+  auto operator=(const HeldBlockingThreads &) -> HeldBlockingThreads & = delete;
+  auto operator=(HeldBlockingThreads &&) -> HeldBlockingThreads & = delete;
+  ~HeldBlockingThreads() { release(); }
+
+  /// Waits (at most five seconds) until every thread is held.
+  [[nodiscard]] auto awaitHeld() -> bool
+  {
+    for (std::future<void> &entered : entered_)
+    {
+      if (entered.wait_for(std::chrono::seconds(5)) != std::future_status::ready)
+      {
+        return false;
+      }
+    }
+
+    return true;
+  }
+
+  auto release() -> void
+  {
+    if (!open_)
+    {
+      open_ = true;
+      release_.set_value();
+    }
+  }
+
+private:
+  std::promise<void> release_;
+  std::shared_future<void> released_ = release_.get_future().share();
+  std::vector<std::future<void>> entered_;
+  bool open_ = false;
+};
+
+}  // namespace
+
+TEST_CASE("JWV lookups on every thread of the runtime's blocking executor get the keys without waiting for a free thread", "[jwv][JWV-12]")
+{
+  constexpr std::size_t kThreads = 4U;
+  constexpr std::chrono::milliseconds kFetchTimeout {4000};
+  mcp::transport::http::HttpServerOptions serverOptions;
+  serverOptions.endpoint.path = "/jwks";
+  serverOptions.endpoint.bindAddress = "127.0.0.1";
+  serverOptions.endpoint.bindLocalhostOnly = true;
+  serverOptions.endpoint.port = 0;
+  mcp::transport::http::HttpServerRuntime server(serverOptions);
+  auto requests = std::make_shared<std::atomic<int>>(0);
+  server.setRequestHandler(
+    [requests, document = defaultJwks()](const mcp::transport::http::ServerRequest & /*request*/) -> mcp::transport::http::ServerResponse
+    {
+      requests->fetch_add(1);
+      mcp::transport::http::ServerResponse response;
+      response.statusCode = 200;
+      response.body = document;
+      return response;
+    });
+  server.start();
+
+  mcp::runtime::RuntimeOptions pool;
+  pool.blockingThreads = kThreads;
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = mcp::runtime::Runtime::create(pool);
+  jwt::JwksCacheOptions options;
+  options.jwksUri = "http://127.0.0.1:" + std::to_string(server.localPort()) + "/jwks";
+  options.securityPolicy.allowLoopbackHttp = true;
+  options.fetchTimeout = kFetchTimeout;
+  options.runtime = runtime;
+  const auto cache = std::make_shared<const jwt::JwksCache>(options);
+
+  // A lookup starts only once every blocking thread runs one of these tasks: no thread of the
+  // pool is free for a retrieval queued there.
+  struct Rendezvous
+  {
+    std::mutex mutex;
+    std::condition_variable arrivals;
+    std::size_t arrived = 0;
+  };
+  const auto rendezvous = std::make_shared<Rendezvous>();
+  const auto started = std::chrono::steady_clock::now();
+  std::vector<std::future<jwt::KeyResolution>> answers;
+  for (std::size_t index = 0; index < kThreads; ++index)
+  {
+    auto answer = std::make_shared<std::promise<jwt::KeyResolution>>();
+    answers.push_back(answer->get_future());
+    boost::asio::post(runtime->blockingExecutor(),
+                      [rendezvous, keys = cache, answer]() mutable -> void
+                      {
+                        {
+                          std::unique_lock<std::mutex> lock(rendezvous->mutex);
+                          ++rendezvous->arrived;
+                          rendezvous->arrivals.notify_all();
+                          rendezvous->arrivals.wait(lock, [&rendezvous]() -> bool { return rendezvous->arrived == kThreads; });
+                        }
+
+                        jwt::KeyResolution resolution = keys->resolve(jose::JwsAlgorithm::kRs256, std::string(kRsaKeyId), 3U);
+                        // The case's own handles outlive this one: the runtime is never released on its own thread.
+                        keys.reset();
+                        answer->set_value(std::move(resolution));
+                      });
+  }
+
+  for (std::future<jwt::KeyResolution> &answer : answers)
+  {
+    REQUIRE(answer.wait_for(kFetchTimeout + std::chrono::seconds(5)) == std::future_status::ready);
+    REQUIRE(answer.get().status == jwt::KeyResolutionStatus::kFound);
+  }
+
+  REQUIRE(std::chrono::steady_clock::now() - started < kFetchTimeout);
+  server.stop();
+  REQUIRE(requests->load() == 1);
+}
+
+TEST_CASE("JWV lookup runs a retrieval that an asynchronous lookup queued on a blocking executor without a free thread", "[jwv][JWV-12]")
+{
+  mcp::runtime::RuntimeOptions oneBlockingThread;
+  oneBlockingThread.blockingThreads = 1U;
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = mcp::runtime::Runtime::create(oneBlockingThread);
+  HeldBlockingThreads held(runtime, 1U);
+  REQUIRE(held.awaitHeld());
+
+  VerifierFixture fixture;
+  fixture.cacheOptions.runtime = runtime;
+  fixture.cacheOptions.fetchTimeout = std::chrono::seconds(3);
+  const jwt::JwksCache cache(fixture.cacheOptions);
+  const auto callbackAnswer = std::make_shared<std::promise<jwt::KeyResolution>>();
+  std::future<jwt::KeyResolution> asyncAnswer = callbackAnswer->get_future();
+  const auto onWait = [callbackAnswer]() -> jwt::KeyResolutionCallback
+  { return [callbackAnswer](jwt::KeyResolution resolution) -> void { callbackAnswer->set_value(std::move(resolution)); }; };
+  REQUIRE_FALSE(cache.resolveAsync(jose::JwsAlgorithm::kRs256, std::string(kRsaKeyId), 3U, onWait).has_value());
+  REQUIRE(fixture.endpoint.fetchCount() == 0U);
+
+  // The only blocking thread is still held: this lookup runs the queued retrieval itself.
+  const jwt::KeyResolution direct = cache.resolve(jose::JwsAlgorithm::kRs256, std::string(kRsaKeyId), 3U);
+  REQUIRE(direct.status == jwt::KeyResolutionStatus::kFound);
+  REQUIRE(fixture.endpoint.threads() == std::vector<std::thread::id> {std::this_thread::get_id()});
+  REQUIRE(asyncAnswer.wait_for(std::chrono::seconds(0)) == std::future_status::ready);
+  REQUIRE(asyncAnswer.get().status == jwt::KeyResolutionStatus::kFound);
+
+  // The queued task, run once the thread is free, finds the retrieval taken and fetches nothing.
+  held.release();
+  const auto drained = std::make_shared<std::promise<void>>();
+  std::future<void> queueDrained = drained->get_future();
+  boost::asio::post(runtime->blockingExecutor(), [drained]() -> void { drained->set_value(); });
+  REQUIRE(queueDrained.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+  REQUIRE(fixture.endpoint.fetchCount() == 1U);
+}
+
+TEST_CASE("JWV answers an asynchronous lookup at once when a lookup runs its retrieval before it is handed over", "[jwv][JWV-12]")
+{
+  mcp::runtime::RuntimeOptions oneBlockingThread;
+  oneBlockingThread.blockingThreads = 1U;
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = mcp::runtime::Runtime::create(oneBlockingThread);
+  HeldBlockingThreads held(runtime, 1U);
+  REQUIRE(held.awaitHeld());
+
+  VerifierFixture fixture;
+  fixture.cacheOptions.runtime = runtime;
+  fixture.cacheOptions.fetchTimeout = std::chrono::seconds(3);
+  const jwt::JwksCache cache(fixture.cacheOptions);
+  const auto direct = std::make_shared<std::optional<jwt::KeyResolution>>();
+  const auto callbackAnswer = std::make_shared<std::promise<jwt::KeyResolution>>();
+  std::future<jwt::KeyResolution> asyncAnswer = callbackAnswer->get_future();
+  // onWait runs once the asynchronous lookup has begun the retrieval and before it hands the
+  // retrieval over: the resolve() call made there runs it to its end.
+  const auto onWait = [&cache, direct, callbackAnswer]() -> jwt::KeyResolutionCallback
+  {
+    *direct = cache.resolve(jose::JwsAlgorithm::kRs256, std::string(kRsaKeyId), 3U);
+    return [callbackAnswer](jwt::KeyResolution resolution) -> void { callbackAnswer->set_value(std::move(resolution)); };
+  };
+  REQUIRE_FALSE(cache.resolveAsync(jose::JwsAlgorithm::kRs256, std::string(kRsaKeyId), 3U, onWait).has_value());
+  REQUIRE(direct->has_value());
+  REQUIRE((*direct)->status == jwt::KeyResolutionStatus::kFound);
+  REQUIRE(asyncAnswer.wait_for(std::chrono::seconds(0)) == std::future_status::ready);
+  REQUIRE(asyncAnswer.get().status == jwt::KeyResolutionStatus::kFound);
+
+  held.release();
+  const auto drained = std::make_shared<std::promise<void>>();
+  std::future<void> queueDrained = drained->get_future();
+  boost::asio::post(runtime->blockingExecutor(), [drained]() -> void { drained->set_value(); });
+  REQUIRE(queueDrained.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+  REQUIRE(fixture.endpoint.fetchCount() == 1U);
+}
+
+namespace
+{
+
+/// Records the answers of resolveAsync() callbacks by index: how often each ran, with which
+/// status and on which thread. Shared state, copied into the callbacks.
+class CallbackAnswers
+{
+public:
+  struct Answer
+  {
+    int calls = 0;
+    jwt::KeyResolutionStatus status = jwt::KeyResolutionStatus::kUnavailable;
+    std::thread::id thread;
+  };
+
+  explicit CallbackAnswers(std::size_t count)
+    : state_(std::make_shared<State>())
+  {
+    state_->answers.resize(count);
+  }
+
+  /// The onWait of the lookup whose answer is recorded at @p index.
+  [[nodiscard]] auto onWait(std::size_t index) const -> std::function<jwt::KeyResolutionCallback()>
+  {
+    const std::shared_ptr<State> state = state_;
+    return [state, index]() -> jwt::KeyResolutionCallback
+    {
+      return [state, index](jwt::KeyResolution resolution) -> void
+      {
+        {
+          const std::scoped_lock lock(state->mutex);
+          Answer &answer = state->answers.at(index);
+          ++answer.calls;
+          answer.status = resolution.status;
+          answer.thread = std::this_thread::get_id();
+        }
+        state->answered.notify_all();
+      };
+    };
+  }
+
+  /// Waits (at most five seconds) until every callback has run.
+  [[nodiscard]] auto awaitAll() const -> bool
+  {
+    std::unique_lock<std::mutex> lock(state_->mutex);
+    return state_->answered.wait_for(lock,
+                                     std::chrono::seconds(5),
+                                     [this]() -> bool
+                                     { return std::all_of(state_->answers.begin(), state_->answers.end(), [](const Answer &answer) -> bool { return answer.calls > 0; }); });
+  }
+
+  [[nodiscard]] auto answers() const -> std::vector<Answer>
+  {
+    const std::scoped_lock lock(state_->mutex);
+    return state_->answers;
+  }
+
+private:
+  struct State
+  {
+    std::mutex mutex;
+    std::condition_variable answered;
+    std::vector<Answer> answers;
+  };
+
+  std::shared_ptr<State> state_;
+};
+
+/// Waits (at most five seconds) until the tasks queued on @p runtime's blocking executor so far have run.
+[[nodiscard]] auto drainBlockingExecutor(const std::shared_ptr<mcp::runtime::Runtime> &runtime) -> bool
+{
+  const auto drained = std::make_shared<std::promise<void>>();
+  std::future<void> queueDrained = drained->get_future();
+  boost::asio::post(runtime->blockingExecutor(), [drained]() -> void { drained->set_value(); });
+  return queueDrained.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+}
+
+}  // namespace
+
+TEST_CASE("JWV answers waiting asynchronous lookups once at the fetch timeout while a lookup runs the retrieval past it", "[jwv][JWV-12]")
+{
+  constexpr std::size_t kCallbacks = 3U;
+  mcp::runtime::RuntimeOptions oneBlockingThread;
+  oneBlockingThread.blockingThreads = 1U;
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = mcp::runtime::Runtime::create(oneBlockingThread);
+  HeldBlockingThreads held(runtime, 1U);
+  REQUIRE(held.awaitHeld());
+
+  VerifierFixture fixture;
+  fixture.cacheOptions.runtime = runtime;
+  fixture.cacheOptions.fetchTimeout = std::chrono::milliseconds(500);
+  fixture.endpoint.hold();
+  const jwt::JwksCache cache(fixture.cacheOptions);
+  const CallbackAnswers callbacks(kCallbacks);
+  // The first of these lookups begins the retrieval and queues it on the held blocking thread.
+  for (std::size_t index = 0; index < kCallbacks; ++index)
+  {
+    REQUIRE_FALSE(cache.resolveAsync(jose::JwsAlgorithm::kRs256, std::string(kRsaKeyId), 3U, callbacks.onWait(index)).has_value());
+  }
+
+  std::future<jwt::KeyResolution> running;
+  // Destroyed before `running`, which waits for its thread: a failed check cannot leave the fetch stalled.
+  const EndpointRelease release(fixture.endpoint);
+  // This lookup takes the queued retrieval and runs it on its own thread, where the fetch stalls.
+  running = std::async(std::launch::async, [&cache]() -> jwt::KeyResolution { return cache.resolve(jose::JwsAlgorithm::kRs256, std::string(kRsaKeyId), 3U); });
+  REQUIRE(fixture.endpoint.awaitFetches(1U));
+  const std::thread::id fetchThread = fixture.endpoint.threads().front();
+
+  // The fetch timeout passes while the fetch still runs: each callback is answered once, as
+  // during an outage with nothing cached, and not on the thread that runs the retrieval.
+  REQUIRE(callbacks.awaitAll());
+  REQUIRE(running.wait_for(std::chrono::seconds(0)) == std::future_status::timeout);
+  for (const CallbackAnswers::Answer &answer : callbacks.answers())
+  {
+    REQUIRE(answer.calls == 1);
+    REQUIRE(answer.status == jwt::KeyResolutionStatus::kUnavailable);
+    REQUIRE(answer.thread != fetchThread);
+  }
+
+  // The retrieval ends: the lookup that ran it gets the key, and no callback is answered again.
+  fixture.endpoint.release();
+  REQUIRE(running.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+  REQUIRE(running.get().status == jwt::KeyResolutionStatus::kFound);
+  for (const CallbackAnswers::Answer &answer : callbacks.answers())
+  {
+    REQUIRE(answer.calls == 1);
+  }
+
+  // The queued task, run once the thread is free, finds the retrieval taken and fetches nothing.
+  held.release();
+  REQUIRE(drainBlockingExecutor(runtime));
+  REQUIRE(fixture.endpoint.fetchCount() == 1U);
+}
+
+TEST_CASE("JWV destroyed while a lookup runs a retrieval returns a blocked lookup at once and answers waiting asynchronous lookups once when it ends", "[jwv][JWV-12]")
+{
+  constexpr std::size_t kCallbacks = 3U;
+  mcp::runtime::RuntimeOptions oneBlockingThread;
+  oneBlockingThread.blockingThreads = 1U;
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = mcp::runtime::Runtime::create(oneBlockingThread);
+  HeldBlockingThreads held(runtime, 1U);
+  REQUIRE(held.awaitHeld());
+
+  VerifierFixture fixture;
+  fixture.cacheOptions.runtime = runtime;
+  // No deadline passes during the case: only the retrieval's end answers the callbacks.
+  fixture.cacheOptions.fetchTimeout = std::chrono::seconds(60);
+  // Once armed, reports the next clock reading: a lookup's first step after it holds what it uses.
+  struct ClockReading
+  {
+    std::atomic<bool> armed {false};
+    std::promise<void> taken;
+  };
+  const auto reading = std::make_shared<ClockReading>();
+  fixture.cacheOptions.clock = [reading, steady = fixture.clocks.steady()]() -> std::chrono::steady_clock::time_point
+  {
+    if (reading->armed.exchange(false))
+    {
+      reading->taken.set_value();
+    }
+    return steady();
+  };
+  fixture.endpoint.hold();
+  auto cache = std::make_unique<const jwt::JwksCache>(fixture.cacheOptions);
+  const jwt::JwksCache *const keys = cache.get();
+  const CallbackAnswers callbacks(kCallbacks);
+  // The first of these lookups begins the retrieval and queues it on the held blocking thread.
+  for (std::size_t index = 0; index < kCallbacks; ++index)
+  {
+    REQUIRE_FALSE(keys->resolveAsync(jose::JwsAlgorithm::kRs256, std::string(kRsaKeyId), 3U, callbacks.onWait(index)).has_value());
+  }
+
+  std::future<jwt::KeyResolution> running;
+  std::future<jwt::KeyResolution> blocked;
+  // Destroyed before the futures, which wait for their threads: a failed check cannot leave the fetch stalled.
+  const EndpointRelease release(fixture.endpoint);
+  // This lookup takes the queued retrieval and runs it on its own thread, where the fetch stalls.
+  running = std::async(std::launch::async, [keys]() -> jwt::KeyResolution { return keys->resolve(jose::JwsAlgorithm::kRs256, std::string(kRsaKeyId), 3U); });
+  REQUIRE(fixture.endpoint.awaitFetches(1U));
+  const std::thread::id fetchThread = fixture.endpoint.threads().front();
+
+  // A second lookup waits for that retrieval; the cache is destroyed once it has begun. Nothing
+  // else reads the clock meanwhile: the fetch stalls and the queued task cannot start.
+  std::future<void> secondBegun = reading->taken.get_future();
+  reading->armed.store(true);
+  blocked = std::async(std::launch::async, [keys]() -> jwt::KeyResolution { return keys->resolve(jose::JwsAlgorithm::kRs256, std::string(kRsaKeyId), 3U); });
+  REQUIRE(secondBegun.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+  cache.reset();
+
+  // The blocked lookup returns as unavailable while the retrieval still runs; the callbacks stay
+  // with the retrieval.
+  REQUIRE(blocked.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+  REQUIRE(blocked.get().status == jwt::KeyResolutionStatus::kUnavailable);
+  REQUIRE(running.wait_for(std::chrono::seconds(0)) == std::future_status::timeout);
+  for (const CallbackAnswers::Answer &answer : callbacks.answers())
+  {
+    REQUIRE(answer.calls == 0);
+  }
+
+  // The custom fetcher is not interrupted. When the retrieval ends, the lookup that ran it
+  // returns and each callback is answered once, on that lookup's thread.
+  fixture.endpoint.release();
+  REQUIRE(running.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+  REQUIRE(running.get().status == jwt::KeyResolutionStatus::kFound);
+  for (const CallbackAnswers::Answer &answer : callbacks.answers())
+  {
+    REQUIRE(answer.calls == 1);
+    REQUIRE(answer.status == jwt::KeyResolutionStatus::kFound);
+    REQUIRE(answer.thread == fetchThread);
+  }
+
+  // The queued task, run once the thread is free, finds the retrieval taken and fetches nothing.
+  held.release();
+  REQUIRE(drainBlockingExecutor(runtime));
+  REQUIRE(fixture.endpoint.fetchCount() == 1U);
 }
 
 // ------------------------------------------------------------------------------ negative, JWV-09
@@ -698,6 +1142,46 @@ TEST_CASE("JWV's built-in fetcher gives up on a JWKS endpoint that accepts and n
     requireRefused(*outcome, VerificationFailure::kKeySetUnavailable);
     fixture.clocks.advance(seconds(30));
   }
+}
+
+TEST_CASE("JWV ends a retrieval in flight when its cache is destroyed instead of holding the runtime until the fetch timeout", "[jwv][JWV-09]")
+{
+  // Accepts the GET and never answers: before its fetch timeout, only the cache's stop ends the exchange.
+  const StallingLoopbackServer silent {std::string()};
+  constexpr std::chrono::milliseconds kLongFetchTimeout {10000};
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = mcp::runtime::Runtime::create();
+  const auto answers = std::make_shared<std::atomic<int>>(0);
+  const auto answer = std::make_shared<std::promise<jwt::KeyResolution>>();
+  std::future<jwt::KeyResolution> answered = answer->get_future();
+  {
+    jwt::JwksCacheOptions options;
+    options.jwksUri = silent.uri();
+    options.securityPolicy.allowLoopbackHttp = true;
+    options.fetchTimeout = kLongFetchTimeout;
+    options.runtime = runtime;
+    const jwt::JwksCache cache(options);
+    const auto onWait = [answers, answer]() -> jwt::KeyResolutionCallback
+    {
+      return [answers, answer](jwt::KeyResolution resolution) -> void
+      {
+        if (answers->fetch_add(1) == 0)
+        {
+          answer->set_value(std::move(resolution));
+        }
+      };
+    };
+    REQUIRE_FALSE(cache.resolveAsync(jose::JwsAlgorithm::kRs256, std::string(kRsaKeyId), 3U, onWait).has_value());
+    // The retrieval runs: its GET has reached the peer.
+    REQUIRE(silent.awaitRequest());
+  }
+
+  const auto started = std::chrono::steady_clock::now();
+  runtime->shutdown();
+  REQUIRE(std::chrono::steady_clock::now() - started < std::chrono::seconds(3));
+  // The lookup still waiting was answered once, as during an outage.
+  REQUIRE(answered.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+  REQUIRE(answered.get().status == jwt::KeyResolutionStatus::kUnavailable);
+  REQUIRE(answers->load() == 1);
 }
 
 TEST_CASE("JWV stops reading a JWKS response whose announced size exceeds the limit", "[jwv][JWV-N-320][JWV-09]")

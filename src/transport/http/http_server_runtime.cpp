@@ -341,17 +341,6 @@ auto guardedHandlerCall(const HttpServerOptions &options, Call &&call) -> declty
   }
 }
 
-/// The 503 of a request refused at shutdown: its handler-scope token could not
-/// be acquired because stop() already closed the scope.
-auto makeShuttingDownResponse() -> http::ServerResponse
-{
-  http::ServerResponse shuttingDown;
-  shuttingDown.statusCode = static_cast<std::uint16_t>(beast_http::status::service_unavailable);
-  shuttingDown.body = "Server is shutting down.";
-  http::setHeader(shuttingDown.headers, http::kHeaderContentType, "text/plain");
-  return shuttingDown;
-}
-
 /// Writes an open SSE response whose later events arrive through
 /// SseStreamResponse::live: `Transfer-Encoding: chunked`, status, headers and
 /// the initial body at once, then one chunk per batch of bytes the source
@@ -730,6 +719,19 @@ struct SessionRequestHandler
 /// stays set until the answer is delivered, so cancel() skips while the
 /// request's handler is still running and stop() waits for the delivery
 /// instead of settling the wait out from under it.
+///
+/// Every continuation the wait delivers (a second pass, the answer the resume
+/// chain brings, the stop path's settle) is in flight from deliverSecondPass()
+/// until its result is back in finishHoppedDelivery(). While one is, the stop
+/// path does not settle the wait: the continuation may start the request's
+/// handler, so stop() waits for it as for any running handler. On a
+/// frame-holding deferral each one carries a handler-scope hold and runs as a
+/// frame of that scope, so a stop() called from inside it does not wait for
+/// itself. One handed over after stop() closed that scope carries none, and
+/// stop() may return before it runs (the deadline, or another continuation's
+/// answer, ends the wait): it is handed over with the settle record's gate
+/// set, so a pass over the request answers that the server is shutting down
+/// instead of starting a handler.
 template<typename Derived>
 class DeferredResponseWaiter
 {
@@ -742,6 +744,8 @@ public:
   auto operator=(DeferredResponseWaiter &&) -> DeferredResponseWaiter & = delete;
 
 protected:
+  using HoldLease = ::mcp::detail::AsyncScope::Lease;
+
   /// The resume function of this session's request. It holds the session
   /// weakly, so a handler that keeps it does not keep the connection, and it
   /// holds no execution context: the session it locks keeps the runtime (and
@@ -767,7 +771,7 @@ protected:
   /// null otherwise): when the authorization step marked it server-settleable,
   /// the request's wait may be settled by the stop path with a stop-error
   /// answer instead of waiting for the kept verification task (row G-79).
-  auto awaitDeferredResponse(unsigned httpVersion, std::optional<::mcp::detail::AsyncScope::Lease> holdLease, std::shared_ptr<detail::DeferredSettleRecord> settleRecord) -> void
+  auto awaitDeferredResponse(unsigned httpVersion, std::optional<HoldLease> holdLease, std::shared_ptr<detail::DeferredSettleRecord> settleRecord) -> void
   {
     Derived &session = derived();
     settleRecord_ = std::move(settleRecord);
@@ -777,84 +781,114 @@ protected:
       serverSettleable_ = true;
     }
 
-    if (session.cancelled_)
+    if (session.cancelled_ && !serverSettleable_)
     {
-      if (!serverSettleable_)
-      {
-        session.finish();
-        return;
-      }
-
-      settleServerSettleableWait();
-    }
-
-    if (pendingResume_)
-    {
-      http::HttpResponseContinuation continuation = std::move(*pendingResume_);
-      pendingResume_.reset();
-      // Shape (b): the wait must be STANDING (kWaiting + settleable) while the hopped
-      // second pass runs - the delivery path no longer settles it inline. Establish the
-      // wait (hold + timer) here; the hop result lands in finishHoppedDelivery, which
-      // drops into an already-settled wait (cancel at stop) first-wins.
-      deferredHoldLease_ = std::move(holdLease);
-      deferredPhase_ = DeferredPhase::kWaiting;
-      deferredHttpVersion_ = httpVersion;
-      deferredTimer_.emplace(session.strand_);
-      deferredTimer_->expires_at(timerDeadlineAfter(session.options_.deferredRequestTimeout));
-      deferredTimer_->async_wait(asio::bind_executor(session.strand_, [self = session.shared_from_this()](beast::error_code ec) -> void { self->onDeferredTimer(ec); }));
-      deliverSecondPass(std::move(continuation), httpVersion);
+      session.finish();
       return;
     }
 
+    // The wait stands (kWaiting) before any continuation is delivered: a continuation's result
+    // lands in finishHoppedDelivery, which settles the standing wait or drops into a wait
+    // settled meanwhile (cancel at stop, deadline) first-wins.
+    frameHolding_ = holdLease.has_value();
     deferredHoldLease_ = std::move(holdLease);
     deferredPhase_ = DeferredPhase::kWaiting;
     deferredHttpVersion_ = httpVersion;
     deferredTimer_.emplace(session.strand_);
     deferredTimer_->expires_at(timerDeadlineAfter(session.options_.deferredRequestTimeout));
     deferredTimer_->async_wait(asio::bind_executor(session.strand_, [self = session.shared_from_this()](beast::error_code ec) -> void { self->onDeferredTimer(ec); }));
+
+    if (pendingResume_)
+    {
+      // A resume that arrived before the wait stood. On a cancelled session the stop path's
+      // settle waits for its pass: a pass that defers the request again settles it then.
+      http::HttpResponseContinuation continuation = std::move(*pendingResume_);
+      pendingResume_.reset();
+      deliverSecondPass(std::move(continuation), httpVersion);
+      return;
+    }
+
+    if (session.cancelled_)
+    {
+      settleServerSettleableWait();
+    }
   }
 
-  /// Delivers a deferred second-pass continuation. With the runner-injected guarded hop
-  /// installed, the continuation runs on the handler executor under the runner's transport
-  /// guard (acquired inside the posted task) and its result is posted back to this strand;
-  /// without a hop (standalone runtime) it runs inline on the strand exactly as before.
-  /// The wait is already standing (kWaiting) when this is called - the delivery path
-  /// established it - so a stop's cancel can settle it while the hopped pass runs.
+  /// Delivers a continuation of the deferred request while its wait stands. With the
+  /// runner-injected guarded hop installed, the continuation runs on the handler executor under
+  /// the runner's transport guard (acquired inside the posted task) and its result is posted
+  /// back to this strand; without a hop (standalone runtime) it runs inline on the strand. It is
+  /// in flight until its result reaches finishHoppedDelivery. On a frame-holding deferral it
+  /// carries a handler-scope hold (takePassHold) and runs as a frame of that scope: stop() waits
+  /// for it, and a stop() called from inside it excludes it. Handed over after stop() closed that
+  /// scope it carries none; it then sets the settle record's gate before it is handed over, so
+  /// it starts no handler however late it runs.
   auto deliverSecondPass(http::HttpResponseContinuation continuation, unsigned httpVersion) -> void
   {
     Derived &session = derived();
-    const auto self = session.shared_from_this();
-    const auto completion = [self, httpVersion](http::ServerResponse result)
-    { asio::post(self->strand_, [self, httpVersion, result]() mutable { self->finishHoppedDelivery(httpVersion, std::move(result)); }); };
+    HoldLease hold = takePassHold();
+    ++passesInFlight_;
+    if (frameHolding_ && !hold)
+    {
+      ++holdlessPassesInFlight_;
+      settleRecord_->verifierGate.store(true);
+    }
+
     if (session.shared_->guardedSecondPassHop)
     {
-      auto body = [continuation = std::move(continuation), completion = std::move(completion)]() mutable { completion(continuation()); };
+      // The hop takes a copyable body: the hold travels in a shared slot, released with it
+      // should the hop drop the body unrun.
+      auto body = [self = session.shared_from_this(), httpVersion, continuation = std::move(continuation), carried = std::make_shared<HoldLease>(std::move(hold))]() -> void
+      {
+        HoldLease held = std::move(*carried);
+        http::ServerResponse result = self->runUnderHold(continuation, held);
+        asio::post(self->strand_,
+                   [self, httpVersion, result = std::move(result), held = std::move(held)]() mutable -> void
+                   { self->finishHoppedDelivery(httpVersion, std::move(result), std::move(held)); });
+      };
       const auto hook = session.shared_->guardedSecondPassHop;
-      asio::post(session.shared_->runtime->handlerExecutor(), [hook, body]() { hook(std::move(body)); });
+      asio::post(session.shared_->runtime->handlerExecutor(), [hook, body]() { hook(body); });
     }
     else
     {
-      http::ServerResponse result = guardedHandlerCall(session.options_, continuation);
-      finishHoppedDelivery(httpVersion, std::move(result));
+      http::ServerResponse result = runUnderHold(continuation, hold);
+      finishHoppedDelivery(httpVersion, std::move(result), std::move(hold));
     }
   }
 
-  /// Strand-side completion of the hopped second pass. Finalizes the standing wait: a
-  /// re-deferring second pass leaves it standing (a later streamableResume - or the
-  /// cancel-settle at stop - completes it); otherwise the answer is delivered. A result
-  /// arriving after cancel already settled the wait is dropped (first-wins, no throw).
-  auto finishHoppedDelivery(unsigned httpVersion, http::ServerResponse result) -> void
+  /// Strand-side completion of a delivered continuation; @p hold is the hold it carried.
+  /// Finalizes the standing wait: on a wait the authorization step made server-settleable, a
+  /// pass that deferred the request again returns the re-deferred result
+  /// (detail::isReDeferredResult), which leaves the wait standing for the answer the resume chain
+  /// delivers later, the cancel-settle at stop, or the deadline - and once no other continuation
+  /// is in flight on a cancelled session, the stop path settles it then. Any other result is the
+  /// answer and is delivered. Only such a wait carries passes, so on any other wait a status 0
+  /// is an application's result, which sendResponse() answers with 500. Each result carries its
+  /// own meaning, so the order in which the results of chained passes reach the strand does not
+  /// matter. A result arriving after the wait was settled is dropped (first-wins, no throw).
+  auto finishHoppedDelivery(unsigned httpVersion, http::ServerResponse result, HoldLease hold) -> void
   {
+    --passesInFlight_;
+    if (frameHolding_ && !hold)
+    {
+      --holdlessPassesInFlight_;
+    }
     if (deferredPhase_ != DeferredPhase::kWaiting)
     {
       return;
     }
-    if (settleRecord_ != nullptr && settleRecord_->reDeferred.exchange(false))
+    if (serverSettleable_ && detail::isReDeferredResult(result))
     {
+      keepPassHold(std::move(hold));
+      if (passesInFlight_ == 0U && derived().cancelled_)
+      {
+        settleServerSettleableWait();
+      }
       return;
     }
     deferredPhase_ = DeferredPhase::kSettled;
     deferredTimer_->cancel();
+    hold.release();
     endDeferredHold();
     derived().sendResponse(httpVersion, std::move(result));
   }
@@ -874,10 +908,13 @@ protected:
 
   /// True when this session's deferred wait is a server-settleable
   /// verification wait (row G-79) that cancel() settles with a stop-error
-  /// answer instead of skipping under the held frame.
+  /// answer instead of skipping under the held frame. Not while a
+  /// continuation is in flight: it may start the request's handler, so
+  /// cancel() skips under the held frame and stop() waits for it; a pass
+  /// that defers the request again settles it (finishHoppedDelivery).
   auto settleServerSettleableWaitOnCancel() -> bool
   {
-    if (!serverSettleable_ || deferredPhase_ != DeferredPhase::kWaiting)
+    if (!serverSettleable_ || deferredPhase_ != DeferredPhase::kWaiting || passesInFlight_ > 0U)
     {
       return false;
     }
@@ -886,9 +923,10 @@ protected:
     return true;
   }
 
-  /// Settles a server-settleable wait with a stop-error answer (row G-79).
-  /// Flips the verification task's gate first, so a task the executor kept
-  /// never calls the user's verifier, then settles through the held
+  /// Settles a server-settleable wait with a stop-error answer (row G-79),
+  /// once. Flips the record's gate first, so a verification task the
+  /// executor kept never calls the user's verifier and a pass delivered
+  /// after this starts no handler, then settles through the held
   /// (runner-wrapped) resume chain: the resume queues its continuation on the
   /// session strand, which settles the wait (first-wins), runs afterResponse,
   /// delivers the stop-error answer and releases the frame-holding lease, so
@@ -896,15 +934,16 @@ protected:
   /// strand.
   auto settleServerSettleableWait() -> void
   {
-    if (settleRecord_ == nullptr)
+    if (settleRecord_ == nullptr || stopSettleIssued_)
     {
       return;
     }
 
+    stopSettleIssued_ = true;
     settleRecord_->verifierGate.store(true);
     if (settleRecord_->settleResume)
     {
-      settleRecord_->settleResume([]() -> http::ServerResponse { return makeShuttingDownResponse(); });
+      settleRecord_->settleResume([]() -> http::ServerResponse { return detail::shuttingDownResponse(); });
     }
   }
 
@@ -926,6 +965,54 @@ private:
   };
 
   auto derived() noexcept -> Derived & { return static_cast<Derived &>(*this); }
+
+  /// The handler-scope hold a continuation of a frame-holding deferral
+  /// carries: the wait's own while the wait has it, else a new one - none
+  /// once stop() closed the scope. Nothing for any other deferral.
+  auto takePassHold() -> HoldLease
+  {
+    if (!frameHolding_)
+    {
+      return {};
+    }
+    if (deferredHoldLease_.has_value())
+    {
+      HoldLease hold = std::move(*deferredHoldLease_);
+      deferredHoldLease_.reset();
+      return hold;
+    }
+    std::optional<HoldLease> acquired = derived().shared_->handlerScope.tryAcquire();
+    return acquired.has_value() ? std::move(*acquired) : HoldLease {};
+  }
+
+  /// Takes back the hold of a continuation that deferred the request again.
+  /// The wait keeps it when it has none and either no other continuation is
+  /// in flight or one is in flight without a hold, which it then covers.
+  /// Otherwise it is released: every continuation still in flight holds its
+  /// own, and a stop() called from inside one of them must not wait for a
+  /// hold only that continuation's return would release.
+  auto keepPassHold(HoldLease hold) -> void
+  {
+    if (hold && !deferredHoldLease_.has_value() && (passesInFlight_ == 0U || holdlessPassesInFlight_ > 0U))
+    {
+      deferredHoldLease_ = std::move(hold);
+    }
+  }
+
+  /// Runs @p continuation on the calling thread, as a frame of the handler
+  /// scope while @p hold holds one, and puts the hold back into @p hold
+  /// afterwards. A continuation that throws is answered 500.
+  auto runUnderHold(const http::HttpResponseContinuation &continuation, HoldLease &hold) -> http::ServerResponse
+  {
+    Derived &session = derived();
+    std::optional<::mcp::detail::AsyncScope::Invocation> frame = ::mcp::detail::AsyncScope::adopt(std::move(hold));
+    http::ServerResponse result = guardedHandlerCall(session.options_, continuation);
+    if (frame.has_value())
+    {
+      hold = session.shared_->handlerScope.transferToLease(*frame);
+    }
+    return result;
+  }
 
   /// Ends a frame-holding deferral: the delivery (or the timeout) clears the
   /// in-flight mark and releases the lease stop() waits for. A plain deferral
@@ -1014,15 +1101,29 @@ private:
   /// only the first resume is kept.
   std::optional<http::HttpResponseContinuation> pendingResume_;
   /// The handler-scope lease of a frame-holding deferral, kept while its wait
-  /// stands so cancel() skips and stop() waits for the delivery. Strand-confined.
-  std::optional<::mcp::detail::AsyncScope::Lease> deferredHoldLease_;
+  /// stands and no continuation carries it, so cancel() skips and stop() waits
+  /// for the delivery. Strand-confined.
+  std::optional<HoldLease> deferredHoldLease_;
+  /// Continuations delivered whose results have not reached
+  /// finishHoppedDelivery yet. Strand-confined.
+  std::size_t passesInFlight_ = 0U;
+  /// Of those, the ones of a frame-holding deferral that carry no hold: handed
+  /// over after stop() closed the handler scope while another one carried the
+  /// wait's, with the settle record's gate set. Strand-confined.
+  std::size_t holdlessPassesInFlight_ = 0U;
+  /// The wait is a frame-holding deferral's: its continuations carry holds,
+  /// and it has a settle record. Strand-confined.
+  bool frameHolding_ = false;
+  /// The stop path's settle was issued; it is issued once. Strand-confined.
+  bool stopSettleIssued_ = false;
   /// Row G-79: this request's deferred wait is server-settleable - the
   /// authorization step deferred it for token verification and handed over the
   /// resume to settle it through. Strand-confined; set when the wait is
   /// established from the request's settle record.
   bool serverSettleable_ = false;
   /// Row G-79: the request's settle record. The stop path flips its verifier
-  /// gate and settles the wait through its held resume. Strand-confined.
+  /// gate and settles the wait through its held resume; a continuation handed
+  /// over without a hold sets the gate too. Strand-confined.
   std::shared_ptr<detail::DeferredSettleRecord> settleRecord_;
 };
 
@@ -1143,6 +1244,7 @@ public:
 
   auto sendResponse(unsigned httpVersion, http::ServerResponse serverResponse) -> void
   {
+    serverResponse = detail::applicationAnswer(std::move(serverResponse));
     if (isLiveResponse(serverResponse))
     {
       startLiveResponse(httpVersion, std::move(serverResponse));
@@ -1297,7 +1399,7 @@ private:
                    }
                    else
                    {
-                     response = makeShuttingDownResponse();
+                     response = detail::shuttingDownResponse();
                    }
                  }
                  else
@@ -1312,7 +1414,7 @@ private:
                    }
                    else
                    {
-                     response = makeShuttingDownResponse();
+                     response = detail::shuttingDownResponse();
                    }
                  }
                  // Row G-79: pick up the settle record the authorization step
@@ -1524,6 +1626,7 @@ public:
 
   auto sendResponse(unsigned httpVersion, http::ServerResponse serverResponse) -> void
   {
+    serverResponse = detail::applicationAnswer(std::move(serverResponse));
     if (isLiveResponse(serverResponse))
     {
       startLiveResponse(httpVersion, std::move(serverResponse));
@@ -1702,7 +1805,7 @@ private:
                    }
                    else
                    {
-                     response = makeShuttingDownResponse();
+                     response = detail::shuttingDownResponse();
                    }
                  }
                  else
@@ -1717,7 +1820,7 @@ private:
                    }
                    else
                    {
-                     response = makeShuttingDownResponse();
+                     response = detail::shuttingDownResponse();
                    }
                  }
                  // Row G-79: pick up the settle record the authorization step

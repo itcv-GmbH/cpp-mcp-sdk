@@ -84,13 +84,22 @@ using DeferredRequestPass = std::function<ServerResponse(const ServerRequest &, 
 /// second pass repeats the request with the verification result.
 struct AuthorizationPass
 {
-  /// First pass of a request that may be deferred; all null for a pass that
-  /// waits for the verifier instead.
+  /// The channel that defers the request for a verification instead of waiting
+  /// for it: set for the first pass of handleRequestDeferrable(), and for a
+  /// second pass over a request that carries a settle record (the runtime's
+  /// frame-holding path) and may repeat a verification that no longer matches
+  /// the request. Null for handleRequest(), for any other second pass, which
+  /// waits for the verifier instead, and for the pass after a repeated
+  /// verification, which does not verify again.
   const std::shared_ptr<const ServerRequest> *request = nullptr;
   const HttpResumeFunction *resume = nullptr;
   const DeferredRequestPass *secondPass = nullptr;
-  /// Second pass: the verification the first pass started.
+  /// Second pass: the verification the previous pass started.
   const DeferredVerification *verified = nullptr;
+  /// The pass after a repeated verification: a verification that still does not
+  /// match the request refuses it as one that could not complete (401
+  /// invalid_token) instead of being repeated again.
+  bool verificationRepeated = false;
   /// Set by the authorization step when it deferred the request. The response
   /// it returned only unwinds the handlers and is discarded.
   bool deferred = false;
@@ -268,8 +277,8 @@ struct StreamableHttpServer::Impl final : std::enable_shared_from_this<Streamabl
 
   /// Verifies without holding this thread: on the verification executor when
   /// one is configured (an explicit choice, so it wins), otherwise through a
-  /// verifier that can wait on its own. Runs with the transport lock held;
-  /// nothing here calls back into the transport.
+  /// verifier that can wait on its own. Runs with no transport lock held (row
+  /// G-26).
   auto verifyWithoutWaiting(const auth::OAuthServerAuthorizationOptions &authorization,
                             const auth::OAuthTokenVerificationRequest &verificationRequest,
                             const AuthorizationPass &pass) const -> FirstPassVerification;
