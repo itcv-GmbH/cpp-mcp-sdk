@@ -9,6 +9,9 @@ Inputs, relative to the repository root:
   with an optional "state": absent (active: the test exists and must pass), "prefix"
   (the test exists, asserts the fixed behaviour and does not pass yet) or "planned"
   (the id is reserved; there is no test yet, so "test" and "case" are optional).
+  An active scenario may carry "not_applicable": {"<record lane>": "<reason>"} for
+  the record lanes (e.g. "L1-unit-windows") on which its test skips itself because the
+  platform cannot run it; every other lane of the scenario must still pass.
 - tests/extensions/rows.json: every requirement row, {"rows": [{"id": "TSK-01",
   "package": "TSK", "required": false, "polarity": "both"}]}
 - tests/**/*.cpp: Catch2 test cases carrying the scenario id as a tag, e.g. [TSK-P-001];
@@ -26,10 +29,11 @@ Fails (exit 1, one line per problem) when:
   "negative-only" row needs only a negative one); prefix and planned scenarios do
   not count;
 - with --evidence DIR --commit SHA: an active scenario has no "pass" result in the
-  evidence records of that commit, or any non-pass result there; a prefix scenario
-  has a "pass" result; a planned scenario has any result. With
-  --require-prefix-evidence, also when a prefix scenario has no "fail", "crash" or
-  "timeout" result for that commit.
+  evidence records of that commit, or any non-pass result there other than "skipped"
+  on a lane its "not_applicable" names; it passes on such a lane (the declaration is
+  stale); a prefix scenario has a "pass" result; a planned scenario has any result.
+  With --require-prefix-evidence, also when a prefix scenario has no "fail", "crash"
+  or "timeout" result for that commit.
 
 Only the standard library is used: the lint job runs it on a bare Python image.
 """
@@ -83,6 +87,7 @@ class Scenario(NamedTuple):
     case: Optional[str]
     source: str
     state: Optional[str] = None
+    not_applicable: Tuple[Tuple[str, str], ...] = ()
 
 
 class Row(NamedTuple):
@@ -235,9 +240,21 @@ def parse_scenario(entry: object, package: str, where: str, problems: List[str])
     if lane in CATCH2_LANES and case is None and not planned:
         problems.append(f'{where}: {scenario_id} is on lane {lane} and needs the Catch2 "case" title')
         ok = False
+    not_applicable = entry.get("not_applicable", {})
+    if not isinstance(not_applicable, dict) or not all(isinstance(reason, str) and reason.strip() for reason in not_applicable.values()):
+        problems.append(f'{where}: {scenario_id} has a malformed "not_applicable" (expected {{"<record lane>": "<reason>"}})')
+        not_applicable = {}
+        ok = False
+    if not_applicable and state is not None:
+        problems.append(f'{where}: {scenario_id} is {state} and cannot declare "not_applicable" lanes')
+        ok = False
+    for record_lane in not_applicable:
+        if isinstance(lane, str) and not record_lane.startswith(lane + "-"):
+            problems.append(f'{where}: {scenario_id} names {record_lane!r} in "not_applicable", which is not a record lane of {lane} (expected {lane}-<name>)')
+            ok = False
     if not ok:
         return None
-    return Scenario(scenario_id, polarity, tuple(rows), lane, test, case, where, state)
+    return Scenario(scenario_id, polarity, tuple(rows), lane, test, case, where, state, tuple(sorted(not_applicable.items())))
 
 
 # --------------------------------------------------------------------------- C++ test scan
@@ -578,9 +595,12 @@ def check_evidence(
                 elif result in PREFIX_FAILURE_RESULTS:
                     prefix_failures.add(scenario.id)
                 continue
+            declared_not_applicable = any(record_lane == lane for record_lane, _ in scenario.not_applicable)
             if result == "pass":
                 passes.add(scenario.id)
-            else:
+                if declared_not_applicable:
+                    problems.append(f'{label}: {scenario.id} passes on lane {lane}, which its "not_applicable" names: drop the declaration')
+            elif not (declared_not_applicable and result == "skipped"):
                 problems.append(f"{label}: {scenario.id} result is {result!r} for commit {commit}")
     for scenario_id in sorted(registry):
         state = registry[scenario_id].state

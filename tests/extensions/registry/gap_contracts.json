@@ -89,7 +89,10 @@
       ],
       "lane": "L1",
       "test": "mcp_sdk_test_concurrency_gap_contracts",
-      "case": "contracts: Client::stop() from a stdio client's request handler returns without throwing"
+      "case": "contracts: Client::stop() from a stdio client's request handler returns without throwing",
+      "not_applicable": {
+        "L1-unit-windows": "the scripted stdio peer is a POSIX shell script"
+      }
     },
     {
       "id": "GAP-N-607",

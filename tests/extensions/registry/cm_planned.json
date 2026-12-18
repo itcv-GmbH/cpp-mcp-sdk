@@ -38,11 +38,11 @@
     {"id": "CM-P-066", "polarity": "positive", "rows": ["CM-03", "CM-16"], "lane": "L1", "test": "mcp_sdk_test_client_model", "case": "client: a transport that only implements send works and its blocking send never occupies an I/O thread"},
     {"id": "CM-P-067", "polarity": "positive", "rows": ["CM-13"], "lane": "L6", "test": "mcp_sdk_test_client_model", "case": "client: session accessors are safe during initialize"},
     {"id": "CM-P-068", "polarity": "positive", "rows": ["CM-08", "F1-10"], "lane": "L1", "test": "mcp_sdk_test_client_model", "case": "client: the last handle dropped inside a callback destroys the client without a reaper"},
-    {"id": "CM-P-069", "polarity": "positive", "rows": ["CM-01", "CM-15"], "lane": "L1", "test": "mcp_sdk_test_client_model", "case": "client: 100 clients created and destroyed change the process thread count by zero"},
+    {"id": "CM-P-069", "polarity": "positive", "rows": ["CM-01", "CM-15"], "lane": "L1", "test": "mcp_sdk_test_client_model", "case": "client: 100 clients created and destroyed change the process thread count by zero", "not_applicable": {"L1-unit-windows": "the test helper does not measure the thread count of the process on Windows"}},
     {"id": "CM-P-070", "polarity": "positive", "rows": ["CM-07", "F1-10"], "lane": "L1", "test": "mcp_sdk_test_client_model", "case": "client: stop called from an SDK-run callback completes and every pending future is ready"},
     {"id": "CM-N-071", "polarity": "negative", "rows": ["CM-13"], "lane": "L6", "test": "mcp_sdk_test_client_model", "case": "client: an accessor never returns a view into state a later initialize replaces"},
     {"id": "CM-N-072", "polarity": "negative", "rows": ["CM-08"], "lane": "L1", "test": "mcp_sdk_test_client_model", "case": "client: no deferred deletion and no reaper thread exist after a client is dropped in a callback"},
-    {"id": "CM-N-073", "polarity": "negative", "rows": ["CM-15"], "lane": "L1", "test": "mcp_sdk_test_client_model", "case": "client: an idle client adds no thread to a running runtime"},
+    {"id": "CM-N-073", "polarity": "negative", "rows": ["CM-15"], "lane": "L1", "test": "mcp_sdk_test_client_model", "case": "client: an idle client adds no thread to a running runtime", "not_applicable": {"L1-unit-windows": "the test helper does not measure the thread count of the process on Windows"}},
 
     {"id": "CM-P-100", "polarity": "positive", "rows": ["CM-09"], "lane": "L1", "test": "mcp_sdk_test_http_client_model", "case": "http client: a timed-out request is cancelled on the wire while its exchange is still open"},
     {"id": "CM-P-101", "polarity": "positive", "rows": ["CM-11"], "lane": "L1", "test": "mcp_sdk_test_http_client_model", "case": "http client: the peer answers the second POST first and the second future is ready first"},
@@ -94,7 +94,7 @@
     {"id": "CM-P-230", "polarity": "positive", "rows": ["CM-10"], "lane": "L1", "test": "mcp_sdk_test_stdio_model", "case": "stdio: a tool handler that awaits sampling gets the reply over a real subprocess"},
     {"id": "CM-P-231", "polarity": "positive", "rows": ["CM-07"], "lane": "L1", "state": "planned", "test": "mcp_sdk_test_stdio_model", "case": "stdio: StdioServerRunner stop returns while the peer keeps its end open"},
     {"id": "CM-P-232", "polarity": "positive", "rows": ["CM-07"], "lane": "L1", "state": "planned", "test": "mcp_sdk_test_stdio_model", "case": "stdio: CombinedServerRunner stop stops both transports"},
-    {"id": "CM-N-233", "polarity": "negative", "rows": ["CM-03"], "lane": "L1", "test": "mcp_sdk_test_stdio_model", "case": "stdio: the reader thread never runs a handler"},
+    {"id": "CM-N-233", "polarity": "negative", "rows": ["CM-03"], "lane": "L1", "test": "mcp_sdk_test_stdio_model", "case": "stdio: the reader thread never runs a handler", "not_applicable": {"L1-unit-windows": "the scripted child is a POSIX shell script"}},
 
     {"id": "CM-P-250", "polarity": "positive", "rows": ["CM-16"], "lane": "L1", "state": "planned", "test": "mcp_sdk_test_examples_unchanged", "case": "examples: every example that used no removed API builds and passes with unchanged source"},
     {"id": "CM-N-251", "polarity": "negative", "rows": ["CM-16"], "lane": "L1", "state": "planned", "test": "mcp_sdk_test_examples_unchanged", "case": "compatibility: a legacy RequestHandler whose future is pending occupies no I/O thread"},

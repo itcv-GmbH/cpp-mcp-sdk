@@ -19,7 +19,7 @@ COMMIT = "0123456789abcdef0123456789abcdef01234567"
 OTHER_COMMIT = "fedcba9876543210fedcba9876543210fedcba98"
 
 
-def scenario(scenario_id, rows, lane="L1", test="mcp_sdk_test_ext_tasks", case=None, state=None):
+def scenario(scenario_id, rows, lane="L1", test="mcp_sdk_test_ext_tasks", case=None, state=None, not_applicable=None):
     polarity = "positive" if "-P-" in scenario_id else "negative"
     entry = {"id": scenario_id, "polarity": polarity, "rows": rows, "lane": lane, "test": test}
     if lane in ("L1", "L2"):
@@ -28,6 +28,8 @@ def scenario(scenario_id, rows, lane="L1", test="mcp_sdk_test_ext_tasks", case=N
         entry["case"] = case
     if state is not None:
         entry["state"] = state
+    if not_applicable is not None:
+        entry["not_applicable"] = not_applicable
     return entry
 
 
@@ -289,6 +291,72 @@ class EvidenceTests(GateTestBase):
     def test_short_commit_is_refused(self):
         self.write_valid_tsk()
         self.assertProblem("--commit must be a full 40-character", self.repo.problems(evidence=True, commit=COMMIT[:12]))
+
+
+class NotApplicableLaneTests(GateTestBase):
+    WINDOWS = {"L1-unit-windows": "the scripted child is a POSIX shell script"}
+    PASSES = [("TSK-P-001", "pass"), ("TSK-N-001", "pass")]
+
+    def write_tsk(self, not_applicable, state=None):
+        self.repo.write_rows([("TSK-01", False, "both"), ("TSK-02", False, "both")])
+        self.repo.write_registry(
+            "TSK", [scenario("TSK-P-001", ["TSK-01"], state=state, not_applicable=not_applicable), scenario("TSK-N-001", ["TSK-01"])]
+        )
+        prefix_tag = "[cm-prefix]" if state == "prefix" else ""
+        self.repo.write_cases([("case TSK-P-001", "[TSK-P-001]" + prefix_tag), ("case TSK-N-001", "[TSK-N-001]")])
+
+    def write_windows(self, result):
+        self.repo.write_evidence("windows", COMMIT, "L1-unit-windows", [("TSK-P-001", result), ("TSK-N-001", "pass")])
+
+    def test_a_skip_on_a_declared_lane_is_accepted(self):
+        self.write_tsk(self.WINDOWS)
+        self.repo.write_evidence("linux", COMMIT, "L1-unit-linux", self.PASSES)
+        self.write_windows("skipped")
+        self.assertEqual(self.repo.problems(evidence=True), [])
+
+    def test_a_skip_on_an_undeclared_lane_still_fails(self):
+        self.write_tsk(self.WINDOWS)
+        self.repo.write_evidence("linux", COMMIT, "L1-unit-linux", self.PASSES)
+        self.repo.write_evidence("macos", COMMIT, "L1-unit-macos", [("TSK-P-001", "skipped"), ("TSK-N-001", "pass")])
+        self.assertEqual(self.repo.problems(evidence=True), [f"evidence/macos.json: TSK-P-001 result is 'skipped' for commit {COMMIT}"])
+
+    def test_other_results_on_a_declared_lane_still_fail(self):
+        for result in ("fail", "not-run"):
+            with self.subTest(result=result):
+                self.write_tsk(self.WINDOWS)
+                self.repo.write_evidence("linux", COMMIT, "L1-unit-linux", self.PASSES)
+                self.write_windows(result)
+                self.assertEqual(self.repo.problems(evidence=True), [f"evidence/windows.json: TSK-P-001 result is {result!r} for commit {COMMIT}"])
+
+    def test_a_pass_on_a_declared_lane_reports_the_stale_declaration(self):
+        self.write_tsk(self.WINDOWS)
+        self.repo.write_evidence("linux", COMMIT, "L1-unit-linux", self.PASSES)
+        self.write_windows("pass")
+        self.assertEqual(
+            self.repo.problems(evidence=True),
+            ['evidence/windows.json: TSK-P-001 passes on lane L1-unit-windows, which its "not_applicable" names: drop the declaration'],
+        )
+
+    def test_a_scenario_skipped_on_every_lane_has_no_pass(self):
+        self.write_tsk(self.WINDOWS)
+        self.write_windows("skipped")
+        self.assertEqual(self.repo.problems(evidence=True), [f"TSK-P-001: no pass result in the evidence for commit {COMMIT}"])
+
+    def test_malformed_declarations_fail(self):
+        cases = (
+            ({"L1-unit-windows": " "}, 'malformed "not_applicable"'),
+            (["L1-unit-windows"], 'malformed "not_applicable"'),
+            ({"L1": "no lane of its own"}, "which is not a record lane of L1"),
+            ({"L2-auth-off": "another lane"}, "which is not a record lane of L1"),
+        )
+        for value, fragment in cases:
+            with self.subTest(value=value):
+                self.write_tsk(value)
+                self.assertProblem(fragment, self.repo.problems())
+
+    def test_a_prefix_scenario_cannot_declare_lanes(self):
+        self.write_tsk(self.WINDOWS, state="prefix")
+        self.assertProblem('TSK-P-001 is prefix and cannot declare "not_applicable" lanes', self.repo.problems())
 
 
 class CommandLineTests(GateTestBase):
