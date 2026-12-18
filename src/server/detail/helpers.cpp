@@ -811,8 +811,18 @@ auto parseModernRequestMeta(const std::optional<jsonrpc::JsonValue> &params) -> 
 
 auto isModernRequest(const std::optional<jsonrpc::JsonValue> &params) -> bool
 {
-  const ModernRequestMeta meta = parseModernRequestMeta(params);
-  return meta.present && meta.protocolVersion == mcp::sdk::kProtocolVersion20260728;
+  if (!params.has_value() || !params->is_object() || !params->contains("_meta") || !(*params)["_meta"].is_object())
+  {
+    return false;
+  }
+
+  const jsonrpc::JsonValue &metaJson = (*params)["_meta"];
+  if (!metaJson.contains(mcp::jsonrpc::meta::kProtocolVersionKey) || !metaJson[mcp::jsonrpc::meta::kProtocolVersionKey].is_string())
+  {
+    return false;
+  }
+
+  return metaJson[mcp::jsonrpc::meta::kProtocolVersionKey].as_string_view() == mcp::sdk::kProtocolVersion20260728;
 }
 
 auto makeUnsupportedProtocolVersionResponse(const jsonrpc::RequestId &requestId, std::string_view requested) -> jsonrpc::Response

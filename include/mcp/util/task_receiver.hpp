@@ -12,6 +12,7 @@
 #include <string_view>
 #include <unordered_map>
 
+#include <mcp/detail/completion.hpp>
 #include <mcp/export.hpp>
 #include <mcp/jsonrpc/all.hpp>
 #include <mcp/sdk/error_reporter.hpp>
@@ -90,6 +91,10 @@ public:
 
   auto handleTasksGetRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response;
   auto handleTasksResultRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response;
+  /// The `tasks/result` that parks no thread: it registers @p completion with
+  /// the task store and calls it with the response once the task reaches a
+  /// terminal state (or at once when the outcome is already known).
+  auto handleTasksResultRequestAsync(const jsonrpc::RequestContext &context, const jsonrpc::Request &request, ::mcp::detail::Completion<jsonrpc::Response> completion) -> void;
   auto handleTasksListRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response;
   auto handleTasksCancelRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response;
 
@@ -138,8 +143,20 @@ private:
     bool terminal = false;
   };
 
+  /// A status notification waiting for delivery: the request context and the
+  /// task state the mutation observed. Captured so the sink can run off the
+  /// mutating thread's lock.
+  struct PendingStatusNotification
+  {
+    jsonrpc::RequestContext context;
+    Task task;
+  };
+
   auto rememberNotifiedTaskStateLocked(const std::string &taskId, NotifiedTaskState state) -> void;
   auto notifyStatusObserver(const jsonrpc::RequestContext &context, const TaskRecordResult &result) -> void;
+  /// Delivers queued status notifications in mutation order, calling the sink
+  /// outside statusNotifyMutex_ so a blocked peer never holds that lock.
+  auto drainStatusNotifications() -> void;
   [[nodiscard]] auto cancellationState(std::string_view taskId) const -> std::shared_ptr<CancellationState>;
 
   std::shared_ptr<TaskStore> store_;
@@ -148,10 +165,14 @@ private:
   TaskStatusObserver statusObserver_;
   // Serializes status notifications and remembers the revision/state last
   // reported per task, so a subscriber never sees an older state of a task
-  // after a newer one without swallowing sub-second updates.
+  // after a newer one without swallowing sub-second updates. The sink itself
+  // runs outside this lock (drainStatusNotifications).
   std::recursive_mutex statusNotifyMutex_;
   std::unordered_map<std::string, NotifiedTaskState> notifiedTaskStates_;
   std::deque<std::string> notifiedTaskOrder_;
+  // Status notifications awaiting the drainer, in mutation order.
+  std::deque<PendingStatusNotification> statusNotifyQueue_;
+  bool statusNotifyDraining_ = false;
   mutable std::mutex cancellationMutex_;
   std::unordered_map<std::string, std::shared_ptr<CancellationState>> cancellations_;
   sdk::ErrorReporter errorReporter_;

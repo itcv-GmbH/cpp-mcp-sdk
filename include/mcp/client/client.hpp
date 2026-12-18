@@ -1,29 +1,21 @@
 #pragma once
 
-#include <atomic>
+#include <chrono>
 #include <cstddef>
-#include <cstdint>
-#include <exception>
 #include <functional>
 #include <future>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <thread>
-#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
-#include <boost/asio/thread_pool.hpp>
 #include <mcp/client/client_initialize_configuration.hpp>
 #include <mcp/client/client_protocol_mode.hpp>
 #include <mcp/client/client_subscription.hpp>
-#include <mcp/client/detail/cache_eligibility.hpp>
-#include <mcp/client/detail/client_result_cache.hpp>
 #include <mcp/client/discover_result.hpp>
 #include <mcp/client/elicitation_action.hpp>
 #include <mcp/client/elicitation_context.hpp>
@@ -63,7 +55,6 @@
 #include <mcp/server/subscription.hpp>
 #include <mcp/session.hpp>
 #include <mcp/transport/all.hpp>
-#include <mcp/transport/http/shared_header_state.hpp>
 #include <mcp/transport/transport.hpp>
 #include <mcp/util/all.hpp>
 
@@ -107,22 +98,38 @@ namespace mcp::client
  * 3. Configuration methods may be called at any time.
  *
  * @par Callback Threading Rules:
- * Note: SessionOptions::threading is defined but not currently utilized by the runtime.
- * Actual callback threading behavior:
+ * Handlers run on the handler executor of the client's runtime
+ * (lifecycle::session::SessionOptions::runtime; runtime::Runtime::shared() when unset), never on
+ * the thread a transport reads on:
  *
- * - Handler callbacks (RootsProvider, SamplingCreateMessageHandler, FormElicitationHandler,
- *   UrlElicitationHandler, UrlElicitationCompletionHandler): Invoked directly on the router/I/O
- *   thread. These callbacks must be fast and non-blocking.
- * - ResponseCallback (used with sendRequestAsync): Dispatched to an internal single-threaded
- *   boost::asio::thread_pool to avoid blocking the I/O thread.
- *
- * Callback types and their threading:
- * - RootsProvider - Serial invocation, router/I/O thread
- * - SamplingCreateMessageHandler - Serial invocation, router/I/O thread
- * - FormElicitationHandler - Serial invocation, router/I/O thread
- * - UrlElicitationHandler - Serial invocation, router/I/O thread
- * - UrlElicitationCompletionHandler - Serial invocation, router/I/O thread
- * - ResponseCallback (async) - Serial invocation, internal callback dispatch thread pool
+ * - Request handlers (RootsProvider, SamplingCreateMessageHandler, FormElicitationHandler,
+ *   UrlElicitationHandler and the handlers of registerRequestHandler()) run for every request the
+ *   peer sends, also for one passed to handleMessage(). Handlers of different requests may run at
+ *   the same time. A handler may block, and may wait for the answer to a request it sends to the
+ *   peer. With lifecycle::session::SessionOptions::handlerConcurrency set to
+ *   jsonrpc::HandlerConcurrency::kSerial the handlers of the requests the peer sends run one at
+ *   a time instead, in the order the requests arrived and in one queue with the notification
+ *   handlers and response callbacks below, and so does the work of a task-augmented request. A
+ *   handler that blocks then holds back everything behind it; it may still wait for the future
+ *   of sendRequest().
+ * - Notification handlers (UrlElicitationCompletionHandler, the handlers of
+ *   registerNotificationHandler() and the handlers of subscriptions/listen streams: listen(),
+ *   listenTasks(), dispatchSubscriptionListen(), registerSubscriptionHandler()) run one at a
+ *   time, in the order the notifications arrived, also for one passed to handleNotification()
+ *   or handleMessage().
+ * - handleRequest() runs the handler on the calling thread and returns its answer, also with
+ *   kSerial. On runtime::Runtime::manual() the handler runs when the runtime is polled
+ *   instead, with kSerial in the queue above.
+ * - A ResponseCallback (sendRequestAsync) runs once, on the handler executor too, one at a time
+ *   with the notification handlers and in the order the responses arrived. It gets an error
+ *   response when the request could not be sent, timed out, or was still pending when stop()
+ *   ran; stop() returns after the callback has run.
+ * - The ErrorReporter of the session options is called on the handler executor as well, in the
+ *   queue of the notification handlers, whatever thread found the error. A report whose turn
+ *   comes after stop() has begun is dropped. Two exceptions: what create() reports while it
+ *   builds the client is reported on the calling thread; and once the runtime has been shut
+ *   down no handler executor is left, so a report is then made on the thread of the
+ *   application that ran into the error, like every callback that is still queued.
  *
  * @section Exceptions
  *
@@ -153,6 +160,15 @@ namespace mcp::client
  *   reports such a failure of its probe the same way. The response future of sendRequest()
  *   holds that exception rather than a -32603 error response. In legacy mode a send failure
  *   stays a -32603 error response whose data names the cause.
+ * - The synchronous calls of the HTTP transport hand over an exception the caller owns for
+ *   the listed types: the object that reaches a catch frame is a fresh copy created on the
+ *   calling thread, never the object the transport operation stored, so a caller that catches
+ *   by reference never races the release of the stored one by the thread the operation ended
+ *   on. The listed types - the SDK's own error types (the auth error types,
+ *   transport::http::HttpStatusError and the common std subtypes) - reach the caller as
+ *   themselves, matched by exact type only; every other type, the application's own included,
+ *   crosses as it is so its dynamic type reaches the caller, and keeps the residual window the
+ *   client-layer handover documents.
  *
  * @subsection Operation Methods (noexcept)
  * - session() noexcept
@@ -169,23 +185,20 @@ namespace mcp::client
  * - UrlElicitationHandler: Exceptions are caught and converted to JSON-RPC error responses
  *   (internal error with the exception message included)
  * - Notification handlers: Exceptions are not converted to error responses (notifications have
- *   no response); they propagate to the caller or are handled by the transport's error handling
+ *   no response); they are reported through the error reporter
  */
 class MCP_SDK_EXPORT Client : public std::enable_shared_from_this<Client>
 {
 public:
   /// Default limit on concurrent active subscriptions/listen streams per Client
-  /// (bounds OS threads on Streamable HTTP and active subscription state).
+  /// (bounds the open response streams on Streamable HTTP and the subscription state).
   static constexpr std::size_t kDefaultMaxConcurrentSubscriptions = 64U;
 
   static auto create(lifecycle::session::SessionOptions options = {}) -> std::shared_ptr<Client>;
-
-  /// Waits until any Client whose last shared_ptr was released on a
-  /// client-owned thread has finished destruction and joins the deferred
-  /// deletion worker.
-  /// @throws std::logic_error if called from any Client- or Router-owned thread.
-  static auto waitForDeferredDeletions() -> void;
   explicit Client(std::shared_ptr<Session> session, sdk::ErrorReporter errorReporter = {});
+  /// Stops the client (see stop()), on the thread that drops the last reference; that may be a
+  /// handler or callback of this client. What the client holds (handlers, the transport) is
+  /// destroyed once the calls the client made, that one included, have returned.
   ~Client() noexcept;
 
   Client(const Client &) = delete;
@@ -231,7 +244,8 @@ public:
   // confirms a modern peer.
   auto activeProtocolMode() const noexcept -> ClientProtocolMode;
   // Version in use for per-request _meta (stateless), or nullopt until the
-  // probe resolves.
+  // probe resolves. The view is valid for as long as the session (session())
+  // lives.
   auto selectedProtocolVersion() const noexcept -> std::optional<std::string_view>;
 
   // Typed modern server/discover support. Sends the probe with the current
@@ -306,13 +320,20 @@ public:
   auto dispatchSubscriptionListen(jsonrpc::JsonValue params, lifecycle::session::RequestOptions options = {}, jsonrpc::NotificationHandler handler = nullptr)
     -> std::pair<jsonrpc::RequestId, std::future<jsonrpc::Response>>;
   auto registerSubscriptionHandler(std::string subscriptionId, jsonrpc::NotificationHandler handler) -> void;
+  /// Removes the handler. It does not wait for a call of it that is in progress; only stop()
+  /// does.
   auto unregisterSubscriptionHandler(const std::string &subscriptionId) -> void;
   // Cancels an active listen stream: on 2026-07-28 Streamable HTTP by closing
   // its response stream (the cancellation signal there), otherwise via
-  // notifications/cancelled, after which the server closes the stream. Either
-  // way the future from dispatchSubscriptionListen resolves. Does not
-  // unregister the subscription handler; call unregisterSubscriptionHandler
-  // when the future resolves if no reissue is planned.
+  // notifications/cancelled, after which the server closes the stream. A
+  // transport of the application gets notifications/cancelled; when it sends
+  // through the SDK's Streamable HTTP transport, that notification closes the
+  // response stream instead of being posted. The stream ends on this side at
+  // once, whether or not the cancellation reaches the server: the future from
+  // dispatchSubscriptionListen resolves, the subscription handler is removed
+  // and the slot is free. A cancellation that cannot be sent goes to the error
+  // reporter. Like unregisterSubscriptionHandler(), it does not wait for a
+  // handler call that is in progress.
   auto cancelSubscription(const jsonrpc::RequestId &subscriptionId) -> void;
 
   // Subscriptions: opens a long-lived `subscriptions/listen` stream
@@ -404,26 +425,72 @@ public:
   }
 
   /// Starts the session and the transport. In kStateless mode it then sends the
-  /// server/discover probe: a legacy answer selects kLegacy, and an
+  /// server/discover probe and waits for it: a legacy answer selects kLegacy, and an
   /// authorization failure is thrown (see Exceptions) with the client left
-  /// started and the era unresolved.
+  /// started and the era unresolved. On runtime::Runtime::manual() it does not wait: the
+  /// probe runs when the runtime is polled. sendRequest() and sendRequestAsync() never wait
+  /// for a probe that is running: their request is sent when the probe has ended, and an
+  /// authorization failure of the probe is what their future or callback reports. The typed
+  /// methods and sendNotification() wait for the probe on the calling thread.
   auto start() -> void;
-  /// Stops the transport, router timeout worker, subscription workers, internal
-  /// pools, and session so no Client or Router thread can call into this Client
-  /// after stop() returns. Calling stop() from a sendRequestAsync response
-  /// callback returns immediately if another stop() is already in progress, or
-  /// otherwise completes shutdown and defers only the callback-pool join to the
-  /// next external stop() or ~Client(). Calling stop() from any other Client-
-  /// or Router-owned thread (inbound request/notification handlers, listen()
-  /// handlers, task-augmented async workers, or router timeout callbacks) is
-  /// not allowed and throws std::logic_error without mutating state.
+  /// Stops the transport and the session, ends every subscription, answers every request that
+  /// is still pending with an error, and waits for the request handlers, notification handlers
+  /// and response callbacks that run. What the peer sent before and has not reached a handler
+  /// yet either reaches it before stop() returns or never: a request whose handler has not
+  /// started is not handled, and the work of a task-augmented request that has not started is
+  /// not run; the peer gets no notifications/tasks/status for that task. Nothing of what was
+  /// going on calls into the application after stop() has returned, with one exception: a
+  /// call of the token provider, of a RequestExecutor, of dnsResolver or of addressFilter for
+  /// the HTTP transport's session DELETE that is still running when the DELETE is given up
+  /// (at sessionTerminationTimeout, or at the end of the timeout of stop(timeout) when that
+  /// comes first) goes on, and no call follows it; the token of that DELETE is asked for with
+  /// accessToken() alone. A call made on a stopped client fails: a request handed to
+  /// handleRequest() is answered with an error and reaches no handler, and the callback of a
+  /// sendRequestAsync() made then gets its error on the handler executor.
+  /// stop() may be called on every thread and more than once: the transport is stopped
+  /// once, and each call returns when the client has stopped. A request handler, a notification
+  /// handler (the handler of a listen() stream included), a response callback and the work of
+  /// a task-augmented request may call stop(); it then does not wait for the handler or
+  /// callback it was called from, nor for callbacks queued behind that one. stop() waits for a
+  /// hook of the HTTP transport that is being called: the token provider, waitBeforeReconnect,
+  /// reconnectDelay, a RequestExecutor, dnsResolver and addressFilter (apart from the calls
+  /// for the DELETE named above). A stop() made from inside a handler, a callback or such a
+  /// hook while another call of stop() is waiting waits for no call into the application:
+  /// the other stop() waits for them, and for the call this one was made from (two stops
+  /// made from inside two such calls would else wait for each other). A
+  /// sendNotification(), or a send of the legacy HTTP+SSE fallback, that waits on its thread
+  /// for a RequestExecutor that is busy (serializeExecutorCalls) ends with an error when
+  /// stop() begins, so a handler that makes such a call does not keep a stop() waiting that
+  /// the executor makes.
   auto stop() -> void;
+  /// stop() that waits no longer than @p timeout for the calls into the application that are
+  /// running: handlers, callbacks, and the hooks of the HTTP transport that stop() waits for.
+  /// Returns true when the client has stopped as after stop(). Returns false when such a call
+  /// was still running at the end of @p timeout. The transport and the session have stopped
+  /// then as well, every pending request has been answered with an error, and no request
+  /// handler starts any more. The call that is running goes on: the answer of a request
+  /// handler is dropped, and the notification handlers and callbacks queued behind it run
+  /// once it has returned. stop() and the destructor wait for them; the HTTP transport's
+  /// session DELETE, which a stop that gave up waiting for a hook has not sent, is sent by
+  /// the stop() or destructor that finds the hook returned, unless that one is itself
+  /// called from inside a call the transport makes. A call that returns without waiting
+  /// because another stop() waits (see stop()) returns true.
+  /// It also returns false when the stop() of another thread was still stopping the
+  /// transport and the pending requests at the end of @p timeout: that stop goes on, and
+  /// this call has changed nothing.
+  /// @p timeout bounds what the call waits for, not what it runs itself: the stop() of a
+  /// transport of the application, the shutdown of a stdio child (transport::StdioClientOptions),
+  /// the session DELETE (at most as long as @p timeout leaves), and the queued callbacks that
+  /// a call on runtime::Runtime::manual() or on a thread of the handler executor runs.
+  [[nodiscard]] auto stop(std::chrono::milliseconds timeout) -> bool;
   auto sendRequest(std::string method, jsonrpc::JsonValue params, lifecycle::session::RequestOptions options = {}) -> std::future<jsonrpc::Response>;
   auto sendRequestAsync(std::string method, jsonrpc::JsonValue params, const lifecycle::session::ResponseCallback &callback, lifecycle::session::RequestOptions options = {})
     -> void;
   auto sendNotification(std::string method, std::optional<jsonrpc::JsonValue> params = std::nullopt) -> void;
 
   auto registerRequestHandler(std::string method, jsonrpc::RequestHandler handler) -> void;
+  auto registerRequestHandler(std::string method, jsonrpc::AsyncRequestHandler handler) -> void;
+  auto registerAsyncRequestHandler(std::string method, jsonrpc::AsyncRequestHandler handler) -> void;
   auto registerNotificationHandler(std::string method, jsonrpc::NotificationHandler handler) -> void;
 
   auto handleRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> std::future<jsonrpc::Response>;
@@ -483,187 +550,10 @@ public:
   [[nodiscard]] auto validateResultType(std::string_view method, const jsonrpc::JsonValue &result) const -> std::string;
 
 private:
-  struct SendAuthContextCapture;
-  struct ActiveSubscription;
-  struct SubscriptionWorker;
-  struct DrainedSubscriptions;
-
-  enum class ToolSchemaUpdateMode : std::uint8_t
-  {
-    kReplace,
-    kMerge,
-  };
-
-  enum class ProbeGateOutcome : std::uint8_t
-  {
-    kProceed,
-    kTransportNotAttached,
-    kTransportNotRunning,
-  };
-  auto nextRequestId() -> jsonrpc::RequestId;
-  auto applyInitializeDefaults(jsonrpc::Request &request) const -> void;
-  auto applyModernMeta(jsonrpc::Request &request, const lifecycle::session::RequestOptions &options) const -> void;
-  auto dispatchOutboundMessage(jsonrpc::Message message) -> void;
-  static auto requestSchemaKey(const jsonrpc::RequestId &id) -> std::string;
-  auto isPendingInitializeResponse(const jsonrpc::Response &response) const -> bool;
-  auto postManagedTask(std::function<void()> task) -> bool;
-  auto postCallbackTask(std::function<void()> task) -> bool;
-  auto drainActiveSubscriptionsLocked() -> DrainedSubscriptions;
-  auto cancelSubscriptionsForStop(const std::shared_ptr<transport::Transport> &transport, const std::vector<std::shared_ptr<ActiveSubscription>> &activeSubscriptions) -> void;
-  auto sendNotificationWithoutProbe(std::string method, std::optional<jsonrpc::JsonValue> params) -> void;
-  auto reapFinishedSubscriptionWorkers() -> void;
-  auto finishSubscription(const std::string &idKey, std::optional<jsonrpc::Response> response, const std::exception_ptr &failure) -> void;
-  auto abortRouterRequest(const jsonrpc::RequestId &requestId, std::string_view reason) -> void;
-  auto abortAllInFlightRequests(std::string_view reason) -> void;
-  auto handleTransportDisconnected(std::string_view reason) -> void;
-  auto registerRequestSendState(const std::string &requestKey, const std::optional<jsonrpc::JsonValue> &inputSchema, const std::shared_ptr<SendAuthContextCapture> &authCapture)
-    -> void;
-  auto clearRequestSendState(const std::string &requestKey) noexcept -> void;
-  // Sends one subscriptions/listen request on a managed subscription worker
-  // (see dispatchSubscriptionListen) and reports how its stream ended: the
-  // final response, or the exception that ended it. @p onStreamEnd runs
-  // exactly once. Returns the request id.
-  using SubscriptionStreamEnd = std::function<void(const jsonrpc::RequestId &, std::optional<jsonrpc::Response>, const std::exception_ptr &)>;
-  auto startSubscriptionListen(jsonrpc::JsonValue params,
-                               const lifecycle::session::RequestOptions &options,
-                               jsonrpc::NotificationHandler handler,
-                               SubscriptionStreamEnd onStreamEnd) -> jsonrpc::RequestId;
-  auto effectiveAuthContext(const lifecycle::session::RequestOptions &options) const -> std::string;
-  auto resolveStoreAuthContext(const lifecycle::session::RequestOptions &options, const std::shared_ptr<SendAuthContextCapture> &capture) const -> std::string;
-  static auto canStoreResponseInCache(const lifecycle::session::RequestOptions &options, const std::shared_ptr<SendAuthContextCapture> &capture) -> bool;
-  auto updateTransportAuthContext(const std::optional<std::string> &bearerToken) -> void;
-  // Stateless-mode helpers: coalesced server/discover probe with legacy
-  // fallback, and transparent single retry on UnsupportedProtocolVersionError
-  // (-32022).
-  auto claimProbeSlot(std::shared_ptr<transport::Transport> &transport, std::shared_ptr<std::promise<void>> &ownProbePromise) -> std::optional<ProbeGateOutcome>;
-  auto resolveProtocolModeBeforeSend() -> ProbeGateOutcome;
-  auto ensureProtocolModeResolvedOrThrow() -> void;
-  // discover() without unwrapping: an authorization failure is thrown wrapped
-  // (client.cpp), so the probe can tell it apart from a legacy answer.
-  auto discoverPeer(lifecycle::session::RequestOptions options) -> DiscoverResult;
-  // One server/discover exchange with the active protocol version, sent as a
-  // 2026-07-28 HTTP request whatever mode the client is in. Returns the
-  // version it requested and the response.
-  auto sendDiscoverRequest(const lifecycle::session::RequestOptions &options, const std::shared_ptr<transport::http::SharedHeaderState> &headerState)
-    -> std::pair<std::string, jsonrpc::Response>;
-  // Switches the client to stateless mode with what a DiscoverResult says.
-  auto adoptDiscoverResult(const jsonrpc::JsonValue &result) -> DiscoverResult;
-  // The authorization failure (HTTP 401/403 or token provider exception)
-  // recorded while sending request @p id, if any; removes the record. Every
-  // router_.sendRequest() call is followed by this call.
-  auto takeAuthorizationFailure(const jsonrpc::RequestId &id) -> std::exception_ptr;
-  auto sendRequestWithAuthCapture(std::string method, jsonrpc::JsonValue params, lifecycle::session::RequestOptions options, std::shared_ptr<SendAuthContextCapture> authCapture)
-    -> std::future<jsonrpc::Response>;
-  auto dispatchModernRequest(jsonrpc::Request request, lifecycle::session::RequestOptions options, std::shared_ptr<SendAuthContextCapture> authCapture = nullptr)
-    -> std::future<jsonrpc::Response>;
-  static auto extractRetryVersion(const jsonrpc::Response &response) -> std::optional<std::string>;
-  // Pushes the selected stateless version into the shared HTTP header state
-  // so MCP-Protocol-Version (and modern routing headers) match _meta.
-  auto syncHttpProtocolVersionHeader() -> void;
-  // Records tool input schemas of a tools/list page (used by the HTTP header
-  // annotation provider for Mcp-Param-* emission). Fresh first pages replace;
-  // continuation cursor pages merge.
-  auto recordToolSchemas(const ListToolsResult &result, ToolSchemaUpdateMode mode) -> void;
-  // Builds Mcp-Param-{name} headers for a tools/call message from the
-  // recorded input schemas (2026-07-28, SEP-2243).
-  auto buildMcpParamHeaders(const jsonrpc::Message &message) const -> transport::http::HeaderList;
-  // Modern Streamable HTTP header provider: extension `Mcp-Name` (F1-04)
-  // plus buildMcpParamHeaders.
-  auto buildModernRequestHeaders(const jsonrpc::Message &message) const -> transport::http::HeaderList;
-  // F1-07: @p resultType is registered for @p method by an extension both
-  // peers negotiated.
-  auto isExtensionResultTypeAccepted(std::string_view method, std::string_view resultType) const -> bool;
-  // Drives a modern request through the MRTR round-trip loop (stateless
-  // mode): build attempt -> dispatch -> accept, bounded to a few retries.
-  // `didRetry` (optional) reports whether the returned response was produced
-  // by a retry attempt (i.e. carried inputResponses/requestState); such
-  // results must not be cached.
-  auto runModernRound(std::string_view method,
-                      jsonrpc::JsonValue params,
-                      lifecycle::session::RequestOptions options,
-                      bool *didRetry = nullptr,
-                      const std::shared_ptr<SendAuthContextCapture> &authCapture = nullptr) -> jsonrpc::Response;
-  // Shared tools/call result parsing (callTool, callToolOrTask).
-  auto parseToolCallResponse(const jsonrpc::Response &response, bool modern) const -> ToolCallOutcome;
-  auto isStatelessActive() const -> bool;
-  auto defaultMrtrInputFetcher() const -> mrtr::MrtrRoundTrip::InputFetcher;
-
-  // Teardown invariant: Client::stop() stops the transport, aborts in-flight
-  // requests, stops and joins router_'s timeout worker, and joins every worker
-  // pool/thread before returning, so no Client or Router thread can touch this
-  // Client after stop() returns. As a second line of defense in ~Client(),
-  // member declaration order guarantees reverse-order destruction tears down
-  // subscriptionWorkers_ -> asyncWorkPool_ -> callbackDispatchPool_ -> router_
-  // while transport_, per-request/subscription maps, errorReporter_, session_,
-  // and mutex_ are still alive (transport_ is already stopped by stop()).
-  mutable std::mutex stopMutex_;
-  mutable std::mutex mutex_;
-  std::shared_ptr<Session> session_;
-  ClientInitializeConfiguration initializeConfiguration_;
-  ClientProtocolMode protocolMode_ = ClientProtocolMode::kLegacy;
-  ClientProtocolMode activeMode_ = ClientProtocolMode::kLegacy;
-  bool protocolModeExplicit_ = false;
-  bool probeAttempted_ = false;
-  std::shared_future<void> inFlightProbe_;
-  std::optional<std::thread::id> inFlightProbeThread_;
-  std::string activeProtocolVersion_ {std::string(kStatelessProtocolVersion)};
-  /// Capabilities advertised by the last successful stateless discover.
-  std::optional<lifecycle::session::ServerCapabilities> discoveredServerCapabilities_;
-  std::optional<RootsProvider> rootsProvider_;
-  std::optional<SamplingCreateMessageHandler> samplingCreateMessageHandler_;
-  std::optional<FormElicitationHandler> formElicitationHandler_;
-  std::optional<UrlElicitationHandler> urlElicitationHandler_;
-  std::optional<UrlElicitationCompletionHandler> urlElicitationCompletionHandler_;
-  std::unordered_set<std::string> pendingUrlElicitationIds_;
-  std::shared_ptr<util::TaskReceiver> taskReceiver_;
-  std::atomic<bool> asyncWorkEnabled_ {true};
-  std::atomic<bool> callbackDispatchEnabled_ {true};
-  std::atomic<bool> subscriptionsEnabled_ {true};
-  std::size_t maxConcurrentSubscriptions_ = kDefaultMaxConcurrentSubscriptions;
-  std::optional<jsonrpc::RequestId> pendingInitializeRequestId_;
-  std::int64_t nextRequestId_ = 1;
-  sdk::ErrorReporter errorReporter_;
-  std::shared_ptr<transport::Transport> transport_;
-  /// Fingerprint of the transport credentials (never the raw token);
-  /// nullopt when the transport carries no explicit authorization identity.
-  std::optional<std::string> dynamicAuthContext_;
-  /// Token provider of the HTTP transport connectHttp attached; private cache entries are
-  /// scoped by its authorization context (one per access token).
-  std::shared_ptr<auth::AccessTokenProvider> transportTokenProvider_;
-  detail::ClientResultCache resultCache_;
-  /// Shared HTTP header state retained from connectHttp so stateless
-  /// version selection can drive the MCP-Protocol-Version header.
-  std::shared_ptr<transport::http::SharedHeaderState> httpHeaderState_;
-  /// Modern MRTR input fetcher (see setMrtrInputFetcher).
-  mrtr::MrtrRoundTrip::InputFetcher mrtrInputFetcher_;
-  /// Active subscriptions/listen notification demux, keyed by the listen
-  /// request id (io.modelcontextprotocol/subscriptionId).
-  std::unordered_map<std::string, jsonrpc::NotificationHandler> subscriptionHandlers_;
-  /// Open subscriptions/listen streams, keyed like subscriptionHandlers_.
-  std::unordered_map<std::string, std::shared_ptr<ActiveSubscription>> activeSubscriptions_;
-  /// Last-known tool input schemas by tool name, for Mcp-Param-* emission.
-  std::unordered_map<std::string, jsonrpc::JsonValue> toolInputSchemas_;
-  /// Per-request schemas consumed synchronously by the HTTP annotation
-  /// provider, keyed by JSON-RPC request id.
-  std::unordered_map<std::string, jsonrpc::JsonValue> requestInputSchemas_;
-  /// Per-request authorization-context captures for cacheable methods, keyed
-  /// like requestInputSchemas_ and consumed synchronously by
-  /// dispatchOutboundMessage.
-  std::unordered_map<std::string, std::shared_ptr<SendAuthContextCapture>> requestAuthCaptures_;
-  /// Authorization failures of request sends, keyed like requestInputSchemas_;
-  /// recorded by dispatchOutboundMessage and taken right after the send.
-  std::unordered_map<std::string, std::exception_ptr> authorizationFailures_;
-  /// Declarations made with declareExtension(), re-applied by
-  /// setInitializeConfiguration().
-  sdk::ExtensionsMap declaredExtensions_;
-  /// Extensions this client implements (see extensionRegistry()).
-  ext::ExtensionRegistry extensionRegistry_;
-  jsonrpc::Router router_;
-  std::unique_ptr<boost::asio::thread_pool> callbackDispatchPool_;
-  std::unique_ptr<boost::asio::thread_pool> asyncWorkPool_;
-  /// Managed (joined) subscription send threads; never detached and reaped on
-  /// completion or stop().
-  std::vector<std::shared_ptr<SubscriptionWorker>> subscriptionWorkers_;
+  /// State and work of the client (src/client/client_core.hpp). Work that outlives a call
+  /// refers to the core, never to this handle.
+  class Core;
+  std::shared_ptr<Core> core_;
 };
 
 }  // namespace mcp::client

@@ -10,14 +10,21 @@
 // Mirrors the existing helper convention
 // (tests/transport_stdio_subprocess_server.cpp): logs a banner to stderr,
 // then runs the stdio server until stdin closes.
+//
+// Options: --server-revision REVISION; --enable-exit-notification (the notification
+// test/exit_now ends the process); --notify-before-discover (answers the first request itself,
+// as a server/discover, after sending the notification test/before_discover);
+// --silent-method NAME (requests for NAME are never answered).
 
 #include <cstdlib>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <variant>
+#include <vector>
 
 #include <mcp/jsonrpc/all.hpp>
 #include <mcp/lifecycle/session.hpp>
@@ -29,7 +36,14 @@
 namespace
 {
 
-auto makeMatrixServer(std::string serverRevision, bool enableExitNotification) -> std::shared_ptr<mcp::server::Server>
+/// Requests that are never answered (--silent-method), kept until the server is destroyed.
+struct UnansweredRequests
+{
+  std::mutex mutex;
+  std::vector<mcp::jsonrpc::Responder> responders;
+};
+
+auto makeMatrixServer(std::string serverRevision, bool enableExitNotification, const std::string &silentMethod) -> std::shared_ptr<mcp::server::Server>
 {
   // The server gates tools/list (and the modern path) on the advertised tools
   // capability; a default ServerConfiguration advertises none, so tools/list
@@ -72,6 +86,17 @@ auto makeMatrixServer(std::string serverRevision, bool enableExitNotification) -
     server->registerNotificationHandler("test/exit_now", [](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Notification &) -> void { std::_Exit(0); });
   }
 
+  if (!silentMethod.empty())
+  {
+    const auto unanswered = std::make_shared<UnansweredRequests>();
+    server->registerAsyncRequestHandler(silentMethod,
+                                        [unanswered](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Request &, mcp::jsonrpc::Responder responder) -> void
+                                        {
+                                          const std::scoped_lock lock(unanswered->mutex);
+                                          unanswered->responders.push_back(std::move(responder));
+                                        });
+  }
+
   return server;
 }
 
@@ -80,6 +105,7 @@ auto makeMatrixServer(std::string serverRevision, bool enableExitNotification) -
 auto main(int argc, char *argv[]) -> int
 {
   std::string serverRevision = "2025-11-25";
+  std::string silentMethod;
   bool enableExitNotification = false;
   bool notifyBeforeDiscover = false;
   for (int i = 1; i < argc; ++i)
@@ -95,6 +121,10 @@ auto main(int argc, char *argv[]) -> int
     else if (std::string_view(argv[i]) == "--notify-before-discover")
     {
       notifyBeforeDiscover = true;
+    }
+    else if (std::string_view(argv[i]) == "--silent-method" && i + 1 < argc)
+    {
+      silentMethod = argv[++i];
     }
   }
 
@@ -128,7 +158,7 @@ auto main(int argc, char *argv[]) -> int
     }
   }
 
-  mcp::server::StdioServerRunner runner([serverRevision, enableExitNotification] { return makeMatrixServer(serverRevision, enableExitNotification); });
+  mcp::server::StdioServerRunner runner([serverRevision, enableExitNotification, silentMethod] { return makeMatrixServer(serverRevision, enableExitNotification, silentMethod); });
   runner.run();
   return 0;
 }

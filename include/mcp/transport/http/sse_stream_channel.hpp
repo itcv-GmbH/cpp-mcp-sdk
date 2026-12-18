@@ -10,8 +10,8 @@
 #include <optional>
 #include <string>
 #include <string_view>
-#include <thread>
 
+#include <mcp/detail/async_scope.hpp>
 #include <mcp/export.hpp>
 #include <mcp/transport/http/sse_stream_source.hpp>
 
@@ -87,9 +87,14 @@ private:
   bool closed_ = false;
   std::function<void()> callback_;
   std::uint64_t callbackGeneration_ = 0;
-  std::optional<std::thread::id> activeRunner_;
-  std::uint64_t activeGeneration_ = 0;
+  /// True while one thread owns the callback loop (from claiming a wakeup
+  /// until it releases it); loopGeneration_ is the callback generation the
+  /// owner last claimed or observed. Re-entrancy is decided by the callback
+  /// frame (AsyncScope::isCurrentThreadActive()), not by thread identity.
+  bool loopActive_ = false;
+  std::uint64_t loopGeneration_ = 0;
   bool notifyPending_ = false;
+  ::mcp::detail::AsyncScope callbackScope_;
 };
 
 }  // namespace mcp::transport::http

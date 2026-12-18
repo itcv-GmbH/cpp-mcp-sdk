@@ -17,6 +17,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 #include <mcp/client.hpp>
+#include <mcp/client/detail/cache_eligibility.hpp>
+#include <mcp/client/detail/client_result_cache.hpp>
 #include <mcp/client/elicitation_action.hpp>
 #include <mcp/client/elicitation_context.hpp>
 #include <mcp/client/form_elicitation_handler.hpp>
@@ -537,26 +539,22 @@ TEST_CASE("Client sendRequestAsync is non-blocking and invokes callback asynchro
   }
 }
 
-TEST_CASE("Client stop prevents pending async callbacks and teardown does not hang", "[client][core][async][teardown]")
+TEST_CASE("Client stop completes a pending async callback with an error and teardown does not hang", "[client][core][async][teardown]")
 {
   auto client = mcp::client::Client::create();
   auto transport = std::make_shared<RecordingTransport>();
   client->attachTransport(transport);
   client->start();
 
-  std::atomic<bool> callbackStarted = false;
-  std::promise<void> callbackStartedPromise;
-  auto callbackStartedFuture = callbackStartedPromise.get_future();
+  std::atomic<int> callbackCalls = 0;
+  std::atomic<bool> callbackSawError = false;
 
   client->sendRequestAsync("initialize",
                            mcp::jsonrpc::JsonValue::object(),
-                           [&callbackStarted, &callbackStartedPromise](const mcp::jsonrpc::Response &response) -> void
+                           [&callbackCalls, &callbackSawError](const mcp::jsonrpc::Response &response) -> void
                            {
-                             static_cast<void>(response);
-                             if (!callbackStarted.exchange(true))
-                             {
-                               callbackStartedPromise.set_value();
-                             }
+                             callbackSawError.store(std::holds_alternative<mcp::jsonrpc::ErrorResponse>(response));
+                             callbackCalls.fetch_add(1);
                            });
 
   REQUIRE(transport->waitForMessageCount(1, std::chrono::milliseconds {500}));
@@ -568,35 +566,36 @@ TEST_CASE("Client stop prevents pending async callbacks and teardown does not ha
   REQUIRE(stopFuture.wait_for(std::chrono::milliseconds {500}) == std::future_status::ready);
   stopFuture.get();
 
-  REQUIRE_THROWS_AS(client->handleResponse(mcp::jsonrpc::RequestContext {}, makeSuccessfulInitializeResponse(initializeRequest.id)), mcp::lifecycle::session::LifecycleError);
-  REQUIRE(callbackStartedFuture.wait_for(std::chrono::milliseconds {150}) == std::future_status::timeout);
-  REQUIRE_FALSE(callbackStarted.load());
+  // stop() answered the pending request itself: the callback has run, once, with an error.
+  REQUIRE(callbackCalls.load() == 1);
+  REQUIRE(callbackSawError.load());
+
+  // A response that arrives afterwards finds no request and no callback.
+  REQUIRE_FALSE(client->handleResponse(mcp::jsonrpc::RequestContext {}, makeSuccessfulInitializeResponse(initializeRequest.id)));
+  std::this_thread::sleep_for(std::chrono::milliseconds {150});
+  REQUIRE(callbackCalls.load() == 1);
 
   std::future<void> destroyFuture = std::async(std::launch::async, [client = std::move(client)]() mutable -> void { client.reset(); });
   REQUIRE(destroyFuture.wait_for(std::chrono::milliseconds {500}) == std::future_status::ready);
   destroyFuture.get();
 }
 
-TEST_CASE("Client destructor stops async callback execution without explicit stop", "[client][core][async][destructor]")
+TEST_CASE("Client destructor completes a pending async callback with an error without explicit stop", "[client][core][async][destructor]")
 {
   auto client = mcp::client::Client::create();
   auto transport = std::make_shared<RecordingTransport>();
   client->attachTransport(transport);
   client->start();
 
-  std::atomic<bool> callbackStarted = false;
-  std::promise<void> callbackStartedPromise;
-  auto callbackStartedFuture = callbackStartedPromise.get_future();
+  std::atomic<int> callbackCalls = 0;
+  std::atomic<bool> callbackSawError = false;
 
   client->sendRequestAsync("initialize",
                            mcp::jsonrpc::JsonValue::object(),
-                           [&callbackStarted, &callbackStartedPromise](const mcp::jsonrpc::Response &response) -> void
+                           [&callbackCalls, &callbackSawError](const mcp::jsonrpc::Response &response) -> void
                            {
-                             static_cast<void>(response);
-                             if (!callbackStarted.exchange(true))
-                             {
-                               callbackStartedPromise.set_value();
-                             }
+                             callbackSawError.store(std::holds_alternative<mcp::jsonrpc::ErrorResponse>(response));
+                             callbackCalls.fetch_add(1);
                            });
 
   REQUIRE(transport->waitForMessageCount(1, std::chrono::milliseconds {500}));
@@ -605,11 +604,14 @@ TEST_CASE("Client destructor stops async callback execution without explicit sto
   REQUIRE(destroyFuture.wait_for(std::chrono::milliseconds {500}) == std::future_status::ready);
   destroyFuture.get();
 
-  REQUIRE(callbackStartedFuture.wait_for(std::chrono::milliseconds {150}) == std::future_status::timeout);
-  REQUIRE_FALSE(callbackStarted.load());
+  // The callback ran before the destructor returned, so it may refer to this frame.
+  REQUIRE(callbackCalls.load() == 1);
+  REQUIRE(callbackSawError.load());
+  std::this_thread::sleep_for(std::chrono::milliseconds {150});
+  REQUIRE(callbackCalls.load() == 1);
 }
 
-TEST_CASE("Client callback-thread stop plus immediate destruction quiesces async sendRequestAsync workers", "[client][core][async][teardown]")
+TEST_CASE("Client stop and destruction inside a response callback complete every other pending callback once", "[client][core][async][teardown]")
 {
   auto client = mcp::client::Client::create();
   auto transport = std::make_shared<RecordingTransport>();
@@ -683,8 +685,16 @@ TEST_CASE("Client callback-thread stop plus immediate destruction quiesces async
 
   REQUIRE(callbackStopCompleted.load());
   REQUIRE_FALSE(callbackStopRaisedException.load());
+  // The stop inside the first callback answered the other requests with an error. Their
+  // callbacks are queued behind the one that stopped, and each runs once.
+  const auto callbacksDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds {2000};
+  while (callbackCount.load() < requestCount && std::chrono::steady_clock::now() < callbacksDeadline)
+  {
+    std::this_thread::sleep_for(std::chrono::milliseconds {5});
+  }
+  REQUIRE(callbackCount.load() == requestCount);
   std::this_thread::sleep_for(std::chrono::milliseconds {150});
-  REQUIRE(callbackCount.load() == 1);
+  REQUIRE(callbackCount.load() == requestCount);
 
   const auto transportStopDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds {1000};
   while (transport->isRunning() && std::chrono::steady_clock::now() < transportStopDeadline)
@@ -2107,9 +2117,36 @@ TEST_CASE("Client tracks URL elicitation completion notifications and ignores un
       return result;
     });
 
-  std::vector<std::string> completedIds;
-  client->setUrlElicitationCompletionHandler([&completedIds](const mcp::client::ElicitationCreateContext &, std::string_view elicitationId) -> void
-                                             { completedIds.emplace_back(elicitationId); });
+  // The completion handler runs on the handler executor, like every notification handler. It
+  // shares the record, because it may still run while the frame of a failed case unwinds.
+  struct CompletedIds
+  {
+    std::mutex mutex;
+    std::vector<std::string> ids;
+  };
+  const auto completedIds = std::make_shared<CompletedIds>();
+  client->setUrlElicitationCompletionHandler(
+    [completedIds](const mcp::client::ElicitationCreateContext &, std::string_view elicitationId) -> void
+    {
+      const std::scoped_lock lock(completedIds->mutex);
+      completedIds->ids.emplace_back(elicitationId);
+    });
+  const auto completed = [completedIds]() -> std::vector<std::string>
+  {
+    const std::scoped_lock lock(completedIds->mutex);
+    return completedIds->ids;
+  };
+  // Notification handlers run one at a time, in the order of arrival: once the handler of this
+  // marker has run, every notification delivered before it has been handled.
+  const auto notificationsHandled = [&client]() -> bool
+  {
+    const auto handled = std::make_shared<std::promise<void>>();
+    client->registerNotificationHandler("test/handled", [handled](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Notification &) -> void { handled->set_value(); });
+    mcp::jsonrpc::Notification marker;
+    marker.method = "test/handled";
+    client->handleNotification(mcp::jsonrpc::RequestContext {}, marker);
+    return handled->get_future().wait_for(std::chrono::seconds {5}) == std::future_status::ready;
+  };
 
   auto initializeFuture = client->initialize();
   const auto outboundMessages = transport->messages();
@@ -2129,25 +2166,27 @@ TEST_CASE("Client tracks URL elicitation completion notifications and ignores un
 
   const auto urlResponse = client->handleRequest(mcp::jsonrpc::RequestContext {}, urlRequest).get();
   REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(urlResponse));
-  REQUIRE(completedIds.empty());
+  REQUIRE(completed().empty());
 
   mcp::jsonrpc::Notification unknownNotification;
   unknownNotification.method = "notifications/elicitation/complete";
   unknownNotification.params = mcp::jsonrpc::JsonValue::object();
   (*unknownNotification.params)["elicitationId"] = "unknown";
   client->handleNotification(mcp::jsonrpc::RequestContext {}, unknownNotification);
-  REQUIRE(completedIds.empty());
+  REQUIRE(notificationsHandled());
+  REQUIRE(completed().empty());
 
   mcp::jsonrpc::Notification knownNotification;
   knownNotification.method = "notifications/elicitation/complete";
   knownNotification.params = mcp::jsonrpc::JsonValue::object();
   (*knownNotification.params)["elicitationId"] = "known";
   client->handleNotification(mcp::jsonrpc::RequestContext {}, knownNotification);
-  REQUIRE(completedIds.size() == 1);
-  REQUIRE(completedIds[0] == "known");
+  REQUIRE(notificationsHandled());
+  REQUIRE(completed() == std::vector<std::string> {"known"});
 
   client->handleNotification(mcp::jsonrpc::RequestContext {}, knownNotification);
-  REQUIRE(completedIds.size() == 1);
+  REQUIRE(notificationsHandled());
+  REQUIRE(completed().size() == 1);
 
   mcp::jsonrpc::Request declinedRequest = urlRequest;
   declinedRequest.id = std::int64_t {9241};
@@ -2158,7 +2197,8 @@ TEST_CASE("Client tracks URL elicitation completion notifications and ignores un
   mcp::jsonrpc::Notification declinedNotification = knownNotification;
   (*declinedNotification.params)["elicitationId"] = "declined";
   client->handleNotification(mcp::jsonrpc::RequestContext {}, declinedNotification);
-  REQUIRE(completedIds.size() == 1);
+  REQUIRE(notificationsHandled());
+  REQUIRE(completed().size() == 1);
 }
 
 TEST_CASE("Elicitation helper APIs support URL consent and URLElicitationRequiredError", "[client][elicitation][helpers]")

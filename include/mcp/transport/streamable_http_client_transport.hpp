@@ -17,33 +17,51 @@ namespace mcp::transport
  *
  * @section Thread Safety
  *
- * The returned Transport implementation is thread-compatible. External synchronization
- * is required for concurrent access from multiple threads.
+ * @par Thread-Safety Classification: Thread-safe
  *
- * @par Thread-Safety Classification: Thread-compatible
+ * The transport owns no thread. Its work runs on `runtime::Runtime::shared()`:
+ * - send() waits for the exchange on the calling thread. @p requestExecutor, the access token
+ *   provider and `waitBeforeReconnect` are called on that thread, and so is
+ *   @p inboundMessageHandler for the messages the exchange delivered.
+ * - asyncSend() returns once the request is built and completes later. The executor and the
+ *   two hooks are then called on the runtime's blocking executor.
+ * - The GET listen stream is opened once `notifications/initialized` has been sent, and read
+ *   the same way. After a failure it is tried again `limits.maxRetryAttempts` times in a row,
+ *   `defaultRetryMilliseconds` apart, or as far apart as `reconnectDelay` says; each failure is
+ *   reported through the ErrorReporter of the options. A server that answers 405 is not asked
+ *   again.
+ * - For asyncSend() and the listen stream @p inboundMessageHandler is called on the runtime's
+ *   handler executor, one message at a time, in the order of arrival.
+ * - On 2026-07-28 a `notifications/cancelled` for a `subscriptions/listen` request that is in
+ *   flight ends the response stream of that request instead of being posted
+ *   (http::StreamableHttpClient::send()).
+ *
+ * Client::connectHttp() writes the protocol revision the client uses into the header state of
+ * its transport. A Client that gets this transport through attachTransport() does not: for a
+ * 2026-07-28 server, set the revision in `options.headerState` before.
  *
  * @section Exceptions
  *
- * The returned Transport implementation provides the following exception guarantees:
  * - attach(): Does not throw
  * - start(): Idempotent; does not throw
- * - stop(): Idempotent and noexcept; never throws
+ * - stop(): Idempotent and noexcept. It ends what is in flight, a call that waits for the turn
+ *   of @p requestExecutor included, returns only when no call of @p inboundMessageHandler, of
+ *   a hook of the options or of their ErrorReporter is in progress or will start, and gives
+ *   the server `sessionTerminationTimeout` to answer the DELETE that ends the session; a
+ *   @p requestExecutor call or a token provider call for that DELETE which has not returned
+ *   by then is left behind. Made from inside one of those calls, stop() does not wait for that
+ *   call, and a stop() made after it has returned does not wait for it either. When the
+ *   transport has been stopped already (by a stop() that is still waiting, or by a stop of
+ *   client::Client that gave up at its timeout), a stop() made from inside one of those
+ *   calls returns at once and sends no DELETE; the next stop() or destructor call made from
+ *   outside them sends it. A session that a new `initialize` replaced before that is not
+ *   ended.
  * - isRunning() noexcept: Safe to call from any thread
- * - send(): May throw std::runtime_error if transport is not running or on I/O error
- *
- * @par Lifecycle
- * 1. Create the transport using makeStreamableHttpClientTransport()
- * 2. Call start() to begin operation (idempotent - safe to call multiple times)
- * 3. Use send() to send messages
- * 4. Call stop() to shut down (idempotent - safe to call multiple times)
- * 5. Destroy the transport (destructor is noexcept and calls stop() internally)
- *
- * @par Background Threads
- * The transport creates a background thread for the GET listen loop when
- * notifications/initialized is sent. This thread:
- * - Has a noexcept entrypoint (all exceptions are caught)
- * - Reports errors via the ErrorReporter callback configured in options
- * - Is joined deterministically in stop()
+ * - send() and asyncSend(): throw std::runtime_error if the transport is not running; send()
+ *   also throws what the exchange failed with. A response that arrives once stop() has begun
+ *   is not handed to @p inboundMessageHandler; send() then returns without an error. A send()
+ *   made from inside the @p requestExecutor call it would have to wait for
+ *   (`serializeExecutorCalls`) throws instead of waiting.
  *
  * @param options Configuration options for the HTTP client
  * @param requestExecutor Function to execute HTTP requests

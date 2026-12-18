@@ -1,10 +1,18 @@
 #include <algorithm>
+#include <cstdint>
+#include <exception>
+#include <memory>
+#include <stdexcept>
 #include <string>
+#include <utility>
+#include <variant>
+#include <vector>
 
 #include <catch2/catch_test_macros.hpp>
 #include <mcp/jsonrpc/all.hpp>
 #include <mcp/lifecycle/session.hpp>
 #include <mcp/sdk/version.hpp>
+#include <mcp/transport/transport.hpp>
 
 // NOLINTBEGIN(readability-function-cognitive-complexity, misc-const-correctness, bugprone-unchecked-optional-access, google-build-using-namespace, abseil-string-find-str-contains,
 // misc-include-cleaner)
@@ -16,6 +24,49 @@ using mcp::kFallbackProtocolVersion;
 using mcp::kLatestProtocolVersion;
 using mcp::kLegacyProtocolVersion;
 using mcp::kStableProtocolVersion;
+
+namespace
+{
+
+/// Keeps what a session sends through send(); fails the sends when the case says so.
+class RecordingTransport final : public mcp::transport::Transport
+{
+public:
+  auto attach(std::weak_ptr<Session> /*session*/) -> void override {}
+
+  auto start() -> void override {}
+
+  auto stop() -> void override {}
+
+  [[nodiscard]] auto isRunning() const noexcept -> bool override { return true; }
+
+  auto send(jsonrpc::Message message) -> void override
+  {
+    if (failSends)
+    {
+      throw std::runtime_error("link down");
+    }
+    sent.push_back(std::move(message));
+  }
+
+  bool failSends = false;
+  std::vector<jsonrpc::Message> sent;
+};
+
+auto makeInitializeAnswer(std::string protocolVersion) -> jsonrpc::Response
+{
+  jsonrpc::SuccessResponse answer;
+  answer.id = std::int64_t {1};
+  answer.result = jsoncons::json::object();
+  answer.result["protocolVersion"] = std::move(protocolVersion);
+  answer.result["capabilities"] = jsoncons::json::object();
+  answer.result["serverInfo"] = jsoncons::json::object();
+  answer.result["serverInfo"]["name"] = "test-server";
+  answer.result["serverInfo"]["version"] = "1.0.0";
+  return jsonrpc::Response {std::move(answer)};
+}
+
+}  // namespace
 
 TEST_CASE("Session starts in Created state", "[lifecycle][session]")
 {
@@ -358,6 +409,84 @@ TEST_CASE("Client automatically transitions to operating after initialize respon
   REQUIRE_NOTHROW(session.enforceOutboundRequestLifecycle("tools/list", params));
 
   REQUIRE_THROWS_AS(session.sendNotification("notifications/initialized"), LifecycleError);
+}
+
+TEST_CASE("Client session reports the outcome of notifications/initialized to a handler", "[lifecycle][client][initialize]")
+{
+  const auto transport = std::make_shared<RecordingTransport>();
+  Session session;
+  session.setRole(SessionRole::kClient);
+  session.attachTransport(transport);
+  REQUIRE_NOTHROW(session.enforceOutboundRequestLifecycle("initialize", jsoncons::json::object()));
+
+  int calls = 0;
+  std::exception_ptr outcome;
+  const auto record = [&calls, &outcome](std::exception_ptr unsent) -> void
+  {
+    ++calls;
+    outcome = std::move(unsent);
+  };
+  const jsonrpc::Response answer = makeInitializeAnswer(std::string(mcp::sdk::kProtocolVersion20251125));
+
+  SECTION("a transport that only implements send() has sent it when the call returns")
+  {
+    session.handleInitializeResponse(answer, record);
+
+    CHECK(calls == 1);
+    CHECK(outcome == nullptr);
+    REQUIRE(transport->sent.size() == 1);
+    REQUIRE(std::holds_alternative<jsonrpc::Notification>(transport->sent.front()));
+    CHECK(std::get<jsonrpc::Notification>(transport->sent.front()).method == "notifications/initialized");
+    CHECK(session.state() == SessionState::kOperating);
+  }
+
+  SECTION("a send that fails reaches the handler and is not thrown")
+  {
+    transport->failSends = true;
+    REQUIRE_NOTHROW(session.handleInitializeResponse(answer, record));
+
+    CHECK(calls == 1);
+    REQUIRE(outcome != nullptr);
+    std::string reason;
+    try
+    {
+      std::rethrow_exception(outcome);
+    }
+    catch (const std::exception &error)
+    {
+      reason = error.what();
+    }
+    CHECK(reason == "link down");
+  }
+
+  SECTION("a refused answer throws and the handler is not called")
+  {
+    REQUIRE_THROWS_AS(session.handleInitializeResponse(makeInitializeAnswer("1900-01-01"), record), LifecycleError);
+
+    CHECK(calls == 0);
+    CHECK(transport->sent.empty());
+    CHECK(session.state() == SessionState::kCreated);
+  }
+}
+
+TEST_CASE("Client session without a transport reports notifications/initialized as sent", "[lifecycle][client][initialize]")
+{
+  Session session;
+  session.setRole(SessionRole::kClient);
+  REQUIRE_NOTHROW(session.enforceOutboundRequestLifecycle("initialize", jsoncons::json::object()));
+
+  int calls = 0;
+  std::exception_ptr outcome = std::make_exception_ptr(std::runtime_error("not called"));
+  session.handleInitializeResponse(makeInitializeAnswer(std::string(mcp::sdk::kProtocolVersion20251125)),
+                                   [&calls, &outcome](std::exception_ptr unsent) -> void
+                                   {
+                                     ++calls;
+                                     outcome = std::move(unsent);
+                                   });
+
+  CHECK(calls == 1);
+  CHECK(outcome == nullptr);
+  CHECK(session.state() == SessionState::kOperating);
 }
 
 TEST_CASE("Server selects latest supported version regardless of list order", "[lifecycle][server][negotiation]")

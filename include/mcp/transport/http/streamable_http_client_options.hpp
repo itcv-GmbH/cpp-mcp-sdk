@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -30,8 +31,33 @@ struct StreamableHttpClientOptions
   std::optional<bool> enableLegacyHttpSseFallback;
   std::string legacyFallbackPostPath = "/rpc";
   std::string legacyFallbackSsePath = "/events";
+  /// The wait before a GET that polls or resumes a response stream when the server named none
+  /// (the `retry` field of an SSE event), and the pause of the GET listen loop after a failure.
+  /// Zero means the default of one second; `limits.maxRetryDelayMilliseconds` caps it.
   std::uint32_t defaultRetryMilliseconds = detail::kDefaultRetryMilliseconds;
+  /// Makes the wait before a GET that polls or resumes a response stream instead of the SDK:
+  /// it is called with the delay in milliseconds and returns when the reconnect may go on. It
+  /// keeps a thread for that long: the calling thread of a synchronous call, else one of the
+  /// runtime's blocking executor.
   std::function<void(std::uint32_t)> waitBeforeReconnect;
+
+  /// Says how long the GET listen loop of the transport pauses after its @p attempt-th failure
+  /// in a row (1 for the first) before it tries again, for example for a backoff that grows.
+  /// Unset: `defaultRetryMilliseconds` each time. The answer is capped by
+  /// `limits.maxRetryDelayMilliseconds`, and the pause keeps no thread. It is called on the
+  /// runtime's blocking executor (on Runtime::manual() inside `poll()`). The transport's
+  /// stop() waits for a call that is in progress and may be made from inside it. What it
+  /// throws goes to `errorReporter` and ends the loop. A StreamableHttpClient that is used
+  /// without the transport has no such loop and never calls it.
+  std::function<std::chrono::milliseconds(std::uint32_t attempt)> reconnectDelay;
+
+  /// How long the transport's stop() waits for the server to answer the HTTP DELETE that ends
+  /// the session. After that the DELETE is given up and stop() returns. On Runtime::manual()
+  /// stop() sends no DELETE: nothing would run the exchange while stop() waits, and stop() does
+  /// not poll the runtime. The session then ends when the server gives it up. The same holds
+  /// for a stop() that a RequestExecutor makes under `serializeExecutorCalls`: the DELETE
+  /// would need the executor that is making the call, so stop() returns after this timeout.
+  std::chrono::milliseconds sessionTerminationTimeout = detail::kDefaultSessionTerminationTimeout;
 
   // Enable GET SSE listen behavior for server-initiated messages.
   // When enabled, the client will use HTTP GET requests to listen for server messages
@@ -41,10 +67,13 @@ struct StreamableHttpClientOptions
   // will fall back to POST-based message retrieval.
   bool enableGetListen = true;
 
-  /// When true (default), all RequestExecutor calls are serialized via an
-  /// internal mutex. When false, multiple send()/listen() calls may invoke
-  /// the executor concurrently. Disable only if the executor is reentrant
-  /// and does not share mutable state across invocations.
+  /// When true (default), the calls of a RequestExecutor take turns: one runs at a time, and
+  /// no lock of the SDK is held while it runs. A call that waits on its thread for its turn
+  /// ends with the stream-termination error when its request is cancelled or the streams are
+  /// closed, and one that the executor itself makes on its thread fails at once: it would
+  /// wait for the call it is made in. When false, several send() and listen calls may be in
+  /// the executor at once. Disable only if the executor is reentrant and does not share
+  /// mutable state across invocations.
   bool serializeExecutorCalls = true;
 
   /// Error reporter callback for background execution context failures.
@@ -66,8 +95,8 @@ struct StreamableHttpClientOptions
   /// on the thread blocked in send(), and is not repeated in
   /// StreamableHttpSendResult::messages. Without a handler those messages are
   /// collected into StreamableHttpSendResult::messages, returned once send()
-  /// returns. StreamableHttpClientTransport sets it to its inbound message
-  /// handler.
+  /// returns. The transport of makeStreamableHttpClientTransport() leaves it unset and
+  /// hands the messages to its inbound message handler itself.
   std::function<void(const jsonrpc::Message &)> liveMessageHandler;
 };
 

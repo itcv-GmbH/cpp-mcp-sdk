@@ -1775,60 +1775,26 @@ TEST_CASE("Late closeRequestStream after send completes does not cancel a subseq
   }
 }
 
-TEST_CASE("closeLiveStreams and transport stop clear unconsumed early-cancelled request ids", "[transport][http][client][F1-N-645]")
+TEST_CASE("closeLiveStreams clears unconsumed early-cancelled request ids", "[transport][http][client][F1-N-645]")
 {
-  SECTION("StreamableHttpClient::closeLiveStreams clears pending early-cancel ids")
-  {
-    const auto executorCalls = std::make_shared<std::atomic<std::size_t>>(0);
-    mcp_http::StreamableHttpClient client(makeModernClientOptions("http://localhost/mcp"),
-                                          [executorCalls](const mcp_http::ServerRequest &) -> mcp_http::ServerResponse
-                                          {
-                                            executorCalls->fetch_add(1);
-                                            mcp_http::ServerResponse response;
-                                            response.statusCode = 200;
-                                            mcp_http::setHeader(response.headers, mcp_http::kHeaderContentType, "application/json");
-                                            response.body = mcp::jsonrpc::serializeMessage(makeSuccessResponse(1));
-                                            return response;
-                                          });
+  const auto executorCalls = std::make_shared<std::atomic<std::size_t>>(0);
+  mcp_http::StreamableHttpClient client(makeModernClientOptions("http://localhost/mcp"),
+                                        [executorCalls](const mcp_http::ServerRequest &) -> mcp_http::ServerResponse
+                                        {
+                                          executorCalls->fetch_add(1);
+                                          mcp_http::ServerResponse response;
+                                          response.statusCode = 200;
+                                          mcp_http::setHeader(response.headers, mcp_http::kHeaderContentType, "application/json");
+                                          response.body = mcp::jsonrpc::serializeMessage(makeSuccessResponse(1));
+                                          return response;
+                                        });
 
-    REQUIRE(client.closeRequestStream(mcp::jsonrpc::RequestId {std::int64_t {1}}));
-    client.closeLiveStreams();
+  REQUIRE(client.closeRequestStream(mcp::jsonrpc::RequestId {std::int64_t {1}}));
+  client.closeLiveStreams();
 
-    const mcp_http::StreamableHttpSendResult result = client.send(makeModernRequestWithId(std::int64_t {1}, "tools/list"));
-    REQUIRE(executorCalls->load() == 1);
-    REQUIRE(result.response.has_value());
-  }
-
-  SECTION("StreamableHttpClientTransport::stop clears stranded early-cancel ids across restart")
-  {
-    const auto executorCalls = std::make_shared<std::atomic<std::size_t>>(0);
-    const auto inboundCount = std::make_shared<std::atomic<std::size_t>>(0);
-    auto transport = mcp::transport::makeStreamableHttpClientTransport(
-      makeModernClientOptions("http://localhost/mcp"),
-      [executorCalls](const mcp_http::ServerRequest &) -> mcp_http::ServerResponse
-      {
-        executorCalls->fetch_add(1);
-        mcp_http::ServerResponse response;
-        response.statusCode = 200;
-        mcp_http::setHeader(response.headers, mcp_http::kHeaderContentType, "application/json");
-        response.body = mcp::jsonrpc::serializeMessage(makeSuccessResponse(1));
-        return response;
-      },
-      [inboundCount](const mcp::jsonrpc::Message &) -> void { inboundCount->fetch_add(1); });
-
-    transport->start();
-    REQUIRE(transport->closeRequestStream(mcp::jsonrpc::RequestId {std::int64_t {1}}));
-    transport->stop();
-
-    // Restarting the transport (as with a fresh Client starting at nextRequestId_ = 1)
-    // must not inherit stranded early-cancel ids from before stop().
-    transport->start();
-    transport->send(makeModernRequestWithId(std::int64_t {1}, "tools/list"));
-    transport->stop();
-
-    REQUIRE(executorCalls->load() == 1);
-    REQUIRE(inboundCount->load() == 1);
-  }
+  const mcp_http::StreamableHttpSendResult result = client.send(makeModernRequestWithId(std::int64_t {1}, "tools/list"));
+  REQUIRE(executorCalls->load() == 1);
+  REQUIRE(result.response.has_value());
 }
 
 TEST_CASE("Live SSE stream ignores keep-alive comment lines past maxMessageSizeBytes without aborting", "[transport][http][client][F1-P-646]")

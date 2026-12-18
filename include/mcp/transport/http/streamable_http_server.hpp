@@ -15,6 +15,7 @@
 #include <mcp/transport/http/request_validation_options.hpp>
 #include <mcp/transport/http/server_request.hpp>
 #include <mcp/transport/http/server_response.hpp>
+#include <mcp/transport/http/session_directory.hpp>
 #include <mcp/transport/http/session_lookup_state.hpp>
 #include <mcp/transport/http/session_resolution.hpp>
 #include <mcp/transport/http/streamable_http_server_options.hpp>
@@ -26,6 +27,23 @@ namespace mcp::transport::http
 using StreamableRequestHandler = std::function<StreamableRequestResult(const jsonrpc::RequestContext &, const jsonrpc::Request &)>;
 using StreamableNotificationHandler = std::function<bool(const jsonrpc::RequestContext &, const jsonrpc::Notification &)>;
 using StreamableResponseHandler = std::function<bool(const jsonrpc::RequestContext &, const jsonrpc::Response &)>;
+
+/// Hands a deferred streamable request its eventual result. The result runs
+/// through the same response-construction path a synchronous result takes
+/// (status mapping, session upsert, SSE streams, legacy buffering), so there is
+/// no duplicate mapping. May be called from any thread; only the first call
+/// counts - the stored resume's first-wins covers resume vs timeout vs cancel,
+/// and a call for a request already answered, timed out or gone is ignored.
+using StreamableRequestResume = std::function<void(StreamableRequestResult)>;
+
+/// A request handler that may answer later (StreamableHttpServer::setDeferrableRequestHandler):
+/// it returns std::nullopt to defer the request and hands its result to
+/// @p resume when the answer is ready. Nothing blocks: the I/O thread is freed
+/// at dispatch and the answer is delivered through the stored resume. The
+/// runner's request path installs this form so its session lookup and
+/// ServerCore::asyncHandleRequest kickoff never block a thread.
+using StreamableDeferrableRequestHandler =
+  std::function<std::optional<StreamableRequestResult>(const jsonrpc::RequestContext &, const jsonrpc::Request &, StreamableRequestResume)>;
 
 /// Invoked under the transport lock immediately after a stateless POST SSE
 /// stream with a handler-chosen id is created and its initial (ack) events
@@ -62,6 +80,14 @@ public:
   auto setStreamOpenedHandler(StreamOpenedHandler handler) -> void;
   auto setStreamClosedHandler(StreamClosedHandler handler) -> void;
 
+  /// Installs a request handler that may defer: it returns std::nullopt to
+  /// hand the request to @p resume (a StreamableRequestResume) later. Replaces
+  /// a handler set with setRequestHandler(); the two forms are mutually
+  /// exclusive (the deferrable form wins when both are set). Used with
+  /// handleRequestDeferrable() (the stored resume) or handleRequest() (whose
+  /// caller blocks until the deferred answer arrives).
+  auto setDeferrableRequestHandler(StreamableDeferrableRequestHandler handler) -> void;
+
   /// Registers an extra `GET` route next to the MCP endpoint (see HttpRoute).
   /// Throws std::invalid_argument for an invalid, colliding or duplicate path
   /// or a null handler.
@@ -75,6 +101,12 @@ public:
   /// The state of a session, kUnknown for one the transport does not hold (never created,
   /// or removed by an accepted DELETE or removeSession()).
   [[nodiscard]] auto sessionState(std::string_view sessionId) const -> SessionLookupState;
+
+  /// Attaches the session directory the transport admits requests through
+  /// (SessionDirectory). Passing nullptr restores the built-in default: the
+  /// transport admits every request and serves session state from its own
+  /// table.
+  auto setSessionDirectory(std::shared_ptr<SessionDirectory> directory) -> void;
 
   /// Handles one HTTP request and returns its response. With authorization configured this
   /// waits on the calling thread for the token verifier.
@@ -127,7 +159,7 @@ public:
 
 private:
   struct Impl;
-  std::unique_ptr<Impl> impl_;
+  std::shared_ptr<Impl> impl_;
 };
 
 }  // namespace mcp::transport::http

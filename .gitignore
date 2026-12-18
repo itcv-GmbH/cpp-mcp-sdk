@@ -81,3 +81,7 @@ tests/integration/.venv/
 .bestfactory/state/**
 # BestFactory generated files (plugin-owned)
 .bestfactory/**/*.generated.md
+
+# Probe and gate logs from local verification runs: evidence lives in the
+# commit messages and the plan evidence directories, not in the tree.
+tmp/

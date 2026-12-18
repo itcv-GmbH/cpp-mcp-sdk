@@ -20,6 +20,7 @@ CHECK_SCRIPTS = [
     "check_version_consistency.py",
     "check_git_index_hygiene.py",
     "check_extension_scenarios.py",
+    "check_concurrency_policy.py",
 ]
 
 

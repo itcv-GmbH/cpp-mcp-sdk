@@ -1,0 +1,115 @@
+{
+  "package": "GAP",
+  "scenarios": [
+    {
+      "id": "GAP-P-101",
+      "polarity": "positive",
+      "rows": [
+        "GAP-05"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_router",
+      "case": "router: a ready request is answered while eight handler futures are pending"
+    },
+    {
+      "id": "GAP-P-102",
+      "polarity": "positive",
+      "rows": [
+        "GAP-05"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_router",
+      "case": "router: a ready request is answered while another router on the same completion pool has eight pending handler futures"
+    },
+    {
+      "id": "GAP-P-103",
+      "polarity": "positive",
+      "rows": [
+        "GAP-33"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_router",
+      "case": "server: stop() answers an inbound request whose handler future is still pending"
+    },
+    {
+      "id": "GAP-P-105",
+      "polarity": "positive",
+      "rows": [
+        "GAP-30"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_router",
+      "case": "router: an outbound id is accepted again once its response arrived under the 2026-07-28 revision"
+    },
+    {
+      "id": "GAP-P-110",
+      "polarity": "positive",
+      "rows": [
+        "GAP-75"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_router",
+      "case": "router: a request handler that releases the last owner of the router returns and its request is answered"
+    },
+    {
+      "id": "GAP-N-101",
+      "polarity": "negative",
+      "rows": [
+        "GAP-16"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_router",
+      "case": "router: a late task result whose cancel cannot be sent does not throw without an error reporter"
+    },
+    {
+      "id": "GAP-N-102",
+      "polarity": "negative",
+      "rows": [
+        "GAP-17"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_router",
+      "case": "router: a request whose timeout cannot be armed leaves no in-flight entry behind"
+    },
+    {
+      "id": "GAP-N-103",
+      "polarity": "negative",
+      "rows": [
+        "GAP-18"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_router",
+      "case": "router: a late response after stop does not touch a cancelled timeout timer"
+    },
+    {
+      "id": "GAP-N-104",
+      "polarity": "negative",
+      "rows": [
+        "GAP-20"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_router",
+      "case": "router: an injected timeout pool whose last owner is the router is not destroyed on its own worker"
+    },
+    {
+      "id": "GAP-N-105",
+      "polarity": "negative",
+      "rows": [
+        "GAP-19"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_router",
+      "case": "router: a request sent after stop writes nothing to the sender"
+    },
+    {
+      "id": "GAP-P-111",
+      "polarity": "positive",
+      "rows": [
+        "GAP-78"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_router",
+      "case": "router: two concurrent stopOutboundRequests callers both return only after every outbound future is ready"
+    }
+  ]
+}

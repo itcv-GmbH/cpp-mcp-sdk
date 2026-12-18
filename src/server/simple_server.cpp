@@ -24,6 +24,7 @@
 #include "mcp/server/stdio_runner.hpp"
 #include "mcp/server/tool_definition.hpp"
 #include "mcp/server/tool_task_support.hpp"
+#include "server/server_core.hpp"
 
 namespace mcp::server
 {
@@ -303,22 +304,22 @@ auto SimpleServer::build() -> std::shared_ptr<Server>
   bool hasConfiguredTools = false;
   bool hasConfiguredTaskTool = false;
   {
-    const std::scoped_lock lock(server->toolsMutex_);
-    hasConfiguredTools = !server->tools_.empty();
-    hasConfiguredTaskTool =
-      std::any_of(server->tools_.begin(), server->tools_.end(), [](const RegisteredTool &registered) -> bool { return definitionSupportsTasks(registered.definition); });
+    const std::scoped_lock lock(server->core_->toolsMutex_);
+    hasConfiguredTools = !server->core_->tools_.empty();
+    hasConfiguredTaskTool = std::any_of(
+      server->core_->tools_.begin(), server->core_->tools_.end(), [](const RegisteredTool &registered) -> bool { return definitionSupportsTasks(registered.definition); });
   }
 
   bool hasConfiguredResources = false;
   {
-    const std::scoped_lock lock(server->resourcesMutex_);
-    hasConfiguredResources = !server->resources_.empty() || !server->resourceTemplates_.empty();
+    const std::scoped_lock lock(server->core_->resourcesMutex_);
+    hasConfiguredResources = !server->core_->resources_.empty() || !server->core_->resourceTemplates_.empty();
   }
 
   bool hasConfiguredPrompts = false;
   {
-    const std::scoped_lock lock(server->promptsMutex_);
-    hasConfiguredPrompts = !server->prompts_.empty();
+    const std::scoped_lock lock(server->core_->promptsMutex_);
+    hasConfiguredPrompts = !server->core_->prompts_.empty();
   }
 
   bool capabilitiesUpdated = false;
@@ -349,10 +350,10 @@ auto SimpleServer::build() -> std::shared_ptr<Server>
 
   if (capabilitiesUpdated)
   {
-    const lifecycle::session::ServerCapabilities &current = server->configuration_.capabilities;
-    server->configuration_.capabilities = lifecycle::session::ServerCapabilities(
+    const lifecycle::session::ServerCapabilities &current = server->core_->configuration_.capabilities;
+    server->core_->configuration_.capabilities = lifecycle::session::ServerCapabilities(
       current.logging(), current.completions(), promptsCapability, resourcesCapability, toolsCapability, tasksCapability, current.experimental(), current.extensions());
-    server->configureSessionInitialization();
+    server->core_->configureSessionInitialization();
   }
 
   impl_->registrationsSealed = true;

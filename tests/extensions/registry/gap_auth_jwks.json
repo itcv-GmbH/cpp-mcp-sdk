@@ -1,0 +1,18 @@
+{
+  "package": "GAP",
+  "scenarios": [
+    {"id": "GAP-P-901", "polarity": "positive", "rows": ["GAP-47"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_auth_jwks", "case": "auth jwks: another request is answered while handleRequest retrieves the keys for its token", "state": "prefix"},
+    {"id": "GAP-P-902", "polarity": "positive", "rows": ["GAP-47"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_auth_jwks", "case": "auth jwks: another request is answered while handleRequest waits for a key retrieval in flight", "state": "prefix"},
+    {"id": "GAP-P-903", "polarity": "positive", "rows": ["GAP-47"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_auth_jwks", "case": "auth jwks: another request is answered while a deferred request's key retrieval runs on an inline refresh executor", "state": "prefix"},
+    {"id": "GAP-P-904", "polarity": "positive", "rows": ["GAP-47"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_auth_jwks", "case": "auth jwks: another request is answered while a second pass that verifies again retrieves the keys", "state": "prefix"},
+    {"id": "GAP-P-905", "polarity": "positive", "rows": ["GAP-48"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_auth_jwks", "case": "auth jwks: a lookup waiting for a retrieval that overruns fetchTimeout is answered and lets go of its callback", "state": "prefix"},
+    {"id": "GAP-P-906", "polarity": "positive", "rows": ["GAP-48", "GAP-56"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_auth_jwks", "case": "auth jwks: a lookup waiting for a retrieval its refresh executor keeps unrun is answered by fetchTimeout", "state": "prefix"},
+    {"id": "GAP-P-907", "polarity": "positive", "rows": ["GAP-48"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_auth_jwks", "case": "auth jwks: a lookup after a retrieval overran fetchTimeout starts a new retrieval", "state": "prefix"},
+    {"id": "GAP-P-908", "polarity": "positive", "rows": ["GAP-49"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_auth_jwks", "case": "auth jwks: releasing the last verifier owner in a lookup callback while the next retrieval starts returns", "state": "prefix"},
+    {"id": "GAP-P-909", "polarity": "positive", "rows": ["GAP-51"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_auth_jwks", "case": "auth jwks: a request verified on an executor shared with the refresh executor is admitted", "state": "prefix"},
+    {"id": "GAP-P-910", "polarity": "positive", "rows": ["GAP-51"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_auth_jwks", "case": "auth jwks: a lookup on the refresh executor's thread with an unbounded fetchTimeout gets its key", "state": "prefix"},
+    {"id": "GAP-N-901", "polarity": "negative", "rows": ["GAP-50"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_auth_jwks", "case": "auth jwks: a pool shared by the token verification and refresh executors is not destroyed on its own worker", "state": "prefix"},
+    {"id": "GAP-N-902", "polarity": "negative", "rows": ["GAP-56"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_auth_jwks", "case": "auth jwks: jwks_cache.hpp does not tie a server's key retrievals to its token verification executor without naming the synchronous handleRequest", "state": "prefix"},
+    {"id": "GAP-N-903", "polarity": "negative", "rows": ["GAP-47", "GAP-56"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_auth_jwks", "case": "auth jwks: a second pass that verifies again does not hold the I/O worker that runs it while the keys are retrieved", "state": "prefix"}
+  ]
+}

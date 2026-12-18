@@ -9,7 +9,7 @@
       ],
       "lane": "L1",
       "test": "mcp_sdk_test_ext_framework_defects",
-      "case": "Lifecycle: stop() and ~Client() wait for stdio readerLoop_ during unexpected subprocess disconnect"
+      "case": "Lifecycle: stop() and ~Client() wait for a user functor that is being destroyed after the stdio child exited"
     },
     {
       "id": "F1-P-611",
@@ -19,7 +19,7 @@
       ],
       "lane": "L1",
       "test": "mcp_sdk_test_ext_framework_defects",
-      "case": "Lifecycle: dropping last shared_ptr<Client> on any client-owned thread finishes deterministically via waitForDeferredDeletions"
+      "case": "Lifecycle: dropping the last shared_ptr<Client> inside a call the client made destroys the client"
     },
     {
       "id": "F1-P-612",
@@ -29,7 +29,7 @@
       ],
       "lane": "L1",
       "test": "mcp_sdk_test_ext_framework_defects",
-      "case": "Lifecycle: user callbacks are never destroyed while Client::mutex_ is held"
+      "case": "Lifecycle: user callbacks are never destroyed while the lock of the client's state is held"
     },
     {
       "id": "F1-P-613",
@@ -39,7 +39,7 @@
       ],
       "lane": "L1",
       "test": "mcp_sdk_test_ext_framework_defects",
-      "case": "Subscriptions: racing short listen timeouts with Client::stop() and destruction never touches destroyed asyncWorkPool"
+      "case": "Subscriptions: short listen timeouts racing Client::stop() and destruction leave every listen future ready"
     },
     {
       "id": "F1-N-613",
@@ -49,7 +49,7 @@
       ],
       "lane": "L1",
       "test": "mcp_sdk_test_ext_framework_defects",
-      "case": "Subscriptions: timed-out listen never leaves an uncancelled stream or touches destroyed asyncWorkPool"
+      "case": "Subscriptions: a listen that times out before its request was sent leaves no stream without a cancel"
     },
     {
       "id": "F1-N-614",
@@ -59,7 +59,7 @@
       ],
       "lane": "L1",
       "test": "mcp_sdk_test_ext_framework_defects",
-      "case": "Subscriptions: cancelSubscription does not call closeRequestStream or send cancel for inactive ids"
+      "case": "Subscriptions: cancelSubscription sends no cancel for an id that was never opened or has ended"
     },
     {
       "id": "F1-P-615",
@@ -69,7 +69,7 @@
       ],
       "lane": "L1",
       "test": "mcp_sdk_test_ext_framework_defects",
-      "case": "Subscriptions: cancelSubscription racing SubscriptionWorker send still cancels stream on non-HTTP transport"
+      "case": "Subscriptions: a cancel issued while the listen request is being sent ends the listen at once and follows the request on the wire"
     },
     {
       "id": "F1-P-616",

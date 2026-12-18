@@ -180,6 +180,12 @@ public:
   {
     return inner_->waitForTaskTerminal(taskId, authContext);
   }
+  auto onTaskTerminal(std::string_view taskId,
+                      const std::optional<std::string> &authContext,
+                      ::mcp::detail::Completion<::mcp::util::TaskTerminalResult> completion) -> void override
+  {
+    inner_->onTaskTerminal(taskId, authContext, std::move(completion));
+  }
   auto setTaskInputRequired(std::string_view taskId,
                             JsonValue inputRequests,
                             std::optional<std::string> requestState,

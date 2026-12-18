@@ -21,6 +21,12 @@ public:
 
   StreamableHttpServerRunner(const StreamableHttpServerRunner &) = delete;
   auto operator=(const StreamableHttpServerRunner &) -> StreamableHttpServerRunner & = delete;
+  /// The moved-to runner carries on with the other runner's state, running
+  /// or not. The moved-from runner is left empty: isRunning() is false,
+  /// localPort(), streamCount() and pendingSessionCount() return 0, stop()
+  /// and its destructor do nothing, start() and options() throw
+  /// std::logic_error. Move assignment first shuts down the assigned-to
+  /// runner as its destructor would.
   StreamableHttpServerRunner(StreamableHttpServerRunner &&other) noexcept;
   auto operator=(StreamableHttpServerRunner &&other) noexcept -> StreamableHttpServerRunner &;
 

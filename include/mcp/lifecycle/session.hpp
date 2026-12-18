@@ -9,11 +9,14 @@
  * For finer-grained control, include individual headers from mcp/lifecycle/session/.
  */
 
+#include <exception>
+#include <functional>
 #include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include <mcp/export.hpp>
 #include <mcp/jsonrpc/router.hpp>
@@ -53,10 +56,10 @@ namespace lifecycle
  * - registerRequestHandler(), registerNotificationHandler()
  * - enforceOutboundRequestLifecycle(), sendRequest(), sendRequestAsync(), sendNotification()
  * - attachTransport()
- * - state(), negotiatedProtocolVersion(), supportedProtocolVersions()
- * - negotiatedParameters() - Returns reference to internal state; NOT thread-safe for
- *   concurrent mutation. External synchronization required if used concurrently with
- *   operations that may mutate session state.
+ * - state(), negotiatedProtocolVersion(), supportedProtocolVersions(), negotiatedParameters().
+ *   What negotiatedProtocolVersion() and negotiatedParameters() return refers to a value that
+ *   never changes and lives as long as the session: a later negotiation publishes a new value
+ *   and leaves the earlier one in place, so the view or reference may be read at any time.
  * - setRole(), role()
  * - handleInitializeRequest(), handleInitializeResponse(), handleInitializedNotification()
  * - configureServerInitialization()
@@ -121,7 +124,8 @@ namespace lifecycle
  * - negotiatedProtocolVersion() noexcept
  * - role() noexcept
  * - supportedProtocolVersions() returns const ref (thread-safe, never modified after construction)
- * - negotiatedParameters() returns const optional ref (protected by mutex_)
+ * - negotiatedParameters() returns const optional ref to the value current at the call (see
+ *   Thread-Safe Methods)
  *
  * @subsection Capability Checking
  * - checkCapability() const (thread-safe)
@@ -138,8 +142,13 @@ class MCP_SDK_EXPORT Session : public std::enable_shared_from_this<Session>
 public:
   explicit Session(session::SessionOptions options = {});
 
+  [[nodiscard]] auto runtime() const noexcept -> const std::shared_ptr<runtime::Runtime> & { return options_.runtime; }
+  [[nodiscard]] auto handlerConcurrency() const noexcept -> jsonrpc::HandlerConcurrency { return options_.handlerConcurrency; }
+
   // Handler registration
   auto registerRequestHandler(std::string method, jsonrpc::RequestHandler handler) -> void;
+  auto registerRequestHandler(std::string method, jsonrpc::AsyncRequestHandler handler) -> void;
+  auto registerAsyncRequestHandler(std::string method, jsonrpc::AsyncRequestHandler handler) -> void;
   auto registerNotificationHandler(std::string method, jsonrpc::NotificationHandler handler) -> void;
 
   // Message sending
@@ -176,7 +185,22 @@ public:
 
   // Initialize handling
   auto handleInitializeRequest(const jsonrpc::Request &request) -> jsonrpc::Response;
+  /// Accepts the answer to 'initialize' and sends 'notifications/initialized' with
+  /// Transport::send(), so it returns once the notification has been sent. Throws
+  /// LifecycleError when the answer is refused, and what send() throws.
   auto handleInitializeResponse(const jsonrpc::Response &response) -> void;
+  /// Gets the outcome of the 'notifications/initialized' send: null once it has been sent,
+  /// the failure when it could not be.
+  using InitializedSentHandler = std::function<void(std::exception_ptr)>;
+  /// handleInitializeResponse() for a caller that must not wait for the transport, such as the
+  /// thread that delivered the answer. The answer is accepted or refused in the same way, and a
+  /// refusal throws LifecycleError without calling @p onInitializedSent. Otherwise
+  /// 'notifications/initialized' goes out through Transport::asyncSend() and
+  /// @p onInitializedSent is called exactly once: before this call returns when the transport
+  /// completes its sends at once (every transport that only implements send()), else later, on
+  /// the thread on which the transport completes the send. An exception that asyncSend() throws
+  /// leaves this call as well.
+  auto handleInitializeResponse(const jsonrpc::Response &response, InitializedSentHandler onInitializedSent) -> void;
   auto handleInitializedNotification() -> void;
   auto configureServerInitialization(session::ServerCapabilities capabilities, session::Implementation serverInfo, std::optional<std::string> instructions = std::nullopt) -> void;
 
@@ -189,13 +213,27 @@ public:
   auto checkCapability(std::string_view capability) const -> bool;
 
 private:
+  /// The checks and the state change of handleInitializeResponse(), without the notification.
+  auto acceptInitializeResponse(const jsonrpc::Response &response) -> void;
+  /// Applies the lifecycle rules of sendNotification() to @p method. Returns the transport the
+  /// notification goes to; null when none is attached.
+  auto admitNotification(std::string_view method) -> std::shared_ptr<transport::Transport>;
+  /// Makes @p parameters the negotiated state. Called with mutex_ held.
+  auto publishNegotiatedParameters(session::NegotiatedParameters parameters) -> void;
+
   session::SessionOptions options_;
   jsonrpc::Router router_;
   std::shared_ptr<transport::Transport> transport_;
   session::SessionState state_ = session::SessionState::kCreated;
   session::SessionRole role_ = session::SessionRole::kClient;
   bool statelessMode_ = false;
-  std::optional<session::NegotiatedParameters> negotiatedParams_;
+  /// The empty value a session starts with and, behind it, the one it negotiated. Neither is
+  /// changed or destroyed before the session is, so what an accessor returned stays valid. A
+  /// session negotiates once: after a handshake that succeeded its state never returns to
+  /// kCreated, so no third value is ever added.
+  std::vector<std::unique_ptr<const std::optional<session::NegotiatedParameters>>> negotiatedHistory_;
+  /// The current one: the last of negotiatedHistory_. Never null.
+  const std::optional<session::NegotiatedParameters> *negotiatedParams_ = nullptr;
   std::optional<session::ClientCapabilities> pendingClientCapabilities_;
   std::optional<session::Implementation> pendingClientInfo_;
   session::ServerCapabilities configuredServerCapabilities_;

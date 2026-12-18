@@ -1,6 +1,5 @@
 #pragma once
 
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -10,7 +9,6 @@
 #include <optional>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -57,7 +55,10 @@ public:
   using Completion = std::function<void(std::optional<jsonrpc::Response>)>;
 
   SubscriptionRegistry() = default;
-  ~SubscriptionRegistry() = default;
+  /// Runs the completion of every subscription still open — aborted, with no
+  /// message — so destruction never strands a completion the class contract
+  /// promises exactly once. closeAll has already completed what it closed.
+  ~SubscriptionRegistry();
   SubscriptionRegistry(const SubscriptionRegistry &) = delete;
   auto operator=(const SubscriptionRegistry &) -> SubscriptionRegistry & = delete;
   SubscriptionRegistry(SubscriptionRegistry &&) = delete;
@@ -101,6 +102,9 @@ public:
 
   /// Make a pending subscription deliverable, draining any buffered
   /// notifications in FIFO order before enabling direct delivery. Idempotent.
+  /// Never waits for a drain another thread started: when a matching entry is
+  /// already draining, this call returns at once and the entry becomes
+  /// deliverable when that drain finishes.
   auto activate(const jsonrpc::RequestId &requestId, std::optional<std::string_view> stream = std::nullopt) -> bool;
 
   /// Transitions matching pending subscriptions to active without performing
@@ -135,12 +139,21 @@ public:
   auto cancelStream(std::string_view stream) -> bool;
 
   /// Server-initiated graceful teardown of one subscription. Unknown ids are
-  /// ignored (returns false).
+  /// ignored (returns false). Never waits for a sink write in progress: an
+  /// entry being drained is marked closed, and the draining thread performs
+  /// the closing on that stream. A subscription the caller has not activated
+  /// yet, and that has not overflowed, receives no message and its completion
+  /// is aborted: its acknowledgment, which must be the first message on the
+  /// stream, has not been delivered.
   auto close(const jsonrpc::RequestId &requestId, std::optional<std::string_view> stream = std::nullopt) -> bool;
 
   /// Server-initiated graceful teardown of every subscription (shutdown).
   /// Returns the number of subscriptions closed.
   auto closeAll() -> std::size_t;
+
+  /// Clears the stopped state that closeAll set, so a restarted server
+  /// accepts new subscriptions again. Idempotent.
+  auto reopen() -> void;
 
   /// Deliver `notifications/tools/list_changed` to opted-in subscriptions.
   auto notifyToolsListChanged() -> std::size_t;
@@ -172,8 +185,12 @@ private:
     Completion completion;
     SubscriptionScope scope;
     EntryState state = EntryState::kPending;
+    /// activate()/activateIfIdle() has run for this entry: the caller has
+    /// delivered the acknowledgment that must be the first message on the
+    /// stream, so the registry may write to it. Until then close() ends the
+    /// entry without any message.
+    bool activated = false;
     bool draining = false;
-    std::thread::id drainThreadId {};
     bool closed = false;
     std::deque<jsonrpc::Message> pendingMessages;
   };
@@ -185,20 +202,47 @@ private:
     jsonrpc::Message message;
   };
 
+  /// What a removed entry still owes on its stream.
+  enum class ClosingKind : std::uint8_t
+  {
+    /// The acknowledgment has not been delivered, or the stream write failed:
+    /// no message, the completion is aborted.
+    kAborted,
+    /// The pending buffer overflowed: the overflow error response.
+    kOverflowed,
+    /// Graceful teardown: the cancelled notification, then the final empty
+    /// result, then the completion with that response.
+    kGraceful,
+  };
+
+  /// An entry removed from the registry, with what it still owes.
+  struct ClosingEntry
+  {
+    jsonrpc::RequestId requestId;
+    std::shared_ptr<SubscriptionSink> sink;
+    Completion completion;
+    ClosingKind kind = ClosingKind::kGraceful;
+  };
+
   static auto requestIdToJson(const jsonrpc::RequestId &requestId) -> jsonrpc::JsonValue;
   static auto matches(const Key &key, const jsonrpc::RequestId &requestId, std::optional<std::string_view> stream) -> bool;
   static auto buildNotificationMessage(const jsonrpc::RequestId &requestId, std::string_view method, const jsonrpc::JsonValue &params) -> jsonrpc::Message;
   static auto failOverflowedSubscription(const jsonrpc::RequestId &requestId, const std::shared_ptr<SubscriptionSink> &sink, const Completion &completion) -> void;
-  auto clearDrainingKeys(const std::vector<Key> &keys, std::size_t startIndex) noexcept -> void;
-  auto cancelOnDrainWriteFailure(const Key &key) -> void;
-  auto waitForDrains(const std::vector<Key> &keysToWait) -> bool;
+  /// Performs what @p entry owes (its messages, then its completion), outside
+  /// the lock.
+  static auto performClosing(const ClosingEntry &entry) -> void;
+  auto clearDrainingFlags(const std::vector<Key> &keys, std::size_t startIndex) noexcept -> void;
+  auto finishDrainWriteFailure(const Key &key) -> void;
   auto drainPendingKey(const Key &key) -> bool;
   auto dispatchNotification(const std::function<bool(const Entry &)> &predicate, std::string_view method, const jsonrpc::JsonValue &params) -> std::size_t;
   /// Removes and completes the entries selected under the lock (no messages).
   auto cancelMatching(const std::function<bool(const Key &, const Entry &)> &predicate) -> std::size_t;
   mutable std::mutex mutex_;
-  std::condition_variable drainCv_;
   std::map<Key, Entry> subscriptions_;
+  // Set by closeAll, cleared by reopen(). While set, open() refuses a new
+  // subscription: plan 6.6 refuses a request that arrives after close before
+  // anything is written to it.
+  bool stopped_ = false;
 };
 
 }  // namespace mcp::server

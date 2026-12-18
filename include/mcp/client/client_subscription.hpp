@@ -19,7 +19,9 @@ namespace mcp::client
  *
  * Notifications delivered on the stream are dispatched to the handler
  * registered with `Client::listen`; the handle itself tracks liveness and
- * exposes cancellation.
+ * exposes cancellation. The handle does not own the stream: dropping the last
+ * handle leaves the subscription open, with its handler, until the server
+ * closes the stream or the client stops. Call cancel() to end it.
  *
  * @par Thread Safety
  *
@@ -44,7 +46,9 @@ public:
    * request id; on Streamable HTTP it closes the listen response stream,
    * which is the cancellation there (no `notifications/cancelled` is sent).
    * Idempotent: a second call is a no-op. A stream ended this way leaves
-   * error() empty.
+   * error() empty. cancel() removes the handler and does not wait for a call
+   * of it that is in progress (only Client::stop() waits). The handler itself
+   * may call cancel().
    */
   auto cancel() -> void;
 

@@ -7,6 +7,7 @@
 
 #include <mcp/jsonrpc/router_options.hpp>
 #include <mcp/lifecycle/session.hpp>
+#include <mcp/runtime/runtime.hpp>
 #include <mcp/server/cache_control.hpp>
 #include <mcp/session.hpp>
 #include <mcp/util/all.hpp>
@@ -62,6 +63,11 @@ struct ServerConfiguration
 
   /// Deterministic tools/list ordering; see ToolListOrdering.
   std::optional<ToolListOrdering> toolListOrdering;
+
+  /// Execution runtime used by this server's JSON-RPC router (and task/subscription scheduling
+  /// once server core migration completes). When empty, `sessionOptions.runtime` or
+  /// `runtime::Runtime::shared()` is used.
+  std::shared_ptr<runtime::Runtime> runtime;
 };
 
 }  // namespace mcp::server

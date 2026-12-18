@@ -13,7 +13,10 @@ Inputs:
 A scenario that names a "case" is resolved only from Catch2 per-case results; a passing
 case whose executable failed under CTest is recorded as "fail". A scenario without a
 "case" is resolved from CTest, or from conformance output when its test is
-"conformance:<leg>:<scenario>". Anything not found is recorded as "not-run".
+"conformance:<leg>:<scenario>". Anything not found is recorded as "not-run", except
+for scenarios whose registry state is "planned" (no test exists) or "prefix" (lanes
+leave [cm-prefix] cases out): planned scenarios are never recorded, and a prefix
+scenario is recorded only when the inputs hold a result for it.
 
 The record is written once: an existing output file is never overwritten.
 Nothing from test output is copied into the record.
@@ -35,7 +38,7 @@ sys.path.insert(0, str(ROOT / "tools" / "checks"))
 
 from check_extension_scenarios import COMMIT_RE, Scenario, lane_matches, load_registry, scan_tests  # noqa: E402
 
-LANE_RECORD_RE = re.compile(r"^L[1-7](?:-[a-z0-9][a-z0-9-]*)?$")
+LANE_RECORD_RE = re.compile(r"^L[1-9](?:-[a-z0-9][a-z0-9-]*)?$")
 CONFORMANCE_PREFIX = "conformance:"
 CONFORMANCE_DIR_RE = re.compile(r"^(?P<name>.+)-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z$")
 CONFORMANCE_LEGS = (("authorization-server-", "authorization-server"), ("server-", "server"))
@@ -79,6 +82,39 @@ def _parse_xml(path: Path) -> ET.Element:
         raise EvidenceError(f"{path}: cannot parse JUnit XML: {exc}") from exc
 
 
+def _parse_catch2_documents(path: Path) -> ET.Element:
+    """The root of one Catch2 JUnit file for a lane.
+
+    Catch2's bazel writer appends one document per session that ends in the process; a
+    test that forks inside its session (an abort probe) leaves the child's partial
+    aborted-session document ahead of the parent's complete one, and the concatenation is
+    not a single XML document. The last document is the complete session and the earlier
+    ones are ignored; a file that cannot be parsed into any document still raises."""
+    try:
+        return ET.parse(str(path)).getroot()
+    except OSError as exc:
+        raise EvidenceError(f"{path}: cannot read JUnit XML: {exc}") from exc
+    except ET.ParseError as exc:
+        # The writer's documents need not carry their <testsuites> wrapper when a forked
+        # session interleaves them: split on the close tag, drop junk around each segment,
+        # and keep the last document - the parent's complete session.
+        text = path.read_text(encoding="utf-8", errors="replace")
+        roots = []
+        for segment in text.split("</testsuites>"):
+            cleaned = segment[segment.find("<"):]
+            if not cleaned:
+                continue
+            if cleaned.startswith("<testsuites") and "</testsuites>" not in cleaned:
+                cleaned += "</testsuites>"
+            try:
+                roots.append(ET.fromstring(cleaned))
+            except ET.ParseError:
+                continue
+        if not roots:
+            raise EvidenceError(f"{path}: cannot parse JUnit XML: {exc}") from exc
+        return roots[-1]
+
+
 def _suites(root: ET.Element) -> Iterable[ET.Element]:
     return [root] if root.tag == "testsuite" else root.iter("testsuite")
 
@@ -116,7 +152,8 @@ def load_catch2_junit(paths: Sequence[Path]) -> Dict[str, List[Tuple[str, Result
     """CTest test name (the executable name) -> [(Catch2 testcase name, result)]."""
     collected: Dict[str, List[Tuple[str, Result]]] = {}
     for path in _xml_files(paths):
-        for suite in _suites(_parse_xml(path)):
+        # A fork-in-session file holds the complete session last (see the helper).
+        for suite in _suites(_parse_catch2_documents(path)):
             test = suite.get("name", "")
             if test.lower().endswith(".exe"):
                 test = test[:-4]
@@ -234,9 +271,11 @@ def build_record(
         raise EvidenceError(f"lane must look like L1 or L1-unit-stateless, got {lane!r}")
     entries = []
     for scenario in sorted(scenarios, key=lambda item: item.id):
-        if not lane_matches(lane, scenario.lane):
+        if scenario.state == "planned" or not lane_matches(lane, scenario.lane):
             continue
         found = resolve(scenario, ctest, catch2, conformance, titles)
+        if scenario.state == "prefix" and found.result == "not-run":
+            continue
         entry = {"id": scenario.id, "result": found.result, "test": scenario.test, "duration_ms": found.duration_ms}
         if scenario.case is not None:
             entry["case"] = scenario.case

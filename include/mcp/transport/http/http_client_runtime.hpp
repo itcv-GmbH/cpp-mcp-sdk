@@ -1,7 +1,9 @@
 #pragma once
 
+#include <functional>
 #include <memory>
 
+#include <mcp/detail/completion.hpp>
 #include <mcp/export.hpp>
 #include <mcp/transport/http/http_client_options.hpp>
 #include <mcp/transport/http/server_request.hpp>
@@ -11,6 +13,11 @@ namespace mcp::transport::http
 {
 
 using HttpRequestHandler = std::function<ServerResponse(const ServerRequest &)>;
+
+namespace detail
+{
+struct HttpClientRuntimeAccess;
+}  // namespace detail
 
 class MCP_SDK_EXPORT HttpClientRuntime
 {
@@ -23,7 +30,22 @@ public:
   HttpClientRuntime(HttpClientRuntime &&other) noexcept;
   auto operator=(HttpClientRuntime &&other) noexcept -> HttpClientRuntime &;
 
+  /// Runs one exchange and blocks the calling thread until it has ended.
+  ///
+  /// A response that is read whole is exchanged by the calling thread alone: no runtime takes
+  /// part, so the call can be made on any thread and at any time. With
+  /// `ServerRequest::streamResponse` the exchange runs on the I/O executor of
+  /// `HttpClientOptions::runtime` (the shared runtime when unset), which goes on reading the
+  /// live stream after the call has returned; such a call is not for a thread of that
+  /// executor and not for the thread that drives a manual runtime.
   [[nodiscard]] auto execute(const http::ServerRequest &request) const -> http::ServerResponse;
+
+  /// Starts one exchange and returns at once. @p completion gets the response, or the failure
+  /// with the exception execute() would have thrown, on a thread of the runtime's I/O executor;
+  /// it must not block. The application's `dnsResolver` and `addressFilter` run on the
+  /// runtime's blocking executor. `request.cancellation` ends the exchange from any thread; an
+  /// exchange that was cancelled (also by cancelInFlight()) calls neither of the two again.
+  auto asyncExecute(http::ServerRequest request, ::mcp::detail::Completion<http::ServerResponse> completion) const -> void;
 
   /// Aborts every exchange currently in flight on this runtime (resolve,
   /// connect, TLS handshake, request write, header read, or whole-body read).
@@ -31,6 +53,8 @@ public:
   auto cancelInFlight() const noexcept -> void;
 
 private:
+  friend struct detail::HttpClientRuntimeAccess;
+
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };

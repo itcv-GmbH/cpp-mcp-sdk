@@ -7,7 +7,6 @@
 #include <optional>
 #include <string>
 #include <string_view>
-#include <thread>
 
 #include <mcp/export.hpp>
 #include <mcp/server/server_factory.hpp>
@@ -31,13 +30,12 @@ public:
 
   auto run() -> void;
   auto run(std::istream &input, std::ostream &output, std::ostream &errorStream) -> void;
-  [[nodiscard]] auto startAsync() -> std::thread;
   auto stop() noexcept -> void;
   [[nodiscard]] auto options() const -> const StdioServerRunnerOptions &;
 
 private:
   struct Impl;
-  std::unique_ptr<Impl> impl_;
+  std::shared_ptr<Impl> impl_;
 };
 
 }  // namespace mcp::server

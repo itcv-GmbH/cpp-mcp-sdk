@@ -57,6 +57,31 @@ CMAKE_COMPILER_ID_RE = re.compile(r'set\(CMAKE_CXX_COMPILER_ID\s+"([^"]+)"\)')
 CMAKE_COMPILER_VERSION_RE = re.compile(r'set\(CMAKE_CXX_COMPILER_VERSION\s+"([^"]+)"\)')
 
 
+# CTest entries whose runs never produce per-case Catch2 XML, so their case-bound
+# scenarios resolve at the CTest entry level (see collect_and_verify): the teardown
+# matrix binary strips the bazel report env at static initialization, and the stop
+# table's split registrations in tests/concurrency/cm_tests.cmake are bare add_test
+# entries - each runs one hidden case and carries no report env. The names are stable
+# CTest identifiers; a rename turns the evidence gate red loudly, never silently.
+CTEST_LEVEL_ENTRIES = frozenset(
+    {
+        "mcp_sdk_test_concurrency_teardown_matrix",
+        "mcp_sdk_test_http_client_stop_table_builtin_stop",
+        "mcp_sdk_test_http_client_stop_table_builtin_timeout",
+        "mcp_sdk_test_http_client_stop_table_builtin_drop",
+        "mcp_sdk_test_http_client_stop_table_builtin_two",
+        "mcp_sdk_test_http_client_stop_table_executor_stop",
+        "mcp_sdk_test_http_client_stop_table_executor_timeout",
+        "mcp_sdk_test_http_client_stop_table_executor_drop",
+        "mcp_sdk_test_http_client_stop_table_executor_two",
+        "mcp_sdk_test_http_client_stop_table_turns_stop",
+        "mcp_sdk_test_http_client_stop_table_turns_timeout",
+        "mcp_sdk_test_http_client_stop_table_turns_drop",
+        "mcp_sdk_test_http_client_stop_table_turns_two",
+    }
+)
+
+
 def detect_compiler(build_dir: Path) -> str:
     """Read compiler id and version from CMake's generated CMakeCXXCompiler.cmake."""
     pattern = str(build_dir / "CMakeFiles" / "*" / "CMakeCXXCompiler.cmake")
@@ -197,6 +222,9 @@ def collect_and_verify(
     unknown_gaps = sorted(gap_id for gap_id in gap_set if gap_id not in registry_by_id)
     if unknown_gaps:
         raise EvidenceError(f"unknown --known-gap scenario id(s): {', '.join(unknown_gaps)}")
+    stateful_gaps = sorted(gap_id for gap_id in gap_set if registry_by_id[gap_id].state is not None)
+    if stateful_gaps:
+        raise EvidenceError(f"--known-gap must name active scenarios; prefix or planned: {', '.join(stateful_gaps)}")
 
     metas = load_meta_files(meta_dir)
     titles = known_titles(root, scenarios)
@@ -216,6 +244,23 @@ def collect_and_verify(
         ctest = load_ctest_junit(ctest_paths)
         catch2 = load_catch2_junit(catch2_paths)
         conformance = load_conformance(conformance_paths)
+        # Case-bound scenarios on CTest entries that never produce per-case Catch2 XML
+        # (CTEST_LEVEL_ENTRIES) resolve at the entry level: the entry's exact CTest
+        # result covers every case it ran. Each scenario appends its own entry, so the
+        # two matrix cases sharing one entry both resolve; the old lane-wide fallback
+        # missed mixed lanes entirely, and its assignment kept only one of the two. A
+        # missing entry stays not-run (resolve() records the absent case itself); a
+        # failed or skipped entry stays non-passing. Every other binding - and any
+        # CTest-level entry that did produce XML in this lane - keeps strict
+        # case-level Catch2 resolution.
+        real_catch2 = set(catch2)
+        for scenario in scenarios:
+            if scenario.case is None or scenario.test not in CTEST_LEVEL_ENTRIES:
+                continue
+            entry = ctest.get(scenario.test)
+            if entry is None or scenario.test in real_catch2:
+                continue
+            catch2.setdefault(scenario.test, []).append((scenario.case, entry))
         loaded_ctest[lane] = ctest
         loaded_catch2[lane] = catch2
 
@@ -275,8 +320,9 @@ def collect_and_verify(
             if all(result == "pass" for _, result in observed):
                 notices.append(f"known gap {gap_id} passed in every covering lane; remove it from --known-gap")
 
-    # Verify sanitizer/extra Catch2 lanes resolved all L1 scenarios to pass.
-    l1_scenarios = [s for s in sorted(scenarios, key=lambda item: item.id) if s.lane == "L1"]
+    # Verify sanitizer/extra Catch2 lanes resolved all active L1 scenarios to pass
+    # (prefix cases are left out of every lane; planned scenarios have no test).
+    l1_scenarios = [s for s in sorted(scenarios, key=lambda item: item.id) if s.lane == "L1" and s.state is None]
     for lane in verify_l1_catch2_lanes:
         if lane not in metas:
             problems.append(f"verify-l1-catch2-lane {lane}: lane metadata missing")

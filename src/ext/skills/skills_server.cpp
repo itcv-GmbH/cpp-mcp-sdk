@@ -437,19 +437,19 @@ auto SkillsServer::serveOn(server::Server &server) const -> void
 
   const std::shared_ptr<const SkillCatalog> catalog = catalog_;
   const auto scope = std::make_shared<const HandlerScope>(HandlerScope {options_, server.configuration().serverInfo});
-  server.registerRequestHandler(std::string(kSkillsListMethod),
-                                [catalog, scope](const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> ResponseFuture
-                                { return ready(handleList(*catalog, *scope, context, request)); });
-  server.registerRequestHandler(std::string(kSkillsGetMethod),
-                                [catalog, scope](const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> ResponseFuture
-                                { return ready(handleGet(*catalog, scope->options, context, request)); });
+  server.registerAsyncRequestHandler(std::string(kSkillsListMethod),
+                                     [catalog, scope](const jsonrpc::RequestContext &context, const jsonrpc::Request &request, jsonrpc::Responder responder) -> void
+                                     { static_cast<void>(responder.respond(handleList(*catalog, *scope, context, request))); });
+  server.registerAsyncRequestHandler(std::string(kSkillsGetMethod),
+                                     [catalog, scope](const jsonrpc::RequestContext &context, const jsonrpc::Request &request, jsonrpc::Responder responder) -> void
+                                     { static_cast<void>(responder.respond(handleGet(*catalog, scope->options, context, request))); });
   // Without directoryRead the method stays unknown (-32601), as the base
   // protocol answers any unknown method.
   if (options_.directoryRead)
   {
-    server.registerRequestHandler(std::string(kResourcesDirectoryReadMethod),
-                                  [catalog, scope](const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> ResponseFuture
-                                  { return ready(handleDirectoryRead(*catalog, *scope, context, request)); });
+    server.registerAsyncRequestHandler(std::string(kResourcesDirectoryReadMethod),
+                                       [catalog, scope](const jsonrpc::RequestContext &context, const jsonrpc::Request &request, jsonrpc::Responder responder) -> void
+                                       { static_cast<void>(responder.respond(handleDirectoryRead(*catalog, *scope, context, request))); });
   }
 }
 

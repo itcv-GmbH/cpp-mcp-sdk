@@ -610,16 +610,30 @@ TEST_CASE("coverage stdio: attach routes a raw byte stream frame by frame", "[co
   std::istringstream input(stream);
   mcp_stdio::StdioTransport::attach(*router, input, stdoutCapture, options);
 
+  // The ping answer and the two parse errors (not-json, invalid UTF-8) can be
+  // written by different threads (the completing thread vs. the read loop), so
+  // the frames are asserted by content, not by order. The invalid-UTF-8 line
+  // now gets a parse error (G-73), like the other rejected lines.
   const std::vector<std::string> frames = splitFrames(stdoutCapture.str());
-  REQUIRE(frames.size() == 2);
-
-  const mcp_json::Message first = mcp_json::parseMessage(frames[0]);
-  REQUIRE(std::holds_alternative<mcp_json::SuccessResponse>(first));
-  REQUIRE(std::get<mcp_json::SuccessResponse>(first).id == mcp_json::RequestId {std::int64_t {1}});
-
-  const mcp_json::Message second = mcp_json::parseMessage(frames[1]);
-  REQUIRE(std::holds_alternative<mcp_json::ErrorResponse>(second));
-  REQUIRE(std::get<mcp_json::ErrorResponse>(second).error.code == -32700);  // parse error, unknown id
+  REQUIRE(frames.size() == 3);
+  int successResponses = 0;
+  int parseErrors = 0;
+  for (const std::string &frame : frames)
+  {
+    const mcp_json::Message message = mcp_json::parseMessage(frame);
+    if (const auto *success = std::get_if<mcp_json::SuccessResponse>(&message))
+    {
+      REQUIRE(success->id == mcp_json::RequestId {std::int64_t {1}});
+      successResponses++;
+    }
+    else if (const auto *error = std::get_if<mcp_json::ErrorResponse>(&message))
+    {
+      REQUIRE(error->error.code == -32700);  // parse error, unknown id
+      parseErrors++;
+    }
+  }
+  REQUIRE(successResponses == 1);
+  REQUIRE(parseErrors == 2);
 }
 
 TEST_CASE("coverage stdio: handler-future exception surfaces as an internal error frame", "[coverage][transport]")
@@ -677,14 +691,31 @@ TEST_CASE("coverage stdio: run() over redirected standard streams", "[coverage][
     mcp_stdio::StdioTransport::run(*router, serverOptions);
   }
 
-  // run() forces emitParseErrors, so stdout carries exactly the ping response
-  // and the oversize parse error; the invalid-UTF-8 and partial frames stay out.
+  // run() forces emitParseErrors, so stdout carries the ping response and the
+  // parse errors for the invalid-UTF-8 and oversize lines; the partial frame
+  // stays out. The ping answer is written by the completing thread and the
+  // parse errors by the read loop, so the frames are asserted by content, not
+  // by order.
   const std::vector<std::string> frames = splitFrames(stdoutCapture.str());
-  REQUIRE(frames.size() == 2);
-  REQUIRE(std::holds_alternative<mcp_json::SuccessResponse>(mcp_json::parseMessage(frames[0])));
-  const mcp_json::Message second = mcp_json::parseMessage(frames[1]);
-  REQUIRE(std::holds_alternative<mcp_json::ErrorResponse>(second));
-  REQUIRE(std::get<mcp_json::ErrorResponse>(second).error.code == -32700);
+  REQUIRE(frames.size() == 3);
+  int successResponses = 0;
+  int parseErrors = 0;
+  for (const std::string &frame : frames)
+  {
+    const mcp_json::Message message = mcp_json::parseMessage(frame);
+    if (const auto *success = std::get_if<mcp_json::SuccessResponse>(&message))
+    {
+      REQUIRE(success->id == mcp_json::RequestId {std::int64_t {1}});
+      successResponses++;
+    }
+    else if (const auto *error = std::get_if<mcp_json::ErrorResponse>(&message))
+    {
+      REQUIRE(error->error.code == -32700);  // parse error, unknown id
+      parseErrors++;
+    }
+  }
+  REQUIRE(successResponses == 1);
+  REQUIRE(parseErrors == 2);
 
   REQUIRE(stderrCapture.str().find("non UTF-8") != std::string::npos);
   REQUIRE(stderrCapture.str().find("max message size") != std::string::npos);

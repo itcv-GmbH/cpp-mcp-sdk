@@ -196,7 +196,6 @@ TEST_CASE("HttpServerRuntime keeps serving while more requests are deferred than
   constexpr std::size_t kDeferredRequests = 8U;
   const Deferred deferred;
   mcp_http::HttpServerOptions options = serverOptions();
-  options.workerThreadCount = 1U;
   mcp_http::HttpServerRuntime server(options);
   server.setDeferrableRequestHandler(deferred.handler());
   server.start();

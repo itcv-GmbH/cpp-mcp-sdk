@@ -14,6 +14,7 @@
 #include <mcp/util/task_metadata_update.hpp>
 #include <mcp/util/task_record_result.hpp>
 #include <mcp/util/task_terminal_result.hpp>
+#include <mcp/detail/completion.hpp>
 
 namespace mcp::util
 {
@@ -51,6 +52,20 @@ public:
     -> TaskRecordResult = 0;
 
   virtual auto waitForTaskTerminal(std::string_view taskId, const std::optional<std::string> &authContext) -> TaskTerminalResult = 0;
+
+  /// Calls @p completion once @p taskId reaches a terminal state, or at once
+  /// when the task is already terminal, was not found or access is denied.
+  /// The error field of the delivered @link TaskTerminalResult@endlink carries
+  /// those outcomes; a @link mcp::detail::Completion@endlink that is destroyed
+  /// uninvoked delivers its dropped error instead.
+  ///
+  /// The default blocks the caller on waitForTaskTerminal() and then calls
+  /// @p completion, so a store that does not override it keeps the behaviour
+  /// of a blocking wait. A store that overrides it should deliver @p
+  /// completion without parking the caller's thread.
+  virtual auto onTaskTerminal(std::string_view taskId,
+                              const std::optional<std::string> &authContext,
+                              ::mcp::detail::Completion<TaskTerminalResult> completion) -> void;
 
   // Modern (2026-07-28 tasks extension) input-request operations. These are
   // non-pure with default `kUnsupported` results so existing TaskStore

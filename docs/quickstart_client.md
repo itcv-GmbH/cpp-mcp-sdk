@@ -41,12 +41,15 @@ const auto tools = client->listTools();
 client->stop();
 ```
 
-Shutdown rules for `Client::stop()` and deferred destruction:
+Shutdown rules for `Client::stop()` and destruction:
 
-- Calling `Client::stop()` from an application thread stops the transport, router timeout worker, subscription workers, internal pools, and session before returning.
-- Calling `Client::stop()` from a `sendRequestAsync` response callback returns immediately if another `stop()` is already in progress, or otherwise completes shutdown and defers only the callback-pool join to the next external `stop()` or `~Client()`.
-- Calling `Client::stop()` from any other client- or router-owned thread (inbound request/notification handlers, `listen()` handlers, task-augmented async workers, or router timeout callbacks) throws `std::logic_error` without modifying client or transport state.
-- Dropping the last `std::shared_ptr<Client>` on a client- or router-owned thread defers destruction to a reaper thread; call `mcp::Client::waitForDeferredDeletions()` from an external thread to join deferred destructions deterministically (`waitForDeferredDeletions()` throws `std::logic_error` if called from any client- or router-owned thread).
+- `Client::stop()` stops the transport and the session, ends every subscription, answers every pending request with an error, and returns once the handlers and callbacks that were running have returned.
+- `Client::stop()` may be called on any thread, also from a request handler, a notification handler, the handler of a `listen()` stream, a `sendRequestAsync` response callback and the work of a task-augmented request. Called there, it does not wait for the call it was made from.
+- When several threads call `Client::stop()`, the transport is stopped once and each call returns when the client has stopped. A call made from inside a handler, callback or transport hook while another `Client::stop()` is waiting returns without waiting for the other calls into the application; the other `Client::stop()` waits for them.
+- `Client::stop(timeout)` waits no longer than `timeout` for a handler, callback or transport hook of the application that is running. It returns `false` when one was still running: the client has stopped for everything else, and `Client::stop()` or the destructor waits for that call.
+- Dropping the last `std::shared_ptr<Client>` stops the client on that thread, also inside one of those calls. What the client holds (handlers, the transport) is destroyed once that call has returned.
+
+Request handlers of different requests may run at the same time. With `SessionOptions::handlerConcurrency = mcp::jsonrpc::HandlerConcurrency::kSerial` they run one at a time, in the order the requests arrived, in one queue with the notification handlers and response callbacks; a handler that blocks then holds back everything behind it.
 
 Protocol modes and lifecycle ordering:
 

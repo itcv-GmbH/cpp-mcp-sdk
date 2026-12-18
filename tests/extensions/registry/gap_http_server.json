@@ -1,0 +1,28 @@
+{
+  "package": "GAP",
+  "scenarios": [
+    {"id": "GAP-P-301", "polarity": "positive", "rows": ["GAP-01"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_http_server", "case": "http server: handleRequest refuses the token when the verification executor drops the task"},
+    {"id": "GAP-P-302", "polarity": "positive", "rows": ["GAP-01"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_http_server", "case": "http server: a verification task the executor kept after throwing still verifies the request's token when it runs later"},
+    {"id": "GAP-N-301", "polarity": "negative", "rows": ["GAP-01", "GAP-26"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_http_server", "case": "http server: a verification waiting on its executor does not block other calls into the transport"},
+    {"id": "GAP-P-303", "polarity": "positive", "rows": ["GAP-26"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_http_server", "case": "http server: a required-scopes resolver may call back into the transport"},
+    {"id": "GAP-P-304", "polarity": "positive", "rows": ["GAP-26"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_http_server", "case": "http server: a token verifier may call back into the transport"},
+    {"id": "GAP-P-305", "polarity": "positive", "rows": ["GAP-26"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_http_server", "case": "http server: a stream-opened handler may call back into the transport"},
+    {"id": "GAP-P-307", "polarity": "positive", "rows": ["GAP-27"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_http_server", "case": "http server: a request refused with 409 for a stream id in use leaves the open stream with that id untouched"},
+    {"id": "GAP-P-308", "polarity": "positive", "rows": ["GAP-27"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_http_server", "case": "http server: a throwing stream-opened handler still reports the stream as not opened"},
+    {"id": "GAP-N-302", "polarity": "negative", "rows": ["GAP-27"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_http_server", "case": "http server: a throwing stream-opened handler leaves no stream record behind"},
+    {"id": "GAP-P-309", "polarity": "positive", "rows": ["GAP-13"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_http_server", "case": "http runtime: stop() called from a request handler returns and the runtime stops"},
+    {"id": "GAP-P-310", "polarity": "positive", "rows": ["GAP-13"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_http_server", "case": "http runtime: destroying a moved-from runtime is harmless and the moved-to runtime serves"},
+    {"id": "GAP-P-311", "polarity": "positive", "rows": ["GAP-13"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_http_server", "case": "http runtime: move-assigning over a running runtime stops it before replacing it"},
+    {"id": "GAP-P-312", "polarity": "positive", "rows": ["GAP-13"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_http_server", "case": "http runtime: stop() called from a request handler while another handler runs returns after that handler finished"},
+    {"id": "GAP-P-313", "polarity": "positive", "rows": ["GAP-74"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_http_server", "case": "http runtime: stop() of a started idle runtime returns without waiting out the 2 s internal wait"},
+    {"id": "GAP-P-314", "polarity": "positive", "rows": ["GAP-74"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_http_server", "case": "http runtime: stop() after a served and finished request returns without waiting out the 2 s internal wait"},
+    {"id": "GAP-P-315", "polarity": "positive", "rows": ["GAP-74"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_http_server", "case": "http runtime: stop() with an open idle connection returns without waiting out the 2 s internal wait"},
+    {"id": "GAP-P-316", "polarity": "positive", "rows": ["GAP-76"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_http_server", "case": "http runtime: with one I/O thread a second connection is answered while another connection's handler is parked"},
+    {"id": "GAP-P-317", "polarity": "positive", "rows": ["GAP-76"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_http_server", "case": "http runtime: with two I/O threads a second connection is answered while another connection's handler is parked"},
+    {"id": "GAP-N-303", "polarity": "negative", "rows": ["GAP-34"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_http_server", "case": "http runtime: a resume function kept past stop and destruction runs nothing when called and dropped on another thread"},
+    {"id": "GAP-N-304", "polarity": "negative", "rows": ["GAP-34"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_http_server", "case": "http runtime: a verification task kept past stop and destruction runs no request handler when it completes on another thread"},
+    {"id": "GAP-P-318", "polarity": "positive", "rows": ["GAP-13"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_http_server", "case": "http runtime: a start that cannot bind throws and leaves no bound port behind, and the runtime starts cleanly afterwards"},
+    {"id": "GAP-P-319", "polarity": "positive", "rows": ["GAP-13"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_http_server", "case": "http runtime: a stop called from the runtime's single I/O thread returns and the port is released"},
+    {"id": "GAP-P-320", "polarity": "positive", "rows": ["GAP-13"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_http_server", "case": "http runtime: a stop called from inside a frame-holding handler returns and the handler's answer is delivered"}
+  ]
+}

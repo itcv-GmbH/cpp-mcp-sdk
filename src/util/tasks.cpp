@@ -749,6 +749,33 @@ auto authContextForRequest(const jsonrpc::RequestContext &context) -> std::optio
   return context.authContext;
 }
 
+/// The response `tasks/result` answers a terminal result with: the stored
+/// result payload, the stored error payload, or the retrieval failure. The
+/// blocking wait and the registered (async) form share it.
+auto tasksResultResponse(const jsonrpc::RequestId &requestId, std::string_view taskId, const TaskTerminalResult &terminalResult) -> jsonrpc::Response
+{
+  if (terminalResult.error != TaskStoreError::kNone)
+  {
+    return detail::makeInvalidParamsResponse(requestId, "Failed to retrieve task: Task not found");
+  }
+
+  if (terminalResult.result.has_value())
+  {
+    jsonrpc::SuccessResponse response;
+    response.id = requestId;
+    response.result = *terminalResult.result;
+    injectRelatedTaskMetadata(response.result, taskId);
+    return response;
+  }
+
+  if (terminalResult.errorPayload.has_value())
+  {
+    return jsonrpc::makeErrorResponse(*terminalResult.errorPayload, requestId);
+  }
+
+  return jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "Task terminal result is missing payload"), requestId);
+}
+
 auto hasTaskExtensionDeclaration(const jsonrpc::Request &request) -> bool
 {
   if (!request.params.has_value() || !request.params->is_object())
@@ -860,6 +887,54 @@ struct InMemoryTaskStore::Impl
     return task;
   }
 
+  using TerminalWaiter = ::mcp::detail::Completion<TaskTerminalResult>;
+
+  /// The result a registered waiter receives for @p storedTask as it stands.
+  static auto terminalResultFor(const StoredTask &storedTask) -> TaskTerminalResult
+  {
+    TaskTerminalResult terminalResult;
+    terminalResult.error = TaskStoreError::kNone;
+    terminalResult.task = toPublicTask(storedTask);
+    terminalResult.result = storedTask.result;
+    terminalResult.errorPayload = storedTask.errorPayload;
+    if (!terminalResult.result.has_value() && !terminalResult.errorPayload.has_value())
+    {
+      terminalResult.errorPayload = detail::makeInternalError("Task reached a terminal state without a stored result payload");
+    }
+    return terminalResult;
+  }
+
+  [[nodiscard]] auto hasTerminalWaitersLocked(std::string_view taskId) const -> bool { return terminalWaiters.find(std::string(taskId)) != terminalWaiters.end(); }
+
+  auto takeTerminalWaitersLocked(std::string_view taskId) -> std::vector<TerminalWaiter>
+  {
+    const auto it = terminalWaiters.find(std::string(taskId));
+    if (it == terminalWaiters.end())
+    {
+      return {};
+    }
+    std::vector<TerminalWaiter> waiters = std::move(it->second);
+    terminalWaiters.erase(it);
+    return waiters;
+  }
+
+  /// Fires the waiters registered for @p taskId with the result of @p
+  /// storedTask. The caller holds the mutex. A waiter's own handler is
+  /// bounded: it builds a response and schedules its delivery on the
+  /// caller's executor, so no store lock is held across user code or I/O.
+  auto fireTerminalWaitersForLocked(std::string_view taskId, const StoredTask &storedTask) -> void
+  {
+    if (!hasTerminalWaitersLocked(taskId))
+    {
+      return;
+    }
+    const TaskTerminalResult terminalResult = terminalResultFor(storedTask);
+    for (auto &waiter : takeTerminalWaitersLocked(taskId))
+    {
+      waiter.complete(terminalResult);
+    }
+  }
+
   auto purgeExpiredLocked() -> void
   {
     const auto now = nowSystem();
@@ -868,8 +943,20 @@ struct InMemoryTaskStore::Impl
     {
       if (it->second.expiresAt.has_value() && now >= *it->second.expiresAt)
       {
+        // A registered tasks/result waiter observes the removal the same
+        // way the blocking wait does.
+        const std::string purgedId = it->first;
         it = tasks.erase(it);
         purged = true;
+        if (hasTerminalWaitersLocked(purgedId))
+        {
+          TaskTerminalResult gone;
+          gone.error = TaskStoreError::kNotFound;
+          for (auto &waiter : takeTerminalWaitersLocked(purgedId))
+          {
+            waiter.complete(gone);
+          }
+        }
         continue;
       }
 
@@ -927,6 +1014,7 @@ struct InMemoryTaskStore::Impl
   std::unordered_map<std::string, StoredTask> tasks;
   std::uint64_t nextSequence = 1;
   InMemoryTaskStoreOptions options;
+  std::unordered_map<std::string, std::vector<TerminalWaiter>> terminalWaiters;
 };
 
 InMemoryTaskStore::InMemoryTaskStore(InMemoryTaskStoreOptions options)
@@ -1105,6 +1193,10 @@ auto InMemoryTaskStore::updateTaskStatus(std::string_view taskId, TaskStatus sta
   }
 
   ++taskIter->second.revision;
+  if (isTerminalTaskStatus(status))
+  {
+    impl_->fireTerminalWaitersForLocked(taskId, taskIter->second);
+  }
   TaskRecordResult result;
   result.error = TaskStoreError::kNone;
   result.task = Impl::toPublicTask(taskIter->second);
@@ -1163,6 +1255,7 @@ auto InMemoryTaskStore::setTaskResult(std::string_view taskId,
   taskIter->second.requestState.reset();
 
   ++taskIter->second.revision;
+  impl_->fireTerminalWaitersForLocked(taskId, taskIter->second);
   TaskRecordResult mutationResult;
   mutationResult.error = TaskStoreError::kNone;
   mutationResult.task = Impl::toPublicTask(taskIter->second);
@@ -1180,7 +1273,22 @@ auto InMemoryTaskStore::setTaskError(std::string_view taskId,
   const std::scoped_lock lock(impl_->mutex);
   impl_->purgeExpiredLocked();
 
-  const auto taskIter = impl_->tasks.find(std::string(taskId));
+  auto taskIter = impl_->tasks.end();
+  try
+  {
+    taskIter = impl_->tasks.find(std::string(taskId));
+  }
+  catch (const std::bad_alloc &)
+  {
+    for (auto it = impl_->tasks.begin(); it != impl_->tasks.end(); ++it)
+    {
+      if (it->first == taskId)
+      {
+        taskIter = it;
+        break;
+      }
+    }
+  }
   if (taskIter == impl_->tasks.end())
   {
     TaskRecordResult result;
@@ -1213,7 +1321,14 @@ auto InMemoryTaskStore::setTaskError(std::string_view taskId,
 
   taskIter->second.task.status = terminalStatus;
   taskIter->second.task.statusMessage = std::move(statusMessage);
-  taskIter->second.task.lastUpdatedAt = detail::toIso8601Utc(impl_->nowSystem());
+  try
+  {
+    taskIter->second.task.lastUpdatedAt = detail::toIso8601Utc(impl_->nowSystem());
+  }
+  catch (const std::bad_alloc &)
+  {
+    // Keep the existing timestamp when formatting allocates under OOM.
+  }
   taskIter->second.errorPayload = std::move(error);
   taskIter->second.result.reset();
   taskIter->second.inputRequests.reset();
@@ -1221,11 +1336,13 @@ auto InMemoryTaskStore::setTaskError(std::string_view taskId,
   taskIter->second.requestState.reset();
 
   ++taskIter->second.revision;
+  impl_->fireTerminalWaitersForLocked(taskId, taskIter->second);
+  const std::uint64_t updatedRevision = taskIter->second.revision;
+  impl_->condition.notify_all();
   TaskRecordResult mutationResult;
   mutationResult.error = TaskStoreError::kNone;
   mutationResult.task = Impl::toPublicTask(taskIter->second);
-  mutationResult.revision = taskIter->second.revision;
-  impl_->condition.notify_all();
+  mutationResult.revision = updatedRevision;
   return mutationResult;
 }
 
@@ -1445,6 +1562,13 @@ auto InMemoryTaskStore::waitForTaskInput(std::string_view taskId, const std::opt
   }
 }
 
+auto TaskStore::onTaskTerminal(std::string_view taskId, const std::optional<std::string> &authContext, ::mcp::detail::Completion<TaskTerminalResult> completion) -> void
+{
+  // A store that does not override keeps the blocking behaviour: the caller
+  // waits on waitForTaskTerminal() and the completion runs on its thread.
+  completion.complete(waitForTaskTerminal(taskId, authContext));
+}
+
 auto TaskStore::setTaskInputRequired(std::string_view /*taskId*/,
                                      jsonrpc::JsonValue /*inputRequests*/,  // NOLINT(performance-unnecessary-value-param)
                                      std::optional<std::string> /*requestState*/,  // NOLINT(performance-unnecessary-value-param)
@@ -1596,6 +1720,37 @@ auto InMemoryTaskStore::waitForTaskTerminal(std::string_view taskId, const std::
   }
 }
 
+auto InMemoryTaskStore::onTaskTerminal(std::string_view taskId, const std::optional<std::string> &authContext, ::mcp::detail::Completion<TaskTerminalResult> completion) -> void
+{
+  const std::scoped_lock lock(impl_->mutex);
+  impl_->purgeExpiredLocked();
+
+  const auto taskIter = impl_->tasks.find(std::string(taskId));
+  if (taskIter == impl_->tasks.end())
+  {
+    TaskTerminalResult result;
+    result.error = TaskStoreError::kNotFound;
+    completion.complete(result);
+    return;
+  }
+
+  if (!Impl::checkAccess(taskIter->second, authContext))
+  {
+    TaskTerminalResult result;
+    result.error = TaskStoreError::kAccessDenied;
+    completion.complete(result);
+    return;
+  }
+
+  if (isTerminalTaskStatus(taskIter->second.task.status))
+  {
+    completion.complete(Impl::terminalResultFor(taskIter->second));
+    return;
+  }
+
+  impl_->terminalWaiters[std::string(taskId)].push_back(std::move(completion));
+}
+
 TaskReceiver::TaskReceiver(std::shared_ptr<TaskStore> store, std::optional<std::int64_t> defaultPollInterval, std::size_t listPageSize)
   : store_(std::move(store))
   , defaultPollInterval_(defaultPollInterval)
@@ -1641,7 +1796,7 @@ auto TaskReceiver::createTask(const jsonrpc::RequestContext &context, TaskCreate
   }
   options.authContext = authContextForRequest(context);
 
-  const TaskRecordResult createResult = store_->createTask(std::move(options));
+  TaskRecordResult createResult = store_->createTask(std::move(options));
   if (createResult.error != TaskStoreError::kNone)
   {
     if (createResult.errorMessage.has_value())
@@ -1652,8 +1807,10 @@ auto TaskReceiver::createTask(const jsonrpc::RequestContext &context, TaskCreate
     throw std::runtime_error(detail::taskStoreErrorMessage(createResult.error));
   }
 
+  // The store holds the task from here on: nothing below may allocate (and
+  // throw), or the caller would see a failure while the task stays working.
   CreateTaskResult response;
-  response.task = createResult.task;
+  response.task = std::move(createResult.task);
   return response;
 }
 
@@ -1688,7 +1845,21 @@ auto TaskReceiver::trackCancellation(std::string_view taskId) -> void
 auto TaskReceiver::releaseCancellation(std::string_view taskId) -> void
 {
   const std::scoped_lock lock(cancellationMutex_);
-  cancellations_.erase(std::string(taskId));
+  try
+  {
+    cancellations_.erase(std::string(taskId));
+  }
+  catch (const std::bad_alloc &)
+  {
+    for (auto it = cancellations_.begin(); it != cancellations_.end(); ++it)
+    {
+      if (it->first == taskId)
+      {
+        cancellations_.erase(it);
+        break;
+      }
+    }
+  }
 }
 
 auto TaskReceiver::isCancellationRequested(std::string_view taskId) const -> bool
@@ -1865,26 +2036,36 @@ auto TaskReceiver::handleTasksResultRequest(const jsonrpc::RequestContext &conte
   }
 
   const TaskTerminalResult terminalResult = store_->waitForTaskTerminal(*taskId, authContextForRequest(context));
-  if (terminalResult.error != TaskStoreError::kNone)
+  return tasksResultResponse(request.id, *taskId, terminalResult);
+}
+
+auto TaskReceiver::handleTasksResultRequestAsync(const jsonrpc::RequestContext &context, const jsonrpc::Request &request, ::mcp::detail::Completion<jsonrpc::Response> completion)
+  -> void
+{
+  std::string parseError;
+  const auto taskId = detail::parseTaskIdFromRequestParams(request, &parseError);
+  if (!taskId.has_value())
   {
-    return detail::makeInvalidParamsResponse(request.id, "Failed to retrieve task: Task not found");
+    completion.complete(detail::makeInvalidParamsResponse(request.id, parseError));
+    return;
   }
 
-  if (terminalResult.result.has_value())
-  {
-    jsonrpc::SuccessResponse response;
-    response.id = request.id;
-    response.result = *terminalResult.result;
-    injectRelatedTaskMetadata(response.result, *taskId);
-    return response;
-  }
-
-  if (terminalResult.errorPayload.has_value())
-  {
-    return jsonrpc::makeErrorResponse(*terminalResult.errorPayload, request.id);
-  }
-
-  return jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "Task terminal result is missing payload"), request.id);
+  const jsonrpc::RequestId requestId = request.id;
+  const auto sharedCompletion = std::make_shared<::mcp::detail::Completion<jsonrpc::Response>>(std::move(completion));
+  store_->onTaskTerminal(*taskId,
+                         authContextForRequest(context),
+                         ::mcp::detail::Completion<TaskTerminalResult>(
+                           [sharedCompletion, requestId, taskId = *taskId](::mcp::detail::Completion<TaskTerminalResult>::Result result) -> void
+                           {
+                             if (std::holds_alternative<::mcp::detail::Completion<TaskTerminalResult>::Error>(result))
+                             {
+                               // The store was destroyed while the request waited: the captured
+                               // completion is dropped with this handler, and its own drop path
+                               // answers the request.
+                               return;
+                             }
+                             (*sharedCompletion).complete(tasksResultResponse(requestId, taskId, std::get<TaskTerminalResult>(result)));
+                           }));
 }
 
 auto TaskReceiver::handleTasksListRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request) -> jsonrpc::Response
@@ -1981,59 +2162,95 @@ auto TaskReceiver::notifyStatusObserver(const jsonrpc::RequestContext &context, 
 
   // A mutation and its notification are not one atomic step: two threads that change the
   // same task (a tasks/update handler and the task's worker) can arrive here in the opposite
-  // order. Deliveries are serialized, and each one reports the task as the store holds it now,
-  // so a subscriber never receives an older state after a newer one. The mutex is recursive
-  // because an observer may change a task itself.
-  const std::scoped_lock lock(statusNotifyMutex_);
-  const TaskRecordResult current = store_->getTask(result.task.taskId, authContextForRequest(context));
-  const bool haveCurrent = current.error == TaskStoreError::kNone;
-  const Task &task = haveCurrent ? current.task : result.task;
-  const std::uint64_t revision = haveCurrent ? current.revision : result.revision;
-
-  // Track per-task notification progress. Stores that populate a monotonic
-  // revision let us detect every sub-second mutation while still dropping stale
-  // or already-reported states (even if the task expired before getTask).
-  // Custom stores that leave revision == 0 fall back to a full state
-  // fingerprint covering status, statusMessage, lastUpdatedAt, ttl,
-  // pollInterval, inputRequests, result and error, plus a sticky terminal flag.
-  const bool terminal = isTerminalTaskStatus(task.status);
-  const auto known = notifiedTaskStates_.find(task.taskId);
-  if (revision > 0)
+  // order. Deliveries are serialized in mutation order, and each one reports the task as the
+  // store holds it now, so a subscriber never receives an older state after a newer one.
+  bool becomeDrainer = false;
   {
-    if (known == notifiedTaskStates_.end())
+    const std::scoped_lock lock(statusNotifyMutex_);
+    const TaskRecordResult current = store_->getTask(result.task.taskId, authContextForRequest(context));
+    const bool haveCurrent = current.error == TaskStoreError::kNone;
+    const Task &task = haveCurrent ? current.task : result.task;
+    const std::uint64_t revision = haveCurrent ? current.revision : result.revision;
+
+    // Track per-task notification progress. Stores that populate a monotonic
+    // revision let us detect every sub-second mutation while still dropping stale
+    // or already-reported states (even if the task expired before getTask).
+    // Custom stores that leave revision == 0 fall back to a full state
+    // fingerprint covering status, statusMessage, lastUpdatedAt, ttl,
+    // pollInterval, inputRequests, result and error, plus a sticky terminal flag.
+    const bool terminal = isTerminalTaskStatus(task.status);
+    const auto known = notifiedTaskStates_.find(task.taskId);
+    if (revision > 0)
     {
-      rememberNotifiedTaskStateLocked(task.taskId, NotifiedTaskState {revision, {}, terminal});
+      if (known == notifiedTaskStates_.end())
+      {
+        rememberNotifiedTaskStateLocked(task.taskId, NotifiedTaskState {revision, {}, terminal});
+      }
+      else
+      {
+        if (revision <= known->second.revision)
+        {
+          return;
+        }
+        known->second.revision = revision;
+        known->second.fingerprint.clear();
+        known->second.terminal = known->second.terminal || terminal;
+      }
     }
     else
     {
-      if (revision <= known->second.revision)
+      std::string fingerprint = detail::buildTaskNotificationFingerprint(task);
+      if (known == notifiedTaskStates_.end())
       {
-        return;
+        rememberNotifiedTaskStateLocked(task.taskId, NotifiedTaskState {0, std::move(fingerprint), terminal});
       }
-      known->second.revision = revision;
-      known->second.fingerprint.clear();
-      known->second.terminal = known->second.terminal || terminal;
-    }
-  }
-  else
-  {
-    std::string fingerprint = detail::buildTaskNotificationFingerprint(task);
-    if (known == notifiedTaskStates_.end())
-    {
-      rememberNotifiedTaskStateLocked(task.taskId, NotifiedTaskState {0, std::move(fingerprint), terminal});
-    }
-    else
-    {
-      if (known->second.revision > 0 || known->second.terminal || known->second.fingerprint == fingerprint)
+      else
       {
-        return;
+        if (known->second.revision > 0 || known->second.terminal || known->second.fingerprint == fingerprint)
+        {
+          return;
+        }
+        known->second.fingerprint = std::move(fingerprint);
+        known->second.terminal = terminal;
       }
-      known->second.fingerprint = std::move(fingerprint);
-      known->second.terminal = terminal;
+    }
+
+    // Queue the notification instead of calling the sink here. The observer can block
+    // (a peer that does not read), and the delivery must not hold this lock: the first
+    // thread to queue becomes the drainer and delivers the queue in mutation order.
+    statusNotifyQueue_.push_back(PendingStatusNotification {context, task});
+    if (!statusNotifyDraining_)
+    {
+      statusNotifyDraining_ = true;
+      becomeDrainer = true;
     }
   }
 
-  statusObserver_(context, task);
+  if (becomeDrainer)
+  {
+    drainStatusNotifications();
+  }
+}
+
+auto TaskReceiver::drainStatusNotifications() -> void
+{
+  while (true)
+  {
+    PendingStatusNotification pending;
+    {
+      const std::scoped_lock lock(statusNotifyMutex_);
+      if (statusNotifyQueue_.empty())
+      {
+        statusNotifyDraining_ = false;
+        return;
+      }
+      pending = std::move(statusNotifyQueue_.front());
+      statusNotifyQueue_.pop_front();
+    }
+    // The sink runs outside statusNotifyMutex_: a blocked peer delays this drainer
+    // only, never another task's mutation, a cancel, or Server::stop.
+    statusObserver_(pending.context, pending.task);
+  }
 }
 
 auto TaskReceiver::requestTaskInput(const jsonrpc::RequestContext &context,

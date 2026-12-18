@@ -1,0 +1,166 @@
+{
+  "package": "GAP",
+  "scenarios": [
+    {
+      "id": "GAP-P-201",
+      "polarity": "positive",
+      "rows": [
+        "GAP-03"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_http_client",
+      "case": "HTTP client: a timed-out request's future is ready while the peer still holds its exchange open"
+    },
+    {
+      "id": "GAP-P-202",
+      "polarity": "positive",
+      "rows": [
+        "GAP-03"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_http_client",
+      "case": "HTTP client: the cancel of a timed-out request reaches the peer while its exchange is still open"
+    },
+    {
+      "id": "GAP-P-203",
+      "polarity": "positive",
+      "rows": [
+        "GAP-03"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_http_client",
+      "case": "HTTP client: with serializeExecutorCalls off, the cancel of a timed-out request reaches the peer while its exchange is still open"
+    },
+    {
+      "id": "GAP-P-204",
+      "polarity": "positive",
+      "rows": [
+        "GAP-03"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_http_client",
+      "case": "HTTP client: a request the peer answers at once is ready while an earlier request is still open"
+    },
+    {
+      "id": "GAP-P-205",
+      "polarity": "positive",
+      "rows": [
+        "GAP-03"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_http_client",
+      "case": "HTTP client: a request is answered while the peer holds the GET listen stream open"
+    },
+    {
+      "id": "GAP-P-206",
+      "polarity": "positive",
+      "rows": [
+        "GAP-03",
+        "GAP-12"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_http_client",
+      "case": "HTTP client: stop() returns while the peer holds a request exchange open"
+    },
+    {
+      "id": "GAP-P-207",
+      "polarity": "positive",
+      "rows": [
+        "GAP-03"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_http_client",
+      "case": "HTTP client: with serializeExecutorCalls off, a request the peer answers at once is ready while an earlier request is still open"
+    },
+    {
+      "id": "GAP-P-208",
+      "polarity": "positive",
+      "rows": [
+        "GAP-03"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_http_client",
+      "case": "HTTP client: with serializeExecutorCalls off, a request is answered while the peer holds the GET listen stream open"
+    },
+    {
+      "id": "GAP-P-210",
+      "polarity": "positive",
+      "rows": [
+        "GAP-12"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_http_client",
+      "case": "HTTP client: stop() returns within the termination bound when the peer never answers the session DELETE"
+    },
+    {
+      "id": "GAP-P-211",
+      "polarity": "positive",
+      "rows": [
+        "GAP-12"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_http_client",
+      "case": "HTTP client: stop() returns while the peer holds the GET listen stream open"
+    },
+    {
+      "id": "GAP-P-215",
+      "polarity": "positive",
+      "rows": [
+        "GAP-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_http_client",
+      "case": "HTTP transport: the listen loop sends a new GET after a GET failed with an exception"
+    },
+    {
+      "id": "GAP-P-216",
+      "polarity": "positive",
+      "rows": [
+        "GAP-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_http_client",
+      "case": "HTTP transport: a new listen GET is sent after a GET got 404 and the session was re-initialised"
+    },
+    {
+      "id": "GAP-P-218",
+      "polarity": "positive",
+      "rows": [
+        "GAP-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_http_client",
+      "case": "HTTP transport: a listen GET is sent after stop() and start() when the previous run's GET failed"
+    },
+    {
+      "id": "GAP-P-220",
+      "polarity": "positive",
+      "rows": [
+        "GAP-09"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_http_client",
+      "case": "HTTP transport: the options' error reporter is called when the listen loop fails"
+    },
+    {
+      "id": "GAP-P-225",
+      "polarity": "positive",
+      "rows": [
+        "GAP-29"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_http_client",
+      "case": "HTTP client legacy mode: hasActiveListenStream() returns while a legacy POST is in the executor"
+    },
+    {
+      "id": "GAP-N-201",
+      "polarity": "negative",
+      "rows": [
+        "GAP-29"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_http_client",
+      "case": "HTTP client: a listen open in flight when a POST got 404 installs no listen stream"
+    }
+  ]
+}

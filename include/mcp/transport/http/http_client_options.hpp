@@ -10,9 +10,11 @@
 #include <vector>
 
 #include <mcp/auth/access_token_provider.hpp>
+#include <mcp/runtime/runtime.hpp>
 #include <mcp/sdk/error_reporter.hpp>
 #include <mcp/security/limits.hpp>
 #include <mcp/transport/http/client_tls_configuration.hpp>
+#include <mcp/transport/http/header_utils.hpp>
 #include <mcp/transport/http/shared_header_state.hpp>
 
 namespace mcp::transport::http
@@ -67,6 +69,15 @@ struct HttpClientOptions
   // will fall back to POST-based message retrieval.
   bool enableGetListen = true;
 
+  /// See StreamableHttpClientOptions::sessionTerminationTimeout.
+  std::chrono::milliseconds sessionTerminationTimeout = detail::kDefaultSessionTerminationTimeout;
+
+  /// Says how long the GET listen loop pauses after its @p attempt-th failure in a row (see
+  /// StreamableHttpClientOptions::reconnectDelay). Unset: one second each time. A Client
+  /// calls it on the blocking executor of its own runtime
+  /// (lifecycle::session::SessionOptions::runtime), whatever `runtime` below names.
+  std::function<std::chrono::milliseconds(std::uint32_t attempt)> reconnectDelay;
+
   /// Error reporter callback for background execution context failures.
   /// If not set, errors are silently suppressed.
   ErrorReporter errorReporter;
@@ -80,6 +91,18 @@ struct HttpClientOptions
   /// before opening a TCP socket. Candidates rejected by this filter are never connected to;
   /// if every candidate is rejected, execute() throws HttpClientAddressBlockedError.
   HttpClientAddressFilter addressFilter;
+
+  /// Where the exchanges of `HttpClientRuntime::asyncExecute()` and those of a streamed
+  /// response run: on its I/O executor, with `dnsResolver` and `addressFilter` on its blocking
+  /// executor (on the caller's thread for `HttpClientRuntime::execute()`).
+  /// Unset: `Client::connectHttp()` uses the runtime of the client, a HttpClientRuntime on its
+  /// own `runtime::Runtime::shared()`. A response that is read whole needs no runtime when a
+  /// thread waits for the exchange itself: `HttpClientRuntime::execute()`, the exchange of a
+  /// notification that `Client::sendNotification()` sends, and the exchanges of a send of the
+  /// legacy HTTP+SSE fallback are made on that thread, `dnsResolver` and `addressFilter`
+  /// included. The requests of a `Client` (`sendRequest()`, the typed methods) are sent through
+  /// the runtime also when the caller waits for the answer.
+  std::shared_ptr<runtime::Runtime> runtime;
 };
 
 }  // namespace mcp::transport::http

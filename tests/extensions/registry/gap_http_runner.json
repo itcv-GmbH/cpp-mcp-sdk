@@ -1,0 +1,237 @@
+{
+  "package": "GAP",
+  "scenarios": [
+    {
+      "id": "GAP-P-501",
+      "polarity": "positive",
+      "rows": [
+        "GAP-02"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_http_runner",
+      "case": "http runner: stop() returns while a handler awaits a client reply without a timeout, and that reply future holds an error"
+    },
+    {
+      "id": "GAP-P-502",
+      "polarity": "positive",
+      "rows": [
+        "GAP-06"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_http_runner",
+      "case": "http runner: a request that runs longer than idleSessionTimeout keeps its session answering"
+    },
+    {
+      "id": "GAP-P-503",
+      "polarity": "positive",
+      "rows": [
+        "GAP-06"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_http_runner",
+      "case": "http runner: a session with a request in flight is not evicted to make room for a new session"
+    },
+    {
+      "id": "GAP-P-504",
+      "polarity": "positive",
+      "rows": [
+        "GAP-06"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_http_runner",
+      "case": "http runner: a POST in flight across a DELETE of its session completes, and the next request with that id gets 404"
+    },
+    {
+      "id": "GAP-N-501",
+      "polarity": "negative",
+      "rows": [
+        "GAP-06"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_http_runner",
+      "case": "http runner: a session deleted while its POST was in flight leaves no stream or queued message behind"
+    },
+    {
+      "id": "GAP-P-505",
+      "polarity": "positive",
+      "rows": [
+        "GAP-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_http_runner",
+      "case": "http runner: two overlapping initialize requests with maxSessionCount 1 leave exactly one session and refuse the other"
+    },
+    {
+      "id": "GAP-P-514",
+      "polarity": "positive",
+      "rows": [
+        "CM-12",
+        "GAP-06"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_http_runner",
+      "case": "http runner: a DELETE during an in-flight POST completes the POST, leaves no stream or queue state, and 404s the next request"
+    },
+    {
+      "id": "GAP-P-515",
+      "polarity": "positive",
+      "rows": [
+        "CM-12",
+        "GAP-07"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_http_runner",
+      "case": "http runner: maxSessionCount 1 with two concurrent initialize requests leaves exactly one session and no orphan in either layer"
+    },
+    {
+      "id": "GAP-P-506",
+      "polarity": "positive",
+      "rows": [
+        "GAP-08"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_http_runner",
+      "case": "http runner: after stop() and start() a session id of the first run gets HTTP 404"
+    },
+    {
+      "id": "GAP-N-502",
+      "polarity": "negative",
+      "rows": [
+        "GAP-08"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_http_runner",
+      "case": "http runner: stop() leaves no stream record or queued message of its sessions in the transport"
+    },
+    {
+      "id": "GAP-P-507",
+      "polarity": "positive",
+      "rows": [
+        "GAP-14"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_http_runner",
+      "case": "http runner: a runner move-constructed from a started runner answers requests"
+    },
+    {
+      "id": "GAP-P-508",
+      "polarity": "positive",
+      "rows": [
+        "GAP-14"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_http_runner",
+      "case": "http runner: destroying a moved-from runner leaves the moved-to runner running until its own stop()"
+    },
+    {
+      "id": "GAP-P-509",
+      "polarity": "positive",
+      "rows": [
+        "GAP-24"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_http_runner",
+      "case": "http runner: a request of an existing session is answered while the user's server factory is blocked"
+    },
+    {
+      "id": "GAP-P-510",
+      "polarity": "positive",
+      "rows": [
+        "GAP-24"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_http_runner",
+      "case": "http runner: a DELETE is answered while the user's server factory is blocked"
+    },
+    {
+      "id": "GAP-P-511",
+      "polarity": "positive",
+      "rows": [
+        "GAP-24"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_http_runner",
+      "case": "http runner: a request with an unknown session id gets 404 while the user's server factory is blocked"
+    },
+    {
+      "id": "GAP-N-503",
+      "polarity": "negative",
+      "rows": [
+        "GAP-25"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_http_runner",
+      "case": "http runner: a message the stateless server sends outside any request does not reach a session-less legacy GET"
+    },
+    {
+      "id": "GAP-P-512",
+      "polarity": "positive",
+      "rows": [
+        "GAP-02"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_http_runner",
+      "case": "http runner: stop() cancels the task of a task worker that awaits a client reply without a timeout"
+    },
+    {
+      "id": "GAP-P-513",
+      "polarity": "positive",
+      "rows": [
+        "GAP-02"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_http_runner",
+      "case": "http runner: stop() also ends the outbound requests of a server published after it took its snapshot"
+    },
+    {
+      "id": "GAP-P-516",
+      "polarity": "positive",
+      "rows": [
+        "CM-03"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_http_runner",
+      "case": "http runner: ping keeps answering while 2x handlerThreads server handlers are blocked"
+    },
+    {
+      "id": "GAP-P-517",
+      "polarity": "positive",
+      "rows": [
+        "CM-10"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_http_runner",
+      "case": "http runner: a tools/call handler awaiting sampling/createMessage gets its tool result over HTTP"
+    },
+    {
+      "id": "GAP-N-504",
+      "polarity": "negative",
+      "rows": [
+        "GAP-02"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_http_runner",
+      "case": "http runner: stop() settles a deferred token verification and a kept verification task never calls the verifier after the stop returned"
+    },
+    {
+      "id": "GAP-P-518",
+      "polarity": "positive",
+      "rows": [
+        "F1-03"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_http_runner",
+      "case": "http runner: the notification 202 confirms routing, not handler completion"
+    },
+    {
+      "id": "GAP-P-519",
+      "polarity": "positive",
+      "rows": [
+        "F1-03"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_http_runner",
+      "case": "http runner: a throwing notification handler is reported after the 202 and the POST is never refused"
+    }
+  ]
+}

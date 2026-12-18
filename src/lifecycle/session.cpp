@@ -1,5 +1,7 @@
 #include <algorithm>
 #include <cstddef>
+#include <exception>
+#include <functional>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -16,6 +18,7 @@
 
 #include <jsoncons/basic_json.hpp>
 
+#include "mcp/detail/completion.hpp"
 #include "mcp/detail/initialize_codec.hpp"
 #include "mcp/jsonrpc/error_factories.hpp"
 #include "mcp/jsonrpc/error_response.hpp"
@@ -449,24 +452,53 @@ auto NegotiatedParameters::instructions() const noexcept -> const std::optional<
   return instructions_;
 }
 
+/// The history a session starts with: before the first negotiation the current value is an
+/// empty one.
+static auto initialNegotiatedHistory() -> std::vector<std::unique_ptr<const std::optional<NegotiatedParameters>>>
+{
+  std::vector<std::unique_ptr<const std::optional<NegotiatedParameters>>> history;
+  history.push_back(std::make_unique<const std::optional<NegotiatedParameters>>());
+  return history;
+}
+
 // Session implementation
 Session::Session(SessionOptions options)
   : options_(std::move(options))
   , configuredServerInfo_(std::string(kDefaultServerName), std::string(kSdkVersion))
   , router_(
-      [errorReporter = options_.errorReporter]() -> jsonrpc::RouterOptions
+      [errorReporter = options_.errorReporter, runtimePtr = options_.runtime]() -> jsonrpc::RouterOptions
       {
         jsonrpc::RouterOptions opts;
         opts.errorReporter = errorReporter;
+        opts.runtime = runtimePtr;
         return opts;
       }())
+  , negotiatedHistory_(initialNegotiatedHistory())
+  , negotiatedParams_(negotiatedHistory_.front().get())
 {
+}
+
+auto Session::publishNegotiatedParameters(NegotiatedParameters parameters) -> void
+{
+  negotiatedHistory_.push_back(std::make_unique<const std::optional<NegotiatedParameters>>(std::move(parameters)));
+  negotiatedParams_ = negotiatedHistory_.back().get();
 }
 
 auto Session::registerRequestHandler(std::string method, jsonrpc::RequestHandler handler) -> void
 {
   const std::scoped_lock lock(mutex_);
   router_.registerRequestHandler(std::move(method), std::move(handler));
+}
+
+auto Session::registerRequestHandler(std::string method, jsonrpc::AsyncRequestHandler handler) -> void
+{
+  registerAsyncRequestHandler(std::move(method), std::move(handler));
+}
+
+auto Session::registerAsyncRequestHandler(std::string method, jsonrpc::AsyncRequestHandler handler) -> void
+{
+  const std::scoped_lock lock(mutex_);
+  router_.registerAsyncRequestHandler(std::move(method), std::move(handler));
 }
 
 auto Session::registerNotificationHandler(std::string method, jsonrpc::NotificationHandler handler) -> void
@@ -540,59 +572,61 @@ auto Session::sendRequest(const std::string &method, jsonrpc::JsonValue params, 
 
 auto Session::sendRequestAsync(const std::string &method, jsonrpc::JsonValue params, const ResponseCallback &callback, const RequestOptions &options) -> void
 {
-  std::future<jsonrpc::Response> responseFuture = sendRequest(method, std::move(params), options);
-  callback(responseFuture.get());
+  enforceOutboundRequestLifecycle(method, std::move(params), options);
+
+  // Compatibility wrapper, like sendRequest(): the callback gets the placeholder.
+  callback(jsonrpc::Response {jsonrpc::ErrorResponse {}});
+}
+
+static auto makeNotificationMessage(std::string method, std::optional<jsonrpc::JsonValue> params) -> jsonrpc::Message
+{
+  jsonrpc::Notification notification;
+  notification.method = std::move(method);
+  notification.params = std::move(params);
+  return jsonrpc::Message {std::move(notification)};
+}
+
+auto Session::admitNotification(std::string_view method) -> std::shared_ptr<transport::Transport>
+{
+  const std::scoped_lock lock(mutex_);
+
+  if (role_ == SessionRole::kClient)
+  {
+    // Stateless mode: notifications self-describe via _meta and do not depend on the
+    // initialize handshake.
+    if (!statelessMode_ && state_ == SessionState::kInitialized && method != kNotificationInitialized)
+    {
+      throw LifecycleError("Client must send 'notifications/initialized' before other notifications");
+    }
+
+    if (method == kNotificationInitialized && !statelessMode_)
+    {
+      if (state_ != SessionState::kInitialized)
+      {
+        throw LifecycleError("Client cannot send 'notifications/initialized' before initialize completes");
+      }
+
+      state_ = SessionState::kOperating;
+    }
+  }
+
+  if (role_ == SessionRole::kServer && state_ != SessionState::kOperating)
+  {
+    const bool loggingNotificationAllowed = state_ == SessionState::kInitialized && method == kNotificationMessage;
+    if (!loggingNotificationAllowed)
+    {
+      throw LifecycleError("Server cannot send notifications before initialization completes");
+    }
+  }
+
+  return transport_;
 }
 
 auto Session::sendNotification(std::string method, std::optional<jsonrpc::JsonValue> params) -> void
 {
-  std::shared_ptr<transport::Transport> transport;
-
+  if (const std::shared_ptr<transport::Transport> transport = admitNotification(method))
   {
-    const std::scoped_lock lock(mutex_);
-
-    if (role_ == SessionRole::kClient)
-    {
-      if (statelessMode_)
-      {
-        // Stateless mode: notifications self-describe via _meta and do not
-        // depend on the initialize handshake.
-        static_cast<void>(method);
-      }
-      else if (state_ == SessionState::kInitialized && method != kNotificationInitialized)
-      {
-        throw LifecycleError("Client must send 'notifications/initialized' before other notifications");
-      }
-
-      if (method == kNotificationInitialized && !statelessMode_)
-      {
-        if (state_ != SessionState::kInitialized)
-        {
-          throw LifecycleError("Client cannot send 'notifications/initialized' before initialize completes");
-        }
-
-        state_ = SessionState::kOperating;
-      }
-    }
-
-    if (role_ == SessionRole::kServer && state_ != SessionState::kOperating)
-    {
-      const bool loggingNotificationAllowed = state_ == SessionState::kInitialized && method == kNotificationMessage;
-      if (!loggingNotificationAllowed)
-      {
-        throw LifecycleError("Server cannot send notifications before initialization completes");
-      }
-    }
-
-    transport = transport_;
-  }
-
-  if (transport)
-  {
-    jsonrpc::Notification notification;
-    notification.method = std::move(method);
-    notification.params = std::move(params);
-    transport->send(jsonrpc::Message {std::move(notification)});
+    transport->send(makeNotificationMessage(std::move(method), std::move(params)));
   }
 }
 
@@ -633,11 +667,11 @@ auto Session::state() const noexcept -> SessionState
 auto Session::negotiatedProtocolVersion() const noexcept -> std::optional<std::string_view>
 {
   const std::scoped_lock lock(mutex_);
-  if (!negotiatedParams_)
+  if (!negotiatedParams_->has_value())
   {
     return std::nullopt;
   }
-  return negotiatedParams_->protocolVersion();
+  return (*negotiatedParams_)->protocolVersion();
 }
 
 auto Session::supportedProtocolVersions() const -> const std::vector<std::string> &
@@ -648,7 +682,7 @@ auto Session::supportedProtocolVersions() const -> const std::vector<std::string
 auto Session::negotiatedParameters() const -> const std::optional<NegotiatedParameters> &
 {
   const std::scoped_lock lock(mutex_);
-  return negotiatedParams_;
+  return *negotiatedParams_;
 }
 
 auto Session::setStatelessMode(bool enabled) -> void
@@ -734,7 +768,8 @@ auto Session::handleInitializeRequest(const jsonrpc::Request &request) -> jsonrp
   }
 
   // Store negotiated parameters
-  negotiatedParams_.emplace(*negotiatedVersion, clientCaps, configuredServerCapabilities_, clientInfo, configuredServerInfo_, configuredServerInstructions_);
+  publishNegotiatedParameters(
+    NegotiatedParameters(*negotiatedVersion, clientCaps, configuredServerCapabilities_, clientInfo, configuredServerInfo_, configuredServerInstructions_));
 
   // Transition to initialized state
   state_ = SessionState::kInitialized;
@@ -755,9 +790,9 @@ auto Session::handleInitializeRequest(const jsonrpc::Request &request) -> jsonrp
   return response;
 }
 
-auto Session::handleInitializeResponse(const jsonrpc::Response &response) -> void
+auto Session::acceptInitializeResponse(const jsonrpc::Response &response) -> void
 {
-  std::unique_lock<std::mutex> lock(mutex_);
+  const std::scoped_lock lock(mutex_);
 
   if (role_ != SessionRole::kClient)
   {
@@ -835,15 +870,55 @@ auto Session::handleInitializeResponse(const jsonrpc::Response &response) -> voi
     clientInfo = *pendingClientInfo_;
   }
 
-  negotiatedParams_.emplace(serverVersion, std::move(clientCaps), serverCaps, std::move(clientInfo), serverInfo, std::move(instructions));
+  publishNegotiatedParameters(NegotiatedParameters(serverVersion, std::move(clientCaps), serverCaps, std::move(clientInfo), serverInfo, std::move(instructions)));
   pendingClientCapabilities_.reset();
   pendingClientInfo_.reset();
 
   state_ = SessionState::kInitialized;
+}
 
-  lock.unlock();
-
+auto Session::handleInitializeResponse(const jsonrpc::Response &response) -> void
+{
+  acceptInitializeResponse(response);
   sendNotification(std::string(kNotificationInitialized));
+}
+
+auto Session::handleInitializeResponse(const jsonrpc::Response &response, InitializedSentHandler onInitializedSent) -> void
+{
+  using SendCompletion = ::mcp::detail::Completion<void>;
+
+  acceptInitializeResponse(response);
+  const std::shared_ptr<transport::Transport> transport = admitNotification(kNotificationInitialized);
+  if (!transport)
+  {
+    if (onInitializedSent)
+    {
+      onInitializedSent(nullptr);
+    }
+    return;
+  }
+
+  transport->asyncSend(makeNotificationMessage(std::string(kNotificationInitialized), std::nullopt),
+                       SendCompletion(
+                         [handler = std::move(onInitializedSent)](const SendCompletion::Result &result) -> void
+                         {
+                           if (!handler)
+                           {
+                             return;
+                           }
+                           const auto *error = std::get_if<SendCompletion::Error>(&result);
+                           if (error == nullptr)
+                           {
+                             handler(nullptr);
+                             return;
+                           }
+                           if (error->exception != nullptr)
+                           {
+                             handler(error->exception);
+                             return;
+                           }
+                           handler(std::make_exception_ptr(std::runtime_error(error->isDropped() ? "The transport dropped the message without sending it." : error->message)));
+                         }));
 }
 
 auto Session::handleInitializedNotification() -> void
@@ -971,7 +1046,7 @@ auto Session::checkCapability(std::string_view capability) const -> bool
 {
   const std::scoped_lock lock(mutex_);
 
-  if (!negotiatedParams_)
+  if (!negotiatedParams_->has_value())
   {
     return false;
   }
@@ -979,13 +1054,13 @@ auto Session::checkCapability(std::string_view capability) const -> bool
   // Check client capabilities if we're the server
   if (role_ == SessionRole::kServer)
   {
-    return negotiatedParams_->clientCapabilities().hasCapability(capability);
+    return (*negotiatedParams_)->clientCapabilities().hasCapability(capability);
   }
 
   // Check server capabilities if we're the client
   if (role_ == SessionRole::kClient)
   {
-    return negotiatedParams_->serverCapabilities().hasCapability(capability);
+    return (*negotiatedParams_)->serverCapabilities().hasCapability(capability);
   }
 
   return false;

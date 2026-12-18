@@ -18,6 +18,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <mcp/jsonrpc/all.hpp>
 #include <mcp/lifecycle/session.hpp>
+#include <mcp/runtime/runtime.hpp>
 #include <mcp/sdk/errors.hpp>
 #include <mcp/sdk/version.hpp>
 #include <mcp/server.hpp>
@@ -766,21 +767,31 @@ TEST_CASE("Server tools/call task augmentation returns deferred result and enfor
   const mcp::jsonrpc::Response deniedGetResponse = dispatchRequest(*server, deniedGet, authB);
   assertErrorCode(deniedGetResponse, mcp::JsonRpcErrorCode::kInvalidParams);
 
+  // The worker stores the result first and reports the status second, so tasks/result can return
+  // before the notification is sent.
   bool sawStatusNotification = false;
+  const auto statusDeadline = std::chrono::steady_clock::now() + std::chrono::seconds {5};
+  while (!sawStatusNotification && std::chrono::steady_clock::now() < statusDeadline)
   {
-    const std::scoped_lock lock(messagesMutex);
-    for (const auto &message : outboundMessages)
     {
-      if (!std::holds_alternative<mcp::jsonrpc::Notification>(message))
+      const std::scoped_lock lock(messagesMutex);
+      for (const auto &message : outboundMessages)
       {
-        continue;
-      }
+        if (!std::holds_alternative<mcp::jsonrpc::Notification>(message))
+        {
+          continue;
+        }
 
-      const auto &notification = std::get<mcp::jsonrpc::Notification>(message);
-      if (notification.method == "notifications/tasks/status" && notification.params.has_value() && (*notification.params)["taskId"].as<std::string>() == taskId)
-      {
-        sawStatusNotification = true;
+        const auto &notification = std::get<mcp::jsonrpc::Notification>(message);
+        if (notification.method == "notifications/tasks/status" && notification.params.has_value() && (*notification.params)["taskId"].as<std::string>() == taskId)
+        {
+          sawStatusNotification = true;
+        }
       }
+    }
+    if (!sawStatusNotification)
+    {
+      std::this_thread::sleep_for(std::chrono::milliseconds {1});
     }
   }
 
@@ -2611,7 +2622,6 @@ TEST_CASE("Task worker dropping the last Server reference invokes no errorReport
     auto exitSignal = std::make_shared<ExitSignal>();
     auto exitFuture = exitSignal->destroyed.get_future();
 
-    auto completionPool = std::make_shared<boost::asio::thread_pool>(1);
     mcp::lifecycle::session::ToolsCapability toolsCapability;
     mcp::lifecycle::session::TasksCapability tasksCapability;
     tasksCapability.cancel = true;
@@ -2620,11 +2630,11 @@ TEST_CASE("Task worker dropping the last Server reference invokes no errorReport
     std::weak_ptr<int> weakReporterToken = reporterToken;
     const auto reporterExpiredAtDrop = std::make_shared<std::atomic<bool>>(false);
 
+    auto runtime = mcp::runtime::Runtime::create();
     mcp::server::ServerConfiguration config;
+    config.runtime = runtime;
     config.capabilities = mcp::lifecycle::session::ServerCapabilities(std::nullopt, std::nullopt, std::nullopt, std::nullopt, toolsCapability, tasksCapability, std::nullopt);
     config.taskStore = spyStore;
-    config.routerOptionsOverride = mcp::jsonrpc::RouterOptions {};
-    config.routerOptionsOverride->completionPool = completionPool;
     config.sessionOptions.errorReporter = [serverDestroyed, postDestroyErrors, reporterToken = std::move(reporterToken)](const mcp::sdk::ErrorEvent &) -> void
     {
       if (serverDestroyed->load())
@@ -2669,20 +2679,13 @@ TEST_CASE("Task worker dropping the last Server reference invokes no errorReport
     REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(createResponse));
     REQUIRE(sync->workerLocked.get_future().wait_for(std::chrono::seconds {10}) == std::future_status::ready);
 
-    // The create response was completed on the pool thread, and that handler holds a copy
-    // of the error reporter until the pool thread has let go of it. Wait until the pool is
-    // idle, or the copy can outlive the drop below (seen once under ThreadSanitizer on CI).
-    std::promise<void> poolIdle;
-    boost::asio::post(*completionPool, [&poolIdle]() -> void { poolIdle.set_value(); });
-    REQUIRE(poolIdle.get_future().wait_for(std::chrono::seconds {10}) == std::future_status::ready);
-
     // Drop the last external reference so the worker owns the final Server reference.
     server.reset();
     sync->releaseMainDrop();
 
-    // Wait for the worker closure (and its full epilogue) to finish.
+    // Wait for the worker closure (and its full epilogue) to finish, then drain the runtime.
     REQUIRE(exitFuture.wait_for(std::chrono::seconds {10}) == std::future_status::ready);
-    completionPool->join();
+    runtime->shutdown();
     REQUIRE(reporterExpiredAtDrop->load());
     REQUIRE(postDestroyErrors->load() == 0);
     REQUIRE(postDestroyWrites->load() == 0);
@@ -2938,16 +2941,15 @@ TEST_CASE("ToolTaskContext mutators after worker drops the last Server reference
   auto exitSignal = std::make_shared<ExitSignal>();
   auto exitFuture = exitSignal->destroyed.get_future();
 
-  auto completionPool = std::make_shared<boost::asio::thread_pool>(1);
   mcp::lifecycle::session::ToolsCapability toolsCapability;
   mcp::lifecycle::session::TasksCapability tasksCapability;
   tasksCapability.cancel = true;
 
+  auto runtime = mcp::runtime::Runtime::create();
   mcp::server::ServerConfiguration config;
+  config.runtime = runtime;
   config.capabilities = mcp::lifecycle::session::ServerCapabilities(std::nullopt, std::nullopt, std::nullopt, std::nullopt, toolsCapability, tasksCapability, std::nullopt);
   config.taskStore = spyStore;
-  config.routerOptionsOverride = mcp::jsonrpc::RouterOptions {};
-  config.routerOptionsOverride->completionPool = completionPool;
 
   auto server = mcp::server::Server::create(std::move(config));
   std::weak_ptr<mcp::server::Server> weakServer = server;
@@ -2996,7 +2998,7 @@ TEST_CASE("ToolTaskContext mutators after worker drops the last Server reference
   sync->releaseMainDrop();
 
   REQUIRE(exitFuture.wait_for(std::chrono::seconds {10}) == std::future_status::ready);
-  completionPool->join();
+  runtime->shutdown();
   REQUIRE_FALSE(statusMsgResult->load());
   REQUIRE_FALSE(ttlResult->load());
   REQUIRE_FALSE(pollResult->load());

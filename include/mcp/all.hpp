@@ -4,6 +4,7 @@
 #include <mcp/http/all.hpp>
 #include <mcp/jsonrpc/all.hpp>
 #include <mcp/lifecycle/all.hpp>
+#include <mcp/runtime/all.hpp>
 #include <mcp/schema/all.hpp>
 #include <mcp/sdk/all.hpp>
 #include <mcp/security/all.hpp>

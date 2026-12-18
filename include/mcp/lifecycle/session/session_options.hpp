@@ -1,8 +1,11 @@
 #pragma once
 
+#include <memory>
 #include <string>
 #include <vector>
 
+#include <mcp/jsonrpc/handler_concurrency.hpp>
+#include <mcp/runtime/runtime.hpp>
 #include <mcp/sdk/error_reporter.hpp>
 #include <mcp/sdk/version.hpp>
 
@@ -25,6 +28,20 @@ struct SessionOptions
   /// Error reporter callback for background execution context failures.
   /// If not set, errors are silently suppressed.
   ErrorReporter errorReporter;
+  /// Execution runtime used by client/server JSON-RPC routers (client/server task and
+  /// subscription pools follow once core migration completes). When empty,
+  /// `runtime::Runtime::shared()` is used.
+  std::shared_ptr<runtime::Runtime> runtime;
+  /// How the handlers of the requests the peer sends to a client::Client run (the handlers it
+  /// registers, its built-in ones, and the work of a task-augmented request): at the same
+  /// time, or with jsonrpc::HandlerConcurrency::kSerial one at a time, in the order the
+  /// requests arrived, in one queue with the notification handlers and response callbacks. A
+  /// serial handler that blocks holds back everything behind it, also the callback of a
+  /// request it sent with sendRequestAsync(); the future of sendRequest() is not held back.
+  /// Client::handleRequest() runs its handler on the calling thread in either case; on
+  /// runtime::Runtime::manual() the handler runs when the runtime is polled, with kSerial in
+  /// that queue.
+  jsonrpc::HandlerConcurrency handlerConcurrency = jsonrpc::HandlerConcurrency::kConcurrent;
 };
 
 }  // namespace mcp::lifecycle::session

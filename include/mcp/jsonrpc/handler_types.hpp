@@ -23,10 +23,13 @@ namespace mcp::jsonrpc
  * implementation provided by the user.
  *
  * @par Callback Threading Rules:
- * - Serial invocation per request, router/I/O thread
- * - Must be fast and non-blocking
+ * - Invoked on the runtime's handler executor when dispatched via `Router::dispatchInbound()`, or
+ *   inline on the calling thread when dispatched via synchronous `Router::dispatchRequest()` on a
+ *   threaded runtime
+ * - A ready returned future completes immediately; a pending future is awaited on the blocking
+ *   executor. On `Runtime::manual()` that is the thread that polls, which waits in
+ *   `Runtime::poll()` until the future is ready
  * - Exceptions are caught and converted to JSON-RPC error responses with code -32603
- *
  * @section Exceptions
  *
  * Exceptions thrown by the handler are caught by dispatchRequest() and converted
@@ -45,10 +48,9 @@ using RequestHandler = std::function<std::future<Response>(const RequestContext 
  * implementation provided by the user.
  *
  * @par Callback Threading Rules:
- * - Serial invocation per notification, router/I/O thread
- * - Must be fast and non-blocking
+ * - Invoked on the calling thread by `Router::dispatchNotification()` on threaded runtimes, and in
+ *   order with the router's callbacks on the handler executor on `Runtime::manual()`
  * - Exceptions are caught and reported via the error reporter
- *
  * @section Exceptions
  *
  * Exceptions thrown by the handler are caught by dispatchNotification() and reported
@@ -67,9 +69,11 @@ using NotificationHandler = std::function<void(const RequestContext &, const Not
  * implementation provided by the user.
  *
  * @par Callback Threading Rules:
- * - Serial invocation per message
- * - Threading determined by caller
- * - Must be set before dispatching messages
+ * - Invoked on the handler executor, or on the calling thread for `Router::sendNotification()`,
+ *   `Router::emitProgress()`, the future-returning `Router::sendRequest()` on a threaded runtime,
+ *   and `Router::dispatchResponse()` when the late response to a timed-out task request makes the
+ *   router send `tasks/cancel`; never while the router holds its internal lock
+ * - Must be set before dispatching outbound messages
  *
  * @section Exceptions
  *

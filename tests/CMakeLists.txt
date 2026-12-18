@@ -34,9 +34,19 @@ if(MCP_SDK_CATCH2_JUNIT_DIR)
     file(MAKE_DIRECTORY "${_mcp_catch2_junit_dir}")
 endif()
 
+if(APPLE)
+    add_library(mcp_test_macos_quiet_crash_signals OBJECT support/macos_quiet_crash_signals.cpp)
+endif()
+# Suppressions for thread-sanitizer builds (see the file); a no-op in every other build.
+add_library(mcp_test_sanitizer_suppressions OBJECT support/sanitizer_default_suppressions.cpp)
+set(_mcp_test_support_objects
+    $<$<BOOL:${APPLE}>:$<TARGET_OBJECTS:mcp_test_macos_quiet_crash_signals>>
+    $<TARGET_OBJECTS:mcp_test_sanitizer_suppressions>
+)
+
 # Helper function to define a test executable
 function(mcp_add_test TEST_NAME SOURCE_FILE)
-    add_executable(${TEST_NAME} ${SOURCE_FILE})
+    add_executable(${TEST_NAME} ${SOURCE_FILE} ${_mcp_test_support_objects})
     target_link_libraries(${TEST_NAME}
         PRIVATE
             Catch2::Catch2WithMain
@@ -71,7 +81,7 @@ endfunction()
 
 # Helper function for tests without Catch2 (e.g., smoke tests)
 function(mcp_add_test_no_catch2 TEST_NAME SOURCE_FILE)
-    add_executable(${TEST_NAME} ${SOURCE_FILE})
+    add_executable(${TEST_NAME} ${SOURCE_FILE} ${_mcp_test_support_objects})
     target_link_libraries(${TEST_NAME}
         PRIVATE
             mcp::sdk
@@ -393,6 +403,12 @@ endif()
 mcp_add_ext_test(mcp_sdk_test_ext_tasks_wire ext_tasks_wire_test.cpp ext_tasks)
 mcp_add_ext_test(mcp_sdk_test_ext_tasks_server ext_tasks_server_test.cpp ext_tasks)
 mcp_add_ext_test(mcp_sdk_test_ext_tasks_client ext_tasks_client_test.cpp ext_tasks)
+
+# Subprocess stdio fixture for the CM-10 stdio witness: a real server whose
+# "ask" tool awaits the client's sampling reply (concurrency/stdio_model_test.cpp).
+mcp_add_test_no_catch2(mcp_sdk_test_concurrency_sampling_server concurrency/stdio_sampling_server.cpp)
+
+include(concurrency/cm_tests.cmake)
 
 if(MCP_SDK_INTEGRATION_TESTS)
     add_subdirectory(integration)

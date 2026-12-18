@@ -89,6 +89,31 @@ static auto createMinimalServer() -> std::shared_ptr<mcp::server::Server>
   return server;
 }
 
+/// Threads that are joined when the case ends, also when it fails first. A detached thread that
+/// has ended hands its stack and its errno to the next thread created, which ThreadSanitizer
+/// reports as a race between the two.
+struct JoinedThreads
+{
+  JoinedThreads() = default;
+  JoinedThreads(const JoinedThreads &) = delete;
+  auto operator=(const JoinedThreads &) -> JoinedThreads & = delete;
+  JoinedThreads(JoinedThreads &&) = delete;
+  auto operator=(JoinedThreads &&) -> JoinedThreads & = delete;
+
+  ~JoinedThreads()
+  {
+    for (std::thread &thread : threads)
+    {
+      if (thread.joinable())
+      {
+        thread.join();
+      }
+    }
+  }
+
+  std::vector<std::thread> threads;
+};
+
 }  // namespace
 
 TEST_CASE("HttpServerRuntime start() is idempotent", "[transport][threading]")
@@ -407,6 +432,7 @@ TEST_CASE("Concurrent initialize in single-server mode creates exactly one serve
   constexpr int kThreadCount = 10;
   std::vector<std::pair<std::string, std::future<ServerResponse>>> futures;
   futures.reserve(kThreadCount);
+  JoinedThreads requesters;
 
   for (int i = 0; i < kThreadCount; ++i)
   {
@@ -414,7 +440,7 @@ TEST_CASE("Concurrent initialize in single-server mode creates exactly one serve
     futures.emplace_back("request_" + std::to_string(i), promise.get_future());
 
     // Launch async request
-    std::thread(
+    requesters.threads.emplace_back(
       [&client, promise = std::move(promise)]() mutable
       {
         try
@@ -432,8 +458,7 @@ TEST_CASE("Concurrent initialize in single-server mode creates exactly one serve
           {
           }
         }
-      })
-      .detach();
+      });
   }
 
   // Collect all responses
@@ -480,13 +505,14 @@ TEST_CASE("Concurrent initialize in session mode creates independent sessions", 
   constexpr int kThreadCount = 10;
   std::vector<std::pair<std::string, std::future<ServerResponse>>> futures;
   futures.reserve(kThreadCount);
+  JoinedThreads requesters;
 
   for (int i = 0; i < kThreadCount; ++i)
   {
     std::promise<ServerResponse> promise;
     futures.emplace_back("request_" + std::to_string(i), promise.get_future());
 
-    std::thread(
+    requesters.threads.emplace_back(
       [&client, promise = std::move(promise)]() mutable
       {
         try
@@ -504,8 +530,7 @@ TEST_CASE("Concurrent initialize in session mode creates independent sessions", 
           {
           }
         }
-      })
-      .detach();
+      });
   }
 
   // Collect all responses

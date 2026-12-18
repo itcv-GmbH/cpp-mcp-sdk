@@ -2,16 +2,6 @@
   "package": "F1",
   "scenarios": [
     {
-      "id": "F1-N-890",
-      "polarity": "negative",
-      "rows": [
-        "F1-10"
-      ],
-      "lane": "L1",
-      "test": "mcp_sdk_test_ext_framework_defects",
-      "case": "Lifecycle: waitForDeferredDeletions throws logic_error on every client- and router-owned thread"
-    },
-    {
       "id": "F1-P-891",
       "polarity": "positive",
       "rows": [
@@ -19,7 +9,7 @@
       ],
       "lane": "L1",
       "test": "mcp_sdk_test_ext_framework_defects",
-      "case": "Lifecycle: Client::stop joins Router timeout worker so no timeout handler runs after stop returns"
+      "case": "Lifecycle: Client::stop returns only after a call of the error reporter on the timeout path has returned"
     },
     {
       "id": "F1-P-892",
@@ -29,7 +19,7 @@
       ],
       "lane": "L1",
       "test": "mcp_sdk_test_ext_framework_defects",
-      "case": "Lifecycle: Client::stop releases stopMutex_ before destroying user functors and completes shutdown from callback worker"
+      "case": "Lifecycle: Client::stop destroys user functors with nothing locked and completes shutdown from a response callback"
     },
     {
       "id": "F1-N-892",
@@ -39,7 +29,7 @@
       ],
       "lane": "L1",
       "test": "mcp_sdk_test_ext_framework_defects",
-      "case": "Lifecycle: Client::stop throws logic_error without half-stopping transport from non-callback owned threads"
+      "case": "Lifecycle: Client::stop returns and stops the transport when a handler or the timeout path calls it"
     },
     {
       "id": "F1-P-893",
@@ -49,7 +39,7 @@
       ],
       "lane": "L1",
       "test": "mcp_sdk_test_ext_framework_defects",
-      "case": "Lifecycle: pre-main static Client holder survives static destruction after reaper exit guard"
+      "case": "Lifecycle: a Client released by a static holder during static destruction is destroyed there"
     },
     {
       "id": "F1-P-894",
@@ -79,7 +69,7 @@
       ],
       "lane": "L1",
       "test": "mcp_sdk_test_ext_framework_defects",
-      "case": "Subscriptions: HTTP and gated-worker cancel immediately free cap slot for replacement listen"
+      "case": "Subscriptions: a cancelled listen frees its slot at once for a replacement listen"
     }
   ]
 }

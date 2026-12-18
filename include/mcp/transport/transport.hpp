@@ -1,7 +1,10 @@
 #pragma once
 
+#include <exception>
 #include <memory>
+#include <utility>
 
+#include <mcp/detail/completion.hpp>
 #include <mcp/export.hpp>
 #include <mcp/jsonrpc/all.hpp>
 #include <mcp/session.hpp>
@@ -25,6 +28,7 @@ namespace mcp::transport
  * - stop() - Idempotent and noexcept; called during teardown
  * - isRunning() - Query method, noexcept
  * - send() - Called during operation
+ * - asyncSend() - Called during operation; what the SDK itself sends with
  *
  * @par Concurrency Rules:
  * 1. attach() must complete before start() is called.
@@ -66,21 +70,35 @@ public:
   virtual auto isRunning() const noexcept -> bool = 0;
   virtual auto send(jsonrpc::Message message) -> void = 0;
 
-  /// Ends every open long-lived response stream, so blocked send() calls on
-  /// them return; default no-op.
-  virtual auto closeStreams() noexcept -> void {}
-
-  /// Cancels request @p requestId the Streamable HTTP way (2026-07-28
-  /// cancellation.md: "Closing the SSE response stream is the cancellation
-  /// signal"): closes that request's response stream, also one whose response
-  /// has not arrived yet, so a send() reading it returns. Returns true when
-  /// this transport cancels requests that way, whether or not the stream was
-  /// still open; false (the default) when the caller must send
-  /// `notifications/cancelled` instead.
-  virtual auto closeRequestStream(const jsonrpc::RequestId &requestId) noexcept -> bool
+  /// Sends @p message and reports through @p completion, exactly once, whether that worked. A
+  /// transport whose send() waits for an exchange with the peer overrides this to return at
+  /// once and to complete later, from any thread. The default calls send() on the calling
+  /// thread and completes before it returns, so a transport that only implements send() works
+  /// unchanged. An override reports either through @p completion or by throwing, not both. The
+  /// SDK calls this on the thread of the caller that sends and on the runtime's handler or
+  /// blocking executor. Two messages follow from a response the transport handed over and are
+  /// sent on the thread on which it did that: `notifications/initialized` and a late
+  /// `tasks/cancel`. The SDK does not call it on an I/O thread of the runtime, unless that is
+  /// where the transport itself hands over its messages. (The `notifications/cancelled` of a
+  /// listen that was cancelled while its request was being sent goes through send(), on the
+  /// thread that completed that send.)
+  virtual auto asyncSend(jsonrpc::Message message, ::mcp::detail::Completion<void> completion) -> void
   {
-    static_cast<void>(requestId);
-    return false;
+    try
+    {
+      send(std::move(message));
+    }
+    catch (const std::exception &error)
+    {
+      completion.fail(::mcp::detail::Completion<void>::Error::failed(error.what(), std::current_exception()));
+      return;
+    }
+    catch (...)
+    {
+      completion.fail(::mcp::detail::Completion<void>::Error::failed("unknown exception", std::current_exception()));
+      return;
+    }
+    completion.complete();
   }
 };
 

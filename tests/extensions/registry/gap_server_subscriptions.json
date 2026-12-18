@@ -1,0 +1,16 @@
+{
+  "package": "GAP",
+  "scenarios": [
+    {"id": "GAP-P-801", "polarity": "positive", "rows": ["GAP-35"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_server_subscriptions", "case": "server: a notifications/cancelled reaches the handler registered for that method"},
+    {"id": "GAP-P-802", "polarity": "positive", "rows": ["GAP-38"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_server_subscriptions", "case": "server: stop releases a pending outbound request while a subscription sink write is blocked"},
+    {"id": "GAP-N-801", "polarity": "negative", "rows": ["GAP-39"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_server_subscriptions", "case": "server: a listen opened after stop registers no subscription"},
+    {"id": "GAP-N-802", "polarity": "negative", "rows": ["GAP-39"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_server_subscriptions", "case": "server: a listen opened while stop is closing subscriptions is not left open"},
+    {"id": "GAP-P-803", "polarity": "positive", "rows": ["GAP-39"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_server_subscriptions", "case": "registry: destroying the registry completes each open subscription exactly once"},
+    {"id": "GAP-N-803", "polarity": "negative", "rows": ["GAP-40"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_server_subscriptions", "case": "registry: a notification snapshotted before close is not written after the final response"},
+    {"id": "GAP-N-804", "polarity": "negative", "rows": ["GAP-40"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_server_subscriptions", "case": "server: stop between open and the ack write does not put the final response ahead of the ack"},
+    {"id": "GAP-P-804", "polarity": "positive", "rows": ["GAP-42"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_server_subscriptions", "case": "registry: close called from a thread a sink write waits on returns while that write is in progress"},
+    {"id": "GAP-P-805", "polarity": "positive", "rows": ["GAP-42"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_server_subscriptions", "case": "registry: activate called from a thread a sink write waits on returns while that write is in progress"},
+    {"id": "GAP-N-805", "polarity": "negative", "rows": ["GAP-44"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_server_subscriptions", "case": "registry: the SubscriptionRegistry class documentation has no sentence fragment", "state": "prefix"},
+    {"id": "GAP-P-806", "polarity": "positive", "rows": ["GAP-71"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_server_subscriptions", "case": "schema: an SDK task worker that validates its output while the process exits still validates it", "state": "prefix"}
+  ]
+}

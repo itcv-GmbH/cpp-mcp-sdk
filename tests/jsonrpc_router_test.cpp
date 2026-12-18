@@ -7,6 +7,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -383,7 +384,13 @@ TEST_CASE("Router forwards active progress notifications and stops after complet
   mcp::jsonrpc::Router router;
   router.setOutboundMessageSender([](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Message &) -> void {});
 
+  const std::thread::id callerThreadId = std::this_thread::get_id();
+  std::mutex stateMutex;
   std::vector<mcp::jsonrpc::ProgressUpdate> updates;
+  std::vector<std::string> callbackEvents;
+  std::vector<std::thread::id> callbackThreads;
+  std::promise<mcp::jsonrpc::Response> responsePromise;
+  std::future<mcp::jsonrpc::Response> responseFuture = responsePromise.get_future();
 
   const mcp::jsonrpc::RequestContext context;
   mcp::jsonrpc::Request request;
@@ -394,9 +401,26 @@ TEST_CASE("Router forwards active progress notifications and stops after complet
   (*request.params)["_meta"]["progressToken"] = "tok-1";
 
   mcp::jsonrpc::OutboundRequestOptions options;
-  options.onProgress = [&updates](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::ProgressUpdate &update) -> void { updates.push_back(update); };
+  options.onProgress = [&](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::ProgressUpdate &update) -> void
+  {
+    const std::scoped_lock lock(stateMutex);
+    updates.push_back(update);
+    callbackEvents.emplace_back("progress");
+    callbackThreads.push_back(std::this_thread::get_id());
+  };
 
-  std::future<mcp::jsonrpc::Response> responseFuture = router.sendRequest(context, request, options);
+  router.sendRequest(context,
+                     request,
+                     options,
+                     [&](mcp::jsonrpc::Response resp) -> void
+                     {
+                       {
+                         const std::scoped_lock lock(stateMutex);
+                         callbackEvents.emplace_back("response");
+                         callbackThreads.push_back(std::this_thread::get_id());
+                       }
+                       responsePromise.set_value(std::move(resp));
+                     });
 
   mcp::jsonrpc::Notification progressNotification;
   progressNotification.method = "notifications/progress";
@@ -407,9 +431,10 @@ TEST_CASE("Router forwards active progress notifications and stops after complet
   (*progressNotification.params)["message"] = "25%";
 
   router.dispatchNotification(context, progressNotification);
-  REQUIRE(updates.size() == 1);
-  REQUIRE(std::holds_alternative<std::string>(updates[0].progressToken));
-  REQUIRE(std::get<std::string>(updates[0].progressToken) == "tok-1");
+
+  mcp::jsonrpc::Notification nonMonotonicProgress = progressNotification;
+  (*nonMonotonicProgress.params)["progress"] = 0.1;
+  router.dispatchNotification(context, nonMonotonicProgress);
 
   mcp::jsonrpc::SuccessResponse success;
   success.id = kProgressRequestId;
@@ -419,15 +444,21 @@ TEST_CASE("Router forwards active progress notifications and stops after complet
   mcp::jsonrpc::Notification lateProgressNotification = progressNotification;
   (*lateProgressNotification.params)["progress"] = kProgressLate;
   router.dispatchNotification(context, lateProgressNotification);
-  REQUIRE(updates.size() == 1);
 
-  mcp::jsonrpc::Notification nonMonotonicProgress = progressNotification;
-  (*nonMonotonicProgress.params)["progress"] = 0.1;
-  router.dispatchNotification(context, nonMonotonicProgress);
-  REQUIRE(updates.size() == 1);
-
+  REQUIRE(responseFuture.wait_for(std::chrono::seconds {5}) == std::future_status::ready);
   const mcp::jsonrpc::Response finalResponse = responseFuture.get();
   REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(finalResponse));
+
+  router.waitForActiveCallbacks();
+
+  const std::scoped_lock lock(stateMutex);
+  REQUIRE(updates.size() == 1);
+  REQUIRE(std::holds_alternative<std::string>(updates[0].progressToken));
+  REQUIRE(std::get<std::string>(updates[0].progressToken) == "tok-1");
+  REQUIRE(callbackEvents == std::vector<std::string> {"progress", "response"});
+  REQUIRE(callbackThreads.size() == 2);
+  CHECK(callbackThreads[0] != callerThreadId);
+  CHECK(callbackThreads[1] != callerThreadId);
 }
 
 TEST_CASE("Router routes progress notifications by token without leaks", "[jsonrpc][router]")
@@ -435,8 +466,11 @@ TEST_CASE("Router routes progress notifications by token without leaks", "[jsonr
   mcp::jsonrpc::Router router;
   router.setOutboundMessageSender([](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Message &) -> void {});
 
+  const std::thread::id callerThreadId = std::this_thread::get_id();
+  std::mutex stateMutex;
   std::vector<mcp::jsonrpc::ProgressUpdate> updatesA;
   std::vector<mcp::jsonrpc::ProgressUpdate> updatesB;
+  std::atomic<bool> anyOnCallerThread {false};
 
   const mcp::jsonrpc::RequestContext context;
 
@@ -455,10 +489,26 @@ TEST_CASE("Router routes progress notifications by token without leaks", "[jsonr
   (*requestB.params)["_meta"]["progressToken"] = "tok-b";
 
   mcp::jsonrpc::OutboundRequestOptions optionsA;
-  optionsA.onProgress = [&updatesA](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::ProgressUpdate &update) -> void { updatesA.push_back(update); };
+  optionsA.onProgress = [&](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::ProgressUpdate &update) -> void
+  {
+    if (std::this_thread::get_id() == callerThreadId)
+    {
+      anyOnCallerThread.store(true, std::memory_order_release);
+    }
+    const std::scoped_lock lock(stateMutex);
+    updatesA.push_back(update);
+  };
 
   mcp::jsonrpc::OutboundRequestOptions optionsB;
-  optionsB.onProgress = [&updatesB](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::ProgressUpdate &update) -> void { updatesB.push_back(update); };
+  optionsB.onProgress = [&](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::ProgressUpdate &update) -> void
+  {
+    if (std::this_thread::get_id() == callerThreadId)
+    {
+      anyOnCallerThread.store(true, std::memory_order_release);
+    }
+    const std::scoped_lock lock(stateMutex);
+    updatesB.push_back(update);
+  };
 
   std::future<mcp::jsonrpc::Response> futureA = router.sendRequest(context, requestA, optionsA);
   std::future<mcp::jsonrpc::Response> futureB = router.sendRequest(context, requestB, optionsB);
@@ -469,32 +519,34 @@ TEST_CASE("Router routes progress notifications by token without leaks", "[jsonr
   (*tokenAProgress.params)["progressToken"] = "123";
   (*tokenAProgress.params)["progress"] = kProgressQuarter;
   router.dispatchNotification(context, tokenAProgress);
+  router.waitForActiveCallbacks();
 
-  REQUIRE(updatesA.size() == 1);
-  REQUIRE(updatesB.empty());
+  {
+    const std::scoped_lock lock(stateMutex);
+    REQUIRE(updatesA.size() == 1);
+    REQUIRE(updatesB.empty());
+  }
 
   mcp::jsonrpc::Notification tokenBProgress = tokenAProgress;
   (*tokenBProgress.params)["progressToken"] = "tok-b";
   (*tokenBProgress.params)["progress"] = kProgressHalf;
   router.dispatchNotification(context, tokenBProgress);
 
-  REQUIRE(updatesA.size() == 1);
-  REQUIRE(updatesB.size() == 1);
-
   mcp::jsonrpc::Notification wrongTypeTokenProgress = tokenAProgress;
   (*wrongTypeTokenProgress.params)["progressToken"] = 123;
   (*wrongTypeTokenProgress.params)["progress"] = kProgressLate;
   router.dispatchNotification(context, wrongTypeTokenProgress);
 
-  REQUIRE(updatesA.size() == 1);
-  REQUIRE(updatesB.size() == 1);
-
   mcp::jsonrpc::Notification unknownTokenProgress = tokenAProgress;
   (*unknownTokenProgress.params)["progressToken"] = "tok-unknown";
   router.dispatchNotification(context, unknownTokenProgress);
+  router.waitForActiveCallbacks();
 
-  REQUIRE(updatesA.size() == 1);
-  REQUIRE(updatesB.size() == 1);
+  {
+    const std::scoped_lock lock(stateMutex);
+    REQUIRE(updatesA.size() == 1);
+    REQUIRE(updatesB.size() == 1);
+  }
 
   mcp::jsonrpc::SuccessResponse responseA;
   responseA.id = kProgressRequestIdA;
@@ -505,15 +557,16 @@ TEST_CASE("Router routes progress notifications by token without leaks", "[jsonr
   (*lateTokenAProgress.params)["progress"] = 0.9;
   router.dispatchNotification(context, lateTokenAProgress);
 
-  REQUIRE(updatesA.size() == 1);
-  REQUIRE(updatesB.size() == 1);
-
   mcp::jsonrpc::Notification laterTokenBProgress = tokenBProgress;
   (*laterTokenBProgress.params)["progress"] = kProgressLate;
   router.dispatchNotification(context, laterTokenBProgress);
+  router.waitForActiveCallbacks();
 
-  REQUIRE(updatesA.size() == 1);
-  REQUIRE(updatesB.size() == 2);
+  {
+    const std::scoped_lock lock(stateMutex);
+    REQUIRE(updatesA.size() == 1);
+    REQUIRE(updatesB.size() == 2);
+  }
 
   mcp::jsonrpc::SuccessResponse responseB;
   responseB.id = kProgressRequestIdB;
@@ -523,9 +576,14 @@ TEST_CASE("Router routes progress notifications by token without leaks", "[jsonr
   mcp::jsonrpc::Notification lateTokenBProgress = tokenBProgress;
   (*lateTokenBProgress.params)["progress"] = 1.0;
   router.dispatchNotification(context, lateTokenBProgress);
+  router.waitForActiveCallbacks();
 
-  REQUIRE(updatesA.size() == 1);
-  REQUIRE(updatesB.size() == 2);
+  {
+    const std::scoped_lock lock(stateMutex);
+    REQUIRE(updatesA.size() == 1);
+    REQUIRE(updatesB.size() == 2);
+  }
+  CHECK_FALSE(anyOnCallerThread.load(std::memory_order_acquire));
 
   REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(futureA.get()));
   REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(futureB.get()));
@@ -808,179 +866,7 @@ TEST_CASE("Router propagates transport exception to error.data on send failure",
   REQUIRE(errorResponse.error.data->as_string() == "connection refused");
 }
 
-TEST_CASE("Router::stopTimeoutWorker does not disable timeouts for subsequent requests", "[jsonrpc][router][F1-P-973]")
-{
-  static constexpr std::chrono::milliseconds kShortTimeout {50};
-  static constexpr std::chrono::seconds kBoundWait {5};
-
-  SECTION("1. Dedicated timeout worker recreates on demand after stopTimeoutWorker")
-  {
-    MessageCapture outboundMessages;
-    mcp::jsonrpc::Router router;
-    router.setOutboundMessageSender([&outboundMessages](const mcp::jsonrpc::RequestContext &, mcp::jsonrpc::Message message) -> void
-                                    { outboundMessages.record(std::move(message)); });
-
-    const mcp::jsonrpc::RequestContext context;
-    mcp::jsonrpc::OutboundRequestOptions options;
-    options.timeout = kShortTimeout;
-
-    mcp::jsonrpc::Request firstRequest;
-    firstRequest.id = kOutboundRequestIdA;
-    firstRequest.method = "ping";
-    firstRequest.params = mcp::jsonrpc::JsonValue::object();
-
-    std::future<mcp::jsonrpc::Response> firstFuture = router.sendRequest(context, firstRequest, options);
-    REQUIRE(firstFuture.wait_for(kBoundWait) == std::future_status::ready);
-    const mcp::jsonrpc::Response firstResponse = firstFuture.get();
-    REQUIRE(std::holds_alternative<mcp::jsonrpc::ErrorResponse>(firstResponse));
-    REQUIRE(std::get<mcp::jsonrpc::ErrorResponse>(firstResponse).error.message == "Request timed out.");
-
-    router.stopTimeoutWorker();
-
-    mcp::jsonrpc::Request secondRequest;
-    secondRequest.id = kOutboundRequestIdB;
-    secondRequest.method = "ping";
-    secondRequest.params = mcp::jsonrpc::JsonValue::object();
-
-    std::future<mcp::jsonrpc::Response> secondFuture = router.sendRequest(context, secondRequest, options);
-    REQUIRE(secondFuture.wait_for(kBoundWait) == std::future_status::ready);
-    const mcp::jsonrpc::Response secondResponse = secondFuture.get();
-    REQUIRE(std::holds_alternative<mcp::jsonrpc::ErrorResponse>(secondResponse));
-    REQUIRE(std::get<mcp::jsonrpc::ErrorResponse>(secondResponse).error.message == "Request timed out.");
-  }
-
-  SECTION("2. Shared RouterOptions::timeoutPool is never marked stopped by stopTimeoutWorker")
-  {
-    auto sharedPool = std::make_shared<boost::asio::thread_pool>(1);
-    {
-      MessageCapture outboundMessages;
-      mcp::jsonrpc::RouterOptions routerOptions;
-      routerOptions.timeoutPool = sharedPool;
-      mcp::jsonrpc::Router router(routerOptions);
-      router.setOutboundMessageSender([&outboundMessages](const mcp::jsonrpc::RequestContext &, mcp::jsonrpc::Message message) -> void
-                                      { outboundMessages.record(std::move(message)); });
-
-      mcp::jsonrpc::Router siblingRouter(routerOptions);
-      siblingRouter.setOutboundMessageSender([&outboundMessages](const mcp::jsonrpc::RequestContext &, mcp::jsonrpc::Message message) -> void
-                                             { outboundMessages.record(std::move(message)); });
-
-      const mcp::jsonrpc::RequestContext context;
-      mcp::jsonrpc::OutboundRequestOptions options;
-      options.timeout = kShortTimeout;
-
-      mcp::jsonrpc::Request firstRequest;
-      firstRequest.id = kOutboundRequestIdA;
-      firstRequest.method = "ping";
-      firstRequest.params = mcp::jsonrpc::JsonValue::object();
-
-      std::future<mcp::jsonrpc::Response> firstFuture = router.sendRequest(context, firstRequest, options);
-      REQUIRE(firstFuture.wait_for(kBoundWait) == std::future_status::ready);
-      const mcp::jsonrpc::Response firstResponse = firstFuture.get();
-      REQUIRE(std::holds_alternative<mcp::jsonrpc::ErrorResponse>(firstResponse));
-      REQUIRE(std::get<mcp::jsonrpc::ErrorResponse>(firstResponse).error.message == "Request timed out.");
-
-      router.stopTimeoutWorker();
-
-      mcp::jsonrpc::Request secondRequest;
-      secondRequest.id = kOutboundRequestIdB;
-      secondRequest.method = "ping";
-      secondRequest.params = mcp::jsonrpc::JsonValue::object();
-
-      std::future<mcp::jsonrpc::Response> secondFuture = router.sendRequest(context, secondRequest, options);
-      REQUIRE(secondFuture.wait_for(kBoundWait) == std::future_status::ready);
-      const mcp::jsonrpc::Response secondResponse = secondFuture.get();
-      REQUIRE(std::holds_alternative<mcp::jsonrpc::ErrorResponse>(secondResponse));
-      REQUIRE(std::get<mcp::jsonrpc::ErrorResponse>(secondResponse).error.message == "Request timed out.");
-
-      mcp::jsonrpc::Request siblingRequest;
-      siblingRequest.id = kTimeoutRequestId;
-      siblingRequest.method = "ping";
-      siblingRequest.params = mcp::jsonrpc::JsonValue::object();
-
-      std::future<mcp::jsonrpc::Response> siblingFuture = siblingRouter.sendRequest(context, siblingRequest, options);
-      REQUIRE(siblingFuture.wait_for(kBoundWait) == std::future_status::ready);
-      const mcp::jsonrpc::Response siblingResponse = siblingFuture.get();
-      REQUIRE(std::holds_alternative<mcp::jsonrpc::ErrorResponse>(siblingResponse));
-      REQUIRE(std::get<mcp::jsonrpc::ErrorResponse>(siblingResponse).error.message == "Request timed out.");
-    }
-    sharedPool->stop();
-    sharedPool->join();
-  }
-
-  SECTION("3. Dedicated timeout worker recreates on demand when stopTimeoutWorker is called from the timeout thread")
-  {
-    struct SelfStopState
-    {
-      std::mutex mutex;
-      std::condition_variable cv;
-      bool selfStopDone = false;
-      bool calledOnTimeoutThread = false;
-      int cancelCount = 0;
-    };
-    const auto state = std::make_shared<SelfStopState>();
-
-    mcp::jsonrpc::Router router;
-    router.setOutboundMessageSender(
-      [&router, state](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Message &message) -> void
-      {
-        if (!std::holds_alternative<mcp::jsonrpc::Notification>(message))
-        {
-          return;
-        }
-        bool shouldStop = false;
-        {
-          const std::scoped_lock lock(state->mutex);
-          shouldStop = (state->cancelCount++ == 0);
-        }
-        if (shouldStop)
-        {
-          const bool onTimeoutThread = router.isCurrentThreadTimeoutWorker();
-          router.stopTimeoutWorker();
-          {
-            const std::scoped_lock lock(state->mutex);
-            state->calledOnTimeoutThread = onTimeoutThread;
-            state->selfStopDone = true;
-          }
-          state->cv.notify_all();
-        }
-      });
-
-    const mcp::jsonrpc::RequestContext context;
-    mcp::jsonrpc::OutboundRequestOptions options;
-    options.timeout = kShortTimeout;
-    options.cancelOnTimeout = true;
-
-    mcp::jsonrpc::Request firstRequest;
-    firstRequest.id = kOutboundRequestIdA;
-    firstRequest.method = "ping";
-    firstRequest.params = mcp::jsonrpc::JsonValue::object();
-
-    std::future<mcp::jsonrpc::Response> firstFuture = router.sendRequest(context, firstRequest, options);
-    REQUIRE(firstFuture.wait_for(kBoundWait) == std::future_status::ready);
-    const mcp::jsonrpc::Response firstResponse = firstFuture.get();
-    REQUIRE(std::holds_alternative<mcp::jsonrpc::ErrorResponse>(firstResponse));
-    REQUIRE(std::get<mcp::jsonrpc::ErrorResponse>(firstResponse).error.message == "Request timed out.");
-
-    {
-      std::unique_lock<std::mutex> lock(state->mutex);
-      REQUIRE(state->cv.wait_for(lock, kBoundWait, [&state]() -> bool { return state->selfStopDone; }));
-      REQUIRE(state->calledOnTimeoutThread);
-    }
-
-    mcp::jsonrpc::Request secondRequest;
-    secondRequest.id = kOutboundRequestIdB;
-    secondRequest.method = "ping";
-    secondRequest.params = mcp::jsonrpc::JsonValue::object();
-
-    std::future<mcp::jsonrpc::Response> secondFuture = router.sendRequest(context, secondRequest, options);
-    REQUIRE(secondFuture.wait_for(kBoundWait) == std::future_status::ready);
-    const mcp::jsonrpc::Response secondResponse = secondFuture.get();
-    REQUIRE(std::holds_alternative<mcp::jsonrpc::ErrorResponse>(secondResponse));
-    REQUIRE(std::get<mcp::jsonrpc::ErrorResponse>(secondResponse).error.message == "Request timed out.");
-  }
-}
-
-TEST_CASE("Router destruction waits for a timeout handler that runs on a shared timeout pool", "[jsonrpc][router]")
+TEST_CASE("Router destruction waits for an active timeout cancellation send", "[jsonrpc][router]")
 {
   static constexpr std::chrono::milliseconds kShortTimeout {50};
   static constexpr std::chrono::milliseconds kStillBlocked {200};
@@ -995,12 +881,9 @@ TEST_CASE("Router destruction waits for a timeout handler that runs on a shared 
   };
   const auto state = std::make_shared<SenderState>();
 
-  const auto sharedPool = std::make_shared<boost::asio::thread_pool>(1);
-  mcp::jsonrpc::RouterOptions routerOptions;
-  routerOptions.timeoutPool = sharedPool;
-  auto router = std::make_unique<mcp::jsonrpc::Router>(routerOptions);
+  auto router = std::make_unique<mcp::jsonrpc::Router>();
 
-  // The cancellation that follows a timeout is sent from the timeout handler.
+  // The cancellation that follows a timeout is sent asynchronously on the runtime handler executor.
   router->setOutboundMessageSender(
     [state](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Message &message) -> void
     {
@@ -1034,12 +917,12 @@ TEST_CASE("Router destruction waits for a timeout handler that runs on a shared 
   CHECK_FALSE(returnedWhileHandlerRan);
   CHECK(state->finished.load());
   REQUIRE(response.wait_for(kBoundWait) == std::future_status::ready);
-
-  sharedPool->stop();
-  sharedPool->join();
+  const mcp::jsonrpc::Response timedOut = response.get();
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::ErrorResponse>(timedOut));
+  REQUIRE(std::get<mcp::jsonrpc::ErrorResponse>(timedOut).error.message == "Request timed out.");
 }
 
-TEST_CASE("Router can be destroyed from its own timeout handler on a dedicated timeout worker", "[jsonrpc][router]")
+TEST_CASE("Router can be destroyed from its own timeout handler", "[jsonrpc][router]")
 {
   static constexpr std::chrono::milliseconds kShortTimeout {50};
   static constexpr std::chrono::seconds kBoundWait {5};

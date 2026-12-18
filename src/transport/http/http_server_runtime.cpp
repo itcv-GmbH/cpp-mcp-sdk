@@ -1,0 +1,2277 @@
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <exception>
+#include <functional>
+#include <list>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <utility>
+
+#include "mcp/transport/http/http_server_runtime.hpp"
+
+#include <boost/asio/any_io_executor.hpp>
+#include <boost/asio/error.hpp>
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/ip/address_v4.hpp>
+#include <boost/asio/ip/tcp.hpp>
+#include <boost/asio/post.hpp>
+#include <boost/asio/steady_timer.hpp>
+#include <boost/asio/strand.hpp>
+#include <boost/asio/write.hpp>
+#include <boost/beast/core.hpp>  // NOLINT(misc-include-cleaner)
+#include <boost/beast/http.hpp>  // NOLINT(misc-include-cleaner)
+
+#include "mcp/detail/async_scope.hpp"
+#include "mcp/runtime/runtime.hpp"
+#include "mcp/sdk/error_reporter.hpp"
+#include "mcp/transport/http/deferrable_request_handler.hpp"
+#include "mcp/transport/http/header_utils.hpp"
+#include "mcp/transport/http/sse_stream_source.hpp"
+#include "runtime/runtime_io_access.hpp"
+#include "transport/http/deferred_settle_record.hpp"
+#include "transport/http/runtime_internal.hpp"
+#if MCP_SDK_ENABLE_TLS
+#  include <boost/asio/ssl.hpp>  // NOLINT(misc-include-cleaner)
+#endif
+
+// NOLINTBEGIN(misc-include-cleaner, llvm-prefer-static-over-anonymous-namespace, readability-identifier-naming,
+// cppcoreguidelines-avoid-magic-numbers, readability-magic-numbers, bugprone-unused-return-value, cert-err33-c, hicpp-signed-bitwise,
+// google-runtime-int, modernize-use-trailing-return-type, readability-implicit-bool-conversion, performance-no-automatic-move,
+// bugprone-empty-catch, cppcoreguidelines-pro-bounds-array-to-pointer-decay, hicpp-no-array-decay, modernize-return-braced-init-list)
+
+namespace mcp::transport::http
+{
+using detail::toHeaderList;
+
+namespace
+{
+
+namespace asio = boost::asio;
+namespace beast = boost::beast;
+namespace beast_http = boost::beast::http;
+#if MCP_SDK_ENABLE_TLS
+namespace ssl = asio::ssl;
+#endif
+using tcp = asio::ip::tcp;
+
+/// Gives stop() a way to terminate in-flight session I/O: every session's
+/// operations (and its cancel) run on its own strand, so cancel is fully
+/// serialized with the session's read/write handlers.
+class Session
+{
+public:
+  virtual ~Session() = default;
+
+  /// Cancels the pending read/write/handshake; the completion handler then
+  /// observes operation_aborted and finishes. Runs on the session's strand.
+  virtual auto cancel() noexcept -> void = 0;
+};
+
+/// Registry of live sessions with O(1) unregister-on-finish and a bounded
+/// scan: a session unregisters itself when it ends, so a long-lived server
+/// keeps at most one entry per in-flight connection (the accept path holds
+/// a shared_ptr for the pushed entry, and finished sessions erase theirs —
+/// including the control block, since this registry holds the last
+/// weak_ptr). Registration also prunes any expired leftovers, so the entry
+/// count stays proportional to live sessions even after pathological
+/// teardowns (e.g. a dead event loop that abandoned handlers).
+class SessionRegistry
+{
+public:
+  using Position = std::list<std::weak_ptr<Session>>::iterator;
+
+  /// Adds a session and returns a stable position for unregisterSession.
+  /// The caller must keep the shared_ptr alive until the session starts.
+  auto registerSession(const std::shared_ptr<Session> &session) -> Position
+  {
+    const std::scoped_lock lock(mutex_);
+    sessions_.push_back(session);
+    const Position position = std::prev(sessions_.end());
+    for (auto it = sessions_.begin(); it != sessions_.end();)
+    {
+      if (it != position && it->expired())
+      {
+        it = sessions_.erase(it);
+      }
+      else
+      {
+        ++it;
+      }
+    }
+    return position;
+  }
+
+  /// Removes a finished session (called from finish(); position is stable
+  /// because the registry is a list and entry lifetimes are serialized here).
+  auto unregisterSession(Position position) -> void
+  {
+    const std::scoped_lock lock(mutex_);
+    sessions_.erase(position);
+  }
+
+  /// Cancels every live session, each on its own strand. No clear() here:
+  /// the aborted handlers finish their sessions during the shutdown drain,
+  /// and each unregisters itself — clearing first would leave their kept
+  /// positions dangling.
+  auto cancelAll() -> void
+  {
+    const std::scoped_lock lock(mutex_);
+    for (auto &weakSession : sessions_)
+    {
+      if (const auto session = weakSession.lock())
+      {
+        session->cancel();
+      }
+    }
+  }
+
+private:
+  std::mutex mutex_;
+  std::list<std::weak_ptr<Session>> sessions_;
+};
+
+/// State shared by the runtime, the accept chain and every live session. It outlives
+/// stop(): the accept chain and sessions that have not finished yet hold a shared_ptr, so
+/// a session completing after stop() returned never touches the runtime object itself.
+struct ServerSharedState
+{
+  SessionRegistry registry;
+  std::atomic<std::size_t> activeConnections {0};
+  /// Tracks the running request-handler frames so stop() can wait for them without
+  /// self-joining. Replaced at each start().
+  ::mcp::detail::AsyncScope handlerScope;
+  /// Tracks the acceptor close dispatched by stop(): stop() waits for the close only
+  /// when the caller can yield to run it (a caller running an I/O handler of the
+  /// runtime is the thread the queued close needs, and waiting for it would block
+  /// that very thread). Replaced at each start().
+  ::mcp::detail::AsyncScope acceptScope;
+  /// The runtime every Asio operation hangs off. Set at start().
+  std::shared_ptr<runtime::Runtime> runtime;
+  /// Runner-injected guarded hop for the deferred second pass (HSV notification ruling):
+  /// runs @p body on the handler executor under the runner's transport guard, the guard
+  /// frame acquired INSIDE the posted task (AsyncScope frames are thread-bound). Empty
+  /// for a runtime no runner installed one on (standalone): the delivery path then runs
+  /// the continuation inline, exactly as before. Set at setup time, droppable afterwards.
+  std::function<void(std::function<void()>)> guardedSecondPassHop;
+};
+
+#if MCP_SDK_ENABLE_TLS
+auto configureServerTlsContext(ssl::context &context, const http::ServerTlsConfiguration &configuration) -> void
+{
+  if (configuration.certificateChainFile.empty() || configuration.privateKeyFile.empty())
+  {
+    throw std::invalid_argument("Server TLS configuration requires certificateChainFile and privateKeyFile.");
+  }
+
+  context.set_options(ssl::context::default_workarounds | ssl::context::no_sslv2 | ssl::context::no_sslv3 | ssl::context::no_tlsv1 | ssl::context::no_tlsv1_1);
+
+  if (configuration.privateKeyPassphrase.has_value())
+  {
+    const std::string privateKeyPassphrase = *configuration.privateKeyPassphrase;
+    context.set_password_callback([privateKeyPassphrase](std::size_t, ssl::context::password_purpose) -> std::string { return privateKeyPassphrase; });
+  }
+
+  context.use_certificate_chain_file(configuration.certificateChainFile);
+  context.use_private_key_file(configuration.privateKeyFile, ssl::context::pem);
+  context.set_verify_mode(ssl::verify_none);
+
+  if (configuration.clientAuthenticationMode != http::TlsClientAuthenticationMode::kNone)
+  {
+    bool hasClientTrustRoots = false;
+    if (configuration.clientCaCertificateFile.has_value() && !configuration.clientCaCertificateFile->empty())
+    {
+      context.load_verify_file(*configuration.clientCaCertificateFile);
+      hasClientTrustRoots = true;
+    }
+
+    if (configuration.clientCaCertificatePath.has_value() && !configuration.clientCaCertificatePath->empty())
+    {
+      context.add_verify_path(*configuration.clientCaCertificatePath);
+      hasClientTrustRoots = true;
+    }
+
+    if (!hasClientTrustRoots)
+    {
+      context.set_default_verify_paths();
+    }
+
+    ssl::verify_mode verifyMode = ssl::verify_peer;
+    if (configuration.clientAuthenticationMode == http::TlsClientAuthenticationMode::kRequired)
+    {
+      verifyMode |= ssl::verify_fail_if_no_peer_cert;
+    }
+
+    context.set_verify_mode(verifyMode);
+  }
+}
+#endif
+
+auto toServerRequestMethod(beast_http::verb method) -> std::optional<http::ServerRequestMethod>
+{
+  switch (method)
+  {
+    case beast_http::verb::get:
+      return http::ServerRequestMethod::kGet;
+    case beast_http::verb::post:
+      return http::ServerRequestMethod::kPost;
+    case beast_http::verb::delete_:
+      return http::ServerRequestMethod::kDelete;
+    case beast_http::verb::options:
+      return http::ServerRequestMethod::kOptions;
+    default:
+      return std::nullopt;
+  }
+}
+
+auto toBeastResponse(unsigned httpVersion, http::ServerResponse response) -> beast_http::response<beast_http::string_body>
+{
+  beast_http::response<beast_http::string_body> outbound {static_cast<beast_http::status>(response.statusCode), httpVersion != 0U ? httpVersion : 11U};
+  outbound.keep_alive(false);
+
+  for (const http::Header &header : response.headers)
+  {
+    outbound.set(header.name, header.value);
+  }
+
+  outbound.body() = std::move(response.body);
+  outbound.prepare_payload();
+  return outbound;
+}
+
+auto applyConnectionTimeout(beast::tcp_stream &stream, std::chrono::milliseconds timeout) -> void
+{
+  if (timeout.count() > 0)
+  {
+    stream.expires_after(timeout);
+  }
+}
+
+#if MCP_SDK_ENABLE_TLS
+using TlsServerStream = ssl::stream<beast::tcp_stream>;
+
+auto applyConnectionTimeout(TlsServerStream &stream, std::chrono::milliseconds timeout) -> void
+{
+  if (timeout.count() > 0)
+  {
+    beast::get_lowest_layer(stream).expires_after(timeout);
+  }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// Async session classes
+// ---------------------------------------------------------------------------
+
+/// Maximum serialized HTTP request header size (start line + header fields).
+/// Kept independent of RuntimeLimits::maxMessageSizeBytes so raising the body
+/// limit (e.g. 24 MiB for Skills) does not uncap header buffering and lowering
+/// the body limit (e.g. 32 bytes) still admits valid HTTP headers.
+constexpr std::uint32_t kMaxHttpRequestHeaderBytes = 64U * 1024U;
+/// Bounded discard cap when tearing down a rejected oversized request cleanly
+/// (RFC 9112 section 9.6) so clients can read the 413/431 response without a
+/// TCP reset while preventing unbounded reads from a hostile peer.
+constexpr std::size_t kMaxErrorDrainBytes = 2U * 1024U * 1024U;
+constexpr std::chrono::milliseconds kMaxErrorDrainTimeout {500};
+
+auto makeLimitErrorResponse(unsigned httpVersion, beast_http::status status, std::string_view message) -> beast_http::response<beast_http::string_body>
+{
+  beast_http::response<beast_http::string_body> response {status, httpVersion != 0U ? httpVersion : 11U};
+  response.keep_alive(false);
+  response.set(beast_http::field::content_type, "text/plain");
+  response.body() = std::string(message);
+  response.prepare_payload();
+  return response;
+}
+
+auto errorDrainTimeout(std::chrono::milliseconds connectionIoTimeout) -> std::chrono::milliseconds
+{
+  if (connectionIoTimeout.count() > 0 && connectionIoTimeout < kMaxErrorDrainTimeout)
+  {
+    return connectionIoTimeout;
+  }
+  return kMaxErrorDrainTimeout;
+}
+
+/// `limit` from now as a timer deadline; time_point::max() without a positive
+/// limit or when the limit does not fit the clock.
+auto timerDeadlineAfter(std::chrono::milliseconds limit) -> asio::steady_timer::time_point
+{
+  const asio::steady_timer::time_point now = asio::steady_timer::clock_type::now();
+  if (limit.count() <= 0 || limit >= std::chrono::duration_cast<std::chrono::milliseconds>(asio::steady_timer::time_point::max() - now))
+  {
+    return asio::steady_timer::time_point::max();
+  }
+
+  return now + limit;
+}
+
+/// Runs a request handler or the continuation of a deferred request. An
+/// exception is reported and becomes a 500 response.
+template<typename Call>
+auto guardedHandlerCall(const HttpServerOptions &options, Call &&call) -> decltype(call())
+{
+  try
+  {
+    return call();
+  }
+  catch (const std::exception &error)
+  {
+    reportCurrentException(options.errorReporter, "HttpServerRuntime");
+    http::ServerResponse errorResponse;
+    errorResponse.statusCode = static_cast<std::uint16_t>(beast_http::status::internal_server_error);
+    errorResponse.body = std::string("Internal server error: ") + error.what();
+    http::setHeader(errorResponse.headers, http::kHeaderContentType, "text/plain");
+    return errorResponse;
+  }
+  catch (...)
+  {
+    reportCurrentException(options.errorReporter, "HttpServerRuntime");
+    http::ServerResponse errorResponse;
+    errorResponse.statusCode = static_cast<std::uint16_t>(beast_http::status::internal_server_error);
+    errorResponse.body = "Internal server error";
+    http::setHeader(errorResponse.headers, http::kHeaderContentType, "text/plain");
+    return errorResponse;
+  }
+}
+
+/// The 503 of a request refused at shutdown: its handler-scope token could not
+/// be acquired because stop() already closed the scope.
+auto makeShuttingDownResponse() -> http::ServerResponse
+{
+  http::ServerResponse shuttingDown;
+  shuttingDown.statusCode = static_cast<std::uint16_t>(beast_http::status::service_unavailable);
+  shuttingDown.body = "Server is shutting down.";
+  http::setHeader(shuttingDown.headers, http::kHeaderContentType, "text/plain");
+  return shuttingDown;
+}
+
+/// Writes an open SSE response whose later events arrive through
+/// SseStreamResponse::live: `Transfer-Encoding: chunked`, status, headers and
+/// the initial body at once, then one chunk per batch of bytes the source
+/// yields, then the last chunk once the source ends. Mixed into the session
+/// classes (CRTP); every member runs on the session strand.
+///
+/// No thread waits for data: an idle session keeps a timer pending that the
+/// source's availability callback cancels through the strand. A read stays
+/// pending on the connection throughout, so a client that goes away ends the
+/// stream (closing the source) without waiting for the next write, and the
+/// session's cancel() (HttpServerRuntime::stop) aborts every pending
+/// operation, which ends the stream as well. The per-operation
+/// connectionIoTimeout applies to each write, never to the idle wait; the
+/// idle timer fires at `limits.maxSseStreamDuration` after the response
+/// started, which ends the response (last chunk) and closes the source.
+template<typename Derived>
+class LiveSseResponseWriter
+{
+public:
+  LiveSseResponseWriter() = default;
+  ~LiveSseResponseWriter() = default;
+  LiveSseResponseWriter(const LiveSseResponseWriter &) = delete;
+  LiveSseResponseWriter(LiveSseResponseWriter &&) = delete;
+  auto operator=(const LiveSseResponseWriter &) -> LiveSseResponseWriter & = delete;
+  auto operator=(LiveSseResponseWriter &&) -> LiveSseResponseWriter & = delete;
+
+protected:
+  [[nodiscard]] static auto isLiveResponse(const http::ServerResponse &response) -> bool
+  {
+    return response.sse.has_value() && response.sse->live != nullptr && !response.sse->terminateStream;
+  }
+
+  auto startLiveResponse(unsigned httpVersion, http::ServerResponse response) -> void
+  {
+    Derived &session = derived();
+    liveSource_ = std::move(response.sse->live);
+    livePendingChunk_ = std::move(response.body);
+    liveIdleTimer_.emplace(session.strand_);
+    liveWriteTimer_.emplace(session.strand_);
+    liveDeadline_ = timerDeadlineAfter(session.options_.limits.maxSseStreamDuration);
+    if (liveCancelled_)
+    {
+      endLiveResponse();
+      return;
+    }
+
+    liveHeader_ = beast_http::response<beast_http::empty_body> {static_cast<beast_http::status>(response.statusCode), httpVersion != 0U ? httpVersion : 11U};
+    liveHeader_.keep_alive(false);
+    for (const http::Header &header : response.headers)
+    {
+      liveHeader_.set(header.name, header.value);
+    }
+    liveHeader_.chunked(true);
+    liveHeaderSerializer_.emplace(liveHeader_);
+
+    const std::weak_ptr<Derived> weakSession = session.weak_from_this();
+    liveSource_->setAvailabilityCallback(
+      [weakSession]() -> void
+      {
+        // Post onto the strand so live writes stay serialized on the session strand.
+        if (const std::shared_ptr<Derived> self = weakSession.lock())
+        {
+          asio::post(self->strand_, [self]() -> void { self->onLiveDataAvailable(); });
+        }
+      });
+
+    // Disable tcp_stream's built-in deadlines once before starting live I/O:
+    // watchForDisconnect() carries no deadline and live writes are bounded by
+    // the dedicated liveWriteTimer_, so peer bytes arriving mid-write can never
+    // clear an active write deadline and write timeouts can never leak onto the
+    // idle watch read.
+    beast::get_lowest_layer(session.stream_).expires_never();
+    watchForDisconnect();
+
+    liveWriting_ = true;
+    armLiveWriteTimeout();
+    beast_http::async_write_header(
+      session.stream_,
+      *liveHeaderSerializer_,
+      asio::bind_executor(session.strand_, [self = session.shared_from_this()](beast::error_code ec, std::size_t) -> void { self->onLiveWritten(ec); }));
+  }
+
+  /// Part of the session's cancel(); runs on the strand.
+  auto cancelLiveResponse() noexcept -> void
+  {
+    liveCancelled_ = true;
+    cancelLiveWriteTimeout();
+    if (liveIdleTimer_.has_value())
+    {
+      try
+      {
+        liveIdleTimer_->cancel();
+      }
+      catch (...)
+      {
+        // The pending socket operations are cancelled as well and end the stream.
+      }
+    }
+  }
+
+private:
+  auto derived() -> Derived & { return static_cast<Derived &>(*this); }
+
+  auto watchForDisconnect() -> void
+  {
+    Derived &session = derived();
+    liveWatching_ = true;
+    session.stream_.async_read_some(
+      asio::buffer(liveWatchBuffer_),
+      asio::bind_executor(session.strand_, [self = session.shared_from_this()](beast::error_code ec, std::size_t) -> void { self->onWatchRead(ec); }));
+  }
+  auto onWatchRead(beast::error_code ec) -> void
+  {
+    liveWatching_ = false;
+    if (liveEnded_)
+    {
+      completeLiveResponse();
+      return;
+    }
+
+    // An error means the client went away (or the session was cancelled);
+    // bytes sent after the request are ignored.
+    if (ec || liveCancelled_)
+    {
+      endLiveResponse();
+      return;
+    }
+
+    watchForDisconnect();
+  }
+
+  auto onLiveWritten(beast::error_code ec) -> void
+  {
+    liveWriting_ = false;
+    cancelLiveWriteTimeout();
+    if (liveEnded_)
+    {
+      completeLiveResponse();
+      return;
+    }
+    if (ec || liveLastChunkWritten_)
+    {
+      endLiveResponse();
+      return;
+    }
+
+    writeNextLiveChunk();
+  }
+
+  auto writeNextLiveChunk() -> void
+  {
+    if (liveCancelled_)
+    {
+      endLiveResponse();
+      return;
+    }
+
+    if (asio::steady_timer::clock_type::now() >= liveDeadline_)
+    {
+      // maxSseStreamDuration: the response ends here; its producer sees the
+      // source closed and stops delivering to it.
+      liveSource_->close();
+      livePendingChunk_.clear();
+      writeLastLiveChunk();
+      return;
+    }
+
+    if (livePendingChunk_.empty())
+    {
+      std::optional<std::string> next = liveSource_->read(std::chrono::milliseconds {0});
+      if (!next.has_value())
+      {
+        writeLastLiveChunk();
+        return;
+      }
+
+      if (next->empty())
+      {
+        waitForLiveData();
+        return;
+      }
+
+      livePendingChunk_ = std::move(*next);
+    }
+
+    Derived &session = derived();
+    liveChunk_ = std::exchange(livePendingChunk_, std::string());
+    liveWriting_ = true;
+    armLiveWriteTimeout();
+    asio::async_write(session.stream_,
+                      beast_http::make_chunk(asio::buffer(liveChunk_)),
+                      asio::bind_executor(session.strand_, [self = session.shared_from_this()](beast::error_code ec, std::size_t) -> void { self->onLiveWritten(ec); }));
+  }
+
+  auto writeLastLiveChunk() -> void
+  {
+    Derived &session = derived();
+    liveLastChunkWritten_ = true;
+    liveWriting_ = true;
+    armLiveWriteTimeout();
+    asio::async_write(session.stream_,
+                      beast_http::make_chunk_last(),
+                      asio::bind_executor(session.strand_, [self = session.shared_from_this()](beast::error_code ec, std::size_t) -> void { self->onLiveWritten(ec); }));
+  }
+
+  auto waitForLiveData() -> void
+  {
+    Derived &session = derived();
+    liveWaiting_ = true;
+    liveIdleTimer_->expires_at(liveDeadline_);
+    liveIdleTimer_->async_wait(asio::bind_executor(session.strand_, [self = session.shared_from_this()](beast::error_code) -> void { self->onLiveWake(); }));
+  }
+  auto onLiveWake() -> void
+  {
+    liveWaiting_ = false;
+    if (liveEnded_)
+    {
+      completeLiveResponse();
+      return;
+    }
+
+    writeNextLiveChunk();
+  }
+
+  auto onLiveDataAvailable() -> void
+  {
+    if (liveWaiting_ && liveIdleTimer_.has_value())
+    {
+      liveIdleTimer_->cancel();
+    }
+  }
+
+  /// Ends the stream once: detaches from and closes the source, then aborts
+  /// the operations still pending and closes the connection.
+  auto endLiveResponse() -> void
+  {
+    if (liveEnded_)
+    {
+      return;
+    }
+
+    liveEnded_ = true;
+    liveSource_->setAvailabilityCallback({});
+    liveSource_->close();
+    cancelLiveWriteTimeout();
+    if (liveIdleTimer_.has_value())
+    {
+      liveIdleTimer_->cancel();
+    }
+
+    beast::error_code ec;
+    auto &socket = beast::get_lowest_layer(derived().stream_).socket();
+    socket.cancel(ec);
+    socket.shutdown(tcp::socket::shutdown_both, ec);
+    completeLiveResponse();
+  }
+
+  auto armLiveWriteTimeout() -> void
+  {
+    Derived &session = derived();
+    if (!liveWriteTimer_.has_value())
+    {
+      return;
+    }
+
+    const asio::steady_timer::time_point deadline = timerDeadlineAfter(session.options_.connectionIoTimeout);
+    if (deadline == asio::steady_timer::time_point::max())
+    {
+      return;
+    }
+
+    const std::uint64_t generation = ++liveWriteGeneration_;
+    ++liveWriteTimersPending_;
+    liveWriteTimer_->expires_at(deadline);
+    liveWriteTimer_->async_wait(
+      asio::bind_executor(session.strand_, [self = session.shared_from_this(), generation](beast::error_code ec) -> void { self->onLiveWriteTimeout(ec, generation); }));
+  }
+
+  auto cancelLiveWriteTimeout() noexcept -> void
+  {
+    ++liveWriteGeneration_;
+    if (liveWriteTimer_.has_value())
+    {
+      try
+      {
+        liveWriteTimer_->cancel();
+      }
+      catch (...)
+      {
+        // Socket cancellation in endLiveResponse/cancel also aborts the write.
+      }
+    }
+  }
+
+  auto onLiveWriteTimeout(beast::error_code ec, std::uint64_t generation) -> void
+  {
+    if (liveWriteTimersPending_ > 0U)
+    {
+      --liveWriteTimersPending_;
+    }
+    if (liveEnded_)
+    {
+      completeLiveResponse();
+      return;
+    }
+    if (ec || !liveWriting_ || generation != liveWriteGeneration_)
+    {
+      return;
+    }
+
+    endLiveResponse();
+  }
+
+  /// Finishes the session after the stream ended and its last pending
+  /// operation completed.
+  auto completeLiveResponse() -> void
+  {
+    if (!liveEnded_ || liveCompleted_ || liveWriting_ || liveWatching_ || liveWaiting_ || liveWriteTimersPending_ > 0U)
+    {
+      return;
+    }
+
+    liveCompleted_ = true;
+    derived().finish();
+  }
+  std::shared_ptr<http::SseStreamSource> liveSource_;
+  std::optional<asio::steady_timer> liveIdleTimer_;
+  std::optional<asio::steady_timer> liveWriteTimer_;
+  asio::steady_timer::time_point liveDeadline_ = asio::steady_timer::time_point::max();
+  std::uint64_t liveWriteGeneration_ = 0U;
+  std::size_t liveWriteTimersPending_ = 0U;
+  beast_http::response<beast_http::empty_body> liveHeader_;
+  std::optional<beast_http::response_serializer<beast_http::empty_body>> liveHeaderSerializer_;
+  std::string livePendingChunk_;
+  std::string liveChunk_;
+  std::array<char, 256> liveWatchBuffer_ {};
+  bool liveCancelled_ = false;
+  bool liveWriting_ = false;
+  bool liveWatching_ = false;
+  bool liveWaiting_ = false;
+  bool liveLastChunkWritten_ = false;
+  bool liveEnded_ = false;
+  bool liveCompleted_ = false;
+};
+
+/// The request handler of a session. It is always called with a resume
+/// function, whether the handler answers before it returns or defers: the
+/// invocation is posted to the handler executor and the response goes back
+/// through that resume.
+struct SessionRequestHandler
+{
+  http::HttpDeferrableRequestHandler call;
+  /// True for the frame-holding deferral form (setFrameHoldingDeferrableRequestHandler):
+  /// a deferred request holds a handler-scope lease across the deferral, so
+  /// cancel() skips while the answer of the request's in-flight handler has
+  /// not been delivered yet and stop() waits for that delivery (ruling D of
+  /// the request-path reshape: cancel never settles a deferred wait out from
+  /// under a running handler).
+  bool holdsFrameAcrossDeferral = false;
+};
+
+/// Lets a session wait, without a thread, for a response its handler produces
+/// later (HttpDeferrableRequestHandler). Mixed into the session classes
+/// (CRTP); everything except calling the resume function runs on the session
+/// strand.
+///
+/// While the session waits, a timer wait stays pending on its strand. That
+/// wait keeps the session alive and the event loop busy, bounds the wait
+/// (HttpServerOptions::deferredRequestTimeout, answered with 503) and gives
+/// the session's cancel() (HttpServerRuntime::stop) something to abort. The
+/// first of resume, deadline and cancel settles the request; the others then
+/// do nothing.
+///
+/// A frame-holding deferral (SessionRequestHandler::holdsFrameAcrossDeferral)
+/// additionally holds a handler-scope lease across the deferral: handlerActive_
+/// stays set until the answer is delivered, so cancel() skips while the
+/// request's handler is still running and stop() waits for the delivery
+/// instead of settling the wait out from under it.
+template<typename Derived>
+class DeferredResponseWaiter
+{
+public:
+  DeferredResponseWaiter() = default;
+  ~DeferredResponseWaiter() = default;
+  DeferredResponseWaiter(const DeferredResponseWaiter &) = delete;
+  DeferredResponseWaiter(DeferredResponseWaiter &&) = delete;
+  auto operator=(const DeferredResponseWaiter &) -> DeferredResponseWaiter & = delete;
+  auto operator=(DeferredResponseWaiter &&) -> DeferredResponseWaiter & = delete;
+
+protected:
+  /// The resume function of this session's request. It holds the session
+  /// weakly, so a handler that keeps it does not keep the connection, and it
+  /// holds no execution context: the session it locks keeps the runtime (and
+  /// with it the executor the strand runs on) alive, and a resume that finds
+  /// the session gone does nothing. Its last reference is therefore droppable
+  /// on a foreign thread after stop() (row G-34).
+  auto makeResumeFunction(unsigned httpVersion) -> http::HttpResumeFunction
+  {
+    Derived &session = derived();
+    return [weakSession = session.weak_from_this(), httpVersion](http::HttpResponseContinuation continuation) -> void
+    {
+      if (const std::shared_ptr<Derived> self = weakSession.lock())
+      {
+        asio::post(self->strand_, [self, httpVersion, continuation = std::move(continuation)]() mutable -> void { self->onDeferredResume(httpVersion, std::move(continuation)); });
+      }
+    };
+  }
+
+  /// Called once the handler returned no response. @p holdLease is the
+  /// handler-scope lease of a frame-holding deferral (empty otherwise): it is
+  /// kept by the session while the wait stands and released with the delivery.
+  /// @p settleRecord is the request's settle record (frame-holding form only,
+  /// null otherwise): when the authorization step marked it server-settleable,
+  /// the request's wait may be settled by the stop path with a stop-error
+  /// answer instead of waiting for the kept verification task (row G-79).
+  auto awaitDeferredResponse(unsigned httpVersion, std::optional<::mcp::detail::AsyncScope::Lease> holdLease, std::shared_ptr<detail::DeferredSettleRecord> settleRecord) -> void
+  {
+    Derived &session = derived();
+    settleRecord_ = std::move(settleRecord);
+    const bool serverSettleable = settleRecord_ != nullptr && settleRecord_->serverSettleable && static_cast<bool>(settleRecord_->settleResume);
+    if (serverSettleable)
+    {
+      serverSettleable_ = true;
+    }
+
+    if (session.cancelled_)
+    {
+      if (!serverSettleable_)
+      {
+        session.finish();
+        return;
+      }
+
+      settleServerSettleableWait();
+    }
+
+    if (pendingResume_)
+    {
+      http::HttpResponseContinuation continuation = std::move(*pendingResume_);
+      pendingResume_.reset();
+      // Shape (b): the wait must be STANDING (kWaiting + settleable) while the hopped
+      // second pass runs - the delivery path no longer settles it inline. Establish the
+      // wait (hold + timer) here; the hop result lands in finishHoppedDelivery, which
+      // drops into an already-settled wait (cancel at stop) first-wins.
+      deferredHoldLease_ = std::move(holdLease);
+      deferredPhase_ = DeferredPhase::kWaiting;
+      deferredHttpVersion_ = httpVersion;
+      deferredTimer_.emplace(session.strand_);
+      deferredTimer_->expires_at(timerDeadlineAfter(session.options_.deferredRequestTimeout));
+      deferredTimer_->async_wait(asio::bind_executor(session.strand_, [self = session.shared_from_this()](beast::error_code ec) -> void { self->onDeferredTimer(ec); }));
+      deliverSecondPass(std::move(continuation), httpVersion);
+      return;
+    }
+
+    deferredHoldLease_ = std::move(holdLease);
+    deferredPhase_ = DeferredPhase::kWaiting;
+    deferredHttpVersion_ = httpVersion;
+    deferredTimer_.emplace(session.strand_);
+    deferredTimer_->expires_at(timerDeadlineAfter(session.options_.deferredRequestTimeout));
+    deferredTimer_->async_wait(asio::bind_executor(session.strand_, [self = session.shared_from_this()](beast::error_code ec) -> void { self->onDeferredTimer(ec); }));
+  }
+
+  /// Delivers a deferred second-pass continuation. With the runner-injected guarded hop
+  /// installed, the continuation runs on the handler executor under the runner's transport
+  /// guard (acquired inside the posted task) and its result is posted back to this strand;
+  /// without a hop (standalone runtime) it runs inline on the strand exactly as before.
+  /// The wait is already standing (kWaiting) when this is called - the delivery path
+  /// established it - so a stop's cancel can settle it while the hopped pass runs.
+  auto deliverSecondPass(http::HttpResponseContinuation continuation, unsigned httpVersion) -> void
+  {
+    Derived &session = derived();
+    const auto self = session.shared_from_this();
+    const auto completion = [self, httpVersion](http::ServerResponse result)
+    { asio::post(self->strand_, [self, httpVersion, result]() mutable { self->finishHoppedDelivery(httpVersion, std::move(result)); }); };
+    if (session.shared_->guardedSecondPassHop)
+    {
+      auto body = [continuation = std::move(continuation), completion = std::move(completion)]() mutable { completion(continuation()); };
+      const auto hook = session.shared_->guardedSecondPassHop;
+      asio::post(session.shared_->runtime->handlerExecutor(), [hook, body]() { hook(std::move(body)); });
+    }
+    else
+    {
+      http::ServerResponse result = guardedHandlerCall(session.options_, continuation);
+      finishHoppedDelivery(httpVersion, std::move(result));
+    }
+  }
+
+  /// Strand-side completion of the hopped second pass. Finalizes the standing wait: a
+  /// re-deferring second pass leaves it standing (a later streamableResume - or the
+  /// cancel-settle at stop - completes it); otherwise the answer is delivered. A result
+  /// arriving after cancel already settled the wait is dropped (first-wins, no throw).
+  auto finishHoppedDelivery(unsigned httpVersion, http::ServerResponse result) -> void
+  {
+    if (deferredPhase_ != DeferredPhase::kWaiting)
+    {
+      return;
+    }
+    if (settleRecord_ != nullptr && settleRecord_->reDeferred.exchange(false))
+    {
+      return;
+    }
+    deferredPhase_ = DeferredPhase::kSettled;
+    deferredTimer_->cancel();
+    endDeferredHold();
+    derived().sendResponse(httpVersion, std::move(result));
+  }
+
+  /// Part of the session's cancel(); runs on the strand.
+  auto cancelDeferredResponse() noexcept -> void
+  {
+    if (deferredPhase_ != DeferredPhase::kWaiting)
+    {
+      return;
+    }
+
+    deferredPhase_ = DeferredPhase::kSettled;
+    deferredCancelled_ = true;
+    deferredTimer_->cancel();
+  }
+
+  /// True when this session's deferred wait is a server-settleable
+  /// verification wait (row G-79) that cancel() settles with a stop-error
+  /// answer instead of skipping under the held frame.
+  auto settleServerSettleableWaitOnCancel() -> bool
+  {
+    if (!serverSettleable_ || deferredPhase_ != DeferredPhase::kWaiting)
+    {
+      return false;
+    }
+
+    settleServerSettleableWait();
+    return true;
+  }
+
+  /// Settles a server-settleable wait with a stop-error answer (row G-79).
+  /// Flips the verification task's gate first, so a task the executor kept
+  /// never calls the user's verifier, then settles through the held
+  /// (runner-wrapped) resume chain: the resume queues its continuation on the
+  /// session strand, which settles the wait (first-wins), runs afterResponse,
+  /// delivers the stop-error answer and releases the frame-holding lease, so
+  /// stop()'s join returns without the parked task ever running. Runs on the
+  /// strand.
+  auto settleServerSettleableWait() -> void
+  {
+    if (settleRecord_ == nullptr)
+    {
+      return;
+    }
+
+    settleRecord_->verifierGate.store(true);
+    if (settleRecord_->settleResume)
+    {
+      settleRecord_->settleResume([]() -> http::ServerResponse { return makeShuttingDownResponse(); });
+    }
+  }
+
+  /// True while a handler invocation for this request is in flight (its
+  /// handlerScope frame is held), and - for a frame-holding deferral - while
+  /// the deferred answer has not been delivered yet. Set on the session strand
+  /// when the request is dispatched, cleared by the invocation's completion
+  /// (a plain deferral) or by the delivery (a frame-holding deferral), and
+  /// checked by cancel() on the strand: cancel() must not close the connection
+  /// or settle a deferred wait under a held frame, so it skips while set.
+  bool handlerActive_ = false;
+
+private:
+  enum class DeferredPhase : std::uint8_t
+  {
+    kIdle,
+    kWaiting,
+    kSettled,
+  };
+
+  auto derived() noexcept -> Derived & { return static_cast<Derived &>(*this); }
+
+  /// Ends a frame-holding deferral: the delivery (or the timeout) clears the
+  /// in-flight mark and releases the lease stop() waits for. A plain deferral
+  /// holds nothing, so this is a no-op for it.
+  auto endDeferredHold() noexcept -> void
+  {
+    handlerActive_ = false;
+    deferredHoldLease_.reset();
+  }
+
+  auto onDeferredResume(unsigned httpVersion, http::HttpResponseContinuation continuation) -> void
+  {
+    if (deferredPhase_ == DeferredPhase::kWaiting)
+    {
+      Derived &session = derived();
+      if (!continuation)
+      {
+        deferredPhase_ = DeferredPhase::kSettled;
+        deferredTimer_->cancel();
+        endDeferredHold();
+        session.sendResponse(httpVersion, deferredFailureResponse(beast_http::status::internal_server_error, "Internal server error"));
+        return;
+      }
+
+      // Shape (b): the wait already stands (kWaiting). Deliver the continuation through
+      // the guarded hop; its result lands in finishHoppedDelivery, which keeps the wait
+      // standing on a re-deferral or delivers the answer (dropping into an
+      // already-settled wait first-wins).
+      deliverSecondPass(std::move(continuation), httpVersion);
+      return;
+    }
+
+    if (deferredPhase_ != DeferredPhase::kIdle)
+    {
+      return;  // kSettled: the request is resolved; this resume is ignored
+    }
+
+    // kIdle: the handler has not answered yet, so whether this request defers
+    // is undecided. Keep the first resume; the invocation's completion
+    // (awaitDeferredResponse) delivers it when the request turns out deferred.
+    // If the handler answered at once the kept continuation is destroyed unrun.
+    if (!pendingResume_)
+    {
+      pendingResume_ = std::move(continuation);
+    }
+  }
+
+  auto onDeferredTimer(beast::error_code ec) -> void
+  {
+    Derived &session = derived();
+    if (deferredCancelled_)
+    {
+      session.finish();
+      return;
+    }
+
+    if (ec || deferredPhase_ != DeferredPhase::kWaiting)
+    {
+      // Aborted by a resume, which sends the response.
+      return;
+    }
+
+    deferredPhase_ = DeferredPhase::kSettled;
+    reportError(session.options_.errorReporter, "HttpServerRuntime", "Deferred request was not resumed before deferredRequestTimeout");
+    http::ServerResponse response = deferredFailureResponse(beast_http::status::service_unavailable, "Request processing timed out.");
+    endDeferredHold();
+    session.sendResponse(deferredHttpVersion_, std::move(response));
+  }
+
+  static auto deferredFailureResponse(beast_http::status status, std::string_view message) -> http::ServerResponse
+  {
+    http::ServerResponse response;
+    response.statusCode = static_cast<std::uint16_t>(status);
+    response.body = std::string(message);
+    http::setHeader(response.headers, http::kHeaderContentType, "text/plain");
+    return response;
+  }
+
+  std::optional<asio::steady_timer> deferredTimer_;
+  DeferredPhase deferredPhase_ = DeferredPhase::kIdle;
+  bool deferredCancelled_ = false;
+  unsigned deferredHttpVersion_ = 11U;
+  /// A resume that arrived while the handler had not answered yet. The
+  /// invocation's completion delivers it when the request turns out deferred;
+  /// if the handler answered at once it is destroyed unrun. Strand-confined;
+  /// only the first resume is kept.
+  std::optional<http::HttpResponseContinuation> pendingResume_;
+  /// The handler-scope lease of a frame-holding deferral, kept while its wait
+  /// stands so cancel() skips and stop() waits for the delivery. Strand-confined.
+  std::optional<::mcp::detail::AsyncScope::Lease> deferredHoldLease_;
+  /// Row G-79: this request's deferred wait is server-settleable - the
+  /// authorization step deferred it for token verification and handed over the
+  /// resume to settle it through. Strand-confined; set when the wait is
+  /// established from the request's settle record.
+  bool serverSettleable_ = false;
+  /// Row G-79: the request's settle record. The stop path flips its verifier
+  /// gate and settles the wait through its held resume. Strand-confined.
+  std::shared_ptr<detail::DeferredSettleRecord> settleRecord_;
+};
+
+class PlainSession
+  : public Session
+  , public LiveSseResponseWriter<PlainSession>
+  , public DeferredResponseWaiter<PlainSession>
+  , public std::enable_shared_from_this<PlainSession>
+{
+  friend class LiveSseResponseWriter<PlainSession>;
+  friend class DeferredResponseWaiter<PlainSession>;
+
+public:
+  PlainSession(std::shared_ptr<ServerSharedState> shared, tcp::socket socket, HttpServerOptions options, SessionRequestHandler requestHandler)
+    : shared_(std::move(shared))
+    , stream_(std::move(socket))
+    , strand_(asio::make_strand(stream_.socket().get_executor()))
+    , options_(std::move(options))
+    , requestHandler_(std::move(requestHandler))
+  {
+  }
+
+  /// Registers this session's position before start(): finish() unregisters
+  /// itself so the registry stays proportional to live sessions.
+  auto setRegistryPosition(SessionRegistry::Position position) noexcept -> void { position_ = position; }
+
+  auto cancel() noexcept -> void override
+  {
+    // Runs on the session strand, serialized with this session's handlers:
+    // the socket cancel cannot race an in-flight read/write.
+    try
+    {
+      asio::dispatch(strand_,
+                     [self = shared_from_this()]() noexcept -> void
+                     {
+                       self->cancelled_ = true;
+                       if (self->settleServerSettleableWaitOnCancel())
+                       {
+                         return;
+                       }
+                       if (self->handlerActive_)
+                       {
+                         return;
+                       }
+                       self->cancelLiveResponse();
+                       self->cancelDeferredResponse();
+                       beast::error_code ec;
+                       self->stream_.socket().cancel(ec);
+                     });
+    }
+    catch (...)
+    {
+      // Dispatch failure (should not happen on a live loop): fall back to a
+      // direct cancellation.
+      beast::error_code ec;
+      stream_.socket().cancel(ec);
+    }
+  }
+
+  auto start() -> void
+  {
+    // Initiate the first operation on the strand: every subsequent op is
+    // initiated from a strand-dispatched handler, so the whole session is
+    // serialized on strand_.
+    asio::dispatch(strand_, beast::bind_front_handler(&PlainSession::doRead, shared_from_this()));
+  }
+
+  auto doRead() -> void
+  {
+    parser_.emplace();
+    parser_->header_limit(kMaxHttpRequestHeaderBytes);
+    parser_->body_limit(static_cast<std::uint64_t>(options_.limits.maxMessageSizeBytes));
+    applyConnectionTimeout(stream_, options_.connectionIoTimeout);
+    beast_http::async_read(stream_, buffer_, *parser_, asio::bind_executor(strand_, beast::bind_front_handler(&PlainSession::onRead, shared_from_this())));
+  }
+
+  auto onRead(beast::error_code ec, std::size_t) -> void
+  {
+    if (ec == beast_http::error::body_limit)
+    {
+      const unsigned httpVersion = parser_.has_value() ? parser_->get().version() : 11U;
+      buffer_.clear();
+      drainBeforeClose_ = true;
+      response_ = makeLimitErrorResponse(httpVersion, beast_http::status::payload_too_large, "Request body exceeds configured max message size.");
+      doWrite();
+      return;
+    }
+
+    if (ec == beast_http::error::header_limit)
+    {
+      const unsigned httpVersion = parser_.has_value() ? parser_->get().version() : 11U;
+      buffer_.clear();
+      drainBeforeClose_ = true;
+      response_ = makeLimitErrorResponse(httpVersion, beast_http::status::request_header_fields_too_large, "Request headers exceed maximum allowed size.");
+      doWrite();
+      return;
+    }
+
+    if (ec)
+    {
+      finish();
+      return;
+    }
+
+    beast_http::request<beast_http::string_body> request = parser_->release();
+    const unsigned httpVersion = request.version();
+    std::optional<http::ServerResponse> serverResponse = dispatchRequest(std::move(request), httpVersion);
+    if (!serverResponse.has_value())
+    {
+      // The posted invocation delivers the answer on the session strand: it sends
+      // a returned response at once or establishes the deferred wait for a nullopt
+      // answer. No wait is established here; this I/O thread does not wait.
+      return;
+    }
+
+    sendResponse(httpVersion, std::move(*serverResponse));
+  }
+
+  auto sendResponse(unsigned httpVersion, http::ServerResponse serverResponse) -> void
+  {
+    if (isLiveResponse(serverResponse))
+    {
+      startLiveResponse(httpVersion, std::move(serverResponse));
+      return;
+    }
+
+    response_ = toBeastResponse(httpVersion, std::move(serverResponse));
+    doWrite();
+  }
+
+  auto doWrite() -> void
+  {
+    applyConnectionTimeout(stream_, options_.connectionIoTimeout);
+    beast_http::async_write(stream_, response_, asio::bind_executor(strand_, beast::bind_front_handler(&PlainSession::onWrite, shared_from_this())));
+  }
+
+  auto onWrite(beast::error_code ec, std::size_t) -> void
+  {
+    if (ec)
+    {
+      reportError(options_.errorReporter, "HttpServerRuntime", std::string("PlainSession write error: ") + ec.message());
+      beast::error_code shutdownEc;
+      stream_.socket().shutdown(tcp::socket::shutdown_both, shutdownEc);
+      finish();
+      return;
+    }
+
+    if (drainBeforeClose_ && !cancelled_)
+    {
+      beast::error_code shutdownEc;
+      stream_.socket().shutdown(tcp::socket::shutdown_send, shutdownEc);
+      stream_.expires_after(errorDrainTimeout(options_.connectionIoTimeout));
+      doDrainRead();
+      return;
+    }
+
+    beast::error_code shutdownEc;
+    stream_.socket().shutdown(tcp::socket::shutdown_both, shutdownEc);
+    finish();
+  }
+
+  auto doDrainRead() -> void
+  {
+    stream_.async_read_some(asio::buffer(drainBuffer_), asio::bind_executor(strand_, beast::bind_front_handler(&PlainSession::onDrainRead, shared_from_this())));
+  }
+
+  auto onDrainRead(beast::error_code ec, std::size_t bytesTransferred) -> void
+  {
+    drainedBytes_ += bytesTransferred;
+    if (ec || bytesTransferred == 0U || drainedBytes_ >= kMaxErrorDrainBytes)
+    {
+      beast::error_code shutdownEc;
+      stream_.socket().shutdown(tcp::socket::shutdown_receive, shutdownEc);
+      finish();
+      return;
+    }
+
+    doDrainRead();
+  }
+  auto finish() noexcept -> void
+  {
+    // Unregister first: the registry keeps this control block alive until
+    // here (it holds the last weak_ptr), so completing the lifecycle now
+    // keeps a long-lived server's registry at ~live-session size. The shared
+    // state outlives the runtime, so this is safe even when the session ends
+    // after stop() returned.
+    if (position_.has_value())
+    {
+      shared_->registry.unregisterSession(*position_);
+      position_.reset();
+      shared_->activeConnections.fetch_sub(1);
+    }
+  }
+
+private:
+  auto dispatchRequest(beast_http::request<beast_http::string_body> request, unsigned httpVersion) -> std::optional<http::ServerResponse>
+  {
+    const std::optional<http::ServerRequestMethod> method = toServerRequestMethod(request.method());
+    if (!method.has_value())
+    {
+      http::ServerResponse methodNotAllowed;
+      methodNotAllowed.statusCode = static_cast<std::uint16_t>(beast_http::status::method_not_allowed);
+      return methodNotAllowed;
+    }
+
+    if (!requestHandler_.call)
+    {
+      http::ServerResponse unavailable;
+      unavailable.statusCode = static_cast<std::uint16_t>(beast_http::status::service_unavailable);
+      unavailable.body = "No HTTP request handler configured.";
+      http::setHeader(unavailable.headers, http::kHeaderContentType, "text/plain");
+      return unavailable;
+    }
+
+    const auto translated = std::make_shared<http::ServerRequest>();
+    translated->method = *method;
+    translated->path = std::string(request.target());
+    translated->headers = toHeaderList(request.base());
+    translated->body = std::move(request.body());
+    // The handler runs on the handler executor, never on this I/O thread: the
+    // invocation is posted and this returns nullopt (defer). The invocation
+    // delivers the answer on the session strand: a returned response is sent at
+    // once without establishing a deferred wait - so a resume the handler called
+    // while it ran finds no wait and is dropped - and a nullopt answer
+    // establishes the wait there, so resumes from any thread count (first
+    // wins). The handlerScope token is acquired inside the posted invocation, so
+    // a request whose invocation has not run when stop() closed the scope is
+    // refused there (503 delivered on the strand) and no user code runs after
+    // stop() returned. handlerActive_ marks the in-flight invocation on the
+    // strand so cancel() never closes the connection or settles a wait under a
+    // held frame.
+    //
+    // The frame-holding deferral form (holdsFrameAcrossDeferral) covers the
+    // handler invocation with a stack frame - so a stop() called from inside
+    // the handler excludes the caller's own frame instead of self-joining on
+    // the request's hold (the G-13 self-join family) - and transfers the
+    // frame's hold into a movable lease when the invocation ends: the lease
+    // outlives the invocation and is kept by the wait across the deferral, so
+    // cancel() skips (handlerActive_ stays set) and stop() waits for the
+    // answer's delivery instead of settling the wait under the request's
+    // running handler (ruling D).
+    handlerActive_ = true;
+    const auto resume = makeResumeFunction(httpVersion);
+    const bool holdFrame = requestHandler_.holdsFrameAcrossDeferral;
+    if (holdFrame)
+    {
+      // Row G-79: the frame-holding request path carries a settle record from
+      // the authorization step to this request's deferred wait: the stop path
+      // settles a verification-pending wait through it (a stop-error answer)
+      // instead of waiting for the kept verification task.
+      translated->deferredSettle = std::make_shared<detail::DeferredSettleRecord>();
+    }
+    const auto self = shared_from_this();
+    asio::post(shared_->runtime->handlerExecutor(),
+               [self, translated, resume, httpVersion, holdFrame]() mutable -> void
+               {
+                 std::optional<http::ServerResponse> response;
+                 std::optional<::mcp::detail::AsyncScope::Lease> holdLease;
+                 if (holdFrame)
+                 {
+                   // Frame-holding form: the stack frame covers the handler
+                   // invocation (a stop() from inside the handler excludes it),
+                   // and the frame's hold is transferred into the lease the
+                   // deferral keeps: it outlives the invocation, so cancel()
+                   // skips and stop() waits for the delivery (ruling D).
+                   std::optional<::mcp::detail::AsyncScope::Invocation> frame = self->shared_->handlerScope.tryEnter();
+                   if (frame.has_value())
+                   {
+                     response = guardedHandlerCall(self->options_,
+                                                   [self, translated, resume]() -> std::optional<http::ServerResponse> { return self->requestHandler_.call(translated, resume); });
+                     holdLease = self->shared_->handlerScope.transferToLease(*frame);
+                   }
+                   else
+                   {
+                     response = makeShuttingDownResponse();
+                   }
+                 }
+                 else
+                 {
+                   // Plain form: the stack-pinned Invocation frame covers the
+                   // handler call (it lives for the scope of this branch).
+                   const std::optional<::mcp::detail::AsyncScope::Invocation> frame = self->shared_->handlerScope.tryEnter();
+                   if (frame.has_value())
+                   {
+                     response = guardedHandlerCall(self->options_,
+                                                   [self, translated, resume]() -> std::optional<http::ServerResponse> { return self->requestHandler_.call(translated, resume); });
+                   }
+                   else
+                   {
+                     response = makeShuttingDownResponse();
+                   }
+                 }
+                 // Row G-79: pick up the settle record the authorization step
+                 // may have filled (frame-holding form only). Read here, on the
+                 // handler-executor thread right after the handler returned; the
+                 // strand post below orders the read against the session strand.
+                 std::shared_ptr<detail::DeferredSettleRecord> settleRecord;
+                 if (holdFrame && translated->deferredSettle != nullptr)
+                 {
+                   settleRecord = translated->deferredSettle;
+                 }
+                 asio::post(self->strand_,
+                            [self, response = std::move(response), httpVersion, holdLease = std::move(holdLease), settleRecord]() mutable -> void
+                            {
+                              if (response.has_value())
+                              {
+                                self->handlerActive_ = false;
+                                self->sendResponse(httpVersion, std::move(*response));
+                                return;
+                              }
+                              const bool serverSettleable = settleRecord != nullptr && settleRecord->serverSettleable && static_cast<bool>(settleRecord->settleResume);
+                              if (self->cancelled_ && !serverSettleable)
+                              {
+                                // Shutting down and the handler deferred: the wait was
+                                // never established. Fail the request by closing it.
+                                self->handlerActive_ = false;
+                                beast::error_code ec;
+                                self->stream_.socket().cancel(ec);
+                                self->finish();
+                                return;
+                              }
+                              // Deferred: a plain deferral ends the in-flight mark here;
+                              // a frame-holding deferral keeps it (the delivery clears
+                              // it) and moves the lease into the wait. A cancelled
+                              // server-settleable wait is settled by awaitDeferredResponse.
+                              if (!holdLease.has_value())
+                              {
+                                self->handlerActive_ = false;
+                              }
+                              self->awaitDeferredResponse(httpVersion, std::move(holdLease), std::move(settleRecord));
+                            });
+               });
+    return std::nullopt;
+  }
+
+  /// Shared state that outlives stop(): the registry, the connection counter, the handler
+  /// frame scope, and the runtime every Asio operation of this session hangs off.
+  std::shared_ptr<ServerSharedState> shared_;
+  beast::tcp_stream stream_;
+  asio::strand<asio::any_io_executor> strand_;
+  beast::flat_buffer buffer_;
+  std::optional<beast_http::request_parser<beast_http::string_body>> parser_;
+  beast_http::response<beast_http::string_body> response_;
+  bool drainBeforeClose_ = false;
+  bool cancelled_ = false;
+  std::size_t drainedBytes_ = 0U;
+  std::array<char, 4096> drainBuffer_ {};
+  HttpServerOptions options_;
+  std::optional<SessionRegistry::Position> position_;
+  SessionRequestHandler requestHandler_;
+};
+
+#if MCP_SDK_ENABLE_TLS
+class TlsSession
+  : public Session
+  , public LiveSseResponseWriter<TlsSession>
+  , public DeferredResponseWaiter<TlsSession>
+  , public std::enable_shared_from_this<TlsSession>
+{
+  friend class LiveSseResponseWriter<TlsSession>;
+  friend class DeferredResponseWaiter<TlsSession>;
+
+public:
+  TlsSession(
+    std::shared_ptr<ServerSharedState> shared, tcp::socket socket, std::shared_ptr<ssl::context> tlsContext, HttpServerOptions options, SessionRequestHandler requestHandler)
+    : shared_(std::move(shared))
+    , stream_(std::move(socket), *tlsContext)
+    , strand_(asio::make_strand(beast::get_lowest_layer(stream_).socket().get_executor()))
+    , tlsContext_(std::move(tlsContext))
+    , options_(std::move(options))
+    , requestHandler_(std::move(requestHandler))
+  {
+  }
+
+  /// Registers this session's position before start(): finish() unregisters
+  /// itself so the registry stays proportional to live sessions.
+  auto setRegistryPosition(SessionRegistry::Position position) noexcept -> void { position_ = position; }
+
+  auto cancel() noexcept -> void override
+  {
+    // Runs on the session strand, serialized with this session's handlers:
+    // the socket cancel cannot race an in-flight handshake/read/write.
+    try
+    {
+      asio::dispatch(strand_,
+                     [self = shared_from_this()]() noexcept -> void
+                     {
+                       self->cancelled_ = true;
+                       if (self->settleServerSettleableWaitOnCancel())
+                       {
+                         // Row G-79: this request's wait is server-settleable
+                         // (token verification pending). Settle it with a
+                         // stop-error answer instead of skipping under the held
+                         // frame: the settle queues its resume on the strand,
+                         // which delivers the answer and releases the
+                         // frame-holding lease so stop()'s join returns.
+                         return;
+                       }
+                       if (self->handlerActive_)
+                       {
+                         // A handler invocation is in flight (its frame is held):
+                         // do not close the connection or settle a wait under it.
+                         // The invocation delivers its answer on the strand and
+                         // the connection closes with the delivery.
+                         return;
+                       }
+                       self->cancelLiveResponse();
+                       self->cancelDeferredResponse();
+                       // Cancel on the underlying TCP stream: aborts a pending
+                       // handshake, read, or write; the corresponding handler
+                       // observes operation_aborted.
+                       beast::error_code ec;
+                       beast::get_lowest_layer(self->stream_).socket().cancel(ec);
+                     });
+    }
+    catch (...)
+    {
+      // Dispatch failure (should not happen on a live loop): fall back to a
+      // direct cancellation.
+      beast::error_code ec;
+      beast::get_lowest_layer(stream_).socket().cancel(ec);
+    }
+  }
+
+  auto start() -> void
+  {
+    // Initiate the first operation on the strand: every subsequent op is
+    // initiated from a strand-dispatched handler, so the whole session is
+    // serialized on strand_.
+    asio::dispatch(strand_, beast::bind_front_handler(&TlsSession::doHandshake, shared_from_this()));
+  }
+
+  auto doHandshake() -> void
+  {
+    applyConnectionTimeout(stream_, options_.connectionIoTimeout);
+    stream_.async_handshake(ssl::stream_base::server, asio::bind_executor(strand_, beast::bind_front_handler(&TlsSession::onHandshake, shared_from_this())));
+  }
+
+  auto onHandshake(beast::error_code ec) -> void
+  {
+    if (ec)
+    {
+      finish();
+      return;
+    }
+    doRead();
+  }
+
+  auto doRead() -> void
+  {
+    parser_.emplace();
+    parser_->header_limit(kMaxHttpRequestHeaderBytes);
+    parser_->body_limit(static_cast<std::uint64_t>(options_.limits.maxMessageSizeBytes));
+    applyConnectionTimeout(stream_, options_.connectionIoTimeout);
+    beast_http::async_read(stream_, buffer_, *parser_, asio::bind_executor(strand_, beast::bind_front_handler(&TlsSession::onRead, shared_from_this())));
+  }
+
+  auto onRead(beast::error_code ec, std::size_t) -> void
+  {
+    if (ec == beast_http::error::body_limit)
+    {
+      const unsigned httpVersion = parser_.has_value() ? parser_->get().version() : 11U;
+      buffer_.clear();
+      drainBeforeClose_ = true;
+      response_ = makeLimitErrorResponse(httpVersion, beast_http::status::payload_too_large, "Request body exceeds configured max message size.");
+      doWrite();
+      return;
+    }
+
+    if (ec == beast_http::error::header_limit)
+    {
+      const unsigned httpVersion = parser_.has_value() ? parser_->get().version() : 11U;
+      buffer_.clear();
+      drainBeforeClose_ = true;
+      response_ = makeLimitErrorResponse(httpVersion, beast_http::status::request_header_fields_too_large, "Request headers exceed maximum allowed size.");
+      doWrite();
+      return;
+    }
+
+    if (ec)
+    {
+      finish();
+      return;
+    }
+
+    beast_http::request<beast_http::string_body> request = parser_->release();
+    const unsigned httpVersion = request.version();
+    std::optional<http::ServerResponse> serverResponse = dispatchRequest(std::move(request), httpVersion);
+    if (!serverResponse.has_value())
+    {
+      // The posted invocation delivers the answer on the session strand: it sends
+      // a returned response at once or establishes the deferred wait for a nullopt
+      // answer. No wait is established here; this I/O thread does not wait.
+      return;
+    }
+
+    sendResponse(httpVersion, std::move(*serverResponse));
+  }
+
+  auto sendResponse(unsigned httpVersion, http::ServerResponse serverResponse) -> void
+  {
+    if (isLiveResponse(serverResponse))
+    {
+      startLiveResponse(httpVersion, std::move(serverResponse));
+      return;
+    }
+
+    response_ = toBeastResponse(httpVersion, std::move(serverResponse));
+    doWrite();
+  }
+
+  auto doWrite() -> void
+  {
+    applyConnectionTimeout(stream_, options_.connectionIoTimeout);
+    beast_http::async_write(stream_, response_, asio::bind_executor(strand_, beast::bind_front_handler(&TlsSession::onWrite, shared_from_this())));
+  }
+
+  auto onWrite(beast::error_code ec, std::size_t) -> void
+  {
+    if (ec)
+    {
+      reportError(options_.errorReporter, "HttpServerRuntime", std::string("TlsSession write error: ") + ec.message());
+    }
+    else if (drainBeforeClose_)
+    {
+      if (cancelled_)
+      {
+        beast::error_code shutdownEc;
+        beast::get_lowest_layer(stream_).socket().shutdown(tcp::socket::shutdown_both, shutdownEc);
+        finish();
+        return;
+      }
+      beast::get_lowest_layer(stream_).expires_after(errorDrainTimeout(options_.connectionIoTimeout));
+      stream_.async_shutdown(asio::bind_executor(strand_, beast::bind_front_handler(&TlsSession::onDrainTlsShutdown, shared_from_this())));
+      return;
+    }
+
+    {
+      beast::error_code shutdownEc;
+      stream_.shutdown(shutdownEc);
+      if (shutdownEc && shutdownEc != asio::error::eof && shutdownEc != asio::ssl::error::stream_truncated)
+      {
+        // Close-notify failed with an unexpected error — report it.
+        reportError(options_.errorReporter, "HttpServerRuntime", std::string("TlsSession shutdown error: ") + shutdownEc.message());
+      }
+    }
+    finish();
+  }
+
+  auto onDrainTlsShutdown(beast::error_code ec) -> void
+  {
+    if (cancelled_ || ec == asio::error::operation_aborted || ec == beast::error::timeout)
+    {
+      beast::error_code shutdownEc;
+      beast::get_lowest_layer(stream_).socket().shutdown(tcp::socket::shutdown_both, shutdownEc);
+      finish();
+      return;
+    }
+
+    beast::error_code shutdownEc;
+    beast::get_lowest_layer(stream_).socket().shutdown(tcp::socket::shutdown_send, shutdownEc);
+    beast::get_lowest_layer(stream_).expires_after(errorDrainTimeout(options_.connectionIoTimeout));
+    doDrainRead();
+  }
+
+  auto doDrainRead() -> void
+  {
+    beast::get_lowest_layer(stream_).async_read_some(asio::buffer(drainBuffer_),
+                                                     asio::bind_executor(strand_, beast::bind_front_handler(&TlsSession::onDrainRead, shared_from_this())));
+  }
+
+  auto onDrainRead(beast::error_code ec, std::size_t bytesTransferred) -> void
+  {
+    drainedBytes_ += bytesTransferred;
+    if (ec || bytesTransferred == 0U || drainedBytes_ >= kMaxErrorDrainBytes)
+    {
+      beast::error_code shutdownEc;
+      beast::get_lowest_layer(stream_).socket().shutdown(tcp::socket::shutdown_receive, shutdownEc);
+      finish();
+      return;
+    }
+
+    doDrainRead();
+  }
+  auto finish() noexcept -> void
+  {
+    // Unregister first: the registry keeps this control block alive until
+    // here (it holds the last weak_ptr), so completing the lifecycle now
+    // keeps a long-lived server's registry at ~live-session size. The shared
+    // state outlives the runtime, so this is safe even when the session ends
+    // after stop() returned.
+    if (position_.has_value())
+    {
+      shared_->registry.unregisterSession(*position_);
+      position_.reset();
+      shared_->activeConnections.fetch_sub(1);
+    }
+  }
+
+private:
+  auto dispatchRequest(beast_http::request<beast_http::string_body> request, unsigned httpVersion) -> std::optional<http::ServerResponse>
+  {
+    const std::optional<http::ServerRequestMethod> method = toServerRequestMethod(request.method());
+    if (!method.has_value())
+    {
+      http::ServerResponse methodNotAllowed;
+      methodNotAllowed.statusCode = static_cast<std::uint16_t>(beast_http::status::method_not_allowed);
+      return methodNotAllowed;
+    }
+
+    if (!requestHandler_.call)
+    {
+      http::ServerResponse unavailable;
+      unavailable.statusCode = static_cast<std::uint16_t>(beast_http::status::service_unavailable);
+      unavailable.body = "No HTTP request handler configured.";
+      http::setHeader(unavailable.headers, http::kHeaderContentType, "text/plain");
+      return unavailable;
+    }
+
+    const auto translated = std::make_shared<http::ServerRequest>();
+    translated->method = *method;
+    translated->path = std::string(request.target());
+    translated->headers = toHeaderList(request.base());
+    translated->body = std::move(request.body());
+    // The handler runs on the handler executor, never on this I/O thread: the
+    // invocation is posted and this returns nullopt (defer). The invocation
+    // delivers the answer on the session strand: a returned response is sent at
+    // once without establishing a deferred wait - so a resume the handler called
+    // while it ran finds no wait and is dropped - and a nullopt answer
+    // establishes the wait there, so resumes from any thread count (first
+    // wins). The handlerScope token is acquired inside the posted invocation, so
+    // a request whose invocation has not run when stop() closed the scope is
+    // refused there (503 delivered on the strand) and no user code runs after
+    // stop() returned. handlerActive_ marks the in-flight invocation on the
+    // strand so cancel() never closes the connection or settles a wait under a
+    // held frame.
+    //
+    // The frame-holding deferral form (holdsFrameAcrossDeferral) covers the
+    // handler invocation with a stack frame - so a stop() called from inside
+    // the handler excludes the caller's own frame instead of self-joining on
+    // the request's hold (the G-13 self-join family) - and transfers the
+    // frame's hold into a movable lease when the invocation ends: the lease
+    // outlives the invocation and is kept by the wait across the deferral, so
+    // cancel() skips (handlerActive_ stays set) and stop() waits for the
+    // answer's delivery instead of settling the wait under the request's
+    // running handler (ruling D).
+    handlerActive_ = true;
+    const auto resume = makeResumeFunction(httpVersion);
+    const bool holdFrame = requestHandler_.holdsFrameAcrossDeferral;
+    if (holdFrame)
+    {
+      // Row G-79: the frame-holding request path carries a settle record from
+      // the authorization step to this request's deferred wait: the stop path
+      // settles a verification-pending wait through it (a stop-error answer)
+      // instead of waiting for the kept verification task.
+      translated->deferredSettle = std::make_shared<detail::DeferredSettleRecord>();
+    }
+    const auto self = shared_from_this();
+    asio::post(shared_->runtime->handlerExecutor(),
+               [self, translated, resume, httpVersion, holdFrame]() mutable -> void
+               {
+                 std::optional<http::ServerResponse> response;
+                 std::optional<::mcp::detail::AsyncScope::Lease> holdLease;
+                 if (holdFrame)
+                 {
+                   // Frame-holding form: the stack frame covers the handler
+                   // invocation (a stop() from inside the handler excludes it),
+                   // and the frame's hold is transferred into the lease the
+                   // deferral keeps: it outlives the invocation, so cancel()
+                   // skips and stop() waits for the delivery (ruling D).
+                   std::optional<::mcp::detail::AsyncScope::Invocation> frame = self->shared_->handlerScope.tryEnter();
+                   if (frame.has_value())
+                   {
+                     response = guardedHandlerCall(self->options_,
+                                                   [self, translated, resume]() -> std::optional<http::ServerResponse> { return self->requestHandler_.call(translated, resume); });
+                     holdLease = self->shared_->handlerScope.transferToLease(*frame);
+                   }
+                   else
+                   {
+                     response = makeShuttingDownResponse();
+                   }
+                 }
+                 else
+                 {
+                   // Plain form: the stack-pinned Invocation frame covers the
+                   // handler call (it lives for the scope of this branch).
+                   const std::optional<::mcp::detail::AsyncScope::Invocation> frame = self->shared_->handlerScope.tryEnter();
+                   if (frame.has_value())
+                   {
+                     response = guardedHandlerCall(self->options_,
+                                                   [self, translated, resume]() -> std::optional<http::ServerResponse> { return self->requestHandler_.call(translated, resume); });
+                   }
+                   else
+                   {
+                     response = makeShuttingDownResponse();
+                   }
+                 }
+                 // Row G-79: pick up the settle record the authorization step
+                 // may have filled (frame-holding form only). Read here, on the
+                 // handler-executor thread right after the handler returned; the
+                 // strand post below orders the read against the session strand.
+                 std::shared_ptr<detail::DeferredSettleRecord> settleRecord;
+                 if (holdFrame && translated->deferredSettle != nullptr)
+                 {
+                   settleRecord = translated->deferredSettle;
+                 }
+                 asio::post(self->strand_,
+                            [self, response = std::move(response), httpVersion, holdLease = std::move(holdLease), settleRecord]() mutable -> void
+                            {
+                              if (response.has_value())
+                              {
+                                self->handlerActive_ = false;
+                                self->sendResponse(httpVersion, std::move(*response));
+                                return;
+                              }
+                              const bool serverSettleable = settleRecord != nullptr && settleRecord->serverSettleable && static_cast<bool>(settleRecord->settleResume);
+                              if (self->cancelled_ && !serverSettleable)
+                              {
+                                // Shutting down and the handler deferred: the wait was
+                                // never established. Fail the request by closing it.
+                                self->handlerActive_ = false;
+                                beast::error_code ec;
+                                beast::get_lowest_layer(self->stream_).socket().cancel(ec);
+                                self->finish();
+                                return;
+                              }
+                              // Deferred: a plain deferral ends the in-flight mark here;
+                              // a frame-holding deferral keeps it (the delivery clears
+                              // it) and moves the lease into the wait. A cancelled
+                              // server-settleable wait is settled by awaitDeferredResponse.
+                              if (!holdLease.has_value())
+                              {
+                                self->handlerActive_ = false;
+                              }
+                              self->awaitDeferredResponse(httpVersion, std::move(holdLease), std::move(settleRecord));
+                            });
+               });
+    return std::nullopt;
+  }
+
+  /// Shared state that outlives stop(): the registry, the connection counter, the handler
+  /// frame scope, and the runtime every Asio operation of this session hangs off.
+  std::shared_ptr<ServerSharedState> shared_;
+  ssl::stream<beast::tcp_stream> stream_;
+  asio::strand<asio::any_io_executor> strand_;
+  std::shared_ptr<ssl::context> tlsContext_;
+  beast::flat_buffer buffer_;
+  std::optional<beast_http::request_parser<beast_http::string_body>> parser_;
+  beast_http::response<beast_http::string_body> response_;
+  bool drainBeforeClose_ = false;
+  bool cancelled_ = false;
+  std::size_t drainedBytes_ = 0U;
+  std::array<char, 4096> drainBuffer_ {};
+  HttpServerOptions options_;
+  std::optional<SessionRegistry::Position> position_;
+  SessionRequestHandler requestHandler_;
+};
+#endif
+
+}  // namespace
+
+struct HttpServerRuntime::Impl : public std::enable_shared_from_this<HttpServerRuntime::Impl>
+{
+  explicit Impl(HttpServerOptions options)
+    : options_(std::move(options))
+    , shared_(std::make_shared<ServerSharedState>())
+  {
+  }
+
+  auto setRequestHandler(HttpRequestHandler handler) -> void
+  {
+    SessionRequestHandler adapted;
+    if (handler)
+    {
+      adapted.call = [handler = std::move(handler)](const std::shared_ptr<const http::ServerRequest> &request,
+                                                    const http::HttpResumeFunction &) -> std::optional<http::ServerResponse> { return handler(*request); };
+    }
+
+    const std::scoped_lock lock(mutex_);
+    requestHandler_ = std::move(adapted);
+  }
+
+  auto setDeferrableRequestHandler(http::HttpDeferrableRequestHandler handler) -> void
+  {
+    const std::scoped_lock lock(mutex_);
+    requestHandler_.call = std::move(handler);
+    requestHandler_.holdsFrameAcrossDeferral = false;
+  }
+
+  auto setFrameHoldingDeferrableRequestHandler(http::HttpDeferrableRequestHandler handler) -> void
+  {
+    const std::scoped_lock lock(mutex_);
+    requestHandler_.call = std::move(handler);
+    requestHandler_.holdsFrameAcrossDeferral = true;
+  }
+
+  /// Installs (or clears) the runner-injected guarded hop for the deferred second pass.
+  /// Setup-time injection: the runner owns the hook (it captures the transport guard),
+  /// the transport only invokes it. An empty hook makes the delivery path run the
+  /// continuation inline as before.
+  auto setGuardedSecondPassHop(std::function<void(std::function<void()>)> hop) -> void { shared_->guardedSecondPassHop = std::move(hop); }
+
+  /// The effective runtime the running server's Asio operations hang off
+  /// (resolved at start): empty before start(). The runner reads it to post
+  /// notification handler execution to the handlerExecutor() its sessions use.
+  auto effectiveRuntime() const -> std::shared_ptr<runtime::Runtime> { return shared_->runtime; }
+
+  auto start() -> void
+  {
+    const std::scoped_lock lifecycleLock(lifecycleMutex_);
+    if (running_.load())
+    {
+      return;
+    }
+
+    // Destroy the previous acceptor and accept strand before creating the new
+    // ones: an Asio object must not outlive the executor it runs on.
+    acceptor_.reset();
+    acceptStrand_.reset();
+
+    try
+    {
+      // The runtime every Asio operation hangs off: the application's, else
+      // the process default. Resolving it here, not in the constructor, keeps
+      // a failed start from leaving a half-built server behind.
+      std::shared_ptr<runtime::Runtime> chosen = options_.runtime ? options_.runtime : runtime::Runtime::shared();
+      if (chosen == nullptr)
+      {
+        throw std::runtime_error("The shared runtime of the process has ended.");
+      }
+
+      const asio::any_io_executor ioExecutor = chosen->ioExecutor();
+      acceptStrand_.emplace(asio::make_strand(ioExecutor));
+      acceptor_.emplace(ioExecutor);
+
+      beast::error_code error;
+      acceptor_->open(tcp::v4(), error);
+      if (error)
+      {
+        throw std::runtime_error("HTTP server failed to open listen socket.");
+      }
+
+      // Allow rebinding to the same port after the server stops. Windows' SO_REUSEADDR
+      // would additionally let a second listener bind a port that is already in use, which
+      // this runtime must not allow; SO_EXCLUSIVEADDRUSE is the platform equivalent of
+      // POSIX SO_REUSEADDR (rebind across TIME_WAIT, exclusive while bound). Asio has no
+      // option for it, so it goes through the native handle. A failure is not fatal, as
+      // on POSIX the option is best-effort.
+#if defined(_WIN32)
+      {
+        int const exclusiveAddressUse = 1;
+        static_cast<void>(::setsockopt(static_cast<SOCKET>(acceptor_->native_handle()),
+                                       SOL_SOCKET,
+                                       SO_EXCLUSIVEADDRUSE,
+                                       reinterpret_cast<const char *>(&exclusiveAddressUse),
+                                       static_cast<int>(sizeof(exclusiveAddressUse))));
+      }
+#else
+      acceptor_->set_option(asio::socket_base::reuse_address(true), error);
+      if (error)
+      {
+        // Proceed — some platforms may not support this option, but the server still functions.
+      }
+#endif
+
+      const auto bindAddress = options_.endpoint.bindLocalhostOnly ? asio::ip::address_v4::loopback() : asio::ip::make_address_v4(options_.endpoint.bindAddress);
+      acceptor_->bind(tcp::endpoint {bindAddress, options_.endpoint.port}, error);
+      if (error)
+      {
+        throw std::runtime_error("HTTP server failed to bind listen socket.");
+      }
+
+      acceptor_->listen(asio::socket_base::max_listen_connections, error);
+      if (error)
+      {
+        throw std::runtime_error("HTTP server failed to enter listen state.");
+      }
+
+      localPort_.store(acceptor_->local_endpoint(error).port());
+      if (error || localPort_.load() == 0)
+      {
+        throw std::runtime_error("HTTP server failed to resolve bound local port.");
+      }
+
+#if MCP_SDK_ENABLE_TLS
+      std::shared_ptr<ssl::context> tlsContext;
+#endif
+      if (options_.tls.has_value())
+      {
+#if MCP_SDK_ENABLE_TLS
+        tlsContext = std::make_shared<ssl::context>(ssl::context::tls_server);
+        configureServerTlsContext(*tlsContext, *options_.tls);
+#else
+        throw std::invalid_argument("Server TLS configuration requires MCP_SDK_ENABLE_TLS=ON.");
+#endif
+      }
+      tlsContext_ = std::move(tlsContext);
+
+      shared_->runtime = chosen;
+      // A fresh handler-frame scope for this run; the previous one was closed
+      // by stop(). The sessions register their request-handler frames in it.
+      shared_->handlerScope = ::mcp::detail::AsyncScope {};
+      // A fresh accept scope for this run; the previous one was closed by
+      // stop(): a close handler it still has queued holds the old scope's
+      // lease, released when that handler completes.
+      shared_->acceptScope = ::mcp::detail::AsyncScope {};
+
+      closing_.store(false);
+      running_.store(true);
+
+      // Arm the accept chain. Its completions run on the accept strand over
+      // the runtime's executor; no thread of this runtime is created.
+      doAccept();
+    }
+    catch (...)
+    {
+      running_.store(false);
+      localPort_.store(0);
+      if (acceptor_)
+      {
+        beast::error_code closeError;
+        acceptor_->close(closeError);
+      }
+      tlsContext_.reset();
+      acceptor_.reset();
+      acceptStrand_.reset();
+      throw;
+    }
+  }
+
+  auto stop() noexcept -> void
+  {
+    // Fast path: a runtime that never started or already stopped has nothing
+    // to do and takes no lock.
+    if (!running_.load())
+    {
+      return;
+    }
+
+    {
+      const std::scoped_lock lock(lifecycleMutex_);
+      if (!running_.load())
+      {
+        return;
+      }
+      running_.store(false);
+      closing_.store(true);
+
+      // Close the accept scope: no new session is accepted. The close runs on
+      // the accept strand, serialized with the chain's re-arm; the pending
+      // accept observes operation_aborted and the chain terminates. A scope
+      // lease tracks the dispatched close; stop() waits for it below, but only
+      // when the caller can yield to run it (see the join at the end).
+      const std::shared_ptr<Impl> self = shared_from_this();
+      if (acceptStrand_)
+      {
+        std::optional<::mcp::detail::AsyncScope::Lease> closeLease = shared_->acceptScope.tryAcquire();
+        try
+        {
+          asio::dispatch(*acceptStrand_,
+                         [self, lease = std::move(closeLease)]() noexcept -> void
+                         {
+                           if (self->acceptor_)
+                           {
+                             beast::error_code ec;
+                             self->acceptor_->close(ec);
+                           }
+                         });
+        }
+        catch (...)
+        {
+          // The strand is unusable (e.g. the server never completed startup):
+          // close directly so the port is still released. The lease is
+          // released with the discarded handler.
+          if (acceptor_)
+          {
+            beast::error_code ec;
+            acceptor_->close(ec);
+          }
+        }
+      }
+      else if (acceptor_)
+      {
+        beast::error_code ec;
+        acceptor_->close(ec);
+      }
+
+      // Cancel every live session. Each cancel() is dispatched onto that
+      // session's strand, serialized with the session's handlers; the aborted
+      // operations finish the sessions, which unregister themselves from the
+      // shared registry. Sessions that end after this returns touch only the
+      // shared state, which outlives them.
+      shared_->registry.cancelAll();
+    }
+    // lifecycleMutex_ is released here: a leaf mutex for the start/stop
+    // transition, never held across the join below (rule M4).
+
+    // Wait for the running request-handler frames and deferrals (ruling D):
+    // join() excludes stack frames on the calling thread, so stop() called
+    // from within a handler does not self-join - and a frame-holding
+    // invocation covers its handler with a frame too, so a stop() called from
+    // inside it returns as well (the hold it transferred to a lease is waited
+    // for like any other). SDK operations are cancellable, so the wait is
+    // bounded. No thread is joined and no fixed duration is waited.
+    shared_->handlerScope.close();
+    shared_->handlerScope.join();
+
+    // Wait for the acceptor close - but only when the caller can yield to run
+    // it. The close is queued on the accept strand over the runtime's I/O
+    // executor: a caller that is itself running an I/O handler of that runtime
+    // is the thread the queued close needs, and waiting for it would block the
+    // very thread that has to deliver the close (the G-13 single-I/O-thread
+    // residual). Such a caller skips the wait; the close runs when its thread
+    // next yields to the event loop. Every other caller keeps the
+    // port-release-before-return guarantee.
+    // Caveat: a start() issued immediately after such a stop races the
+    // still-queued close, which reads acceptor_ when it runs and would see the
+    // new run's acceptor. Single-I/O-thread configurations inline the close
+    // during dispatch (Asio can_dispatch), and no existing configuration
+    // restarts from an I/O handler; closing the window would need
+    // strand-serialized start/stop or a run-generation token.
+    shared_->acceptScope.close();
+    if (!runtime::RuntimeIoAccess::runningInIoThread(*shared_->runtime))
+    {
+      shared_->acceptScope.join();
+    }
+  }
+
+  [[nodiscard]] auto isRunning() const noexcept -> bool { return running_.load(); }
+
+  [[nodiscard]] auto localPort() const noexcept -> std::uint16_t { return localPort_.load(); }
+
+  auto doAccept() -> void
+  {
+    // The accept chain is serialized through the persistent control strand:
+    // in Asio the executor argument selects the peer socket's executor (the
+    // runtime's I/O executor, so sessions stay concurrent), while the
+    // completion handler is explicitly bound to the strand — that is what
+    // makes the close() dispatched by stop() on the same strand race-free
+    // with the handler's doAccept() re-arm.
+    const std::shared_ptr<Impl> self = shared_from_this();
+    acceptor_->async_accept(shared_->runtime->ioExecutor(),
+                            asio::bind_executor(*acceptStrand_,
+                                                [self](beast::error_code ec, tcp::socket socket)
+                                                {
+                                                  if (ec == asio::error::operation_aborted)
+                                                  {
+                                                    // acceptor.close() was called during stop — stop accepting
+                                                    return;
+                                                  }
+                                                  if (ec)
+                                                  {
+                                                    // Transient error — retry the accept chain unless stopping.
+                                                    if (self->closing_.load())
+                                                    {
+                                                      return;
+                                                    }
+                                                    self->doAccept();
+                                                    return;
+                                                  }
+
+                                                  if (self->closing_.load())
+                                                  {
+                                                    // stop() is in progress: drop the connection and do not re-arm.
+                                                    beast::error_code closeEc;
+                                                    socket.cancel(closeEc);
+                                                    socket.shutdown(tcp::socket::shutdown_both, closeEc);
+                                                    socket.close(closeEc);
+                                                    return;
+                                                  }
+
+                                                  // Connection admission check — use single atomic increment to avoid
+                                                  // the load-then-add gap (counter decremented by session finish on
+                                                  // arbitrary threads outside the accept strand).
+                                                  const std::size_t currentCount = self->shared_->activeConnections.fetch_add(1);
+                                                  if (currentCount >= self->options_.limits.maxConnections)
+                                                  {
+                                                    self->shared_->activeConnections.fetch_sub(1);
+                                                    beast::error_code closeEc;
+                                                    socket.cancel(closeEc);
+                                                    socket.shutdown(tcp::socket::shutdown_both, closeEc);
+                                                    socket.close(closeEc);
+                                                    self->doAccept();
+                                                    return;
+                                                  }
+
+                                                  // Snapshot the handler under mutex for thread safety
+                                                  SessionRequestHandler handler;
+                                                  {
+                                                    const std::scoped_lock lock(self->mutex_);
+                                                    handler = self->requestHandler_;
+                                                  }
+
+                                                  if (self->options_.tls.has_value())
+                                                  {
+#if MCP_SDK_ENABLE_TLS
+                                                    auto session = std::make_shared<TlsSession>(self->shared_, std::move(socket), self->tlsContext_, self->options_, handler);
+                                                    session->setRegistryPosition(self->shared_->registry.registerSession(session));
+                                                    session->start();
+#else
+                              // TLS configured but SDK built without TLS — reject and release the admission slot.
+                              self->shared_->activeConnections.fetch_sub(1);
+                              beast::error_code closeEc;
+                              socket.cancel(closeEc);
+                              socket.shutdown(tcp::socket::shutdown_both, closeEc);
+                              socket.close(closeEc);
+#endif
+                                                  }
+                                                  else
+                                                  {
+                                                    auto session = std::make_shared<PlainSession>(self->shared_, std::move(socket), self->options_, handler);
+                                                    session->setRegistryPosition(self->shared_->registry.registerSession(session));
+                                                    session->start();
+                                                  }
+
+                                                  self->doAccept();  // Accept the next connection
+                                                }));
+  }
+
+  HttpServerOptions options_;
+  SessionRequestHandler requestHandler_;
+  /// Shared state that outlives stop(): the registry, the connection counter, the
+  /// handler-frame scope, and the runtime every Asio operation hangs off.
+  std::shared_ptr<ServerSharedState> shared_;
+  std::atomic<bool> running_ {false};
+  std::atomic<bool> closing_ {false};
+  mutable std::mutex lifecycleMutex_;
+  mutable std::mutex mutex_;
+  // Control strand for the accept chain, engaged in start() once the runtime is
+  // known. A default-constructed strand<any_io_executor> holds an empty executor
+  // (throws asio::bad_executor), and the strand object must not outlive the
+  // executor it runs on — hence optional + explicit reset ordering in start().
+  std::optional<asio::strand<asio::any_io_executor>> acceptStrand_;
+  std::optional<tcp::acceptor> acceptor_;
+#if MCP_SDK_ENABLE_TLS
+  std::shared_ptr<ssl::context> tlsContext_;
+#endif
+  std::atomic<std::uint16_t> localPort_ {0};
+};
+
+HttpServerRuntime::HttpServerRuntime(HttpServerOptions options)
+  : impl_(std::make_shared<Impl>(std::move(options)))
+{
+}
+
+HttpServerRuntime::~HttpServerRuntime()
+{
+  if (impl_)
+  {
+    impl_->stop();
+  }
+}
+
+HttpServerRuntime::HttpServerRuntime(HttpServerRuntime &&other) noexcept = default;
+
+auto HttpServerRuntime::operator=(HttpServerRuntime &&other) noexcept -> HttpServerRuntime &
+{
+  if (this != &other)
+  {
+    // Stop the replaced runtime before taking over its server. The Impl may
+    // outlive this call while the accept chain or live sessions still hold a
+    // reference; it then finishes its teardown on its own.
+    if (impl_)
+    {
+      impl_->stop();
+    }
+
+    impl_ = std::move(other.impl_);
+  }
+
+  return *this;
+}
+
+auto HttpServerRuntime::setRequestHandler(HttpRequestHandler handler) -> void
+{
+  if (!impl_)
+  {
+    throw std::logic_error("HttpServerRuntime::setRequestHandler() called on a moved-from runtime");
+  }
+
+  impl_->setRequestHandler(std::move(handler));
+}
+
+auto HttpServerRuntime::setDeferrableRequestHandler(HttpDeferrableRequestHandler handler) -> void
+{
+  if (!impl_)
+  {
+    throw std::logic_error("HttpServerRuntime::setDeferrableRequestHandler() called on a moved-from runtime");
+  }
+
+  impl_->setDeferrableRequestHandler(std::move(handler));
+}
+
+auto HttpServerRuntime::setFrameHoldingDeferrableRequestHandler(HttpDeferrableRequestHandler handler) -> void
+{
+  if (!impl_)
+  {
+    throw std::logic_error("HttpServerRuntime::setFrameHoldingDeferrableRequestHandler() called on a moved-from runtime");
+  }
+
+  impl_->setFrameHoldingDeferrableRequestHandler(std::move(handler));
+}
+
+auto HttpServerRuntime::setGuardedSecondPassHop(std::function<void(std::function<void()>)> hop) -> void
+{
+  if (!impl_)
+  {
+    throw std::logic_error("HttpServerRuntime::setGuardedSecondPassHop() called on a moved-from runtime");
+  }
+
+  impl_->setGuardedSecondPassHop(std::move(hop));
+}
+
+auto HttpServerRuntime::start() -> void
+{
+  if (!impl_)
+  {
+    throw std::logic_error("HttpServerRuntime::start() called on a moved-from runtime");
+  }
+
+  impl_->start();
+}
+
+auto HttpServerRuntime::stop() noexcept -> void
+{
+  if (impl_)
+  {
+    impl_->stop();
+  }
+}
+
+auto HttpServerRuntime::isRunning() const noexcept -> bool
+{
+  return impl_ && impl_->isRunning();
+}
+
+auto HttpServerRuntime::localPort() const noexcept -> std::uint16_t
+{
+  return impl_ ? impl_->localPort() : std::uint16_t {0};
+}
+
+auto HttpServerRuntime::effectiveRuntime() const -> std::shared_ptr<runtime::Runtime>
+{
+  return impl_ ? impl_->effectiveRuntime() : nullptr;
+}
+
+}  // namespace mcp::transport::http
+
+// NOLINTEND(misc-include-cleaner, llvm-prefer-static-over-anonymous-namespace, readability-identifier-naming,
+// cppcoreguidelines-avoid-magic-numbers, readability-magic-numbers, bugprone-unused-return-value, cert-err33-c, hicpp-signed-bitwise,
+// google-runtime-int, modernize-use-trailing-return-type, readability-implicit-bool-conversion, performance-no-automatic-move,
+// bugprone-empty-catch, cppcoreguidelines-pro-bounds-array-to-pointer-decay, hicpp-no-array-decay, modernize-return-braced-init-list)

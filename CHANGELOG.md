@@ -7,6 +7,292 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Execution runtime (`mcp::runtime::Runtime`, `RuntimeOptions`)**: shared, owned-pool (`Runtime::create`), single-threaded
+  stepwise (`Runtime::manual`), and executor-adopting (`Runtime::adopt`) runtimes separating I/O, request-handler, and
+  blocking hook execution, plus `runtime` configuration fields on `SessionOptions`, `ServerConfiguration`, and
+  `RouterOptions` (and reserved `runtime` fields on HTTP/runner options for upcoming transport integration).
+- **Asynchronous JSON-RPC routing (`jsonrpc::AsyncRequestHandler`, `jsonrpc::Responder`)**: non-blocking request handlers
+  with move-only, exactly-once `Responder` completion, `Router::registerAsyncRequestHandler()`, `Router::dispatchInbound()`,
+  callback-based `Router::sendRequest(…, callback)`, `Router::stop()`, `Router::abortAllInboundRequests()`, and
+  `Router::waitForActiveCallbacks()`.
+- **`HttpClientRuntime::asyncExecute(request, completion)`**: starts an exchange and returns; the completion gets the
+  response or the failure on the I/O executor of `HttpClientOptions::runtime`. Any number of exchanges run side by
+  side without a thread each.
+- **`sessionTerminationTimeout`** (`StreamableHttpClientOptions`, `HttpClientOptions`; 2 s by default): how long the
+  transport's `stop()` waits for the server to answer the HTTP DELETE that ends the session. On `Runtime::manual()`
+  `stop()` sends no DELETE, because it does not poll the runtime.
+- **`reconnectDelay`** (`StreamableHttpClientOptions`, `HttpClientOptions`): says how long the GET listen loop pauses
+  after its n-th failure in a row before it tries again, for example for a backoff that grows; unset, the pause is
+  `defaultRetryMilliseconds` each time (one second with `HttpClientOptions`). It is called on the blocking executor of
+  the runtime the transport runs on (for a `Client`: `SessionOptions::runtime`), and the pause keeps no thread.
+- **`Client::stop(std::chrono::milliseconds)`**: `stop()` that waits no longer than the timeout for the handlers,
+  callbacks and HTTP transport hooks of the application that are running. It returns `false` when one was still
+  running then: the transport and the session have stopped, every pending request has its error and no request
+  handler starts any more, while the call that runs goes on and `stop()` or the destructor waits for it. The timeout
+  does not bound the `stop()` of a transport of the application nor the shutdown of a stdio child.
+- **`jsonrpc::HandlerConcurrency`** (`SessionOptions::handlerConcurrency`, `RouterOptions::handlerConcurrency`): with
+  `kSerial` the handlers of the requests a peer sends to a `Client`, and those that `Router::dispatchInbound()`
+  starts, run one at a time, in the order the requests arrived, in one queue with the notification handlers and
+  response callbacks. The default, `kConcurrent`, runs handlers of different requests side by side.
+  `Client::handleRequest()` and `Router::dispatchRequest()` run their handler on the calling thread in either case
+  (on `Runtime::manual()`: when the runtime is polled, with `kSerial` in that queue).
+- **`Router::waitForActiveCallbacks(timeout)`**: `waitForActiveCallbacks()` that gives up after the timeout and says
+  whether router work was still running. **`Router::stopInboundRequests()`**: refuses inbound requests from then on
+  and answers those whose handler has not started with an error; those handlers do not run.
+- **`Session::handleInitializeResponse(response, onInitializedSent)`**: accepts the answer to `initialize` like the
+  one-argument form and sends `notifications/initialized` through `Transport::asyncSend()` instead of waiting for
+  the transport; the handler gets the outcome of that send, exactly once.
+
+### Fixed
+
+- **Synchronous HTTP client calls** (`send()`, `openListenStream()`, `pollListenStream()`,
+  `terminateSession()` and the blocking exchanges): the exception they hand over is now an
+  object the caller owns. The operation that stored it can end on a thread of a runtime while
+  the caller's catch frame binds it - a thread sanitizer found the caller copying an
+  exception object a worker thread was freeing - so the transport now rethrows a fresh object
+  The listed types - the SDK's own error types (the auth error types,
+  `transport::http::HttpStatusError`), `std::invalid_argument`, `std::logic_error`,
+  `std::runtime_error` and `std::system_error` - reach the caller as themselves, matched by
+  exact type only; every other type, the application's own included, crosses as it is so its
+  dynamic type reaches the caller, and keeps the residual window the client-layer handover
+  documents.
+  The same handover now covers the client-layer crossings a synchronous call waits on: the
+  era probe's verdict that `start()` and the first requests wait for, `discover()`, the
+  response futures of `sendRequest()`, `initialize()` and `callTool()`, and the future of
+  `subscriptions/listen`. There, an exception of a listed type - the ones above, plus the
+  client's internal `AuthorizationFailure` wrapper, whose original exception is copied with
+  it - reaches the waiting caller as a fresh object the settling thread no longer references;
+  a type the SDK does not list - the application's own provider error, say - keeps reaching
+  the caller as itself.
+- **HTTP server authorization**: when `tokenVerificationExecutor` drops a verification task,
+  `StreamableHttpServer::handleRequest()` refuses the token (401) instead of waiting forever, and a task the executor
+  runs late no longer writes to freed memory.
+- **`StreamableHttpServerRunner::stop()`** no longer hangs when a handler waits, without a timeout, for a reply from
+  the client. It cancels the in-flight tasks first, so they end `cancelled`, then fails the pending server-to-client
+  requests with "Server is shutting down."; a server created while `stop()` runs is covered as well.
+- **Moved HTTP servers**: a moved `StreamableHttpServerRunner` keeps serving; a moved-from runner or
+  `HttpServerRuntime` can be queried and destroyed; move-assigning over a running runner or runtime stops it first.
+  Each of these used to crash or terminate the process.
+- **`HttpServerRuntime::start()`** throws (`std::system_error` or `std::bad_alloc`) when the server thread or a worker
+  thread cannot be created, instead of terminating the process or leaving `isRunning()` set or a listening socket bound.
+- **Tasks**: a task-augmented `tools/call` or a `2026-07-28` task-backed `tools/call` (`execution.taskSupport` or
+  `CallToolResult::runAsTask`) whose worker cannot be started under a single-shot failure (`std::system_error` or
+  `std::bad_alloc`) is answered with an internal error (or a future holding `std::bad_alloc` if constructing that error
+  response itself runs out of memory) and its task is recorded `failed`, instead of terminating the process or leaving
+  the task `working` (on legacy sessions with `emitTaskStatusNotifications` enabled, recording that failure still emits
+  `notifications/tasks/status` for the unreturned task id; if a tool is unregistered mid-call and 16 or more further
+  `unregisterTool` calls evict its retired definition before an unspawned call unwinds, or under multi-allocation
+  sustained OOM, destroying an already-constructed nested `jsoncons::json` value still triggers `jsoncons`'s `noexcept`
+  destructor allocation). `Server::registerTool` keeps its internal tool tables consistent on `std::bad_alloc`, both
+  `registerTool` and `unregisterTool` report `notifications/tools/list_changed` send failures via `errorReporter`
+  instead of throwing after mutating the registry, and a task whose creation is reported as failed no longer stays
+  `working` in the task store.
+- **`Router`**: moved onto `Runtime` with zero private thread pools or detached threads; its state is guarded by one
+  internal lock that is never held while user code runs. Pending legacy `std::future` handlers await on
+  `Runtime::blockingExecutor()` without stalling ready or async
+  requests on the same or sibling routers; `Router::stop()` and `Server::stop()` immediately fail pending inbound requests
+  instead of waiting for `~Router()`; concurrent `stopOutboundRequests()` calls wait until all stopped promises are
+  completed; in-flight `OutboundMessageSender` calls finish before `stopOutboundRequests()` completes their futures and
+  post-stop `sendRequest()` calls never invoke the sender; dropping the last `Router` owner inside a handler is memory-safe;
+  `2026-07-28` stateless outbound and inbound request ids can be reused once answered while legacy duplicate-id sets are
+  bounded; without an error reporter, an unsent `tasks/cancel` or `notifications/cancelled` no longer throws
+  `std::bad_function_call`; and when a request timeout cannot be armed, `sendRequest()` completes the future with an
+  internal error without leaking an in-flight slot.
+- **Streamable HTTP client transport**:
+  - With `Client::connectHttp(HttpClientOptions)` every exchange waited for the one before it. A request the server
+    kept open therefore held back its own `notifications/cancelled` after a timeout and every later request, and a
+    GET listen stream the server kept open held back every POST. Exchanges now run side by side.
+  - `stop()` no longer waits without a bound for a server that does not answer the session DELETE, nor for a token
+    request that DELETE needs: after `sessionTerminationTimeout` (or at the end of the timeout of
+    `Client::stop(timeout)`, when that comes first) it gives the DELETE up. A call of the token provider, of a
+    `RequestExecutor`, of `dnsResolver` or of `addressFilter` for that DELETE that is still running then goes on until
+    it returns; nothing of the application is called for the DELETE after it. A `Client` asks for the token of the
+    DELETE with `accessToken()` alone, and once it has stopped it makes no second call of the provider for a message.
+  - The GET listen stream is opened again after a failure (`limits.maxRetryAttempts` times in a row,
+    `defaultRetryMilliseconds` apart or as far apart as `reconnectDelay` says), after the server ended the session and
+    the client initialized again, and after `stop()` and `start()`. Before, one failure ended it for the lifetime of
+    the transport.
+  - A GET that was in flight when a POST learned that the session had ended (HTTP 404) no longer installs a listen
+    stream of that session.
+  - In legacy HTTP+SSE mode `hasActiveListenStream()` no longer waits for a POST that is in flight.
+  - On 2026-07-28 a `notifications/cancelled` that names a `subscriptions/listen` request still in flight ends the
+    response stream of that request and is not posted, whoever sends it through the transport or
+    `StreamableHttpClient::send()`. A transport of an application that sends through the SDK's transport posted it
+    before: under `serializeExecutorCalls` that send waited for the server's answer to the listen, and
+    `Client::stop()`, `cancelSubscription()`, `ClientSubscription::cancel()` and a `listen()` that had timed out
+    waited with it; and the SDK's server kept the stream open.
+  - Listen-loop failures reach `errorReporter` also when moving the options into the client empties
+    `options.errorReporter` (always on libstdc++ and MSVC; on libc++ when the reporter exceeds the small-object buffer
+    of `std::function`).
+- **Stdio client transport and `StdioSubprocess`** (POSIX systems unless noted):
+  - `Client::stop()` and `StdioSubprocess::shutdown()` no longer wait for the end of the child's output, which a
+    process the child started can hold open for as long as it lives; `waitForExit()` keeps its timeout then.
+  - `Client::stop()` returns while a send waits for a child that has stopped reading its stdin.
+  - A write to a child that has closed its stdin fails with an error; before, SIGPIPE ended the host process.
+  - A child started later no longer inherits the pipes of an earlier one, so closing a child's stdin ends it also
+    while a later child lives.
+  - Move-assigning over a `StdioSubprocess` that runs, and `Client::start()` after the child of a stdio client
+    exited early, no longer call `std::terminate` (all platforms): the replaced child is shut down.
+  - A message of the child that exceeds `limits.maxMessageSizeBytes` was dropped without a word, and the request it
+    answered waited forever. Now it is reported, the transport counts as closed, and every request in flight ends
+    with an error that names the limit (all platforms).
+  - The child's stderr output was kept whole, without bound. `StdioSubprocess::capturedStderr()` now returns the
+    last 64 KiB (all platforms).
+  - `stdio_subprocess.hpp` no longer calls `isRunning()` and `exitCode()` thread-safe, which they were not, and
+    says which calls may run at the same time.
+- **Client subscriptions**: when the cancellation of a `subscriptions/listen` stream cannot be sent
+  (`Client::cancelSubscription()`, `ClientSubscription::cancel()`, or a listen that timed out), the stream still ends
+  on the client's side: the future of `dispatchSubscriptionListen()` resolves, the handler is removed, the slot is
+  free and nothing of the request stays in flight. The failed send goes to the error reporter. Before, the exception
+  left the subscription cancelled but registered, and every later cancel returned without effect.
+- **Session accessors**: `Session::negotiatedParameters()` and `Session::negotiatedProtocolVersion()` returned a
+  reference and a view into state that the handling of `initialize` wrote on another thread. They now refer to a
+  value that never changes and lives as long as the session: a negotiation publishes a new value, so a reference
+  taken before it still shows the state of then. In legacy mode `Client::selectedProtocolVersion()` returns such a
+  view too: it is valid for as long as the session lives.
+
+### Deprecated
+- `RouterOptions::completionPool`, `RouterOptions::timeoutPool`, and `Router::applySharedPools()` are deprecated no-ops;
+  configure `RouterOptions::runtime` instead.
+
+### Removed
+
+- Unreleased `Router::stopTimeoutWorker()`, `Router::isCurrentThreadTimeoutWorker()`, and
+  `Router::isCurrentThreadAnyTimeoutWorker()` (superseded by `Router::stop()` and `Runtime` timers).
+- Unreleased `Client::waitForDeferredDeletions()`: a `Client` is destroyed by the thread that drops its last
+  `std::shared_ptr<Client>`, and no reaper thread exists.
+- Unreleased `transport::Transport::closeStreams()` and `transport::Transport::closeRequestStream()`: a transport is
+  stopped with `stop()`, which ends its response streams, and only the SDK's own Streamable HTTP transport cancels a
+  `subscriptions/listen` by ending its response stream. A transport written by an application gets
+  `notifications/cancelled`, as before; when it hands that notification to the SDK's Streamable HTTP transport, the
+  stream ends too (see Fixed). `StreamableHttpClient::closeLiveStreams()` and `closeRequestStream()` stay.
+- `mcp::detail::InboundLoop` and its header `mcp/detail/inbound_loop.hpp`: no transport of the SDK starts a thread
+  of its own for the peer's messages any more.
+
+### Changed
+
+- Request handlers dispatched via `Router::dispatchInbound()` run on `Runtime::handlerExecutor()`, and `Router`
+  progress callbacks and asynchronous response callbacks run one at a time, in order, on
+  `Runtime::handlerExecutor()` (synchronous `Router::dispatchRequest()` and `Router::dispatchNotification()` method
+  handlers continue to run inline on threaded runtimes and when polled on `Runtime::manual()`). Once the handler
+  executor has stopped, callbacks still queued run on the next thread that queues one or waits for them:
+  inside `Router::stop()`, `Router::stopOutboundRequests()`, `Router::waitForActiveCallbacks()` or the call that
+  produced the callback, such as `Router::dispatchResponse()`.
+- `Client` request handlers and notification handlers run on `Runtime::handlerExecutor()` of the client's runtime
+  (`SessionOptions::runtime`; the shared runtime when unset) instead of the thread the transport reads on: request
+  handlers concurrently, notification handlers one at a time, in the order of arrival. A handler may therefore wait
+  for the server's reply to a request it sent, also over stdio, and may call `Client::stop()`. The handlers of
+  `subscriptions/listen` streams (`listen()`, `listenTasks()`, `dispatchSubscriptionListen()`,
+  `registerSubscriptionHandler()`) are notification handlers in this sense; what one of them throws goes to the
+  error reporter.
+- `Client::sendRequestAsync()` no longer occupies a worker thread per outstanding request, and its callback runs on
+  `Runtime::handlerExecutor()`, one at a time with the notification handlers, in the order the responses arrived.
+  The callback of a request that is still pending when `Client::stop()` or `~Client()` runs is called once with an
+  error response before the stop returns; before, it was dropped without a call. A response callback may call
+  `Client::stop()`.
+- `Client::sendRequest()` and `Client::sendRequestAsync()` do not wait for a `server/discover` probe that is
+  running: the request is sent when the probe has ended. On `Runtime::manual()`, `Client::start()` does not wait for
+  the probe either; it runs when the runtime is polled.
+- `Client::stop()` is legal on every thread and never throws `std::logic_error`. When several threads call it, the
+  transport is stopped once and each call returns when the client has stopped. It waits for a hook of the HTTP
+  transport that is being called (token provider, `waitBeforeReconnect`, `reconnectDelay`, a `RequestExecutor`,
+  `dnsResolver`, `addressFilter`), also when the runtime's blocking executor makes the call, and an exchange that
+  was cancelled calls neither `dnsResolver` nor `addressFilter` again. A `stop()` made from inside a handler, a
+  callback or such a hook while another `stop()` is waiting waits for no call into the application: the other
+  `stop()` waits for them and for the call this one was made from.
+- `Client::stop()` gives up a request of the peer whose handler has not started yet: the handler does not run, also
+  not after `stop()` has returned. Handlers that run are waited for, as before. The work of a task-augmented request
+  that has not started is given up the same way, and a client that is stopping sends no `notifications/tasks/status`.
+  A request handed to `Client::handleRequest()` after `stop()` is answered with an error and reaches no handler.
+- The error reporter of a `Client` (`SessionOptions::errorReporter`) is called on `Runtime::handlerExecutor()`, in the
+  queue of the notification handlers, whatever thread found the error, and it may call `Client::stop()`. A report
+  whose turn comes after `stop()` has begun is dropped. Two exceptions: what `Client::create()` reports is reported
+  on the calling thread, and once the runtime has been shut down a report is made on the thread of the application
+  that ran into the error (what a thread of the stdio transport finds is then not reported). The error reporter of
+  the Streamable HTTP client transport (`StreamableHttpClientOptions::errorReporter`,
+  `HttpClientOptions::errorReporter`) is called on the handler executor too.
+- `StreamableHttpClient`: the calls of a `RequestExecutor` under `serializeExecutorCalls`, and the sends of the legacy
+  HTTP+SSE fallback, take turns instead of waiting on a mutex. A call or send that the runtime drives holds no thread
+  while it waits for its turn; a call of the synchronous API waits on the calling thread and is never kept waiting by
+  one that waits for a thread of the runtime. The turn of the executor calls is held while the executor runs. A call
+  that waits on its thread for its turn ends with an error when its request is cancelled or the transport is stopped,
+  so a `stop()` made inside the executor is not kept waiting by a handler that sends; a call the executor itself
+  makes on its thread fails instead of waiting for the call it is made in. A legacy send is blocking code, as
+  before: one that the runtime drives keeps one thread of the blocking executor from the moment it has its turn
+  until it has ended (on `Runtime::manual()` it runs inside `poll()`).
+- `Client::connectHttp(HttpClientOptions)`: the exchange of a notification that `Client::sendNotification()` sends, and
+  the exchanges of a legacy HTTP+SSE send, are made on the thread that waits for them when the response is read whole,
+  as `HttpClientRuntime::execute()` does, with `dnsResolver` and `addressFilter` on that thread. No thread of the
+  runtime takes part in such an exchange, so it does not depend on what the runtime's threads are busy with. Requests
+  (`sendRequest()`, the typed methods) are sent through the runtime as before.
+- A request whose send was still due on the blocking executor when `Runtime::shutdown()` was called ends with an
+  error at the shutdown instead of at `Client::stop()`.
+- Dropping the last `std::shared_ptr<Client>` inside a handler or callback stops the client there; what the client
+  holds is destroyed once that call has returned. The handler of a `subscriptions/listen` stream that ended is
+  destroyed on `Runtime::handlerExecutor()`, not on the thread that read the end of the stream.
+- A token provider whose `accessToken()` stopped the client is not asked for `authorizationContext()` afterwards.
+- A `Client` owns no thread of its own: its pool of four workers and the thread per `subscriptions/listen` stream are
+  gone. (A client connected with `connectStdio()` has, in its transport, the one thread that reads the child.)
+  `listen()` and `dispatchSubscriptionListen()` send their request on the calling thread, like every other request.
+  A transport whose `send()` returns only when the response stream of the request has ended therefore holds
+  `listen()` for as long; such a transport implements `asyncSend()`.
+- `ClientSubscription::cancel()`, `Client::cancelSubscription()` and `Client::unregisterSubscriptionHandler()`
+  remove the handler and do not wait for a call of it that is in progress; only `Client::stop()` waits. Dropping the
+  last `ClientSubscription` leaves the subscription open. Both are now stated in the headers; `client.hpp` no
+  longer says that `cancelSubscription()` keeps the handler, which it removes.
+- `Client`: the thread that delivers the answer to `initialize` no longer waits until `notifications/initialized`
+  has been sent. `Client::initialize()` is still answered only after that notification has been sent, so a request
+  that follows never overtakes it. When the notification cannot be sent, the request ends with the internal error
+  "Failed to send notifications/initialized: …"; before, a `send()` that threw left it pending and the exception
+  went to the caller of `Client::handleMessage()`.
+- `Client`: after an `initialize` request that ended without an answer from the server (a timeout, a transport
+  that closed), every later request of that client, a second `initialize` included, fails at once with a
+  `LifecycleError` that names the reason, and a late answer no longer completes the handshake. The server may still
+  process the first `initialize`, which the specification does not allow to cancel. Before, the session stayed in
+  the initializing state and later requests failed with "Client can only send 'ping' requests …". An `initialize`
+  that could not be sent at all may still be sent again; `Client::stop()` is not such an ending.
+- `transport::Transport::asyncSend(message, completion)`: what the SDK sends with. The default calls `send()` on the
+  calling thread and completes before it returns, so a transport that only implements `send()` works unchanged. A
+  transport that overrides it and reports a failure later fails the request the message carried
+  (`Router::failOutboundRequest()`); for a notification or a response the failure goes to the error reporter.
+- The Streamable HTTP client transport owns no thread. `send()` still waits for its exchange on the calling thread
+  and calls the request executor, the access token provider, `waitBeforeReconnect` and the inbound message handler
+  there. For `asyncSend()` and for the GET listen stream the executor and the two hooks are called on
+  `Runtime::blockingExecutor()`, and the inbound message handler of `makeStreamableHttpClientTransport()` on
+  `Runtime::handlerExecutor()`, one message at a time in the order of arrival. `stop()` returns only when no call
+  of the inbound message handler is in progress or will start.
+- `serializeExecutorCalls` concerns a `RequestExecutor` of the application only. The exchanges of
+  `Client::connectHttp(HttpClientOptions)` are never serialized.
+- `HttpClientRuntime`: the live part of a streamed response (`ServerRequest::streamResponse`) is read on the I/O
+  executor of `HttpClientOptions::runtime` (the shared runtime when unset) instead of a thread per stream.
+  `execute()` of a response that is read whole still runs on the calling thread alone.
+- A moved-from `HttpServerRuntime` or `StreamableHttpServerRunner` throws `std::logic_error` from `start()`, from the
+  handler setters and from `options()`.
+- Stdio client transport: the thread that reads the child's output hands every message to the runtime's I/O
+  executor and runs nothing else. A send writes on the calling thread what the child takes at once and fails there
+  when that fails; what a child with a full pipe does not take is written by `Runtime::blockingExecutor()`, and a
+  failure then fails the request (for a notification or a response it goes to the error reporter). On Windows a
+  send still waits for the child on the calling thread.
+- `StdioSubprocess` on POSIX systems starts no thread for the child's stderr: with
+  `StdioClientStderrMode::kCapture` it is taken in by the thread that is inside `readLine()`, `waitForExit()` or
+  `shutdown()`. A child that writes more than a pipe holds while nobody is in one of them waits until somebody is.
+- Documentation: the default of `sharedCompletionPool` is a fixed pool of 4 workers; `client.hpp` no longer names a
+  `SessionOptions::threading` option, which never existed.
+- Task work of a task-augmented `tools/call` no longer runs on a thread of its own: it runs as scope-tracked work on
+  `Runtime::handlerExecutor()` of the server's runtime (the shared runtime when unset) and keeps occupying the handler
+  thread it runs on; `ToolTaskContext` calls that wait by design (`requestInput()`, `waitForCancellation()`) are woken
+  by cancellation. `Server::stop()` closes the task epochs and joins them: a `stop()` made from inside a task work
+  function returns without waiting for its own frame, two task works that stop at the same time do not wait for each
+  other, and a `stop()` from outside waits for task work that is not itself stopping. A task whose work was posted but
+  never ran — the runtime was shut down first — ends `failed`. A task-augmented `tools/call` after `stop()` is
+  refused: its task ends `cancelled` at once and its work never runs.
+- `tasks/result` for a task that is still running no longer occupies the thread that handles the request while it
+  waits: the handler registers a completion with the task store and returns, and the answer arrives when the task
+  reaches a terminal state. The new `TaskStore::onTaskTerminal()` hook delivers that completion; its default blocks on
+  `waitForTaskTerminal()`, so a store that does not override it keeps the behaviour of a blocking wait.
+
 ## [0.3.0] - 2026-12-05
 
 Every extension below is off until the application enables it. Identifiers, pinned specification commits,

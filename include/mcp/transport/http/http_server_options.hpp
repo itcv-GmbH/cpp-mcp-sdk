@@ -2,11 +2,13 @@
 
 #include <chrono>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
 
 #include <mcp/auth/oauth_server_authorization_options.hpp>
+#include <mcp/runtime/runtime.hpp>
 #include <mcp/sdk/error_reporter.hpp>
 #include <mcp/sdk/version.hpp>
 #include <mcp/security/limits.hpp>
@@ -40,9 +42,10 @@ struct HttpServerOptions
   /// Error reporter callback for background execution context failures.
   /// If not set, errors are silently suppressed.
   ErrorReporter errorReporter;
-  /// Number of I/O worker threads in the async thread pool.
-  /// If 0 (default), uses `std::thread::hardware_concurrency()`.
-  /// Bounded to [1, 256] at startup.
+  /// Number of I/O threads a runner uses when no runtime is given:
+  /// StreamableHttpServerRunner creates a private runtime with this many I/O
+  /// threads. On its own (a standalone HttpServerRuntime) it no longer governs
+  /// anything — the runtime's I/O thread count decides the server's concurrency.
   std::size_t workerThreadCount = 0U;
   /// Timeout applied independently to accepted-connection handshake, read, write, and shutdown operations.
   /// Set to a non-positive duration to disable stream deadlines.
@@ -51,6 +54,10 @@ struct HttpServerOptions
   /// authorization configured: a bearer token whose verification is still running) waits for
   /// that response before the server answers 503. A non-positive duration disables the limit.
   std::chrono::milliseconds deferredRequestTimeout {kDefaultHttpServerDeferredRequestTimeoutMilliseconds};
+  /// The runtime that executes every Asio operation of the server (the accept
+  /// chain, the sessions and their timers). Empty means the process default,
+  /// `runtime::Runtime::shared()`.
+  std::shared_ptr<runtime::Runtime> runtime;
 };
 
 }  // namespace mcp::transport::http

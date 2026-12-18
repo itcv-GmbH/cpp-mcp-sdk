@@ -12,27 +12,40 @@
 namespace mcp::transport
 {
 
+namespace detail
+{
+struct StdioSubprocessAccess;
+}  // namespace detail
+
 /**
  * @brief STDIO subprocess handle for managing external MCP servers.
  *
  * @section Thread Safety
  *
  * @par StdioSubprocess - Thread-compatible
- * - Designed for single-threaded or externally synchronized use
- * - Methods that modify state (writeLine(), readLine(), closeStdin(), shutdown())
- *   must not be called concurrently
- * - Query methods (valid(), isRunning(), exitCode(), capturedStderr()) are thread-safe
+ * - One thread at a time reads (readLine()) and one thread at a time writes (writeLine());
+ *   the two may be different threads and run at the same time.
+ * - closeStdin(), waitForExit(), shutdown(), isRunning() and exitCode() are for one thread at
+ *   a time, the owner. They may run while another thread is in readLine(). closeStdin() and
+ *   shutdown() must not run while another thread is in writeLine().
+ * - valid() and capturedStderr() may be called from any thread.
+ * - Moving, move-assigning and destroying need the object to themselves.
  *
- * @par Concurrency Rules:
- * - External synchronization is required if accessed from multiple threads concurrently.
+ * @section Standard error
+ *
+ * With StdioClientStderrMode::kCapture, capturedStderr() returns the end of what the child
+ * wrote to stderr, at most 64 KiB. On POSIX systems the output is taken in by the thread that
+ * waits for the child, inside readLine(), waitForExit() and shutdown(): a child that writes
+ * more than a pipe holds while nobody is in one of them waits until somebody is.
  *
  * @section Exceptions
  *
  * - Constructor: Does not throw
- * - Destructor: noexcept (guaranteed not to throw)
- * - Move operations: noexcept
+ * - Destructor: noexcept (guaranteed not to throw); ends the child like shutdown()
+ * - Move operations: noexcept; move-assignment ends the child the object held like shutdown()
  * - valid() noexcept
- * - writeLine(): Throws std::runtime_error on write failure or broken pipe
+ * - writeLine(): Throws std::runtime_error on write failure or broken pipe. On POSIX systems a
+ *   write to a child that no longer reads its stdin raises no SIGPIPE
  * - readLine(): Returns bool success, may throw std::runtime_error on I/O error
  * - closeStdin() noexcept
  * - waitForExit(): Returns bool
@@ -68,6 +81,7 @@ private:
 
   explicit StdioSubprocess(std::unique_ptr<Impl> impl);
   friend class StdioTransport;
+  friend struct detail::StdioSubprocessAccess;
 };
 
 }  // namespace mcp::transport
