@@ -342,16 +342,16 @@ These hold in every package and are encoded in shared test fixtures (the teardow
 
 | ID | Deliverable | Depends on | State |
 |---|---|---|---|
-| T0 | Truthing: registry, policy check and baseline, matrix harness, benchmark baseline, requalified gap rows, audit of the unaudited areas | none | partial (Appendix D.10); not acceptance-verified: no CI record exists, because the branch is not pushed |
-| H0 | The gap rows that need no new model, each with a falsifying regression | T0 | locally exercised on `fix/concurrency-h0` (Appendix E); not acceptance-verified: no CI record exists, because the branch is not pushed |
-| RT | `Runtime`, `AsyncScope`, `Completion`, `CancelSource`; two existing gates moved onto `AsyncScope` | T0 | locally exercised on `rt/work` (Appendix F); not acceptance-verified: no CI record exists, because the branch is not pushed |
-| RTR | Router core on a strand with completions | RT | locally exercised on `rt/work` (Appendix F); not acceptance-verified: no CI record exists, because the branch is not pushed |
-| CLI | Client core, session snapshots, `Transport::asyncSend` | RTR | locally exercised on `rt/work` (Appendix G). Gate M3 closed by the owner on 2026-12-10 on the stop table (G.6); the tenth check's finding is fixed and no further check was run. Not acceptance-verified: no CI record exists, because the branch is not pushed |
+| T0 | Truthing: registry, policy check and baseline, matrix harness, benchmark baseline, requalified gap rows, audit of the unaudited areas | none | partial (Appendix D.10); merged to `main` with `rt/work` (Appendix N.1) |
+| H0 | The gap rows that need no new model, each with a falsifying regression | T0 | locally exercised (Appendix E); merged to `main` with `rt/work`; full-suite CI record in N.1 |
+| RT | `Runtime`, `AsyncScope`, `Completion`, `CancelSource`; two existing gates moved onto `AsyncScope` | T0 | locally exercised (Appendix F); merged to `main`; full-suite CI record in N.1 |
+| RTR | Router core on a strand with completions | RT | locally exercised (Appendix F); merged to `main`; full-suite CI record in N.1 |
+| CLI | Client core, session snapshots, `Transport::asyncSend` | RTR | locally exercised (Appendix G). Gate M3 declared by the owner (Appendix L); merged to `main`; full-suite CI record in N.1 |
 | HCL | Asynchronous HTTP client transport | CLI | as CLI (Appendix G) |
-| SRV | Server core, tasks, status-notification queue | RTR | missing |
-| HSV | HTTP server runtime, transport and runner with one registry | SRV | missing |
-| STD | stdio server runner, attach-mode transport, subprocess client transport | CLI, SRV | client half: as CLI (Appendix G), on POSIX only; its Windows paths were neither compiled nor run. Server half: missing |
-| AUX | Auth helpers and the other areas T0's audit added (section 8.11) | RT | missing |
+| SRV | Server core, tasks, status-notification queue | RTR | implemented on `rt/work` without an appendix of its own (commits up to `59ab3c2d`); merged to `main`. The audit of 2026-12-18 found work the package left undone and one defect (Appendix N.6) |
+| HSV | HTTP server runtime, transport and runner with one registry | SRV | implemented and recorded (Appendix H); merged to `main`. The audit of 2026-12-18 found work the package left undone and one defect (Appendix N.6) |
+| STD | stdio server runner, attach-mode transport, subprocess client transport | CLI, SRV | client half: Appendix G, POSIX only. Server half: Appendix I. Merged to `main`. Windows: compiled and run by the Windows lane; deviation DEV-1 invoked |
+| AUX | Auth helpers and the other areas T0's audit added (section 8.11) | RT | locally exercised on `aux/work` (Appendix N); not pushed; four review rounds, open items in N.5 |
 | REL | Docs, changelog, examples, API cleanup, release readiness | all | missing |
 
 CLI/HCL and SRV/HSV are two tracks with disjoint files once `src/transport/http/runtime.cpp` is split (T0 item 7).
@@ -2181,3 +2181,145 @@ demotion, and no entry reopens a closed row by itself.
 | L-3 | The CM-P-702 ratchet ("no cell is left to do") | Retired with its registry scenario and test case (D24): exhaustive coverage is backlog, not a done criterion. The active guards remain CM-N-701 (table integrity) and CM-P-701 (the 457 pass cells) | Re-add the ratchet when the L-2 backlog empties or the owner chooses exhaustive coverage as a done criterion |
 | L-4 | The K.3 open items: the unlisted-type exception handover window (the router futures, the `HttpClientRuntime` blocking wrapper); `AdoptedExecutorWrapper` strong retention; the `~Client`-cancellation matrix gap; the pipeline-duration exception | Accepted with records (D24); none blocks the close-out | Handover: extend the dispatch table or audit the two sites. Retention: a weak-capture pass on adopted mode. Cancellation gap: the dedicated destroy cell. Duration: per-pipeline owner exceptions |
 | L-5 | The H.5/I.5 documented caveats (the frame-hold self-join edge family, the restart race at the skip-join site, synchronous `handleRequest` with a deferrable handler, the in-flight-task gate race, the EOF-frame inconsistency) | Remain documented caveats at their code sites; no owner action | Each names its own follow-up slice in H.5/I.5 |
+
+## Appendix N: merge of the M4 scope, AUX record and the allow-list audit (2026-12-18/19)
+
+### N.1 Merge and the first full-suite CI record
+
+- `rt/work` at `fda34fe0` was merged to `main` as `a4cbd156` (merge request 13) on 2026-12-18, after
+  the evidence gate fix of K.5 and local gates on macOS: Release 271 gating tests, auth-off
+  120, AddressSanitizer 141, ThreadSanitizer 141, repository checks 7 of 7.
+- Pipeline 32968 on `main` at `a4cbd156`: 14 of 14 jobs green in 86.6 minutes. Every lane ran
+  its full suite (`run_ctest_lane: full suite (selection: ALL)`); `evidence:collect` wrote and
+  verified ten evidence records for the commit - its first green run. This is the full-lane
+  record D27 names for the M4 declaration. The declaration is the owner's and is not recorded
+  here.
+- The merge request started a second pipeline on the merge-request ref (32967); it was
+  cancelled at once. The push of `rt/work` itself ran with `ci.skip`.
+
+### N.2 AUX: what was built (branch `aux/work`, from `a4cbd156`)
+
+| Rows | Result |
+|---|---|
+| G-46, G-55 | `LoopbackRedirectReceiver` is a handle over a shared core; destruction is a `stop()`; one promise per wait; `stop()` wakes a parked waiter. GAP-N-951, P-951, P-952, N-952 promoted |
+| G-47 (auth half), G-48, G-49, G-51 | `JwksCache` has no thread of its own. A retrieval runs on the refresh executor when one is set; without one a blocking `resolve()` runs the retrieval it waits for on its own thread and `resolveAsync()` uses the runtime's blocking executor. Each retrieval has a deadline timer; waiters are completions answered exactly once; destruction cancels the retrieval in flight. The server's second verification pass no longer blocks an I/O worker. GAP-P-901 to P-906, P-908, N-902, N-903 promoted (P-901 to P-904 already passed before the change and prove nothing about it) |
+| G-50 | Dissolved (D22); GAP-N-901 deleted |
+| G-52 | The token and discovery single flights are waiter lists answered outside the lock; followers are answered when the leader ends, on `rebind()` and on `stop()` or destruction; a nested `accessToken()` from the provider's own acquisition runs one nested acquisition, a further one is refused. GAP-P-953 promoted, GAP-N-954 added |
+| G-53 | The session's stop reaches the built-in token request and the discovery retrievals (`exchangeHttp` with a stop token). GAP-P-956 now asserts that the connection closes |
+| G-54 | The DNS preflights of discovery, registration, token endpoint and server card go through one helper (`src/auth/bounded_exchange`). A lookup runs on one of four lookup threads owned by the runtime, with a deadline for its caller; when none is idle it runs on the calling thread, bounded by the system resolver as before |
+| G-57 | Concurrent dynamic registrations through one credentials store for one issuer make one registration. GAP-N-953 promoted |
+| G-71 | The compiled-schema cache and the process-wide validators are never destroyed; the jsoncons statics a compile reads are constructed before the first runtime, and a compile that starts once they are being destroyed is refused. GAP-P-806 promoted |
+| G-56 | The header comments of the JWKS cache, the verifier, the provider, the session and the loopback receiver were rewritten from the code; `docs/` and Appendix C are REL's |
+
+Scenario fates of D22 carried out: GAP-P-907, GAP-P-909 and GAP-N-901 deleted with their
+helpers; GAP-P-905, P-906 and N-953 stand and are promoted. GAP-P-910 stays `prefix` (N.5).
+
+Public additions (none of the changed types exists at `v0.2.5` except
+`LoopbackRedirectReceiver`, whose signatures are unchanged): `JwksCacheOptions::runtime`,
+`LoopbackReceiverOptions::runtime`, `CachingAccessTokenProvider::stop()` and its
+constructor with an acquisition wait timeout. Appendix C does not list them yet.
+
+### N.3 Named behaviour changes
+
+1. A parked request is verified again at most once; a repeated verification that still does
+   not match the request is answered 401 `invalid_token`.
+2. A re-deferring pass is marked on its own result; an application answer with status 0 is
+   answered 500 and never written to the wire.
+3. `stop()` waits for a second pass that is already on its way; a pass that starts after
+   `stop()` settled its request answers 503 without running the handler.
+4. With an asynchronous token verifier and no verification executor, a request whose
+   verification had to wait is answered 503 by `stop()` at once, as with an executor.
+5. A deferred request whose server is gone when its verification completes is answered 503.
+6. `LoopbackRedirectReceiver::stop()` ends a parked wait with a network-failure error; a
+   second concurrent waiter is refused; a moved-from receiver behaves like a stopped one.
+7. Followers of a token acquisition have no deadline of their own unless the application
+   gives one.
+8. A schema compile during process exit can be refused with "Schema compilation is
+   unavailable while the process exits."; validation against cached schemas keeps working.
+9. A runtime that owns its threads starts four lookup threads with its first authorization
+   or discovery lookup, and constructs the JSON-schema statics when it is created (measured
+   once: about 0.5 ms on the first `Runtime::create`).
+
+### N.4 Review rounds
+
+Four rounds by reviewers that had not seen the implementation; each fix has a regression
+that failed on the tree before it.
+
+| Round | Findings | Disposition |
+|---|---|---|
+| 1 | P1: auth exchanges starved on the shared blocking pool (eight callers, none served). P2: one resolver thread shared with the transports; the re-deferral flag race that sent an empty 200 (older than AUX on the handler path); a retrieval outliving its cache; an exit-time compile reading destroyed statics | All fixed |
+| 2 | P2: four stalled lookups starved every lookup; shutdown waited for a queued lookup; a blocking `resolve()` on the blocking pool waited behind itself. P1 remainder: exit-time compiles outside the shared runtime's join | All fixed; the two tests that had been rewritten to assert retrieval off the calling thread (JWV-P-308, JWV-P-404) were restored to their original assertions |
+| 3 | P2: a handler could start after `stop()` returned when a pass was already hopped (older than AUX for the executor branch). P2, Windows, reasoned: the exit sentinel's join could hang process exit | Fixed; on Windows the sentinel closes without joining |
+| 4 | P1, narrow: a pass handed over after `stop()` closed the scope could start its handler after the deferred-request deadline released the covering hold | Fixed with the reviewer's change; no fifth independent round was run |
+
+### N.5 Open after AUX (for the owner)
+
+1. **Allow-list approvals.** Five entries are new or raised against `main` and carry no
+   `approved_by`, so the lint lane's `--against` check fails until they are approved:
+   `src/auth/client_registration.cpp` mutex (new), `src/auth/oauth_token_endpoint.cpp`
+   future_wait (new) and mutex (1 to 2), `src/auth/resource_authorization_session.cpp`
+   future_wait (new) and mutex (new). Four of the five are primitives that moved out of
+   public headers, which the check does not scan. The remaining AUX entries were relabelled
+   `keep` with justifications; six `jwt_jwks_cache.cpp` entries and three deferred
+   `this_capture` entries are gone.
+2. **GAP-P-910** (a `resolve()` on the refresh executor's own thread with an unbounded
+   `fetchTimeout`) cannot be made to answer without breaking JWV-P-311, which requires
+   waited-for retrievals on the refresh executor. It stays `prefix`; the header states the
+   restriction. Decision needed: delete it, or change JWV-P-311.
+3. **`stop()` and a handler that deferred its answer.** After a deferred verification,
+   `stop()` answers 503 at once to a request whose handler is still working on a deferred
+   answer, and that answer is dropped. This is the HSV behaviour for the executor branch
+   (pinned by a GAP case) and now also applies to the asynchronous verifier. It contradicts
+   the sentence in `http_server_runtime.hpp` that `stop()` waits for an in-flight handler.
+4. **Stop delivery** to a built-in exchange needs a free I/O thread of its runtime and never
+   arrives on a manual runtime nobody drives; the deadline then ends the exchange
+   (documented). Changing it means changing `CancelSource`.
+5. **A custom `tokenHttpExecutor`**: the SDK's own DNS preflight of the token host ignores the
+   session's stop (30 s per hop). The stop would have to pass through
+   `detail::validateTokenEndpointHost`, `executeTokenRequestWithPolicy`, `requestToken` and
+   the grant closures of both providers.
+6. **`Runtime::shared()` after its static is destroyed** is undefined behaviour for every
+   caller during late exit; the auth helpers now reach it too. Fix shape: a holder that is
+   never destroyed, ended by an `atexit` handler.
+7. **Not from AUX, found by the reviewers:** `Validator::validateInstanceAgainstSchema`
+   overflows the stack on a self-referencing `$ref` (a peer-supplied schema can crash the
+   process) and throws on `{"enum":3}`; the matrix cells
+   `token-provider-or-verifier/drop` crash with SIGSEGV although their record says timeout;
+   the cell `runner-stateful/request-in-flight-with-timeout/two-origins-at-once/stop` is
+   intermittent and not marked so.
+8. **Tests that still assert little:** GAP-N-902 checks header text; GAP-P-901 to P-904 use
+   the metadata route as "the other request"; GAP-N-951 shows its defect only under
+   ThreadSanitizer.
+9. **Windows:** the lookup threads, the exit sentinel without a join and the two child-process
+   regressions (skipped there) have not run on Windows.
+10. **`HttpResumeFunction` called more than once.** Its public comment says only the first call
+    counts, but the runtime runs every continuation handed to it while the wait is open. A
+    pass over the request is covered by the gate; a continuation that is plain application
+    code is not. Not changed, not tested.
+
+### N.6 Audit of the 17 allow-list entries labelled SRV, HSV and STD
+
+Read-only audit by a reviewer agent on 2026-12-18 (code read, nothing built). All 17 entries
+are stale under their labels. No fix has been started: starting one is the owner's call.
+
+| # | Finding | Kind |
+|---|---|---|
+| 1 | The 20 core-handler lambdas of `src/server/server_core_handlers.cpp` capture the server core as a raw pointer. A handler that drops the last `Server` handle on a bare server (no runner) frees the core, and the wrapper then reads it (`respondModernDecorated`, `launchModernToolTask`). Both runners keep the server alive, so only a bare `Server` is exposed; the matrix has no such cell | Defect (use after free), reasoned |
+| 2 | `src/server/streamable_http_runner.cpp` still owns two live `boost::asio::thread_pool`s (a 4-thread completion pool per runner and a 2-thread session-stop pool), against rule M1, row CM-01 and the `sharedCompletionPool` row of Appendix C. The "+4 idle threads" of the H.3 and I.3 thread records probably come from here | Work not done |
+| 3 | The blocking `loadStatelessServer` path (from `handleNotification` and `handleResponse`) never runs the deferred stateless re-entries, so a request deferred behind it gets 503 after the 30 s deferral timeout and `stop()` waits that long | Defect, reasoned |
+| 4 | `waitLocked` in `src/util/tasks.cpp` takes a lock by reference (target: none outside auth) | Work not done, no hazard |
+| 5 | Four deferred `this` plus keep-alive captures in the HTTP server POST and legacy paths, the runner's deferred completion, and the live-tail close relay are safe but not in the target form | Work not done, no hazard |
+| 6 | Eleven entries are leaf mutexes or immediate lambdas and need only a real justification and the label `keep` (texts drafted in the audit); the transport mutex's current text is wrong, and the relay mutex is not a leaf (order relay, then transport) | Text, owner approval |
+
+The `tasks/result` wait named in section 6.8 is done (`onTaskTerminal`); the condition variable
+that remains in `tasks.cpp` serves the task-input wait and the bounded cancellation wait.
+
+### N.7 Local gates of the AUX tree (macOS, 2026-12-19)
+
+Run on the working tree that the AUX commit records, after the last fix: Release with the
+interop and conformance lanes 272 of 272 (the nine known-gap tests excluded, as the lanes
+expect them to fail); auth-off 120 of 120 plus the disabled-client test; AddressSanitizer 142 of
+142; ThreadSanitizer 142 of 142; repository checks 7 of 7; the concurrency policy at 120
+enforced matches against 61 entries (129 against 65 on `main`). Not run: Linux, Windows, the
+coverage lane, GitLab CI - the branch is not pushed, and the lint lane would refuse the five
+unapproved allow-list entries of N.5.
