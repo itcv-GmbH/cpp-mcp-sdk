@@ -2608,3 +2608,9 @@ gone the instant its last application-held reference is dropped, while the conne
 cancelled operations may still finish on the runtime's threads for a moment after `stop()` has
 returned. The case now waits for that (bounded). The five changed binaries then passed 12 of 12
 runs each in a Linux container limited to two CPUs with two busy loops beside them.
+
+**Record of the branch: pipeline 33064 on `e78e796c`.** 15 of 15 jobs green, every lane on its
+full suite, evidence gate green, 49 minutes wall (the Windows build and the Linux
+ThreadSanitizer lane are the long poles at 47 minutes; the two coverage jobs took 23 and 33
+minutes). This commit, with the L8 and L9 records of P.5 taken on its code, is the candidate for
+gate M5; the declaration is the owner's.
