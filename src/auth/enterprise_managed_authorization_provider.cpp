@@ -34,6 +34,7 @@
 #include "mcp/auth/oauth_token_result.hpp"
 #include "mcp/auth/oauth_token_success.hpp"
 #include "mcp/detail/ascii.hpp"
+#include "mcp/detail/cancel_source.hpp"
 #include "mcp/detail/url.hpp"
 
 // NOLINTBEGIN(llvm-prefer-static-over-anonymous-namespace)
@@ -124,7 +125,10 @@ auto computeReuseUntil(std::chrono::system_clock::time_point now, std::chrono::s
   return saturatingAddNonNegativeSeconds(now, effectiveLifetime);
 }
 
-auto validateTokenEndpoint(const AuthorizationServerMetadata &metadata, const OAuthHttpSecurityPolicy &policy, detail::TokenEndpointHostCheckMode hostCheckMode) -> void
+auto validateTokenEndpoint(const AuthorizationServerMetadata &metadata,
+                           const OAuthHttpSecurityPolicy &policy,
+                           detail::TokenEndpointHostCheckMode hostCheckMode,
+                           const mcp::detail::CancelToken &stop) -> void
 {
   if (!metadata.tokenEndpoint.has_value())
   {
@@ -155,12 +159,12 @@ auto validateTokenEndpoint(const AuthorizationServerMetadata &metadata, const OA
     throw OAuthClientError(OAuthClientErrorCode::kSecurityPolicyViolation, "token_endpoint must use HTTPS");
   }
 
-  detail::validateTokenEndpointHost(parsed->host, policy, hostCheckMode);
+  detail::validateTokenEndpointHost(parsed->host, policy, hostCheckMode, stop);
 }
 
 auto validateResourceGrantTarget(const GrantTarget &target, const OAuthResourceAuthorizationOptions &options) -> void
 {
-  validateTokenEndpoint(target.authorizationServer, options.tokenEndpointSecurityPolicy, target.tokenEndpointHostCheckMode);
+  validateTokenEndpoint(target.authorizationServer, options.tokenEndpointSecurityPolicy, target.tokenEndpointHostCheckMode, target.stop);
   const ClientAuthenticationMethod method = selectClientAuthenticationMethod(target.authorizationServer, target.client);
   if (method == ClientAuthenticationMethod::kPrivateKeyJwt && target.client.assertionLifetime <= std::chrono::seconds::zero())
   {
@@ -419,7 +423,7 @@ struct EnterpriseGrant
   /// RFC 8693 token exchange at the IdP for an ID-JAG (ID-JAG draft-04 section 4.3).
   auto exchangeIdentityAssertion(const GrantTarget &target, const OAuthResourceAuthorizationOptions &options, std::chrono::system_clock::time_point now) const -> IdentityGrant
   {
-    validateTokenEndpoint(identity.identityProvider, options.tokenEndpointSecurityPolicy, target.tokenEndpointHostCheckMode);
+    validateTokenEndpoint(identity.identityProvider, options.tokenEndpointSecurityPolicy, target.tokenEndpointHostCheckMode, target.stop);
     EnterpriseIdentityAssertion assertion = identity.identityAssertion();
     if (assertion.subjectToken.empty())
     {
@@ -443,7 +447,7 @@ struct EnterpriseGrant
     request.securityPolicy = options.tokenEndpointSecurityPolicy;
     request.clock = options.clock;
 
-    OAuthTokenResult result = detail::requestToken(request, options.tokenHttpExecutor, target.tokenEndpointHostCheckMode);
+    OAuthTokenResult result = detail::requestToken(request, options.tokenHttpExecutor, target.tokenEndpointHostCheckMode, target.stop);
     if (const auto *error = std::get_if<OAuthTokenErrorResponse>(&result); error != nullptr)
     {
       throw EnterpriseAuthorizationError(exchangeErrorReason(error->error), *error);
@@ -480,7 +484,7 @@ struct EnterpriseGrant
     request.client = target.client;
     request.securityPolicy = options.tokenEndpointSecurityPolicy;
     request.clock = options.clock;
-    return detail::requestToken(request, options.tokenHttpExecutor, target.tokenEndpointHostCheckMode);
+    return detail::requestToken(request, options.tokenHttpExecutor, target.tokenEndpointHostCheckMode, target.stop);
   }
 
   EnterpriseManagedAuthorizationOptions identity;

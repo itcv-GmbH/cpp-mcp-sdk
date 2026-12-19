@@ -14,6 +14,7 @@
 #include <mcp/auth/oauth_resource_authorization_options.hpp>
 #include <mcp/auth/oauth_scope_set.hpp>
 #include <mcp/auth/oauth_token_result.hpp>
+#include <mcp/detail/cancel_source.hpp>
 
 namespace mcp::auth::detail
 {
@@ -62,6 +63,9 @@ public:
     /// Whether the session's tokenHttpExecutor is the SDK's built-in connect-time-filtered
     /// executor or a custom executor requiring strict pre-flight DNS checks.
     TokenEndpointHostCheckMode tokenEndpointHostCheckMode = TokenEndpointHostCheckMode::kStrictPreflight;
+    /// Cancelled when the session ends: every token request and token endpoint host check of
+    /// the grant takes it (detail::requestToken(), detail::validateTokenEndpointHost()).
+    mcp::detail::CancelToken stop;
   };
 
   /// Performs one token acquisition. `options` has its defaults resolved.

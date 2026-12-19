@@ -78,3 +78,34 @@ record). Without it a full run runs out of ephemeral ports (`-32603 Failed to se
 
 CM-17 compares `throughput_rps` and `latency_ms.p50` of the concurrency-64 runs against the baseline record of the same
 machine and build type; more than 10 % worse is a regression.
+
+# Schema validator fuzzer (`mcp_sdk_schema_fuzz`)
+
+`mcp::schema::Validator` refuses, before jsoncons compiles them, the schemas whose compile or evaluation would recurse
+without a bound, by reconstructing how jsoncons resolves references. The fuzzer checks that reconstruction against the
+pinned jsoncons version: it generates schemas that mix identifiers, anchors, dynamic and recursive references,
+unknown-keyword content, dialect changes, external documents, `$schema` values in the other spellings of a dialect
+(without or with a trailing `#`, `https` for draft 7), member names with percent-encoded octets and references that
+spell them byte for byte, references and `$recursiveAnchor` values of other JSON types, regular expressions with
+thousands of nested groups or characters, and `const`, `enum` and `uniqueItems` comparisons of values nested up to 45
+deep, and validates an instance against each on a thread with a 512 KiB stack. In a third of the cases the resolver
+also serves documents for URIs on json-schema.org, half of them naming their own URI as their dialect. Run it after a
+jsoncons upgrade, in a Release and an AddressSanitizer build.
+
+```sh
+cmake -S . -B build/fuzz -G Ninja -DCMAKE_BUILD_TYPE=Release -DMCP_SDK_SCHEMA_FUZZ=ON
+cmake --build build/fuzz --target mcp_sdk_schema_fuzz
+mkdir -p fuzz-out && build/fuzz/tests/mcp_sdk_schema_fuzz run fuzz-out 1 300
+```
+
+`run <dir> <first-seed> <seconds>` evaluates one case per seed in worker processes, writes each case to
+`<dir>/current.json` before evaluating it, and restarts a worker that crashed at the next seed. It prints the number of
+schemas tried and of findings, and exits 0 only without findings: `crash_<seed>_<ending>.json` (a signal, or the exit
+status of a sanitizer report), `hang_<seed>.json` (a case that took longer than `MCP_SCHEMA_FUZZ_HANG_MS`
+milliseconds, 10000 by default) and `exception_<seed>.json` (an exception escaped the validator).
+`MCP_SCHEMA_FUZZ_2020=1` restricts the root dialect to 2020-12 and draws more dynamic references and deep instances.
+POSIX only; it is not a CTest test.
+
+`replay <case.json>` evaluates one case the same way and prints the diagnostics. `schema_fuzz_minimize.py
+<mcp_sdk_schema_fuzz> <case.json> <out.json>` reduces a crashing case; add the reduced schema to the bypass cases of
+`tests/schema_validation_test.cpp`.

@@ -126,6 +126,9 @@ auto Server::Core::registerTool(ToolDefinition definition, ToolHandler handler) 
 auto Server::Core::unregisterTool(std::string_view name) -> bool
 {
   bool removed = false;
+  // Declared before the lock: the handler of the removed tool is destroyed
+  // after the lock is released.
+  ToolHandler removedHandler;
 
   {
     const std::scoped_lock lock(toolsMutex_);
@@ -153,6 +156,7 @@ auto Server::Core::unregisterTool(std::string_view name) -> bool
           }
         }
       }
+      std::swap(removedHandler, iter->handler);
       tools_.erase(iter);
       removed = true;
     }

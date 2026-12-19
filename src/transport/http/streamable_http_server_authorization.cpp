@@ -1,5 +1,7 @@
 #include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <cstdint>
 #include <future>
 #include <memory>
 #include <optional>
@@ -496,11 +498,12 @@ auto StreamableHttpServer::Impl::verifyBlocking(const auth::OAuthServerAuthoriza
 
 /// Row G-79: marks the deferred wait of a request on the frame-holding path (the runner's) as
 /// server-settleable and hands the stop path the resume to settle it through, so stop()
-/// answers the request with a stop error instead of waiting for its verification, and a second
-/// pass over it can defer it again instead of waiting for a handler that defers. Returns the
-/// record, null for every other request. Called on the thread that runs the first pass, before
-/// the runtime's wait reads the record; a second pass that verifies again finds the record
-/// marked by its first pass, which the stop path may read by now, so it is left as it is.
+/// answers the request with a stop error instead of waiting for its verification (until a pass
+/// goes on to the request's handler, whose answer stop() waits for), and a second pass over it
+/// can defer it again instead of waiting for a handler that defers. Returns the record, null for
+/// every other request. Called on the thread that runs the first pass, before the runtime's wait
+/// reads the record; a second pass that verifies again finds the record marked by its first
+/// pass, which the stop path may read by now, so it is left as it is.
 static auto markServerSettleable(const AuthorizationPass &pass) -> std::shared_ptr<detail::DeferredSettleRecord>
 {
   if (pass.request == nullptr || (*pass.request)->deferredSettle == nullptr)
@@ -528,11 +531,18 @@ auto StreamableHttpServer::Impl::verifyWithoutWaiting(const auth::OAuthServerAut
   }
 
   // Whatever thread learns the result only queues the second pass: it runs
-  // on an I/O worker of the request's connection.
+  // on an I/O worker of the request's connection. The completion of a repeated
+  // verification is a later call of the request's resume: it is announced on
+  // the settle record first, so the request's deferred wait delivers it.
+  const bool repeated = pass.verified != nullptr;
   auth::OAuthTokenVerificationCallback completion =
-    [request = *pass.request, resume = *pass.resume, secondPass = *pass.secondPass, verificationRequest](std::optional<auth::OAuthTokenVerificationResult> result) -> void
+    [request = *pass.request, resume = *pass.resume, secondPass = *pass.secondPass, verificationRequest, repeated](std::optional<auth::OAuthTokenVerificationResult> result) -> void
   {
     auto verified = std::make_shared<const DeferredVerification>(DeferredVerification {verificationRequest, std::move(result)});
+    if (repeated)
+    {
+      request->deferredSettle->announcedResumes.fetch_add(1U);
+    }
     resume([request, secondPass, verified = std::move(verified)]() -> ServerResponse { return secondPass(*request, *verified); });
   };
 
@@ -668,6 +678,11 @@ auto StreamableHttpServer::Impl::authorizeRequest(const ServerRequest &request, 
   }
 
   validation.authorizationContext = verificationResult.authorizationContext;
+  if (request.deferredSettle != nullptr)
+  {
+    // The request goes on to its handler: stop() now waits for its answer instead of settling it.
+    request.deferredSettle->handlerEntered.store(true);
+  }
   return std::nullopt;
 }
 
@@ -712,6 +727,87 @@ enum class RepeatedVerification : std::uint8_t
   kSpent,
 };
 
+namespace
+{
+/// The answer a handler gives through its resume on a pass that defers its request again when
+/// the handler defers (deferredRequestPass). That answer is a later call of the request's resume
+/// only once the pass knows the handler deferred: it is then announced on the settle record and
+/// handed to the request's resume. An answer given while the handler still runs waits for that;
+/// an answer to a request the pass answered at once, and every answer after the first, is
+/// dropped (StreamableRequestResume: only the first call counts).
+class ReDeferredAnswer
+{
+public:
+  ReDeferredAnswer(HttpResumeFunction resume, std::shared_ptr<detail::DeferredSettleRecord> settleRecord)
+    : resume_(std::move(resume))
+    , settleRecord_(std::move(settleRecord))
+  {
+  }
+
+  /// The handler gave its answer; any thread.
+  auto give(HttpResponseContinuation answer) -> void
+  {
+    if (given_.exchange(true))
+    {
+      return;
+    }
+
+    answer_ = std::move(answer);
+    Phase phase = Phase::kHandling;
+    if (!phase_.compare_exchange_strong(phase, Phase::kGiven) && phase == Phase::kDeferred)
+    {
+      deliver();
+    }
+  }
+
+  /// The pass's handling returned @p response. With one the pass answered the request at once,
+  /// and an answer the handler gives is dropped; the response enters the delivery as the
+  /// application's answer, so a status 0 does not read as the re-deferral marker. Without one
+  /// the handler deferred, and the pass defers the request again: the handler's answer goes on
+  /// to the request's resume. Returns the pass's result.
+  auto handlerReturned(std::optional<ServerResponse> response) -> ServerResponse
+  {
+    if (response.has_value())
+    {
+      phase_.store(Phase::kAnswered);
+      return detail::applicationAnswer(std::move(*response));
+    }
+
+    if (phase_.exchange(Phase::kDeferred) == Phase::kGiven)
+    {
+      deliver();
+    }
+    return detail::reDeferredResult();
+  }
+
+private:
+  enum class Phase : std::uint8_t
+  {
+    /// The handler runs.
+    kHandling,
+    /// The handler gave its answer before the pass learned how the handler ended.
+    kGiven,
+    /// The handler deferred: an answer goes on to the request's resume.
+    kDeferred,
+    /// The pass answered the request at once: an answer is dropped.
+    kAnswered,
+  };
+
+  auto deliver() -> void
+  {
+    settleRecord_->announcedResumes.fetch_add(1U);
+    resume_(std::move(answer_));
+  }
+
+  HttpResumeFunction resume_;
+  std::shared_ptr<detail::DeferredSettleRecord> settleRecord_;
+  std::atomic<bool> given_ {false};
+  std::atomic<Phase> phase_ {Phase::kHandling};
+  HttpResponseContinuation answer_;
+};
+
+}  // namespace
+
 /// The pass that repeats a request deferred by handleRequestDeferrable() once its verification
 /// is known. It runs inside the continuation handed to @p resume: on an I/O worker of the
 /// request's connection, or on the handler executor when the runtime hops second passes.
@@ -731,7 +827,9 @@ enum class RepeatedVerification : std::uint8_t
 ///   request whose repeated verification does not match it either is refused as for a
 ///   verification that could not complete (401 invalid_token).
 /// - A handler that defers, when the transport wait is server-settleable (the settle record
-///   carries a settle resume): the re-established wait is then settleable by cancel at stop.
+///   carries a settle resume): the re-established wait then receives the handler's answer through
+///   the resume chain (ReDeferredAnswer). stop() waits for that answer: the pass went on to the
+///   handler (DeferredSettleRecord::handlerEntered).
 ///
 /// Without that channel the pass waits: for the verifier when the verification no longer
 /// matches, and for a handler that defers. A handler that answers at once never defers.
@@ -774,17 +872,18 @@ static auto deferredRequestPass(std::weak_ptr<ServerCore> server, std::shared_pt
       pass.secondPass = &nextPass;
     }
 
+    // On a pass that can defer the request again, the handler's answer goes on through the
+    // session's resume chain; the re-established transport wait receives it on the strand.
     const bool reDeferable =
       deferredRequest.deferredSettle != nullptr && deferredRequest.deferredSettle->serverSettleable && static_cast<bool>(deferredRequest.deferredSettle->settleResume);
+    const std::shared_ptr<ReDeferredAnswer> reDeferredAnswer = reDeferable ? std::make_shared<ReDeferredAnswer>(resume, deferredRequest.deferredSettle) : nullptr;
     const auto promise = std::make_shared<std::promise<ServerResponse>>();
     std::future<ServerResponse> answer = promise->get_future();
-    const HttpResumeFunction streamableResume = [resume, promise, reDeferable](HttpResponseContinuation continuation) -> void
+    const HttpResumeFunction streamableResume = [promise, reDeferredAnswer](HttpResponseContinuation continuation) -> void
     {
-      if (reDeferable)
+      if (reDeferredAnswer != nullptr)
       {
-        // Deliver the answer straight through the session's resume chain; the
-        // re-established transport wait receives it on the strand.
-        resume(std::move(continuation));
+        reDeferredAnswer->give(std::move(continuation));
       }
       else
       {
@@ -806,18 +905,18 @@ static auto deferredRequestPass(std::weak_ptr<ServerCore> server, std::shared_pt
       return detail::reDeferredResult();
     }
 
+    if (reDeferredAnswer != nullptr)
+    {
+      // An answer at once is the pass's result; a handler that deferred makes the pass defer the
+      // request again instead of blocking, and its answer (or the deadline) completes the wait.
+      return reDeferredAnswer->handlerReturned(std::move(response));
+    }
+
     if (response.has_value())
     {
       // A route handler's answer enters the delivery here, before the runtime's wait reads the
       // pass's result: an application's status 0 must not read as the re-deferral marker.
       return detail::applicationAnswer(std::move(*response));
-    }
-
-    if (reDeferable)
-    {
-      // The handler deferred: propagate the deferral instead of blocking. The
-      // eventual streamableResume (or the cancel-settle at stop) completes the wait.
-      return detail::reDeferredResult();
     }
 
     ServerResponse answered = answer.get();
@@ -832,12 +931,16 @@ auto StreamableHttpServer::handleRequestDeferrable(const std::shared_ptr<const S
     throw std::invalid_argument("handleRequestDeferrable requires a request and a resume function");
   }
 
-  const DeferredRequestPass secondPass = deferredRequestPass(std::weak_ptr<Impl>(impl_), request, resume, RepeatedVerification::kAllowed);
+  // The request runs user code - the scopes resolver, the token verifier, route and request
+  // handlers - that may release the last handle of this server: the call holds the state it
+  // runs on until it returns.
+  const std::shared_ptr<Impl> impl = impl_;
+  const DeferredRequestPass secondPass = deferredRequestPass(std::weak_ptr<Impl>(impl), request, resume, RepeatedVerification::kAllowed);
   AuthorizationPass pass;
   pass.request = &request;
   pass.resume = &resume;
   pass.secondPass = &secondPass;
-  std::optional<ServerResponse> response = impl_->handleRequest(*request, pass, resume);
+  std::optional<ServerResponse> response = impl->handleRequest(*request, pass, resume);
   if (pass.deferred)
   {
     return std::nullopt;

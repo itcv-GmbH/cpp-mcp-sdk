@@ -114,9 +114,14 @@ static auto isValidFormStringKeyword(std::string_view key, const jsonrpc::JsonVa
   {
     return true;
   }
-  if (key == "title" || key == "description" || key == "default" || key == "pattern")
+  if (key == "title" || key == "description" || key == "default")
   {
     return value.is_string();
+  }
+  if (key == "pattern")
+  {
+    // The standard library compiles the pattern with recursion that grows with it.
+    return value.is_string() && schema::isPatternWithinBounds(value.as_string_view());
   }
   if (key == "minLength" || key == "maxLength")
   {

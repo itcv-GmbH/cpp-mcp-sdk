@@ -36,6 +36,7 @@
 #include "mcp/detail/ascii.hpp"
 #include "mcp/detail/async_scope.hpp"
 #include "mcp/detail/blocked_address.hpp"
+#include "mcp/detail/cancel_source.hpp"
 #include "mcp/detail/completion.hpp"
 #include "mcp/detail/url.hpp"
 #include "mcp/transport/http/header.hpp"
@@ -488,6 +489,7 @@ struct ResourceAuthorizationSession::Core : std::enable_shared_from_this<Resourc
     grantTarget.client = options.client;
     grantTarget.client.issuer = grantTarget.authorizationServer.issuer;
     grantTarget.tokenEndpointHostCheckMode = tokenEndpointHostCheckMode;
+    grantTarget.stop = stopSource.token();
     // The token cache stores this closure, and the session core owns the token cache: the
     // closure holds the core weakly, and a call keeps it alive while the grant runs.
     auto acquire = [weakCore = weak_from_this(), grantTarget]() -> OAuthTokenResult
@@ -573,7 +575,8 @@ struct ResourceAuthorizationSession::Core : std::enable_shared_from_this<Resourc
   std::shared_ptr<CachingAccessTokenProvider> tokens;
   std::shared_ptr<Discovery> inFlightDiscovery;
   bool stopped = false;
-  /// Cancelled by stop(): the built-in token executor and the discovery retrievals end with it.
+  /// Cancelled by stop(): the built-in token executor, the discovery retrievals and the token
+  /// endpoint checks and requests of the grant end with it.
   mcp::detail::CancelSource stopSource;
 };
 

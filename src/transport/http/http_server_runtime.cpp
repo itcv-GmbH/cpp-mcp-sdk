@@ -147,6 +147,12 @@ struct ServerSharedState
   /// Tracks the running request-handler frames so stop() can wait for them without
   /// self-joining. Replaced at each start().
   ::mcp::detail::AsyncScope handlerScope;
+  /// Counts the stop() calls whose handler-scope join returned; only the stop()
+  /// that ends a run joins. While a handler call holds its frame only a join
+  /// that excludes that frame - one on the call's own thread, a stop() called
+  /// from inside the handler - can return, so a call that sees the count change
+  /// stopped the runtime itself.
+  std::atomic<std::uint64_t> stopJoinsDone {0U};
   /// Tracks the acceptor close dispatched by stop(): stop() waits for the close only
   /// when the caller can yield to run it (a caller running an I/O handler of the
   /// runtime is the thread the queued close needs, and waiting for it would block
@@ -712,13 +718,18 @@ struct SessionRequestHandler
 /// (HttpServerOptions::deferredRequestTimeout, answered with 503) and gives
 /// the session's cancel() (HttpServerRuntime::stop) something to abort. The
 /// first of resume, deadline and cancel settles the request; the others then
-/// do nothing.
+/// do nothing. The wait delivers the first call of the request's resume; a
+/// later call is delivered only when the settle record announced it (the
+/// request was deferred again), and any other is ignored unrun.
 ///
 /// A frame-holding deferral (SessionRequestHandler::holdsFrameAcrossDeferral)
 /// additionally holds a handler-scope lease across the deferral: handlerActive_
 /// stays set until the answer is delivered, so cancel() skips while the
 /// request's handler is still running and stop() waits for the delivery
-/// instead of settling the wait out from under it.
+/// instead of settling the wait out from under it. The stop path settles a
+/// server-settleable wait itself only while the request still waits for its
+/// verification: once a pass went on to the request's handler, stop() waits
+/// for the handler's answer like for any other.
 ///
 /// Every continuation the wait delivers (a second pass, the answer the resume
 /// chain brings, the stop path's settle) is in flight from deliverSecondPass()
@@ -771,6 +782,10 @@ protected:
   /// null otherwise): when the authorization step marked it server-settleable,
   /// the request's wait may be settled by the stop path with a stop-error
   /// answer instead of waiting for the kept verification task (row G-79).
+  /// On a cancelled session a plain deferral ends here without an answer; a
+  /// frame-holding one stands with its lease all the same - cancel() skipped
+  /// while its handler call ran - so stop() waits for the answer the call
+  /// deferred, or for the deadline.
   auto awaitDeferredResponse(unsigned httpVersion, std::optional<HoldLease> holdLease, std::shared_ptr<detail::DeferredSettleRecord> settleRecord) -> void
   {
     Derived &session = derived();
@@ -781,7 +796,7 @@ protected:
       serverSettleable_ = true;
     }
 
-    if (session.cancelled_ && !serverSettleable_)
+    if (session.cancelled_ && !holdLease.has_value())
     {
       session.finish();
       return;
@@ -808,7 +823,7 @@ protected:
       return;
     }
 
-    if (session.cancelled_)
+    if (session.cancelled_ && serverSettleable_)
     {
       settleServerSettleableWait();
     }
@@ -861,10 +876,11 @@ protected:
   /// pass that deferred the request again returns the re-deferred result
   /// (detail::isReDeferredResult), which leaves the wait standing for the answer the resume chain
   /// delivers later, the cancel-settle at stop, or the deadline - and once no other continuation
-  /// is in flight on a cancelled session, the stop path settles it then. Any other result is the
-  /// answer and is delivered. Only such a wait carries passes, so on any other wait a status 0
-  /// is an application's result, which sendResponse() answers with 500. Each result carries its
-  /// own meaning, so the order in which the results of chained passes reach the strand does not
+  /// is in flight on a cancelled session, the stop path settles it then, unless a pass went on to
+  /// the request's handler, whose answer stop() waits for. Any other result is the answer and is
+  /// delivered. Only such a wait carries passes, so on any other wait a status 0 is an
+  /// application's result, which sendResponse() answers with 500. Each result carries its own
+  /// meaning, so the order in which the results of chained passes reach the strand does not
   /// matter. A result arriving after the wait was settled is dropped (first-wins, no throw).
   auto finishHoppedDelivery(unsigned httpVersion, http::ServerResponse result, HoldLease hold) -> void
   {
@@ -880,7 +896,7 @@ protected:
     if (serverSettleable_ && detail::isReDeferredResult(result))
     {
       keepPassHold(std::move(hold));
-      if (passesInFlight_ == 0U && derived().cancelled_)
+      if (passesInFlight_ == 0U && derived().cancelled_ && stopMaySettle())
       {
         settleServerSettleableWait();
       }
@@ -911,10 +927,12 @@ protected:
   /// answer instead of skipping under the held frame. Not while a
   /// continuation is in flight: it may start the request's handler, so
   /// cancel() skips under the held frame and stop() waits for it; a pass
-  /// that defers the request again settles it (finishHoppedDelivery).
+  /// that defers the request again for a repeated verification settles it
+  /// (finishHoppedDelivery). Never once a pass went on to the request's
+  /// handler: stop() then waits for the handler's answer.
   auto settleServerSettleableWaitOnCancel() -> bool
   {
-    if (!serverSettleable_ || deferredPhase_ != DeferredPhase::kWaiting || passesInFlight_ > 0U)
+    if (deferredPhase_ != DeferredPhase::kWaiting || passesInFlight_ > 0U || !stopMaySettle())
     {
       return false;
     }
@@ -943,6 +961,7 @@ protected:
     settleRecord_->verifierGate.store(true);
     if (settleRecord_->settleResume)
     {
+      settleRecord_->announcedResumes.fetch_add(1U);
       settleRecord_->settleResume([]() -> http::ServerResponse { return detail::shuttingDownResponse(); });
     }
   }
@@ -1023,8 +1042,35 @@ private:
     deferredHoldLease_.reset();
   }
 
+  /// The stop path may settle this wait with a stop-error answer: the
+  /// authorization step made it server-settleable, and no pass over the
+  /// request has gone on to its handler (DeferredSettleRecord::handlerEntered).
+  [[nodiscard]] auto stopMaySettle() const -> bool { return serverSettleable_ && !settleRecord_->handlerEntered.load(); }
+
+  /// Admits one call of the request's resume: its first, and one more for each
+  /// call the settle record announced (DeferredSettleRecord::announcedResumes).
+  /// Any other call is the resume called again, which is ignored.
+  auto admitResume() -> bool
+  {
+    const std::uint32_t announced = settleRecord_ != nullptr ? settleRecord_->announcedResumes.load() : 0U;
+    if (resumesAdmitted_ > announced)
+    {
+      return false;
+    }
+
+    ++resumesAdmitted_;
+    return true;
+  }
+
   auto onDeferredResume(unsigned httpVersion, http::HttpResponseContinuation continuation) -> void
   {
+    if (deferredPhase_ == DeferredPhase::kSettled || !admitResume())
+    {
+      // The request is resolved, or its resume was called again: the call is
+      // ignored and its continuation destroyed unrun.
+      return;
+    }
+
     if (deferredPhase_ == DeferredPhase::kWaiting)
     {
       Derived &session = derived();
@@ -1045,19 +1091,11 @@ private:
       return;
     }
 
-    if (deferredPhase_ != DeferredPhase::kIdle)
-    {
-      return;  // kSettled: the request is resolved; this resume is ignored
-    }
-
     // kIdle: the handler has not answered yet, so whether this request defers
-    // is undecided. Keep the first resume; the invocation's completion
+    // is undecided. Keep the resume; the invocation's completion
     // (awaitDeferredResponse) delivers it when the request turns out deferred.
     // If the handler answered at once the kept continuation is destroyed unrun.
-    if (!pendingResume_)
-    {
-      pendingResume_ = std::move(continuation);
-    }
+    pendingResume_ = std::move(continuation);
   }
 
   auto onDeferredTimer(beast::error_code ec) -> void
@@ -1098,8 +1136,11 @@ private:
   /// A resume that arrived while the handler had not answered yet. The
   /// invocation's completion delivers it when the request turns out deferred;
   /// if the handler answered at once it is destroyed unrun. Strand-confined;
-  /// only the first resume is kept.
+  /// only the first resume is kept (admitResume).
   std::optional<http::HttpResponseContinuation> pendingResume_;
+  /// Calls of the request's resume admitted so far (admitResume).
+  /// Strand-confined.
+  std::uint32_t resumesAdmitted_ = 0U;
   /// The handler-scope lease of a frame-holding deferral, kept while its wait
   /// stands and no continuation carries it, so cancel() skips and stop() waits
   /// for the delivery. Strand-confined.
@@ -1123,7 +1164,8 @@ private:
   bool serverSettleable_ = false;
   /// Row G-79: the request's settle record. The stop path flips its verifier
   /// gate and settles the wait through its held resume; a continuation handed
-  /// over without a hold sets the gate too. Strand-confined.
+  /// over without a hold sets the gate too. It counts the resume calls the
+  /// request was deferred again for. Strand-confined.
   std::shared_ptr<detail::DeferredSettleRecord> settleRecord_;
 };
 
@@ -1383,6 +1425,7 @@ private:
                {
                  std::optional<http::ServerResponse> response;
                  std::optional<::mcp::detail::AsyncScope::Lease> holdLease;
+                 bool stoppedFromInside = false;
                  if (holdFrame)
                  {
                    // Frame-holding form: the stack frame covers the handler
@@ -1393,8 +1436,10 @@ private:
                    std::optional<::mcp::detail::AsyncScope::Invocation> frame = self->shared_->handlerScope.tryEnter();
                    if (frame.has_value())
                    {
+                     const std::uint64_t stopJoinsBefore = self->shared_->stopJoinsDone.load();
                      response = guardedHandlerCall(self->options_,
                                                    [self, translated, resume]() -> std::optional<http::ServerResponse> { return self->requestHandler_.call(translated, resume); });
+                     stoppedFromInside = self->shared_->stopJoinsDone.load() != stopJoinsBefore;
                      holdLease = self->shared_->handlerScope.transferToLease(*frame);
                    }
                    else
@@ -1427,7 +1472,7 @@ private:
                    settleRecord = translated->deferredSettle;
                  }
                  asio::post(self->strand_,
-                            [self, response = std::move(response), httpVersion, holdLease = std::move(holdLease), settleRecord]() mutable -> void
+                            [self, response = std::move(response), httpVersion, holdLease = std::move(holdLease), stoppedFromInside, settleRecord]() mutable -> void
                             {
                               if (response.has_value())
                               {
@@ -1436,10 +1481,12 @@ private:
                                 return;
                               }
                               const bool serverSettleable = settleRecord != nullptr && settleRecord->serverSettleable && static_cast<bool>(settleRecord->settleResume);
-                              if (self->cancelled_ && !serverSettleable)
+                              if (self->cancelled_ && !serverSettleable && (!holdLease.has_value() || stoppedFromInside))
                               {
-                                // Shutting down and the handler deferred: the wait was
-                                // never established. Fail the request by closing it.
+                                // Shutting down, and a plain deferral or one whose handler
+                                // call stopped the runtime itself (that stop() returned
+                                // without waiting for it): the wait was never established.
+                                // Fail the request by closing it.
                                 self->handlerActive_ = false;
                                 beast::error_code ec;
                                 self->stream_.socket().cancel(ec);
@@ -1448,7 +1495,9 @@ private:
                               }
                               // Deferred: a plain deferral ends the in-flight mark here;
                               // a frame-holding deferral keeps it (the delivery clears
-                              // it) and moves the lease into the wait. A cancelled
+                              // it) and moves the lease into the wait, on a cancelled
+                              // session too: cancel() skipped under the handler call,
+                              // and stop() waits for the answer it deferred. A cancelled
                               // server-settleable wait is settled by awaitDeferredResponse.
                               if (!holdLease.has_value())
                               {
@@ -1789,6 +1838,7 @@ private:
                {
                  std::optional<http::ServerResponse> response;
                  std::optional<::mcp::detail::AsyncScope::Lease> holdLease;
+                 bool stoppedFromInside = false;
                  if (holdFrame)
                  {
                    // Frame-holding form: the stack frame covers the handler
@@ -1799,8 +1849,10 @@ private:
                    std::optional<::mcp::detail::AsyncScope::Invocation> frame = self->shared_->handlerScope.tryEnter();
                    if (frame.has_value())
                    {
+                     const std::uint64_t stopJoinsBefore = self->shared_->stopJoinsDone.load();
                      response = guardedHandlerCall(self->options_,
                                                    [self, translated, resume]() -> std::optional<http::ServerResponse> { return self->requestHandler_.call(translated, resume); });
+                     stoppedFromInside = self->shared_->stopJoinsDone.load() != stopJoinsBefore;
                      holdLease = self->shared_->handlerScope.transferToLease(*frame);
                    }
                    else
@@ -1833,7 +1885,7 @@ private:
                    settleRecord = translated->deferredSettle;
                  }
                  asio::post(self->strand_,
-                            [self, response = std::move(response), httpVersion, holdLease = std::move(holdLease), settleRecord]() mutable -> void
+                            [self, response = std::move(response), httpVersion, holdLease = std::move(holdLease), stoppedFromInside, settleRecord]() mutable -> void
                             {
                               if (response.has_value())
                               {
@@ -1842,10 +1894,12 @@ private:
                                 return;
                               }
                               const bool serverSettleable = settleRecord != nullptr && settleRecord->serverSettleable && static_cast<bool>(settleRecord->settleResume);
-                              if (self->cancelled_ && !serverSettleable)
+                              if (self->cancelled_ && !serverSettleable && (!holdLease.has_value() || stoppedFromInside))
                               {
-                                // Shutting down and the handler deferred: the wait was
-                                // never established. Fail the request by closing it.
+                                // Shutting down, and a plain deferral or one whose handler
+                                // call stopped the runtime itself (that stop() returned
+                                // without waiting for it): the wait was never established.
+                                // Fail the request by closing it.
                                 self->handlerActive_ = false;
                                 beast::error_code ec;
                                 beast::get_lowest_layer(self->stream_).socket().cancel(ec);
@@ -1854,7 +1908,9 @@ private:
                               }
                               // Deferred: a plain deferral ends the in-flight mark here;
                               // a frame-holding deferral keeps it (the delivery clears
-                              // it) and moves the lease into the wait. A cancelled
+                              // it) and moves the lease into the wait, on a cancelled
+                              // session too: cancel() skipped under the handler call,
+                              // and stop() waits for the answer it deferred. A cancelled
                               // server-settleable wait is settled by awaitDeferredResponse.
                               if (!holdLease.has_value())
                               {
@@ -2067,6 +2123,8 @@ struct HttpServerRuntime::Impl : public std::enable_shared_from_this<HttpServerR
 
     {
       const std::scoped_lock lock(lifecycleMutex_);
+      // A stop() that finds another one under way returns at once: the one
+      // that ends the run waits, and only it gives stop()'s guarantees.
       if (!running_.load())
       {
         return;
@@ -2132,6 +2190,7 @@ struct HttpServerRuntime::Impl : public std::enable_shared_from_this<HttpServerR
     // bounded. No thread is joined and no fixed duration is waited.
     shared_->handlerScope.close();
     shared_->handlerScope.join();
+    shared_->stopJoinsDone.fetch_add(1U);
 
     // Wait for the acceptor close - but only when the caller can yield to run
     // it. The close is queued on the accept strand over the runtime's I/O

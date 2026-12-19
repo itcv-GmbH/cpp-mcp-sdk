@@ -31,7 +31,12 @@ struct OAuthServerAuthorizationOptions
   /// repeated verification that still does not match the request is answered 401 with
   /// `error="invalid_token"`, the same answer as for a verification that could not complete.
   ///
-  /// A parked request waits at most HttpServerOptions::deferredRequestTimeout.
+  /// A parked request waits at most HttpServerOptions::deferredRequestTimeout. On the runner's
+  /// request path (HttpServerRuntime::setFrameHoldingDeferrableRequestHandler()),
+  /// HttpServerRuntime::stop() answers a request still parked for its verification 503 at once,
+  /// without waiting for the verifier. Once a verification was accepted and the request's
+  /// handler entered, stop() waits for that handler's answer as for any request: until the
+  /// handler answers, or until deferredRequestTimeout ends the request with 503.
   std::shared_ptr<const OAuthTokenVerifier> tokenVerifier;
 
   /// Optional executor for bearer-token verification (for example a thread pool's post).

@@ -93,11 +93,13 @@ public:
   /// it bounds any retrieval (the built-in fetcher enforces it, a custom fetcher receives it as
   /// its deadline), and the cache's destruction ends the built-in fetcher at once. A call that
   /// waits for a retrieval running elsewhere does so until it ends, its `fetchTimeout` passes
-  /// (then the outage rule answers) or the cache is destroyed. Called on the only thread of
-  /// `refreshExecutor`, the lookup waits for a retrieval queued behind itself and is answered at
-  /// the deadline. With a `fetchTimeout` too large for the clock there is no deadline: then
-  /// resolve() must not be called on a thread of `refreshExecutor` that the retrieval would have
-  /// to wait for, or it never returns.
+  /// (then the outage rule answers) or the cache is destroyed.
+  ///
+  /// resolve() must not be called on a thread of `refreshExecutor` when `fetchTimeout` is too
+  /// large for the clock (no limit): the retrieval it waits for is queued on that executor
+  /// behind the call itself, and with no deadline nothing ends the wait, so the call may never
+  /// return. With a bounded `fetchTimeout` such a call is answered at the deadline, as during
+  /// an outage.
   [[nodiscard]] auto resolve(jose::JwsAlgorithm algorithm, const std::optional<std::string> &keyId, std::size_t maxCandidates) const -> KeyResolution;
 
   /// resolve() for a caller that must not wait, such as a server's I/O thread. The refresh

@@ -38,6 +38,9 @@ set(MCP_SDK_CATCH2_JUNIT_DIR "" CACHE PATH "Directory for per-executable Catch2 
 option(MCP_SDK_CM_PREFIX_TESTS "Add CTest entries for the pre-fix ([cm-prefix]) concurrency-model cases" OFF)
 # MCP_SDK_BENCHMARKS builds mcp_sdk_bench_roundtrip (lane L9 of that plan).
 option(MCP_SDK_BENCHMARKS "Build the round-trip benchmark" OFF)
+# MCP_SDK_SCHEMA_FUZZ builds mcp_sdk_schema_fuzz, the schema reference-graph fuzzer
+# (tests/perf/README.md); a tool, not a CTest test. POSIX only.
+option(MCP_SDK_SCHEMA_FUZZ "Build the schema validator fuzzer" OFF)
 
 if(NOT MCP_SDK_ENABLE_AUTH AND NOT MCP_SDK_ENABLE_TLS)
     message(STATUS "Both MCP_SDK_ENABLE_AUTH and MCP_SDK_ENABLE_TLS are OFF")

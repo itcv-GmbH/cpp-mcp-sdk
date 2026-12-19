@@ -1169,8 +1169,8 @@ auto anchoredStringSchema(const std::string &property, const std::string &anchor
   return schema;
 }
 
-/// A schema whose "required" is not an array: its compile fails with a conversion error. A failed
-/// compile is never cached, so each validation against it compiles it again.
+/// A schema whose "required" is not an array: the validator refuses it with one diagnostic, the
+/// same one whenever it is asked.
 auto nonArrayRequiredSchema() -> JsonValue
 {
   JsonValue schema = JsonValue::object();
@@ -1187,7 +1187,7 @@ auto objectWith(const std::string &property, const JsonValue &value) -> JsonValu
 }
 
 /// Runs on the released task worker. Returns an empty string when a schema with a plain-name fragment
-/// that nothing compiled before validates correctly and the failing compile gives @p conversionDiagnostic.
+/// that nothing compiled before validates correctly and the refused schema gives @p conversionDiagnostic.
 auto compileFragmentAndConversionSchemas(const std::string &conversionDiagnostic) -> std::string
 {
   const JsonValue schema = anchoredStringSchema("during", "duringExit");
@@ -1206,7 +1206,7 @@ auto compileFragmentAndConversionSchemas(const std::string &conversionDiagnostic
   const mcp::schema::ValidationResult conversion = mcp::schema::Validator::validateInstanceAgainstSchema(nonArrayRequiredSchema(), JsonValue::object());
   if (conversion.valid || conversion.diagnostics.size() != 1 || conversion.diagnostics.front().message != conversionDiagnostic)
   {
-    return "the failing compile gave " + mcp::schema::formatDiagnostics(conversion) + " instead of " + conversionDiagnostic;
+    return "the refused schema gave " + mcp::schema::formatDiagnostics(conversion) + " instead of " + conversionDiagnostic;
   }
   return {};
 }
@@ -1293,12 +1293,12 @@ TEST_CASE("schema: exit compile child process", "[.][gap-exit-compile-child]")
   initialize(*state.server);
   // Creates the process-wide validator of the legacy MCP schema; completion/complete stays uncompiled.
   REQUIRE(std::holds_alternative<mcp::jsonrpc::Request>(mcp::jsonrpc::parseMessage(R"({"jsonrpc":"2.0","id":1,"method":"ping"})")));
-  // The first schema with a plain-name fragment and the first failing compile with a conversion error.
+  // The first schema with a plain-name fragment, and the diagnostic of a schema the validator refuses.
   REQUIRE_FALSE(mcp::schema::Validator::validateInstanceAgainstSchema(anchoredStringSchema("before", "beforeExit"), objectWith("before", JsonValue(std::int64_t {1}))).valid);
   const mcp::schema::ValidationResult conversion = mcp::schema::Validator::validateInstanceAgainstSchema(nonArrayRequiredSchema(), JsonValue::object());
   REQUIRE_FALSE(conversion.valid);
   REQUIRE(conversion.diagnostics.size() == 1U);
-  REQUIRE(conversion.diagnostics.front().message.rfind("Schema compilation failed: ", 0) == 0);
+  REQUIRE_FALSE(conversion.diagnostics.front().message.empty());
   state.conversionDiagnostic = conversion.diagnostics.front().message;
 
   mcp::jsonrpc::Request call;

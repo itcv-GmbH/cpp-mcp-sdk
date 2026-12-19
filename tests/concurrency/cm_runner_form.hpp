@@ -75,6 +75,13 @@ public:
     installRunnerForm(runtime, std::move(server), {}, {}, [state](const std::function<void()> &body) -> void { state->run(body); });
   }
 
+  /// Installs only the hop that holds the bodies, for a case that installs its own request handler.
+  auto installHop(mcp::transport::http::HttpServerRuntime &runtime) const -> void
+  {
+    const std::shared_ptr<State> state = state_;
+    runtime.setGuardedSecondPassHop([state](const std::function<void()> &body) -> void { state->run(body); });
+  }
+
   /// Waits (at most the given bound) until the given body reached the hop.
   [[nodiscard]] auto awaitArrived(std::size_t body, std::chrono::milliseconds bound) const -> bool
   {

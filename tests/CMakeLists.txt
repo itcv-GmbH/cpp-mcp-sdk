@@ -414,6 +414,12 @@ mcp_add_test_no_catch2(mcp_sdk_test_concurrency_sampling_server concurrency/stdi
 
 include(concurrency/cm_tests.cmake)
 
+# The schema reference-graph fuzzer (perf/README.md): a tool, run by hand, not a test.
+if(MCP_SDK_SCHEMA_FUZZ AND NOT WIN32)
+    add_executable(mcp_sdk_schema_fuzz perf/schema_fuzz.cpp)
+    target_link_libraries(mcp_sdk_schema_fuzz PRIVATE mcp::sdk)
+endif()
+
 if(MCP_SDK_INTEGRATION_TESTS)
     add_subdirectory(integration)
 endif()

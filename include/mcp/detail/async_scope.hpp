@@ -144,6 +144,15 @@ public:
   /// if the scope is already empty).
   auto onEmpty(std::function<void()> callback) -> void;
 
+  /// Runs @p callback once, outside the scope's lock, when the active count is zero, whether or not
+  /// the scope is closed: at once on the calling thread when it is zero now, otherwise on the
+  /// thread whose release brings it to zero. It does not close the scope. An invocation or lease
+  /// taken before the count reaches zero keeps the callback waiting for the next zero. Each
+  /// registration runs once, in no particular order with the others. Like a pending `onEmpty`
+  /// callback, a pending one survives the destruction of this handle and runs at the release of
+  /// the last outstanding invocation or lease; what it throws there is dropped.
+  auto onIdle(std::function<void()> callback) -> void;
+
 private:
   explicit AsyncScope(std::shared_ptr<State> state) noexcept;
 

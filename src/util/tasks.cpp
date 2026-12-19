@@ -859,20 +859,6 @@ struct InMemoryTaskStore::Impl
 
   auto nowSystem() const -> std::chrono::system_clock::time_point { return options.clock ? options.clock() : std::chrono::system_clock::now(); }
 
-  /// Waits for a store change; with the system clock until @p deadline at
-  /// the latest. A custom clock cannot drive timed waits, so expiry is then
-  /// evaluated by the next store operation (which notifies waiters).
-  auto waitLocked(std::unique_lock<std::mutex> &lock, const std::optional<std::chrono::system_clock::time_point> &deadline) -> void
-  {
-    if (deadline.has_value() && !options.clock)
-    {
-      condition.wait_until(lock, *deadline);
-      return;
-    }
-
-    condition.wait(lock);
-  }
-
   static auto checkAccess(const StoredTask &storedTask, const std::optional<std::string> &authContext) -> bool { return storedTask.authContext == authContext; }
 
   // Projects the stored status-specific payloads (inputRequests, result,
@@ -1557,8 +1543,18 @@ auto InMemoryTaskStore::waitForTaskInput(std::string_view taskId, const std::opt
       return result;
     }
 
+    // Waits for a store change; with the system clock until the task expires
+    // at the latest. A custom clock cannot drive timed waits, so expiry is then
+    // evaluated by the next store operation (which notifies waiters).
     const std::optional<std::chrono::system_clock::time_point> deadline = taskIter->second.expiresAt;
-    impl_->waitLocked(lock, deadline);
+    if (deadline.has_value() && !impl_->options.clock)
+    {
+      impl_->condition.wait_until(lock, *deadline);
+    }
+    else
+    {
+      impl_->condition.wait(lock);
+    }
   }
 }
 
@@ -1715,8 +1711,16 @@ auto InMemoryTaskStore::waitForTaskTerminal(std::string_view taskId, const std::
       return terminalResult;
     }
 
+    // Waits for a store change, as in waitForTaskInput.
     const std::optional<std::chrono::system_clock::time_point> deadline = taskIter->second.expiresAt;
-    impl_->waitLocked(lock, deadline);
+    if (deadline.has_value() && !impl_->options.clock)
+    {
+      impl_->condition.wait_until(lock, *deadline);
+    }
+    else
+    {
+      impl_->condition.wait(lock);
+    }
   }
 }
 

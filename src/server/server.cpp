@@ -1,4 +1,6 @@
+#include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <functional>
 #include <future>
 #include <map>
@@ -15,6 +17,7 @@
 
 #include <boost/asio/post.hpp>
 
+#include "jsonrpc/router_access.hpp"
 #include "mcp/ext/extension_descriptor.hpp"
 #include "mcp/ext/extension_registry.hpp"
 #include "mcp/ext/mcp_name_mapping.hpp"
@@ -117,7 +120,7 @@ Server::Server(std::shared_ptr<lifecycle::Session> session)
 }
 
 Server::Server(std::shared_ptr<lifecycle::Session> session, ServerConfiguration configuration)
-  : core_(std::make_shared<Core>(std::move(session), std::move(configuration)))
+  : core_(Core::create(std::move(session), std::move(configuration)))
 {
 }
 
@@ -170,6 +173,13 @@ auto Server::validateStart() const -> void
 // ---------------------------------------------------------------------------
 // Server::Core
 // ---------------------------------------------------------------------------
+
+auto Server::Core::create(std::shared_ptr<lifecycle::Session> session, ServerConfiguration configuration) -> std::shared_ptr<Core>
+{
+  auto core = std::make_shared<Core>(std::move(session), std::move(configuration));
+  core->registerCoreHandlers();
+  return core;
+}
 
 Server::Core::Core(std::shared_ptr<lifecycle::Session> session, ServerConfiguration configuration)  // NOLINT(readability-function-cognitive-complexity)
   : session_(std::move(session))
@@ -321,7 +331,6 @@ Server::Core::Core(std::shared_ptr<lifecycle::Session> session, ServerConfigurat
   extensionRegistry_.registerExtension(std::move(tasksExtension));
 
   configureSessionInitialization();
-  registerCoreHandlers();
 }
 
 auto Server::Core::destroy() noexcept -> void
@@ -357,9 +366,10 @@ auto Server::Core::start() -> void
   {
     const std::scoped_lock lock(taskWorkers_->mutex);
     taskWorkers_->stopping = false;
-    // A new epoch of task work: what the previous stop() closed and joined is
-    // done, and the work started from now on is tracked in this epoch.
-    taskEpochs_.push_back(tasksScope_.createChild());
+    // A new epoch of task work: the work of the epochs the previous stop closed
+    // is waited for by that stop, and the work started from now on is tracked
+    // in this epoch.
+    taskEpochs_.push_back(std::make_shared<::mcp::detail::AsyncScope>(tasksScope_.createChild()));
   }
   // closeAll stopped the registry during the previous stop(); a restart
   // accepts subscriptions again.
@@ -371,27 +381,112 @@ auto Server::Core::start() -> void
 
 auto Server::Core::stop() -> void
 {
+  const std::vector<std::shared_ptr<::mcp::detail::AsyncScope>> epochs = closeTaskEpochs();
+  cancelTasksThenStopOutboundRequests();
+  closeSubscriptions();
+
+  // Wait for the task work in flight. join() does not wait for frames on
+  // stacks that are themselves inside stop(), so a task work that stops the
+  // server does not wait for itself, and two task works that stop at the same
+  // time do not wait for each other.
+  for (const std::shared_ptr<::mcp::detail::AsyncScope> &epoch : epochs)
+  {
+    epoch->join();
+  }
+
+  static_cast<void>(router_.abortAllInboundRequests("Server is shutting down."));
+  router_.waitForActiveCallbacks();
+  session_->stop();
+}
+
+namespace
+{
+
+/// The part of an asyncStop() that waits for the task work in flight: one count
+/// per epoch still to empty, and one the registering call holds until it has
+/// registered them all.
+struct AsyncStopState
+{
+  std::atomic<std::size_t> pending {1};
+  std::function<void()> finish;
+
+  auto arrive() -> void
+  {
+    if (pending.fetch_sub(1, std::memory_order_acq_rel) == 1)
+    {
+      finish();
+    }
+  }
+};
+
+}  // namespace
+
+auto Server::Core::asyncStop(std::function<void()> stopped) -> void
+{
+  const std::vector<std::shared_ptr<::mcp::detail::AsyncScope>> epochs = closeTaskEpochs();
+  cancelTaskWorkers();
+  jsonrpc::detail::RouterAccess::stopOutboundRequestsWithoutWaiting(router_, "Server is shutting down.");
+  closeSubscriptions();
+
+  // Once the task work has ended: fail the inbound requests left, then stop
+  // the session once no thread runs work of the router any more. Each step
+  // holds the core weakly: a core that went meanwhile was stopped by its
+  // destruction, which waited for the same work.
+  const auto state = std::make_shared<AsyncStopState>();
+  state->finish = [weakCore = weak_from_this(), stopped = std::move(stopped)]() mutable -> void
+  {
+    const std::shared_ptr<Core> core = weakCore.lock();
+    if (core == nullptr)
+    {
+      stopped();
+      return;
+    }
+    static_cast<void>(core->router_.abortAllInboundRequests("Server is shutting down."));
+    jsonrpc::detail::RouterAccess::whenIdle(core->router_,
+                                            [weakCore, stopped = std::move(stopped)]() -> void
+                                            {
+                                              if (const std::shared_ptr<Core> idleCore = weakCore.lock())
+                                              {
+                                                idleCore->session_->stop();
+                                              }
+                                              stopped();
+                                            });
+  };
+  state->pending.fetch_add(epochs.size(), std::memory_order_relaxed);
+  for (const std::shared_ptr<::mcp::detail::AsyncScope> &epoch : epochs)
+  {
+    epoch->onEmpty([state]() -> void { state->arrive(); });
+  }
+  state->arrive();
+}
+
+auto Server::Core::closeTaskEpochs() -> std::vector<std::shared_ptr<::mcp::detail::AsyncScope>>
+{
+  std::vector<std::shared_ptr<::mcp::detail::AsyncScope>> epochs;
   if (taskWorkers_)
   {
     const std::scoped_lock lock(taskWorkers_->mutex);
     taskWorkers_->stopping = true;
-    // No task work starts any more: every epoch refuses a new lease from here
-    // on. What is in flight is cancelled below and joined after it.
-    for (::mcp::detail::AsyncScope &epoch : taskEpochs_)
-    {
-      epoch.close();
-    }
+    epochs = taskEpochs_;
   }
+  // No task work starts any more (startTaskWorker() checks the stopping flag
+  // under the same lock): every epoch refuses a new lease from here on. What
+  // is in flight is cancelled next and waited for after it.
+  for (const std::shared_ptr<::mcp::detail::AsyncScope> &epoch : epochs)
+  {
+    epoch->close();
+  }
+  return epochs;
+}
 
+auto Server::Core::closeSubscriptions() -> void
+{
   // Cancel tasks and abort outbound requests before touching subscriptions:
   // closeAll writes to sinks synchronously, and a peer that stopped reading
   // blocks there, so cancellation must not wait behind it (plan 6.5: an
   // in-progress write does not hold back the cancellation of other work).
-  cancelTasksThenStopOutboundRequests();
-
-  // Subscriptions: close every open listen stream gracefully (cancelled
-  // notification + final empty result). Exceptions from custom sinks or
-  // completions must never skip the worker joining below.
+  // Exceptions from custom sinks or completions must never skip the waiting
+  // for the task work that follows.
   if (subscriptionRegistry_)
   {
     try
@@ -403,19 +498,6 @@ auto Server::Core::stop() -> void
       reportCurrentException(configuration_.sessionOptions.errorReporter, "Server::stop(closeAll)");
     }
   }
-
-  // Wait for the task work in flight. join() does not wait for frames on
-  // stacks that are themselves inside stop(), so a task work that stops the
-  // server does not wait for itself, and two task works that stop at the same
-  // time do not wait for each other.
-  for (::mcp::detail::AsyncScope &epoch : taskEpochs_)
-  {
-    epoch.join();
-  }
-
-  static_cast<void>(router_.abortAllInboundRequests("Server is shutting down."));
-  router_.waitForActiveCallbacks();
-  session_->stop();
 }
 
 auto Server::Core::startValidatorSnapshot() const -> std::map<std::string, StartValidator, std::less<>>
@@ -425,6 +507,15 @@ auto Server::Core::startValidatorSnapshot() const -> std::map<std::string, Start
 }
 
 auto Server::Core::cancelTasksThenStopOutboundRequests() -> void
+{
+  cancelTaskWorkers();
+  // Abort any in-flight outbound requests (legacy elicitation/sampling round
+  // trips) and reject new ones before joining workers so workers awaiting
+  // Server::sendRequest().get() cannot deadlock shutdown.
+  router_.stopOutboundRequests("Server is shutting down.");
+}
+
+auto Server::Core::cancelTaskWorkers() -> void
 {
   // Mark every in-flight task cancelled before anything a worker waits on is
   // released: a worker that returns once its outbound request is aborted must
@@ -440,11 +531,6 @@ auto Server::Core::cancelTasksThenStopOutboundRequests() -> void
     }
     cancelTaskWorkerTargets(cancelTargets);
   }
-
-  // Abort any in-flight outbound requests (legacy elicitation/sampling round
-  // trips) and reject new ones before joining workers so workers awaiting
-  // Server::sendRequest().get() cannot deadlock shutdown.
-  router_.stopOutboundRequests("Server is shutting down.");
 }
 
 // ---------------------------------------------------------------------------
@@ -534,14 +620,27 @@ auto Server::setStartValidator(std::string name, StartValidator validator) -> vo
 auto Server::setExtensionStartValidator(std::string extensionId, StartValidator validator) -> void
 {
   ExtensionStartValidators &registry = extensionStartValidators();
+  // Declared before the lock: the validator this call replaces is destroyed
+  // after the lock is released.
+  StartValidator replaced;
   const std::scoped_lock lock(registry.mutex);
-  if (validator == nullptr)
+  const auto entry = registry.validators.find(extensionId);
+  if (entry == registry.validators.end())
   {
-    static_cast<void>(registry.validators.erase(extensionId));
+    if (validator != nullptr)
+    {
+      registry.validators.emplace(std::move(extensionId), std::move(validator));
+    }
     return;
   }
 
-  registry.validators[std::move(extensionId)] = std::move(validator);
+  std::swap(replaced, entry->second);
+  if (validator == nullptr)
+  {
+    registry.validators.erase(entry);
+    return;
+  }
+  entry->second = std::move(validator);
 }
 
 auto Server::toolDefinitions() const -> std::vector<ToolDefinition>
@@ -699,29 +798,29 @@ auto Server::Core::registerAsyncRequestHandler(std::string method, jsonrpc::Asyn
   }
   const std::string methodName = method;
   const std::optional<lifecycle::session::Implementation> serverInfo = configuration_.serverInfo;
-  router_.registerAsyncRequestHandler(
-    std::move(method),
-    [this, methodName, serverInfo, handler = std::move(handler)](const jsonrpc::RequestContext &context, const jsonrpc::Request &request, jsonrpc::Responder responder) -> void
+  auto gated = [methodName, serverInfo, handler = std::move(handler)](
+                 Core &core, const jsonrpc::RequestContext &context, const jsonrpc::Request &request, jsonrpc::Responder responder) -> void
+  {
+    if (!core.isMethodServed(context, methodName))
     {
-      if (!isMethodServed(context, methodName))
-      {
-        static_cast<void>(responder.respond(detail::makeMethodNotFoundResponse(request.id, methodName)));
-        return;
-      }
-      if (!detail::isModernRequest(request.params))
-      {
-        handler(context, request, std::move(responder));
-        return;
-      }
-      const auto sharedResp = std::make_shared<jsonrpc::Responder>(std::move(responder));
-      jsonrpc::Responder decoratingResponder(request.id,
-                                             [sharedResp, serverInfo](jsonrpc::Response response) -> void
-                                             {
-                                               detail::decorateModernResponse(response, serverInfo);
-                                               static_cast<void>(sharedResp->respond(std::move(response)));
-                                             });
-      handler(context, request, std::move(decoratingResponder));
-    });
+      static_cast<void>(responder.respond(detail::makeMethodNotFoundResponse(request.id, methodName)));
+      return;
+    }
+    if (!detail::isModernRequest(request.params))
+    {
+      handler(context, request, std::move(responder));
+      return;
+    }
+    const auto sharedResp = std::make_shared<jsonrpc::Responder>(std::move(responder));
+    jsonrpc::Responder decoratingResponder(request.id,
+                                           [sharedResp, serverInfo](jsonrpc::Response response) -> void
+                                           {
+                                             detail::decorateModernResponse(response, serverInfo);
+                                             static_cast<void>(sharedResp->respond(std::move(response)));
+                                           });
+    handler(context, request, std::move(decoratingResponder));
+  };
+  router_.registerAsyncRequestHandler(std::move(method), bindRequestHandler(std::move(gated)));
 }
 
 auto Server::Core::registerNotificationHandler(std::string method, jsonrpc::NotificationHandler handler) -> void
@@ -743,8 +842,11 @@ auto Server::Core::setOutboundMessageSender(jsonrpc::OutboundMessageSender sende
 {
   if (taskStatusObserverState_)
   {
+    // Copied before the lock and swapped under it: the sender this call
+    // replaces is destroyed after the lock is released.
+    jsonrpc::OutboundMessageSender replaced = sender;
     const std::scoped_lock lock(taskStatusObserverState_->mutex);
-    taskStatusObserverState_->outboundMessageSender = sender;
+    std::swap(replaced, taskStatusObserverState_->outboundMessageSender);
   }
 
   router_.setOutboundMessageSender(std::move(sender));
@@ -1062,8 +1164,11 @@ auto Server::Core::setStartValidator(std::string name, StartValidator validator)
     throw std::invalid_argument("Start validator must not be null");
   }
 
+  // Declared before the lock: the validator this call replaces is destroyed
+  // after the lock is released.
+  StartValidator replaced = std::move(validator);
   const std::scoped_lock lock(utilityMutex_);
-  startValidators_[std::move(name)] = std::move(validator);
+  std::swap(replaced, startValidators_[std::move(name)]);
 }
 
 auto Server::Core::isMethodServed(const jsonrpc::RequestContext &context, std::string_view method) const -> bool

@@ -49,7 +49,8 @@ struct JwksCacheOptions
   /// DiscoveryHttpRequest::timeout) and no GET is sent once it has passed. At that deadline the
   /// lookups still waiting for the retrieval are answered from the cache as during an outage,
   /// whether or not the retrieval has ended or even started; no other retrieval starts before
-  /// it has ended. A value too large for the clock means no limit. Must be positive.
+  /// it has ended. A value too large for the clock means no limit; JwksCache::resolve() must
+  /// then not be called on a thread of `refreshExecutor` (see there). Must be positive.
   std::chrono::milliseconds fetchTimeout = kDefaultJwksFetchTimeout;
 
   /// Optional executor for retrievals (for example a thread pool's post). When set, every
@@ -64,7 +65,9 @@ struct JwksCacheOptions
   /// executor on the thread that destroys the cache (or on the thread of a lookup still handing
   /// a retrieval over at that moment). With an executor that owns its threads (a pool) that
   /// must not be one of them: a lookup callback that a retrieval answers runs on such a thread,
-  /// and must not release the cache's last owner there.
+  /// and must not release the cache's last owner there. A JwksCache::resolve() call must not be
+  /// made on one of its threads when `fetchTimeout` has no limit: the retrieval it waits for is
+  /// queued on this executor behind the call itself, and the call may never return.
   std::function<void(std::function<void()>)> refreshExecutor;
 
   /// Runs the retrievals that JwksCache::resolveAsync() begins when there is no

@@ -30,6 +30,7 @@
 #include <string_view>
 #include <thread>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include <boost/asio/buffer.hpp>
@@ -55,6 +56,23 @@
 #include <mcp/transport/transport.hpp>
 
 #include "cm_support.hpp"
+
+#if !defined(_WIN32)
+#  include <cstdlib>
+#  include <cstring>
+#  include <filesystem>
+#  include <system_error>
+
+#  include <poll.h>
+#  include <signal.h>
+#  include <spawn.h>
+#  include <sys/wait.h>
+#  include <unistd.h>
+#  if defined(__APPLE__)
+#    include <mach-o/dyld.h>
+#  endif
+extern char **environ;  // NOLINT(readability-redundant-declaration) - POSIX: the environment passed to posix_spawn
+#endif
 
 // NOLINTBEGIN(llvm-prefer-static-over-anonymous-namespace, readability-function-cognitive-complexity, cppcoreguidelines-avoid-magic-numbers,
 // readability-magic-numbers)
@@ -227,6 +245,29 @@ public:
   ScopedSyncHook(ScopedSyncHook &&) = delete;
   auto operator=(const ScopedSyncHook &) -> ScopedSyncHook & = delete;
   auto operator=(ScopedSyncHook &&) -> ScopedSyncHook & = delete;
+};
+
+/// Installs the token endpoint pre-flight's test host lookup for the scope of a case.
+class ScopedHostLookup
+{
+public:
+  explicit ScopedHostLookup(auth::detail::TokenEndpointHostLookup lookup) { auth::detail::setTokenEndpointHostLookupHook(std::move(lookup)); }
+
+  ~ScopedHostLookup()
+  {
+    try
+    {
+      auth::detail::setTokenEndpointHostLookupHook({});
+    }
+    catch (...)  // NOLINT(bugprone-empty-catch) - cleanup must not throw from a destructor
+    {
+    }
+  }
+
+  ScopedHostLookup(const ScopedHostLookup &) = delete;
+  ScopedHostLookup(ScopedHostLookup &&) = delete;
+  auto operator=(const ScopedHostLookup &) -> ScopedHostLookup & = delete;
+  auto operator=(ScopedHostLookup &&) -> ScopedHostLookup & = delete;
 };
 
 // ---------------------------------------------------------------------------
@@ -1287,6 +1328,100 @@ TEST_CASE("auth I/O: transport stop() returns while its session DELETE's token r
   CHECK(observed->endedWith("threw"));
 }
 
+// Plan model (6.5, 6.8): destroying a provider ends what its calls wait for. With a custom token
+// executor the SDK first looks the token endpoint host up itself (strict pre-flight), and the
+// system resolver can hold that lookup up to its 30 s bound. Destroying the provider while a
+// provider call waits for that lookup ends the call at once with the network-failure error,
+// while the lookup is still held, and no token request is sent.
+TEST_CASE("auth I/O: destroying the provider ends a provider call whose token endpoint pre-flight lookup stalls", "[concurrency][gap]")
+{
+  struct Stall
+  {
+    Latch entered;
+    Latch release;
+    Latch ended;
+    std::atomic<int> tokenRequests {0};
+  };
+  const auto stall = std::make_shared<Stall>();
+  const ScopedHostLookup lookup(
+    [stall](const std::string & /*host*/) -> std::vector<std::string>
+    {
+      stall->entered.open();
+      static_cast<void>(stall->release.waitFor(kPeerSafety));
+      stall->ended.open();
+      return {"93.184.216.34"};
+    });
+
+  const auto documents = std::make_shared<std::map<std::string, std::string>>();
+  (*documents)[std::string(kPrmPathUrl)] = protectedResourceMetadata(kEndpoint, kIssuer);
+  (*documents)[std::string(kAsMetadataUrl)] = authorizationServerMetadata(kIssuer);
+  auth::OAuthResourceAuthorizationOptions options = clientCredentialsOptions();
+  // Discovery resolves no name: the token endpoint pre-flight makes the only lookup.
+  options.discoverySecurityPolicy.allowPrivateAndLocalAddresses = true;
+  options.discoveryHttpFetcher = [documents](const auth::DiscoveryHttpRequest &request) -> auth::DiscoveryHttpResponse { return documentResponse(*documents, request); };
+  options.tokenHttpExecutor = [stall](const auth::OAuthTokenHttpRequest &) -> auth::OAuthHttpResponse
+  {
+    ++stall->tokenRequests;
+    return tokenEndpointResponse();
+  };
+
+  std::unique_ptr<auth::AccessTokenProvider> provider;
+  SECTION("client credentials")
+  {
+    provider = std::make_unique<auth::OAuthClientCredentialsProvider>(std::move(options));
+  }
+  SECTION("enterprise-managed authorization")
+  {
+    auth::EnterpriseManagedAuthorizationOptions enterprise;
+    enterprise.resourceAuthorization = std::move(options);
+    enterprise.identityProvider.issuer = "https://idp.example.com";
+    enterprise.identityProvider.tokenEndpoint = "https://idp.example.com/token";
+    enterprise.identityProviderClient.clientId = "gap-idp-client";
+    enterprise.identityAssertion = []() -> auth::EnterpriseIdentityAssertion
+    {
+      auth::EnterpriseIdentityAssertion assertion;
+      assertion.subjectToken = "gap-id-token";
+      return assertion;
+    };
+    provider = std::make_unique<auth::EnterpriseManagedAuthorizationProvider>(std::move(enterprise));
+  }
+  const auto observed = std::make_shared<ObservedProvider>(std::move(provider));
+  auth::AccessTokenRejection rejection;
+  rejection.wwwAuthenticate = {std::string(kChallenge)};
+  observed->handleUnauthorized(rejection);
+
+  std::optional<BackgroundCall> call;
+  const ScopeExit release([stall]() -> void { stall->release.open(); });
+  const auto errorCode = std::make_shared<std::optional<auth::OAuthClientErrorCode>>();
+  call.emplace(
+    [observed, errorCode]() -> void
+    {
+      try
+      {
+        static_cast<void>(observed->accessToken());
+      }
+      catch (const auth::OAuthClientError &error)
+      {
+        *errorCode = error.code();
+      }
+    });
+  REQUIRE(stall->entered.waitFor(kMustHappen));
+
+  std::unique_ptr<auth::AccessTokenProvider> detached = observed->detachWhileRunning(1);
+  const bool destroyedUnderCall = detached != nullptr;
+  detached.reset();
+  const bool callReturned = call->waitFor(kBound);
+  const bool lookupHeld = !stall->ended.isOpen();
+
+  INFO("provider calls: " << observed->describe() << "; token requests sent: " << stall->tokenRequests.load());
+  REQUIRE(destroyedUnderCall);
+  // The call ended with the provider, not with the lookup it waited for.
+  REQUIRE(callReturned);
+  CHECK(lookupHeld);
+  CHECK(*errorCode == std::optional<auth::OAuthClientErrorCode>(auth::OAuthClientErrorCode::kNetworkFailure));
+  CHECK(stall->tokenRequests.load() == 0);
+}
+
 // ---------------------------------------------------------------------------
 // Concurrent dynamic client registrations for one issuer
 // ---------------------------------------------------------------------------
@@ -1400,6 +1535,179 @@ TEST_CASE("client registration: no caller of two concurrent dynamic registration
   CHECK(*firstClient == stored->clientId);
   CHECK(*secondClient == stored->clientId);
   CHECK(calls == 1);
+}
+
+// ---------------------------------------------------------------------------
+// The test hooks of the token endpoint outlive static destruction: a strict
+// pre-flight that runs while the process exits reads the host lookup hook. The
+// child process installs a lookup after it registers its atexit handler, so the
+// handler runs after every static object the hooks' first use creates is
+// destroyed; the handler sends a token request through the pre-flight.
+// ---------------------------------------------------------------------------
+
+#if !defined(_WIN32)
+namespace
+{
+
+constexpr std::string_view kExitLookupAnswered = "AUTH-EXIT-LOOKUP-CHILD: answered";
+
+auto writeStderr(std::string_view text) -> void
+{
+  // The result is read only because glibc marks write() warn_unused_result; a failed write at process exit cannot be reported anywhere.
+  if (::write(STDERR_FILENO, text.data(), text.size()) < 0)
+  {
+    return;
+  }
+}
+
+/// atexit handler of the child: a token request whose strict pre-flight looks the host up
+/// through the installed lookup.
+auto requestTokenWhileExiting() -> void
+{
+  try
+  {
+    auth::OAuthTokenRequest request;
+    request.authorizationServerMetadata.issuer = std::string(kIssuer);
+    request.authorizationServerMetadata.tokenEndpoint = std::string(kIssuer) + "/token";
+    request.grantType = std::string(auth::kGrantTypeClientCredentials);
+    request.resource = std::string(kEndpoint);
+    request.client.clientId = "gap-client";
+    request.client.issuer = std::string(kIssuer);
+    request.client.clientSecret = "gap-secret-7Fjfp0ZBr1KtDRbn";
+    request.clock = fixedClock();
+    const auth::OAuthTokenResult result = auth::requestToken(request, [](const auth::OAuthTokenHttpRequest &) -> auth::OAuthHttpResponse { return tokenEndpointResponse(); });
+    if (!std::holds_alternative<auth::OAuthTokenSuccess>(result))
+    {
+      writeStderr("AUTH-EXIT-LOOKUP-CHILD: the token endpoint answered with an error\n");
+      std::_Exit(4);
+    }
+    writeStderr(std::string(kExitLookupAnswered) + " with token '" + std::get<auth::OAuthTokenSuccess>(result).accessToken + "'\n");
+    std::_Exit(0);
+  }
+  catch (const std::exception &error)
+  {
+    writeStderr(std::string("AUTH-EXIT-LOOKUP-CHILD: ") + error.what() + "\n");
+    std::_Exit(3);
+  }
+}
+
+auto currentExecutablePath() -> std::string
+{
+#  if defined(__APPLE__)
+  std::uint32_t size = 0;
+  static_cast<void>(_NSGetExecutablePath(nullptr, &size));
+  std::string path(size, '\0');
+  REQUIRE(_NSGetExecutablePath(path.data(), &size) == 0);
+  path.resize(std::strlen(path.c_str()));
+  return path;
+#  else
+  std::error_code error;
+  const std::filesystem::path path = std::filesystem::read_symlink("/proc/self/exe", error);
+  REQUIRE_FALSE(error);
+  return path.string();
+#  endif
+}
+
+struct ChildOutcome
+{
+  bool finished = false;
+  int status = 0;
+  std::string output;
+};
+
+/// Runs `executable filter` with stdout and stderr captured; kills it after @p limit.
+auto runChild(const std::string &executable, const std::string &filter, std::chrono::seconds limit) -> ChildOutcome
+{
+  std::array<int, 2> pipeEnds {-1, -1};
+  REQUIRE(::pipe(pipeEnds.data()) == 0);
+  posix_spawn_file_actions_t actions;
+  REQUIRE(posix_spawn_file_actions_init(&actions) == 0);
+  static_cast<void>(posix_spawn_file_actions_adddup2(&actions, pipeEnds[1], STDOUT_FILENO));
+  static_cast<void>(posix_spawn_file_actions_adddup2(&actions, pipeEnds[1], STDERR_FILENO));
+  static_cast<void>(posix_spawn_file_actions_addclose(&actions, pipeEnds[0]));
+  static_cast<void>(posix_spawn_file_actions_addclose(&actions, pipeEnds[1]));
+
+  std::string program = executable;
+  std::string argument = filter;
+  std::array<char *, 3> argv {program.data(), argument.data(), nullptr};
+  pid_t pid = -1;
+  const int spawned = posix_spawn(&pid, program.c_str(), &actions, nullptr, argv.data(), environ);
+  static_cast<void>(posix_spawn_file_actions_destroy(&actions));
+  static_cast<void>(::close(pipeEnds[1]));
+  if (spawned != 0)
+  {
+    static_cast<void>(::close(pipeEnds[0]));
+  }
+  REQUIRE(spawned == 0);
+
+  ChildOutcome outcome;
+  const auto deadline = std::chrono::steady_clock::now() + limit;
+  std::array<char, 4096> buffer {};
+  while (std::chrono::steady_clock::now() < deadline)
+  {
+    pollfd readable {pipeEnds[0], POLLIN, 0};
+    if (::poll(&readable, 1, 100) <= 0)
+    {
+      continue;
+    }
+    const ssize_t count = ::read(pipeEnds[0], buffer.data(), buffer.size());
+    if (count <= 0)
+    {
+      break;
+    }
+    outcome.output.append(buffer.data(), static_cast<std::size_t>(count));
+  }
+  static_cast<void>(::close(pipeEnds[0]));
+
+  while (true)
+  {
+    const pid_t waited = ::waitpid(pid, &outcome.status, WNOHANG);
+    if (waited == pid)
+    {
+      outcome.finished = true;
+      break;
+    }
+    if (std::chrono::steady_clock::now() >= deadline)
+    {
+      static_cast<void>(::kill(pid, SIGKILL));
+      static_cast<void>(::waitpid(pid, &outcome.status, 0));
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds {10});
+  }
+  return outcome;
+}
+
+}  // namespace
+
+// Child process of the exit pre-flight case; hidden, it runs only when that case selects it.
+TEST_CASE("auth hooks: exit pre-flight child process", "[.][auth-exit-lookup-child]")
+{
+  // Before anything uses the token endpoint's test hooks: the handler then runs after every
+  // static object their first use creates is destroyed.
+  REQUIRE(std::atexit(&requestTokenWhileExiting) == 0);
+  auth::detail::setTokenEndpointHostLookupHook(
+    [addresses = std::vector<std::string> {"93.184.216.34"}, label = std::string("public address of the exit pre-flight")](const std::string &) -> std::vector<std::string>
+    {
+      static_cast<void>(label);
+      return addresses;
+    });
+  // The case returns; Catch2's main returns and the process exits.
+}
+#endif
+
+TEST_CASE("auth hooks: a token request whose pre-flight runs while the process exits uses the installed host lookup", "[concurrency][gap]")
+{
+#if defined(_WIN32)
+  SKIP("POSIX only: the case runs this executable again as a child process");
+#else
+  const ChildOutcome child = runChild(currentExecutablePath(), "[auth-exit-lookup-child]", std::chrono::seconds {60});
+  INFO("child output:\n" << child.output);
+  REQUIRE(child.finished);
+  INFO("child " << (WIFSIGNALED(child.status) ? "killed by signal " + std::to_string(WTERMSIG(child.status)) : "exited with " + std::to_string(WEXITSTATUS(child.status))));
+  CHECK((WIFEXITED(child.status) && WEXITSTATUS(child.status) == 0));
+  CHECK(child.output.find(kExitLookupAnswered) != std::string::npos);
+#endif
 }
 
 // NOLINTEND(llvm-prefer-static-over-anonymous-namespace, readability-function-cognitive-complexity, cppcoreguidelines-avoid-magic-numbers,

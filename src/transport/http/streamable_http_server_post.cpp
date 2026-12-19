@@ -250,20 +250,17 @@ static auto modernResultStatus(const jsonrpc::Message &responseMessage) -> std::
   return modernErrorStatus(std::get<jsonrpc::ErrorResponse>(responseMessage).error.code);
 }
 
-namespace
-{
-
-/// The live tail a stateless stream's response hands to its reader. Reads go
-/// to the stream's channel. A close by the reader (the client went away, or
-/// the HTTP runtime ended the response at its duration limit) is the
-/// request's cancellation: the transport frees the stream at once instead
-/// of at the next delivery.
-class LiveTailReader final : public SseStreamSource
+/// Reads go to the stream's channel. A close by the reader (the client went
+/// away, or the HTTP runtime ended the response at its duration limit) is the
+/// request's cancellation: the transport frees the stream at once instead of at
+/// the next delivery. The reader holds the transport weakly, so a tail that
+/// outlives its transport closes only its channel.
+class StreamableHttpServer::Impl::LiveTailReader final : public SseStreamSource
 {
 public:
-  LiveTailReader(std::shared_ptr<SseStreamChannel> channel, std::shared_ptr<LiveTailCloseRelay> relay, std::string streamId)
+  LiveTailReader(std::shared_ptr<SseStreamChannel> channel, std::weak_ptr<Impl> transport, std::string streamId)
     : channel_(std::move(channel))
-    , relay_(std::move(relay))
+    , transport_(std::move(transport))
     , streamId_(std::move(streamId))
   {
   }
@@ -277,7 +274,16 @@ public:
     channel_->close();
     try
     {
-      relay_->report(streamId_, channel_.get());
+      StreamClosedHandler closedHandler;
+      if (const std::shared_ptr<Impl> transport = transport_.lock())
+      {
+        closedHandler = transport->onLiveTailClosed(streamId_, channel_.get());
+      }
+
+      if (closedHandler)
+      {
+        closedHandler(streamId_);
+      }
     }
     catch (...)
     {
@@ -290,11 +296,9 @@ public:
 
 private:
   std::shared_ptr<SseStreamChannel> channel_;
-  std::shared_ptr<LiveTailCloseRelay> relay_;
+  std::weak_ptr<Impl> transport_;
   std::string streamId_;
 };
-
-}  // namespace
 
 static auto normalizeContentType(std::string_view contentType) -> std::string
 {
@@ -394,6 +398,216 @@ auto StreamableHttpServer::Impl::modernJsonRpcErrorResponse(const JsonRpcError &
 auto StreamableHttpServer::Impl::requestDeclaresModernVersion(const ServerRequest &request) -> bool
 {
   return headerMentionsModernProtocolVersion(request.headers);
+}
+
+auto StreamableHttpServer::Impl::drainPendingRequestStream(const std::string &requestStreamId, StreamableRequestResult &requestResult) -> void
+{
+  const std::scoped_lock lock(mutex);
+  const auto pendingStream = pendingRequestStreams.find(requestStreamId);
+  if (pendingStream != pendingRequestStreams.end())
+  {
+    // After any handler-provided pre-response messages (a listen
+    // acknowledgment must stay first), before the response.
+    std::move(pendingStream->second.messages.begin(), pendingStream->second.messages.end(), std::back_inserter(requestResult.preResponseMessages));
+    pendingRequestStreams.erase(pendingStream);
+  }
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+auto StreamableHttpServer::Impl::buildModernPostResult(const std::string &requestStreamId, StreamableRequestResult requestResult) -> ServerResponse
+{
+  const bool shouldUseSse = requestResult.useSse || !requestResult.preResponseMessages.empty();
+  if (!shouldUseSse)
+  {
+    if (!requestResult.response.has_value())
+    {
+      return jsonResponse(kStatusInternalServerError, makeJsonRpcErrorBody("Request handler did not return a response"));
+    }
+
+    const jsonrpc::Message responseMessage = std::visit([](const auto &typedResponse) -> jsonrpc::Message { return jsonrpc::Message {typedResponse}; }, *requestResult.response);
+
+    // Centralized modern error-code -> HTTP status mapping: success -> 200,
+    // MethodNotFound -> 404, protocol/validation errors -> 400, internal -> 500.
+    // Stateless: never attach an MCP-Session-Id header.
+    return jsonResponse(modernResultStatus(responseMessage), jsonrpc::serializeMessage(responseMessage));
+  }
+
+  // Request-scoped SSE stream. A handler-chosen stream id (the
+  // subscriptions/listen seam) must not belong to a stream that is still
+  // open; the record of an ended stream is replaced. The stream is created
+  // and its initial (ack) events are committed under the lock; the
+  // stream-opened handler runs after that, with no lock held, so the ack is
+  // always in the stream's event sequence before the handler can cause a
+  // fan-out (row G-26).
+  std::string streamId;
+  ServerResponse refusal;
+  bool hasRefusal = false;
+  std::optional<std::string> notOpenedReportId;
+  {
+    const std::scoped_lock lock(mutex);
+    if (requestResult.streamId.has_value())
+    {
+      const auto existing = streams.find(*requestResult.streamId);
+      if (existing != streams.end())
+      {
+        if (isStreamOpen(existing->second))
+        {
+          // 409: the id names a stream that is still open. Report the
+          // refused stream as not opened (the runner drops its pending
+          // activation) without touching the open stream (row G-27).
+          hasRefusal = true;
+          refusal = jsonResponse(kStatusConflict, makeJsonRpcErrorBody("Requested stream id is already in use"));
+          notOpenedReportId = requestResult.streamId;
+        }
+        else
+        {
+          eraseStream(existing);
+        }
+      }
+    }
+
+    if (!hasRefusal)
+    {
+      StreamState &stream = createStream(std::nullopt, StreamKind::kPost, /*modern=*/true, requestResult.streamId.value_or(requestStreamId));
+      streamId = stream.streamId;
+      for (const jsonrpc::Message &preResponse : requestResult.preResponseMessages)
+      {
+        if (!appendMessageEvent(stream, preResponse))
+        {
+          eraseStream(streams.find(streamId));
+          hasRefusal = true;
+          refusal = jsonResponse(kStatusBadRequest, makeJsonRpcErrorBody("SSE message exceeds configured max message size."));
+          notOpenedReportId = requestResult.streamId;
+          break;
+        }
+      }
+    }
+  }
+
+  if (hasRefusal)
+  {
+    // The not-opened report runs the stream-closed handler with no lock held.
+    reportStreamNotOpened(notOpenedReportId);
+    return refusal;
+  }
+
+  // Post-stream-creation hook (stateless streams with a handler-chosen id
+  // only). The ack is already committed to the stream's event sequence, so a
+  // concurrent fan-out delivery can never precede it; the handler runs with
+  // no lock held and may call back into the transport (row G-26). Used by
+  // the runner to activate a pending subscriptions/listen registry entry.
+  StreamOpenedHandler streamOpenedHandlerCopy;
+  {
+    const std::scoped_lock lock(mutex);
+    streamOpenedHandlerCopy = streamOpenedHandler;
+  }
+
+  if (streamOpenedHandlerCopy && requestResult.streamId.has_value())
+  {
+    try
+    {
+      streamOpenedHandlerCopy(*requestResult.streamId);
+    }
+    catch (...)
+    {
+      // Activation failed: the stream must not stay, and the runner must
+      // learn it was not opened. Free the stream first so the report cannot
+      // cancel a stream that is still open (row G-27), then report.
+      {
+        const std::scoped_lock lock(mutex);
+        const auto streamIt = streams.find(streamId);
+        if (streamIt != streams.end())
+        {
+          eraseStream(streamIt);
+        }
+      }
+      reportStreamNotOpened(requestResult.streamId);
+      throw;
+    }
+  }
+
+  // The response, the live tail and the outbound body are assembled under
+  // the lock; the stream is re-looked-up because the opened handler ran
+  // without it.
+  std::shared_ptr<SseStreamSource> liveReader;
+  ServerResponse response;
+  ServerResponse overflowRefusal;
+  bool hasOverflowRefusal = false;
+  {
+    const std::scoped_lock lock(mutex);
+    const auto streamIt = streams.find(streamId);
+    if (streamIt == streams.end())
+    {
+      // Defensive: the stream ended while the opened handler ran without the
+      // lock. It carried no response of its own, so there is nothing to send.
+      hasOverflowRefusal = true;
+      overflowRefusal = jsonResponse(kStatusInternalServerError, makeJsonRpcErrorBody("Request stream ended before its response was built"));
+    }
+    else
+    {
+      StreamState &stream = streamIt->second;
+      if (requestResult.response.has_value())
+      {
+        const jsonrpc::Message responseMessage =
+          std::visit([](const auto &typedResponse) -> jsonrpc::Message { return jsonrpc::Message {typedResponse}; }, *requestResult.response);
+        if (!appendMessageEvent(stream, responseMessage))
+        {
+          eraseStream(streamIt);
+          hasOverflowRefusal = true;
+          overflowRefusal = jsonResponse(kStatusBadRequest, makeJsonRpcErrorBody("SSE response exceeds configured max message size."));
+          notOpenedReportId = requestResult.streamId;
+        }
+        else if (requestResult.terminateSseAfterResponse)
+        {
+          stream.terminated = true;
+        }
+      }
+
+      if (!hasOverflowRefusal)
+      {
+        if (requestResult.closeSseConnection && !stream.terminated)
+        {
+          stream.terminated = true;
+        }
+
+        // A stream that stays open awaiting its response (the
+        // subscriptions/listen seam) is delivered live: the body carries what
+        // is queued now, later events go to the live tail, which ends with
+        // the response. The tail holds at most the stream's buffer limits for
+        // a reader that falls behind, and its reader closing it frees the
+        // stream (LiveTailReader).
+        if (!stream.terminated && !requestResult.response.has_value())
+        {
+          stream.live = std::make_shared<SseStreamChannel>(streamBufferBytes(), streamBufferEvents());
+          liveReader = std::make_shared<LiveTailReader>(stream.live, weak_from_this(), streamId);
+        }
+
+        // Stateless streams are not resumable: no event ids were emitted and
+        // no retry guidance is sent.
+        std::vector<mcp::http::sse::Event> outboundEvents = replayFromCursor(stream, 0);
+        response = sseResponse(stream, std::move(outboundEvents), stream.terminated ? kTerminateStream : kKeepStreamOpen, std::move(liveReader));
+
+        // Everything a stream without a live tail will ever carry is in this
+        // response, and a stateless stream cannot be resumed (streamable-http.md
+        // "Resumable SSE streams via Last-Event-ID are not supported"): free it.
+        if (!stream.live)
+        {
+          eraseStream(streams.find(streamId));
+        }
+      }
+    }
+  }
+
+  if (hasOverflowRefusal)
+  {
+    if (notOpenedReportId.has_value())
+    {
+      reportStreamNotOpened(notOpenedReportId);
+    }
+    return overflowRefusal;
+  }
+
+  return response;
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
@@ -542,221 +756,16 @@ auto StreamableHttpServer::Impl::handleModernPost(const ServerRequest &request,
   // messages the handler sent while it ran are written ahead of its response.
   // The record is erased whether the answer is delivered now or later, so a
   // delivery abandoned unrun leaves no record behind once the handler answered.
-  auto drainPending = [this, keepAlive = shared_from_this(), requestStreamId](StreamableRequestResult &requestResult) -> void
-  {
-    // The deferred answer outlives this frame: the keep-alive reference holds the
-    // Impl (and with it every member the drain touches) until the resume ends.
-    static_cast<void>(keepAlive);
-    const std::scoped_lock lock(mutex);
-    const auto pendingStream = pendingRequestStreams.find(requestStreamId);
-    if (pendingStream != pendingRequestStreams.end())
-    {
-      // After any handler-provided pre-response messages (a listen
-      // acknowledgment must stay first), before the response.
-      std::move(pendingStream->second.messages.begin(), pendingStream->second.messages.end(), std::back_inserter(requestResult.preResponseMessages));
-      pendingRequestStreams.erase(pendingStream);
-    }
-  };
+  // The deferred answer outlives this frame: `self` holds the transport until
+  // the resume ends.
+  const auto drainPending = [self = shared_from_this(), requestStreamId](StreamableRequestResult &requestResult) -> void
+  { self->drainPendingRequestStream(requestStreamId, requestResult); };
 
   // The response construction of a streamable result: the single path a
   // synchronous result and a deferred delivery both run through, so there is no
   // duplicate status mapping. The result's preResponseMessages are drained in.
-  auto buildResult = [this, keepAlive = shared_from_this(), requestStreamId](StreamableRequestResult requestResult) -> ServerResponse
-  {
-    static_cast<void>(keepAlive);
-    const bool shouldUseSse = requestResult.useSse || !requestResult.preResponseMessages.empty();
-    if (!shouldUseSse)
-    {
-      if (!requestResult.response.has_value())
-      {
-        return jsonResponse(kStatusInternalServerError, makeJsonRpcErrorBody("Request handler did not return a response"));
-      }
-
-      const jsonrpc::Message responseMessage = std::visit([](const auto &typedResponse) -> jsonrpc::Message { return jsonrpc::Message {typedResponse}; }, *requestResult.response);
-
-      // Centralized modern error-code -> HTTP status mapping: success -> 200,
-      // MethodNotFound -> 404, protocol/validation errors -> 400, internal -> 500.
-      // Stateless: never attach an MCP-Session-Id header.
-      return jsonResponse(modernResultStatus(responseMessage), jsonrpc::serializeMessage(responseMessage));
-    }
-
-    // Request-scoped SSE stream. A handler-chosen stream id (the
-    // subscriptions/listen seam) must not belong to a stream that is still
-    // open; the record of an ended stream is replaced. The stream is created
-    // and its initial (ack) events are committed under the lock; the
-    // stream-opened handler runs after that, with no lock held, so the ack is
-    // always in the stream's event sequence before the handler can cause a
-    // fan-out (row G-26).
-    std::string streamId;
-    ServerResponse refusal;
-    bool hasRefusal = false;
-    std::optional<std::string> notOpenedReportId;
-    {
-      const std::scoped_lock lock(mutex);
-      if (requestResult.streamId.has_value())
-      {
-        const auto existing = streams.find(*requestResult.streamId);
-        if (existing != streams.end())
-        {
-          if (isStreamOpen(existing->second))
-          {
-            // 409: the id names a stream that is still open. Report the
-            // refused stream as not opened (the runner drops its pending
-            // activation) without touching the open stream (row G-27).
-            hasRefusal = true;
-            refusal = jsonResponse(kStatusConflict, makeJsonRpcErrorBody("Requested stream id is already in use"));
-            notOpenedReportId = requestResult.streamId;
-          }
-          else
-          {
-            eraseStream(existing);
-          }
-        }
-      }
-
-      if (!hasRefusal)
-      {
-        StreamState &stream = createStream(std::nullopt, StreamKind::kPost, /*modern=*/true, requestResult.streamId.value_or(requestStreamId));
-        streamId = stream.streamId;
-        for (const jsonrpc::Message &preResponse : requestResult.preResponseMessages)
-        {
-          if (!appendMessageEvent(stream, preResponse))
-          {
-            eraseStream(streams.find(streamId));
-            hasRefusal = true;
-            refusal = jsonResponse(kStatusBadRequest, makeJsonRpcErrorBody("SSE message exceeds configured max message size."));
-            notOpenedReportId = requestResult.streamId;
-            break;
-          }
-        }
-      }
-    }
-
-    if (hasRefusal)
-    {
-      // The not-opened report runs the stream-closed handler with no lock held.
-      reportStreamNotOpened(notOpenedReportId);
-      return refusal;
-    }
-
-    // Post-stream-creation hook (stateless streams with a handler-chosen id
-    // only). The ack is already committed to the stream's event sequence, so a
-    // concurrent fan-out delivery can never precede it; the handler runs with
-    // no lock held and may call back into the transport (row G-26). Used by
-    // the runner to activate a pending subscriptions/listen registry entry.
-    StreamOpenedHandler streamOpenedHandlerCopy;
-    {
-      const std::scoped_lock lock(mutex);
-      streamOpenedHandlerCopy = streamOpenedHandler;
-    }
-
-    if (streamOpenedHandlerCopy && requestResult.streamId.has_value())
-    {
-      try
-      {
-        streamOpenedHandlerCopy(*requestResult.streamId);
-      }
-      catch (...)
-      {
-        // Activation failed: the stream must not stay, and the runner must
-        // learn it was not opened. Free the stream first so the report cannot
-        // cancel a stream that is still open (row G-27), then report.
-        {
-          const std::scoped_lock lock(mutex);
-          const auto streamIt = streams.find(streamId);
-          if (streamIt != streams.end())
-          {
-            eraseStream(streamIt);
-          }
-        }
-        reportStreamNotOpened(requestResult.streamId);
-        throw;
-      }
-    }
-
-    // The response, the live tail and the outbound body are assembled under
-    // the lock; the stream is re-looked-up because the opened handler ran
-    // without it.
-    std::shared_ptr<SseStreamSource> liveReader;
-    ServerResponse response;
-    ServerResponse overflowRefusal;
-    bool hasOverflowRefusal = false;
-    {
-      const std::scoped_lock lock(mutex);
-      const auto streamIt = streams.find(streamId);
-      if (streamIt == streams.end())
-      {
-        // Defensive: the stream ended while the opened handler ran without the
-        // lock. It carried no response of its own, so there is nothing to send.
-        hasOverflowRefusal = true;
-        overflowRefusal = jsonResponse(kStatusInternalServerError, makeJsonRpcErrorBody("Request stream ended before its response was built"));
-      }
-      else
-      {
-        StreamState &stream = streamIt->second;
-        if (requestResult.response.has_value())
-        {
-          const jsonrpc::Message responseMessage =
-            std::visit([](const auto &typedResponse) -> jsonrpc::Message { return jsonrpc::Message {typedResponse}; }, *requestResult.response);
-          if (!appendMessageEvent(stream, responseMessage))
-          {
-            eraseStream(streamIt);
-            hasOverflowRefusal = true;
-            overflowRefusal = jsonResponse(kStatusBadRequest, makeJsonRpcErrorBody("SSE response exceeds configured max message size."));
-            notOpenedReportId = requestResult.streamId;
-          }
-          else if (requestResult.terminateSseAfterResponse)
-          {
-            stream.terminated = true;
-          }
-        }
-
-        if (!hasOverflowRefusal)
-        {
-          if (requestResult.closeSseConnection && !stream.terminated)
-          {
-            stream.terminated = true;
-          }
-
-          // A stream that stays open awaiting its response (the
-          // subscriptions/listen seam) is delivered live: the body carries what
-          // is queued now, later events go to the live tail, which ends with
-          // the response. The tail holds at most the stream's buffer limits for
-          // a reader that falls behind, and its reader closing it frees the
-          // stream (LiveTailReader).
-          if (!stream.terminated && !requestResult.response.has_value())
-          {
-            stream.live = std::make_shared<SseStreamChannel>(streamBufferBytes(), streamBufferEvents());
-            liveReader = std::make_shared<LiveTailReader>(stream.live, liveTailCloseRelay, streamId);
-          }
-
-          // Stateless streams are not resumable: no event ids were emitted and
-          // no retry guidance is sent.
-          std::vector<mcp::http::sse::Event> outboundEvents = replayFromCursor(stream, 0);
-          response = sseResponse(stream, std::move(outboundEvents), stream.terminated ? kTerminateStream : kKeepStreamOpen, std::move(liveReader));
-
-          // Everything a stream without a live tail will ever carry is in this
-          // response, and a stateless stream cannot be resumed (streamable-http.md
-          // "Resumable SSE streams via Last-Event-ID are not supported"): free it.
-          if (!stream.live)
-          {
-            eraseStream(streams.find(streamId));
-          }
-        }
-      }
-    }
-
-    if (hasOverflowRefusal)
-    {
-      if (notOpenedReportId.has_value())
-      {
-        reportStreamNotOpened(notOpenedReportId);
-      }
-      return overflowRefusal;
-    }
-
-    return response;
-  };
+  const auto buildResult = [self = shared_from_this(), requestStreamId](StreamableRequestResult requestResult) -> ServerResponse
+  { return self->buildModernPostResult(requestStreamId, std::move(requestResult)); };
 
   std::optional<StreamableRequestResult> handlerResult;
   if (useDeferrable)
@@ -820,6 +829,139 @@ auto StreamableHttpServer::Impl::handleModernPost(const ServerRequest &request,
   // A synchronous result: drain the record and build it now.
   drainPending(*handlerResult);
   return buildResult(std::move(*handlerResult));
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+auto StreamableHttpServer::Impl::buildPostResult(const std::optional<std::string> &generatedSessionId,
+                                                 const std::optional<std::string> &sessionIdForStream,
+                                                 StreamableRequestResult requestResult) -> ServerResponse
+{
+  const bool shouldUseSse = requestResult.useSse || !requestResult.preResponseMessages.empty();
+  if (!shouldUseSse)
+  {
+    if (!requestResult.response.has_value())
+    {
+      return jsonResponse(kStatusInternalServerError, makeJsonRpcErrorBody("Request handler did not return a response"));
+    }
+
+    const jsonrpc::Message responseMessage = std::visit([](const auto &typedResponse) -> jsonrpc::Message { return jsonrpc::Message {typedResponse}; }, *requestResult.response);
+
+    // Handle session creation for initialize requests
+    if (generatedSessionId.has_value())
+    {
+      // Check if the response is a successful initialize response
+      bool isInitializeSuccess = false;
+      std::optional<std::string> negotiatedProtocolVersion;
+
+      if (std::holds_alternative<jsonrpc::SuccessResponse>(responseMessage))
+      {
+        const auto &successResponse = std::get<jsonrpc::SuccessResponse>(responseMessage);
+        // Extract protocol version from the result
+        negotiatedProtocolVersion = extractProtocolVersionFromInitializeResult(successResponse.result);
+        isInitializeSuccess = true;
+      }
+
+      if (isInitializeSuccess && negotiatedProtocolVersion.has_value())
+      {
+        // Success: upsert session as active with negotiated protocol version
+        {
+          const std::scoped_lock lock(mutex);
+          upsertSession(*generatedSessionId, SessionLookupState::kActive, negotiatedProtocolVersion);
+        }
+
+        // Add MCP-Session-Id header to the response
+        ServerResponse response = jsonResponse(kStatusOk, jsonrpc::serializeMessage(responseMessage));
+        setHeader(response.headers, kHeaderMcpSessionId, *generatedSessionId);
+        return response;
+      }
+      // On error or invalid response: do not include header, no session entry remains
+    }
+
+    return jsonResponse(kStatusOk, jsonrpc::serializeMessage(responseMessage));
+  }
+
+  // SSE path: the stream is created, its events appended and the session (for
+  // a successful initialize) upserted under the lock.
+  ServerResponse response;
+  ServerResponse overflowRefusal;
+  bool hasOverflowRefusal = false;
+  bool isInitializeSuccessForSse = false;
+  std::optional<std::string> negotiatedProtocolVersionForSse;
+  {
+    const std::scoped_lock lock(mutex);
+    StreamState &stream = createStream(sessionIdForStream, StreamKind::kPost);
+    bool appendFailed = false;
+    bool responseAppendFailed = false;
+    for (const jsonrpc::Message &preResponse : requestResult.preResponseMessages)
+    {
+      if (!appendMessageEvent(stream, preResponse))
+      {
+        stream.terminated = true;
+        appendFailed = true;
+        break;
+      }
+    }
+
+    if (!appendFailed && requestResult.response.has_value())
+    {
+      const jsonrpc::Message responseMessage = std::visit([](const auto &typedResponse) -> jsonrpc::Message { return jsonrpc::Message {typedResponse}; }, *requestResult.response);
+      if (!appendMessageEvent(stream, responseMessage))
+      {
+        stream.terminated = true;
+        appendFailed = true;
+        responseAppendFailed = true;
+      }
+      else
+      {
+        if (requestResult.terminateSseAfterResponse)
+        {
+          stream.terminated = true;
+        }
+
+        // Only a successful initialize response can create a session.
+        if (generatedSessionId.has_value() && std::holds_alternative<jsonrpc::SuccessResponse>(responseMessage))
+        {
+          const auto &successResponse = std::get<jsonrpc::SuccessResponse>(responseMessage);
+          negotiatedProtocolVersionForSse = extractProtocolVersionFromInitializeResult(successResponse.result);
+          if (negotiatedProtocolVersionForSse.has_value())
+          {
+            isInitializeSuccessForSse = true;
+            upsertSession(*generatedSessionId, SessionLookupState::kActive, negotiatedProtocolVersionForSse);
+          }
+        }
+      }
+    }
+
+    if (appendFailed)
+    {
+      hasOverflowRefusal = true;
+      overflowRefusal = jsonResponse(
+        kStatusBadRequest, makeJsonRpcErrorBody(responseAppendFailed ? "SSE response exceeds configured max message size." : "SSE message exceeds configured max message size."));
+    }
+    else
+    {
+      std::vector<mcp::http::sse::Event> outboundEvents = replayFromCursor(stream, 0);
+      if (requestResult.closeSseConnection && !stream.terminated && requestResult.retryMilliseconds.has_value())
+      {
+        outboundEvents.push_back(makeRetryGuidanceEvent(*requestResult.retryMilliseconds));
+      }
+
+      response = sseResponse(stream, std::move(outboundEvents), stream.terminated ? kTerminateStream : kKeepStreamOpen);
+    }
+  }
+
+  if (hasOverflowRefusal)
+  {
+    return overflowRefusal;
+  }
+
+  // Add MCP-Session-Id header for successful initialize in SSE case
+  if (isInitializeSuccessForSse && generatedSessionId.has_value())
+  {
+    setHeader(response.headers, kHeaderMcpSessionId, *generatedSessionId);
+  }
+
+  return response;
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
@@ -980,138 +1122,12 @@ auto StreamableHttpServer::Impl::handlePost(const ServerRequest &request, Author
   // The response construction of a streamable result: the single path a
   // synchronous result and a deferred delivery both run through, so there is no
   // duplicate status mapping. It holds the admission (the shared holder) until
-  // it runs.
-  auto buildResult = [this, keepAlive = shared_from_this(), generatedSessionId, sessionIdForStream = validation.sessionId, admissionHolder](StreamableRequestResult requestResult) -> ServerResponse
+  // it runs, and `self` holds the transport until then.
+  const auto buildResult =
+    [self = shared_from_this(), generatedSessionId, sessionIdForStream = validation.sessionId, admissionHolder](StreamableRequestResult requestResult) -> ServerResponse
   {
-    static_cast<void>(keepAlive);
     static_cast<void>(admissionHolder);
-    const bool shouldUseSse = requestResult.useSse || !requestResult.preResponseMessages.empty();
-    if (!shouldUseSse)
-    {
-      if (!requestResult.response.has_value())
-      {
-        return jsonResponse(kStatusInternalServerError, makeJsonRpcErrorBody("Request handler did not return a response"));
-      }
-
-      const jsonrpc::Message responseMessage = std::visit([](const auto &typedResponse) -> jsonrpc::Message { return jsonrpc::Message {typedResponse}; }, *requestResult.response);
-
-      // Handle session creation for initialize requests
-      if (generatedSessionId.has_value())
-      {
-        // Check if the response is a successful initialize response
-        bool isInitializeSuccess = false;
-        std::optional<std::string> negotiatedProtocolVersion;
-
-        if (std::holds_alternative<jsonrpc::SuccessResponse>(responseMessage))
-        {
-          const auto &successResponse = std::get<jsonrpc::SuccessResponse>(responseMessage);
-          // Extract protocol version from the result
-          negotiatedProtocolVersion = extractProtocolVersionFromInitializeResult(successResponse.result);
-          isInitializeSuccess = true;
-        }
-
-        if (isInitializeSuccess && negotiatedProtocolVersion.has_value())
-        {
-          // Success: upsert session as active with negotiated protocol version
-          {
-            const std::scoped_lock lock(mutex);
-            upsertSession(*generatedSessionId, SessionLookupState::kActive, negotiatedProtocolVersion);
-          }
-
-          // Add MCP-Session-Id header to the response
-          ServerResponse response = jsonResponse(kStatusOk, jsonrpc::serializeMessage(responseMessage));
-          setHeader(response.headers, kHeaderMcpSessionId, *generatedSessionId);
-          return response;
-        }
-        // On error or invalid response: do not include header, no session entry remains
-      }
-
-      return jsonResponse(kStatusOk, jsonrpc::serializeMessage(responseMessage));
-    }
-
-    // SSE path: the stream is created, its events appended and the session (for
-    // a successful initialize) upserted under the lock.
-    ServerResponse response;
-    ServerResponse overflowRefusal;
-    bool hasOverflowRefusal = false;
-    bool isInitializeSuccessForSse = false;
-    std::optional<std::string> negotiatedProtocolVersionForSse;
-    {
-      const std::scoped_lock lock(mutex);
-      StreamState &stream = createStream(sessionIdForStream, StreamKind::kPost);
-      bool appendFailed = false;
-      bool responseAppendFailed = false;
-      for (const jsonrpc::Message &preResponse : requestResult.preResponseMessages)
-      {
-        if (!appendMessageEvent(stream, preResponse))
-        {
-          stream.terminated = true;
-          appendFailed = true;
-          break;
-        }
-      }
-
-      if (!appendFailed && requestResult.response.has_value())
-      {
-        const jsonrpc::Message responseMessage =
-          std::visit([](const auto &typedResponse) -> jsonrpc::Message { return jsonrpc::Message {typedResponse}; }, *requestResult.response);
-        if (!appendMessageEvent(stream, responseMessage))
-        {
-          stream.terminated = true;
-          appendFailed = true;
-          responseAppendFailed = true;
-        }
-        else
-        {
-          if (requestResult.terminateSseAfterResponse)
-          {
-            stream.terminated = true;
-          }
-
-          // Only a successful initialize response can create a session.
-          if (generatedSessionId.has_value() && std::holds_alternative<jsonrpc::SuccessResponse>(responseMessage))
-          {
-            const auto &successResponse = std::get<jsonrpc::SuccessResponse>(responseMessage);
-            negotiatedProtocolVersionForSse = extractProtocolVersionFromInitializeResult(successResponse.result);
-            if (negotiatedProtocolVersionForSse.has_value())
-            {
-              isInitializeSuccessForSse = true;
-              upsertSession(*generatedSessionId, SessionLookupState::kActive, negotiatedProtocolVersionForSse);
-            }
-          }
-        }
-      }
-
-      if (appendFailed)
-      {
-        hasOverflowRefusal = true;
-        overflowRefusal = jsonResponse(
-          kStatusBadRequest, makeJsonRpcErrorBody(responseAppendFailed ? "SSE response exceeds configured max message size." : "SSE message exceeds configured max message size."));
-      }
-      else
-      {
-        std::vector<mcp::http::sse::Event> outboundEvents = replayFromCursor(stream, 0);
-        if (requestResult.closeSseConnection && !stream.terminated && requestResult.retryMilliseconds.has_value())
-        {
-          outboundEvents.push_back(makeRetryGuidanceEvent(*requestResult.retryMilliseconds));
-        }
-
-        response = sseResponse(stream, std::move(outboundEvents), stream.terminated ? kTerminateStream : kKeepStreamOpen);
-      }
-    }
-
-    if (hasOverflowRefusal)
-    {
-      return overflowRefusal;
-    }
-
-    // Add MCP-Session-Id header for successful initialize in SSE case
-    if (isInitializeSuccessForSse && generatedSessionId.has_value())
-    {
-      setHeader(response.headers, kHeaderMcpSessionId, *generatedSessionId);
-    }
-
-    return response;
+    return self->buildPostResult(generatedSessionId, sessionIdForStream, std::move(requestResult));
   };
 
   if (useDeferrable)

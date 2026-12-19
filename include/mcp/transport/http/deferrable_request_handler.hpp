@@ -16,9 +16,10 @@ using HttpResponseContinuation = std::function<ServerResponse()>;
 
 /// Hands a deferred request back to the runtime. May be called from any
 /// thread and never blocks: the continuation is queued for an I/O worker. Only
-/// the first call counts; a call for a request that was answered at once, has
-/// timed out (HttpServerOptions::deferredRequestTimeout) or whose connection or
-/// runtime is gone is ignored, and its continuation is destroyed unrun.
+/// the first call counts: a later call, and a call for a request that was
+/// answered at once, has timed out (HttpServerOptions::deferredRequestTimeout)
+/// or whose connection or runtime is gone, is ignored, and its continuation is
+/// destroyed unrun.
 using HttpResumeFunction = std::function<void(HttpResponseContinuation)>;
 
 /// Request handler that may answer later (HttpServerRuntime::setDeferrableRequestHandler).

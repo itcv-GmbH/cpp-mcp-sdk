@@ -38,6 +38,7 @@
 #include <mcp/client/client.hpp>
 #include <mcp/jsonrpc/all.hpp>
 #include <mcp/lifecycle/session.hpp>
+#include <mcp/runtime/runtime.hpp>
 #include <mcp/sdk/meta.hpp>
 #include <mcp/sdk/version.hpp>
 #include <mcp/server/all.hpp>
@@ -2147,6 +2148,295 @@ TEST_CASE("server: a task tools/call whose worker cannot be started is answered 
   }
   modernServer->stop();
 #endif
+}
+
+// ===========================================================================
+// A handler of a bare Server drops the last handle of its server
+// ===========================================================================
+
+namespace
+{
+
+/// The only handle of a bare server (no runner holds it). The handler under
+/// test takes it and drops it while it runs.
+using ServerSlot = std::shared_ptr<std::shared_ptr<mcp::server::Server>>;
+
+auto dropLastHandle(const ServerSlot &slot) -> void
+{
+  std::shared_ptr<mcp::server::Server> last = std::move(*slot);
+  last.reset();
+}
+
+/// Runs what the manual runtime holds until nothing is left.
+auto drain(mcp::runtime::Runtime &runtime) -> void
+{
+  while (runtime.poll() > 0)
+  {
+  }
+}
+
+auto makeModernRequest(std::string method, mcp::jsonrpc::JsonValue params) -> mcp::jsonrpc::Request
+{
+  mcp::jsonrpc::JsonValue capabilities = mcp::jsonrpc::JsonValue::object();
+  capabilities["extensions"] = mcp::jsonrpc::JsonValue::object();
+  capabilities["extensions"][std::string(mcp::sdk::kExtensionTasksId)] = mcp::jsonrpc::JsonValue::object();
+  params["_meta"] = mcp::jsonrpc::JsonValue::object();
+  params["_meta"][std::string(mcp::sdk::kMetaProtocolVersionKey)] = std::string(mcp::sdk::kProtocolVersion20260728);
+  params["_meta"][std::string(mcp::sdk::kMetaClientCapabilitiesKey)] = std::move(capabilities);
+
+  mcp::jsonrpc::Request request;
+  request.id = std::int64_t {2};
+  request.method = std::move(method);
+  request.params = std::move(params);
+  return request;
+}
+
+auto makeLegacyRequest(std::string method, mcp::jsonrpc::JsonValue params) -> mcp::jsonrpc::Request
+{
+  mcp::jsonrpc::Request request;
+  request.id = std::int64_t {2};
+  request.method = std::move(method);
+  request.params = std::move(params);
+  return request;
+}
+
+}  // namespace
+
+TEST_CASE("server: a handler that drops the last handle of a bare server is answered and the server is destroyed when the handler returns", "[concurrency][gap]")
+{
+  // A manual runtime: the handler runs on the handler executor, here the test's
+  // own thread inside runOne(), with no Server method on the stack.
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = mcp::runtime::Runtime::manual();
+  const auto slot = std::make_shared<std::shared_ptr<mcp::server::Server>>();
+
+  // Every registration of the handlers under test holds `probe`: its deleter
+  // runs once the server's state is gone and no handler frame holds a copy.
+  const auto releasedOn = std::make_shared<std::promise<std::thread::id>>();
+  std::future<std::thread::id> released = releasedOn->get_future();
+  auto probe = std::shared_ptr<int>(new int(0),
+                                    [releasedOn](const int *value) -> void
+                                    {
+                                      delete value;
+                                      releasedOn->set_value(std::this_thread::get_id());
+                                    });
+
+  mcp::lifecycle::session::ServerCapabilities capabilities(std::nullopt,
+                                                           mcp::lifecycle::session::CompletionsCapability {},
+                                                           mcp::lifecycle::session::PromptsCapability {},
+                                                           mcp::lifecycle::session::ResourcesCapability {},
+                                                           mcp::lifecycle::session::ToolsCapability {},
+                                                           std::nullopt,
+                                                           std::nullopt);
+  capabilities.setExtension(std::string(mcp::sdk::kExtensionTasksId), mcp::jsonrpc::JsonValue::object());
+  mcp::server::ServerConfiguration configuration;
+  configuration.runtime = runtime;
+  configuration.capabilities = std::move(capabilities);
+  *slot = mcp::server::Server::create(std::move(configuration));
+  mcp::server::Server &server = **slot;
+
+  mcp::jsonrpc::JsonValue objectSchema = mcp::jsonrpc::JsonValue::object();
+  objectSchema["type"] = "object";
+  objectSchema["properties"] = mcp::jsonrpc::JsonValue::object();
+
+  mcp::server::ToolDefinition tool;
+  tool.name = "drop";
+  tool.inputSchema = objectSchema;
+  server.registerTool(std::move(tool),
+                      [slot, probe](const mcp::server::ToolCallContext &) -> mcp::server::CallToolResult
+                      {
+                        dropLastHandle(slot);
+                        return mcp::server::CallToolResult::text("dropped");
+                      });
+
+  mcp::server::ToolDefinition taskTool;
+  taskTool.name = "drop-into-task";
+  taskTool.inputSchema = objectSchema;
+  server.registerTool(
+    std::move(taskTool),
+    [slot, probe](const mcp::server::ToolCallContext &) -> mcp::server::CallToolResult
+    {
+      dropLastHandle(slot);
+      return mcp::server::CallToolResult::runAsTask([](mcp::server::ToolTaskContext &) -> mcp::server::CallToolResult { return mcp::server::CallToolResult::text("task ran"); });
+    });
+
+  mcp::server::ResourceDefinition resource;
+  resource.uri = "gap://drop";
+  resource.name = "drop";
+  server.registerResource(std::move(resource),
+                          [slot, probe](const mcp::server::ResourceReadContext &) -> std::vector<mcp::server::ResourceContent>
+                          {
+                            dropLastHandle(slot);
+                            return {mcp::server::ResourceContent::text("gap://drop", "dropped")};
+                          });
+
+  mcp::server::PromptDefinition prompt;
+  prompt.name = "drop";
+  server.registerPrompt(std::move(prompt),
+                        [slot, probe](const mcp::server::PromptGetContext &) -> mcp::server::PromptGetResult
+                        {
+                          dropLastHandle(slot);
+                          mcp::server::PromptGetResult result;
+                          result.messages.push_back(mcp::server::PromptMessage::userText("dropped"));
+                          return result;
+                        });
+
+  server.setCompletionHandler(
+    [slot, probe](const mcp::server::CompletionRequest &) -> mcp::server::CompletionResult
+    {
+      dropLastHandle(slot);
+      mcp::server::CompletionResult result;
+      result.values.emplace_back("dropped");
+      return result;
+    });
+  probe.reset();
+
+  server.setOutboundMessageSender([](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Message &) -> void {});
+  server.start();
+  drain(*runtime);
+
+  const auto legacyHandshake = [&server, &runtime]() -> void
+  {
+    std::future<mcp::jsonrpc::Response> initialized = server.handleRequest(mcp::jsonrpc::RequestContext {}, makeInitializeRequest());
+    drain(*runtime);
+    REQUIRE(initialized.wait_for(0ms) == std::future_status::ready);
+    REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(initialized.get()));
+    mcp::jsonrpc::Notification notification;
+    notification.method = "notifications/initialized";
+    server.handleNotification(mcp::jsonrpc::RequestContext {}, notification);
+    drain(*runtime);
+  };
+
+  mcp::jsonrpc::JsonValue toolCall = mcp::jsonrpc::JsonValue::object();
+  toolCall["name"] = "drop";
+  toolCall["arguments"] = mcp::jsonrpc::JsonValue::object();
+
+  mcp::jsonrpc::Request request;
+  // What the answer carries from the handler.
+  std::function<std::string(const mcp::jsonrpc::JsonValue &)> handlerText;
+  std::string expectedText = "dropped";
+
+  SECTION("modern tools/call")
+  {
+    request = makeModernRequest("tools/call", toolCall);
+    handlerText = [](const mcp::jsonrpc::JsonValue &result) -> std::string { return firstText(result); };
+  }
+
+  SECTION("modern tools/call that the handler answers with a task")
+  {
+    mcp::jsonrpc::JsonValue taskCall = toolCall;
+    taskCall["name"] = "drop-into-task";
+    request = makeModernRequest("tools/call", std::move(taskCall));
+    handlerText = [](const mcp::jsonrpc::JsonValue &result) -> std::string { return result.contains("taskId") ? "task" : std::string(); };
+    expectedText = "task";
+  }
+
+  SECTION("legacy tools/call")
+  {
+    legacyHandshake();
+    request = makeLegacyRequest("tools/call", toolCall);
+    handlerText = [](const mcp::jsonrpc::JsonValue &result) -> std::string { return firstText(result); };
+  }
+
+  SECTION("modern completion/complete")
+  {
+    mcp::jsonrpc::JsonValue params = mcp::jsonrpc::JsonValue::object();
+    params["ref"] = mcp::jsonrpc::JsonValue::object();
+    params["ref"]["type"] = "ref/prompt";
+    params["ref"]["name"] = "drop";
+    params["argument"] = mcp::jsonrpc::JsonValue::object();
+    params["argument"]["name"] = "topic";
+    params["argument"]["value"] = "d";
+    request = makeModernRequest("completion/complete", std::move(params));
+    handlerText = [](const mcp::jsonrpc::JsonValue &result) -> std::string { return result.at("completion").at("values").at(0).as<std::string>(); };
+  }
+
+  SECTION("modern resources/read")
+  {
+    mcp::jsonrpc::JsonValue params = mcp::jsonrpc::JsonValue::object();
+    params["uri"] = "gap://drop";
+    request = makeModernRequest("resources/read", std::move(params));
+    handlerText = [](const mcp::jsonrpc::JsonValue &result) -> std::string { return result.at("contents").at(0).at("text").as<std::string>(); };
+  }
+
+  SECTION("modern prompts/get")
+  {
+    mcp::jsonrpc::JsonValue params = mcp::jsonrpc::JsonValue::object();
+    params["name"] = "drop";
+    request = makeModernRequest("prompts/get", std::move(params));
+    handlerText = [](const mcp::jsonrpc::JsonValue &result) -> std::string { return result.at("messages").at(0).at("content").at("text").as<std::string>(); };
+  }
+
+  std::future<mcp::jsonrpc::Response> answer = server.handleRequest(mcp::jsonrpc::RequestContext {}, request);
+  // The handler is queued; from here on only the slot holds the server.
+  REQUIRE(runtime->runOne() == 1);
+  REQUIRE(*slot == nullptr);
+
+  // The server's state went when the handler's frame ended, on the handler's
+  // own thread, and nothing was deferred to later runtime work.
+  REQUIRE(released.wait_for(0ms) == std::future_status::ready);
+  REQUIRE(released.get() == std::this_thread::get_id());
+
+  drain(*runtime);
+  REQUIRE(answer.wait_for(0ms) == std::future_status::ready);
+  const mcp::jsonrpc::Response response = answer.get();
+  INFO(describe(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(response) ? mcp::jsonrpc::Message {std::get<mcp::jsonrpc::SuccessResponse>(response)}
+                                                                                : mcp::jsonrpc::Message {std::get<mcp::jsonrpc::ErrorResponse>(response)}));
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(response));
+  CHECK(handlerText(std::get<mcp::jsonrpc::SuccessResponse>(response).result) == expectedText);
+}
+
+TEST_CASE("server: on a threaded runtime a handler that drops the last handle of a bare server inside handleRequest is answered with its own result", "[concurrency][gap]")
+{
+  // The default threaded runtime: handleRequest runs the handler on the calling
+  // thread, inside the call, so the server stops while its handler is on this stack.
+  const auto slot = std::make_shared<std::shared_ptr<mcp::server::Server>>();
+
+  const auto releasedOn = std::make_shared<std::promise<std::thread::id>>();
+  std::future<std::thread::id> released = releasedOn->get_future();
+  auto probe = std::shared_ptr<int>(new int(0),
+                                    [releasedOn](const int *value) -> void
+                                    {
+                                      delete value;
+                                      releasedOn->set_value(std::this_thread::get_id());
+                                    });
+
+  mcp::server::ServerConfiguration configuration;
+  configuration.capabilities =
+    mcp::lifecycle::session::ServerCapabilities(std::nullopt, std::nullopt, std::nullopt, std::nullopt, mcp::lifecycle::session::ToolsCapability {}, std::nullopt, std::nullopt);
+  *slot = mcp::server::Server::create(std::move(configuration));
+  mcp::server::Server &server = **slot;
+
+  mcp::server::ToolDefinition tool;
+  tool.name = "drop";
+  tool.inputSchema = mcp::jsonrpc::JsonValue::object();
+  tool.inputSchema["type"] = "object";
+  tool.inputSchema["properties"] = mcp::jsonrpc::JsonValue::object();
+  server.registerTool(std::move(tool),
+                      [slot, probe](const mcp::server::ToolCallContext &) -> mcp::server::CallToolResult
+                      {
+                        dropLastHandle(slot);
+                        return mcp::server::CallToolResult::text("dropped");
+                      });
+  probe.reset();
+  server.setOutboundMessageSender([](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Message &) -> void {});
+  server.start();
+
+  mcp::jsonrpc::JsonValue toolCall = mcp::jsonrpc::JsonValue::object();
+  toolCall["name"] = "drop";
+  toolCall["arguments"] = mcp::jsonrpc::JsonValue::object();
+  std::future<mcp::jsonrpc::Response> answer = server.handleRequest(mcp::jsonrpc::RequestContext {}, makeModernRequest("tools/call", toolCall));
+  REQUIRE(*slot == nullptr);
+
+  // The server's state went on this thread, inside the call.
+  REQUIRE(released.wait_for(0ms) == std::future_status::ready);
+  CHECK(released.get() == std::this_thread::get_id());
+
+  REQUIRE(answer.wait_for(0ms) == std::future_status::ready);
+  const mcp::jsonrpc::Response response = answer.get();
+  INFO(describe(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(response) ? mcp::jsonrpc::Message {std::get<mcp::jsonrpc::SuccessResponse>(response)}
+                                                                                : mcp::jsonrpc::Message {std::get<mcp::jsonrpc::ErrorResponse>(response)}));
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(response));
+  CHECK(firstText(std::get<mcp::jsonrpc::SuccessResponse>(response).result) == "dropped");
 }
 
 // ===========================================================================

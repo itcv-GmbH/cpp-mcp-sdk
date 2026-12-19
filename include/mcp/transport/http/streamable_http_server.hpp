@@ -109,7 +109,9 @@ public:
   auto setSessionDirectory(std::shared_ptr<SessionDirectory> directory) -> void;
 
   /// Handles one HTTP request and returns its response. With authorization configured this
-  /// waits on the calling thread for the token verifier.
+  /// waits on the calling thread for the token verifier. The server's last handle may be
+  /// released inside a callback the call runs (the scopes resolver, the token verifier, a
+  /// route or request handler): the call keeps the server's state until it returns.
   [[nodiscard]] auto handleRequest(const ServerRequest &request) -> ServerResponse;
 
   /// handleRequest() for an HttpDeferrableRequestHandler (HttpServerRuntime::setDeferrableRequestHandler).

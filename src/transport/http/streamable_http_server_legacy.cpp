@@ -242,41 +242,42 @@ auto StreamableHttpServer::Impl::legacySseResponse(const std::vector<mcp::http::
   return response;
 }
 
+auto StreamableHttpServer::Impl::wrapLegacyPostAnswer(const std::optional<std::string> &legacySessionId, ServerResponse modern) -> ServerResponse
+{
+  if (modern.statusCode >= kStatusBadRequest)
+  {
+    return modern;
+  }
+
+  bool appended = false;
+  {
+    // Appending to the legacy event buffer writes the transport's legacy
+    // session state: the lock is held for the append only.
+    const std::scoped_lock lock(mutex);
+    appended = appendLegacyMessagesFromResponse(legacySessionId, modern);
+  }
+
+  if (!appended)
+  {
+    return jsonResponse(kStatusBadRequest, makeJsonRpcErrorBody("Legacy SSE response exceeds configured message limits."));
+  }
+
+  ServerResponse accepted = statusResponse(kStatusAccepted);
+  propagateSessionAndProtocolHeaders(modern, accepted);
+  return accepted;
+}
+
 auto StreamableHttpServer::Impl::handleLegacyPost(const ServerRequest &request, AuthorizationPass &pass, const HttpResumeFunction &streamableResume)
   -> std::optional<ServerResponse>
 {
-  // The legacy wrap: buffer the modern response into the legacy event buffer
-  // (the legacy GET drains it later) and answer 202, propagating the session
-  // and protocol headers. It is captured by value so a deferred answer - which
-  // outlives this frame - is wrapped the same way a synchronous one is.
+  // The legacy wrap (wrapLegacyPostAnswer): buffer the modern response into the
+  // legacy event buffer (the legacy GET drains it later) and answer 202,
+  // propagating the session and protocol headers. It is captured by value so a
+  // deferred answer - which outlives this frame - is wrapped the same way a
+  // synchronous one is; `self` holds the transport until the wrapped answer ran.
   const std::optional<std::string> legacySessionId = legacySessionIdForRequest(request);
-  const auto legacyWrap = [this, keepAlive = shared_from_this(), legacySessionId](ServerResponse modern) -> ServerResponse
-  {
-    // The wrap is captured by the answer channel: the keep-alive reference holds
-    // the Impl until the wrapped answer has run.
-    static_cast<void>(keepAlive);
-    if (modern.statusCode >= kStatusBadRequest)
-    {
-      return modern;
-    }
-
-    bool appended = false;
-    {
-      // Appending to the legacy event buffer writes the transport's legacy
-      // session state: the lock is held for the append only.
-      const std::scoped_lock lock(mutex);
-      appended = appendLegacyMessagesFromResponse(legacySessionId, modern);
-    }
-
-    if (!appended)
-    {
-      return jsonResponse(kStatusBadRequest, makeJsonRpcErrorBody("Legacy SSE response exceeds configured message limits."));
-    }
-
-    ServerResponse accepted = statusResponse(kStatusAccepted);
-    propagateSessionAndProtocolHeaders(modern, accepted);
-    return accepted;
-  };
+  const auto legacyWrap = [self = shared_from_this(), legacySessionId](ServerResponse modern) -> ServerResponse
+  { return self->wrapLegacyPostAnswer(legacySessionId, std::move(modern)); };
 
   // The answer channel wraps the deferred construction in the legacy wrap, so
   // a deferred answer is buffered and answered 202 exactly like a synchronous

@@ -51,6 +51,7 @@
 #include "mcp/auth/oauth_token_success.hpp"
 #include "mcp/detail/ascii.hpp"
 #include "mcp/detail/async_scope.hpp"
+#include "mcp/detail/cancel_source.hpp"
 #include "mcp/detail/completion.hpp"
 #include "mcp/detail/url.hpp"
 #include "mcp/jsonrpc/types.hpp"
@@ -67,23 +68,28 @@ namespace
 constexpr std::uint16_t kHttpStatusOk = 200;
 constexpr std::size_t kJtiEntropyBytes = 16U;
 
-struct SyncHookRegistry
+struct TestHookRegistry
 {
   std::atomic<bool> installed {false};
-  /// Leaf lock over `hook`: held only to copy or swap it; the hook runs and is destroyed outside it.
+  std::atomic<bool> hostLookupInstalled {false};
+  /// Leaf lock over the hooks: held only to copy or swap them; a hook runs and is destroyed
+  /// outside it.
   std::mutex mutex;
   std::function<void(detail::CachingTokenProviderSyncPoint)> hook;
+  detail::TokenEndpointHostLookup hostLookup;
 };
 
-auto syncHookRegistry() -> SyncHookRegistry &
+/// Never destroyed: a token endpoint pre-flight may run while the process exits. The static
+/// pointer keeps it reachable until exit.
+auto testHookRegistry() -> TestHookRegistry &
 {
-  static SyncHookRegistry registry;
-  return registry;
+  static TestHookRegistry *const registry = std::make_unique<TestHookRegistry>().release();
+  return *registry;
 }
 
 auto invokeSyncHook(detail::CachingTokenProviderSyncPoint point) noexcept -> void
 {
-  SyncHookRegistry &registry = syncHookRegistry();
+  TestHookRegistry &registry = testHookRegistry();
   if (!registry.installed.load(std::memory_order_acquire))
   {
     return;
@@ -932,19 +938,20 @@ auto parseTokenEndpointResponse(const OAuthHttpResponse &response, std::string_v
 namespace detail
 {
 
-auto requestToken(const OAuthTokenRequest &request, const OAuthHttpRequestExecutor &executor, TokenEndpointHostCheckMode hostCheckMode) -> OAuthTokenResult
+auto requestToken(const OAuthTokenRequest &request, const OAuthHttpRequestExecutor &executor, TokenEndpointHostCheckMode hostCheckMode, const mcp::detail::CancelToken &stop)
+  -> OAuthTokenResult
 {
   OAuthTokenRequestExecutionRequest execution;
   execution.tokenRequest = buildTokenEndpointHttpRequest(request);
   execution.requestExecutor = executor;
   execution.securityPolicy = request.securityPolicy;
-  const OAuthHttpResponse response = detail::executeTokenRequestWithPolicy(execution, hostCheckMode);
+  const OAuthHttpResponse response = detail::executeTokenRequestWithPolicy(execution, hostCheckMode, stop);
   return parseTokenEndpointResponse(response, request.authorizationServerMetadata.issuer);
 }
 
 auto setCachingTokenProviderSyncHook(std::function<void(CachingTokenProviderSyncPoint)> hook) -> void
 {
-  SyncHookRegistry &registry = syncHookRegistry();
+  TestHookRegistry &registry = testHookRegistry();
   std::function<void(CachingTokenProviderSyncPoint)> previous;
   {
     const std::scoped_lock lock(registry.mutex);
@@ -952,6 +959,27 @@ auto setCachingTokenProviderSyncHook(std::function<void(CachingTokenProviderSync
     registry.hook.swap(hook);
     registry.installed.store(static_cast<bool>(registry.hook), std::memory_order_release);
   }
+}
+
+auto setTokenEndpointHostLookupHook(TokenEndpointHostLookup lookup) -> void
+{
+  TestHookRegistry &registry = testHookRegistry();
+  {
+    const std::scoped_lock lock(registry.mutex);
+    registry.hostLookup.swap(lookup);
+    registry.hostLookupInstalled.store(static_cast<bool>(registry.hostLookup), std::memory_order_release);
+  }
+}
+
+auto tokenEndpointHostLookupHook() -> TokenEndpointHostLookup
+{
+  TestHookRegistry &registry = testHookRegistry();
+  if (!registry.hostLookupInstalled.load(std::memory_order_acquire))
+  {
+    return {};
+  }
+  const std::scoped_lock lock(registry.mutex);
+  return registry.hostLookup;
 }
 
 }  // namespace detail

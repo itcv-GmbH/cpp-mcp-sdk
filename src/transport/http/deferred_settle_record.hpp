@@ -25,7 +25,8 @@ struct DeferredSettleRecord
   /// Set by the authorization step when it deferred the request for token
   /// verification: the request's wait is server-settleable, and the stop path
   /// may settle it with a stop-error answer instead of waiting for the kept
-  /// verification task (row G-79).
+  /// verification task (row G-79), until a pass over the request goes on to
+  /// its handler (handlerEntered).
   bool serverSettleable = false;
 
   /// The resume the handler was given (runner-wrapped). The stop path settles
@@ -45,6 +46,23 @@ struct DeferredSettleRecord
   /// either. Read by the verification task's thread and by the thread that
   /// runs the pass.
   std::atomic<bool> verifierGate {false};
+
+  /// Set by the authorization step of a pass over the request when it accepted
+  /// a verification and the request goes on to its handler. From then on the
+  /// stop path no longer settles the request's wait: stop() waits for the
+  /// handler's answer as for any running handler, until that answer is
+  /// delivered or the deferred-request timeout ends the request. Written by the
+  /// thread that runs the pass, read on the session strand.
+  std::atomic<bool> handlerEntered {false};
+
+  /// Calls of the request's resume beyond its first, each announced here before
+  /// it is made: the completion of a repeated verification, the answer of a
+  /// handler a pass deferred the request again for, and the stop path's settle.
+  /// The request's deferred wait delivers the resume's first call and one more
+  /// per announcement, and drops every other call unrun, so a resume called
+  /// again delivers nothing more. Incremented by the thread that makes the call,
+  /// read on the session strand.
+  std::atomic<std::uint32_t> announcedResumes {0U};
 };
 
 /// Status of the result a second pass returns when it deferred its request again instead of

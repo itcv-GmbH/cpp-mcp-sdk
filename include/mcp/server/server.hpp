@@ -68,7 +68,8 @@ public:
   /// Runs the start validators (validateStart), then starts the session.
   auto start() -> void;
   /// Closes open subscriptions, aborts in-flight outbound requests, cancels in-flight task workers, and joins them; a user handler that ignores cancellation and blocks forever in
-  /// user code will block stop() and ~Server() indefinitely.
+  /// user code will block stop() and ~Server() indefinitely. A request whose handler is running when the server stops - also one whose handler stops the server or drops its
+  /// last handle - is answered with that handler's own result, whichever thread runs the handler; the other pending requests are answered with an error.
   auto stop() -> void;
 
   /// Runs every start validator in name order without starting anything;

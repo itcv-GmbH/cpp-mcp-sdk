@@ -15,6 +15,30 @@ namespace mcp::server
 
 struct StreamableHttpServerRunnerOptions
 {
+#ifdef _MSC_VER
+#  pragma warning(push)
+#  pragma warning(disable : 4996)
+#elif defined(__clang__)
+#  pragma clang diagnostic push
+#  pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#elif defined(__GNUC__)
+#  pragma GCC diagnostic push
+#  pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
+  StreamableHttpServerRunnerOptions() = default;
+  ~StreamableHttpServerRunnerOptions() = default;
+  StreamableHttpServerRunnerOptions(const StreamableHttpServerRunnerOptions &) = default;
+  auto operator=(const StreamableHttpServerRunnerOptions &) -> StreamableHttpServerRunnerOptions & = default;
+  StreamableHttpServerRunnerOptions(StreamableHttpServerRunnerOptions &&) noexcept = default;
+  auto operator=(StreamableHttpServerRunnerOptions &&) noexcept -> StreamableHttpServerRunnerOptions & = default;
+#ifdef _MSC_VER
+#  pragma warning(pop)
+#elif defined(__clang__)
+#  pragma clang diagnostic pop
+#elif defined(__GNUC__)
+#  pragma GCC diagnostic pop
+#endif
+
   transport::http::StreamableHttpServerOptions transportOptions;
 
   /// If set, per-session Server instances are evicted after this
@@ -26,13 +50,16 @@ struct StreamableHttpServerRunnerOptions
   /// When exceeded, the least-recently-active session is evicted.
   std::optional<std::size_t> maxSessionCount;
 
-  /// Optional shared completion pool used by all per-session Routers.
-  /// When not set, the runner creates a default pool with a fixed count of
-  /// 4 worker threads, independent of the machine's core count.
+  /// Deprecated no-op (retained for source compatibility): the runner creates
+  /// no thread pool and runs its work on its transport's runtime (see
+  /// `runtime`).
+  [[deprecated("Ignored; configure StreamableHttpServerRunnerOptions::runtime instead")]]
   std::shared_ptr<boost::asio::thread_pool> sharedCompletionPool;
 
-  /// Retained for source compatibility; ignored (per-session Router timers run on the runtime's
-  /// protocol strand).
+  /// Deprecated no-op (retained for source compatibility): the runner creates
+  /// no thread pool and runs its work on its transport's runtime (see
+  /// `runtime`).
+  [[deprecated("Ignored; configure StreamableHttpServerRunnerOptions::runtime instead")]]
   std::shared_ptr<boost::asio::thread_pool> sharedTimeoutPool;
 
   /// Extra `GET` routes served next to the MCP endpoint (for example an
@@ -44,10 +71,16 @@ struct StreamableHttpServerRunnerOptions
   /// std::invalid_argument.
   std::vector<transport::http::HttpRoute> routes;
 
-  /// The runtime for the runner's HTTP transport. It is passed down to
-  /// `transportOptions.http.runtime` unless the transport already carries one.
-  /// When neither is set, `transportOptions.http.workerThreadCount` (if set)
-  /// creates a private runtime with that many I/O threads.
+  /// The runtime of the runner's HTTP transport, which also runs the runner's
+  /// own work (the activation of a listen stream that buffered
+  /// notifications). It is passed down to `transportOptions.http.runtime`
+  /// unless the transport already carries one; that runtime then runs both,
+  /// and this one is not used. When neither is set,
+  /// `transportOptions.http.workerThreadCount` (if set) creates a private
+  /// runtime with that many I/O threads and the default handler and blocking
+  /// threads of `runtime::RuntimeOptions`; otherwise the process default
+  /// (`runtime::Runtime::shared()`) is used. Servers run on the runtime their
+  /// own configuration names (`ServerConfiguration::runtime`).
   std::shared_ptr<runtime::Runtime> runtime;
 };
 

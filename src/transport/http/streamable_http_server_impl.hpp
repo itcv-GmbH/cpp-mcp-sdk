@@ -153,52 +153,6 @@ struct PendingRequestStream
   std::size_t bytes = 0;
 };
 
-/// Lets the live tails a transport handed out reach it while it exists. A
-/// report runs the transport's callback under the relay lock, so the
-/// transport's detach() waits for a report in progress; the follow-up the
-/// callback returns (the stream-closed handler) runs after that lock.
-class LiveTailCloseRelay
-{
-public:
-  using Callback = std::function<StreamClosedHandler(const std::string &streamId, const SseStreamChannel *channel)>;
-
-  auto attach(Callback callback) -> void
-  {
-    const std::scoped_lock lock(mutex_);
-    callback_ = std::move(callback);
-  }
-
-  auto detach() -> void
-  {
-    Callback previous;
-    {
-      const std::scoped_lock lock(mutex_);
-      previous = std::exchange(callback_, Callback {});
-    }
-  }
-
-  auto report(const std::string &streamId, const SseStreamChannel *channel) -> void
-  {
-    StreamClosedHandler followUp;
-    {
-      const std::scoped_lock lock(mutex_);
-      if (callback_)
-      {
-        followUp = callback_(streamId, channel);
-      }
-    }
-
-    if (followUp)
-    {
-      followUp(streamId);
-    }
-  }
-
-private:
-  std::mutex mutex_;
-  Callback callback_;
-};
-
 struct LegacyCompatibilityConfiguration
 {
   bool enabled = false;
@@ -238,6 +192,10 @@ struct StreamableHttpServer::Impl final : std::enable_shared_from_this<Streamabl
   auto operator=(const Impl &) -> Impl & = delete;
   auto operator=(Impl &&) -> Impl & = delete;
   ~Impl();
+
+  /// The live tail a stateless stream's response hands to its reader (defined
+  /// in streamable_http_server_post.cpp). It holds this transport weakly.
+  class LiveTailReader;
 
   /// A live tail's reader closed it (LiveTailReader): frees the stream,
   /// unless the transport ended it already or its id now names another
@@ -362,6 +320,27 @@ struct StreamableHttpServer::Impl final : std::enable_shared_from_this<Streamabl
                         AuthorizationPass &pass,
                         const HttpResumeFunction &streamableResume) -> std::optional<ServerResponse>;
 
+  /// Moves the server messages a stateless request emitted while it was handled
+  /// (its pending request stream @p requestStreamId) into @p requestResult, ahead
+  /// of its response, and erases the pending record.
+  auto drainPendingRequestStream(const std::string &requestStreamId, StreamableRequestResult &requestResult) -> void;
+
+  /// The response of a stateless request's result: the single construction a
+  /// synchronous result and a deferred delivery both run through.
+  auto buildModernPostResult(const std::string &requestStreamId, StreamableRequestResult requestResult) -> ServerResponse;
+
+  /// The response of a session-era request's result: the single construction a
+  /// synchronous result and a deferred delivery both run through. A successful
+  /// initialize with @p generatedSessionId creates that session.
+  auto buildPostResult(const std::optional<std::string> &generatedSessionId, const std::optional<std::string> &sessionIdForStream, StreamableRequestResult requestResult)
+    -> ServerResponse;
+
+  /// The legacy answer to a legacy POST: buffers the modern response @p modern
+  /// into the legacy event buffer of @p legacySessionId (the legacy GET drains
+  /// it) and answers 202 with the session and protocol headers. A modern error
+  /// answer (400 and above) is the answer as it is.
+  auto wrapLegacyPostAnswer(const std::optional<std::string> &legacySessionId, ServerResponse modern) -> ServerResponse;
+
   auto handlePost(const ServerRequest &request, AuthorizationPass &pass, const HttpResumeFunction &streamableResume) -> std::optional<ServerResponse>;
   auto handleLegacyPost(const ServerRequest &request, AuthorizationPass &pass, const HttpResumeFunction &streamableResume) -> std::optional<ServerResponse>;
   auto handleLegacyGet(const ServerRequest &request, AuthorizationPass &pass) -> ServerResponse;
@@ -409,8 +388,6 @@ struct StreamableHttpServer::Impl final : std::enable_shared_from_this<Streamabl
   StreamableResponseHandler responseHandler;
   StreamOpenedHandler streamOpenedHandler;
   StreamClosedHandler streamClosedHandler;
-  /// Shared with every LiveTailReader this transport hands out.
-  std::shared_ptr<LiveTailCloseRelay> liveTailCloseRelay = std::make_shared<LiveTailCloseRelay>();
   std::uint64_t nextStreamOrdinal = 0;
 
   /// The session directory request routing admits through (a runner attaches
