@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
-"""Unit tests for tools/coverage/mcp_coverage.py (pure computation core)."""
+"""Unit tests for tools/coverage/mcp_coverage.py (computation core and lcov command sequence)."""
 
+import contextlib
+import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 TESTDATA = SCRIPT_DIR / "testdata"
@@ -23,6 +27,7 @@ from mcp_coverage import (
     llvm_segments_to_lines,
     load_exemptions,
     load_json,
+    main,
     merge_llvm_exports,
     mode_test_env,
     module_for_rel,
@@ -399,6 +404,114 @@ class ProfilesContractTests(unittest.TestCase):
         by_id = {m["id"]: m for m in self.profiles["modes"]}
         self.assertEqual(by_id["legacy"]["env"], {"MCP_SDK_PROTOCOL_MODE": "legacy"})
         self.assertEqual(by_id["stateless"]["env"], {"MCP_SDK_PROTOCOL_MODE": "2026-07-28"})
+
+
+class LcovPipelineTests(unittest.TestCase):
+    """The lcov backend driven through main(), with subprocess.run replaced by a
+    recorder: assertions read the commands the driver issued, in order."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name).resolve()
+        self.repo = root / "repo"
+        self.build = root / "build"
+        self.repo.mkdir()
+        self.build.mkdir()
+        (self.build / "CMakeCache.txt").write_text("# empty\n", encoding="utf-8")
+        self.profiles = root / "profiles.json"
+        self.profiles.write_text(json.dumps({
+            "schema_version": 1,
+            "modes": [
+                {"id": "legacy", "ctest_args": ["-L", "mode_legacy"],
+                 "env": {"MCP_SDK_PROTOCOL_MODE": "legacy"}, "threshold_percent": 80},
+                {"id": "stateless", "ctest_args": ["-L", "mode_stateless"],
+                 "env": {"MCP_SDK_PROTOCOL_MODE": "2026-07-28"}, "threshold_percent": 84},
+            ]}), encoding="utf-8")
+        self.lcov_version_output = "lcov: LCOV version 2.0-1\n"
+        self.commands = []
+        self.stderr = io.StringIO()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def fake_run(self, argv, **kwargs):
+        argv = [str(part) for part in argv]
+        self.commands.append(argv)
+        stdout = ""
+        if argv[:2] == ["ctest", "--version"]:
+            stdout = "ctest version 3.28.3\n"
+        elif argv[0] == "ctest" and "--show-only=json-v1" in argv:
+            stdout = json.dumps({"tests": [{"command": [str(self.build / "suite")]}]})
+        elif argv[:2] == ["lcov", "--version"]:
+            stdout = self.lcov_version_output
+        elif argv[0] == "lcov" and "--add-tracefile" in argv:
+            merged = Path(argv[argv.index("--output-file") + 1])
+            merged.write_text("SF:%s\nDA:1,1\nDA:2,1\nend_of_record\n" % (self.repo / "src" / "a.cpp"),
+                              encoding="utf-8")
+        return subprocess.CompletedProcess(argv, 0, stdout, "")
+
+    def run_driver(self, command, *extra):
+        argv = [command, "--build-dir", str(self.build), "--repo-root", str(self.repo),
+                "--profiles", str(self.profiles), "--exemptions", "", "--backend", "lcov",
+                "--ctest", "ctest", "--lcov", "lcov", "--genhtml", "genhtml",
+                "--llvm-profdata", "llvm-profdata", "--llvm-cov", "llvm-cov"] + list(extra)
+        with mock.patch("mcp_coverage.subprocess.run", side_effect=self.fake_run), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(self.stderr):
+            return main(argv)
+
+    def summary(self):
+        path = self.build / "coverage-report" / "coverage_summary.json"
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    def ctest_runs(self):
+        return [argv for argv in self.commands if argv[0] == "ctest" and "--output-on-failure" in argv]
+
+    def captures(self):
+        return [argv for argv in self.commands if argv[0] == "lcov" and "--capture" in argv]
+
+    def test_mode_filter_keeps_only_selected_mode(self):
+        self.assertEqual(self.run_driver("gate", "--mode", "stateless"), 0)
+        test_runs = self.ctest_runs()
+        self.assertEqual(len(test_runs), 1)
+        self.assertEqual(test_runs[0][-2:], ["-L", "mode_stateless"])
+        summary = self.summary()
+        self.assertEqual(sorted(summary["modes"]), ["stateless"])
+        self.assertEqual(sorted(summary["gate"]["modes"]), ["stateless"])
+        self.assertEqual(summary["gate"]["modes"]["stateless"]["threshold"], 84)
+
+    def test_unknown_mode_fails_before_running_anything(self):
+        self.assertEqual(self.run_driver("gate", "--mode", "stateles"), 1)
+        self.assertIn("unknown mode(s) stateles", self.stderr.getvalue())
+        self.assertEqual(self.ctest_runs(), [])
+        self.assertEqual(self.captures(), [])
+
+    def test_initial_capture_runs_once_for_two_modes(self):
+        self.assertEqual(self.run_driver("report"), 0)
+        initial = [argv for argv in self.captures() if "--initial" in argv]
+        self.assertEqual(len(initial), 1)
+        first_test_run = self.commands.index(self.ctest_runs()[0])
+        self.assertLess(self.commands.index(initial[0]), first_test_run)
+        initial_file = initial[0][initial[0].index("--output-file") + 1]
+        merges = [argv for argv in self.commands if argv[0] == "lcov" and "--add-tracefile" in argv]
+        self.assertEqual(len(merges), 2)
+        for merge in merges:
+            self.assertEqual(merge[merge.index("--add-tracefile") + 1], initial_file)
+        self.assertEqual(len(self.captures()), 3)
+        self.assertEqual(sorted(self.summary()["modes"]), ["legacy", "stateless"])
+
+    def test_captures_run_in_parallel_only_on_lcov_2(self):
+        self.assertEqual(self.run_driver("report", "--mode", "legacy"), 0)
+        self.assertEqual(len(self.captures()), 2)
+        for capture in self.captures():
+            self.assertIn("--parallel", capture)
+            self.assertGreater(int(capture[capture.index("--parallel") + 1]), 0)
+
+        self.commands = []
+        self.lcov_version_output = "lcov: LCOV version 1.16\n"
+        self.assertEqual(self.run_driver("report", "--mode", "legacy"), 0)
+        self.assertEqual(len(self.captures()), 2)
+        for capture in self.captures():
+            self.assertNotIn("--parallel", capture)
 
 
 if __name__ == "__main__":

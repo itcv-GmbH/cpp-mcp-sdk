@@ -22,9 +22,12 @@
 #   MCP_SDK_COVERAGE_PROFILES_FILE  JSON defining the per-mode test selection
 #                                   (see tools/coverage/coverage_profiles.json).
 #                                   Default: <source>/tools/coverage/coverage_profiles.json
+#   MCP_SDK_COVERAGE_MODES          Mode ids of the profiles file to collect and
+#                                   gate (string cache entry, ;-separated list).
+#                                   Default empty: every mode.
 #
 # Targets (only when MCP_SDK_COVERAGE=ON and a Python interpreter is found):
-#   mcp-sdk-coverage       Run each mode's suite, merge/process coverage data,
+#   mcp-sdk-coverage       Run each selected mode's suite, merge/process coverage data,
 #                          emit machine- and human-readable reports. Never
 #                          fails on low coverage.
 #   mcp-sdk-coverage-gate  Same pipeline, plus the per-mode >= threshold gate;
@@ -38,6 +41,7 @@
 
 option(MCP_SDK_COVERAGE "Instrument build for code coverage (llvm-cov on AppleClang/Clang, lcov/gcov on GNU)" OFF)
 set(MCP_SDK_COVERAGE_THRESHOLD "80" CACHE STRING "Per-mode coverage gate threshold (percent, 0-100)")
+set(MCP_SDK_COVERAGE_MODES "" CACHE STRING "Coverage modes to collect and gate (;-separated ids from the profiles file; empty = every mode)")
 
 if(NOT MCP_SDK_COVERAGE)
     return()
@@ -84,8 +88,14 @@ else()
         "Supported families: AppleClang/Clang (llvm-cov) and GNU (lcov/gcov).")
 endif()
 
+if(MCP_SDK_COVERAGE_MODES)
+    set(_mcp_sdk_coverage_modes_label "${MCP_SDK_COVERAGE_MODES}")
+else()
+    set(_mcp_sdk_coverage_modes_label "all")
+endif()
 message(STATUS "MCP_SDK_COVERAGE: backend=${MCP_SDK_COVERAGE_BACKEND} "
-    "compiler=${CMAKE_CXX_COMPILER_ID} threshold=${MCP_SDK_COVERAGE_THRESHOLD}%")
+    "compiler=${CMAKE_CXX_COMPILER_ID} threshold=${MCP_SDK_COVERAGE_THRESHOLD}% "
+    "modes=${_mcp_sdk_coverage_modes_label}")
 
 # Instrumentation flags.
 #
@@ -125,12 +135,18 @@ function(mcp_sdk_add_coverage_targets SDK_TARGET)
         message(FATAL_ERROR "mcp_sdk_add_coverage_targets: no target '${SDK_TARGET}'")
     endif()
 
+    set(_mode_args)
+    foreach(_mode IN LISTS MCP_SDK_COVERAGE_MODES)
+        list(APPEND _mode_args --mode "${_mode}")
+    endforeach()
+
     add_custom_target(mcp-sdk-coverage
         COMMAND ${MCP_SDK_COVERAGE_PYTHON} "${MCP_SDK_COVERAGE_SCRIPT}" report
                 --build-dir "${CMAKE_BINARY_DIR}"
                 --backend "${MCP_SDK_COVERAGE_BACKEND}"
                 --library "$<TARGET_FILE:${SDK_TARGET}>"
                 --profiles "${MCP_SDK_COVERAGE_PROFILES_FILE}"
+                ${_mode_args}
                 --threshold "${MCP_SDK_COVERAGE_THRESHOLD}"
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
         COMMENT "Collecting per-mode code coverage and writing reports"
@@ -143,6 +159,7 @@ function(mcp_sdk_add_coverage_targets SDK_TARGET)
                 --backend "${MCP_SDK_COVERAGE_BACKEND}"
                 --library "$<TARGET_FILE:${SDK_TARGET}>"
                 --profiles "${MCP_SDK_COVERAGE_PROFILES_FILE}"
+                ${_mode_args}
                 --threshold "${MCP_SDK_COVERAGE_THRESHOLD}"
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
         COMMENT "Enforcing per-mode code coverage gate (threshold ${MCP_SDK_COVERAGE_THRESHOLD}%)"
