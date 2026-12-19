@@ -3570,6 +3570,9 @@ TEST_CASE("http runtime: a runtime shut down while a connection is open goes, wi
 // neither serves the connection in the new run nor arms another accept there.
 TEST_CASE("http runtime: a connection accepted for a run whose accept completes after a restart is dropped, and the new run serves", "[concurrency][gap]")
 {
+#if defined(_WIN32)
+  SKIP("the order this case builds needs a readiness reactor; a completion port delivers the accept before the second task");
+#endif
   mcp::runtime::RuntimeOptions runtimeConfig;
   runtimeConfig.ioThreads = 1;
   const std::shared_ptr<mcp::runtime::Runtime> runtime = mcp::runtime::Runtime::create(runtimeConfig);
@@ -3611,6 +3614,9 @@ TEST_CASE("http runtime: a connection accepted for a run whose accept completes 
 // answered that the server is shutting down.
 TEST_CASE("http runtime: a request that a connection of an earlier run delivers after a restart runs no handler and is answered 503", "[concurrency][gap]")
 {
+#if defined(_WIN32)
+  SKIP("the order this case builds needs a readiness reactor; a completion port delivers the request before the second task");
+#endif
   mcp::runtime::RuntimeOptions runtimeConfig;
   runtimeConfig.ioThreads = 1;
   const std::shared_ptr<mcp::runtime::Runtime> runtime = mcp::runtime::Runtime::create(runtimeConfig);
