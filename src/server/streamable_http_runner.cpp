@@ -464,6 +464,13 @@ struct StreamableHttpServerRunner::Impl final : public std::enable_shared_from_t
   /// The stop() that ends a run holds a frame of it until it returns; a stop()
   /// that finds the run ended waits for that frame.
   ::mcp::detail::AsyncScope stopWork;
+  /// Set while a stop() that ended the run runs its steps (endRun()); a stop()
+  /// that finds the run ended holds its frame of stopWork for a few
+  /// instructions only.
+  std::atomic<bool> endingRun {false};
+  /// How often a call that waits for a stop() in progress checks whether it
+  /// may wait any longer.
+  static constexpr std::chrono::milliseconds kStopCheckInterval {50};
 
   /// What a stopping server answers to an inbound request it gives up.
   static constexpr std::string_view kShuttingDown = "Server is shutting down.";
@@ -832,7 +839,10 @@ struct StreamableHttpServerRunner::Impl final : public std::enable_shared_from_t
   /// Ends the run, or waits until the stop() that ends it has returned. A call
   /// made from inside the runner's work (isCallingThreadInside()) while another
   /// stop() is in progress returns at once instead: that stop waits for the
-  /// work the call is made from. False for such a call, true otherwise.
+  /// work the call is made from. So does a call made on one of the runtime's own
+  /// threads once the runtime is shut down, as soon as it finds it shut down:
+  /// that stop waits until those threads are joined. False for such a call,
+  /// true otherwise.
   auto stop() noexcept -> bool
   {
     {
@@ -841,7 +851,9 @@ struct StreamableHttpServerRunner::Impl final : public std::enable_shared_from_t
       const std::optional<::mcp::detail::AsyncScope::Invocation> stopping = stopWork.tryEnter();
       if (running.exchange(false))
       {
+        endingRun.store(true);
         endRun();
+        endingRun.store(false);
         return true;
       }
     }
@@ -849,7 +861,13 @@ struct StreamableHttpServerRunner::Impl final : public std::enable_shared_from_t
     {
       return false;
     }
-    stopWork.join();
+    for (bool returned = stopWork.join(std::chrono::milliseconds {0}); !returned; returned = stopWork.join(kStopCheckInterval))
+    {
+      if (transport::http::HttpServerRuntimeAccess::runsOnThreadOfShutDownRuntime(runtime))
+      {
+        return false;
+      }
+    }
     return true;
   }
 
@@ -887,19 +905,28 @@ struct StreamableHttpServerRunner::Impl final : public std::enable_shared_from_t
   }
 
   /// Waits until a stop() in progress has returned: it still uses the state a
-  /// start() resets. Throws std::logic_error instead when called by that stop()
-  /// or from inside the work it waits for (isCallingThreadInside()).
+  /// start() resets. Throws std::logic_error instead when called by that stop(),
+  /// or from inside the work it waits for (isCallingThreadInside()) while it
+  /// ends the run, and std::runtime_error once the runtime is shut down when
+  /// called on one of the runtime's own threads: that stop() waits until those
+  /// threads are joined.
   auto awaitStopInProgress() -> void
   {
     if (stopWork.isCurrentThreadActive())
     {
       throw std::logic_error(std::string(kName) + "::start: called by a stop() in progress");
     }
-    if (!stopWork.join(std::chrono::milliseconds {0}) && isCallingThreadInside())
+    for (bool returned = stopWork.join(std::chrono::milliseconds {0}); !returned; returned = stopWork.join(kStopCheckInterval))
     {
-      throw std::logic_error(std::string(kName) + "::start: called from inside the work of a stop() in progress");
+      if (endingRun.load() && isCallingThreadInside())
+      {
+        throw std::logic_error(std::string(kName) + "::start: called from inside the work of a stop() in progress");
+      }
+      if (transport::http::HttpServerRuntimeAccess::runsOnThreadOfShutDownRuntime(runtime))
+      {
+        throw std::runtime_error(std::string(kName) + "::start: the runtime is shut down");
+      }
     }
-    stopWork.join();
   }
 
   /// True when the calling thread runs work of this runner that a stop() waits

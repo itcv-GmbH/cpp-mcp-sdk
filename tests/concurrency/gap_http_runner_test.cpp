@@ -28,6 +28,8 @@
 #include <boost/asio/any_io_executor.hpp>
 #include <boost/asio/executor_work_guard.hpp>
 #include <boost/asio/io_context.hpp>
+#include <boost/asio/ip/address_v4.hpp>
+#include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/post.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <mcp/auth/oauth_server_authorization_options.hpp>
@@ -4034,4 +4036,196 @@ TEST_CASE("http runner: stop() and the destructor on a runtime that was shut dow
     REQUIRE(inFlight->waitFor(kMustHappen));
     CHECK_THROWS(inFlight->get());
   }
+}
+
+namespace
+{
+
+/// Waits (at most kMustHappen) until @p runtime is shut down.
+auto awaitShutDown(const mcp::runtime::Runtime &runtime) -> bool
+{
+  const auto deadline = std::chrono::steady_clock::now() + kMustHappen;
+  while (!runtime.isShutdown())
+  {
+    if (std::chrono::steady_clock::now() >= deadline)
+    {
+      return false;
+    }
+    std::this_thread::yield();
+  }
+  return true;
+}
+
+}  // namespace
+
+// Work unrelated to the runner on a handler thread of its runtime - neither the runner's work nor
+// an I/O thread - may stop or start the runner while another stop() is in progress, and then
+// waits for that stop(). Once the runtime is shut down, that stop() waits until the runtime's
+// threads are joined, this one among them, so the call on it must not wait for it.
+TEST_CASE(
+  "http runner: a stop() or start() that unrelated work on a handler thread of the runtime makes while another stop() is in progress returns once the runtime is "
+  "shut down, and the other stop() and the shutdown return",
+  "[concurrency][gap]")
+{
+  bool viaStart = false;
+  SECTION("stop()") {}
+  SECTION("start(), which throws std::runtime_error")
+  {
+    viaStart = true;
+  }
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = makeAppStopRuntime(2);
+  const auto rig = std::make_shared<AppStopRig>();
+  mcp::server::StreamableHttpServerRunner runner(makeAppStopFactory(rig, runtime), makeAppStopRunnerOptions(runtime, rig, kMustHappen));
+  rig->runner.store(&runner);
+  runner.start();
+  const ReleaseAppStopRig release(rig);
+  const std::string url = endpointUrl(runner);
+  const std::uint16_t port = runner.localPort();
+  const std::string sessionId = initializeSession(url);
+  Exchange held(url, makePost(makeToolCallJson(2, kAppHeldTool), sessionId));
+  REQUIRE(AppStopRig::awaitCount(rig->heldEntered, 1));
+
+  // The stop() that ends the run waits for the tool handler.
+  Gate stopReturned;
+  std::thread stopper(
+    [&runner, &stopReturned]() -> void
+    {
+      runner.stop();
+      stopReturned.open();
+    });
+  const bool stopUnderWay = rig->awaitStopUnderWay();
+
+  enum class Outcome : std::uint8_t
+  {
+    kReturned,
+    kRuntimeError,
+    kOtherError,
+  };
+  struct Unrelated
+  {
+    Gate entered;
+    Gate returned;
+    std::atomic<Outcome> outcome {Outcome::kReturned};
+  };
+  const auto unrelated = std::make_shared<Unrelated>();
+  mcp::server::StreamableHttpServerRunner *const target = &runner;
+  boost::asio::post(runtime->handlerExecutor(),
+                    [target, unrelated, viaStart]() -> void
+                    {
+                      unrelated->entered.open();
+                      try
+                      {
+                        if (viaStart)
+                        {
+                          target->start();
+                        }
+                        else
+                        {
+                          target->stop();
+                        }
+                      }
+                      catch (const std::runtime_error &)
+                      {
+                        unrelated->outcome.store(Outcome::kRuntimeError);
+                      }
+                      catch (...)
+                      {
+                        unrelated->outcome.store(Outcome::kOtherError);
+                      }
+                      unrelated->returned.open();
+                    });
+  const bool entered = unrelated->entered.waitFor(kMustHappen);
+  // The call waits for the stop() in progress, which waits for the tool handler.
+  const bool returnedWhileHeld = unrelated->returned.waitFor(kEarlyReturnWindow);
+  // The application shuts the runtime down; the shutdown joins the runtime's threads, the one of
+  // the unrelated work among them.
+  Gate shutdownReturned;
+  std::thread shutdown(
+    [&runtime, &shutdownReturned]() -> void
+    {
+      runtime->shutdown();
+      shutdownReturned.open();
+    });
+  const bool shutDown = awaitShutDown(*runtime);
+  rig->heldRelease.open();
+  if (!stopReturned.waitFor(kMustHappen) || !shutdownReturned.waitFor(kMustHappen) || !unrelated->returned.waitFor(kMustHappen))
+  {
+    cm_support::failAndAbandon("the stop(), the shutdown and the call of the unrelated work on the runtime's thread did not all return");
+  }
+  stopper.join();
+  shutdown.join();
+
+  REQUIRE(stopUnderWay);
+  REQUIRE(entered);
+  REQUIRE(shutDown);
+  CHECK_FALSE(returnedWhileHeld);
+  CHECK(unrelated->outcome.load() == (viaStart ? Outcome::kRuntimeError : Outcome::kReturned));
+  CHECK_FALSE(runner.isRunning());
+  CHECK(portRebindable(port));
+  // The connection of the tool call ends without an answer: nothing answers it any more.
+  REQUIRE(held.waitFor(kMustHappen));
+  CHECK_THROWS(held.get());
+}
+
+// A connection of a runtime that is shut down stays parked in the runtime's context, which
+// nothing runs any more. Once the runner is stopped and every handle released, the runtime goes,
+// and with its context the connection, and every descriptor they held is closed.
+TEST_CASE("http runner: a runtime shut down while a connection is open goes, with its descriptors, once the runner is stopped and every handle is released", "[concurrency][gap]")
+{
+  const std::optional<std::vector<int>> descriptorsBefore = cm_support::processOpenDescriptors();
+  if (!descriptorsBefore.has_value())
+  {
+    SKIP("the open descriptors of the process are not listed on this platform");
+  }
+  bool toolCallInFlight = false;
+  SECTION("an idle connection") {}
+  SECTION("a tool call in flight when the runtime was shut down")
+  {
+    toolCallInFlight = true;
+  }
+  std::weak_ptr<mcp::runtime::Runtime> runtimeAlive;
+  {
+    std::shared_ptr<mcp::runtime::Runtime> runtime = makeAppStopRuntime(2);
+    runtimeAlive = runtime;
+    const auto rig = std::make_shared<AppStopRig>();
+    auto owned = std::make_unique<mcp::server::StreamableHttpServerRunner>(makeAppStopFactory(rig, runtime), makeAppStopRunnerOptions(runtime, rig, kMustHappen));
+    rig->runner.store(owned.get());
+    owned->start();
+    const ReleaseAppStopRig release(rig);
+    const std::string url = endpointUrl(*owned);
+    const std::string sessionId = initializeSession(url);
+
+    boost::asio::io_context clientContext {1};
+    boost::asio::ip::tcp::socket idle {clientContext};
+    std::optional<Exchange> inFlight;
+    if (toolCallInFlight)
+    {
+      inFlight.emplace(url, makePost(makeToolCallJson(2, kAppHeldTool), sessionId));
+      REQUIRE(AppStopRig::awaitCount(rig->heldEntered, 1));
+    }
+    else
+    {
+      idle.connect({boost::asio::ip::address_v4::loopback(), owned->localPort()});
+      // The runner accepts its connections in order: once a later one is answered, this one is
+      // accepted.
+      REQUIRE(isSuccessFor(execute(url, makePost(makePingJson(2), sessionId)), 2));
+    }
+
+    // The tool handler returns while the shutdown joins the runtime's threads.
+    std::thread shutdown([&runtime]() -> void { runtime->shutdown(); });
+    const bool shutDown = awaitShutDown(*runtime);
+    rig->heldRelease.open();
+    shutdown.join();
+    REQUIRE(shutDown);
+    owned->stop();
+    owned.reset();
+    runtime.reset();
+    if (inFlight.has_value())
+    {
+      REQUIRE(inFlight->waitFor(kMustHappen));
+      inFlight.reset();
+    }
+  }
+  CHECK(runtimeAlive.expired());
+  CHECK(cm_support::descriptorsOpenedSince(*descriptorsBefore).empty());
 }

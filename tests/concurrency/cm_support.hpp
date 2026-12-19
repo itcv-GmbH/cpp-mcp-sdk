@@ -3,21 +3,27 @@
 // Shared helpers of the concurrency-model tests
 // (.mydocs/plans/plan-concurrency-model.md, sections 4 and 9.2).
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <exception>
 #include <future>
 #include <iostream>
+#include <iterator>
 #include <memory>
+#include <optional>
+#include <string>
 #include <string_view>
 #include <thread>
 #include <utility>
+#include <vector>
 
-#if defined(__APPLE__)
-#  include <mach/mach.h>
-#elif defined(__linux__)
+#if defined(__APPLE__) || defined(__linux__)
 #  include <filesystem>
 #  include <system_error>
+#endif
+#if defined(__APPLE__)
+#  include <mach/mach.h>
 #endif
 
 namespace cm_support
@@ -118,6 +124,50 @@ template<typename Work>
 #else
   return -1;
 #endif
+}
+
+/// The open file descriptors of this process in ascending order: the entries of /dev/fd on
+/// macOS and of /proc/self/fd on Linux, the descriptor of the listing included; nothing (not
+/// measured) elsewhere.
+[[nodiscard]] inline auto processOpenDescriptors() -> std::optional<std::vector<int>>
+{
+#if defined(__APPLE__) || defined(__linux__)
+#  if defined(__APPLE__)
+  const char *const listing = "/dev/fd";
+#  else
+  const char *const listing = "/proc/self/fd";
+#  endif
+  std::error_code error;
+  const std::filesystem::directory_iterator entries(listing, error);
+  if (error)
+  {
+    return std::nullopt;
+  }
+  std::vector<int> descriptors;
+  for (const auto &entry : entries)
+  {
+    descriptors.push_back(std::stoi(entry.path().filename().string()));
+  }
+  std::sort(descriptors.begin(), descriptors.end());
+  return descriptors;
+#else
+  return std::nullopt;
+#endif
+}
+
+/// The descriptors open now that were not open in @p before (processOpenDescriptors()): those
+/// opened since and still open. One that another part of the process closed meanwhile does not
+/// count. The listing takes the lowest free descriptor, so its own shows up only when one
+/// opened since is still open.
+[[nodiscard]] inline auto descriptorsOpenedSince(const std::vector<int> &before) -> std::vector<int>
+{
+  const std::optional<std::vector<int>> now = processOpenDescriptors();
+  std::vector<int> opened;
+  if (now.has_value())
+  {
+    std::set_difference(now->begin(), now->end(), before.begin(), before.end(), std::back_inserter(opened));
+  }
+  return opened;
 }
 
 }  // namespace cm_support

@@ -148,9 +148,11 @@ exceptions: `StdioServerRunner::stop()` does not wait for `run()` to return, and
 `stop()` called from outside the object's work waits until the first has ended the run; the
 destructor of the runner and of `HttpServerRuntime` waits the same way. A `stop()` called from
 inside the object's work while another `stop()` is in progress returns at once; the other one
-waits for the call it was made from [CM-P-113, CM-P-117, CM-P-121]. `isRunning()` of the runner
-and of `HttpServerRuntime` is false from the moment a `stop()` begins; it does not tell that the
-stop has finished.
+waits for the call it was made from [CM-P-113, CM-P-117, CM-P-121]. For the runner and
+`HttpServerRuntime`, a second `stop()` made on a thread of their runtime returns once that runtime
+is shut down: the first one then waits until the runtime's threads are joined. `isRunning()` of
+the runner and of `HttpServerRuntime` is false from the moment a `stop()` begins; it does not tell
+that the stop has finished.
 
 **Waiting for your code.** `stop()` waits for the handlers and callbacks that are running, without
 a limit: a handler that ignores cancellation and blocks holds `stop()` for as long.

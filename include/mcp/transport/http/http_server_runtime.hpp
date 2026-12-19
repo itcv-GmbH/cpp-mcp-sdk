@@ -89,8 +89,10 @@ public:
   /// until that stop() has returned, and then starts the server; one called from
   /// inside a handler of this runtime, or on an I/O thread of its runtime, while a
   /// stop() is under way throws std::logic_error instead, because that stop()
-  /// waits for the handler or may need the thread. A start() while the server
-  /// runs does nothing.
+  /// waits for the handler or may need the thread. One called on any other thread
+  /// of the runtime throws std::runtime_error once the runtime is shut down
+  /// (runtime::Runtime::shutdown()), because that stop() then waits until the
+  /// runtime's threads are joined. A start() while the server runs does nothing.
   auto start() -> void;
   /// Stops the server: no connection is accepted any more, idle connections are
   /// ended, and stop() waits for the request handlers that run - a stop() called
@@ -106,8 +108,14 @@ public:
   /// answer; one deferred under setFrameHoldingDeferrableRequestHandler() is
   /// waited for as described there. On a runtime that is shut down
   /// (runtime::Runtime::shutdown()) nothing delivers a deferred answer any more:
-  /// stop() and the destructor then wait only for the handler calls that still
-  /// run, and the requests that wait for an answer get none. Blocks only the calling thread.
+  /// stop() and the destructor then wait until that shutdown has joined the
+  /// runtime's threads - none when called on one of them - and for the handler
+  /// calls that still run on other threads, and the requests that wait for an
+  /// answer get none. Their connections are shut down, and released once the
+  /// runtime itself goes. A stop() that comes while another one is under way
+  /// and is called on any other thread of the runtime returns once the runtime
+  /// is shut down, because the other one then waits for that thread. Blocks only
+  /// the calling thread.
   auto stop() noexcept -> void;
   [[nodiscard]] auto isRunning() const noexcept -> bool;
   [[nodiscard]] auto localPort() const noexcept -> std::uint16_t;

@@ -54,8 +54,10 @@ public:
   /// progress waits until that stop() has returned, and then starts the
   /// runner; one made from inside the runner's work (as listed at stop())
   /// while a stop() is in progress throws std::logic_error instead, because
-  /// that stop() waits for the work it is made from. A start() while the
-  /// runner runs does nothing.
+  /// that stop() waits for the work it is made from. One made on any other
+  /// thread of the runtime throws std::runtime_error once the runtime is shut
+  /// down, because that stop() then waits until the runtime's threads are
+  /// joined. A start() while the runner runs does nothing.
   auto start() -> void;
   /// Stops the runner: its transport accepts no connection any more, the tasks
   /// of its servers are cancelled and their outbound requests end, a request
@@ -78,7 +80,9 @@ public:
   /// transport::http::HttpServerRuntime::setFrameHoldingDeferrableRequestHandler()).
   /// On a runtime that is shut down, stop() and the destructor do not wait for
   /// answers that nothing delivers any more (see
-  /// transport::http::HttpServerRuntime::stop()).
+  /// transport::http::HttpServerRuntime::stop()), and one made on a thread of
+  /// the runtime while another stop() is in progress returns once the runtime
+  /// is shut down, because that one then waits for its thread.
   auto stop() noexcept -> void;
   [[nodiscard]] auto isRunning() const noexcept -> bool;
   [[nodiscard]] auto localPort() const noexcept -> std::uint16_t;

@@ -20,6 +20,13 @@ struct HttpServerRuntimeAccess
   /// continuation run on a connection's strand. False before the first start(). Takes the
   /// runtime's lifecycle lock, under which no user code runs.
   [[nodiscard]] static auto runsOnIoThread(const HttpServerRuntime &runtime) noexcept -> bool;
+
+  /// True when the runtime @p runtime's last start() resolved is shut down and the calling
+  /// thread is one of that runtime's own threads (runtime::RuntimeIoAccess::runningInOwnThread()).
+  /// A stop() under way on such a runtime waits until its threads are joined: a call on one of
+  /// them that waits for that stop() never returns. False before the first start(). Takes the
+  /// runtime's lifecycle lock, under which no user code runs.
+  [[nodiscard]] static auto runsOnThreadOfShutDownRuntime(const HttpServerRuntime &runtime) noexcept -> bool;
 };
 
 }  // namespace mcp::transport::http

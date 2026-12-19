@@ -254,7 +254,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - `StreamableHttpServerRunner::start()` and `HttpServerRuntime::start()` wait for a `stop()` that is in progress
   before they start again; called from inside the server's own work while a `stop()` is in progress they throw
-  `std::logic_error`.
+  `std::logic_error`, and called on another thread of their runtime once that runtime is shut down they throw
+  `std::runtime_error`.
 - `HttpServerRuntime::stop()`, `StreamableHttpServerRunner::stop()` and their destructors return, and release the
   port, when their runtime has been shut down, also when that happens while they wait; connections in flight are
   closed without an answer. Before, they waited forever.

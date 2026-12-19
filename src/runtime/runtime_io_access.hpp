@@ -23,6 +23,11 @@ struct RuntimeIoAccess
   /// such a handler is the thread a handler queued on that context has to wait for.
   [[nodiscard]] static auto runningInIoThread(const Runtime &runtime) noexcept -> bool;
   [[nodiscard]] static auto isHandlerStopped(const Runtime &runtime) noexcept -> bool;
+  /// True when the calling thread runs a handler of one of the runtime's own contexts: one of
+  /// its worker threads, or the thread that drives a manual runtime. Never for an adopted
+  /// runtime, which has no context of its own. A shutdown() called on any other thread waits
+  /// until the runtime's worker threads are joined.
+  [[nodiscard]] static auto runningInOwnThread(const Runtime &runtime) noexcept -> bool;
 
   /// Cancelled by the runtime's shutdown() on the thread that calls it (also one of the runtime's
   /// own threads), once the runtime's own contexts are stopped (an adopted runtime has none) and

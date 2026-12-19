@@ -1271,6 +1271,11 @@ auto RuntimeIoAccess::runningInIoThread(const Runtime &runtime) noexcept -> bool
   return false;
 }
 
+auto RuntimeIoAccess::runningInOwnThread(const Runtime &runtime) noexcept -> bool
+{
+  return runtime.state_ != nullptr && runtime.state_->runningInOwnedThread();
+}
+
 auto RuntimeIoAccess::isHandlerStopped(const Runtime &runtime) noexcept -> bool
 {
   if (runtime.state_ == nullptr || runtime.state_->shutDown.load(std::memory_order_acquire))
