@@ -2737,9 +2737,17 @@ auto startModernTask(const std::string &url, std::int64_t id, std::string_view t
   REQUIRE(isSuccessFor(created, id));
 }
 
-/// A request of @p server to the peer of the session @p sessionId, which never answers it.
+/// A request of @p server to the peer of the session @p sessionId, which never answers it. The 202
+/// for notifications/initialized reaches the peer before the server has handled the notification,
+/// and a server sends no request before that: the call waits until the session operates.
 auto sendUnansweredRequest(mcp::server::Server &server, const std::string &sessionId) -> std::shared_future<mcp::jsonrpc::Response>
 {
+  const std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + kMustHappen;
+  while (server.session()->state() != mcp::lifecycle::session::SessionState::kOperating)
+  {
+    REQUIRE(std::chrono::steady_clock::now() < deadline);
+    std::this_thread::yield();
+  }
   mcp::jsonrpc::RequestContext context;
   context.sessionId = sessionId;
   mcp::jsonrpc::Request request;
