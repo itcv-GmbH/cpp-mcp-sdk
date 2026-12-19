@@ -3205,6 +3205,13 @@ TEST_CASE("http runtime: a connection released last on a thread of the applicati
   httpRuntime.reset();
   runtime.reset();
   REQUIRE_FALSE(runtimeAlive.expired());
+  // The connection's cancelled operations finish on the runtime's threads shortly after stop()
+  // has returned, and hold the runtime until then: wait until the kept body is its last owner.
+  const auto settled = std::chrono::steady_clock::now() + kWait;
+  while (runtimeAlive.use_count() > 1 && std::chrono::steady_clock::now() < settled)
+  {
+    std::this_thread::yield();
+  }
 
   std::function<void()> lastReference;
   {
@@ -3212,6 +3219,11 @@ TEST_CASE("http runtime: a connection released last on a thread of the applicati
     lastReference.swap(keptBody->body);
   }
   lastReference = nullptr;
+  const auto gone = std::chrono::steady_clock::now() + kWait;
+  while (!runtimeAlive.expired() && std::chrono::steady_clock::now() < gone)
+  {
+    std::this_thread::yield();
+  }
   CHECK(runtimeAlive.expired());
 }
 
