@@ -2427,6 +2427,15 @@ Windows: the Windows runner could not create `refs/remotes/origin/aux/` and its 
 `get_sources` before any build step (pipeline 33029, cancelled on that job). Where this plan
 says `aux/work`, the pushed branch is `auth-aux/work`.
 
+**What the pipelines of the branch found (2026-12-20).** Pipeline 33030 (first push, full suite):
+MSVC refused five test constants that lambdas read without capturing them (C3493); they are
+`static` now. Pipeline 33032 was started through the API to get a full-suite run on that fix and
+did not give one: `tools/ci/select_tests.py` fell back to `HEAD~1..HEAD` whenever a pipeline had
+no base commit, so its lanes ran four tests and the evidence gate reported the rest as not run.
+The twelve other jobs that finished were green (coverage was cancelled), Windows on its full suite. A pipeline
+without a base commit now runs everything, as the lane comments always said. The same gate run
+showed GAP-P-806 skipped on Windows without a declaration; it carries `not_applicable` now.
+
 ## Appendix O: M4 gate declaration (2026-12-19)
 
 The owner declared gate M4 - server core and tasks, the HTTP server runtime, transport and
