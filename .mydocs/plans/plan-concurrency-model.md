@@ -621,6 +621,7 @@ D1 to D15 were decided by the owner on 2026-12-06: every recommendation below wa
 | D25 | Close-out topology | **Decided by the owner on 2026-12-12:** Path A. One full-lane CI record on the rt/work tip; the owner declares M4; rt/work merges to main. AUX and REL then run on a fresh branch; a second full-lane record closes M5; the second merge lands it. D3's per-gate merging returns as two merges. |
 | D26 | Version and release shape at close | **Decided by the owner on 2026-12-12:** the version stays 0.3.0 and D2 is amended - the model ships in 0.3.0, not in a following minor. **No release is created:** no tag, no Conan publish, no GitHub release until the owner separately authorizes one; merging to main is not a release. D14's consumer dry-run stays recommended before any future tag. |
 | D27 | Order of the M4 close-out after the CI record was re-read (K.5) | **Decided by the owner on 2026-12-18:** the evidence gate is fixed first and checked by a local replay; `rt/work` then merges to `main` before the M4 declaration; the pipeline of that merge is the first full-suite record on every lane, and the owner declares M4 on it. D25's order (declaration, then merge) is reversed for this merge only. A full pipeline that includes the coverage lane may take about 90 minutes; per-job fail-fast applies. Pipelines confirm, they do not iterate: everything that can run locally is green locally before a push, and small changes are batched instead of pushed one by one. |
+| D28 | The open questions of N.5 and the audit of N.6 | **Decided by the owner on 2026-12-19** ("looks good, get this done", on the recommendations given that day): gate M4 is declared on pipeline 32968 (Appendix O); the five allow-list entries of N.5 are approved and the stale entries of N.6 are relabelled `keep`; GAP-P-910 is deleted and the restriction it probed stays documented; `stop()` of the HTTP server waits for a handler that deferred its answer; the audit findings of N.6 are fixed on `aux/work` in one batch together with the session stop reaching the token host DNS check, the single-use rule of a resume function and the rework of GAP-P-901 to P-904; the two findings outside the concurrency work (schema validator crash, teardown-matrix crash) are fixed in the same batch; one review round, one push, one pipeline. `Runtime::shared()` after static destruction and REL follow on the next branch. |
 
 Set by the implementer unless the owner objects:
 
@@ -2323,3 +2324,92 @@ expect them to fail); auth-off 120 of 120 plus the disabled-client test; Address
 enforced matches against 61 entries (129 against 65 on `main`). Not run: Linux, Windows, the
 coverage lane, GitLab CI - the branch is not pushed, and the lint lane would refuse the five
 unapproved allow-list entries of N.5.
+
+### N.8 The batch of 2026-12-19 (decision D28)
+
+**Owner approvals carried out.** The five entries of N.5 item 1 carry `approved_by`; the 17
+entries of N.6 are gone or relabelled `keep` with justifications. The policy record is 83
+enforced matches in 55 entries, every one labelled `keep` (129 in 65 on `main`).
+
+**What the batch changed.**
+
+| Area | Change |
+|---|---|
+| Server core (N.6 row 1) | The use after free was reproduced under AddressSanitizer on five modern request paths. The core handlers are registered after the core is shared and hold it weakly; a handler that drops the last handle is answered with its own result on the threaded and the manual path, and the core is freed when the handler returns |
+| HTTP runner (N.6 rows 2, 3, 5) | No thread pool is left: a runner creates no thread (thread-count cases on macOS and Linux semantics). A closed session's server stops asynchronously (`Server::Core::asyncStop`, built on the new `AsyncScope::onIdle`), so no runtime thread waits inside it; the registry keeps the server until it has stopped. Requests deferred behind a stateless creation that a notification started are answered at publication. The runner's state is shared and every registered callback holds it weakly; the request frame holds it for its duration |
+| Teardown-matrix crash | Root cause: the last runner handle released inside a token verifier freed the runner's state under the request frame (a product defect, not the rig). Nine `token-provider-or-verifier/drop` cells promoted to `pass` |
+| HTTP server | `stop()` waits for a handler that deferred its answer, also when its first call is still running (D28). A resume function delivers its first call and the calls the SDK announced; any other call is dropped. Four deferred lambdas became member functions; the live-tail close relay and its mutex are gone |
+| Auth | A session's stop reaches the SDK's DNS check of the token host for a custom token executor and ends the hops of a token request. GAP-P-910 deleted. GAP-P-901 to P-904 use a real authorized request and fail under a server-wide lock |
+| Tasks | The helper that took a lock by reference is inlined |
+| Schema validator (not concurrency; N.5 item 7) | Both reported cases reproduced: a reference cycle that consumes no instance overflowed the stack inside the pinned jsoncons' evaluation, and a non-array `enum` threw out of the validator. The validator now analyses the reference graph before every compile and refuses what it cannot bound; evaluation runs inside the catch boundary; evaluation depth, JSON nesting (1024), regular expressions (2,048 bytes, 32 nested groups) and deep comparisons (8 levels under `uniqueItems`, `const`, `enum`) are bounded; refusals are cached. At pinned-schema load the generated `JSONValue`, `JSONObject` and `JSONArray` definitions of 2026-07-28 and ext-tasks are replaced by their `schema.ts` meaning, so `null` and fractional numbers in JSON-typed fields validate and plain JSON data is limited only by the nesting limit. An opt-in fuzzer (`MCP_SDK_SCHEMA_FUZZ`) is in `tests/perf/` |
+
+**Review of the batch.** Two rounds by reviewers that had not seen the work. Round 1: a
+closed session's stop held a thread of the shared blocking pool that its own task work needed
+(deadlock with as many closing sessions as blocking threads) - fixed by the asynchronous stop;
+a frame-holding request whose first handler call ran at `stop()` was closed unanswered - fixed.
+Round 2: making a second concurrent `stop()` wait, which this batch had added, deadlocked two
+stops made inside the work of two servers - reverted; a `stop()` that finds another in progress
+returns at once, as before, and the headers now say that only the call that ends the run
+carries the guarantee.
+
+**Consequences of D28 that the owner should know.**
+
+1. A `stop()` or a drop of the runner made from inside the tool handler that is to answer the
+   request returns only when the deferred-request timeout ends that request (30 s by default,
+   never when the timeout is not positive), and the client gets 503. This was already so for
+   requests verified without waiting (matrix cells `runner-*/idle/request-handler`, ledger
+   L-2); D28 extends it to requests whose verification waited, and four cells
+   (`runner-*/deferred-token-verification-pending/request-handler/{stop,drop}`) went from
+   `pass` to `prefix`. A reviewer's design to exclude the calling handler's own request: start
+   the router's handler inline on the pass's thread in concurrent mode, so the handler runs
+   as a frame that `join()` already excludes. Not built.
+2. With stops no longer waiting for each other, the matrix cells
+   `runner-stateful/request-in-flight-with-timeout/two-origins-at-once/stop` and
+   `runner-stateless/task-running/two-origins-at-once/stop` fail intermittently: the matrix
+   judges every `stop()` return, while the documented contract gives the guarantee to the
+   call that ends the run. Their records say so; the matrix rule and the contract have to be
+   brought in line.
+3. A handler-executor thread still waits in the runner's stateless creation (the condition
+   variable that remains there) for as long as the application's factory runs.
+4. Still open from N.5: stop delivery to a built-in exchange (item 4), `Runtime::shared()`
+   after static destruction (item 6, next branch), Windows runs (item 9). Closed by the
+   batch: items 1, 2, 3, 5, 10 and the matrix crash of item 7.
+5. The schema validator's graph analysis mirrors how the pinned jsoncons 1.7.0 resolves
+   references. Two security reviews each found inputs the mirror accepted and jsoncons then
+   recursed on without end (eight classes in all); each class is closed, where possible by
+   refusing the construct, and the last fuzz runs (about 3.2 million schemas, Release and
+   AddressSanitizer, 512 KiB stack) found no crash, hang or escaped exception. This is evidence,
+   not a proof: a jsoncons upgrade must re-run the fuzzer, and a sound alternative would be to
+   accept only reference forms the SDK resolves itself. Known limits left as they are, bounded
+   only by the message size: quadratic `uniqueItems` on large arrays (4 s for 50,000
+   integers) and backtracking patterns on long strings (48 s for `a*b` on 50,000 characters).
+   New refusals a legitimate schema could meet: member names with a percent triplet beside
+   pointer references, identifiers with a pointer fragment, duplicate identifiers or anchors,
+   mixed dialects, patterns over 2,048 bytes, `const`/`enum`/`uniqueItems` values nested deeper
+   than 8, recursion deeper than the default depth of 192 (about 63 levels of a recursive JSON
+   value). Validation of a cached schema costs about 3 to 6 percent more than on `main`, a first
+   compile 7 to 15 percent.
+
+**Local gates of the batch tree (macOS, 2026-12-19/20, on an otherwise idle machine).** Release
+with the interop and conformance lanes 272 of 272 (the nine known-gap tests excluded);
+auth-off 120 of 120 plus the disabled-client test; AddressSanitizer 142 of 142;
+ThreadSanitizer 142 of 142; repository checks 7 of 7. In the last full run one case failed in
+all four configurations - an exit-time schema test that expected a compile diagnostic for a
+schema the validator now refuses before compiling; the test was corrected and its binary
+re-run green in all four. An earlier full run under the load of three reviewers (load average
+above 50) failed three client stop-table timing cases; they passed five of five when re-run
+and in every later full run. Not run locally: Linux, Windows, coverage.
+
+## Appendix O: M4 gate declaration (2026-12-19)
+
+The owner declared gate M4 - server core and tasks, the HTTP server runtime, transport and
+runner, and the stdio server half - PASSED on 2026-12-19 (D28) for `main` at `a4cbd156`.
+
+**Basis:** pipeline 32968 on that commit (N.1): 14 of 14 jobs green, every lane on its full
+suite, ten evidence records written and verified; the M4 observables of section 12 as
+recorded in I.6.
+
+**Open against the declaration, by the owner's choice to declare first:** the findings of the
+audit N.6 lay in the M4 scope and were not visible to any lane at `a4cbd156`; they are fixed
+on `aux/work` (N.8), together with the two consequences of D28 that N.8 lists, and reach
+`main` with the next merge. The runner matrix backlog (ledger L-2) stands as before.
