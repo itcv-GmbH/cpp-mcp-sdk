@@ -2592,3 +2592,14 @@ again. The whole `concurrency` label takes
 eleven minutes per pass under ThreadSanitizer since the matrix belongs to it, so the lane's
 original form (the label, 200 times) is no longer practical; the soak is scoped to the changed
 binaries, as at M2 and M3.
+
+### P.6 Pipelines of the branch
+
+Pipeline 33054 (first push, full suite) stopped at the Windows build: MSVC rejects a local
+struct whose member initialiser names a local enumeration (C2280); the two types are at
+namespace scope now. Pipeline 33056 (full suite) had thirteen jobs green - the two coverage
+jobs took 34 and 41 minutes, against 143 minutes for the single job of pipeline 33033 - and
+the Windows lane failed one binary: two new cases build an order of events that needs a
+readiness reactor (a request or an accept found between two tasks on the only I/O thread and
+delivered after the second); a completion port delivers it before, so the request is served
+within the first run, correctly. Both cases skip on Windows with that reason.
