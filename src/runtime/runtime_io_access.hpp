@@ -3,13 +3,14 @@
 #include <cstddef>
 #include <functional>
 
+#include <mcp/detail/cancel_source.hpp>
 #include <mcp/runtime/runtime.hpp>
 
 namespace mcp::runtime
 {
 
-/// What the router and the HTTP server runtime need to know about a runtime
-/// beyond its public interface.
+/// What the SDK's transports and helpers need to know about a runtime beyond its public
+/// interface.
 struct RuntimeIoAccess
 {
   /// Threads of a runtime's host name lookups (postLookup()).
@@ -22,6 +23,12 @@ struct RuntimeIoAccess
   /// such a handler is the thread a handler queued on that context has to wait for.
   [[nodiscard]] static auto runningInIoThread(const Runtime &runtime) noexcept -> bool;
   [[nodiscard]] static auto isHandlerStopped(const Runtime &runtime) noexcept -> bool;
+
+  /// Cancelled by the runtime's shutdown() on the thread that calls it (also one of the runtime's
+  /// own threads), once the runtime's own contexts are stopped (an adopted runtime has none) and
+  /// before its threads are joined; a registration made after that runs at once. For what waits
+  /// for work that the runtime's threads will no longer do.
+  [[nodiscard]] static auto shutdownToken(const Runtime &runtime) noexcept -> ::mcp::detail::CancelToken;
 
   /// Hands @p lookup, a system resolver call that blocks its thread until the query ends, to an
   /// idle one of the runtime's kLookupThreads lookup threads, which run nothing else and start

@@ -44,8 +44,9 @@ struct HttpServerOptions
   ErrorReporter errorReporter;
   /// Number of I/O threads a runner uses when no runtime is given:
   /// StreamableHttpServerRunner creates a private runtime with this many I/O
-  /// threads. On its own (a standalone HttpServerRuntime) it no longer governs
-  /// anything — the runtime's I/O thread count decides the server's concurrency.
+  /// threads; 0 means the process default runtime. On its own (a standalone
+  /// HttpServerRuntime) it governs nothing: the runtime's I/O threads serve the
+  /// connections and its handler threads run the request handlers.
   std::size_t workerThreadCount = 0U;
   /// Timeout applied independently to accepted-connection handshake, read, write, and shutdown operations.
   /// Set to a non-positive duration to disable stream deadlines.

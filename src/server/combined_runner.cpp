@@ -123,8 +123,8 @@ CombinedServerRunner::~CombinedServerRunner()
       impl_->stdioRunner->stop();
     }
     static_cast<void>(impl_->startScope.join(kStartJoinLimit));
-    // Ensure HTTP is stopped if it was running - must be noexcept-safe
-    if (impl_->httpRunner && impl_->httpRunner->isRunning())
+    // Stop HTTP, or wait for a stop of it in progress - must be noexcept-safe
+    if (impl_->httpRunner)
     {
       try
       {
@@ -156,8 +156,8 @@ auto CombinedServerRunner::operator=(CombinedServerRunner &&other) noexcept -> C
     {
       static_cast<void>(impl_->startScope.join(kStartJoinLimit));
     }
-    // Stop HTTP if running before moving - must be noexcept-safe
-    if (impl_ && impl_->httpRunner && impl_->httpRunner->isRunning())
+    // Stop HTTP, or wait for a stop of it in progress, before moving - must be noexcept-safe
+    if (impl_ && impl_->httpRunner)
     {
       try
       {
@@ -211,8 +211,8 @@ auto CombinedServerRunner::stop() -> void
     impl_->stdioRunner->stop();
   }
 
-  // Stop HTTP if running - derive from underlying runner state
-  if (impl_->options.enableHttp && impl_->httpRunner && impl_->httpRunner->isRunning())
+  // Stop HTTP: a stop that another thread has under way is waited for as well
+  if (impl_->options.enableHttp)
   {
     stopHttp();
   }
@@ -246,16 +246,17 @@ auto CombinedServerRunner::runStdio() -> void
   }
   catch (...)
   {
-    if (impl_->options.enableHttp && impl_->httpRunner && impl_->httpRunner->isRunning())
+    if (impl_->options.enableHttp)
     {
       stopHttp();
     }
     throw;
   }
 
-  // After STDIO exits (EOF), stop HTTP if it's running
+  // After STDIO exits (EOF), stop HTTP: a stop that another thread has under
+  // way is waited for as well.
   // This matches the documented behavior: "on STDIO EOF it must stop HTTP before returning"
-  if (impl_->options.enableHttp && impl_->httpRunner && impl_->httpRunner->isRunning())
+  if (impl_->options.enableHttp)
   {
     stopHttp();
   }
@@ -293,11 +294,9 @@ auto CombinedServerRunner::stopHttp() -> void
     return;
   }
 
-  // Derive running state from underlying runner
-  if (impl_->httpRunner->isRunning())
-  {
-    impl_->httpRunner->stop();
-  }
+  // StreamableHttpServerRunner::stop() returns at once when nothing runs and
+  // waits for a stop that another thread has under way.
+  impl_->httpRunner->stop();
 }
 
 auto CombinedServerRunner::isHttpRunning() const noexcept -> bool

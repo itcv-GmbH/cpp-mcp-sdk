@@ -1243,7 +1243,8 @@ auto releaseCompilingWorkerAndReport() -> void
 TEST_CASE("schema: exit compile child process", "[.][gap-exit-compile-child]")
 {
   exitCompileState = new ExitCompileState();  // NOLINT(cppcoreguidelines-owning-memory) - outlives static destruction on purpose
-  // The shared runtime first: its holder is destroyed after the handler, so the handler releases a worker whose runtime is still running.
+  // The shared runtime first: this first use registers the exit handler that shuts it down, so that handler runs
+  // after the one below, which therefore releases a worker whose runtime is still running.
   REQUIRE(mcp::runtime::Runtime::shared() != nullptr);
   // Before any schema use: a static object that a validation creates from here on is destroyed before the handler runs, unless it is never destroyed.
   REQUIRE(std::atexit(&releaseCompilingWorkerAndReport) == 0);

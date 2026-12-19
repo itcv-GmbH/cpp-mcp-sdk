@@ -47,8 +47,9 @@ struct ServerConfiguration
   /// streams whenever the tasks extension is enabled.
   bool emitTaskStatusNotifications = false;
 
-  /// Optional override for RouterOptions (e.g., shared thread pools).
-  /// When set, these options are merged into the Router constructed for this Server.
+  /// Optional RouterOptions for this server's router. Only maxConcurrentInFlightRequests, a
+  /// non-empty errorReporter and a non-empty runtime are taken from it; the handler concurrency
+  /// comes from sessionOptions, and the deprecated pool fields are ignored.
   std::optional<jsonrpc::RouterOptions> routerOptionsOverride;
 
   /// Caching hints (ttlMs / cacheScope) applied to modern (2026-07-28+)
@@ -64,9 +65,11 @@ struct ServerConfiguration
   /// Deterministic tools/list ordering; see ToolListOrdering.
   std::optional<ToolListOrdering> toolListOrdering;
 
-  /// Execution runtime used by this server's JSON-RPC router (and task/subscription scheduling
-  /// once server core migration completes). When empty, `sessionOptions.runtime` or
-  /// `runtime::Runtime::shared()` is used.
+  /// The runtime this server runs on: its request handlers, task work and ordered callbacks.
+  /// When empty, `sessionOptions.runtime`, then `routerOptionsOverride->runtime`, then
+  /// `runtime::Runtime::shared()` is used. Server::create(ServerConfiguration) builds the
+  /// server's session on the runtime so chosen when `sessionOptions.runtime` is empty; when both
+  /// are set, the server runs on this one and its session on `sessionOptions.runtime`.
   std::shared_ptr<runtime::Runtime> runtime;
 };
 

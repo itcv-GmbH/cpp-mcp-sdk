@@ -13,9 +13,8 @@ struct StdioServerRunnerOptions
 {
   transport::StdioServerOptions transportOptions;
   ErrorReporter errorReporter;
-  /// Execution runtime option reserved for upcoming stdio runner integration
-  /// (not yet wired in `StdioServerRunner`; configure `ServerConfiguration::runtime`
-  /// on the `Server` until stdio migration completes).
+  /// Not used: the runner reads on the thread that calls run(), and the server it builds runs
+  /// on the runtime its own configuration names (`ServerConfiguration::runtime`).
   std::shared_ptr<runtime::Runtime> runtime;
 };
 

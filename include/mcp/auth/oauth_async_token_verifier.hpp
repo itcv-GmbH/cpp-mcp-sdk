@@ -17,8 +17,8 @@ using OAuthTokenVerificationCallback = std::function<void(std::optional<OAuthTok
 
 /// A token verifier that can wait for something (a key retrieval, an introspection call)
 /// without holding the calling thread. An HTTP server whose `tokenVerifier` implements this
-/// interface keeps its I/O workers free while a verification is pending: the request is
-/// parked and continues on an I/O worker once the callback has run.
+/// interface holds no thread while a verification is pending: the request is parked and
+/// continues once the callback has run.
 class MCP_SDK_EXPORT OAuthAsyncTokenVerifier : public OAuthTokenVerifier
 {
 public:
@@ -29,9 +29,9 @@ public:
   ///   thread. `completion` only queues work and returns quickly; it may be called while
   ///   this function is still running.
   ///
-  /// The HTTP server calls this with its transport lock held, so an implementation must not
-  /// call back into that server. An exception refuses the token; throw only before
-  /// `completion` has been handed to anything that may call it.
+  /// The HTTP server calls this with none of its locks held; an implementation may call back
+  /// into that server. An exception refuses the token; throw only before `completion` has
+  /// been handed to anything that may call it.
   [[nodiscard]] virtual auto verifyTokenAsync(const OAuthTokenVerificationRequest &request, OAuthTokenVerificationCallback completion) const
     -> std::optional<OAuthTokenVerificationResult> = 0;
 };

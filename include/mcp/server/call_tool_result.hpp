@@ -35,7 +35,7 @@ struct CallToolResult
   /**
    * @brief Answers this `tools/call` with a task (io.modelcontextprotocol/
    * tasks, 2026-07-28): the server creates the task durably, responds with
-   * `CreateTaskResult` and runs @p work on a worker thread; the task
+   * `CreateTaskResult` and runs @p work on the handler executor of the server's runtime; the task
    * completes with the result @p work returns.
    *
    * Decide per request: ToolCallContext::taskCreationAllowed tells whether

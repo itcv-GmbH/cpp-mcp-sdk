@@ -879,6 +879,50 @@ TEST_CASE("bounded resolution: a stop ends a lookup that never answers at once",
   CHECK(ending->failure == bounded::BoundedFailure::kStopped);
 }
 
+TEST_CASE("bounded resolution: a stop ends a lookup at once while the application holds every I/O thread of the runtime", "[auth][bounded_exchange]")
+{
+  mcp::runtime::RuntimeOptions options;
+  options.ioThreads = 1;
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = mcp::runtime::Runtime::create(options);
+  const auto ioEntered = std::make_shared<Latch>();
+  const auto ioReleased = std::make_shared<Latch>();
+  boost::asio::post(runtime->ioExecutor(),
+                    [ioEntered, ioReleased]() -> void
+                    {
+                      ioEntered->open();
+                      static_cast<void>(ioReleased->waitFor(kPeerSafety));
+                    });
+  REQUIRE(ioEntered->waitFor(kMustHappen));
+
+  const auto stall = std::make_shared<Stall>();
+  mcp::detail::CancelSource stop;
+  bounded::HostResolution resolution;
+  resolution.timeout = kLongTimeout;
+  resolution.runtime = runtime;
+  resolution.stop = stop.token();
+  resolution.lookup = stalledLookup(stall);
+
+  const auto ending = std::make_shared<Ending>();
+  std::optional<BackgroundCall> caller;
+  // Both released before the call is joined, also when a REQUIRE fails.
+  const auto releaseStall = releaseOnExit(stall);
+  const std::shared_ptr<void> releaseIo {nullptr, [ioReleased](void *) -> void { ioReleased->open(); }};
+  caller.emplace(
+    [ending, resolution]() -> void
+    {
+      *ending = endingOf([&resolution]() -> std::vector<std::string> { return bounded::resolveHost("stalled.example.com", resolution); });
+    });
+  REQUIRE(stall->started.waitFor(1, kMustHappen));
+  const Clock::time_point stopped = Clock::now();
+  stop.cancel();
+  REQUIRE(caller->waitFor(kBound));
+  const Clock::duration sinceStop = Clock::now() - stopped;
+  caller.reset();
+
+  INFO("ended with '" << ending->error << "' " << milliseconds(sinceStop) << " ms after the stop");
+  CHECK(ending->failure == bounded::BoundedFailure::kStopped);
+}
+
 TEST_CASE("bounded resolution: on a runtime without lookup threads the calling thread looks the host up", "[auth][bounded_exchange]")
 {
   // Nothing drives the manual runtime here.
@@ -962,17 +1006,40 @@ TEST_CASE("bounded exchange: a stop that came before the call refuses the exchan
   CHECK(ending.failure == bounded::BoundedFailure::kStopped);
 }
 
-TEST_CASE("bounded exchange: an exchange that its deadline ends after a stop that was not delivered reports the timeout", "[auth][bounded_exchange]")
+TEST_CASE("bounded exchange: a stop ends an exchange on a manual runtime that nobody drives at once", "[auth][bounded_exchange]")
 {
-  // The stop is delivered by the I/O executor of the exchange's runtime; nothing drives this
-  // manual runtime, so the stop never reaches the exchange.
+  // Nothing drives the manual runtime: the stop needs none of its threads to reach the exchange.
+  const std::shared_ptr<mcp::runtime::Runtime> manual = mcp::runtime::Runtime::manual();
+  LoopbackPeer peer;
+  mcp::detail::CancelSource stop;
+
+  const auto ending = std::make_shared<Ending>();
+  std::optional<BackgroundCall> caller;
+  caller.emplace(
+    [ending, url = peer.url(), manual, token = stop.token()]() -> void
+    { *ending = endingOf([&url, &manual, &token]() -> http::ServerResponse { return bounded::exchangeHttp(exchangeOptions(url, kLongTimeout, manual), getRequest(), token); }); });
+  REQUIRE(peer.accepted.waitFor(kMustHappen));
+  const Clock::time_point stopped = Clock::now();
+  stop.cancel();
+  REQUIRE(caller->waitFor(kBound));
+  const Clock::duration sinceStop = Clock::now() - stopped;
+  caller.reset();
+
+  INFO("ended with '" << ending->error << "' " << milliseconds(sinceStop) << " ms after the stop");
+  CHECK(ending->failure == bounded::BoundedFailure::kStopped);
+  CHECK(peer.closedByClient.waitFor(kMustHappen));
+}
+
+TEST_CASE("bounded exchange: a stop made on the exchanging thread inside the application's resolver ends the exchange on a manual runtime that nobody drives",
+          "[auth][bounded_exchange]")
+{
   const std::shared_ptr<mcp::runtime::Runtime> manual = mcp::runtime::Runtime::manual();
   LoopbackPeer peer;
   mcp::detail::CancelSource stop;
   std::string url = peer.url();
   url.replace(url.find("127.0.0.1"), std::string_view("127.0.0.1").size(), "silent.example.com");
 
-  http::HttpClientOptions options = exchangeOptions(url, kShortTimeout, manual);
+  http::HttpClientOptions options = exchangeOptions(url, kLongTimeout, manual);
   // The application's resolver runs on the calling thread inside the exchange: the stop comes
   // while the exchange is in progress.
   options.dnsResolver = [&stop](std::string_view /*host*/) -> std::vector<std::string>
@@ -984,9 +1051,8 @@ TEST_CASE("bounded exchange: an exchange that its deadline ends after a stop tha
 
   INFO("ended with '" << ending.error << "' after " << milliseconds(ending.took) << " ms");
   CHECK(stop.isCancelled());
-  CHECK(peer.accepted.waitFor(kMustHappen));
-  CHECK(ending.failure == bounded::BoundedFailure::kTimedOut);
-  CHECK(ending.took >= kShortTimeout);
+  CHECK(ending.failure == bounded::BoundedFailure::kStopped);
+  CHECK(ending.took < kBound);
 }
 
 TEST_CASE("bounded exchange: the response of a peer that answers is returned whole", "[auth][bounded_exchange]")

@@ -30,9 +30,9 @@
 
 // Private to the library's authorization and discovery sources: the name resolution and the
 // HTTP exchange of a metadata, token or registration request, each ended by its deadline
-// whatever the resolver or the peer do, or earlier by a stop once it is delivered, and neither
-// waiting for a thread of a pool that its caller may hold to get its result. Exported only so
-// that the test binary links in a shared build.
+// whatever the resolver or the peer do, or earlier by a stop, and neither waiting for a thread
+// of a pool that its caller may hold to get its result or its stop. Exported only so that the
+// test binary links in a shared build.
 
 namespace mcp::auth::detail
 {
@@ -157,11 +157,9 @@ struct HostResolution
 {
   /// Deadline of the resolution, from the call on. Not positive: none.
   std::chrono::milliseconds timeout {0};
-  /// Whose lookup threads make the lookup and whose I/O executor delivers the stop. Unset:
-  /// runtime::Runtime::shared().
+  /// Whose lookup threads make the lookup. Unset: runtime::Runtime::shared().
   std::shared_ptr<runtime::Runtime> runtime;
-  /// Ends the resolution early when it is cancelled, once a thread of the runtime's I/O executor
-  /// delivers it (see resolveHost()).
+  /// Ends the resolution early when it is cancelled (see resolveHost()).
   mcp::detail::CancelToken stop;
   /// Unset: the system resolver.
   HostLookup lookup;
@@ -182,14 +180,13 @@ struct HostResolution
 ///
 /// When no lookup thread is idle (every one makes a lookup, a stalled one included), on a
 /// runtime without lookup threads (manual, adopted, or one whose lookup threads could not be
-/// started), on one that is shut down, and at the end of the shared runtime at process exit, the
+/// started), and on one that is shut down (the shared runtime too, once the process exits), the
 /// calling thread makes the lookup itself: then the system resolver alone bounds it, and the
 /// deadline and the stop are looked at only before it.
 ///
-/// The stop reaches a call that waits for a lookup thread through a thread of the runtime's I/O
-/// executor, as soon as one is free to run it: not while the application holds all of them, and
-/// never once the runtime is shut down or on a manual runtime that nobody drives meanwhile (the
-/// thread that drives it may be the one waiting here). The deadline then ends the call.
+/// The stop reaches a call that waits for a lookup thread on the thread that cancels it, inside
+/// the cancel: it needs no thread of the runtime, so it also ends the call while the application
+/// holds every I/O thread, on a manual runtime that nobody drives, and on a runtime shut down.
 /// @throws BoundedOperationError kTimedOut, kStopped, or kFailed with the resolver's error.
 [[nodiscard]] MCP_SDK_EXPORT auto resolveHost(std::string_view host, const HostResolution &how) -> std::vector<std::string>;
 
@@ -204,21 +201,19 @@ struct HostResolution
 /// time left and @p stop, so the deadline and the stop also end a stalled system resolver; only
 /// where resolveHost() itself runs the lookup on the calling thread does the resolver alone
 /// bound it. @p stop ends the exchange from any thread, and the call sets `request.cancellation`
-/// itself. A thread of the I/O executor of `options.runtime` (the shared runtime when unset)
-/// delivers the stop, as soon as one is free to run it: not while the application holds all of
-/// them, and never once the runtime is shut down or on a manual runtime that nobody drives
-/// meanwhile (the thread that drives it may be the one exchanging here); the deadline then ends
-/// the exchange. The application's resolver and address policy are not interrupted.
+/// itself. The thread that cancels @p stop aborts the exchange inside the cancel, and the calling
+/// thread, which runs the exchange, ends it: the stop needs no thread of any runtime. The
+/// application's resolver and address policy are not interrupted; a stop made inside one of them
+/// ends the exchange once it has returned.
 /// @throws what HttpClientRuntime::execute() throws for the exchange (HttpClientAddressBlockedError
 /// when the address policy refuses every candidate); BoundedOperationError kTimedOut when the
-/// deadline ended it (also after a stop that had not been delivered), kStopped when the stop
-/// did, kFailed when the name resolution failed.
+/// deadline ended it, kStopped when the stop did, kFailed when the name resolution failed.
 [[nodiscard]] MCP_SDK_EXPORT auto exchangeHttp(transport::http::HttpClientOptions options, transport::http::ServerRequest request, const mcp::detail::CancelToken &stop = {})
   -> transport::http::ServerResponse;
 
 /// fetchDiscoveryResource() whose DNS check and built-in HTTP exchange also end when @p stop is
-/// cancelled and delivered (see exchangeHttp()); a custom fetcher is not interrupted, but no hop
-/// is sent after the stop.
+/// cancelled (see exchangeHttp()); a custom fetcher is not interrupted, but no hop is sent after
+/// the stop.
 [[nodiscard]] auto fetchDiscoveryResource(const std::string &url,
                                           const DiscoveryHttpFetcher &fetcher,
                                           const DiscoveryDnsResolver &resolver,

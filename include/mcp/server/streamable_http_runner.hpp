@@ -11,6 +11,22 @@
 namespace mcp::server
 {
 
+/**
+ * @brief Serves the servers a ServerFactory builds over Streamable HTTP.
+ *
+ * @section Thread Safety
+ *
+ * @par Thread-Safety Classification: Thread-safe
+ *
+ * start(), stop(), isRunning(), localPort(), streamCount() and pendingSessionCount() may be
+ * called from any thread, also from a handler or the task work of the runner's servers; what
+ * start() does while a stop() is in progress is described at start(). The
+ * runner creates no thread: its transport runs on `options.runtime` (see
+ * StreamableHttpServerRunnerOptions::runtime), and each server runs its handlers and task
+ * work on the runtime its own configuration names, side by side by default. A closed or
+ * evicted session's server is stopped without a wait on the thread that closed it. What
+ * stop() and the destructor guarantee is described at stop().
+ */
 class MCP_SDK_EXPORT StreamableHttpServerRunner final
 {
 public:
@@ -34,20 +50,35 @@ public:
   /// (Server::validateStart) before accepting connections: a refusal is
   /// reported to `transportOptions.http.errorReporter` and rethrown, and the
   /// runner stays stopped. The validated server serves the first session or
-  /// the stateless requests.
+  /// the stateless requests. A start() that comes while a stop() is in
+  /// progress waits until that stop() has returned, and then starts the
+  /// runner; one made from inside the runner's work (as listed at stop())
+  /// while a stop() is in progress throws std::logic_error instead, because
+  /// that stop() waits for the work it is made from. A start() while the
+  /// runner runs does nothing.
   auto start() -> void;
   /// Stops the runner: its transport accepts no connection any more, the tasks
-  /// of its servers are cancelled and their outbound requests end, and stop()
+  /// of its servers are cancelled and their outbound requests end, a request
+  /// whose handler does not run (one that has not started, or a legacy handler
+  /// whose future is still pending) is answered with an error, and stop()
   /// waits for the request handlers, the work of its servers and its own tasks
   /// that run - not for the work it is called from, so the runner's handlers and
-  /// task work may call it - so no handler starts once it returned. That
-  /// guarantee holds for the call that ends the run: a stop() that finds another
-  /// one in progress returns at once, waits for nothing and gives no such
-  /// guarantee. Callers that need it serialise their stop() calls or rely on the
-  /// return of the call that ended the run. A stop() that ends the run from
-  /// inside the work that is to answer a request returns only once
+  /// task work may call it - so no handler starts once it returned. A stop()
+  /// that comes while another one is in progress waits until that one has ended
+  /// the run and returns with the same guarantees; the destructor does the same.
+  /// A stop() or a destruction made from inside the runner's work (the handling
+  /// of a request, the server factory, a route handler and the report of what
+  /// it threw included; a handler, task work or callback of any of its servers;
+  /// an I/O thread of its runtime) returns at once instead while another stop()
+  /// is in progress, because that one waits for the work it is made from.
+  /// isRunning() is false from the moment a stop() begins; it does not tell
+  /// that the stop has finished. A stop() that ends the run from inside the
+  /// work that is to answer a request returns only once
   /// `transportOptions.http.deferredRequestTimeout` answered that request (see
   /// transport::http::HttpServerRuntime::setFrameHoldingDeferrableRequestHandler()).
+  /// On a runtime that is shut down, stop() and the destructor do not wait for
+  /// answers that nothing delivers any more (see
+  /// transport::http::HttpServerRuntime::stop()).
   auto stop() noexcept -> void;
   [[nodiscard]] auto isRunning() const noexcept -> bool;
   [[nodiscard]] auto localPort() const noexcept -> std::uint16_t;

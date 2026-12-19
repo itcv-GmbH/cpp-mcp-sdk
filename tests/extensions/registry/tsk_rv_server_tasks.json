@@ -35,6 +35,7 @@
       "id": "TSK-N-464",
       "polarity": "negative",
       "rows": [
+        "CM-04",
         "TSK-20"
       ],
       "lane": "L1",

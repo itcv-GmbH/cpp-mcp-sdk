@@ -41,7 +41,7 @@ struct ServerRequest
   /// connect, TLS handshake, write, header read, or whole-body read). Servers
   /// ignore it.
   std::shared_ptr<RequestCancellation> cancellation;
-  /// Internal (row G-79): the per-request settle record of the frame-holding
+  /// Internal: the per-request settle record of the frame-holding
   /// request path. The HTTP runtime creates it for a frame-holding request;
   /// the authorization step fills it when it defers the request for token
   /// verification, and the runtime's deferred wait picks it up to settle the

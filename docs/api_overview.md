@@ -93,13 +93,13 @@ The SDK provides runners for different transport types. The following rules defi
 
 ### Cleanup Triggers
 
-- **HTTP DELETE**: When an HTTP DELETE request is received for a specific sessionId, the runner closes the session's outbound path before removing transport state, drops the corresponding `Server` instance, and offloads `mcp::Server::stop()` onto a background pool so unrelated HTTP sessions are not stalled waiting for task workers.
-- **HTTP 404 / eviction**: When the transport returns HTTP 404 for a session (expired or terminated) or evicts an idle/LRU session, the runner closes the session's outbound path before removing transport state, drops the corresponding `Server` instance, and offloads `mcp::Server::stop()` onto the same background pool. `StreamableHttpServer::enqueueServerMessage()` refuses session-targeted messages for inactive or removed sessions.
+- **HTTP DELETE**: When an HTTP DELETE request is accepted for a session, the runner marks the session closing (later requests for it get `404`), closes its outbound path and removes its transport state (streams, queued messages, legacy buffers). Requests of the session already admitted complete. When the last of them has ended, the session leaves the registry and its `Server` is stopped asynchronously, so no thread waits for its handlers or task work; the runner's `stop()` waits for servers that are still stopping.
+- **HTTP 404 / eviction**: When the transport returns HTTP 404 for a session (expired or terminated) or evicts an idle/LRU session, the runner closes the session the same way. A session with a request in flight is never evicted. `StreamableHttpServer::enqueueServerMessage()` refuses session-targeted messages for inactive or removed sessions.
 
 ### Lifecycle Requirements
 
 - **Start**: The runner must call `mcp::Server::start()` for every `Server` instance it creates before handling any messages. `Server::start()` first runs the start validators installed with `Server::setStartValidator()` and `Server::setExtensionStartValidator()` (in name order) and throws the first refusal; `Server::validateStart()` runs them without starting.
-- **Stop**: The runner must call `mcp::Server::stop()` before dropping a `Server` instance due to HTTP DELETE, HTTP 404 cleanup, eviction, runner stop, or runner destruction. `Server::stop()` and `~Server()` close open subscriptions, cancel in-flight legacy and modern tasks before aborting in-flight outbound requests (`jsonrpc::Router::stopOutboundRequests()`), and join all task workers; a user tool handler that ignores cancellation and blocks indefinitely in user code will block `Server::stop()` and `~Server()` indefinitely.
+- **Stop**: The runner must call `mcp::Server::stop()` before dropping a `Server` instance due to HTTP DELETE, HTTP 404 cleanup, eviction, runner stop, or runner destruction. `Server::stop()` and `~Server()` cancel the server's tasks, end its in-flight outbound requests with an error (`jsonrpc::Router::stopOutboundRequests()`), close open subscriptions, and wait for the handlers and task work that are running, except the call they are made from; a user handler that ignores cancellation and blocks in user code blocks `Server::stop()` and `~Server()` for as long.
 
 ## Ownership Model
 
@@ -118,13 +118,19 @@ The SDK provides runners for different transport types. The following rules defi
 
 ## Threading Model
 
+[Concurrency and Lifetime](concurrency.md) describes it in full. In short:
+
+- Every thread that runs application code belongs to a `mcp::runtime::Runtime` (`Runtime::shared()` unless an options struct names another). Handlers, callbacks and task work run on its handler executor, never on an I/O thread and never under a lock of the SDK.
 - Client threading behavior:
-  - Inbound handler callbacks (`RootsProvider`, `SamplingCreateMessageHandler`, `FormElicitationHandler`, `UrlElicitationHandler`, `UrlElicitationCompletionHandler`) run serially on the router/I/O thread.
-  - `Client::sendRequestAsync(...)` response callbacks run serially on an internal single-threaded `boost::asio::thread_pool`.
+  - Request handlers (`RootsProvider`, `SamplingCreateMessageHandler`, `FormElicitationHandler`, `UrlElicitationHandler`, `registerRequestHandler()`) run side by side on the handler executor; `SessionOptions::handlerConcurrency = jsonrpc::HandlerConcurrency::kSerial` runs them one at a time.
+  - Notification handlers (`UrlElicitationCompletionHandler`, `registerNotificationHandler()`, `listen()` handlers) and `Client::sendRequestAsync(...)` response callbacks run one at a time, in arrival order, on the handler executor.
+- Server threading behavior:
+  - Request handlers and task work run side by side on the handler executor of the server's runtime, on stdio as on HTTP; `ServerConfiguration::sessionOptions.handlerConcurrency = jsonrpc::HandlerConcurrency::kSerial` runs request handlers one at a time.
+  - `StdioServerRunner` handles notifications on the thread inside `run()`; `StreamableHttpServerRunner` hands each notification to the handler executor after the `202`.
 - HTTP server threading behavior:
-  - `HttpServerOptions::workerThreadCount` (`0` = `std::thread::hardware_concurrency()`, bounded to `[1, 256]`) sets the Boost.Asio I/O worker pool size.
-  - A request handler set with `HttpServerRuntime::setRequestHandler()` runs on an I/O worker and holds it until it returns. One set with `setDeferrableRequestHandler()` may return no response and hand it in later through its `HttpResumeFunction`; the connection then waits without a thread, for at most `HttpServerOptions::deferredRequestTimeout` (30 s, then `503`). `StreamableHttpServerRunner` uses this for bearer tokens that cannot be verified at once (`StreamableHttpServer::handleRequestDeferrable()`), see [security.md](security.md#resource-servers-bearer-tokens-and-challenges).
-  - `StreamableHttpServerRunnerOptions::sharedCompletionPool` and `sharedTimeoutPool` let callers inject shared `boost::asio::thread_pool` instances for per-session routers (otherwise the runner creates default shared pools).
+  - `HttpServerOptions::workerThreadCount` (default `0`): when it is greater than zero and no runtime is given, `StreamableHttpServerRunner` creates a private runtime with that many I/O threads; `0` uses `Runtime::shared()`. A standalone `HttpServerRuntime` runs on `HttpServerOptions::runtime`.
+  - A request handler set with `HttpServerRuntime::setRequestHandler()` runs on the handler executor and holds that thread until it returns. One set with `setDeferrableRequestHandler()` may return no response and hand it in later through its `HttpResumeFunction`; the connection then waits without a thread, for at most `HttpServerOptions::deferredRequestTimeout` (30 s, then `503`). `StreamableHttpServerRunner` uses this for bearer tokens that cannot be verified at once (`StreamableHttpServer::handleRequestDeferrable()`), see [security.md](security.md#resource-servers-bearer-tokens-and-challenges).
+  - `StreamableHttpServerRunnerOptions::sharedCompletionPool` and `sharedTimeoutPool` are deprecated and ignored; configure `StreamableHttpServerRunnerOptions::runtime` instead.
 
 ## Server Runners
 

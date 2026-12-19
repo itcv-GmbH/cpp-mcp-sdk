@@ -17,6 +17,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -2546,59 +2547,448 @@ TEST_CASE("http runner: after a DELETE storm of sessions with task work on a run
   CHECK(rig->read(&ClosingRig::liveServers) == 0);
 }
 
-TEST_CASE("http runner: a second stop() made while the first waits for a server's task work returns at once, and the first returns only after that work has ended",
-          "[concurrency][gap]")
-{
-  const std::shared_ptr<mcp::runtime::Runtime> runtime = makeClosingRuntime(4);
-  const auto rig = std::make_shared<ClosingRig>();
-  mcp::server::StreamableHttpServerRunner runner(makeClosingFactory(rig, runtime), makeClosingRunnerOptions(runtime));
-  runner.start();
-  const ReleaseClosingRig release(rig);
-  const std::string url = endpointUrl(runner);
-  const std::string sessionId = initializeSession(url);
-  startTaskWork(url, sessionId, 2, kHeldTaskTool);
-  REQUIRE(rig->waitFor(&ClosingRig::workStarted, 1));
+// ---- A stop() that finds another one in progress ----------------------------------
 
-  // The first stop waits for the session's task work, which ignores its cancellation.
+namespace
+{
+
+constexpr std::string_view kCancelHeldTool = "cancel-held";
+constexpr std::string_view kStoppingTaskTool = "stopping-task";
+constexpr std::string_view kUnansweredMethod = "test/unanswered";
+constexpr std::string_view kPendingFutureMethod = "test/pending-future";
+/// How long a case gives a stop() that has to wait for another one to return too early.
+constexpr auto kEarlyReturnWindow = std::chrono::milliseconds {500};
+/// The deferred-request deadline of the case whose legacy handler future stays pending: it
+/// ends the wait for that request's answer well after the stop has to have returned.
+constexpr auto kPendingFutureDeadline = std::chrono::milliseconds {10000};
+
+/// What the servers built by makeConcurrentStopFactory and their task work report to the
+/// test. Shared by every server of one runner.
+struct ConcurrentStopRig
+{
+  std::atomic<mcp::server::StreamableHttpServerRunner *> runner {nullptr};
+  std::shared_ptr<mcp::util::InMemoryTaskStore> taskStore = std::make_shared<mcp::util::InMemoryTaskStore>();
+  /// The task work of kCancelHeldTool registered its cancel callback and waits for its cancellation.
+  Gate heldWorkStarted;
+  /// The cancel callback of kCancelHeldTool runs; it returns once cancelRelease opens.
+  Gate cancelEntered;
+  Gate cancelRelease;
+  std::atomic<bool> cancelReturned {false};
+  /// The task work of kStoppingTaskTool started; it calls stop() once stopperGo opens.
+  Gate stopperStarted;
+  Gate stopperGo;
+  Gate stopperReturned;
+  /// The future the handler of kPendingFutureMethod returns.
+  std::shared_ptr<std::promise<mcp::jsonrpc::Response>> pendingAnswer = std::make_shared<std::promise<mcp::jsonrpc::Response>>();
+  Gate pendingEntered;
+
+  std::mutex mutex;
+  /// The first server the factory built: start() validates it, and it serves the first session.
+  /// Held weakly: the server's handlers hold this rig.
+  bool firstBuilt = false;
+  std::weak_ptr<mcp::server::Server> firstServer;
+
+  [[nodiscard]] auto lockFirstServer() -> std::shared_ptr<mcp::server::Server>
+  {
+    const std::scoped_lock lock(mutex);
+    return firstServer.lock();
+  }
+};
+
+/// Opens the gates of a ConcurrentStopRig, so a case that fails half way still lets the task
+/// work end. Declare it after the runner.
+class ReleaseConcurrentStopRig
+{
+public:
+  explicit ReleaseConcurrentStopRig(std::shared_ptr<ConcurrentStopRig> rig)
+    : rig_(std::move(rig))
+  {
+  }
+
+  ~ReleaseConcurrentStopRig()
+  {
+    rig_->cancelRelease.open();
+    rig_->stopperGo.open();
+  }
+
+  ReleaseConcurrentStopRig(const ReleaseConcurrentStopRig &) = delete;
+  ReleaseConcurrentStopRig(ReleaseConcurrentStopRig &&) = delete;
+  auto operator=(const ReleaseConcurrentStopRig &) -> ReleaseConcurrentStopRig & = delete;
+  auto operator=(ReleaseConcurrentStopRig &&) -> ReleaseConcurrentStopRig & = delete;
+
+private:
+  std::shared_ptr<ConcurrentStopRig> rig_;
+};
+
+/// Servers on @p runtime that answer a stateless tools/call of their tools with a task
+/// (2026-07-28 tasks extension):
+/// - kCancelHeldTool: the work registers a cancel callback that waits for cancelRelease,
+///   then waits for its cancellation.
+/// - kStoppingTaskTool: the work stops the runner once stopperGo opens.
+/// and a legacy handler of kPendingFutureMethod that returns the future of pendingAnswer.
+auto makeConcurrentStopFactory(const std::shared_ptr<ConcurrentStopRig> &rig, const std::shared_ptr<mcp::runtime::Runtime> &runtime) -> mcp::server::ServerFactory
+{
+  return [rig, runtime]() -> std::shared_ptr<mcp::server::Server>
+  {
+    mcp::lifecycle::session::TasksCapability tasks;
+    tasks.toolsCall = true;
+    mcp::server::ServerConfiguration configuration;
+    configuration.runtime = runtime;
+    configuration.capabilities =
+      mcp::lifecycle::session::ServerCapabilities(std::nullopt, std::nullopt, std::nullopt, std::nullopt, mcp::lifecycle::session::ToolsCapability {}, tasks, std::nullopt);
+    configuration.capabilities.setExtension(std::string(mcp::sdk::kExtensionTasksId));
+    configuration.taskStore = rig->taskStore;
+    auto server = mcp::server::Server::create(std::move(configuration));
+    {
+      const std::scoped_lock lock(rig->mutex);
+      if (!rig->firstBuilt)
+      {
+        rig->firstBuilt = true;
+        rig->firstServer = server;
+      }
+    }
+
+    server->registerTool(makeToolDefinition(std::string(kCancelHeldTool)),
+                         [rig](const mcp::server::ToolCallContext &call) -> mcp::server::CallToolResult
+                         {
+                           if (!call.taskCreationAllowed)
+                           {
+                             return mcp::server::CallToolResult::errorText("the call may not be answered with a task");
+                           }
+                           return mcp::server::CallToolResult::runAsTask(
+                             [rig](mcp::server::ToolTaskContext &task) -> mcp::server::CallToolResult
+                             {
+                               static_cast<void>(task.onCancel(
+                                 [rig]() -> void
+                                 {
+                                   rig->cancelEntered.open();
+                                   static_cast<void>(rig->cancelRelease.waitFor(kHandlerBackstop));
+                                   rig->cancelReturned.store(true);
+                                 }));
+                               rig->heldWorkStarted.open();
+                               static_cast<void>(task.waitForCancellation(kHandlerBackstop));
+                               return mcp::server::CallToolResult::text("cancelled");
+                             });
+                         });
+
+    server->registerTool(makeToolDefinition(std::string(kStoppingTaskTool)),
+                         [rig](const mcp::server::ToolCallContext &call) -> mcp::server::CallToolResult
+                         {
+                           if (!call.taskCreationAllowed)
+                           {
+                             return mcp::server::CallToolResult::errorText("the call may not be answered with a task");
+                           }
+                           return mcp::server::CallToolResult::runAsTask(
+                             [rig](mcp::server::ToolTaskContext &) -> mcp::server::CallToolResult
+                             {
+                               rig->stopperStarted.open();
+                               static_cast<void>(rig->stopperGo.waitFor(kHandlerBackstop));
+                               rig->runner.load()->stop();
+                               rig->stopperReturned.open();
+                               return mcp::server::CallToolResult::text("stopped");
+                             });
+                         });
+
+    server->registerRequestHandler(std::string(kPendingFutureMethod),
+                                   [rig](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Request &) -> std::future<mcp::jsonrpc::Response>
+                                   {
+                                     std::future<mcp::jsonrpc::Response> pending = rig->pendingAnswer->get_future();
+                                     rig->pendingEntered.open();
+                                     return pending;
+                                   });
+
+    return server;
+  };
+}
+
+/// A stateless tools/call of @p tool from a peer that declares the tasks extension, so the
+/// tool may answer it with a task.
+auto makeModernTaskPost(std::int64_t id, std::string_view tool) -> mcp_http::ServerRequest
+{
+  JsonValue capabilities = JsonValue::object();
+  capabilities["extensions"] = JsonValue::object();
+  capabilities["extensions"][std::string(mcp::sdk::kExtensionTasksId)] = JsonValue::object();
+  JsonValue meta = JsonValue::object();
+  meta[std::string(mcp::sdk::kMetaProtocolVersionKey)] = std::string(kModernVersion);
+  meta[std::string(mcp::sdk::kMetaClientCapabilitiesKey)] = std::move(capabilities);
+  JsonValue params = JsonValue::object();
+  params["name"] = std::string(tool);
+  params["arguments"] = JsonValue::object();
+  params["_meta"] = std::move(meta);
+
+  mcp::jsonrpc::Request call;
+  call.id = id;
+  call.method = "tools/call";
+  call.params = std::move(params);
+  mcp_http::ServerRequest request = makePost(mcp::jsonrpc::serializeMessage(mcp::jsonrpc::Message {call}));
+  mcp_http::setHeader(request.headers, mcp_http::kHeaderMcpProtocolVersion, std::string(kModernVersion));
+  mcp_http::setHeader(request.headers, mcp_http::kHeaderMcpMethod, "tools/call");
+  mcp_http::setHeader(request.headers, mcp_http::kHeaderMcpName, std::string(tool));
+  return request;
+}
+
+/// Starts the task work of the stateless tool @p tool.
+auto startModernTask(const std::string &url, std::int64_t id, std::string_view tool) -> void
+{
+  const mcp_http::ServerResponse created = execute(url, makeModernTaskPost(id, tool));
+  INFO("the task call: " << describe(created));
+  REQUIRE(isSuccessFor(created, id));
+}
+
+/// A request of @p server to the peer of the session @p sessionId, which never answers it.
+auto sendUnansweredRequest(mcp::server::Server &server, const std::string &sessionId) -> std::shared_future<mcp::jsonrpc::Response>
+{
+  mcp::jsonrpc::RequestContext context;
+  context.sessionId = sessionId;
+  mcp::jsonrpc::Request request;
+  request.id = std::string("unanswered");
+  request.method = std::string(kUnansweredMethod);
+  request.params = JsonValue::object();
+  return server.sendRequest(context, std::move(request)).share();
+}
+
+/// True when a listener can bind @p port: no server listens on it any more.
+auto portRebindable(std::uint16_t port) -> bool
+{
+  mcp_http::HttpServerOptions options;
+  options.endpoint.bindAddress = "127.0.0.1";
+  options.endpoint.bindLocalhostOnly = true;
+  options.endpoint.port = port;
+  mcp_http::HttpServerRuntime probe(options);
+  try
+  {
+    probe.start();
+  }
+  catch (const std::runtime_error &)
+  {
+    return false;
+  }
+  probe.stop();
+  return true;
+}
+
+/// What a stop() found done when it returned.
+struct StopEffects
+{
+  bool cancelReturned = false;
+  bool outboundEnded = false;
+  bool portReleased = false;
+};
+
+auto observeEffects(const ConcurrentStopRig &rig, const std::shared_future<mcp::jsonrpc::Response> &outbound, std::uint16_t port) -> StopEffects
+{
+  StopEffects effects;
+  effects.cancelReturned = rig.cancelReturned.load();
+  effects.outboundEnded = outbound.wait_for(std::chrono::milliseconds {0}) == std::future_status::ready;
+  effects.portReleased = portRebindable(port);
+  return effects;
+}
+
+/// A session runner on @p runtime whose deferred requests end after @p deferredRequestTimeout.
+auto makeConcurrentStopRunnerOptions(const std::shared_ptr<mcp::runtime::Runtime> &runtime, std::chrono::milliseconds deferredRequestTimeout)
+  -> mcp::server::StreamableHttpServerRunnerOptions
+{
+  mcp::server::StreamableHttpServerRunnerOptions options = makeRunnerOptions(true);
+  options.transportOptions.http.workerThreadCount = 0;
+  options.transportOptions.http.deferredRequestTimeout = deferredRequestTimeout;
+  options.runtime = runtime;
+  return options;
+}
+
+/// A runtime that runs the task works and the cancel callback of a case at the same time.
+auto makeConcurrentStopRuntime() -> std::shared_ptr<mcp::runtime::Runtime>
+{
+  mcp::runtime::RuntimeOptions options;
+  options.ioThreads = 2;
+  options.handlerThreads = 6;
+  options.blockingThreads = 2;
+  return mcp::runtime::Runtime::create(options);
+}
+
+}  // namespace
+
+TEST_CASE(
+  "http runner: a stop() from another thread while the first stop() is in progress returns once the run has ended: no outbound request pending, every task cancel "
+  "callback returned, the port released",
+  "[concurrency][gap]")
+{
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = makeConcurrentStopRuntime();
+  const auto rig = std::make_shared<ConcurrentStopRig>();
+  mcp::server::StreamableHttpServerRunner runner(makeConcurrentStopFactory(rig, runtime), makeConcurrentStopRunnerOptions(runtime, kMustHappen));
+  rig->runner.store(&runner);
+  runner.start();
+  const ReleaseConcurrentStopRig release(rig);
+  const std::string url = endpointUrl(runner);
+  const std::uint16_t port = runner.localPort();
+
+  // A session whose server has a request to the peer in flight, and a stateless task whose
+  // cancel callback holds the first stop() until the case releases it.
+  const std::string sessionId = initializeSession(url);
+  const std::shared_ptr<mcp::server::Server> sessionServer = rig->lockFirstServer();
+  REQUIRE(sessionServer != nullptr);
+  const std::shared_future<mcp::jsonrpc::Response> outbound = sendUnansweredRequest(*sessionServer, sessionId);
+  startModernTask(url, 2, kCancelHeldTool);
+  REQUIRE(rig->heldWorkStarted.waitFor(kMustHappen));
+  REQUIRE(outbound.wait_for(std::chrono::milliseconds {0}) == std::future_status::timeout);
+
   Gate firstReturned;
-  std::atomic<int> finishedAtFirstReturn {-1};
   std::thread first(
-    [&runner, &firstReturned, &finishedAtFirstReturn, rig]() -> void
+    [&runner, &firstReturned]() -> void
     {
       runner.stop();
-      finishedAtFirstReturn.store(rig->read(&ClosingRig::workFinished));
       firstReturned.open();
     });
-  const auto deadline = std::chrono::steady_clock::now() + kMustHappen;
-  while (runner.isRunning() && std::chrono::steady_clock::now() < deadline)
-  {
-    std::this_thread::yield();
-  }
-  const bool firstStopBegan = !runner.isRunning();
+  REQUIRE(rig->cancelEntered.waitFor(kMustHappen));
 
-  // The second stop finds the first one in progress and returns without waiting for the
-  // work the first one waits for.
   Gate secondReturned;
+  StopEffects atSecondReturn;
   std::thread second(
-    [&runner, &secondReturned]() -> void
+    [&runner, &secondReturned, &atSecondReturn, &rig, &outbound, port]() -> void
     {
       runner.stop();
+      atSecondReturn = observeEffects(*rig, outbound, port);
       secondReturned.open();
     });
-  const bool secondReturnedWhileHeld = secondReturned.waitFor(kMustHappen);
-  const bool firstReturnedWhileHeld = firstReturned.waitFor(std::chrono::milliseconds {0});
-  rig->heldRelease.open();
+  const bool secondReturnedWhileHeld = secondReturned.waitFor(kEarlyReturnWindow);
+  rig->cancelRelease.open();
   if (!firstReturned.waitFor(kMustHappen) || !secondReturned.waitFor(kMustHappen))
   {
-    cm_support::failAndAbandon("a stop() did not return after the task work ended");
+    cm_support::failAndAbandon("a stop() did not return after the task's cancel callback returned");
   }
   first.join();
   second.join();
 
-  REQUIRE(firstStopBegan);
-  CHECK(secondReturnedWhileHeld);
-  CHECK_FALSE(firstReturnedWhileHeld);
-  CHECK(finishedAtFirstReturn.load() == 1);
+  CHECK_FALSE(secondReturnedWhileHeld);
+  CHECK(atSecondReturn.cancelReturned);
+  CHECK(atSecondReturn.outboundEnded);
+  CHECK(atSecondReturn.portReleased);
+  CHECK_FALSE(runner.isRunning());
+}
+
+TEST_CASE("http runner: destroying the runner on another thread while a stop() is in progress returns once that stop has ended the run", "[concurrency][gap]")
+{
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = makeConcurrentStopRuntime();
+  const auto rig = std::make_shared<ConcurrentStopRig>();
+  auto owned = std::make_unique<mcp::server::StreamableHttpServerRunner>(makeConcurrentStopFactory(rig, runtime), makeConcurrentStopRunnerOptions(runtime, kMustHappen));
+  mcp::server::StreamableHttpServerRunner *const runner = owned.get();
+  rig->runner.store(runner);
+  runner->start();
+  const ReleaseConcurrentStopRig release(rig);
+  const std::string url = endpointUrl(*runner);
+  const std::uint16_t port = runner->localPort();
+
+  const std::string sessionId = initializeSession(url);
+  const std::shared_ptr<mcp::server::Server> sessionServer = rig->lockFirstServer();
+  REQUIRE(sessionServer != nullptr);
+  const std::shared_future<mcp::jsonrpc::Response> outbound = sendUnansweredRequest(*sessionServer, sessionId);
+  startModernTask(url, 2, kCancelHeldTool);
+  REQUIRE(rig->heldWorkStarted.waitFor(kMustHappen));
+
+  Gate firstReturned;
+  std::thread first(
+    [runner, &firstReturned]() -> void
+    {
+      runner->stop();
+      firstReturned.open();
+    });
+  REQUIRE(rig->cancelEntered.waitFor(kMustHappen));
+
+  Gate destroyed;
+  StopEffects atDestruction;
+  std::thread destroyer(
+    [&owned, &destroyed, &atDestruction, &rig, &outbound, port]() -> void
+    {
+      owned.reset();
+      atDestruction = observeEffects(*rig, outbound, port);
+      destroyed.open();
+    });
+  if (destroyed.waitFor(kEarlyReturnWindow))
+  {
+    // The stop() in progress still uses the runner's state, which the destruction let go.
+    cm_support::failAndAbandon("the runner's destructor returned while another stop() of the runner was in progress");
+  }
+  rig->cancelRelease.open();
+  if (!firstReturned.waitFor(kMustHappen) || !destroyed.waitFor(kMustHappen))
+  {
+    cm_support::failAndAbandon("the stop() or the destruction did not return after the task's cancel callback returned");
+  }
+  first.join();
+  destroyer.join();
+
+  CHECK(atDestruction.cancelReturned);
+  CHECK(atDestruction.outboundEnded);
+  CHECK(atDestruction.portReleased);
+}
+
+TEST_CASE("http runner: a stop() from another thread while a task work's stop() is in progress returns once the run has ended", "[concurrency][gap]")
+{
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = makeConcurrentStopRuntime();
+  const auto rig = std::make_shared<ConcurrentStopRig>();
+  mcp::server::StreamableHttpServerRunner runner(makeConcurrentStopFactory(rig, runtime), makeConcurrentStopRunnerOptions(runtime, kMustHappen));
+  rig->runner.store(&runner);
+  runner.start();
+  const ReleaseConcurrentStopRig release(rig);
+  const std::string url = endpointUrl(runner);
+  const std::uint16_t port = runner.localPort();
+
+  startModernTask(url, 2, kCancelHeldTool);
+  REQUIRE(rig->heldWorkStarted.waitFor(kMustHappen));
+  startModernTask(url, 3, kStoppingTaskTool);
+  REQUIRE(rig->stopperStarted.waitFor(kMustHappen));
+
+  // The task work stops the runner; its stop() is held in the other task's cancel callback.
+  rig->stopperGo.open();
+  REQUIRE(rig->cancelEntered.waitFor(kMustHappen));
+
+  Gate outsideReturned;
+  StopEffects atOutsideReturn;
+  std::thread outside(
+    [&runner, &outsideReturned, &atOutsideReturn, &rig, port]() -> void
+    {
+      runner.stop();
+      atOutsideReturn.cancelReturned = rig->cancelReturned.load();
+      atOutsideReturn.portReleased = portRebindable(port);
+      outsideReturned.open();
+    });
+  const bool outsideReturnedWhileHeld = outsideReturned.waitFor(kEarlyReturnWindow);
+  rig->cancelRelease.open();
+  if (!rig->stopperReturned.waitFor(kMustHappen) || !outsideReturned.waitFor(kMustHappen))
+  {
+    cm_support::failAndAbandon("a stop() did not return after the task's cancel callback returned");
+  }
+  outside.join();
+
+  CHECK_FALSE(outsideReturnedWhileHeld);
+  CHECK(atOutsideReturn.cancelReturned);
+  CHECK(atOutsideReturn.portReleased);
+  CHECK_FALSE(runner.isRunning());
+}
+
+TEST_CASE("http runner: stop() does not wait for the answer of a legacy handler whose future is pending, and the peer gets an error answer at once", "[concurrency][gap]")
+{
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = makeConcurrentStopRuntime();
+  const auto rig = std::make_shared<ConcurrentStopRig>();
+  mcp::server::StreamableHttpServerRunner runner(makeConcurrentStopFactory(rig, runtime), makeConcurrentStopRunnerOptions(runtime, kPendingFutureDeadline));
+  rig->runner.store(&runner);
+  runner.start();
+  const std::string url = endpointUrl(runner);
+  const std::string sessionId = initializeSession(url);
+
+  const std::string body = R"({"jsonrpc":"2.0","id":4,"method":")" + std::string(kPendingFutureMethod) + R"(","params":{}})";
+  Exchange pending(url, makePost(body, sessionId));
+  REQUIRE(rig->pendingEntered.waitFor(kMustHappen));
+
+  const auto started = std::chrono::steady_clock::now();
+  runner.stop();
+  const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started);
+  rig->pendingAnswer->set_value(mcp::jsonrpc::Response {mcp::jsonrpc::SuccessResponse {}});
+
+  REQUIRE(pending.waitFor(kMustHappen));
+  const mcp_http::ServerResponse response = pending.get();
+  INFO("stop() took " << took.count() << " ms; the pending request: " << describe(response));
+  CHECK(took < kMustHappen);
+  CHECK(isAnswerFor(response, 4));
+  CHECK(isErrorResponse(response));
 }
 
 // ---- stop() made inside the work of the runner's servers -------------------------
@@ -2614,7 +3004,8 @@ constexpr auto kInsideStopDeferredDeadline = std::chrono::milliseconds {1000};
 /// The runner the tools of makeInsideStopFactory stop, and the order of their stop()
 /// calls: the first stopper calls stop() once the case opens firstGo; the second stopper
 /// calls it once a stop() is under way (isRunning() is false), so its call finds that
-/// stop in progress.
+/// stop in progress. The second stopper is a tool, kDropperTool (which destroys the runner
+/// instead) or, once factoryStops is set, the next call of the server factory.
 struct InsideStopRig
 {
   std::atomic<mcp::server::StreamableHttpServerRunner *> runner {nullptr};
@@ -2627,6 +3018,12 @@ struct InsideStopRig
   std::atomic<bool> secondFoundStopUnderWay {false};
   /// Whether the second stopper's stop() had returned when the first stopper's returned.
   std::atomic<bool> secondReturnedBeforeFirst {false};
+  /// The next call of the server factory is the second stopper.
+  std::atomic<bool> factoryStops {false};
+
+  std::mutex mutex;
+  /// The runner's only owner in the cases where kDropperTool destroys it.
+  std::unique_ptr<mcp::server::StreamableHttpServerRunner> owner;
 
   /// Waits (at most kMustHappen) until a stop() of the runner is under way.
   [[nodiscard]] auto awaitStopUnderWay() const -> bool
@@ -2642,7 +3039,29 @@ struct InsideStopRig
     }
     return true;
   }
+
+  /// Destroys the runner that owner holds, if it still holds one.
+  auto dropOwner() -> void
+  {
+    std::unique_ptr<mcp::server::StreamableHttpServerRunner> dropped;
+    {
+      const std::scoped_lock lock(mutex);
+      dropped = std::move(owner);
+    }
+    dropped.reset();
+  }
+
+  /// The work of the second stopper: stop() once a stop() is under way.
+  auto stopSecond() -> void
+  {
+    secondEntered.open();
+    secondFoundStopUnderWay.store(awaitStopUnderWay());
+    runner.load()->stop();
+    secondStopReturned.open();
+  }
 };
+
+constexpr std::string_view kDropperTool = "dropper";
 
 /// Opens firstGo, so a case that fails half way still lets the first stopper go on.
 /// Declare it after the runner.
@@ -2654,7 +3073,11 @@ public:
   {
   }
 
-  ~ReleaseInsideStopRig() { rig_->firstGo.open(); }
+  ~ReleaseInsideStopRig()
+  {
+    rig_->firstGo.open();
+    rig_->dropOwner();
+  }
 
   ReleaseInsideStopRig(const ReleaseInsideStopRig &) = delete;
   ReleaseInsideStopRig(ReleaseInsideStopRig &&) = delete;
@@ -2696,6 +3119,11 @@ auto makeInsideStopFactory(const std::shared_ptr<InsideStopRig> &rig, const std:
 {
   return [rig, runtime, work]() -> std::shared_ptr<mcp::server::Server>
   {
+    if (rig->factoryStops.exchange(false))
+    {
+      rig->stopSecond();
+    }
+
     mcp::lifecycle::session::TasksCapability tasks;
     tasks.toolsCall = true;
     mcp::server::ServerConfiguration configuration;
@@ -2729,11 +3157,18 @@ auto makeInsideStopFactory(const std::shared_ptr<InsideStopRig> &rig, const std:
     server->registerTool(define(kSecondStopperTool),
                          [rig](const mcp::server::ToolCallContext &) -> mcp::server::CallToolResult
                          {
+                           rig->stopSecond();
+                           return mcp::server::CallToolResult::text("second stopped");
+                         });
+
+    server->registerTool(define(kDropperTool),
+                         [rig](const mcp::server::ToolCallContext &) -> mcp::server::CallToolResult
+                         {
                            rig->secondEntered.open();
                            rig->secondFoundStopUnderWay.store(rig->awaitStopUnderWay());
-                           rig->runner.load()->stop();
+                           rig->dropOwner();
                            rig->secondStopReturned.open();
-                           return mcp::server::CallToolResult::text("second stopped");
+                           return mcp::server::CallToolResult::text("dropped");
                          });
     return server;
   };
@@ -2750,6 +3185,7 @@ TEST_CASE("http runner: the task works of two sessions that each call stop() bot
   runner.start();
   const ReleaseInsideStopRig release(rig);
   const std::string url = endpointUrl(runner);
+  const std::uint16_t port = runner.localPort();
   const std::string first = initializeSession(url);
   const std::string second = initializeSession(url);
   startTaskWork(url, first, 2, kFirstStopperTool);
@@ -2766,6 +3202,9 @@ TEST_CASE("http runner: the task works of two sessions that each call stop() bot
   }
   CHECK(rig->secondFoundStopUnderWay.load());
   CHECK(rig->secondReturnedBeforeFirst.load());
+  // The run has ended: no thread waits in a stop() and the port is released.
+  CHECK_FALSE(runner.isRunning());
+  CHECK(portRebindable(port));
 }
 
 TEST_CASE("http runner: the tool handlers of two sessions that each call stop() both return, and each client gets one answer", "[concurrency][gap]")
@@ -2777,6 +3216,7 @@ TEST_CASE("http runner: the tool handlers of two sessions that each call stop() 
   runner.start();
   const ReleaseInsideStopRig release(rig);
   const std::string url = endpointUrl(runner);
+  const std::uint16_t port = runner.localPort();
   const std::string firstSession = initializeSession(url);
   const std::string secondSession = initializeSession(url);
   Exchange firstCall(url, makePost(makeToolCallJson(2, kFirstStopperTool), firstSession));
@@ -2805,6 +3245,81 @@ TEST_CASE("http runner: the tool handlers of two sessions that each call stop() 
   CHECK(secondResponse.body.find("second stopped") != std::string::npos);
   CHECK(firstResponse.statusCode == 503);
   CHECK(firstResponse.body == "Request processing timed out.");
+  CHECK_FALSE(runner.isRunning());
+  CHECK(portRebindable(port));
+}
+
+TEST_CASE("http runner: a tool handler's stop() and the stop() the server factory makes for another session's initialize both return, and the run ends", "[concurrency][gap]")
+{
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = makeInsideStopRuntime();
+  const auto rig = std::make_shared<InsideStopRig>();
+  mcp::server::StreamableHttpServerRunner runner(makeInsideStopFactory(rig, runtime, StopperWork::kToolHandler), makeInsideStopRunnerOptions(runtime, kInsideStopDeferredDeadline));
+  rig->runner.store(&runner);
+  runner.start();
+  const ReleaseInsideStopRig release(rig);
+  const std::string url = endpointUrl(runner);
+  const std::uint16_t port = runner.localPort();
+  const std::string firstSession = initializeSession(url);
+
+  // The factory call for the second session's initialize waits, on that request's HTTP
+  // frame, until a stop() is under way, and then stops the runner too.
+  rig->factoryStops.store(true);
+  Exchange secondInitialize(url, makePost(makeInitializeJson(5)));
+  REQUIRE(rig->secondEntered.waitFor(kMustHappen));
+  Exchange firstCall(url, makePost(makeToolCallJson(2, kFirstStopperTool), firstSession));
+  REQUIRE(rig->firstEntered.waitFor(kMustHappen));
+
+  rig->firstGo.open();
+  if (!rig->firstStopReturned.waitFor(kMustHappen) || !rig->secondStopReturned.waitFor(kMustHappen))
+  {
+    cm_support::failAndAbandon("the stop() calls made by a tool handler and by the server factory did not both return");
+  }
+  CHECK(rig->secondFoundStopUnderWay.load());
+  CHECK(rig->secondReturnedBeforeFirst.load());
+
+  REQUIRE(firstCall.waitFor(kMustHappen));
+  REQUIRE(secondInitialize.waitFor(kMustHappen));
+  CHECK_FALSE(runner.isRunning());
+  CHECK(portRebindable(port));
+}
+
+TEST_CASE("http runner: a tool handler that destroys the runner while another session's tool handler stops it returns, and each client gets one answer", "[concurrency][gap]")
+{
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = makeInsideStopRuntime();
+  const auto rig = std::make_shared<InsideStopRig>();
+  rig->owner = std::make_unique<mcp::server::StreamableHttpServerRunner>(makeInsideStopFactory(rig, runtime, StopperWork::kToolHandler),
+                                                                         makeInsideStopRunnerOptions(runtime, kInsideStopDeferredDeadline));
+  mcp::server::StreamableHttpServerRunner *const runner = rig->owner.get();
+  rig->runner.store(runner);
+  runner->start();
+  const ReleaseInsideStopRig release(rig);
+  const std::string url = endpointUrl(*runner);
+  const std::uint16_t port = runner->localPort();
+  const std::string firstSession = initializeSession(url);
+  const std::string secondSession = initializeSession(url);
+  Exchange firstCall(url, makePost(makeToolCallJson(2, kFirstStopperTool), firstSession));
+  Exchange dropCall(url, makePost(makeToolCallJson(3, kDropperTool), secondSession));
+  REQUIRE(rig->firstEntered.waitFor(kMustHappen));
+  REQUIRE(rig->secondEntered.waitFor(kMustHappen));
+
+  // The first handler stops the runner; that stop waits for the second handler, which
+  // destroys the runner while the stop is in progress.
+  rig->firstGo.open();
+  if (!rig->firstStopReturned.waitFor(kMustHappen) || !rig->secondStopReturned.waitFor(kMustHappen))
+  {
+    cm_support::failAndAbandon("a tool handler's stop() and another session's tool handler that destroyed the runner did not both return");
+  }
+  CHECK(rig->secondFoundStopUnderWay.load());
+
+  REQUIRE(firstCall.waitFor(kMustHappen));
+  REQUIRE(dropCall.waitFor(kMustHappen));
+  const mcp_http::ServerResponse firstResponse = firstCall.get();
+  const mcp_http::ServerResponse dropResponse = dropCall.get();
+  INFO("first: " << describe(firstResponse) << "; drop: " << describe(dropResponse));
+  CHECK(isSuccessFor(dropResponse, 3));
+  CHECK(dropResponse.body.find("dropped") != std::string::npos);
+  CHECK(firstResponse.statusCode == 503);
+  CHECK(portRebindable(port));
 }
 
 TEST_CASE("http runner: an external stop() that a tool handler's stop() comes during returns once that handler returned, and the client gets the tool's result",
@@ -2986,4 +3501,537 @@ TEST_CASE("http runner: a started idle runner adds no thread to a running runtim
   CHECK(cm_support::processThreadCount() == before);
   runner.stop();
   CHECK(cm_support::processThreadCount() == before);
+}
+
+// ---- stop() from application code the transport calls, start() during a stop, a dead runtime -----
+
+namespace
+{
+
+constexpr std::string_view kAppHeldTool = "app-held";
+constexpr std::string_view kAppStarterTool = "app-starter";
+constexpr std::string_view kAppPendingMethod = "test/app-pending-future";
+constexpr std::string_view kThrowingRoutePath = "/mcp/throwing-route";
+constexpr std::string_view kThrowingRouteMessage = "the route handler failed";
+constexpr std::string_view kDeferredTimeoutReport = "Deferred request was not resumed before deferredRequestTimeout";
+
+/// What the servers of makeAppStopFactory and the error reporter of a case share with it.
+struct AppStopRig
+{
+  std::atomic<mcp::server::StreamableHttpServerRunner *> runner {nullptr};
+  /// kAppHeldTool calls entered so far; each waits for heldRelease.
+  std::atomic<int> heldEntered {0};
+  Gate heldRelease;
+  /// The next factory call waits for factoryRelease.
+  std::atomic<bool> blockFactory {false};
+  Gate factoryEntered;
+  Gate factoryRelease;
+  /// kAppPendingMethod calls entered so far; each returns the future of a promise kept here.
+  std::atomic<int> pendingEntered {0};
+  std::mutex mutex;
+  std::vector<std::shared_ptr<std::promise<mcp::jsonrpc::Response>>> pendingAnswers;
+  /// kAppStarterTool: whether its start() threw std::logic_error, and whether a stop() was under
+  /// way when it called start().
+  Gate starterEntered;
+  std::atomic<bool> starterFoundStopUnderWay {false};
+  std::atomic<bool> starterStartRefused {false};
+  Gate starterReturned;
+  /// The error reporter's stop().
+  std::atomic<bool> reporterStops {false};
+  Gate reporterEntered;
+  std::atomic<bool> reporterFoundStopUnderWay {false};
+  Gate reporterStopReturned;
+
+  /// Waits (at most kMustHappen) until @p counter reached @p count.
+  [[nodiscard]] static auto awaitCount(const std::atomic<int> &counter, int count) -> bool
+  {
+    const auto deadline = std::chrono::steady_clock::now() + kMustHappen;
+    while (counter.load() < count)
+    {
+      if (std::chrono::steady_clock::now() >= deadline)
+      {
+        return false;
+      }
+      std::this_thread::yield();
+    }
+    return true;
+  }
+
+  /// Waits (at most kMustHappen) until a stop() of the runner is under way.
+  [[nodiscard]] auto awaitStopUnderWay() const -> bool
+  {
+    const auto deadline = std::chrono::steady_clock::now() + kMustHappen;
+    while (runner.load()->isRunning())
+    {
+      if (std::chrono::steady_clock::now() >= deadline)
+      {
+        return false;
+      }
+      std::this_thread::yield();
+    }
+    return true;
+  }
+
+  /// The error reporter's work, once: stop() as soon as a stop() is under way.
+  auto stopFromReporter() -> void
+  {
+    if (!reporterStops.exchange(false))
+    {
+      return;
+    }
+    reporterFoundStopUnderWay.store(awaitStopUnderWay());
+    reporterEntered.open();
+    runner.load()->stop();
+    reporterStopReturned.open();
+  }
+
+  auto answerPending() -> void
+  {
+    std::vector<std::shared_ptr<std::promise<mcp::jsonrpc::Response>>> answers;
+    {
+      const std::scoped_lock lock(mutex);
+      answers.swap(pendingAnswers);
+    }
+    for (const auto &answer : answers)
+    {
+      answer->set_value(mcp::jsonrpc::Response {mcp::jsonrpc::SuccessResponse {}});
+    }
+  }
+};
+
+/// Releases every wait of the rig, so a case that fails half way still lets the runner stop.
+/// Declare it after the runner.
+class ReleaseAppStopRig
+{
+public:
+  explicit ReleaseAppStopRig(std::shared_ptr<AppStopRig> rig)
+    : rig_(std::move(rig))
+  {
+  }
+
+  ~ReleaseAppStopRig()
+  {
+    rig_->heldRelease.open();
+    rig_->factoryRelease.open();
+    rig_->answerPending();
+  }
+
+  ReleaseAppStopRig(const ReleaseAppStopRig &) = delete;
+  ReleaseAppStopRig(ReleaseAppStopRig &&) = delete;
+  auto operator=(const ReleaseAppStopRig &) -> ReleaseAppStopRig & = delete;
+  auto operator=(ReleaseAppStopRig &&) -> ReleaseAppStopRig & = delete;
+
+private:
+  std::shared_ptr<AppStopRig> rig_;
+};
+
+/// Servers on @p runtime with kAppHeldTool, kAppStarterTool and the legacy kAppPendingMethod.
+auto makeAppStopFactory(const std::shared_ptr<AppStopRig> &rig, const std::shared_ptr<mcp::runtime::Runtime> &runtime) -> mcp::server::ServerFactory
+{
+  return [rig, runtime]() -> std::shared_ptr<mcp::server::Server>
+  {
+    if (rig->blockFactory.exchange(false))
+    {
+      rig->factoryEntered.open();
+      static_cast<void>(rig->factoryRelease.waitFor(kHandlerBackstop));
+    }
+    mcp::server::ServerConfiguration configuration;
+    configuration.runtime = runtime;
+    configuration.capabilities =
+      mcp::lifecycle::session::ServerCapabilities(std::nullopt, std::nullopt, std::nullopt, std::nullopt, mcp::lifecycle::session::ToolsCapability {}, std::nullopt, std::nullopt);
+    auto server = mcp::server::Server::create(std::move(configuration));
+    server->registerTool(makeToolDefinition(std::string(kAppHeldTool)),
+                         [rig](const mcp::server::ToolCallContext &) -> mcp::server::CallToolResult
+                         {
+                           rig->heldEntered.fetch_add(1);
+                           static_cast<void>(rig->heldRelease.waitFor(kHandlerBackstop));
+                           return mcp::server::CallToolResult::text("held");
+                         });
+    server->registerTool(makeToolDefinition(std::string(kAppStarterTool)),
+                         [rig](const mcp::server::ToolCallContext &) -> mcp::server::CallToolResult
+                         {
+                           rig->starterEntered.open();
+                           rig->starterFoundStopUnderWay.store(rig->awaitStopUnderWay());
+                           try
+                           {
+                             rig->runner.load()->start();
+                           }
+                           catch (const std::logic_error &)
+                           {
+                             rig->starterStartRefused.store(true);
+                           }
+                           rig->starterReturned.open();
+                           return mcp::server::CallToolResult::text("started");
+                         });
+    server->registerRequestHandler(std::string(kAppPendingMethod),
+                                   [rig](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Request &) -> std::future<mcp::jsonrpc::Response>
+                                   {
+                                     const auto answer = std::make_shared<std::promise<mcp::jsonrpc::Response>>();
+                                     std::future<mcp::jsonrpc::Response> pending = answer->get_future();
+                                     {
+                                       const std::scoped_lock lock(rig->mutex);
+                                       rig->pendingAnswers.push_back(answer);
+                                     }
+                                     rig->pendingEntered.fetch_add(1);
+                                     return pending;
+                                   });
+    return server;
+  };
+}
+
+auto makeAppStopRuntime(std::size_t ioThreads) -> std::shared_ptr<mcp::runtime::Runtime>
+{
+  mcp::runtime::RuntimeOptions options;
+  options.ioThreads = ioThreads;
+  options.handlerThreads = 6;
+  options.blockingThreads = 2;
+  return mcp::runtime::Runtime::create(options);
+}
+
+/// Session runner options on @p runtime whose error reporter hands every report to @p rig: a
+/// report of the throwing route or of a deferred request's timeout makes it stop the runner.
+auto makeAppStopRunnerOptions(const std::shared_ptr<mcp::runtime::Runtime> &runtime, const std::shared_ptr<AppStopRig> &rig, std::chrono::milliseconds deferredRequestTimeout)
+  -> mcp::server::StreamableHttpServerRunnerOptions
+{
+  mcp::server::StreamableHttpServerRunnerOptions options = makeClosingRunnerOptions(runtime);
+  options.transportOptions.http.deferredRequestTimeout = deferredRequestTimeout;
+  mcp_http::HttpRoute route;
+  route.path = std::string(kThrowingRoutePath);
+  route.servedBeforeAuthorization = true;
+  route.handler = [](const mcp_http::ServerRequest &) -> mcp_http::ServerResponse { throw std::runtime_error(std::string(kThrowingRouteMessage)); };
+  options.routes.push_back(std::move(route));
+  options.transportOptions.http.errorReporter = [rig](const mcp::sdk::ErrorEvent &event) -> void
+  {
+    const std::string_view message = event.message();
+    if (message.find(kThrowingRouteMessage) != std::string_view::npos || message.find(kDeferredTimeoutReport) != std::string_view::npos)
+    {
+      rig->stopFromReporter();
+    }
+  };
+  return options;
+}
+
+auto makeRouteGet() -> mcp_http::ServerRequest
+{
+  mcp_http::ServerRequest request;
+  request.method = mcp_http::ServerRequestMethod::kGet;
+  request.path = std::string(kThrowingRoutePath);
+  return request;
+}
+
+auto makePendingJson(std::int64_t id) -> std::string
+{
+  return R"({"jsonrpc":"2.0","id":)" + std::to_string(id) + R"(,"method":")" + std::string(kAppPendingMethod) + R"(","params":{}})";
+}
+
+}  // namespace
+
+// The runtime reports a route handler's exception on the thread that ran the handler, which
+// still holds the runtime's handler frame but no longer the runner's own: that report is made
+// from inside the runner's work, and the stop in progress waits for the frame it holds.
+TEST_CASE("http runner: an error reporter that stops the runner for a route handler's exception while another stop() waits for a tool handler returns, and the run ends",
+          "[concurrency][gap]")
+{
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = makeAppStopRuntime(2);
+  const auto rig = std::make_shared<AppStopRig>();
+  mcp::server::StreamableHttpServerRunner runner(makeAppStopFactory(rig, runtime), makeAppStopRunnerOptions(runtime, rig, kMustHappen));
+  rig->runner.store(&runner);
+  runner.start();
+  const ReleaseAppStopRig release(rig);
+  const std::string url = endpointUrl(runner);
+  const std::uint16_t port = runner.localPort();
+  const std::string sessionId = initializeSession(url);
+
+  Exchange held(url, makePost(makeToolCallJson(2, kAppHeldTool), sessionId));
+  REQUIRE(AppStopRig::awaitCount(rig->heldEntered, 1));
+
+  // The external stop() waits for the tool handler; the route's error report comes meanwhile.
+  Gate firstReturned;
+  std::thread first(
+    [&runner, &firstReturned]() -> void
+    {
+      runner.stop();
+      firstReturned.open();
+    });
+  rig->reporterStops.store(true);
+  const bool stopUnderWay = rig->awaitStopUnderWay();
+  Exchange route(url, makeRouteGet());
+  const bool reported = rig->reporterEntered.waitFor(kMustHappen);
+  rig->heldRelease.open();
+  if (!firstReturned.waitFor(kMustHappen) || !rig->reporterStopReturned.waitFor(kMustHappen))
+  {
+    cm_support::failAndAbandon("the external stop() and the error reporter's stop() did not both return");
+  }
+  first.join();
+
+  REQUIRE(stopUnderWay);
+  REQUIRE(reported);
+  CHECK(rig->reporterFoundStopUnderWay.load());
+  CHECK_FALSE(runner.isRunning());
+  CHECK(portRebindable(port));
+  REQUIRE(held.waitFor(kMustHappen));
+  const mcp_http::ServerResponse heldResponse = held.get();
+  INFO("the held tool call: " << describe(heldResponse));
+  CHECK(isSuccessFor(heldResponse, 2));
+  REQUIRE(route.waitFor(kMustHappen));
+  CHECK(route.get().statusCode == 500);
+}
+
+// A server the runner publishes while its stop() is in progress gets the whole beginning of
+// that stop, as the servers of its snapshot do: a request handed to it is answered at once
+// instead of by deferredRequestTimeout.
+TEST_CASE("http runner: a stateless server published while stop() runs answers a request at once, and stop() does not wait for the deferred-request timeout", "[concurrency][gap]")
+{
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = makeAppStopRuntime(2);
+  const auto rig = std::make_shared<AppStopRig>();
+  mcp::server::StreamableHttpServerRunner runner(makeAppStopFactory(rig, runtime), makeAppStopRunnerOptions(runtime, rig, kPendingFutureDeadline));
+  rig->runner.store(&runner);
+  runner.start();
+  const ReleaseAppStopRig release(rig);
+  const std::string url = endpointUrl(runner);
+  // The session takes the server start() built, so the stateless request calls the factory.
+  const std::string sessionId = initializeSession(url);
+
+  Exchange sessionPending(url, makePost(makePendingJson(2), sessionId));
+  REQUIRE(AppStopRig::awaitCount(rig->pendingEntered, 1));
+  rig->blockFactory.store(true);
+  Exchange statelessPending(url, makeModernPost(3, std::string(kAppPendingMethod)));
+  REQUIRE(rig->factoryEntered.waitFor(kMustHappen));
+
+  const auto started = std::chrono::steady_clock::now();
+  std::atomic<long long> stopTookMs {-1};
+  std::thread stopper(
+    [&runner, &stopTookMs, started]() -> void
+    {
+      runner.stop();
+      stopTookMs.store(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count());
+    });
+  // The session's pending request is answered once the stop has taken its snapshot of the
+  // servers; the stateless server does not exist yet.
+  const bool snapshotTaken = sessionPending.waitFor(kMustHappen);
+  rig->factoryRelease.open();
+  const bool statelessAnswered = statelessPending.waitFor(kPendingFutureDeadline + kMustHappen);
+  stopper.join();
+
+  REQUIRE(snapshotTaken);
+  REQUIRE(statelessAnswered);
+  const mcp_http::ServerResponse sessionResponse = sessionPending.get();
+  const mcp_http::ServerResponse statelessResponse = statelessPending.get();
+  INFO("stop() took " << stopTookMs.load() << " ms; the session's request: " << describe(sessionResponse) << "; the stateless request: " << describe(statelessResponse));
+  CHECK(isErrorResponse(sessionResponse));
+  CHECK(stopTookMs.load() < kMustHappen.count());
+  CHECK(isErrorResponse(statelessResponse));
+  CHECK(statelessResponse.body.find("Server is shutting down.") != std::string::npos);
+}
+
+TEST_CASE("http runner: start() from another thread while a stop() is in progress returns once that stop has ended the run, and the runner then serves", "[concurrency][gap]")
+{
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = makeAppStopRuntime(2);
+  const auto rig = std::make_shared<AppStopRig>();
+  mcp::server::StreamableHttpServerRunner runner(makeAppStopFactory(rig, runtime), makeAppStopRunnerOptions(runtime, rig, kMustHappen));
+  rig->runner.store(&runner);
+  runner.start();
+  const ReleaseAppStopRig release(rig);
+  const std::string sessionId = initializeSession(endpointUrl(runner));
+  Exchange held(endpointUrl(runner), makePost(makeToolCallJson(2, kAppHeldTool), sessionId));
+  REQUIRE(AppStopRig::awaitCount(rig->heldEntered, 1));
+
+  Gate stopReturned;
+  std::thread stopper(
+    [&runner, &stopReturned]() -> void
+    {
+      runner.stop();
+      stopReturned.open();
+    });
+  const bool stopUnderWay = rig->awaitStopUnderWay();
+  Gate startReturned;
+  std::atomic<bool> stopDoneAtStartReturn {false};
+  std::exception_ptr startFailure;
+  std::thread starter(
+    [&runner, &startReturned, &stopReturned, &stopDoneAtStartReturn, &startFailure]() -> void
+    {
+      try
+      {
+        runner.start();
+      }
+      catch (...)
+      {
+        startFailure = std::current_exception();
+      }
+      stopDoneAtStartReturn.store(stopReturned.waitFor(std::chrono::milliseconds {0}));
+      startReturned.open();
+    });
+  const bool startReturnedWhileHeld = startReturned.waitFor(kEarlyReturnWindow);
+  rig->heldRelease.open();
+  if (!stopReturned.waitFor(kMustHappen) || !startReturned.waitFor(kMustHappen))
+  {
+    cm_support::failAndAbandon("the stop() or the start() made while it was in progress did not return");
+  }
+  stopper.join();
+  starter.join();
+
+  REQUIRE(stopUnderWay);
+  CHECK_FALSE(startReturnedWhileHeld);
+  CHECK(startFailure == nullptr);
+  CHECK(stopDoneAtStartReturn.load());
+  REQUIRE(runner.isRunning());
+  // The new run serves: a session of it answers a request.
+  const std::string url = endpointUrl(runner);
+  const std::string restarted = initializeSession(url);
+  CHECK(isSuccessFor(execute(url, makePost(makePingJson(3), restarted)), 3));
+  runner.stop();
+  CHECK_FALSE(runner.isRunning());
+}
+
+TEST_CASE("http runner: start() from a tool handler while a stop() of the runner is in progress throws std::logic_error", "[concurrency][gap]")
+{
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = makeAppStopRuntime(2);
+  const auto rig = std::make_shared<AppStopRig>();
+  mcp::server::StreamableHttpServerRunner runner(makeAppStopFactory(rig, runtime), makeAppStopRunnerOptions(runtime, rig, kMustHappen));
+  rig->runner.store(&runner);
+  runner.start();
+  const ReleaseAppStopRig release(rig);
+  const std::string url = endpointUrl(runner);
+  const std::string sessionId = initializeSession(url);
+  Exchange held(url, makePost(makeToolCallJson(2, kAppHeldTool), sessionId));
+  REQUIRE(AppStopRig::awaitCount(rig->heldEntered, 1));
+  Exchange starter(url, makePost(makeToolCallJson(3, kAppStarterTool), sessionId));
+  REQUIRE(rig->starterEntered.waitFor(kMustHappen));
+
+  // The stop() waits for both tool handlers; the starter calls start() meanwhile.
+  Gate stopReturned;
+  std::thread stopper(
+    [&runner, &stopReturned]() -> void
+    {
+      runner.stop();
+      stopReturned.open();
+    });
+  const bool starterReturned = rig->starterReturned.waitFor(kMustHappen);
+  rig->heldRelease.open();
+  if (!stopReturned.waitFor(kMustHappen))
+  {
+    cm_support::failAndAbandon("the stop() did not return after the tool handlers returned");
+  }
+  stopper.join();
+
+  REQUIRE(starterReturned);
+  CHECK(rig->starterFoundStopUnderWay.load());
+  CHECK(rig->starterStartRefused.load());
+  CHECK_FALSE(runner.isRunning());
+  REQUIRE(starter.waitFor(kMustHappen));
+  CHECK(isSuccessFor(starter.get(), 3));
+}
+
+// The runtime reports a deferred request's timeout on the I/O thread of the request's
+// connection, outside every frame. With a single I/O thread the stop in progress needs that
+// thread to deliver the answers it waits for, so the reporter's stop() must not wait for it.
+TEST_CASE("http runner: an error reporter on the runtime's only I/O thread that stops the runner while another stop() is in progress returns, and the run ends",
+          "[concurrency][gap]")
+{
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = makeAppStopRuntime(1);
+  const auto rig = std::make_shared<AppStopRig>();
+  constexpr auto kHeldDeferredDeadline = std::chrono::milliseconds {1000};
+  mcp::server::StreamableHttpServerRunner runner(makeAppStopFactory(rig, runtime), makeAppStopRunnerOptions(runtime, rig, kHeldDeferredDeadline));
+  rig->runner.store(&runner);
+  runner.start();
+  const ReleaseAppStopRig release(rig);
+  const std::string url = endpointUrl(runner);
+  const std::uint16_t port = runner.localPort();
+  const std::string sessionId = initializeSession(url);
+
+  // Two held tool calls: the first one's timeout is reported first, on the I/O thread; the
+  // second one's answer is delivered on that thread after the case releases the handlers.
+  rig->reporterStops.store(true);
+  Exchange firstHeld(url, makePost(makeToolCallJson(2, kAppHeldTool), sessionId));
+  REQUIRE(AppStopRig::awaitCount(rig->heldEntered, 1));
+  Exchange secondHeld(url, makePost(makeToolCallJson(3, kAppHeldTool), sessionId));
+  REQUIRE(AppStopRig::awaitCount(rig->heldEntered, 2));
+
+  Gate firstReturned;
+  std::thread first(
+    [&runner, &firstReturned]() -> void
+    {
+      runner.stop();
+      firstReturned.open();
+    });
+  const bool reported = rig->reporterEntered.waitFor(kMustHappen);
+  rig->heldRelease.open();
+  if (!firstReturned.waitFor(kMustHappen) || !rig->reporterStopReturned.waitFor(kMustHappen))
+  {
+    cm_support::failAndAbandon("the external stop() and the stop() of the error reporter on the I/O thread did not both return");
+  }
+  first.join();
+
+  REQUIRE(reported);
+  CHECK(rig->reporterFoundStopUnderWay.load());
+  CHECK_FALSE(runner.isRunning());
+  CHECK(portRebindable(port));
+  CHECK(firstHeld.waitFor(kMustHappen));
+  CHECK(secondHeld.waitFor(kMustHappen));
+}
+
+TEST_CASE("http runner: stop() and the destructor on a runtime that was shut down return, release the port and end the requests in flight", "[concurrency][gap]")
+{
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = makeAppStopRuntime(2);
+  const auto rig = std::make_shared<AppStopRig>();
+  auto owned = std::make_unique<mcp::server::StreamableHttpServerRunner>(makeAppStopFactory(rig, runtime), makeAppStopRunnerOptions(runtime, rig, kMustHappen));
+  rig->runner.store(owned.get());
+  owned->start();
+  const ReleaseAppStopRig release(rig);
+  const std::string url = endpointUrl(*owned);
+  const std::uint16_t port = owned->localPort();
+  const std::string sessionId = initializeSession(url);
+  REQUIRE(isSuccessFor(execute(url, makePost(makePingJson(2), sessionId)), 2));
+
+  bool viaDestructor = false;
+  std::optional<Exchange> inFlight;
+  SECTION("stop(), the runner idle") {}
+  SECTION("the destructor, the runner idle")
+  {
+    viaDestructor = true;
+  }
+  SECTION("stop(), a tool call in flight when the runtime was shut down")
+  {
+    inFlight.emplace(url, makePost(makeToolCallJson(3, kAppHeldTool), sessionId));
+    REQUIRE(AppStopRig::awaitCount(rig->heldEntered, 1));
+  }
+
+  // The tool handler returns while the shutdown joins the runtime's threads.
+  std::thread shutdown([&runtime]() -> void { runtime->shutdown(); });
+  const auto deadline = std::chrono::steady_clock::now() + kMustHappen;
+  while (!runtime->isShutdown() && std::chrono::steady_clock::now() < deadline)
+  {
+    std::this_thread::yield();
+  }
+  rig->heldRelease.open();
+  shutdown.join();
+  REQUIRE(runtime->isShutdown());
+
+  const bool returned = cm_support::completesWithin(kMustHappen,
+                                                    [&owned, viaDestructor]() -> void
+                                                    {
+                                                      if (viaDestructor)
+                                                      {
+                                                        owned.reset();
+                                                      }
+                                                      else
+                                                      {
+                                                        owned->stop();
+                                                      }
+                                                    });
+  if (!returned)
+  {
+    cm_support::failAndAbandon("the runner's stop() or destructor on a shut-down runtime did not return");
+  }
+  CHECK(portRebindable(port));
+  if (owned != nullptr)
+  {
+    CHECK_FALSE(owned->isRunning());
+  }
+  if (inFlight.has_value())
+  {
+    // The connection of the tool call ends without an answer: nothing answers it any more.
+    REQUIRE(inFlight->waitFor(kMustHappen));
+    CHECK_THROWS(inFlight->get());
+  }
 }

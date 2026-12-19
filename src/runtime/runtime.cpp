@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <exception>
 #include <functional>
 #include <memory>
@@ -34,6 +35,7 @@
 #include <mcp/sdk/error_reporter.hpp>
 
 #include "mcp/detail/async_scope.hpp"
+#include "mcp/detail/cancel_source.hpp"
 #include "mcp/detail/thread_boundary.hpp"
 #include "runtime/runtime_io_access.hpp"
 #include "schema/json_schema_statics.hpp"
@@ -159,6 +161,8 @@ struct Runtime::State
   std::optional<detail::AsyncScope::Lease> externalJoinPendingLease;
   detail::AsyncScope adoptedHandlerFrames;
   std::shared_ptr<void> retiredRegistry;
+  /// Cancelled by shutdown() once the owned contexts are stopped (see RuntimeIoAccess::shutdownToken()).
+  ::mcp::detail::CancelSource shutdownSignal;
   [[nodiscard]] auto runningInOwnedThread() const noexcept -> bool
   {
     if (ioContext != nullptr && ioContext->get_executor().running_in_this_thread())
@@ -664,39 +668,12 @@ struct Runtime::WorkerGroup
     }
   }
 
-  class SharedRuntimeHolder
-  {
-  public:
-    SharedRuntimeHolder()
-      : runtime_(Runtime::create())
-    {
-    }
-
-    ~SharedRuntimeHolder() noexcept
-    {
-      if (runtime_ != nullptr)
-      {
-        runtime_->shutdown();
-        runtime_.reset();
-      }
-    }
-
-    SharedRuntimeHolder(const SharedRuntimeHolder &) = delete;
-    auto operator=(const SharedRuntimeHolder &) -> SharedRuntimeHolder & = delete;
-    SharedRuntimeHolder(SharedRuntimeHolder &&) = delete;
-    auto operator=(SharedRuntimeHolder &&) -> SharedRuntimeHolder & = delete;
-
-    [[nodiscard]] auto get() const noexcept -> std::shared_ptr<Runtime> { return runtime_; }
-
-  private:
-    std::shared_ptr<Runtime> runtime_;
-  };
   class RetiredRegistry
   {
   public:
     RetiredRegistry() = default;
 
-    ~RetiredRegistry() noexcept { drainAtExit(); }
+    ~RetiredRegistry() = default;
 
     RetiredRegistry(const RetiredRegistry &) = delete;
     auto operator=(const RetiredRegistry &) -> RetiredRegistry & = delete;
@@ -872,29 +849,72 @@ struct Runtime::WorkerGroup
     std::vector<WorkerGroup *> anchoredAtExit_;
   };
 
-  struct RetiredRegistryHolder
+  /// What the runtimes that own threads share in the process: the registry of their retired
+  /// worker groups and the shared runtime. Never destroyed, so that a runtime created, shut down
+  /// or joined while the process exits, also after static destruction has begun, still finds it;
+  /// the static pointer of processRuntimes() keeps it reachable until the process ends.
+  struct ProcessRuntimes
   {
-    std::shared_ptr<RetiredRegistry> registry = std::make_shared<RetiredRegistry>();
-
-    RetiredRegistryHolder() = default;
-    ~RetiredRegistryHolder() noexcept
+    ProcessRuntimes()
+      : exitHandlerRegistered(std::atexit(&shutDownAtExit) == 0)
     {
-      if (registry != nullptr)
-      {
-        registry->drainAtExit();
-      }
     }
 
-    RetiredRegistryHolder(const RetiredRegistryHolder &) = delete;
-    auto operator=(const RetiredRegistryHolder &) -> RetiredRegistryHolder & = delete;
-    RetiredRegistryHolder(RetiredRegistryHolder &&) = delete;
-    auto operator=(RetiredRegistryHolder &&) -> RetiredRegistryHolder & = delete;
+    ProcessRuntimes(const ProcessRuntimes &) = delete;
+    auto operator=(const ProcessRuntimes &) -> ProcessRuntimes & = delete;
+    ProcessRuntimes(ProcessRuntimes &&) = delete;
+    auto operator=(ProcessRuntimes &&) -> ProcessRuntimes & = delete;
+    ~ProcessRuntimes() = default;
+
+    std::shared_ptr<RetiredRegistry> registry = std::make_shared<RetiredRegistry>();
+    /// Whether shutDownAtExit() runs when the process exits: std::atexit() may refuse it, for
+    /// instance once the process exits already.
+    const bool exitHandlerRegistered;
+    /// Set by shutDownAtExit() before it shuts the shared runtime down.
+    std::atomic<bool> exiting {false};
+    /// The shared runtime once it exists. Never destroyed (see createShared()).
+    std::atomic<Runtime *> sharedRuntime {nullptr};
   };
 
-  static auto retiredRegistryShared() -> std::shared_ptr<RetiredRegistry>
+  /// Created by the first Runtime::create(), right after the schema library's statics; its
+  /// construction registers shutDownAtExit().
+  static auto processRuntimes() -> ProcessRuntimes &
   {
-    static const RetiredRegistryHolder holder;
-    return holder.registry;
+    static ProcessRuntimes *const process = std::make_unique<ProcessRuntimes>().release();
+    return *process;
+  }
+
+  /// The exit handler of the runtimes, registered with std::atexit() by the first
+  /// Runtime::create() after the schema library's statics are constructed. It therefore runs
+  /// after every static object constructed after its registration is destroyed and every exit
+  /// handler registered after it has run, and before those statics, and every static object
+  /// constructed before its registration, are destroyed ([basic.start.term]). It shuts the shared
+  /// runtime down, which joins its threads (unless it runs on one of them), and joins the worker
+  /// groups of the runtimes shut down on one of their own threads.
+  static auto shutDownAtExit() noexcept -> void
+  {
+    ProcessRuntimes &process = processRuntimes();
+    process.exiting.store(true);
+    if (Runtime *const shared = process.sharedRuntime.load(); shared != nullptr)
+    {
+      shared->shutdown();
+    }
+    process.registry->drainAtExit();
+  }
+
+  /// Creates the shared runtime, held by a pointer that is never destroyed: Runtime::shared()
+  /// returns it for as long as the process runs, after the exit handler shut it down too. A shared
+  /// runtime created once that handler has run, or without it, is shut down at once.
+  static auto createShared() -> const std::shared_ptr<Runtime> *
+  {
+    auto holder = std::make_unique<const std::shared_ptr<Runtime>>(Runtime::create());
+    ProcessRuntimes &process = processRuntimes();
+    process.sharedRuntime.store(holder->get());
+    if (!process.exitHandlerRegistered || process.exiting.load())
+    {
+      (*holder)->shutdown();
+    }
+    return holder.release();
   }
 
   static auto retiredRegistryFor(const State &state) noexcept -> RetiredRegistry * { return static_cast<RetiredRegistry *>(state.retiredRegistry.get()); }
@@ -912,15 +932,16 @@ Runtime::~Runtime() noexcept
 
 auto Runtime::create(RuntimeOptions options) -> std::shared_ptr<Runtime>
 {
-  // Before the first runtime, and so before the shared runtime's holder and
-  // the retired-worker registry: those are destroyed, and join their workers,
-  // while the schema library's statics still exist ([basic.start.term]), so
-  // such a worker can still compile a schema during exit. A static object
+  // Before the first runtime, and so before the exit handler that the first
+  // runtime registers (WorkerGroup::shutDownAtExit()): that handler, which
+  // shuts the shared runtime down and joins the retired workers, runs while
+  // the schema library's statics still exist ([basic.start.term]), so such a
+  // worker can still compile a schema during exit. A static object
   // constructed before this call is destroyed after those statics: a worker it
   // joins still validates against compiled schemas, and a compile it starts is
   // refused.
   schema::detail::constructJsonSchemaStatics();
-  auto registry = WorkerGroup::retiredRegistryShared();
+  std::shared_ptr<WorkerGroup::RetiredRegistry> registry = WorkerGroup::processRuntimes().registry;
   registry->reapFinished();
 
   const std::size_t ioThreads = std::max<std::size_t>(1, options.ioThreads);
@@ -975,8 +996,9 @@ auto Runtime::create(RuntimeOptions options) -> std::shared_ptr<Runtime>
 
 auto Runtime::shared() -> std::shared_ptr<Runtime>
 {
-  static const WorkerGroup::SharedRuntimeHolder holder;
-  return holder.get();
+  // Never destroyed: see WorkerGroup::createShared().
+  static const std::shared_ptr<Runtime> *const runtime = WorkerGroup::createShared();
+  return *runtime;
 }
 
 auto Runtime::manual() -> std::shared_ptr<Runtime>
@@ -1068,6 +1090,8 @@ auto Runtime::shutdown() noexcept -> void
   }
 
   state->stopOwnedContexts();
+  // Outside stopMutex: the callbacks run on this thread.
+  state->shutdownSignal.cancel();
 
   if (state->mode == State::Mode::kManual)
   {
@@ -1267,6 +1291,11 @@ auto RuntimeIoAccess::isHandlerStopped(const Runtime &runtime) noexcept -> bool
     return isAdoptedExecutorStopped(runtime.state_->adoptedHandlers);
   }
   return false;
+}
+
+auto RuntimeIoAccess::shutdownToken(const Runtime &runtime) noexcept -> ::mcp::detail::CancelToken
+{
+  return runtime.state_->shutdownSignal.token();
 }
 
 }  // namespace mcp::runtime

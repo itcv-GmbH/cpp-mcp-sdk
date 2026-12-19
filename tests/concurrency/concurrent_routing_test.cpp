@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <future>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -10,9 +11,13 @@
 #include <variant>
 #include <vector>
 
+#include <boost/asio/any_io_executor.hpp>
+#include <boost/asio/post.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <mcp/jsonrpc/all.hpp>
 #include <mcp/jsonrpc/router.hpp>
+#include <mcp/runtime/runtime.hpp>
+#include <mcp/runtime/runtime_options.hpp>
 
 namespace
 {
@@ -166,4 +171,71 @@ TEST_CASE("Router deterministically routes responses for concurrent senders", "[
     REQUIRE(std::get<std::int64_t>(success.id) == static_cast<std::int64_t>(requestIndex));
     REQUIRE(success.result["requestIndex"].as<std::int64_t>() == static_cast<std::int64_t>(requestIndex));
   }
+}
+
+namespace
+{
+
+/// Bound for something that must happen; generous for a loaded machine.
+constexpr auto kMustHappen = std::chrono::seconds {10};
+
+/// True when a callable posted to @p executor runs within the bound.
+auto runsWithinBound(const boost::asio::any_io_executor &executor) -> bool
+{
+  const auto ran = std::make_shared<std::promise<void>>();
+  std::future<void> done = ran->get_future();
+  boost::asio::post(executor, [ran]() -> void { ran->set_value(); });
+  return done.wait_for(kMustHappen) == std::future_status::ready;
+}
+
+}  // namespace
+
+TEST_CASE("compatibility: a legacy RequestHandler whose future is pending occupies no I/O thread", "[concurrency][cm][CM-N-251]")
+{
+  // One thread per executor: a pending future that held the I/O thread or the handler thread
+  // would keep the callable posted to it from running.
+  mcp::runtime::RuntimeOptions runtimeOptions;
+  runtimeOptions.ioThreads = 1;
+  runtimeOptions.handlerThreads = 1;
+  runtimeOptions.blockingThreads = 1;
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = mcp::runtime::Runtime::create(runtimeOptions);
+
+  mcp::jsonrpc::RouterOptions routerOptions;
+  routerOptions.runtime = runtime;
+  mcp::jsonrpc::Router router(routerOptions);
+
+  const auto pending = std::make_shared<std::promise<mcp::jsonrpc::Response>>();
+  const auto entered = std::make_shared<std::promise<void>>();
+  std::future<void> handlerEntered = entered->get_future();
+  router.registerRequestHandler("test/legacy",
+                                [pending, entered](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Request &) -> std::future<mcp::jsonrpc::Response>
+                                {
+                                  entered->set_value();
+                                  return pending->get_future();
+                                });
+
+  mcp::jsonrpc::Request request;
+  request.id = std::int64_t {1};
+  request.method = "test/legacy";
+  std::future<mcp::jsonrpc::Response> answer = router.dispatchRequest(mcp::jsonrpc::RequestContext {}, request);
+  REQUIRE(handlerEntered.wait_for(kMustHappen) == std::future_status::ready);
+
+  // The handler has returned its future, which is not ready. The handler thread runs the probe
+  // only once the handler's call has ended, so whatever that call handed on to wait for the
+  // future is queued before the probe of the I/O thread.
+  const bool handlerThreadFree = runsWithinBound(runtime->handlerExecutor());
+  const bool ioThreadFree = runsWithinBound(runtime->ioExecutor());
+  const bool answeredEarly = answer.wait_for(std::chrono::seconds {0}) == std::future_status::ready;
+
+  mcp::jsonrpc::SuccessResponse success;
+  success.id = request.id;
+  success.result = mcp::jsonrpc::JsonValue::object();
+  pending->set_value(mcp::jsonrpc::Response {std::move(success)});
+
+  CHECK(ioThreadFree);
+  CHECK(handlerThreadFree);
+  CHECK_FALSE(answeredEarly);
+  REQUIRE(answer.wait_for(kMustHappen) == std::future_status::ready);
+  CHECK(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(answer.get()));
+  router.stop();
 }

@@ -47,6 +47,7 @@
 #include "mcp/transport/http/streamable_http_server.hpp"
 #include "mcp/transport/http/streamable_request_result.hpp"
 #include "server/server_core.hpp"
+#include "transport/http/http_server_runtime_access.hpp"
 
 namespace
 {
@@ -168,7 +169,9 @@ private:
 /// Its mutex is a leaf: never held across user code, completions, executor
 /// posts or waits, and never seen by the transport — the runner mutates the
 /// registry first, then posts to the transport (mutate-then-post). Only an
-/// AsyncScope's own lock is taken under it (admit()).
+/// AsyncScope's own lock (admit()) and a server's task bookkeeping lock
+/// (Server::Core::isCallingThreadInside()) are taken under it; neither is ever
+/// held while the registry mutex is taken.
 struct SessionRegistry final : public transport::http::SessionDirectory
 {
   enum class State : std::uint8_t
@@ -359,8 +362,8 @@ struct SessionRegistry final : public transport::http::SessionDirectory
   /// more servers than before.
   std::shared_ptr<Server> spareServer;
   /// Set when stop() takes its snapshot of the servers in
-  /// cancelTasksThenStopOutboundRequestsOfAllServers(); cleared by start().
-  /// A server published while it is set gets the same treatment right after
+  /// beginStopOfAllServers(); cleared by start(). A server published while it
+  /// is set goes through the beginning of that stop (beginStopOf()) right after
   /// its publication, so no server misses it.
   bool serversStopping = false;
   const std::optional<std::chrono::milliseconds> idleTimeout;
@@ -375,6 +378,11 @@ struct SessionRegistry final : public transport::http::SessionDirectory
   /// stop() is stopping. Guarded by mutex.
   std::unordered_map<std::uint64_t, std::shared_ptr<Server>> stoppingServers;
   std::uint64_t lastStopId = 0;
+  /// Marks the runner's own frames: the HTTP request frame, a deferred second
+  /// pass and a posted notification handler hold a frame of it on their thread
+  /// while they run. It is never closed and never joined; a stop() asks it
+  /// whether it is called from inside the runner's work.
+  ::mcp::detail::AsyncScope work;
 };
 
 /// Subscriptions: pushes subscription-stream messages through the transport's
@@ -453,6 +461,12 @@ struct StreamableHttpServerRunner::Impl final : public std::enable_shared_from_t
   transport::http::HttpServerRuntime runtime;
   std::shared_ptr<TransportHandle> transportHandle = std::make_shared<TransportHandle>(streamableServer);
   std::atomic<bool> running {false};
+  /// The stop() that ends a run holds a frame of it until it returns; a stop()
+  /// that finds the run ended waits for that frame.
+  ::mcp::detail::AsyncScope stopWork;
+
+  /// What a stopping server answers to an inbound request it gives up.
+  static constexpr std::string_view kShuttingDown = "Server is shutting down.";
 
   // The runner's session registry (plan 6.8, HSV): the state machine of every
   // session, the single-server and stateless instances, the start() spare, the
@@ -635,7 +649,7 @@ struct StreamableHttpServerRunner::Impl final : public std::enable_shared_from_t
 
     if (publishedWhileStopping)
     {
-      session->server->core_->cancelTasksThenStopOutboundRequests();
+      beginStopOf(*session->server);
     }
     return true;
   }
@@ -671,14 +685,29 @@ struct StreamableHttpServerRunner::Impl final : public std::enable_shared_from_t
     return session;
   }
 
-  /// Cancels the tasks of every server the runner holds, then completes
-  /// their pending outbound requests with an error and makes them refuse new
-  /// ones (Server::cancelTasksThenStopOutboundRequests), so a handler that
-  /// waits on a peer's reply on an HTTP I/O thread returns and the runtime
-  /// can join that thread. Servers keep serving otherwise, except that they
-  /// start no new task worker; stopAllServers() stops them afterwards.
+  /// The steps of stop() that come before the HTTP runtime's stop, for one
+  /// server. Its tasks are cancelled, then its pending outbound requests
+  /// complete with an error and it refuses new ones
+  /// (Server::cancelTasksThenStopOutboundRequests), so a handler that waits on
+  /// a peer's reply returns; that step waits for the router work in flight.
+  /// Then the server takes no inbound request any more and answers, with an
+  /// error, each one whose handler does not run: one whose handler has not
+  /// started, and one whose handler returned without answering it (a legacy
+  /// handler whose future is still pending). The HTTP runtime's stop waits
+  /// for the delivery of every deferred answer, so these are delivered first;
+  /// a request whose handler runs is answered by that handler. The server
+  /// keeps its sessions otherwise; stopAllServers() stops it afterwards.
+  static auto beginStopOf(Server &server) -> void
+  {
+    server.core_->cancelTasksThenStopOutboundRequests();
+    static_cast<void>(server.core_->router_.stopInboundRequests(kShuttingDown));
+    static_cast<void>(server.core_->router_.abortAllInboundRequests(kShuttingDown));
+  }
+
+  /// beginStopOf() for every server the runner holds; a server published
+  /// later gets it at its publication (serversStopping).
   // NOLINTNEXTLINE(readability-make-member-function-const) - sets the registry stopping flag and cancels the servers' tasks
-  auto cancelTasksThenStopOutboundRequestsOfAllServers() -> void
+  auto beginStopOfAllServers() -> void
   {
     std::vector<std::shared_ptr<Server>> servers;
     {
@@ -699,7 +728,7 @@ struct StreamableHttpServerRunner::Impl final : public std::enable_shared_from_t
     {
       if (server)
       {
-        server->core_->cancelTasksThenStopOutboundRequests();
+        beginStopOf(*server);
       }
     }
   }
@@ -798,6 +827,119 @@ struct StreamableHttpServerRunner::Impl final : public std::enable_shared_from_t
     {
       taskScope->join();
     }
+  }
+
+  /// Ends the run, or waits until the stop() that ends it has returned. A call
+  /// made from inside the runner's work (isCallingThreadInside()) while another
+  /// stop() is in progress returns at once instead: that stop waits for the
+  /// work the call is made from. False for such a call, true otherwise.
+  auto stop() noexcept -> bool
+  {
+    {
+      // Entered before the run is marked ended: a call that finds the run
+      // ended while the call that ended it still runs finds this frame too.
+      const std::optional<::mcp::detail::AsyncScope::Invocation> stopping = stopWork.tryEnter();
+      if (running.exchange(false))
+      {
+        endRun();
+        return true;
+      }
+    }
+    if (isCallingThreadInside())
+    {
+      return false;
+    }
+    stopWork.join();
+    return true;
+  }
+
+  /// The steps of the stop() that ends the run.
+  auto endRun() noexcept -> void
+  {
+    // A handler that waits on a peer's reply would keep the runtime's wait for
+    // it, and the request it answers, open: end those waits first, after the
+    // tasks of the waiting task workers are cancelled. A request whose handler
+    // does not run, and one deferred behind the stateless server's creation,
+    // is answered now for the same reason: the runtime's stop waits for its
+    // answer.
+    try
+    {
+      beginStopOfAllServers();
+      abandonStatelessReentries();
+    }
+    catch (...)
+    {
+      ::detail::suppressException();
+    }
+
+    runtime.stop();
+
+    // Stop all server instances (stop() is noexcept: an exception, e.g. an
+    // allocation failure, would otherwise terminate the process)
+    try
+    {
+      stopAllServers();
+    }
+    catch (...)
+    {
+      ::detail::suppressException();
+    }
+  }
+
+  /// Waits until a stop() in progress has returned: it still uses the state a
+  /// start() resets. Throws std::logic_error instead when called by that stop()
+  /// or from inside the work it waits for (isCallingThreadInside()).
+  auto awaitStopInProgress() -> void
+  {
+    if (stopWork.isCurrentThreadActive())
+    {
+      throw std::logic_error(std::string(kName) + "::start: called by a stop() in progress");
+    }
+    if (!stopWork.join(std::chrono::milliseconds {0}) && isCallingThreadInside())
+    {
+      throw std::logic_error(std::string(kName) + "::start: called from inside the work of a stop() in progress");
+    }
+    stopWork.join();
+  }
+
+  /// True when the calling thread runs work of this runner that a stop() waits
+  /// for, or that it may need: one of the runner's own frames
+  /// (SessionRegistry::work), a handler frame of the HTTP runtime (a request
+  /// frame or a deferred continuation, also while the runtime reports what it
+  /// threw), an I/O thread of the runtime the HTTP runtime runs on, a runner
+  /// task, or work of a server the runner holds - a handler or callback of its
+  /// router, or its task work. The HTTP runtime's own lock is taken before the
+  /// registry mutex, never under it.
+  auto isCallingThreadInside() const -> bool
+  {
+    if (sessionRegistry->work.isCurrentThreadActive() || transport::http::HttpServerRuntimeAccess::holdsHandlerFrame(runtime)
+        || transport::http::HttpServerRuntimeAccess::runsOnIoThread(runtime))
+    {
+      return true;
+    }
+    const auto runsWorkOf = [](const std::shared_ptr<Server> &server) -> bool { return server != nullptr && server->core_->isCallingThreadInside(); };
+    const std::scoped_lock lock(sessionRegistry->mutex);
+    if (sessionRegistry->taskScope != nullptr && sessionRegistry->taskScope->isCurrentThreadActive())
+    {
+      return true;
+    }
+    for (const auto &[sessionId, session] : sessionRegistry->sessions)
+    {
+      static_cast<void>(sessionId);
+      if (runsWorkOf(session->server))
+      {
+        return true;
+      }
+    }
+    for (const auto &[stopId, server] : sessionRegistry->stoppingServers)
+    {
+      static_cast<void>(stopId);
+      if (runsWorkOf(server))
+      {
+        return true;
+      }
+    }
+    return runsWorkOf(sessionRegistry->singleServer) || runsWorkOf(sessionRegistry->statelessServer) || runsWorkOf(sessionRegistry->spareServer);
   }
 
   /// Evict idle and/or over-capacity sessions. Only sessions with an empty
@@ -1045,7 +1187,7 @@ struct StreamableHttpServerRunner::Impl final : public std::enable_shared_from_t
 
     if (publishedWhileStopping)
     {
-      published->core_->cancelTasksThenStopOutboundRequests();
+      beginStopOf(*published);
     }
     return published;
   }
@@ -1534,7 +1676,7 @@ struct StreamableHttpServerRunner::Impl final : public std::enable_shared_from_t
         }
         else if (publishedWhileStopping)
         {
-          candidate->core_->cancelTasksThenStopOutboundRequests();
+          beginStopOf(*candidate);
         }
       }
 
@@ -1575,12 +1717,14 @@ struct StreamableHttpServerRunner::Impl final : public std::enable_shared_from_t
       return;
     }
     const auto handle = transportHandle;
+    const auto registry = sessionRegistry;
     const auto errorReporter = options.transportOptions.http.errorReporter;
     boost::asio::post(asioRuntime->handlerExecutor(),
-                      [handle, server, context, notification, errorReporter]() -> void
+                      [handle, registry, server, context, notification, errorReporter]() -> void
                       {
                         try
                         {
+                          const std::optional<::mcp::detail::AsyncScope::Invocation> marked = registry->work.tryEnter();
                           static_cast<void>(handle->use(
                             [&](transport::http::StreamableHttpServer &) -> bool
                             {
@@ -1708,12 +1852,13 @@ StreamableHttpServerRunner::StreamableHttpServerRunner(ServerFactory serverFacto
 
 StreamableHttpServerRunner::~StreamableHttpServerRunner()
 {
-  // A moved-from runner owns no state.
-  if (!impl_)
+  // A moved-from runner owns no state. A destruction made from inside the
+  // runner's work while another stop() is in progress leaves the servers to
+  // that stop, which waits for the work the destruction runs in.
+  if (!impl_ || !impl_->stop())
   {
     return;
   }
-  stop();
   try
   {
     impl_->stopAllServers();
@@ -1732,9 +1877,8 @@ auto StreamableHttpServerRunner::operator=(StreamableHttpServerRunner &&other) n
   {
     // The replaced state shuts down as the destructor would shut it down:
     // its I/O threads use it until its runtime is stopped.
-    if (impl_)
+    if (impl_ && impl_->stop())
     {
-      stop();
       try
       {
         impl_->stopAllServers();
@@ -1760,6 +1904,9 @@ auto StreamableHttpServerRunner::start() -> void
   {
     return;
   }
+  // A stop() marks its frame before it marks the run ended: one that ended the
+  // run is found here, also when it still runs.
+  impl_->awaitStopInProgress();
 
   {
     const std::scoped_lock lock(impl_->sessionRegistry->mutex);
@@ -1902,6 +2049,8 @@ auto StreamableHttpServerRunner::start() -> void
       // the state: the runtime starts none once stop() closed it, and the
       // state's owner stops it before letting go.
       const std::shared_ptr<Impl> impl(weakImpl);
+      // Marks this thread as running the runner's work while the request's frame runs.
+      const std::optional<::mcp::detail::AsyncScope::Invocation> marked = impl->sessionRegistry->work.tryEnter();
 
       // Invariant: the settle record must not strongly own the request its
       // deferredSettle points back to; a deferred request's graph must be
@@ -1943,8 +2092,9 @@ auto StreamableHttpServerRunner::start() -> void
   // chain is destroyed. A closed handle refuses use(), so a hop that starts during shutdown
   // drops - its wait is cancel-settleable at stop (first-wins).
   impl_->runtime.setGuardedSecondPassHop(
-    [transportHandle = impl_->transportHandle](std::function<void()> body)
+    [transportHandle = impl_->transportHandle, registry = impl_->sessionRegistry](std::function<void()> body)
     {
+      const std::optional<::mcp::detail::AsyncScope::Invocation> marked = registry->work.tryEnter();
       transportHandle->use(
         [body = std::move(body)](transport::http::StreamableHttpServer &) -> bool
         {
@@ -1961,40 +2111,11 @@ auto StreamableHttpServerRunner::start() -> void
 
 auto StreamableHttpServerRunner::stop() noexcept -> void
 {
-  // A stop() that finds another one in progress returns at once: the call
-  // that ends the run takes the steps below and gives stop()'s guarantees.
-  if (!impl_ || !impl_->running.exchange(false))
+  // The state, not this object, for the whole call: work this call waits for
+  // may destroy the runner meanwhile.
+  if (const std::shared_ptr<Impl> impl = impl_; impl != nullptr)
   {
-    return;
-  }
-
-  // A handler that waits on a peer's reply would keep its I/O thread, and
-  // the runtime's join below, blocked: end those waits first, after the
-  // tasks of the waiting task workers are cancelled. A request deferred
-  // behind the stateless server's creation is answered now for the same
-  // reason: the runtime's stop waits for its answer.
-  try
-  {
-    impl_->cancelTasksThenStopOutboundRequestsOfAllServers();
-    impl_->abandonStatelessReentries();
-  }
-  catch (...)
-  {
-    ::detail::suppressException();
-  }
-
-  // Stop the runtime
-  impl_->runtime.stop();
-
-  // Stop all server instances (stop() is noexcept: an exception, e.g. an
-  // allocation failure, would otherwise terminate the process)
-  try
-  {
-    impl_->stopAllServers();
-  }
-  catch (...)
-  {
-    ::detail::suppressException();
+    static_cast<void>(impl->stop());
   }
 }
 

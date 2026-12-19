@@ -5,6 +5,8 @@
       "id": "GAP-P-501",
       "polarity": "positive",
       "rows": [
+        "CM-06",
+        "CM-07",
         "GAP-02"
       ],
       "lane": "L1",
@@ -15,6 +17,7 @@
       "id": "GAP-P-502",
       "polarity": "positive",
       "rows": [
+        "CM-12",
         "GAP-06"
       ],
       "lane": "L1",
@@ -45,6 +48,7 @@
       "id": "GAP-N-501",
       "polarity": "negative",
       "rows": [
+        "CM-12",
         "GAP-06"
       ],
       "lane": "L1",
@@ -87,6 +91,7 @@
       "id": "GAP-P-506",
       "polarity": "positive",
       "rows": [
+        "CM-12",
         "GAP-08"
       ],
       "lane": "L1",
@@ -157,6 +162,7 @@
       "id": "GAP-N-503",
       "polarity": "negative",
       "rows": [
+        "CM-12",
         "GAP-25"
       ],
       "lane": "L1",

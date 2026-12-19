@@ -34,8 +34,11 @@
 #include <boost/asio/post.hpp>
 #include <boost/asio/thread_pool.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <mcp/detail/completion.hpp>
 #include <mcp/jsonrpc/all.hpp>
+#include <mcp/jsonrpc/detail/router_sync_hook.hpp>
 #include <mcp/runtime/runtime.hpp>
+#include <mcp/runtime/runtime_options.hpp>
 #include <mcp/sdk/version.hpp>
 #include <mcp/server/all.hpp>
 
@@ -1042,5 +1045,216 @@ TEST_CASE("router: two concurrent stopOutboundRequests callers both return only 
 
     REQUIRE_FALSE(firstSawUnready);
     REQUIRE_FALSE(secondSawUnready);
+  }
+}
+
+// ---- An inbound request whose handler is starting ---------------------------------------------
+
+namespace
+{
+
+constexpr std::string_view kStartingMethod = "gap/starting";
+constexpr std::string_view kShuttingDownReason = "Server is shutting down.";
+
+/// Holds the thread that is about to call the handler of a kStartingMethod request at the
+/// router's RouterSyncPoint::kInboundHandlerStarting until release(); the hook is installed while
+/// this lives. Declare it after the router it observes.
+class HeldHandlerStart
+{
+public:
+  HeldHandlerStart()
+  {
+    const std::shared_ptr<State> state = state_;
+    mcp::jsonrpc::detail::setRouterSyncHook(
+      [state](mcp::jsonrpc::detail::RouterSyncPoint point, const Request &request) -> void
+      {
+        if (point != mcp::jsonrpc::detail::RouterSyncPoint::kInboundHandlerStarting || request.method != kStartingMethod)
+        {
+          return;
+        }
+        std::unique_lock<std::mutex> lock(state->mutex);
+        state->starting = true;
+        state->changed.notify_all();
+        static_cast<void>(state->changed.wait_for(lock, kMustHappen, [&state]() -> bool { return state->released; }));
+      });
+  }
+
+  ~HeldHandlerStart()
+  {
+    release();
+    mcp::jsonrpc::detail::setRouterSyncHook({});
+  }
+
+  HeldHandlerStart(const HeldHandlerStart &) = delete;
+  HeldHandlerStart(HeldHandlerStart &&) = delete;
+  auto operator=(const HeldHandlerStart &) -> HeldHandlerStart & = delete;
+  auto operator=(HeldHandlerStart &&) -> HeldHandlerStart & = delete;
+
+  /// Waits (at most kMustHappen) until a thread is held before the handler call.
+  [[nodiscard]] auto awaitStarting() const -> bool
+  {
+    std::unique_lock<std::mutex> lock(state_->mutex);
+    return state_->changed.wait_for(lock, kMustHappen, [this]() -> bool { return state_->starting; });
+  }
+
+  auto release() const -> void
+  {
+    {
+      const std::scoped_lock lock(state_->mutex);
+      state_->released = true;
+    }
+    state_->changed.notify_all();
+  }
+
+private:
+  struct State
+  {
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool starting = false;
+    bool released = false;
+  };
+
+  std::shared_ptr<State> state_ = std::make_shared<State>();
+};
+
+/// An asynchronous handler that answers at once with a success.
+auto answeringAsyncHandler() -> mcp::jsonrpc::AsyncRequestHandler
+{
+  return [](const RequestContext &, const Request &request, mcp::jsonrpc::Responder responder) -> void { static_cast<void>(responder.respond(makeSuccess(request.id))); };
+}
+
+/// A completion that hands its outcome to @p answer: the response, or an error response that
+/// carries the completion's error message.
+auto completionInto(const std::shared_ptr<std::promise<Response>> &answer, const RequestId &id) -> mcp::detail::Completion<Response>
+{
+  return mcp::detail::Completion<Response>(
+    [answer, id](mcp::detail::Completion<Response>::Result result) -> void
+    {
+      if (std::holds_alternative<Response>(result))
+      {
+        answer->set_value(std::get<Response>(result));
+        return;
+      }
+      mcp::jsonrpc::ErrorResponse error;
+      error.id = id;
+      error.error.message = std::get<mcp::detail::Completion<Response>::Error>(result).message;
+      answer->set_value(Response {std::move(error)});
+    });
+}
+
+}  // namespace
+
+// A runner's stop makes each server take no inbound request any more and then fails every
+// request whose handler does not run. A request whose handler a thread is just starting counts
+// as running from the moment the router handed it to that thread: the stop leaves it to its
+// handler, whose answer is the one the peer gets.
+TEST_CASE("router: a request whose handler is starting when the router stops taking inbound requests and fails the others gets its handler's answer", "[concurrency][gap]")
+{
+  bool queued = true;
+  SECTION("the handler queued on the handler executor (dispatchInbound)") {}
+  SECTION("the handler called on the dispatching thread (dispatchRequest)")
+  {
+    queued = false;
+  }
+
+  mcp::jsonrpc::Router router;
+  router.registerAsyncRequestHandler(std::string(kStartingMethod), answeringAsyncHandler());
+  const HeldHandlerStart held;
+  const auto answer = std::make_shared<std::promise<Response>>();
+  std::future<Response> answered = answer->get_future();
+  std::thread dispatcher;
+  if (queued)
+  {
+    router.dispatchInbound(RequestContext {}, makeRequest(7, std::string(kStartingMethod)), completionInto(answer, RequestId {std::int64_t {7}}));
+  }
+  else
+  {
+    dispatcher = std::thread([&router, answer]() -> void { answer->set_value(router.dispatchRequest(RequestContext {}, makeRequest(7, std::string(kStartingMethod))).get()); });
+  }
+  const bool starting = held.awaitStarting();
+
+  // What a runner's stop does to each server before it stops the transport.
+  static_cast<void>(router.stopInboundRequests(kShuttingDownReason));
+  static_cast<void>(router.abortAllInboundRequests(kShuttingDownReason));
+  held.release();
+
+  const bool done = isReady(answered, kMustHappen);
+  if (dispatcher.joinable())
+  {
+    dispatcher.join();
+  }
+  REQUIRE(starting);
+  REQUIRE(done);
+  const Response response = answered.get();
+  INFO("error response: " << errorMessage(response));
+  CHECK(isSuccess(response));
+}
+
+// The mark that a request's handler runs is set on the thread that runs the handler, when that
+// thread takes the request: a queued handler start that never runs leaves the request unmarked,
+// and the router's stop answers it.
+TEST_CASE("router: a request whose queued handler start never runs is answered by the router's stop", "[concurrency][gap]")
+{
+  SECTION("on a manual runtime that is never polled")
+  {
+    mcp::jsonrpc::RouterOptions options;
+    options.runtime = mcp::runtime::Runtime::manual();
+    mcp::jsonrpc::Router router(options);
+    router.registerAsyncRequestHandler(std::string(kStartingMethod), answeringAsyncHandler());
+    const auto answer = std::make_shared<std::promise<Response>>();
+    std::future<Response> answered = answer->get_future();
+    router.dispatchInbound(RequestContext {}, makeRequest(8, std::string(kStartingMethod)), completionInto(answer, RequestId {std::int64_t {8}}));
+    REQUIRE_FALSE(isReady(answered, std::chrono::milliseconds {0}));
+
+    router.stop();
+    REQUIRE(isReady(answered, kMustHappen));
+    const Response response = answered.get();
+    INFO("error response: " << errorMessage(response));
+    CHECK_FALSE(isSuccess(response));
+  }
+  SECTION("on a runtime shut down while the handler start waits in its queue")
+  {
+    mcp::runtime::RuntimeOptions runtimeOptions;
+    runtimeOptions.handlerThreads = 1;
+    const std::shared_ptr<mcp::runtime::Runtime> runtime = mcp::runtime::Runtime::create(runtimeOptions);
+    mcp::jsonrpc::RouterOptions options;
+    options.runtime = runtime;
+    mcp::jsonrpc::Router router(options);
+    router.registerAsyncRequestHandler(std::string(kStartingMethod), answeringAsyncHandler());
+
+    // The only handler thread waits, so the handler start queues behind it.
+    const auto blockerEntered = std::make_shared<std::promise<void>>();
+    std::future<void> blockerRunning = blockerEntered->get_future();
+    std::promise<void> releaseBlocker;
+    const std::shared_future<void> blockerReleased = releaseBlocker.get_future().share();
+    boost::asio::post(runtime->handlerExecutor(),
+                      [blockerEntered, blockerReleased]() -> void
+                      {
+                        blockerEntered->set_value();
+                        static_cast<void>(blockerReleased.wait_for(kMustHappen));
+                      });
+    REQUIRE(blockerRunning.wait_for(kMustHappen) == std::future_status::ready);
+    const auto answer = std::make_shared<std::promise<Response>>();
+    std::future<Response> answered = answer->get_future();
+    router.dispatchInbound(RequestContext {}, makeRequest(9, std::string(kStartingMethod)), completionInto(answer, RequestId {std::int64_t {9}}));
+
+    std::thread shutdown([&runtime]() -> void { runtime->shutdown(); });
+    const auto deadline = std::chrono::steady_clock::now() + kMustHappen;
+    while (!runtime->isShutdown() && std::chrono::steady_clock::now() < deadline)
+    {
+      std::this_thread::yield();
+    }
+    const bool shutDown = runtime->isShutdown();
+    releaseBlocker.set_value();
+    shutdown.join();
+    REQUIRE(shutDown);
+    REQUIRE_FALSE(isReady(answered, std::chrono::milliseconds {0}));
+
+    router.stop();
+    REQUIRE(isReady(answered, kMustHappen));
+    const Response response = answered.get();
+    INFO("error response: " << errorMessage(response));
+    CHECK_FALSE(isSuccess(response));
   }
 }

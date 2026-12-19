@@ -1,7 +1,12 @@
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <future>
+#include <memory>
+#include <mutex>
+#include <optional>
 #include <thread>
 
 #include <boost/asio/bind_cancellation_slot.hpp>
@@ -234,4 +239,152 @@ TEST_CASE("cancel source: noexcept cancel() cascade does not terminate under sus
   CHECK(child.isCancelled());
   reg.release();
 #endif
+}
+
+TEST_CASE("cancel source: an inline registration runs on the cancelling thread inside cancel() with the source's lock released", "[concurrency][cm]")
+{
+  mcp::detail::CancelSource source;
+  const mcp::detail::CancelToken token = source.token();
+
+  std::optional<std::thread::id> ranOn;
+  bool lockReleased = false;
+  // Joined once cancel() has returned: a callback run under the source's lock lets it go only then.
+  std::thread locker;
+  auto reg = token.subscribeInline(
+    [&]() -> void
+    {
+      ranOn = std::this_thread::get_id();
+      // Another thread takes the source's lock: it gets it only while cancel() does not hold it.
+      auto taken = std::make_shared<std::promise<void>>();
+      std::future<void> takenFuture = taken->get_future();
+      locker = std::thread(
+        [&source, taken]() -> void
+        {
+          static_cast<void>(source.createChild());
+          taken->set_value();
+        });
+      lockReleased = takenFuture.wait_for(std::chrono::seconds {5}) == std::future_status::ready;
+    });
+
+  std::thread::id cancellingThread;
+  bool ranBeforeCancelReturned = false;
+  std::thread canceller(
+    [&]() -> void
+    {
+      cancellingThread = std::this_thread::get_id();
+      source.cancel();
+      ranBeforeCancelReturned = ranOn.has_value();
+    });
+  canceller.join();
+  REQUIRE(locker.joinable());
+  locker.join();
+
+  CHECK(ranBeforeCancelReturned);
+  REQUIRE(ranOn.has_value());
+  CHECK(*ranOn == cancellingThread);
+  CHECK(lockReleased);
+}
+
+TEST_CASE("cancel source: an inline registration made after the cancel runs at once on the registering thread", "[concurrency][cm]")
+{
+  mcp::detail::CancelSource parent;
+  const mcp::detail::CancelSource child = parent.createChild();
+  parent.cancel();
+
+  int runs = 0;
+  std::optional<std::thread::id> ranOn;
+  auto reg = child.token().subscribeInline(
+    [&]() -> void
+    {
+      ++runs;
+      ranOn = std::this_thread::get_id();
+    });
+
+  CHECK(runs == 1);
+  REQUIRE(ranOn.has_value());
+  CHECK(*ranOn == std::this_thread::get_id());
+  // Releasing it and cancelling again run nothing more.
+  reg.release();
+  parent.cancel();
+  CHECK(runs == 1);
+}
+
+TEST_CASE("cancel source: an inline registration released before the cancel is never invoked", "[concurrency][cm]")
+{
+  mcp::detail::CancelSource parent;
+  const mcp::detail::CancelSource child = parent.createChild();
+
+  int released = 0;
+  int destroyed = 0;
+  int active = 0;
+  auto releasedReg = parent.token().subscribeInline([&]() -> void { ++released; });
+  releasedReg.release();
+  {
+    auto scopedReg = parent.token().subscribeInline([&]() -> void { ++destroyed; });
+    static_cast<void>(scopedReg);
+  }
+  auto activeReg = child.token().subscribeInline([&]() -> void { ++active; });
+
+  parent.cancel();
+  CHECK(released == 0);
+  CHECK(destroyed == 0);
+  CHECK(active == 1);
+}
+
+TEST_CASE("cancel source: an inline registration released while cancel() runs another callback is not invoked afterwards", "[concurrency][cm]")
+{
+  struct Shared
+  {
+    std::mutex mutex;
+    std::condition_variable changed;
+    /// Index of the registration whose callback cancel() ran first; -1 before.
+    int first = -1;
+    bool otherReleased = false;
+    std::array<int, 2> runs {0, 0};
+  };
+  const auto shared = std::make_shared<Shared>();
+  mcp::detail::CancelSource source;
+  std::array<mcp::detail::CancelRegistration, 2> regs;
+  for (int index = 0; index < 2; ++index)
+  {
+    regs.at(static_cast<std::size_t>(index)) = source.token().subscribeInline(
+      [shared, index]() -> void
+      {
+        std::unique_lock<std::mutex> lock(shared->mutex);
+        ++shared->runs.at(static_cast<std::size_t>(index));
+        if (shared->first != -1)
+        {
+          return;
+        }
+        shared->first = index;
+        shared->changed.notify_all();
+        // cancel() goes on to the other callback only once this one has returned.
+        static_cast<void>(shared->changed.wait_for(lock, std::chrono::seconds {5}, [&shared]() -> bool { return shared->otherReleased; }));
+      });
+  }
+
+  std::thread canceller([&source]() -> void { source.cancel(); });
+  bool started = false;
+  int first = 0;
+  {
+    std::unique_lock<std::mutex> lock(shared->mutex);
+    started = shared->changed.wait_for(lock, std::chrono::seconds {5}, [&shared]() -> bool { return shared->first != -1; });
+    first = started ? shared->first : 0;
+  }
+  const int other = 1 - first;
+  if (started)
+  {
+    regs.at(static_cast<std::size_t>(other)).release();
+    {
+      const std::scoped_lock lock(shared->mutex);
+      shared->otherReleased = true;
+    }
+    shared->changed.notify_all();
+  }
+  canceller.join();
+
+  REQUIRE(started);
+  const std::scoped_lock lock(shared->mutex);
+  CHECK(shared->runs.at(static_cast<std::size_t>(first)) == 1);
+  CHECK(shared->runs.at(static_cast<std::size_t>(other)) == 0);
 }

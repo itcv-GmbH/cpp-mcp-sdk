@@ -19,8 +19,8 @@ struct CombinedServerRunnerOptions
   std::istream *stdioInput = nullptr;
   std::ostream *stdioOutput = nullptr;
   std::ostream *stdioError = nullptr;
-  /// Execution runtime option reserved for upcoming combined runner integration
-  /// (not yet wired in `CombinedServerRunner` until runner migration completes).
+  /// Not used: each half runs as its own runner describes (`stdioOptions`,
+  /// `httpOptions.runtime`).
   std::shared_ptr<runtime::Runtime> runtime;
 };
 

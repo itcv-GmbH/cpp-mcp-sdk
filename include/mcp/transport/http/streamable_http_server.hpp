@@ -38,18 +38,18 @@ using StreamableRequestResume = std::function<void(StreamableRequestResult)>;
 
 /// A request handler that may answer later (StreamableHttpServer::setDeferrableRequestHandler):
 /// it returns std::nullopt to defer the request and hands its result to
-/// @p resume when the answer is ready. Nothing blocks: the I/O thread is freed
-/// at dispatch and the answer is delivered through the stored resume. The
-/// runner's request path installs this form so its session lookup and
-/// ServerCore::asyncHandleRequest kickoff never block a thread.
+/// @p resume when the answer is ready. Nothing blocks: the thread that called
+/// the handler is free once the handler returned, and the answer is delivered
+/// through the stored resume. The runner's request path installs this form, so
+/// neither its session lookup nor the start of the server's handler blocks a
+/// thread.
 using StreamableDeferrableRequestHandler =
   std::function<std::optional<StreamableRequestResult>(const jsonrpc::RequestContext &, const jsonrpc::Request &, StreamableRequestResume)>;
 
-/// Invoked under the transport lock immediately after a stateless POST SSE
+/// Invoked with no transport lock held, right after a stateless POST SSE
 /// stream with a handler-chosen id is created and its initial (ack) events
-/// are queued — before any other delivery can reach the stream, so nothing
-/// can precede the ack. MUST NOT re-enter StreamableHttpServer (the lock is
-/// held): activation bookkeeping only, no pushes.
+/// are queued. The ack is already part of the stream, so nothing can precede
+/// it. It may call back into the transport.
 using StreamOpenedHandler = std::function<void(const std::string &streamId)>;
 
 /// Invoked outside the transport lock when the reader of a live stream
@@ -62,6 +62,21 @@ using StreamOpenedHandler = std::function<void(const std::string &streamId)>;
 /// limit), so whoever tracks the id can release it.
 using StreamClosedHandler = std::function<void(const std::string &streamId)>;
 
+/**
+ * @brief The Streamable HTTP transport of a server: request validation, sessions and streams.
+ *
+ * @section Thread Safety
+ *
+ * @par Thread-Safety Classification: Thread-safe
+ *
+ * Every public method may be called from any thread, also concurrently: the transport keeps
+ * its state behind one internal lock that it holds only around its own bookkeeping. The
+ * request, notification and response handlers, the stream callbacks, the scopes resolver and
+ * the token verifier run with that lock released and may call back into the transport.
+ * Destroy the transport only once no call into it is in progress and no continuation that
+ * handleRequestDeferrable() handed out can still run; a callback that releases the last
+ * handle while handleRequest() runs it is the exception (see handleRequest()).
+ */
 class MCP_SDK_EXPORT StreamableHttpServer
 {
 public:

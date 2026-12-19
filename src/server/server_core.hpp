@@ -127,6 +127,10 @@ public:
   /// before it joins its HTTP I/O threads. Waits like
   /// Router::stopOutboundRequests().
   auto cancelTasksThenStopOutboundRequests() -> void;
+  /// True when the calling thread runs work of this server that its stop
+  /// waits for: a handler or a callback its router runs, or task work. Takes
+  /// only the task bookkeeping lock, which no user code runs under.
+  [[nodiscard]] auto isCallingThreadInside() const noexcept -> bool;
 
   static auto isCoreRequestMethod(std::string_view method) -> bool;
   static auto isModernRequestContext(const jsonrpc::RequestContext &context) noexcept -> bool;

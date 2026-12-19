@@ -15,13 +15,24 @@ namespace mcp::runtime
  * @brief Owns or adopts the execution contexts used by MCP clients, servers, and transports.
  *
  * A `Runtime` exposes three executors:
- * - `ioExecutor()`: protocol strands, timers, and non-blocking transport I/O.
- * - `handlerExecutor()`: user request handlers, callback strands, and task work.
- * - `blockingExecutor()`: synchronous user hooks that may block a thread.
+ * - `ioExecutor()`: socket I/O, connection strands and timers.
+ * - `handlerExecutor()`: request and notification handlers, ordered callback queues and task work.
+ * - `blockingExecutor()`: work that may block a thread, such as synchronous hooks of the
+ *   application.
  *
  * On a manual runtime (`Runtime::manual()`), no worker threads exist; nothing executes until the
  * caller drives it via `poll()` or `runOne()`. Blocking public methods (such as `future.get()` or
  * synchronous typed client calls) must not be called from the driving thread of a manual runtime.
+ *
+ * @section Thread Safety
+ *
+ * @par Thread-Safety Classification: Thread-safe
+ *
+ * Every method may be called from any thread; poll() and runOne() are for the thread that
+ * drives a manual runtime. An adopted runtime (`adopt()`) owns no thread. shutdown() and the
+ * destructor of a runtime that owns threads join them when called from outside them; called on
+ * one of the runtime's own threads they return without joining, and the threads end on their
+ * own.
  */
 class MCP_SDK_EXPORT Runtime
 {
@@ -39,9 +50,24 @@ public:
   /// schema library's statics are destroyed: its workers still validate during exit against schemas
   /// compiled before while the bounded compiled-schema cache still holds them, but a schema compile
   /// they start then (also for a schema the cache has evicted) is refused with a diagnostic.
+  ///
+  /// The first call registers the runtimes' exit handler with `std::atexit`; see `shared()`.
   [[nodiscard]] static auto create(RuntimeOptions options = {}) -> std::shared_ptr<Runtime>;
 
-  /// Returns the process-wide default runtime, created lazily on first use and shut down at exit.
+  /// Returns the process-wide default runtime, created lazily on first use. Never null.
+  ///
+  /// The shared runtime is never destroyed. The exit handler that the first `create()` (or
+  /// `shared()`) registers with `std::atexit` shuts it down while the process exits, before the
+  /// schema library's statics are destroyed: exit handlers registered after it run, and static
+  /// objects constructed after it are destroyed, while the shared runtime still runs. From then
+  /// on `shared()` returns it shut down: in the destructor of a static object constructed before
+  /// the first runtime, in an exit handler registered before, and on a thread still running.
+  /// Work posted to it is destroyed unrun, and a call of the SDK that needs it fails at once. A
+  /// call already in flight when it shut down is not ended by the shutdown (see `shutdown()`): an
+  /// application thread still blocked in one stays blocked until the process ends. A shared
+  /// runtime first asked for after that handler ran, or when `std::atexit` refused the handler,
+  /// is returned shut down as well; so is one whose `shutdown()` anybody called: it is not
+  /// created again.
   [[nodiscard]] static auto shared() -> std::shared_ptr<Runtime>;
 
   /// Creates a deterministic single-threaded runtime with no background threads.
@@ -58,13 +84,13 @@ public:
   Runtime(Runtime &&) = delete;
   auto operator=(Runtime &&) -> Runtime & = delete;
 
-  /// Executor for protocol strands, timers, and socket I/O.
+  /// Executor for socket I/O, connection strands and timers.
   [[nodiscard]] auto ioExecutor() const -> boost::asio::any_io_executor;
 
-  /// Executor for user handlers, callback strands, and task work.
+  /// Executor for handlers, ordered callback queues and task work.
   [[nodiscard]] auto handlerExecutor() const -> boost::asio::any_io_executor;
 
-  /// Executor for synchronous user-supplied hooks that may block.
+  /// Executor for work that may block a thread.
   [[nodiscard]] auto blockingExecutor() const -> boost::asio::any_io_executor;
 
   /// True if this runtime was created with `Runtime::manual()`.
@@ -85,10 +111,15 @@ public:
   /// and drains operations submitted directly to `ioExecutor()`, `handlerExecutor()`, or
   /// `blockingExecutor()` so unexecuted and subsequently posted work is destroyed without running.
   /// A thread that is inside a handler or a hook of the application, or inside a send of the
-  /// legacy HTTP+SSE fallback that waits for its peer, is joined when that has returned: stop
-  /// the clients and servers that use the runtime before the runtime. A host name lookup of an
-  /// authorization or discovery request that is already inside the system resolver is joined
-  /// when the resolver returns (at most four at a time); lookups still queued are dropped.
+  /// legacy HTTP+SSE fallback that waits for its peer, is joined when that has returned. A host
+  /// name lookup of an authorization or discovery request that is already inside the system
+  /// resolver is joined when the resolver returns (at most four at a time); lookups still queued
+  /// are dropped.
+  ///
+  /// A call of the SDK that needs the runtime fails at once after its shutdown. A call already in
+  /// flight is not ended by the shutdown (its timeout timer no longer runs), except
+  /// `transport::http::HttpClientRuntime::execute()` of a response that stays open, which
+  /// throws: stop the clients, servers and runners that use the runtime before the runtime.
   ///
   /// Boost.Asio's `execution_context::shutdown()` runs only when the runtime and all live
   /// executors/strands/timers referencing it are destroyed, so concurrent `strand` and

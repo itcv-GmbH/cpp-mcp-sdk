@@ -635,8 +635,8 @@ struct JwksCache::Impl
   }
 
   /// The runtime of the deadlines, and without a refresh executor of the retrievals handed
-  /// over: @p configured, else runtime::Runtime::shared(). None when the shared runtime has
-  /// ended with the process or cannot be created.
+  /// over: @p configured, else runtime::Runtime::shared(), which is shut down once the process
+  /// exits. None when the shared runtime cannot be created.
   [[nodiscard]] static auto executorsOf(const std::shared_ptr<runtime::Runtime> &configured) noexcept -> std::shared_ptr<runtime::Runtime>
   {
     if (configured != nullptr)
@@ -650,7 +650,7 @@ struct JwksCache::Impl
     }
     catch (...)
     {
-      // Not created: the caller goes without, as after the process has ended.
+      // Not created: the caller goes without.
       return nullptr;
     }
   }
@@ -683,7 +683,7 @@ struct JwksCache::Impl
     const std::shared_ptr<runtime::Runtime> executors = executorsOf(configured);
     if (executors == nullptr)
     {
-      // The shared runtime has ended with the process: fail like a refused task.
+      // No runtime: fail like a refused task.
       attempt->abandon();
       return;
     }

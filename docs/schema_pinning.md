@@ -26,3 +26,8 @@ Each URL names the upstream commit whose file is the local copy (same SHA-256):
 - Runtime schema validation does not depend on external schema files being present on disk.
 - Method-specific MCP validation uses definitions from the selected pinned schema.
 - Tool `inputSchema` and `outputSchema` use JSON Schema draft 2020-12 when `$schema` is omitted; revision-specific shape rules remain enforced.
+- When a pinned schema is loaded, its generated `JSONValue`, `JSONObject` and `JSONArray` definitions are replaced by their meaning in the specification's `schema.ts` (any JSON value, an object, an array), so `null` and fractional numbers in JSON-typed fields validate.
+
+## Validation limits
+
+The validator analyses every schema before it compiles it and refuses, with a diagnostic, schemas it cannot evaluate within bounded recursion and reference forms whose resolution it does not reproduce (see `include/mcp/schema/validator.hpp`). Instances nested deeper than 1024 levels are refused before evaluation. A schema compile that starts while the process exits is refused with "Schema compilation is unavailable while the process exits."; validation against schemas compiled before keeps working. The bounds are listed in [Concurrency and Lifetime](concurrency.md#known-limits) and the security view in [security.md](security.md#schema-validation-bounds).

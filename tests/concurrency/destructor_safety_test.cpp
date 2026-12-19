@@ -266,18 +266,19 @@ TEST_CASE("Destroying active StreamableHttpServerRunner is bounded and releases 
 
   REQUIRE(handlerEnteredFuture.wait_for(kWaitTimeout) == std::future_status::ready);
 
+  // The handler has returned; only its future is pending. The runner's stop answers such a
+  // request with an error at once, so destruction does not depend on the future ever being set.
   std::future<void> destroyFuture = std::async(std::launch::async, [&runner]() -> void { runner.reset(); });
-
-  REQUIRE(destroyFuture.wait_for(std::chrono::milliseconds {100}) == std::future_status::timeout);
-
-  releaseHandlerPromise.set_value();
 
   REQUIRE(destroyFuture.wait_for(kWaitTimeout) == std::future_status::ready);
   REQUIRE_NOTHROW(destroyFuture.get());
 
   REQUIRE(blockingRequestFuture.wait_for(kWaitTimeout) == std::future_status::ready);
   const mcp_http::ServerResponse blockingResponse = blockingRequestFuture.get();
-  REQUIRE(blockingResponse.statusCode == 200);
+  CHECK(blockingResponse.body.find("\"error\"") != std::string::npos);
+  CHECK(blockingResponse.body.find("\"completed\"") == std::string::npos);
 
   REQUIRE(waitUntilPortRebindable(boundPort, std::chrono::seconds {2}));
+
+  releaseHandlerPromise.set_value();
 }

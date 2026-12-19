@@ -12,10 +12,18 @@
     {
       "id": "CM-P-701",
       "polarity": "positive",
-      "rows": ["CM-06", "CM-07", "CM-08"],
+      "rows": ["CM-05", "CM-06", "CM-07", "CM-08"],
       "lane": "L1",
       "test": "mcp_sdk_test_concurrency_teardown_matrix",
       "case": "teardown matrix: the cells that pass today still pass"
+    },
+    {
+      "id": "CM-P-702",
+      "polarity": "positive",
+      "rows": ["CM-06", "CM-07", "CM-08"],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_teardown_matrix",
+      "case": "teardown matrix: no cell is left to do"
     }
   ]
 }

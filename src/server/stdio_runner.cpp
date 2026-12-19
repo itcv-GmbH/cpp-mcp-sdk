@@ -9,6 +9,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -358,14 +359,18 @@ private:
 
 auto StdioServerRunner::run() -> void
 {
+  if (!impl_)
+  {
+    throw std::logic_error(std::string(kName) + "::run: the runner was moved from");
+  }
 #ifndef _WIN32
   // G-28 (POSIX): read the stdin descriptor through poll so stop() interrupts a blocked read.
   StdioDescriptorInputBuffer descriptorInput(STDIN_FILENO, impl_->wake, impl_->stopRequested);
   std::istream descriptorStream(&descriptorInput);
   run(descriptorStream, std::cout, std::cerr);
 #else
-  // DEV-1 (Windows): an uninterruptible stdin read is abandoned at stop - the reader thread holds
-  // only shared state and ends with the process. The getline path stays.
+  // Windows: run() reads std::cin on the calling thread, and that read cannot be interrupted, so
+  // a stop() is noticed when the next line or the end of the input arrives.
   run(std::cin, std::cout, std::cerr);
 #endif
 }
@@ -447,6 +452,10 @@ private:
 
 auto StdioServerRunner::run(std::istream &input, std::ostream &output, std::ostream &errorStream) -> void
 {
+  if (!impl_)
+  {
+    throw std::logic_error(std::string(kName) + "::run: the runner was moved from");
+  }
   // G-77: hold a shared reference so the core outlives the handle; dropping the last handle
   // (even from this read thread) must not destroy the core while run() still uses it.
   const std::shared_ptr<Impl> core = impl_;
@@ -692,16 +701,27 @@ auto StdioServerRunner::Impl::processMessage(const jsonrpc::Message &message,
 
 auto StdioServerRunner::stop() noexcept -> void
 {
+  // The state, not this object, for the whole call, as the HTTP runner's stop() holds it; a
+  // moved-from runner has none and its stop() does nothing.
+  const std::shared_ptr<Impl> impl = impl_;
+  if (impl == nullptr)
+  {
+    return;
+  }
   // G-28: set the stop flag and raise the wake so a read loop blocked on the stdin descriptor
   // is interrupted even while the peer keeps its end open and sends nothing.
-  impl_->requestStop();
+  impl->requestStop();
   // The parity of the HTTP runner's stop: the held server's tasks and outbound requests are
   // ended before stop() returns, so no in-flight work outlives the stop.
-  impl_->cancelServerWork();
+  impl->cancelServerWork();
 }
 
 auto StdioServerRunner::options() const -> const StdioServerRunnerOptions &
 {
+  if (!impl_)
+  {
+    throw std::logic_error(std::string(kName) + "::options: the runner was moved from");
+  }
   return impl_->options;
 }
 

@@ -11,8 +11,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - **Execution runtime (`mcp::runtime::Runtime`, `RuntimeOptions`)**: shared, owned-pool (`Runtime::create`), single-threaded
   stepwise (`Runtime::manual`), and executor-adopting (`Runtime::adopt`) runtimes separating I/O, request-handler, and
-  blocking hook execution, plus `runtime` configuration fields on `SessionOptions`, `ServerConfiguration`, and
-  `RouterOptions` (and reserved `runtime` fields on HTTP/runner options for upcoming transport integration).
+  blocking hook execution, plus `runtime` configuration fields on `SessionOptions`, `ServerConfiguration`,
+  `RouterOptions`, `HttpClientOptions`, `HttpServerOptions`, `StreamableHttpServerRunnerOptions`, `JwksCacheOptions`
+  and `LoopbackReceiverOptions`. Empty means `Runtime::shared()`; a `Server` takes `ServerConfiguration::runtime`
+  before `sessionOptions.runtime`, and `Server::create()` builds its session on the server's runtime unless
+  `sessionOptions.runtime` names one. `docs/concurrency.md` describes where application code runs, what `stop()` and
+  destruction guarantee, and the known limits; `docs/migration_0.3.md` lists what an application written against
+  0.2.5 has to check.
+- **`Server::registerAsyncRequestHandler()`** and `Server::registerRequestHandler(method, jsonrpc::AsyncRequestHandler)`:
+  a request handler that answers through a `Responder`, now or later, without holding a thread.
+- **HTTP server**: `StreamableHttpServer::setSessionDirectory()` (`SessionDirectory`, `SessionAdmission`) admits each
+  request of a session through a registry; `StreamableHttpServerRunner` attaches its own. With
+  `StreamableHttpServer::setDeferrableRequestHandler()` a request handler may answer later without holding a thread;
+  `HttpServerRuntime::setFrameHoldingDeferrableRequestHandler()` makes `stop()` wait for such a later answer;
+  `HttpServerRuntime::setGuardedSecondPassHop()` runs the continuation of a deferred request on the handler executor;
+  `HttpServerRuntime::effectiveRuntime()` returns the runtime a running server uses.
+- **Auth helpers**: `CachingAccessTokenProvider::stop()` releases the callers that wait for a token acquisition and
+  refuses later calls; a constructor with an acquisition wait timeout bounds how long a caller waits for an
+  acquisition another caller runs.
 - **Asynchronous JSON-RPC routing (`jsonrpc::AsyncRequestHandler`, `jsonrpc::Responder`)**: non-blocking request handlers
   with move-only, exactly-once `Responder` completion, `Router::registerAsyncRequestHandler()`, `Router::dispatchInbound()`,
   callback-based `Router::sendRequest(…, callback)`, `Router::stop()`, `Router::abortAllInboundRequests()`, and
@@ -75,8 +91,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Moved HTTP servers**: a moved `StreamableHttpServerRunner` keeps serving; a moved-from runner or
   `HttpServerRuntime` can be queried and destroyed; move-assigning over a running runner or runtime stops it first.
   Each of these used to crash or terminate the process.
-- **`HttpServerRuntime::start()`** throws (`std::system_error` or `std::bad_alloc`) when the server thread or a worker
-  thread cannot be created, instead of terminating the process or leaving `isRunning()` set or a listening socket bound.
+- **`HttpServerRuntime::start()`** throws when the server cannot start, for example when the port cannot be bound,
+  instead of terminating the process, and leaves neither `isRunning()` set nor a listening socket bound; a later
+  `start()` succeeds.
 - **Tasks**: a task-augmented `tools/call` or a `2026-07-28` task-backed `tools/call` (`execution.taskSupport` or
   `CallToolResult::runAsTask`) whose worker cannot be started under a single-shot failure (`std::system_error` or
   `std::bad_alloc`) is answered with an internal error (or a future holding `std::bad_alloc` if constructing that error
@@ -152,10 +169,70 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   value that never changes and lives as long as the session: a negotiation publishes a new value, so a reference
   taken before it still shows the state of then. In legacy mode `Client::selectedProtocolVersion()` returns such a
   view too: it is valid for as long as the session lives.
+- **Server handlers that release the server**: a request handler of a `Server` used without a runner that dropped
+  the last `std::shared_ptr<Server>` made the SDK read freed memory once it returned. The request is now answered
+  with the handler's own result and the server is freed when the handler has returned. Releasing the last
+  `StreamableHttpServerRunner` handle inside a token verifier no longer frees the runner under the request either.
+- **Stdio server**:
+  - A tool handler that waits for the client's reply, for example to `sampling/createMessage`, no longer deadlocks
+    the server, and neither does `tasks/result` for a task whose work waits for the client.
+  - `StdioServerRunner::stop()` makes a `run()` that waits for stdin return also when the peer keeps its end open
+    and sends nothing (POSIX systems); `CombinedServerRunner::stop()` stops the stdio half too.
+  - Destroying a `StdioServerRunner` while `run()` reads on another thread no longer lets that loop use the
+    destroyed runner; dropping the last handle on the thread inside `run()` ends `run()` cleanly.
+  - A moved-from `StdioServerRunner` no longer dereferences a null pointer: its `stop()` does nothing, and `run()`
+    and `options()` throw `std::logic_error`, as for a moved-from `StreamableHttpServerRunner`.
+  - Frames written by the read loop and by the server's sender no longer interleave in attach mode, and a send after
+    `run()` or `attach()` returned writes nothing to the stream it was given.
+  - A `CombinedServerRunner` no longer leaves the HTTP half running when the stdio half fails to start, and no longer
+    builds servers of both halves at the same time with one factory.
+- **HTTP runner sessions**: a `DELETE`, an idle timeout or an eviction no longer ends a session while one of its
+  requests is in flight, and a request that spans a `DELETE` no longer re-creates stream or queue state for the
+  deleted session. Two concurrent `initialize` requests with `maxSessionCount` 1 leave exactly one session and no
+  orphan. A blocked `ServerFactory` no longer holds back the requests of other sessions. Messages of the stateless
+  server no longer reach a session-less legacy `GET`.
+- **HTTP server callbacks**: the scopes resolver, the token verifier and the stream-opened handler run without the
+  transport's lock, so one that calls back into the transport no longer deadlocks, and a verification that waits no
+  longer holds back every other request of the server. A `409` for a stream id in use, and a throwing stream-opened
+  handler, no longer leak the stream's registry entries. A token verification task the executor kept no longer calls
+  the verifier after the runner's `stop()` returned, and a kept resume function or verification task runs nothing
+  after `stop()` and destruction.
+- **`HttpServerRuntime::stop()`** of an idle server returns at once instead of after about 2 s, and with one I/O
+  thread a second connection is answered while another connection's handler blocks.
+- **Deferred HTTP answers**: a request whose verification was deferred could be answered with an empty `200`; an
+  application answer with status 0 is now answered `500`. A request handler no longer starts after `stop()` has
+  returned when its request's second pass was already on its way.
+- **Server subscriptions and notifications**: a `notifications/cancelled` from the client reaches the server's
+  handler for that method. `Server::stop()` is no longer held back by a subscription whose peer stopped reading
+  before it cancels tasks and fails outbound requests. A `subscriptions/listen` opened during or after `stop()` is
+  not left open, a notification no longer follows the final response of its stream, and the final response no
+  longer precedes the acknowledgment.
+- **Authorization helpers**:
+  - Destroying a running `LoopbackRedirectReceiver` without `stop()` no longer uses destroyed state; `stop()` wakes
+    a parked `waitForAuthorizationCode()`, and two waiters no longer share one result.
+  - A JWKS retrieval that never ends no longer blocks every later lookup: `fetchTimeout` bounds each wait for it.
+    Releasing the last owner of a `JwksCache` inside a lookup callback while the next retrieval starts no longer
+    hangs or ends the process.
+  - A token provider's `accessToken()` called from inside the provider's own acquisition no longer waits for
+    itself, and the transport's `stop()` no longer waits for a token or discovery request in flight.
+  - The host name lookups of discovery, token, registration and Server Card requests are bounded by the request's
+    deadline.
+  - Two concurrent dynamic client registrations for one issuer and one credentials store make one registration,
+    and every caller uses the client the store holds.
+- **Schema validation at exit**: a task worker that validates while the process exits no longer reads the
+  destroyed compiled-schema cache.
+- **Schema validator** (security): a schema whose `$ref` refers to itself without consuming any of the instance
+  overflowed the stack, so a peer-supplied schema could crash the process; a non-array `enum` threw out of the
+  validator. Both now end in a diagnostic, and the validator refuses every schema it cannot evaluate within bounded
+  recursion (see Security).
 
 ### Deprecated
 - `RouterOptions::completionPool`, `RouterOptions::timeoutPool`, and `Router::applySharedPools()` are deprecated no-ops;
   configure `RouterOptions::runtime` instead.
+- `StreamableHttpServerRunnerOptions::sharedCompletionPool` and `sharedTimeoutPool` are deprecated no-ops: the runner
+  creates no thread pool; configure `StreamableHttpServerRunnerOptions::runtime` instead.
+- `Server::applySharedThreadPools()` is a deprecated no-op (it still refuses exactly one pool with
+  `std::invalid_argument`); configure `ServerConfiguration::runtime` instead.
 
 ### Removed
 
@@ -170,9 +247,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   stream ends too (see Fixed). `StreamableHttpClient::closeLiveStreams()` and `closeRequestStream()` stay.
 - `mcp::detail::InboundLoop` and its header `mcp/detail/inbound_loop.hpp`: no transport of the SDK starts a thread
   of its own for the peer's messages any more.
+- `StdioServerRunner::startAsync()`, which returned a `std::thread` that ran the runner: run `run()` on a thread of
+  the application; `stop()` makes it return (on Windows when the next line or the end of the input arrives).
 
 ### Changed
 
+- `StreamableHttpServerRunner::start()` and `HttpServerRuntime::start()` wait for a `stop()` that is in progress
+  before they start again; called from inside the server's own work while a `stop()` is in progress they throw
+  `std::logic_error`.
+- `HttpServerRuntime::stop()`, `StreamableHttpServerRunner::stop()` and their destructors return, and release the
+  port, when their runtime has been shut down, also when that happens while they wait; connections in flight are
+  closed without an answer. Before, they waited forever.
+- `HttpClientRuntime::execute()` of a response that stays open (`streamResponse`) throws `std::runtime_error` when
+  its runtime shuts down while the exchange is in flight, instead of waiting forever. A direct `asyncExecute()`
+  exchange no longer keeps its runtime alive: when the runtime is destroyed while the exchange runs, its completion
+  is called once with the dropped outcome. Other calls that are in flight when their runtime shuts down are not
+  ended by the shutdown: stop clients, servers and runners before their runtime.
 - Request handlers dispatched via `Router::dispatchInbound()` run on `Runtime::handlerExecutor()`, and `Router`
   progress callbacks and asynchronous response callbacks run one at a time, in order, on
   `Runtime::handlerExecutor()` (synchronous `Router::dispatchRequest()` and `Router::dispatchNotification()` method
@@ -278,8 +368,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `StdioSubprocess` on POSIX systems starts no thread for the child's stderr: with
   `StdioClientStderrMode::kCapture` it is taken in by the thread that is inside `readLine()`, `waitForExit()` or
   `shutdown()`. A child that writes more than a pipe holds while nobody is in one of them waits until somebody is.
-- Documentation: the default of `sharedCompletionPool` is a fixed pool of 4 workers; `client.hpp` no longer names a
-  `SessionOptions::threading` option, which never existed.
+- Documentation: `client.hpp` no longer names a `SessionOptions::threading` option, which never existed.
 - Task work of a task-augmented `tools/call` no longer runs on a thread of its own: it runs as scope-tracked work on
   `Runtime::handlerExecutor()` of the server's runtime (the shared runtime when unset) and keeps occupying the handler
   thread it runs on; `ToolTaskContext` calls that wait by design (`requestInput()`, `waitForCancellation()`) are woken
@@ -292,6 +381,74 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   waits: the handler registers a completion with the task store and returns, and the answer arrives when the task
   reaches a terminal state. The new `TaskStore::onTaskTerminal()` hook delivers that completion; its default blocks on
   `waitForTaskTerminal()`, so a store that does not override it keeps the behaviour of a blocking wait.
+- The request handlers of a `Server` run side by side on `Runtime::handlerExecutor()` of the server's runtime on
+  every transport, stdio included, and each answer is sent when its handler is done, so answers may leave in another
+  order than the requests came. Before, the stdio server handled one request at a time. With
+  `ServerConfiguration::sessionOptions.handlerConcurrency = jsonrpc::HandlerConcurrency::kSerial` they run one at a
+  time, in arrival order. `Server::handleRequest()` still runs the handler on the calling thread.
+- `StdioServerRunner`: the thread that reads stdin never waits for a handler. `stop()` cancels the server's tasks and
+  fails its outbound requests before it returns; on POSIX systems it interrupts the read of stdin. A line read after
+  `stop()` ends the run without being handled. A request whose handler produced no response is answered with an
+  internal error. A line rejected by the framing checks (an embedded newline, invalid UTF-8) is answered with a parse
+  error, like the other rejected lines, and a response that fails the framing checks answers its request with an
+  internal error. On Windows the read of stdin is not interrupted: `run()` returns when the next line or the end of
+  the input arrives, and `~StdioServerRunner` waits for it at most 1 s.
+- `HttpServerRuntime`, `StreamableHttpServer` and `StreamableHttpServerRunner` create no threads: connections are
+  served on the I/O executor of `HttpServerOptions::runtime` and request handlers run on its handler executor, also a
+  handler set with `HttpServerRuntime::setRequestHandler()`. `HttpServerOptions::workerThreadCount` only sizes the
+  private runtime a runner creates when no runtime is given (0, the default, uses `Runtime::shared()`). The runner
+  owns no thread pool, and a session it closes has its `Server` stopped without a wait on the thread that closed it.
+- HTTP server `stop()` (`HttpServerRuntime`, `StreamableHttpServerRunner`) may be called on every thread, also from a
+  handler. A `stop()` called from outside the server's work returns when the run has ended; a second such call, and
+  the destructor, wait for the first. A `stop()` called from inside the server's work while another one is in
+  progress returns at once. `isRunning()` is false from the moment a `stop()` begins; it does not tell that the stop
+  has finished. Once `HttpServerRuntime::stop()` has begun (the runner's `stop()` includes it), a request is answered
+  `503` without reaching its handler. Before that, when the runner's `stop()` begins, a request whose handler has
+  not started, also one whose legacy `RequestHandler` returned a future that is still pending, is answered at once
+  with the error "Server is shutting down.", and a request that reaches one of its servers later is refused the same
+  way; a running handler is waited for. `stop()` waits for a handler that answers its request later, also after a
+  token verification that waited; a `stop()` or the release of the last runner handle inside the handler that is to
+  answer a request returns only when `HttpServerOptions::deferredRequestTimeout` has answered that request with
+  `503`. A request still parked for its token verification is answered `503` at once.
+- HTTP runner sessions: a request for a session that is being closed gets `404`; after `stop()` and `start()`, a
+  session id of the earlier run gets `404` instead of the JSON-RPC error "Session not initialized". A legacy handler
+  whose future does not become ready is answered `503` after `deferredRequestTimeout` while the runner runs.
+- The `202` of an HTTP notification confirms that the notification was routed: its handler runs afterwards on the
+  handler executor. What a notification handler throws goes to the error reporter instead of turning into a `400`.
+- HTTP server authorization: the token verifier and `requiredScopesResolver` run on the thread that handles the
+  request (a handler thread of the runtime), with no lock of the server held, and may call back into the server. A
+  parked request is verified again at most once when its verification no longer matches it; if it still does not
+  match, it is answered `401` with `error="invalid_token"`. With an asynchronous verifier and no verification
+  executor, a request whose verification had to wait is answered `503` by `stop()` at once. A deferred request whose
+  server is gone when its verification completes is answered `503`.
+- `JwksCache` starts no thread: a key retrieval runs on `refreshExecutor`, on the thread inside `resolve()`, or for
+  `resolveAsync()` on the blocking executor of `JwksCacheOptions::runtime`. Each retrieval has a deadline, and
+  destroying the cache ends the retrieval of the built-in fetcher in flight without waiting for it.
+- Host name lookups of authorization and discovery requests run on four lookup threads that a runtime owning threads
+  starts with its first lookup; when all four are busy, the lookup runs on the calling thread. Stopping or destroying
+  an auth helper ends the SDK's own token, discovery and JWKS exchanges in flight without needing a free thread of
+  the runtime.
+- `LoopbackRedirectReceiver::stop()` ends a parked `waitForAuthorizationCode()` with a network-failure error; a
+  second concurrent waiter is refused; a moved-from receiver behaves like a stopped one.
+- Callers that wait for a token acquisition another caller runs have no deadline of their own unless the
+  application gives one (`CachingAccessTokenProvider` constructor with an acquisition wait timeout).
+- `Runtime::shared()` is never destroyed and never returns an empty pointer, also while the process exits: an exit
+  handler shuts it down, and afterwards `shared()` returns that runtime, shut down, on which calls fail at once
+  instead of waiting (`HttpServerRuntime::start()` and `HttpClientRuntime::execute()` of a response that may stay
+  open throw `std::runtime_error`). A schema compile that starts while the process exits is refused with
+  "Schema compilation is unavailable while the process exits."; validation against schemas compiled before keeps
+  working.
+
+### Security
+
+- The schema validator analyses every schema before it compiles it and refuses, with a diagnostic, what it cannot
+  evaluate within bounded recursion: reference cycles that apply subschemas to the same instance location,
+  references nested deeper than `SchemaValidationBudget::maxSchemaDepth` (192), and reference and identifier forms
+  whose resolution it does not reproduce (percent-encoded member names beside JSON pointer references, identifiers
+  with a JSON pointer fragment, duplicate identifiers or anchors, mixed dialects). It refuses instances nested deeper
+  than 1024 levels, `pattern` expressions over 2048 bytes or with groups nested deeper than 32, and `const`, `enum`
+  or `uniqueItems` values compared deeper than 8 levels. Evaluation runs inside the validator's error boundary. A
+  legitimate schema that uses one of these forms is refused too; `docs/concurrency.md` lists the bounds.
 
 ## [0.3.0] - 2026-12-05
 

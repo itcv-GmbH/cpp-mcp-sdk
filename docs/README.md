@@ -11,6 +11,8 @@ If you want to get up and running quickly with runnable examples, start here:
 ## Architecture & API Reference
 
 - **[API Overview](api_overview.md)** - Comprehensive explanation of the SDK's module boundaries, runners, ownership model, and threading behavior.
+- **[Concurrency and Lifetime](concurrency.md)** - The runtime and its executors, where application code runs, handler concurrency, blocking calls, what `stop()` and destruction guarantee, cancellation, process exit, and known limits.
+- **[Migrating to 0.3](migration_0.3.md)** - What an application written against 0.2.5 has to check: concurrent handlers on stdio, deprecated thread-pool options, the removed `StdioServerRunner::startAsync()`, stop behaviour, auth helpers, and schema validator refusals.
 - **[Extensions](extensions.md)** - The MCP extensions the SDK supports (Tasks, MCP Apps, Skills, Server Cards, OAuth Client Credentials, Enterprise-Managed Authorization), the built-in JWT verifier, how to enable each, and their limits.
 - **[Dependencies](dependencies.md)** - Lists the required and optional libraries (e.g., Boost, jsoncons, OpenSSL, yaml-cpp) and their integration strategy via Conan 2.
 

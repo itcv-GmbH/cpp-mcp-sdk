@@ -110,7 +110,13 @@ auto Server::create(lifecycle::session::SessionOptions options) -> std::shared_p
 
 auto Server::create(ServerConfiguration configuration) -> std::shared_ptr<Server>
 {
-  auto session = std::make_shared<lifecycle::Session>(configuration.sessionOptions);
+  // The session runs on the server's runtime unless its options name one.
+  lifecycle::session::SessionOptions sessionOptions = configuration.sessionOptions;
+  if (sessionOptions.runtime == nullptr)
+  {
+    sessionOptions.runtime = resolveServerRuntime(configuration);
+  }
+  auto session = std::make_shared<lifecycle::Session>(std::move(sessionOptions));
   return std::make_shared<Server>(std::move(session), std::move(configuration));
 }
 
@@ -513,6 +519,22 @@ auto Server::Core::cancelTasksThenStopOutboundRequests() -> void
   // trips) and reject new ones before joining workers so workers awaiting
   // Server::sendRequest().get() cannot deadlock shutdown.
   router_.stopOutboundRequests("Server is shutting down.");
+}
+
+auto Server::Core::isCallingThreadInside() const noexcept -> bool
+{
+  if (jsonrpc::detail::RouterAccess::isCallingThreadInside(router_))
+  {
+    return true;
+  }
+  if (!taskWorkers_)
+  {
+    return false;
+  }
+  // Task work runs as a frame of the epoch it was started in; asking an epoch
+  // about the calling thread takes no lock.
+  const std::scoped_lock lock(taskWorkers_->mutex);
+  return std::any_of(taskEpochs_.begin(), taskEpochs_.end(), [](const std::shared_ptr<::mcp::detail::AsyncScope> &epoch) -> bool { return epoch->isCurrentThreadActive(); });
 }
 
 auto Server::Core::cancelTaskWorkers() -> void

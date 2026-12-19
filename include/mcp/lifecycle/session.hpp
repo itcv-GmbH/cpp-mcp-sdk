@@ -86,8 +86,8 @@ namespace lifecycle
  *
  * @par Handler Threading:
  * The Session does not run handlers. Where callbacks run is decided by the
- * Router and the Client or Server that use the Session: on transport I/O
- * threads or on their internal worker threads, depending on the transport.
+ * Router and the Client or Server that use the Session: on the handler
+ * executor of their runtime (see client::Client and server::Server).
  *
  * @section Exceptions
  *

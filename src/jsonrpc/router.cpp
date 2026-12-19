@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -31,6 +32,7 @@
 #include "mcp/detail/async_scope.hpp"
 #include "mcp/detail/cancel_source.hpp"
 #include "mcp/detail/completion.hpp"
+#include "mcp/jsonrpc/detail/router_sync_hook.hpp"
 #include "mcp/jsonrpc/error_factories.hpp"
 #include "mcp/jsonrpc/message.hpp"
 #include "mcp/jsonrpc/notification.hpp"
@@ -342,6 +344,43 @@ static auto invokeSenderSafely(const std::shared_ptr<const OutboundMessageSender
   }
 }
 
+/// The hook setRouterSyncHook() installed. Never destroyed: a router may run while the process
+/// exits.
+struct RouterSyncHookSlot
+{
+  std::atomic<bool> installed {false};
+  /// Read and written with std::atomic_load() and std::atomic_store().
+  std::shared_ptr<const std::function<void(RouterSyncPoint, const Request &)>> hook;
+};
+
+static auto routerSyncHookSlot() -> RouterSyncHookSlot &
+{
+  static RouterSyncHookSlot *const slot = std::make_unique<RouterSyncHookSlot>().release();
+  return *slot;
+}
+
+/// Runs the hook setRouterSyncHook() installed, if any; what it throws goes to @p errorReporter.
+static auto runRouterSyncHook(RouterSyncPoint point, const Request &request, const ErrorReporter &errorReporter) noexcept -> void
+{
+  const RouterSyncHookSlot &slot = routerSyncHookSlot();
+  if (!slot.installed.load(std::memory_order_acquire))
+  {
+    return;
+  }
+  try
+  {
+    const std::shared_ptr<const std::function<void(RouterSyncPoint, const Request &)>> hook = std::atomic_load(&slot.hook);
+    if (hook != nullptr && *hook)
+    {
+      (*hook)(point, request);
+    }
+  }
+  catch (...)
+  {
+    reportCurrentException(errorReporter, "Router (sync hook)");
+  }
+}
+
 }  // namespace detail
 
 /// Protocol core shared by a `Router` handle and the work it has scheduled.
@@ -428,8 +467,9 @@ private:
     bool taskAugmented = false;
     bool cancelled = false;
     bool removed = false;
-    /// True while runInboundHandler() is invoking this entry's handler, on either dispatch
-    /// path. sweepInbound() leaves such an entry alone: the handler answers it.
+    /// True from the step in which a thread takes the request to run its handler (the start
+    /// taken in startInbound(), or the admission of the inline path) until the handler returned,
+    /// on either dispatch path. sweepInbound() leaves such an entry alone: the handler answers it.
     bool handlerRunning = false;
     std::optional<RequestId> progressToken;
     std::optional<double> lastEmittedProgress;
@@ -1845,6 +1885,11 @@ private:
       queuedStart->handler = admission.handler;
       entry->start = std::move(queuedStart);
     }
+    else
+    {
+      // The calling thread runs the handler next: the request is taken in this step.
+      entry->handlerRunning = true;
+    }
     entry->completion = std::move(completion);
     admission.entry = std::move(entry);
     return admission;
@@ -1961,6 +2006,12 @@ private:
       {
         removeInboundLocked(*entry);
       }
+      else
+      {
+        // Taken in the same step as the start: no sweep finds the request neither queued nor
+        // running between here and the handler call.
+        entry->handlerRunning = true;
+      }
     }
     if (closed)
     {
@@ -1970,9 +2021,11 @@ private:
     runInboundHandler(entry, *start->handler, start->context, start->request);
   }
 
-  /// Calls @p handler on the current thread, inside the caller's frame.
+  /// Calls @p handler on the current thread, inside the caller's frame, for a request the
+  /// caller marked as running its handler (InboundEntry::handlerRunning).
   auto runInboundHandler(const std::shared_ptr<InboundEntry> &entry, const AsyncRequestHandler &handler, const RequestContext &context, const Request &request) -> void
   {
+    detail::runRouterSyncHook(detail::RouterSyncPoint::kInboundHandlerStarting, request, errorReporter_);
     Responder responder;
     try
     {
@@ -1982,10 +2035,6 @@ private:
     {
       rejectInbound(entry, "Failed to dispatch inbound request.");
       return;
-    }
-    {
-      const std::scoped_lock lock(mutex_);
-      entry->handlerRunning = true;
     }
     try
     {
@@ -2403,6 +2452,18 @@ auto detail::RouterAccess::whenIdle(Router &router, std::function<void()> callba
     return;
   }
   core->whenIdle(std::move(callback));
+}
+
+auto detail::setRouterSyncHook(std::function<void(RouterSyncPoint, const Request &)> hook) -> void
+{
+  RouterSyncHookSlot &slot = routerSyncHookSlot();
+  std::shared_ptr<const std::function<void(RouterSyncPoint, const Request &)>> installed;
+  if (hook)
+  {
+    installed = std::make_shared<const std::function<void(RouterSyncPoint, const Request &)>>(std::move(hook));
+  }
+  slot.installed.store(installed != nullptr, std::memory_order_release);
+  std::atomic_store(&slot.hook, std::move(installed));
 }
 
 }  // namespace mcp::jsonrpc

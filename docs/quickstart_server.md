@@ -32,7 +32,7 @@ For an end-to-end protocol check, run the [example's smoke test](../examples/sim
 The SDK provides three high-level runners that handle transport lifecycle and session management:
 
 - **STDIO Runner** (`mcp::server::StdioServerRunner`): Guarantees no logs to stdout (logs go to stderr), serializes all stdout writes (responses, outbound notifications, subscription fan-out, and error responses) through one output channel, creates one `Server` instance per `run()` call, and stops the server before closing the output channel on exit.
-- **HTTP Runner** (`mcp::server::StreamableHttpServerRunner`): Provides `start()`/`stop()` methods and, when `requireSessionId=true` (default `false`), creates one `mcp::Server` per `MCP-Session-Id` via a `ServerFactory` for multi-client isolation (`2026-07-28` stateless requests share a single `Server` without session IDs). Offloads per-session `Server::stop()` calls (on HTTP `DELETE`, 404 cleanup, or idle/LRU eviction) onto a background pool so unrelated sessions are not stalled waiting for task workers.
+- **HTTP Runner** (`mcp::server::StreamableHttpServerRunner`): Provides `start()`/`stop()` methods and, when `requireSessionId=true` (default `false`), creates one `mcp::Server` per `MCP-Session-Id` via a `ServerFactory` for multi-client isolation (`2026-07-28` stateless requests share a single `Server` without session IDs). Stops a session's `Server` (on HTTP `DELETE`, 404 cleanup, or idle/LRU eviction) without a wait on any thread, so unrelated sessions are not stalled while its handlers and task work end.
 - **Combined Runner** (`mcp::server::CombinedServerRunner`): Supports starting STDIO, HTTP, or both in a single process. Shares a `ServerFactory` across transports.
 
 ## Prerequisites
@@ -55,7 +55,7 @@ cmake --build build/ci --target mcp_sdk_example_stdio_server mcp_sdk_example_htt
 
 ## Run a stdio server
 
-The stdio server example uses `mcp::server::StdioServerRunner`, which guarantees no logs go to stdout (they are written to stderr) and serializes all stdout writes through a single output channel closed on exit. The runner creates one `Server` instance per `run()` call, calls `start()` before processing messages, and calls `Server::stop()` when `run()` exits. `Server::stop()` and `~Server()` cancel and join in-flight task workers, so a tool task handler that ignores cancellation and blocks indefinitely in user code will block shutdown indefinitely.
+The stdio server example uses `mcp::server::StdioServerRunner`, which guarantees no logs go to stdout (they are written to stderr) and serializes all stdout writes through a single output channel closed on exit. The runner creates one `Server` instance per `run()` call, calls `start()` before processing messages, and calls `Server::stop()` when `run()` exits. Request handlers run side by side on the server's runtime, so answers may leave in another order than the requests came; set `ServerConfiguration::sessionOptions.handlerConcurrency` to `mcp::jsonrpc::HandlerConcurrency::kSerial` for one at a time. `Server::stop()` and `~Server()` cancel the tasks and wait for the handlers and task work that are running, so a handler that ignores cancellation and blocks indefinitely in user code blocks shutdown indefinitely. Threads, ordering and shutdown are described in [Concurrency and Lifetime](concurrency.md).
 
 Start the example:
 
@@ -174,7 +174,7 @@ Start the example:
 ```
 
 The server starts:
-- HTTP server on `127.0.0.1:8080/mcp` (background thread)
+- HTTP server on `127.0.0.1:8080/mcp` (served by the threads of the process's shared runtime)
 - STDIO transport reading from stdin (on a joinable thread while the main thread waits for EOF or `SIGINT`)
 
 The example demonstrates:

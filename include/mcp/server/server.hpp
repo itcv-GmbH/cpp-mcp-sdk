@@ -45,6 +45,22 @@
 namespace mcp::server
 {
 
+/**
+ * @brief An MCP server: tools, resources, prompts, tasks and subscriptions over one session.
+ *
+ * @section Thread Safety
+ *
+ * @par Thread-Safety Classification: Thread-safe
+ *
+ * Every public method may be called from any thread, also from inside the server's own
+ * handlers and task work. A runner hands each request to the handler executor of the server's
+ * runtime (ServerConfiguration::runtime): handlers of different requests run at the same time
+ * unless lifecycle::session::SessionOptions::handlerConcurrency is
+ * jsonrpc::HandlerConcurrency::kSerial, and no handler runs under a lock of the server.
+ * handleRequest() runs the handler on the calling thread. Task work runs on the handler
+ * executor too. What stop() and the destructor guarantee is described at stop(); dropping the
+ * last handle inside a handler or task work is allowed.
+ */
 class MCP_SDK_EXPORT Server
 {
 public:
@@ -67,9 +83,15 @@ public:
 
   /// Runs the start validators (validateStart), then starts the session.
   auto start() -> void;
-  /// Closes open subscriptions, aborts in-flight outbound requests, cancels in-flight task workers, and joins them; a user handler that ignores cancellation and blocks forever in
-  /// user code will block stop() and ~Server() indefinitely. A request whose handler is running when the server stops - also one whose handler stops the server or drops its
-  /// last handle - is answered with that handler's own result, whichever thread runs the handler; the other pending requests are answered with an error.
+  /// Stops the server: no request handler or task work starts any more, the tasks are cancelled,
+  /// outbound requests end with an error, open subscriptions are closed, and stop() waits for the
+  /// handlers and task work that run - not for the call it is made from, so a handler or task
+  /// work may call it, and two that call it at the same time do not wait for each other. A
+  /// handler that ignores cancellation and blocks holds stop() and ~Server() for as long. A
+  /// request whose handler is running when the server stops - also one whose handler stops the
+  /// server or drops its last handle - is answered with that handler's own result, whichever
+  /// thread runs the handler; the other pending requests are answered with an error. A stopped
+  /// server cannot be started again.
   auto stop() -> void;
 
   /// Runs every start validator in name order without starting anything;
@@ -87,8 +109,10 @@ public:
 
   auto setOutboundMessageSender(jsonrpc::OutboundMessageSender sender) -> void;
 
-  /// Apply shared thread pools to the embedded Router (ignored once `Runtime`
-  /// drives router execution; configure `ServerConfiguration::runtime` instead).
+  /// Deprecated no-op (retained for source compatibility): the server creates no
+  /// thread pool and runs its work on its runtime (`ServerConfiguration::runtime`).
+  /// Still throws std::invalid_argument when exactly one of the pools is set.
+  [[deprecated("Ignored; configure ServerConfiguration::runtime instead")]]
   // NOLINTNEXTLINE(readability-convert-member-functions-to-static,performance-unnecessary-value-param)
   auto applySharedThreadPools(std::shared_ptr<boost::asio::thread_pool> completionPool, std::shared_ptr<boost::asio::thread_pool> timeoutPool) -> void
   {
@@ -201,10 +225,12 @@ public:
 
 private:
   friend class SimpleServer;
-  // The runner cancels its servers' tasks and ends their outbound requests before it joins its HTTP I/O threads.
+  // The runner hands requests to its servers' cores without blocking, cancels their tasks and
+  // ends their outbound requests when it stops, and stops a closed session's server without
+  // waiting for it.
   friend class StreamableHttpServerRunner;
-  // The stdio runner ends its server's tasks and outbound requests the same way at stop() and
-  // at destruction (STD-1), before it waits for a read loop still running on another thread.
+  // The stdio runner hands requests to its server's core the same way and ends the server's
+  // tasks and outbound requests at stop() and at destruction.
   friend class StdioServerRunner;
 
   /// State and work of a `Server`. The public `Server` is a handle over one

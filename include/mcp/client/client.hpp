@@ -481,9 +481,10 @@ public:
   /// transport and the pending requests at the end of @p timeout: that stop goes on, and
   /// this call has changed nothing.
   /// @p timeout bounds what the call waits for, not what it runs itself: the stop() of a
-  /// transport of the application, the shutdown of a stdio child (transport::StdioClientOptions),
-  /// the session DELETE (at most as long as @p timeout leaves), and the queued callbacks that
-  /// a call on runtime::Runtime::manual() or on a thread of the handler executor runs.
+  /// transport of the application, the shutdown of a stdio child (with the default waits of
+  /// transport::StdioSubprocessShutdownOptions), the session DELETE (at most as long as
+  /// @p timeout leaves), and the queued callbacks that a call on runtime::Runtime::manual() or
+  /// on a thread of the handler executor runs.
   [[nodiscard]] auto stop(std::chrono::milliseconds timeout) -> bool;
   auto sendRequest(std::string method, jsonrpc::JsonValue params, lifecycle::session::RequestOptions options = {}) -> std::future<jsonrpc::Response>;
   auto sendRequestAsync(std::string method, jsonrpc::JsonValue params, const lifecycle::session::ResponseCallback &callback, lifecycle::session::RequestOptions options = {})
