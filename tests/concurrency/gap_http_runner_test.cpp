@@ -4066,6 +4066,26 @@ auto awaitShutDown(const mcp::runtime::Runtime &runtime) -> bool
 
 }  // namespace
 
+namespace
+{
+
+/// How the call that unrelated work made on the runner ended.
+enum class UnrelatedCallOutcome : std::uint8_t
+{
+  kReturned,
+  kRuntimeError,
+  kOtherError,
+};
+
+struct UnrelatedCall
+{
+  Gate entered;
+  Gate returned;
+  std::atomic<UnrelatedCallOutcome> outcome {UnrelatedCallOutcome::kReturned};
+};
+
+}  // namespace
+
 // Work unrelated to the runner on a handler thread of its runtime - neither the runner's work nor
 // an I/O thread - may stop or start the runner while another stop() is in progress, and then
 // waits for that stop(). Once the runtime is shut down, that stop() waits until the runtime's
@@ -4103,19 +4123,7 @@ TEST_CASE(
     });
   const bool stopUnderWay = rig->awaitStopUnderWay();
 
-  enum class Outcome : std::uint8_t
-  {
-    kReturned,
-    kRuntimeError,
-    kOtherError,
-  };
-  struct Unrelated
-  {
-    Gate entered;
-    Gate returned;
-    std::atomic<Outcome> outcome {Outcome::kReturned};
-  };
-  const auto unrelated = std::make_shared<Unrelated>();
+  const auto unrelated = std::make_shared<UnrelatedCall>();
   mcp::server::StreamableHttpServerRunner *const target = &runner;
   boost::asio::post(runtime->handlerExecutor(),
                     [target, unrelated, viaStart]() -> void
@@ -4134,11 +4142,11 @@ TEST_CASE(
                       }
                       catch (const std::runtime_error &)
                       {
-                        unrelated->outcome.store(Outcome::kRuntimeError);
+                        unrelated->outcome.store(UnrelatedCallOutcome::kRuntimeError);
                       }
                       catch (...)
                       {
-                        unrelated->outcome.store(Outcome::kOtherError);
+                        unrelated->outcome.store(UnrelatedCallOutcome::kOtherError);
                       }
                       unrelated->returned.open();
                     });
@@ -4167,7 +4175,7 @@ TEST_CASE(
   REQUIRE(entered);
   REQUIRE(shutDown);
   CHECK_FALSE(returnedWhileHeld);
-  CHECK(unrelated->outcome.load() == (viaStart ? Outcome::kRuntimeError : Outcome::kReturned));
+  CHECK(unrelated->outcome.load() == (viaStart ? UnrelatedCallOutcome::kRuntimeError : UnrelatedCallOutcome::kReturned));
   CHECK_FALSE(runner.isRunning());
   CHECK(portRebindable(port));
   // The connection of the tool call ends without an answer: nothing answers it any more.
