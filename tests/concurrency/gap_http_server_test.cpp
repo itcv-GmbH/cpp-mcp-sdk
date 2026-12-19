@@ -26,15 +26,18 @@
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/address_v4.hpp>
 #include <boost/asio/ip/tcp.hpp>
+#include <boost/asio/post.hpp>
 #include <boost/asio/strand.hpp>
 #include <boost/beast/core.hpp>
 #include <boost/beast/http.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <mcp/auth/all.hpp>
 #include <mcp/jsonrpc/all.hpp>
+#include <mcp/runtime/runtime.hpp>
 #include <mcp/sdk/meta.hpp>
 #include <mcp/transport/all.hpp>
 
+#include "cm_runner_form.hpp"
 #include "cm_support.hpp"
 
 // NOLINTBEGIN(llvm-prefer-static-over-anonymous-namespace, cppcoreguidelines-avoid-magic-numbers, readability-magic-numbers,
@@ -340,15 +343,17 @@ auto textResponse(std::uint16_t status, std::string body) -> mcp_http::ServerRes
   return response;
 }
 
-/// What one client saw: the status and body, or nothing when the connection ended without a response.
+/// What one client saw: the status, body and WWW-Authenticate challenge, or nothing when the
+/// connection ended without a response.
 struct Reply
 {
   bool answered = false;
   unsigned status = 0;
   std::string body;
+  std::string challenge;
 };
 
-auto post(std::uint16_t port, std::string body = "{}", std::optional<std::string> bearerToken = std::nullopt, const std::string &target = "/mcp") -> Reply
+auto roundTrip(beast_http::verb method, std::uint16_t port, std::string body, std::optional<std::string> bearerToken, const std::string &target) -> Reply
 {
   Reply reply;
   try
@@ -358,7 +363,7 @@ auto post(std::uint16_t port, std::string body = "{}", std::optional<std::string
     stream.expires_after(kClientTimeout);
     stream.connect({asio::ip::address_v4::loopback(), port});
 
-    beast_http::request<beast_http::string_body> request {beast_http::verb::post, target, 11};
+    beast_http::request<beast_http::string_body> request {method, target, 11};
     request.set(beast_http::field::host, "127.0.0.1");
     request.set(beast_http::field::content_type, "application/json");
     if (bearerToken.has_value())
@@ -375,12 +380,18 @@ auto post(std::uint16_t port, std::string body = "{}", std::optional<std::string
     reply.answered = true;
     reply.status = response.result_int();
     reply.body = response.body();
+    reply.challenge = std::string(response[beast_http::field::www_authenticate]);
   }
   catch (const std::exception &)  // NOLINT(bugprone-empty-catch) - the connection ended without a response
   {
   }
 
   return reply;
+}
+
+auto post(std::uint16_t port, std::string body = "{}", std::optional<std::string> bearerToken = std::nullopt, const std::string &target = "/mcp") -> Reply
+{
+  return roundTrip(beast_http::verb::post, port, std::move(body), std::move(bearerToken), target);
 }
 
 auto postAsync(std::uint16_t port, std::string body = "{}", std::optional<std::string> bearerToken = std::nullopt, std::string target = "/mcp") -> std::future<Reply>
@@ -1290,6 +1301,1462 @@ TEST_CASE("http runtime: a start that cannot bind throws and leaves no bound por
   REQUIRE(reply.body == "ok");
   runtime.stop();
   REQUIRE_FALSE(runtime.isRunning());
+}
+
+// --- Second-pass re-deferral on the runner's request form -------------------------------------------
+
+namespace
+{
+
+/// Bound for the hold of a pass's result (cm_support::LateFirstPassResult).
+constexpr std::chrono::milliseconds kHoldLimit {5000};
+/// How long a case holds a pass of a deferred request on its way before it concludes that stop()
+/// waits for that pass: stop()'s cancel reaches the request's connection well within it, and a
+/// stop() that settled the request under the pass returns within it.
+constexpr std::chrono::milliseconds kStopRaceHold {500};
+
+/// Accepts every token, grants mcp:read and mcp:write, and counts its calls.
+class GrantingVerifier final : public mcp::auth::OAuthTokenVerifier
+{
+public:
+  auto verifyToken(const mcp::auth::OAuthTokenVerificationRequest & /*request*/) const -> mcp::auth::OAuthTokenVerificationResult override
+  {
+    calls_.fetch_add(1U);
+    mcp::auth::OAuthTokenVerificationResult result;
+    result.status = mcp::auth::OAuthTokenVerificationStatus::kValid;
+    result.audienceBound = true;
+    result.authorizationContext.taskIsolationKey = "principal-a";
+    result.authorizationContext.grantedScopes.values = {"mcp:read", "mcp:write"};
+    return result;
+  }
+
+  [[nodiscard]] auto calls() const -> std::size_t { return calls_.load(); }
+
+private:
+  mutable std::atomic<std::size_t> calls_ {0U};
+};
+
+/// A server whose verification executor runs each task at once on the thread that hands it over:
+/// every request is deferred for its verification and resumed before the pass that deferred it
+/// returns.
+auto deferringServer(const std::shared_ptr<GrantingVerifier> &verifier, mcp::auth::OAuthRequiredScopeResolver scopes = {}) -> std::shared_ptr<mcp_http::StreamableHttpServer>
+{
+  mcp_http::StreamableHttpServerOptions options;
+  options.http.authorization = authorizationOptions(verifier);
+  options.http.authorization->protectedResourceMetadata.scopesSupported.values = {"mcp:read", "mcp:write"};
+  options.http.authorization->tokenVerificationExecutor = [](const std::function<void()> &task) -> void { task(); };
+  options.http.authorization->requiredScopesResolver = std::move(scopes);
+  return std::make_shared<mcp_http::StreamableHttpServer>(options);
+}
+
+auto scopeSet(std::vector<std::string> values) -> mcp::auth::OAuthScopeSet
+{
+  mcp::auth::OAuthScopeSet scopes;
+  scopes.values = std::move(values);
+  return scopes;
+}
+
+/// The first call requires "mcp:read", every later call "mcp:read mcp:write": the second pass of a
+/// deferred request no longer matches its verification and verifies again, once.
+auto scopesWidenedAfterFirstCall() -> mcp::auth::OAuthRequiredScopeResolver
+{
+  const auto calls = std::make_shared<std::atomic<std::size_t>>(0U);
+  return [calls](const mcp::auth::OAuthAuthorizationRequestContext & /*request*/) -> mcp::auth::OAuthScopeSet
+  { return calls->fetch_add(1U) == 0U ? scopeSet({"mcp:read"}) : scopeSet({"mcp:read", "mcp:write"}); };
+}
+
+/// Every call requires other scopes than the call before it: no verification matches the pass
+/// that follows it.
+auto scopesChangingOnEveryCall() -> mcp::auth::OAuthRequiredScopeResolver
+{
+  const auto calls = std::make_shared<std::atomic<std::size_t>>(0U);
+  return [calls](const mcp::auth::OAuthAuthorizationRequestContext & /*request*/) -> mcp::auth::OAuthScopeSet
+  { return calls->fetch_add(1U) % 2U == 0U ? scopeSet({"mcp:read"}) : scopeSet({"mcp:read", "mcp:write"}); };
+}
+
+auto pingResult(const mcp::jsonrpc::Request &request) -> mcp_http::StreamableRequestResult
+{
+  mcp_http::StreamableRequestResult result;
+  mcp::jsonrpc::SuccessResponse response;
+  response.id = request.id;
+  response.result = mcp::jsonrpc::JsonValue::object();
+  result.response = response;
+  return result;
+}
+
+/// Defers every request and answers it from a task on the runtime's handler executor, as the
+/// runner's ServerCore::asyncHandleRequest does. Holds the runtime weakly: the server must not
+/// own the runtime its continuations run on.
+auto answerOnHandlerExecutor(const std::shared_ptr<mcp::runtime::Runtime> &runtime) -> mcp_http::StreamableDeferrableRequestHandler
+{
+  const std::weak_ptr<mcp::runtime::Runtime> weakRuntime = runtime;
+  return [weakRuntime](const mcp::jsonrpc::RequestContext & /*context*/,
+                       const mcp::jsonrpc::Request &request,
+                       mcp_http::StreamableRequestResume resume) -> std::optional<mcp_http::StreamableRequestResult>
+  {
+    const std::shared_ptr<mcp::runtime::Runtime> owner = weakRuntime.lock();
+    if (!owner)
+    {
+      return pingResult(request);
+    }
+
+    asio::post(owner->handlerExecutor(), [request, resume = std::move(resume)]() -> void { resume(pingResult(request)); });
+    return std::nullopt;
+  };
+}
+
+/// A request handler that defers every request and answers it only when the case calls
+/// answerAll(). Requests still deferred when this object is destroyed are never answered.
+class HeldStreamableAnswers
+{
+public:
+  HeldStreamableAnswers() = default;
+  HeldStreamableAnswers(const HeldStreamableAnswers &) = delete;
+  HeldStreamableAnswers(HeldStreamableAnswers &&) = delete;
+  auto operator=(const HeldStreamableAnswers &) -> HeldStreamableAnswers & = delete;
+  auto operator=(HeldStreamableAnswers &&) -> HeldStreamableAnswers & = delete;
+
+  /// A kept resume reaches the server that keeps this handler; dropping the resumes ends that cycle.
+  ~HeldStreamableAnswers()
+  {
+    std::vector<Held> held;
+    {
+      const std::scoped_lock lock(state_->mutex);
+      held.swap(state_->held);
+    }
+  }
+
+  [[nodiscard]] auto handler() const -> mcp_http::StreamableDeferrableRequestHandler
+  {
+    const std::shared_ptr<State> state = state_;
+    return [state](const mcp::jsonrpc::RequestContext & /*context*/,
+                   const mcp::jsonrpc::Request &request,
+                   mcp_http::StreamableRequestResume resume) -> std::optional<mcp_http::StreamableRequestResult>
+    {
+      {
+        const std::scoped_lock lock(state->mutex);
+        state->held.push_back(Held {request, std::move(resume)});
+      }
+      state->changed.notify_all();
+      return std::nullopt;
+    };
+  }
+
+  /// Waits (at most kWait) until the handler deferred a request.
+  [[nodiscard]] auto awaitDeferred() const -> bool
+  {
+    std::unique_lock<std::mutex> lock(state_->mutex);
+    return state_->changed.wait_for(lock, kWait, [this]() -> bool { return !state_->held.empty(); });
+  }
+
+  /// Answers every deferred request with its ping result, on the calling thread.
+  auto answerAll() const -> void
+  {
+    std::vector<Held> held;
+    {
+      const std::scoped_lock lock(state_->mutex);
+      held.swap(state_->held);
+    }
+
+    for (const Held &entry : held)
+    {
+      entry.resume(pingResult(entry.request));
+    }
+  }
+
+private:
+  struct Held
+  {
+    mcp::jsonrpc::Request request;
+    mcp_http::StreamableRequestResume resume;
+  };
+
+  struct State
+  {
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::vector<Held> held;
+  };
+
+  std::shared_ptr<State> state_ = std::make_shared<State>();
+};
+
+auto hasJsonRpcResult(const Reply &reply) -> bool
+{
+  return reply.body.find("\"jsonrpc\"") != std::string::npos && reply.body.find("\"result\"") != std::string::npos;
+}
+
+}  // namespace
+
+TEST_CASE("http runtime: a second pass whose handler defers delivers the handler's answer when the pass's own result reaches the connection after it", "[concurrency][gap]")
+{
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = mcp::runtime::Runtime::create();
+  const auto verifier = std::make_shared<GrantingVerifier>();
+  const std::shared_ptr<mcp_http::StreamableHttpServer> server = deferringServer(verifier);
+  server->setDeferrableRequestHandler(answerOnHandlerExecutor(runtime));
+  mcp_http::HttpServerOptions options = runtimeOptions();
+  options.runtime = runtime;
+  mcp_http::HttpServerRuntime httpRuntime(options);
+  const cm_support::LateFirstPassResult order(kHoldLimit);
+  order.install(httpRuntime, server);
+  httpRuntime.start();
+
+  const Reply reply = post(httpRuntime.localPort(), pingBody(1), std::string("token"));
+  // The second pass deferred the request again (its handler defers), and its result reached
+  // the connection after the handler's answer had.
+  const bool ordered = order.firstPostedLast();
+  httpRuntime.stop();
+
+  REQUIRE(ordered);
+  REQUIRE(reply.answered);
+  CHECK(reply.status == 200U);
+  CHECK(hasJsonRpcResult(reply));
+  CHECK(verifier->calls() == 1U);
+}
+
+TEST_CASE("http runtime: a second pass that verifies again delivers the answer when the pass's own result reaches the connection after it", "[concurrency][gap]")
+{
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = mcp::runtime::Runtime::create();
+  const auto verifier = std::make_shared<GrantingVerifier>();
+  const std::shared_ptr<mcp_http::StreamableHttpServer> server = deferringServer(verifier, scopesWidenedAfterFirstCall());
+  server->setRequestHandler(pingHandler());
+  mcp_http::HttpServerOptions options = runtimeOptions();
+  options.runtime = runtime;
+  mcp_http::HttpServerRuntime httpRuntime(options);
+  const cm_support::LateFirstPassResult order(kHoldLimit);
+  order.install(httpRuntime, server);
+  httpRuntime.start();
+
+  const Reply reply = post(httpRuntime.localPort(), pingBody(1), std::string("token"));
+  // The second pass deferred the request again (it verifies again), and its result reached the
+  // connection after the answer of the pass that ran with the repeated verification.
+  const bool ordered = order.firstPostedLast();
+  httpRuntime.stop();
+
+  REQUIRE(ordered);
+  REQUIRE(reply.answered);
+  CHECK(reply.status == 200U);
+  CHECK(hasJsonRpcResult(reply));
+  CHECK(verifier->calls() == 2U);
+}
+
+TEST_CASE("http runtime: a request whose repeated verification does not match it either is refused with 401 invalid_token instead of being verified again", "[concurrency][gap]")
+{
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = mcp::runtime::Runtime::create();
+  const auto verifier = std::make_shared<GrantingVerifier>();
+  const std::shared_ptr<mcp_http::StreamableHttpServer> server = deferringServer(verifier, scopesChangingOnEveryCall());
+  server->setRequestHandler(pingHandler());
+  mcp_http::HttpServerOptions options = runtimeOptions();
+  options.runtime = runtime;
+  // Ends a request that is verified over and over well before the client gives up.
+  options.deferredRequestTimeout = std::chrono::seconds(5);
+  mcp_http::HttpServerRuntime httpRuntime(options);
+  cm_support::installRunnerForm(httpRuntime, server);
+  httpRuntime.start();
+
+  const Reply reply = post(httpRuntime.localPort(), pingBody(1), std::string("token"));
+  httpRuntime.stop();
+
+  REQUIRE(reply.answered);
+  CHECK(reply.status == 401U);
+  CHECK(reply.challenge.find("error=\"invalid_token\"") != std::string::npos);
+  // The first pass's verification and the second pass's repeated one.
+  CHECK(verifier->calls() == 2U);
+}
+
+// --- What a deferred pass holds, and the answers application results enter the delivery as ---------
+
+namespace
+{
+
+/// Grants every token, never at once: each verification is parked with its completion until
+/// completeAll() completes it, which a case may never do.
+class ParkingVerifier final : public mcp::auth::OAuthAsyncTokenVerifier
+{
+public:
+  auto verifyToken(const mcp::auth::OAuthTokenVerificationRequest & /*request*/) const -> mcp::auth::OAuthTokenVerificationResult override { return granted(); }
+
+  auto verifyTokenAsync(const mcp::auth::OAuthTokenVerificationRequest & /*request*/, mcp::auth::OAuthTokenVerificationCallback completion) const
+    -> std::optional<mcp::auth::OAuthTokenVerificationResult> override
+  {
+    {
+      const std::scoped_lock lock(mutex_);
+      parked_.push_back(std::move(completion));
+    }
+    arrived_.notify_all();
+    return std::nullopt;
+  }
+
+  [[nodiscard]] auto parked() const -> std::size_t
+  {
+    const std::scoped_lock lock(mutex_);
+    return parked_.size();
+  }
+
+  /// Waits (at most kWait) until a verification is parked.
+  [[nodiscard]] auto awaitParked() const -> bool
+  {
+    std::unique_lock<std::mutex> lock(mutex_);
+    return arrived_.wait_for(lock, kWait, [this]() -> bool { return !parked_.empty(); });
+  }
+
+  /// Completes every parked verification on the calling thread.
+  auto completeAll() const -> void
+  {
+    std::vector<mcp::auth::OAuthTokenVerificationCallback> completions;
+    {
+      const std::scoped_lock lock(mutex_);
+      completions.swap(parked_);
+    }
+
+    for (const mcp::auth::OAuthTokenVerificationCallback &completion : completions)
+    {
+      completion(granted());
+    }
+  }
+
+private:
+  static auto granted() -> mcp::auth::OAuthTokenVerificationResult
+  {
+    mcp::auth::OAuthTokenVerificationResult result;
+    result.status = mcp::auth::OAuthTokenVerificationStatus::kValid;
+    result.audienceBound = true;
+    result.authorizationContext.taskIsolationKey = "principal-a";
+    result.authorizationContext.grantedScopes.values = {"mcp:read", "mcp:write"};
+    return result;
+  }
+
+  mutable std::mutex mutex_;
+  mutable std::condition_variable arrived_;
+  mutable std::vector<mcp::auth::OAuthTokenVerificationCallback> parked_;
+};
+
+/// A server whose verifications go to @p verifier, so that every request is deferred until it
+/// completes them. The verifier is reachable only through @p verifier and the server.
+auto parkingServer(const std::shared_ptr<ParkingVerifier> &verifier, mcp::auth::OAuthRequiredScopeResolver scopes = {}) -> std::shared_ptr<mcp_http::StreamableHttpServer>
+{
+  mcp_http::StreamableHttpServerOptions options;
+  options.http.authorization = authorizationOptions(verifier);
+  options.http.authorization->protectedResourceMetadata.scopesSupported.values = {"mcp:read", "mcp:write"};
+  options.http.authorization->requiredScopesResolver = std::move(scopes);
+  return std::make_shared<mcp_http::StreamableHttpServer>(options);
+}
+
+constexpr std::string_view kStatusZeroRoutePath = "/mcp/status-zero";
+
+/// A GET route behind authorization whose handler answers status 0, which is no HTTP status code.
+auto statusZeroRoute() -> mcp_http::HttpRoute
+{
+  mcp_http::HttpRoute route;
+  route.path = std::string(kStatusZeroRoutePath);
+  route.handler = [](const mcp_http::ServerRequest & /*request*/) -> mcp_http::ServerResponse { return textResponse(0, "status zero"); };
+  return route;
+}
+
+auto getStatusZeroRoute(std::uint16_t port) -> Reply
+{
+  return roundTrip(beast_http::verb::get, port, {}, std::string("token"), std::string(kStatusZeroRoutePath));
+}
+
+/// Bound for a request the deferred wait keeps standing: it then ends in the deadline's 503,
+/// well before the client gives up.
+constexpr std::chrono::seconds kStandingWaitDeadline {5};
+
+}  // namespace
+
+TEST_CASE("http server: a request parked on a verification that never completes keeps neither the server nor its verifier alive once every handle is dropped", "[concurrency][gap]")
+{
+  auto verifier = std::make_shared<ParkingVerifier>();
+  const std::weak_ptr<const ParkingVerifier> verifierAlive = verifier;
+  std::shared_ptr<mcp_http::StreamableHttpServer> server = parkingServer(verifier);
+  // Owned by the server's request handler: it lives as long as the server's state does.
+  auto serverToken = std::make_shared<int>(0);
+  const std::weak_ptr<int> serverAlive = serverToken;
+  server->setRequestHandler(
+    [serverToken](const mcp::jsonrpc::RequestContext & /*context*/, const mcp::jsonrpc::Request &request) -> mcp_http::StreamableRequestResult
+    {
+      static_cast<void>(serverToken);
+      return pingResult(request);
+    });
+  serverToken.reset();
+  // Owned by the request's resume function: it lives as long as the request's connection does.
+  auto connectionToken = std::make_shared<int>(0);
+  const std::weak_ptr<int> connectionAlive = connectionToken;
+
+  const auto request = std::make_shared<const mcp_http::ServerRequest>(bearerPost("token"));
+  const std::optional<mcp_http::ServerResponse> answer =
+    server->handleRequestDeferrable(request, [connectionToken](const mcp_http::HttpResponseContinuation & /*continuation*/) -> void { static_cast<void>(connectionToken); });
+  connectionToken.reset();
+  REQUIRE_FALSE(answer.has_value());
+  REQUIRE(verifier->parked() == 1U);
+
+  server.reset();
+  verifier.reset();
+
+  CHECK(serverAlive.expired());
+  CHECK(verifierAlive.expired());
+  CHECK(connectionAlive.expired());
+}
+
+TEST_CASE("http server: a verification that completes after the server's last handle was dropped answers its request 503 shutting down", "[concurrency][gap]")
+{
+  const auto verifier = std::make_shared<ParkingVerifier>();
+  std::shared_ptr<mcp_http::StreamableHttpServer> server = parkingServer(verifier);
+  server->setRequestHandler(pingHandler());
+  const auto delivered = std::make_shared<std::vector<mcp_http::HttpResponseContinuation>>();
+
+  const auto request = std::make_shared<const mcp_http::ServerRequest>(bearerPost("token"));
+  const std::optional<mcp_http::ServerResponse> answer =
+    server->handleRequestDeferrable(request, [delivered](mcp_http::HttpResponseContinuation continuation) -> void { delivered->push_back(std::move(continuation)); });
+  REQUIRE_FALSE(answer.has_value());
+  REQUIRE(verifier->parked() == 1U);
+
+  server.reset();
+  verifier->completeAll();
+
+  REQUIRE(delivered->size() == 1U);
+  // The continuation reaches the resume function that delivered it: taken out first, so that
+  // nothing is left holding it once it ran.
+  const mcp_http::HttpResponseContinuation continuation = std::move(delivered->front());
+  delivered->clear();
+  const mcp_http::ServerResponse late = continuation();
+  CHECK(late.statusCode == 503U);
+  CHECK(late.body == "Server is shutting down.");
+}
+
+TEST_CASE("http server: releasing the server's last handle inside the token verifier lets the request run to its answer", "[concurrency][gap]")
+{
+  // The server's only handle; the verifier releases it while the request is being authorized. The
+  // request goes on on the server's state after the verifier returned (plan 6.5: dropping the last
+  // handle inside one of the object's own callbacks neither crashes nor defers).
+  using ServerHandle = std::shared_ptr<mcp_http::StreamableHttpServer>;
+  const auto handle = std::make_shared<ServerHandle>();
+  const auto verifier = std::make_shared<RecordingVerifier>(
+    [weakHandle = std::weak_ptr<ServerHandle>(handle)]() -> void
+    {
+      if (const std::shared_ptr<ServerHandle> owner = weakHandle.lock(); owner != nullptr)
+      {
+        owner->reset();
+      }
+    });
+  mcp_http::StreamableHttpServerOptions options;
+  options.http.authorization = authorizationOptions(verifier);
+  *handle = std::make_shared<mcp_http::StreamableHttpServer>(options);
+  (*handle)->setRequestHandler(pingHandler());
+  const std::weak_ptr<mcp_http::StreamableHttpServer> serverAlive = *handle;
+  mcp_http::StreamableHttpServer &server = **handle;
+
+  std::optional<mcp_http::ServerResponse> response;
+  SECTION("handleRequest")
+  {
+    CHECK_NOTHROW(response = server.handleRequest(bearerPost("valid-token")));
+  }
+  SECTION("handleRequestDeferrable")
+  {
+    const auto request = std::make_shared<const mcp_http::ServerRequest>(bearerPost("valid-token"));
+    CHECK_NOTHROW(response = server.handleRequestDeferrable(request, [](const mcp_http::HttpResponseContinuation & /*continuation*/) -> void {}));
+  }
+
+  CHECK(verifier->calls() == 1U);
+  CHECK(serverAlive.expired());
+  REQUIRE(response.has_value());
+  CHECK(response->statusCode == 200);
+}
+
+TEST_CASE("http runtime: a handler that answers status 0 at once is answered 500", "[concurrency][gap]")
+{
+  mcp_http::HttpServerRuntime runtime(runtimeOptions());
+  const auto verifier = std::make_shared<RecordingVerifier>();
+  Reply reply;
+  SECTION("a route handler on the runner's request form")
+  {
+    mcp_http::StreamableHttpServerOptions transportOptions;
+    transportOptions.http.authorization = authorizationOptions(verifier);
+    const auto server = std::make_shared<mcp_http::StreamableHttpServer>(transportOptions);
+    server->addRoute(statusZeroRoute());
+    cm_support::installRunnerForm(runtime, server);
+    runtime.start();
+    reply = getStatusZeroRoute(runtime.localPort());
+    CHECK(verifier->calls() == 1U);
+  }
+  SECTION("a request handler")
+  {
+    runtime.setRequestHandler([](const mcp_http::ServerRequest & /*request*/) -> mcp_http::ServerResponse { return textResponse(0, "status zero"); });
+    runtime.start();
+    reply = post(runtime.localPort());
+  }
+  runtime.stop();
+
+  REQUIRE(reply.answered);
+  CHECK(reply.status == 500U);
+}
+
+TEST_CASE("http runtime: a route handler that answers status 0 on the pass after its deferred verification is answered 500 instead of being parked", "[concurrency][gap]")
+{
+  const auto verifier = std::make_shared<GrantingVerifier>();
+  const std::shared_ptr<mcp_http::StreamableHttpServer> server = deferringServer(verifier);
+  server->addRoute(statusZeroRoute());
+  mcp_http::HttpServerOptions options = runtimeOptions();
+  // A wait that keeps standing ends in the deadline's 503.
+  options.deferredRequestTimeout = kStandingWaitDeadline;
+  mcp_http::HttpServerRuntime runtime(options);
+  cm_support::installRunnerForm(runtime, server);
+  runtime.start();
+
+  const Reply reply = getStatusZeroRoute(runtime.localPort());
+  runtime.stop();
+
+  REQUIRE(reply.answered);
+  CHECK(reply.status == 500U);
+  CHECK(verifier->calls() == 1U);
+}
+
+TEST_CASE("http runtime: a frame-holding handler whose continuation answers status 0 is answered 500 instead of being parked", "[concurrency][gap]")
+{
+  mcp_http::HttpServerOptions options = runtimeOptions();
+  // A wait that keeps standing ends in the deadline's 503.
+  options.deferredRequestTimeout = kStandingWaitDeadline;
+  mcp_http::HttpServerRuntime runtime(options);
+  runtime.setFrameHoldingDeferrableRequestHandler(
+    [](const std::shared_ptr<const mcp_http::ServerRequest> & /*request*/, const mcp_http::HttpResumeFunction &resume) -> std::optional<mcp_http::ServerResponse>
+    {
+      resume([]() -> mcp_http::ServerResponse { return textResponse(0, "status zero"); });
+      return std::nullopt;
+    });
+  runtime.start();
+
+  const Reply reply = post(runtime.localPort());
+  runtime.stop();
+
+  REQUIRE(reply.answered);
+  CHECK(reply.status == 500U);
+}
+
+// --- stop() and the passes of a deferred request on their way --------------------------------------
+
+namespace
+{
+
+/// Stamps of the moment stop() returned and of the moment the request handler was entered. Both
+/// come from one counter, so they compare in the order the stamped moments happened.
+class StopAndHandlerStamps
+{
+public:
+  auto handlerEntered() -> void { handlerEntered_.store(next_.fetch_add(1U) + 1U); }
+
+  auto stopReturned() -> void { stopReturned_.store(next_.fetch_add(1U) + 1U); }
+
+  [[nodiscard]] auto handlerRan() const -> bool { return handlerEntered_.load() != 0U; }
+
+  /// True when the handler was entered after stop() had returned.
+  [[nodiscard]] auto handlerStartedAfterStop() const -> bool
+  {
+    const std::uint64_t entered = handlerEntered_.load();
+    const std::uint64_t stopped = stopReturned_.load();
+    return entered != 0U && stopped != 0U && entered > stopped;
+  }
+
+private:
+  std::atomic<std::uint64_t> next_ {0U};
+  std::atomic<std::uint64_t> handlerEntered_ {0U};
+  std::atomic<std::uint64_t> stopReturned_ {0U};
+};
+
+/// Answers every request at once and stamps its entry.
+auto stampedPingHandler(const std::shared_ptr<StopAndHandlerStamps> &stamps) -> mcp_http::StreamableRequestHandler
+{
+  return [stamps](const mcp::jsonrpc::RequestContext & /*context*/, const mcp::jsonrpc::Request &request) -> mcp_http::StreamableRequestResult
+  {
+    stamps->handlerEntered();
+    return pingResult(request);
+  };
+}
+
+/// What the client of a one-request connection saw, and whether anything followed the first
+/// response before the connection ended.
+struct OnlyReply
+{
+  Reply reply;
+  bool moreAfterAnswer = false;
+};
+
+auto postReadingToEnd(std::uint16_t port, std::string body, std::string bearerToken) -> OnlyReply
+{
+  OnlyReply seen;
+  try
+  {
+    asio::io_context ioContext {1};
+    beast::tcp_stream stream {ioContext};
+    stream.expires_after(kClientTimeout);
+    stream.connect({asio::ip::address_v4::loopback(), port});
+
+    beast_http::request<beast_http::string_body> request {beast_http::verb::post, "/mcp", 11};
+    request.set(beast_http::field::host, "127.0.0.1");
+    request.set(beast_http::field::content_type, "application/json");
+    request.set(beast_http::field::authorization, "Bearer " + bearerToken);
+    request.body() = std::move(body);
+    request.prepare_payload();
+    beast_http::write(stream, request);
+
+    beast::flat_buffer buffer;
+    beast_http::response<beast_http::string_body> response;
+    beast_http::read(stream, buffer, response);
+    seen.reply.answered = true;
+    seen.reply.status = response.result_int();
+    seen.reply.body = response.body();
+    seen.reply.challenge = std::string(response[beast_http::field::www_authenticate]);
+
+    // The server closes the connection after its answer: anything before the end of the stream
+    // is a second answer.
+    beast_http::response<beast_http::string_body> second;
+    beast::error_code ec;
+    beast_http::read(stream, buffer, second, ec);
+    seen.moreAfterAnswer = ec != beast_http::error::end_of_stream && ec != asio::error::connection_reset;
+  }
+  catch (const std::exception &)  // NOLINT(bugprone-empty-catch) - the connection ended without a response
+  {
+  }
+
+  return seen;
+}
+
+auto postReadingToEndAsync(std::uint16_t port) -> std::future<OnlyReply>
+{
+  return std::async(std::launch::async, [port]() -> OnlyReply { return postReadingToEnd(port, pingBody(1), "token"); });
+}
+
+/// Calls stop() on another thread and stamps its return.
+auto stopAsync(mcp_http::HttpServerRuntime &httpRuntime, const std::shared_ptr<StopAndHandlerStamps> &stamps) -> std::future<void>
+{
+  return std::async(std::launch::async,
+                    [&httpRuntime, stamps]() -> void
+                    {
+                      httpRuntime.stop();
+                      stamps->stopReturned();
+                    });
+}
+
+/// Deferred-request deadline of a case that holds its request's second pass against stop() for
+/// kStopRaceHold: it passes after that, well before the client gives up.
+constexpr std::chrono::seconds kHeldPassDeadline {2};
+
+}  // namespace
+
+TEST_CASE("http runtime: stop() waits for a second pass already on its way, and the handler that pass starts gives the request's only answer", "[concurrency][gap]")
+{
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = mcp::runtime::Runtime::create();
+  const auto verifier = std::make_shared<GrantingVerifier>();
+  const std::shared_ptr<mcp_http::StreamableHttpServer> server = deferringServer(verifier);
+  const auto stamps = std::make_shared<StopAndHandlerStamps>();
+  server->setRequestHandler(stampedPingHandler(stamps));
+  mcp_http::HttpServerOptions options = runtimeOptions();
+  options.runtime = runtime;
+  mcp_http::HttpServerRuntime httpRuntime(options);
+  // The request's second pass is the first body on the hop and waits there until the case
+  // releases it.
+  const cm_support::HeldHopBodies hop({{1U, kWait}});
+  hop.install(httpRuntime, server);
+  httpRuntime.start();
+
+  std::future<OnlyReply> reply = postReadingToEndAsync(httpRuntime.localPort());
+  REQUIRE(hop.awaitArrived(1U, kWait));
+  std::future<void> stopped = stopAsync(httpRuntime, stamps);
+  // stop()'s cancel finds the pass on its way: stop() waits for it.
+  REQUIRE(stopped.wait_for(kStopRaceHold) == std::future_status::timeout);
+  hop.release(1U);
+  REQUIRE(stopped.wait_for(kStopBound) == std::future_status::ready);
+
+  REQUIRE(hop.awaitEnded(1U, kWait));
+  REQUIRE(reply.wait_for(kClientTimeout + kWait) == std::future_status::ready);
+  const OnlyReply received = reply.get();
+  CHECK_FALSE(stamps->handlerStartedAfterStop());
+  REQUIRE(stamps->handlerRan());
+  REQUIRE(received.reply.answered);
+  CHECK_FALSE(received.moreAfterAnswer);
+  CHECK(received.reply.status == 200U);
+  CHECK(hasJsonRpcResult(received.reply));
+}
+
+TEST_CASE("http runtime: a verification that completes after stop() settled its request starts no handler, and the stop's 503 is the request's only answer", "[concurrency][gap]")
+{
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = mcp::runtime::Runtime::create();
+  const auto verifier = std::make_shared<ParkingVerifier>();
+  const std::shared_ptr<mcp_http::StreamableHttpServer> server = parkingServer(verifier);
+  const auto stamps = std::make_shared<StopAndHandlerStamps>();
+  server->setRequestHandler(stampedPingHandler(stamps));
+  mcp_http::HttpServerOptions options = runtimeOptions();
+  options.runtime = runtime;
+  mcp_http::HttpServerRuntime httpRuntime(options);
+  // The stop's answer is the first body on the hop and waits there until the pass of the
+  // verification completed after it is the second; that pass waits until stop() has returned.
+  const cm_support::HeldHopBodies hop({{1U, kWait}, {2U, kStopRaceHold}});
+  hop.install(httpRuntime, server);
+  httpRuntime.start();
+
+  std::future<OnlyReply> reply = postReadingToEndAsync(httpRuntime.localPort());
+  REQUIRE(verifier->awaitParked());
+  // No pass is on its way: stop() settles the request, and its answer reaches the hop.
+  std::future<void> stopped = stopAsync(httpRuntime, stamps);
+  REQUIRE(hop.awaitArrived(1U, kWait));
+  verifier->completeAll();
+  REQUIRE(hop.awaitArrived(2U, kWait));
+  hop.release(1U);
+  REQUIRE(stopped.wait_for(kStopBound) == std::future_status::ready);
+  hop.release(2U);
+
+  REQUIRE(hop.awaitEnded(2U, kWait));
+  REQUIRE(reply.wait_for(kClientTimeout + kWait) == std::future_status::ready);
+  const OnlyReply received = reply.get();
+  CHECK_FALSE(stamps->handlerRan());
+  REQUIRE(received.reply.answered);
+  CHECK_FALSE(received.moreAfterAnswer);
+  CHECK(received.reply.status == 503U);
+  CHECK(received.reply.body == "Server is shutting down.");
+}
+
+TEST_CASE("http runtime: stop() during a second pass that verifies again settles the request once that pass returned, and the repeated verification starts no handler",
+          "[concurrency][gap]")
+{
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = mcp::runtime::Runtime::create();
+  const auto verifier = std::make_shared<ParkingVerifier>();
+  const std::shared_ptr<mcp_http::StreamableHttpServer> server = parkingServer(verifier, scopesWidenedAfterFirstCall());
+  const auto stamps = std::make_shared<StopAndHandlerStamps>();
+  server->setRequestHandler(stampedPingHandler(stamps));
+  mcp_http::HttpServerOptions options = runtimeOptions();
+  options.runtime = runtime;
+  mcp_http::HttpServerRuntime httpRuntime(options);
+  // The second pass is the first body on the hop and waits there until the case releases it.
+  // The stop's answer is the second and waits until the pass of the repeated verification is
+  // the third; that pass waits until stop() has returned.
+  const cm_support::HeldHopBodies hop({{1U, kWait}, {2U, kWait}, {3U, kStopRaceHold}});
+  hop.install(httpRuntime, server);
+  httpRuntime.start();
+
+  std::future<OnlyReply> reply = postReadingToEndAsync(httpRuntime.localPort());
+  REQUIRE(verifier->awaitParked());
+  verifier->completeAll();
+  REQUIRE(hop.awaitArrived(1U, kWait));
+  std::future<void> stopped = stopAsync(httpRuntime, stamps);
+  // stop()'s cancel finds the second pass on its way: stop() waits for it.
+  REQUIRE(stopped.wait_for(kStopRaceHold) == std::future_status::timeout);
+  hop.release(1U);
+  // The second pass no longer matches its verification and verifies again: the repeated
+  // verification is parked, and the pass defers the request again. With no other pass on its
+  // way, stop() settles the request then, and its answer reaches the hop.
+  REQUIRE(verifier->awaitParked());
+  REQUIRE(hop.awaitArrived(2U, kWait));
+  verifier->completeAll();
+  REQUIRE(hop.awaitArrived(3U, kWait));
+  hop.release(2U);
+  REQUIRE(stopped.wait_for(kStopBound) == std::future_status::ready);
+  hop.release(3U);
+
+  REQUIRE(hop.awaitEnded(3U, kWait));
+  REQUIRE(reply.wait_for(kClientTimeout + kWait) == std::future_status::ready);
+  const OnlyReply received = reply.get();
+  CHECK_FALSE(stamps->handlerRan());
+  REQUIRE(received.reply.answered);
+  CHECK_FALSE(received.moreAfterAnswer);
+  CHECK(received.reply.status == 503U);
+  CHECK(received.reply.body == "Server is shutting down.");
+}
+
+TEST_CASE(
+  "http runtime: a pass handed over during stop() without a hold starts no handler when the deadline lets stop() return before it runs, and the deadline's 503 is the "
+  "request's only answer",
+  "[concurrency][gap]")
+{
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = mcp::runtime::Runtime::create();
+  const auto verifier = std::make_shared<GrantingVerifier>();
+  const std::shared_ptr<mcp_http::StreamableHttpServer> server = deferringServer(verifier, scopesWidenedAfterFirstCall());
+  const auto stamps = std::make_shared<StopAndHandlerStamps>();
+  server->setRequestHandler(stampedPingHandler(stamps));
+  mcp_http::HttpServerOptions options = runtimeOptions();
+  options.runtime = runtime;
+  options.deferredRequestTimeout = kHeldPassDeadline;
+  mcp_http::HttpServerRuntime httpRuntime(options);
+  // The second pass is the first body on the hop and waits there until the case releases it.
+  // The pass of its repeated verification is the second and waits until the case releases it,
+  // longer than the case waits for stop() to return.
+  const cm_support::HeldHopBodies hop({{1U, kWait}, {2U, kStopBound + kWait}});
+  hop.install(httpRuntime, server);
+  httpRuntime.start();
+
+  std::future<OnlyReply> reply = postReadingToEndAsync(httpRuntime.localPort());
+  REQUIRE(hop.awaitArrived(1U, kWait));
+  std::future<void> stopped = stopAsync(httpRuntime, stamps);
+  // stop()'s cancel finds the second pass on its way, and stop() closes the handler scope and
+  // waits for the hold that pass carries.
+  REQUIRE(stopped.wait_for(kStopRaceHold) == std::future_status::timeout);
+  hop.release(1U);
+  // The second pass no longer matches its verification and verifies again at once: the pass of
+  // the repeated verification is handed over while the second pass runs, and the closed scope
+  // gives it no hold. The second pass then defers the request again.
+  REQUIRE(hop.awaitArrived(2U, kWait));
+  // The deadline answers the request and ends its wait while that pass is still held: stop()
+  // returns before it runs.
+  REQUIRE(stopped.wait_for(kStopBound) == std::future_status::ready);
+  hop.release(2U);
+
+  REQUIRE(hop.awaitEnded(2U, kWait));
+  REQUIRE(reply.wait_for(kClientTimeout + kWait) == std::future_status::ready);
+  const OnlyReply received = reply.get();
+  CHECK_FALSE(stamps->handlerStartedAfterStop());
+  CHECK_FALSE(stamps->handlerRan());
+  REQUIRE(received.reply.answered);
+  CHECK_FALSE(received.moreAfterAnswer);
+  CHECK(received.reply.status == 503U);
+  CHECK(received.reply.body == "Request processing timed out.");
+  CHECK(verifier->calls() == 2U);
+}
+
+TEST_CASE("http runtime: a stop called from inside the handler of a deferred request's later pass returns, and the handler's answer is delivered", "[concurrency][gap]")
+{
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = mcp::runtime::Runtime::create();
+  const auto verifier = std::make_shared<GrantingVerifier>();
+  std::shared_ptr<mcp_http::StreamableHttpServer> server;
+  std::size_t verifications = 0U;
+  bool hopped = true;
+  SECTION("the second pass")
+  {
+    server = deferringServer(verifier);
+    verifications = 1U;
+  }
+  SECTION("the second pass, run inline on the connection's strand without a hop")
+  {
+    server = deferringServer(verifier);
+    verifications = 1U;
+    hopped = false;
+  }
+  SECTION("the pass after a repeated verification, handed over while the second pass is on its way")
+  {
+    server = deferringServer(verifier, scopesWidenedAfterFirstCall());
+    verifications = 2U;
+  }
+  mcp_http::HttpServerOptions options = runtimeOptions();
+  options.runtime = runtime;
+  mcp_http::HttpServerRuntime httpRuntime(options);
+  auto stopReturned = std::make_shared<std::promise<void>>();
+  std::future<void> stopReturnedSignal = stopReturned->get_future();
+  server->setRequestHandler(
+    [&httpRuntime, stopReturned](const mcp::jsonrpc::RequestContext & /*context*/, const mcp::jsonrpc::Request &request) -> mcp_http::StreamableRequestResult
+    {
+      httpRuntime.stop();
+      stopReturned->set_value();
+      return pingResult(request);
+    });
+  if (hopped)
+  {
+    cm_support::installRunnerForm(httpRuntime, server);
+  }
+  else
+  {
+    httpRuntime.setFrameHoldingDeferrableRequestHandler(
+      [server](const std::shared_ptr<const mcp_http::ServerRequest> &request, const mcp_http::HttpResumeFunction &resume) -> std::optional<mcp_http::ServerResponse>
+      { return server->handleRequestDeferrable(request, resume); });
+  }
+  httpRuntime.start();
+
+  std::future<OnlyReply> reply = postReadingToEndAsync(httpRuntime.localPort());
+  if (stopReturnedSignal.wait_for(kStopBound) != std::future_status::ready)
+  {
+    cm_support::failAndAbandon("stop() called from inside the handler of a later pass did not return: it waits for its own request's hold");
+  }
+
+  CHECK_FALSE(httpRuntime.isRunning());
+  REQUIRE(reply.wait_for(kClientTimeout + kWait) == std::future_status::ready);
+  const OnlyReply received = reply.get();
+  REQUIRE(received.reply.answered);
+  CHECK_FALSE(received.moreAfterAnswer);
+  CHECK(received.reply.status == 200U);
+  CHECK(hasJsonRpcResult(received.reply));
+  CHECK(verifier->calls() == verifications);
+}
+
+// --- stop() and the handler a deferred request's later pass started ----------------------------
+
+namespace
+{
+
+/// Calls stop() on another thread. The future tells whether @p answerGiven was set when stop()
+/// returned.
+auto stopAfterAnswerAsync(mcp_http::HttpServerRuntime &httpRuntime, const std::shared_ptr<std::atomic<bool>> &answerGiven) -> std::future<bool>
+{
+  return std::async(std::launch::async,
+                    [&httpRuntime, answerGiven]() -> bool
+                    {
+                      httpRuntime.stop();
+                      return answerGiven->load();
+                    });
+}
+
+/// Fulfils its promise when it is destroyed: the continuation that owns it tells when it is gone,
+/// whether it ran or not.
+class DestructionSignal
+{
+public:
+  explicit DestructionSignal(std::promise<void> gone)
+    : gone_(std::move(gone))
+  {
+  }
+
+  DestructionSignal(const DestructionSignal &) = delete;
+  DestructionSignal(DestructionSignal &&) = delete;
+  auto operator=(const DestructionSignal &) -> DestructionSignal & = delete;
+  auto operator=(DestructionSignal &&) -> DestructionSignal & = delete;
+
+  ~DestructionSignal() { gone_.set_value(); }
+
+private:
+  std::promise<void> gone_;
+};
+
+}  // namespace
+
+TEST_CASE("http runtime: stop() waits for the deferred answer of a handler that a deferred request's later pass started and the client receives that answer", "[concurrency][gap]")
+{
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = mcp::runtime::Runtime::create();
+  const auto granting = std::make_shared<GrantingVerifier>();
+  const auto parking = std::make_shared<ParkingVerifier>();
+  std::shared_ptr<mcp_http::StreamableHttpServer> server;
+  bool asyncVerifier = false;
+  bool hopped = true;
+  std::size_t verifications = 1U;
+  SECTION("verified on the verification executor, the pass on the runner's hop")
+  {
+    server = deferringServer(granting);
+  }
+  SECTION("verified on the verification executor, the pass run inline on the connection's strand")
+  {
+    server = deferringServer(granting);
+    hopped = false;
+  }
+  SECTION("verified by an asynchronous verifier, the pass on the runner's hop")
+  {
+    server = parkingServer(parking);
+    asyncVerifier = true;
+  }
+  SECTION("verified by an asynchronous verifier, the pass run inline on the connection's strand")
+  {
+    server = parkingServer(parking);
+    asyncVerifier = true;
+    hopped = false;
+  }
+  SECTION("verified again on the verification executor, the passes on the runner's hop")
+  {
+    server = deferringServer(granting, scopesWidenedAfterFirstCall());
+    verifications = 2U;
+  }
+  SECTION("verified again by an asynchronous verifier, the passes run inline on the connection's strand")
+  {
+    server = parkingServer(parking, scopesWidenedAfterFirstCall());
+    asyncVerifier = true;
+    hopped = false;
+    verifications = 2U;
+  }
+  const HeldStreamableAnswers answers;
+  server->setDeferrableRequestHandler(answers.handler());
+  mcp_http::HttpServerOptions options = runtimeOptions();
+  options.runtime = runtime;
+  // Ends a request whose answer never comes well after the case gave it.
+  options.deferredRequestTimeout = kStandingWaitDeadline;
+  mcp_http::HttpServerRuntime httpRuntime(options);
+  if (hopped)
+  {
+    cm_support::installRunnerForm(httpRuntime, server);
+  }
+  else
+  {
+    httpRuntime.setFrameHoldingDeferrableRequestHandler(
+      [server](const std::shared_ptr<const mcp_http::ServerRequest> &request, const mcp_http::HttpResumeFunction &resume) -> std::optional<mcp_http::ServerResponse>
+      { return server->handleRequestDeferrable(request, resume); });
+  }
+  httpRuntime.start();
+
+  std::future<OnlyReply> reply = postReadingToEndAsync(httpRuntime.localPort());
+  if (asyncVerifier)
+  {
+    for (std::size_t verification = 0U; verification < verifications; ++verification)
+    {
+      REQUIRE(parking->awaitParked());
+      parking->completeAll();
+    }
+  }
+  // The pass that runs with an accepted verification started the handler, which deferred the
+  // request.
+  REQUIRE(answers.awaitDeferred());
+  const auto answerGiven = std::make_shared<std::atomic<bool>>(false);
+  std::future<bool> stopped = stopAfterAnswerAsync(httpRuntime, answerGiven);
+  // stop() waits for the handler's answer instead of answering the request itself.
+  REQUIRE(stopped.wait_for(kStopRaceHold) == std::future_status::timeout);
+  // stop() is under way, and the client has had no answer from it.
+  REQUIRE_FALSE(httpRuntime.isRunning());
+  REQUIRE(reply.wait_for(std::chrono::milliseconds(0)) == std::future_status::timeout);
+  answerGiven->store(true);
+  answers.answerAll();
+  REQUIRE(stopped.wait_for(kStopBound) == std::future_status::ready);
+  CHECK(stopped.get());
+
+  REQUIRE(reply.wait_for(kClientTimeout + kWait) == std::future_status::ready);
+  const OnlyReply received = reply.get();
+  REQUIRE(received.reply.answered);
+  CHECK_FALSE(received.moreAfterAnswer);
+  CHECK(received.reply.status == 200U);
+  CHECK(hasJsonRpcResult(received.reply));
+  if (!asyncVerifier)
+  {
+    CHECK(granting->calls() == verifications);
+  }
+}
+
+TEST_CASE("http runtime: stop() that comes while the result of the pass whose handler deferred is on its way waits for that handler's answer", "[concurrency][gap]")
+{
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = mcp::runtime::Runtime::create();
+  const auto verifier = std::make_shared<GrantingVerifier>();
+  const std::shared_ptr<mcp_http::StreamableHttpServer> server = deferringServer(verifier);
+  const HeldStreamableAnswers answers;
+  server->setDeferrableRequestHandler(answers.handler());
+  mcp_http::HttpServerOptions options = runtimeOptions();
+  options.runtime = runtime;
+  options.deferredRequestTimeout = kStandingWaitDeadline;
+  mcp_http::HttpServerRuntime httpRuntime(options);
+  const cm_support::LateFirstPassResult order(kWait);
+  order.install(httpRuntime, server);
+  httpRuntime.start();
+
+  std::future<OnlyReply> reply = postReadingToEndAsync(httpRuntime.localPort());
+  // The second pass ran the handler, which deferred the request again; the pass's result is
+  // held on its way to the connection until the case lets it go on.
+  REQUIRE(order.awaitFirstHeld());
+  REQUIRE(answers.awaitDeferred());
+  const auto answerGiven = std::make_shared<std::atomic<bool>>(false);
+  std::future<bool> stopped = stopAfterAnswerAsync(httpRuntime, answerGiven);
+  // stop()'s cancel finds the pass on its way: stop() waits for it.
+  REQUIRE(stopped.wait_for(kStopRaceHold) == std::future_status::timeout);
+  // stop() is under way, and the client has had no answer from it.
+  REQUIRE_FALSE(httpRuntime.isRunning());
+  REQUIRE(reply.wait_for(std::chrono::milliseconds(0)) == std::future_status::timeout);
+  order.release();
+  // Once the pass's result arrived, stop() waits for the answer of the handler the pass started.
+  REQUIRE(stopped.wait_for(kStopRaceHold) == std::future_status::timeout);
+  REQUIRE(reply.wait_for(std::chrono::milliseconds(0)) == std::future_status::timeout);
+  answerGiven->store(true);
+  answers.answerAll();
+  REQUIRE(stopped.wait_for(kStopBound) == std::future_status::ready);
+  CHECK(stopped.get());
+
+  REQUIRE(reply.wait_for(kClientTimeout + kWait) == std::future_status::ready);
+  const OnlyReply received = reply.get();
+  // Nothing else ran on the hop while the pass's result was held.
+  CHECK_FALSE(order.firstPostedLast());
+  REQUIRE(received.reply.answered);
+  CHECK_FALSE(received.moreAfterAnswer);
+  CHECK(received.reply.status == 200U);
+  CHECK(hasJsonRpcResult(received.reply));
+  CHECK(verifier->calls() == 1U);
+}
+
+TEST_CASE("http runtime: stop() waits for a handler that a deferred request's later pass started and that never answers until the deferred-request timeout ends the request",
+          "[concurrency][gap]")
+{
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = mcp::runtime::Runtime::create();
+  const auto verifier = std::make_shared<GrantingVerifier>();
+  const std::shared_ptr<mcp_http::StreamableHttpServer> server = deferringServer(verifier);
+  const HeldStreamableAnswers answers;
+  server->setDeferrableRequestHandler(answers.handler());
+  mcp_http::HttpServerOptions options = runtimeOptions();
+  options.runtime = runtime;
+  options.deferredRequestTimeout = kHeldPassDeadline;
+  mcp_http::HttpServerRuntime httpRuntime(options);
+  cm_support::installRunnerForm(httpRuntime, server);
+  httpRuntime.start();
+
+  std::future<OnlyReply> reply = postReadingToEndAsync(httpRuntime.localPort());
+  REQUIRE(answers.awaitDeferred());
+  const auto stamps = std::make_shared<StopAndHandlerStamps>();
+  std::future<void> stopped = stopAsync(httpRuntime, stamps);
+  REQUIRE(stopped.wait_for(kStopRaceHold) == std::future_status::timeout);
+  // The deadline answers the request and ends the wait stop() waits for.
+  REQUIRE(stopped.wait_for(kStopBound) == std::future_status::ready);
+
+  REQUIRE(reply.wait_for(kClientTimeout + kWait) == std::future_status::ready);
+  const OnlyReply received = reply.get();
+  REQUIRE(received.reply.answered);
+  CHECK_FALSE(received.moreAfterAnswer);
+  CHECK(received.reply.status == 503U);
+  CHECK(received.reply.body == "Request processing timed out.");
+}
+
+// --- stop() and a frame-holding request whose first handler call still runs -------------------
+
+namespace
+{
+
+/// The path of a witness request: a second server behind the runtime's request handler parks its
+/// verification, so stop()'s cancel answers it 503 at once.
+constexpr std::string_view kWitnessPath = "/witness";
+
+/// A witness request sent once the connection under test was accepted. stop() hands its cancel to
+/// the connections in the order they were accepted, so once the witness is answered "Server is
+/// shutting down." the cancel of the connection under test is queued on that connection's strand
+/// ahead of anything queued there later.
+class StopWitness
+{
+public:
+  [[nodiscard]] auto server() const -> std::shared_ptr<mcp_http::StreamableHttpServer> { return server_; }
+
+  /// Sends the witness request and waits (at most kWait) until its verification is parked.
+  [[nodiscard]] auto send(std::uint16_t port) -> bool
+  {
+    reply_ = postAsync(port, pingBody(2), std::string("token"), std::string(kWitnessPath));
+    return verifier_->awaitParked();
+  }
+
+  /// Waits (at most kWait) until stop()'s cancel answered the witness request.
+  [[nodiscard]] auto awaitCancelled() -> bool
+  {
+    if (reply_.wait_for(kWait) != std::future_status::ready)
+    {
+      return false;
+    }
+    const Reply reply = reply_.get();
+    return reply.answered && reply.status == 503U && reply.body == "Server is shutting down.";
+  }
+
+private:
+  static auto makeServer(const std::shared_ptr<ParkingVerifier> &verifier) -> std::shared_ptr<mcp_http::StreamableHttpServer>
+  {
+    mcp_http::StreamableHttpServerOptions options;
+    options.http.endpoint.path = std::string(kWitnessPath);
+    options.http.authorization = authorizationOptions(verifier);
+    return std::make_shared<mcp_http::StreamableHttpServer>(options);
+  }
+
+  std::shared_ptr<ParkingVerifier> verifier_ = std::make_shared<ParkingVerifier>();
+  std::shared_ptr<mcp_http::StreamableHttpServer> server_ = makeServer(verifier_);
+  std::future<Reply> reply_;
+};
+
+/// Installs the runner's request form: requests to kWitnessPath go to @p witness, every other
+/// request to @p handler, and the hop runs each continuation of a deferred request on the
+/// runtime's handler executor.
+auto installBesideWitness(mcp_http::HttpServerRuntime &httpRuntime, std::shared_ptr<mcp_http::StreamableHttpServer> witness, mcp_http::HttpDeferrableRequestHandler handler) -> void
+{
+  httpRuntime.setFrameHoldingDeferrableRequestHandler(
+    [witness = std::move(witness), handler = std::move(handler)](const std::shared_ptr<const mcp_http::ServerRequest> &request,
+                                                                 const mcp_http::HttpResumeFunction &resume) -> std::optional<mcp_http::ServerResponse>
+    {
+      if (request->path == kWitnessPath)
+      {
+        return witness->handleRequestDeferrable(request, resume);
+      }
+      return handler(request, resume);
+    });
+  httpRuntime.setGuardedSecondPassHop([](const std::function<void()> &body) -> void { body(); });
+}
+
+/// The handler call of the request under test: it waits until release() (at most kStopBound).
+/// A deferring handler then returns without an answer and gives the answer through its resume:
+/// before it returns with answerWhileRunning, else when the case calls answer().
+class HeldHandlerCall
+{
+public:
+  explicit HeldHandlerCall(bool answerWhileRunning)
+    : state_(std::make_shared<State>(answerWhileRunning))
+  {
+  }
+
+  /// A frame-holding handler that defers and answers 200 "the handler's answer".
+  [[nodiscard]] auto deferringHandler() const -> mcp_http::HttpDeferrableRequestHandler
+  {
+    const std::shared_ptr<State> state = state_;
+    return [state](const std::shared_ptr<const mcp_http::ServerRequest> & /*request*/, const mcp_http::HttpResumeFunction &resume) -> std::optional<mcp_http::ServerResponse>
+    {
+      state->hold();
+      state->defer([resume]() -> void { resume([]() -> mcp_http::ServerResponse { return textResponse(200U, "the handler's answer"); }); });
+      return std::nullopt;
+    };
+  }
+
+  /// A StreamableHttpServer handler that defers and answers the request's ping result.
+  [[nodiscard]] auto deferringStreamableHandler() const -> mcp_http::StreamableDeferrableRequestHandler
+  {
+    const std::shared_ptr<State> state = state_;
+    return [state](const mcp::jsonrpc::RequestContext & /*context*/,
+                   const mcp::jsonrpc::Request &request,
+                   mcp_http::StreamableRequestResume resume) -> std::optional<mcp_http::StreamableRequestResult>
+    {
+      state->hold();
+      state->defer([request, resume = std::move(resume)]() -> void { resume(pingResult(request)); });
+      return std::nullopt;
+    };
+  }
+
+  /// A frame-holding handler that returns 200 "the handler's answer" once released.
+  [[nodiscard]] auto answeringHandler() const -> mcp_http::HttpDeferrableRequestHandler
+  {
+    const std::shared_ptr<State> state = state_;
+    return [state](const std::shared_ptr<const mcp_http::ServerRequest> & /*request*/, const mcp_http::HttpResumeFunction & /*resume*/) -> std::optional<mcp_http::ServerResponse>
+    {
+      state->hold();
+      return textResponse(200U, "the handler's answer");
+    };
+  }
+
+  /// Waits (at most kWait) until the handler was entered.
+  [[nodiscard]] auto awaitEntered() const -> bool
+  {
+    std::unique_lock<std::mutex> lock(state_->mutex);
+    return state_->changed.wait_for(lock, kWait, [this]() -> bool { return state_->entered; });
+  }
+
+  auto release() const -> void
+  {
+    {
+      const std::scoped_lock lock(state_->mutex);
+      state_->released = true;
+    }
+    state_->changed.notify_all();
+  }
+
+  /// Waits (at most kWait) until a deferring handler is about to return.
+  [[nodiscard]] auto awaitDeferred() const -> bool
+  {
+    std::unique_lock<std::mutex> lock(state_->mutex);
+    return state_->changed.wait_for(lock, kWait, [this]() -> bool { return state_->deferred; });
+  }
+
+  /// Gives the answer a deferring handler kept.
+  auto answer() const -> void
+  {
+    std::function<void()> giveAnswer;
+    {
+      const std::scoped_lock lock(state_->mutex);
+      giveAnswer.swap(state_->kept);
+    }
+    giveAnswer();
+  }
+
+private:
+  struct State
+  {
+    explicit State(bool answerAtOnce)
+      : answerWhileRunning(answerAtOnce)
+    {
+    }
+
+    auto hold() -> void
+    {
+      std::unique_lock<std::mutex> lock(mutex);
+      entered = true;
+      changed.notify_all();
+      static_cast<void>(changed.wait_for(lock, kStopBound, [this]() -> bool { return released; }));
+    }
+
+    auto defer(std::function<void()> giveAnswer) -> void
+    {
+      if (answerWhileRunning)
+      {
+        giveAnswer();
+      }
+      {
+        const std::scoped_lock lock(mutex);
+        if (!answerWhileRunning)
+        {
+          kept = std::move(giveAnswer);
+        }
+        deferred = true;
+      }
+      changed.notify_all();
+    }
+
+    bool answerWhileRunning = false;
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool entered = false;
+    bool released = false;
+    bool deferred = false;
+    std::function<void()> kept;
+  };
+
+  std::shared_ptr<State> state_;
+};
+
+}  // namespace
+
+TEST_CASE("http runtime: stop() that comes while the first handler call of a frame-holding request still runs waits for the answer that call defers and the client receives it",
+          "[concurrency][gap]")
+{
+  bool streamable = false;
+  bool answerWhileRunning = false;
+  SECTION("a frame-holding handler that answers after its call returned") {}
+  SECTION("a frame-holding handler that answers while its call still runs")
+  {
+    answerWhileRunning = true;
+  }
+  SECTION("a StreamableHttpServer handler that answers after its call returned")
+  {
+    streamable = true;
+  }
+  SECTION("a StreamableHttpServer handler that answers while its call still runs")
+  {
+    streamable = true;
+    answerWhileRunning = true;
+  }
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = mcp::runtime::Runtime::create();
+  const HeldHandlerCall call(answerWhileRunning);
+  StopWitness witness;
+  mcp_http::HttpServerOptions options = runtimeOptions();
+  options.runtime = runtime;
+  // Ends a request whose answer never comes well after the case gave it.
+  options.deferredRequestTimeout = kStandingWaitDeadline;
+  mcp_http::HttpServerRuntime httpRuntime(options);
+  if (streamable)
+  {
+    const auto server = std::make_shared<mcp_http::StreamableHttpServer>(mcp_http::StreamableHttpServerOptions {});
+    server->setDeferrableRequestHandler(call.deferringStreamableHandler());
+    installBesideWitness(
+      httpRuntime,
+      witness.server(),
+      [server](const std::shared_ptr<const mcp_http::ServerRequest> &request, const mcp_http::HttpResumeFunction &resume) -> std::optional<mcp_http::ServerResponse>
+      { return server->handleRequestDeferrable(request, resume); });
+  }
+  else
+  {
+    installBesideWitness(httpRuntime, witness.server(), call.deferringHandler());
+  }
+  httpRuntime.start();
+
+  std::future<OnlyReply> reply = postReadingToEndAsync(httpRuntime.localPort());
+  REQUIRE(call.awaitEntered());
+  REQUIRE(witness.send(httpRuntime.localPort()));
+  const auto answerGiven = std::make_shared<std::atomic<bool>>(false);
+  std::future<bool> stopped = stopAfterAnswerAsync(httpRuntime, answerGiven);
+  // stop()'s cancel reaches the request's connection before the handler call returns, and stop()
+  // waits for that call.
+  REQUIRE(witness.awaitCancelled());
+  REQUIRE(stopped.wait_for(std::chrono::milliseconds(0)) == std::future_status::timeout);
+  if (answerWhileRunning)
+  {
+    answerGiven->store(true);
+    call.release();
+  }
+  else
+  {
+    call.release();
+    REQUIRE(call.awaitDeferred());
+    answerGiven->store(true);
+    call.answer();
+  }
+  REQUIRE(stopped.wait_for(kStopBound) == std::future_status::ready);
+  CHECK(stopped.get());
+
+  REQUIRE(reply.wait_for(kClientTimeout + kWait) == std::future_status::ready);
+  const OnlyReply received = reply.get();
+  REQUIRE(received.reply.answered);
+  CHECK_FALSE(received.moreAfterAnswer);
+  CHECK(received.reply.status == 200U);
+  if (streamable)
+  {
+    CHECK(hasJsonRpcResult(received.reply));
+  }
+  else
+  {
+    CHECK(received.reply.body == "the handler's answer");
+  }
+}
+
+TEST_CASE("http runtime: a second stop() that comes while another stop() waits for a running handler returns at once, and the first returns only once that handler returned",
+          "[concurrency][gap]")
+{
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = mcp::runtime::Runtime::create();
+  const HeldHandlerCall call(false);
+  StopWitness witness;
+  mcp_http::HttpServerOptions options = runtimeOptions();
+  options.runtime = runtime;
+  mcp_http::HttpServerRuntime httpRuntime(options);
+  installBesideWitness(httpRuntime, witness.server(), call.answeringHandler());
+  httpRuntime.start();
+
+  std::future<OnlyReply> reply = postReadingToEndAsync(httpRuntime.localPort());
+  REQUIRE(call.awaitEntered());
+  REQUIRE(witness.send(httpRuntime.localPort()));
+  const auto handlerReleased = std::make_shared<std::atomic<bool>>(false);
+  std::future<bool> firstStopped = stopAfterAnswerAsync(httpRuntime, handlerReleased);
+  // The first stop() is under way: it handed its cancel to the connections.
+  REQUIRE(witness.awaitCancelled());
+  REQUIRE_FALSE(httpRuntime.isRunning());
+  std::future<bool> secondStopped = stopAfterAnswerAsync(httpRuntime, handlerReleased);
+  // The second stop() finds the first one under way and returns without waiting for the
+  // handler; the first one still waits for it.
+  const bool secondReturnedWhileHeld = secondStopped.wait_for(kWait) == std::future_status::ready;
+  const bool firstReturnedWhileHeld = firstStopped.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready;
+  handlerReleased->store(true);
+  call.release();
+  REQUIRE(firstStopped.wait_for(kStopBound) == std::future_status::ready);
+  REQUIRE(secondStopped.wait_for(kStopBound) == std::future_status::ready);
+  CHECK(secondReturnedWhileHeld);
+  CHECK_FALSE(firstReturnedWhileHeld);
+  CHECK(firstStopped.get());
+  CHECK_FALSE(secondStopped.get());
+
+  REQUIRE(reply.wait_for(kClientTimeout + kWait) == std::future_status::ready);
+  const OnlyReply received = reply.get();
+  REQUIRE(received.reply.answered);
+  CHECK_FALSE(received.moreAfterAnswer);
+  CHECK(received.reply.status == 200U);
+  CHECK(received.reply.body == "the handler's answer");
+}
+
+TEST_CASE("http runtime: a frame-holding handler that calls its resume twice has its first continuation delivered once and its second never run", "[concurrency][gap]")
+{
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = mcp::runtime::Runtime::create();
+  mcp_http::HttpServerOptions options = runtimeOptions();
+  options.runtime = runtime;
+  mcp_http::HttpServerRuntime httpRuntime(options);
+  const KeptResumes kept;
+  httpRuntime.setFrameHoldingDeferrableRequestHandler(kept.handler());
+  // The first continuation is the first body on the hop and waits there until the case releases it.
+  const cm_support::HeldHopBodies hop({{1U, kWait}});
+  hop.installHop(httpRuntime);
+  httpRuntime.start();
+
+  std::future<OnlyReply> reply = postReadingToEndAsync(httpRuntime.localPort());
+  REQUIRE(kept.awaitOne());
+  const mcp_http::HttpResumeFunction resume = kept.take();
+  const auto firstRuns = std::make_shared<std::atomic<std::size_t>>(0U);
+  resume(
+    [firstRuns]() -> mcp_http::ServerResponse
+    {
+      firstRuns->fetch_add(1U);
+      return textResponse(200U, "first");
+    });
+  // The request's wait stands, and its first continuation is on its way.
+  REQUIRE(hop.awaitArrived(1U, kWait));
+
+  const auto secondRan = std::make_shared<std::atomic<bool>>(false);
+  std::promise<void> secondGone;
+  std::future<void> secondDestroyed = secondGone.get_future();
+  resume(
+    [secondRan, signal = std::make_shared<DestructionSignal>(std::move(secondGone))]() -> mcp_http::ServerResponse
+    {
+      secondRan->store(true);
+      return textResponse(200U, "second");
+    });
+  // The second call is dropped: its continuation is destroyed without reaching the hop.
+  REQUIRE(secondDestroyed.wait_for(kWait) == std::future_status::ready);
+  hop.release(1U);
+  REQUIRE(hop.awaitEnded(1U, kWait));
+
+  REQUIRE(reply.wait_for(kClientTimeout + kWait) == std::future_status::ready);
+  const OnlyReply received = reply.get();
+  httpRuntime.stop();
+  CHECK_FALSE(secondRan->load());
+  CHECK(firstRuns->load() == 1U);
+  REQUIRE(received.reply.answered);
+  CHECK_FALSE(received.moreAfterAnswer);
+  CHECK(received.reply.status == 200U);
+  CHECK(received.reply.body == "first");
 }
 
 // NOLINTEND(llvm-prefer-static-over-anonymous-namespace, cppcoreguidelines-avoid-magic-numbers, readability-magic-numbers,

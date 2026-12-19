@@ -5,6 +5,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -13,12 +15,12 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
-#include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/address.hpp>
-#include <boost/asio/ip/tcp.hpp>
 
+#include "auth/bounded_exchange.hpp"
 #include "mcp/auth/client_authentication_method.hpp"
 #include "mcp/auth/client_credentials_store.hpp"
 #include "mcp/auth/client_id_metadata_document_configuration.hpp"
@@ -40,7 +42,6 @@
 #include "mcp/transport/http/header.hpp"
 #include "mcp/transport/http/http_client_address_blocked_error.hpp"
 #include "mcp/transport/http/http_client_options.hpp"
-#include "mcp/transport/http/http_client_runtime.hpp"
 #include "mcp/transport/http/server_request.hpp"
 #include "mcp/transport/http/server_response.hpp"
 // NOLINTBEGIN(llvm-prefer-static-over-anonymous-namespace, readability-static-definition-in-anonymous-namespace)
@@ -271,26 +272,18 @@ static auto parseRequestMethod(std::string_view method) -> ServerRequestMethod
   throw ClientRegistrationError(ClientRegistrationErrorCode::kInvalidInput, "Unsupported registration HTTP method: '" + std::string(method) + "'");
 }
 
-static auto resolveRegistrationHostWithSystemDns(std::string_view host) -> std::vector<std::string>
+static auto resolveRegistrationHostWithSystemDns(std::string_view host, std::chrono::milliseconds timeout) -> std::vector<std::string>
 {
-  boost::asio::io_context ioContext;
-  boost::asio::ip::tcp::resolver resolver(ioContext);
-  boost::system::error_code resolveError;
-  const auto endpoints = resolver.resolve(host, "", resolveError);
-  if (resolveError)
+  detail::HostResolution resolution;
+  resolution.timeout = timeout;
+  try
   {
-    throw ClientRegistrationError(ClientRegistrationErrorCode::kNetworkFailure, "Failed to resolve registration_endpoint host: " + resolveError.message());
+    return detail::resolveHost(host, resolution);
   }
-
-  std::vector<std::string> addresses;
-  for (const auto &endpoint : endpoints)
+  catch (const std::exception &error)
   {
-    addresses.push_back(endpoint.endpoint().address().to_string());
+    throw ClientRegistrationError(ClientRegistrationErrorCode::kNetworkFailure, std::string("Failed to resolve registration_endpoint host: ") + error.what());
   }
-
-  std::sort(addresses.begin(), addresses.end());
-  addresses.erase(std::unique(addresses.begin(), addresses.end()), addresses.end());
-  return addresses;
 }
 
 static auto validateRegistrationEndpointHostWithoutDns(std::string_view host, const OAuthHttpSecurityPolicy &policy) -> bool
@@ -320,14 +313,15 @@ static auto validateRegistrationEndpointHostWithoutDns(std::string_view host, co
   return true;
 }
 
-static auto validateRegistrationEndpointHostStrict(std::string_view host, const OAuthHttpSecurityPolicy &policy) -> void
+/// The DNS check of the registration endpoint host; the system lookup ends by @p timeout.
+static auto validateRegistrationEndpointHostStrict(std::string_view host, const OAuthHttpSecurityPolicy &policy, std::chrono::milliseconds timeout) -> void
 {
   if (!validateRegistrationEndpointHostWithoutDns(host, policy))
   {
     return;
   }
 
-  const std::vector<std::string> resolvedAddresses = policy.dnsResolver ? policy.dnsResolver(host) : resolveRegistrationHostWithSystemDns(host);
+  const std::vector<std::string> resolvedAddresses = policy.dnsResolver ? policy.dnsResolver(host) : resolveRegistrationHostWithSystemDns(host, timeout);
   if (resolvedAddresses.empty())
   {
     throw ClientRegistrationError(ClientRegistrationErrorCode::kNetworkFailure, "registration_endpoint DNS resolution produced no addresses");
@@ -373,8 +367,7 @@ static auto defaultHttpExecutor(const ClientRegistrationHttpRequest &request, st
   transport::http::ServerResponse runtimeResponse;
   try
   {
-    const transport::http::HttpClientRuntime runtime(std::move(options));
-    runtimeResponse = runtime.execute(runtimeRequest);
+    runtimeResponse = detail::exchangeHttp(std::move(options), std::move(runtimeRequest));
   }
   catch (const transport::http::HttpClientAddressBlockedError &error)
   {
@@ -583,6 +576,140 @@ static auto parseDynamicClientRegistrationResponse(const ClientRegistrationHttpR
   return identity;
 }
 
+static auto dynamicRegistrationResult(ResolvedClientIdentity identity) -> ClientRegistrationResult
+{
+  ClientRegistrationResult result;
+  result.strategy = ClientRegistrationStrategy::kDynamic;
+  result.client = std::move(identity);
+  return result;
+}
+
+/// The dynamic registrations in flight, one per credentials store object and issuer: a caller
+/// that finds one waits for its outcome instead of registering a second client. The mutex is a
+/// leaf: it guards the table alone, and nothing is called while it is held.
+class RegistrationFlights final
+{
+public:
+  using Flight = detail::Answer<ResolvedClientIdentity>;
+
+  struct Key
+  {
+    const ClientCredentialsStore *store = nullptr;
+    std::string issuer;
+
+    auto operator<(const Key &other) const -> bool
+    {
+      if (store != other.store)
+      {
+        return std::less<>()(store, other.store);
+      }
+      return issuer < other.issuer;
+    }
+  };
+
+  using Table = std::map<Key, std::shared_ptr<Flight>>;
+
+  /// A caller's place in a flight: the one that started it leads it and alone ends it.
+  struct Seat
+  {
+    std::shared_ptr<Flight> flight;
+    bool leads = false;
+    Table::iterator entry;
+  };
+
+  /// The flight in progress for @p store and @p issuer, or a new one the caller leads.
+  auto join(const ClientCredentialsStore *store, const std::string &issuer) -> Seat
+  {
+    // Made before the lock is taken: a flight that is not needed ends after it is released.
+    const auto candidate = std::make_shared<Flight>();
+    const std::scoped_lock lock(mutex_);
+    const auto [entry, created] = flights_.try_emplace(Key {store, issuer}, candidate);
+    return Seat {entry->second, created, entry};
+  }
+
+  /// Ends the flight @p seat leads: a caller that comes later finds the store's client, or starts
+  /// a new flight when this one failed, and every caller waiting for it gets @p outcome.
+  auto finish(const Seat &seat, Flight::Outcome outcome) noexcept -> void
+  {
+    std::shared_ptr<Flight> ended;
+    {
+      const std::scoped_lock lock(mutex_);
+      ended = std::move(seat.entry->second);
+      flights_.erase(seat.entry);
+    }
+    static_cast<void>(ended->offer(std::move(outcome)));
+  }
+
+private:
+  std::mutex mutex_;
+  Table flights_;
+};
+
+/// The process's registration flights. The table is never destroyed: a registration can start
+/// while the process exits, on a runtime worker that a static's destructor joins or in an atexit
+/// handler. The static pointer keeps it reachable until exit.
+static auto registrationFlights() -> RegistrationFlights &
+{
+  static RegistrationFlights *const flights = std::make_unique<RegistrationFlights>().release();
+  return *flights;
+}
+
+/// For a caller that found a registration in flight: waits for it at most @p timeout, then
+/// answers with the client the store holds (the leader's when the store keeps none), or with the
+/// leader's failure.
+static auto awaitRegistration(RegistrationFlights::Flight &flight, const ClientCredentialsStore &store, const std::string &issuer, std::chrono::milliseconds timeout)
+  -> ClientRegistrationResult
+{
+  const RegistrationFlights::Flight::Outcome *const outcome = flight.waitUntil(detail::deadlineAfter(timeout));
+  if (outcome == nullptr)
+  {
+    throw ClientRegistrationError(ClientRegistrationErrorCode::kNetworkFailure,
+                                  "Timed out waiting for the dynamic client registration already in flight for this authorization server");
+  }
+
+  if (const std::exception_ptr *const failure = std::get_if<std::exception_ptr>(outcome); failure != nullptr)
+  {
+    std::rethrow_exception(*failure);
+  }
+
+  if (auto stored = store.load(issuer); stored.has_value())
+  {
+    return dynamicRegistrationResult(std::move(*stored));
+  }
+  return dynamicRegistrationResult(std::get<ResolvedClientIdentity>(*outcome));
+}
+
+/// Registers one client at the registration endpoint and saves it in @p store.
+static auto registerClient(const ResolveClientRegistrationRequest &request,
+                           std::string_view registrationEndpoint,
+                           const ParsedUrl &parsedRegistrationEndpoint,
+                           const OAuthHttpSecurityPolicy &effectivePolicy,
+                           ClientCredentialsStore &store,
+                           const std::string &issuer) -> ResolvedClientIdentity
+{
+  ClientRegistrationHttpRequest httpRequest;
+  httpRequest.method = "POST";
+  httpRequest.url = std::string(mcp::detail::trimAsciiWhitespace(registrationEndpoint));
+  httpRequest.headers.push_back(ClientRegistrationHeader {"Content-Type", "application/json"});
+  httpRequest.headers.push_back(ClientRegistrationHeader {"Accept", "application/json"});
+  httpRequest.body = buildDynamicClientRegistrationPayload(request.strategyConfiguration.dynamic);
+
+  ClientRegistrationHttpResponse httpResponse;
+  if (request.httpExecutor)
+  {
+    validateRegistrationEndpointHostStrict(parsedRegistrationEndpoint.host, effectivePolicy, request.requestTimeout);
+    httpResponse = request.httpExecutor(httpRequest);
+  }
+  else
+  {
+    static_cast<void>(validateRegistrationEndpointHostWithoutDns(parsedRegistrationEndpoint.host, effectivePolicy));
+    httpResponse = defaultHttpExecutor(httpRequest, parsedRegistrationEndpoint.host, effectivePolicy, request.requestTimeout);
+  }
+  ResolvedClientIdentity dynamicIdentity = parseDynamicClientRegistrationResponse(httpResponse, request.strategyConfiguration.dynamic);
+  store.save(issuer, dynamicIdentity);
+  return dynamicIdentity;
+}
+
 static auto resolveDynamic(const ResolveClientRegistrationRequest &request) -> ClientRegistrationResult
 {
   const auto registrationEndpoint = request.authorizationServerMetadata.registrationEndpoint;
@@ -616,39 +743,42 @@ static auto resolveDynamic(const ResolveClientRegistrationRequest &request) -> C
     credentialsStore = std::make_shared<InMemoryClientCredentialsStore>();
   }
 
-  if (const auto cachedIdentity = credentialsStore->load(issuer); cachedIdentity.has_value())
+  if (auto cachedIdentity = credentialsStore->load(issuer); cachedIdentity.has_value())
   {
-    ClientRegistrationResult result;
-    result.strategy = ClientRegistrationStrategy::kDynamic;
-    result.client = *cachedIdentity;
-    return result;
+    return dynamicRegistrationResult(std::move(*cachedIdentity));
   }
 
-  ClientRegistrationHttpRequest httpRequest;
-  httpRequest.method = "POST";
-  httpRequest.url = std::string(mcp::detail::trimAsciiWhitespace(*registrationEndpoint));
-  httpRequest.headers.push_back(ClientRegistrationHeader {"Content-Type", "application/json"});
-  httpRequest.headers.push_back(ClientRegistrationHeader {"Accept", "application/json"});
-  httpRequest.body = buildDynamicClientRegistrationPayload(request.strategyConfiguration.dynamic);
-
-  ClientRegistrationHttpResponse httpResponse;
-  if (request.httpExecutor)
+  // One registration per store and issuer at a time: the store keeps one client per issuer,
+  // and every caller ends with the client it holds.
+  RegistrationFlights &flights = registrationFlights();
+  const RegistrationFlights::Seat seat = flights.join(credentialsStore.get(), issuer);
+  if (!seat.leads)
   {
-    validateRegistrationEndpointHostStrict(parsedRegistrationEndpoint.host, effectivePolicy);
-    httpResponse = request.httpExecutor(httpRequest);
+    return awaitRegistration(*seat.flight, *credentialsStore, issuer, request.requestTimeout);
   }
-  else
-  {
-    static_cast<void>(validateRegistrationEndpointHostWithoutDns(parsedRegistrationEndpoint.host, effectivePolicy));
-    httpResponse = defaultHttpExecutor(httpRequest, parsedRegistrationEndpoint.host, effectivePolicy, request.requestTimeout);
-  }
-  const ResolvedClientIdentity dynamicIdentity = parseDynamicClientRegistrationResponse(httpResponse, request.strategyConfiguration.dynamic);
-  credentialsStore->save(issuer, dynamicIdentity);
 
-  ClientRegistrationResult result;
-  result.strategy = ClientRegistrationStrategy::kDynamic;
-  result.client = dynamicIdentity;
-  return result;
+  ResolvedClientIdentity identity;
+  try
+  {
+    // A flight that ended after the load above has saved its client already.
+    if (auto stored = credentialsStore->load(issuer); stored.has_value())
+    {
+      identity = std::move(*stored);
+    }
+    else
+    {
+      identity = registerClient(request, *registrationEndpoint, parsedRegistrationEndpoint, effectivePolicy, *credentialsStore, issuer);
+    }
+    RegistrationFlights::Flight::Outcome outcome {std::in_place_index<0>, identity};
+    flights.finish(seat, std::move(outcome));
+  }
+  catch (...)
+  {
+    flights.finish(seat, std::current_exception());
+    throw;
+  }
+
+  return dynamicRegistrationResult(std::move(identity));
 }
 
 }  // namespace

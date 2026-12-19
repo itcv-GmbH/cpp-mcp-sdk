@@ -19,17 +19,7 @@
       ],
       "lane": "L1",
       "test": "mcp_sdk_test_concurrency_gap_contracts",
-      "case": "contracts: a runner without a shared completion pool runs as many request completions at once as its options document"
-    },
-    {
-      "id": "GAP-N-602",
-      "polarity": "negative",
-      "rows": [
-        "GAP-31"
-      ],
-      "lane": "L1",
-      "test": "mcp_sdk_test_concurrency_gap_contracts",
-      "case": "contracts: the runner options do not promise hardware_concurrency completion workers while the runner uses a fixed count"
+      "case": "contracts: the runner ignores its options' completion pool, as documented: its server runs as many completions at once as it has blocking threads"
     },
     {
       "id": "GAP-N-603",

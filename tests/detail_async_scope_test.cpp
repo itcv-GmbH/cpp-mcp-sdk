@@ -4,7 +4,9 @@
 #include <cstddef>
 #include <future>
 #include <mutex>
+#include <optional>
 #include <thread>
+#include <vector>
 
 #include <catch2/catch_test_macros.hpp>
 #include <mcp/detail/async_scope.hpp>
@@ -312,6 +314,161 @@ TEST_CASE("async scope: timed join and onEmpty notifications", "[concurrency][cm
   // Registering onEmpty on an already-closed, empty scope runs immediately.
   scope.onEmpty([&]() -> void { onEmptyCount.fetch_add(1, std::memory_order_acq_rel); });
   CHECK(onEmptyCount.load(std::memory_order_acquire) == 2);
+}
+
+TEST_CASE("async scope: onIdle on an idle scope runs at once on the calling thread and leaves the scope open", "[concurrency][cm]")
+{
+  mcp::detail::AsyncScope scope;
+  std::thread::id ranOn;
+  int runs = 0;
+
+  scope.onIdle(
+    [&]() -> void
+    {
+      ++runs;
+      ranOn = std::this_thread::get_id();
+    });
+
+  CHECK(runs == 1);
+  CHECK(ranOn == std::this_thread::get_id());
+  CHECK_FALSE(scope.isClosed());
+  CHECK(scope.tryEnter().has_value());
+}
+
+TEST_CASE("async scope: onIdle waits for the last leave, and an enter before that zero defers it to the next", "[concurrency][cm]")
+{
+  mcp::detail::AsyncScope scope;
+  std::atomic<int> runs {0};
+  std::promise<std::thread::id> ranOnPromise;
+  std::future<std::thread::id> ranOn = ranOnPromise.get_future();
+
+  auto lease = scope.tryAcquire();
+  REQUIRE(lease.has_value());
+  auto secondLease = scope.tryAcquire();
+  REQUIRE(secondLease.has_value());
+
+  scope.onIdle(
+    [&]() -> void
+    {
+      runs.fetch_add(1);
+      ranOnPromise.set_value(std::this_thread::get_id());
+    });
+  CHECK(runs.load() == 0);
+
+  // The count stays above zero: a lease taken now keeps the callback waiting.
+  secondLease->release();
+  auto lateLease = scope.tryAcquire();
+  REQUIRE(lateLease.has_value());
+  lease->release();
+  CHECK(runs.load() == 0);
+
+  // The last release, on another thread, runs it there.
+  std::thread leaver([&lateLease]() -> void { lateLease->release(); });
+  leaver.join();
+  REQUIRE(ranOn.wait_for(std::chrono::seconds {5}) == std::future_status::ready);
+  CHECK(ranOn.get() != std::this_thread::get_id());
+  CHECK(runs.load() == 1);
+  CHECK_FALSE(scope.isClosed());
+
+  // It ran once: a later zero does not run it again.
+  {
+    const auto again = scope.tryEnter();
+    REQUIRE(again.has_value());
+  }
+  CHECK(runs.load() == 1);
+}
+
+TEST_CASE("async scope: onIdle runs exactly once while threads keep entering and leaving", "[concurrency][cm]")
+{
+  mcp::detail::AsyncScope scope;
+  constexpr int kThreads = 4;
+  constexpr int kRounds = 2000;
+  constexpr std::size_t kCallbacks = 200;
+  std::vector<std::atomic<int>> runs(kCallbacks);
+  std::atomic<int> refusedEnters {0};
+  std::atomic<bool> go {false};
+
+  std::vector<std::thread> workers;
+  workers.reserve(kThreads);
+  for (int index = 0; index < kThreads; ++index)
+  {
+    workers.emplace_back(
+      [&]() -> void
+      {
+        while (!go.load())
+        {
+          std::this_thread::yield();
+        }
+        for (int round = 0; round < kRounds; ++round)
+        {
+          const auto invocation = scope.tryEnter();
+          if (!invocation.has_value())
+          {
+            refusedEnters.fetch_add(1);
+          }
+        }
+      });
+  }
+
+  go.store(true);
+  for (std::size_t index = 0; index < kCallbacks; ++index)
+  {
+    scope.onIdle([&runs, index]() -> void { runs[index].fetch_add(1); });
+  }
+  for (std::thread &worker : workers)
+  {
+    worker.join();
+  }
+
+  // The scope is idle for good now: every registration has run, each once.
+  CHECK(refusedEnters.load() == 0);
+  std::size_t runOnce = 0;
+  for (const std::atomic<int> &count : runs)
+  {
+    runOnce += count.load() == 1 ? 1U : 0U;
+  }
+  CHECK(runOnce == kCallbacks);
+}
+
+TEST_CASE("async scope: an onIdle callback that enters the scope again does not run itself a second time", "[concurrency][cm]")
+{
+  mcp::detail::AsyncScope scope;
+  int runs = 0;
+  bool enteredInside = false;
+
+  {
+    const auto invocation = scope.tryEnter();
+    REQUIRE(invocation.has_value());
+    scope.onIdle(
+      [&]() -> void
+      {
+        ++runs;
+        const auto reentered = scope.tryEnter();
+        enteredInside = reentered.has_value();
+      });
+    CHECK(runs == 0);
+  }
+
+  CHECK(runs == 1);
+  CHECK(enteredInside);
+  // The callback's own enter and leave brought the count to zero again.
+  CHECK(scope.join(std::chrono::milliseconds {0}));
+}
+
+TEST_CASE("async scope: an onIdle callback pending when the scope handle is destroyed runs at the release of the last lease", "[concurrency][cm]")
+{
+  int runs = 0;
+  std::optional<mcp::detail::AsyncScope::Lease> lease;
+  {
+    mcp::detail::AsyncScope scope;
+    lease = scope.tryAcquire();
+    REQUIRE(lease.has_value());
+    scope.onIdle([&runs]() -> void { ++runs; });
+  }
+  CHECK(runs == 0);
+
+  lease->release();
+  CHECK(runs == 1);
 }
 
 TEST_CASE("async scope: adopt transfers an active lease into a stack invocation after close without self-deadlock", "[concurrency][cm]")

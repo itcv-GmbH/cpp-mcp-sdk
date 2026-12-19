@@ -147,86 +147,101 @@ auto Server::Core::configureSessionInitialization() -> void
 auto Server::Core::registerCoreHandlers() -> void
 {
   router_.registerAsyncRequestHandler(std::string(detail::kInitializeMethod),
-                                      [this](const jsonrpc::RequestContext &, const jsonrpc::Request &request, jsonrpc::Responder responder) -> void
-                                      { respondModernDecorated(session_->handleInitializeRequest(request), request, std::move(responder)); });
+                                      bindRequestHandler([](Core &core, const jsonrpc::RequestContext &, const jsonrpc::Request &request, jsonrpc::Responder responder) -> void
+                                                         { core.respondModernDecorated(core.session_->handleInitializeRequest(request), request, std::move(responder)); }));
 
   router_.registerAsyncRequestHandler(std::string(detail::kDiscoverMethod),
-                                      [this](const jsonrpc::RequestContext &, const jsonrpc::Request &request, jsonrpc::Responder responder) -> void
-                                      { respondModernDecorated(handleDiscoverRequest(request), request, std::move(responder)); });
+                                      bindRequestHandler([](Core &core, const jsonrpc::RequestContext &, const jsonrpc::Request &request, jsonrpc::Responder responder) -> void
+                                                         { core.respondModernDecorated(core.handleDiscoverRequest(request), request, std::move(responder)); }));
 
   router_.registerAsyncRequestHandler(std::string(detail::kPingMethod),
-                                      [this](const jsonrpc::RequestContext &, const jsonrpc::Request &request, jsonrpc::Responder responder) -> void
-                                      { respondModernDecorated(detail::makePingResponse(request.id), request, std::move(responder)); });
+                                      bindRequestHandler([](Core &core, const jsonrpc::RequestContext &, const jsonrpc::Request &request, jsonrpc::Responder responder) -> void
+                                                         { core.respondModernDecorated(detail::makePingResponse(request.id), request, std::move(responder)); }));
 
-  router_.registerNotificationHandler(std::string(detail::kInitializedNotificationMethod),
-                                      [this](const jsonrpc::RequestContext &, const jsonrpc::Notification &) -> void { session_->handleInitializedNotification(); });
+  router_.registerNotificationHandler(
+    std::string(detail::kInitializedNotificationMethod),
+    bindNotificationHandler([](Core &core, const jsonrpc::RequestContext &, const jsonrpc::Notification &) -> void { core.session_->handleInitializedNotification(); }));
 
   router_.registerAsyncRequestHandler(std::string(detail::kLoggingSetLevelMethod),
-                                      [this](const jsonrpc::RequestContext &, const jsonrpc::Request &request, jsonrpc::Responder responder) -> void
-                                      { respondModernDecorated(handleLoggingSetLevelRequest(request), request, std::move(responder)); });
+                                      bindRequestHandler([](Core &core, const jsonrpc::RequestContext &, const jsonrpc::Request &request, jsonrpc::Responder responder) -> void
+                                                         { core.respondModernDecorated(core.handleLoggingSetLevelRequest(request), request, std::move(responder)); }));
 
   router_.registerAsyncRequestHandler(std::string(detail::kCompletionCompleteMethod),
-                                      [this](const jsonrpc::RequestContext &, const jsonrpc::Request &request, jsonrpc::Responder responder) -> void
-                                      { respondModernDecorated(handleCompletionCompleteRequest(request), request, std::move(responder)); });
+                                      bindRequestHandler([](Core &core, const jsonrpc::RequestContext &, const jsonrpc::Request &request, jsonrpc::Responder responder) -> void
+                                                         { core.respondModernDecorated(core.handleCompletionCompleteRequest(request), request, std::move(responder)); }));
 
-  router_.registerAsyncRequestHandler(std::string(detail::kToolsListMethod),
-                                      [this](const jsonrpc::RequestContext &context, const jsonrpc::Request &request, jsonrpc::Responder responder) -> void
-                                      { respondModernDecorated(handleToolsListRequest(context, request), request, std::move(responder)); });
+  router_.registerAsyncRequestHandler(
+    std::string(detail::kToolsListMethod),
+    bindRequestHandler([](Core &core, const jsonrpc::RequestContext &context, const jsonrpc::Request &request, jsonrpc::Responder responder) -> void
+                       { core.respondModernDecorated(core.handleToolsListRequest(context, request), request, std::move(responder)); }));
 
-  router_.registerAsyncRequestHandler(std::string(detail::kToolsCallMethod),
-                                      [this](const jsonrpc::RequestContext &context, const jsonrpc::Request &request, jsonrpc::Responder responder) -> void
-                                      { respondModernDecorated(handleToolsCallRequest(context, request), request, std::move(responder)); });
+  router_.registerAsyncRequestHandler(
+    std::string(detail::kToolsCallMethod),
+    bindRequestHandler([](Core &core, const jsonrpc::RequestContext &context, const jsonrpc::Request &request, jsonrpc::Responder responder) -> void
+                       { core.respondModernDecorated(core.handleToolsCallRequest(context, request), request, std::move(responder)); }));
 
-  router_.registerAsyncRequestHandler(std::string(detail::kResourcesListMethod),
-                                      [this](const jsonrpc::RequestContext &context, const jsonrpc::Request &request, jsonrpc::Responder responder) -> void
-                                      { respondModernDecorated(handleResourcesListRequest(context, request), request, std::move(responder)); });
+  router_.registerAsyncRequestHandler(
+    std::string(detail::kResourcesListMethod),
+    bindRequestHandler([](Core &core, const jsonrpc::RequestContext &context, const jsonrpc::Request &request, jsonrpc::Responder responder) -> void
+                       { core.respondModernDecorated(core.handleResourcesListRequest(context, request), request, std::move(responder)); }));
 
-  router_.registerAsyncRequestHandler(std::string(detail::kResourcesReadMethod),
-                                      [this](const jsonrpc::RequestContext &context, const jsonrpc::Request &request, jsonrpc::Responder responder) -> void
-                                      { respondModernDecorated(handleResourcesReadRequest(context, request), request, std::move(responder)); });
+  router_.registerAsyncRequestHandler(
+    std::string(detail::kResourcesReadMethod),
+    bindRequestHandler([](Core &core, const jsonrpc::RequestContext &context, const jsonrpc::Request &request, jsonrpc::Responder responder) -> void
+                       { core.respondModernDecorated(core.handleResourcesReadRequest(context, request), request, std::move(responder)); }));
 
-  router_.registerAsyncRequestHandler(std::string(detail::kResourcesTemplatesListMethod),
-                                      [this](const jsonrpc::RequestContext &context, const jsonrpc::Request &request, jsonrpc::Responder responder) -> void
-                                      { respondModernDecorated(handleResourceTemplatesListRequest(context, request), request, std::move(responder)); });
+  router_.registerAsyncRequestHandler(
+    std::string(detail::kResourcesTemplatesListMethod),
+    bindRequestHandler([](Core &core, const jsonrpc::RequestContext &context, const jsonrpc::Request &request, jsonrpc::Responder responder) -> void
+                       { core.respondModernDecorated(core.handleResourceTemplatesListRequest(context, request), request, std::move(responder)); }));
 
-  router_.registerAsyncRequestHandler(std::string(detail::kResourcesSubscribeMethod),
-                                      [this](const jsonrpc::RequestContext &context, const jsonrpc::Request &request, jsonrpc::Responder responder) -> void
-                                      { respondModernDecorated(handleResourcesSubscribeRequest(context, request), request, std::move(responder)); });
+  router_.registerAsyncRequestHandler(
+    std::string(detail::kResourcesSubscribeMethod),
+    bindRequestHandler([](Core &core, const jsonrpc::RequestContext &context, const jsonrpc::Request &request, jsonrpc::Responder responder) -> void
+                       { core.respondModernDecorated(core.handleResourcesSubscribeRequest(context, request), request, std::move(responder)); }));
 
-  router_.registerAsyncRequestHandler(std::string(detail::kResourcesUnsubscribeMethod),
-                                      [this](const jsonrpc::RequestContext &context, const jsonrpc::Request &request, jsonrpc::Responder responder) -> void
-                                      { respondModernDecorated(handleResourcesUnsubscribeRequest(context, request), request, std::move(responder)); });
+  router_.registerAsyncRequestHandler(
+    std::string(detail::kResourcesUnsubscribeMethod),
+    bindRequestHandler([](Core &core, const jsonrpc::RequestContext &context, const jsonrpc::Request &request, jsonrpc::Responder responder) -> void
+                       { core.respondModernDecorated(core.handleResourcesUnsubscribeRequest(context, request), request, std::move(responder)); }));
 
-  router_.registerAsyncRequestHandler(std::string(detail::kPromptsListMethod),
-                                      [this](const jsonrpc::RequestContext &context, const jsonrpc::Request &request, jsonrpc::Responder responder) -> void
-                                      { respondModernDecorated(handlePromptsListRequest(context, request), request, std::move(responder)); });
+  router_.registerAsyncRequestHandler(
+    std::string(detail::kPromptsListMethod),
+    bindRequestHandler([](Core &core, const jsonrpc::RequestContext &context, const jsonrpc::Request &request, jsonrpc::Responder responder) -> void
+                       { core.respondModernDecorated(core.handlePromptsListRequest(context, request), request, std::move(responder)); }));
 
-  router_.registerAsyncRequestHandler(std::string(detail::kPromptsGetMethod),
-                                      [this](const jsonrpc::RequestContext &context, const jsonrpc::Request &request, jsonrpc::Responder responder) -> void
-                                      { respondModernDecorated(handlePromptsGetRequest(context, request), request, std::move(responder)); });
+  router_.registerAsyncRequestHandler(
+    std::string(detail::kPromptsGetMethod),
+    bindRequestHandler([](Core &core, const jsonrpc::RequestContext &context, const jsonrpc::Request &request, jsonrpc::Responder responder) -> void
+                       { core.respondModernDecorated(core.handlePromptsGetRequest(context, request), request, std::move(responder)); }));
 
-  router_.registerAsyncRequestHandler(std::string(detail::kTasksGetMethod),
-                                      [this](const jsonrpc::RequestContext &context, const jsonrpc::Request &request, jsonrpc::Responder responder) -> void
-                                      { respondModernDecorated(handleTasksGetRequest(context, request), request, std::move(responder)); });
+  router_.registerAsyncRequestHandler(
+    std::string(detail::kTasksGetMethod),
+    bindRequestHandler([](Core &core, const jsonrpc::RequestContext &context, const jsonrpc::Request &request, jsonrpc::Responder responder) -> void
+                       { core.respondModernDecorated(core.handleTasksGetRequest(context, request), request, std::move(responder)); }));
 
-  router_.registerAsyncRequestHandler(std::string(detail::kTasksResultMethod),
-                                      [this](const jsonrpc::RequestContext &context, const jsonrpc::Request &request, jsonrpc::Responder responder) -> void
-                                      { handleTasksResultRequestAsync(context, request, std::move(responder)); });
+  router_.registerAsyncRequestHandler(
+    std::string(detail::kTasksResultMethod),
+    bindRequestHandler([](Core &core, const jsonrpc::RequestContext &context, const jsonrpc::Request &request, jsonrpc::Responder responder) -> void
+                       { core.handleTasksResultRequestAsync(context, request, std::move(responder)); }));
 
-  router_.registerAsyncRequestHandler(std::string(detail::kTasksListMethod),
-                                      [this](const jsonrpc::RequestContext &context, const jsonrpc::Request &request, jsonrpc::Responder responder) -> void
-                                      { respondModernDecorated(handleTasksListRequest(context, request), request, std::move(responder)); });
+  router_.registerAsyncRequestHandler(
+    std::string(detail::kTasksListMethod),
+    bindRequestHandler([](Core &core, const jsonrpc::RequestContext &context, const jsonrpc::Request &request, jsonrpc::Responder responder) -> void
+                       { core.respondModernDecorated(core.handleTasksListRequest(context, request), request, std::move(responder)); }));
 
-  router_.registerAsyncRequestHandler(std::string(detail::kTasksCancelMethod),
-                                      [this](const jsonrpc::RequestContext &context, const jsonrpc::Request &request, jsonrpc::Responder responder) -> void
-                                      { respondModernDecorated(handleTasksCancelRequest(context, request), request, std::move(responder)); });
+  router_.registerAsyncRequestHandler(
+    std::string(detail::kTasksCancelMethod),
+    bindRequestHandler([](Core &core, const jsonrpc::RequestContext &context, const jsonrpc::Request &request, jsonrpc::Responder responder) -> void
+                       { core.respondModernDecorated(core.handleTasksCancelRequest(context, request), request, std::move(responder)); }));
 
   // TasksExtension: `tasks/update` (2026-07-28 extension). Modern peers
   // answer input_required tasks through this method; legacy peers never
   // call it (the handler guards the protocol version).
-  router_.registerAsyncRequestHandler(std::string(util::kTasksUpdateMethod),
-                                      [this](const jsonrpc::RequestContext &context, const jsonrpc::Request &request, jsonrpc::Responder responder) -> void
-                                      { respondModernDecorated(handleTasksUpdateRequest(context, request), request, std::move(responder)); });
+  router_.registerAsyncRequestHandler(
+    std::string(util::kTasksUpdateMethod),
+    bindRequestHandler([](Core &core, const jsonrpc::RequestContext &context, const jsonrpc::Request &request, jsonrpc::Responder responder) -> void
+                       { core.respondModernDecorated(core.handleTasksUpdateRequest(context, request), request, std::move(responder)); }));
 }
 
 auto Server::Core::isModernRequestContext(const jsonrpc::RequestContext &context) noexcept -> bool

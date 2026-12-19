@@ -40,6 +40,7 @@
 #include <vector>
 
 #include <boost/asio/post.hpp>
+#include <boost/asio/thread_pool.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <mcp/auth/all.hpp>
 #include <mcp/client/client.hpp>
@@ -160,7 +161,8 @@ auto normalizedProse(std::string_view text) -> std::string
   return prose;
 }
 
-/// The `///` comment lines directly above the first line that contains `declaration`, joined.
+/// The `///` comment lines directly above the first line that contains `declaration`, joined;
+/// attribute lines between the comment and the declaration are skipped.
 auto docCommentAbove(const std::string &text, std::string_view declaration) -> std::optional<std::string>
 {
   const std::size_t at = text.find(declaration);
@@ -177,12 +179,16 @@ auto docCommentAbove(const std::string &text, std::string_view declaration) -> s
     const std::size_t from = previousBreak == std::string::npos ? 0 : previousBreak + 1;
     std::string line = text.substr(from, lineBreak - from);
     const std::size_t first = line.find_first_not_of(" \t");
-    if (first == std::string::npos || line.compare(first, 3, "///") != 0)
+    const bool attribute = lines.empty() && first != std::string::npos && line.compare(first, 2, "[[") == 0;
+    if (!attribute && (first == std::string::npos || line.compare(first, 3, "///") != 0))
     {
       break;
     }
 
-    lines.insert(lines.begin(), line.substr(first + 3));
+    if (!attribute)
+    {
+      lines.insert(lines.begin(), line.substr(first + 3));
+    }
     if (previousBreak == std::string::npos)
     {
       break;
@@ -621,7 +627,8 @@ private:
 };
 
 // ---------------------------------------------------------------------------
-// Server side of claim 2: a request whose completion parks a worker of the completion pool
+// Server side of claim 2: a request whose completion parks a blocking thread of the server's
+// runtime
 
 struct ParkGate
 {
@@ -631,9 +638,11 @@ struct ParkGate
   bool released = false;
 };
 
-auto makeParkingServer(const std::shared_ptr<ParkGate> &gate) -> std::shared_ptr<mcp::server::Server>
+auto makeParkingServer(const std::shared_ptr<ParkGate> &gate, std::shared_ptr<mcp::runtime::Runtime> runtime) -> std::shared_ptr<mcp::server::Server>
 {
-  auto server = mcp::server::Server::create();
+  mcp::server::ServerConfiguration configuration;
+  configuration.runtime = std::move(runtime);
+  auto server = mcp::server::Server::create(std::move(configuration));
 
   // A tool keeps the tools capability, which the initialize handshake needs.
   mcp::server::ToolDefinition tool;
@@ -648,7 +657,7 @@ auto makeParkingServer(const std::shared_ptr<ParkGate> &gate) -> std::shared_ptr
                                  [gate](const RequestContext &, const Request &request) -> std::future<Response>
                                  {
                                    // A deferred future runs its body inside get(), which the router calls on a
-                                   // worker of its completion pool: each parked body holds one worker.
+                                   // blocking thread of the server's runtime: each parked body holds one.
                                    return std::async(std::launch::deferred,
                                                      [gate, id = request.id]() -> Response
                                                      {
@@ -682,22 +691,23 @@ auto completeInitialization(mcp::server::Server &server) -> void
   server.handleNotification(RequestContext {}, initialized);
 }
 
-/// The default worker count the documentation of `sharedCompletionPool` promises.
-auto documentedWorkerCount(const std::string &documentation) -> std::optional<std::size_t>
+/// Hands @p pool to both deprecated pool fields of @p options.
+auto setDeprecatedPools(mcp::server::StreamableHttpServerRunnerOptions &options, const std::shared_ptr<boost::asio::thread_pool> &pool) -> void
 {
-  if (documentation.find("hardware_concurrency") != std::string::npos)
-  {
-    const unsigned int hardware = std::thread::hardware_concurrency();
-    return hardware == 0U ? std::nullopt : std::optional<std::size_t>(hardware);
-  }
-
-  static const std::regex count(R"((\d+)\s+(?:worker|thread))");
-  std::smatch match;
-  if (std::regex_search(documentation, match, count))
-  {
-    return static_cast<std::size_t>(std::stoul(match[1].str()));
-  }
-  return std::nullopt;
+#if defined(_MSC_VER)
+#  pragma warning(push)
+#  pragma warning(disable : 4996)
+#else
+#  pragma GCC diagnostic push
+#  pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
+  options.sharedCompletionPool = pool;
+  options.sharedTimeoutPool = pool;
+#if defined(_MSC_VER)
+#  pragma warning(pop)
+#else
+#  pragma GCC diagnostic pop
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -1110,16 +1120,28 @@ TEST_CASE("contracts: client.hpp names no SessionOptions member that does not ex
 }
 
 // ---------------------------------------------------------------------------
-// Claim 2: the runner option documents hardware_concurrency default completion workers.
+// Claim 2: the runner options document their pool fields as ignored no-ops; the runner and its
+// servers run their work on their runtimes.
 
-TEST_CASE("contracts: a runner without a shared completion pool runs as many request completions at once as its options document", "[concurrency][gap][GAP-P-601]")
+TEST_CASE("contracts: the runner ignores its options' completion pool, as documented: its server runs as many completions at once as it has blocking threads",
+          "[concurrency][gap][GAP-P-601]")
 {
   const std::optional<std::string> documentation = docCommentAbove(requireSource("include/mcp/server/streamable_http_server_runner_options.hpp"), "sharedCompletionPool;");
   REQUIRE(documentation.has_value());
   INFO("documentation of sharedCompletionPool: " << *documentation);
-  const std::optional<std::size_t> documented = documentedWorkerCount(*documentation);
-  REQUIRE(documented.has_value());
-  const std::size_t documentedWorkers = *documented;
+  REQUIRE(documentation->find("no-op") != std::string::npos);
+
+  static constexpr std::size_t kBlockingThreads = 3;
+  mcp::runtime::RuntimeOptions runtimeOptions;
+  runtimeOptions.ioThreads = 1;
+  runtimeOptions.handlerThreads = 1;
+  runtimeOptions.blockingThreads = kBlockingThreads;
+  const std::shared_ptr<mcp::runtime::Runtime> serverRuntime = mcp::runtime::Runtime::create(runtimeOptions);
+
+  // A pool that runs nothing: a completion handed to it would never run.
+  const auto idlePool = std::make_shared<boost::asio::thread_pool>(1);
+  idlePool->stop();
+  idlePool->join();
 
   const auto gate = std::make_shared<ParkGate>();
   const auto createdMutex = std::make_shared<std::mutex>();
@@ -1128,17 +1150,18 @@ TEST_CASE("contracts: a runner without a shared completion pool runs as many req
   options.transportOptions.http.endpoint.bindAddress = "127.0.0.1";
   options.transportOptions.http.endpoint.path = "/mcp";
   options.transportOptions.http.requireSessionId = true;
+  setDeprecatedPools(options, idlePool);
   mcp::server::StreamableHttpServerRunner runner(
-    [gate, createdMutex, created]() -> std::shared_ptr<mcp::server::Server>
+    [gate, serverRuntime, createdMutex, created]() -> std::shared_ptr<mcp::server::Server>
     {
-      auto server = makeParkingServer(gate);
+      auto server = makeParkingServer(gate, serverRuntime);
       const std::scoped_lock lock(*createdMutex);
       created->push_back(server);
       return server;
     },
     std::move(options));
 
-  // start() builds the first server through the factory and hands it the runner's pools.
+  // start() builds the first server through the factory.
   runner.start();
   std::shared_ptr<mcp::server::Server> server;
   {
@@ -1149,8 +1172,8 @@ TEST_CASE("contracts: a runner without a shared completion pool runs as many req
   completeInitialization(*server);
 
   std::vector<std::future<Response>> answers;
-  answers.reserve(documentedWorkers);
-  for (std::size_t index = 0; index < documentedWorkers; ++index)
+  answers.reserve(kBlockingThreads);
+  for (std::size_t index = 0; index < kBlockingThreads; ++index)
   {
     answers.push_back(server->handleRequest(RequestContext {}, makeRequest(kFirstParkedRequestId + static_cast<std::int64_t>(index), kParkMethod)));
   }
@@ -1159,7 +1182,7 @@ TEST_CASE("contracts: a runner without a shared completion pool runs as many req
   std::size_t runningAtOnce = 0;
   {
     std::unique_lock<std::mutex> lock(gate->mutex);
-    allRunning = gate->changed.wait_for(lock, kMustHappen, [&gate, documentedWorkers]() -> bool { return gate->running >= documentedWorkers; });
+    allRunning = gate->changed.wait_for(lock, kMustHappen, [&gate]() -> bool { return gate->running >= kBlockingThreads; });
     runningAtOnce = gate->running;
     gate->released = true;
   }
@@ -1172,28 +1195,9 @@ TEST_CASE("contracts: a runner without a shared completion pool runs as many req
   }
   runner.stop();
 
-  CAPTURE(documentedWorkers, runningAtOnce);
+  CAPTURE(kBlockingThreads, runningAtOnce);
   CHECK(allRunning);
   CHECK(allAnswered);
-}
-
-TEST_CASE("contracts: the runner options do not promise hardware_concurrency completion workers while the runner uses a fixed count", "[concurrency][gap][GAP-N-602]")
-{
-  const std::optional<std::string> documentation = docCommentAbove(requireSource("include/mcp/server/streamable_http_server_runner_options.hpp"), "sharedCompletionPool;");
-  REQUIRE(documentation.has_value());
-  const bool statementPresent = documentation->find("hardware_concurrency") != std::string::npos;
-
-  const std::string runner = blankCommentsAndLiterals(requireSource("src/server/streamable_http_runner.cpp"));
-  std::smatch constant;
-  const bool constantDefined = std::regex_search(runner, constant, std::regex(R"(kDefaultSharedCompletionWorkerCount\s*=\s*(\d+))"));
-  const bool poolFromConstant = std::regex_search(runner, std::regex(R"(make_shared\s*<\s*boost::asio::thread_pool\s*>\s*\(\s*kDefaultSharedCompletionWorkerCount\s*\))"));
-  const bool runnerAsksHardware = runner.find("hardware_concurrency") != std::string::npos;
-  const std::string fixedCount = constantDefined ? constant[1].str() : std::string("none");
-  const bool factHolds = constantDefined && poolFromConstant && !runnerAsksHardware;
-
-  INFO("documentation of sharedCompletionPool: " << *documentation);
-  CAPTURE(statementPresent, fixedCount, poolFromConstant, runnerAsksHardware);
-  CHECK_FALSE((statementPresent && factHolds));
 }
 
 // ---------------------------------------------------------------------------

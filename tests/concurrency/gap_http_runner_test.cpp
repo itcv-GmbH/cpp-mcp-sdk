@@ -4,6 +4,7 @@
 // through a raw HttpClientRuntime peer and asserts the behaviour the plan
 // wants after the fix (row CM-12 and the HSV acceptance list).
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -12,6 +13,7 @@
 #include <exception>
 #include <functional>
 #include <future>
+#include <initializer_list>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -22,6 +24,10 @@
 #include <variant>
 #include <vector>
 
+#include <boost/asio/any_io_executor.hpp>
+#include <boost/asio/executor_work_guard.hpp>
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/post.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <mcp/auth/oauth_server_authorization_options.hpp>
 #include <mcp/auth/oauth_token_verification_request.hpp>
@@ -1978,4 +1984,1006 @@ TEST_CASE("http runner: a throwing notification handler is reported after the 20
   CHECK(state->joinedReports().find("pin-519 handler throw") != std::string::npos);
 
   runner.stop();
+}
+
+namespace
+{
+
+constexpr std::string_view kReleaseToken = "release-token";
+
+/// The only owner of the runner of the release-inside-the-verifier case, and the error reports
+/// of the runner's transport.
+struct ReleasingRig
+{
+  std::mutex mutex;
+  std::shared_ptr<mcp::server::StreamableHttpServerRunner> runner;
+  std::vector<std::string> reports;
+  Gate released;
+
+  /// Releases the last runner handle on the calling thread, outside the lock.
+  auto releaseRunner() -> void
+  {
+    std::shared_ptr<mcp::server::StreamableHttpServerRunner> last;
+    {
+      const std::scoped_lock lock(mutex);
+      last = std::move(runner);
+    }
+    last.reset();
+    released.open();
+  }
+
+  auto record(std::string report) -> void
+  {
+    const std::scoped_lock lock(mutex);
+    reports.push_back(std::move(report));
+  }
+
+  [[nodiscard]] auto reportCount() -> std::size_t
+  {
+    const std::scoped_lock lock(mutex);
+    return reports.size();
+  }
+
+  [[nodiscard]] auto joinedReports() -> std::string
+  {
+    const std::scoped_lock lock(mutex);
+    std::string joined;
+    for (const std::string &report : reports)
+    {
+      joined += report + "\n";
+    }
+    return joined;
+  }
+};
+
+/// Accepts every token; kReleaseToken releases the runner's last handle from inside the verifier.
+class ReleasingVerifier final : public mcp::auth::OAuthTokenVerifier
+{
+public:
+  explicit ReleasingVerifier(std::weak_ptr<ReleasingRig> rig)
+    : rig_(std::move(rig))
+  {
+  }
+
+  auto verifyToken(const mcp::auth::OAuthTokenVerificationRequest &request) const -> mcp::auth::OAuthTokenVerificationResult override
+  {
+    if (request.bearerToken == kReleaseToken)
+    {
+      if (const std::shared_ptr<ReleasingRig> rig = rig_.lock(); rig != nullptr)
+      {
+        rig->releaseRunner();
+      }
+    }
+
+    mcp::auth::OAuthTokenVerificationResult result;
+    result.status = mcp::auth::OAuthTokenVerificationStatus::kValid;
+    result.audienceBound = true;
+    result.authorizationContext.taskIsolationKey = "principal-a";
+    return result;
+  }
+
+private:
+  std::weak_ptr<ReleasingRig> rig_;
+};
+
+}  // namespace
+
+TEST_CASE("http runner: releasing the last runner handle inside its token verifier reports no error, and the request ends", "[concurrency][gap]")
+{
+  // Plan 6.5: a destructor is stop(), and dropping the last handle inside one of the object's own
+  // callbacks neither crashes, hangs nor defers. The verifier runs on the request's own frame, which
+  // goes on through the runner's transport after the verifier returned.
+  const auto rig = std::make_shared<ReleasingRig>();
+  const auto startRunner = [&rig](bool requireSessionId) -> std::string
+  {
+    mcp::server::StreamableHttpServerRunnerOptions options = makeRunnerOptions(requireSessionId);
+    options.transportOptions.http.errorReporter = [weakRig = std::weak_ptr<ReleasingRig>(rig)](const mcp::sdk::ErrorEvent &event) -> void
+    {
+      if (const std::shared_ptr<ReleasingRig> reportTo = weakRig.lock(); reportTo != nullptr)
+      {
+        reportTo->record(std::string(event.component()) + ": " + std::string(event.message()));
+      }
+    };
+    mcp::auth::OAuthServerAuthorizationOptions authorization;
+    authorization.tokenVerifier = std::make_shared<ReleasingVerifier>(rig);
+    authorization.protectedResourceMetadata.resource = "https://mcp.example.com/mcp";
+    authorization.protectedResourceMetadata.authorizationServers = {"https://auth.example.com"};
+    options.transportOptions.http.authorization = std::move(authorization);
+
+    auto runner = std::make_shared<mcp::server::StreamableHttpServerRunner>(
+      []() -> std::shared_ptr<mcp::server::Server> { return mcp::server::Server::create(mcp::server::ServerConfiguration {}); }, std::move(options));
+    runner->start();
+    std::string url = endpointUrl(*runner);
+    const std::scoped_lock lock(rig->mutex);
+    rig->runner = std::move(runner);
+    return url;
+  };
+
+  std::unique_ptr<Exchange> post;
+  // What the request ends with. It is not served: the runner that would serve
+  // it is gone. A stateless request's connection ends without an answer; the
+  // request of a session is refused with 404, the session having ended with
+  // the runner.
+  std::optional<std::uint16_t> expectedStatus;
+  SECTION("a stateless request")
+  {
+    const std::string url = startRunner(false);
+    post = std::make_unique<Exchange>(url, withBearer(makeModernPost(1, "ping"), kReleaseToken));
+  }
+  SECTION("a request of a session")
+  {
+    const std::string url = startRunner(true);
+    const std::string sessionId = initializeAuthorizedSession(url);
+    post = std::make_unique<Exchange>(url, withBearer(makePost(makePingJson(2), sessionId), kReleaseToken));
+    expectedStatus = kHttpNotFound;
+  }
+
+  REQUIRE(rig->released.waitFor(kMustHappen));
+  REQUIRE(post->waitFor(kMustHappen));
+  std::optional<mcp_http::ServerResponse> response;
+  std::string failure;
+  try
+  {
+    response = post->get();
+  }
+  catch (const std::exception &error)
+  {
+    failure = error.what();
+  }
+  INFO("the request: " << (response.has_value() ? describe(*response) : "the exchange failed: " + failure));
+  INFO("error reports:\n" << rig->joinedReports());
+  CHECK(rig->reportCount() == 0U);
+  REQUIRE(response.has_value() == expectedStatus.has_value());
+  if (response.has_value())
+  {
+    CHECK(response->statusCode == *expectedStatus);
+  }
+}
+
+// ---- Stateless creation by a notification ---------------------------------------------
+
+namespace
+{
+
+/// The handler executor of a runner's runtime, driven by the case: a driver
+/// thread runs its handlers, and the case thread runs one itself while the
+/// driver is held.
+class DrivenHandlers
+{
+public:
+  DrivenHandlers()
+    : driver_([this]() -> void { static_cast<void>(context_.run()); })
+  {
+  }
+
+  ~DrivenHandlers()
+  {
+    work_.reset();
+    driver_.join();
+  }
+
+  DrivenHandlers(const DrivenHandlers &) = delete;
+  DrivenHandlers(DrivenHandlers &&) = delete;
+  auto operator=(const DrivenHandlers &) -> DrivenHandlers & = delete;
+  auto operator=(DrivenHandlers &&) -> DrivenHandlers & = delete;
+
+  [[nodiscard]] auto executor() -> boost::asio::any_io_executor { return context_.get_executor(); }
+
+  /// Runs one handler on the calling thread; false when none was ready within @p limit.
+  [[nodiscard]] auto runOne(std::chrono::milliseconds limit) -> bool { return context_.run_one_for(limit) != 0U; }
+
+private:
+  boost::asio::io_context context_;
+  boost::asio::executor_work_guard<boost::asio::io_context::executor_type> work_ {context_.get_executor()};
+  std::thread driver_;
+};
+
+/// A stateless (2026-07-28) notification POST with its routing headers.
+auto makeModernNotificationPost(std::string_view method) -> mcp_http::ServerRequest
+{
+  JsonValue meta = JsonValue::object();
+  meta[std::string(mcp::sdk::kMetaProtocolVersionKey)] = std::string(kModernVersion);
+  meta[std::string(mcp::sdk::kMetaClientCapabilitiesKey)] = JsonValue::object();
+  JsonValue params = JsonValue::object();
+  params["_meta"] = std::move(meta);
+
+  mcp::jsonrpc::Notification notification;
+  notification.method = std::string(method);
+  notification.params = std::move(params);
+  mcp_http::ServerRequest request = makePost(mcp::jsonrpc::serializeMessage(mcp::jsonrpc::Message {notification}));
+  mcp_http::setHeader(request.headers, mcp_http::kHeaderMcpProtocolVersion, std::string(kModernVersion));
+  mcp_http::setHeader(request.headers, mcp_http::kHeaderMcpMethod, std::string(method));
+  return request;
+}
+
+}  // namespace
+
+TEST_CASE("http runner: a stateless request deferred while a notification creates the stateless server is answered once that server is published", "[concurrency][gap]")
+{
+  // The notification's handler creates the stateless server on the driver
+  // thread, which waits in the user's factory. The case thread runs the
+  // request's handler meanwhile, so the request is deferred behind that
+  // creation before the factory returns.
+  DrivenHandlers handlers;
+  mcp::runtime::RuntimeOptions ioOptions;
+  ioOptions.ioThreads = 2;
+  ioOptions.handlerThreads = 1;
+  ioOptions.blockingThreads = 1;
+  const std::shared_ptr<mcp::runtime::Runtime> ioRuntime = mcp::runtime::Runtime::create(ioOptions);
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = mcp::runtime::Runtime::adopt(ioRuntime->ioExecutor(), handlers.executor(), ioRuntime->blockingExecutor());
+
+  const auto hooks = std::make_shared<Hooks>();
+  hooks->blockedFactoryCall.store(2);
+  mcp::server::StreamableHttpServerRunnerOptions options = makeRunnerOptions(true);
+  options.transportOptions.http.workerThreadCount = 0;
+  options.runtime = runtime;
+  // A request left in its deferral is answered 503 at this deadline, long
+  // after the case expects its answer.
+  options.transportOptions.http.deferredRequestTimeout = 2 * kMustHappen;
+  mcp::server::StreamableHttpServerRunner runner(makeFactory(hooks), std::move(options));
+  runner.start();
+  const ReleaseOnExit release(hooks);
+  const std::string url = endpointUrl(runner);
+  // The session takes the server start() built: the stateless server is a factory call.
+  static_cast<void>(initializeSession(url));
+  REQUIRE(hooks->factoryCalls.load() == 1);
+
+  Exchange notification(url, makeModernNotificationPost("notifications/test/stateless-note"));
+  REQUIRE(hooks->factoryEntered.waitFor(kMustHappen));
+
+  Exchange request(url, makeModernPost(20, "tools/list"));
+  REQUIRE(handlers.runOne(kMustHappen));
+  // The handler that ran on this thread was the request's: while the driver
+  // waits in the factory only this thread runs handlers, and nothing else is
+  // queued. It returned before the stateless server was published, with the
+  // request unanswered and no second creation started: the request was
+  // deferred behind the creation in progress.
+  REQUIRE_FALSE(handlers.runOne(std::chrono::milliseconds {0}));
+  REQUIRE(hooks->factoryCalls.load() == 2);
+  REQUIRE_FALSE(request.waitFor(std::chrono::milliseconds {0}));
+
+  hooks->factoryRelease.open();
+  REQUIRE(notification.waitFor(kMustHappen));
+  CHECK(notification.get().statusCode == kHttpAccepted);
+
+  const bool answered = request.waitFor(kMustHappen);
+  CHECK(answered);
+  if (answered)
+  {
+    const mcp_http::ServerResponse response = request.get();
+    INFO("the deferred request: " << describe(response));
+    CHECK(isSuccessFor(response, 20));
+  }
+  runner.stop();
+}
+
+// ---- A closed session's stop and the runtime's blocking executor ------------------
+
+namespace
+{
+
+constexpr std::string_view kBlockingTurnTool = "blocking-turn";
+constexpr std::string_view kHeldTaskTool = "held-task";
+constexpr std::string_view kLegacyFutureMethod = "test/legacy-future";
+
+/// What the servers built by makeClosingFactory and their task work report to the
+/// test. Shared by every server of one runner.
+struct ClosingRig
+{
+  /// The task work of kBlockingTurnTool waits for it, then needs one turn of the
+  /// runtime's blocking executor.
+  Gate blockingTurnGo;
+  /// The task work of kHeldTaskTool waits for it; it ignores its cancellation.
+  Gate heldRelease;
+
+  std::mutex mutex;
+  std::condition_variable changed;
+  int workStarted = 0;
+  int workFinished = 0;
+  int turnsInTime = 0;
+  /// Servers built and not yet destroyed.
+  int liveServers = 0;
+
+  auto add(int ClosingRig::*counter, int delta) -> void
+  {
+    {
+      const std::scoped_lock lock(mutex);
+      this->*counter += delta;
+    }
+    changed.notify_all();
+  }
+
+  /// Waits up to @p limit until @p counter equals @p expected.
+  [[nodiscard]] auto waitFor(int ClosingRig::*counter, int expected, std::chrono::milliseconds limit = kMustHappen) -> bool
+  {
+    std::unique_lock<std::mutex> lock(mutex);
+    return changed.wait_for(lock, limit, [this, counter, expected]() -> bool { return this->*counter == expected; });
+  }
+
+  [[nodiscard]] auto read(int ClosingRig::*counter) -> int
+  {
+    const std::scoped_lock lock(mutex);
+    return this->*counter;
+  }
+};
+
+/// Opens the gates of a ClosingRig, so a case that fails half way still lets the
+/// task work end. Declare it after the runner.
+class ReleaseClosingRig
+{
+public:
+  explicit ReleaseClosingRig(std::shared_ptr<ClosingRig> rig)
+    : rig_(std::move(rig))
+  {
+  }
+
+  ~ReleaseClosingRig()
+  {
+    rig_->blockingTurnGo.open();
+    rig_->heldRelease.open();
+  }
+
+  ReleaseClosingRig(const ReleaseClosingRig &) = delete;
+  ReleaseClosingRig(ReleaseClosingRig &&) = delete;
+  auto operator=(const ReleaseClosingRig &) -> ReleaseClosingRig & = delete;
+  auto operator=(ReleaseClosingRig &&) -> ReleaseClosingRig & = delete;
+
+private:
+  std::shared_ptr<ClosingRig> rig_;
+};
+
+/// A runtime with one blocking thread.
+auto makeClosingRuntime(std::size_t handlerThreads) -> std::shared_ptr<mcp::runtime::Runtime>
+{
+  mcp::runtime::RuntimeOptions options;
+  options.ioThreads = 2;
+  options.handlerThreads = handlerThreads;
+  options.blockingThreads = 1;
+  return mcp::runtime::Runtime::create(options);
+}
+
+auto makeClosingRunnerOptions(const std::shared_ptr<mcp::runtime::Runtime> &runtime) -> mcp::server::StreamableHttpServerRunnerOptions
+{
+  mcp::server::StreamableHttpServerRunnerOptions options = makeRunnerOptions(true);
+  options.transportOptions.http.workerThreadCount = 0;
+  options.runtime = runtime;
+  return options;
+}
+
+/// Servers on @p runtime with two task tools (taskSupport "required": the tool
+/// handler is the task work) and a legacy handler whose future is not ready when
+/// it returns, so the router consumes it on the blocking executor.
+auto makeClosingFactory(const std::shared_ptr<ClosingRig> &rig, const std::shared_ptr<mcp::runtime::Runtime> &runtime) -> mcp::server::ServerFactory
+{
+  return [rig, runtime]() -> std::shared_ptr<mcp::server::Server>
+  {
+    mcp::lifecycle::session::TasksCapability tasks;
+    tasks.toolsCall = true;
+    mcp::server::ServerConfiguration configuration;
+    configuration.runtime = runtime;
+    configuration.capabilities =
+      mcp::lifecycle::session::ServerCapabilities(std::nullopt, std::nullopt, std::nullopt, std::nullopt, mcp::lifecycle::session::ToolsCapability {}, tasks, std::nullopt);
+    auto server = mcp::server::Server::create(std::move(configuration));
+
+    // Destroyed with the server's state: counts the server out.
+    rig->add(&ClosingRig::liveServers, 1);
+    const auto liveness = std::shared_ptr<int>(new int(0),
+                                               [rig](const int *value) -> void
+                                               {
+                                                 delete value;
+                                                 rig->add(&ClosingRig::liveServers, -1);
+                                               });
+
+    mcp::server::ToolDefinition blockingTurn = makeToolDefinition(std::string(kBlockingTurnTool));
+    blockingTurn.execution = JsonValue::object();
+    (*blockingTurn.execution)["taskSupport"] = "required";
+    server->registerTool(std::move(blockingTurn),
+                         [rig, runtime, liveness](const mcp::server::ToolCallContext &) -> mcp::server::CallToolResult
+                         {
+                           rig->add(&ClosingRig::workStarted, 1);
+                           static_cast<void>(rig->blockingTurnGo.waitFor(kHandlerBackstop));
+                           const auto turn = std::make_shared<std::promise<void>>();
+                           std::future<void> turnTaken = turn->get_future();
+                           boost::asio::post(runtime->blockingExecutor(), [turn]() -> void { turn->set_value(); });
+                           if (turnTaken.wait_for(kMustHappen) == std::future_status::ready)
+                           {
+                             rig->add(&ClosingRig::turnsInTime, 1);
+                           }
+                           rig->add(&ClosingRig::workFinished, 1);
+                           return mcp::server::CallToolResult::text("turned");
+                         });
+
+    mcp::server::ToolDefinition held = makeToolDefinition(std::string(kHeldTaskTool));
+    held.execution = JsonValue::object();
+    (*held.execution)["taskSupport"] = "required";
+    server->registerTool(std::move(held),
+                         [rig](const mcp::server::ToolCallContext &) -> mcp::server::CallToolResult
+                         {
+                           rig->add(&ClosingRig::workStarted, 1);
+                           static_cast<void>(rig->heldRelease.waitFor(kHandlerBackstop));
+                           rig->add(&ClosingRig::workFinished, 1);
+                           return mcp::server::CallToolResult::text("held");
+                         });
+
+    server->registerRequestHandler(std::string(kLegacyFutureMethod),
+                                   [](const mcp::jsonrpc::RequestContext &, const mcp::jsonrpc::Request &request) -> std::future<mcp::jsonrpc::Response>
+                                   {
+                                     return std::async(std::launch::deferred,
+                                                       [id = request.id]() -> mcp::jsonrpc::Response
+                                                       {
+                                                         mcp::jsonrpc::SuccessResponse response;
+                                                         response.id = id;
+                                                         response.result = JsonValue::object();
+                                                         return response;
+                                                       });
+                                   });
+    return server;
+  };
+}
+
+auto makeLegacyFutureJson(std::int64_t id) -> std::string
+{
+  return R"({"jsonrpc":"2.0","id":)" + std::to_string(id) + R"(,"method":")" + std::string(kLegacyFutureMethod) + R"(","params":{}})";
+}
+
+/// Starts the task work of @p tool in the session @p sessionId.
+auto startTaskWork(const std::string &url, const std::string &sessionId, std::int64_t id, std::string_view tool) -> void
+{
+  const mcp_http::ServerResponse created = execute(url, makePost(makeTaskToolCallJson(id, tool), sessionId));
+  INFO("the task call: " << describe(created));
+  REQUIRE(taskIdOf(created).has_value());
+}
+
+}  // namespace
+
+TEST_CASE("http runner: the stop of a closed session leaves the only blocking thread to the task work it waits for", "[concurrency][gap]")
+{
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = makeClosingRuntime(4);
+  const auto rig = std::make_shared<ClosingRig>();
+  mcp::server::StreamableHttpServerRunner runner(makeClosingFactory(rig, runtime), makeClosingRunnerOptions(runtime));
+  runner.start();
+  const ReleaseClosingRig release(rig);
+  const std::string url = endpointUrl(runner);
+  const std::string sessionId = initializeSession(url);
+  startTaskWork(url, sessionId, 2, kBlockingTurnTool);
+  REQUIRE(rig->waitFor(&ClosingRig::workStarted, 1));
+
+  // The session ends while its task work runs. The work ignores the cancellation and
+  // then needs a turn of the runtime's only blocking thread.
+  REQUIRE(execute(url, makeDelete(sessionId)).statusCode == kHttpNoContent);
+  rig->blockingTurnGo.open();
+  REQUIRE(rig->waitFor(&ClosingRig::workFinished, 1, 2 * kMustHappen));
+  CHECK(rig->read(&ClosingRig::turnsInTime) == 1);
+
+  // The closed session's server goes once its work has ended, before the runner stops.
+  CHECK(rig->waitFor(&ClosingRig::liveServers, 0));
+  runner.stop();
+}
+
+TEST_CASE("http runner: while the task work of a closed session runs, another session's legacy future is answered", "[concurrency][gap]")
+{
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = makeClosingRuntime(4);
+  const auto rig = std::make_shared<ClosingRig>();
+  mcp::server::StreamableHttpServerRunner runner(makeClosingFactory(rig, runtime), makeClosingRunnerOptions(runtime));
+  runner.start();
+  const ReleaseClosingRig release(rig);
+  const std::string url = endpointUrl(runner);
+  const std::string first = initializeSession(url);
+  const std::string second = initializeSession(url);
+  REQUIRE(isSuccessFor(execute(url, makePost(makeLegacyFutureJson(3), second)), 3));
+
+  startTaskWork(url, first, 2, kHeldTaskTool);
+  REQUIRE(rig->waitFor(&ClosingRig::workStarted, 1));
+  REQUIRE(execute(url, makeDelete(first)).statusCode == kHttpNoContent);
+
+  // The first session's task work still runs; the second session's legacy future
+  // needs the runtime's only blocking thread.
+  Exchange legacy(url, makePost(makeLegacyFutureJson(4), second));
+  const bool answeredWhileHeld = legacy.waitFor(kMustHappen);
+  rig->heldRelease.open();
+  REQUIRE(legacy.waitFor(kMustHappen));
+  CHECK(answeredWhileHeld);
+  CHECK(isSuccessFor(legacy.get(), 4));
+
+  // The first session's server goes once its work has ended; the second's stays.
+  CHECK(rig->waitFor(&ClosingRig::liveServers, 1));
+  runner.stop();
+  CHECK(rig->waitFor(&ClosingRig::liveServers, 0));
+}
+
+TEST_CASE("http runner: after a DELETE storm of sessions with task work on a runtime with one blocking thread, every server goes and stop() returns", "[concurrency][gap]")
+{
+  constexpr int kSessions = 6;
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = makeClosingRuntime(kSessions + 2);
+  const auto rig = std::make_shared<ClosingRig>();
+  mcp::server::StreamableHttpServerRunner runner(makeClosingFactory(rig, runtime), makeClosingRunnerOptions(runtime));
+  runner.start();
+  const ReleaseClosingRig release(rig);
+  const std::string url = endpointUrl(runner);
+
+  std::vector<std::string> sessionIds;
+  for (int index = 0; index < kSessions; ++index)
+  {
+    sessionIds.push_back(initializeSession(url));
+  }
+  for (int index = 0; index < kSessions; ++index)
+  {
+    startTaskWork(url, sessionIds[static_cast<std::size_t>(index)], 10 + index, kBlockingTurnTool);
+  }
+  REQUIRE(rig->waitFor(&ClosingRig::workStarted, kSessions));
+
+  std::atomic<int> deleted {0};
+  {
+    std::vector<std::thread> deleters;
+    deleters.reserve(sessionIds.size());
+    for (const std::string &sessionId : sessionIds)
+    {
+      deleters.emplace_back(
+        [&url, &deleted, sessionId]() -> void
+        {
+          if (execute(url, makeDelete(sessionId)).statusCode == kHttpNoContent)
+          {
+            deleted.fetch_add(1);
+          }
+        });
+    }
+    for (std::thread &deleter : deleters)
+    {
+      deleter.join();
+    }
+  }
+  REQUIRE(deleted.load() == kSessions);
+
+  rig->blockingTurnGo.open();
+  REQUIRE(rig->waitFor(&ClosingRig::workFinished, kSessions, 2 * kMustHappen));
+  CHECK(rig->read(&ClosingRig::turnsInTime) == kSessions);
+  CHECK(rig->waitFor(&ClosingRig::liveServers, 0));
+
+  if (!cm_support::completesWithin(kMustHappen, [&runner]() -> void { runner.stop(); }))
+  {
+    cm_support::failAndAbandon("the runner's stop did not return after the DELETE storm");
+  }
+  CHECK(rig->read(&ClosingRig::liveServers) == 0);
+}
+
+TEST_CASE("http runner: a second stop() made while the first waits for a server's task work returns at once, and the first returns only after that work has ended",
+          "[concurrency][gap]")
+{
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = makeClosingRuntime(4);
+  const auto rig = std::make_shared<ClosingRig>();
+  mcp::server::StreamableHttpServerRunner runner(makeClosingFactory(rig, runtime), makeClosingRunnerOptions(runtime));
+  runner.start();
+  const ReleaseClosingRig release(rig);
+  const std::string url = endpointUrl(runner);
+  const std::string sessionId = initializeSession(url);
+  startTaskWork(url, sessionId, 2, kHeldTaskTool);
+  REQUIRE(rig->waitFor(&ClosingRig::workStarted, 1));
+
+  // The first stop waits for the session's task work, which ignores its cancellation.
+  Gate firstReturned;
+  std::atomic<int> finishedAtFirstReturn {-1};
+  std::thread first(
+    [&runner, &firstReturned, &finishedAtFirstReturn, rig]() -> void
+    {
+      runner.stop();
+      finishedAtFirstReturn.store(rig->read(&ClosingRig::workFinished));
+      firstReturned.open();
+    });
+  const auto deadline = std::chrono::steady_clock::now() + kMustHappen;
+  while (runner.isRunning() && std::chrono::steady_clock::now() < deadline)
+  {
+    std::this_thread::yield();
+  }
+  const bool firstStopBegan = !runner.isRunning();
+
+  // The second stop finds the first one in progress and returns without waiting for the
+  // work the first one waits for.
+  Gate secondReturned;
+  std::thread second(
+    [&runner, &secondReturned]() -> void
+    {
+      runner.stop();
+      secondReturned.open();
+    });
+  const bool secondReturnedWhileHeld = secondReturned.waitFor(kMustHappen);
+  const bool firstReturnedWhileHeld = firstReturned.waitFor(std::chrono::milliseconds {0});
+  rig->heldRelease.open();
+  if (!firstReturned.waitFor(kMustHappen) || !secondReturned.waitFor(kMustHappen))
+  {
+    cm_support::failAndAbandon("a stop() did not return after the task work ended");
+  }
+  first.join();
+  second.join();
+
+  REQUIRE(firstStopBegan);
+  CHECK(secondReturnedWhileHeld);
+  CHECK_FALSE(firstReturnedWhileHeld);
+  CHECK(finishedAtFirstReturn.load() == 1);
+}
+
+// ---- stop() made inside the work of the runner's servers -------------------------
+
+namespace
+{
+
+constexpr std::string_view kFirstStopperTool = "first-stopper";
+constexpr std::string_view kSecondStopperTool = "second-stopper";
+/// Ends the wait for the answer of a request whose own handler stopped the runner.
+constexpr auto kInsideStopDeferredDeadline = std::chrono::milliseconds {1000};
+
+/// The runner the tools of makeInsideStopFactory stop, and the order of their stop()
+/// calls: the first stopper calls stop() once the case opens firstGo; the second stopper
+/// calls it once a stop() is under way (isRunning() is false), so its call finds that
+/// stop in progress.
+struct InsideStopRig
+{
+  std::atomic<mcp::server::StreamableHttpServerRunner *> runner {nullptr};
+  Gate firstEntered;
+  Gate secondEntered;
+  Gate firstGo;
+  Gate firstStopReturned;
+  Gate secondStopReturned;
+  /// Whether a stop() was under way when the second stopper called stop().
+  std::atomic<bool> secondFoundStopUnderWay {false};
+  /// Whether the second stopper's stop() had returned when the first stopper's returned.
+  std::atomic<bool> secondReturnedBeforeFirst {false};
+
+  /// Waits (at most kMustHappen) until a stop() of the runner is under way.
+  [[nodiscard]] auto awaitStopUnderWay() const -> bool
+  {
+    const auto deadline = std::chrono::steady_clock::now() + kMustHappen;
+    while (runner.load()->isRunning())
+    {
+      if (std::chrono::steady_clock::now() >= deadline)
+      {
+        return false;
+      }
+      std::this_thread::yield();
+    }
+    return true;
+  }
+};
+
+/// Opens firstGo, so a case that fails half way still lets the first stopper go on.
+/// Declare it after the runner.
+class ReleaseInsideStopRig
+{
+public:
+  explicit ReleaseInsideStopRig(std::shared_ptr<InsideStopRig> rig)
+    : rig_(std::move(rig))
+  {
+  }
+
+  ~ReleaseInsideStopRig() { rig_->firstGo.open(); }
+
+  ReleaseInsideStopRig(const ReleaseInsideStopRig &) = delete;
+  ReleaseInsideStopRig(ReleaseInsideStopRig &&) = delete;
+  auto operator=(const ReleaseInsideStopRig &) -> ReleaseInsideStopRig & = delete;
+  auto operator=(ReleaseInsideStopRig &&) -> ReleaseInsideStopRig & = delete;
+
+private:
+  std::shared_ptr<InsideStopRig> rig_;
+};
+
+/// What runs the stoppers: the tool handler, or the task work of a task tool
+/// (taskSupport "required").
+enum class StopperWork : std::uint8_t
+{
+  kToolHandler,
+  kTaskWork,
+};
+
+/// A runtime that runs both stoppers at the same time.
+auto makeInsideStopRuntime() -> std::shared_ptr<mcp::runtime::Runtime>
+{
+  mcp::runtime::RuntimeOptions options;
+  options.ioThreads = 2;
+  options.handlerThreads = 6;
+  options.blockingThreads = 2;
+  return mcp::runtime::Runtime::create(options);
+}
+
+auto makeInsideStopRunnerOptions(const std::shared_ptr<mcp::runtime::Runtime> &runtime, std::chrono::milliseconds deferredRequestTimeout)
+  -> mcp::server::StreamableHttpServerRunnerOptions
+{
+  mcp::server::StreamableHttpServerRunnerOptions options = makeClosingRunnerOptions(runtime);
+  options.transportOptions.http.deferredRequestTimeout = deferredRequestTimeout;
+  return options;
+}
+
+/// Servers on @p runtime with kFirstStopperTool and kSecondStopperTool, run by @p work.
+auto makeInsideStopFactory(const std::shared_ptr<InsideStopRig> &rig, const std::shared_ptr<mcp::runtime::Runtime> &runtime, StopperWork work) -> mcp::server::ServerFactory
+{
+  return [rig, runtime, work]() -> std::shared_ptr<mcp::server::Server>
+  {
+    mcp::lifecycle::session::TasksCapability tasks;
+    tasks.toolsCall = true;
+    mcp::server::ServerConfiguration configuration;
+    configuration.runtime = runtime;
+    configuration.capabilities =
+      mcp::lifecycle::session::ServerCapabilities(std::nullopt, std::nullopt, std::nullopt, std::nullopt, mcp::lifecycle::session::ToolsCapability {}, tasks, std::nullopt);
+    auto server = mcp::server::Server::create(std::move(configuration));
+
+    const auto define = [work](std::string_view name) -> mcp::server::ToolDefinition
+    {
+      mcp::server::ToolDefinition definition = makeToolDefinition(std::string(name));
+      if (work == StopperWork::kTaskWork)
+      {
+        definition.execution = JsonValue::object();
+        (*definition.execution)["taskSupport"] = "required";
+      }
+      return definition;
+    };
+
+    server->registerTool(define(kFirstStopperTool),
+                         [rig](const mcp::server::ToolCallContext &) -> mcp::server::CallToolResult
+                         {
+                           rig->firstEntered.open();
+                           static_cast<void>(rig->firstGo.waitFor(kMustHappen));
+                           rig->runner.load()->stop();
+                           rig->secondReturnedBeforeFirst.store(rig->secondStopReturned.waitFor(std::chrono::milliseconds {0}));
+                           rig->firstStopReturned.open();
+                           return mcp::server::CallToolResult::text("first stopped");
+                         });
+
+    server->registerTool(define(kSecondStopperTool),
+                         [rig](const mcp::server::ToolCallContext &) -> mcp::server::CallToolResult
+                         {
+                           rig->secondEntered.open();
+                           rig->secondFoundStopUnderWay.store(rig->awaitStopUnderWay());
+                           rig->runner.load()->stop();
+                           rig->secondStopReturned.open();
+                           return mcp::server::CallToolResult::text("second stopped");
+                         });
+    return server;
+  };
+}
+
+}  // namespace
+
+TEST_CASE("http runner: the task works of two sessions that each call stop() both return, the second stop() at once", "[concurrency][gap]")
+{
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = makeInsideStopRuntime();
+  const auto rig = std::make_shared<InsideStopRig>();
+  mcp::server::StreamableHttpServerRunner runner(makeInsideStopFactory(rig, runtime, StopperWork::kTaskWork), makeInsideStopRunnerOptions(runtime, kInsideStopDeferredDeadline));
+  rig->runner.store(&runner);
+  runner.start();
+  const ReleaseInsideStopRig release(rig);
+  const std::string url = endpointUrl(runner);
+  const std::string first = initializeSession(url);
+  const std::string second = initializeSession(url);
+  startTaskWork(url, first, 2, kFirstStopperTool);
+  startTaskWork(url, second, 3, kSecondStopperTool);
+  REQUIRE(rig->firstEntered.waitFor(kMustHappen));
+  REQUIRE(rig->secondEntered.waitFor(kMustHappen));
+
+  // The first task work stops the runner. That stop waits for the second task work,
+  // whose stop() comes while the first one is in progress.
+  rig->firstGo.open();
+  if (!rig->firstStopReturned.waitFor(kMustHappen) || !rig->secondStopReturned.waitFor(kMustHappen))
+  {
+    cm_support::failAndAbandon("the stop() calls made by the task works of two sessions did not both return");
+  }
+  CHECK(rig->secondFoundStopUnderWay.load());
+  CHECK(rig->secondReturnedBeforeFirst.load());
+}
+
+TEST_CASE("http runner: the tool handlers of two sessions that each call stop() both return, and each client gets one answer", "[concurrency][gap]")
+{
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = makeInsideStopRuntime();
+  const auto rig = std::make_shared<InsideStopRig>();
+  mcp::server::StreamableHttpServerRunner runner(makeInsideStopFactory(rig, runtime, StopperWork::kToolHandler), makeInsideStopRunnerOptions(runtime, kInsideStopDeferredDeadline));
+  rig->runner.store(&runner);
+  runner.start();
+  const ReleaseInsideStopRig release(rig);
+  const std::string url = endpointUrl(runner);
+  const std::string firstSession = initializeSession(url);
+  const std::string secondSession = initializeSession(url);
+  Exchange firstCall(url, makePost(makeToolCallJson(2, kFirstStopperTool), firstSession));
+  Exchange secondCall(url, makePost(makeToolCallJson(3, kSecondStopperTool), secondSession));
+  REQUIRE(rig->firstEntered.waitFor(kMustHappen));
+  REQUIRE(rig->secondEntered.waitFor(kMustHappen));
+
+  // The first handler stops the runner. That stop waits for the second handler, whose
+  // stop() comes while the first one is in progress.
+  rig->firstGo.open();
+  if (!rig->firstStopReturned.waitFor(kMustHappen) || !rig->secondStopReturned.waitFor(kMustHappen))
+  {
+    cm_support::failAndAbandon("the stop() calls made by the tool handlers of two sessions did not both return");
+  }
+  CHECK(rig->secondFoundStopUnderWay.load());
+  CHECK(rig->secondReturnedBeforeFirst.load());
+
+  // The second handler's answer reaches its client. The first handler's own request is
+  // answered by its deadline: the stop() that handler made waits for that answer.
+  REQUIRE(firstCall.waitFor(kMustHappen));
+  REQUIRE(secondCall.waitFor(kMustHappen));
+  const mcp_http::ServerResponse firstResponse = firstCall.get();
+  const mcp_http::ServerResponse secondResponse = secondCall.get();
+  INFO("first: " << describe(firstResponse) << "; second: " << describe(secondResponse));
+  CHECK(isSuccessFor(secondResponse, 3));
+  CHECK(secondResponse.body.find("second stopped") != std::string::npos);
+  CHECK(firstResponse.statusCode == 503);
+  CHECK(firstResponse.body == "Request processing timed out.");
+}
+
+TEST_CASE("http runner: an external stop() that a tool handler's stop() comes during returns once that handler returned, and the client gets the tool's result",
+          "[concurrency][gap]")
+{
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = makeInsideStopRuntime();
+  const auto rig = std::make_shared<InsideStopRig>();
+  // No deadline answers the request: only the handler's answer ends the wait for it.
+  mcp::server::StreamableHttpServerRunner runner(makeInsideStopFactory(rig, runtime, StopperWork::kToolHandler),
+                                                 makeInsideStopRunnerOptions(runtime, std::chrono::milliseconds {0}));
+  rig->runner.store(&runner);
+  runner.start();
+  const std::string url = endpointUrl(runner);
+  const std::string sessionId = initializeSession(url);
+  Exchange call(url, makePost(makeToolCallJson(2, kSecondStopperTool), sessionId));
+  REQUIRE(rig->secondEntered.waitFor(kMustHappen));
+
+  // The external stop() is the first; the handler's stop() comes while it is in progress.
+  std::atomic<bool> handlerStopReturnedFirst {false};
+  if (!cm_support::completesWithin(kMustHappen,
+                                   [&runner, &handlerStopReturnedFirst, rig]() -> void
+                                   {
+                                     runner.stop();
+                                     handlerStopReturnedFirst.store(rig->secondStopReturned.waitFor(std::chrono::milliseconds {0}));
+                                   }))
+  {
+    cm_support::failAndAbandon("an external stop() that a tool handler's stop() came during did not return");
+  }
+  CHECK(rig->secondFoundStopUnderWay.load());
+  CHECK(handlerStopReturnedFirst.load());
+
+  REQUIRE(call.waitFor(kMustHappen));
+  const mcp_http::ServerResponse response = call.get();
+  INFO("the tool call: " << describe(response));
+  CHECK(isSuccessFor(response, 2));
+  CHECK(response.body.find("second stopped") != std::string::npos);
+}
+
+// ---- Thread budget ------------------------------------------------------------------
+
+namespace
+{
+
+/// Waits until a task posted to @p executor has run.
+auto runOnce(const boost::asio::any_io_executor &executor) -> void
+{
+  const auto ran = std::make_shared<std::promise<void>>();
+  std::future<void> done = ran->get_future();
+  boost::asio::post(executor, [ran]() -> void { ran->set_value(); });
+  REQUIRE(done.wait_for(kMustHappen) == std::future_status::ready);
+}
+
+/// A runtime whose threads all exist: each of its executors has run a task.
+auto makeBudgetRuntime() -> std::shared_ptr<mcp::runtime::Runtime>
+{
+  mcp::runtime::RuntimeOptions options;
+  options.ioThreads = 2;
+  options.handlerThreads = 2;
+  options.blockingThreads = 2;
+  std::shared_ptr<mcp::runtime::Runtime> runtime = mcp::runtime::Runtime::create(options);
+  runOnce(runtime->ioExecutor());
+  runOnce(runtime->handlerExecutor());
+  runOnce(runtime->blockingExecutor());
+  return runtime;
+}
+
+/// Holds every thread of runtime::Runtime::shared() until destroyed: each of its
+/// executors gets more waiting tasks than it has threads, so work posted there
+/// later does not run before the case ends. A case that completes while it is
+/// held used no thread of the shared runtime, whether or not an earlier case
+/// created that runtime.
+class SharedRuntimeHeld
+{
+public:
+  SharedRuntimeHeld()
+  {
+    const std::shared_ptr<mcp::runtime::Runtime> shared = mcp::runtime::Runtime::shared();
+    const std::size_t waiters = 2 * static_cast<std::size_t>(std::max(std::thread::hardware_concurrency(), 1U)) + mcp::runtime::RuntimeOptions::kDefaultBlockingThreads;
+    for (const boost::asio::any_io_executor &executor : {shared->ioExecutor(), shared->handlerExecutor(), shared->blockingExecutor()})
+    {
+      for (std::size_t index = 0; index < waiters; ++index)
+      {
+        boost::asio::post(executor, [release = release_]() -> void { static_cast<void>(release->waitFor(kHandlerBackstop)); });
+      }
+    }
+  }
+
+  ~SharedRuntimeHeld() { release_->open(); }
+
+  SharedRuntimeHeld(const SharedRuntimeHeld &) = delete;
+  SharedRuntimeHeld(SharedRuntimeHeld &&) = delete;
+  auto operator=(const SharedRuntimeHeld &) -> SharedRuntimeHeld & = delete;
+  auto operator=(SharedRuntimeHeld &&) -> SharedRuntimeHeld & = delete;
+
+private:
+  std::shared_ptr<Gate> release_ = std::make_shared<Gate>();
+};
+
+/// Creates, starts and uses one runner on @p runtime - a session, one request,
+/// task work, and the session's DELETE while that work runs - and destroys it
+/// once the closed session's server is gone; @p observe runs after each step.
+auto useOneRunner(const std::shared_ptr<mcp::runtime::Runtime> &runtime, const std::function<void(std::string_view step)> &observe) -> void
+{
+  const auto rig = std::make_shared<ClosingRig>();
+  auto runner = std::make_unique<mcp::server::StreamableHttpServerRunner>(makeClosingFactory(rig, runtime), makeClosingRunnerOptions(runtime));
+  const ReleaseClosingRig release(rig);
+  observe("created");
+  runner->start();
+  observe("started");
+  const std::string url = endpointUrl(*runner);
+  const std::string sessionId = initializeSession(url);
+  REQUIRE(isSuccessFor(execute(url, makePost(makePingJson(2), sessionId)), 2));
+  observe("answered a request");
+  startTaskWork(url, sessionId, 3, kHeldTaskTool);
+  REQUIRE(rig->waitFor(&ClosingRig::workStarted, 1));
+  observe("started task work");
+  REQUIRE(execute(url, makeDelete(sessionId)).statusCode == kHttpNoContent);
+  observe("deleted its session while the task work runs");
+  rig->heldRelease.open();
+  REQUIRE(rig->waitFor(&ClosingRig::workFinished, 1));
+  REQUIRE(rig->waitFor(&ClosingRig::liveServers, 0));
+  observe("let go of the closed session's server once its task work ended");
+  runner.reset();
+  observe("destroyed");
+}
+
+}  // namespace
+
+TEST_CASE("http runner: 20 runners created, started, used and destroyed on one runtime leave the process thread count unchanged", "[concurrency][gap]")
+{
+  if (cm_support::processThreadCount() < 0)
+  {
+    SKIP("the thread count of the process is not measured on this platform");
+  }
+
+  const SharedRuntimeHeld sharedRuntimeHeld;
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = makeBudgetRuntime();
+  const long before = cm_support::processThreadCount();
+
+  constexpr int kRunners = 20;
+  std::vector<std::string> changes;
+  for (int index = 1; index <= kRunners; ++index)
+  {
+    useOneRunner(runtime,
+                 [&changes, before, index](std::string_view step) -> void
+                 {
+                   const long count = cm_support::processThreadCount();
+                   if (count != before)
+                   {
+                     changes.push_back("runner " + std::to_string(index) + " " + std::string(step) + ": " + std::to_string(count - before) + " threads");
+                   }
+                 });
+  }
+
+  std::string report;
+  for (const std::string &change : changes)
+  {
+    report += change + "\n";
+  }
+  INFO("thread count changes against " << before << ":\n" << report);
+  CHECK(changes.empty());
+}
+
+TEST_CASE("http runner: a started idle runner adds no thread to a running runtime", "[concurrency][gap]")
+{
+  if (cm_support::processThreadCount() < 0)
+  {
+    SKIP("the thread count of the process is not measured on this platform");
+  }
+
+  const SharedRuntimeHeld sharedRuntimeHeld;
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = makeBudgetRuntime();
+  const long before = cm_support::processThreadCount();
+
+  const auto rig = std::make_shared<ClosingRig>();
+  mcp::server::StreamableHttpServerRunner runner(makeClosingFactory(rig, runtime), makeClosingRunnerOptions(runtime));
+  runner.start();
+  INFO("threads before: " << before << ", with the started runner: " << cm_support::processThreadCount());
+  CHECK(cm_support::processThreadCount() == before);
+  runner.stop();
+  CHECK(cm_support::processThreadCount() == before);
 }

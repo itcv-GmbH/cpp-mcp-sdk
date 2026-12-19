@@ -55,21 +55,10 @@ StreamableHttpServer::Impl::Impl(StreamableHttpServerOptions options)
 {
   initializeLegacyCompatibilityConfiguration();
   initializeAuthorizationConfiguration();
-  liveTailCloseRelay->attach([this](const std::string &streamId, const SseStreamChannel *channel) -> StreamClosedHandler { return onLiveTailClosed(streamId, channel); });
 }
 
 StreamableHttpServer::Impl::~Impl()
 {
-  try
-  {
-    // Readers that close their tail later no longer reach this transport.
-    liveTailCloseRelay->detach();
-  }
-  catch (...)
-  {
-    // Destructors must not throw.
-  }
-
   // Live readers of still-open streams see the end of their stream.
   for (const auto &entry : streams)
   {
@@ -576,7 +565,11 @@ auto StreamableHttpServer::handleRequest(const ServerRequest &request) -> Server
     }
   };
 
-  std::optional<ServerResponse> response = impl_->handleRequest(request, pass, streamableResume);
+  // The request runs user code - the scopes resolver, the token verifier, route and request
+  // handlers - that may release the last handle of this server: the call holds the state it
+  // runs on until it returns.
+  const std::shared_ptr<Impl> impl = impl_;
+  std::optional<ServerResponse> response = impl->handleRequest(request, pass, streamableResume);
   if (response.has_value())
   {
     return std::move(*response);

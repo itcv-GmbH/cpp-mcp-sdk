@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -22,6 +23,7 @@
 #include <boost/asio/execution_context.hpp>
 #include <boost/asio/executor_work_guard.hpp>
 #include <boost/asio/io_context.hpp>
+#include <boost/asio/post.hpp>
 #include <boost/asio/prefer.hpp>
 #include <boost/asio/query.hpp>
 #include <boost/asio/require.hpp>
@@ -34,6 +36,7 @@
 #include "mcp/detail/async_scope.hpp"
 #include "mcp/detail/thread_boundary.hpp"
 #include "runtime/runtime_io_access.hpp"
+#include "schema/json_schema_statics.hpp"
 
 namespace mcp::runtime
 {
@@ -55,9 +58,12 @@ public:
     try
     {
       this->restart();
-      bool sentinelReached = false;
-      boost::asio::require(this->get_executor(), boost::asio::execution::blocking_t::never).execute([&sentinelReached]() noexcept -> void { sentinelReached = true; });
-      while (!sentinelReached && this->poll_one() > 0)
+      // Another thread still inside run() may take the sentinel and run it after this frame
+      // has returned: the flag is shared with it, not borrowed from this frame.
+      const auto sentinelReached = std::make_shared<std::atomic<bool>>(false);
+      boost::asio::require(this->get_executor(), boost::asio::execution::blocking_t::never)
+        .execute([sentinelReached]() noexcept -> void { sentinelReached->store(true, std::memory_order_release); });
+      while (!sentinelReached->load(std::memory_order_acquire) && this->poll_one() > 0)
       {
       }
       this->stop();
@@ -70,6 +76,38 @@ public:
 
 private:
   std::atomic<bool> drained_ {false};
+};
+
+/// One of the lookups in flight on a runtime's lookup threads (RuntimeIoAccess::postLookup()),
+/// held by that lookup from before it is queued until it has ended or been destroyed without
+/// running. It is work of the lookup context: a shutdown, which takes away only the context's
+/// own work guard, leaves the lookup threads running until no lookup is in flight any more.
+class LookupInFlight
+{
+public:
+  LookupInFlight(std::shared_ptr<std::atomic<std::size_t>> count, const boost::asio::io_context::executor_type &lookups) noexcept
+    : count_(std::move(count))
+    , work_(lookups)
+  {
+  }
+
+  LookupInFlight(const LookupInFlight &) = delete;
+  auto operator=(const LookupInFlight &) -> LookupInFlight & = delete;
+  LookupInFlight(LookupInFlight &&) noexcept = default;
+  auto operator=(LookupInFlight &&) -> LookupInFlight & = delete;
+
+  ~LookupInFlight()
+  {
+    if (count_ != nullptr)
+    {
+      count_->fetch_sub(1, std::memory_order_acq_rel);
+    }
+  }
+
+private:
+  /// Null once moved from.
+  std::shared_ptr<std::atomic<std::size_t>> count_;
+  boost::asio::executor_work_guard<boost::asio::io_context::executor_type> work_;
 };
 
 }  // namespace
@@ -88,10 +126,14 @@ struct Runtime::State
   std::unique_ptr<ManagedIoContext> ioContext;
   std::unique_ptr<ManagedIoContext> handlerContext;
   std::unique_ptr<ManagedIoContext> blockingContext;
+  /// Runs the host name lookups of RuntimeIoAccess::postLookup() and nothing else. Owned pools
+  /// only; its threads start with the first lookup.
+  std::unique_ptr<ManagedIoContext> lookupContext;
 
   std::optional<boost::asio::executor_work_guard<boost::asio::io_context::executor_type>> ioWorkGuard;
   std::optional<boost::asio::executor_work_guard<boost::asio::io_context::executor_type>> handlerWorkGuard;
   std::optional<boost::asio::executor_work_guard<boost::asio::io_context::executor_type>> blockingWorkGuard;
+  std::optional<boost::asio::executor_work_guard<boost::asio::io_context::executor_type>> lookupWorkGuard;
 
   boost::asio::any_io_executor adoptedIo;
   boost::asio::any_io_executor adoptedHandlers;
@@ -102,6 +144,13 @@ struct Runtime::State
   std::atomic<std::size_t> activeWorkers {0};
   std::mutex stopMutex;
   bool shuttingDownServices = false;
+  /// Guarded by stopMutex: the lookup threads have been started, or failed to start.
+  bool lookupThreadsStartMade = false;
+  /// Guarded by stopMutex: how many lookup threads started; set by their start.
+  std::size_t lookupThreads = 0;
+  /// Set with the start of the lookup threads: the lookups handed to them that have neither
+  /// ended nor been destroyed. At most lookupThreads, so that each has a thread of its own.
+  std::shared_ptr<std::atomic<std::size_t>> lookupsInFlight;
   detail::AsyncScope executeFence;
   detail::AsyncScope serviceShutdownGate;
   detail::AsyncScope serviceShutdownActiveFrames;
@@ -120,6 +169,10 @@ struct Runtime::State
     {
       return true;
     }
+    if (lookupContext != nullptr && lookupContext->get_executor().running_in_this_thread())
+    {
+      return true;
+    }
     return blockingContext != nullptr && blockingContext->get_executor().running_in_this_thread();
   }
 
@@ -133,6 +186,7 @@ struct Runtime::State
     ioWorkGuard.reset();
     handlerWorkGuard.reset();
     blockingWorkGuard.reset();
+    lookupWorkGuard.reset();
     if (ioContext != nullptr)
     {
       ioContext->stop();
@@ -145,6 +199,9 @@ struct Runtime::State
     {
       blockingContext->stop();
     }
+    // The lookup context is not stopped: once its work guard is gone, its threads run until no
+    // lookup is in flight any more, where each lookup not started yet sees the shutdown and is
+    // destroyed without running (which answers its caller).
   }
 
   auto shutdownOwnedServices() noexcept -> void
@@ -193,6 +250,10 @@ struct Runtime::State
     {
       blockingContext->drainOnShutdown();
     }
+    if (lookupContext != nullptr)
+    {
+      lookupContext->drainOnShutdown();
+    }
     servicesShutDownDone.store(true, std::memory_order_release);
     std::optional<detail::AsyncScope::Lease> gateLease;
     {
@@ -217,6 +278,7 @@ struct Runtime::State
     kIo,
     kHandler,
     kBlocking,
+    kLookup,
   };
 
   // Compact 24-byte executor for owned/manual runtimes so it fits inside
@@ -411,6 +473,10 @@ struct Runtime::State
       {
         return state->handlerContext.get();
       }
+      if (poolKind_ == OwnedPoolKind::kLookup)
+      {
+        return state->lookupContext.get();
+      }
       return state->blockingContext.get();
     }
 
@@ -571,12 +637,14 @@ struct Runtime::WorkerGroup
           {
             const WorkerExitGuard exitGuard(state, exited);
 
-            while (!state->shutDown.load(std::memory_order_acquire))
+            // Until the context ends: a stopped one returns at once; the lookup context, which a
+            // shutdown does not stop, once no lookup is in flight on it any more.
+            while (true)
             {
               try
               {
                 static_cast<void>(context.run());
-                break;
+                return;
               }
               catch (...)
               {
@@ -844,6 +912,14 @@ Runtime::~Runtime() noexcept
 
 auto Runtime::create(RuntimeOptions options) -> std::shared_ptr<Runtime>
 {
+  // Before the first runtime, and so before the shared runtime's holder and
+  // the retired-worker registry: those are destroyed, and join their workers,
+  // while the schema library's statics still exist ([basic.start.term]), so
+  // such a worker can still compile a schema during exit. A static object
+  // constructed before this call is destroyed after those statics: a worker it
+  // joins still validates against compiled schemas, and a compile it starts is
+  // refused.
+  schema::detail::constructJsonSchemaStatics();
   auto registry = WorkerGroup::retiredRegistryShared();
   registry->reapFinished();
 
@@ -863,6 +939,7 @@ auto Runtime::create(RuntimeOptions options) -> std::shared_ptr<Runtime>
   state->ioContext = std::make_unique<ManagedIoContext>();
   state->handlerContext = std::make_unique<ManagedIoContext>();
   state->blockingContext = std::make_unique<ManagedIoContext>();
+  state->lookupContext = std::make_unique<ManagedIoContext>();
   state->serviceShutdownPendingLease = state->serviceShutdownGate.tryAcquire();
   state->serviceShutdownGate.close();
   state->externalJoinPendingLease = state->externalJoinGate.tryAcquire();
@@ -871,6 +948,7 @@ auto Runtime::create(RuntimeOptions options) -> std::shared_ptr<Runtime>
   state->ioWorkGuard.emplace(boost::asio::make_work_guard(state->ioContext->get_executor()));
   state->handlerWorkGuard.emplace(boost::asio::make_work_guard(state->handlerContext->get_executor()));
   state->blockingWorkGuard.emplace(boost::asio::make_work_guard(state->blockingContext->get_executor()));
+  state->lookupWorkGuard.emplace(boost::asio::make_work_guard(state->lookupContext->get_executor()));
 
   auto workers = std::make_unique<WorkerGroup>();
   workers->state = state;
@@ -1410,6 +1488,77 @@ auto Runtime::blockingExecutor() const -> boost::asio::any_io_executor
     return State::AdoptedExecutorWrapper<boost::asio::any_io_executor>(state_->adoptedBlocking, state_);
   }
   return State::OwnedExecutor(state_, State::OwnedPoolKind::kBlocking);
+}
+
+auto RuntimeIoAccess::postLookup(const Runtime &runtime, std::function<void()> lookup) -> bool
+{
+  const std::shared_ptr<Runtime::State> &state = runtime.state_;
+  if (state == nullptr || state->mode != Runtime::State::Mode::kOwnedPools || state->lookupContext == nullptr)
+  {
+    return false;
+  }
+
+  std::size_t threads = 0;
+  std::shared_ptr<std::atomic<std::size_t>> inFlight;
+  std::exception_ptr startFailure;
+  {
+    const std::scoped_lock lock(state->stopMutex);
+    if (state->shutDown.load(std::memory_order_acquire) || runtime.workers_ == nullptr)
+    {
+      return false;
+    }
+    if (!state->lookupThreadsStartMade)
+    {
+      // Once: after a failure, the threads that did start serve the lookups.
+      state->lookupThreadsStartMade = true;
+      state->lookupsInFlight = std::make_shared<std::atomic<std::size_t>>(0);
+      Runtime::WorkerGroup &workers = *runtime.workers_;
+      const std::size_t before = workers.threads.size();
+      try
+      {
+        Runtime::WorkerGroup::spawnPoolWorkers(state, *state->lookupContext, kLookupThreads, "Runtime::lookup", workers.threads, workers.exitedFlags);
+      }
+      catch (...)
+      {
+        startFailure = std::current_exception();
+      }
+      state->lookupThreads = workers.threads.size() - before;
+    }
+    threads = state->lookupThreads;
+    inFlight = state->lookupsInFlight;
+  }
+
+  if (startFailure != nullptr)
+  {
+    // Reported outside the lock: the reporter is the application's.
+    try
+    {
+      std::rethrow_exception(startFailure);
+    }
+    catch (...)
+    {
+      sdk::reportCurrentException(state->errorReporter, "Runtime::lookup");
+    }
+  }
+
+  // A lookup is handed over only while a lookup thread is idle.
+  std::size_t busy = inFlight->load(std::memory_order_acquire);
+  while (true)
+  {
+    if (busy >= threads)
+    {
+      return false;
+    }
+    if (inFlight->compare_exchange_weak(busy, busy + 1, std::memory_order_acq_rel, std::memory_order_acquire))
+    {
+      break;
+    }
+  }
+  LookupInFlight taken(std::move(inFlight), state->lookupContext->get_executor());
+
+  boost::asio::post(boost::asio::any_io_executor(Runtime::State::OwnedExecutor(state, Runtime::State::OwnedPoolKind::kLookup)),
+                    [held = std::move(taken), work = std::move(lookup)]() mutable -> void { work(); });
+  return true;
 }
 
 }  // namespace mcp::runtime

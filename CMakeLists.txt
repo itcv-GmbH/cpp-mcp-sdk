@@ -78,6 +78,7 @@ set(MCP_SDK_SOURCES
     src/jsonrpc/responder.cpp
     src/jsonrpc/response_factories.cpp
     src/jsonrpc/router.cpp
+    src/auth/bounded_exchange.cpp
     src/auth/client_registration.cpp
     src/auth/loopback_receiver.cpp
     src/auth/protected_resource_metadata.cpp

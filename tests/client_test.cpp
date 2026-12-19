@@ -3464,6 +3464,8 @@ TEST_CASE("TSK-12: direct elicitation/create refuses uncompilable, $ref/$defs, o
     R"({"type":"object","allOf":[{"required":["name"]}],"properties":{"name":{"type":"string"}}})",
     R"({"type":"object","not":{"required":["secret"]},"properties":{"name":{"type":"string"}}})",
     R"({"type":"object","properties":{"name":{"type":"string","anyOf":[{"minLength":1}]}}})",
+    // Nested groups the standard library compiles with one recursive call each.
+    R"({"type":"object","properties":{"name":{"type":"string","pattern":")" + std::string(5000, '(') + "a" + std::string(5000, ')') + R"("}}})",
   };
 
   std::int64_t requestId = 98510;

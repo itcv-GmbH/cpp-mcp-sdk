@@ -1,25 +1,20 @@
 #pragma once
 
-#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <string>
-#include <string_view>
-#include <vector>
 
 #include <mcp/auth/access_token_provider.hpp>
 #include <mcp/auth/access_token_rejection.hpp>
 #include <mcp/auth/authorization_server_metadata.hpp>
-#include <mcp/auth/caching_access_token_provider.hpp>
-#include <mcp/auth/detail/captured_exception.hpp>
 #include <mcp/auth/detail/token_endpoint_policy.hpp>
 #include <mcp/auth/oauth_client_authentication.hpp>
 #include <mcp/auth/oauth_resource_authorization_options.hpp>
 #include <mcp/auth/oauth_scope_set.hpp>
 #include <mcp/auth/oauth_token_result.hpp>
+#include <mcp/detail/cancel_source.hpp>
 
 namespace mcp::auth::detail
 {
@@ -32,6 +27,13 @@ namespace mcp::auth::detail
 /// server, and its tokens are cached by a CachingAccessTokenProvider bound to that issuer.
 /// Every later 401 repeats discovery, so a server that changed its authorization server is
 /// noticed and refused instead of receiving the credentials.
+///
+/// Concurrent challenges share one discovery and concurrent token requests one acquisition: the
+/// first caller runs it on its own thread and the others wait for its answer on theirs. A waiting
+/// caller has no deadline of its own: the discovery or acquisition is bounded by its own requests
+/// (or by the user's fetcher, resolver, token executor or grant callback), and the caller is
+/// answered when it ends and when the session ends. No lock of the session is held while
+/// discovery, the grant or a user callback runs.
 class ResourceAuthorizationSession
 {
 public:
@@ -61,6 +63,9 @@ public:
     /// Whether the session's tokenHttpExecutor is the SDK's built-in connect-time-filtered
     /// executor or a custom executor requiring strict pre-flight DNS checks.
     TokenEndpointHostCheckMode tokenEndpointHostCheckMode = TokenEndpointHostCheckMode::kStrictPreflight;
+    /// Cancelled when the session ends: every token request and token endpoint host check of
+    /// the grant takes it (detail::requestToken(), detail::validateTokenEndpointHost()).
+    mcp::detail::CancelToken stop;
   };
 
   /// Performs one token acquisition. `options` has its defaults resolved.
@@ -74,6 +79,15 @@ public:
                                std::string flowName,
                                Grant grant,
                                AuthorizationServerFallbackPolicy fallbackPolicy = AuthorizationServerFallbackPolicy::kDisabled);
+  /// Ends the session: callers waiting for a discovery or a token acquisition another caller
+  /// started end with an error, and so does a grant that has not started yet. Never waits for a
+  /// discovery or grant that runs; it keeps what it uses alive until it returns.
+  ~ResourceAuthorizationSession();
+
+  ResourceAuthorizationSession(const ResourceAuthorizationSession &) = delete;
+  auto operator=(const ResourceAuthorizationSession &) -> ResourceAuthorizationSession & = delete;
+  ResourceAuthorizationSession(ResourceAuthorizationSession &&) = delete;
+  auto operator=(ResourceAuthorizationSession &&) -> ResourceAuthorizationSession & = delete;
 
   /// std::nullopt until the first challenge was handled; then the cached token, acquiring a
   /// new one when needed (may throw).
@@ -82,7 +96,8 @@ public:
   [[nodiscard]] auto accessTokenWithContext() -> std::optional<AccessTokenProvider::TokenWithContext>;
   /// Runs discovery for the challenge and binds, rebinds or invalidates the token cache.
   /// Throws AuthorizationDiscoveryError when discovery fails, including when the resource
-  /// names another authorization server than the one the credentials belong to.
+  /// names another authorization server than the one the credentials belong to, when the session
+  /// ends, and when it is called from inside the discovery it would wait for.
   auto handleUnauthorized(const AccessTokenRejection &rejection) -> void;
   /// The token cache's authorization context; std::nullopt before the first challenge.
   [[nodiscard]] auto authorizationContext() const -> std::optional<std::string>;
@@ -93,29 +108,9 @@ public:
   [[nodiscard]] auto boundIssuer() const -> std::string;
 
 private:
-  struct PendingDiscovery
-  {
-    std::vector<std::string> wwwAuthenticate;
-    std::string requiredIssuer;
-    std::optional<std::string> rejectedToken;
-    std::mutex mutex;
-    std::condition_variable cv;
-    bool done = false;
-    CapturedException failure;
-  };
+  struct Core;
 
-  auto waitForDiscovery(const std::shared_ptr<PendingDiscovery> &pending, bool coalesced, const AccessTokenRejection &rejection) -> bool;
-  auto runDiscovery(const AccessTokenRejection &rejection, const std::string &requiredIssuer) -> void;
-
-  OAuthResourceAuthorizationOptions options_;
-  std::string flowName_;
-  Grant grant_;
-  AuthorizationServerFallbackPolicy fallbackPolicy_ = AuthorizationServerFallbackPolicy::kDisabled;
-  TokenEndpointHostCheckMode tokenEndpointHostCheckMode_ = TokenEndpointHostCheckMode::kStrictPreflight;
-  mutable std::mutex mutex_;
-  std::optional<GrantTarget> target_;
-  std::shared_ptr<CachingAccessTokenProvider> tokens_;
-  std::shared_ptr<PendingDiscovery> inFlightDiscovery_;
+  std::shared_ptr<Core> core_;
 };
 
 }  // namespace mcp::auth::detail

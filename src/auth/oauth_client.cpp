@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -17,16 +18,16 @@
 
 #include "mcp/auth/oauth_client.hpp"
 
-#include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/address.hpp>
-#include <boost/asio/ip/tcp.hpp>
 #include <openssl/evp.h>
 #include <openssl/sha.h>
 
+#include "auth/bounded_exchange.hpp"
 #include "mcp/auth/detail/token_endpoint_policy.hpp"
 #include "mcp/detail/ascii.hpp"
 #include "mcp/detail/base64url.hpp"
 #include "mcp/detail/blocked_address.hpp"
+#include "mcp/detail/cancel_source.hpp"
 #include "mcp/detail/url.hpp"
 #include "mcp/security/crypto_random.hpp"
 
@@ -845,27 +846,26 @@ auto InMemoryOAuthTokenStorage::save(std::string resource, OAuthAccessToken toke
 namespace
 {
 
-auto resolveTokenHostWithSystemDns(std::string_view host) -> std::vector<std::string>
+/// Bound of the system DNS lookup of a token endpoint host: the policy carries no request
+/// timeout, and the lookup must not outlast the token requests it guards.
+constexpr std::chrono::milliseconds kTokenEndpointResolutionTimeout {30000};
+
+/// The system resolver's addresses of @p host (the test lookup when one is installed), ended
+/// by its bound or earlier by @p stop.
+auto resolveTokenHostWithSystemDns(std::string_view host, const mcp::detail::CancelToken &stop) -> std::vector<std::string>
 {
-  boost::asio::io_context ioContext;
-  boost::asio::ip::tcp::resolver resolver(ioContext);
-
-  boost::system::error_code error;
-  const auto endpoints = resolver.resolve(std::string(host), std::string {}, error);
-  if (error)
+  detail::HostResolution resolution;
+  resolution.timeout = kTokenEndpointResolutionTimeout;
+  resolution.stop = stop;
+  resolution.lookup = detail::tokenEndpointHostLookupHook();
+  try
   {
-    throw OAuthClientError(OAuthClientErrorCode::kNetworkFailure, "Failed to resolve token endpoint host '" + std::string(host) + "': " + error.message());
+    return detail::resolveHost(host, resolution);
   }
-
-  std::vector<std::string> addresses;
-  for (const auto &endpoint : endpoints)
+  catch (const std::exception &error)
   {
-    addresses.push_back(endpoint.endpoint().address().to_string());
+    throw OAuthClientError(OAuthClientErrorCode::kNetworkFailure, "Failed to resolve token endpoint host '" + std::string(host) + "': " + error.what());
   }
-
-  std::sort(addresses.begin(), addresses.end());
-  addresses.erase(std::unique(addresses.begin(), addresses.end()), addresses.end());
-  return addresses;
 }
 
 }  // namespace
@@ -900,14 +900,14 @@ auto validateTokenEndpointHostWithoutDns(std::string_view host, const OAuthHttpS
   return true;
 }
 
-auto validateTokenEndpointHost(std::string_view host, const OAuthHttpSecurityPolicy &policy, TokenEndpointHostCheckMode mode) -> void
+auto validateTokenEndpointHost(std::string_view host, const OAuthHttpSecurityPolicy &policy, TokenEndpointHostCheckMode mode, const mcp::detail::CancelToken &stop) -> void
 {
   if (!validateTokenEndpointHostWithoutDns(host, policy))
   {
     return;
   }
 
-  const std::vector<std::string> resolvedAddresses = policy.dnsResolver ? policy.dnsResolver(host) : resolveTokenHostWithSystemDns(host);
+  const std::vector<std::string> resolvedAddresses = policy.dnsResolver ? policy.dnsResolver(host) : resolveTokenHostWithSystemDns(host, stop);
   if (resolvedAddresses.empty())
   {
     throw OAuthClientError(OAuthClientErrorCode::kNetworkFailure, "Token endpoint DNS resolution produced no addresses");
@@ -940,7 +940,8 @@ auto validateTokenEndpointHost(std::string_view host, const OAuthHttpSecurityPol
   }
 }
 
-auto executeTokenRequestWithPolicy(const OAuthTokenRequestExecutionRequest &request, TokenEndpointHostCheckMode hostCheckMode) -> OAuthHttpResponse
+auto executeTokenRequestWithPolicy(const OAuthTokenRequestExecutionRequest &request, TokenEndpointHostCheckMode hostCheckMode, const mcp::detail::CancelToken &stop)
+  -> OAuthHttpResponse
 {
   if (!request.requestExecutor)
   {
@@ -965,7 +966,12 @@ auto executeTokenRequestWithPolicy(const OAuthTokenRequestExecutionRequest &requ
     }
     else
     {
-      validateTokenEndpointHost(currentUrl.host, request.securityPolicy, TokenEndpointHostCheckMode::kStrictPreflight);
+      validateTokenEndpointHost(currentUrl.host, request.securityPolicy, TokenEndpointHostCheckMode::kStrictPreflight, stop);
+    }
+
+    if (stop.isCancelled())
+    {
+      throw OAuthClientError(OAuthClientErrorCode::kNetworkFailure, "The token request was stopped");
     }
 
     const OAuthHttpResponse response = request.requestExecutor(currentRequest);

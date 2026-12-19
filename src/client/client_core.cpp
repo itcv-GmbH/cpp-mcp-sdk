@@ -826,8 +826,9 @@ auto Client::Core::stopUntil(const StopDeadline &deadline) -> bool
   inTime = inTime && waitForRouter(deadline);
   // A request of the peer that was taken in while the stop began and whose handler has not
   // started is given up as well. A handler that started while this call waited above is
-  // waited for below. One that still runs when a stop gives up waiting loses its request:
-  // what it answers later is dropped.
+  // waited for below. One that still runs when a stop gives up waiting keeps its request: it
+  // answers it itself, an inline handleRequest() returns that answer, and the answer to a
+  // request from the transport is dropped with the transport.
   static_cast<void>(router_.abortAllInboundRequests("Client stopped before the request handler completed."));
   return inTime && waitForRouter(deadline);
 }

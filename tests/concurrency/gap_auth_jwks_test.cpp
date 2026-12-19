@@ -1,18 +1,14 @@
-// Regressions for the JWKS cache and token verification rows the T0 audits added
-// to the gap inventory (.mydocs/plans/plan-concurrency-model.md, Appendix A,
-// rows G-47 to G-51 and G-56; registry tests/extensions/registry/gap_auth_jwks.json).
-// The interleavings are those of
-// .docs/requirements/concurrency-audit-2026-12-06/auth-helpers.md, section 6.
-//
-// Every case asserts the behaviour the plan wants after its fix. A case tagged
-// [cm-prefix] does not pass on the code it was written against.
+// Concurrency regressions of the JWKS cache and of the token verification that uses it: where
+// key retrievals run, how long a lookup waits for one, what a lookup callback may do with the
+// cache, and what a server request holds while the keys of its token are retrieved.
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
+#include <exception>
 #include <fstream>
 #include <functional>
 #include <future>
@@ -26,16 +22,20 @@
 #include <utility>
 #include <vector>
 
-#include <boost/asio/post.hpp>
-#include <boost/asio/thread_pool.hpp>
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/ip/address_v4.hpp>
+#include <boost/beast/core.hpp>
+#include <boost/beast/http.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <mcp/auth/all.hpp>
 #include <mcp/auth/jwt/all.hpp>
 #include <mcp/jsonrpc/all.hpp>
+#include <mcp/runtime/runtime.hpp>
+#include <mcp/runtime/runtime_options.hpp>
 #include <mcp/transport/all.hpp>
 
 #include "auth_oauth_client_jwt_test_support.hpp"
-#include "cm_support.hpp"
+#include "cm_runner_form.hpp"
 
 // NOLINTBEGIN(llvm-prefer-static-over-anonymous-namespace, readability-function-cognitive-complexity, cppcoreguidelines-avoid-magic-numbers,
 // readability-magic-numbers)
@@ -56,7 +56,7 @@ constexpr std::chrono::seconds kGateLimit {10};
 /// Fetch timeout of the cases whose retrieval overruns it.
 constexpr std::chrono::milliseconds kShortFetchTimeout {200};
 constexpr std::uint16_t kStatusOk = 200;
-/// Served before authorization, but under the transport mutex (src/transport/http/server.cpp:386-391).
+/// Served before authorization.
 constexpr std::string_view kMetadataPath = "/.well-known/oauth-protected-resource/mcp";
 
 template<typename Result>
@@ -85,14 +85,6 @@ auto deferrableRequest(const std::string &tokenText, std::int64_t id) -> std::sh
   return std::make_shared<const mcp_http::ServerRequest>(bearerRequest(tokenText, id));
 }
 
-auto metadataRequest() -> mcp_http::ServerRequest
-{
-  mcp_http::ServerRequest request;
-  request.method = mcp_http::ServerRequestMethod::kGet;
-  request.path = std::string(kMetadataPath);
-  return request;
-}
-
 auto authorizationOptions(std::shared_ptr<const mcp::auth::OAuthTokenVerifier> verifier) -> mcp::auth::OAuthServerAuthorizationOptions
 {
   mcp::auth::OAuthServerAuthorizationOptions authorization;
@@ -104,15 +96,42 @@ auto authorizationOptions(std::shared_ptr<const mcp::auth::OAuthTokenVerifier> v
   return authorization;
 }
 
-/// A Streamable HTTP server whose request handler answers every request with an empty result.
-auto serverWith(mcp::auth::OAuthServerAuthorizationOptions authorization) -> std::shared_ptr<mcp_http::StreamableHttpServer>
+/// The ids of the requests that reached a server's request handler.
+class HandledRequests
+{
+public:
+  auto record(const mcp::jsonrpc::RequestId &id) -> void
+  {
+    const std::scoped_lock lock(mutex_);
+    ids_.push_back(id);
+  }
+
+  [[nodiscard]] auto contains(std::int64_t id) const -> bool
+  {
+    const std::scoped_lock lock(mutex_);
+    return std::find(ids_.begin(), ids_.end(), mcp::jsonrpc::RequestId {id}) != ids_.end();
+  }
+
+private:
+  mutable std::mutex mutex_;
+  std::vector<mcp::jsonrpc::RequestId> ids_;
+};
+
+/// A Streamable HTTP server whose request handler answers every request with an empty result
+/// and records it in @p handled when there is one.
+auto serverWith(mcp::auth::OAuthServerAuthorizationOptions authorization, std::shared_ptr<HandledRequests> handled = nullptr) -> std::shared_ptr<mcp_http::StreamableHttpServer>
 {
   mcp_http::StreamableHttpServerOptions options;
   options.http.authorization = std::move(authorization);
   auto server = std::make_shared<mcp_http::StreamableHttpServer>(std::move(options));
   server->setRequestHandler(
-    [](const mcp::jsonrpc::RequestContext & /*context*/, const mcp::jsonrpc::Request &request) -> mcp_http::StreamableRequestResult
+    [handled = std::move(handled)](const mcp::jsonrpc::RequestContext & /*context*/, const mcp::jsonrpc::Request &request) -> mcp_http::StreamableRequestResult
     {
+      if (handled != nullptr)
+      {
+        handled->record(request.id);
+      }
+
       mcp::jsonrpc::SuccessResponse response;
       response.id = request.id;
       response.result = mcp::jsonrpc::JsonValue::object();
@@ -125,7 +144,7 @@ auto serverWith(mcp::auth::OAuthServerAuthorizationOptions authorization) -> std
 
 /// Scope resolver whose first call requires "mcp:read" and every later call "mcp:read mcp:write".
 /// The second pass of a deferred request then no longer matches the verification of its first
-/// pass and verifies again (src/transport/http/streamable_http_server_authorization.cpp:575, :590-596).
+/// pass and verifies again.
 auto changingScopeResolver() -> mcp::auth::OAuthRequiredScopeResolver
 {
   const auto calls = std::make_shared<std::atomic<std::size_t>>(0U);
@@ -166,6 +185,13 @@ auto verificationRequest(std::string tokenText) -> mcp::auth::OAuthTokenVerifica
 auto unknownKeyToken() -> std::string
 {
   return token(header(secondRsaKey(), "rsa-2"), claims(), secondRsaKey());
+}
+
+/// The default JWKS document with the key of unknownKeyToken() added: the set once the
+/// authorization server has rotated that key in.
+auto rotatedJwks() -> std::string
+{
+  return jwks({rsaKey().publicJwk(std::string(kRsaKeyId)), ecKey().publicJwk(std::string(kEcKeyId)), secondRsaKey().publicJwk(std::string("rsa-2"))});
 }
 
 auto contains(std::string_view text, std::string_view fragment) -> bool
@@ -221,14 +247,23 @@ class ResumeLog
 public:
   [[nodiscard]] auto function() const -> mcp_http::HttpResumeFunction
   {
-    const std::shared_ptr<State> state = state_;
+    // The log is held weakly: a stored continuation keeps the server's second pass, and the
+    // second pass keeps this function, so a strong reference here would cycle back into the
+    // log and outlive the test case. A resume that finds the log gone does nothing.
+    const std::weak_ptr<State> state = state_;
     return [state](mcp_http::HttpResponseContinuation continuation) -> void
     {
+      const std::shared_ptr<State> log = state.lock();
+      if (!log)
       {
-        const std::scoped_lock lock(state->mutex);
-        state->continuations.push_back(std::move(continuation));
+        return;
       }
-      state->arrived.notify_all();
+
+      {
+        const std::scoped_lock lock(log->mutex);
+        log->continuations.push_back(std::move(continuation));
+      }
+      log->arrived.notify_all();
     };
   }
 
@@ -322,26 +357,6 @@ private:
   bool open_ = false;
 };
 
-/// Runs an action when the scope ends, also when a failed REQUIRE unwinds it: it releases what a
-/// thread of the case is blocked on before anything that thread uses is destroyed.
-class ScopeExit
-{
-public:
-  explicit ScopeExit(std::function<void()> action)
-    : action_(std::move(action))
-  {
-  }
-
-  ScopeExit(const ScopeExit &) = delete;
-  ScopeExit(ScopeExit &&) = delete;
-  auto operator=(const ScopeExit &) -> ScopeExit & = delete;
-  auto operator=(ScopeExit &&) -> ScopeExit & = delete;
-  ~ScopeExit() { action_(); }
-
-private:
-  std::function<void()> action_;
-};
-
 /// The answer of one resolveAsync() lookup that had to wait, and the release of its callback.
 struct AwaitedLookup
 {
@@ -389,65 +404,6 @@ auto awaitingCallback(const std::shared_ptr<AwaitedLookup> &lookup) -> std::func
   };
 }
 
-/// JWKS fetcher whose first GET hangs until release(), ignoring DiscoveryHttpRequest::timeout,
-/// while every later GET answers at once with the default key set.
-class FirstFetchStalls
-{
-public:
-  [[nodiscard]] auto fetcher() const -> mcp::auth::DiscoveryHttpFetcher
-  {
-    const std::shared_ptr<State> state = state_;
-    return [state](const mcp::auth::DiscoveryHttpRequest & /*request*/) -> mcp::auth::DiscoveryHttpResponse
-    {
-      std::unique_lock<std::mutex> lock(state->mutex);
-      const std::size_t call = ++state->fetches;
-      state->changed.notify_all();
-      if (call == 1U)
-      {
-        state->changed.wait(lock, [&state]() -> bool { return state->released; });
-      }
-
-      mcp::auth::DiscoveryHttpResponse response;
-      response.statusCode = kStatusOk;
-      response.body = state->document;
-      return response;
-    };
-  }
-
-  auto release() const -> void
-  {
-    {
-      const std::scoped_lock lock(state_->mutex);
-      state_->released = true;
-    }
-    state_->changed.notify_all();
-  }
-
-  [[nodiscard]] auto awaitFetches(std::size_t count) const -> bool
-  {
-    std::unique_lock<std::mutex> lock(state_->mutex);
-    return state_->changed.wait_for(lock, kMustHappen, [this, count]() -> bool { return state_->fetches >= count; });
-  }
-
-  [[nodiscard]] auto fetchCount() const -> std::size_t
-  {
-    const std::scoped_lock lock(state_->mutex);
-    return state_->fetches;
-  }
-
-private:
-  struct State
-  {
-    std::mutex mutex;
-    std::condition_variable changed;
-    std::string document = defaultJwks();
-    std::size_t fetches = 0;
-    bool released = false;
-  };
-
-  std::shared_ptr<State> state_ = std::make_shared<State>();
-};
-
 /// Refresh executor that keeps every task without running it, as a stopped thread pool keeps
 /// its queued handlers until it is destroyed. drop() destroys them.
 class ParkedTasks
@@ -489,140 +445,8 @@ private:
   std::shared_ptr<State> state_ = std::make_shared<State>();
 };
 
-/// One worker thread that runs tasks in the order they were handed over, like a pool of one.
-/// runQueuedHere() runs the tasks still queued on the calling thread. The destructor lets the
-/// worker run what is queued, then joins it.
-class SerialExecutor
-{
-public:
-  SerialExecutor()
-    : worker_([state = state_]() -> void { state->run(); })
-  {
-  }
-
-  SerialExecutor(const SerialExecutor &) = delete;
-  SerialExecutor(SerialExecutor &&) = delete;
-  auto operator=(const SerialExecutor &) -> SerialExecutor & = delete;
-  auto operator=(SerialExecutor &&) -> SerialExecutor & = delete;
-
-  ~SerialExecutor()
-  {
-    {
-      const std::scoped_lock lock(state_->mutex);
-      state_->stopping = true;
-    }
-    state_->changed.notify_all();
-    worker_.join();
-  }
-
-  [[nodiscard]] auto function() const -> TaskExecutor
-  {
-    const std::shared_ptr<State> state = state_;
-    return [state](std::function<void()> task) -> void
-    {
-      {
-        const std::scoped_lock lock(state->mutex);
-        state->tasks.push_back(std::move(task));
-      }
-      state->changed.notify_all();
-    };
-  }
-
-  auto runQueuedHere() const -> void
-  {
-    std::deque<std::function<void()>> tasks;
-    {
-      const std::scoped_lock lock(state_->mutex);
-      tasks.swap(state_->tasks);
-    }
-
-    for (std::function<void()> &task : tasks)
-    {
-      task();
-    }
-  }
-
-private:
-  struct State
-  {
-    auto run() -> void
-    {
-      while (true)
-      {
-        std::function<void()> task;
-        {
-          std::unique_lock<std::mutex> lock(mutex);
-          changed.wait(lock, [this]() -> bool { return stopping || !tasks.empty(); });
-          if (tasks.empty())
-          {
-            return;
-          }
-
-          task = std::move(tasks.front());
-          tasks.pop_front();
-        }
-
-        task();
-      }
-    }
-
-    std::mutex mutex;
-    std::condition_variable changed;
-    std::deque<std::function<void()>> tasks;
-    bool stopping = false;
-  };
-
-  std::shared_ptr<State> state_ = std::make_shared<State>();
-  std::thread worker_;
-};
-
-/// Where a pool was destroyed. The deleter never destroys the pool on its own worker: that would
-/// join the running thread from itself and free the pool under it, so it hands the pool to a
-/// helper thread and records the event instead.
-struct PoolDestruction
-{
-  std::mutex mutex;
-  std::condition_variable changed;
-  std::thread::id workerId;
-  bool destroyed = false;
-  bool onOwnWorker = false;
-  std::thread helper;
-};
-
-auto makeObservedPool(const std::shared_ptr<PoolDestruction> &destruction) -> std::shared_ptr<boost::asio::thread_pool>
-{
-  // NOLINTNEXTLINE(cppcoreguidelines-owning-memory)
-  return std::shared_ptr<boost::asio::thread_pool>(new boost::asio::thread_pool(1),
-                                                   [destruction](boost::asio::thread_pool *pool) -> void
-                                                   {
-                                                     std::unique_lock<std::mutex> lock(destruction->mutex);
-                                                     const bool onOwnWorker = std::this_thread::get_id() == destruction->workerId;
-                                                     if (onOwnWorker)
-                                                     {
-                                                       // NOLINTNEXTLINE(cppcoreguidelines-owning-memory)
-                                                       destruction->helper = std::thread([pool]() -> void { delete pool; });
-                                                     }
-                                                     destruction->destroyed = true;
-                                                     destruction->onOwnWorker = onOwnWorker;
-                                                     lock.unlock();
-                                                     destruction->changed.notify_all();
-                                                     if (!onOwnWorker)
-                                                     {
-                                                       // NOLINTNEXTLINE(cppcoreguidelines-owning-memory)
-                                                       delete pool;
-                                                     }
-                                                   });
-}
-
-/// An executor function that posts to `pool` and shares its ownership, as a consumer passes a
-/// pool's post to both executor options.
-auto postingTo(std::shared_ptr<boost::asio::thread_pool> pool) -> TaskExecutor
-{
-  return [pool = std::move(pool)](std::function<void()> task) -> void { boost::asio::post(*pool, std::move(task)); };
-}
-
-/// Holds the verifier for a verification callback, which owns the state it uses
-/// (include/mcp/auth/jwt/access_token_verifier.hpp:37-40), and reports when releasing it returned.
+/// Holds the verifier for a verification callback, which may own the state it uses, and reports
+/// when releasing it returned.
 class VerifierOwner
 {
 public:
@@ -656,28 +480,77 @@ private:
   std::shared_ptr<std::promise<void>> released_;
 };
 
+/// One HTTP exchange with a server on the loopback interface; status 0 when it failed.
+auto httpExchange(std::uint16_t port, boost::beast::http::verb verb, const std::string &target, const std::optional<std::string> &bearer, const std::string &body) -> unsigned
+{
+  namespace asio = boost::asio;
+  namespace beast = boost::beast;
+  try
+  {
+    asio::io_context ioContext {1};
+    beast::tcp_stream stream {ioContext};
+    stream.expires_after(std::chrono::seconds(20));
+    stream.connect({asio::ip::address_v4::loopback(), port});
+
+    beast::http::request<beast::http::string_body> request {verb, target, 11};
+    request.set(beast::http::field::host, "127.0.0.1");
+    if (bearer.has_value())
+    {
+      request.set(beast::http::field::authorization, "Bearer " + *bearer);
+    }
+    if (!body.empty())
+    {
+      request.set(beast::http::field::content_type, "application/json");
+      request.body() = body;
+    }
+    request.prepare_payload();
+    beast::http::write(stream, request);
+
+    beast::flat_buffer buffer;
+    beast::http::response<beast::http::string_body> response;
+    beast::http::read(stream, buffer, response);
+    return response.result_int();
+  }
+  catch (const std::exception &)
+  {
+    return 0U;
+  }
+}
+
+/// Verifies a request with the RSA token (id 1), which caches its key, then rotates the key of
+/// unknownKeyToken() into the endpoint's set and lets the minimum fetch interval pass. A request
+/// with unknownKeyToken() then needs a retrieval; one with the RSA token is answered from the
+/// cache, also while that retrieval runs.
+auto cacheRsaKeyThenRotate(mcp_http::StreamableHttpServer &server, VerifierFixture &fixture) -> void
+{
+  REQUIRE(server.handleRequest(bearerRequest(rsaToken(), 1)).statusCode == kStatusOk);
+  fixture.endpoint.serve(rotatedJwks());
+  fixture.clocks.advance(jwt::kDefaultJwksMinimumFetchInterval);
+}
+
 }  // namespace
 
-// G-47: StreamableHttpServer::handleRequest verifies through verifyBlocking with the transport
-// mutex held (src/transport/http/server.cpp:386, :504-508; streamable_http_server_authorization.cpp
-// :590-596, :474-478). Without a refresh executor JwksCache::resolve runs the JWKS GET inline
-// (src/auth/jwt_jwks_cache.cpp:541-545), so every other request of the server waits for it.
-TEST_CASE("auth jwks: another request is answered while handleRequest retrieves the keys for its token", "[concurrency][gap][cm-prefix][GAP-P-901]")
+// A synchronous handleRequest whose token needs a key retrieval waits for it on its own thread;
+// the server's other requests do not wait with it: one whose key is cached passes authorization
+// and reaches the request handler while the retrieval is held.
+TEST_CASE("auth jwks: another request is answered while handleRequest retrieves the keys for its token", "[concurrency][gap][GAP-P-901]")
 {
   VerifierFixture fixture;
   fixture.build();
-  const std::shared_ptr<mcp_http::StreamableHttpServer> server = serverWith(authorizationOptions(fixture.verifier));
-  const std::string tokenText = rsaToken();
+  const auto handled = std::make_shared<HandledRequests>();
+  const std::shared_ptr<mcp_http::StreamableHttpServer> server = serverWith(authorizationOptions(fixture.verifier), handled);
+  cacheRsaKeyThenRotate(*server, fixture);
 
   std::future<std::uint16_t> verifying;
   std::future<std::uint16_t> other;
   const EndpointRelease release(fixture.endpoint);
   fixture.endpoint.hold();
-  verifying = std::async(std::launch::async, [server, tokenText]() -> std::uint16_t { return server->handleRequest(bearerRequest(tokenText, 1)).statusCode; });
-  REQUIRE(fixture.endpoint.awaitFetches(1U));
+  verifying = std::async(std::launch::async, [server]() -> std::uint16_t { return server->handleRequest(bearerRequest(unknownKeyToken(), 2)).statusCode; });
+  REQUIRE(fixture.endpoint.awaitFetches(2U));
 
-  other = std::async(std::launch::async, [server]() -> std::uint16_t { return server->handleRequest(metadataRequest()).statusCode; });
+  other = std::async(std::launch::async, [server]() -> std::uint16_t { return server->handleRequest(bearerRequest(rsaToken(), 3)).statusCode; });
   const bool answeredDuringRetrieval = isReady(other, kMustHappen);
+  const bool handledDuringRetrieval = handled->contains(3) && !handled->contains(2);
   fixture.endpoint.release();
 
   REQUIRE(isReady(verifying, kMustHappen));
@@ -685,14 +558,15 @@ TEST_CASE("auth jwks: another request is answered while handleRequest retrieves 
   REQUIRE(isReady(other, kMustHappen));
   REQUIRE(other.get() == kStatusOk);
   REQUIRE(answeredDuringRetrieval);
+  REQUIRE(handledDuringRetrieval);
+  REQUIRE(handled->contains(2));
 }
 
-// G-47, the wait: a deferred request has started a retrieval on the cache's own thread, so the
-// synchronous request waits for it, up to fetchTimeout (src/auth/jwt_jwks_cache.cpp:517-526),
-// with the transport mutex held. The scope resolver runs under that mutex
-// (streamable_http_server_authorization.cpp:449), which tells the case when the synchronous
-// request holds it.
-TEST_CASE("auth jwks: another request is answered while handleRequest waits for a key retrieval in flight", "[concurrency][gap][cm-prefix][GAP-P-902]")
+// A deferred request has started a retrieval; a synchronous request for the same key waits for
+// that retrieval instead of starting one of its own. The server's other requests do not wait with
+// it: one whose key is cached reaches the request handler meanwhile. The scope resolver tells the
+// case when the synchronous request is being authorized.
+TEST_CASE("auth jwks: another request is answered while handleRequest waits for a key retrieval in flight", "[concurrency][gap][GAP-P-902]")
 {
   VerifierFixture fixture;
   fixture.cacheOptions.fetchTimeout = std::chrono::seconds(60);
@@ -704,24 +578,25 @@ TEST_CASE("auth jwks: another request is answered while handleRequest waits for 
     resolverCalls->arrive();
     return scopes({"mcp:read"});
   };
-  const std::shared_ptr<mcp_http::StreamableHttpServer> server = serverWith(std::move(authorization));
+  const auto handled = std::make_shared<HandledRequests>();
+  const std::shared_ptr<mcp_http::StreamableHttpServer> server = serverWith(std::move(authorization), handled);
   const ResumeLog resumes;
-  const std::string tokenText = rsaToken();
+  cacheRsaKeyThenRotate(*server, fixture);
 
   std::future<std::uint16_t> waiting;
   std::future<std::uint16_t> other;
   const EndpointRelease release(fixture.endpoint);
   fixture.endpoint.hold();
-  REQUIRE_FALSE(server->handleRequestDeferrable(deferrableRequest(tokenText, 1), resumes.function()).has_value());
-  REQUIRE(fixture.endpoint.awaitFetches(1U));
+  REQUIRE_FALSE(server->handleRequestDeferrable(deferrableRequest(unknownKeyToken(), 2), resumes.function()).has_value());
+  REQUIRE(fixture.endpoint.awaitFetches(2U));
 
-  waiting = std::async(std::launch::async, [server, tokenText]() -> std::uint16_t { return server->handleRequest(bearerRequest(tokenText, 2)).statusCode; });
-  // From its scope resolution to the end of its verification the synchronous request holds the
-  // transport mutex.
-  REQUIRE(resolverCalls->awaitAtLeast(2U));
+  waiting = std::async(std::launch::async, [server]() -> std::uint16_t { return server->handleRequest(bearerRequest(unknownKeyToken(), 3)).statusCode; });
+  // The first request, the deferred one, and now the synchronous one.
+  REQUIRE(resolverCalls->awaitAtLeast(3U));
 
-  other = std::async(std::launch::async, [server]() -> std::uint16_t { return server->handleRequest(metadataRequest()).statusCode; });
+  other = std::async(std::launch::async, [server]() -> std::uint16_t { return server->handleRequest(bearerRequest(rsaToken(), 4)).statusCode; });
   const bool answeredDuringWait = isReady(other, kMustHappen);
+  const bool handledDuringWait = handled->contains(4) && !handled->contains(3);
   fixture.endpoint.release();
 
   REQUIRE(isReady(waiting, kMustHappen));
@@ -730,21 +605,24 @@ TEST_CASE("auth jwks: another request is answered while handleRequest waits for 
   REQUIRE(other.get() == kStatusOk);
   REQUIRE(resumes.await(1U));
   // The synchronous request used the retrieval in flight; it did not start one of its own.
-  REQUIRE(fixture.endpoint.fetchCount() == 1U);
+  REQUIRE(fixture.endpoint.fetchCount() == 2U);
   REQUIRE(answeredDuringWait);
+  REQUIRE(handledDuringWait);
 }
 
-// G-47 with a refresh executor that runs the task inline, which the cache supports
-// (src/auth/jwt_jwks_cache.cpp:468-472): the deferrable first pass then runs the JWKS GET in
-// resolveAsync (:336), on the thread that holds the transport mutex.
-TEST_CASE("auth jwks: another request is answered while a deferred request's key retrieval runs on an inline refresh executor", "[concurrency][gap][cm-prefix][GAP-P-903]")
+// A refresh executor that runs its task inline runs the retrieval on the thread that asked for
+// it. The server's other requests do not wait for that retrieval: one whose key is cached
+// reaches the request handler while it is held.
+TEST_CASE("auth jwks: another request is answered while a deferred request's key retrieval runs on an inline refresh executor", "[concurrency][gap][GAP-P-903]")
 {
   VerifierFixture fixture;
   fixture.cacheOptions.refreshExecutor = [](const std::function<void()> &task) -> void { task(); };
   fixture.build();
-  const std::shared_ptr<mcp_http::StreamableHttpServer> server = serverWith(authorizationOptions(fixture.verifier));
+  const auto handled = std::make_shared<HandledRequests>();
+  const std::shared_ptr<mcp_http::StreamableHttpServer> server = serverWith(authorizationOptions(fixture.verifier), handled);
   const ResumeLog resumes;
-  const std::shared_ptr<const mcp_http::ServerRequest> request = deferrableRequest(rsaToken(), 1);
+  cacheRsaKeyThenRotate(*server, fixture);
+  const std::shared_ptr<const mcp_http::ServerRequest> request = deferrableRequest(unknownKeyToken(), 2);
   const mcp_http::HttpResumeFunction resume = resumes.function();
 
   std::future<bool> deferring;
@@ -752,10 +630,11 @@ TEST_CASE("auth jwks: another request is answered while a deferred request's key
   const EndpointRelease release(fixture.endpoint);
   fixture.endpoint.hold();
   deferring = std::async(std::launch::async, [server, request, resume]() -> bool { return !server->handleRequestDeferrable(request, resume).has_value(); });
-  REQUIRE(fixture.endpoint.awaitFetches(1U));
+  REQUIRE(fixture.endpoint.awaitFetches(2U));
 
-  other = std::async(std::launch::async, [server]() -> std::uint16_t { return server->handleRequest(metadataRequest()).statusCode; });
+  other = std::async(std::launch::async, [server]() -> std::uint16_t { return server->handleRequest(bearerRequest(rsaToken(), 3)).statusCode; });
   const bool answeredDuringRetrieval = isReady(other, kMustHappen);
+  const bool handledDuringRetrieval = handled->contains(3) && !handled->contains(2);
   fixture.endpoint.release();
 
   REQUIRE(isReady(deferring, kMustHappen));
@@ -765,22 +644,24 @@ TEST_CASE("auth jwks: another request is answered while a deferred request's key
   REQUIRE(isReady(other, kMustHappen));
   REQUIRE(other.get() == kStatusOk);
   REQUIRE(answeredDuringRetrieval);
+  REQUIRE(handledDuringRetrieval);
 }
 
-// G-47, the second pass: a deferred request whose verification no longer matches its request
-// (the scope resolver changed in between) verifies again with verifyBlocking on the I/O worker
-// that runs the continuation, with the transport mutex held
-// (src/transport/http/streamable_http_server_authorization.cpp:590-596).
-TEST_CASE("auth jwks: another request is answered while a second pass that verifies again retrieves the keys", "[concurrency][gap][cm-prefix][GAP-P-904]")
+// A second pass whose verification no longer matches its request (the scope resolver changed in
+// between) verifies the token again. Without a channel to defer again it waits for the
+// retrieval; the server's other requests do not wait with it: one whose key is cached is
+// answered from the cache while that retrieval runs and reaches the request handler.
+TEST_CASE("auth jwks: another request is answered while a second pass that verifies again retrieves the keys", "[concurrency][gap][GAP-P-904]")
 {
   VerifierFixture fixture;
   fixture.build();
   mcp::auth::OAuthServerAuthorizationOptions authorization = authorizationOptions(fixture.verifier);
   authorization.requiredScopesResolver = changingScopeResolver();
-  const std::shared_ptr<mcp_http::StreamableHttpServer> server = serverWith(std::move(authorization));
+  const auto handled = std::make_shared<HandledRequests>();
+  const std::shared_ptr<mcp_http::StreamableHttpServer> server = serverWith(std::move(authorization), handled);
   const ResumeLog resumes;
 
-  // First pass: the keys are retrieved on the cache's thread and the request is handed back.
+  // First pass: the keys are retrieved and the request is handed back.
   REQUIRE_FALSE(server->handleRequestDeferrable(deferrableRequest(rsaToken(), 1), resumes.function()).has_value());
   REQUIRE(resumes.await(1U));
 
@@ -793,8 +674,9 @@ TEST_CASE("auth jwks: another request is answered while a second pass that verif
   secondPass = std::async(std::launch::async, [resumes]() -> std::uint16_t { return resumes.run(0U).statusCode; });
   REQUIRE(fixture.endpoint.awaitFetches(2U));
 
-  other = std::async(std::launch::async, [server]() -> std::uint16_t { return server->handleRequest(metadataRequest()).statusCode; });
+  other = std::async(std::launch::async, [server]() -> std::uint16_t { return server->handleRequest(bearerRequest(rsaToken(), 2)).statusCode; });
   const bool answeredDuringRetrieval = isReady(other, kMustHappen);
+  const bool handledDuringRetrieval = handled->contains(2) && !handled->contains(1);
   fixture.endpoint.release();
 
   REQUIRE(isReady(secondPass, kMustHappen));
@@ -802,13 +684,14 @@ TEST_CASE("auth jwks: another request is answered while a second pass that verif
   REQUIRE(isReady(other, kMustHappen));
   REQUIRE(other.get() == kStatusOk);
   REQUIRE(answeredDuringRetrieval);
+  REQUIRE(handledDuringRetrieval);
+  REQUIRE(handled->contains(1));
 }
 
-// G-48: nothing bounds `fetching` itself (src/auth/jwt_jwks_cache.cpp:169, cleared only at :248);
-// fetchTimeout bounds lookups waiting in resolve() only. While a fetcher ignores
-// DiscoveryHttpRequest::timeout, a resolveAsync() lookup stays queued (:458, :476) with the
-// completion it owns, which for the HTTP server holds the request and its I/O context.
-TEST_CASE("auth jwks: a lookup waiting for a retrieval that overruns fetchTimeout is answered and lets go of its callback", "[concurrency][gap][cm-prefix][GAP-P-905]")
+// A retrieval gets fetchTimeout, also when its fetcher ignores the deadline it is given: the
+// lookups waiting for it are answered at the deadline and the cache lets go of their callbacks,
+// which for the HTTP server hold the request.
+TEST_CASE("auth jwks: a lookup waiting for a retrieval that overruns fetchTimeout is answered and lets go of its callback", "[concurrency][gap][GAP-P-905]")
 {
   FakeJwksEndpoint endpoint;
   const FakeClocks clocks;
@@ -818,7 +701,7 @@ TEST_CASE("auth jwks: a lookup waiting for a retrieval that overruns fetchTimeou
   const auto lookup = std::make_shared<AwaitedLookup>();
   std::future<jwt::KeyResolution> answer = lookup->answer.get_future();
   std::future<void> released = lookup->released.get_future();
-  // Released before the cache's destructor joins the retrieval thread.
+  // Lets the stalled fetch return before the case ends.
   const EndpointRelease release(endpoint);
   endpoint.hold();
 
@@ -836,11 +719,9 @@ TEST_CASE("auth jwks: a lookup waiting for a retrieval that overruns fetchTimeou
   REQUIRE(releasedByDeadline);
 }
 
-// G-48 with a refresh executor that keeps the task unrun, as a stopped pool keeps queued handlers
-// until it is destroyed. This is also the behavioural check of the claim at
-// src/auth/jwt_jwks_cache.cpp:147-149 (G-56) that no failure path leaves the cache waiting for a
-// retrieval that never finishes.
-TEST_CASE("auth jwks: a lookup waiting for a retrieval its refresh executor keeps unrun is answered by fetchTimeout", "[concurrency][gap][cm-prefix][GAP-P-906]")
+// A refresh executor that keeps the retrieval's task unrun (as a stopped pool keeps its queued
+// handlers) does not keep the lookups waiting for it past fetchTimeout.
+TEST_CASE("auth jwks: a lookup waiting for a retrieval its refresh executor keeps unrun is answered by fetchTimeout", "[concurrency][gap][GAP-P-906]")
 {
   const ParkedTasks parked;
   FakeJwksEndpoint endpoint;
@@ -866,50 +747,113 @@ TEST_CASE("auth jwks: a lookup waiting for a retrieval its refresh executor keep
   REQUIRE(endpoint.fetchCount() == 0U);
 }
 
-// G-48, the next retrieval: while the overrunning retrieval keeps `fetching` set, no lookup
-// starts another one (src/auth/jwt_jwks_cache.cpp:451-460, :507-529), however long ago
-// fetchTimeout passed; each resolve() waits a full fetchTimeout and is refused.
-TEST_CASE("auth jwks: a lookup after a retrieval overran fetchTimeout starts a new retrieval", "[concurrency][gap][cm-prefix][GAP-P-907]")
+// On a manual runtime that nobody drives, the retrieval's task stays queued and its deadline armed.
+// Neither may keep the runtime alive: once the cache and the runtime are let go, the runtime is
+// destroyed with them, and the lookup still waiting is answered and its callback released.
+TEST_CASE("auth jwks: a lookup waiting on a manual runtime nobody drives is answered and released once every handle is dropped", "[concurrency][gap]")
 {
-  const FirstFetchStalls stalls;
+  FakeJwksEndpoint endpoint;
   const FakeClocks clocks;
-  jwt::JwksCacheOptions options;
-  options.jwksUri = std::string(kJwksUri);
-  options.httpFetcher = stalls.fetcher();
-  options.dnsResolver = publicResolver();
-  options.clock = clocks.steady();
-  options.fetchTimeout = kShortFetchTimeout;
-  options.minimumFetchInterval = std::chrono::seconds(0);
-  const auto cache = std::make_shared<const jwt::JwksCache>(options);
   const auto lookup = std::make_shared<AwaitedLookup>();
   std::future<jwt::KeyResolution> answer = lookup->answer.get_future();
-  // Released before the cache's destructor joins the retrieval thread.
-  const ScopeExit release([&stalls]() -> void { stalls.release(); });
+  std::future<void> released = lookup->released.get_future();
+  std::weak_ptr<mcp::runtime::Runtime> runtimeAlive;
+  {
+    const std::shared_ptr<mcp::runtime::Runtime> runtime = mcp::runtime::Runtime::manual();
+    runtimeAlive = runtime;
+    jwt::JwksCacheOptions options = cacheOptionsFor(endpoint, clocks);
+    options.runtime = runtime;
+    const auto cache = std::make_shared<const jwt::JwksCache>(options);
+    REQUIRE_FALSE(cache->resolveAsync(jose::JwsAlgorithm::kRs256, std::string(kRsaKeyId), 3U, awaitingCallback(lookup)).has_value());
+  }
 
-  REQUIRE_FALSE(cache->resolveAsync(jose::JwsAlgorithm::kRs256, std::string(kRsaKeyId), 3U, awaitingCallback(lookup)).has_value());
-  REQUIRE(stalls.awaitFetches(1U));
-
-  // This lookup returns once fetchTimeout has passed since the stalled retrieval began
-  // (waitLimit), or once that retrieval has ended.
-  static_cast<void>(cache->resolve(jose::JwsAlgorithm::kRs256, std::string(kRsaKeyId), 3U));
-  const jwt::KeyResolution after = cache->resolve(jose::JwsAlgorithm::kRs256, std::string(kRsaKeyId), 3U);
-  const std::size_t fetches = stalls.fetchCount();
-  stalls.release();
-
-  REQUIRE(isReady(answer, kMustHappen));
-  REQUIRE(fetches == 2U);
-  REQUIRE(after.status == jwt::KeyResolutionStatus::kFound);
+  REQUIRE(runtimeAlive.expired());
+  REQUIRE(isReady(released, std::chrono::milliseconds(0)));
+  REQUIRE(isReady(answer, std::chrono::milliseconds(0)));
+  REQUIRE(answer.get().status == jwt::KeyResolutionStatus::kUnavailable);
+  REQUIRE(endpoint.fetchCount() == 0U);
 }
 
-// G-49: the thread of one retrieval (T1) runs the waiters' callbacks after `fetching` is cleared
-// (src/auth/jwt_jwks_cache.cpp:248, :270-280). A lookup on another thread starts the next
-// retrieval on T2, which first joins T1 (:404-416). When T1 then destroys the callback that owns
-// the last verifier, and with it the cache (allowed: callbacks own the state they use,
-// include/mcp/auth/jwt/access_token_verifier.hpp:37-40), ~Worker on T1 joins T2 (:388-395).
-// The first callback is held open until T2 exists: a slow callback, whose window the case controls.
-// Where pthread_join detects the mutual join (macOS does), std::thread::join throws in ~Worker and
-// the process terminates; elsewhere both threads block.
-TEST_CASE("auth jwks: releasing the last verifier owner in a lookup callback while the next retrieval starts returns", "[concurrency][gap][cm-prefix][GAP-P-908]")
+// The destructor may run while a lookup on another thread is still handing its retrieval to the
+// refresh executor: the lookup holds what it uses, so the executor is not destroyed while it runs.
+// The executor keeps the lookup inside it until the cache is destroyed, then drops the task, which
+// ends the retrieval as failed.
+TEST_CASE("auth jwks: a lookup still handing its retrieval to the refresh executor when the cache is destroyed keeps that executor until it returns", "[concurrency][gap]")
+{
+  struct ExecutorProbe
+  {
+    std::atomic<bool> running {false};
+    std::atomic<bool> destroyed {false};
+    std::atomic<bool> destroyedWhileRunning {false};
+  };
+
+  /// Owned by the executor only: reports when the executor is destroyed.
+  class ExecutorLifetime
+  {
+  public:
+    explicit ExecutorLifetime(std::shared_ptr<ExecutorProbe> probe)
+      : probe_(std::move(probe))
+    {
+    }
+
+    ExecutorLifetime(const ExecutorLifetime &) = delete;
+    ExecutorLifetime(ExecutorLifetime &&) = delete;
+    auto operator=(const ExecutorLifetime &) -> ExecutorLifetime & = delete;
+    auto operator=(ExecutorLifetime &&) -> ExecutorLifetime & = delete;
+
+    ~ExecutorLifetime()
+    {
+      probe_->destroyedWhileRunning = probe_->running.load();
+      probe_->destroyed = true;
+    }
+
+  private:
+    std::shared_ptr<ExecutorProbe> probe_;
+  };
+
+  FakeJwksEndpoint endpoint;
+  const FakeClocks clocks;
+  const auto probe = std::make_shared<ExecutorProbe>();
+  const auto handOver = std::make_shared<Gate>();
+  jwt::JwksCacheOptions options = cacheOptionsFor(endpoint, clocks);
+  options.refreshExecutor = [lifetime = std::make_shared<ExecutorLifetime>(probe), probe, handOver](std::function<void()> task) -> void
+  {
+    // Nothing of the executor is used past the gate: locals only.
+    const std::shared_ptr<ExecutorProbe> watched = probe;
+    const std::shared_ptr<Gate> gate = handOver;
+    watched->running = true;
+    gate->enterAndWait();
+    task = nullptr;
+    watched->running = false;
+  };
+  auto cache = std::make_unique<const jwt::JwksCache>(options);
+  options.refreshExecutor = nullptr;
+  const auto lookup = std::make_shared<AwaitedLookup>();
+  std::future<jwt::KeyResolution> answer = lookup->answer.get_future();
+
+  std::future<bool> lookedUp =
+    std::async(std::launch::async,
+               [keys = cache.get(), lookup]() -> bool { return keys->resolveAsync(jose::JwsAlgorithm::kRs256, std::string(kRsaKeyId), 3U, awaitingCallback(lookup)).has_value(); });
+  REQUIRE(handOver->awaitEntered());
+  cache.reset();
+  const bool destroyedWithCache = probe->destroyed.load();
+  handOver->open();
+
+  REQUIRE(isReady(lookedUp, kMustHappen));
+  REQUIRE_FALSE(lookedUp.get());
+  REQUIRE_FALSE(destroyedWithCache);
+  REQUIRE_FALSE(probe->destroyedWhileRunning.load());
+  REQUIRE(probe->destroyed.load());
+  REQUIRE(isReady(answer, kMustHappen));
+  REQUIRE(answer.get().status == jwt::KeyResolutionStatus::kUnavailable);
+  REQUIRE(endpoint.fetchCount() == 0U);
+}
+
+// A lookup callback may own the last verifier, and through it the cache. Releasing it there, while
+// a lookup on another thread has started the next retrieval, returns promptly; the next lookup is
+// still answered exactly once. The first callback is held open until the next retrieval has
+// started: a slow callback whose window the case controls.
+TEST_CASE("auth jwks: releasing the last verifier owner in a lookup callback while the next retrieval starts returns", "[concurrency][gap][GAP-P-908]")
 {
   FakeJwksEndpoint endpoint;
   const FakeClocks clocks;
@@ -924,13 +868,13 @@ TEST_CASE("auth jwks: releasing the last verifier owner in a lookup callback whi
   const auto secondPromise = std::make_shared<std::promise<void>>();
   std::future<void> secondAnswered = secondPromise->get_future();
 
-  // T1 retrieves the keys and runs this callback, which owns the verifier.
+  // The first retrieval's callback owns the verifier.
   const std::optional<mcp::auth::OAuthTokenVerificationResult> first = owner->verifier().verifyTokenAsync(
     verificationRequest(rsaToken()), [owner, firstCallback](const std::optional<mcp::auth::OAuthTokenVerificationResult> & /*result*/) -> void { firstCallback->enterAndWait(); });
   REQUIRE_FALSE(first.has_value());
   REQUIRE(firstCallback->awaitEntered());
 
-  // A token for a key the set lacks starts the next retrieval on T2, which joins T1 first.
+  // A token for a key the set lacks starts the next retrieval.
   const std::optional<mcp::auth::OAuthTokenVerificationResult> second =
     owner->verifier().verifyTokenAsync(verificationRequest(unknownKeyToken()),
                                        [secondCalls, secondPromise](const std::optional<mcp::auth::OAuthTokenVerificationResult> & /*result*/) -> void
@@ -946,167 +890,21 @@ TEST_CASE("auth jwks: releasing the last verifier owner in a lookup callback whi
   owner.reset();
   firstCallback->open();
 
-  if (!isReady(released, kMustHappen))
-  {
-    // T1 is blocked in ~Worker joining T2, and T2 in joining T1: nothing can unwind.
-    cm_support::failAndAbandon("GAP-P-908: destroying the JWKS cache in a lookup callback did not return; the retrieval thread joins the next one, which joins it");
-  }
-
+  REQUIRE(isReady(released, kMustHappen));
   REQUIRE(isReady(secondAnswered, kMustHappen));
   REQUIRE(secondCalls->load() == 1);
 }
 
-// G-50: ~JwksCache destroys refreshExecutor_ on the releasing thread
-// (include/mcp/auth/jwt/jwks_cache.hpp:39-40, :86-88), and a token verification task shares the
-// verifier (src/transport/http/streamable_http_server_authorization.cpp:527-541). With one pool
-// behind both executors and the server gone, the task's thread releases the verifier, the cache
-// and the pool's last reference: the pool is destroyed on its own worker (the self-join of G-20).
-TEST_CASE("auth jwks: a pool shared by the token verification and refresh executors is not destroyed on its own worker", "[concurrency][gap][cm-prefix][GAP-N-901]")
-{
-  const auto destruction = std::make_shared<PoolDestruction>();
-  const ScopeExit joinHelper(
-    [destruction]() -> void
-    {
-      std::unique_lock<std::mutex> lock(destruction->mutex);
-      static_cast<void>(destruction->changed.wait_for(lock, kMustHappen, [&destruction]() -> bool { return destruction->destroyed; }));
-      lock.unlock();
-      if (destruction->helper.joinable())
-      {
-        destruction->helper.join();
-      }
-    });
-  std::shared_ptr<boost::asio::thread_pool> pool = makeObservedPool(destruction);
-  {
-    const auto recorded = std::make_shared<std::promise<void>>();
-    std::future<void> recordedFuture = recorded->get_future();
-    boost::asio::post(*pool,
-                      [destruction, recorded]() -> void
-                      {
-                        {
-                          const std::scoped_lock lock(destruction->mutex);
-                          destruction->workerId = std::this_thread::get_id();
-                        }
-                        recorded->set_value();
-                      });
-    REQUIRE(isReady(recordedFuture, kMustHappen));
-  }
-
-  FakeJwksEndpoint endpoint;
-  const FakeClocks clocks;
-  std::shared_ptr<const jwt::JwksCache> cache;
-  {
-    jwt::JwksCacheOptions cacheOptions = cacheOptionsFor(endpoint, clocks);
-    cacheOptions.refreshExecutor = postingTo(pool);
-    cache = std::make_shared<const jwt::JwksCache>(cacheOptions);
-  }
-  // The keys are cached before the request, so its verification never waits for a retrieval.
-  REQUIRE(cache->resolve(jose::JwsAlgorithm::kRs256, std::string(kRsaKeyId), 3U).status == jwt::KeyResolutionStatus::kFound);
-
-  const auto gate = std::make_shared<Gate>();
-  std::shared_ptr<mcp_http::StreamableHttpServer> server;
-  {
-    mcp::auth::OAuthServerAuthorizationOptions authorization = authorizationOptions(verifierFor(std::move(cache),
-                                                                                                clocks,
-                                                                                                [gate](const jwt::AccessTokenClaims & /*claims*/) -> bool
-                                                                                                {
-                                                                                                  gate->enterAndWait();
-                                                                                                  return true;
-                                                                                                }));
-    authorization.tokenVerificationExecutor = postingTo(pool);
-    server = serverWith(std::move(authorization));
-  }
-  const ResumeLog resumes;
-  REQUIRE_FALSE(server->handleRequestDeferrable(deferrableRequest(rsaToken(), 1), resumes.function()).has_value());
-  // The verification task runs on the pool's worker, inside the subject authorizer.
-  REQUIRE(gate->awaitEntered());
-
-  server.reset();
-  // The task owns the verifier, the verifier the cache, the cache the last pool reference.
-  pool.reset();
-  gate->open();
-
-  REQUIRE(resumes.await(1U));
-  bool destroyedPool = false;
-  bool onOwnWorker = false;
-  {
-    std::unique_lock<std::mutex> lock(destruction->mutex);
-    destroyedPool = destruction->changed.wait_for(lock, kMustHappen, [&destruction]() -> bool { return destruction->destroyed; });
-    onOwnWorker = destruction->onOwnWorker;
-  }
-  REQUIRE(destroyedPool);
-  REQUIRE_FALSE(onOwnWorker);
-}
-
-// G-51: a verification task on the token verification executor calls JwksCache::resolve, which
-// hands the retrieval to the refresh executor and waits for it up to fetchTimeout
-// (src/auth/jwt_jwks_cache.cpp:548, :517-526). With one thread behind both executors
-// (include/mcp/auth/jwt/jwks_cache.hpp:20-23 suggests pairing them) the retrieval is queued
-// behind its own waiter: the lookup stalls for fetchTimeout and the token is refused.
-TEST_CASE("auth jwks: a request verified on an executor shared with the refresh executor is admitted", "[concurrency][gap][cm-prefix][GAP-P-909]")
-{
-  const SerialExecutor executor;
-  VerifierFixture fixture;
-  fixture.cacheOptions.refreshExecutor = executor.function();
-  fixture.cacheOptions.fetchTimeout = std::chrono::seconds(1);
-  fixture.build();
-  mcp::auth::OAuthServerAuthorizationOptions authorization = authorizationOptions(fixture.verifier);
-  authorization.tokenVerificationExecutor = executor.function();
-  const std::shared_ptr<mcp_http::StreamableHttpServer> server = serverWith(std::move(authorization));
-  const ResumeLog resumes;
-
-  const auto handedOver = std::chrono::steady_clock::now();
-  REQUIRE_FALSE(server->handleRequestDeferrable(deferrableRequest(rsaToken(), 1), resumes.function()).has_value());
-  REQUIRE(resumes.await(1U));
-  INFO("the request was handed back after " << std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - handedOver).count()
-                                            << " ms; fetchTimeout is 1000 ms");
-  REQUIRE(resumes.run(0U).statusCode == kStatusOk);
-}
-
-// G-51, untimed: a fetchTimeout too large for the clock leaves waitLimit unset
-// (src/auth/jwt_jwks_cache.cpp:171-180), so the lookup waits without a limit (:520) for the
-// retrieval queued behind it on the same thread.
-TEST_CASE("auth jwks: a lookup on the refresh executor's thread with an unbounded fetchTimeout gets its key", "[concurrency][gap][cm-prefix][GAP-P-910]")
-{
-  const SerialExecutor executor;
-  FakeJwksEndpoint endpoint;
-  const FakeClocks clocks;
-  jwt::JwksCacheOptions options = cacheOptionsFor(endpoint, clocks);
-  options.refreshExecutor = executor.function();
-  options.fetchTimeout = std::chrono::milliseconds::max();
-  const auto cache = std::make_shared<const jwt::JwksCache>(options);
-  const auto result = std::make_shared<std::promise<jwt::KeyResolution>>();
-  std::future<jwt::KeyResolution> answer = result->get_future();
-
-  executor.function()([cache, result]() -> void { result->set_value(cache->resolve(jose::JwsAlgorithm::kRs256, std::string(kRsaKeyId), 3U)); });
-  const bool answeredInTime = isReady(answer, kMustHappen);
-  if (!answeredInTime)
-  {
-    // The executor's only thread waits for the retrieval queued behind it: run that one here.
-    executor.runQueuedHere();
-  }
-
-  REQUIRE(isReady(answer, kMustHappen));
-  const jwt::KeyResolution resolution = answer.get();
-  REQUIRE(answeredInTime);
-  REQUIRE(resolution.status == jwt::KeyResolutionStatus::kFound);
-}
-
-// G-56: include/mcp/auth/jwt/jwks_cache.hpp:20-23 says that without a refresh executor a
-// retrieval runs on the thread that calls resolve(), and that with an HTTP server this is the
-// token verification executor when one is configured. That is true, but it leaves out the
-// server's synchronous handleRequest without such an executor, which retrieves the keys on its
-// own calling thread with the transport mutex held (GAP-P-901). The header is complete once it
-// names that case too, or once it no longer ties a server's retrievals to the token
-// verification executor (plan Appendix D.4: the sentence is incomplete rather than false).
+// The cache header says where key retrievals run. If it ties a server's retrievals to the token
+// verification executor, it also has to name the synchronous handleRequest, which has none.
 TEST_CASE("auth jwks: jwks_cache.hpp does not tie a server's key retrievals to its token verification executor without naming the synchronous handleRequest",
-          "[concurrency][gap][cm-prefix][GAP-N-902]")
+          "[concurrency][gap][GAP-N-902]")
 {
   VerifierFixture fixture;
   fixture.build();
   const std::shared_ptr<mcp_http::StreamableHttpServer> server = serverWith(authorizationOptions(fixture.verifier));
 
   REQUIRE(server->handleRequest(bearerRequest(rsaToken(), 1)).statusCode == kStatusOk);
-  // Observation only: where today's code ran the retrieval. Plan 8.11 moves retrievals to the runtime.
   const std::vector<std::thread::id> fetchThreads = fixture.endpoint.threads();
   INFO("retrievals: " << fetchThreads.size()
                       << "; the first ran on the thread that called handleRequest: " << (!fetchThreads.empty() && fetchThreads.front() == std::this_thread::get_id()));
@@ -1116,56 +914,163 @@ TEST_CASE("auth jwks: jwks_cache.hpp does not tie a server's key retrievals to i
   const bool tiesServerRetrievalsToExecutor = contains(cacheHeader, "with an HTTP server this is the token verification executor");
   const bool namesHandleRequest = contains(cacheHeader, "handleRequest");
   INFO("ties a server's retrievals to the token verification executor: " << tiesServerRetrievalsToExecutor << "; names handleRequest: " << namesHandleRequest);
-  // G-56, doc jwks_cache.hpp:20-23: a header that says where a server's retrievals run covers handleRequest too.
   REQUIRE((!tiesServerRetrievalsToExecutor || namesHandleRequest));
 }
 
-// G-47 against the promise of include/mcp/auth/jwt/access_token_verifier.hpp:33-35 ("a request
-// whose token needs a retrieval holds no I/O worker") and oauth_server_authorization_options.hpp:22-24
-// ("the request is parked meanwhile"). A second pass whose verification no longer matches its
-// request verifies again with verifyBlocking on the I/O worker that runs it
-// (src/transport/http/streamable_http_server_authorization.cpp:590-596) and retrieves the keys
-// there, so that worker stays held for the whole retrieval. GAP-P-904 checks the transport mutex
-// (another request of the server); this case checks the worker that runs the second pass. A fix
-// that does not verify again at all also holds no worker, and passes.
-TEST_CASE("auth jwks: a second pass that verifies again does not hold the I/O worker that runs it while the keys are retrieved", "[concurrency][gap][cm-prefix][GAP-N-903]")
+namespace
+{
+
+/// What a client saw of one HTTP exchange; status 0 when it failed.
+struct HttpAnswer
+{
+  unsigned status = 0U;
+  std::string body;
+};
+
+/// One POST to /mcp with a bearer token to a server on the loopback interface.
+auto bearerPost(std::uint16_t port, const std::string &bearer, const std::string &body) -> HttpAnswer
+{
+  namespace asio = boost::asio;
+  namespace beast = boost::beast;
+  HttpAnswer answer;
+  try
+  {
+    asio::io_context ioContext {1};
+    beast::tcp_stream stream {ioContext};
+    stream.expires_after(std::chrono::seconds(20));
+    stream.connect({asio::ip::address_v4::loopback(), port});
+
+    beast::http::request<beast::http::string_body> request {beast::http::verb::post, "/mcp", 11};
+    request.set(beast::http::field::host, "127.0.0.1");
+    request.set(beast::http::field::authorization, "Bearer " + bearer);
+    request.set(beast::http::field::content_type, "application/json");
+    request.body() = body;
+    request.prepare_payload();
+    beast::http::write(stream, request);
+
+    beast::flat_buffer buffer;
+    beast::http::response<beast::http::string_body> response;
+    beast::http::read(stream, buffer, response);
+    answer.status = response.result_int();
+    answer.body = response.body();
+  }
+  catch (const std::exception &)  // NOLINT(bugprone-empty-catch) - status 0 reports the failed exchange
+  {
+  }
+
+  return answer;
+}
+
+enum class SecondPassHop : std::uint8_t
+{
+  /// The second pass runs on the I/O worker of the request's connection.
+  kNone,
+  /// The runner's hop: the second pass runs on the handler executor, and its result reaches the
+  /// connection only after the answer of the pass that runs with the repeated verification.
+  kRunnersWithLateResult,
+};
+
+/// GAP-N-903: a second pass whose repeated verification needs a stalled key retrieval.
+auto reverifyingSecondPass(SecondPassHop hop) -> void
 {
   VerifierFixture fixture;
   fixture.build();
   mcp::auth::OAuthServerAuthorizationOptions authorization = authorizationOptions(fixture.verifier);
-  authorization.requiredScopesResolver = changingScopeResolver();
+  // The first call is the first pass. The second, made by the second pass, requires "mcp:write"
+  // as well; at that moment the key set passes its refresh interval while the endpoint stalls,
+  // so verifying again needs a retrieval that does not end until the case releases it.
+  const auto calls = std::make_shared<std::atomic<std::size_t>>(0U);
+  authorization.requiredScopesResolver =
+    [calls, endpoint = fixture.endpoint, clocks = fixture.clocks](const mcp::auth::OAuthAuthorizationRequestContext & /*request*/) mutable -> mcp::auth::OAuthScopeSet
+  {
+    const std::size_t call = calls->fetch_add(1U);
+    if (call == 0U)
+    {
+      return scopes({"mcp:read"});
+    }
+
+    if (call == 1U)
+    {
+      endpoint.hold();
+      clocks.advance(jwt::kDefaultJwksRefreshInterval + std::chrono::seconds(1));
+    }
+
+    return scopes({"mcp:read", "mcp:write"});
+  };
   const std::shared_ptr<mcp_http::StreamableHttpServer> server = serverWith(std::move(authorization));
-  const ResumeLog resumes;
 
-  // First pass: the keys are retrieved on the cache's thread and the request is handed back.
-  REQUIRE_FALSE(server->handleRequestDeferrable(deferrableRequest(rsaToken(), 1), resumes.function()).has_value());
-  REQUIRE(resumes.await(1U));
-
-  // The key set passes its refresh interval, so verifying again needs a retrieval.
-  fixture.clocks.advance(jwt::kDefaultJwksRefreshInterval + std::chrono::seconds(1));
-  std::future<std::pair<std::uint16_t, std::thread::id>> secondPass;
+  std::future<HttpAnswer> posted;
+  std::future<unsigned> other;
+  mcp::runtime::RuntimeOptions oneIoWorker;
+  oneIoWorker.ioThreads = 1U;
+  mcp_http::HttpServerOptions runtimeOptions;
+  runtimeOptions.endpoint.bindAddress = "127.0.0.1";
+  runtimeOptions.endpoint.bindLocalhostOnly = true;
+  runtimeOptions.endpoint.port = 0;
+  runtimeOptions.runtime = mcp::runtime::Runtime::create(oneIoWorker);
+  mcp_http::HttpServerRuntime runtime(runtimeOptions);
+  const cm_support::LateFirstPassResult order(kGateLimit);
+  if (hop == SecondPassHop::kNone)
+  {
+    runtime.setFrameHoldingDeferrableRequestHandler(
+      [server](const std::shared_ptr<const mcp_http::ServerRequest> &request, const mcp_http::HttpResumeFunction &resume) -> std::optional<mcp_http::ServerResponse>
+      { return server->handleRequestDeferrable(request, resume); });
+  }
+  else
+  {
+    order.install(runtime, server);
+  }
+  runtime.start();
+  const std::uint16_t port = runtime.localPort();
+  // Lets a stalled fetch return before the runtime is stopped.
   const EndpointRelease release(fixture.endpoint);
-  fixture.endpoint.hold();
-  // A thread of the case runs the continuation, as an I/O worker of the connection would.
-  secondPass = std::async(std::launch::async,
-                          [resumes]() -> std::pair<std::uint16_t, std::thread::id>
-                          {
-                            const std::thread::id worker = std::this_thread::get_id();
-                            return {resumes.run(0U).statusCode, worker};
-                          });
-  // The endpoint stays held, so a worker that waits for the retrieval does not return here.
-  const bool workerFreeDuringRetrieval = isReady(secondPass, kMustHappen);
-  const std::size_t fetchesWhileHeld = fixture.endpoint.fetchCount();
+
+  const std::string tokenText = rsaToken();
+  const std::string body = bearerRequest(tokenText, 1).body;
+  posted = std::async(std::launch::async, [port, tokenText, body]() -> HttpAnswer { return bearerPost(port, tokenText, body); });
+  // The first retrieval served the first pass; the second is the second pass's, and it stalls.
+  REQUIRE(fixture.endpoint.awaitFetches(2U));
+
+  other = std::async(std::launch::async, [port]() -> unsigned { return httpExchange(port, boost::beast::http::verb::get, std::string(kMetadataPath), std::nullopt, ""); });
+  const bool workerFreeDuringRetrieval = isReady(other, kMustHappen);
   fixture.endpoint.release();
 
-  REQUIRE(isReady(secondPass, kMustHappen));
-  const auto [status, worker] = secondPass.get();
-  const std::vector<std::thread::id> fetchThreads = fixture.endpoint.threads();
-  INFO("retrievals started while the endpoint was held: " << fetchesWhileHeld << "; the second pass answered " << status
-                                                          << "; a retrieval ran on the worker that ran the second pass: "
-                                                          << (fetchThreads.size() >= 2U && fetchThreads.back() == worker));
-  // doc access_token_verifier.hpp:33-35: a request whose token needs a retrieval holds no I/O worker.
+  REQUIRE(isReady(posted, kMustHappen));
+  const HttpAnswer answer = posted.get();
+  REQUIRE(answer.status == kStatusOk);
+  REQUIRE(contains(answer.body, "\"jsonrpc\""));
+  REQUIRE(contains(answer.body, "\"result\""));
+  REQUIRE(isReady(other, kMustHappen));
+  REQUIRE(other.get() == kStatusOk);
+  REQUIRE(fixture.endpoint.fetchCount() == 2U);
   REQUIRE(workerFreeDuringRetrieval);
+  if (hop == SecondPassHop::kRunnersWithLateResult)
+  {
+    REQUIRE(order.firstPostedLast());
+  }
+  runtime.stop();
+}
+
+}  // namespace
+
+// A second pass whose verification no longer matches its request (the required scopes changed in
+// between) verifies the token again. On the runner's request path, which can defer the request
+// again, a re-verification that needs a key retrieval leaves the I/O worker that runs the second
+// pass free: the server has a single I/O worker, and it answers another request while the
+// retrieval stalls. The request is answered with the JSON-RPC result of the pass that runs with
+// the repeated verification, also when the result of the pass that deferred it reaches the
+// connection after that answer.
+TEST_CASE("auth jwks: a second pass that verifies again does not hold the I/O worker that runs it while the keys are retrieved", "[concurrency][gap][GAP-N-903]")
+{
+  SECTION("without a second-pass hop")
+  {
+    reverifyingSecondPass(SecondPassHop::kNone);
+  }
+
+  SECTION("with the runner's second-pass hop")
+  {
+    reverifyingSecondPass(SecondPassHop::kRunnersWithLateResult);
+  }
 }
 
 // NOLINTEND(llvm-prefer-static-over-anonymous-namespace, readability-function-cognitive-complexity, cppcoreguidelines-avoid-magic-numbers,

@@ -467,14 +467,16 @@ public:
   /// running: handlers, callbacks, and the hooks of the HTTP transport that stop() waits for.
   /// Returns true when the client has stopped as after stop(). Returns false when such a call
   /// was still running at the end of @p timeout. The transport and the session have stopped
-  /// then as well, every pending request has been answered with an error, and no request
-  /// handler starts any more. The call that is running goes on: the answer of a request
-  /// handler is dropped, and the notification handlers and callbacks queued behind it run
-  /// once it has returned. stop() and the destructor wait for them; the HTTP transport's
-  /// session DELETE, which a stop that gave up waiting for a hook has not sent, is sent by
-  /// the stop() or destructor that finds the hook returned, unless that one is itself
-  /// called from inside a call the transport makes. A call that returns without waiting
-  /// because another stop() waits (see stop()) returns true.
+  /// then as well, every pending request whose handler is not running has been answered with
+  /// an error, and no request handler starts any more. The call that is running goes on: a
+  /// request handler answers its own request - a handleRequest() that runs it inline returns
+  /// that answer, and the answer to a request the transport delivered is dropped - and the
+  /// notification handlers and callbacks queued behind it run once it has returned. stop()
+  /// and the destructor wait for them; the HTTP transport's session DELETE, which a stop that
+  /// gave up waiting for a hook has not sent, is sent by the stop() or destructor that finds
+  /// the hook returned, unless that one is itself called from inside a call the transport
+  /// makes. A call that returns without waiting because another stop() waits (see stop())
+  /// returns true.
   /// It also returns false when the stop() of another thread was still stopping the
   /// transport and the pending requests at the end of @p timeout: that stop goes on, and
   /// this call has changed nothing.

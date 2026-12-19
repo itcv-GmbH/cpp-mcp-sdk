@@ -88,6 +88,8 @@ auto Server::Core::unregisterResource(std::string_view uri) -> bool
 {
   bool removed = false;
   bool listed = false;
+  // Destroyed after the lock is released, with the removed resource's handler.
+  std::optional<RegisteredResource> removedResource;
 
   {
     const std::scoped_lock lock(resourcesMutex_);
@@ -97,6 +99,7 @@ auto Server::Core::unregisterResource(std::string_view uri) -> bool
     if (resourceIter != resources_.end())
     {
       listed = resourceIter->definition.listed;
+      removedResource.emplace(std::move(*resourceIter));
       resources_.erase(resourceIter);
 
       resourceSubscriptions_.erase(
@@ -149,6 +152,8 @@ auto Server::Core::registerResourceTemplate(ResourceTemplateDefinition definitio
 auto Server::Core::unregisterResourceTemplate(std::string_view uriTemplate) -> bool
 {
   bool removed = false;
+  // Destroyed after the lock is released, with the removed template's handler.
+  std::optional<RegisteredResourceTemplate> removedTemplate;
 
   {
     const std::scoped_lock lock(resourcesMutex_);
@@ -158,6 +163,7 @@ auto Server::Core::unregisterResourceTemplate(std::string_view uriTemplate) -> b
                    [uriTemplate](const RegisteredResourceTemplate &registeredTemplate) -> bool { return registeredTemplate.definition.uriTemplate == uriTemplate; });
     if (templateIter != resourceTemplates_.end())
     {
+      removedTemplate.emplace(std::move(*templateIter));
       resourceTemplates_.erase(templateIter);
       removed = true;
     }

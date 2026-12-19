@@ -313,6 +313,162 @@ auto connectThroughRuntime(const LoopbackMcpServer &server, std::shared_ptr<auth
   return client;
 }
 
+/// Bound for an effect that must happen.
+constexpr std::chrono::milliseconds kMustHappen {5000};
+/// Safety net of every wait inside acquireToken or a sync hook; a case releases them long before.
+constexpr std::chrono::milliseconds kGateSafety {30000};
+
+/// One-shot signal with bounded waits.
+class Signal
+{
+public:
+  auto open() -> void
+  {
+    {
+      const std::scoped_lock lock(mutex_);
+      open_ = true;
+    }
+    cv_.notify_all();
+  }
+
+  [[nodiscard]] auto isOpen() const -> bool
+  {
+    const std::scoped_lock lock(mutex_);
+    return open_;
+  }
+
+  [[nodiscard]] auto waitFor(std::chrono::milliseconds limit) const -> bool
+  {
+    std::unique_lock lock(mutex_);
+    return cv_.wait_for(lock, limit, [this]() -> bool { return open_; });
+  }
+
+private:
+  mutable std::mutex mutex_;
+  mutable std::condition_variable cv_;
+  bool open_ = false;
+};
+
+/// Counts events and waits for a number of them.
+class EventCounter
+{
+public:
+  auto add() -> void
+  {
+    {
+      const std::scoped_lock lock(mutex_);
+      ++count_;
+    }
+    cv_.notify_all();
+  }
+
+  [[nodiscard]] auto count() const -> int
+  {
+    const std::scoped_lock lock(mutex_);
+    return count_;
+  }
+
+  [[nodiscard]] auto waitFor(int count, std::chrono::milliseconds limit) const -> bool
+  {
+    std::unique_lock lock(mutex_);
+    return cv_.wait_for(lock, limit, [this, count]() -> bool { return count_ >= count; });
+  }
+
+private:
+  mutable std::mutex mutex_;
+  mutable std::condition_variable cv_;
+  int count_ = 0;
+};
+
+/// Runs its function when the scope ends, also while a failed REQUIRE unwinds. A case declares it
+/// after the futures of the calls it releases, so the release runs before they are joined.
+class ReleaseOnExit
+{
+public:
+  explicit ReleaseOnExit(std::function<void()> release)
+    : release_(std::move(release))
+  {
+  }
+
+  ~ReleaseOnExit() { release_(); }
+
+  ReleaseOnExit(const ReleaseOnExit &) = delete;
+  ReleaseOnExit(ReleaseOnExit &&) = delete;
+  auto operator=(const ReleaseOnExit &) -> ReleaseOnExit & = delete;
+  auto operator=(ReleaseOnExit &&) -> ReleaseOnExit & = delete;
+
+private:
+  std::function<void()> release_;
+};
+
+/// Installs the CachingAccessTokenProvider sync hook for the scope of a case.
+class SyncHookScope
+{
+public:
+  explicit SyncHookScope(std::function<void(auth::detail::CachingTokenProviderSyncPoint)> hook) { auth::detail::setCachingTokenProviderSyncHook(std::move(hook)); }
+
+  ~SyncHookScope() { auth::detail::setCachingTokenProviderSyncHook({}); }
+
+  SyncHookScope(const SyncHookScope &) = delete;
+  SyncHookScope(SyncHookScope &&) = delete;
+  auto operator=(const SyncHookScope &) -> SyncHookScope & = delete;
+  auto operator=(SyncHookScope &&) -> SyncHookScope & = delete;
+};
+
+/// How one accessToken() call ended.
+struct TokenCallOutcome
+{
+  std::optional<std::string> token;
+  std::optional<auth::OAuthClientErrorCode> errorCode;
+  std::string error;
+
+  [[nodiscard]] auto describe() const -> std::string
+  {
+    if (errorCode.has_value())
+    {
+      return "OAuthClientError " + std::to_string(static_cast<int>(*errorCode)) + ": " + error;
+    }
+
+    return "token " + token.value_or("<none>");
+  }
+
+  [[nodiscard]] auto endedByStop() const -> bool
+  {
+    return errorCode == std::optional<auth::OAuthClientErrorCode>(auth::OAuthClientErrorCode::kNetworkFailure) && error.find("stopped") != std::string::npos;
+  }
+};
+
+auto callAccessToken(auth::CachingAccessTokenProvider &provider) -> TokenCallOutcome
+{
+  TokenCallOutcome outcome;
+  try
+  {
+    outcome.token = provider.accessToken();
+  }
+  catch (const auth::OAuthClientError &error)
+  {
+    outcome.errorCode = error.code();
+    outcome.error = error.what();
+  }
+
+  return outcome;
+}
+
+auto bearerFrom(std::string_view issuer, std::string token) -> auth::OAuthTokenResult
+{
+  auth::OAuthTokenSuccess success;
+  success.accessToken = std::move(token);
+  success.tokenType = "Bearer";
+  success.expiresIn = std::chrono::seconds(3600);
+  success.issuer = std::string(issuer);
+  return success;
+}
+
+auto fixedClock() -> auth::OAuthClock
+{
+  return []() -> std::chrono::system_clock::time_point { return std::chrono::system_clock::time_point(std::chrono::seconds(1800000000)); };
+}
+
 }  // namespace
 
 TEST_CASE("The transport attaches the provider token as a Bearer Authorization header", "[auth][oauth][token_provider][AU0-P-060]")
@@ -1785,6 +1941,374 @@ TEST_CASE("CachingAccessTokenProvider waiter resuming after leader completion an
   {
     runWaiterInterleaving(auth::detail::CachingTokenProviderSyncPoint::kWaiterAfterAttach, /*leaderFails=*/true);
   }
+}
+
+// stop() answers every caller waiting for an acquisition with the stop error without waiting for
+// the acquireToken that runs, fails every later call and ignores a later rebind(). The token that
+// acquisition returns late reaches neither its own caller nor the cache, and acquireToken is
+// released once that call has returned.
+TEST_CASE("CachingAccessTokenProvider::stop() ends waiting callers with the stop error and every later call fails", "[auth][oauth][token_provider]")
+{
+  struct Gate
+  {
+    Signal leaderInAcquire;
+    Signal releaseAcquire;
+    Signal followerAttached;
+    EventCounter acquisitions;
+  };
+  const auto gate = std::make_shared<Gate>();
+  const SyncHookScope syncHook(
+    [gate](auth::detail::CachingTokenProviderSyncPoint point) -> void
+    {
+      if (point == auth::detail::CachingTokenProviderSyncPoint::kWaiterAfterAttach)
+      {
+        gate->followerAttached.open();
+      }
+    });
+
+  std::weak_ptr<int> acquireTokenAlive;
+  const auto provider = [&gate, &acquireTokenAlive]() -> std::shared_ptr<auth::CachingAccessTokenProvider>
+  {
+    const auto sentinel = std::make_shared<int>(0);
+    acquireTokenAlive = sentinel;
+    auth::CachingAccessTokenProviderOptions options;
+    options.issuer = std::string(kIssuerA);
+    options.clock = fixedClock();
+    options.acquireToken = [gate, sentinel]() -> auth::OAuthTokenResult
+    {
+      gate->acquisitions.add();
+      gate->leaderInAcquire.open();
+      static_cast<void>(gate->releaseAcquire.waitFor(kGateSafety));
+      return bearerFrom(kIssuerA, "late-tok");
+    };
+    return std::make_shared<auth::CachingAccessTokenProvider>(std::move(options));
+  }();
+
+  std::future<TokenCallOutcome> leader;
+  std::future<TokenCallOutcome> follower;
+  std::future<void> stopper;
+  const ReleaseOnExit release([gate]() -> void { gate->releaseAcquire.open(); });
+  leader = std::async(std::launch::async, [provider]() -> TokenCallOutcome { return callAccessToken(*provider); });
+  REQUIRE(gate->leaderInAcquire.waitFor(kMustHappen));
+  follower = std::async(std::launch::async, [provider]() -> TokenCallOutcome { return callAccessToken(*provider); });
+  REQUIRE(gate->followerAttached.waitFor(kMustHappen));
+
+  stopper = std::async(std::launch::async, [provider]() -> void { provider->stop(); });
+  // stop() returns while acquireToken still runs, and the waiting caller ends with it.
+  REQUIRE(stopper.wait_for(kMustHappen) == std::future_status::ready);
+  REQUIRE(follower.wait_for(kMustHappen) == std::future_status::ready);
+  const TokenCallOutcome followerOutcome = follower.get();
+  const TokenCallOutcome callAfterStop = callAccessToken(*provider);
+  provider->rebind(std::string(kIssuerB), []() -> auth::OAuthTokenResult { return bearerFrom(kIssuerB, "rebound-tok"); });
+
+  gate->releaseAcquire.open();
+  REQUIRE(leader.wait_for(kMustHappen) == std::future_status::ready);
+  const TokenCallOutcome leaderOutcome = leader.get();
+  const TokenCallOutcome callAfterLateToken = callAccessToken(*provider);
+
+  INFO("follower: " << followerOutcome.describe() << "; call after stop: " << callAfterStop.describe() << "; leader: " << leaderOutcome.describe()
+                    << "; call after the late token: " << callAfterLateToken.describe());
+  CHECK(followerOutcome.endedByStop());
+  CHECK(callAfterStop.endedByStop());
+  CHECK(provider->issuer() == kIssuerA);
+  CHECK(leaderOutcome.endedByStop());
+  CHECK(callAfterLateToken.endedByStop());
+  CHECK(gate->acquisitions.count() == 1);
+  CHECK(acquireTokenAlive.expired());
+}
+
+// Destroying the provider stops it: a caller waiting for the acquisition another caller started
+// ends with the stop error, and the destructor does not wait for the acquireToken that runs. The
+// running call keeps the provider's state alive until it returns; the token its acquireToken
+// returns late does not reach that caller, and the state that could cache it is gone then.
+TEST_CASE("CachingAccessTokenProvider: destroying the provider during an acquisition answers waiting callers and keeps the late token from its caller and the cache",
+          "[auth][oauth][token_provider]")
+{
+  struct Gate
+  {
+    Signal leaderInAcquire;
+    Signal releaseAcquire;
+    Signal followerAttached;
+    EventCounter acquisitions;
+  };
+  const auto gate = std::make_shared<Gate>();
+  const SyncHookScope syncHook(
+    [gate](auth::detail::CachingTokenProviderSyncPoint point) -> void
+    {
+      if (point == auth::detail::CachingTokenProviderSyncPoint::kWaiterAfterAttach)
+      {
+        gate->followerAttached.open();
+      }
+    });
+
+  // The clock is part of the provider's state: it lives exactly as long as that state.
+  std::weak_ptr<int> stateAlive;
+  auto provider = [&gate, &stateAlive]() -> std::unique_ptr<auth::CachingAccessTokenProvider>
+  {
+    const auto state = std::make_shared<int>(0);
+    stateAlive = state;
+    auth::CachingAccessTokenProviderOptions options;
+    options.issuer = std::string(kIssuerA);
+    options.clock = [state]() -> std::chrono::system_clock::time_point { return std::chrono::system_clock::time_point(std::chrono::seconds(1800000000)); };
+    options.acquireToken = [gate]() -> auth::OAuthTokenResult
+    {
+      gate->acquisitions.add();
+      gate->leaderInAcquire.open();
+      static_cast<void>(gate->releaseAcquire.waitFor(kGateSafety));
+      return bearerFrom(kIssuerA, "late-tok");
+    };
+    return std::make_unique<auth::CachingAccessTokenProvider>(std::move(options));
+  }();
+  auth::CachingAccessTokenProvider *const calls = provider.get();
+
+  std::future<TokenCallOutcome> leader;
+  std::future<TokenCallOutcome> follower;
+  std::future<void> destroyer;
+  const ReleaseOnExit release([gate]() -> void { gate->releaseAcquire.open(); });
+  leader = std::async(std::launch::async, [calls]() -> TokenCallOutcome { return callAccessToken(*calls); });
+  REQUIRE(gate->leaderInAcquire.waitFor(kMustHappen));
+  follower = std::async(std::launch::async, [calls]() -> TokenCallOutcome { return callAccessToken(*calls); });
+  REQUIRE(gate->followerAttached.waitFor(kMustHappen));
+
+  destroyer = std::async(std::launch::async, [&provider]() -> void { provider.reset(); });
+  REQUIRE(destroyer.wait_for(kMustHappen) == std::future_status::ready);
+  REQUIRE(follower.wait_for(kMustHappen) == std::future_status::ready);
+  const TokenCallOutcome followerOutcome = follower.get();
+  const bool stateKeptByRunningCall = !stateAlive.expired();
+
+  gate->releaseAcquire.open();
+  REQUIRE(leader.wait_for(kMustHappen) == std::future_status::ready);
+  const TokenCallOutcome leaderOutcome = leader.get();
+
+  INFO("follower: " << followerOutcome.describe() << "; leader: " << leaderOutcome.describe());
+  CHECK(followerOutcome.endedByStop());
+  CHECK(stateKeptByRunningCall);
+  CHECK(leaderOutcome.endedByStop());
+  CHECK(stateAlive.expired());
+  CHECK(gate->acquisitions.count() == 1);
+}
+
+// The opt-in bound: a caller that waits for another caller's acquisition longer than its
+// acquisitionWaitTimeout withdraws and fails with a network failure. The acquisition goes on, and
+// its token answers its own caller and later calls without another acquisition.
+TEST_CASE("CachingAccessTokenProvider: a caller whose acquisitionWaitTimeout passes while the acquisition runs withdraws with a network failure", "[auth][oauth][token_provider]")
+{
+  constexpr std::chrono::milliseconds kWaitTimeout {20};
+  struct Gate
+  {
+    Signal leaderInAcquire;
+    Signal releaseAcquire;
+    Signal followerTimedOut;
+    EventCounter acquisitions;
+  };
+  const auto gate = std::make_shared<Gate>();
+  const SyncHookScope syncHook(
+    [gate](auth::detail::CachingTokenProviderSyncPoint point) -> void
+    {
+      if (point == auth::detail::CachingTokenProviderSyncPoint::kWaiterAfterWaitTimeout)
+      {
+        gate->followerTimedOut.open();
+      }
+    });
+
+  auth::CachingAccessTokenProviderOptions options;
+  options.issuer = std::string(kIssuerA);
+  options.clock = fixedClock();
+  options.acquireToken = [gate]() -> auth::OAuthTokenResult
+  {
+    gate->acquisitions.add();
+    gate->leaderInAcquire.open();
+    static_cast<void>(gate->releaseAcquire.waitFor(kGateSafety));
+    return bearerFrom(kIssuerA, "leader-tok");
+  };
+  const auto provider = std::make_shared<auth::CachingAccessTokenProvider>(std::move(options), kWaitTimeout);
+
+  std::future<TokenCallOutcome> leader;
+  std::future<TokenCallOutcome> follower;
+  const ReleaseOnExit release([gate]() -> void { gate->releaseAcquire.open(); });
+  leader = std::async(std::launch::async, [provider]() -> TokenCallOutcome { return callAccessToken(*provider); });
+  REQUIRE(gate->leaderInAcquire.waitFor(kMustHappen));
+  follower = std::async(std::launch::async, [provider]() -> TokenCallOutcome { return callAccessToken(*provider); });
+  // The follower ends by its own bound while the acquisition still runs.
+  REQUIRE(follower.wait_for(kMustHappen) == std::future_status::ready);
+  const TokenCallOutcome followerOutcome = follower.get();
+  const bool leaderStillRunning = leader.wait_for(std::chrono::milliseconds::zero()) == std::future_status::timeout;
+
+  gate->releaseAcquire.open();
+  REQUIRE(leader.wait_for(kMustHappen) == std::future_status::ready);
+  const TokenCallOutcome leaderOutcome = leader.get();
+  const TokenCallOutcome laterCall = callAccessToken(*provider);
+
+  INFO("follower: " << followerOutcome.describe() << "; leader: " << leaderOutcome.describe() << "; later call: " << laterCall.describe());
+  CHECK(gate->followerTimedOut.isOpen());
+  CHECK(leaderStillRunning);
+  CHECK(followerOutcome.errorCode == std::optional<auth::OAuthClientErrorCode>(auth::OAuthClientErrorCode::kNetworkFailure));
+  CHECK(followerOutcome.error.find("Timed out") != std::string::npos);
+  CHECK(leaderOutcome.token == std::optional<std::string>("leader-tok"));
+  CHECK(laterCall.token == std::optional<std::string>("leader-tok"));
+  CHECK(gate->acquisitions.count() == 1);
+}
+
+// A caller whose acquisitionWaitTimeout passes after the leader already took it out of the
+// waiting callers has the leader's answer on the way: it returns that answer instead of failing
+// with the timeout. The hooks order it: the follower's wait starts after the leader's commit, and
+// the leader answers only once that wait has timed out.
+TEST_CASE("CachingAccessTokenProvider: a caller whose acquisitionWaitTimeout passes after the leader took it as answered returns the leader's token",
+          "[auth][oauth][token_provider]")
+{
+  constexpr std::chrono::milliseconds kWaitTimeout {1};
+  struct Gate
+  {
+    Signal leaderInAcquire;
+    Signal releaseAcquire;
+    Signal followerAttached;
+    Signal leaderCommitted;
+    Signal followerTimedOut;
+    EventCounter acquisitions;
+  };
+  const auto gate = std::make_shared<Gate>();
+  const SyncHookScope syncHook(
+    [gate](auth::detail::CachingTokenProviderSyncPoint point) -> void
+    {
+      if (point == auth::detail::CachingTokenProviderSyncPoint::kWaiterAfterAttach)
+      {
+        gate->followerAttached.open();
+        static_cast<void>(gate->leaderCommitted.waitFor(kGateSafety));
+      }
+      else if (point == auth::detail::CachingTokenProviderSyncPoint::kLeaderAfterCommitBeforeNotify)
+      {
+        gate->leaderCommitted.open();
+        static_cast<void>(gate->followerTimedOut.waitFor(kGateSafety));
+      }
+      else if (point == auth::detail::CachingTokenProviderSyncPoint::kWaiterAfterWaitTimeout)
+      {
+        gate->followerTimedOut.open();
+      }
+    });
+
+  auth::CachingAccessTokenProviderOptions options;
+  options.issuer = std::string(kIssuerA);
+  options.clock = fixedClock();
+  options.acquireToken = [gate]() -> auth::OAuthTokenResult
+  {
+    gate->acquisitions.add();
+    gate->leaderInAcquire.open();
+    static_cast<void>(gate->releaseAcquire.waitFor(kGateSafety));
+    return bearerFrom(kIssuerA, "leader-tok");
+  };
+  const auto provider = std::make_shared<auth::CachingAccessTokenProvider>(std::move(options), kWaitTimeout);
+
+  std::future<TokenCallOutcome> leader;
+  std::future<TokenCallOutcome> follower;
+  const ReleaseOnExit release(
+    [gate]() -> void
+    {
+      gate->releaseAcquire.open();
+      gate->leaderCommitted.open();
+      gate->followerTimedOut.open();
+    });
+  leader = std::async(std::launch::async, [provider]() -> TokenCallOutcome { return callAccessToken(*provider); });
+  REQUIRE(gate->leaderInAcquire.waitFor(kMustHappen));
+  follower = std::async(std::launch::async, [provider]() -> TokenCallOutcome { return callAccessToken(*provider); });
+  REQUIRE(gate->followerAttached.waitFor(kMustHappen));
+  gate->releaseAcquire.open();
+
+  REQUIRE(leader.wait_for(kMustHappen) == std::future_status::ready);
+  REQUIRE(follower.wait_for(kMustHappen) == std::future_status::ready);
+  const TokenCallOutcome leaderOutcome = leader.get();
+  const TokenCallOutcome followerOutcome = follower.get();
+
+  INFO("leader: " << leaderOutcome.describe() << "; follower: " << followerOutcome.describe());
+  REQUIRE(gate->followerTimedOut.isOpen());
+  CHECK(leaderOutcome.token == std::optional<std::string>("leader-tok"));
+  CHECK(followerOutcome.token == std::optional<std::string>("leader-tok"));
+  CHECK(gate->acquisitions.count() == 1);
+}
+
+// rebind() lands while the acquisition it supersedes still runs, and another caller has started
+// the acquisition of the new binding with a third caller waiting for it. The superseded leader's
+// commit leaves that acquisition in flight and caches nothing: the superseded leader starts over
+// as one more waiting caller, and the new binding's single acquisition answers all three.
+TEST_CASE("CachingAccessTokenProvider: a superseded leader's commit leaves the acquisition of the new binding and its waiting callers in place", "[auth][oauth][token_provider]")
+{
+  struct Gate
+  {
+    Signal oldInAcquire;
+    Signal releaseOld;
+    Signal newInAcquire;
+    Signal releaseNew;
+    EventCounter attached;
+    EventCounter oldAcquisitions;
+    EventCounter newAcquisitions;
+  };
+  const auto gate = std::make_shared<Gate>();
+  const SyncHookScope syncHook(
+    [gate](auth::detail::CachingTokenProviderSyncPoint point) -> void
+    {
+      if (point == auth::detail::CachingTokenProviderSyncPoint::kWaiterAfterAttach)
+      {
+        gate->attached.add();
+      }
+    });
+
+  auth::CachingAccessTokenProviderOptions options;
+  options.issuer = std::string(kIssuerA);
+  options.clock = fixedClock();
+  options.acquireToken = [gate]() -> auth::OAuthTokenResult
+  {
+    gate->oldAcquisitions.add();
+    gate->oldInAcquire.open();
+    static_cast<void>(gate->releaseOld.waitFor(kGateSafety));
+    return bearerFrom(kIssuerA, "stale-a-tok");
+  };
+  const auto provider = std::make_shared<auth::CachingAccessTokenProvider>(std::move(options));
+
+  std::future<TokenCallOutcome> oldLeader;
+  std::future<TokenCallOutcome> newLeader;
+  std::future<TokenCallOutcome> follower;
+  const ReleaseOnExit release(
+    [gate]() -> void
+    {
+      gate->releaseOld.open();
+      gate->releaseNew.open();
+    });
+  oldLeader = std::async(std::launch::async, [provider]() -> TokenCallOutcome { return callAccessToken(*provider); });
+  REQUIRE(gate->oldInAcquire.waitFor(kMustHappen));
+
+  provider->rebind(std::string(kIssuerB),
+                   [gate]() -> auth::OAuthTokenResult
+                   {
+                     gate->newAcquisitions.add();
+                     gate->newInAcquire.open();
+                     static_cast<void>(gate->releaseNew.waitFor(kGateSafety));
+                     return bearerFrom(kIssuerB, "fresh-b-tok");
+                   });
+  newLeader = std::async(std::launch::async, [provider]() -> TokenCallOutcome { return callAccessToken(*provider); });
+  REQUIRE(gate->newInAcquire.waitFor(kMustHappen));
+  follower = std::async(std::launch::async, [provider]() -> TokenCallOutcome { return callAccessToken(*provider); });
+  REQUIRE(gate->attached.waitFor(1, kMustHappen));
+
+  gate->releaseOld.open();
+  // The superseded leader commits, starts over and waits for the new binding's acquisition.
+  REQUIRE(gate->attached.waitFor(2, kMustHappen));
+  gate->releaseNew.open();
+
+  REQUIRE(oldLeader.wait_for(kMustHappen) == std::future_status::ready);
+  REQUIRE(newLeader.wait_for(kMustHappen) == std::future_status::ready);
+  REQUIRE(follower.wait_for(kMustHappen) == std::future_status::ready);
+  const TokenCallOutcome oldLeaderOutcome = oldLeader.get();
+  const TokenCallOutcome newLeaderOutcome = newLeader.get();
+  const TokenCallOutcome followerOutcome = follower.get();
+  const TokenCallOutcome laterCall = callAccessToken(*provider);
+
+  INFO("superseded leader: " << oldLeaderOutcome.describe() << "; new leader: " << newLeaderOutcome.describe() << "; follower: " << followerOutcome.describe()
+                             << "; later call: " << laterCall.describe());
+  CHECK(oldLeaderOutcome.token == std::optional<std::string>("fresh-b-tok"));
+  CHECK(newLeaderOutcome.token == std::optional<std::string>("fresh-b-tok"));
+  CHECK(followerOutcome.token == std::optional<std::string>("fresh-b-tok"));
+  CHECK(laterCall.token == std::optional<std::string>("fresh-b-tok"));
+  CHECK(gate->oldAcquisitions.count() == 1);
+  CHECK(gate->newAcquisitions.count() == 1);
 }
 
 // NOLINTEND(llvm-prefer-static-over-anonymous-namespace, readability-function-cognitive-complexity, cppcoreguidelines-avoid-magic-numbers,

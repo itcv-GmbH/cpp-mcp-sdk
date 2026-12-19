@@ -60,6 +60,13 @@ MCP_SDK_EXPORT auto parseTokenEndpointResponse(const OAuthHttpResponse &response
 
 /// buildTokenEndpointHttpRequest, then executeTokenRequestWithPolicy with
 /// request.securityPolicy, then parseTokenEndpointResponse with the metadata issuer.
+///
+/// Callable from any thread, a thread of a runtime included, and while the process exits. The
+/// system DNS check of the token endpoint host (without securityPolicy.dnsResolver) runs on a
+/// lookup thread of runtime::Runtime::shared() (which it creates when there is none yet), and
+/// the call waits for it at most 30 seconds; once the shared runtime has ended at process exit,
+/// the check runs on the calling thread and the system resolver alone bounds it. `executor`
+/// runs on the calling thread.
 MCP_SDK_EXPORT auto requestToken(const OAuthTokenRequest &request, const OAuthHttpRequestExecutor &executor) -> OAuthTokenResult;
 
 }  // namespace mcp::auth

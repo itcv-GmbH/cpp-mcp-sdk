@@ -9,8 +9,7 @@
       ],
       "lane": "L6",
       "test": "mcp_sdk_test_concurrency_gap_auth_flow",
-      "case": "loopback receiver: destroying a running receiver without stop() is ordered after the callback it answered",
-      "state": "prefix"
+      "case": "loopback receiver: destroying a running receiver without stop() is ordered after the callback it answered"
     },
     {
       "id": "GAP-P-951",
@@ -20,8 +19,7 @@
       ],
       "lane": "L1",
       "test": "mcp_sdk_test_concurrency_gap_auth_flow",
-      "case": "loopback receiver: stop() wakes a parked waitForAuthorizationCode with a LoopbackReceiverError",
-      "state": "prefix"
+      "case": "loopback receiver: stop() wakes a parked waitForAuthorizationCode with a LoopbackReceiverError"
     },
     {
       "id": "GAP-P-952",
@@ -31,8 +29,7 @@
       ],
       "lane": "L1",
       "test": "mcp_sdk_test_concurrency_gap_auth_flow",
-      "case": "loopback receiver: a waiter parked before stop() ends with a LoopbackReceiverError, not with the restarted receiver's result",
-      "state": "prefix"
+      "case": "loopback receiver: a waiter parked before stop() ends with a LoopbackReceiverError, not with the restarted receiver's result"
     },
     {
       "id": "GAP-N-952",
@@ -42,8 +39,7 @@
       ],
       "lane": "L1",
       "test": "mcp_sdk_test_concurrency_gap_auth_flow",
-      "case": "loopback receiver: two waiters of one start never share its result future",
-      "state": "prefix"
+      "case": "loopback receiver: two waiters of one start never share its result future"
     },
     {
       "id": "GAP-P-953",
@@ -53,8 +49,17 @@
       ],
       "lane": "L1",
       "test": "mcp_sdk_test_concurrency_gap_auth_flow",
-      "case": "token provider: an accessToken() call from inside the provider's own acquisition returns instead of waiting on itself",
-      "state": "prefix"
+      "case": "token provider: an accessToken() call from inside the provider's own acquisition returns instead of waiting on itself"
+    },
+    {
+      "id": "GAP-N-954",
+      "polarity": "negative",
+      "rows": [
+        "GAP-52"
+      ],
+      "lane": "L1",
+      "test": "mcp_sdk_test_concurrency_gap_auth_flow",
+      "case": "token provider: an accessToken() call from inside a nested acquisition fails instead of starting another"
     },
     {
       "id": "GAP-P-954",
@@ -94,8 +99,7 @@
       ],
       "lane": "L1",
       "test": "mcp_sdk_test_concurrency_gap_auth_flow",
-      "case": "client registration: no caller of two concurrent dynamic registrations for one issuer uses a client the store does not hold",
-      "state": "prefix"
+      "case": "client registration: no caller of two concurrent dynamic registrations for one issuer uses a client the store does not hold"
     }
   ]
 }

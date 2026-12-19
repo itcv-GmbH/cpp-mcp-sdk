@@ -3,6 +3,7 @@
 #include <exception>
 #include <initializer_list>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -413,16 +414,22 @@ static auto parseResponseMessage(const JsonValue &messageJson, bool hasResult, b
   return parseErrorResponseMessage(messageJson);
 }
 
+// The validators are never destroyed: while the process exits, a message
+// validates against a definition compiled before while the bounded
+// compiled-schema cache still holds it. A definition the cache has evicted, like
+// one never compiled, needs a compile, which is refused once the schema
+// library's statics are being destroyed.
 static auto mcpSchemaValidator() -> const mcp::schema::Validator &
 {
-  static const mcp::schema::Validator validator = mcp::schema::Validator::loadPinnedMcpSchema();
-  return validator;
+  static const mcp::schema::Validator *const validator = std::make_unique<const mcp::schema::Validator>(mcp::schema::Validator::loadPinnedMcpSchema()).release();
+  return *validator;
 }
 
 static auto mcpModernSchemaValidator() -> const mcp::schema::Validator &
 {
-  static const mcp::schema::Validator validator = mcp::schema::Validator::loadPinnedMcpSchemaForRevision(mcp::schema::kModernProtocolRevision);
-  return validator;
+  static const mcp::schema::Validator *const validator =
+    std::make_unique<const mcp::schema::Validator>(mcp::schema::Validator::loadPinnedMcpSchemaForRevision(mcp::schema::kModernProtocolRevision)).release();
+  return *validator;
 }
 
 static auto shouldUseModernSchema(const JsonValue &messageJson) -> bool

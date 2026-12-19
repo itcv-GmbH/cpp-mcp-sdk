@@ -246,8 +246,9 @@ struct Header
 /// Where one verification pass gets its keys from.
 struct KeySource
 {
-  /// The cache to ask. Null in the second pass of an asynchronous verification, which must
-  /// not own or use the cache: it runs on the cache's retrieval thread.
+  /// The cache to ask. Null in the second pass of an asynchronous verification, which uses the
+  /// answer it was given and holds no reference to the cache: the cache holds that pass while
+  /// the lookup waits.
   const JwksCache *keys = nullptr;
   /// Second pass of an asynchronous verification: the cache's answer after the retrieval.
   const KeyResolution *resolved = nullptr;
@@ -752,8 +753,8 @@ AccessTokenVerifier::AccessTokenVerifier(AccessTokenVerifierOptions options)
     throw std::invalid_argument("JWT access token verifier limits must be positive");
   }
 
-  // The cache stays out of Impl: a verification that waits for a retrieval shares Impl with
-  // the cache's retrieval thread, which must never become the cache's last owner.
+  // The cache stays out of Impl: a verification that waits for a retrieval shares Impl with the
+  // cache, which holds it until the lookup is answered; Impl owning the cache would be a cycle.
   keys_ = std::move(options.keys);
   options.keys.reset();
   impl_ = std::make_shared<const Impl>(std::move(options));

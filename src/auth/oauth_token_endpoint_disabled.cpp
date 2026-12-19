@@ -23,6 +23,7 @@
 #include "mcp/auth/oauth_token_http_request.hpp"
 #include "mcp/auth/oauth_token_request.hpp"
 #include "mcp/auth/oauth_token_result.hpp"
+#include "mcp/detail/cancel_source.hpp"
 
 // Build-time replacement for oauth_token_endpoint.cpp when MCP_SDK_ENABLE_AUTH=OFF: no
 // token request is ever built or sent, matching the disabled OAuth client. The signatures
@@ -76,12 +77,22 @@ auto parseTokenEndpointResponse(const OAuthHttpResponse & /*response*/, std::str
 namespace detail
 {
 
-auto requestToken(const OAuthTokenRequest & /*request*/, const OAuthHttpRequestExecutor & /*executor*/, TokenEndpointHostCheckMode /*hostCheckMode*/) -> OAuthTokenResult
+auto requestToken(const OAuthTokenRequest & /*request*/,
+                  const OAuthHttpRequestExecutor & /*executor*/,
+                  TokenEndpointHostCheckMode /*hostCheckMode*/,
+                  const mcp::detail::CancelToken & /*stop*/) -> OAuthTokenResult
 {
   throwAuthDisabled();
 }
 
 auto setCachingTokenProviderSyncHook(std::function<void(CachingTokenProviderSyncPoint)> /*hook*/) -> void {}
+
+auto setTokenEndpointHostLookupHook(TokenEndpointHostLookup /*lookup*/) -> void {}
+
+auto tokenEndpointHostLookupHook() -> TokenEndpointHostLookup
+{
+  return {};
+}
 
 }  // namespace detail
 
@@ -94,6 +105,13 @@ CachingAccessTokenProvider::CachingAccessTokenProvider(CachingAccessTokenProvide
 {
   throwAuthDisabled();
 }
+
+CachingAccessTokenProvider::CachingAccessTokenProvider(CachingAccessTokenProviderOptions /*options*/, std::chrono::milliseconds /*acquisitionWaitTimeout*/)
+{
+  throwAuthDisabled();
+}
+
+CachingAccessTokenProvider::~CachingAccessTokenProvider() = default;
 
 auto CachingAccessTokenProvider::accessToken() -> std::optional<std::string>
 {
@@ -116,6 +134,11 @@ auto CachingAccessTokenProvider::authorizationContext() const -> std::optional<s
 }
 
 auto CachingAccessTokenProvider::rebind(std::string /*issuer*/, std::function<OAuthTokenResult()> /*acquireToken*/) -> void
+{
+  throwAuthDisabled();
+}
+
+auto CachingAccessTokenProvider::stop() -> void
 {
   throwAuthDisabled();
 }

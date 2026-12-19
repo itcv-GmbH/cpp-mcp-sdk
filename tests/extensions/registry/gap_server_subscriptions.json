@@ -11,6 +11,6 @@
     {"id": "GAP-P-804", "polarity": "positive", "rows": ["GAP-42"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_server_subscriptions", "case": "registry: close called from a thread a sink write waits on returns while that write is in progress"},
     {"id": "GAP-P-805", "polarity": "positive", "rows": ["GAP-42"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_server_subscriptions", "case": "registry: activate called from a thread a sink write waits on returns while that write is in progress"},
     {"id": "GAP-N-805", "polarity": "negative", "rows": ["GAP-44"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_server_subscriptions", "case": "registry: the SubscriptionRegistry class documentation has no sentence fragment", "state": "prefix"},
-    {"id": "GAP-P-806", "polarity": "positive", "rows": ["GAP-71"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_server_subscriptions", "case": "schema: an SDK task worker that validates its output while the process exits still validates it", "state": "prefix"}
+    {"id": "GAP-P-806", "polarity": "positive", "rows": ["GAP-71"], "lane": "L1", "test": "mcp_sdk_test_concurrency_gap_server_subscriptions", "case": "schema: an SDK task worker that validates its output while the process exits still validates it", "not_applicable": {"L1-unit-windows": "POSIX only: the case runs this executable again as a child process"}}
   ]
 }

@@ -121,9 +121,9 @@ auto Server::Core::startTaskWorker(std::string taskId, const jsonrpc::RequestCon
     {
       // The server was never started: the work still has an epoch to be
       // tracked in, and stop() closes and joins it.
-      taskEpochs_.push_back(tasksScope_.createChild());
+      taskEpochs_.push_back(std::make_shared<::mcp::detail::AsyncScope>(tasksScope_.createChild()));
     }
-    lease = taskEpochs_.back().tryAcquire();
+    lease = taskEpochs_.back()->tryAcquire();
     if (!lease.has_value())
     {
       return false;
@@ -370,7 +370,8 @@ auto Server::Core::handleTasksResultRequestAsync(const jsonrpc::RequestContext &
     {
       if (std::holds_alternative<::mcp::detail::Completion<jsonrpc::Response>::Error>(result))
       {
-        static_cast<void>((*sharedResponder).respond(jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "The task result was dropped before it could be delivered"), request.id)));
+        static_cast<void>(
+          (*sharedResponder).respond(jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "The task result was dropped before it could be delivered"), request.id)));
         return;
       }
       jsonrpc::Response response = std::move(std::get<jsonrpc::Response>(result));

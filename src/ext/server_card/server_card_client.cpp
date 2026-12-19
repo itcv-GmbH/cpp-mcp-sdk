@@ -15,13 +15,12 @@
 
 #include "mcp/ext/server_card/server_card_client.hpp"
 
-#include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/address.hpp>
-#include <boost/asio/ip/tcp.hpp>
 #include <jsoncons/json.hpp>
 #include <jsoncons/json_error.hpp>
 #include <jsoncons/json_options.hpp>
 
+#include "auth/bounded_exchange.hpp"
 #include "mcp/auth/discovery_header.hpp"
 #include "mcp/auth/discovery_http_request.hpp"
 #include "mcp/auth/discovery_http_response.hpp"
@@ -48,7 +47,6 @@
 #include "mcp/transport/http/header_value_codec.hpp"
 #include "mcp/transport/http/http_client_address_blocked_error.hpp"
 #include "mcp/transport/http/http_client_options.hpp"
-#include "mcp/transport/http/http_client_runtime.hpp"
 #include "mcp/transport/http/server_request.hpp"
 #include "mcp/transport/http/server_response.hpp"
 
@@ -320,23 +318,20 @@ auto freshUntil(const CachePolicy &policy, Clock::time_point requestTime, std::c
   return requestTime + (*policy.maxAge - age);
 }
 
-auto resolveHostWithSystemDns(std::string_view host) -> std::vector<std::string>
+/// The system resolver's addresses of @p host, looked up for at most @p timeout (not positive:
+/// no bound).
+auto resolveHostWithSystemDns(std::string_view host, std::chrono::milliseconds timeout) -> std::vector<std::string>
 {
-  boost::asio::io_context ioContext;
-  boost::asio::ip::tcp::resolver resolver(ioContext);
-  boost::system::error_code error;
-  const auto endpoints = resolver.resolve(host, std::string_view {}, error);
-  if (error)
+  auth::detail::HostResolution resolution;
+  resolution.timeout = timeout;
+  try
+  {
+    return auth::detail::resolveHost(host, resolution);
+  }
+  catch (const std::exception &)
   {
     fail(ServerCardErrorCode::kHttpFailure, "could not resolve host " + std::string(host));
   }
-
-  std::vector<std::string> addresses;
-  for (const auto &endpoint : endpoints)
-  {
-    addresses.push_back(endpoint.endpoint().address().to_string());
-  }
-  return addresses;
 }
 
 /// Deadline of one retrieval (DiscoverySecurityPolicy::requestTimeout),
@@ -382,7 +377,6 @@ auto defaultHttpFetcher(const auth::DiscoveryHttpRequest &request,
   const std::string requestHost(host);
   options.addressFilter = [requestHost, allowPrivate = policy.allowPrivateAndLocalAddresses, allowLoopback = policy.allowLoopbackHttp](std::string_view address) -> bool
   { return mcp::detail::isAllowedOutboundAddressText(address, requestHost, allowPrivate, allowLoopback); };
-  const transport::http::HttpClientRuntime runtime(std::move(options));
 
   transport::http::ServerRequest runtimeRequest;
   runtimeRequest.method = transport::http::ServerRequestMethod::kGet;
@@ -392,7 +386,7 @@ auto defaultHttpFetcher(const auth::DiscoveryHttpRequest &request,
     runtimeRequest.headers.push_back(transport::http::Header {header.name, header.value});
   }
 
-  const transport::http::ServerResponse runtimeResponse = runtime.execute(runtimeRequest);
+  const transport::http::ServerResponse runtimeResponse = auth::detail::exchangeHttp(std::move(options), std::move(runtimeRequest));
   auth::DiscoveryHttpResponse response;
   response.statusCode = runtimeResponse.statusCode;
   response.body = runtimeResponse.body;
@@ -1672,14 +1666,15 @@ struct ServerCardClient::Impl
     return false;
   }
 
-  auto checkHost(const ParsedAbsoluteUrl &url, const auth::DiscoverySecurityPolicy &policy) const -> void
+  /// The DNS check of @p url's host; the system lookup ends after @p timeout (not positive: none).
+  auto checkHost(const ParsedAbsoluteUrl &url, const auth::DiscoverySecurityPolicy &policy, std::chrono::milliseconds timeout) const -> void
   {
     if (!checkHostWithoutDns(url, policy))
     {
       return;
     }
 
-    const std::vector<std::string> addresses = options.dnsResolver ? options.dnsResolver(url.host) : resolveHostWithSystemDns(url.host);
+    const std::vector<std::string> addresses = options.dnsResolver ? options.dnsResolver(url.host) : resolveHostWithSystemDns(url.host, timeout);
     if (addresses.empty())
     {
       fail(ServerCardErrorCode::kHttpFailure, "host " + url.host + " resolved to no address");
@@ -1743,7 +1738,8 @@ struct ServerCardClient::Impl
       }
       if (options.httpFetcher)
       {
-        checkHost(*current, policy);
+        // The DNS check counts against the retrieval's deadline.
+        checkHost(*current, policy, timeLeft(deadline, policy.requestTimeout));
       }
       else
       {

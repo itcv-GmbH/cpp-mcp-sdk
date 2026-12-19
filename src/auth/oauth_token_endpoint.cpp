@@ -6,9 +6,12 @@
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <future>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <string>
 #include <string_view>
 #include <unordered_set>
 #include <utility>
@@ -47,6 +50,9 @@
 #include "mcp/auth/oauth_token_result.hpp"
 #include "mcp/auth/oauth_token_success.hpp"
 #include "mcp/detail/ascii.hpp"
+#include "mcp/detail/async_scope.hpp"
+#include "mcp/detail/cancel_source.hpp"
+#include "mcp/detail/completion.hpp"
 #include "mcp/detail/url.hpp"
 #include "mcp/jsonrpc/types.hpp"
 #include "mcp/security/crypto_random.hpp"
@@ -62,22 +68,28 @@ namespace
 constexpr std::uint16_t kHttpStatusOk = 200;
 constexpr std::size_t kJtiEntropyBytes = 16U;
 
-struct SyncHookRegistry
+struct TestHookRegistry
 {
   std::atomic<bool> installed {false};
+  std::atomic<bool> hostLookupInstalled {false};
+  /// Leaf lock over the hooks: held only to copy or swap them; a hook runs and is destroyed
+  /// outside it.
   std::mutex mutex;
   std::function<void(detail::CachingTokenProviderSyncPoint)> hook;
+  detail::TokenEndpointHostLookup hostLookup;
 };
 
-auto syncHookRegistry() -> SyncHookRegistry &
+/// Never destroyed: a token endpoint pre-flight may run while the process exits. The static
+/// pointer keeps it reachable until exit.
+auto testHookRegistry() -> TestHookRegistry &
 {
-  static SyncHookRegistry registry;
-  return registry;
+  static TestHookRegistry *const registry = std::make_unique<TestHookRegistry>().release();
+  return *registry;
 }
 
 auto invokeSyncHook(detail::CachingTokenProviderSyncPoint point) noexcept -> void
 {
-  SyncHookRegistry &registry = syncHookRegistry();
+  TestHookRegistry &registry = testHookRegistry();
   if (!registry.installed.load(std::memory_order_acquire))
   {
     return;
@@ -615,6 +627,60 @@ auto acquireAndValidateBearerToken(const std::function<OAuthTokenResult()> &acqu
   return validated;
 }
 
+/// What a caller waiting for another caller's acquisition receives.
+struct AcquisitionAnswer
+{
+  /// rebind() superseded the acquisition: the caller starts over against the new binding.
+  bool retry = false;
+  std::shared_ptr<const std::string> token;
+  std::shared_ptr<const std::string> authorizationContext;
+  detail::CapturedException failure;
+};
+
+/// A waiting caller's answer slot. Destroyed unanswered, it answers "dropped", which a caller
+/// still waiting takes as "start over".
+using AcquisitionWaiter = mcp::detail::Completion<AcquisitionAnswer>;
+
+struct PendingWaiter
+{
+  std::uint64_t id = 0;
+  AcquisitionWaiter completion;
+};
+
+/// One acquisition in flight and the callers waiting for it.
+struct Acquisition
+{
+  /// The leader runs acquireToken inside an invocation of this scope, so a call that finds
+  /// itself inside it is nested in this acquisition.
+  mcp::detail::AsyncScope leaderFrames;
+  /// The one nested acquisition runs inside an invocation of this scope.
+  mcp::detail::AsyncScope nestedFrames;
+  /// Guarded by the provider's mutex: swapped out under it, answered outside it.
+  std::vector<PendingWaiter> waiters;
+};
+
+auto providerStoppedError() -> OAuthClientError
+{
+  return {OAuthClientErrorCode::kNetworkFailure, "CachingAccessTokenProvider was stopped"};
+}
+
+/// now + timeout on the steady clock, clamped at its maximum.
+auto waitDeadline(std::chrono::milliseconds timeout) noexcept -> std::chrono::steady_clock::time_point
+{
+  const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+  if (timeout >= std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::time_point::max() - now))
+  {
+    return std::chrono::steady_clock::time_point::max();
+  }
+
+  return now + timeout;
+}
+
+auto contextKey(std::uint64_t instance, std::string_view generation, std::string_view issuer) -> std::string
+{
+  return std::to_string(instance) + ":" + std::string(generation) + ":" + std::string(issuer);
+}
+
 }  // namespace
 
 OAuthTokenEndpointError::OAuthTokenEndpointError(OAuthTokenErrorResponse response)
@@ -872,19 +938,20 @@ auto parseTokenEndpointResponse(const OAuthHttpResponse &response, std::string_v
 namespace detail
 {
 
-auto requestToken(const OAuthTokenRequest &request, const OAuthHttpRequestExecutor &executor, TokenEndpointHostCheckMode hostCheckMode) -> OAuthTokenResult
+auto requestToken(const OAuthTokenRequest &request, const OAuthHttpRequestExecutor &executor, TokenEndpointHostCheckMode hostCheckMode, const mcp::detail::CancelToken &stop)
+  -> OAuthTokenResult
 {
   OAuthTokenRequestExecutionRequest execution;
   execution.tokenRequest = buildTokenEndpointHttpRequest(request);
   execution.requestExecutor = executor;
   execution.securityPolicy = request.securityPolicy;
-  const OAuthHttpResponse response = detail::executeTokenRequestWithPolicy(execution, hostCheckMode);
+  const OAuthHttpResponse response = detail::executeTokenRequestWithPolicy(execution, hostCheckMode, stop);
   return parseTokenEndpointResponse(response, request.authorizationServerMetadata.issuer);
 }
 
 auto setCachingTokenProviderSyncHook(std::function<void(CachingTokenProviderSyncPoint)> hook) -> void
 {
-  SyncHookRegistry &registry = syncHookRegistry();
+  TestHookRegistry &registry = testHookRegistry();
   std::function<void(CachingTokenProviderSyncPoint)> previous;
   {
     const std::scoped_lock lock(registry.mutex);
@@ -894,6 +961,27 @@ auto setCachingTokenProviderSyncHook(std::function<void(CachingTokenProviderSync
   }
 }
 
+auto setTokenEndpointHostLookupHook(TokenEndpointHostLookup lookup) -> void
+{
+  TestHookRegistry &registry = testHookRegistry();
+  {
+    const std::scoped_lock lock(registry.mutex);
+    registry.hostLookup.swap(lookup);
+    registry.hostLookupInstalled.store(static_cast<bool>(registry.hostLookup), std::memory_order_release);
+  }
+}
+
+auto tokenEndpointHostLookupHook() -> TokenEndpointHostLookup
+{
+  TestHookRegistry &registry = testHookRegistry();
+  if (!registry.hostLookupInstalled.load(std::memory_order_acquire))
+  {
+    return {};
+  }
+  const std::scoped_lock lock(registry.mutex);
+  return registry.hostLookup;
+}
+
 }  // namespace detail
 
 auto requestToken(const OAuthTokenRequest &request, const OAuthHttpRequestExecutor &executor) -> OAuthTokenResult
@@ -901,19 +989,475 @@ auto requestToken(const OAuthTokenRequest &request, const OAuthHttpRequestExecut
   return detail::requestToken(request, executor, detail::TokenEndpointHostCheckMode::kStrictPreflight);
 }
 
-CachingAccessTokenProvider::CachingAccessTokenProvider(CachingAccessTokenProviderOptions options)
-  : options_(std::move(options))
-  , instance_(nextProviderInstance())
+struct CachingAccessTokenProvider::Core
 {
-  if (options_.issuer.empty() || !options_.acquireToken)
+  enum class Role : std::uint8_t
   {
-    throw OAuthClientError(OAuthClientErrorCode::kInvalidInput, "CachingAccessTokenProvider requires an issuer and an acquireToken function");
+    kStopped,
+    kRefused,
+    kNested,
+    kFollower,
+    kLeader,
+  };
+
+  Core(CachingAccessTokenProviderOptions options, std::optional<std::chrono::milliseconds> waitTimeout)
+    : instance(nextProviderInstance())
+    , clock(std::move(options.clock))
+    , refreshMargin(options.refreshMargin)
+    , acquisitionWaitTimeout(waitTimeout)
+    , issuer(std::move(options.issuer))
+    , acquireToken(std::move(options.acquireToken))
+  {
+    if (issuer.empty() || !acquireToken)
+    {
+      throw OAuthClientError(OAuthClientErrorCode::kInvalidInput, "CachingAccessTokenProvider requires an issuer and an acquireToken function");
+    }
+
+    if (refreshMargin < std::chrono::seconds::zero())
+    {
+      throw OAuthClientError(OAuthClientErrorCode::kInvalidInput, "CachingAccessTokenProvider refreshMargin must not be negative");
+    }
+
+    if (acquisitionWaitTimeout.has_value() && *acquisitionWaitTimeout <= std::chrono::milliseconds::zero())
+    {
+      throw OAuthClientError(OAuthClientErrorCode::kInvalidInput, "CachingAccessTokenProvider acquisitionWaitTimeout must be positive");
+    }
   }
 
-  if (options_.refreshMargin < std::chrono::seconds::zero())
+  auto accessTokenWithContext() -> TokenWithContext
   {
-    throw OAuthClientError(OAuthClientErrorCode::kInvalidInput, "CachingAccessTokenProvider refreshMargin must not be negative");
+    for (;;)
+    {
+      const std::chrono::system_clock::time_point now = currentTime(clock);
+      Role role = Role::kStopped;
+      std::shared_ptr<Acquisition> acquisition;
+      std::string expectedIssuer;
+      std::function<OAuthTokenResult()> expectedAcquireToken;
+      std::uint64_t expectedBindingVersion = 0;
+      std::uint64_t expectedEpoch = 0;
+      std::uint64_t serial = 0;
+      std::future<AcquisitionWaiter::Result> answerFuture;
+
+      {
+        const std::scoped_lock lock(mutex);
+        if (!stopped && token.has_value() && (!refreshAt.has_value() || now < *refreshAt))
+        {
+          TokenWithContext result;
+          result.token = token;
+          result.authorizationContext = contextKey(instance, std::to_string(epoch), issuer);
+          return result;
+        }
+
+        // Everything that may throw is allocated or copied before any shared state changes, so a
+        // failed allocation or callable copy never leaves inFlight wedged.
+        if (stopped)
+        {
+          role = Role::kStopped;
+        }
+        else if (inFlight != nullptr && inFlight->nestedFrames.isCurrentThreadActive())
+        {
+          role = Role::kRefused;
+        }
+        else if (inFlight != nullptr && inFlight->leaderFrames.isCurrentThreadActive())
+        {
+          std::string nestedIssuer = issuer;
+          std::function<OAuthTokenResult()> nestedAcquireToken = acquireToken;
+          acquisition = inFlight;
+          expectedIssuer.swap(nestedIssuer);
+          expectedAcquireToken.swap(nestedAcquireToken);
+          expectedEpoch = epoch;
+          serial = ++nestedAcquisitions;
+          role = Role::kNested;
+        }
+        else if (inFlight != nullptr)
+        {
+          const auto promise = std::make_shared<std::promise<AcquisitionWaiter::Result>>();
+          std::future<AcquisitionWaiter::Result> future = promise->get_future();
+          inFlight->waiters.reserve(inFlight->waiters.size() + 1U);
+          AcquisitionWaiter completion([promise](AcquisitionWaiter::Result result) -> void { promise->set_value(std::move(result)); });
+          serial = ++nextWaiterId;
+          inFlight->waiters.push_back(PendingWaiter {serial, std::move(completion)});
+          acquisition = inFlight;
+          expectedBindingVersion = bindingVersion;
+          answerFuture = std::move(future);
+          role = Role::kFollower;
+        }
+        else
+        {
+          auto nextAcquisition = std::make_shared<Acquisition>();
+          std::string nextIssuer = issuer;
+          std::function<OAuthTokenResult()> nextAcquireToken = acquireToken;
+
+          dropTokenLocked();
+          expectedIssuer.swap(nextIssuer);
+          expectedAcquireToken.swap(nextAcquireToken);
+          expectedBindingVersion = bindingVersion;
+          expectedEpoch = epoch;
+          inFlight = nextAcquisition;
+          acquisition = std::move(nextAcquisition);
+          role = Role::kLeader;
+        }
+      }
+
+      switch (role)
+      {
+        case Role::kStopped:
+          throw providerStoppedError();
+        case Role::kRefused:
+          throw OAuthClientError(OAuthClientErrorCode::kInvalidInput,
+                                 "CachingAccessTokenProvider::accessToken() was called from inside a nested acquisition of the same provider; acquireToken must not "
+                                 "depend on the token it acquires");
+        case Role::kNested:
+          return acquireNested(
+            *acquisition, expectedAcquireToken, expectedIssuer, now, contextKey(instance, std::to_string(expectedEpoch) + "/" + std::to_string(serial), expectedIssuer));
+        case Role::kFollower:
+          if (std::optional<TokenWithContext> answered = awaitAnswer(acquisition, serial, expectedBindingVersion, std::move(answerFuture)); answered.has_value())
+          {
+            return *std::move(answered);
+          }
+          continue;
+        case Role::kLeader:
+          break;
+      }
+
+      if (std::optional<TokenWithContext> acquired = lead(acquisition, expectedAcquireToken, expectedIssuer, expectedBindingVersion, expectedEpoch, now); acquired.has_value())
+      {
+        return *std::move(acquired);
+      }
+    }
   }
+
+  auto handleUnauthorized(const AccessTokenRejection &rejection) -> void
+  {
+    const std::scoped_lock lock(mutex);
+    // Only the rejected token is dropped; a token another thread already renewed stays.
+    if (token.has_value() && rejection.rejectedToken == token)
+    {
+      dropTokenLocked();
+    }
+  }
+
+  [[nodiscard]] auto authorizationContext() const -> std::string
+  {
+    const std::chrono::system_clock::time_point now = currentTime(clock);
+    const std::scoped_lock lock(mutex);
+    // A token due for renewal is replaced by the next request: that request already belongs to
+    // the successor's context.
+    const bool renewalDue = token.has_value() && refreshAt.has_value() && now >= *refreshAt;
+    return contextKey(instance, std::to_string(epoch + (renewalDue ? 1U : 0U)), issuer);
+  }
+
+  auto rebind(std::string nextIssuer, std::function<OAuthTokenResult()> nextAcquireToken) -> void
+  {
+    // The replaced callable, the superseded acquisition and its waiters leave the lock scope, so
+    // nothing is destroyed or answered under the lock.
+    std::function<OAuthTokenResult()> replacedAcquireToken;
+    std::shared_ptr<Acquisition> superseded;
+    std::vector<PendingWaiter> waiting;
+    {
+      const std::scoped_lock lock(mutex);
+      if (stopped)
+      {
+        return;
+      }
+
+      issuer.swap(nextIssuer);
+      replacedAcquireToken.swap(acquireToken);
+      acquireToken.swap(nextAcquireToken);
+      token.reset();
+      refreshAt.reset();
+      superseded = std::move(inFlight);
+      if (superseded != nullptr)
+      {
+        waiting.swap(superseded->waiters);
+      }
+      ++epoch;
+      ++bindingVersion;
+    }
+
+    for (PendingWaiter &waiter : waiting)
+    {
+      AcquisitionAnswer answer;
+      answer.retry = true;
+      waiter.completion.complete(std::move(answer));
+    }
+  }
+
+  auto stop() noexcept -> void
+  {
+    std::function<OAuthTokenResult()> releasedAcquireToken;
+    std::shared_ptr<Acquisition> running;
+    std::vector<PendingWaiter> waiting;
+    {
+      const std::scoped_lock lock(mutex);
+      if (stopped)
+      {
+        return;
+      }
+
+      stopped = true;
+      dropTokenLocked();
+      releasedAcquireToken.swap(acquireToken);
+      running = std::move(inFlight);
+      if (running != nullptr)
+      {
+        waiting.swap(running->waiters);
+      }
+    }
+
+    for (PendingWaiter &waiter : waiting)
+    {
+      waiter.completion.fail(AcquisitionWaiter::Error::stopped());
+    }
+  }
+
+  [[nodiscard]] auto currentIssuer() const -> std::string
+  {
+    const std::scoped_lock lock(mutex);
+    return issuer;
+  }
+
+  /// Runs the acquisition this caller leads and answers its waiters. Everything that can throw
+  /// runs inside its try block, so the commit always runs: it clears inFlight and answers every
+  /// waiter. std::nullopt: rebind() superseded the acquisition, and the caller starts over.
+  auto lead(const std::shared_ptr<Acquisition> &acquisition,
+            const std::function<OAuthTokenResult()> &leaderAcquireToken,
+            const std::string &expectedIssuer,
+            std::uint64_t expectedBindingVersion,
+            std::uint64_t expectedEpoch,
+            std::chrono::system_clock::time_point now) -> std::optional<TokenWithContext>
+  {
+    std::optional<std::string> acquiredToken;
+    std::optional<std::string> cachedTokenCopy;
+    std::optional<std::string> contextString;
+    std::shared_ptr<const std::string> sharedToken;
+    std::shared_ptr<const std::string> sharedContext;
+    std::optional<std::chrono::system_clock::time_point> computedRefreshAt;
+    detail::CapturedException failure;
+    try
+    {
+      ValidatedToken validated;
+      {
+        const std::optional<mcp::detail::AsyncScope::Invocation> frame = acquisition->leaderFrames.tryEnter();
+        validated = acquireAndValidateBearerToken(leaderAcquireToken, expectedIssuer, now, refreshMargin);
+      }
+      // Every copy the commit needs is made here, so the commit only moves and never throws
+      // while callers wait.
+      std::string builtContext = contextKey(instance, std::to_string(expectedEpoch), expectedIssuer);
+      sharedToken = std::make_shared<const std::string>(validated.accessToken);
+      sharedContext = std::make_shared<const std::string>(builtContext);
+      cachedTokenCopy = validated.accessToken;
+      acquiredToken = std::move(validated.accessToken);
+      contextString = std::move(builtContext);
+      computedRefreshAt = validated.refreshAt;
+    }
+    catch (...)
+    {
+      failure = detail::CapturedException::captureCurrent();
+    }
+
+    bool superseded = false;
+    bool stoppedMeanwhile = false;
+    std::vector<PendingWaiter> waiting;
+    {
+      const std::scoped_lock lock(mutex);
+      if (inFlight == acquisition)
+      {
+        inFlight.reset();
+      }
+      waiting.swap(acquisition->waiters);
+      stoppedMeanwhile = stopped;
+      superseded = bindingVersion != expectedBindingVersion;
+      if (!stoppedMeanwhile && !superseded && !failure.hasError())
+      {
+        token = std::move(cachedTokenCopy);
+        refreshAt = computedRefreshAt;
+      }
+    }
+    invokeSyncHook(detail::CachingTokenProviderSyncPoint::kLeaderAfterCommitBeforeNotify);
+
+    for (PendingWaiter &waiter : waiting)
+    {
+      AcquisitionAnswer answer;
+      answer.retry = superseded;
+      if (!superseded)
+      {
+        answer.failure = failure;
+        answer.token = sharedToken;
+        answer.authorizationContext = sharedContext;
+      }
+      waiter.completion.complete(std::move(answer));
+    }
+    waiting.clear();
+
+    if (stoppedMeanwhile)
+    {
+      throw providerStoppedError();
+    }
+
+    if (superseded)
+    {
+      return std::nullopt;
+    }
+
+    if (failure.hasError())
+    {
+      failure.rethrow();
+    }
+
+    TokenWithContext result;
+    result.token = std::move(acquiredToken);
+    result.authorizationContext = std::move(contextString);
+    return result;
+  }
+
+  /// Waits on the caller's own thread for the answer of the acquisition another caller leads:
+  /// until the leader, rebind() or stop() answers it, or until acquisitionWaitTimeout when the
+  /// provider has one. std::nullopt: the caller starts over.
+  auto awaitAnswer(const std::shared_ptr<Acquisition> &acquisition,
+                   std::uint64_t waiterId,
+                   std::uint64_t expectedBindingVersion,
+                   std::future<AcquisitionWaiter::Result> answerFuture) -> std::optional<TokenWithContext>
+  {
+    invokeSyncHook(detail::CachingTokenProviderSyncPoint::kWaiterAfterAttach);
+    if (acquisitionWaitTimeout.has_value() && answerFuture.wait_until(waitDeadline(*acquisitionWaitTimeout)) != std::future_status::ready)
+    {
+      invokeSyncHook(detail::CachingTokenProviderSyncPoint::kWaiterAfterWaitTimeout);
+      if (withdraw(*acquisition, waiterId))
+      {
+        throw OAuthClientError(OAuthClientErrorCode::kNetworkFailure, "Timed out waiting for the token acquisition another caller of this CachingAccessTokenProvider started");
+      }
+      // Whoever took this waiter out of the acquisition answers it right after: the answer is the
+      // caller's, not the timeout.
+    }
+
+    AcquisitionWaiter::Result result = answerFuture.get();
+    invokeSyncHook(detail::CachingTokenProviderSyncPoint::kWaiterAfterWake);
+    if (const auto *error = std::get_if<AcquisitionWaiter::Error>(&result); error != nullptr)
+    {
+      if (error->status == mcp::detail::CompletionStatus::kStopped)
+      {
+        throw providerStoppedError();
+      }
+
+      return std::nullopt;
+    }
+
+    const auto &answer = std::get<AcquisitionAnswer>(result);
+    if (answer.retry)
+    {
+      return std::nullopt;
+    }
+
+    {
+      const std::scoped_lock lock(mutex);
+      if (bindingVersion != expectedBindingVersion)
+      {
+        return std::nullopt;
+      }
+    }
+
+    if (answer.failure.hasError())
+    {
+      answer.failure.rethrow();
+    }
+
+    TokenWithContext answered;
+    if (answer.token != nullptr)
+    {
+      answered.token = *answer.token;
+    }
+    if (answer.authorizationContext != nullptr)
+    {
+      answered.authorizationContext = *answer.authorizationContext;
+    }
+    return answered;
+  }
+
+  /// Removes a waiter that stopped waiting; its slot is destroyed after the lock is released.
+  /// false: the waiter was taken out already, and its answer is on the way.
+  auto withdraw(Acquisition &acquisition, std::uint64_t waiterId) noexcept -> bool
+  {
+    AcquisitionWaiter withdrawn;
+    const std::scoped_lock lock(mutex);
+    const auto found = std::find_if(acquisition.waiters.begin(), acquisition.waiters.end(), [waiterId](const PendingWaiter &waiter) -> bool { return waiter.id == waiterId; });
+    if (found == acquisition.waiters.end())
+    {
+      return false;
+    }
+
+    withdrawn = std::move(found->completion);
+    acquisition.waiters.erase(found);
+    return true;
+  }
+
+  /// One acquisition for a call made from inside the leader's acquireToken: its token answers
+  /// that call only.
+  auto acquireNested(Acquisition &acquisition,
+                     const std::function<OAuthTokenResult()> &nestedAcquireToken,
+                     const std::string &expectedIssuer,
+                     std::chrono::system_clock::time_point now,
+                     std::string context) const -> TokenWithContext
+  {
+    ValidatedToken validated;
+    {
+      const std::optional<mcp::detail::AsyncScope::Invocation> frame = acquisition.nestedFrames.tryEnter();
+      validated = acquireAndValidateBearerToken(nestedAcquireToken, expectedIssuer, now, refreshMargin);
+    }
+
+    TokenWithContext result;
+    result.token = std::move(validated.accessToken);
+    result.authorizationContext = std::move(context);
+    return result;
+  }
+
+  /// Forgets the cached token; the caller holds the mutex.
+  auto dropTokenLocked() noexcept -> void
+  {
+    if (token.has_value())
+    {
+      // The next token is another authorization context.
+      ++epoch;
+    }
+
+    token.reset();
+    refreshAt.reset();
+  }
+
+  const std::uint64_t instance;
+  const OAuthClock clock;
+  const std::chrono::seconds refreshMargin;
+  /// How long a caller waits for another caller's acquisition; std::nullopt: until it is answered.
+  const std::optional<std::chrono::milliseconds> acquisitionWaitTimeout;
+
+  /// Leaf lock over the members below: held only to read and update them, never while
+  /// acquireToken, the clock or the sync hook runs, nor while a waiter is answered or waits.
+  mutable std::mutex mutex;
+  std::string issuer;
+  std::function<OAuthTokenResult()> acquireToken;
+  std::uint64_t epoch = 0;
+  std::uint64_t bindingVersion = 0;
+  std::uint64_t nextWaiterId = 0;
+  std::uint64_t nestedAcquisitions = 0;
+  std::optional<std::string> token;
+  std::optional<std::chrono::system_clock::time_point> refreshAt;
+  std::shared_ptr<Acquisition> inFlight;
+  bool stopped = false;
+};
+
+CachingAccessTokenProvider::CachingAccessTokenProvider(CachingAccessTokenProviderOptions options)
+  : core_(std::make_shared<Core>(std::move(options), std::nullopt))
+{
+}
+
+CachingAccessTokenProvider::CachingAccessTokenProvider(CachingAccessTokenProviderOptions options, std::chrono::milliseconds acquisitionWaitTimeout)
+  : core_(std::make_shared<Core>(std::move(options), acquisitionWaitTimeout))
+{
+}
+
+CachingAccessTokenProvider::~CachingAccessTokenProvider()
+{
+  core_->stop();
 }
 
 auto CachingAccessTokenProvider::accessToken() -> std::optional<std::string>
@@ -929,246 +1473,19 @@ auto CachingAccessTokenProvider::accessToken() -> std::optional<std::string>
 
 auto CachingAccessTokenProvider::accessTokenWithContext() -> std::optional<TokenWithContext>
 {
-  for (;;)
-  {
-    const std::chrono::system_clock::time_point now = currentTime(options_.clock);
-    std::shared_ptr<PendingAcquisition> pending;
-    bool isLeader = false;
-    std::string expectedIssuer;
-    std::function<OAuthTokenResult()> acquireToken;
-    std::uint64_t expectedBindingVersion = 0;
-    std::uint64_t expectedEpoch = 0;
-
-    {
-      const std::scoped_lock lock(mutex_);
-      if (token_.has_value() && (!refreshAt_.has_value() || now < *refreshAt_))
-      {
-        TokenWithContext result;
-        result.token = token_;
-        result.authorizationContext = std::to_string(instance_) + ":" + std::to_string(epoch_) + ":" + options_.issuer;
-        return result;
-      }
-
-      if (inFlight_ != nullptr)
-      {
-        pending = inFlight_;
-        expectedBindingVersion = bindingVersion_;
-      }
-      else
-      {
-        // Allocate and copy everything that may throw before mutating any shared state so a
-        // failed allocation or callable copy never leaves inFlight_ wedged.
-        auto nextPending = std::make_shared<PendingAcquisition>();
-        std::string nextIssuer = options_.issuer;
-        std::function<OAuthTokenResult()> nextAcquireToken = options_.acquireToken;
-
-        dropToken();
-        expectedIssuer.swap(nextIssuer);
-        acquireToken.swap(nextAcquireToken);
-        expectedBindingVersion = bindingVersion_;
-        expectedEpoch = epoch_;
-        inFlight_ = nextPending;
-        pending = std::move(nextPending);
-        isLeader = true;
-      }
-    }
-
-    if (!isLeader)
-    {
-      invokeSyncHook(detail::CachingTokenProviderSyncPoint::kWaiterAfterAttach);
-      bool superseded = false;
-      detail::CapturedException failure;
-      std::shared_ptr<const std::string> token;
-      std::shared_ptr<const std::string> context;
-      {
-        std::unique_lock pendingLock(pending->mutex);
-        pending->cv.wait(pendingLock, [&pending]() -> bool { return pending->done; });
-        superseded = pending->superseded;
-        failure = pending->failure;
-        token = pending->token;
-        context = pending->authorizationContext;
-      }
-      invokeSyncHook(detail::CachingTokenProviderSyncPoint::kWaiterAfterWake);
-
-      if (superseded)
-      {
-        continue;
-      }
-
-      {
-        const std::scoped_lock lock(mutex_);
-        if (bindingVersion_ != expectedBindingVersion)
-        {
-          continue;
-        }
-      }
-
-      if (failure.hasError())
-      {
-        failure.rethrow();
-      }
-      TokenWithContext result;
-      if (token != nullptr)
-      {
-        result.token = *token;
-      }
-      if (context != nullptr)
-      {
-        result.authorizationContext = *context;
-      }
-      return result;
-    }
-
-    // Guarantees waiters are woken and inFlight_ is cleared even if an unexpected failure exits
-    // before the explicit commit below.
-    struct PendingGuard
-    {
-      CachingAccessTokenProvider *self;
-      std::shared_ptr<PendingAcquisition> pending;
-      bool committed = false;
-
-      ~PendingGuard() noexcept
-      {
-        if (committed || pending == nullptr)
-        {
-          return;
-        }
-        try
-        {
-          bool shouldNotify = false;
-          {
-            // Lock order: mutex_ before pending->mutex (matches leader commit and rebind()).
-            const std::scoped_lock lock(self->mutex_);
-            if (self->inFlight_ == pending)
-            {
-              self->inFlight_.reset();
-            }
-            const std::scoped_lock pendingLock(pending->mutex);
-            if (!pending->done)
-            {
-              pending->superseded = true;
-              pending->done = true;
-              shouldNotify = true;
-            }
-          }
-          if (shouldNotify)
-          {
-            pending->cv.notify_all();
-          }
-        }
-        catch (...)
-        {
-        }
-      }
-    };
-
-    PendingGuard guard {this, pending, false};
-
-    std::optional<std::string> acquiredToken;
-    std::optional<std::string> cachedTokenCopy;
-    std::optional<std::string> contextString;
-    std::shared_ptr<const std::string> sharedToken;
-    std::shared_ptr<const std::string> sharedContext;
-    std::optional<std::chrono::system_clock::time_point> computedRefreshAt;
-    detail::CapturedException failure;
-    try
-    {
-      ValidatedToken validated = acquireAndValidateBearerToken(acquireToken, expectedIssuer, now, options_.refreshMargin);
-      // Pre-allocate every copy needed by the commit path inside try so commit uses only
-      // noexcept moves and can never throw while waiters are parked.
-      std::string builtContext = std::to_string(instance_) + ":" + std::to_string(expectedEpoch) + ":" + expectedIssuer;
-      sharedToken = std::make_shared<const std::string>(validated.accessToken);
-      sharedContext = std::make_shared<const std::string>(builtContext);
-      cachedTokenCopy = validated.accessToken;
-      acquiredToken = std::move(validated.accessToken);
-      contextString = std::move(builtContext);
-      computedRefreshAt = validated.refreshAt;
-    }
-    catch (...)
-    {
-      failure = detail::CapturedException::captureCurrent();
-    }
-
-    bool superseded = false;
-    bool shouldNotify = false;
-    {
-      // Lock order: mutex_ before pending->mutex (matches rebind() and PendingGuard) so
-      // clearing inFlight_ and marking pending->done are atomic with respect to rebind().
-      const std::scoped_lock lock(mutex_);
-      if (inFlight_ == pending)
-      {
-        inFlight_.reset();
-      }
-
-      superseded = bindingVersion_ != expectedBindingVersion;
-      if (!superseded && !failure.hasError())
-      {
-        token_ = std::move(cachedTokenCopy);
-        refreshAt_ = computedRefreshAt;
-      }
-
-      const std::scoped_lock pendingLock(pending->mutex);
-      if (!pending->done)
-      {
-        pending->superseded = superseded;
-        if (!superseded)
-        {
-          if (failure.hasError())
-          {
-            pending->failure = failure;
-          }
-          else
-          {
-            pending->token = std::move(sharedToken);
-            pending->authorizationContext = std::move(sharedContext);
-          }
-        }
-        pending->done = true;
-        shouldNotify = true;
-      }
-    }
-    guard.committed = true;
-    invokeSyncHook(detail::CachingTokenProviderSyncPoint::kLeaderAfterCommitBeforeNotify);
-    if (shouldNotify)
-    {
-      pending->cv.notify_all();
-    }
-
-    if (superseded)
-    {
-      continue;
-    }
-
-    if (failure.hasError())
-    {
-      failure.rethrow();
-    }
-
-    TokenWithContext result;
-    result.token = std::move(acquiredToken);
-    result.authorizationContext = std::move(contextString);
-    return result;
-  }
+  // The call keeps the core alive, also when the provider is destroyed while it waits.
+  const std::shared_ptr<Core> core = core_;
+  return core->accessTokenWithContext();
 }
 
 auto CachingAccessTokenProvider::handleUnauthorized(const AccessTokenRejection &rejection) -> void
 {
-  const std::scoped_lock lock(mutex_);
-  // Only the rejected token is dropped; a token another thread already renewed stays.
-  if (token_.has_value() && rejection.rejectedToken == token_)
-  {
-    dropToken();
-  }
+  core_->handleUnauthorized(rejection);
 }
 
 auto CachingAccessTokenProvider::authorizationContext() const -> std::optional<std::string>
 {
-  const std::chrono::system_clock::time_point now = currentTime(options_.clock);
-  const std::scoped_lock lock(mutex_);
-  // A token due for renewal is replaced by the next request: that request already belongs to
-  // the successor's context.
-  const bool renewalDue = token_.has_value() && refreshAt_.has_value() && now >= *refreshAt_;
-  return std::to_string(instance_) + ":" + std::to_string(epoch_ + (renewalDue ? 1U : 0U)) + ":" + options_.issuer;
+  return core_->authorizationContext();
 }
 
 auto CachingAccessTokenProvider::rebind(std::string issuer, std::function<OAuthTokenResult()> acquireToken) -> void
@@ -1178,55 +1495,17 @@ auto CachingAccessTokenProvider::rebind(std::string issuer, std::function<OAuthT
     throw OAuthClientError(OAuthClientErrorCode::kInvalidInput, "CachingAccessTokenProvider::rebind requires an issuer and an acquireToken function");
   }
 
-  std::shared_ptr<PendingAcquisition> supersededPending;
-  std::function<OAuthTokenResult()> droppedAcquireToken;
-  bool shouldNotify = false;
-  {
-    // Lock order: mutex_ before supersededPending->mutex (matches leader commit and PendingGuard).
-    // Both supersededPending and droppedAcquireToken outlive the lock scope so neither a user
-    // callable nor the last shared_ptr reference is destroyed under a mutex.
-    const std::scoped_lock lock(mutex_);
-    options_.issuer = std::move(issuer);
-    droppedAcquireToken.swap(options_.acquireToken);
-    options_.acquireToken.swap(acquireToken);
-    token_.reset();
-    refreshAt_.reset();
-    supersededPending = std::move(inFlight_);
-    ++epoch_;
-    ++bindingVersion_;
-    if (supersededPending != nullptr)
-    {
-      const std::scoped_lock pendingLock(supersededPending->mutex);
-      if (!supersededPending->done)
-      {
-        supersededPending->superseded = true;
-        supersededPending->done = true;
-        shouldNotify = true;
-      }
-    }
-  }
-
-  if (shouldNotify)
-  {
-    supersededPending->cv.notify_all();
-  }
+  core_->rebind(std::move(issuer), std::move(acquireToken));
 }
 
-auto CachingAccessTokenProvider::dropToken() noexcept -> void
+auto CachingAccessTokenProvider::stop() -> void
 {
-  if (token_.has_value())
-  {
-    // The next token is another authorization context.
-    ++epoch_;
-  }
-
-  token_.reset();
-  refreshAt_.reset();
+  core_->stop();
 }
+
 auto CachingAccessTokenProvider::issuer() const -> std::string
 {
-  const std::scoped_lock lock(mutex_);
-  return options_.issuer;
+  return core_->currentIssuer();
 }
 
 }  // namespace mcp::auth

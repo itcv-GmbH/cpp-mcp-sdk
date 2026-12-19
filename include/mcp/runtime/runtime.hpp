@@ -34,6 +34,11 @@ public:
   struct State;
 
   /// Creates a private multi-threaded runtime configured by @p options.
+  ///
+  /// A runtime that a static object constructed before the first runtime holds is joined after the
+  /// schema library's statics are destroyed: its workers still validate during exit against schemas
+  /// compiled before while the bounded compiled-schema cache still holds them, but a schema compile
+  /// they start then (also for a schema the cache has evicted) is refused with a diagnostic.
   [[nodiscard]] static auto create(RuntimeOptions options = {}) -> std::shared_ptr<Runtime>;
 
   /// Returns the process-wide default runtime, created lazily on first use and shut down at exit.
@@ -81,7 +86,9 @@ public:
   /// `blockingExecutor()` so unexecuted and subsequently posted work is destroyed without running.
   /// A thread that is inside a handler or a hook of the application, or inside a send of the
   /// legacy HTTP+SSE fallback that waits for its peer, is joined when that has returned: stop
-  /// the clients and servers that use the runtime before the runtime.
+  /// the clients and servers that use the runtime before the runtime. A host name lookup of an
+  /// authorization or discovery request that is already inside the system resolver is joined
+  /// when the resolver returns (at most four at a time); lookups still queued are dropped.
   ///
   /// Boost.Asio's `execution_context::shutdown()` runs only when the runtime and all live
   /// executors/strands/timers referencing it are destroyed, so concurrent `strand` and

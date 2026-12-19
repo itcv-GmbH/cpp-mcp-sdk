@@ -36,6 +36,18 @@ public:
   /// runner stays stopped. The validated server serves the first session or
   /// the stateless requests.
   auto start() -> void;
+  /// Stops the runner: its transport accepts no connection any more, the tasks
+  /// of its servers are cancelled and their outbound requests end, and stop()
+  /// waits for the request handlers, the work of its servers and its own tasks
+  /// that run - not for the work it is called from, so the runner's handlers and
+  /// task work may call it - so no handler starts once it returned. That
+  /// guarantee holds for the call that ends the run: a stop() that finds another
+  /// one in progress returns at once, waits for nothing and gives no such
+  /// guarantee. Callers that need it serialise their stop() calls or rely on the
+  /// return of the call that ended the run. A stop() that ends the run from
+  /// inside the work that is to answer a request returns only once
+  /// `transportOptions.http.deferredRequestTimeout` answered that request (see
+  /// transport::http::HttpServerRuntime::setFrameHoldingDeferrableRequestHandler()).
   auto stop() noexcept -> void;
   [[nodiscard]] auto isRunning() const noexcept -> bool;
   [[nodiscard]] auto localPort() const noexcept -> std::uint16_t;
@@ -51,7 +63,9 @@ public:
 
 private:
   struct Impl;
-  std::unique_ptr<Impl> impl_;
+  /// Shared with the request frames that run on it, so the runner's last handle may be
+  /// released inside one of its own callbacks (a token verifier, a handler).
+  std::shared_ptr<Impl> impl_;
 };
 
 }  // namespace mcp::server

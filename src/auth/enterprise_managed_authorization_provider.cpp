@@ -34,6 +34,7 @@
 #include "mcp/auth/oauth_token_result.hpp"
 #include "mcp/auth/oauth_token_success.hpp"
 #include "mcp/detail/ascii.hpp"
+#include "mcp/detail/cancel_source.hpp"
 #include "mcp/detail/url.hpp"
 
 // NOLINTBEGIN(llvm-prefer-static-over-anonymous-namespace)
@@ -124,7 +125,10 @@ auto computeReuseUntil(std::chrono::system_clock::time_point now, std::chrono::s
   return saturatingAddNonNegativeSeconds(now, effectiveLifetime);
 }
 
-auto validateTokenEndpoint(const AuthorizationServerMetadata &metadata, const OAuthHttpSecurityPolicy &policy, detail::TokenEndpointHostCheckMode hostCheckMode) -> void
+auto validateTokenEndpoint(const AuthorizationServerMetadata &metadata,
+                           const OAuthHttpSecurityPolicy &policy,
+                           detail::TokenEndpointHostCheckMode hostCheckMode,
+                           const mcp::detail::CancelToken &stop) -> void
 {
   if (!metadata.tokenEndpoint.has_value())
   {
@@ -155,12 +159,12 @@ auto validateTokenEndpoint(const AuthorizationServerMetadata &metadata, const OA
     throw OAuthClientError(OAuthClientErrorCode::kSecurityPolicyViolation, "token_endpoint must use HTTPS");
   }
 
-  detail::validateTokenEndpointHost(parsed->host, policy, hostCheckMode);
+  detail::validateTokenEndpointHost(parsed->host, policy, hostCheckMode, stop);
 }
 
 auto validateResourceGrantTarget(const GrantTarget &target, const OAuthResourceAuthorizationOptions &options) -> void
 {
-  validateTokenEndpoint(target.authorizationServer, options.tokenEndpointSecurityPolicy, target.tokenEndpointHostCheckMode);
+  validateTokenEndpoint(target.authorizationServer, options.tokenEndpointSecurityPolicy, target.tokenEndpointHostCheckMode, target.stop);
   const ClientAuthenticationMethod method = selectClientAuthenticationMethod(target.authorizationServer, target.client);
   if (method == ClientAuthenticationMethod::kPrivateKeyJwt && target.client.assertionLifetime <= std::chrono::seconds::zero())
   {
@@ -329,15 +333,15 @@ auto EnterpriseAuthorizationError::response() const noexcept -> const std::optio
   return response_;
 }
 
-struct EnterpriseManagedAuthorizationProvider::Impl
+namespace
 {
-  explicit Impl(EnterpriseManagedAuthorizationOptions options)
-    : identity(requireOptions(std::move(options)))
-    , session(
-        std::move(identity.resourceAuthorization),
-        std::string(kFlowName),
-        [this](const GrantTarget &target, const OAuthResourceAuthorizationOptions &resourceOptions) -> OAuthTokenResult { return acquire(target, resourceOptions); },
-        detail::ResourceAuthorizationSession::AuthorizationServerFallbackPolicy::kPortableClientOnly)
+
+/// The grant's state. The session stores the grant closure, and the closure owns this state, so
+/// a token acquisition in flight keeps it alive after its provider is gone.
+struct EnterpriseGrant
+{
+  explicit EnterpriseGrant(EnterpriseManagedAuthorizationOptions options)
+    : identity(std::move(options))
   {
   }
 
@@ -419,7 +423,7 @@ struct EnterpriseManagedAuthorizationProvider::Impl
   /// RFC 8693 token exchange at the IdP for an ID-JAG (ID-JAG draft-04 section 4.3).
   auto exchangeIdentityAssertion(const GrantTarget &target, const OAuthResourceAuthorizationOptions &options, std::chrono::system_clock::time_point now) const -> IdentityGrant
   {
-    validateTokenEndpoint(identity.identityProvider, options.tokenEndpointSecurityPolicy, target.tokenEndpointHostCheckMode);
+    validateTokenEndpoint(identity.identityProvider, options.tokenEndpointSecurityPolicy, target.tokenEndpointHostCheckMode, target.stop);
     EnterpriseIdentityAssertion assertion = identity.identityAssertion();
     if (assertion.subjectToken.empty())
     {
@@ -443,7 +447,7 @@ struct EnterpriseManagedAuthorizationProvider::Impl
     request.securityPolicy = options.tokenEndpointSecurityPolicy;
     request.clock = options.clock;
 
-    OAuthTokenResult result = detail::requestToken(request, options.tokenHttpExecutor, target.tokenEndpointHostCheckMode);
+    OAuthTokenResult result = detail::requestToken(request, options.tokenHttpExecutor, target.tokenEndpointHostCheckMode, target.stop);
     if (const auto *error = std::get_if<OAuthTokenErrorResponse>(&result); error != nullptr)
     {
       throw EnterpriseAuthorizationError(exchangeErrorReason(error->error), *error);
@@ -480,12 +484,32 @@ struct EnterpriseManagedAuthorizationProvider::Impl
     request.client = target.client;
     request.securityPolicy = options.tokenEndpointSecurityPolicy;
     request.clock = options.clock;
-    return detail::requestToken(request, options.tokenHttpExecutor, target.tokenEndpointHostCheckMode);
+    return detail::requestToken(request, options.tokenHttpExecutor, target.tokenEndpointHostCheckMode, target.stop);
   }
 
   EnterpriseManagedAuthorizationOptions identity;
+  /// Leaf lock over `grant`: held only to copy, compare or replace it, never while a token
+  /// request or the identity assertion callback runs.
   std::mutex grantMutex;
   std::optional<IdentityGrant> grant;
+};
+
+}  // namespace
+
+struct EnterpriseManagedAuthorizationProvider::Impl
+{
+  explicit Impl(EnterpriseManagedAuthorizationOptions options)
+    : grantState(std::make_shared<EnterpriseGrant>(requireOptions(std::move(options))))
+    , session(
+        std::move(grantState->identity.resourceAuthorization),
+        std::string(kFlowName),
+        [state = grantState](const GrantTarget &target, const OAuthResourceAuthorizationOptions &resourceOptions) -> OAuthTokenResult
+        { return state->acquire(target, resourceOptions); },
+        detail::ResourceAuthorizationSession::AuthorizationServerFallbackPolicy::kPortableClientOnly)
+  {
+  }
+
+  std::shared_ptr<EnterpriseGrant> grantState;
   detail::ResourceAuthorizationSession session;
 };
 

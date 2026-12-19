@@ -859,20 +859,6 @@ struct InMemoryTaskStore::Impl
 
   auto nowSystem() const -> std::chrono::system_clock::time_point { return options.clock ? options.clock() : std::chrono::system_clock::now(); }
 
-  /// Waits for a store change; with the system clock until @p deadline at
-  /// the latest. A custom clock cannot drive timed waits, so expiry is then
-  /// evaluated by the next store operation (which notifies waiters).
-  auto waitLocked(std::unique_lock<std::mutex> &lock, const std::optional<std::chrono::system_clock::time_point> &deadline) -> void
-  {
-    if (deadline.has_value() && !options.clock)
-    {
-      condition.wait_until(lock, *deadline);
-      return;
-    }
-
-    condition.wait(lock);
-  }
-
   static auto checkAccess(const StoredTask &storedTask, const std::optional<std::string> &authContext) -> bool { return storedTask.authContext == authContext; }
 
   // Projects the stored status-specific payloads (inputRequests, result,
@@ -1557,8 +1543,18 @@ auto InMemoryTaskStore::waitForTaskInput(std::string_view taskId, const std::opt
       return result;
     }
 
+    // Waits for a store change; with the system clock until the task expires
+    // at the latest. A custom clock cannot drive timed waits, so expiry is then
+    // evaluated by the next store operation (which notifies waiters).
     const std::optional<std::chrono::system_clock::time_point> deadline = taskIter->second.expiresAt;
-    impl_->waitLocked(lock, deadline);
+    if (deadline.has_value() && !impl_->options.clock)
+    {
+      impl_->condition.wait_until(lock, *deadline);
+    }
+    else
+    {
+      impl_->condition.wait(lock);
+    }
   }
 }
 
@@ -1715,8 +1711,16 @@ auto InMemoryTaskStore::waitForTaskTerminal(std::string_view taskId, const std::
       return terminalResult;
     }
 
+    // Waits for a store change, as in waitForTaskInput.
     const std::optional<std::chrono::system_clock::time_point> deadline = taskIter->second.expiresAt;
-    impl_->waitLocked(lock, deadline);
+    if (deadline.has_value() && !impl_->options.clock)
+    {
+      impl_->condition.wait_until(lock, *deadline);
+    }
+    else
+    {
+      impl_->condition.wait(lock);
+    }
   }
 }
 
@@ -2324,7 +2328,10 @@ auto TaskReceiver::handleTasksUpdateRequest(const jsonrpc::RequestContext &conte
   // tasks.md "Task Update Requests": keys that are not outstanding,
   // "including keys that were never issued", are ignored whatever their
   // value; the value of an outstanding key must be an InputResponse.
-  static const schema::Validator inputResponseValidator = schema::Validator::loadTasksExtensionSchema();
+  // Never destroyed, like every process-wide validator: while the process exits it validates against a definition
+  // compiled before while the bounded compiled-schema cache still holds it. A definition the cache has evicted, like
+  // one never compiled, needs a compile, which is refused once the schema library's statics are being destroyed.
+  static const schema::Validator *const inputResponseValidator = std::make_unique<const schema::Validator>(schema::Validator::loadTasksExtensionSchema()).release();
   const jsonrpc::JsonValue &received = (*request.params)["inputResponses"];
   const std::optional<jsonrpc::JsonValue> &outstanding = current.task.inputRequests;
   jsonrpc::JsonValue accepted = jsonrpc::JsonValue::object();
@@ -2335,7 +2342,7 @@ auto TaskReceiver::handleTasksUpdateRequest(const jsonrpc::RequestContext &conte
       continue;
     }
 
-    if (!inputResponseValidator.validateInstance(entry.value(), "InputResponse").valid)
+    if (!inputResponseValidator->validateInstance(entry.value(), "InputResponse").valid)
     {
       return detail::makeInvalidParamsResponse(request.id, "tasks/update: the response to input request '" + std::string(entry.key()) + "' is not a valid InputResponse");
     }

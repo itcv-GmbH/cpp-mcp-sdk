@@ -17,6 +17,10 @@
 #include <vector>
 
 #include <mcp/detail/async_scope.hpp>
+#include <mcp/jsonrpc/async_request_handler.hpp>
+#include <mcp/jsonrpc/error_factories.hpp>
+#include <mcp/jsonrpc/handler_types.hpp>
+#include <mcp/jsonrpc/response_factories.hpp>
 #include <mcp/runtime/runtime.hpp>
 
 #include "mcp/server/server.hpp"
@@ -27,6 +31,10 @@ namespace mcp::server
 class Server::Core : public std::enable_shared_from_this<Server::Core>
 {
 public:
+  /// Constructs a core owned by a shared_ptr and registers its core handlers,
+  /// which refer to the core weakly (see bindRequestHandler).
+  static auto create(std::shared_ptr<lifecycle::Session> session, ServerConfiguration configuration) -> std::shared_ptr<Core>;
+
   Core(std::shared_ptr<lifecycle::Session> session, ServerConfiguration configuration);
   ~Core() = default;
 
@@ -40,8 +48,19 @@ public:
 
   /// Starts the session. `Server::start()` runs the start validators first.
   auto start() -> void;
-  /// What `Server::stop()` does.
+  /// What `Server::stop()` does: the steps of asyncStop(), then waits on the
+  /// calling thread for the task work in flight and the router's work.
   auto stop() -> void;
+  /// stop() for a caller that must not wait. On the calling thread: no task
+  /// work and no outbound request starts any more, the tasks are cancelled,
+  /// the outbound requests in flight fail and the subscriptions close. Then,
+  /// once the task work in flight has ended, the inbound requests left fail;
+  /// once no thread runs work of the router any more, the session stops and
+  /// @p stopped runs - on the thread that ended the last of that work, or on
+  /// the calling thread when none was in flight. The later steps hold the
+  /// core weakly; a core destroyed meanwhile was stopped by its destruction,
+  /// and @p stopped still runs.
+  auto asyncStop(std::function<void()> stopped) -> void;
   /// What `~Server()` does: stops the server and fails what the router still
   /// holds.
   auto destroy() noexcept -> void;
@@ -105,7 +124,8 @@ public:
   auto subscriptionRegistry() const noexcept -> const std::shared_ptr<SubscriptionRegistry> &;
 
   /// The runner cancels its servers' tasks and ends their outbound requests
-  /// before it joins its HTTP I/O threads.
+  /// before it joins its HTTP I/O threads. Waits like
+  /// Router::stopOutboundRequests().
   auto cancelTasksThenStopOutboundRequests() -> void;
 
   static auto isCoreRequestMethod(std::string_view method) -> bool;
@@ -123,6 +143,44 @@ private:
 
   auto configureSessionInitialization() -> void;
   auto registerCoreHandlers() -> void;
+
+  /// Adapts @p handler, called as `handler(Core &, context, request,
+  /// responder)`, to a router handler. The router's handler table can outlive
+  /// this core, and a handler may drop the last handle of its server: the
+  /// adapter holds the core weakly, keeps it alive until @p handler returns
+  /// (the core is then destroyed on that thread when that was the last
+  /// reference) and answers with an internal error once the core is gone.
+  /// Needs the core to be owned by a shared_ptr.
+  template<typename Handler>
+  auto bindRequestHandler(Handler handler) -> jsonrpc::AsyncRequestHandler
+  {
+    return
+      [weakCore = weak_from_this(), handler = std::move(handler)](const jsonrpc::RequestContext &context, const jsonrpc::Request &request, jsonrpc::Responder responder) -> void
+    {
+      const std::shared_ptr<Core> core = weakCore.lock();
+      if (core == nullptr)
+      {
+        static_cast<void>(responder.respond(jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "Server destroyed before the request was handled."), request.id)));
+        return;
+      }
+      handler(*core, context, request, std::move(responder));
+    };
+  }
+
+  /// bindRequestHandler for a notification handler, which is dropped once the
+  /// core is gone.
+  template<typename Handler>
+  auto bindNotificationHandler(Handler handler) -> jsonrpc::NotificationHandler
+  {
+    return [weakCore = weak_from_this(), handler = std::move(handler)](const jsonrpc::RequestContext &context, const jsonrpc::Notification &notification) -> void
+    {
+      if (const std::shared_ptr<Core> core = weakCore.lock())
+      {
+        handler(*core, context, notification);
+      }
+    };
+  }
+
   auto handleModernRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request, const detail::ModernRequestMeta &meta) -> std::future<jsonrpc::Response>;
   auto asyncHandleModernRequest(const jsonrpc::RequestContext &context,
                                 const jsonrpc::Request &request,
@@ -182,6 +240,13 @@ private:
   auto handleSubscriptionCancelled(const jsonrpc::RequestContext &context, const jsonrpc::Notification &notification) -> void;
 
   auto cancelTaskWorkerTargets(const std::vector<std::pair<jsonrpc::RequestContext, std::string>> &targets) -> void;
+  /// Cancels the tasks of the task work in flight and refuses new task work.
+  auto cancelTaskWorkers() -> void;
+  /// Refuses new task work and closes every epoch; returns them, for the wait.
+  auto closeTaskEpochs() -> std::vector<std::shared_ptr<::mcp::detail::AsyncScope>>;
+  /// Ends the open subscription streams; what a sink or completion throws is
+  /// reported.
+  auto closeSubscriptions() -> void;
   /// Runs @p work on the handler executor as scope-tracked task work. Returns
   /// false, without running it, while the server stops or the scope is closed;
   /// the caller then ends the task itself.
@@ -221,10 +286,11 @@ private:
   std::shared_ptr<TaskWorkerState> taskWorkers_;
 
   /// The lifetime scope of the task work. Each start() opens one child epoch;
-  /// stop() closes and joins every epoch, so a server that is stopped and
-  /// started again tracks its task work in a fresh epoch.
+  /// a stop closes every epoch and waits for it, so a server that is stopped
+  /// and started again tracks its task work in a fresh epoch. Guarded by
+  /// taskWorkers_->mutex; an epoch is shared with the stops that wait for it.
   ::mcp::detail::AsyncScope tasksScope_;
-  std::vector<::mcp::detail::AsyncScope> taskEpochs_;
+  std::vector<std::shared_ptr<::mcp::detail::AsyncScope>> taskEpochs_;
 };
 
 }  // namespace mcp::server

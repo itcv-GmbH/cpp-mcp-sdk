@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -29,10 +30,15 @@ enum class NumberPropertyKind : std::uint8_t
   kInteger,
 };
 
+// Never destroyed: while the process exits, an input request validates against a
+// definition compiled before while the bounded compiled-schema cache still holds
+// it. A definition the cache has evicted, like one never compiled, needs a
+// compile, which is refused once the schema library's statics are being destroyed.
 static auto modernMcpSchemaValidator() -> const schema::Validator &
 {
-  static const schema::Validator validator = schema::Validator::loadPinnedMcpSchemaForRevision(sdk::kProtocolVersion20260728);
-  return validator;
+  static const schema::Validator *const validator =
+    std::make_unique<const schema::Validator>(schema::Validator::loadPinnedMcpSchemaForRevision(sdk::kProtocolVersion20260728)).release();
+  return *validator;
 }
 
 static auto isNonNegativeInteger(const jsonrpc::JsonValue &value) noexcept -> bool
@@ -108,9 +114,14 @@ static auto isValidFormStringKeyword(std::string_view key, const jsonrpc::JsonVa
   {
     return true;
   }
-  if (key == "title" || key == "description" || key == "default" || key == "pattern")
+  if (key == "title" || key == "description" || key == "default")
   {
     return value.is_string();
+  }
+  if (key == "pattern")
+  {
+    // The standard library compiles the pattern with recursion that grows with it.
+    return value.is_string() && schema::isPatternWithinBounds(value.as_string_view());
   }
   if (key == "minLength" || key == "maxLength")
   {

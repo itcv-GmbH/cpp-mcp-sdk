@@ -12,7 +12,9 @@ an empty selection is treated as ALL by the caller (fail-safe). The CI lanes
 join the names with "|" into a single `ctest -R` regex.
 
 Change-set base, in order: CI_COMMIT_BEFORE_SHA (branch push), CI_MERGE_REQUEST_
-DIFF_BASE_SHA (merge request), HEAD~1..HEAD (local dry run).
+DIFF_BASE_SHA (merge request). A pipeline with neither (the first push of a
+branch, a pipeline started through the API, the web or a schedule) has no change
+set and runs everything; outside CI the base is HEAD~1 (local dry run).
 """
 
 from __future__ import annotations
@@ -54,6 +56,8 @@ def changed_files() -> list[str] | None:
     merge_base = os.environ.get("CI_MERGE_REQUEST_DIFF_BASE_SHA", "")
     if merge_base:
         return _git("diff", "--name-only", merge_base, "HEAD").splitlines()
+    if os.environ.get("CI"):
+        return None
     try:
         return _git("diff", "--name-only", "HEAD~1", "HEAD").splitlines()
     except subprocess.CalledProcessError:

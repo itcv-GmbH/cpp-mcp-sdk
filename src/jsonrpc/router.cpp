@@ -428,15 +428,8 @@ private:
     bool taskAugmented = false;
     bool cancelled = false;
     bool removed = false;
-    /// True when dispatchInbound() posted the handler to the handler executor (the
-    /// async path); false for the synchronous dispatchRequest() path, whose handler
-    /// runs on the caller's stack. sweepInbound() leaves only an async entry whose
-    /// handler is still running alone - see its comment.
-    bool asyncDispatch = false;
-    /// True while runInboundHandler() is invoking this entry's handler. An async entry
-    /// whose handler is still running must not be completed by a sweep made from that
-    /// handler's own stop(): the completion's captures would be released while the
-    /// handler's stack is still unwinding through them.
+    /// True while runInboundHandler() is invoking this entry's handler, on either dispatch
+    /// path. sweepInbound() leaves such an entry alone: the handler answers it.
     bool handlerRunning = false;
     std::optional<RequestId> progressToken;
     std::optional<double> lastEmittedProgress;
@@ -1100,6 +1093,20 @@ public:
   {
     stopOutbound(reason, CloseRouter::kNo);
     quiesce();
+  }
+
+  auto stopOutboundRequestsWithoutWaiting(std::string_view reason) -> void { stopOutbound(reason, CloseRouter::kNo); }
+
+  /// Runs @p callback once no thread runs work of this core and no queued run of callbacks_ is
+  /// left (see activity_). When no thread of the handler executor will come for a queued run, the
+  /// queue is drained here first, as quiesce() does.
+  auto whenIdle(std::function<void()> callback) -> void
+  {
+    if (isHandlerExecutorUnavailable())
+    {
+      runCallbacks();
+    }
+    activity_.onIdle(std::move(callback));
   }
 
   auto abortInFlightRequest(const RequestId &requestId, std::string_view reason) -> bool
@@ -1779,7 +1786,6 @@ private:
     entry->method = request.method;
     entry->taskAugmented = util::cancellation::isTaskAugmentedRequest(request);
     entry->progressToken = util::progress::extractProgressToken(request);
-    entry->asyncDispatch = queuedStart.has_value();
     const std::string &sender = entry->sender;
 
     const std::scoped_lock lock(mutex_);
@@ -2025,18 +2031,14 @@ private:
     static_cast<void>(completeWith(entry->completion, detail::makeInternalErrorResponse(entry->id, std::move(message))));
   }
 
-  /// Fails every pending inbound request with @p reason, except an async entry whose
-  /// handler is still running (handlerRunning). An async entry whose handler has not
-  /// started never runs and is failed here; one whose handler has started and returned
-  /// is failed here too. Only a handler that is still running is left alone, because a
-  /// sweep made from that handler's own stop() would release whatever the completion
-  /// captures - on the runner's request path, the server reference - while the handler's
-  /// stack is still unwinding through it: the use-after-free the H5 ASan verification
-  /// found (respondModernDecorated reading configuration_.serverInfo after stopAllServers
-  /// had freed the stateless server). The running handler answers the request instead -
-  /// plan 6.5 waits for a running user callback and delivers its answer after stop()
-  /// returned (GAP-P-320). The synchronous path keeps failing its pending requests here,
-  /// as before.
+  /// Fails every pending inbound request with @p reason, except one whose handler is still
+  /// running (handlerRunning), on either dispatch path. That handler answers the request itself:
+  /// a handler that stops or destroys its router is answered with its own result, and a sweep
+  /// made from the handler's own stop() releases nothing its stack still unwinds through (on the
+  /// runner's request path the completion holds the server). A handler that returns without
+  /// answering leaves its request pending until its responder answers or a later sweep fails it.
+  /// A request whose handler has not started never runs and is failed here, as is one whose
+  /// handler has returned.
   auto sweepInbound(const std::string &reason) -> std::size_t
   {
     const auto frame = activity_.tryEnter();
@@ -2049,13 +2051,7 @@ private:
         for (const auto &requestEntry : senderEntry.second)
         {
           const std::shared_ptr<InboundEntry> &entry = requestEntry.second;
-          // An async entry whose handler is still running is left alone: that handler
-          // answers the request after stop() returned (plan 6.5 / GAP-P-320), and a
-          // sweep made from the handler's own stop() must not release the completion's
-          // captures while its stack is still unwinding. The synchronous path, and an
-          // async entry whose handler has started and returned or not yet started, is
-          // failed here.
-          if (entry->asyncDispatch && entry->handlerRunning)
+          if (entry->handlerRunning)
           {
             continue;
           }
@@ -2387,6 +2383,26 @@ auto detail::RouterAccess::isCallingThreadInside(const Router &router) noexcept 
 {
   const std::shared_ptr<Router::Core> core = router.core_;
   return core != nullptr && core->isCallingThreadInside();
+}
+
+auto detail::RouterAccess::stopOutboundRequestsWithoutWaiting(Router &router, std::string_view reason) -> void
+{
+  const std::shared_ptr<Router::Core> core = router.core_;
+  if (core != nullptr)
+  {
+    core->stopOutboundRequestsWithoutWaiting(reason);
+  }
+}
+
+auto detail::RouterAccess::whenIdle(Router &router, std::function<void()> callback) -> void
+{
+  const std::shared_ptr<Router::Core> core = router.core_;
+  if (core == nullptr)
+  {
+    callback();
+    return;
+  }
+  core->whenIdle(std::move(callback));
 }
 
 }  // namespace mcp::jsonrpc

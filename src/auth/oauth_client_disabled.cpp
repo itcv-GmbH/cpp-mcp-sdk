@@ -3,6 +3,7 @@
 #include "mcp/auth/oauth_client.hpp"
 
 #include "mcp/auth/detail/token_endpoint_policy.hpp"
+#include "mcp/detail/cancel_source.hpp"
 namespace mcp::auth
 {
 namespace
@@ -64,12 +65,16 @@ auto validateTokenEndpointHostWithoutDns(std::string_view /*host*/, const OAuthH
   throw OAuthClientError(OAuthClientErrorCode::kSecurityPolicyViolation, authDisabledMessage());
 }
 
-auto validateTokenEndpointHost(std::string_view /*host*/, const OAuthHttpSecurityPolicy & /*policy*/, TokenEndpointHostCheckMode /*mode*/) -> void
+auto validateTokenEndpointHost(std::string_view /*host*/,
+                               const OAuthHttpSecurityPolicy & /*policy*/,
+                               TokenEndpointHostCheckMode /*mode*/,
+                               const mcp::detail::CancelToken & /*stop*/) -> void
 {
   throw OAuthClientError(OAuthClientErrorCode::kSecurityPolicyViolation, authDisabledMessage());
 }
 
-auto executeTokenRequestWithPolicy(const OAuthTokenRequestExecutionRequest & /*request*/, TokenEndpointHostCheckMode /*hostCheckMode*/) -> OAuthHttpResponse
+auto executeTokenRequestWithPolicy(const OAuthTokenRequestExecutionRequest & /*request*/, TokenEndpointHostCheckMode /*hostCheckMode*/, const mcp::detail::CancelToken & /*stop*/)
+  -> OAuthHttpResponse
 {
   throw OAuthClientError(OAuthClientErrorCode::kSecurityPolicyViolation, authDisabledMessage());
 }

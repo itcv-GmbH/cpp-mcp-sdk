@@ -2,6 +2,7 @@
 // jsoncons::JsonValue operator[] is a map lookup, not array indexing - safe by design
 #include <chrono>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
@@ -143,10 +144,15 @@ auto extractModernResultFields(const jsonrpc::JsonValue &result, std::string_vie
 
 static auto parseToolDefinition(const jsonrpc::JsonValue &toolJson) -> server::ToolDefinition;
 
+// The validators are never destroyed: while the process exits, a result
+// validates against a definition compiled before while the bounded
+// compiled-schema cache still holds it. A definition the cache has evicted, like
+// one never compiled, needs a compile, which is refused once the schema
+// library's statics are being destroyed.
 static auto mcpSchemaValidator() -> const schema::Validator &
 {
-  static const schema::Validator validator = schema::Validator::loadPinnedMcpSchema();
-  return validator;
+  static const schema::Validator *const validator = std::make_unique<const schema::Validator>(schema::Validator::loadPinnedMcpSchema()).release();
+  return *validator;
 }
 
 auto ensureValidResultSchema(const jsonrpc::JsonValue &result, std::string_view definitionName, std::string_view method) -> void
@@ -161,8 +167,8 @@ auto ensureValidResultSchema(const jsonrpc::JsonValue &result, std::string_view 
 /// The vendored io.modelcontextprotocol/tasks schema (task results).
 static auto tasksSchemaValidator() -> const schema::Validator &
 {
-  static const schema::Validator validator = schema::Validator::loadTasksExtensionSchema();
-  return validator;
+  static const schema::Validator *const validator = std::make_unique<const schema::Validator>(schema::Validator::loadTasksExtensionSchema()).release();
+  return *validator;
 }
 
 auto ensureValidTaskResultSchema(const jsonrpc::JsonValue &result, std::string_view definitionName, std::string_view method) -> void

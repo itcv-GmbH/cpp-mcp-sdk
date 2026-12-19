@@ -36,7 +36,7 @@ auto requestClientCredentialsToken(const detail::ResourceAuthorizationSession::G
   request.client = target.client;
   request.securityPolicy = options.tokenEndpointSecurityPolicy;
   request.clock = options.clock;
-  return detail::requestToken(request, options.tokenHttpExecutor, target.tokenEndpointHostCheckMode);
+  return detail::requestToken(request, options.tokenHttpExecutor, target.tokenEndpointHostCheckMode, target.stop);
 }
 auto requireCredentials(OAuthResourceAuthorizationOptions options) -> OAuthResourceAuthorizationOptions
 {

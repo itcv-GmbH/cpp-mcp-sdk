@@ -151,9 +151,10 @@ public:
   /// and completing their futures/callbacks with an internal error.
   auto abortAllInFlightRequests(std::string_view reason) -> std::size_t;
 
-  /// Completes every currently pending inbound request immediately with an internal error carrying
-  /// @p reason without permanently closing the router to future dispatches. Handlers of these
-  /// requests that have not started yet do not run; `dispatchRequest()` on a threaded runtime
+  /// Completes every pending inbound request whose handler is not running with an internal error
+  /// carrying @p reason, without permanently closing the router to future dispatches. Handlers
+  /// of these requests that have not started yet do not run. A request whose handler is running
+  /// is left to that handler, which answers it itself; `dispatchRequest()` on a threaded runtime
   /// starts its handler when it admits the request.
   auto abortAllInboundRequests(std::string_view reason = "Router stopped before request handler completed.") -> std::size_t;
 

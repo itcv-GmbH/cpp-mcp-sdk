@@ -30,8 +30,12 @@
 #include <variant>
 #include <vector>
 
+#include <boost/asio/post.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <mcp/jsonrpc/all.hpp>
+#include <mcp/runtime/runtime.hpp>
+#include <mcp/schema/format_diagnostics.hpp>
+#include <mcp/schema/validator.hpp>
 #include <mcp/sdk/meta.hpp>
 #include <mcp/sdk/version.hpp>
 #include <mcp/server/server.hpp>
@@ -770,22 +774,19 @@ TEST_CASE("registry: the SubscriptionRegistry class documentation has no sentenc
 }
 
 // ---------------------------------------------------------------------------
-// G-71: the process-wide compiled-schema cache is a function-local static that
-// static destruction destroys while SDK threads may still validate.
-// Plan (6.2): threads belong to the Runtime and the process default is joined
-// at exit; no SDK thread runs against an object static destruction has already
-// destroyed. A validation that an SDK task worker performs while the process
+// The process-wide compiled-schema cache outlives every thread that can
+// validate: a validation that an SDK task worker performs while the process
 // exits still validates.
 //
 // The case runs this executable again with the hidden child case below. The
-// child registers an atexit handler before anything compiles a schema, so the
-// handler runs after the cache's destructor ([basic.start.term]/3). It leaves
-// the task worker of a never-destroyed Server parked in its tool handler and
-// returns from the case; the process exits. The handler releases the worker,
-// which validates the tool's structured output against the tool's output
-// schema, and reports what the task store recorded. The worker's own wait has
-// a fallback bound only so that a fix that joins the worker at exit does not
-// hang; today the handler releases it long before that bound.
+// child registers an atexit handler before it creates a Server or compiles a
+// schema, so every static object those create is destroyed before the handler
+// runs ([basic.start.term]). It leaves the task worker of a never-destroyed
+// Server parked in its tool handler and returns from the case; the process
+// exits. The worker validates the tool's structured output against the tool's
+// output schema during exit: either static destruction joins it and its own
+// wait ends at its bound, or the handler releases it. The handler reports what
+// the task store recorded.
 // ---------------------------------------------------------------------------
 
 #if !defined(_WIN32)
@@ -819,7 +820,7 @@ auto writeStderr(std::string_view text) -> void
   }
 }
 
-/// atexit handler of the child; registered before the cache exists, so it runs after the cache's destructor.
+/// atexit handler of the child; registered before the Server and the schema cache exist, so it runs after every static object they create is destroyed.
 auto releaseWorkerAndReport() -> void
 {
   ExitValidationState &state = *exitValidationState;
@@ -964,7 +965,7 @@ auto runChild(const std::string &executable, const std::string &filter, std::chr
 TEST_CASE("schema: exit validation child process of GAP-P-806", "[.][gap-exit-validation-child]")
 {
   exitValidationState = new ExitValidationState();  // NOLINT(cppcoreguidelines-owning-memory) - outlives static destruction on purpose
-  // Before anything compiles a schema: the handler then runs after the cache's destructor.
+  // Before anything creates the Server or compiles a schema: the handler then runs after every static object they create is destroyed.
   REQUIRE(std::atexit(&releaseWorkerAndReport) == 0);
   ExitValidationState &state = *exitValidationState;
   state.store = std::make_shared<mcp::util::InMemoryTaskStore>();
@@ -1037,7 +1038,7 @@ TEST_CASE("schema: exit validation child process of GAP-P-806", "[.][gap-exit-va
 }
 #endif
 
-TEST_CASE("schema: an SDK task worker that validates its output while the process exits still validates it", "[concurrency][gap][cm-prefix][GAP-P-806]")
+TEST_CASE("schema: an SDK task worker that validates its output while the process exits still validates it", "[concurrency][gap][GAP-P-806]")
 {
 #if defined(_WIN32)
   SKIP("POSIX only: the case runs this executable again as a child process");
@@ -1049,6 +1050,585 @@ TEST_CASE("schema: an SDK task worker that validates its output while the proces
   CHECK(WIFEXITED(child.status));
   CHECK((WIFEXITED(child.status) && WEXITSTATUS(child.status) == 0));
   CHECK(child.output.find(kChildValidated) != std::string::npos);
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// The statics a schema compile reads and the process-wide validators outlive
+// the shared runtime's workers: a task worker that, while the process exits,
+// parses a request whose schema nothing compiled before gets correct results.
+//
+// The child process obtains the shared runtime first and registers its atexit
+// handler next, so the handler runs before the runtime's holder is destroyed
+// and after every static object created later is destroyed
+// ([basic.start.term]). The child then parses one message, which creates the
+// process-wide validator of the legacy MCP schema; the compiled schema of
+// completion/complete does not exist yet. It also compiles the first schema
+// with a plain-name fragment reference and the first schema whose compile fails
+// with a conversion error: the schema library's statics that these read must
+// exist since before the handler was registered. The handler releases a task
+// worker of the shared runtime parked in its tool handler; the worker parses a
+// valid and an invalid completion/complete request, which compiles that schema
+// and validates with that validator, compiles another schema with a plain-name
+// fragment and the failing schema again, and reports what it saw.
+// ---------------------------------------------------------------------------
+
+#if !defined(_WIN32)
+namespace
+{
+
+constexpr std::string_view kExitCompileChildValidated = "EXIT-COMPILE-CHILD: validated";
+
+/// State of the child process. Deliberately never destroyed: it must outlive static destruction.
+struct ExitCompileState
+{
+  std::mutex mutex;
+  std::condition_variable condition;
+  bool setupComplete = false;
+  bool handlerEntered = false;
+  bool released = false;
+  bool workerDone = false;
+  /// The diagnostic of the compile of nonArrayRequiredSchema() before exit.
+  std::string conversionDiagnostic;
+  /// Empty when the worker saw the expected results; otherwise what it saw.
+  std::string workerOutcome;
+  std::shared_ptr<mcp::util::InMemoryTaskStore> store;
+  std::shared_ptr<mcp::server::Server> server;
+};
+
+ExitCompileState *exitCompileState = nullptr;  // NOLINT(cppcoreguidelines-avoid-non-const-global-variables) - leaked on purpose, see above
+
+auto makeCompleteRequestText(bool withReference) -> std::string
+{
+  JsonValue request = JsonValue::object();
+  request["jsonrpc"] = "2.0";
+  request["id"] = std::int64_t {807};
+  request["method"] = "completion/complete";
+  request["params"] = JsonValue::object();
+  if (withReference)
+  {
+    request["params"]["ref"] = JsonValue::object();
+    request["params"]["ref"]["type"] = "ref/prompt";
+    request["params"]["ref"]["name"] = "exit-compile";
+  }
+  request["params"]["argument"] = JsonValue::object();
+  request["params"]["argument"]["name"] = "language";
+  request["params"]["argument"]["value"] = "c";
+  std::string text;
+  request.dump(text);
+  return text;
+}
+
+/// Runs on the released task worker. Returns an empty string when the valid request parses and the one without params.ref is refused by the schema.
+auto parseCompletionRequests() -> std::string
+{
+  try
+  {
+    const Message accepted = mcp::jsonrpc::parseMessage(makeCompleteRequestText(true));
+    const auto *request = std::get_if<mcp::jsonrpc::Request>(&accepted);
+    if (request == nullptr || request->method != "completion/complete")
+    {
+      return "the valid request did not parse as a completion/complete request";
+    }
+  }
+  catch (const std::exception &error)
+  {
+    return std::string("the valid request was refused: ") + error.what();
+  }
+
+  try
+  {
+    static_cast<void>(mcp::jsonrpc::parseMessage(makeCompleteRequestText(false)));
+    return "the request without params.ref was accepted";
+  }
+  catch (const mcp::jsonrpc::MessageValidationError &error)
+  {
+    const std::string message = error.what();
+    if (message.find("MCP schema validation failed") == std::string::npos)
+    {
+      return "the request without params.ref was refused for another reason: " + message;
+    }
+  }
+  return {};
+}
+
+/// An object schema whose property @p property refers by the plain-name fragment "#anchor" (a
+/// fragment that is not a JSON pointer) to a string schema.
+auto anchoredStringSchema(const std::string &property, const std::string &anchor) -> JsonValue
+{
+  JsonValue schema = JsonValue::object();
+  schema["$schema"] = "https://json-schema.org/draft/2020-12/schema";
+  schema["$defs"] = JsonValue::object();
+  schema["$defs"]["text"] = JsonValue::object();
+  schema["$defs"]["text"]["$anchor"] = anchor;
+  schema["$defs"]["text"]["type"] = "string";
+  schema["type"] = "object";
+  schema["properties"] = JsonValue::object();
+  schema["properties"][property] = JsonValue::object();
+  schema["properties"][property]["$ref"] = "#" + anchor;
+  return schema;
+}
+
+/// A schema whose "required" is not an array: the validator refuses it with one diagnostic, the
+/// same one whenever it is asked.
+auto nonArrayRequiredSchema() -> JsonValue
+{
+  JsonValue schema = JsonValue::object();
+  schema["required"] = "x";
+  return schema;
+}
+
+/// An object whose property @p property holds @p value.
+auto objectWith(const std::string &property, const JsonValue &value) -> JsonValue
+{
+  JsonValue object = JsonValue::object();
+  object[property] = value;
+  return object;
+}
+
+/// Runs on the released task worker. Returns an empty string when a schema with a plain-name fragment
+/// that nothing compiled before validates correctly and the refused schema gives @p conversionDiagnostic.
+auto compileFragmentAndConversionSchemas(const std::string &conversionDiagnostic) -> std::string
+{
+  const JsonValue schema = anchoredStringSchema("during", "duringExit");
+  const mcp::schema::ValidationResult wrongType = mcp::schema::Validator::validateInstanceAgainstSchema(schema, objectWith("during", JsonValue(std::int64_t {1})));
+  const std::string wrongTypeDiagnostics = mcp::schema::formatDiagnostics(wrongType);
+  if (wrongType.valid || wrongTypeDiagnostics.find("/during") == std::string::npos || wrongTypeDiagnostics.find("Schema compilation") != std::string::npos)
+  {
+    return "the schema with a plain-name fragment did not refuse a number: " + wrongTypeDiagnostics;
+  }
+  const mcp::schema::ValidationResult text = mcp::schema::Validator::validateInstanceAgainstSchema(schema, objectWith("during", JsonValue("text")));
+  if (!text.valid)
+  {
+    return "the schema with a plain-name fragment refused a string: " + mcp::schema::formatDiagnostics(text);
+  }
+
+  const mcp::schema::ValidationResult conversion = mcp::schema::Validator::validateInstanceAgainstSchema(nonArrayRequiredSchema(), JsonValue::object());
+  if (conversion.valid || conversion.diagnostics.size() != 1 || conversion.diagnostics.front().message != conversionDiagnostic)
+  {
+    return "the refused schema gave " + mcp::schema::formatDiagnostics(conversion) + " instead of " + conversionDiagnostic;
+  }
+  return {};
+}
+
+/// atexit handler of the child; registered after the shared runtime exists and before any schema use.
+auto releaseCompilingWorkerAndReport() -> void
+{
+  ExitCompileState &state = *exitCompileState;
+  std::unique_lock<std::mutex> lock(state.mutex);
+  if (!state.setupComplete)
+  {
+    writeStderr("EXIT-COMPILE-CHILD: setup did not complete\n");
+    std::_Exit(4);
+  }
+  state.released = true;
+  state.condition.notify_all();
+  if (!state.condition.wait_for(lock, kReleaseLimit, [&state]() -> bool { return state.workerDone; }))
+  {
+    writeStderr("EXIT-COMPILE-CHILD: the worker did not report\n");
+    std::_Exit(5);
+  }
+  if (state.workerOutcome.empty())
+  {
+    writeStderr(std::string(kExitCompileChildValidated) + "\n");
+    std::_Exit(0);
+  }
+  writeStderr("EXIT-COMPILE-CHILD: " + state.workerOutcome + "\n");
+  std::_Exit(3);
+}
+
+}  // namespace
+
+// Child process of the case below; hidden, it runs only when that case selects it.
+TEST_CASE("schema: exit compile child process", "[.][gap-exit-compile-child]")
+{
+  exitCompileState = new ExitCompileState();  // NOLINT(cppcoreguidelines-owning-memory) - outlives static destruction on purpose
+  // The shared runtime first: its holder is destroyed after the handler, so the handler releases a worker whose runtime is still running.
+  REQUIRE(mcp::runtime::Runtime::shared() != nullptr);
+  // Before any schema use: a static object that a validation creates from here on is destroyed before the handler runs, unless it is never destroyed.
+  REQUIRE(std::atexit(&releaseCompilingWorkerAndReport) == 0);
+  ExitCompileState &state = *exitCompileState;
+  state.store = std::make_shared<mcp::util::InMemoryTaskStore>();
+
+  mcp::lifecycle::session::ToolsCapability tools;
+  mcp::lifecycle::session::TasksCapability tasks;
+  tasks.toolsCall = true;
+  mcp::server::ServerConfiguration configuration;
+  configuration.capabilities = mcp::lifecycle::session::ServerCapabilities(std::nullopt, std::nullopt, std::nullopt, std::nullopt, tools, tasks, std::nullopt);
+  configuration.serverInfo = mcp::lifecycle::session::Implementation("gap-exit-compile", "1.0.0");
+  configuration.taskStore = state.store;
+  state.server = mcp::server::Server::create(std::move(configuration));
+
+  mcp::server::ToolDefinition definition;
+  definition.name = "gap-exit-compile";
+  definition.description = "Parses completion/complete requests while the process exits";
+  definition.inputSchema = JsonValue::object();
+  definition.inputSchema["type"] = "object";
+  definition.execution = JsonValue::object();
+  (*definition.execution)["taskSupport"] = "optional";
+  state.server->registerTool(std::move(definition),
+                             [](const mcp::server::ToolCallContext &) -> mcp::server::CallToolResult
+                             {
+                               ExitCompileState &worker = *exitCompileState;
+                               bool released = false;
+                               {
+                                 std::unique_lock<std::mutex> lock(worker.mutex);
+                                 worker.handlerEntered = true;
+                                 worker.condition.notify_all();
+                                 released = worker.condition.wait_for(lock, kReleaseLimit, [&worker]() -> bool { return worker.released; });
+                               }
+                               std::string outcome = released ? parseCompletionRequests() : std::string("the atexit handler did not release the worker");
+                               if (outcome.empty())
+                               {
+                                 outcome = compileFragmentAndConversionSchemas(worker.conversionDiagnostic);
+                               }
+                               {
+                                 const std::scoped_lock lock(worker.mutex);
+                                 worker.workerOutcome = std::move(outcome);
+                                 worker.workerDone = true;
+                               }
+                               worker.condition.notify_all();
+                               return mcp::server::CallToolResult::text("parsed");
+                             });
+  initialize(*state.server);
+  // Creates the process-wide validator of the legacy MCP schema; completion/complete stays uncompiled.
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::Request>(mcp::jsonrpc::parseMessage(R"({"jsonrpc":"2.0","id":1,"method":"ping"})")));
+  // The first schema with a plain-name fragment, and the diagnostic of a schema the validator refuses.
+  REQUIRE_FALSE(mcp::schema::Validator::validateInstanceAgainstSchema(anchoredStringSchema("before", "beforeExit"), objectWith("before", JsonValue(std::int64_t {1}))).valid);
+  const mcp::schema::ValidationResult conversion = mcp::schema::Validator::validateInstanceAgainstSchema(nonArrayRequiredSchema(), JsonValue::object());
+  REQUIRE_FALSE(conversion.valid);
+  REQUIRE(conversion.diagnostics.size() == 1U);
+  REQUIRE_FALSE(conversion.diagnostics.front().message.empty());
+  state.conversionDiagnostic = conversion.diagnostics.front().message;
+
+  mcp::jsonrpc::Request call;
+  call.id = std::int64_t {807};
+  call.method = "tools/call";
+  call.params = JsonValue::object();
+  (*call.params)["name"] = "gap-exit-compile";
+  (*call.params)["arguments"] = JsonValue::object();
+  (*call.params)["task"] = JsonValue::object();
+  (*call.params)["task"]["ttl"] = std::int64_t {60000};
+  const mcp::jsonrpc::Response created = state.server->handleRequest({}, call).get();
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::SuccessResponse>(created));
+
+  std::unique_lock<std::mutex> lock(state.mutex);
+  REQUIRE(state.condition.wait_for(lock, kMustHappen, [&state]() -> bool { return state.handlerEntered; }));
+  state.setupComplete = true;
+  // The case returns with the worker parked; Catch2's main returns and the process exits.
+}
+#endif
+
+TEST_CASE("schema: a shared runtime worker that compiles a schema and validates with a process-wide validator while the process exits gets correct results", "[concurrency][gap]")
+{
+#if defined(_WIN32)
+  SKIP("POSIX only: the case runs this executable again as a child process");
+#else
+  const ChildOutcome child = runChild(currentExecutablePath(), "[gap-exit-compile-child]", std::chrono::seconds {60});
+  INFO("child output:\n" << child.output);
+  REQUIRE(child.finished);
+  INFO("child " << (WIFSIGNALED(child.status) ? "killed by signal " + std::to_string(WTERMSIG(child.status)) : "exited with " + std::to_string(WEXITSTATUS(child.status))));
+  CHECK(WIFEXITED(child.status));
+  CHECK((WIFEXITED(child.status) && WEXITSTATUS(child.status) == 0));
+  CHECK(child.output.find(kExitCompileChildValidated) != std::string::npos);
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// A schema compile that starts while the process exits, once the statics a
+// compile reads are destroyed, is refused with a diagnostic; a schema compiled
+// before exit still validates, and so does a process-wide validator.
+//
+// Each child process below runs its exit-time code after those statics are
+// destroyed ([basic.start.term]): an atexit handler registered before the
+// first schema use, without and with a runtime; a worker of a runtime that a
+// constant-initialized static shared_ptr holds; and a worker of a runtime that
+// an application static constructed before main shuts down in its destructor.
+// Before main returns, each child compiles a schema and parses a ping request.
+// During exit it validates two instances against that schema, parses a ping
+// request, and validates against schemas nothing compiled before: one with a
+// required property, one with a plain-name fragment reference and one whose
+// compile fails with a conversion error. Each of those compiles either succeeds
+// (the statics still exist) or is refused with the documented diagnostic, and
+// never reads a destroyed static.
+// ---------------------------------------------------------------------------
+
+#if !defined(_WIN32)
+namespace
+{
+
+constexpr std::string_view kLateCompileChildValidated = "LATE-COMPILE-CHILD: validated";
+constexpr std::string_view kLateCompileRefusal = "Schema compilation is unavailable while the process exits";
+
+/// State of the child process. Deliberately never destroyed: it must outlive static destruction.
+struct LateCompileState
+{
+  std::mutex mutex;
+  std::condition_variable condition;
+  bool workerEntered = false;
+  bool released = false;
+};
+
+LateCompileState *lateCompileState = nullptr;  // NOLINT(cppcoreguidelines-avoid-non-const-global-variables) - leaked on purpose, see above
+
+/// Constant-initialized, so destroyed after every static object constructed at run time; the
+/// destructor of its runtime joins the parked worker.
+std::shared_ptr<mcp::runtime::Runtime> lateCompileGlobalRuntime;  // NOLINT(cppcoreguidelines-avoid-non-const-global-variables) - the case needs a static runtime
+
+auto releaseLateCompileWorker() -> void
+{
+  {
+    const std::scoped_lock lock(lateCompileState->mutex);
+    lateCompileState->released = true;
+  }
+  lateCompileState->condition.notify_all();
+}
+
+/// An application static constructed before main, and so before the first runtime, whose
+/// destructor releases the parked worker and shuts its runtime down, which joins the worker.
+struct LateCompileApplication
+{
+  std::shared_ptr<mcp::runtime::Runtime> runtime;
+
+  LateCompileApplication() = default;
+  LateCompileApplication(const LateCompileApplication &) = delete;
+  auto operator=(const LateCompileApplication &) -> LateCompileApplication & = delete;
+  LateCompileApplication(LateCompileApplication &&) = delete;
+  auto operator=(LateCompileApplication &&) -> LateCompileApplication & = delete;
+
+  ~LateCompileApplication()
+  {
+    if (runtime != nullptr)
+    {
+      releaseLateCompileWorker();
+      runtime->shutdown();
+    }
+  }
+};
+
+LateCompileApplication lateCompileApplication;  // NOLINT(cppcoreguidelines-avoid-non-const-global-variables) - the case needs an application static
+
+/// An object schema that requires the string property @p property.
+auto requiredStringSchema(const std::string &property) -> JsonValue
+{
+  JsonValue schema = JsonValue::object();
+  schema["$schema"] = "https://json-schema.org/draft/2020-12/schema";
+  schema["type"] = "object";
+  schema["properties"] = JsonValue::object();
+  schema["properties"][property] = JsonValue::object();
+  schema["properties"][property]["type"] = "string";
+  schema["required"] = JsonValue::array();
+  schema["required"].push_back(property);
+  return schema;
+}
+
+constexpr std::string_view kLatePingRequest = R"({"jsonrpc":"2.0","id":1,"method":"ping"})";
+
+/// Before exit: compiles the schema that requires "early" and the pinned definition of a ping request.
+auto compileBeforeExit() -> void
+{
+  REQUIRE_FALSE(mcp::schema::Validator::validateInstanceAgainstSchema(requiredStringSchema("early"), JsonValue::object()).valid);
+  REQUIRE(std::holds_alternative<mcp::jsonrpc::Request>(mcp::jsonrpc::parseMessage(std::string(kLatePingRequest))));
+}
+
+/// How a compile during exit of a schema that nothing compiled before ended: "refused" with the
+/// documented diagnostic, "compiled" when @p compiledCorrectly, otherwise empty.
+auto lateCompileKind(const mcp::schema::ValidationResult &result, bool compiledCorrectly) -> std::string_view
+{
+  if (result.diagnostics.size() == 1 && result.diagnostics.front().message.find(kLateCompileRefusal) != std::string::npos)
+  {
+    return "refused";
+  }
+  return compiledCorrectly ? "compiled" : std::string_view {};
+}
+
+/// During exit. Returns the line to report: the marker when every result is the expected one.
+auto validateDuringExit() -> std::string
+{
+  JsonValue early = JsonValue::object();
+  early["early"] = "present";
+  const mcp::schema::ValidationResult accepted = mcp::schema::Validator::validateInstanceAgainstSchema(requiredStringSchema("early"), early);
+  if (!accepted.valid)
+  {
+    return "the compiled schema refused a valid instance: " + mcp::schema::formatDiagnostics(accepted);
+  }
+  const mcp::schema::ValidationResult missing = mcp::schema::Validator::validateInstanceAgainstSchema(requiredStringSchema("early"), JsonValue::object());
+  const std::string missingDiagnostics = mcp::schema::formatDiagnostics(missing);
+  if (missing.valid || missingDiagnostics.find("early") == std::string::npos || missingDiagnostics.find(kLateCompileRefusal) != std::string::npos)
+  {
+    return "the compiled schema did not report the missing property: " + missingDiagnostics;
+  }
+
+  try
+  {
+    if (!std::holds_alternative<mcp::jsonrpc::Request>(mcp::jsonrpc::parseMessage(std::string(kLatePingRequest))))
+    {
+      return "a ping request did not parse as a request";
+    }
+  }
+  catch (const std::exception &error)
+  {
+    return std::string("a ping request was refused: ") + error.what();
+  }
+
+  const mcp::schema::ValidationResult late = mcp::schema::Validator::validateInstanceAgainstSchema(requiredStringSchema("late"), JsonValue::object());
+  const std::string lateDiagnostics = mcp::schema::formatDiagnostics(late);
+  if (late.valid)
+  {
+    return "the schema compiled during exit accepted an instance without its required property";
+  }
+  const std::string_view lateKind = lateCompileKind(late, lateDiagnostics.find("late") != std::string::npos && lateDiagnostics.find(kLateCompileRefusal) == std::string::npos);
+  if (lateKind.empty())
+  {
+    return "the late compile gave neither a result nor the documented refusal: " + lateDiagnostics;
+  }
+
+  const mcp::schema::ValidationResult anchored =
+    mcp::schema::Validator::validateInstanceAgainstSchema(anchoredStringSchema("late", "lateExit"), objectWith("late", JsonValue(std::int64_t {1})));
+  const std::string anchoredDiagnostics = mcp::schema::formatDiagnostics(anchored);
+  const std::string_view anchoredKind =
+    lateCompileKind(anchored, !anchored.valid && anchoredDiagnostics.find("/late") != std::string::npos && anchoredDiagnostics.find("Schema compilation") == std::string::npos);
+  if (anchoredKind.empty())
+  {
+    return "the late compile with a plain-name fragment gave neither a result nor the documented refusal: " + anchoredDiagnostics;
+  }
+
+  const mcp::schema::ValidationResult conversion = mcp::schema::Validator::validateInstanceAgainstSchema(nonArrayRequiredSchema(), JsonValue::object());
+  const std::string_view conversionKind =
+    lateCompileKind(conversion, conversion.diagnostics.size() == 1 && conversion.diagnostics.front().message.rfind("Schema compilation failed: ", 0) == 0);
+  if (conversionKind.empty())
+  {
+    return "the late compile with a conversion error gave neither its failure nor the documented refusal: " + mcp::schema::formatDiagnostics(conversion);
+  }
+
+  return std::string(kLateCompileChildValidated) + "; late compiles: required property " + std::string(lateKind) + ", plain-name fragment " + std::string(anchoredKind)
+    + ", conversion error " + std::string(conversionKind);
+}
+
+/// Writes the outcome of validateDuringExit(); ends the process at once with status 3 unless it is the marker.
+auto reportLateCompile(const std::string &outcome) -> void
+{
+  if (outcome.rfind(kLateCompileChildValidated, 0) == 0)
+  {
+    writeStderr(outcome + "\n");
+    return;
+  }
+  writeStderr("LATE-COMPILE-CHILD: " + outcome + "\n");
+  std::_Exit(3);
+}
+
+/// atexit handler of the child.
+auto validateInAtexitHandler() -> void
+{
+  reportLateCompile(validateDuringExit());
+}
+
+/// Parks a worker of @p runtime's blocking pool until releaseLateCompileWorker(); the released
+/// worker validates and reports.
+auto parkLateCompileWorker(const std::shared_ptr<mcp::runtime::Runtime> &runtime) -> void
+{
+  boost::asio::post(runtime->blockingExecutor(),
+                    []() -> void
+                    {
+                      LateCompileState &state = *lateCompileState;
+                      bool released = false;
+                      {
+                        std::unique_lock<std::mutex> lock(state.mutex);
+                        state.workerEntered = true;
+                        state.condition.notify_all();
+                        released = state.condition.wait_for(lock, kReleaseLimit, [&state]() -> bool { return state.released; });
+                      }
+                      reportLateCompile(released ? validateDuringExit() : std::string("the worker was not released"));
+                    });
+  LateCompileState &state = *lateCompileState;
+  std::unique_lock<std::mutex> lock(state.mutex);
+  REQUIRE(state.condition.wait_for(lock, kMustHappen, [&state]() -> bool { return state.workerEntered; }));
+}
+
+auto expectLateCompileChild(const std::string &filter) -> void
+{
+  const ChildOutcome child = runChild(currentExecutablePath(), filter, std::chrono::seconds {60});
+  INFO("child output:\n" << child.output);
+  REQUIRE(child.finished);
+  INFO("child " << (WIFSIGNALED(child.status) ? "killed by signal " + std::to_string(WTERMSIG(child.status)) : "exited with " + std::to_string(WEXITSTATUS(child.status))));
+  CHECK(WIFEXITED(child.status));
+  CHECK((WIFEXITED(child.status) && WEXITSTATUS(child.status) == 0));
+  CHECK(child.output.find(kLateCompileChildValidated) != std::string::npos);
+}
+
+}  // namespace
+
+// Child processes of the cases below; hidden, each runs only when its case selects it.
+TEST_CASE("schema: late compile child process, atexit handler before any schema use", "[.][gap-late-compile-atexit-child]")
+{
+  // Before any schema use: every static object a schema use creates is destroyed before the handler runs.
+  REQUIRE(std::atexit(&validateInAtexitHandler) == 0);
+  compileBeforeExit();
+}
+
+TEST_CASE("schema: late compile child process, atexit handler before the first runtime", "[.][gap-late-compile-atexit-runtime-child]")
+{
+  REQUIRE(std::atexit(&validateInAtexitHandler) == 0);
+  const std::shared_ptr<mcp::runtime::Runtime> runtime = mcp::runtime::Runtime::create();
+  compileBeforeExit();
+}
+
+TEST_CASE("schema: late compile child process, runtime held by a static shared_ptr", "[.][gap-late-compile-global-runtime-child]")
+{
+  lateCompileState = new LateCompileState();  // NOLINT(cppcoreguidelines-owning-memory) - outlives static destruction on purpose
+  // Before the first runtime: the handler runs after every static object the runtime and the schema uses create is destroyed.
+  REQUIRE(std::atexit(&releaseLateCompileWorker) == 0);
+  lateCompileGlobalRuntime = mcp::runtime::Runtime::create();
+  compileBeforeExit();
+  parkLateCompileWorker(lateCompileGlobalRuntime);
+  // The case returns with the worker parked; the handler releases it and the runtime's destructor joins it.
+}
+
+TEST_CASE("schema: late compile child process, runtime held by an application static", "[.][gap-late-compile-application-static-child]")
+{
+  lateCompileState = new LateCompileState();  // NOLINT(cppcoreguidelines-owning-memory) - outlives static destruction on purpose
+  lateCompileApplication.runtime = mcp::runtime::Runtime::create();
+  compileBeforeExit();
+  parkLateCompileWorker(lateCompileApplication.runtime);
+  // The case returns with the worker parked; the application static's destructor releases and joins it.
+}
+#endif
+
+TEST_CASE("schema: an atexit handler registered before any schema use validates with compiled schemas and gets a late compile refused or compiled", "[concurrency][gap]")
+{
+#if defined(_WIN32)
+  SKIP("POSIX only: the case runs this executable again as a child process");
+#else
+  expectLateCompileChild("[gap-late-compile-atexit-child]");
+#endif
+}
+
+TEST_CASE("schema: an atexit handler registered before the first runtime validates with compiled schemas and gets a late compile refused or compiled", "[concurrency][gap]")
+{
+#if defined(_WIN32)
+  SKIP("POSIX only: the case runs this executable again as a child process");
+#else
+  expectLateCompileChild("[gap-late-compile-atexit-runtime-child]");
+#endif
+}
+
+TEST_CASE("schema: a worker of a runtime that a static shared_ptr holds validates with compiled schemas during exit and gets a late compile refused or compiled",
+          "[concurrency][gap]")
+{
+#if defined(_WIN32)
+  SKIP("POSIX only: the case runs this executable again as a child process");
+#else
+  expectLateCompileChild("[gap-late-compile-global-runtime-child]");
+#endif
+}
+
+TEST_CASE("schema: a worker of a runtime that an application static shuts down validates with compiled schemas during exit and gets a late compile refused or compiled",
+          "[concurrency][gap]")
+{
+#if defined(_WIN32)
+  SKIP("POSIX only: the case runs this executable again as a child process");
+#else
+  expectLateCompileChild("[gap-late-compile-application-static-child]");
 #endif
 }
 

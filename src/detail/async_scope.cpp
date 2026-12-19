@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <initializer_list>
 #include <mutex>
 #include <optional>
 #include <utility>
@@ -24,6 +25,7 @@ struct AsyncScope::State : std::enable_shared_from_this<AsyncScope::State>
   bool closed = false;
   std::vector<std::weak_ptr<State>> children;
   std::vector<std::function<void()>> onEmptyCallbacks;
+  std::vector<std::function<void()>> onIdleCallbacks;
 
   static auto currentThreadTopFrame() noexcept -> Frame *&
   {
@@ -33,7 +35,8 @@ struct AsyncScope::State : std::enable_shared_from_this<AsyncScope::State>
 
   auto releaseOne(bool wasMarkedJoining) noexcept -> void
   {
-    std::vector<std::function<void()>> callbacksToRun;
+    std::vector<std::function<void()>> emptyCallbacksToRun;
+    std::vector<std::function<void()>> idleCallbacksToRun;
     {
       const std::scoped_lock lock(mutex);
       if (wasMarkedJoining && joinedFrameCount > 0)
@@ -47,21 +50,28 @@ struct AsyncScope::State : std::enable_shared_from_this<AsyncScope::State>
       }
       if (activeCount == 0 && closed && !onEmptyCallbacks.empty())
       {
-        callbacksToRun.swap(onEmptyCallbacks);
+        emptyCallbacksToRun.swap(onEmptyCallbacks);
+      }
+      if (activeCount == 0 && !onIdleCallbacks.empty())
+      {
+        idleCallbacksToRun.swap(onIdleCallbacks);
       }
     }
     condition.notify_all();
-    for (const auto &callback : callbacksToRun)
+    for (const std::vector<std::function<void()>> *callbacksToRun : {&emptyCallbacksToRun, &idleCallbacksToRun})
     {
-      if (callback)
+      for (const auto &callback : *callbacksToRun)
       {
-        try
+        if (callback)
         {
-          callback();
-        }
-        catch (...)
-        {
-          // onEmpty callbacks must not propagate exceptions out of scope teardown.
+          try
+          {
+            callback();
+          }
+          catch (...)
+          {
+            // onEmpty and onIdle callbacks must not propagate exceptions out of scope teardown.
+          }
         }
       }
     }
@@ -471,6 +481,25 @@ auto AsyncScope::onEmpty(std::function<void()> callback) -> void
     if (!state_->closed || state_->activeCount > 0)
     {
       state_->onEmptyCallbacks.push_back(std::move(callback));
+      return;
+    }
+  }
+  callback();
+}
+
+auto AsyncScope::onIdle(std::function<void()> callback) -> void
+{
+  if (!callback)
+  {
+    return;
+  }
+
+  if (state_ != nullptr)
+  {
+    const std::scoped_lock lock(state_->mutex);
+    if (state_->activeCount > 0)
+    {
+      state_->onIdleCallbacks.push_back(std::move(callback));
       return;
     }
   }

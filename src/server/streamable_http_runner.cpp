@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <initializer_list>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -30,6 +31,7 @@
 #include "mcp/jsonrpc/request_context.hpp"
 #include "mcp/jsonrpc/response.hpp"
 #include "mcp/jsonrpc/response_factories.hpp"
+#include "mcp/runtime/runtime.hpp"
 #include "mcp/sdk/error_reporter.hpp"
 #include "mcp/server/server.hpp"
 #include "mcp/server/server_factory.hpp"
@@ -51,8 +53,6 @@ namespace
 
 constexpr std::string_view kName = "StreamableHttpServerRunner";  // NOLINT(llvm-prefer-static-over-anonymous-namespace)
 
-constexpr std::size_t kDefaultSharedCompletionWorkerCount = 4;
-constexpr std::size_t kSessionStopWorkerCount = 2;
 namespace detail
 {
 
@@ -145,11 +145,30 @@ private:
 /// session, Creating -> Active -> Closing -> (removed from the registry).
 /// This is the registry the transport reaches through SessionDirectory; it
 /// also owns the single-server and stateless instances, the start() spare,
-/// and the stateless single-flight reservation.
+/// the stateless single-flight reservation with the requests deferred behind
+/// it, the servers still stopping and the runner's tasks.
+///
+/// A closed session's server stops without a wait on any thread
+/// (Server::Core::asyncStop()); the registry keeps it until that stop has
+/// finished, and the runner's stop() stops every server still kept, waiting
+/// on its own thread. A server is kept only while its own task work or router
+/// work is in flight: their number is bounded by the work the runtime holds
+/// for them, each one held by a queued or running task body or a running
+/// handler, sender or callback, and none is kept once its work has ended.
+///
+/// Tasks are the runner's work off the request path, run on the runner's
+/// runtime: the activation of a listen stream that buffered notifications,
+/// which writes to the transport and runs on the handler executor. A task runs
+/// as a frame of the scope of the run it was posted in. closeTasks() ends the
+/// run: a task that starts afterwards does nothing, and joining the scope it
+/// returns waits for the tasks that run. Outside a run the work runs inline
+/// on the caller's thread. Shared: the registry's onEmpty callbacks can stop a
+/// server after the runner is gone.
 ///
 /// Its mutex is a leaf: never held across user code, completions, executor
 /// posts or waits, and never seen by the transport — the runner mutates the
-/// registry first, then posts to the transport (mutate-then-post).
+/// registry first, then posts to the transport (mutate-then-post). Only an
+/// AsyncScope's own lock is taken under it (admit()).
 struct SessionRegistry final : public transport::http::SessionDirectory
 {
   enum class State : std::uint8_t
@@ -216,6 +235,109 @@ struct SessionRegistry final : public transport::http::SessionDirectory
                                              });
   }
 
+  /// A request deferred while the stateless server is being created.
+  struct StatelessReentry
+  {
+    jsonrpc::RequestContext context;
+    jsonrpc::Request request;
+    transport::http::StreamableRequestResume resume;
+  };
+
+  /// Server::stop() with a failure contained: the runner stops servers on
+  /// paths that cannot propagate one (stop(), destructors).
+  static auto stopQuietly(Server &server) noexcept -> void
+  {
+    try
+    {
+      server.stop();
+    }
+    catch (...)
+    {
+      ::detail::suppressException();
+    }
+  }
+
+  /// Opens a run of tasks on @p runtime.
+  auto openTasks(std::shared_ptr<runtime::Runtime> runtime) -> void
+  {
+    auto scope = std::make_shared<::mcp::detail::AsyncScope>();
+    const std::scoped_lock lock(mutex);
+    std::swap(taskRuntime, runtime);
+    std::swap(taskScope, scope);
+  }
+
+  /// Runs @p task on the handler executor; inline outside a run. A task whose
+  /// run closed before it started does not run.
+  auto runTask(std::function<void()> task) -> void
+  {
+    std::shared_ptr<runtime::Runtime> runtime;
+    std::shared_ptr<::mcp::detail::AsyncScope> scope;
+    {
+      const std::scoped_lock lock(mutex);
+      runtime = taskRuntime;
+      scope = taskScope;
+    }
+
+    if (runtime == nullptr)
+    {
+      task();
+      return;
+    }
+
+    boost::asio::post(runtime->handlerExecutor(),
+                      [scope = std::move(scope), task = std::move(task)]() -> void
+                      {
+                        const std::optional<::mcp::detail::AsyncScope::Invocation> frame = scope->tryEnter();
+                        if (frame.has_value())
+                        {
+                          task();
+                        }
+                      });
+  }
+
+  /// Ends the open run of tasks and returns its scope; joining it waits for
+  /// the tasks that run. The closed scope stays until the next run opens, so
+  /// a later call for the same run (the destructor's) waits for the same
+  /// tasks; the runtime is let go.
+  auto closeTasks() -> std::shared_ptr<::mcp::detail::AsyncScope>
+  {
+    std::shared_ptr<::mcp::detail::AsyncScope> scope;
+    std::shared_ptr<runtime::Runtime> runtime;
+    {
+      const std::scoped_lock lock(mutex);
+      scope = taskScope;
+      std::swap(runtime, taskRuntime);
+    }
+    if (scope != nullptr)
+    {
+      scope->close();
+    }
+    return scope;
+  }
+
+  /// Keeps @p server until releaseStopping() with the returned id. Called
+  /// under mutex.
+  auto keepStoppingLocked(std::shared_ptr<Server> server) -> std::uint64_t
+  {
+    const std::uint64_t stopId = ++lastStopId;
+    stoppingServers.emplace(stopId, std::move(server));
+    return stopId;
+  }
+
+  /// Lets go of the server kept under @p stopId, if it is still kept. The
+  /// server is destroyed outside the lock when this was its last reference.
+  auto releaseStopping(std::uint64_t stopId) -> void
+  {
+    std::shared_ptr<Server> released;
+    const std::scoped_lock lock(mutex);
+    const auto entry = stoppingServers.find(stopId);
+    if (entry != stoppingServers.end())
+    {
+      released = std::move(entry->second);
+      stoppingServers.erase(entry);
+    }
+  }
+
   std::mutex mutex;
   /// Signals the publication (or the failure) of the stateless server creation.
   std::condition_variable statelessPublished;
@@ -225,13 +347,13 @@ struct SessionRegistry final : public transport::http::SessionDirectory
   /// Reserved by the thread creating the stateless server (single-flight).
   bool statelessCreating = false;
   /// Requests deferred while the stateless server is being created
-  /// (single-flight; ruling 5 of the request-path reshape): each re-enters its
-  /// request's dispatch when the publication is decided, so the request path
-  /// never waits on the publication condition variable. Guarded by mutex; the
-  /// creator consumes them. The re-entries run on the creator's thread while
-  /// the runner is alive (the publication is decided inside the creator's
-  /// handler), so their captures stay valid.
-  std::vector<std::function<void()>> statelessReentries;
+  /// (single-flight): the creator re-enters their dispatch when the
+  /// publication is decided, on either of its exits, so the request path
+  /// never waits on the publication condition variable. The creator, a member
+  /// of the live runner state, runs them, so a record holds no reference to
+  /// the runner; the runner's stop answers the ones left, so none survives
+  /// into a later start(). Guarded by mutex.
+  std::vector<StatelessReentry> statelessReentries;
   /// The server start() built to run the start validators before binding.
   /// The first server a request needs is this one, so a runner creates no
   /// more servers than before.
@@ -243,90 +365,16 @@ struct SessionRegistry final : public transport::http::SessionDirectory
   bool serversStopping = false;
   const std::optional<std::chrono::milliseconds> idleTimeout;
   const std::optional<std::size_t> maxCount;
-};
-
-/// Offloads Server::stop() of closing sessions off the HTTP I/O threads (the
-/// session-stop pool) and shuts the pool down at runner stop. Shared: the
-/// registry's onEmpty callbacks can schedule a stop after the runner is gone.
-struct ServerStopScheduler
-{
-  auto schedule(std::shared_ptr<Server> server) -> void
-  {
-    if (!server)
-    {
-      return;
-    }
-
-    bool runInline = false;
-    {
-      const std::scoped_lock lock(mutex);
-      if (shutDown)
-      {
-        runInline = true;
-      }
-      else
-      {
-        if (!pool)
-        {
-          pool = std::make_unique<boost::asio::thread_pool>(kSessionStopWorkerCount);
-        }
-        boost::asio::post(*pool,
-                          [server = std::move(server)]() mutable -> void
-                          {
-                            try
-                            {
-                              server->stop();
-                            }
-                            catch (...)
-                            {
-                              ::detail::suppressException();
-                            }
-                          });
-        return;
-      }
-    }
-
-    if (runInline)
-    {
-      try
-      {
-        server->stop();
-      }
-      catch (...)
-      {
-        ::detail::suppressException();
-      }
-    }
-  }
-
-  auto markShutDown() -> void
-  {
-    const std::scoped_lock lock(mutex);
-    shutDown = true;
-  }
-
-  auto rearm() -> void
-  {
-    const std::scoped_lock lock(mutex);
-    shutDown = false;
-  }
-
-  auto joinIfStarted() -> void
-  {
-    std::unique_ptr<boost::asio::thread_pool> poolToJoin;
-    {
-      const std::scoped_lock lock(mutex);
-      poolToJoin = std::move(pool);
-    }
-    if (poolToJoin)
-    {
-      poolToJoin->join();
-    }
-  }
-
-  std::mutex mutex;
-  bool shutDown = false;
-  std::unique_ptr<boost::asio::thread_pool> pool;
+  /// The run of tasks: the runtime its tasks go to, empty outside a run, and
+  /// the scope they run in, which stays closed after its run until the next
+  /// one opens. Guarded by mutex.
+  std::shared_ptr<runtime::Runtime> taskRuntime;
+  std::shared_ptr<::mcp::detail::AsyncScope> taskScope;
+  /// The servers that are stopping, by stop id: closed sessions' servers
+  /// whose asynchronous stop has not finished, and the servers a runner's
+  /// stop() is stopping. Guarded by mutex.
+  std::unordered_map<std::uint64_t, std::shared_ptr<Server>> stoppingServers;
+  std::uint64_t lastStopId = 0;
 };
 
 /// Subscriptions: pushes subscription-stream messages through the transport's
@@ -354,7 +402,7 @@ private:
   std::string streamId_;
 };
 
-struct StreamableHttpServerRunner::Impl
+struct StreamableHttpServerRunner::Impl final : public std::enable_shared_from_this<Impl>
 {
   /// Passes the runner's runtime down to the transport unless the transport
   /// already carries one. When no runtime is given anywhere, workerThreadCount
@@ -387,18 +435,6 @@ struct StreamableHttpServerRunner::Impl
     {
       streamableServer.addRoute(route);
     }
-
-    // Set up shared thread pools for all per-session Routers.
-    // When the user provides pools, use those; otherwise create defaults.
-    if (options.sharedCompletionPool)
-    {
-      completionPool = options.sharedCompletionPool;
-    }
-    else
-    {
-      // NOLINTNEXTLINE(cppcoreguidelines-owning-memory)
-      completionPool = std::make_shared<boost::asio::thread_pool>(kDefaultSharedCompletionWorkerCount);
-    }
   }
 
   // Callbacks that servers or registries keep (sinks, outbound senders) may
@@ -419,29 +455,20 @@ struct StreamableHttpServerRunner::Impl
   std::atomic<bool> running {false};
 
   // The runner's session registry (plan 6.8, HSV): the state machine of every
-  // session, the single-server and stateless instances, the start() spare, and
-  // the stateless single-flight reservation. Attached to the transport as its
-  // SessionDirectory. Shared: the registry's onEmpty callbacks that remove a
-  // Closing session can run after the runner is gone.
+  // session, the single-server and stateless instances, the start() spare, the
+  // stateless single-flight reservation, the servers still stopping and the
+  // runner's tasks. Attached to the transport as its SessionDirectory. Shared:
+  // the registry's onEmpty callbacks that remove a Closing session can run
+  // after the runner is gone.
   std::shared_ptr<SessionRegistry> sessionRegistry;
 
   // Subscriptions: listen streams whose transport stream has not been created
   // yet (streamId -> owning subscription registry + listen request id). The
   // transport invokes the stream-opened handler once the stream exists and
-  // the acknowledgment is queued; idle entries activate immediately under the
-  // transport lock (no sink I/O), and entries with pre-buffered notifications
-  // drain asynchronously on completionPool.
+  // the acknowledgment is queued; idle entries activate there (no sink I/O),
+  // and entries with pre-buffered notifications drain as a runner task.
   mutable std::mutex pendingActivationMutex;
   std::unordered_map<std::string, std::pair<std::weak_ptr<SubscriptionRegistry>, jsonrpc::RequestId>> pendingActivations;
-
-  // Shared thread pools — O(1) thread count regardless of session count
-  std::shared_ptr<boost::asio::thread_pool> completionPool;
-
-  // Offloads Server::stop() of closing sessions off the HTTP I/O threads so
-  // joining a session's task workers never stalls unrelated sessions; joined
-  // during stopAllServers() before transport teardown. Shared: the registry's
-  // onEmpty callbacks can schedule a stop after the runner is gone.
-  std::shared_ptr<ServerStopScheduler> stopScheduler = std::make_shared<ServerStopScheduler>();
 
   /// Closes an active session of the registry: an accepted DELETE, or a 404
   /// for a session the transport no longer serves. The session stops
@@ -465,62 +492,114 @@ struct StreamableHttpServerRunner::Impl
       }
       session->state = SessionRegistry::State::kClosing;
     }
-    finishClosing(session, /*removeEntryWhenEmpty=*/true);
+    finishClosing(session);
   }
 
   /// Finishes a Closing session outside the registry mutex: close the
   /// outbound gate, drop the session's transport state, and stop the server
-  /// once the session's scope empties. With @p removeEntryWhenEmpty the
-  /// registry entry is removed by that completion; otherwise the entry is
-  /// already out of the registry and the server stops at once.
-  auto finishClosing(const std::shared_ptr<SessionRegistry::Session> &session, bool removeEntryWhenEmpty) -> void
+  /// once the session's scope empties; that completion removes the registry
+  /// entry.
+  auto finishClosing(const std::shared_ptr<SessionRegistry::Session> &session) -> void
   {
-    if (session->outboundGate != nullptr)
-    {
-      session->outboundGate->close();
-    }
-
-    // The transport no longer serves the session: its streams, queued
-    // messages and legacy buffers go with it. Mutate-then-post: outside the
-    // registry mutex — the transport never sees the registry mutex.
-    streamableServer.removeSession(session->id);
+    releaseTransportState(*session);
 
     const std::shared_ptr<Server> server = session->server;
-    if (!removeEntryWhenEmpty)
-    {
-      stopScheduler->schedule(server);
-      return;
-    }
-
     const std::shared_ptr<SessionRegistry> registry = sessionRegistry;
-    const std::shared_ptr<ServerStopScheduler> scheduler = stopScheduler;
     session->scope.onEmpty(
-      [registry, session, server, scheduler]() mutable -> void
+      [registry, session, server]() -> void
       {
-        std::shared_ptr<Server> serverToStop;
+        std::optional<std::uint64_t> stopId;
         {
+          // Out of the sessions and kept as stopping in one step: a runner's
+          // stop() finds the server in either.
           const std::scoped_lock lock(registry->mutex);
           const auto it = registry->sessions.find(session->id);
           if (it != registry->sessions.end() && it->second == session)
           {
             registry->sessions.erase(it);
-            serverToStop = server;
+            stopId = registry->keepStoppingLocked(server);
           }
         }
-        if (serverToStop != nullptr)
+        if (stopId.has_value())
         {
-          scheduler->schedule(std::move(serverToStop));
+          stopKeptServer(registry, *server, *stopId);
         }
       });
     session->scope.close();
   }
 
+  /// Finishes a session that already left the registry, its @p server kept
+  /// as stopping under @p stopId when it has one: close the outbound gate,
+  /// drop the session's transport state, and stop the server.
+  auto finishRemovedSession(const SessionRegistry::Session &session, const std::shared_ptr<Server> &server, std::optional<std::uint64_t> stopId) -> void
+  {
+    releaseTransportState(session);
+    if (stopId.has_value())
+    {
+      stopKeptServer(sessionRegistry, *server, *stopId);
+    }
+  }
+
+  /// Closes the outbound gate of a Closing session and drops its transport
+  /// state: its streams, queued messages and legacy buffers.
+  /// Mutate-then-post: outside the registry mutex — the transport never sees
+  /// the registry mutex.
+  auto releaseTransportState(const SessionRegistry::Session &session) -> void
+  {
+    if (session.outboundGate != nullptr)
+    {
+      session.outboundGate->close();
+    }
+    streamableServer.removeSession(session.id);
+  }
+
+  /// Stops a server of a closed session, which no request reaches any more,
+  /// without waiting on this thread: see SessionRegistry.
+  static auto stopClosedServer(const std::shared_ptr<SessionRegistry> &registry, const std::shared_ptr<Server> &server) -> void
+  {
+    if (server == nullptr)
+    {
+      return;
+    }
+    std::uint64_t stopId = 0;
+    {
+      const std::scoped_lock lock(registry->mutex);
+      stopId = registry->keepStoppingLocked(server);
+    }
+    stopKeptServer(registry, *server, stopId);
+  }
+
+  /// Starts the asynchronous stop of @p server, kept under @p stopId; its
+  /// completion lets go of it.
+  static auto stopKeptServer(const std::shared_ptr<SessionRegistry> &registry, Server &server, std::uint64_t stopId) -> void
+  {
+    try
+    {
+      server.core_->asyncStop(
+        [weakRegistry = std::weak_ptr<SessionRegistry>(registry), stopId]() -> void
+        {
+          if (const std::shared_ptr<SessionRegistry> owner = weakRegistry.lock())
+          {
+            owner->releaseStopping(stopId);
+          }
+        });
+    }
+    catch (...)
+    {
+      // The stop could not be set up (an allocation failed): the server stays
+      // kept, and the runner's stop() stops it.
+      ::detail::suppressException();
+    }
+  }
+
   /// Discards a session whose creation failed: the entry leaves the registry,
-  /// the outbound gate closes and the server stops off the request thread.
-  /// The session never reached the transport (its initialize did not
-  /// succeed), so the removeSession() of finishClosing() is a no-op.
+  /// the outbound gate closes and the server stops without a wait on this
+  /// thread. The session never reached the transport (its initialize did not
+  /// succeed), so the removeSession() of releaseTransportState() is a no-op.
   auto abandonSession(const std::shared_ptr<SessionRegistry::Session> &session) -> void
   {
+    std::shared_ptr<Server> server;
+    std::optional<std::uint64_t> stopId;
     {
       const std::scoped_lock lock(sessionRegistry->mutex);
       const auto it = sessionRegistry->sessions.find(session->id);
@@ -528,8 +607,13 @@ struct StreamableHttpServerRunner::Impl
       {
         sessionRegistry->sessions.erase(it);
       }
+      server = session->server;
+      if (server != nullptr)
+      {
+        stopId = sessionRegistry->keepStoppingLocked(server);
+      }
     }
-    finishClosing(session, /*removeEntryWhenEmpty=*/false);
+    finishRemovedSession(*session, server, stopId);
   }
 
   /// Commits a created session: Creating -> Active. Returns false when the
@@ -620,19 +704,40 @@ struct StreamableHttpServerRunner::Impl
     }
   }
 
+  /// Answers the requests still deferred behind the stateless server's
+  /// creation with an error: the runner is stopping, so none of them
+  /// survives into a later start().
+  // NOLINTNEXTLINE(readability-make-member-function-const) - takes the deferred requests out of the shared registry
+  auto abandonStatelessReentries() -> void
+  {
+    std::vector<SessionRegistry::StatelessReentry> abandoned;
+    {
+      const std::scoped_lock lock(sessionRegistry->mutex);
+      abandoned.swap(sessionRegistry->statelessReentries);
+    }
+
+    for (const SessionRegistry::StatelessReentry &reentry : abandoned)
+    {
+      transport::http::StreamableRequestResult result;
+      result.response = jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "Server is shutting down."), reentry.request.id);
+      reentry.resume(std::move(result));
+    }
+  }
+
   auto stopAllServers() -> void
   {
     std::vector<std::shared_ptr<SessionRegistry::Session>> sessions;
-    std::vector<std::shared_ptr<Server>> serversToStop;
-    std::shared_ptr<Server> singleServerToStop;
-    std::shared_ptr<Server> statelessServerToStop;
+    std::vector<std::pair<std::uint64_t, std::shared_ptr<Server>>> stopping;
+    // Destroyed after the registry mutex is released, like every server here.
+    std::shared_ptr<Server> spareServer;
 
     {
       const std::scoped_lock lock(sessionRegistry->mutex);
 
-      // Collect every session and its server.
+      // Every session leaves the registry, and its server, the single and the
+      // stateless server are kept as stopping with the closed sessions'
+      // servers whose stop has not finished.
       sessions.reserve(sessionRegistry->sessions.size());
-      serversToStop.reserve(sessionRegistry->sessions.size());
       for (auto &[sessionId, session] : sessionRegistry->sessions)
       {
         static_cast<void>(sessionId);
@@ -641,75 +746,60 @@ struct StreamableHttpServerRunner::Impl
           session->state = SessionRegistry::State::kClosing;
         }
         sessions.push_back(session);
-        serversToStop.push_back(session->server);
+        if (session->server != nullptr)
+        {
+          static_cast<void>(sessionRegistry->keepStoppingLocked(session->server));
+        }
       }
       sessionRegistry->sessions.clear();
 
-      singleServerToStop = std::exchange(sessionRegistry->singleServer, nullptr);
-      statelessServerToStop = std::exchange(sessionRegistry->statelessServer, nullptr);
-      sessionRegistry->spareServer.reset();
+      for (std::shared_ptr<Server> *instance : {&sessionRegistry->singleServer, &sessionRegistry->statelessServer})
+      {
+        if (*instance != nullptr)
+        {
+          static_cast<void>(sessionRegistry->keepStoppingLocked(std::exchange(*instance, nullptr)));
+        }
+      }
+      spareServer = std::exchange(sessionRegistry->spareServer, nullptr);
+
+      // Every server kept as stopping is taken, the closed sessions' servers
+      // whose asynchronous stop has not finished included.
+      stopping.assign(sessionRegistry->stoppingServers.begin(), sessionRegistry->stoppingServers.end());
     }
 
-    // Later schedules run inline: the pool is shut down before the servers
-    // stop, and joined after them.
-    stopScheduler->markShutDown();
+    // The runner's tasks: none starts any more.
+    const std::shared_ptr<::mcp::detail::AsyncScope> taskScope = sessionRegistry->closeTasks();
+
+    abandonStatelessReentries();
 
     // Close every session's outbound gate and drop its transport state
-    // (streams, queued messages, legacy buffers) outside the registry mutex.
-    // The entries are already out of the registry, so a deferred onEmpty
-    // callback of one of these sessions is a no-op.
+    // outside the registry mutex. The entries are already out of the
+    // registry, so a deferred onEmpty callback of one of these sessions is a
+    // no-op.
     for (const auto &session : sessions)
     {
-      if (session->outboundGate != nullptr)
-      {
-        session->outboundGate->close();
-      }
-      streamableServer.removeSession(session->id);
+      releaseTransportState(*session);
     }
 
-    // Stop all per-session servers outside lock
-    for (const auto &server : serversToStop)
+    // The servers stop on this thread, waiting for their work, the closed
+    // sessions' servers whose asynchronous stop has not finished included.
+    for (const std::pair<std::uint64_t, std::shared_ptr<Server>> &entry : stopping)
     {
-      try
-      {
-        server->stop();
-      }
-      catch (...)
-      {
-        ::detail::suppressException();
-      }
+      SessionRegistry::stopQuietly(*entry.second);
     }
-
-    // Stop single server outside lock
-    if (singleServerToStop)
+    for (const std::pair<std::uint64_t, std::shared_ptr<Server>> &entry : stopping)
     {
-      try
-      {
-        singleServerToStop->stop();
-      }
-      catch (...)
-      {
-        ::detail::suppressException();
-      }
+      sessionRegistry->releaseStopping(entry.first);
     }
 
-    // Stop stateless server outside lock
-    if (statelessServerToStop)
+    // The tasks that run (an activation) end before the runner's stop returns
+    // or its transport goes.
+    if (taskScope != nullptr)
     {
-      try
-      {
-        statelessServerToStop->stop();
-      }
-      catch (...)
-      {
-        ::detail::suppressException();
-      }
+      taskScope->join();
     }
-
-    // Wait for any previously-offloaded DELETE/eviction server stops to finish
-    // before returning from runner shutdown / destroying transportHandle.
-    stopScheduler->joinIfStarted();
   }
+
   /// Evict idle and/or over-capacity sessions. Only sessions with an empty
   /// scope (no admitted request in flight) are candidates: a session with a
   /// request in flight is never evicted, and a Creating session counts
@@ -791,10 +881,10 @@ struct StreamableHttpServerRunner::Impl
     }  // release the registry mutex
 
     // Close each evicted session's outbound gate before removing its transport
-    // state, and offload the server stop so HTTP threads never stall on joins.
+    // state; the server stops without a wait on this thread.
     for (const auto &session : closing)
     {
-      finishClosing(session, /*removeEntryWhenEmpty=*/true);
+      finishClosing(session);
     }
   }
 
@@ -807,6 +897,7 @@ struct StreamableHttpServerRunner::Impl
   auto resolveSession(const std::string &sessionId) -> std::shared_ptr<Server>
   {
     std::shared_ptr<SessionRegistry::Session> expired;
+    std::optional<std::uint64_t> expiredStopId;
     std::shared_ptr<Server> resolved;
     {
       const std::scoped_lock lock(sessionRegistry->mutex);
@@ -827,6 +918,7 @@ struct StreamableHttpServerRunner::Impl
             expired = session;
             session->state = SessionRegistry::State::kClosing;
             sessionRegistry->sessions.erase(it);
+            expiredStopId = sessionRegistry->keepStoppingLocked(session->server);
           }
         }
 
@@ -842,7 +934,7 @@ struct StreamableHttpServerRunner::Impl
     {
       // The scope was empty (checked under the mutex) and the entry is
       // already out of the registry: finish the cleanup directly.
-      finishClosing(expired, /*removeEntryWhenEmpty=*/false);
+      finishRemovedSession(*expired, expired->server, expiredStopId);
     }
     return resolved;
   }
@@ -866,9 +958,10 @@ struct StreamableHttpServerRunner::Impl
   /// taken waits for the publication on its own thread.
   ///
   /// This is the blocking form: callers that must have a server synchronously
-  /// and cannot defer (notifications, responses, the listen seam). The request
-  /// path uses loadStatelessServerForRequest, which defers instead of waiting
-  /// (ruling 5: the request path never blocks on the publication).
+  /// and cannot defer (notifications, responses). The request path uses
+  /// loadStatelessServerForRequest, which defers instead of waiting (ruling 5:
+  /// the request path never blocks on the publication). A creation either form
+  /// makes re-enters the requests deferred behind it.
   auto loadStatelessServer() -> std::shared_ptr<Server>
   {
     const std::shared_ptr<SessionRegistry> registry = sessionRegistry;
@@ -894,7 +987,7 @@ struct StreamableHttpServerRunner::Impl
       registry->statelessPublished.wait(lock, [registry]() -> bool { return registry->statelessServer != nullptr || !registry->statelessCreating; });
     }
 
-    return createAndPublishStatelessServer();
+    return createStatelessServerThenReenter();
   }
 
   /// The creator's work: build, wire and start the stateless server outside
@@ -957,73 +1050,83 @@ struct StreamableHttpServerRunner::Impl
     return published;
   }
 
-  /// Runs the requests deferred while the stateless server was being created.
-  /// The creator calls it when the publication is decided (success or failure):
-  /// on success they proceed with the published server, on failure the first
-  /// retries the creation. Runs on the creator's thread while the runner is
-  /// alive, so the re-entries' captures stay valid.
+  /// The creator's exits: after the creation succeeded or failed, the
+  /// requests deferred behind it are re-entered - on success they proceed
+  /// with the published server, on failure the first retries the creation.
+  /// Rethrows the failure of the creation.
+  ///
+  /// The re-entry recursion (a re-entered request may become the next
+  /// creator) ends: each deferred request is re-entered once, and only a
+  /// failed creation makes one of them create again.
+  // NOLINTNEXTLINE(misc-no-recursion) - bounded, see above
+  auto createStatelessServerThenReenter() -> std::shared_ptr<Server>
+  {
+    std::shared_ptr<Server> published;
+    std::exception_ptr failure;
+    try
+    {
+      published = createAndPublishStatelessServer();
+    }
+    catch (...)
+    {
+      failure = std::current_exception();
+    }
+
+    runStatelessReentries();
+    if (failure != nullptr)
+    {
+      std::rethrow_exception(failure);
+    }
+    return published;
+  }
+
+  /// Re-enters the dispatch of the requests deferred while the stateless
+  /// server was being created. A returned error result (the retry failed) is
+  /// delivered through the resume, a deferred one (the kickoff) by the
+  /// completion.
+  // NOLINTNEXTLINE(misc-no-recursion) - bounded, see createStatelessServerThenReenter
   auto runStatelessReentries() -> void
   {
-    const std::shared_ptr<SessionRegistry> registry = sessionRegistry;
-    std::vector<std::function<void()>> reentries;
+    std::vector<SessionRegistry::StatelessReentry> reentries;
     {
-      const std::scoped_lock lock(registry->mutex);
-      reentries.swap(registry->statelessReentries);
+      const std::scoped_lock lock(sessionRegistry->mutex);
+      reentries.swap(sessionRegistry->statelessReentries);
     }
-    for (std::function<void()> &reentry : reentries)
+    for (const SessionRegistry::StatelessReentry &reentry : reentries)
     {
-      reentry();
+      std::optional<transport::http::StreamableRequestResult> result = handleDeferrableRequest(reentry.context, reentry.request, reentry.resume);
+      if (result.has_value())
+      {
+        reentry.resume(std::move(*result));
+      }
     }
   }
 
   /// The request-path form of loadStatelessServer (ruling 5): returns the
-  /// published server, or - when another thread is creating it - registers the
-  /// request's re-entry and returns nullptr, so the request defers instead of
-  /// blocking its thread on the publication condition variable. The creator
-  /// runs the re-entries when the publication is decided.
+  /// published server, or - when another thread is creating it - defers the
+  /// request behind the creation and returns nullptr, so the request does not
+  /// block its thread on the publication condition variable.
+  // NOLINTNEXTLINE(misc-no-recursion) - bounded, see createStatelessServerThenReenter
   auto loadStatelessServerForRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request, const transport::http::StreamableRequestResume &resume)
     -> std::shared_ptr<Server>
   {
-    const std::shared_ptr<SessionRegistry> registry = sessionRegistry;
     {
-      const std::scoped_lock lock(registry->mutex);
-      if (registry->statelessServer != nullptr)
+      const std::scoped_lock lock(sessionRegistry->mutex);
+      if (sessionRegistry->statelessServer != nullptr)
       {
-        return registry->statelessServer;
+        return sessionRegistry->statelessServer;
       }
-      if (registry->statelessCreating)
+      if (sessionRegistry->statelessCreating)
       {
-        // Creation in progress: defer this request. Its re-entry re-enters the
-        // dispatch when the publication is decided; a returned error result
-        // (the retry failed) is delivered through the resume, a deferred one
-        // (the kickoff) is delivered by the completion.
-        registry->statelessReentries.push_back(
-          [this, context, request, resume]() -> void
-          {
-            std::optional<transport::http::StreamableRequestResult> result = handleDeferrableRequest(context, request, resume);
-            if (result.has_value())
-            {
-              resume(std::move(*result));
-            }
-          });
+        sessionRegistry->statelessReentries.push_back(SessionRegistry::StatelessReentry {context, request, resume});
         return nullptr;
       }
-      registry->statelessCreating = true;
+      sessionRegistry->statelessCreating = true;
     }
 
     // This request is the creator: the factory and start() run outside every
     // lock (row G-24).
-    try
-    {
-      std::shared_ptr<Server> published = createAndPublishStatelessServer();
-      runStatelessReentries();
-      return published;
-    }
-    catch (...)
-    {
-      runStatelessReentries();
-      throw;
-    }
+    return createStatelessServerThenReenter();
   }
 
   /// The server for the next session, single or stateless instance: the one
@@ -1050,6 +1153,7 @@ struct StreamableHttpServerRunner::Impl
   // acknowledgment travels in preResponseMessages — the transport writes it
   // as the stream's first event — and subsequent notifications are pushed
   // through the stream-backed sink.
+  // NOLINTNEXTLINE(misc-no-recursion) - bounded, see createStatelessServerThenReenter
   auto handleListenStreamRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request, const transport::http::StreamableRequestResume &resume)
     -> std::optional<transport::http::StreamableRequestResult>
   {
@@ -1113,12 +1217,11 @@ struct StreamableHttpServerRunner::Impl
     return result;
   }
 
-  /// Subscriptions: transport seam invoked (under the transport lock) once a
-  /// modern request-scoped stream exists and its acknowledgment is queued.
-  /// Idle entries activate synchronously without touching the transport; any
+  /// Subscriptions: transport seam invoked, with no transport lock held, once
+  /// a modern request-scoped stream exists and its acknowledgment is queued.
+  /// Idle entries activate synchronously without touching the transport; an
   /// entry that already buffered pre-activation notifications transitions to
-  /// activating here and posts its drain to `completionPool` so sink writes
-  /// never re-enter the transport lock.
+  /// activating here and drains as a runner task on the handler executor.
   auto onStreamOpened(const std::string &streamId) -> void
   {
     std::weak_ptr<SubscriptionRegistry> weakRegistry;
@@ -1138,23 +1241,23 @@ struct StreamableHttpServerRunner::Impl
     const std::shared_ptr<SubscriptionRegistry> registry = weakRegistry.lock();
     if (!registry)
     {
-      boost::asio::post(*completionPool,
-                        [handle = transportHandle, streamId]() -> void
-                        { static_cast<void>(handle->use([&streamId](transport::http::StreamableHttpServer &server) -> bool { return server.terminateStream(streamId); })); });
+      sessionRegistry->runTask(
+        [handle = transportHandle, streamId]() -> void
+        { static_cast<void>(handle->use([&streamId](transport::http::StreamableHttpServer &server) -> bool { return server.terminateStream(streamId); })); });
       return;
     }
 
     if (!registry->activateIfIdle(requestId, std::string_view(streamId)))
     {
-      boost::asio::post(*completionPool,
-                        [weakRegistry = std::move(weakRegistry), handle = transportHandle, requestId = std::move(requestId), streamId]() -> void
-                        {
-                          const std::shared_ptr<SubscriptionRegistry> targetRegistry = weakRegistry.lock();
-                          if (!targetRegistry || !targetRegistry->activate(requestId, std::string_view(streamId)))
-                          {
-                            static_cast<void>(handle->use([&streamId](transport::http::StreamableHttpServer &server) -> bool { return server.terminateStream(streamId); }));
-                          }
-                        });
+      sessionRegistry->runTask(
+        [weakRegistry = std::move(weakRegistry), handle = transportHandle, requestId = std::move(requestId), streamId]() -> void
+        {
+          const std::shared_ptr<SubscriptionRegistry> targetRegistry = weakRegistry.lock();
+          if (!targetRegistry || !targetRegistry->activate(requestId, std::string_view(streamId)))
+          {
+            static_cast<void>(handle->use([&streamId](transport::http::StreamableHttpServer &server) -> bool { return server.terminateStream(streamId); }));
+          }
+        });
     }
   }
   /// Subscriptions: transport seam invoked (outside the transport lock) when
@@ -1189,9 +1292,10 @@ struct StreamableHttpServerRunner::Impl
   /// handler executor, and the resume delivers.
   ///
   /// The completion is delivered inline (it carries no executor) and fires
-  /// during stop() - the router's destroy fails in-flight requests - or when
-  /// the handler completes; both are before the runner is torn down, so
-  /// capturing @c this is safe.
+  /// when the handler completes or when the server stops - the router's
+  /// destroy fails in-flight requests. It holds the runner state weakly: once
+  /// the state is gone, the runner's stop has stopped the new session's
+  /// server, and only the answer is left to deliver.
   auto kickOffServerRequest(const std::shared_ptr<Server> &server,
                             const jsonrpc::RequestContext &context,
                             const jsonrpc::Request &request,
@@ -1200,7 +1304,7 @@ struct StreamableHttpServerRunner::Impl
   {
     const jsonrpc::RequestId requestId = request.id;
     ::mcp::detail::Completion<jsonrpc::Response> completion(
-      [this, resume, requestId, newSession, server](::mcp::detail::Completion<jsonrpc::Response>::Result result) -> void
+      [weakRunner = weak_from_this(), resume, requestId, newSession, server](::mcp::detail::Completion<jsonrpc::Response>::Result result) -> void
       {
         transport::http::StreamableRequestResult streamableResult;
         if (std::holds_alternative<jsonrpc::Response>(result))
@@ -1215,19 +1319,19 @@ struct StreamableHttpServerRunner::Impl
         }
 
         // New session: an error response abandons the reservation; a success
-        // commits it. A commit that races stop() ends the server's waits and
-        // stops it off this thread.
-        if (newSession != nullptr)
+        // commits it. A commit that races stop() stops the server without a
+        // wait on this thread.
+        const std::shared_ptr<Impl> runner = newSession != nullptr ? weakRunner.lock() : nullptr;
+        if (runner != nullptr)
         {
           const bool isError = !streamableResult.response.has_value() || std::holds_alternative<jsonrpc::ErrorResponse>(*streamableResult.response);
           if (isError)
           {
-            abandonSession(newSession);
+            runner->abandonSession(newSession);
           }
-          else if (!commitSession(newSession))
+          else if (!runner->commitSession(newSession))
           {
-            server->core_->cancelTasksThenStopOutboundRequests();
-            stopScheduler->schedule(server);
+            stopClosedServer(runner->sessionRegistry, server);
           }
         }
 
@@ -1236,7 +1340,7 @@ struct StreamableHttpServerRunner::Impl
     server->core_->asyncHandleRequest(context, request, std::move(completion));
   }
 
-  // NOLINTNEXTLINE(readability-function-cognitive-complexity)
+  // NOLINTNEXTLINE(readability-function-cognitive-complexity, misc-no-recursion) - the recursion is bounded, see createStatelessServerThenReenter
   auto handleDeferrableRequest(const jsonrpc::RequestContext &context, const jsonrpc::Request &request, const transport::http::StreamableRequestResume &resume)
     -> std::optional<transport::http::StreamableRequestResult>
   {
@@ -1591,12 +1695,14 @@ struct StreamableHttpServerRunner::Impl
 };
 
 StreamableHttpServerRunner::StreamableHttpServerRunner(ServerFactory serverFactory)
-  : StreamableHttpServerRunner(std::move(serverFactory), StreamableHttpServerRunnerOptions {})
+  // Value-initialised through the options' own constructor: brace initialisation would
+  // initialise the deprecated pool fields at this site.
+  : StreamableHttpServerRunner(std::move(serverFactory), StreamableHttpServerRunnerOptions())
 {
 }
 
 StreamableHttpServerRunner::StreamableHttpServerRunner(ServerFactory serverFactory, StreamableHttpServerRunnerOptions options)
-  : impl_(std::make_unique<Impl>(std::move(serverFactory), std::move(options)))
+  : impl_(std::make_shared<Impl>(std::move(serverFactory), std::move(options)))
 {
 }
 
@@ -1655,7 +1761,6 @@ auto StreamableHttpServerRunner::start() -> void
     return;
   }
 
-  impl_->stopScheduler->rearm();
   {
     const std::scoped_lock lock(impl_->sessionRegistry->mutex);
     impl_->sessionRegistry->serversStopping = false;
@@ -1681,28 +1786,62 @@ auto StreamableHttpServerRunner::start() -> void
     impl_->sessionRegistry->spareServer = std::move(probe);
   }
 
-  // The callbacks capture the state, not this runner object: a move hands
+  // The callbacks hold the state weakly, not this runner object: a move hands
   // the state, which owns the transport and the runtime that hold them, to
-  // another runner object.
-  Impl *const impl = impl_.get();
+  // another runner object, and the transport's own state may outlive the
+  // runner's while a request still runs on it. A callback holds the state while
+  // it runs and does nothing once the state is gone.
+  const std::weak_ptr<Impl> weakImpl = impl_;
 
   // Set up handlers on the streamable server
-  impl->streamableServer.setDeferrableRequestHandler([impl](const jsonrpc::RequestContext &context,
-                                                            const jsonrpc::Request &request,
-                                                            const transport::http::StreamableRequestResume &resume) -> std::optional<transport::http::StreamableRequestResult>
-                                                     { return impl->handleDeferrableRequest(context, request, resume); });
+  impl_->streamableServer.setDeferrableRequestHandler(
+    [weakImpl](const jsonrpc::RequestContext &context,
+               const jsonrpc::Request &request,
+               const transport::http::StreamableRequestResume &resume) -> std::optional<transport::http::StreamableRequestResult>
+    {
+      const std::shared_ptr<Impl> impl = weakImpl.lock();
+      if (impl == nullptr)
+      {
+        transport::http::StreamableRequestResult result;
+        result.response = jsonrpc::makeErrorResponse(jsonrpc::makeInternalError(std::nullopt, "Internal error"), request.id);
+        return result;
+      }
+      return impl->handleDeferrableRequest(context, request, resume);
+    });
 
-  impl->streamableServer.setNotificationHandler([impl](const jsonrpc::RequestContext &context, const jsonrpc::Notification &notification) -> bool
-                                                { return impl->handleNotification(context, notification); });
+  impl_->streamableServer.setNotificationHandler(
+    [weakImpl](const jsonrpc::RequestContext &context, const jsonrpc::Notification &notification) -> bool
+    {
+      const std::shared_ptr<Impl> impl = weakImpl.lock();
+      return impl != nullptr && impl->handleNotification(context, notification);
+    });
 
-  impl->streamableServer.setResponseHandler([impl](const jsonrpc::RequestContext &context, const jsonrpc::Response &response) -> bool
-                                            { return impl->handleResponse(context, response); });
+  impl_->streamableServer.setResponseHandler(
+    [weakImpl](const jsonrpc::RequestContext &context, const jsonrpc::Response &response) -> bool
+    {
+      const std::shared_ptr<Impl> impl = weakImpl.lock();
+      return impl != nullptr && impl->handleResponse(context, response);
+    });
 
   // Subscriptions: activate listen-stream registry entries once the transport
   // has created the request-scoped stream and queued the acknowledgment, and
   // cancel them as soon as their stream's reader goes away.
-  impl->streamableServer.setStreamOpenedHandler([impl](const std::string &streamId) -> void { impl->onStreamOpened(streamId); });
-  impl->streamableServer.setStreamClosedHandler([impl](const std::string &streamId) -> void { impl->onStreamClosed(streamId); });
+  impl_->streamableServer.setStreamOpenedHandler(
+    [weakImpl](const std::string &streamId) -> void
+    {
+      if (const std::shared_ptr<Impl> impl = weakImpl.lock(); impl != nullptr)
+      {
+        impl->onStreamOpened(streamId);
+      }
+    });
+  impl_->streamableServer.setStreamClosedHandler(
+    [weakImpl](const std::string &streamId) -> void
+    {
+      if (const std::shared_ptr<Impl> impl = weakImpl.lock(); impl != nullptr)
+      {
+        impl->onStreamClosed(streamId);
+      }
+    });
 
   // What follows every answered HTTP request. The deferred form runs it from a
   // continuation that may outlive the request, so it takes the request's answered
@@ -1710,10 +1849,16 @@ auto StreamableHttpServerRunner::start() -> void
   // alive - instead of the request itself: a weak request capture that skipped the
   // eviction made the behavior depend on when the request was reclaimed, and a strong
   // one closed the settle-record cycle (row G-79, LeakSanitizer).
-  const auto afterResponse = [impl](transport::http::ServerRequestMethod answeredMethod,
-                                    const std::optional<std::string> &answeredSessionHeader,
-                                    const transport::http::ServerResponse &response) -> void
+  const auto afterResponse = [weakImpl](transport::http::ServerRequestMethod answeredMethod,
+                                        const std::optional<std::string> &answeredSessionHeader,
+                                        const transport::http::ServerResponse &response) -> void
   {
+    const std::shared_ptr<Impl> impl = weakImpl.lock();
+    if (impl == nullptr)
+    {
+      return;
+    }
+
     // Opportunistic eviction on each HTTP request
     impl->evictStaleSessions();
 
@@ -1746,10 +1891,18 @@ auto StreamableHttpServerRunner::start() -> void
   // under a running handler (ruling D). A request whose bearer token cannot be
   // verified at once is deferred by the same mechanism: no I/O worker waits
   // for the verifier, and the request continues on one when the result is in.
-  impl->runtime.setFrameHoldingDeferrableRequestHandler(
-    [impl, afterResponse](const std::shared_ptr<const transport::http::ServerRequest> &request,
-                          const transport::http::HttpResumeFunction &resume) -> std::optional<transport::http::ServerResponse>
+  impl_->runtime.setFrameHoldingDeferrableRequestHandler(
+    [weakImpl, afterResponse](const std::shared_ptr<const transport::http::ServerRequest> &request,
+                              const transport::http::HttpResumeFunction &resume) -> std::optional<transport::http::ServerResponse>
     {
+      // The request's frame holds the state until it returns: the scopes
+      // resolver, the token verifier and route handlers run on it as user code
+      // and may release the last runner handle, which stops the runner while
+      // this frame still goes on through its transport. A frame always finds
+      // the state: the runtime starts none once stop() closed it, and the
+      // state's owner stops it before letting go.
+      const std::shared_ptr<Impl> impl(weakImpl);
+
       // Invariant: the settle record must not strongly own the request its
       // deferredSettle points back to; a deferred request's graph must be
       // reclaimable at teardown. The authorization path stores this resume
@@ -1762,7 +1915,8 @@ auto StreamableHttpServerRunner::start() -> void
       // lifetime turns out to be.
       const transport::http::ServerRequestMethod answeredMethod = request->method;
       const std::optional<std::string> answeredSessionHeader = transport::http::getHeader(request->headers, transport::http::kHeaderMcpSessionId);
-      const transport::http::HttpResumeFunction resumeThenCleanUp = [answeredMethod, answeredSessionHeader, resume, afterResponse](transport::http::HttpResponseContinuation continuation) -> void
+      const transport::http::HttpResumeFunction resumeThenCleanUp =
+        [answeredMethod, answeredSessionHeader, resume, afterResponse](transport::http::HttpResponseContinuation continuation) -> void
       {
         resume(
           [answeredMethod, answeredSessionHeader, afterResponse, continuation = std::move(continuation)]() -> transport::http::ServerResponse
@@ -1788,8 +1942,8 @@ auto StreamableHttpServerRunner::start() -> void
   // task. ~Impl closes the handle, whose join waits for in-flight guards before the runner
   // chain is destroyed. A closed handle refuses use(), so a hop that starts during shutdown
   // drops - its wait is cancel-settleable at stop (first-wins).
-  impl->runtime.setGuardedSecondPassHop(
-    [transportHandle = impl->transportHandle](std::function<void()> body)
+  impl_->runtime.setGuardedSecondPassHop(
+    [transportHandle = impl_->transportHandle](std::function<void()> body)
     {
       transportHandle->use(
         [body = std::move(body)](transport::http::StreamableHttpServer &) -> bool
@@ -1799,26 +1953,30 @@ auto StreamableHttpServerRunner::start() -> void
         });
     });
 
-  // Start the runtime
-  impl->runtime.start();
+  // Start the runtime; the runner's tasks run on the runtime it resolved.
+  impl_->runtime.start();
+  impl_->sessionRegistry->openTasks(impl_->runtime.effectiveRuntime());
   impl_->running.store(true);
 }
 
 auto StreamableHttpServerRunner::stop() noexcept -> void
 {
-  if (!impl_ || !impl_->running.load())
+  // A stop() that finds another one in progress returns at once: the call
+  // that ends the run takes the steps below and gives stop()'s guarantees.
+  if (!impl_ || !impl_->running.exchange(false))
   {
     return;
   }
 
-  impl_->running.store(false);
-
   // A handler that waits on a peer's reply would keep its I/O thread, and
   // the runtime's join below, blocked: end those waits first, after the
-  // tasks of the waiting task workers are cancelled.
+  // tasks of the waiting task workers are cancelled. A request deferred
+  // behind the stateless server's creation is answered now for the same
+  // reason: the runtime's stop waits for its answer.
   try
   {
     impl_->cancelTasksThenStopOutboundRequestsOfAllServers();
+    impl_->abandonStatelessReentries();
   }
   catch (...)
   {

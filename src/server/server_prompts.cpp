@@ -41,8 +41,11 @@ namespace mcp::server
 
 auto Server::Core::setCompletionHandler(CompletionHandler handler) -> void
 {
+  // Declared before the lock: the handler this call replaces is destroyed
+  // after the lock is released.
+  CompletionHandler replaced = std::move(handler);
   const std::scoped_lock lock(utilityMutex_);
-  completionHandler_ = std::move(handler);
+  std::swap(replaced, completionHandler_);
 }
 
 auto Server::Core::registerPrompt(PromptDefinition definition, PromptHandler handler) -> void
@@ -91,6 +94,8 @@ auto Server::Core::registerPrompt(PromptDefinition definition, PromptHandler han
 auto Server::Core::unregisterPrompt(std::string_view name) -> bool
 {
   bool removed = false;
+  // Destroyed after the lock is released, with the removed prompt's handler.
+  std::optional<RegisteredPrompt> removedPrompt;
 
   {
     const std::scoped_lock lock(promptsMutex_);
@@ -98,6 +103,7 @@ auto Server::Core::unregisterPrompt(std::string_view name) -> bool
       std::find_if(prompts_.begin(), prompts_.end(), [name](const RegisteredPrompt &registeredPrompt) -> bool { return registeredPrompt.definition.name == name; });
     if (promptIter != prompts_.end())
     {
+      removedPrompt.emplace(std::move(*promptIter));
       prompts_.erase(promptIter);
       removed = true;
     }
