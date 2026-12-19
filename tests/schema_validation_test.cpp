@@ -74,7 +74,14 @@ auto firstMessage(const mcp::schema::ValidationResult &result) -> std::string
 
 /// The stack of the threads an SDK runtime validates peer messages on (the default thread
 /// stack on macOS); an evaluation that recursed without a bound overflows it at once.
+/// GCC's AddressSanitizer pads every frame with red zones that the compiler does not share
+/// between scopes, so an instrumented evaluation at the depth limit needs several times the
+/// stack of a shipped build; that lane gets the room and still ends an unbounded recursion.
+#if defined(__GNUC__) && !defined(__clang__) && defined(__SANITIZE_ADDRESS__)
+constexpr std::size_t kWorkerStackBytes = static_cast<std::size_t>(4U * 512U * 1024U);
+#else
 constexpr std::size_t kWorkerStackBytes = static_cast<std::size_t>(512U * 1024U);
+#endif
 
 /// Runs `work` on a new thread with a stack of `stackBytes` and waits for it; false when the
 /// thread could not be started. Windows gives the thread its default stack (1 MiB).

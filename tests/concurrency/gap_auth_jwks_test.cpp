@@ -247,14 +247,23 @@ class ResumeLog
 public:
   [[nodiscard]] auto function() const -> mcp_http::HttpResumeFunction
   {
-    const std::shared_ptr<State> state = state_;
+    // The log is held weakly: a stored continuation keeps the server's second pass, and the
+    // second pass keeps this function, so a strong reference here would cycle back into the
+    // log and outlive the test case. A resume that finds the log gone does nothing.
+    const std::weak_ptr<State> state = state_;
     return [state](mcp_http::HttpResponseContinuation continuation) -> void
     {
+      const std::shared_ptr<State> log = state.lock();
+      if (!log)
       {
-        const std::scoped_lock lock(state->mutex);
-        state->continuations.push_back(std::move(continuation));
+        return;
       }
-      state->arrived.notify_all();
+
+      {
+        const std::scoped_lock lock(log->mutex);
+        log->continuations.push_back(std::move(continuation));
+      }
+      log->arrived.notify_all();
     };
   }
 

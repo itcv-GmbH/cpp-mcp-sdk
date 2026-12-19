@@ -1695,7 +1695,9 @@ struct StreamableHttpServerRunner::Impl final : public std::enable_shared_from_t
 };
 
 StreamableHttpServerRunner::StreamableHttpServerRunner(ServerFactory serverFactory)
-  : StreamableHttpServerRunner(std::move(serverFactory), StreamableHttpServerRunnerOptions {})
+  // Value-initialised through the options' own constructor: brace initialisation would
+  // initialise the deprecated pool fields at this site.
+  : StreamableHttpServerRunner(std::move(serverFactory), StreamableHttpServerRunnerOptions())
 {
 }
 

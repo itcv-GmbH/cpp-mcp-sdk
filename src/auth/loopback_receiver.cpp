@@ -257,8 +257,11 @@ struct Delivery
       return;
     }
 
+    // A new error rather than a copy of the outcome's: copies of a std::runtime_error share
+    // one message buffer, and the waiter reads its exception on another thread while this
+    // delivery destroys the outcome.
     const LoopbackReceiverError &error = std::get<LoopbackReceiverError>(*outcome);
-    waiter.fail(CodeCompletion::Error::failed(error.what(), std::make_exception_ptr(error)));
+    waiter.fail(CodeCompletion::Error::failed(error.what(), std::make_exception_ptr(LoopbackReceiverError(error.code(), std::string(error.what())))));
   }
 };
 

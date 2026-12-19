@@ -473,6 +473,11 @@ struct Registration
   std::mutex mutex;
   std::optional<std::string> clientId;
   std::string error;
+  /// The callers of one failed registration are handed the same exception object. Kept here,
+  /// it is released by the test's thread once both callers are joined; the reference count
+  /// that would otherwise order its destruction after the other caller's read lives in the
+  /// C++ runtime library, where ThreadSanitizer does not see it.
+  std::exception_ptr failure;
 };
 
 auto registerInto(const auth::ResolveClientRegistrationRequest &request, const std::shared_ptr<Registration> &result) -> std::function<void()>
@@ -489,6 +494,7 @@ auto registerInto(const auth::ResolveClientRegistrationRequest &request, const s
     {
       const std::scoped_lock lock(result->mutex);
       result->error = error.what();
+      result->failure = std::current_exception();
     }
   };
 }
