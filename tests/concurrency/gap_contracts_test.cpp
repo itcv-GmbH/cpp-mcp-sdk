@@ -1131,7 +1131,7 @@ TEST_CASE("contracts: the runner ignores its options' completion pool, as docume
   INFO("documentation of sharedCompletionPool: " << *documentation);
   REQUIRE(documentation->find("no-op") != std::string::npos);
 
-  constexpr std::size_t kBlockingThreads = 3;
+  static constexpr std::size_t kBlockingThreads = 3;
   mcp::runtime::RuntimeOptions runtimeOptions;
   runtimeOptions.ioThreads = 1;
   runtimeOptions.handlerThreads = 1;

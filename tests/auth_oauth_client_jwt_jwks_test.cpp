@@ -458,7 +458,7 @@ private:
 
 TEST_CASE("JWV lookups on every thread of the runtime's blocking executor get the keys without waiting for a free thread", "[jwv][JWV-12]")
 {
-  constexpr std::size_t kThreads = 4U;
+  static constexpr std::size_t kThreads = 4U;
   constexpr std::chrono::milliseconds kFetchTimeout {4000};
   mcp::transport::http::HttpServerOptions serverOptions;
   serverOptions.endpoint.path = "/jwks";

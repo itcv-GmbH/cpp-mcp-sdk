@@ -1043,7 +1043,7 @@ TEST_CASE("token provider: an accessToken() call from inside the provider's own 
 TEST_CASE("token provider: an accessToken() call from inside a nested acquisition fails instead of starting another", "[concurrency][gap][GAP-N-954]")
 {
   /// Acquisitions this case lets call accessToken(); a provider that recursed without end stops here.
-  constexpr int kRecursionGuard = 8;
+  static constexpr int kRecursionGuard = 8;
   struct Shared
   {
     std::weak_ptr<auth::CachingAccessTokenProvider> provider;

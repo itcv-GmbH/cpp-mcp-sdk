@@ -1097,7 +1097,7 @@ TEST_CASE("bounded exchange: callers that hold every thread of the shared blocki
   // others wait for that request.
   const std::shared_ptr<mcp::runtime::Runtime> shared = mcp::runtime::Runtime::shared();
   REQUIRE(shared != nullptr);
-  constexpr int kCallers = static_cast<int>(mcp::runtime::RuntimeOptions::kDefaultBlockingThreads);
+  static constexpr int kCallers = static_cast<int>(mcp::runtime::RuntimeOptions::kDefaultBlockingThreads);
   AnsweringPeer tokenEndpoint(jsonReply(R"({"access_token":"bounded-token","token_type":"Bearer","expires_in":3600})"));
   const std::shared_ptr<auth::OAuthClientCredentialsProvider> provider = boundClientCredentialsProvider(tokenEndpoint.base(), kBound);
 
@@ -1165,7 +1165,7 @@ TEST_CASE("discovery: callers that hold every I/O thread of the shared runtime f
   // A custom token verifier runs on an I/O thread, and may fetch a document there.
   const std::shared_ptr<mcp::runtime::Runtime> shared = mcp::runtime::Runtime::shared();
   REQUIRE(shared != nullptr);
-  constexpr int kCallers = static_cast<int>(mcp::runtime::RuntimeOptions::kDefaultIoThreads);
+  static constexpr int kCallers = static_cast<int>(mcp::runtime::RuntimeOptions::kDefaultIoThreads);
   AnsweringPeer peer(jsonReply(R"({"issuer":"http://127.0.0.1"})"));
   auth::DiscoverySecurityPolicy policy;
   policy.allowLoopbackHttp = true;
