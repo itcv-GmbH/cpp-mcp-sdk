@@ -2603,3 +2603,8 @@ the Windows lane failed one binary: two new cases build an order of events that 
 readiness reactor (a request or an accept found between two tasks on the only I/O thread and
 delivered after the second); a completion port delivers it before, so the request is served
 within the first run, correctly. Both cases skip on Windows with that reason.
+Pipeline 33058 stopped at the stateless coverage job: a lifetime case asserted that a runtime is
+gone the instant its last application-held reference is dropped, while the connection's
+cancelled operations may still finish on the runtime's threads for a moment after `stop()` has
+returned. The case now waits for that (bounded). The five changed binaries then passed 12 of 12
+runs each in a Linux container limited to two CPUs with two busy loops beside them.
