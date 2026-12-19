@@ -2398,7 +2398,29 @@ all four configurations - an exit-time schema test that expected a compile diagn
 schema the validator now refuses before compiling; the test was corrected and its binary
 re-run green in all four. An earlier full run under the load of three reviewers (load average
 above 50) failed three client stop-table timing cases; they passed five of five when re-run
-and in every later full run. Not run locally: Linux, Windows, coverage.
+and in every later full run. Not run locally: Windows, coverage, auth-off on Linux.
+
+**Linux gates of the batch tree (ubuntu 24.04 arm64 container, gcc-14, 8 CPUs, 2026-12-20).**
+Release 156 of 156. The AddressSanitizer and ThreadSanitizer lanes, which no local macOS build
+replaces (macOS has no LeakSanitizer; clang's instrumented frames are smaller), each failed two
+of 142 on the first run; all four are closed and re-run green there:
+
+- `gap_auth_jwks`: a leak cycle in the test's resume log (a stored continuation keeps the second
+  pass, which keeps the log's resume function). The log is now held weakly, as in the JWT
+  server test.
+- `schema_validation`: under GCC's AddressSanitizer the evaluation at the depth limit overflowed
+  the 512 KiB worker stack at 96 levels. That lane's worker gets 2 MiB; the 512 KiB guarantee
+  is stated for uninstrumented builds and holds in the Release run.
+- `auth_bounded_exchange`: both callers of one failed registration read the same exception
+  object; ThreadSanitizer does not see the reference count that orders its destruction. The
+  test keeps the exception until both callers are joined.
+- `gap_auth_flow`: the loopback receiver threw a copy of the error it still held, and copies of
+  a `std::runtime_error` share one message buffer. It now throws a new error (product change,
+  `loopback_receiver.cpp`).
+
+After the fixes the four auth binaries passed 15 of 15 runs each under ThreadSanitizer. GCC also
+reported the runner's own default-options constructor initialising its deprecated pool fields;
+it now value-initialises through the options' constructor.
 
 ## Appendix O: M4 gate declaration (2026-12-19)
 
