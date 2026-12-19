@@ -2436,6 +2436,13 @@ The twelve other jobs that finished were green (coverage was cancelled), Windows
 without a base commit now runs everything, as the lane comments always said. The same gate run
 showed GAP-P-806 skipped on Windows without a declaration; it carries `not_applicable` now.
 
+**Record of the branch: pipeline 33033 on `075451e3`.** 14 of 14 jobs green, every lane on its
+full suite, evidence gate green. Wall time 143 minutes, all of the excess in the coverage lane:
+8,583 s against 5,098 s in pipeline 32968, seven minutes under its 150-minute job timeout (the
+legacy mode alone took 64 minutes). Every other job had finished after 47 minutes. This is over
+the 90 minutes accepted in D27 and is open for the owner: the lane needs a shorter run or a
+longer timeout before the suite grows again.
+
 ## Appendix O: M4 gate declaration (2026-12-19)
 
 The owner declared gate M4 - server core and tasks, the HTTP server runtime, transport and
