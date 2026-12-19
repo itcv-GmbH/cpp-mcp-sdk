@@ -2422,6 +2422,11 @@ After the fixes the four auth binaries passed 15 of 15 runs each under ThreadSan
 reported the runner's own default-options constructor initialising its deprecated pool fields;
 it now value-initialises through the options' constructor.
 
+**Branch name.** `aux/work` is pushed as `auth-aux/work`. `AUX` is a reserved device name on
+Windows: the Windows runner could not create `refs/remotes/origin/aux/` and its job ended in
+`get_sources` before any build step (pipeline 33029, cancelled on that job). Where this plan
+says `aux/work`, the pushed branch is `auth-aux/work`.
+
 ## Appendix O: M4 gate declaration (2026-12-19)
 
 The owner declared gate M4 - server core and tasks, the HTTP server runtime, transport and
