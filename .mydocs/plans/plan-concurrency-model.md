@@ -2675,6 +2675,14 @@ those two binaries. Benchmark on `435f8c02`, 0 background errors: HTTP `ping` at
 requests 21,215 req/s (T0 5,780), HTTP `tools/call` 17,551, stdio `ping` 108,236, stdio
 `tools/call` 93,119 (T0 37,064).
 
+**Pipelines of this batch.** Pipeline 33075 (full suite) was cancelled at the Windows build: a
+test executor of the new order case was not recognised as an Asio executor on MSVC/C++17
+(C2440; Appendix J's trait gap). It carries the fallback members and trait specializations now.
+This class of error can be checked locally: compiling a file with
+`-DBOOST_ASIO_DISABLE_WORKING_EXPRESSION_SFINAE` takes Asio's fallback trait path on any
+compiler; the unfixed file fails there at the same line, and every C++ file this batch changed
+passes.
+
 **Policy.** 82 enforced matches in 54 entries (83 in 55 before): the runner's condition
 variable is gone.
 
