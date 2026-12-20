@@ -641,6 +641,7 @@ D1 to D15 were decided by the owner on 2026-12-06: every recommendation below wa
 | D27 | Order of the M4 close-out after the CI record was re-read (K.5) | **Decided by the owner on 2026-12-18:** the evidence gate is fixed first and checked by a local replay; `rt/work` then merges to `main` before the M4 declaration; the pipeline of that merge is the first full-suite record on every lane, and the owner declares M4 on it. D25's order (declaration, then merge) is reversed for this merge only. A full pipeline that includes the coverage lane may take about 90 minutes; per-job fail-fast applies. Pipelines confirm, they do not iterate: everything that can run locally is green locally before a push, and small changes are batched instead of pushed one by one. |
 | D28 | The open questions of N.5 and the audit of N.6 | **Decided by the owner on 2026-12-19** ("looks good, get this done", on the recommendations given that day): gate M4 is declared on pipeline 32968 (Appendix O); the five allow-list entries of N.5 are approved and the stale entries of N.6 are relabelled `keep`; GAP-P-910 is deleted and the restriction it probed stays documented; `stop()` of the HTTP server waits for a handler that deferred its answer; the audit findings of N.6 are fixed on `aux/work` in one batch together with the session stop reaching the token host DNS check, the single-use rule of a resume function and the rework of GAP-P-901 to P-904; the two findings outside the concurrency work (schema validator crash, teardown-matrix crash) are fixed in the same batch; one review round, one push, one pipeline. `Runtime::shared()` after static destruction and REL follow on the next branch. |
 | D29 | The road to gate M5 after the second merge | **Decided by the owner on 2026-12-19** ("approve all of them as you recommended", on the analysis of that day, Appendix P): (a) the coverage lane is shortened by fixing its `lcov` capture and by one job per protocol mode; (b) the runner and `HttpServerRuntime` follow the `Client` rule - every `stop()` from outside returns when the run has ended, a `stop()` from inside the runner's work returns at once while another one waits, and the matrix keeps judging every return; (c) a stop or drop from inside the handler that answers the request waits for `deferredRequestTimeout` (D28) - recorded as DEV-5, unlocked by the inline-start design after M5; the matrix rig sets one second; (d) lanes L8 and L9 run locally on the M5 commit and their records are attached; section 17 is amended for these two lanes; (e) the removal of `StdioServerRunner::startAsync()` is approved and listed in the changelog; (f) the fourteen pending allow-list entries are approved as `keep`; (g) the GitHub mirror is fast-forwarded to `main`. Accepted with them, as recommended in the same analysis: stop delivery to a built-in exchange gets an inline leaf registration; flow control (L-1) stays deferred past M5 and the documentation says the callback queue has no bound; the differences of G.5, rule M6 for the HTTP client transport and DEV-1 (invoked) become recorded deviations and section 6 is rewritten to the model the code has; a planned CM scenario that a GAP witness proves is re-pointed to it, the rest are written or retired with a reason; GAP-N-902 is deleted; the Windows-only behaviours are a recorded limitation with one targeted run before any release. |
+| D30 | Gate M5 and the third merge | **Decided by the owner on 2026-12-20** ("I declare M5. Merge m5/work to main."): gate M5 is declared on pipeline 33083 (Appendix Q), with the soak shortfall of two binaries and the open items of P.7 known; `m5/work` merges to `main`. No release: D26 stands - no tag, no Conan publish, no GitHub release without a separate authorisation. |
 
 Set by the implementer unless the owner objects:
 
@@ -2716,3 +2717,24 @@ variable is gone.
 5. `stop()` on a shut-down runtime leaves connections open in three cases until the runtime or
    the application's context is destroyed. Documented in the stop table.
 6. Windows: the exit cases and descriptor-count cases still skip (DEV-9).
+
+## Appendix Q: M5 gate declaration (2026-12-20)
+
+The owner declared gate M5 - the auth helpers (AUX), the documentation and API clean-up (REL)
+and the close-out of the model - PASSED on 2026-12-20 (D30) for `m5/work` at `f5e78788`.
+
+**Basis:** pipeline 33083 on that commit (P.7): 15 of 15 jobs green, every lane on its full
+suite, evidence gate green with the L7 policy record; the L8 soak and L9 benchmark records of
+P.5 and P.7, taken locally on the same product code.
+
+**Known at the declaration, by the owner's choice to declare:** the soak is short for two
+binaries (`gap_http_server` 184 plus 20 runs instead of 200 in one run;
+`server_streamable_http_runner` failed once at run 185 in a sleep-timed case whose margin was
+then widened, and was not soaked again); the last fixes of P.7 had no further review round; the
+open items of P.7 stand, each documented; the unbounded ordered callback queue stays deferred
+(D23).
+
+**Merge.** `m5/work` merges to `main` under the same decision. `main` had not moved since the
+branch was created, so the merge commit has the tree of the branch; its pipeline is skipped and
+pipeline 33083 is the record of that tree (the commits after `f5e78788` change this file only).
+Merging is not a release (D26).
