@@ -2614,3 +2614,82 @@ full suite, evidence gate green, 49 minutes wall (the Windows build and the Linu
 ThreadSanitizer lane are the long poles at 47 minutes; the two coverage jobs took 23 and 33
 minutes). This commit, with the L8 and L9 records of P.5 taken on its code, is the candidate for
 gate M5; the declaration is the owner's.
+
+### P.7 The open items of P.4 (owner instruction of 2026-12-20: "resolve the still open things")
+
+Work on `m5/work` after pipeline 33064. The candidate named above no longer is one: the product
+code changed, so the M5 record is the pipeline of this batch's commit, and the L8 and L9 records
+of P.5 have to be taken again on it.
+
+| P.4 item | Result |
+|---|---|
+| 1. Calls in flight at a runtime's shutdown | Closed. The shutdown ends every outbound request of a router (client, server) on the runtime with "Runtime shut down before response was received."; futures are ready when `shutdown()` returns, for every caller of it (a second caller waits for the delivery). Response callbacks are queued and run at the next drain, not inside `shutdown()`. A probe ended by the shutdown leaves the protocol era unresolved. The idle continuation of a router (a runner's asynchronous server stop) is handed to the next drain as well |
+| 2. Continuation queued in a strand at shutdown | Closed without Boost internals: work handed to a connection's strand is owned by the run's registry, the strand queue holds a ticket; owned and manual runtimes release it at shutdown, an adopted runtime leaves it to the application's context, and a closure destroyed unrun releases it |
+| 3. Stop on a dead adopted runtime | Closed: a real race existed. Connections are shut down directly only where no other thread can still run them (threads joined, or inside a manual runtime's `poll()`); otherwise they stay with their context |
+| 4. Router runtime override; `StdioServerRunner` move assignment | Closed: one runtime per server, a conflicting `routerOptionsOverride->runtime` is refused at construction; move assignment stops the replaced runner (GAP-P-415) |
+| 5. Windows child wait | Corrected against the Microsoft documentation (path quoting, report variables, flush, bounded wait after `TerminateProcess`); a case runs both paths on every platform. First executed by the Windows lane of this batch's pipeline |
+| 6. Stateless creation wait | Closed: no thread waits. Messages arriving during a creation are deferred in one first-in-first-out queue (at most 1024 notifications) and handed on by the creator; a failed creation settles every deferred message with the failure after one factory call; a server whose creation ends after the stop began is never published (stateless and single-server form) |
+| Six planned scenarios | Active: CM-P-252, CM-N-253, CM-N-255 from the lint job's policy record (lane L7, against the T0 allow-list of `69bf20e2`; `moved_from` for a moved site); CM-P-256, CM-P-901, CM-N-902 as milestone scenarios (`lane_kind`), verified when a local L8/L9 record is present and reported as not run otherwise. Rows CM-17 and CM-18 are required |
+
+Unchanged by decision: L-1 (DEV-8), L-4, L-5 and the schema validator's stated limits.
+
+**Reviews.** Two rounds by reviewers that had not seen the work, each followed by fixes with
+regressions that failed first. Round 9: a leak and use-after-free when an adopted runtime's
+context is destroyed with work parked (P1); a second concurrent `shutdown()` returning early;
+unbounded and reordered deferred notifications; nested creation retries. Round 10, on those
+fixes: an adopted runtime's shutdown dropping answers its running context would have delivered
+(P1); a failing factory called once per queued message (P2); two deadlocks of a server or
+runner destroyed inside the shutdown's delivery; a stopping stateless server left published.
+No third round was run on the round-10 fixes. Fixing them turned up two more defects, both
+fixed with regressions: the single-server form of the runner published a stopping server like
+the stateless form did, and the code that keeps an overtaken stateless server waited for that
+server's handlers, which deadlocked a `stop()` made by the handler of a message the creator had
+handed on.
+
+**What the Linux lanes found (container, before any push).** macOS was green; the three Linux
+lanes were not. (1) Tests compared the id of a shutdown thread that had already exited with the
+id of a later thread; glibc reuses the id. The shutdown thread is now kept parked until the
+case ends, and the mutation check (guard disabled) fails the reworked cases on Linux. (2) A
+real leak: an HTTP exchange in flight at the runtime's shutdown held its completion, the
+completion the client, the client the runtime. The transport now drops such completions at
+`stop()` after a shutdown and at destruction (LeakSanitizer; regression with a bounded
+`weak_ptr` wait). (3) A stdio test wrote `initialize` and `notifications/initialized` back to
+back and lost the notification once in 150 runs under load. (4) Thread-count cases that fail
+under load on the base tree too (9 and 22 of 60 there, 0 of 60 now): joined threads still in
+kernel exit are no longer counted, and cases that left a runtime to retire on its own thread
+shut it down before they end.
+
+**Local gates (2026-12-20).** macOS: Release with interop and conformance 273 of 273, auth-off
+121 of 121 plus the disabled-client test, AddressSanitizer 143 of 143, ThreadSanitizer 143 of
+143, repository checks 7 of 7. Linux gcc-14 container: Release 157 of 157, AddressSanitizer
+with LeakSanitizer 143 of 143, ThreadSanitizer 143 of 143. Ten changed binaries, 12 runs each
+in a container limited to two CPUs beside two busy loops: 0 failures.
+
+**L8 and L9 on this code (2026-12-20, macOS, local).** Soak: the thirteen changed binaries under
+ThreadSanitizer, `ctest --repeat until-fail:200`, four at a time. Eleven passed 200 of 200 with
+no report; `gap_http_server` passed 184 in the run (the one-hour job limit ended it) and 20
+more afterwards; `server_streamable_http_runner` failed run 185 of 200 in an older case that
+is timed by sleeps (a 1500 ms idle timeout against 500 ms steps; that run took 34 s instead of
+6 s). The case now spans more than one timeout with a two-second margin. Not a full 200 for
+those two binaries. Benchmark on `435f8c02`, 0 background errors: HTTP `ping` at 64 concurrent
+requests 21,215 req/s (T0 5,780), HTTP `tools/call` 17,551, stdio `ping` 108,236, stdio
+`tools/call` 93,119 (T0 37,064).
+
+**Policy.** 82 enforced matches in 54 entries (83 in 55 before): the runner's condition
+variable is gone.
+
+**Open after this batch.**
+
+1. On an adopted runtime that is shut down while its HTTP server still serves, only the first
+   piece of work waiting on a connection runs; a second goes unrun with the context (the
+   runtime's executor wrapper drops the strand's re-post). Also on the base tree. Documented.
+2. A handler that waits for a response callback (not a future) holds a shutdown that joins its
+   thread for as long as it waits. Also on the base tree. Documented.
+3. Objects the shutdown lets go of are destroyed on the thread inside `shutdown()`; a router,
+   client or server destroyed there is stopped there and runs its queued callbacks there. Their
+   destructors must not wait for the runtime nor call its `shutdown()`. Documented.
+4. At process exit a thread waiting on a future of the shared runtime resumes during static
+   destruction. Documented: stop clients and servers before `main` returns.
+5. `stop()` on a shut-down runtime leaves connections open in three cases until the runtime or
+   the application's context is destroyed. Documented in the stop table.
+6. Windows: the exit cases and descriptor-count cases still skip (DEV-9).
