@@ -3846,7 +3846,8 @@ public:
   [[nodiscard]] auto executor() -> asio::any_io_executor { return context_.get_executor(); }
 
   /// Stops the context as the application does: its thread leaves run() once the handler it runs
-  /// returns, and what is queued stays queued.
+  /// returns, and what is queued after the stop stays queued. What was queued before it may still
+  /// run first: a completion port (Windows) delivers the stop behind the packets queued before it.
   auto stop() -> void { context_.stop(); }
 
   /// Waits (at most kWait) until the thread left run().
@@ -4091,8 +4092,8 @@ TEST_CASE("http runtime: stop() on a shut-down runtime leaves a connection whose
 namespace
 {
 
-/// The work an application's thread hands to a connection's strand right before the application
-/// stops its io_context, so that the strand never runs it.
+/// The work an application's thread hands to a connection's strand right after the application
+/// stopped its io_context, so that the strand never runs it.
 enum class StrandWork : std::uint8_t
 {
   /// A deferred request's continuation, resumed on the application's thread.
@@ -4132,8 +4133,8 @@ private:
   std::shared_ptr<std::atomic<int>> destroyed_;
 };
 
-/// An adopted runtime over an application's io_context with one thread: that thread hands
-/// @p work to the strand of a connection and stops the context before the strand runs it. The
+/// An adopted runtime over an application's io_context with one thread: that thread stops the
+/// context and then hands @p work to the strand of a connection, so the strand never runs it. The
 /// application stops the server, lets go of it and destroys the context, then (@p teardown)
 /// shuts the runtime down. Whatever the strand's queue kept goes with the context: the runtime
 /// is freed, the work destroyed and the connection closed, and nothing touches the context once
@@ -4179,11 +4180,13 @@ auto runStrandWorkOfDestroyedContext(StrandWork work, ContextTeardown teardown) 
     if (work == StrandWork::kResumedContinuation)
     {
       REQUIRE(kept.awaitOne());
+      // Stopped before the hand-over: a completion port (Windows) runs what was queued before the
+      // stop, a readiness reactor leaves it queued.
       asio::post(application->executor(),
                  [resume = kept.take(), witness, context]() -> void
                  {
-                   resume([witness]() -> mcp_http::ServerResponse { return textResponse(200U, "never delivered"); });
                    context->stop();
+                   resume([witness]() -> mcp_http::ServerResponse { return textResponse(200U, "never delivered"); });
                  });
     }
     else if (work == StrandWork::kSecondPassResult)
@@ -4294,13 +4297,14 @@ TEST_CASE("http runtime: the shutdown of an adopted runtime leaves a continuatio
     httpRuntime->start();
     reply = postBounded(httpRuntime->localPort(), kClientTimeout, AfterAnswer::kDone);
     REQUIRE(kept.awaitOne());
-    // The application's thread resumes the request and stops the context before the strand runs
-    // the continuation, which alone holds the witness.
+    // The application's thread stops the context and then resumes the request, so the strand never
+    // runs the continuation, which alone holds the witness. The stop comes first: a completion port
+    // (Windows) runs what was queued before the stop, a readiness reactor leaves it queued.
     asio::post(application->executor(),
                [resume = kept.take(), destroyed, context]() -> void
                {
-                 resume([witness = std::make_shared<DestructionWitness>(destroyed)]() -> mcp_http::ServerResponse { return textResponse(200U, "never delivered"); });
                  context->stop();
+                 resume([witness = std::make_shared<DestructionWitness>(destroyed)]() -> mcp_http::ServerResponse { return textResponse(200U, "never delivered"); });
                });
     REQUIRE(application->awaitRunReturned());
 
